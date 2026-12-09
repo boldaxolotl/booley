@@ -58,6 +58,7 @@
       "src/booley/data/docker/Dockerfile.riscv",
       ".github/workflows/test.yml",
       ".github/actions/install-cargo-deny/action.yml",
+      ".github/actions/install-zizmor/action.yml",
       ".github/workflows/security-scans.yml",
       ".github/contracts/picorv32-demo.toml",
       "src/booley/data/docker/agent-clis-package.json",
@@ -160,6 +161,17 @@
       ],
       "datasourceTemplate": "github-releases",
       "depNameTemplate": "EmbarkStudios/cargo-deny"
+    },
+    {
+      "description": "zizmor release download in the install-zizmor action. The match runs from the step name to the URL so auto-replace rewrites both versions together.",
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/actions/install-zizmor/action\\.yml$/"],
+      "matchStrings": [
+        "Install zizmor v(?<currentValue>\\d+\\.\\d+\\.\\d+)[\\s\\S]*?releases/download/v\\d+\\.\\d+\\.\\d+/zizmor-x86_64-unknown-linux-gnu"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "zizmorcore/zizmor",
+      "extractVersionTemplate": "^v(?<version>.+)$"
     },
     {
       "description": "Demo contract: upstream IP commit (manual row: approval-only).",
@@ -415,6 +427,13 @@
       "schedule": ["* * * * 1"]
     },
     {
+      "description": "Approval-only, zizmor: before approving, run the new release over main locally (.github/ci/README.md, Workflow lint) and report an exploitable finding privately; the PR's lint output is public.",
+      "matchDepNames": ["zizmorcore/zizmor"],
+      "dependencyDashboardApproval": true,
+      "groupName": "zizmor",
+      "schedule": ["at any time"]
+    },
+    {
       "description": "dev-python: pyproject.toml (the poetry manager reads its PEP 621 tables) extras; runtime dependencies move to sandbox-base below.",
       "matchFileNames": ["pyproject.toml"],
       "groupName": "dev-python",
@@ -563,7 +582,14 @@
       "description": "PR note: actionlint workaround comment.",
       "matchDepNames": ["rhysd/actionlint"],
       "prBodyNotes": [
-        "Re-verify `.github/actionlint.yaml`: its comment explains a workaround for the pinned release."
+        "Re-verify `.github/actionlint.yaml`: its comment explains a workaround for the pinned release. Once a release accepts `$/` in `uses:`, switch the local `uses: ./` lines to it and drop their `self-repository` zizmor suppressions."
+      ]
+    },
+    {
+      "description": "PR note: zizmor findings of an approved release.",
+      "matchDepNames": ["zizmorcore/zizmor"],
+      "prBodyNotes": [
+        "This update was approved after a local run over `main`. Fix or suppress its remaining findings here as `.github/ci/README.md` describes."
       ]
     },
     {

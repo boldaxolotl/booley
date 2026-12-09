@@ -149,3 +149,14 @@ def test_post_upgrade_commands_are_allowlisted_default_branch_scripts() -> None:
     # Renovate no shell to run commands through.
     assert _docker_arguments(run_step["run"])[1] == [_CHECKOUT_MOUNT]
     assert "SHELL_EXECUTOR" not in _WORKFLOW_PATH.read_text(encoding="utf-8")
+
+
+def test_zizmor_updates_wait_for_dashboard_approval() -> None:
+    """A new release may flag code on main, and the gate's output is public."""
+    rules = [
+        rule
+        for rule in _config()["packageRules"]
+        if "zizmorcore/zizmor" in rule.get("matchDepNames", [])
+    ]
+    assert any(rule.get("dependencyDashboardApproval") is True for rule in rules)
+    assert not any(rule.get("groupName") == "ci-tooling" for rule in rules)

@@ -1,6 +1,6 @@
 name: Confidential content
 
-on:
+on: # zizmor: ignore[dangerous-triggers] runs only base-branch code; the pull request is read as data, never checked out or executed
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review, edited]
   push:
@@ -37,6 +37,7 @@ jobs:
       - name: Check out trusted scanner
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up trusted scanner dependency

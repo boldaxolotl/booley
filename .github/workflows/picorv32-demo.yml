@@ -97,6 +97,8 @@ jobs:
     steps:
       - name: Check out Booley
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -139,11 +141,13 @@ jobs:
 
       - name: Check out Booley
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Free unused runner disk
-        uses: ./.github/actions/free-runner-disk
+        uses: ./.github/actions/free-runner-disk # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 # zizmor: ignore[cache-poisoning] read-only validation job; no release artifact is built from its cache
         id: setup-python
         with:
           python-version: "3.13"
@@ -161,7 +165,7 @@ jobs:
 
       - name: Prepare exact reviewed demo contract
         id: demo
-        uses: ./.github/actions/prepare-picorv32-demo
+        uses: ./.github/actions/prepare-picorv32-demo # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
         with:
           contract: ${{ env.CONTRACT }}
 

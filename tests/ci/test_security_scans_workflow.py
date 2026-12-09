@@ -109,7 +109,9 @@ def test_only_the_sarif_upload_job_can_write_security_events() -> None:
 
 
 @pytest.mark.parametrize(
-    "repository", ["aquasecurity/trivy", "EmbarkStudios/cargo-deny"], ids=["trivy", "cargo-deny"]
+    "repository",
+    ["aquasecurity/trivy", "EmbarkStudios/cargo-deny", "zizmorcore/zizmor"],
+    ids=["trivy", "cargo-deny", "zizmor"],
 )
 def test_scanner_is_a_checksum_verified_download_not_an_action(repository: str) -> None:
     paths = [*_GITHUB.glob("workflows/*.yml"), *_GITHUB.glob("actions/*/action.yml")]
@@ -131,6 +133,59 @@ def test_scanner_is_a_checksum_verified_download_not_an_action(repository: str) 
     owner = repository.partition("/")[0]
     for path in paths:
         assert not re.search(rf"uses:\s*{owner}/", path.read_text(encoding="utf-8")), path
+
+
+def _zizmor_audits(job: dict[str, Any]) -> list[dict[str, Any]]:
+    return [step for step in _steps(job) if 'zizmor/zizmor" ' in step.get("run", "")]
+
+
+def test_zizmor_gates_lint_and_reports_to_code_scanning() -> None:
+    lint = _load(_GITHUB / "workflows/test.yml")["jobs"]["lint"]
+    audits = _zizmor_audits(lint)
+    assert len(audits) == 1, "lint must run zizmor exactly once"
+    [gate] = audits
+    assert not {"continue-on-error", "if"} & set(gate)
+    arguments = gate["run"].split()
+    assert {"--offline", "--no-config", ".github/workflows", ".github/actions"} <= set(arguments)
+    # Each of these would hide a finding or the exit code (the default shell has no pipefail).
+    for weakening in ("--no-exit-codes", "sarif", "--min-", "--config", "|", ";"):
+        assert not any(argument.startswith(weakening) for argument in arguments), weakening
+
+    jobs = _scans()["jobs"]
+    [online] = [step for job in jobs.values() for step in _zizmor_audits(job)]
+    command = online["run"]
+    assert "--format sarif" in command and "--no-config" in command
+    assert "--offline" not in command and "GH_TOKEN" in online["env"]
+    categories = [
+        step.get("with", {}).get("category") for j in jobs.values() for step in _steps(j)
+    ]
+    assert "zizmor" in categories
+
+
+_SUPPRESSION = re.compile(r"# zizmor: ignore\[[a-z-]+\] \S.{9,}$")
+_UNTRUSTED = re.compile(r"github\.event\b|github\.head_ref|\binputs\.")
+
+
+def test_zizmor_suppressions_name_one_rule_and_hide_no_event_data() -> None:
+    for path in [*_GITHUB.glob("workflows/*.yml"), *_GITHUB.glob("actions/*/action.yml")]:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for number, line in enumerate(lines):
+            if not re.search(r"zizmor:\s*ignore", line):
+                continue
+            assert _SUPPRESSION.search(line), f"{path.name}:{number + 1}"
+            if "ignore[template-injection]" not in line:
+                continue
+            # One ignore covers its whole block, so it sits on the `run:` key line.
+            assert re.match(r"\s*(- )?run:", line), f"{path.name}:{number + 1}"
+            indent = line.index("run:")
+            for inner in [line, *lines[number + 1 :]]:
+                if (
+                    inner is not line
+                    and inner.strip()
+                    and len(inner) - len(inner.lstrip()) <= indent
+                ):
+                    break
+                assert not _UNTRUSTED.search(inner), f"{path.name}:{number + 1}"
 
 
 _HIDDEN = ("RUSTSEC-0000-", "synthetic", "withdrawn", "Hypothetical title")

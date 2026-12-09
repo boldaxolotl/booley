@@ -76,7 +76,7 @@ runs:
       env:
         TOOLCHAIN_URL: ${{ steps.contract.outputs.toolchain_url }}
         TOOLCHAIN_SHA256: ${{ steps.contract.outputs.toolchain_sha256 }}
-      run: |
+      run: | # zizmor: ignore[github-env] adds a fixed RUNNER_TEMP path to a checksum-verified tool
         archive="${RUNNER_TEMP}/riscv-toolchain.tar.gz"
         tool_root="${RUNNER_TEMP}/riscv-toolchain"
         curl --proto '=https' --tlsv1.2 -fsSL --retry 8 --retry-delay 30 --retry-all-errors "${TOOLCHAIN_URL}" -o "${archive}"

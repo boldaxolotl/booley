@@ -2,7 +2,7 @@ name: Doc change class
 
 # Labels a pull request docs-premerge or docs-postreview from its doc changes.
 # See docs/internals/agents/doc-change-classes.md.
-on:
+on: # zizmor: ignore[dangerous-triggers] runs only base-branch code; the pull request is read as data, never checked out or executed
   pull_request_target:
     types: [opened, reopened, synchronize, edited]
 
@@ -27,6 +27,7 @@ jobs:
       - name: Check out trusted classifier
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up Python

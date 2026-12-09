@@ -1019,8 +1019,8 @@ def _merged_source_change(tmp_path: Path) -> tuple[Path, str, str]:
 _TODAYS_LINUX_FULL_COMMAND = (
     "python .github/scripts/ci_pytest_rerun.py"
     ' --junitxml "${{ runner.temp }}/junit.xml" --basetemp "${{ runner.temp }}/pytest"'
-    " pytest tests/ -q --tb=short -n 4 --dist=loadscope"
-    ' -m "${{ env.TEST_MARK_EXPRESSION }}"'
+    ' pytest tests/ -q --tb=short -n 4 --dist="loadscope"'
+    ' -m "${TEST_MARK_EXPRESSION}"'
     " --timeout=60 ${{ runner.os == 'Windows' && '"
     "--timeout-headroom-warn=0.5' || '' }}"
     " --durations=30 -p ci_pytest_shard"
@@ -1093,9 +1093,9 @@ def test_default_linux_inputs_shard_ubuntu_in_three_and_keep_linux_command(tmp_p
             windows_shard_count=10,
             linux_options=None if event == "push" else default_opts,
         )
-        rendered = full_step["run"].replace(
-            "${{ needs.changes.outputs.linux_scheduler }}", outputs["linux_scheduler"]
-        )
+        expression = "${{ needs.changes.outputs.linux_scheduler }}"
+        assert full_step["env"]["LINUX_SCHEDULER"] == expression
+        rendered = full_step["run"].replace("${LINUX_SCHEDULER}", outputs["linux_scheduler"])
 
         assert json.loads(outputs["test_matrix"]) == todays_matrix
         assert (outputs["linux_shard_count"], outputs["linux_scheduler"]) == ("3", "loadscope")
