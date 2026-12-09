@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -610,7 +612,7 @@ class TestResolveTargetHandleReal:
         }[kind]
 
     @pytest.mark.parametrize(
-        "copy", [None, ".booley/worktrees/stale", "build", "_build", ".runtime"]
+        "copy", [None, ".booley/worktrees/stale", "build", "_build", ".runtime", "bulk"]
     )
     def test_real_setup_resolves_edam(self, tmp_path: Path, copy: str | None):
         pytest.importorskip("fusesoc")
@@ -628,15 +630,40 @@ class TestResolveTargetHandleReal:
             "module tb_counter; counter dut(.clk(1'b0)); endmodule\n", encoding="utf-8"
         )
         _write_core(project)
+        bulk = copy == "bulk"
+        if bulk:  # enough ignored directories to outgrow one command-line argument
+            for index in range(1500):
+                (project / f"d{index:04d}{'x' * 90}" / "build").mkdir(parents=True)
+            copy = f"d1499{'x' * 90}/build"
         if copy is not None:  # a same-VLNV copy with empty sources, and no FUSESOC_IGNORE marker
             _write_core(project / copy)
             for source in ("rtl/counter_pkg.sv", "rtl/counter.sv", "tb/tb_counter.sv"):
                 (project / copy / source).parent.mkdir(parents=True, exist_ok=True)
                 (project / copy / source).write_bytes(b"")
 
+        handoffs: list[tuple[Path, int]] = []
+
+        def runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            done = subprocess.run(cmd, check=False, **kwargs)
+            for argument in cmd:
+                if argument.startswith("--ignored-dirs-file="):
+                    path = Path(argument.partition("=")[2])
+                    handoffs.append((path, path.stat().st_size))
+            return done
+
         result = resolve_target_handle(
-            _handle(project, "sim"), build_root=tmp_path / "build", fusesoc_cmd=_fusesoc_cmd()
+            _handle(project, "sim"),
+            build_root=tmp_path / "build",
+            fusesoc_cmd=_fusesoc_cmd(),
+            runner=runner,
         )
+        for path, _size in handoffs:  # outside the Project Root, and gone after the run
+            assert not path.exists()
+            assert not path.resolve().is_relative_to(project.resolve())
+        if copy is not None:
+            assert len(handoffs) == 1
+        if bulk:
+            assert handoffs[0][1] > 131072  # more than one command-line argument holds
         assert result.toplevel == "tb_counter"
         for rtl_file in result.rtl_files:  # the authored RTL is exported, not the copy's
             exported = (result.build_root / rtl_file.name).read_text(encoding="utf-8")

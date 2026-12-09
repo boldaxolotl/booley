@@ -218,7 +218,7 @@ _TOY += "targets:\n  plain: {{default_tool: icarus, filesets: [rtl], toplevel: t
 def test_launcher_prunes_booley_and_configured_ignored_dirs(
     tmp_path: Path, configured: bool
 ) -> None:
-    """Directories named by ``--ignored-dirs`` and by the configuration are not walked."""
+    """Directories named by ``--ignored-dirs-file`` and by the configuration are not walked."""
     launcher = import_module("booley.fusesoc.launcher")
     proj = tmp_path / "proj"
     for directory, file in {".": "rtl/top.v", "a": "gone.v", "b": "gone.v"}.items():
@@ -231,7 +231,9 @@ def test_launcher_prunes_booley_and_configured_ignored_dirs(
         config += f"[library.p]\nlocation = {proj}\nsync-type = local\n"
         config += f"[library.stale]\nlocation = {proj / 'a'}\nsync-type = local\n"
     (tmp_path / "fusesoc.conf").write_bytes(config.encode())
-    command = launcher.launcher_command(ignored_dirs={proj: [str(proj / "a")]})
+    ignored = tmp_path / "ignored.json"  # outside the project, as Booley's setup writes it
+    ignored.write_text(launcher.ignored_dirs_document({proj: [str(proj / "a")]}), encoding="utf-8")
+    command = launcher.launcher_command(ignored_dirs_file=ignored)
     command += ["--config", str(tmp_path / "fusesoc.conf"), "--cores-root", str(proj)]
     command += ["run", "--build-root", "build", "--setup", "--target", "plain", "::toy:0"]
 
@@ -246,12 +248,13 @@ def test_ignored_dirs_option_is_scoped_per_library_root() -> None:
     launcher = import_module("booley.fusesoc.launcher")
     root, other = Path(os.path.realpath(Path.cwd())), Path(os.path.realpath(Path.cwd())) / "other"
     pruned = {root: [str(root / "build")], other: []}
-    options = launcher.launcher_options(ignored_dirs=pruned)
     document = {str(root): [str(root / "build")], str(other): []}
-    assert options == [
-        f"--ignored-dirs={json.dumps(document, sort_keys=True, separators=(',', ':'))}"
-    ]
-    assert launcher.launcher_options(ignored_dirs={root: []}) == []
+    assert launcher.ignored_dirs_document(pruned) == json.dumps(
+        document, sort_keys=True, separators=(",", ":")
+    )
+    assert launcher.ignored_dirs_document({root: []}) is None
+    path = root / "ignored.json"
+    assert launcher.launcher_options(ignored_dirs_file=path) == [f"--ignored-dirs-file={path}"]
     manager = launcher.IgnoringCoreManager(
         Config(),
         ignored_dirs={str(root): frozenset({str(root / "build")}), str(other): frozenset()},
@@ -279,20 +282,30 @@ def test_library_inside_a_pruned_symlink_target_outside_every_root_is_skipped() 
 
 
 @pytest.mark.parametrize(
-    "argument",
-    [
-        "--stealth-core-root=.",
-        '--option-patch={"add_options":{}}',
-        "--ignored-dirs=[]",
-        '--ignored-dirs={"rel":[]}',
-        '--ignored-dirs={"/abs":["rel"]}',
-        "--ignored-dirs=nope",
-    ],
-    ids=["lone", "bad", "list", "relative-root", "relative-dir", "not-json"],
+    "argument", ["--stealth-core-root=.", '--option-patch={"add_options":{}}'], ids=["lone", "bad"]
 )
 def test_main_rejects_malformed_leading_options(argument: str) -> None:
     with pytest.raises(SystemExit):
         import_module("booley.fusesoc.launcher").main([argument, "run"])
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [None, b"[]", b'{"rel":[]}', b"ABS", b"nope", b"\xff"],
+    ids=["missing", "list", "relative-root", "relative-dir", "not-json", "not-utf8"],
+)
+def test_main_rejects_an_unreadable_ignored_dirs_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], contents: bytes | None
+) -> None:
+    file = tmp_path / "ignored.json"
+    if contents is not None:
+        file.write_bytes(contents.replace(b"ABS", json.dumps({str(tmp_path): ["rel"]}).encode()))
+    with pytest.raises(SystemExit) as excinfo:
+        import_module("booley.fusesoc.launcher").main([f"--ignored-dirs-file={file}", "run"])
+    assert excinfo.value.code == 2
+    error = capsys.readouterr().err
+    assert "--ignored-dirs-file" in error
+    assert str(file) in error
 
 
 def test_option_patch_boundary_and_confirmation() -> None:

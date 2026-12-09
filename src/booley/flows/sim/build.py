@@ -309,7 +309,8 @@ def simulation_setup_command(
     lane_kind: LaneKind = "admitted",
     inspection: TargetInspection | None = None,
 ) -> list[str]:
-    """Preview the exact FuseSoC setup command used by Simulation preparation."""
+    """Preview the FuseSoC setup command Simulation preparation runs, less the temporary
+    ignored-directories file setup adds."""
     try:
         _, _, backend_arguments = _simulation_recipe_inputs(
             handle, lane_kind=lane_kind, inspection=inspection

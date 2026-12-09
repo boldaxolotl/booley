@@ -22,10 +22,13 @@ would be stale and large.
   not put on `sys.path`. A local core found under the Stealth core root gets
   its fileset root at the Project Root and keeps its core root. A `provider:`
   core and a core outside the Stealth core root keep FuseSoC's roots.
-- **The roots, the ignored directories, and the option patch are leading
-  command-line options**, not environment variables: a recorded command
-  explains itself, and nothing leaks into generators or hooks. The rest of the
-  command line is FuseSoC's own.
+- **The roots and the option patch are leading command-line options**, not
+  environment variables: a recorded command explains itself, and nothing leaks
+  into generators or hooks. The rest of the command line is FuseSoC's own. The
+  ignored directories travel in a JSON file named by the leading
+  `--ignored-dirs-file` option, because a large tree's list can outgrow one
+  command-line argument. Setup writes it outside the Project Root and deletes
+  it after the run, whatever the outcome; a preview omits it.
 - **The ignored directories keep a stale copy from replacing a core.** Booley's
   core library plan lists, per library, the directories its own discovery
   skips. The launcher replaces FuseSoC's `CoreManager` for the process with a
@@ -72,6 +75,8 @@ would be stale and large.
   a recorded command no longer says what it ran.
 - **Rewriting each core's file paths** into absolute paths before the run: the
   cores on disk would differ from the ones the engineer wrote.
+- **The ignored directories inline** as one JSON option: Linux limits one
+  argument to 128 KiB and Windows a command line to 32,767 characters.
 - **Relying on the `FUSESOC_IGNORE` marker** for setup: it is absent until
   `booley init` and does not cover `build`.
 - **A fork of FuseSoC**: Booley would carry and release it.
