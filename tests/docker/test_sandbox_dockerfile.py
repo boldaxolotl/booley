@@ -21,8 +21,8 @@ import pytest
 from tests.path_tool_fake import PathToolFake
 from tests.subprocess_budget import run_bounded_child
 
-from booley.runtime import dockerfile_syntax
-from booley.runtime.dockerfile_syntax import logical_instructions
+from booley.dev_support import dockerfile_syntax
+from booley.dev_support.dockerfile_syntax import logical_instructions
 
 _DOCKER_DIR = Path("src/booley/data/docker")
 _BASE_DOCKERFILE = _DOCKER_DIR / "Dockerfile.base"
@@ -144,13 +144,13 @@ def test_claude_code_mcp_limits_outlast_booley_wait_windows() -> None:
     stops the 120s move to a background task. Both must outlast the longest
     server-side wait (inline wait and the booley_poll ``wait_seconds`` cap).
     """
-    from booley.mcp import catalog, server
-    from booley.runtime import incontainer_setup
+    from booley.mcp import _job_dispatch, catalog
+    from booley.runtime.session import incontainer_setup
 
     longest_wait_ms = 1000 * max(
-        server._DEFAULT_JOB_INLINE_WAIT_SECONDS,
+        _job_dispatch.DEFAULT_JOB_INLINE_WAIT_SECONDS,
         catalog.DEFAULT_JOB_POLL_WAIT_SECONDS,
-        server._POLL_WAIT_SECONDS_MAX,
+        _job_dispatch.POLL_WAIT_SECONDS_MAX,
     )
     # One 2h client cap everywhere: image ENVs and the registrar's per-server timeout.
     registrar_timeout_ms = incontainer_setup.desired_claude_entry()["timeout"]
@@ -321,7 +321,7 @@ _CLI_VERSION_ALLOWED = (
     "src/booley/data/docker/agent-clis-package.json",
     "src/booley/data/docker/agent-clis-package-lock.json",
     "src/booley/config/gateway.py",
-    "src/booley/runtime/text_only_agent.py",
+    "src/booley/runtime/agents/_text_only.py",
     "docs/internals/GATEWAY.md",
     "CHANGELOG.md",
     "changelog.d/",  # entries become CHANGELOG.md text at release
@@ -428,7 +428,7 @@ def _write_t3code_fixture_tarball(tarball: Path, case: str) -> None:
             b"gnu-fff",
             0o644,
         )
-    if case != "missing-musl":
+    if case == "unexpected-musl":
         files["t3-9.9.9-linux-x64/node_modules/@ff-labs/fff-bin-linux-x64-musl/libfff_c.so"] = (
             b"musl-fff",
             0o644,
@@ -443,7 +443,7 @@ def _write_t3code_fixture_tarball(tarball: Path, case: str) -> None:
 
 @pytest.mark.skipif(os.name == "nt", reason="the build steps need a POSIX shell")
 @pytest.mark.parametrize(
-    "case", ["good", "checksum", "policy-refused", "missing-gnu", "missing-musl"]
+    "case", ["good", "checksum", "policy-refused", "missing-gnu", "unexpected-musl"]
 )
 def test_t3code_install_verifies_the_manifest_pin(tmp_path: Path, case: str) -> None:
     """Run the shipped install and policy steps against a fixture manifest and tarball."""
@@ -493,7 +493,7 @@ def test_t3code_install_verifies_the_manifest_pin(tmp_path: Path, case: str) -> 
         "checksum": (False, False),
         "policy-refused": (True, False),
         "missing-gnu": (False, False),
-        "missing-musl": (False, False),
+        "unexpected-musl": (False, False),
     }[case]
     assert (root / "opt/t3code").exists() == (case != "checksum")
     if case == "good":

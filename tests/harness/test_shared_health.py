@@ -9,13 +9,12 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from mcp.types import TextContent
 
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
-from booley.core.booley_dir import reset_cache
 from booley.core.timefmt import rfc3339_from_datetime
 from booley.harness import auto_doctor, doctor
 from booley.harness import booley as cli
-from booley.mcp import server
 from booley.runtime import health, health_presentation
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
 
@@ -25,12 +24,10 @@ NOW = datetime(2026, 10, 12, 12, tzinfo=UTC)
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     directory = tmp_path / ".booley"
     directory.mkdir()
     (directory / "booley.toml").write_text('[project]\nname="health-test"\n')
     yield tmp_path, directory
-    reset_cache()
 
 
 def _result(severity: Severity) -> doctor.DoctorRunResult:
@@ -64,8 +61,10 @@ def _write(root, directory, result, *, age=None):
 
 def _isolate_mcp(monkeypatch, root):
     """Leave only the health line of the MCP status card to this test."""
+    from booley.mcp import _protocol_handlers
+
     monkeypatch.chdir(root)
-    monkeypatch.setattr(server, "format_status_line", lambda: "status")
+    monkeypatch.setattr(_protocol_handlers, "format_status_line", lambda: "status")
     monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
 
 
@@ -88,20 +87,22 @@ def test_same_observations_reach_doctor_and_mcp(project, monkeypatch, severity, 
     assert snapshot.assessment == result.diagnostics.health
     assert snapshot.due is None
     message = health_presentation.brief_message(snapshot)
+    from booley.mcp import _protocol_handlers
+
     _isolate_mcp(monkeypatch, root)
     # private: the status card's only public route, `McpApplication.call_tool("booley_status")`,
-    # needs an application that only the private `server._build_mcp_catalog` assembles (see
-    # `tests/mcp_tools/test_live_catalog.py::build_catalog`), which adds private names.
-    assert "Health: " + message in server._format_status_card([], None)
-    content = [server.TextContent(type="text", text="Flow result")]
+    # needs an application that only the private `_bootstrap.build_mcp_catalog` assembles (see
+    # `tests/mcp_tools/test_startup_catalog.py::build_catalog`), which adds private names.
+    assert "Health: " + message in _protocol_handlers.format_status_card([], None)
+    content = [TextContent(type="text", text="Flow result")]
     # private: `call_tool` reaches the alert only after dispatching a Flow or bwave tool, on
     # that same privately built application.
-    announced = server._prepend_changed_health_alert(content)
+    announced = _protocol_handlers.prepend_changed_health_alert(content)
     assert len(announced) == (1 if clean else 2)
     if not clean:
         assert announced[0].text == "HEALTH WARNING: " + message
     # private: see above.
-    assert server._prepend_changed_health_alert(content) == content
+    assert _protocol_handlers.prepend_changed_health_alert(content) == content
 
 
 @pytest.mark.parametrize(
@@ -294,13 +295,15 @@ def test_stale_observation_reaches_doctor_and_mcp(project, monkeypatch, capsys):
     # private: `booley session up`, the public route, starts a Sandbox.
     cli._report_session_health(root)
     assert f"Automatic Doctor is running in the Sandbox ({expired})" in capsys.readouterr().err
+    from booley.mcp import _protocol_handlers
+
     # MCP retains full findings.
     # private: the status card is built only by the private application; see above.
-    assert "Health: " + message in server._format_status_card([], None)
+    assert "Health: " + message in _protocol_handlers.format_status_card([], None)
     # A Flow result gains no HEALTH WARNING built from stale findings.
-    content = [server.TextContent(type="text", text="Flow result")]
+    content = [TextContent(type="text", text="Flow result")]
     # private: the alert is reached only through the privately built application.
-    assert server._prepend_changed_health_alert(content) == content
+    assert _protocol_handlers.prepend_changed_health_alert(content) == content
     assert not (health.state_dir(directory) / "announcements.json").exists()
 
 
@@ -338,14 +341,28 @@ def test_upgrade_review_fingerprint_survives_transient_sharing_error(project, mo
 @pytest.mark.parametrize("layout", LAYOUTS)
 def test_published_result_is_current_in_every_checkout(tmp_path, monkeypatch, layout, runtime):
     """One automatic Doctor result serves main and its worktrees, whoever published it."""
+
     main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime=runtime)
+    unrelated = tmp_path / "unrelated" / ".booley"
+    unrelated.mkdir(parents=True)
+    monkeypatch.setenv("BOOLEY_DIR", str(unrelated))
+    if runtime == "sandbox":
+        monkeypatch.setenv("BOOLEY_DIR", str(main / ".booley"))
+    else:
+        monkeypatch.delenv("BOOLEY_DIR", raising=False)
     clean = _result(Severity.PASS)
-    for publisher, reader in ((worktree, main), (main, worktree)):
+    for index, (publisher, reader) in enumerate(((worktree, main), (main, worktree))):
         health.publish_result(
             publisher, trigger="test", duration_s=0, diagnostics=clean.diagnostics, transcript=""
         )
-        reset_cache()  # the reader is another process in real use
         assert health.due_reason(reader) is None
         assert health.load_report(reader) is not None
+        assert health.read_health(reader) is not None
+        assert health.consume_changed_snapshot(reader, channel=f"ch-{index}") is not None
+        assert health.report_path(main / ".booley").is_file()
+        assert (health.state_dir(main / ".booley") / "announcements.json").is_file()
         assert not health.state_dir(worktree / ".booley").exists()
-        reset_cache()
+        assert not health.state_dir(unrelated).exists()
+    health.invalidate(worktree, reason="test")
+    assert (health.state_dir(main / ".booley") / "invalidated.json").is_file()
+    assert not health.state_dir(unrelated).exists()

@@ -16,14 +16,12 @@ from booley.core.booley_dir import BOOLEY_DIR_NAME, require_supported_layout
 from booley.core.booley_layout import require_current_layout
 from booley.core.directories import safe_rmtree
 from booley.core.worktree_lock import worktree_mutation_lock
-from booley.runtime.mount_history import MountHistoryError
 from booley.runtime.project_repositories import (
     GitDirectoryInspectionError,
     git_directories,
     run_git,
 )
 from booley.runtime.worktrees._errors import WorktreeError
-from booley.runtime.worktrees._mount_repair import repair_mount_registrations
 from booley.runtime.worktrees._pairing import (
     pair_project_worktree,
     project_pairing_source,
@@ -41,10 +39,6 @@ from booley.runtime.worktrees._snapshot import copy_snapshot
 
 class WorktreePrepareError(WorktreeError):
     """A worktree cannot be prepared; the message names the cause."""
-
-
-class WorktreeMountRepairError(WorktreeError):
-    """A worktree registration naming a former mount point cannot be repaired."""
 
 
 @dataclass(frozen=True)
@@ -216,25 +210,9 @@ class PreparedWorktree:
         return self.worktree.name
 
 
-def _repair_mount_registrations(project_root: Path) -> None:
-    """Repair registrations naming a former mount before a prune can delete them."""
-    try:
-        result = repair_mount_registrations(project_root)
-    except MountHistoryError as exc:
-        raise WorktreeMountRepairError(
-            f"cannot check worktree registrations after a Sandbox mount point change: {exc}"
-        ) from exc
-    if result.problems:
-        raise WorktreeMountRepairError(
-            "worktree registrations name a former Sandbox mount point and cannot be repaired; "
-            "nothing was created:\n" + "\n".join(p.message() for p in result.problems)
-        )
-
-
 def _prepare_locked(target: PrepareTarget) -> tuple[WorktreeBooleyDir, Path | None]:
     """Run the prepare steps that need the worktree mutation lock."""
     main_dir = target.main / BOOLEY_DIR_NAME
-    _repair_mount_registrations(target.main)
     source = project_pairing_source(target.main)
     check_booley_dir(target, source)  # refuse before anything is written
     if source is not None:

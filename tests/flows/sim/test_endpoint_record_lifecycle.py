@@ -17,14 +17,15 @@ from booley.flows.sim.adapter_transport import (
     work_transport_identity,
     write_adapter_result,
 )
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import collect_pre_sim_firings
-from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.conftest import symlink_or_skip
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.launched_work import launched_work
+from tests.flows.sim.simulation_record_test_support import _forge_firing_identity
 from tests.flows.sim.test_simulation_record_characterization import _AdapterAbortExecution, _plan
 from tests.sandbox_venue_fake import place
 from tests.time_budget import hang_guard_s
@@ -88,8 +89,11 @@ def _pre_sim_plan(access, commands, transform):
 
 
 def _hook_project(tmp_path, commands, live_commands):
+    from tests.booley_checkouts_support import init_repo
+
     project = tmp_path / "project"
     project.mkdir()
+    init_repo(project)
     config = project / ".booley"
     config.mkdir()
     (config / "booley.toml").write_text(
@@ -132,11 +136,11 @@ def _successful_pre_sim_record(
     build.mkdir()
     (build / "simv").write_bytes(b"image")
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: _handle(project)),
     )
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.simulation_target_environment",
+        "booley.flows.sim.execution.record_executor.simulation_target_environment",
         lambda _handle: {},
     )
     invocation = invocation_directory or tmp_path / "reports/1"
@@ -216,7 +220,7 @@ def test_downstream_integrity_failure_retains_authenticated_current_hook(
 
 @pytest.mark.parametrize(
     ("corruption", "retained"),
-    [("truncated_sidecar", True), ("truncated_manifest", True), ("linked_sidecar", False)],
+    [("truncated_sidecar", True), ("truncated_checkpoint", True), ("linked_sidecar", False)],
 )
 def test_scan_error_after_projection_retains_only_referencable_hooks(
     tmp_path, monkeypatch, corruption, retained
@@ -239,7 +243,8 @@ def test_scan_error_after_projection_retains_only_referencable_hooks(
         firing.path.unlink()
         symlink_or_skip(firing.path, copy)
     else:
-        path = firing.path if corruption == "truncated_sidecar" else firing.manifest_path
+        report = firing.target_root / "simulation.json"
+        path = firing.path if corruption == "truncated_sidecar" else report
         path.chmod(0o600)
         path.write_bytes(b"{")
     result = flow._attach_published_pre_sim(result)
@@ -257,9 +262,7 @@ def test_scan_error_after_projection_retains_only_referencable_hooks(
 
 def test_scan_error_before_any_outcome_publishes_no_hook_lines(tmp_path, monkeypatch):
     invocation, _simulation_record = _successful_pre_sim_record(tmp_path, monkeypatch, "immutable")
-    result_path = next((invocation / "targets/sim/record").glob("work-items/*/result.json"))
-    result_path.chmod(0o600)
-    result_path.write_bytes(b"{")
+    (invocation / "targets/sim/simulation.json").write_bytes(b"{")
     flow = SimulateFlow()
     flow._reserved_invocation_dir = invocation
     # Private seam: no public run stops between publication and attach.
@@ -275,12 +278,12 @@ def test_infrastructure_simulation_record_reaches_persisted_endpoint_reports(
     tmp_path: Path, termination: str
 ) -> None:
     from booley.flows.endpoint_reporting import write_report
+    from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
     from booley.flows.sim.record.coordinator import (
         NewSimulationRecordRunRequest,
         SimulationRecord,
         SimulationRecordPolicy,
     )
-    from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
     from tests.flows.sim.test_simulation_record_characterization import (
         _AdapterAbortExecution,
         _admission,
@@ -291,7 +294,7 @@ def test_infrastructure_simulation_record_reaches_persisted_endpoint_reports(
     execution = _AdapterAbortExecution(eda_tool="verilator", cocotb=True)
     execution.termination = termination
     execution.failure_kind = "infrastructure"
-    executor = OrdinaryHdlSerialExecutor(
+    executor = SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None, execution_factory=lambda _options: execution
     )
     invocation = tmp_path / "reports/1"
@@ -342,9 +345,11 @@ def _coverage_cli_project(
 
     Returns the coverage CLI arguments that select every Target and write to *reports*.
     """
+    from tests.booley_checkouts_support import init_repo
     from tests.flows.sim.test_coverage_invocation import project
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    init_repo(tmp_path)
     project(tmp_path, ("verilator",) * targets)
     data = tmp_path / ".booley"
     data.mkdir()
@@ -396,7 +401,7 @@ def test_cli_discloses_committed_manifest_before_executor(
         f"  report: {(tmp_path / 'reports with spaces/sim/1/report.json').resolve()}" in output.out
     )
     assert output.out.count("  manifest:") == target_count
-    assert [path.parents[1].name for path in observed] == [
+    assert [path.parent.name for path in observed] == [
         f"sim_{index}" for index in range(target_count)
     ]
     # The typed request runs the same Targets and discloses the manifests on the card only.
@@ -562,8 +567,8 @@ def test_ordinary_cli_manifest_and_card_paths(
         return execution
 
     monkeypatch.setattr(
-        "booley.flows.sim.flow.OrdinaryHdlSerialExecutor",
-        lambda **kwargs: OrdinaryHdlSerialExecutor(**kwargs, execution_factory=factory),
+        "booley.flows.sim.flow.SimulationRecordExecutor",
+        lambda **kwargs: SimulationRecordExecutor(**kwargs, execution_factory=factory),
     )
     argv = _simulation_record_cli_args(
         work_dir=str(tmp_path),
@@ -679,7 +684,7 @@ def test_partial_publication_discloses_only_committed_target(
             if line.startswith("  manifest: ")
         )
     )
-    assert manifest.parts[-4:] == ("targets", "sim_0", "record", "manifest.json")
+    assert manifest.parts[-3:] == ("targets", "sim_0", "simulation.json")
     assert manifest.is_absolute() and manifest.is_file()
 
 
@@ -724,7 +729,7 @@ def _public_cycle_simulation_record(tmp_path, monkeypatch):
     plan = create_simulation_record_plan(_named_manifest(("smoke",)))
     with monkeypatch.context() as local:
         local.setattr(
-            "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+            "booley.flows.sim.execution.record_executor.TargetCatalog.build",
             lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: handle),
         )
         return SimulationRecord(executor).run(
@@ -888,7 +893,9 @@ def test_ordinary_partial_failure_keeps_report_counts_separate(tmp_path, monkeyp
     report = json.loads((tmp_path / "reports/sim.json").read_text())
     assert list(report["cycle_counts"]) == ["sim_a"]
     published = (tmp_path / "reports").glob("sim/*/targets/*/simulation.json")
-    assert [path.parent.name for path in published] == ["sim_a"]
+    assert [
+        path.parent.name for path in published if json.loads(path.read_text())["complete"] is True
+    ] == ["sim_a"]
 
 
 @pytest.mark.parametrize("unnamed", [False, True])
@@ -933,7 +940,7 @@ def _unnamed_cycle_simulation_record(tmp_path, monkeypatch):
     (project / "run").mkdir()
     handle = _handle(project)
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: handle),
     )
     invocation = tmp_path / "reports/sim/1"
@@ -1025,8 +1032,12 @@ def _assert_coverage_fault(fault, result, reports, returned, terminal_phases, mo
         assert report["detail"]["pending_targets"] == (
             [] if fault == "terminal_progress" else ["sim_1", "sim_2"]
         )
-    # Only the Targets the flow retains for publication get a Simulation projection.
-    published = {path.parent.name for path in reports.glob("sim/1/targets/*/simulation.json")}
+    # Only the Targets the flow retains for publication get a complete Simulation projection.
+    published = {
+        path.parent.name
+        for path in reports.glob("sim/1/targets/*/simulation.json")
+        if json.loads(path.read_text())["complete"] is True
+    }
     retained = {
         "progress": {"sim_0"},
         "terminal_progress": {"sim_0", "sim_1", "sim_2"},
@@ -1209,7 +1220,7 @@ def test_public_ordinary_prepared_endpoint_reports_each_shared_build_launch(
     ).read_bytes()
     manifest = tmp_path / "reports/sim/1/targets/sim_a/record/manifest.json"
 
-    firings = collect_pre_sim_firings(manifest)
+    firings = collect_pre_sim_firings(manifest.parents[1] / "simulation.json")
     assert len(firings) == 2
     simulation_record_root = manifest.parent
     # One shared build for immutable access; legacy access builds privately per test.
@@ -1296,7 +1307,7 @@ def test_actual_hook_fires_once_for_two_test_cocotb_batch(tmp_path, monkeypatch)
         tmp_path, monkeypatch, "immutable", transform=_cocotb_hook_plan
     )
     assert outcome.aggregate_grade == "pass"
-    firings = collect_pre_sim_firings(invocation / "targets/sim/record/manifest.json")
+    firings = collect_pre_sim_firings(invocation / "targets/sim/simulation.json")
     assert len(firings) == 1
     assert firings[0].document["test_names"] == ("alpha", "beta")
     assert firings[0].document["stdout_tail"] == "hook-out\n"
@@ -1312,8 +1323,7 @@ def test_public_ticket_integrity_downgrade_never_publishes_true(tmp_path, monkey
     def corrupt_after_projection(outcomes):
         result = project_outcome(outcomes)
         if corrupt:
-            path = outcomes[0].pre_sim_firings[0].path.parents[3] / "result.json"
-            path.write_text("{}")
+            _forge_firing_identity(outcomes[0].pre_sim_firings[0])
         return result
 
     # Private seam: the record must be corrupted between projection and attach.
@@ -1434,12 +1444,12 @@ def _kind_request(tmp_path, monkeypatch, kind):
         reports = _prepare_coverage_origin(tmp_path, monkeypatch)
         flow = SimulateFlow(coverage_execution=lambda *_args: NativeExecution())
         request = SimRequest(target="sim_0", work_dir=tmp_path, coverage=True, report_dir=reports)
-        manifest = reports / "sim/1/targets/sim_0/record/manifest.json"
+        manifest = reports / "sim/1/targets/sim_0/simulation.json"
     else:
         project, flow = _ordinary_public_hook_fixture(tmp_path, monkeypatch)
         reports = tmp_path / "reports"
         request = SimRequest(target="sim_a", work_dir=project, report_dir=reports)
-        manifest = reports / "sim/1/targets/sim_a/record/manifest.json"
+        manifest = reports / "sim/1/targets/sim_a/simulation.json"
         if kind == "resume":
             for name in (
                 "booley.flows.sim.flow.git_full_sha",

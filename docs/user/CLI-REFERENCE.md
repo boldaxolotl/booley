@@ -156,8 +156,6 @@ booley projects                          # list known Projects and their EDA Gra
 booley projects discover <dir>...        # find existing Projects under these directories
 booley projects forget <project>         # forget a Project and list what it still holds in Docker
 booley projects forget --purge <project> # also remove its unused images and state volumes
-booley projects prune-keepers            # preview images left by earlier forgets
-booley projects prune-keepers --confirm <digest>   # remove exactly that preview
 booley projects prune-stamps [<project>...]   # list, or remove, stamps of deleted Projects
 ```
 
@@ -188,7 +186,6 @@ These commands exist mainly for the agent's skills and are left out of
 |---|---|---|
 | `booley session` | host | Start, enter, or stop the Sandbox; see [SANDBOX.md](SANDBOX.md#entering-the-sandbox) |
 | `booley upgrade` | either | Review a Booley upgrade; see [Upgrade review](DOCTOR.md#upgrade-review) |
-| `booley feedback` | either | Record Booley bugs and impressions; use `/booley-feedback` instead |
 | `booley cleanup` | either | Remove a skill's scratch files |
 
 ## Selecting a Project

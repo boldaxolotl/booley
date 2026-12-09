@@ -5,19 +5,20 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from booley.core.booley_dir import resolve_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.exit_codes import EXIT_ERROR, EXIT_SUCCESS
 from booley.flows.sim.coverage_metrics import SCORED_METRICS
 
 if TYPE_CHECKING:
     from booley.config.coverage_waiver_inputs import CoverageWaiverConfig
-    from booley.flows.sim.coverage_point_query import UncoveredPoints
-    from booley.flows.sim.coverage_record import CoveragePoint, CoverageRecord
+    from booley.flows.sim.coverage_point_query import CoveragePointQuery
+    from booley.flows.sim.coverage_record import CoveragePoint
     from booley.flows.sim.coverage_waiver_conversion import DroppedEntry, WaiverConversion
+    from booley.flows.sim.coverage_waiver_files import SecureTree
     from booley.flows.sim.coverage_waivers import CoverageRepositoryRoots
 
 _RECORD_HINT = "Pass sim/<N>/targets/<target>/coverage.json of a retained coverage run."
@@ -69,14 +70,13 @@ def run(args: argparse.Namespace, project_root: Path) -> int:  # noqa: ARG001 â€
     """
     if args.coverage_command == "convert-waivers":
         return _convert_waivers()
-    from booley.flows.sim.coverage_analysis_input import read_coverage_record
-    from booley.flows.sim.coverage_point_query import uncovered_points
+    from booley.flows.sim.coverage_point_query import open_coverage_point_query
 
     # `..` is normalized lexically so a typed relative path works; the shared reader
     # refuses every symlinked folder.
     record = Path(os.path.normpath(Path.cwd() / args.coverage_json))
     try:
-        coverage_record = read_coverage_record(record).coverage_record
+        query = open_coverage_point_query(record)
     except (OSError, ValueError, RecursionError) as exc:
         reason = exc.__cause__ or exc
         print(
@@ -84,20 +84,23 @@ def run(args: argparse.Namespace, project_root: Path) -> int:  # noqa: ARG001 â€
         )
         print(_RECORD_HINT, file=sys.stderr)
         return EXIT_ERROR
-    problem = _collection_problem(coverage_record)
-    if problem is not None:
-        print(
-            f"WARNING: coverage collection is {problem}; the list may be incomplete "
-            "and is not a coverage result",
-            file=sys.stderr,
-        )
-    selection = uncovered_points(coverage_record.points, metric=args.metric, source=args.source)
-    if args.waiver_entries:
-        return _print_waiver_entries(coverage_record, selection)
-    for point in selection.points:
-        print(_line(point))
-    print(_summary(selection))
-    return EXIT_SUCCESS
+    with query:
+        problem = _collection_problem(query)
+        if problem is not None:
+            print(
+                f"WARNING: coverage collection is {problem}; the list may be incomplete "
+                "and is not a coverage result",
+                file=sys.stderr,
+            )
+        if args.waiver_entries:
+            return _print_waiver_entries(query, metric=args.metric, source=args.source)
+        waived_omitted = _waived_omitted_count(query, metric=args.metric, source=args.source)
+        listed = 0
+        for point in _iter_uncovered_points(query, metric=args.metric, source=args.source):
+            print(_line(point))
+            listed += 1
+        print(_summary(listed, waived_omitted))
+        return EXIT_SUCCESS
 
 
 def _waiver_project() -> tuple[CoverageWaiverConfig, CoverageRepositoryRoots] | None:
@@ -105,13 +108,12 @@ def _waiver_project() -> tuple[CoverageWaiverConfig, CoverageRepositoryRoots] | 
     import tomllib
 
     from booley.config.coverage_waiver_inputs import parse_coverage_waiver_config
-    from booley.core.booley_dir import resolve_checkout_booley_dir
     from booley.core.config_paths import resolve_toml
     from booley.flows.sim.coverage_waivers import CoverageRepositoryRoots
     from booley.runtime.project_discovery import discover_project_root
 
-    project_root = discover_project_root(resolve_booley_dir(cache_result=False))
-    data = resolve_checkout_booley_dir(project_root)
+    project_root = discover_project_root(BooleyPaths.from_ambient().checkout_dir)
+    data = BooleyPaths.for_checkout(project_root).checkout_dir
     path = resolve_toml(data)
     document = tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     config = parse_coverage_waiver_config(document)
@@ -197,49 +199,89 @@ def _conversion_summary(conversion: WaiverConversion, directory: str) -> str:
     )
 
 
-def _print_waiver_entries(coverage_record: CoverageRecord, selection: UncoveredPoints) -> int:
+def _waived_omitted_count(
+    query: CoveragePointQuery, *, metric: str | None, source: str | None
+) -> int:
+    """Count never-hit waived points matching the active filters without fetching point rows."""
+    return query.points(
+        metric=metric, source=source, covered=False, disposition="waived", offset=0, limit=0
+    ).matched_points
+
+
+def _iter_uncovered_points(
+    query: CoveragePointQuery, *, metric: str | None, source: str | None
+) -> Iterator[CoveragePoint]:
+    """Stream uncovered eligible points in listing order across bounded pages."""
+    from booley.flows.sim.coverage_point_query import COVERAGE_POINT_QUERY_CONTRACT
+
+    page_size = COVERAGE_POINT_QUERY_CONTRACT.max_point_limit
+    max_pages = query.metadata.total_points + 1
+    offset = 0
+    for _ in range(max_pages):
+        page = query.points(
+            metric=metric,
+            source=source,
+            covered=False,
+            disposition="eligible",
+            order="listing",
+            offset=offset,
+            limit=page_size,
+        )
+        for item in page.items:
+            yield item.point
+        if not page.has_more:
+            return
+        if not page.items:
+            break
+        offset += len(page.items)
+    raise RuntimeError("Coverage Point query pagination did not terminate within page bound")
+
+
+def _print_waiver_entries(
+    query: CoveragePointQuery, *, metric: str | None, source: str | None
+) -> int:
     """Print the listing as the body of a waiver file; the listing text becomes comments."""
+    from booley.flows.sim.coverage_waiver_entries import point_source_lines_sha256
+    from booley.flows.sim.coverage_waiver_files import SecureTree
     from booley.runtime.project_discovery import ProjectRootDiscoveryError, discover_project_root
 
     # RTL comes from the current Project checkout.
     try:
-        project_root = discover_project_root(resolve_booley_dir(cache_result=False))
+        project_root = discover_project_root(BooleyPaths.from_ambient().checkout_dir)
     except ProjectRootDiscoveryError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return EXIT_ERROR
-    digests = _line_digests(coverage_record, selection.points, project_root)
-    target = coverage_record.target.identity
-    for point in selection.points:
-        print("\n".join(_waiver_entry(point, target, digests[point.id])))
-    print(f"# {_summary(selection)}")
+    waived_omitted = _waived_omitted_count(query, metric=metric, source=source)
+    rtl = cast("tuple[Mapping[str, str], ...]", query.metadata.source_closure["rtl"])
+    collected = {item["path"]: item["sha256"] for item in rtl}
+    target = query.metadata.target.identity
+    sources: dict[str, bytes | None] = {}
+    listed = 0
+    with SecureTree(project_root) as tree:
+        for point in _iter_uncovered_points(query, metric=metric, source=source):
+            data = _verified_source_bytes(tree, collected, sources, point.identity.source)
+            digest = None if data is None else point_source_lines_sha256(point, data)
+            print("\n".join(_waiver_entry(point, target, digest)))
+            listed += 1
+    print(f"# {_summary(listed, waived_omitted)}")
     return EXIT_SUCCESS
 
 
-def _line_digests(
-    coverage_record: CoverageRecord, points: Sequence[CoveragePoint], project_root: Path
-) -> dict[str, str | None]:
-    """Each point's source-line digest, or None when its RTL file is not as collected."""
-    from booley.flows.sim.coverage_json import content_digest
-    from booley.flows.sim.coverage_waiver_entries import point_source_lines_sha256
-    from booley.flows.sim.coverage_waiver_files import SecurePathError, SecureTree
+def _verified_source_bytes(
+    tree: SecureTree, collected: Mapping[str, str], cache: dict[str, bytes | None], source: str
+) -> bytes | None:
+    """Verified RTL bytes for *source*, or None when missing or changed since collection."""
+    if source not in cache:
+        from booley.flows.sim.coverage_json import content_digest
+        from booley.flows.sim.coverage_waiver_files import SecurePathError
 
-    rtl = cast("tuple[Mapping[str, str], ...]", coverage_record.source_closure["rtl"])
-    collected = {item["path"]: item["sha256"] for item in rtl}
-    sources: dict[str, bytes | None] = {}
-    digests: dict[str, str | None] = {}
-    with SecureTree(project_root) as tree:
-        for point in points:
-            source = point.identity.source
-            if source not in sources:
-                try:
-                    raw = tree.read_file(source)
-                except SecurePathError:
-                    raw = None
-                current = raw is not None and content_digest(raw) == collected.get(source)
-                sources[source] = raw if current else None
-            data = sources[source]
-            digests[point.id] = None if data is None else point_source_lines_sha256(point, data)
-    return digests
+        try:
+            raw = tree.read_file(source)
+        except SecurePathError:
+            raw = None
+        current = raw is not None and content_digest(raw) == collected.get(source)
+        cache[source] = raw if current else None
+    return cache[source]
 
 
 def _waiver_entry(point: CoveragePoint, target: str, digest: str | None) -> list[str]:
@@ -263,12 +305,13 @@ def _waiver_entry(point: CoveragePoint, target: str, digest: str | None) -> list
     ]
 
 
-def _collection_problem(coverage_record: CoverageRecord) -> str | None:
+def _collection_problem(query: CoveragePointQuery) -> str | None:
     """Name why the record may lack points, or None when collection is complete and compatible."""
-    status = str(coverage_record.collection["status"])
+    metadata = query.metadata
+    status = str(metadata.collection["status"])
     if status != "complete":
         return status.upper()
-    if coverage_record.collector.native_format["compatibility"] != "compatible":
+    if metadata.collector.native_format["compatibility"] != "compatible":
         return "INCOMPATIBLE"
     return None
 
@@ -282,11 +325,11 @@ def _line(point: CoveragePoint) -> str:
     return f"{where}  {identity.metric}  {coverage_point_detail(point)}  {identity.hierarchy}"
 
 
-def _summary(selection: UncoveredPoints) -> str:
+def _summary(uncovered: int, waived_omitted: int) -> str:
     """The closing count line; waived points are mentioned only when some were left out."""
-    text = _counted(len(selection.points), "uncovered point")
-    if selection.waived_omitted:
-        text += f"; {_counted(selection.waived_omitted, 'waived point')} not listed"
+    text = _counted(uncovered, "uncovered point")
+    if waived_omitted:
+        text += f"; {_counted(waived_omitted, 'waived point')} not listed"
     return text
 
 

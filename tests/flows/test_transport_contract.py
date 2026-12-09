@@ -141,7 +141,6 @@ def test_typed_request_executes_without_constructing_a_parser(flow_type, runtime
 def test_flow_fails_naming_its_removed_root(
     case, publishes, dry_run, runtime, monkeypatch, capsys
 ):
-    from booley.core.booley_dir import reset_cache
     from booley.core.directories import safe_rmtree
     from booley.runtime.endpoint_execution import EndpointOutcome
     from booley.targets.selection import UnknownTargetError
@@ -150,7 +149,6 @@ def test_flow_fails_naming_its_removed_root(
         removed = runtime / "bd"
         removed.mkdir()
         monkeypatch.setenv("BOOLEY_DIR", str(removed))
-        reset_cache()
         work_dir, report_dir = runtime, None
         expected = f"lint failed: Booley Directory {removed} was removed during the run"
     else:
@@ -247,7 +245,6 @@ def test_report_outside_a_removed_checkout_is_still_written(runtime, monkeypatch
 
 @NEEDS_PROC
 def test_removed_checkout_fails_a_standalone_job(runtime, monkeypatch, capsys):
-    from booley.core.booley_dir import reset_cache
     from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
     from booley.harness.standalone_job import StandaloneJob, standalone_jobs_dir
     from booley.runtime import job_records
@@ -258,7 +255,6 @@ def test_removed_checkout_fails_a_standalone_job(runtime, monkeypatch, capsys):
     monkeypatch.setenv("BOOLEY_DIR", str(common))
     for name in ("BOOLEY_RUN_ID", INVOCATION_ORIGIN_ENV):
         monkeypatch.delenv(name, raising=False)
-    reset_cache()
     flow, removal = LintFlow(), RemovalRun(checkout, runtime, recreate=True)
     replace_run(monkeypatch, flow, removal)
     argv = ["--target", "demo", "--work-dir", str(checkout)]
@@ -287,7 +283,7 @@ def test_removed_checkout_fails_a_standalone_job(runtime, monkeypatch, capsys):
 def test_removed_checkout_fails_an_mcp_job_and_booley_poll_names_it(runtime, monkeypatch):
     import asyncio
 
-    from booley.mcp import server
+    from booley.mcp import _job_dispatch
     from booley.mcp.call_context import resolve_call_context
     from booley.runtime import job_records
     from tests import mcp_runner_fake
@@ -304,11 +300,11 @@ def test_removed_checkout_fails_an_mcp_job_and_booley_poll_names_it(runtime, mon
     mcp_runner_fake.install(monkeypatch, in_process_child(monkeypatch, flow, argv))
 
     async def scenario():
-        jobs = server._JobManager()
+        jobs = _job_dispatch.JobManager()
         context = resolve_call_context({"work_dir": str(checkout)})
         run_id = jobs.submit("lint", ["lint", *argv], hang_guard_s(), context=context)
         await jobs.poll(run_id, hang_guard_s())
-        content = await server._dispatch_poll({"run_id": run_id}, jobs)
+        content = await _job_dispatch.dispatch_poll({"run_id": run_id}, jobs)
         return run_id, str(content)
 
     try:
@@ -366,13 +362,11 @@ def test_direct_simulation_invocations_share_report_numbering(runtime, monkeypat
 
 
 def test_uninitialized_flow_fails_before_execution(runtime, monkeypatch):
-    from booley.core.booley_dir import reset_cache
 
     uninitialized = runtime / "uninitialized"
     uninitialized.mkdir()
     monkeypatch.chdir(uninitialized)
     monkeypatch.delenv("BOOLEY_DIR")
-    reset_cache()
     flow = LintFlow()
     replace_run(monkeypatch, flow, lambda: pytest.fail("executed uninitialized Flow"))
 
@@ -400,7 +394,7 @@ def test_real_lint_child_through_mcp_matches_cli(runtime, monkeypatch):
     import shutil
     from unittest.mock import Mock
 
-    from booley.mcp import catalog, server
+    from booley.mcp import _endpoint_dispatch, _job_dispatch, catalog
     from tests.flows.lint.test_flow import _LINT_CORE_TEXT
     from tests.python_command_support import python_path_entry
 
@@ -435,11 +429,11 @@ def test_real_lint_child_through_mcp_matches_cli(runtime, monkeypatch):
 
     # Private seam: the server dispatches a tool only from inside a live MCP session.
     async def dispatch():
-        jobs = server._JobManager(Mock())
+        jobs = _job_dispatch.JobManager(Mock())
         definition = catalog.mcp_tool_def_from_endpoint(
             LintFlow(), flow_schema(LintFlow()), "lint", module_path="booley.flows.lint"
         )
-        content = await server._dispatch_booley_mcp_tool(
+        content = await _endpoint_dispatch.dispatch_booley_mcp_tool(
             "lint", {"target": "lite"}, definition, {}, jobs
         )
         assert isinstance(content, tuple), content

@@ -15,12 +15,14 @@ import pytest
 import booley
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
 from booley.config import agent as agent_config
+from booley.core import sandbox_layout
 from booley.core.models import AgentResult
 from booley.harness import doctor
 from booley.harness import doctor_deep as deep
-from booley.runtime import auth_token, health, issuance_invalidation
-from booley.runtime.agent_errors import UsageLimitError, model_unavailable_error
+from booley.runtime import auth_token, health
+from booley.runtime.agents import UsageLimitError, model_unavailable_error
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import issuance_invalidation, session_runtime
 from tests.agent_call_fake import install_agent
 from tests.booley_checkouts_support import LAYOUTS, linked_worktree
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
@@ -89,7 +91,7 @@ def _alias_doctor_project(flow_project, tmp_path, monkeypatch, host, sim=""):
     git_init(flow_project)
     git_init(data)
     audit = ProjectAudit(flow_project, data, tomllib.loads(config.read_text()), "sim")
-    monkeypatch.setattr(doctor.dc, "BOOLEY_DIR_TARGET", str(alias))
+    monkeypatch.setattr(sandbox_layout, "BOOLEY_DIR_TARGET", str(alias))
     from tests.runtime.test_sandbox_layout import configure_project_alias
 
     configure_project_alias(monkeypatch, alias, data)
@@ -134,9 +136,9 @@ def _real_simulation_transport(monkeypatch, flow_project, alias, data, host):
                 scoped.setenv(name, value)
             flow = SimulateFlow()
             outcome = flow.execute_cli(values).outcome
-            from booley.core.booley_dir import resolve_common_booley_dir
+            from booley.core.booley_dir import BooleyPaths
 
-            launches[-1] += (resolve_common_booley_dir(),)
+            launches[-1] += (BooleyPaths.from_ambient().common_dir,)
         executions.append(outcome)
         return subprocess.CompletedProcess(argv, outcome.exit_code, outcome.report_text, "")
 
@@ -146,13 +148,10 @@ def _real_simulation_transport(monkeypatch, flow_project, alias, data, host):
 
 @pytest.mark.parametrize("run_cwd", ["missing", "existing-literal", "templated"])
 def test_plain_doctor_sim_dry_run_checks_literal_run_cwd(
-    flow_project, tmp_path, monkeypatch, run_cwd, capsys, request
+    flow_project, tmp_path, monkeypatch, run_cwd, capsys
 ):
-    from booley.core.booley_dir import reset_cache
     from booley.presentation import colors
 
-    reset_cache()
-    request.addfinalizer(reset_cache)
     configured = "runs/{attempt}" if run_cwd == "templated" else "run"
     audit, data, alias = _alias_doctor_project(
         flow_project, tmp_path, monkeypatch, False, sim=f'run_cwd = "{configured}"\n'
@@ -202,12 +201,9 @@ def _assert_real_bad_simulation_report(outcome, build_failure):
 @pytest.mark.parametrize("host", [True, False])
 @pytest.mark.parametrize("build_failure", [True, False])
 def test_project_alias_doctor_executes_real_simulation(
-    flow_project, tmp_path, monkeypatch, host, build_failure, capsys, request
+    flow_project, tmp_path, monkeypatch, host, build_failure, capsys
 ):
-    from booley.core.booley_dir import reset_cache
 
-    reset_cache()
-    request.addfinalizer(reset_cache)
     audit, data, alias = _alias_doctor_project(flow_project, tmp_path, monkeypatch, host)
     if not build_failure:
         # The Flow reads the checkout's own Booley Directory (a copy here, the alias in
@@ -662,9 +658,9 @@ def test_session_up_reports_deep_once_through_all_health_branches(
     # The Sandbox start and the three health reads below are replaced because the session step
     # reaches them only through Docker and the host's health log, which a test cannot provide.
     monkeypatch.setattr(
-        doctor.session_runtime,
+        session_runtime,
         "ensure",
-        lambda *_args, **_kw: doctor.session_runtime.EnsureResult("sandbox", True),
+        lambda *_args, **_kw: session_runtime.EnsureResult("sandbox", True),
     )
     monkeypatch.setattr(
         health, "due_reason", lambda _: "plain expired" if early == "scheduled" else None
@@ -678,7 +674,7 @@ def test_session_up_reports_deep_once_through_all_health_branches(
     observe = Mock(
         return_value=deep.evaluate_deep_status(None, version=booley.__version__, image_id=IMAGE)
     )
-    monkeypatch.setattr(doctor, "observe_deep_status", observe)
+    monkeypatch.setattr(deep, "observe_deep_status", observe)
     # Private: `main()` would resolve the host Session context through Docker first, so the test
     # enters the session step directly, as `tests/harness/test_booley.py` does.
     assert cli._session_up(argparse.Namespace(), tmp_path) == 0
@@ -891,16 +887,11 @@ def test_real_qualification_applies_warning_waiver_without_inventing_execution(
     assert commands == ["smoke", "good", "bad", "core"]
 
 
-@pytest.mark.parametrize("layout", LAYOUTS)
-def test_core_resolve_snippet_builds_in_the_checkout_from_a_worktree(
-    tmp_path, monkeypatch, layout
-):
-    """The in-Sandbox snippet keeps per-checkout build roots even when ``BOOLEY_DIR`` names main."""
+def _run_core_resolve_snippet(worktree, monkeypatch) -> list:
     from booley.fusesoc import fusesoc_registry
     from booley.runtime import core_resolution
     from booley.targets.catalog import TargetCatalog
 
-    _main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime="sandbox")
     build_roots = []
     monkeypatch.chdir(worktree)
     monkeypatch.setattr(
@@ -916,5 +907,27 @@ def test_core_resolve_snippet_builds_in_the_checkout_from_a_worktree(
 
     # Private: the snippet is source the Sandbox runs; no host entry executes it in-process.
     exec(compile(core_resolution._CORE_RESOLVE_SNIPPET, "<snippet>", "exec"), {})
+    return build_roots
 
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_core_resolve_snippet_builds_in_the_checkout_from_a_worktree(
+    tmp_path, monkeypatch, layout
+):
+    """The in-Sandbox snippet keeps per-checkout build roots even when ``BOOLEY_DIR`` names main."""
+    _main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime="sandbox")
+    build_roots = _run_core_resolve_snippet(worktree, monkeypatch)
     assert build_roots == [worktree / ".booley" / "runtime/doctor/core-resolve" / "key"]
+
+
+def test_core_resolve_snippet_uses_the_env_selected_booley_dir(tmp_path, monkeypatch):
+    external, worktree = tmp_path / "external", tmp_path / "worktree"
+    (external / ".booley").mkdir(parents=True)
+    worktree.mkdir()
+
+    monkeypatch.setenv("BOOLEY_DIR", str(external / ".booley"))
+
+    build_roots = _run_core_resolve_snippet(worktree, monkeypatch)
+    assert build_roots == [
+        (external / ".booley").resolve() / "runtime/doctor/core-resolve" / "key"
+    ]

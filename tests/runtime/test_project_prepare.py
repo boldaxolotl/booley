@@ -75,14 +75,14 @@ def test_captured_hook_output_that_is_not_utf8_does_not_abort(tmp_path: Path, rc
 _REPORT_ROOTS = """\
 import json, os, sys
 from booley.runtime import job_slots
-from booley.core.booley_dir import resolve_common_booley_dir
+from booley.core.booley_dir import BooleyPaths
 
 with open(sys.argv[1], "w", encoding="utf-8") as out:
     json.dump(
         {
             "booley_dir": os.environ["BOOLEY_DIR"],
             "slots": str(job_slots.slots_dir()),
-            "handles": str(resolve_common_booley_dir()),
+            "handles": str(BooleyPaths.from_ambient().common_dir),
         },
         out,
     )
@@ -91,22 +91,18 @@ with open(sys.argv[1], "w", encoding="utf-8") as out:
 
 @pytest.mark.parametrize("hook", ["post-setup", "pre-sim"])
 def test_booley_commands_from_checkout_hooks_reach_main_common_state(
-    tmp_path: Path, monkeypatch, request: pytest.FixtureRequest, hook: str
+    tmp_path: Path, monkeypatch, hook: str
 ) -> None:
     """A worktree hook sees the worktree's directory yet shares main's slots and handles."""
     from tests.booley_checkouts_support import linked_worktree
 
-    from booley.core.booley_dir import reset_cache
-
     main, worktree = linked_worktree(tmp_path, monkeypatch, layout="snapshot", runtime="sandbox")
-    request.addfinalizer(reset_cache)  # also on failure: no stale resolver cache
     monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
     # The child interpreter must import the Booley under test, installed or not.
     monkeypatch.setenv("PYTHONPATH", str(Path(booley.__file__).resolve().parent.parent))
     report = tmp_path / "roots.json"
     script = tmp_path / "report_roots.py"
     script.write_text(_REPORT_ROOTS, encoding="utf-8")
-    reset_cache()
 
     if hook == "post-setup":
         hooks = worktree / ".booley" / "hooks"
@@ -125,7 +121,10 @@ def test_booley_commands_from_checkout_hooks_reach_main_common_state(
         from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
         from booley.targets.domain import TargetHandle
 
-        handle = cast(TargetHandle, SimpleNamespace(project_root=worktree.resolve(), selector="t"))
+        handle = cast(
+            TargetHandle,
+            SimpleNamespace(project_root=worktree.resolve(), selector="t", identity="t-id"),
+        )
         evidence = run_pre_sim_commands(
             handle,
             test_names=("smoke",),

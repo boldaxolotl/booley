@@ -63,6 +63,26 @@ Sandbox, so an extension and every subprocess it starts run there too. An
 endpoint that needs extra software gets it from a
 [custom Sandbox Image](../user/SANDBOX.md#custom-sandbox-image).
 
+### Background Jobs
+
+Every memory-admitted endpoint schema (all built-in Flows, Specialists, and
+Custom Flows, plus any `McpTool` whose `_memory_admitted()` is true) exposes an
+MCP-only optional numeric `wait_seconds` (`0`–`270`; `270` s stays under the
+HTTP layer's ~300 s response cap). The MCP server consumes and strips
+`wait_seconds` before building subprocess argv so it never reaches the endpoint
+and does not affect duplicate-call matching: `0` returns the `run_id` handoff
+immediately, positive values wait up to the clamped duration, and omitting it
+uses `BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS` (default `240` s).
+
+Submitting an identical live Job attaches to it: if the Job finishes within the
+caller's wait, the call returns the finished result; otherwise it returns an
+attached handoff with the existing `run_id`. `QUEUED`, `RUNNING`, attached, and
+running `booley_poll` handoff text includes effective `work_dir`, supplied
+Target(s), and effective report root (`flow-reports` for Flows,
+`mcp-tool-reports` for Specialists and other memory-admitted `McpTool`
+endpoints, or explicit `--report-dir`), while `structuredContent` stays
+report/progress-only.
+
 ## Discovery and visibility
 
 The registry reads endpoint metadata from Python source with the standard
@@ -79,8 +99,8 @@ A file registers the first class whose direct base is named `BooleyFlow`,
 literals. A class that inherits through your own intermediate base is not
 found. The protocol utilities (`booley_status`, `booley_poll`,
 `booley_cancel`, `booley_targets`, `booley_report`, `booley_measure`, `bwave`,
-`booley_sleep`, and `coverage_evidence`) are defined in
-`booley.mcp.catalog` rather than discovered.
+and `coverage_evidence`) are defined in `booley.mcp.catalog` rather than
+discovered.
 
 Discovery is inclusive: every valid implementation is enabled unless
 configuration turns it off.
@@ -97,9 +117,14 @@ the exact keys. `booley.toml` tables `[tools]` and `[mcp_tools]` are rejected
 with an error that says where each setting goes. Doctor and discovery also
 reject a `[specialists.<name>]` table that names no discovered Specialist.
 
-Endpoint names must be unique. Discovery refuses a catalog with two enabled
-endpoints of the same name, so a custom endpoint that reuses a built-in name
-blocks the tool list until it is renamed.
+Endpoint names must be unique. The MCP server evaluates discovery,
+`[flows.*]` / `[specialists.*]` / `[features].enable`
+([Feature Flags](../GLOSSARY.md#configuration)) visibility, and endpoint
+schemas once at startup so each server instance validates and serves one fixed
+tool catalog without mid-session catalog churn. Discovery refuses a catalog
+with two enabled endpoints of the same name, so a custom endpoint that reuses a
+built-in name blocks server startup until it is renamed and the server
+restarts.
 
 ## The Python contract
 
@@ -136,8 +161,11 @@ schema drops it is unusable from a linked worktree.
 
 Put `booley flow` options such as `-C` before the endpoint name
 (`booley flow -C ../other drc_check`): once the CLI reaches an option it does
-not know, it stops looking for its own. An option your endpoint defines under
-the same spelling as a shared one keeps your meaning.
+not know, it stops looking for its own. On the `booley flow` CLI, an option
+your endpoint defines under the same spelling as a shared one keeps your
+meaning. Over MCP, `wait_seconds` is reserved and stripped by the server on
+memory-admitted endpoints (see [Background Jobs](#background-jobs)) and cannot
+be reused as a custom endpoint parameter.
 
 ### `BooleyFlow`
 
@@ -321,9 +349,11 @@ shared paths stay visible and the real worktree keeps every file.
 
 ### Try it
 
-Once the file exists, the running server picks it up at the next tool-list
-request, without restarting the Sandbox. Then ask the Developer Agent to run it
-as you would a built-in:
+Restart the MCP server or Sandbox so
+[startup discovery](#discovery-and-visibility) registers the new endpoint,
+applies visibility rules, and extracts its schema. Edits to an
+already-registered custom endpoint's Python body execute from disk against its
+startup schema. Then ask the Developer Agent to run it as you would a built-in:
 
 - *"Run `drc_check` on the `variant_a` Target with the signoff rule set."*
 - *"Ask `protocol_reviewer` to check `rtl/axi_slave.sv`."*
@@ -354,7 +384,7 @@ guessing.
 
 If a custom endpoint does not appear, check its syntax and literal metadata,
 check that its `[flows.<name>]` or `[specialists.<name>]` table does not
-disable it, run `booley doctor`, and request a fresh tool list.
+disable it, run `booley doctor`, and restart the MCP server or Sandbox.
 
 ## Validation and diagnostics
 
@@ -365,7 +395,7 @@ replaces running the endpoint on a real case.
 To validate a new endpoint:
 
 1. Run `booley doctor` and fix every endpoint finding.
-2. Request a fresh tool list and confirm the endpoint is listed.
+2. Restart the MCP server or Sandbox and confirm the endpoint is listed.
 3. Run it through the Developer Agent on a known-good and a known-bad case.
 4. Run a Flow with `booley flow` or a Specialist with `booley specialist` and
    confirm exit 0, 1, and 2 mean met, unmet, and could not reach a verdict.

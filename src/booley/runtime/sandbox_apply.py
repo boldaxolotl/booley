@@ -13,7 +13,6 @@ import os
 import shlex
 from pathlib import Path
 
-from booley.core.booley_layout import SymlinkedBooleyDirError
 from booley.core.host_shell import quote_arg
 from booley.runtime.docs_links import docs_url
 from booley.runtime.runtime_context import booley_init_command, in_hand_written_sandbox
@@ -23,7 +22,6 @@ __all__ = [
     "HAND_WRITTEN_SANDBOX_STEPS",
     "UNKNOWN_SANDBOX_STEPS",
     "apply_steps",
-    "image_is_managed",
     "in_sandbox_steps",
     "shell_command",
 ]
@@ -36,20 +34,6 @@ def shell_command(argv: list[str]) -> str:
     if os.name == "nt":
         return "& " + " ".join(quote_arg(arg) for arg in argv)
     return shlex.join(argv)
-
-
-def image_is_managed(project_root: Path) -> bool:
-    """Whether Booley builds the Project's Sandbox Image (the rule refresh uses).
-
-    An invalid ``[sandbox].image`` or a symlinked ``.booley`` entry counts as
-    managed: the remedy is advice, and ``booley init`` reports either itself.
-    """
-    from booley.runtime import image_lifecycle
-
-    try:
-        return not image_lifecycle.is_externally_managed(project_root)
-    except (image_lifecycle.ImageLifecycleError, SymlinkedBooleyDirError):
-        return True
 
 
 def _command(words: str, project: str | None) -> str:

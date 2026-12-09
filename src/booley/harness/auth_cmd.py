@@ -110,7 +110,7 @@ def _host_policy(policy: str, *, handoff: bool) -> str:
 
 def _status_booley_dir(project_root: Path) -> Path:
     """The Booley Directory ``booley auth --status`` reads for *project_root*."""
-    from booley.core.booley_dir import resolve_authoritative_booley_dir
+    from booley.core.booley_dir import BooleyPaths
     from booley.core.booley_layout import BOOLEY_DIR_NAME, validate_selection
     from booley.core.checkout_role import require_project_checkout
     from booley.runtime import runtime_context
@@ -129,7 +129,7 @@ def _status_booley_dir(project_root: Path) -> Path:
             )
             if candidate.is_dir():
                 return candidate
-    return resolve_authoritative_booley_dir(project_root)
+    return BooleyPaths.for_authoritative_root(project_root).checkout_dir
 
 
 def _report_status(app: str | None = None, project_root: Path | None = None) -> int:
@@ -379,7 +379,7 @@ def _store_and_reseed(
 def _preflight(app: str, project_root: Path | None) -> bool:
     from booley.core.booley_layout import BooleyLayoutError
     from booley.harness.init_cmd import preflight_auth_reseed
-    from booley.runtime import issuance_invalidation, session_issuance, session_runtime
+    from booley.runtime import session
 
     try:
         auth_token.preflight_store_token(app)
@@ -391,9 +391,9 @@ def _preflight(app: str, project_root: Path | None) -> bool:
         ValueError,
         auth_token.CredentialStoreError,
         BooleyLayoutError,
-        issuance_invalidation.InvalidationError,
-        session_issuance.RuntimeSpecError,
-        session_runtime.SessionError,
+        session.InvalidationError,
+        session.RuntimeSpecError,
+        session.SessionError,
     ) as exc:
         err(str(exc))
         return False
@@ -421,7 +421,7 @@ def run_auth(args: argparse.Namespace, project_root: Path | None) -> int:
 def _report_project_use(app: str, project_root: Path) -> bool:
     """Say whether the Project's auth policy uses the stored credential."""
     from booley.config.agent import project_credential_policies
-    from booley.runtime.session_issuance import authorized_project_data_source
+    from booley.runtime.session import authorized_project_data_source
 
     # The source issuance reads, so a trusted BOOLEY_DIR is honored as the Sandbox spec is.
     found = project_credential_policies(

@@ -15,14 +15,8 @@ import pytest
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.time_budget import hang_guard_s, scaled
 
-from booley.runtime import docker_build, docker_capacity
-from booley.runtime.docker_build import DockerBuildResult, run_docker_build
-from booley.runtime.docker_capacity import (
-    BuildEstimateClass,
-    DockerBuildPlan,
-    DockerBuildRequest,
-    DockerCacheEvidence,
-)
+from booley.runtime.images import docker_build, docker_capacity
+from booley.runtime.images.docker_build import DockerBuildResult, run_docker_build
 
 _GUIDANCE = (
     "Docker storage filled during the build; free unused cache with "
@@ -91,21 +85,10 @@ class _ExitedProcess:
 
 
 def _docker(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    cached: bool = False,
-    build_cache: str = "20GB",
-    **replies: tuple[int, str],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **replies: tuple[int, str]
 ) -> FakeDocker:
-    """The fake Docker CLI answering the capacity probes; *replies* override its table."""
-    table = {
-        "info": (0, str(tmp_path)),
-        "image": (0, '"sha256:cached"')
-        if cached
-        else (1, "Error response from daemon: No such image"),
-        "system": (0, f"Build Cache\t{build_cache}\t18GB"),
-    }
+    """The fake Docker CLI answering the storage-root probe; *replies* override its table."""
+    table = {"info": (0, str(tmp_path))}
     return install_fake_docker(tmp_path, monkeypatch, table | replies)
 
 
@@ -191,182 +174,111 @@ def test_docker_build_refuses_low_capacity_before_starting(tmp_path: Path, monke
     message = str(raised.value)
     assert "12.0 GiB available" in message
     assert "35.0 GiB required" in message
-    assert "30.0 GiB cold temporary peak" in message
-    assert "5.0 GiB safety reserve" in message
-    assert "16.8 GiB reclaimable" in message
     assert "docker builder prune" in message
     assert "BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT=1" in message
     assert not docker.built
 
 
-def test_sequence_capacity_refuses_before_first_build(tmp_path: Path, monkeypatch) -> None:
-    docker = _docker(tmp_path, monkeypatch)
-    _set_free_space(monkeypatch, 39)
-    runtime = DockerBuildRequest(
-        "runtime base", "booley-runtime-base:local", BuildEstimateClass.HEAVYWEIGHT
+def test_removed_capacity_planning_symbols_and_df_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.runtime import images as runtime_images
+    from booley.runtime.images import _capacity
+
+    removed = (
+        "DockerBuildPlan",
+        "DockerBuildRequest",
+        "DockerCacheEvidence",
+        "BuildEstimateClass",
+        "plan_from_file",
+        "required_sequence_headroom",
+        "COLD_BUILD_HEADROOM",
+        "CACHED_BUILD_HEADROOM",
+        "THIN_BUILD_HEADROOM",
+        "HEAVY_RETAINED_GROWTH",
+        "THIN_RETAINED_GROWTH",
+        "SAFETY_RESERVE",
+        "host_capacity_requests",
     )
-    sandbox = DockerBuildRequest("Sandbox Image", "booley-sandbox", BuildEstimateClass.HEAVYWEIGHT)
+    for module in (docker_capacity, _capacity, runtime_images):
+        for symbol in removed:
+            assert not hasattr(module, symbol), f"{module.__name__} still exports {symbol}"
 
-    with pytest.raises(OSError) as raised:
-        _build(
-            docker,
-            runtime.output_tag,
-            current_request=runtime,
-            remaining_plan=DockerBuildPlan((runtime, sandbox)),
-        )
-
-    message = str(raised.value)
-    assert "runtime base -> Sandbox Image" in message
-    assert "40.0 GiB required" in message
-    assert "runtime base: 30.0 GiB cold temporary peak, 5.0 GiB retained growth" in message
-    assert "Sandbox Image: 30.0 GiB cold temporary peak, 5.0 GiB retained growth" in message
-    assert message.count("5.0 GiB safety reserve") == 1
-    assert not docker.built
-
-
-def test_candidate_overlay_uses_explicit_thin_estimate(tmp_path: Path, monkeypatch) -> None:
     docker = _docker(tmp_path, monkeypatch)
     _set_free_space(monkeypatch, 10)
-    request = DockerBuildRequest(
-        "wheel overlay",
-        "booley-lifecycle-transaction-wheel-overlay:candidate",
-        BuildEstimateClass.THIN_OVERLAY,
+    docker_capacity.ensure_docker_build_capacity(
+        docker_capacity.THIN_OVERLAY_REQUIRED_GIB,
+        command=(docker.name, "build", "."),
+        image="booley-sandbox",
     )
+    assert docker.calls == [["info", "--format", "{{.DockerRootDir}}"]]
 
-    result = _build(
-        docker,
-        request.output_tag,
-        current_request=request,
-        remaining_plan=DockerBuildPlan((request,)),
-    )
 
-    assert result.returncode == 0
+@pytest.mark.parametrize(
+    ("floor_name", "expected_gib"),
+    [
+        ("THIN_OVERLAY_REQUIRED_GIB", 10),
+        ("HEAVY_BUILD_REQUIRED_GIB", 35),
+        ("STANDARD_BUILD_REQUIRED_GIB", 43),
+        ("RISCV_BUILD_REQUIRED_GIB", 47),
+    ],
+)
+def test_docker_build_enforces_explicit_capacity_floors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, floor_name: str, expected_gib: int
+) -> None:
+    floor = getattr(docker_capacity, floor_name)
+    assert floor == expected_gib
+    docker = _docker(tmp_path, monkeypatch)
+    _set_free_space(monkeypatch, expected_gib - 1)
+    with pytest.raises(
+        docker_capacity.DockerCapacityError, match=rf"{expected_gib}\.0 GiB required"
+    ):
+        _build(docker, required_gib=floor)
+    assert not docker.built
+
+    _set_free_space(monkeypatch, expected_gib)
+    assert _build(docker, required_gib=floor).returncode == 0
     assert docker.built
 
 
-def test_standard_sequence_uses_one_peak_instead_of_summed_peaks() -> None:
-    plan = DockerBuildPlan(
-        (
-            DockerBuildRequest("runtime base", "base"),
-            DockerBuildRequest("standard substrate", "substrate"),
-            DockerBuildRequest("wheel overlay", "sandbox", BuildEstimateClass.THIN_OVERLAY),
-        )
+def test_ensure_docker_build_capacity_validates_floor_and_skips_non_builds() -> None:
+    for bad in (0, True, "40"):
+        with pytest.raises(ValueError, match="required_gib"):
+            docker_capacity.ensure_docker_build_capacity(bad)
+
+    docker_capacity.ensure_docker_build_capacity(
+        docker_capacity.THIN_OVERLAY_REQUIRED_GIB, command=("echo", "not-a-build")
     )
-
-    assert docker_capacity.required_sequence_headroom(plan) == 40 * 2**30
-
-
-_BASE = DockerBuildRequest("base", "base")
-_OVERLAY = DockerBuildRequest("overlay", "overlay")
 
 
 @pytest.mark.parametrize(
-    ("call", "message"),
+    ("value", "fault", "builds"),
     [
-        (lambda: DockerBuildPlan(()), "at least one request"),
-        (
-            lambda: DockerBuildPlan((_BASE,)).tail_from_output("missing"),
-            "no request for output tag",
-        ),
-        (
-            lambda: docker_capacity.required_sequence_headroom(DockerBuildPlan((_BASE,)), warm=()),
-            "warm state count",
-        ),
-        (
-            lambda: docker_capacity.ensure_docker_build_capacity(["docker", "build"]),
-            "image or current_request",
-        ),
-        (
-            lambda: docker_capacity.ensure_docker_build_capacity(
-                ["docker", "build"],
-                current_request=_BASE,
-                remaining_plan=DockerBuildPlan((_OVERLAY,)),
-            ),
-            "must be first",
-        ),
-        (
-            lambda: docker_capacity.ensure_docker_build_capacity(
-                ["docker", "build"], image="other", current_request=_BASE
-            ),
-            "match the current request",
-        ),
+        ("1", "low-space", True),
+        ("1", "unobservable", True),
+        ("true", "low-space", False),
+        ("true", "unobservable", False),
     ],
 )
-def test_capacity_planning_rejects_inconsistent_inputs(call, message: str) -> None:
-    with pytest.raises(ValueError, match=message):
-        call()
-
-
-@pytest.mark.parametrize(
-    ("free_gib", "label"),
-    [(16, '"sha256:cached"'), (14, '"sha256:cached"'), (16, "null")],
-    ids=["warm", "reserve", "missing-label"],
-)
-def test_warm_cache_uses_smaller_headroom_and_keeps_the_safety_reserve(
-    tmp_path: Path, monkeypatch, free_gib: int, label: str
-) -> None:
-    docker = _docker(tmp_path, monkeypatch, cached=True, image=(0, label))
-    _set_free_space(monkeypatch, free_gib)
-    request = DockerBuildRequest(
-        "booley-sandbox",
-        "booley-sandbox",
-        cache_evidence=DockerCacheEvidence("booley-sandbox", (("expected", "sha256:cached"),)),
-    )
-    plan = DockerBuildPlan((request,))
-
-    if free_gib == 16 and label != "null":
-        assert _build(docker, current_request=request, remaining_plan=plan).returncode == 0
-        assert docker.built
-        return
-    required, peak = (35, "30.0 GiB cold") if label == "null" else (15, "10.0 GiB warm")
-    with pytest.raises(OSError, match=rf"{required}\.0 GiB required") as raised:
-        _build(docker, current_request=request, remaining_plan=plan)
-    assert f"{peak} temporary peak" in str(raised.value)
-    assert not docker.built
-
-
-@pytest.mark.parametrize(
-    ("code", "output", "reason"),
-    [(0, "7", "invalid inspection of image booley-sandbox: .*must be"), (1, "denied", "denied")],
-)
-def test_unreadable_cache_evidence_refuses_the_build(
-    tmp_path: Path, monkeypatch, code: int, output: str, reason: str
-) -> None:
-    docker = _docker(tmp_path, monkeypatch, image=(code, output))
-    evidence = DockerCacheEvidence("booley-sandbox", (("expected", "value"),))
-    request = DockerBuildRequest("booley-sandbox", "booley-sandbox", cache_evidence=evidence)
-    plan = DockerBuildPlan((request,))
-
-    with pytest.raises(OSError, match=f"could not inspect cache evidence Docker image .*{reason}"):
-        _build(docker, current_request=request, remaining_plan=plan)
-
-    assert not docker.built
-
-
-def test_target_without_build_cache_uses_cold_build_headroom(tmp_path: Path, monkeypatch) -> None:
-    docker = _docker(tmp_path, monkeypatch, cached=True, build_cache="0B")
-    _set_free_space(monkeypatch, 16)
-
-    with pytest.raises(OSError, match=r"35\.0 GiB required") as raised:
-        _build(docker)
-
-    assert "30.0 GiB cold temporary peak" in str(raised.value)
-    assert not docker.built
-
-
-@pytest.mark.parametrize(("value", "builds"), [("1", True), ("true", False)])
 def test_disk_preflight_override_accepts_only_one(
-    tmp_path: Path, monkeypatch, value: str, builds: bool
+    tmp_path: Path, monkeypatch, value: str, fault: str, builds: bool
 ) -> None:
-    docker = _docker(tmp_path, monkeypatch)
+    replies = {"info": (1, "daemon down")} if fault == "unobservable" else {}
+    docker = _docker(tmp_path, monkeypatch, **replies)
     _set_free_space(monkeypatch, 1)
     monkeypatch.setenv("BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT", value)
+    floor = docker_capacity.STANDARD_BUILD_REQUIRED_GIB
 
     if builds:
-        assert _build(docker).returncode == 0
+        assert _build(docker, required_gib=floor).returncode == 0
     else:
-        with pytest.raises(OSError, match="Insufficient disk capacity"):
-            _build(docker)
+        expected = (
+            "could not query Docker storage root"
+            if fault == "unobservable"
+            else "Insufficient disk capacity"
+        )
+        with pytest.raises(docker_capacity.DockerCapacityError, match=expected):
+            _build(docker, required_gib=floor)
 
     assert docker.built is builds
 
@@ -454,9 +366,7 @@ def test_capacity_exhaustion_after_preflight_has_cleanup_guidance(verbose: bool)
     [
         ({"info": (1, "Docker daemon unavailable")}, "", "could not query Docker storage root"),
         ({"info": (0, "relative")}, "", "invalid storage root"),
-        ({"system": (1, "daemon down")}, "", "could not query Docker build cache"),
-        ({"system": (0, "Images\t1GB\t0B")}, "", "did not report build-cache"),
-        ({"system": (0, "Build Cache\tunknown\t0B")}, "", "invalid size"),
+        ({"info": (0, "   ")}, "", "invalid storage root"),
         ({}, "blocked", "could not run Docker capacity probe"),
         ({}, "usage", "could not inspect Docker storage"),
     ],
@@ -483,16 +393,14 @@ def test_capacity_probe_failure_stops_build_before_starting(
     assert not docker.built
 
 
-@pytest.mark.parametrize(("free_gib", "status"), [(35, 0), (34, 1)])
+@pytest.mark.parametrize(("free_gib", "status"), [(40, 0), (39, 1)])
 def test_capacity_cli_handles_success_and_failure(
     tmp_path: Path, monkeypatch, capsys, free_gib: int, status: int
 ) -> None:
-    docker = _docker(tmp_path, monkeypatch)
+    _docker(tmp_path, monkeypatch)
     _set_free_space(monkeypatch, free_gib)
 
-    result = docker_capacity.main(
-        ["--image", "booley-sandbox", "--", docker.name, "build", "-t", "booley-sandbox", "."]
-    )
+    result = docker_capacity.main(["--required-gib", "40", "--image", "booley-sandbox"])
 
     assert result == status
     stderr = capsys.readouterr().err
@@ -501,73 +409,51 @@ def test_capacity_cli_handles_success_and_failure(
     )
 
 
-def test_capacity_cli_passes_validated_remaining_plan(tmp_path: Path, monkeypatch, capsys) -> None:
-    docker = _docker(tmp_path, monkeypatch)
-    _set_free_space(monkeypatch, 36)
-    plan_file = tmp_path / "plan.json"
-    plan_file.write_text(
-        '{"requests":['
-        '{"managed_image":"base","output_tag":"base","estimate_class":"heavyweight"},'
-        '{"managed_image":"overlay","output_tag":"overlay","estimate_class":"thin-overlay"},'
-        '{"managed_image":"final","output_tag":"final","estimate_class":"heavyweight"}'
-        "]}",
-        encoding="utf-8",
-    )
-
-    result = docker_capacity.main(
-        [
-            *("--image", "overlay", "--plan-file", str(plan_file), "--current-index", "1"),
-            *("--", docker.name, "build", "-t", "overlay", "."),
-        ]
-    )
-
-    assert result == 1
-    stderr = capsys.readouterr().err
-    assert "overlay -> final" in stderr
-    assert "37.0 GiB required" in stderr
-
-
 @pytest.mark.parametrize(
-    ("contents", "index", "image", "message"),
+    ("argv", "expected_stderr"),
     [
-        ("{", 0, "base", "invalid Docker build plan file"),
-        ('{"requests":[]}', -1, "base", "current index must not be negative"),
-        ('{"requests":[]}', 0, "base", "no request at the current index"),
+        ([], "the following arguments are required: --required-gib"),
+        (["--required-gib", "0"], "must be a positive integer"),
+        (["--required-gib", "-5"], "must be a positive integer"),
+        (["--required-gib", "abc"], "must be a positive integer"),
         (
-            '{"requests":[{"managed_image":"base","output_tag":"base",'
-            '"estimate_class":"heavyweight"}]}',
-            0,
-            "different",
-            "current plan output tag does not match",
+            [
+                "--image",
+                "x",
+                "--plan-file",
+                "p.json",
+                "--current-index",
+                "0",
+                "--required-gib",
+                "40",
+                "--",
+                "docker",
+                "build",
+            ],
+            "unrecognized arguments: --plan-file",
         ),
     ],
 )
-def test_capacity_cli_rejects_invalid_plan_files(
-    tmp_path: Path, capsys, contents: str, index: int, image: str, message: str
+def test_capacity_cli_rejects_invalid_arguments(
+    capsys: pytest.CaptureFixture[str], argv: list[str], expected_stderr: str
 ) -> None:
-    plan_file = tmp_path / "plan.json"
-    plan_file.write_text(contents, encoding="utf-8")
+    try:
+        docker_capacity.main(argv)
+    except SystemExit as caught:
+        code = caught.code
+    else:
+        code = None
 
-    result = docker_capacity.main(
-        [
-            *("--image", image, "--plan-file", str(plan_file), "--current-index", str(index)),
-            *("--", "docker", "build"),
-        ]
-    )
-
-    assert result == 1
-    assert message in capsys.readouterr().err
+    assert code == 2
+    assert expected_stderr in capsys.readouterr().err
 
 
-def test_capacity_cli_requires_a_build_command() -> None:
-    with pytest.raises(SystemExit):
-        docker_capacity.main(["--image", "image"])
-
-
-def test_capacity_module_entrypoint_runs(monkeypatch) -> None:
-    monkeypatch.setattr(sys, "argv", ["docker_capacity.py", "--image", "image", "--", "echo"])
-    with pytest.raises(SystemExit, match="0"):
+def test_capacity_module_entrypoint_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(docker_capacity.SKIP_PREFLIGHT_ENV, "1")
+    monkeypatch.setattr(sys, "argv", ["docker_capacity.py", "--required-gib", "10"])
+    with pytest.raises(SystemExit) as caught:
         runpy.run_path(docker_capacity.__file__, run_name="__main__")
+    assert caught.value.code == 0
 
 
 def test_closed_progress_sink_does_not_fail_a_healthy_build_or_retry_a_failed_write() -> None:

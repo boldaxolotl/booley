@@ -19,8 +19,9 @@ from pathlib import Path
 import pytest
 
 from booley.flows.sim.flow import SimulateFlow
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import RECORD_MAX_BYTES, canonical_json_bytes
-from booley.flows.sim.record.serial_execution import (
+from booley.flows.sim.record.store_records import (
     BUILD_EXECUTION_TEXT_HEAD_CHARS,
     BUILD_EXECUTION_TEXT_TAIL_CHARS,
     bounded_build_execution_document,
@@ -39,9 +40,9 @@ _NOISE_BYTES = RECORD_MAX_BYTES + 512 * 1024
 
 # Prints a recognizable head, a large middle, and a recognizable tail on both
 # streams before handing over to the real fake Verilator. Identity probes
-# (``--getenv``) stay silent so only the compile step is noisy.
+# (``--getenv`` and ``--version``) stay silent so only the compile step is noisy.
 _NOISY_VERILATOR = f"""#!/bin/sh
-if [ "$1" != "--getenv" ]; then
+if [ "$1" != "--getenv" ] && [ "$1" != "--version" ]; then
   python3 - <<'EOF'
 import sys
 for stream in (sys.stdout, sys.stderr):
@@ -117,6 +118,13 @@ def test_flow_sim_with_build_output_over_record_ceiling_passes(
     logs = [path for path in run.rglob("run.log") if "NOISE-MIDDLE" in path.read_text("utf-8")]
     assert logs, "no run.log kept the full compiler output"
     assert all(path.stat().st_size > 2 * _NOISE_BYTES for path in logs)
+
+    if not access:
+        attempt = json.loads((record_path.parents[1] / "build-attempt.json").read_bytes())
+        recovered = SimulatorBundleStore(run / "targets/sim/record").recover_shared_build(
+            attempt["build_variant_id"], attempt["producer_invocation_id"]
+        )
+        assert recovered is not None and recovered.build_execution == document
 
 
 def _record_with(text: str) -> dict[str, object]:

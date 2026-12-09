@@ -361,13 +361,13 @@ def test_coverage_runs_pre_sim_commands_before_the_adapter(tmp_path: Path, monke
         result = execution.run(_run_request(target, raw_path))
 
         assert result.verdict == "pass"
-        assert marker.read_text(encoding="utf-8").splitlines() == [
-            "wrap",
-            "wrap",
-            "sim",
-            str(tmp_path),
-            "unset",
-        ]
+        lines = marker.read_text(encoding="utf-8").splitlines()
+        assert lines[:3] == ["wrap", "wrap", "sim"]
+        assert lines[4:] == ["unset"]
+        run_cwd = Path(lines[3]).resolve()
+        assert run_cwd == tmp_path.resolve() or run_cwd.is_relative_to(
+            (tmp_path / ".booley" / ".runtime" / "sim-runs").resolve()
+        )
         assert captured["staged_values"] == ["wrap"]
         assert "run_script" in captured
 
@@ -846,6 +846,10 @@ def _execution_fixture(
     options: SimulationOptions | None = None,
     files: tuple[ResolvedFile, ...] = (),
 ):
+    from tests.booley_checkouts_support import init_repo
+
+    if not (tmp_path / ".git").exists():
+        init_repo(tmp_path)
     _write_target(tmp_path)
     handle = TargetCatalog.build(tmp_path).select("sim", for_flow="sim")
     build_root = tmp_path / "build" / "coverage"
@@ -1171,6 +1175,43 @@ def test_coverage_run_reads_the_cycle_count_as_a_plain_run_does(
         captured["process"] = SubprocessResult(returncode=0, stdout=stdout)
 
         assert execution.run(_run_request(target, raw_path)).cycles == cycles
+
+
+def test_coverage_run_reads_custom_sim_metrics_as_a_plain_run_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = tmp_path / ".booley"
+    data.mkdir()
+    (data / "metrics.toml").write_text(
+        "[sim_metrics.loop_cycles]\n"
+        'better = "lower"\n'
+        "[sim_metrics.ipc]\n"
+        'better = "higher"\n'
+        'sentinel = "IPC:"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        captured["process"] = SubprocessResult(
+            returncode=0,
+            stdout="[SIM_RESULT] PASSED\n[SIM_METRIC] wrap loop_cycles 55\nIPC: wrap 1.5\n",
+        )
+        result = execution.run(_run_request(target, raw_path))
+    assert {name: (obs.status, obs.value) for name, obs in result.custom_metrics.items()} == {
+        "loop_cycles": ("observed", 55),
+        "ipc": ("observed", 1.5),
+    }
+
+    # Malformed metrics.toml during coverage build reports an infrastructure error, not elab_error.
+    (data / "metrics.toml").write_text(
+        '[sim_metrics.bad]\nbetter = "sideways"\n', encoding="utf-8", newline="\n"
+    )
+    with _built_coverage(execution, target) as bad_result:
+        assert not bad_result.success
+        assert bad_result.infrastructure_error
+        assert "sim_metrics.bad" in bad_result.output
 
 
 def test_timed_out_coverage_run_without_a_result_reads_the_cycle_count_as_a_plain_run_does(

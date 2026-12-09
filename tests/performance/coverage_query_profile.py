@@ -15,7 +15,8 @@ import tracemalloc
 from pathlib import Path
 
 from booley.flows.sim.coverage_evidence import CoverageEvidenceSession
-from booley.flows.sim.coverage_record_store import load_coverage_record, publish_coverage_record
+from booley.flows.sim.coverage_record_store import publish_coverage_record
+from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
 from tests.flows.sim.coverage_scale_fixture import scale_coverage_record
 
 WORKER_TIMEOUT_SECONDS = 300
@@ -34,46 +35,50 @@ def _measure(call):
 
 
 def _worker(coverage_record_path: Path, point_count: int) -> dict[str, object]:
-    loaded, load_seconds, load_peak = _measure(lambda: load_coverage_record(coverage_record_path))
-    session, session_seconds, session_peak = _measure(
-        lambda: CoverageEvidenceSession(loaded.coverage_record, None)
+    query, open_seconds, open_peak = _measure(
+        lambda: open_coverage_sqlite_query(coverage_record_path)
     )
-    point_id = loaded.coverage_record.points[point_count // 2].id
-    _, exact_seconds, exact_peak = _measure(
-        lambda: session.query({"view": "points", "point_ids": [point_id], "limit": 1})
-    )
-    request: dict[str, object] = {
-        "view": "points",
-        "metric": "line",
-        "disposition": "eligible",
-        "limit": 50,
-    }
-    pages = []
-    for _ in range(10):
-        page, elapsed, peak = _measure(lambda request=request: session.query(request))
-        pages.append({"seconds": elapsed, "traced_peak_bytes": peak})
-        cursor = page["next_cursor"]
-        if cursor is None:
-            break
-        request = {**request, "cursor": cursor}
-    reference = loaded.summary.point_store
-    assert reference is not None
-    return {
-        "coverage_record_id": loaded.coverage_record.coverage_record_id,
-        "points": point_count,
-        "python": platform.python_version(),
-        "platform": platform.platform(),
-        "compressed_bytes": reference.bytes,
-        "uncompressed_bytes": reference.uncompressed_bytes,
-        "load_seconds": load_seconds,
-        "load_traced_peak_bytes": load_peak,
-        "session_seconds": session_seconds,
-        "session_traced_peak_bytes": session_peak,
-        "exact_seconds": exact_seconds,
-        "exact_traced_peak_bytes": exact_peak,
-        "filtered_pages": pages,
-        "evidence_process_max_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-    }
+    try:
+        session, session_seconds, session_peak = _measure(
+            lambda: CoverageEvidenceSession(query, None)
+        )
+        point_id = query.points(offset=point_count // 2, limit=1).items[0].point.id
+        _, exact_seconds, exact_peak = _measure(
+            lambda: session.query({"view": "points", "point_ids": [point_id], "limit": 1})
+        )
+        request: dict[str, object] = {
+            "view": "points",
+            "metric": "line",
+            "disposition": "eligible",
+            "limit": 50,
+        }
+        pages = []
+        for _ in range(10):
+            page, elapsed, peak = _measure(lambda request=request: session.query(request))
+            pages.append({"seconds": elapsed, "traced_peak_bytes": peak})
+            cursor = page["next_cursor"]
+            if cursor is None:
+                break
+            request = {**request, "cursor": cursor}
+        summary = query.metadata.summary
+        assert summary is not None and summary.point_store is not None
+        return {
+            "coverage_record_id": query.metadata.coverage_record_id,
+            "points": point_count,
+            "python": platform.python_version(),
+            "platform": platform.platform(),
+            "point_store_bytes": summary.point_store.bytes,
+            "open_seconds": open_seconds,
+            "open_traced_peak_bytes": open_peak,
+            "session_seconds": session_seconds,
+            "session_traced_peak_bytes": session_peak,
+            "exact_seconds": exact_seconds,
+            "exact_traced_peak_bytes": exact_peak,
+            "filtered_pages": pages,
+            "evidence_process_max_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+        }
+    finally:
+        query.close()
 
 
 def _resident_kib(process_id: int) -> int:
@@ -89,9 +94,28 @@ def _resident_kib(process_id: int) -> int:
 
 
 def _sample(coverage_record_path: Path, point_count: int) -> dict[str, object]:
-    analyzer, analyzer_load_seconds, analyzer_load_peak = _measure(
-        lambda: load_coverage_record(coverage_record_path)
+    analyzer, analyzer_open_seconds, analyzer_open_peak = _measure(
+        lambda: open_coverage_sqlite_query(coverage_record_path)
     )
+    try:
+        return _run_sample_worker(
+            analyzer.metadata.coverage_record_id,
+            coverage_record_path,
+            point_count,
+            analyzer_open_seconds,
+            analyzer_open_peak,
+        )
+    finally:
+        analyzer.close()
+
+
+def _run_sample_worker(
+    coverage_record_id: str,
+    coverage_record_path: Path,
+    point_count: int,
+    analyzer_open_seconds: float,
+    analyzer_open_peak: int,
+) -> dict[str, object]:
     command = [
         sys.executable,
         "-m",
@@ -104,9 +128,7 @@ def _sample(coverage_record_path: Path, point_count: int) -> dict[str, object]:
     ]
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     deadline = time.monotonic() + WORKER_TIMEOUT_SECONDS
-    analyzer_peak_rss = 0
-    evidence_peak_rss = 0
-    process_tree_peak_rss = 0
+    analyzer_peak_rss = evidence_peak_rss = process_tree_peak_rss = 0
     while process.poll() is None:
         analyzer_rss = _resident_kib(os.getpid())
         evidence_rss = _resident_kib(process.pid)
@@ -127,11 +149,11 @@ def _sample(coverage_record_path: Path, point_count: int) -> dict[str, object]:
     evidence = json.loads(stdout)
     evidence_peak_rss = max(evidence_peak_rss, int(evidence["evidence_process_max_rss_kib"]))
     analyzer_peak_rss = max(analyzer_peak_rss, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
-    assert analyzer.coverage_record.coverage_record_id == evidence["coverage_record_id"]
+    assert coverage_record_id == evidence["coverage_record_id"]
     return {
         **evidence,
-        "analyzer_load_seconds": analyzer_load_seconds,
-        "analyzer_load_traced_peak_bytes": analyzer_load_peak,
+        "analyzer_open_seconds": analyzer_open_seconds,
+        "analyzer_open_traced_peak_bytes": analyzer_open_peak,
         "analyzer_process_max_rss_kib": analyzer_peak_rss,
         "evidence_process_max_rss_kib": evidence_peak_rss,
         "process_tree_peak_rss_kib": process_tree_peak_rss,

@@ -239,6 +239,7 @@ def _use_mountinfo(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, text: str | 
     monkeypatch.setattr(sandbox_detection, "_MOUNTINFO", mountinfo)
 
 
+MOUNTINFO_FIXTURES = Path(__file__).parent / "fixtures" / "mountinfo"
 ISSUED = runtime_context.RuntimeLocation.ISSUED_SANDBOX
 HAND_WRITTEN = runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX
 
@@ -246,7 +247,7 @@ HAND_WRITTEN = runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
-        (_mountinfo("/", "/work", "/work/.devcontainer"), ISSUED),
+        (_mountinfo("/", "/work", "/work/.devcontainer"), HAND_WRITTEN),
         (_mountinfo("/", "/booley"), ISSUED),
         (_mountinfo("/", "/work/.booley"), ISSUED),
         (_mountinfo("/", "/booley/masked"), ISSUED),
@@ -283,14 +284,14 @@ def test_runtime_location_on_host_never_reads_mountinfo(
     host: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     # A host whose mountinfo happens to list an issued target is still the host.
-    _use_mountinfo(monkeypatch, tmp_path, _mountinfo("/work/.devcontainer"))
+    _use_mountinfo(monkeypatch, tmp_path, _mountinfo("/booley"))
     assert runtime_context.runtime_location() is runtime_context.RuntimeLocation.HOST
 
 
 @pytest.mark.parametrize(
     ("env", "mounts", "plain", "code"),
     [
-        (None, ("/work/.devcontainer",), "booley init", "`booley init`"),
+        (None, ("/booley",), "booley init", "`booley init`"),
         ("1", ("/",), "booley init in this Sandbox", "`booley init` in this Sandbox"),
         ("1", ("/", "/booley"), "booley init on the host", "`booley init` on the host"),
     ],
@@ -318,7 +319,9 @@ def test_booley_init_hint_names_the_location(
         ("0", None, ("/",), runtime_context.RuntimeLocation.HOST),
         (None, "/.dockerenv", ("/",), HAND_WRITTEN),
         ("0", "/.dockerenv", ("/", "/booley"), ISSUED),
-        ("0", None, ("/", "/work/.devcontainer"), ISSUED),
+        ("0", None, "issued", ISSUED),
+        ("0", None, "issued-alias", ISSUED),
+        ("0", "/.dockerenv", "devcontainer-only", runtime_context.RuntimeLocation.HOST),
     ],
     ids=[
         "override",
@@ -327,6 +330,8 @@ def test_booley_init_hint_names_the_location(
         "no-override",
         "override-in-issued-sandbox",
         "override-in-issued-sandbox-no-marker",
+        "override-in-alias-sandbox-no-marker",
+        "override-devcontainer-mount-only",
     ],
 )
 def test_container_host_override(
@@ -334,11 +339,15 @@ def test_container_host_override(
     tmp_path: Path,
     env: str | None,
     marker_file: str | None,
-    mounts: tuple[str, ...] | None,
+    mounts: tuple[str, ...] | str | None,
     location: runtime_context.RuntimeLocation,
 ) -> None:
     _pin_runtime(monkeypatch, env=env, marker_file=marker_file)
-    _use_mountinfo(monkeypatch, tmp_path, None if mounts is None else _mountinfo(*mounts))
+    if isinstance(mounts, str):  # a mount table under tests/fixtures/mountinfo
+        text = (MOUNTINFO_FIXTURES / mounts).read_text(encoding="utf-8")
+    else:
+        text = None if mounts is None else _mountinfo(*mounts)
+    _use_mountinfo(monkeypatch, tmp_path, text)
     is_host = location is runtime_context.RuntimeLocation.HOST
     assert runtime_context.runtime_location() is location
     assert runtime_context.inside_session_runtime() is not is_host

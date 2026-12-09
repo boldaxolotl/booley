@@ -74,10 +74,11 @@ run, so you can watch a run or see where an interrupted one stopped. `lint` and
 ## Dry-run plan
 
 `--dry-run` prints a JSON `FlowPlan` and writes it to
-`<report-root>/<flow>/flow_plan.json`, without a numbered directory, and runs no EDA tool. The plan's commands are templates (`template: true`): paths are relative to
-`work_dir` and the environment is left out. For `sim`, only the Elaboration
-Check prints this plan; an ordinary or coverage dry run prints its Record
-preview instead.
+`<report-root>/<flow>/flow_plan.json`, without a numbered directory, and runs no
+EDA tool. The plan's commands are templates (`template: true`): each command's
+`cwd` is relative to `work_dir`, paths in its `argv` are relative to that `cwd`,
+and the environment is left out. For `sim`, only the Elaboration Check prints
+this plan; an ordinary or coverage dry run prints its Record preview instead.
 
 ## `sim`
 
@@ -94,11 +95,11 @@ component):
   progress.json
   targets/<target>/
     record/
-      manifest.json                    what this run will execute (fixed at start)
-      summary.json                     where it stands now
+      manifest.json                    planned manifest companion file
+      summary.json                     generated summary
       build-variants/.../              shared simulator builds (launched read-only by every attempt) and their results
       work-items/.../attempts/.../     one directory per test or batch, with its attempts
-    simulation.json                    the Target's results
+    simulation.json                    versioned checkpoint, resume authority, and final Target results
     coverage.json                      coverage runs only: the Coverage Record reference
 ```
 
@@ -107,8 +108,9 @@ Two cases add to this layout:
 - **Coverage** nests a Coverage Record inside one attempt (see
   [Coverage Record files](#coverage-record-files)).
 - **Resume** takes a new run number for its own `report.json` and
-  `progress.json`, but writes results into the original run's `record/`
-  directory, so one Record stays in one place.
+  `progress.json`, but writes results into the original run's
+  `targets/<target>/simulation.json` and `record/` directory, so one Record
+  stays in one place.
 
 ### Attempt files
 
@@ -133,13 +135,13 @@ and infrastructure-failure documents Booley derives, plus a copy of any trace
 or adapter file the simulator wrote outside the attempt (for example in a
 configured run directory) whose original is removed with that directory.
 
-Record files reference each other by size and SHA-256, in two forms. Durable
-records (`summary.json`, work-item results) carry the canonical manifest
-digest: the SHA-256 of `manifest.json` without its trailing newline. Typed
-artifact references, such as `simulation.json`'s `simulation_record_manifest`,
-carry the SHA-256 of the file's exact bytes. Compare each against its own form.
-Resume checks the whole chain, plus the Target's current sources and test
-suite, before it runs anything, and refuses when the suite or sources changed.
+The versioned `simulation.json` checkpoint (`booley.simulation-checkpoint/v1`)
+is the sole authority for `--resume-from`, public `coverage.json` validation,
+and Measurement coverage reading. It carries the frozen manifest payload, its
+canonical `manifest_sha256`, active-attempt ownership, and committed work-item
+results. Resume checks the checkpoint's embedded manifest digest
+(`manifest_sha256`), plus the Target's current sources and test suite, before
+it runs anything, and refuses when the suite or sources changed.
 
 A typed reference stores a relative `path` and names its base in `path_base`:
 
@@ -171,7 +173,7 @@ the attempt it measured:
   simulation.json             the completed Target results
   record/work-items/<item>/attempts/<attempt>/coverage-record/
     coverage.json             booley.coverage-record/v1, the Coverage Record manifest
-    coverage-points.jsonl.gz  booley.coverage-points/v2: every point and which Test Runs hit it
+    coverage.sqlite           booley.coverage-sqlite/v1: immutable SQLite Coverage Point database
     native/raw/               one Verilator database per Test Run
     native/merged/            the merged database
     hooks/                    hook evidence, when collected
@@ -185,12 +187,13 @@ recorded but not re-hashed on read. Native paths inside the manifest resolve
 from the **Coverage Record directory**, not the Target directory.
 
 Give the Coverage Analyst the numbered Target-level `coverage.json`: it
-resolves the reference and checks the enclosing Simulation Record and the
-completed `simulation.json`, so the nested path alone is not a valid input.
+resolves the reference and authenticates against the completed sibling
+`simulation.json` checkpoint, so the nested path alone is not a valid input.
 Booley code reads a Coverage Record through
-`booley.flows.sim.coverage_record_store`, which checks the point store's size
-and digest; never open the point store directly. Keep the reference, the
-attempt, and the enclosing Simulation Record together.
+`booley.flows.sim.coverage_point_query` or `booley.flows.sim.coverage_sqlite`,
+which authenticate the SQLite point store's size, header, and digest; never open
+the point store directly. Keep the reference, the attempt, and the sibling
+`simulation.json` together.
 
 In `report.json`, `detail.targets[<target>]` keeps each Target's results and a
 `coverage_record` reference to the Target-level `coverage.json`.

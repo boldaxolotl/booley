@@ -16,14 +16,15 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from booley.flows.metric_declarations import FlowMetricValues
+from booley.flows.metric_declarations import Better, FlowMetricValues
+from booley.flows.sim.custom_metrics import CustomSimMetric
 from booley.harness.checkout_flow import (
     CheckoutFlowError,
     CheckoutFlowRequest,
     CheckoutFlowResult,
     CheckoutFlowStatus,
 )
-from booley.measurement.metrics_file import Bound, TableRules
+from booley.measurement.metrics_file import Bound, TableRules, TrackedMetric
 from booley.measurement.run_document import RunStatus, Verdict
 from booley.measurement.verdicts import measure_exit_code
 from booley.runtime import job_slots
@@ -87,7 +88,9 @@ def sim_table(target: str = "a") -> TableRules:
         Bound("tests_failed_max", "tests_failed", "max", 0, None, None, None),
         Bound("smoke.cycle_count_max", "cycle_count", "max", 50, "smoke", "smoke@1", None),
     )
-    return TableRules(target, f"core#{target}", "sim", bounds, ())
+    tracked = (TrackedMetric("smoke.ipc", "ipc", "smoke", "smoke@1"),)
+    custom = (CustomSimMetric("ipc", Better.HIGHER),)
+    return TableRules(target, f"core#{target}", "sim", bounds, tracked, custom_metrics=custom)
 
 
 def coverage_table(target: str = "a") -> TableRules:
@@ -99,7 +102,7 @@ LINE_VALUES = FlowMetricValues(plain={"line_coverage": 50.0}, per_clock={})
 SIM_VALUES = FlowMetricValues(
     plain={"tests_failed": 0, "tests_total": 2},
     per_clock={},
-    per_test={"cycle_count": {"smoke@1": 40}},
+    per_test={"cycle_count": {"smoke@1": 40}, "ipc": {"smoke@1": 1.2}},
 )
 
 
@@ -185,7 +188,7 @@ class FakeChild:
             self.finish(ERRORED)
 
     def wait(self, timeout_s: float) -> bool:
-        if not self.ended and self.token is not None and not self.token.path.exists():
+        if not self.ended and self.token is not None and self.fleet.store.token_absent(self.token):
             self.finish(ERRORED)  # a withdrawn claim ends the child by itself
         if self.raise_on_first_wait:
             self.raise_on_first_wait = False
@@ -372,8 +375,11 @@ def test_a_failing_verdict_withdraws_waiting_children_and_keeps_running_ones(
     root_dir: Path, world: FakeWorld, failing: CheckoutFlowResult
 ):
     from booley.harness.measure_children import STOPPED_REASON
+    from booley.runtime import admission_db
 
     fleet, scheduler = failing_script(root_dir, world, all_tables=False)
+    assert (root_dir / admission_db.DB_FILENAME).is_file()
+    assert list(root_dir.rglob("*.json")) == []
     waiting = [fleet.child(name) for name in WAITING]
 
     fleet.child("a").finish(failing)
@@ -742,7 +748,11 @@ def test_the_sim_table_is_evaluated_from_the_shared_coverage_runs_verdicts(
     runs = by_table(scheduler.outcome())
     sim, coverage = runs["a", "sim"], runs["a", "coverage"]
 
-    assert [(r.value, r.verdict) for r in sim.run.results] == [(0, Verdict.MET), (40, Verdict.MET)]
+    assert [(r.value, r.verdict) for r in sim.run.results] == [
+        (0, Verdict.MET),
+        (40, Verdict.MET),
+        (1.2, Verdict.TRACKED),
+    ]
     assert sim.run.values == SIM_VALUES
     assert (sim.run.evaluated_from, coverage.run.evaluated_from) == ("coverage", None)
     assert (sim.run.wall_time_s, sim.reports) == (1.5, (Path("report.json"),))
@@ -816,7 +826,11 @@ def test_an_unmet_sim_bound_from_a_shared_run_withdraws_the_waiting_children(
     runs = by_table(outcome)
 
     assert outcome.status is RunStatus.STOPPED
-    assert [r.verdict for r in runs["a", "sim"].run.results] == [Verdict.UNMET, Verdict.MET]
+    assert [r.verdict for r in runs["a", "sim"].run.results] == [
+        Verdict.UNMET,
+        Verdict.MET,
+        Verdict.TRACKED,
+    ]
     assert [r.verdict for r in runs["a", "coverage"].run.results] == [Verdict.MET]
     for flow in ("sim", "coverage"):
         assert {(r.verdict, r.detail) for r in runs["b", flow].run.results} == {
@@ -899,11 +913,9 @@ def test_prepared_children_drop_their_scratch_when_the_slot_store_cannot_open(
     assert prepared.discarded
 
 
-@pytest.mark.parametrize(
-    "booley_toml", ["", '[flows.sim]\nrun_cwd = ".booley/runs/sim"\n'], ids=["unset", "relative"]
-)
+@pytest.mark.parametrize("deny_symlinks", [False, True], ids=["absolute", "symlink-fallback"])
 def test_literal_run_cwd_serializes_sim_and_coverage_while_other_flows_run_concurrently(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, world: FakeWorld, booley_toml: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, world: FakeWorld, deny_symlinks: bool
 ) -> None:
     reported: list[tuple[int, int, tuple[str, ...]]] = []
     tables = [
@@ -913,15 +925,23 @@ def test_literal_run_cwd_serializes_sim_and_coverage_while_other_flows_run_concu
         sim_table("c"),
         table("s", "synth", bounded=False),
     ]
-    fleet, scheduler = _fleet_scheduler(
-        tmp_path,
-        monkeypatch,
-        world,
-        tables,
-        booley_toml=booley_toml,
-        all_tables=True,
-        progress=lambda *report: reported.append(report),
+    booley_toml = (
+        "" if deny_symlinks else f"[flows.sim]\nrun_cwd = {json.dumps(str(tmp_path / 'shared'))}\n"
     )
+    with monkeypatch.context() as mp:
+        if deny_symlinks:
+            mp.setattr(
+                Path, "symlink_to", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("no"))
+            )
+        fleet, scheduler = _fleet_scheduler(
+            tmp_path,
+            mp,
+            world,
+            tables,
+            booley_toml=booley_toml,
+            all_tables=True,
+            progress=lambda *report: reported.append(report),
+        )
     assert scheduler.step(cancel=False) and fleet.started == ["l", "a", "s"]
     assert scheduler.step(cancel=False) and reported[-1] == (0, 5, ("l.lint", "a.sim", "s.synth"))
     fleet.child("l").finish(MET)
@@ -941,11 +961,10 @@ def test_run_cwd_isolation_keeps_sim_concurrent_except_absolute_literal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, world: FakeWorld
 ) -> None:
     require_symlinks(tmp_path)
-    sim_view = '[features]\nenable = ["sim-run-view"]\n'
     abs_cwd, tables = json.dumps(str(tmp_path / "shared")), [sim_table("a"), coverage_table("b")]
     for name, toml in (
-        ("view-unset", sim_view),
-        ("view-rel", f'{sim_view}[flows.sim]\nrun_cwd = "tests/work"\n'),
+        ("view-unset", ""),
+        ("view-rel", '[flows.sim]\nrun_cwd = "tests/work"\n'),
         ("templated", '[flows.sim]\nrun_cwd = "runs/{attempt}"\n'),
         ("invalid-template", '[flows.sim]\nrun_cwd = "runs/{unknown}"\n'),
     ):
@@ -955,8 +974,8 @@ def test_run_cwd_isolation_keeps_sim_concurrent_except_absolute_literal(
         assert scheduler.step(cancel=False) and fleet.started == ["a", "b"], name
         scheduler.close()
     for name, toml, deny_symlinks in (
-        ("view-abs", f"{sim_view}[flows.sim]\nrun_cwd = {abs_cwd}\n", False),
-        ("symlink-fallback", sim_view, True),
+        ("view-abs", f"[flows.sim]\nrun_cwd = {abs_cwd}\n", False),
+        ("symlink-fallback", "", True),
     ):
         with monkeypatch.context() as mp:
             if deny_symlinks:
@@ -981,7 +1000,10 @@ def test_failing_verdict_stops_held_contending_children_and_discards_scratch(
     from booley.harness.measure_children import STOPPED_REASON
 
     tables = [table("l", "lint"), sim_table("a"), coverage_table("b")]
-    fleet, scheduler = _fleet_scheduler(tmp_path, monkeypatch, world, tables, all_tables=False)
+    shared_toml = f"[flows.sim]\nrun_cwd = {json.dumps(str(tmp_path / 'shared'))}\n"
+    fleet, scheduler = _fleet_scheduler(
+        tmp_path, monkeypatch, world, tables, booley_toml=shared_toml, all_tables=False
+    )
     assert scheduler.step(cancel=False) and fleet.started == ["l", "a"]
     held = fleet.children["b"]
     assert not held.started and not held.discarded
@@ -1013,7 +1035,10 @@ def test_cancel_prevents_held_contending_children_from_starting_and_discards_scr
     from booley.harness.measure_children import CANCELLED_REASON
 
     tables = [sim_table("a"), coverage_table("b")]
-    fleet, scheduler = _fleet_scheduler(tmp_path, monkeypatch, world, tables, all_tables=False)
+    shared_toml = f"[flows.sim]\nrun_cwd = {json.dumps(str(tmp_path / 'shared'))}\n"
+    fleet, scheduler = _fleet_scheduler(
+        tmp_path, monkeypatch, world, tables, booley_toml=shared_toml, all_tables=False
+    )
     assert scheduler.step(cancel=False) and fleet.started == ["a"]
     first, held = fleet.child("a"), fleet.children["b"]
     assert first.token is not None and fleet.store.refresh(first.token).state == job_slots.HOLDING

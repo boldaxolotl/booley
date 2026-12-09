@@ -99,7 +99,7 @@ class _Rec:
 
 
 def _issued_runtime_state(tmp_path: Path):
-    from booley.runtime import session_issuance as runtime_spec
+    from booley.runtime.session import session_issuance as runtime_spec
 
     image = "sha256:" + "a" * 64
     issuance = runtime_spec.Issuance(
@@ -108,14 +108,11 @@ def _issued_runtime_state(tmp_path: Path):
         spec_sha256="b" * 64,
         image=image,
         image_id=image,
-        keeper_image=runtime_spec.keeper_image(tmp_path),
         policy_revision=1,
         installation=None,
         license_profile=None,
         wrapper_sha256=None,
         relay_image_id=None,
-        validator_sha256="d" * 64,
-        file_sha256="c" * 64,
         project_data_source=str(tmp_path / ".booley"),
     )
     spec = {
@@ -148,6 +145,7 @@ def _issued_runtime_state(tmp_path: Path):
             "Labels": labels,
         },
         "HostConfig": {
+            "Init": True,
             "CapAdd": None,
             "CapDrop": ["ALL"],
             "Privileged": False,

@@ -48,8 +48,16 @@ def test_coverage_evidence_refuses_a_disagreeing_source_snapshot(
 ) -> None:
     snapshot = tmp_path / "snapshot.json"
     snapshot.write_text('{"target_identity": "t", "files": {}}', encoding="utf-8")
+    closed = False
+
+    def _close() -> None:
+        nonlocal closed
+        closed = True
+
     monkeypatch.setattr(
-        coverage_evidence, "read_coverage_record", lambda _path: _any(coverage_record=object())
+        coverage_evidence,
+        "open_coverage_point_query",
+        lambda _path: _any(metadata=object(), close=_close),
     )
     monkeypatch.setattr(coverage_evidence, "verified_source_snapshot", lambda _r, _s: None)
     with pytest.raises(
@@ -58,6 +66,7 @@ def test_coverage_evidence_refuses_a_disagreeing_source_snapshot(
         # Private seam: it is reachable publicly only behind query_active_coverage_evidence's
         # session cache and audit files.
         coverage_evidence._load_session("record", str(tmp_path), str(snapshot))
+    assert closed is True
 
 
 def test_coverage_analysis_refuses_an_unusable_normalization() -> None:
@@ -68,7 +77,7 @@ def test_coverage_analysis_refuses_an_unusable_normalization() -> None:
     )
     with pytest.raises(CoverageAnalysisError, match="Coverage Record normalization is not usable"):
         # Private seam: analyze_coverage_record first encodes the whole Coverage Record
-        # (_analysis_envelope) before it judges eligibility.
+        # (_record_analysis_envelope) before it judges eligibility.
         coverage_analysis._eligibility(record)
 
 

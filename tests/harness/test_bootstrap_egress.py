@@ -15,8 +15,8 @@ import pytest
 from booley.config.host_config import load_host_policy
 from booley.core.host_shell import quote_arg
 from booley.harness import bootstrap, bootstrap_cli
-from booley.runtime import session_admission
-from booley.runtime.image_lifecycle import Intent
+from booley.runtime.images import Intent
+from booley.runtime.session import session_admission
 from tests.conftest import require_symlinks
 
 _UNPROXIED = b'[sandbox]\negress = "unproxied"\n'
@@ -60,7 +60,7 @@ class _Host:
             bootstrap_cli, "inspect_bootstrap", lambda **_kw: _current_result(Intent.CHECK)
         )
         monkeypatch.setattr(
-            "booley.runtime.issuance_invalidation.shared_recovery_blocks_command",
+            "booley.runtime.session.issuance_invalidation.shared_recovery_blocks_command",
             lambda **_kwargs: False,
         )
         monkeypatch.setattr(session_admission, "running_sandboxes", self._running_sandboxes)
@@ -102,7 +102,7 @@ def test_invalid_egress_result_writes_nothing_and_skips_bootstrap(
     host.config.parent.mkdir(parents=True)
     host.config.write_bytes(original)
     monkeypatch.setattr(
-        "booley.runtime.issuance_invalidation.shared_recovery_blocks_command", _fail
+        "booley.runtime.session.issuance_invalidation.shared_recovery_blocks_command", _fail
     )
 
     assert host.run(egress="unproxied") == 2

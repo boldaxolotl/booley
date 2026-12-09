@@ -127,6 +127,9 @@ def _container_answers(name: str, value: Any, template: str | None) -> dict[str 
     answers |= {"{{.Image}}": image, "{{json .Image}}": json.dumps(image)}
     answers["{{.State.Running}}"] = json.dumps(document["State"]["Running"])
     answers["{{json .Config.Labels}}"] = labels
+    answers["{{json .NetworkSettings.Networks}}"] = json.dumps(
+        document["NetworkSettings"]["Networks"]
+    )
     return answers | _label_answer(document["Config"], template)
 
 
@@ -271,6 +274,7 @@ _RUN_FLAGS = {
     "--detach",
     "--rm",
     "--init",
+    "--read-only",
     "-i",
     "-t",
     "--privileged",
@@ -329,6 +333,7 @@ def _run_configuration(options: list[str], image: str) -> _State:
         if flag in values:
             config[key] = values[flag][-1]
     host: _State = {
+        "Init": True if "--init" in options else None,
         "CapDrop": values.get("--cap-drop", []),
         "SecurityOpt": values.get("--security-opt", []),
         "Privileged": "--privileged" in options,
@@ -420,8 +425,14 @@ def _network_command(state: _State, args: list[str]) -> _Result:
         state["containers"][args[-1]] = container
     else:
         record = _network(networks[name])
-        if "{{.Internal}}" in args:
-            return 0, json.dumps(record.get("Internal", False)) + "\n", ""
+        fields = {
+            "{{.Internal}}": record.get("Internal", False),
+            "{{json .Labels}}": record.get("Labels", {}),
+            "{{json .Options}}": record.get("Options", {}),
+        }
+        for template, value in fields.items():
+            if template in args:
+                return 0, json.dumps(value) + "\n", ""
         attached = {
             f"id-{n}": {"Name": n}
             for n, value in state["containers"].items()
@@ -560,6 +571,7 @@ _VERBS = {
     ("image", "ls"): _list_images,
     ("container", "ls"): _list_named,
     ("container", "create"): _create_container,
+    ("container", "run"): lambda state, args: _run(state, args[1:]),
     ("container", "cp"): _copy_out,
     ("container", "rm"): _remove_container,
     ("volume", "ls"): _list_named,
@@ -799,7 +811,7 @@ class FakeDocker:
         after the Project directory is deleted.
         """
         from booley.core.project_identity import project_label_id
-        from booley.runtime.session_runtime import session_container_name
+        from booley.runtime.session.session_runtime import session_container_name
 
         name, canonical = session_container_name(root), str(root.resolve())
         self.containers[name] = {

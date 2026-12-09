@@ -57,7 +57,7 @@ def test_flow_implementations_are_owned_by_their_flow_packages() -> None:
     assert (FLOWS_ROOT / "fpga" / "backends" / "vivado").is_dir()
     assert not (FLOWS_ROOT / "synth" / "configure.py").exists()
     assert not (FLOWS_ROOT / "synth" / "pipeline.py").exists()
-    assert (FLOWS_ROOT / "synth" / "backends" / "configure.py").is_file()
+    assert not (FLOWS_ROOT / "synth" / "backends" / "configure.py").exists()
     assert (FLOWS_ROOT / "synth" / "backends" / "pipeline.py").is_file()
     assert (FLOWS_ROOT / "synth" / "backends" / "openroad" / "reporting.py").is_file()
 
@@ -83,20 +83,65 @@ def _imported_modules(source_file: Path) -> set[str]:
     return imported
 
 
-def test_native_coverage_execution_imports_no_private_serial_executor_names() -> None:
+def test_native_coverage_execution_imports_no_private_store_record_names() -> None:
     source_file = FLOWS_ROOT / "sim" / "record" / "coverage_execution.py"
     tree = ast.parse(source_file.read_text(encoding="utf-8"), filename=str(source_file))
     imported_names: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("serial_execution"):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("store_records"):
             imported_names.update(alias.name for alias in node.names)
         elif (
             isinstance(node, ast.Attribute)
             and isinstance(node.value, ast.Name)
-            and node.value.id == "serial_execution"
+            and node.value.id == "store_records"
         ):
             imported_names.add(node.attr)
     assert not {name for name in imported_names if name.startswith("_")}
+
+
+def _imports_retired_serial_execution(source_file: Path) -> bool:
+    tree = ast.parse(source_file.read_text(encoding="utf-8"), filename=str(source_file))
+    if source_file.is_relative_to(REPO_ROOT / "src") and any(
+        mod == "booley.flows.sim.record.serial_execution"
+        or mod.startswith("booley.flows.sim.record.serial_execution.")
+        for mod in _imported_modules(source_file)
+    ):
+        return True
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(
+                alias.name == "booley.flows.sim.record.serial_execution"
+                or alias.name.startswith("booley.flows.sim.record.serial_execution.")
+                for alias in node.names
+            ):
+                return True
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "booley.flows.sim.record.serial_execution" or mod.startswith(
+                "booley.flows.sim.record.serial_execution."
+            ):
+                return True
+            if any(
+                alias.name in {"serial_execution", "OrdinaryHdlSerialExecutor"}
+                for alias in node.names
+            ):
+                return True
+    return False
+
+
+def test_simulation_execution_is_consolidated_without_serial_execution_bridge() -> None:
+    retired = FLOWS_ROOT / "sim" / "record" / "serial_execution.py"
+    assert not retired.exists(), "serial_execution.py must be retired"
+    assert (FLOWS_ROOT / "sim" / "execution" / "record_executor.py").is_file()
+
+    self_path = Path(__file__).resolve()
+    residuals = [
+        path.relative_to(REPO_ROOT).as_posix()
+        for root in (REPO_ROOT / "src", REPO_ROOT / "tests")
+        for path in root.rglob("*.py")
+        if path.resolve() != self_path and _imports_retired_serial_execution(path)
+    ]
+    assert not residuals, f"residual serial_execution imports: {residuals}"
 
 
 def test_flow_packages_do_not_import_one_another() -> None:

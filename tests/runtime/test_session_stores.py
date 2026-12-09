@@ -16,8 +16,8 @@ from typing import TYPE_CHECKING
 import pytest
 
 from booley.core import host_shell, private_store
-from booley.runtime import issuance_invalidation, session_issuance
-from booley.runtime.private_store import session_store_repair
+from booley.runtime.session import issuance_invalidation, session_issuance
+from booley.runtime.session.private_store import session_store_repair
 
 if TYPE_CHECKING:
     from booley.core.private_store import ProjectStore

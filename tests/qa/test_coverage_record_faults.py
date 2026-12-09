@@ -45,7 +45,7 @@ def _owned_copy(tmp_path: Path) -> Path:
     return owned
 
 
-@pytest.mark.parametrize("mode", ["truncated-gzip", "duplicate-point", "symlink"])
+@pytest.mark.parametrize("mode", ["truncated-sqlite", "wal-sidecar", "symlink"])
 @pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
 def test_linked_point_store_cannot_mutate_outside_sentinel(tmp_path, mode, link_kind):
     owned = _owned_copy(tmp_path)
@@ -55,7 +55,7 @@ def test_linked_point_store_cannot_mutate_outside_sentinel(tmp_path, mode, link_
     reference = _reference(owned, manifest)
     sentinel = tmp_path / "borrowed"
     sentinel.write_bytes(b"preserve")
-    points = manifest.parent / "coverage-points.jsonl.gz"
+    points = manifest.parent / "coverage.sqlite"
     try:
         if link_kind == "symlink":
             points.symlink_to(sentinel)
@@ -94,39 +94,34 @@ def _product_reference(owned: Path, mode: str) -> Path:
 #: Stands in for the error code of a refusal that has none: the older-Booley refusal.
 _OLDER_BOOLEY = "OLDER_BOOLEY"
 _PRODUCT_FAULTS = {
-    "duplicate-point": {"COV_POINT_ID_DUPLICATE"},
-    "invalid-final-record": {"COV_POINT_RUN_UNKNOWN", "COV_POINT_HIT_NONPOSITIVE"},
     "missing-points": {"COV_PATH_UNSAFE"},
-    "truncated-gzip": {"COV_POINT_FORMAT"},
+    "truncated-sqlite": {"COV_POINT_FORMAT"},
     "trailing-data": {"COV_POINT_FORMAT"},
+    "wal-sidecar": {"COV_POINT_FORMAT"},
     "symlink": {"COV_PATH_UNSAFE"},
+    "legacy-gzip": {"COV_SCHEMA_VERSION_UNSUPPORTED"},
     "wrong-evaluation": {"COV_EVALUATION_MISMATCH"},
-    "resource-ceiling": {"COV_POINT_LIMIT"},
 }
 
 
 def _product_faults() -> dict[str, set[str]]:
-    """Every retired schema version gets a mode; resource-ceiling stays last (it patches)."""
+    """Every retired schema version gets a mode alongside the SQLite fault modes."""
     assert faults.RETIRED_SCHEMAS
     faults_by_mode = dict(_PRODUCT_FAULTS)
-    ceiling = faults_by_mode.pop("resource-ceiling")
     # Booley 0.4.0 and earlier wrote these; the product refuses them as an older Booley's.
     faults_by_mode.update({mode: {_OLDER_BOOLEY} for mode in sorted(faults.RETIRED_SCHEMAS)})
-    faults_by_mode["resource-ceiling"] = ceiling
     return faults_by_mode
 
 
-def test_fault_reaches_product_content_validation(tmp_path: Path, monkeypatch) -> None:
+def test_fault_reaches_product_content_validation(tmp_path: Path) -> None:
     from tests.conftest import require_symlinks
 
-    from booley.flows.sim import coverage_record_store as store
     from booley.flows.sim.coverage_json import MANIFEST_JSON
     from booley.flows.sim.coverage_record import CoverageRecordValidationError
     from booley.flows.sim.coverage_record_store import CoverageRecordStoreError
     from booley.flows.sim.coverage_reference import resolve_coverage_record_reference
     from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
 
-    # One node, every mode; resource-ceiling is last because it patches the ceiling.
     for mode, expected_codes in _product_faults().items():
         if mode == "symlink":
             try:
@@ -136,10 +131,6 @@ def test_fault_reaches_product_content_validation(tmp_path: Path, monkeypatch) -
         owned = tmp_path / mode
         reference = _product_reference(owned, mode)
         resolve_coverage_record_reference(reference)
-        if mode == "resource-ceiling":
-            assert faults.POINT_CEILING_BYTES == store.MAX_UNCOMPRESSED_BYTES
-            monkeypatch.setattr(store, "MAX_UNCOMPRESSED_BYTES", 4096)
-            monkeypatch.setattr(faults, "POINT_CEILING_BYTES", 4096)
 
         manifest_before = faults.nested_record(reference, owned)[0].read_bytes()
         reference_before = reference.read_bytes()
@@ -226,7 +217,7 @@ def test_wrong_evaluation_refuses_a_scored_evaluation(tmp_path: Path) -> None:
     manifest = owned / NESTED
     manifest.parent.mkdir(parents=True)
     manifest.write_text(json.dumps({"evaluation": {"status": "pass"}}))
-    (manifest.parent / "coverage-points.jsonl.gz").write_bytes(b"")
+    (manifest.parent / "coverage.sqlite").write_bytes(b"")
     reference = _reference(owned, manifest)
     before = manifest.read_bytes()
 

@@ -5,11 +5,18 @@ import os
 import pytest
 
 from booley.core.host_shell import quote_arg
-from booley.runtime import handles, session_runtime
+from booley.runtime import handles
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import session_runtime
 from tests.booley_checkouts_support import committed_linked_worktree, isolate_git
 from tests.harness.doctor_environment_support import patch_doctor_environment
-from tests.harness.doctor_run_support import enter_sandbox, findings, run_doctor, write_project
+from tests.harness.doctor_run_support import (
+    enter_sandbox,
+    findings,
+    hide_booley_dir,
+    run_doctor,
+    write_project,
+)
 
 THRESHOLD = handles.MAX_MAP_BYTES * 3 // 4
 
@@ -68,6 +75,7 @@ def test_handle_map_fix_from_linked_worktree_names_main_checkout_container(tmp_p
     main = tmp_path / "main"
     main.mkdir()
     booley_dir = write_project(main)
+    hide_booley_dir(main)
     worktree = committed_linked_worktree(
         main, tmp_path / "thread", monkeypatch, os.environ.get("PATH", "")
     )

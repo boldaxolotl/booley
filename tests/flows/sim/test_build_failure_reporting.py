@@ -26,6 +26,8 @@ from booley.flows.sim.build import classify_build_outcome
 from booley.flows.sim.execution import SimulationOptions
 from booley.flows.sim.execution.contract import SimulationTestOutcome
 from booley.flows.sim.execution.engine import SimulationExecution
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import MAX_DETAIL_BYTES, canonical_json_bytes
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
@@ -33,7 +35,6 @@ from booley.flows.sim.record.coordinator import (
     SimulationRecordPolicy,
 )
 from booley.flows.sim.record.model import create_simulation_record_plan
-from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
 from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.verilator_coverage import SimulationBuildResult
 from booley.flows.source_paths import ProjectSourcePaths
@@ -308,18 +309,18 @@ class _InfrastructureGroup:
         return self._outcome
 
 
-def _first_build_result(store: SimulationRecordStore) -> dict[str, object]:
+def _first_build_result(store: SimulatorBundleStore) -> dict[str, object]:
     (path,) = store.root.glob("**/build-result.json")
-    return json.loads(path.read_text())
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _shared_executor(root: Path, outcome) -> OrdinaryHdlSerialExecutor:
+def _shared_executor(root: Path, outcome) -> SimulationRecordExecutor:
     class Execution:
         @contextmanager
         def ordinary_group(self, _handle, _names, _test_runs=None):
             yield _InfrastructureGroup(root, outcome)
 
-    return OrdinaryHdlSerialExecutor(
+    return SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: Execution(),  # type: ignore[arg-type,return-value]
     )
@@ -333,7 +334,7 @@ def _run_shared_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome
     monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
     handle = _shared_handle(project)
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: handle),
     )
     root = tmp_path / "engine-build"
@@ -355,7 +356,7 @@ def _published_build_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, out
     assert simulation_record.aggregate_grade == "error"
     store = SimulationRecordStore(invocation / "targets" / "sim" / "record")
     assert store.scan().interrupted == ()
-    result = _first_build_result(store)
+    result = _first_build_result(SimulatorBundleStore(store.root))
     assert result["state"] == "infrastructure_error"
     return simulation_record, result
 
@@ -513,7 +514,7 @@ def test_coverage_simulation_record_build_failure_message_is_reason(
     assert simulation_record.aggregate_grade == "error"
 
     store = SimulationRecordStore(tmp_path / "reports/1/targets/sim_0/record")
-    observation = _first_build_result(store)["observation"]
+    observation = _first_build_result(SimulatorBundleStore(store.root))["observation"]
     assert observation["message"] == message
     assert (output.splitlines() or [message])[-1] in observation["detail"]["text"]
     assert store.scan().interrupted == ()
@@ -623,7 +624,9 @@ def test_large_batch_build_failure_publishes_bounded_terminal_result(
     assert result is not None
     assert result.document["grade"] == "error"
     assert [item["test"] for item in result.document["observations"]] == list(names)
-    assert _first_build_result(store)["observation"]["detail"]["build_stage"]["timed_out"]
+    assert _first_build_result(SimulatorBundleStore(store.root))["observation"]["detail"][
+        "build_stage"
+    ]["timed_out"]
     assert "compiler failed:" in simulation_record.observations[0]["detail"]["reason"]
     if access == "legacy-per-test":
         assert "tail sentinel" in simulation_record.observations[0]["detail"]["reason"]

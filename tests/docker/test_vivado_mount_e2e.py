@@ -7,7 +7,6 @@ session`` lifecycle, the image-owned wrapper, and the ordinary FPGA Flow.
 
 from __future__ import annotations
 
-import hashlib
 import ipaddress
 import json
 import os
@@ -26,14 +25,14 @@ from tests.time_budget import hang_guard_s
 from booley.eda.provisioning import authority
 from booley.eda.provisioning.policies.vivado import CONTAINER_TARGET, wrapper_sha256
 from booley.harness import host_sidecars
-from booley.runtime import devcontainer as dc
-from booley.runtime import host_docker, session_runtime
-from booley.runtime import session_issuance as runtime_spec
+from booley.runtime import host_docker
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import session_issuance as runtime_spec
+from booley.runtime.session import session_runtime
 
 _IMAGE = os.environ.get("BOOLEY_VIVADO_E2E_IMAGE", "booley-sandbox")
 _VIVADO_ENV = "BOOLEY_VIVADO_ROOT"
 _FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "vivado_mount_poc"
-_DEVCONTAINER_ENV = "BOOLEY_DEVCONTAINER_E2E"
 # Default bound for a command in the Session container: a hang guard for a real operation.
 _EXEC_S = 4 * hang_guard_s()
 
@@ -95,13 +94,6 @@ test "$(command -v vivado)" = /usr/local/bin/vivado
 test "$(sha256sum /usr/local/bin/vivado | cut -d' ' -f1)" = {wrapper_sha256()}
 {_expect_denied_script()}
 expect_denied touch {CONTAINER_TARGET}/.booley-write-probe
-expect_denied sh -c ': > /work/.devcontainer/devcontainer.json'
-expect_denied sh -c 'printf drift > /tmp/new-spec && mv -f /tmp/new-spec /work/.devcontainer/devcontainer.json'
-expect_denied chmod 600 /work/.devcontainer/devcontainer.json
-expect_denied mv /work/.devcontainer/devcontainer.json /work/.devcontainer/changed
-expect_denied rm /work/.devcontainer/devcontainer.json
-expect_denied mv /work/.devcontainer /work/.devcontainer-old
-expect_denied ln -s /tmp/owned /work/.devcontainer/owned-link
 """
     result = _exec(docker, container, "sh", "-c", script)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -232,109 +224,6 @@ def test_normalized_metrics_preserves_implementation_and_artifact_evidence() -> 
         assert _normalized_metrics({**resumed, key: changed}) != _normalized_metrics(original)
 
 
-def _devcontainer_command() -> list[str] | None:
-    if os.environ.get(_DEVCONTAINER_ENV) != "1":
-        return None
-    node = shutil.which("node")
-    candidates = sorted(
-        (Path.home() / ".vscode" / "extensions").glob(
-            "ms-vscode-remote.remote-containers-*/dist/spec-node/devContainersSpecCLI.js"
-        )
-    )
-    if node is None or not candidates:
-        pytest.fail(f"{_DEVCONTAINER_ENV}=1 requires node and the VS Code Dev Containers CLI")
-    return [node, str(candidates[-1])]
-
-
-def _vscode_up(command: list[str], workspace: Path) -> subprocess.CompletedProcess[str]:
-    environment = os.environ.copy()
-    venv_bin = Path(__file__).resolve().parents[2] / ".venv" / "bin"
-    environment["PATH"] = f"{venv_bin}{os.pathsep}{environment.get('PATH', '')}"
-    return run_bounded_child(
-        [*command, "up", "--workspace-folder", str(workspace), "--include-configuration"],
-        timeout=10 * hang_guard_s(),
-        env=environment,
-    )
-
-
-def _create_stale_vscode_container(
-    docker: str, workspace: Path, project_id: str, image: str
-) -> str:
-    stale_source = workspace.parent / f"{workspace.name}-deleted-bind"
-    stale_source.mkdir()
-    stale = run_bounded_child(
-        [
-            docker,
-            "create",
-            "--label",
-            dc.INTERACTIVE_ROLE_LABEL,
-            "--label",
-            f"booley.project-id={project_id}",
-            "--label",
-            "booley.spec-digest=stale",
-            "--label",
-            f"devcontainer.local_folder={workspace}",
-            "--label",
-            f"devcontainer.config_file={workspace / '.devcontainer' / 'devcontainer.json'}",
-            "--mount",
-            f"type=bind,source={stale_source},target=/tmp/deleted-bind",
-            image,
-            "sleep",
-            "infinity",
-        ],
-        timeout=2 * hang_guard_s(),
-    )
-    assert stale.returncode == 0, stale.stdout + stale.stderr
-    stale_container = stale.stdout.strip()
-    stale_source.rmdir()
-    return stale_container
-
-
-def _single_project_container(docker: str, project_id: str) -> str:
-    listed = run_bounded_child(
-        [docker, "ps", "-aq", "--filter", f"label=booley.project-id={project_id}"],
-        timeout=2 * hang_guard_s(),
-    )
-    assert listed.returncode == 0, listed.stdout + listed.stderr
-    containers = [line for line in listed.stdout.splitlines() if line]
-    assert len(containers) == 1, listed.stdout
-    return containers[0]
-
-
-def _remove_containers(docker: str, *containers: str) -> None:
-    for container in containers:
-        if container:
-            run_bounded_child([docker, "rm", "-f", container], timeout=2 * hang_guard_s())
-
-
-def _assert_vscode_lifecycle(docker: str, command: list[str], workspace: Path) -> None:
-    project_id = hashlib.sha256(str(workspace.resolve()).encode()).hexdigest()
-    spec = json.loads(
-        (workspace / ".devcontainer" / "devcontainer.json").read_text(encoding="utf-8")
-    )
-    stale_container = _create_stale_vscode_container(
-        docker, workspace, project_id, str(spec["image"])
-    )
-    container = ""
-    try:
-        created = _vscode_up(command, workspace)
-        assert created.returncode == 0, created.stdout + created.stderr
-        stale_inspect = run_bounded_child(
-            [docker, "inspect", stale_container], timeout=2 * hang_guard_s()
-        )
-        assert stale_inspect.returncode != 0, "stopped stale container was not reconciled"
-        container = _single_project_container(docker, project_id)
-        version = _exec(docker, container, "vivado", "-version")
-        assert version.returncode == 0, version.stdout + version.stderr
-        assert "vivado v2025.2" in version.stdout.lower()
-        _assert_runtime_boundary(docker, container)
-        _assert_host_gateway_is_unreachable(docker, container)
-        resumed = _vscode_up(command, workspace)
-        assert resumed.returncode == 0, resumed.stdout + resumed.stderr
-    finally:
-        _remove_containers(docker, container, stale_container)
-
-
 def _assert_headless_lifecycle(docker: str, workspace: Path) -> None:
     container = session_runtime.up(workspace)
     try:
@@ -410,20 +299,12 @@ def test_host_provisioned_vivado_completes_issued_session_runtime_flow_twice(
     host_output = host_doctor.stdout + host_doctor.stderr
     assert "Sandbox spec has valid host issuance" in host_output, host_output
 
-    devcontainer_command = _devcontainer_command()
-    if devcontainer_command is not None:
-        _assert_vscode_lifecycle(docker, devcontainer_command, workspace)
-
     _assert_headless_lifecycle(docker, workspace)
 
     eda_grant_support.revoke_grant(workspace, "vivado")
     refusal = f"Project {workspace.resolve()} has no exact vivado grant"
     with pytest.raises(session_runtime.SessionError, match=re.escape(refusal)):
         session_runtime.up(workspace)
-    if devcontainer_command is not None:
-        denied = _vscode_up(devcontainer_command, workspace)
-        assert denied.returncode != 0
-        assert refusal in denied.stdout + denied.stderr
 
 
 def _assert_vivado_image_libraries(docker: str, container: str) -> None:

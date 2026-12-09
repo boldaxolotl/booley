@@ -18,14 +18,12 @@ from unittest.mock import Mock
 import pytest
 import tomli
 
-from booley.core import booley_dir, sandbox_layout
 from booley.harness import incontainer_register as entry
 from booley.harness import incontainer_t3
 from booley.mcp import catalog
-from booley.runtime import auth_token, mount_history, paths, worktrees
-from booley.runtime import devcontainer as dc
-from booley.runtime import incontainer_setup as reg
-from booley.runtime.worktrees import MountRepair, RegistrationProblem
+from booley.runtime import auth_token, paths
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import incontainer_setup as reg
 from tests.codex_config_support import count_parses, tomlkit_copy
 from tests.harness.agent_auth_support import pin_venue
 from tests.mcp_server_launch_fake import McpServerLaunchFake
@@ -60,15 +58,14 @@ _REAL_ENSURE_DASHBOARD_SERVER = getattr(reg, "ensure_dashboard_server", None)
 def first_run(tmp_path_factory, monkeypatch):
     """Every test is a Sandbox start: a fresh home, Project and Booley Directory, no credential.
 
-    The Project is the working directory and the Booley Directory is also the Sandbox's
-    mount point, with no mount history: worktree repair runs and finds nothing to do. Its
-    name is non-ASCII and astral, so every Codex trust key it gets must be a TOML, not a
-    JSON, escape (#2258). The MCP server launch is the shared command fake; the automatic
-    Doctor is a detached worker, so a stand-in records whether the server already served.
+    The Project is the working directory and the Booley Directory is an isolated directory
+    whose name is non-ASCII and astral, so every Codex trust key it gets must be a TOML,
+    not a JSON, escape (#2258). The MCP server launch is the shared command fake; the
+    automatic Doctor is a detached worker, so a stand-in records whether the server
+    already served.
     """
     for name in _START_ENV:
         monkeypatch.delenv(name, raising=False)
-    booley_dir.reset_cache()
     home, project, booley = (
         tmp_path_factory.mktemp(name)
         for name in ("home", "project", "booley-caf\u00e9-\U0001f600")
@@ -76,7 +73,6 @@ def first_run(tmp_path_factory, monkeypatch):
     monkeypatch.chdir(project)
     for name, value in (("PWD", project), ("HOME", home), ("BOOLEY_DIR", booley)):
         monkeypatch.setenv(name, str(value))
-    monkeypatch.setattr(sandbox_layout, "BOOLEY_DIR_TARGET", str(booley))
     # The server log's default is one fixed host path and no entry point sets it; each start
     # gets its own, with the real function running.
     log = str(home.parent / f"{home.name}-server.log")
@@ -98,7 +94,6 @@ def first_run(tmp_path_factory, monkeypatch):
             server=server,
             doctor=doctor,
         )
-    booley_dir.reset_cache()
 
 
 @pytest.fixture(autouse=True)
@@ -192,57 +187,16 @@ def test_hook_starts_the_server_registers_and_then_launches_doctor(first_run, mo
     code, err = _main(capsys)
 
     assert code == 0
-    assert "server:started t3:running" in err and "health:started claude:written" in err
+    assert (
+        "booley incontainer-register: server:started t3:running" in err
+        and "health:started claude:written" in err
+    )
+    assert "worktrees:" not in err
     # Doctor checks the server, so it launches only once the server serves.
     assert first_run.doctor == [True]
     projects = _claude_config(first_run.home)["projects"]
     for key in first_run.keys:
         assert projects[key]["hasTrustDialogAccepted"] is True
-
-
-@pytest.mark.parametrize(
-    ("outcome", "status", "warning"),
-    [
-        (None, "current", None),
-        ("{", "failed", "worktree pointers not repaired: malformed mount history"),
-        (MountRepair(repaired=(Path("a"),)), "repaired", None),
-        (MountRepair(pruned=(Path("a"),)), "repaired", None),
-        (
-            MountRepair(problems=(RegistrationProblem(Path("a"), Path("b"), "gone"),)),
-            "problems",
-            "worktree registration a (b): gone",
-        ),
-        (OSError("denied"), "failed", "worktree pointers not repaired: denied"),
-    ],
-    ids=["no-history", "malformed-history", "repaired", "pruned", "problems", "os-error"],
-)
-def test_hook_repairs_worktree_pointers_first_and_never_stops_on_them(
-    first_run, monkeypatch, capsys, outcome, status, warning
-):
-    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
-    if isinstance(outcome, str):
-        history = first_run.booley_dir / mount_history.MOUNT_HISTORY
-        history.parent.mkdir()
-        history.write_text(outcome, encoding="utf-8")
-    repairs = []
-    real_repair = worktrees.repair_mount_registrations
-
-    def repair(root):
-        repairs.append((root, first_run.server.listening))
-        # The repair's own tests drive real worktree registrations; these rows stand in
-        # for the outcomes that need them, to test how the hook reports each one.
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome if isinstance(outcome, MountRepair) else real_repair(root)
-
-    monkeypatch.setattr(worktrees, "repair_mount_registrations", repair)
-
-    code, err = _main(capsys)
-
-    # From the hook's own directory, before the server starts.
-    assert repairs == [(first_run.project, False)]
-    assert code == 0 and f"worktrees:{status} server:started" in err
-    assert (warning in err) if warning else "warning: worktree" not in err
 
 
 @pytest.mark.parametrize("app", ["none", "", "gemini"])
@@ -1969,3 +1923,52 @@ def test_post_signin_applies_claude_first_run_settings_without_overwriting_exist
     assert incontainer_t3.main(["post-signin"]) == 1
     assert "error:" in capsys.readouterr().err
     assert reg.claude_config_path(home).read_bytes() == b"{not json"
+
+
+def test_start_incontainer_ui_short_circuits_before_resolving_start_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from booley.runtime import session
+
+    def fail_start_dir() -> Path:
+        raise AssertionError("start directory must not be resolved when UI is skipped or off")
+
+    monkeypatch.delenv(reg.NO_UI_ENV, raising=False)
+    assert session.start_incontainer_ui(fail_start_dir, ()) == "t3:skipped dashboard:skipped"
+
+    monkeypatch.setenv(reg.NO_UI_ENV, "1")
+    assert session.start_incontainer_ui(fail_start_dir, ("claude",)) == "t3:off dashboard:off"
+
+
+def test_dashboard_and_t3_startup_use_booley_paths_and_make_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    from booley.core.directories import run_roots
+
+    other, project = tmp_path / "other", tmp_path / "target"
+    (other / ".booley").mkdir(parents=True)
+    (project / ".booley").mkdir(parents=True)
+    (other / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "other"\n')
+    (project / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "target"\n')
+
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    t3 = _t3_code(monkeypatch, volume=tmp_path / "t3-volume")
+
+    assert reg.ensure_dashboard_server(project) == "started"
+    assert reg.ensure_t3_server(project) == "started"
+    assert (project / ".booley" / ".runtime" / "dashboard.log").is_file()
+    assert (project / ".booley" / ".runtime" / "t3-serve.log").is_file()
+    assert not (other / ".booley" / ".runtime").exists()
+    assert t3.projects[str(project)] == "target"
+
+    removed = project / ".booley"
+    monkeypatch.setenv("BOOLEY_DIR", str(removed))
+    shutil.rmtree(removed)
+    t3.dashboard_running = False
+    t3.running = False
+    with run_roots(removed), pytest.warns(UserWarning, match="does not exist"):
+        assert reg.ensure_dashboard_server(project) == "failed"
+        assert reg.ensure_t3_server(project) == "failed"
+    assert not removed.exists()

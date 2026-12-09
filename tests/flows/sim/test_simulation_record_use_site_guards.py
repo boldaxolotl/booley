@@ -179,30 +179,156 @@ def test_a_malformed_published_result_is_corrupt_storage(tmp_path: Path) -> None
 )
 def test_result_observations_refuses_a_malformed_observation(alter) -> None:
     document = json.loads(_simulation_result("completed"))
+    assert len(result_observations(document)) == 1
     alter(document)
+    with pytest.raises(SimulationRecordIntegrityError):
+        result_observations(document)
+    with pytest.raises(SimulationRecordIntegrityError):
+        result_observations({"observations": ["not-a-mapping"]})
     result = decode_simulation_result(canonical_json_bytes(document))
     with pytest.raises(SimulationRecordIntegrityError):
         result_observations(result)
 
 
-def test_coverage_owner_refuses_malformed_result_evidence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A result whose evidence lacks a member the owner check reads is a reference error (#1744)."""
-    from booley.flows.sim import coverage_reference, record
-    from booley.flows.sim.coverage_reference import CoverageRecordReferenceError
+def test_result_observations_accepts_valid_and_refuses_malformed_custom_metrics() -> None:
+    valid_doc = json.loads(_simulation_result("completed"))
+    valid_doc["observations"][0]["custom_metrics"] = {
+        "loop_cycles": {"status": "observed", "value": 42},
+        "ipc": {"status": "unnamed", "value": 1.25},
+        "miss": {"status": "missing", "value": None},
+    }
+    valid_result = decode_simulation_result(canonical_json_bytes(valid_doc))
+    obs = result_observations(valid_result)
+    assert obs[0]["custom_metrics"] == valid_doc["observations"][0]["custom_metrics"]
 
-    evidence = {"kind": "coverage_record_manifest"}
-    authenticated = SimpleNamespace(
-        manifest=SimpleNamespace(document={"target": {}}),
-        result=SimpleNamespace(document={"evidence": (evidence,)}),
+    malformed_cases: list[object] = [
+        [],
+        {"": {"status": "missing", "value": None}},
+        {"loop_cycles": "not-a-dict"},
+        {"loop_cycles": {"status": "observed"}},
+        {"loop_cycles": {"status": "bogus", "value": None}},
+        {"loop_cycles": {"status": "observed", "value": None}},
+        {"loop_cycles": {"status": "observed", "value": True}},
+        {"loop_cycles": {"status": "observed", "value": "42"}},
+        {"loop_cycles": {"status": "missing", "value": 1}},
+    ]
+    for bad in malformed_cases:
+        doc = json.loads(_simulation_result("completed"))
+        doc["observations"][0]["custom_metrics"] = bad
+        result = decode_simulation_result(canonical_json_bytes(doc))
+        with pytest.raises(SimulationRecordIntegrityError):
+            result_observations(result)
+
+
+def test_coverage_owner_refuses_malformed_result_evidence(tmp_path: Path) -> None:
+    """A result whose evidence lacks a member the owner check reads is a reference error (#1744)."""
+    from booley.flows.sim import coverage_reference_owner
+    from booley.flows.sim.coverage_reference import CoverageRecordReferenceError
+    from booley.flows.sim.record.checkpoint import _build_payload
+    from booley.flows.sim.record.projection import SIMULATION_PROJECTION_SCHEMA
+    from tests.flows.sim.simulation_record_test_support import _manifest_for
+
+    manifest = _manifest_for(("smoke",))
+    cp = _build_payload(manifest, tmp_path)
+    cp["work_items"][0]["state"] = "complete"
+    cp["work_items"][0]["attempt_count"] = 1
+    cp["work_items"][0]["result"] = {"evidence": [{"kind": "coverage_record_manifest"}]}
+    wid = cp["work_items"][0]["work_item_id"]
+    (tmp_path / "simulation.json").write_bytes(
+        canonical_json_bytes(
+            {"$schema": SIMULATION_PROJECTION_SCHEMA, "complete": False, "checkpoint": cp}
+        )
     )
-    monkeypatch.setattr(record, "authenticate_work_item", lambda *_args, **_kwargs: authenticated)
     resolved = SimpleNamespace(
         reference=SimpleNamespace(
-            document={"coverage_record": {}, "simulation_work_item_id": "item"}
+            document={
+                "simulation_record_id": manifest.document["simulation_record_id"],
+                "coverage_record": {},
+                "simulation_work_item_id": wid,
+            }
         ),
-        reference_path=tmp_path / "reference.json",
+        reference_path=tmp_path / "coverage.json",
     )
     with pytest.raises(CoverageRecordReferenceError, match="evidence is malformed"):
-        coverage_reference.authenticate_coverage_record_owner(resolved)  # type: ignore[arg-type]
+        coverage_reference_owner.authenticate_coverage_record_owner(
+            resolved,
+            require_complete=False,  # type: ignore[arg-type]
+        )
+
+
+def test_coverage_owner_refuses_malformed_coverage_reference_and_target(tmp_path: Path) -> None:
+    """Malformed checkpoint coverage_reference or target raises CoverageRecordReferenceError, not KeyError."""
+    from booley.flows.sim import coverage_reference_owner
+    from booley.flows.sim.coverage_reference import CoverageRecordReferenceError
+    from booley.flows.sim.record.checkpoint import _build_payload
+    from booley.flows.sim.record.codec import decode_simulation_record_manifest
+    from booley.flows.sim.record.planning import manifest_digest
+    from booley.flows.sim.record.projection import SIMULATION_PROJECTION_SCHEMA
+    from tests.flows.sim.simulation_record_test_support import _manifest_for
+
+    manifest = _manifest_for(("smoke",))
+    cp = _build_payload(manifest, tmp_path)
+    cp["work_items"][0]["state"] = "complete"
+    cp["work_items"][0]["attempt_count"] = 1
+    cp["work_items"][0]["result"] = {"evidence": []}
+    wid = cp["work_items"][0]["work_item_id"]
+    resolved = SimpleNamespace(
+        reference=SimpleNamespace(
+            document={
+                "simulation_record_id": manifest.document["simulation_record_id"],
+                "simulation_manifest_sha256": manifest_digest(manifest),
+                "target": {"selector": "sim", "identity": "a:b:c:1#sim"},
+                "simulation_attempt_id": "a-1",
+                "producer_invocation_id": 1,
+                "coverage_record": {
+                    "bytes": 1,
+                    "sha256": "0" * 64,
+                    "path": "a/b/c/d/e/coverage.json",
+                },
+                "simulation_work_item_id": wid,
+            }
+        ),
+        reference_path=tmp_path / "coverage.json",
+    )
+    # Malformed checkpoint.coverage_reference ({} and non-string path) -> CoverageRecordReferenceError.
+    for bad_ref in (
+        {},
+        {
+            "kind": "coverage_record_reference",
+            "owner": manifest.document["simulation_record_id"],
+            "path_base": "origin_target",
+            "path": 123,
+            "bytes": 1,
+            "sha256": "0" * 64,
+        },
+    ):
+        bad_cp = dict(cp, coverage_reference=bad_ref)
+        (tmp_path / "simulation.json").write_bytes(
+            canonical_json_bytes(
+                {"$schema": SIMULATION_PROJECTION_SCHEMA, "complete": True, "checkpoint": bad_cp}
+            )
+        )
+        with pytest.raises(CoverageRecordReferenceError):
+            coverage_reference_owner.authenticate_coverage_record_owner(resolved)  # type: ignore[arg-type]
+
+    # Malformed checkpoint.target ({}) with matching digest -> CoverageRecordReferenceError.
+    bad_target_doc = dict(manifest.document, target={})
+    bad_target_manifest = decode_simulation_record_manifest(canonical_json_bytes(bad_target_doc))
+    bad_target_cp = _build_payload(bad_target_manifest, tmp_path)
+    bad_target_cp["work_items"][0]["state"] = "complete"
+    bad_target_cp["work_items"][0]["attempt_count"] = 1
+    bad_target_cp["work_items"][0]["result"] = {"evidence": []}
+    (tmp_path / "simulation.json").write_bytes(
+        canonical_json_bytes(
+            {
+                "$schema": SIMULATION_PROJECTION_SCHEMA,
+                "complete": False,
+                "checkpoint": bad_target_cp,
+            }
+        )
+    )
+    with pytest.raises(CoverageRecordReferenceError):
+        coverage_reference_owner.authenticate_coverage_record_owner(
+            resolved,
+            require_complete=False,  # type: ignore[arg-type]
+        )

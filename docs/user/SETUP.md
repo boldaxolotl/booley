@@ -240,12 +240,7 @@ Doctor selftest cores under `.booley/cores/`, so the design core lives at
 </details>
 
 The starter follows a completed plain `booley init`. It keeps the `[agent]`
-table init wrote and doesn't ask for the provider or auth again. If an older
-Booley's init left an empty inner `.booley` git repository and a `/.booley` git
-exclusion, the starter removes them so you can commit `.booley/` normally. If
-that inner repository already has commits, `/booley-setup new` stops and changes
-nothing; choose Stealth to keep the hidden layout, or move the inner
-repository's history away first.
+table init wrote and doesn't ask for the provider or auth again.
 
 The scaffold refuses to run in a repo that already contains `.core` or RTL
 files, or any configuration beyond what plain init wrote. That's a porting
@@ -418,11 +413,11 @@ marks each one `present`, `missing`, or `uninitialized`.
 It stops at each Project it finds, so it doesn't crawl that Project's RTL and
 build trees; to import a Project nested inside another, name its path directly.
 
-`forget` releases the Project's Sandbox Image tag and cleans up its older
-unused Sandbox Images. It then lists what the Project still holds in Docker,
-with sizes: images, agent state volumes (the Sandbox's agent login and session
-history), Booley UI's state volume (its threads and browser pairings),
-containers, and networks. These stay until you add `--purge`, which
+`forget` removes the Project from Booley's list, clears its Sandbox record, and
+cleans up its older unused Sandbox Images. It then lists what the Project still
+holds in Docker, with sizes: images, agent state volumes (the Sandbox's agent
+login and session history), Booley UI's state volume (its threads and browser
+pairings), containers, and networks. These stay until you add `--purge`, which
 removes the unused ones, even for a Project already forgotten or deleted.
 To use a forgotten Project again, run `booley init` in it.
 
@@ -438,10 +433,11 @@ Directory.
 
 </details>
 
-For images left over from earlier forgets, run `booley projects prune-keepers`,
-then rerun it with the `--confirm <digest>` it prints. Images marked
-`unrecorded` are kept; remove one with `docker image rm <id>` once no other
-Project uses it.
+Images marked `unrecorded` are kept; remove one with `docker image rm <id>`
+once no other Project uses it. If you upgraded from a Booley release before
+0.6.0, list any leftover `booley-issued-*:session` tags with
+`docker images --format '{{.Repository}}:{{.Tag}}' 'booley-issued-*'` and
+remove unused ones with `docker image rm <repository>:session`.
 
 A deleted Project that Booley no longer remembers can leave a Sandbox record
 on this machine; `booley doctor` shows it as a note. `booley projects

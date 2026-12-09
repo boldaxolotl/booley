@@ -59,7 +59,7 @@ booley flow sim --target sim_soc --mode elab-only       # compile only
 | `--coverage` / `--cov` | Collect [coverage](COVERAGE.md) (Verilator only). |
 | `--no-waivers` | With `--coverage`, report coverage without applying coverage waivers. See [Coverage](COVERAGE.md). |
 | `--mode <simulate\|elab-only\|elab-only-standalone>` | Run the tests (default), or only [compile](#elaboration-checks). |
-| `--resume-from <manifest.json>` | [Resume](#resuming-an-interrupted-run) an interrupted run. |
+| `--resume-from <simulation.json>` | [Resume](#resuming-an-interrupted-run) an interrupted run. |
 | `--verbose` | Deprecated: has no effect. The next minor release removes it. |
 | `--no-kill` | Don't kill leftover simulator processes before the run. For diagnosis only. |
 
@@ -102,13 +102,11 @@ with a `--test` that already names a seed, with an elaboration check, or with
 `--resume-from`.
 
 Tests run in the order you name them; with `--coverage`, in order of Test name.
-By default they run one at a time, because they all run in the Project Root.
-With the `{attempt}` placeholder in
-[`run_cwd`](#sim-working-directory-flowssimrun_cwd), each attempt gets its own
-directory, and they run in parallel, up to one per CPU core, while their memory
-reservations fit the Memory Budget (see
-[Jobs & concurrency](CONFIG.md#jobs--concurrency-jobs)). A `--coverage` run
-always runs its Tests one at a time.
+By default each attempt runs in its own
+[Run View](#sim-working-directory-flowssimrun_cwd), so a Target's Test Runs run
+in parallel, up to one per CPU core, while their memory reservations fit the
+Memory Budget (see [Jobs & concurrency](CONFIG.md#jobs--concurrency-jobs)). A
+`--coverage` run always runs its Tests one at a time.
 
 <details markdown>
 <summary>With a cocotb testbench</summary>
@@ -243,8 +241,8 @@ How it differs from an SV Target:
 ## Reading results
 
 The run ends with a block per Target: its verdict (`PASS`, `FAIL`, `ERROR` or
-`INCONCLUSIVE`, see below), the paths to its Simulation Record manifest and the
-report,
+`INCONCLUSIVE`, see below), the paths to its Simulation Record
+(`simulation.json`) and the report,
 and for a failure the end of the simulator output. The Test Runs are listed
 when there is more to say than "everything passed at the Default Seed" (a
 failure, another seed or Variant, a Test that ran more than once, or a
@@ -256,7 +254,7 @@ Example (Verilator):
 
 ```text
 sim_soc: FAIL (Simulation Record 3f2a9c1e-…)
-  manifest: /work/.booley/flow-reports/sim/12/targets/sim_soc/record/manifest.json
+  manifest: /work/.booley/flow-reports/sim/12/targets/sim_soc/simulation.json
   report: /work/.booley/flow-reports/sim/12/report.json
   <end of the failed test's simulator output>
   Test Runs: 3 (2 passed, 1 failed)
@@ -290,7 +288,7 @@ Example (Verilator):
 
 ```text
 sim_dma: PASS (Simulation Record 7b1c44d0-…)
-  manifest: /work/.booley/flow-reports/sim/12/targets/sim_dma/record/manifest.json
+  manifest: /work/.booley/flow-reports/sim/12/targets/sim_dma/simulation.json
   report: /work/.booley/flow-reports/sim/12/report.json
   Test Runs: 1 (1 passed)
     PASS         irq@1
@@ -299,9 +297,9 @@ sim_dma: PASS (Simulation Record 7b1c44d0-…)
 
 The paths:
 
-- **`manifest`** is the run's plan, written before anything runs: the Target,
-  the Test Runs with their seeds, the builds and the source files. You need
-  it only to [resume an interrupted run](#resuming-an-interrupted-run).
+- **`manifest`** is the Target's `simulation.json` — its results and resume
+  file. Pass it to `--resume-from` to
+  [resume an interrupted run](#resuming-an-interrupted-run).
 - **`report`** is the run's own `report.json`. Booley also keeps a copy of the
   newest run's report at `flow-reports/sim.json`; the next run overwrites it.
 - **`log`** is the full simulator output of that Test Run. A Test Run that did
@@ -328,11 +326,10 @@ is the exception: it gives each Test Run its own simulator process.
 </details>
 
 Each run has its own numbered directory (`sim/12/` above; see
-[Running Flows](FLOW_REFERENCE.md#reading-results)). In it,
-`targets/<target>/simulation.json` holds the Target's results for tools: each
-Test Run with its seed, verdict and cycle count, and its `log` and `trace`
-paths (relative to that directory, `null` for a file that does not exist),
-passing Test Runs included.
+[Running Flows](FLOW_REFERENCE.md#reading-results)). For tools,
+`targets/<target>/simulation.json` records each Test Run with its seed, verdict
+and cycle count, and its `log` and `trace` paths (relative to that directory,
+`null` for a file that does not exist), passing Test Runs included.
 
 Each Test Run gets one verdict:
 
@@ -414,6 +411,33 @@ Cycle counts still appear for a
 card and in the report.
 
 </details>
+
+## Custom metrics
+
+To track another number your testbench knows, such as
+instructions per cycle or a peak queue depth, declare it in
+`.booley/metrics.toml`:
+
+```toml
+[sim_metrics.ipc]
+better = "higher"      # or "lower"
+unit = "instr/cycle"   # optional
+
+[sim_metrics.queue_depth]
+better = "lower"
+sentinel = "Peak queue depth:"  # optional: a line your testbench already prints
+```
+
+The testbench reports the value as `[SIM_METRIC] <test> <metric> <value>`,
+for example `[SIM_METRIC] coremark ipc 0.92`. With a `sentinel` it prints that
+text instead, followed by `<test> <value>` at the end of the line. The test
+name is optional in both forms, and the value is an integer or a decimal
+number.
+
+Values appear as `ipc=0.92` beside `cycles=N` on the verdict card and in the
+report. A test needs exactly one such line of its own; otherwise it has no
+value, and `booley measure` says why. To bound a custom metric, see
+[Write `metrics.toml`](METRIC-DRIVEN-DEVELOPMENT.md#write-metricstoml).
 
 ## Waveforms
 
@@ -549,22 +573,21 @@ RTL exits `1`; a tool, setup or timeout problem exits `2`.
 For a long run, such as a multi-hour regression, resuming saves re-running the
 tests that already finished. For a short run, just start it again.
 
-Every run records its plan and results in a Simulation Record, one per
-Target. The CLI prints each Simulation Record's `manifest.json` path before it
-starts,
-and the verdict card repeats it. Ask the agent to resume the run, or:
+Every run records its plan and results in a Target's `simulation.json`. The CLI
+prints each Target's `simulation.json` path before it starts, and the verdict
+card repeats it. Ask the Developer Agent to resume the run, or:
 
 ```bash
-booley flow sim --resume-from <manifest.json> --dry-run   # list the Test Runs still to run; runs nothing
-booley flow sim --resume-from <manifest.json>
+booley flow sim --resume-from <simulation.json> --dry-run   # list the Test Runs still to run; runs nothing
+booley flow sim --resume-from <simulation.json>
 ```
 
-- The manifest fixes the Target, the Test Runs with their seeds, the mode,
+- `simulation.json` fixes the Target, the Test Runs with their seeds, the mode,
   coverage and tracing, so you can't give those options again. A resumed
   `--seed random` or `@xN` run keeps the seeds it drew at the start. Timeout
   and output options may change.
 - One resume continues one Target. For a run of several Targets, resume each
-  unfinished Target's manifest.
+  unfinished Target's `simulation.json`.
 - Only Test Runs without a result run again.
 - A `--coverage` run never resumes: Booley refuses (exit `2`).
   Start a new `booley flow sim --coverage` run instead: the refusal prints the
@@ -584,14 +607,11 @@ booley flow sim --resume-from <manifest.json>
 <details markdown>
 <summary>With a cocotb testbench</summary>
 
-On a [Cocotb Target](#cocotb-targets-python-testbenches) the unit
-of work is the whole batch. Finished batches are skipped; an interrupted batch
-reruns all its tests. A Cocotb batch is every test that shares a seed and Test
-Variant, run in one simulator process. Resuming a Cocotb Target doesn't start
-it from scratch: only the interrupted batch runs again, and the batches that
-finished are kept. A run with several seeds (`@x20`) or Test Variants has
-several batches. A `--coverage` run has no batches: it gives each Test Run its
-own simulator process.
+On a [Cocotb Target](#cocotb-targets-python-testbenches) the unit of work is
+the whole batch. Finished batches are skipped; an interrupted batch reruns all
+its tests. A Cocotb batch is every test that shares a seed and Test Variant,
+run in one simulator process. A run with several seeds (`@x20`) or Test
+Variants has several batches.
 
 </details>
 
@@ -629,7 +649,7 @@ directories for you, so `mkdir -p` any you write into. Booley exports:
 | `BOOLEY_TEST_NAMES` | The Tests being prepared, space-separated. |
 | `BOOLEY_TEST_RUN_NAMES` | The Test Runs being prepared (`stress+soak@42`), space-separated. |
 | `BOOLEY_TEST_RUN_NAME`, `BOOLEY_TEST_VARIANT`, `BOOLEY_TEST_SEED` | The Test Run, its Variant and seed, when exactly one Test Run is prepared and it has them. |
-| `BOOLEY_RUN_CWD` | The directory the simulation runs in: `run_cwd`, or the Project Root. |
+| `BOOLEY_RUN_CWD` | The directory the simulation runs in: the attempt's Run View (or the relative `run_cwd` subdirectory inside it), or the configured templated or absolute `run_cwd`. |
 | `BOOLEY_PROJECT_ROOT`, `BOOLEY_DIR` | The Project Root of the checkout being simulated and that checkout's own Booley Directory (`/work/.booley` for the main checkout inside the Sandbox). |
 | `BOOLEY_SIM_EDA_TOOL` | The simulator: `verilator` or `icarus`. |
 
@@ -662,38 +682,83 @@ If a command must write into the build tree, set
 exposed as `BOOLEY_BUILD_ROOT`, which is slower. A `--coverage` run refuses this
 setting before anything builds.
 
+Because Test Runs execute in parallel, Pre-Sim Commands of the same Target take
+turns by default (`pre_sim_concurrency = "per-target"`) so parallel firings
+don't race on shared build files. Set `pre_sim_concurrency = "per-test"` when
+your commands are safe to overlap across different Tests of the same Target.
+
+To reuse Pre-Sim Command output across attempts without writing into the
+checkout, build shared outputs under `$BOOLEY_DIR/.runtime/pre-sim` (for
+example `$BOOLEY_DIR/.runtime/pre-sim/fw-cache`) and copy or link what the Test
+reads into `$BOOLEY_RUN_CWD`.
+
 For a setup step that runs per checkout rather than before every test, use
 the [worktree setup hook](CONFIG.md#worktree-setup-hooks-booleyhooks) instead.
 
 ## Sim working directory (`[flows.sim].run_cwd`)
 
-Booley runs the simulation from the Project Root. A testbench that loads
-vectors or firmware with relative paths (`data/…`, `../fw/…`) then can't find
-them. Point `run_cwd` at the directory those paths are relative to, usually the
-testbench directory:
+By default each simulation attempt runs in its own **Run View** under the
+Booley Directory. Booley links top-level Project entries except the Booley
+Directory and untracked or ignored top-level files, and gives each attempt its
+own working directory (plus private paths for `copyto` inputs and declared
+trace files), so a Target's Test Runs run in parallel while their memory
+reservations fit the Memory Budget (`--coverage` runs Tests one at a time).
+
+Files the testbench writes stay inside the attempt's Run View instead of the
+Project Root. With `run_cwd` unset, Booley keeps the last run's Run Views and
+the previous run's failed ones, and prints their paths under `run directories:`
+in the report.
+
+A testbench that loads vectors or firmware with relative paths (`data/…`,
+`../fw/…`) can point `run_cwd` at the subdirectory those paths are relative to,
+usually the testbench directory:
 
 ```toml
 [flows.sim]
 run_cwd = "tests/work"   # relative to the Project Root
 ```
 
-`run_cwd` itself must not contain a `..` component: Booley refuses it before
-running. Paths the testbench opens from there, such as `../fw/…`, are fine.
+A relative literal `run_cwd` runs each attempt in its own Run View with that
+subdirectory as its working directory. `run_cwd` itself must not contain a `..`
+component: Booley refuses it before running. Paths the testbench opens from
+there, such as `../fw/…`, work inside the Run View. The directory must already
+exist in every checkout: Booley doesn't create it, so commit a placeholder file
+such as `.gitkeep`.
 
-The directory must already exist in every checkout: Booley doesn't create it.
-Commit a placeholder file such as `.gitkeep` so it does.
+<details markdown>
+<summary>On Windows</summary>
 
-Tests that share a run directory run one at a time, so they don't overwrite
-each other's files. The default, the Project Root, is shared too, so by default
-a run's Tests run one after another. To run them in parallel (never with
-`--coverage`), add the `{attempt}` placeholder
-(`run_cwd = "runs/{attempt}"`): Booley then creates a fresh directory for each
-attempt and removes it afterwards. Of the Project's files, Booley copies only
-the Target's
-[`copyto` files](TARGETS.md#design-description-core) into it. That suits a
-testbench that writes its per-run output there; one that reads other files by
-paths relative to the Project Root or another fixed directory can't use
-`{attempt}` as is. `{target}`, `{test}` and `{record}` are also available.
+If symlinks cannot be created in the Booley Directory, Booley warns and falls
+back to running attempts one at a time in the shared directory (the Project
+Root or the literal `run_cwd`); see
+[Windows support](FEATURES.md#windows-support).
+
+</details>
+
+Other `run_cwd` forms:
+
+- **Templated (`{attempt}`, `{target}`, `{test}`, `{record}`):** e.g.
+    `run_cwd = "runs/{attempt}"`. Booley creates the expanded directory, copies
+    only the Target's [`copyto` files](TARGETS.md#design-description-core) into
+    it, and removes it afterwards. Templates with `{attempt}` or `{test}`
+    isolate attempts; templates without either (such as `runs/{target}`) share
+    a directory and run Tests one at a time.
+- **Absolute path:** shared across attempts, so Tests run one at a time.
+
+Because each attempt runs in a Run View under the Booley Directory, a testbench
+must not rely on:
+
+- Relative paths with `../` that escape above the Run View.
+- Top-level files created in the Project Root by something else during the run,
+    or untracked top-level files (untracked top-level files are not linked into
+    the Run View).
+- Writing through a linked top-level directory: those writes reach the
+    checkout, and in a run of several Test Runs Booley warns naming the Test
+    Runs that were running.
+
+If your workflow opens `./dump.vcd` or top-level logs in the Project Root by
+habit, open the attempt path printed under `run directories:` in the report
+instead (or pass `--trace` for waveforms).
 
 ## Build reuse
 
@@ -750,9 +815,10 @@ shown are the defaults. Coverage settings are on the
 # pass_sentinels = ["[SIM_RESULT] PASSED"]    # see Pass/fail sentinels
 # fail_sentinels = ["[SIM_RESULT] FAILED"]
 # cycle_sentinels = ["[SIM_CYCLES]"]
-# run_cwd = "."                      # see Sim working directory
+# run_cwd = ""                       # unset: each attempt runs in its own Run View
 # pre_run_commands = []              # see Pre-Sim Commands
 # pre_sim_build_access = "immutable" # or a private build per test
+# pre_sim_concurrency = "per-target" # or "per-test" to overlap Pre-Sim Commands across Tests
 # trace_args = ["+trace", "+tracefile={file}"]   # Verilator; see Waveforms
 # trace_files = []                   # see Waveforms
 # max_rundir_bytes = 5368709120      # stop a run that writes more than 5 GiB; 0 = off

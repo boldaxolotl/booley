@@ -19,9 +19,9 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+from booley.core.booley_dir import BooleyPaths
 from booley.core.timefmt import compact_utc_now, utc_now_rfc3339
 from booley.flows.progress_lifecycle import repair_progress_after_reap
-from booley.flows.sim.staged_input_ledger import sweep_cancelled_run_inputs
 from booley.mcp.call_context import CallContext
 from booley.mcp.endpoint_process import (
     cancel_adopted_process_group,
@@ -167,10 +167,8 @@ class JobLifecycle:
         # A deleted server cwd leaves nothing to record and must not stop the call.
         with contextlib.suppress(FileNotFoundError):
             rec.work_dir = str(context.work_dir)
-        from booley.core.booley_dir import resolve_common_booley_dir
-
         try:
-            project = resolve_common_booley_dir()
+            project = BooleyPaths.from_ambient().common_dir
             register_job(project, rec.run_id, rec.endpoint)
         except (OSError, ValueError, RuntimeError) as exc:
             logger.warning("Job handle Project unavailable for %s: %s", rec.run_id, exc)
@@ -193,7 +191,7 @@ class JobLifecycle:
             return None
         try:
             return job_slots.SlotStore(root).state_for_pid(rec.pid)
-        except OSError:
+        except (OSError, ValueError):
             return None
 
     def _child_is_queued(self, rec: jobrec.JobRecord) -> bool:
@@ -213,8 +211,6 @@ class JobLifecycle:
         """Terminalize the Job's checkpoint after reaping."""
         located = self._repository.locate(rec.run_id)
         repair_progress_after_reap(self._repository.report_dirs(located), rec.endpoint, rec.run_id)
-        if (booley_dir := self._repository.report_booley_dir()) is not None:
-            sweep_cancelled_run_inputs(booley_dir)
 
     def _record_terminal(self, rec: jobrec.JobRecord, exit_code: int, *, timed_out: bool) -> None:
         self._repair_progress(rec)
@@ -359,7 +355,7 @@ class JobLifecycle:
         state = self._child_slot_state(rec)  # read before the withdrawal removes it
         try:
             withdrawn = job_slots.SlotStore(root).cancel_waiter(rec.pid)
-        except OSError:
+        except (OSError, ValueError):
             return False
         if withdrawn and state is not None and state.reason is not None:
             self._requeue_reasons[rec.run_id] = state.reason
@@ -527,9 +523,13 @@ class JobLifecycle:
         self, run_id: str, wait_seconds: float = 0.0, *, disk_tick: float | None = None
     ) -> JobPoll:
         """Wait for one Job and return its poll state without resolving terminal output."""
-        return await _poll_status(
+        state = await _poll_status(
             run_id, wait_seconds, self.wait, self._repository, self._is_alive, disk_tick=disk_tick
         )
+        if state.record is None and run_id in self._submitted:
+            record = self._submitted[run_id]
+            return replace(state, phase=self._repository.phase_for_record(record), record=record)
+        return state
 
     async def poll(
         self, run_id: str, wait_seconds: float = 0.0, *, disk_tick: float | None = None

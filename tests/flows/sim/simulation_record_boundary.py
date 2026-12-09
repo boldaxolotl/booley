@@ -4,7 +4,7 @@ Stdlib + booley only (no pytest import), like ``prepared_group``, so every test
 module can share it without importing another test module.
 
 Production reaches ordinary simulation through ``SimulateFlow.execute``: the
-endpoint prepares the record, ``OrdinaryHdlSerialExecutor`` plans and runs one
+endpoint prepares the record, ``SimulationRecordExecutor`` plans and runs one
 work item per test and the acceptance coordinator records Criteria. Only the
 edges that need a real toolchain are faked here: the build preparation, the
 leased build session's input capture and image authorization, and
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,11 +44,12 @@ from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.result import count_sva_errors
 from booley.flows.sim.trace_recipe import TraceMode
-from booley.fusesoc.fusesoc_registry import ResolvedTarget
+from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
 from booley.runtime.endpoint_execution import ExecutionResult
 from booley.targets.catalog import TargetCatalog
 from tests.flows.sim.launched_work import launched_work
 from tests.flows.sim.leased_session import canned_build_session
+from tests.subprocess_budget import run_bounded_child
 from tests.target_test_support import write_sim_preview_project
 
 # Canned simulator processes shared by the record-path tests.
@@ -118,6 +120,7 @@ def run_simulation_record_sim(
     report_dir: Path | None = _DEFAULT_REPORT_DIR,
     project_data: Path | None = None,
     flow: SimulateFlow | None = None,
+    git: bool = True,
     **request: Any,
 ) -> SimulationRecordSimRun:
     """Run ``SimulateFlow.execute`` for *targets* with only the process edge faked.
@@ -131,9 +134,10 @@ def run_simulation_record_sim(
     ``report_dir=None`` keeps the endpoint default report root; *project_data*
     places ``.booley`` outside *tmp_path*; *flow* reuses one Flow object across requests.
     """
-    from booley.core.booley_dir import reset_cache
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    if git and not (tmp_path / ".git").exists():
+        run_bounded_child(["git", "-C", str(tmp_path), "init", "-q"], check=True)
     data = write_sim_preview_project(tmp_path, targets)
     for relative, text in (files or {}).items():
         path = tmp_path / relative
@@ -152,7 +156,6 @@ def run_simulation_record_sim(
             text = text.replace(f"[{name}]\n", f"[{name}]\nskip = {json.dumps(names)}\n")
         registry.write_text(text, encoding="utf-8")
     monkeypatch.setenv("BOOLEY_DIR", str(data))
-    reset_cache()
     launches: list[Launch] = []
     configured: list[None] = []
     flow = flow or SimulateFlow()
@@ -164,6 +167,23 @@ def run_simulation_record_sim(
         _install_fakes(scoped, process, build, launches, configured)
         result = flow.execute(SimRequest(work_dir=tmp_path, report_dir=report_dir, **request))
     return SimulationRecordSimRun(result, flow, launches, len(configured))
+
+
+def _stage_copyto_files(
+    handle: Any, inspection: Any, build_root: Path
+) -> tuple[ResolvedFile, ...]:
+    """Copy declared ``copyto:`` user files into *build_root* like FuseSoC does."""
+    resolved_files: list[ResolvedFile] = []
+    for item in inspection.inputs:
+        copyto = item.attributes.get("copyto")
+        if item.file_type.lower() == "user" and isinstance(copyto, str) and copyto:
+            src = handle.project_root / item.path
+            dst = build_root / copyto
+            if src.is_file():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+            resolved_files.append(ResolvedFile(name=copyto, file_type=item.file_type))
+    return tuple(resolved_files)
 
 
 def _install_fakes(
@@ -188,7 +208,7 @@ def _install_fakes(
             vlnv=handle.vlnv,
             toplevel=inspection.toplevel,
             eda_tool=inspection.eda_tool or "verilator",
-            files=(),
+            files=_stage_copyto_files(handle, inspection, build_root),
             parameters={},
             build_root=build_root,
             edam_path=build_root / "test.eda.yml",

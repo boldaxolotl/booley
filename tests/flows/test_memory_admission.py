@@ -10,13 +10,14 @@ from typing import Any
 
 import pytest
 
+from booley.core.timefmt import utc_now_rfc3339
 from booley.flows import memory_admission as admission
 from booley.flows.base import TargetSelectionInvocation
 from booley.flows.job_estimates import JobRequest
 from booley.flows.prepared_invocation import OrdinaryRunInvocation
 from booley.flows.sim.flow import PreparedSimulationEndpoint, SimulateFlow
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.runtime import job_slots
+from booley.runtime import job_slots, resource_history
 from booley.runtime.job_slots import HOLDING, QUEUED, TokenState
 from booley.runtime.resource_history import SCHEMA, history_path
 from booley.targets.catalog import TargetCatalog
@@ -232,14 +233,39 @@ def test_measure_reads_the_history_and_the_pinned_budget(
     assert (plan.claim.reservation_mb, plan.claim.budget_mb) == (500.0, 1200.0)
 
 
+@pytest.mark.parametrize(
+    ("case", "expected_error"),
+    [
+        pytest.param("foreign-legacy-json", ValueError, id="foreign-legacy-json"),
+        pytest.param("corrupt-sqlite", ValueError, id="corrupt-sqlite"),
+        pytest.param("unreadable-sqlite", OSError, id="unreadable-sqlite"),
+    ],
+)
 def test_unreadable_history_reads_as_empty_and_the_job_runs_alone(
-    tmp_path: Path, pin_memory_budget: Callable[[int], None]
+    tmp_path: Path,
+    pin_memory_budget: Callable[[int], None],
+    caplog: pytest.LogCaptureFixture,
+    case: str,
+    expected_error: type[Exception],
 ) -> None:
     pin_memory_budget(1200)
     booley_dir = _booley_dir(tmp_path)
-    _write_history(booley_dir, {"$schema": "foreign", "records": []})
+    db_path = booley_dir / "runtime" / "jobs" / "slots" / "admission.db"
+    if case == "foreign-legacy-json":
+        _write_history(booley_dir, {"$schema": "foreign", "records": []})
+    else:
+        # Seed a valid legacy JSON too: SQLite errors must not silently fall back to it.
+        _write_history(booley_dir, {"$schema": SCHEMA, "records": _history(("a", 400))})
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        if case == "corrupt-sqlite":
+            db_path.write_bytes(b"not sqlite")
+        else:
+            db_path.mkdir()
 
+    with pytest.raises(expected_error):
+        resource_history.load_records(booley_dir)
     assert _measure(booley_dir, _synth("a")).claim.run_alone
+    assert "Resource History unreadable; sizing Jobs as unknown" in caplog.text
     # No Booley Directory has no history at all.
     assert _measure(None, _synth("a")).claim.run_alone
 
@@ -619,24 +645,42 @@ def test_an_unsized_item_is_planned_again_only_when_the_history_file_changed(
     booley_dir = _booley_dir(tmp_path)
     request = JobRequest("synth", "a")
     sizing = admission.MemorySizing(booley_dir)
-    path = booley_dir / "runtime" / "resources" / "history.json"
+    db_path = booley_dir / "runtime" / "jobs" / "slots" / "admission.db"
 
-    def write(peak: float) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        document = {"$schema": SCHEMA, "records": _history(("a", peak))}
-        path.write_text(json.dumps(document), encoding="utf-8")
+    def append(target: str, peak: float) -> None:
+        resource_history.append_records(
+            booley_dir, [{**_record(target, "synth", peak), "finished_at": utc_now_rfc3339()}]
+        )
+
+    append("other", 100)
+    assert db_path.is_file()
 
     item = sizing.plan_work_item(request, build=True)
     requeued = item.alone()
     assert item.claim.run_alone and "No memory measurement yet" in sizing.warnings[0]
 
-    # The same (missing) file: nothing is read again.
+    # The same committed revision: nothing is read again.
     assert item.replan(item.claim) is item.claim
-    write(400)
-    assert item.replan(item.claim).reservation_mb == 500.0
-    assert sizing.warnings == []
+
+    from booley.runtime import admission_db
+
+    # Pin a read snapshot so SQLite keeps the WAL uncheckpointed while the commit lands.
+    wal_path = Path(f"{db_path}-wal")
+    with admission_db.open_read(db_path) as conn:
+        assert admission_db.read_store_meta(conn, db_path) is not None
+        before_stat = db_path.stat()
+        before_wal = wal_path.stat().st_size if wal_path.exists() else 0
+        append("a", 400)
+        after_stat = db_path.stat()
+        assert (after_stat.st_mtime_ns, after_stat.st_size) == (
+            before_stat.st_mtime_ns,
+            before_stat.st_size,
+        )
+        assert wal_path.stat().st_size > before_wal
+        assert item.replan(item.claim).reservation_mb == 500.0
+        assert sizing.warnings == []
     # A sized claim is final, and a requeued one never leaves the whole budget.
-    write(800)
+    append("a", 800)
     assert item.replan(item.claim).reservation_mb == 500.0
     assert requeued.replan(requeued.claim).run_alone
 
@@ -648,10 +692,9 @@ def test_an_unsized_item_over_the_budget_warns_once_the_history_says_so(
     booley_dir = _booley_dir(tmp_path)
     sizing = admission.MemorySizing(booley_dir)
     item = sizing.plan_work_item(JobRequest("synth", "a"), build=True)
-    path = history_path(booley_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    document = {"$schema": SCHEMA, "records": _history(("a", 2000))}
-    path.write_text(json.dumps(document), encoding="utf-8")
+    resource_history.append_records(
+        booley_dir, [{**_record("a", "synth", 2000), "finished_at": utc_now_rfc3339()}]
+    )
 
     assert item.replan(item.claim).run_alone
     assert len(sizing.warnings) == 1

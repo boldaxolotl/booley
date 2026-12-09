@@ -20,6 +20,7 @@ from booley.flows.sim.coverage_policy import CoverageCriterion, CoverageThreshol
 from booley.flows.sim.coverage_record import NO_DECLARED_INPUTS_FINGERPRINT, DurableTargetIdentity
 from booley.flows.sim.coverage_record_store import load_coverage_record
 from booley.flows.sim.coverage_source_gaps import GAP_CODE
+from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
 from booley.flows.sim.coverage_transaction import CoverageTargetOutcome, run_coverage_target
 from booley.flows.sim.coverage_waivers import CoverageWaiverConfig, load_approved_waiver_set
 from booley.flows.sim.execution.contract import PreSimEvidence, SimulationOptions
@@ -462,8 +463,9 @@ source_lines_sha256 = "{digest}"
     assert loaded.coverage_record.points[0].disposition["kind"] == "waived"
     rollup = loaded.coverage_record.rollups[0]
     assert (rollup.eligible_points, rollup.waived_points, rollup.percent) == (0, 1, None)
-    session = CoverageEvidenceSession(loaded.coverage_record, None)
-    matched = session.query({"view": "points", "disposition": "waived"})["matched_points"]
+    with open_coverage_sqlite_query(second.coverage_record_path) as query:
+        session = CoverageEvidenceSession(query, None)
+        matched = session.query({"view": "points", "disposition": "waived"})["matched_points"]
     assert matched == 1
 
     _plan, third = _run_with_waivers(
@@ -648,7 +650,7 @@ def test_target_transaction_never_resumes_existing_native_state(tmp_path):
 
 def persistence_fault(boundary):
     original_replace, original_link = Path.replace, os.link
-    filenames = {"point_store": "coverage-points.jsonl.gz", "coverage_record": "coverage.json"}
+    filenames = {"point_store": "coverage.sqlite", "coverage_record": "coverage.json"}
 
     def replace_file(source, destination):
         if Path(destination).name == filenames.get(boundary):
@@ -711,8 +713,9 @@ def test_direct_publication_preserves_source_gaps(tmp_path):
     outcome = run_target(plan, NativeExecution())
     loaded = load_coverage_record(outcome.coverage_record_path)
     assert gaps.source_gap_paths(loaded.coverage_record) == ("rtl/unused.sv",)
-    session = CoverageEvidenceSession(loaded.coverage_record, None)
-    assert session.query({"view": "zero_point_sources"})["paths"] == ["rtl/unused.sv"]
+    with open_coverage_sqlite_query(outcome.coverage_record_path) as query:
+        session = CoverageEvidenceSession(query, None)
+        assert session.query({"view": "zero_point_sources"})["paths"] == ["rtl/unused.sv"]
     # The finding is advisory: exit code, Criterion and verdict match a project without the gap.
     clean = gap_plan(tmp_path / "clean", {}, criterion=True)
     baseline = run_target(clean, NativeExecution())

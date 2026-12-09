@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from booley.runtime.agent_execution import configure_agent_call
+from booley.runtime.agents import UsageLimitError, configure_agent_call
 from booley.runtime.owned_scratch import owned_tempdir
 
 if TYPE_CHECKING:
@@ -149,11 +149,10 @@ def _measure_in(
     """Run the probe agent call in the *work* directory (see :func:`measure_developer_rss`)."""
     import asyncio
 
-    from booley.runtime import agent as agent_mod
-    from booley.runtime import agent_config as config_mod
+    from booley.runtime.agents import call_agent, get_backend_config, load_backend_config
 
     try:
-        config_mod.load_backend_config(project_root)
+        load_backend_config(project_root)
         if getrusage is None:
             if resource is None:
                 raise ProbeError(
@@ -161,7 +160,7 @@ def _measure_in(
                     "unavailable on this platform; using the fallback estimate"
                 )
             getrusage = resource.getrusage
-        settings = config_mod.get_backend_config().settings
+        settings = get_backend_config().settings
         params = _probe_params(
             settings, settings.internal_model(), work, timeout_s, "doctor-developer-probe"
         )
@@ -169,7 +168,7 @@ def _measure_in(
     except Exception as exc:  # fail-soft by contract: environment issues become a doctor SKIP
         raise ProbeError(f"probe agent failed: {exc}") from exc
     try:
-        result = asyncio.run(agent_mod.call_agent(configure_agent_call(params)))
+        result = asyncio.run(call_agent(configure_agent_call(params)))
     except Exception as exc:
         # The agent call itself died — auth failure, dead backend. This is not
         # a probe limitation: other agent calls would fail for the
@@ -177,8 +176,6 @@ def _measure_in(
         # while doctor stayed green because this path degraded to SKIP).
         # A hit usage cap is the one agent-side error that is NOT a project
         # defect — it stays a SKIP.
-        from booley.runtime.agent_errors import UsageLimitError
-
         raise ProbeError(
             f"probe agent failed: {exc}",
             agent_failure=not isinstance(exc, UsageLimitError),
@@ -211,7 +208,7 @@ def probe_model_access(
     """Ask the provider for one trivial turn on *model*; return the spend.
 
     A refusal surfaces as :class:`ProbeError` whose ``__cause__`` is the
-    provider's :class:`~booley.runtime.agent_errors.ModelUnavailableError`.
+    provider's :class:`~booley.runtime.agents.ModelUnavailableError`.
     A timeout is an error too, so it never reads as acceptance.
     """
     try:
@@ -227,19 +224,17 @@ def _probe_model_in(
     """Run the model probe call in *work* (see :func:`probe_model_access`)."""
     import asyncio
 
-    from booley.runtime import agent as agent_mod
-    from booley.runtime import agent_config as config_mod
-    from booley.runtime.agent_errors import UsageLimitError
+    from booley.runtime.agents import call_agent, get_backend_config, load_backend_config
 
     try:
-        config_mod.load_backend_config(project_root, booley_dir=booley_dir)
+        load_backend_config(project_root, booley_dir=booley_dir)
         params = _probe_params(
-            config_mod.get_backend_config().settings, model, work, timeout_s, "doctor-model-probe"
+            get_backend_config().settings, model, work, timeout_s, "doctor-model-probe"
         )
     except Exception as exc:  # fail-soft by contract: environment issues become a doctor SKIP
         raise ProbeError(f"model probe failed: {exc}") from exc
     try:
-        result = asyncio.run(agent_mod.call_agent(configure_agent_call(params)))
+        result = asyncio.run(call_agent(configure_agent_call(params)))
     except Exception as exc:
         raise ProbeError(
             f"model probe failed: {exc}",

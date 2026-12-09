@@ -60,14 +60,6 @@ _SOURCE_TIED = BooleyDirClass.SOURCE_TIED
 # them are not the Main Booley Directory's own.
 LINKED_WORKTREE_DIRECTORIES: tuple[str, ...] = ("worktrees/", "t3-worktrees/")
 
-# Shared names of some of the retired leftovers in :data:`RETIRED_LEFTOVER_PATHS`.
-RETIRED_BASELINE_WORKTREE_DIR = ".baseline-wt-*"
-RETIRED_GOALS_DIR = "goals"
-RETIRED_GOALSETS_DIR = "goalsets"
-RETIRED_TICKETS_DIR = "tickets"
-RETIRED_TICKET_HISTORY_DIR = f"{RETIRED_TICKETS_DIR}/history"
-RETIRED_MUTATION_SCRATCH_DIR = "mutation_tester"  # A child of ``.runtime/``.
-
 # Every Checkout row says whether it is versioned with the RTL (copied into a
 # Snapshot) or tied to one checkout's sources (never copied). ADR 0082 appendix rows first, then paths other Booley modules write (see the
 # runtime/, mcp/, doctor and setup writers).
@@ -102,8 +94,8 @@ LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         ".gitignore": _VERSIONED,
         ".gitattributes": _VERSIONED,
         "reviews.toml": _VERSIONED,  # Declared Reviews
-        # Generated (gitignored) Git hook bundle; hook adapters prefer the
-        # checkout's own copy, so a Snapshot keeps it.
+        # Git hook bundle (gitignored) that older versions left behind; a kept hook
+        # prefers the checkout's own copy, so a Snapshot keeps it.
         ".managed/": _VERSIONED,
         # Checkout, written by other Booley modules: tied to one checkout's sources.
         # A Paired Checkout's own ``.git`` pointer file is per checkout; the main
@@ -111,6 +103,9 @@ LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         ".git/": _SOURCE_TIED,
         ".runtime/syn/": _SOURCE_TIED,
         ".runtime/simulation-run-locks/": _SOURCE_TIED,
+        ".runtime/sim-runs/": _SOURCE_TIED,
+        ".runtime/pre-sim/": _SOURCE_TIED,
+        ".runtime/commit-export": _SOURCE_TIED,
         ".runtime/flow-console/": _SOURCE_TIED,
         ".runtime/mutation/": _SOURCE_TIED,
         ".runtime/flow-reports/": _SOURCE_TIED,
@@ -118,8 +113,6 @@ LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         ".runtime/prompts/": _SOURCE_TIED,
         # bwave's session store: its sessions name this checkout's traces (#3483).
         ".runtime/bwave/": _SOURCE_TIED,
-        # Records of runtime inputs staged into one checkout's run directories.
-        ".runtime/staged-runtime-inputs/": _SOURCE_TIED,
         # Sandbox server logs, written in whichever Booley Directory the Sandbox start
         # resolves: kept per checkout and never copied.
         ".runtime/dashboard.log": _SOURCE_TIED,
@@ -136,8 +129,6 @@ LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         "measurements/": _COMMON,
         **dict.fromkeys(LINKED_WORKTREE_DIRECTORIES, _COMMON),
         ".directory-relocation.json": _COMMON,
-        "findings.jsonl": _COMMON,
-        "BOOLEY-FEEDBACK.md": _COMMON,
         "setup-evidence/": _COMMON,
         "reviewer-evidence/": _COMMON,
         "reviewer-state/": _COMMON,
@@ -149,16 +140,12 @@ LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         "runtime/doctor/": _COMMON,
         "runtime/developer_probe.json": _COMMON,
         "runtime/synth_probe.json": _COMMON,
-        ".runtime/sandbox-mounts.json": _COMMON,
         "runtime/resources/": _COMMON,
         ".runtime/executions/": _COMMON,
         ".runtime/jobs/": _COMMON,
-        ".runtime/findings.lock": _COMMON,
         ".runtime/sessions/": _COMMON,
         ".runtime/transcripts/": _COMMON,
-        "findings.jsonl.tmp": _COMMON,
         "SETUP-REPORT.md": _COMMON,
-        "FEEDBACK-REPORT.md": _COMMON,
         "SETUP-PLAN.md": _COMMON,
         "PARITY-REPORT.md": _COMMON,
         "parity/": _COMMON,
@@ -168,29 +155,8 @@ LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
     }
 )
 
-# Retired leftovers: paths an earlier version wrote. They are not current Booley
-# Directory parts, but an upgraded Project may still hold them, so each keeps its
-# old class and Snapshot and Doctor treat the leftovers as before. A mutation run
-# removes the retired Specialist's scratch tree.
-RETIRED_LEFTOVER_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
-    {
-        f"{RETIRED_BASELINE_WORKTREE_DIR}/": _COMMON,
-        "criteria.toml": _VERSIONED,
-        f"{RETIRED_GOALS_DIR}/": _COMMON,
-        f"{RETIRED_GOALS_DIR}/history/": _VERSIONED,
-        f"{RETIRED_GOALSETS_DIR}/": _COMMON,
-        f"{RETIRED_TICKETS_DIR}/": _COMMON,
-        f"{RETIRED_TICKET_HISTORY_DIR}/": _VERSIONED,
-        f".runtime/{RETIRED_MUTATION_SCRATCH_DIR}/": _SOURCE_TIED,
-        "tmp/fusesoc-isolated-cores/": _SOURCE_TIED,
-        "tmp/core-projection-publication/": _SOURCE_TIED,
-    }
-)
-
-# The rows every lookup reads: current parts and retired leftovers.
-BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
-    {**LIVE_BOOLEY_DIR_PATHS, **RETIRED_LEFTOVER_PATHS}
-)
+# The rows every lookup reads.
+BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = LIVE_BOOLEY_DIR_PATHS
 
 
 def _covering_depth(pattern: str, parts: tuple[str, ...]) -> int | None:
@@ -205,14 +171,9 @@ def _covering_depth(pattern: str, parts: tuple[str, ...]) -> int | None:
 
 
 def in_linked_worktree(relative: str | PurePath) -> bool:
-    """Return whether *relative* (to the Booley Directory) is in a linked worktree subtree.
-
-    Includes retired ``.baseline-wt-*`` leftovers from older releases so callers
-    keep skipping their copies too.
-    """
+    """Return whether *relative* (to the Booley Directory) is in a linked worktree subtree."""
     parts = PurePath(relative).parts
-    patterns = (*LINKED_WORKTREE_DIRECTORIES, f"{RETIRED_BASELINE_WORKTREE_DIR}/")
-    return any(_covering_depth(row, parts) is not None for row in patterns)
+    return any(_covering_depth(row, parts) is not None for row in LINKED_WORKTREE_DIRECTORIES)
 
 
 def booley_dir_part(relative: str | PurePath) -> BooleyDirPart:

@@ -13,7 +13,6 @@ is the shared valid Coverage Record document with literal overrides.
 
 from __future__ import annotations
 
-import gzip
 import hashlib
 from fractions import Fraction
 from pathlib import Path
@@ -132,35 +131,25 @@ def _publish(tmp_path: Path):
     return publish_coverage_record(tmp_path / "record", coverage_record)
 
 
-def test_point_store_lines_golden(tmp_path: Path) -> None:
-    paths = _publish(tmp_path)
-
-    lines = gzip.decompress(paths.points.read_bytes())
-
-    assert "zähler".encode() in lines
-    assert lines.endswith(b"\n")
-    assert _sha256_hex(lines) == "00b20bb72d9afbbe2895a1c27e6afd66f4996c0674b228916b12249f736376e9"
-
-
 def test_manifest_golden(tmp_path: Path) -> None:
     paths = _publish(tmp_path)
     raw = paths.coverage_record.read_bytes()
-    compressed = paths.points.read_bytes()
+    sqlite_bytes = paths.points.read_bytes()
 
-    # zlib builds differ in compressed bytes, so only these two values are normalized.
-    normalized = raw.replace(_sha256_hex(compressed).encode(), b"<gz-sha256>")
+    # SQLite page bytes can vary across SQLite builds, so normalize digest and byte count.
+    normalized = raw.replace(_sha256_hex(sqlite_bytes).encode(), b"<sqlite-sha256>")
     assert normalized != raw
-    length_text = f'"bytes": {len(compressed)},\n    "encoding": "jsonl+gzip"'.encode()
+    length_text = f'"bytes": {len(sqlite_bytes)},\n    "encoding": "sqlite3"'.encode()
     assert normalized.count(length_text) == 1
     normalized = normalized.replace(
-        length_text, b'"bytes": <gz-length>,\n    "encoding": "jsonl+gzip"'
+        length_text, b'"bytes": <sqlite-length>,\n    "encoding": "sqlite3"'
     )
 
     assert b"\\u00e4" in raw
     assert "ä".encode() not in raw
     assert (
         _sha256_hex(normalized)
-        == "9472651ded3ee395d84ff35c65558e8fdb7ab2e6050cbb846b70b03ffddbf340"
+        == "735fd127694353254b51447613800bd4d50ad68d0040ba665281694890cc6478"
     )
     loaded = load_coverage_record(paths.coverage_record)
     assert loaded.summary.manifest_sha256 == f"sha256:{_sha256_hex(raw)}"

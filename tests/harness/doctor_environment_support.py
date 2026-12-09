@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from dataclasses import replace
@@ -17,14 +18,15 @@ import pytest
 
 from booley import __version__
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
-from booley.core.booley_dir import reset_cache
 from booley.core.resources import package_data_dir
 from booley.harness import doctor, host_diagnostics
 from booley.harness import image_lifecycle as harness_lifecycle
-from booley.runtime import devcontainer as dc
-from booley.runtime import image_lifecycle as lifecycle
-from booley.runtime import incontainer_setup, runtime_context, session_issuance
+from booley.runtime import runtime_context, sandbox_spec
+from booley.runtime.images import image_identity, image_inspection
+from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import incontainer_setup, session_issuance, session_runtime
 from tests.diagnostic_helpers import _issued_runtime_state
 from tests.docker_cli_guard import (
     route_bounded_captures_through_subprocess_run,
@@ -59,9 +61,11 @@ def patch_doctor_environment(
     mcp_tools: list[str] | None = None,
     mcp_payload: dict | None = None,
     runtime_booley_version: str = __version__,
+    image_exists: bool = True,
+    bakes_mismatch_detail: str | None = None,
+    rebuilt_memory: str = "",
 ) -> list[list[str]]:
     """Answer a whole Doctor run's host and Sandbox as healthy; return every command it ran."""
-    reset_cache()
     route_bounded_captures_through_subprocess_run(monkeypatch)
     # Modules that import this helper lack test_doctor's autouse routing; without
     # it Doctor's container checks start real `docker run`s that can each wait 30 s.
@@ -73,38 +77,44 @@ def patch_doctor_environment(
     # Doctor tests exercise the host-side orchestration path deterministically,
     # whatever machine the suite itself runs on.
     _patch_host_environment(monkeypatch, root)
-    monkeypatch.setattr(doctor.idk, "image_exists", lambda *_a, **_kw: True)
+    monkeypatch.setattr(doctor.idk, "image_exists", lambda *_a, **_kw: image_exists)
     monkeypatch.setattr(doctor.idk, "image_id", lambda image: image)
     # A whole run cannot supply a host Sandbox Image graph; the provenance tests override the CHECK.
     answer_image_check(monkeypatch, lifecycle.Status.CURRENT)
-    # The rebuild of the spec `booley init` would write has its own tests; here the
-    # seeded fixture spec stands in for it.
+    # The rebuild of the spec `booley init` would issue has its own tests; here the
+    # seeded issued spec stands in for it, with *rebuilt_memory* to make it drift.
+    from booley.harness import host_doctor
+
+    def rebuild(project_root: Path) -> sandbox_spec.SandboxSpec:
+        issued_spec = session_issuance.load_issued_record(project_root).spec
+        spec = sandbox_spec.comparable(issued_spec)
+        return replace(spec, memory=rebuilt_memory) if rebuilt_memory else spec
+
     monkeypatch.setattr(
-        doctor,
-        # Private: the real call builds an image spec through `init_cmd`; a full run cannot supply a host image.
-        "_expected_sandbox_spec",
-        lambda project_root: (
-            lambda _image: json.loads(
-                dc.devcontainer_path(project_root).read_text(encoding="utf-8")
-            )
-        ),
+        host_doctor,
+        "expected_sandbox_spec",
+        lambda project_root: lambda _image: rebuild(project_root),
     )
 
     # Orchestration tests substitute the public issuance interface. Runtime
     # owner tests separately exercise real authority and live-state policy.
     issuance, _spec, _labels, _state = _issued_runtime_state(root)
     issuance = replace(issuance, image=dc.SANDBOX_IMAGE)
-    monkeypatch.setattr(session_issuance, "validate", lambda *_args: issuance)
+    issued = session_issuance.IssuedSandboxSpec(
+        sandbox_spec.SandboxSpec(image=issuance.image), issuance
+    )
+    monkeypatch.setattr(session_issuance, "validate_issued", lambda _root: issued)
     monkeypatch.setattr(session_issuance, "requested_license", lambda _root: None)
     monkeypatch.setattr(
-        doctor.session_runtime, "up_without_recovery", lambda _root: "booley-session-test"
+        session_runtime, "up_without_recovery", lambda _root: "booley-session-test"
+    )
+    comparison = (
+        image_identity.Comparison(image_identity.Status.MATCH)
+        if bakes_mismatch_detail is None
+        else image_identity.Comparison(image_identity.Status.MISMATCH, bakes_mismatch_detail)
     )
     monkeypatch.setattr(
-        doctor.idk,
-        "compare_issued_build",
-        lambda *_args, **_kwargs: doctor.image_identity.Comparison(
-            doctor.image_identity.Status.MATCH
-        ),
+        image_inspection, "compare_issued_build", lambda *_args, **_kwargs: comparison
     )
     payload = mcp_payload or {
         "tools": mcp_tools or _MCP_TOOLS,
@@ -160,7 +170,7 @@ def _other_command(cmd, payload: dict, runtime_booley_version: str):  # noqa: PL
     if cmd[-3:] == BROWSER_RECORDS:
         return subprocess.CompletedProcess(cmd, 0, stdout="1.2.3.4\n1.2.3.4\n", stderr="")
     if cmd[1:3] == ["image", "ls"]:
-        # No issued Sandbox Image keepers; the strict listing rejects stray output.
+        # Strict image listings reject stray output.
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
     if cmd[1:3] == ["image", "inspect"] and "{{json .Config.Env}}" in cmd:
         # Healthy default: the sandbox image bakes the ADR 0028 runtime marker.
@@ -189,16 +199,20 @@ def answer_image_check(
     raises: Exception | None = None,
     diagnostics: tuple[str, ...] = (),
     selected_id: str = dc.SANDBOX_IMAGE,
-) -> None:
+) -> list[lifecycle.Intent]:
     """Stand in for the lifecycle CHECK `booley init --check-only` runs."""
+    intents: list[lifecycle.Intent] = []
 
-    def reconcile(_scope, _intent):
+    def reconcile(_scope, intent):
+        intents.append(intent)
         if raises:
             raise raises
+        assert status is not None
         found = tuple(lifecycle.Diagnostic("stale", m) for m in diagnostics)
         return lifecycle.LifecycleResult(dc.SANDBOX_IMAGE, selected_id, status, diagnostics=found)
 
     monkeypatch.setattr(harness_lifecycle, "reconcile_planned", reconcile)
+    return intents
 
 
 def _patch_host_environment(monkeypatch, root: Path) -> None:
@@ -210,7 +224,7 @@ def _patch_host_environment(monkeypatch, root: Path) -> None:
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-fixture")
     monkeypatch.setattr(Path, "home", lambda: _write_skills_home(root))
     runtime = "doc" + "ker"
-    monkeypatch.setattr(doctor.shutil, "which", lambda name: runtime if name == runtime else None)
+    monkeypatch.setattr(shutil, "which", lambda name: runtime if name == runtime else None)
     report = DiagnosticReport((DiagnosticFinding(Severity.PASS, "Host Bootstrap docker: ok"),))
     monkeypatch.setattr(
         host_diagnostics,

@@ -6,16 +6,12 @@ import asyncio
 import json
 import logging
 import socket
+from pathlib import Path
 
 import pytest
 
 try:
     from mcp.server import Server
-
-    from booley.mcp import server as mcp_server
-
-    # Private seam: ``_poll`` below serves importers that drive their own ``_JobManager``.
-    from booley.mcp.server import _dispatch_poll
 except ImportError:
     pytest.skip("mcp package not installed", allow_module_level=True)
 
@@ -23,8 +19,14 @@ from starlette.testclient import TestClient
 
 from booley.core.timefmt import utc_now_rfc3339
 from booley.mcp import job_lifecycle, job_ownership
+from booley.mcp import server as mcp_server
 from booley.mcp.agent_thread import AgentThread
-from booley.mcp.application import McpApplication, McpRequestContext, McpToolPayload
+from booley.mcp.application import (
+    McpApplication,
+    McpDispatchResult,
+    McpRequestContext,
+    McpToolPayload,
+)
 from booley.mcp.job_lifecycle import JobLifecycle
 from booley.runtime import job_records as jobrec
 from booley.runtime.session_paths import session_jobs_dir
@@ -53,7 +55,6 @@ def _env(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", "0")  # detach at once
     # No environment knob, and an adopted-Job poll would wait 5 s per tick.
     monkeypatch.setattr(job_lifecycle, "DISK_POLL_TICK_SECONDS", 0.05)
-    monkeypatch.setattr(mcp_server, "is_pid_alive", lambda _pid: True)  # the fake PID
 
 
 def _caller(thread: str = "t1"):
@@ -62,7 +63,7 @@ def _caller(thread: str = "t1"):
 
 
 def _all_text(result) -> str:
-    value = result.value if isinstance(result, mcp_server.McpDispatchResult) else result
+    value = result.value if isinstance(result, McpDispatchResult) else result
     blocks = value[0] if isinstance(value, tuple) else value
     return "\n".join(block.text for block in blocks)
 
@@ -91,6 +92,9 @@ def _read(run_id: str) -> jobrec.JobRecord:
 
 def _app(monkeypatch, tmp_path) -> McpApplication:
     """The real application; Job records land in its ``session_jobs_dir()``."""
+    from booley.mcp import _job_dispatch
+
+    monkeypatch.setattr(_job_dispatch, "is_pid_alive", lambda _pid: True)  # the fake PID
     return mcp_runner_fake.application(monkeypatch, tmp_path)
 
 
@@ -142,9 +146,11 @@ async def _booley_poll(
 
 
 async def _poll(jobs, caller, wait: float = _POLL_WAIT_S, **arguments):
-    """Poll *jobs*, an importer's own ``_JobManager``: no public call renders that."""
+    """Poll *jobs*, an importer's own ``JobManager``: no public call renders that."""
+    from booley.mcp import _job_dispatch
+
     return await asyncio.wait_for(
-        _dispatch_poll({"wait_seconds": wait, **arguments}, jobs, caller),
+        _job_dispatch.dispatch_poll({"wait_seconds": wait, **arguments}, jobs, caller),
         timeout=2 * hang_guard_s(),
     )
 
@@ -181,14 +187,19 @@ def test_owned_poll_times_out_with_running_list(monkeypatch, tmp_path):
 
     async def scenario():
         run_a = await _submit(app, "a", me)
-        text = _text(await _booley_poll(app, me, wait=1))  # the schema takes whole seconds
+        payload = await _booley_poll(app, me, wait=1)  # the schema takes whole seconds
         gates["a"].set()
-        return run_a, text
+        return run_a, payload
 
-    run_a, text = asyncio.run(scenario())
+    run_a, payload = asyncio.run(scenario())
+    text = _text(payload)
+    assert payload.structured_content is None
     assert "RUNNING" in text
     assert run_a in text
     assert "no run_id" in text
+    assert f"work_dir={Path.cwd()}" in text
+    assert "Target a" in text
+    assert f"report_root={tmp_path / 'runtime' / 'flow-reports'}" in text
 
 
 def test_unread_finished_job_returns_immediately(monkeypatch, tmp_path):
@@ -315,9 +326,11 @@ def _stub_http_server(monkeypatch, build=None, *, real_app=False):
 
     ``real_app`` keeps the app the listener really serves instead of a placeholder.
     """
+    from booley.mcp import _protocol_handlers
+
     # Private seams: ``_run_http`` is the HTTP entry ``main()`` calls only after the
     # container, proxy and scratch guards, so no public call reaches it alone.
-    monkeypatch.setattr(mcp_server, "_interactive_session_id", lambda: "box")
+    monkeypatch.setattr(_protocol_handlers, "interactive_session_id", lambda: "box")
     monkeypatch.setattr(mcp_server, "_maybe_configure_job_logs_dir", lambda: None)
     monkeypatch.setattr(mcp_server, "_load_agent_settings_from_toml", lambda: None)
     monkeypatch.setattr(mcp_server, "_build_server", build or (lambda *_a, **_k: (object(), [])))

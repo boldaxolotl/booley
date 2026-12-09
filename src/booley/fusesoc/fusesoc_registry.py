@@ -51,12 +51,12 @@ from fusesoc.utils import yaml_read as fusesoc_yaml_read
 from fusesoc.vlnv import Vlnv
 
 from booley.core.atomic_files import Durability, atomic_write_text
-from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.core.boundary import as_dict, is_str_list
 from booley.core.host_shell import quote_arg
 from booley.fusesoc.launcher import OptionPatch, launcher_command, launcher_options
+from booley.fusesoc.projected_core_cleanup import PROJECTED_CORE_PREFIX
 from booley.fusesoc.stealth_cores import (
-    PROJECTED_CORE_PREFIX,
     native_cores_ignored,
     stealth_core_relative,
     stealth_core_root,
@@ -92,8 +92,7 @@ _IMPLICIT_TARGET = "default"
 _BUILD_DIR_NAMES = frozenset({"build", "_build", ".runtime"})
 
 # The Booley Directory (``.booley``). It holds linked git worktrees
-# (``.booley/t3-worktrees/``, ``.booley/worktrees/<name>``, and leftover
-# ``.booley/.baseline-wt-*`` checkouts from older releases) — each a full clone
+# (``.booley/t3-worktrees/`` and ``.booley/worktrees/<name>``) — each a full clone
 # carrying a COPY of the project's ``.core`` files with the same VLNV. A stale copy left
 # there shadows the core at the Project Root in FuseSoC's recursive ``--cores-root`` scan
 # (silently building the worktree's RTL, not ``/work``'s) and collapses under
@@ -211,9 +210,8 @@ def discover_cores(project_root: Path | str) -> list[Path]:
     are skipped — a ``.core`` copied there by a prior resolution is an
     artifact, not a source.
     The rest of the Booley Directory (:data:`_STATE_DIR_NAME`) is skipped:
-    linked git worktrees (and leftover ``.baseline-wt-*`` checkouts from older
-    releases) carry stale VLNV-colliding copies of the project's cores that
-    must never shadow the authored source. Directories
+    linked git worktrees carry stale VLNV-colliding copies of the project's
+    cores that must never shadow the authored source. Directories
     carrying a ``FUSESOC_IGNORE`` marker file are skipped as well, mirroring
     FuseSoC's own library-scanner convention, so vendored third-party cores
     (with their unresolvable deps and colliding Target names) stay out of the
@@ -1731,7 +1729,7 @@ def preflight_target_sources_for_ref(project_root: Path | str, ref: TargetRef) -
     """Fail fast when *ref*'s Target references source paths that don't exist on disk.
 
     The shared seam every built-in resolves through (:func:`resolve_target_handle` —
-    simulate, elaborate, lint, asic_synthesize's ``--extra-rtl`` filelist,
+    simulate, elaborate, lint, asic_synthesize's RTL source list,
     fpga_impl, coverage/mutation) so a dangling fileset reference dies here
     with an actionable message instead of FuseSoC's first-file-only
     ``Cannot find <file> in .`` — or worse, a confusing downstream EDA-tool error.
@@ -2195,7 +2193,7 @@ class ResolvedTarget:
 
         ADR 0029: a Target carries its ASIC timing intent (clock period, I/O
         delays, false/multicycle paths) as an SDC fileset. ``asic_synthesize``
-        forwards these to ``run_yosys_syn --sta-sdc``. TB-tagged SDCs are
+        puts these in the synthesis spec's timing SDC. TB-tagged SDCs are
         excluded — the same RTL/TB partition Source Isolation uses.
         """
         return tuple(f for f in self.rtl_files if f.file_type == "SDC")
@@ -2547,7 +2545,7 @@ def _run_setup_command(
         # Generators and core hooks read this checkout's inputs (ADR 0082); a failed
         # lookup keeps the inherited value. A caller that passes its own *env* owns it.
         with contextlib.suppress(OSError, RuntimeError, ValueError):
-            child_env["BOOLEY_DIR"] = str(resolve_checkout_booley_dir(project_root))
+            child_env["BOOLEY_DIR"] = str(BooleyPaths.for_checkout(project_root).checkout_dir)
     try:
         proc = runner(cmd, cwd=str(project_root), env=child_env, capture_output=True, text=True)
     except OSError as exc:

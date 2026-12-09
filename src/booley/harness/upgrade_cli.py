@@ -8,7 +8,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.core.booley_dir import resolve_common_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.harness import upgrade_review
 from booley.runtime.sandbox_apply import in_sandbox_steps
 
@@ -79,7 +79,7 @@ def render_status(status: upgrade_review.ReviewStatus) -> str:
 def run(args: argparse.Namespace, project_root: Path) -> int:
     """Execute one upgrade review subcommand."""
     # The review is Common Booley State: one record per Project, whichever checkout runs this.
-    booley_dir = resolve_common_booley_dir(project_root)
+    booley_dir = BooleyPaths.from_ambient(project_root).common_dir
     command = getattr(args, "upgrade_command", None) or "status"
     is_status = command == "status"
     if is_status:

@@ -13,10 +13,10 @@ current attempt's evidence.
 
 ### Who owns what
 
-- The Simulation Record owns policy: the immutable plan, manifest, atomic
-  persistence, serial scheduling and resume. `SimulateFlow` owns Target and
-  test selection, reports and the exit code. Neither depends on leaf-adapter
-  details.
+- The Simulation Record owns policy: the frozen plan, versioned
+  `simulation.json` checkpoint, atomic persistence, serial scheduling, and
+  resume. `SimulateFlow` owns Target and test selection, reports and the exit
+  code. Neither depends on leaf-adapter details.
 - Adapter composition is the only place that selects a simulator. Leaf
   adapters run only their own simulator (launch, verdict normalization, trace
   finalization) and import neither a sibling adapter nor the Flow. Waveform
@@ -26,11 +26,16 @@ current attempt's evidence.
   compiles, launches and returns immutable normalized evidence. The record's
   executor owns the surrounding attempt, build, bundle verification and Pre-Sim
   sequencing.
-- External callers read a Simulation Record, Coverage Record or retention
-  eligibility only through the record package's read capabilities, which
-  return immutable typed evidence. Store layout, recovery scanning and summary
-  decoding stay private. Read-only inspection never regenerates projections and
-  keeps incomplete recovery, an incomplete summary and corrupt storage distinct.
+- External callers read Simulation Record resume state, Coverage Record
+  ownership, or retention eligibility through the record package's read
+  capabilities, which authenticate against `simulation.json` checkpoints and
+  return immutable typed evidence. Pre-Sim firing collection reads every
+  attempt the Target's checkpoint counts and authenticates each firing against
+  that checkpoint and its attempt directory. Only the attempt a result binds is
+  terminal; earlier firings stay as history across retries and resumes.
+  Store layout and summary generation stay private. Read-only inspection never
+  regenerates projections and keeps incomplete recovery, an incomplete summary
+  and corrupt storage distinct.
 
 ### Evidence crosses the seam typed
 
@@ -49,7 +54,7 @@ current attempt's evidence.
   all return in the outcome, never rebuilt from output markers.
 - Transport failure is typed infrastructure evidence, except that a wrapper
   timeout keeps its precedence when the child published no result.
-- Simulation Record store and execution publications, kept-marker updates,
+- Simulation Record checkpoint and execution publications, kept-marker updates,
   retention ledgers and child-lane preparation use atomic temp-and-rename
   replacement without `fsync` and standard directory creation; attempt
   ownership markers use direct writes without `fsync`. Simulator Bundles are
@@ -57,7 +62,7 @@ current attempt's evidence.
   exit, skipping redundant per-attempt SHA-256 re-hashing of unchanged
   read-only artifacts within one process while always hashing writable bundle
   manifest and build-evidence JSON files, and trusted on read; see
-  [ADR 0064](0064-make-simulation-campaign-the-resume-authority.md).
+  [ADR 0102](0102-make-simulation-json-checkpoint-the-resume-authority.md).
 - Project-owned settings (test list, selector, environment, Pre-Sim Commands)
   resolve from the Target's own checkout on every invocation, so each
   checkout is judged by its own configuration, never by a cache filled for

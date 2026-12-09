@@ -8,7 +8,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.harness.dashboard.jobs import JobReader, JobView
 from booley.harness.dashboard.resources import Resources, ResourceSampler
 from booley.harness.standalone_job import (
@@ -44,9 +43,7 @@ def layout(tmp_path, monkeypatch):
         (booley_dir / "mcp_tools").mkdir(parents=True, exist_ok=True)
         (booley_dir / "booley.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
     monkeypatch.setenv("BOOLEY_DIR", str(control))
-    reset_cache()
     yield SimpleNamespace(main=main, control=control, worktree=worktree)
-    reset_cache()
 
 
 def snapshot_jobs(
@@ -127,13 +124,13 @@ def test_missing_cgroup_and_root_leave_every_resource_unavailable(tmp_path):
 
 
 def test_server_job_lifecycle_does_not_include_other_interactive_roots(tmp_path, monkeypatch):
-    from booley.mcp import server
+    from booley.mcp import _job_dispatch
 
     (tmp_path / "job_logs/historic/.runtime/jobs").mkdir(parents=True)
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))
     monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "job_logs/current"))
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
-    assert server.job_roots() == (tmp_path / "job_logs/current/.runtime/jobs",)
+    assert _job_dispatch.job_roots() == (tmp_path / "job_logs/current/.runtime/jobs",)
 
 
 def test_sandbox_capacity_follows_the_cpuset(tmp_path, monkeypatch):
@@ -372,19 +369,50 @@ def _old_session_jobs_world(tmp_path):
         job_records.write_record(record, old)
     job_records.write_record(rec("finished", status="done", exit_code=0), old)
     job_records.write_record(standalone_run, standalone)
-    directory = job_slots.slots_dir(tmp_path) / "memory"
-    directory.mkdir(parents=True)
-    claim = job_slots.MemoryClaim(6144.0, reservation_mb=100.0).to_payload()
-    for state, seq, pid, owner in (
-        ("h", 1, 4_194_310, None),
-        ("w", 2, 4_194_306, identities[4_194_306]),
-    ):
-        name = job_slots._entry_name(state, 1, seq, pid, 0)
-        payload = {"created_at": "2026-10-08T10:00:00Z", "memory": claim}
-        if owner is not None:
-            payload["owner_identity"] = owner.to_payload()
-            payload["job"] = job_slots.JobLabel("queued", "sim", "").to_payload()
-        (directory / name).write_bytes(json.dumps(payload).encode())
+    from booley.runtime import admission_db
+
+    db_path = admission_db.slots_db_path(job_slots.slots_dir(tmp_path))
+    claim = job_slots.MemoryClaim(6144.0, reservation_mb=100.0)
+    with admission_db.open_write(db_path) as conn:
+        admission_db.ensure_claims_schema(conn, db_path)
+        for state, seq, pid, owner in (
+            ("holding", 1, 4_194_310, None),
+            ("waiting", 2, 4_194_306, identities[4_194_306]),
+        ):
+            job_json = (
+                json.dumps(job_slots.JobLabel("queued", "sim", "").to_payload())
+                if owner is not None
+                else None
+            )
+            conn.execute(
+                "INSERT INTO claims ("
+                "lease_id, job_class, state, priority, seq, pid, entry_n, role, argv_json, "
+                "created_at, promoted_at, timeout_s, schema_version, execution_id, owner_kind, "
+                "lease_state, lease_generation, owner_pid, owner_identity_kind, "
+                "owner_identity_scope, owner_start_token, budget_mb, reservation_mb, run_alone, "
+                "seats_json, wall_s, companion, unmeasured, queue_reason, job_json, admitted"
+                ") VALUES ("
+                "?, ?, ?, 1, ?, ?, ?, ?, '[]', '2026-10-08T10:00:00Z', NULL, NULL, ?, NULL, "
+                "'process', 'active', 0, ?, ?, ?, ?, ?, ?, 0, '{}', NULL, 0, NULL, NULL, ?, NULL"
+                ")",
+                (
+                    f"lease-{seq}",
+                    job_slots.CLASS_MEMORY,
+                    state,
+                    seq,
+                    pid,
+                    seq,
+                    job_slots.ROLE_INTERACTIVE,
+                    job_slots.SLOT_SCHEMA_VERSION,
+                    owner.pid if owner is not None else None,
+                    owner.identity_kind if owner is not None else None,
+                    owner.identity_scope if owner is not None else None,
+                    str(owner.start_token) if owner is not None else None,
+                    claim.budget_mb,
+                    claim.reservation_mb,
+                    job_json,
+                ),
+            )
     for path in (old, standalone):
         os.utime(path, (1_000, 1_000))
     return identities

@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.harness import booley as cli
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.measurement.metrics_project_support import fill_listing, write_listing_project
@@ -20,7 +19,6 @@ FALLBACK = "Run booley cheat --metrics in a Project to list its Targets' metrics
 def sandboxed_cli(monkeypatch: pytest.MonkeyPatch) -> None:
     """Run the real entry point as if inside a Sandbox, without an ambient Booley Directory."""
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")  # no proxy restoration into os.environ
 
@@ -56,6 +54,7 @@ def test_printed_listing_with_numbers_passes_measure_validate(
     out = capsys.readouterr().out
     assert out.startswith("\nMetric-Driven Development\n")
     assert "[sim_core.sim]\ntests_failed_max =  # tests, plain\n" in out
+    assert "reg2reg_fmax_mhz_min =  # MHz, plain\n# Clock names" in out
     assert "[sim_core.mutation]\nmutation_score_min =  # %, plain\n" in out
     assert FALLBACK not in out
     assert "\nBooley Flows\n" not in out  # only the requested section
@@ -129,24 +128,25 @@ def test_unbuildable_test_plan_prints_a_comment(
     assert "[synth_core.synth]" in out  # the other Targets are still listed
 
 
-def test_a_target_named_defaults_is_printed_by_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("name", ["defaults", "sim_metrics"])
+def test_a_target_named_like_a_reserved_key_is_printed_by_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str
 ) -> None:
     project = write_listing_project(tmp_path)
-    (project / "defaults.core").write_bytes(
-        b"CAPI=2:\nname: ::defaults:0\ntargets:\n  defaults:\n"
-        b"    flow_options: {tool: yosys}\n    toplevel: top\n"
+    (project / f"{name}.core").write_bytes(
+        f"CAPI=2:\nname: ::{name}:0\ntargets:\n  {name}:\n"
+        "    flow_options: {tool: yosys}\n    toplevel: top\n".encode()
     )
 
     assert run_cli(monkeypatch, project, "cheat", "--metrics") == 0
 
     out = capsys.readouterr().out
-    assert '["::defaults:0#defaults".synth]' in out
-    assert "\n[defaults." not in out
+    assert f'["::{name}:0#{name}".synth]' in out
+    assert f"\n[{name}." not in out
     printed = listing_lines(out)
     (project / ".booley" / "metrics.toml").write_bytes(fill_listing("\n".join(printed)).encode())
     assert run_cli(monkeypatch, project, "measure", "--validate") == 0
-    assert "[defaults" not in capsys.readouterr().err
+    assert f"[{name}" not in capsys.readouterr().err
 
 
 def test_catalog_failure_with_metrics_exits_two(

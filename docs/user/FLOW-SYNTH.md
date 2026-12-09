@@ -43,7 +43,7 @@ the baseline build too:
 |---|---|---|
 | `synth_mode` | none | `physical` (default) runs placement and timing; `logical` stops after mapping. See [Fast logical estimates](#fast-logical-estimates). |
 | `ppa_profile` | `--ppa-profile <compact\|balanced\|max_frequency>` | What to optimize for. Default: `balanced`. See [Optimization profiles](#optimization-profiles). |
-| `flatten` | `--flatten` / `--no-flatten` | Flatten the hierarchy before mapping, or keep it. Default: flatten. |
+| `flatten` | `--flatten` / `--no-flatten` | Flatten the hierarchy before mapping, or keep it. Default: flatten. See [Finding where the area is](#finding-where-the-area-is). |
 | `frontend` | `--frontend <sv2v\|slang>` | How SystemVerilog is read. Default: `sv2v`; switch only when it fails. See [RTL frontend](#rtl-frontend-sv2v-vs-slang). |
 | `slang_options` | none | Options passed unchanged to the `slang` frontend. Add `--single-unit` when the RTL relies on macros from a header included only once at the top of the file list. |
 | `advanced_settings_yosys`, `advanced_settings_openroad` | the expert options | Override single settings of the profile. See [Optimization profiles](#optimization-profiles). |
@@ -57,11 +57,11 @@ The run prints one row per Target. Example (Yosys and OpenROAD), with
 
 ```text
 baseline: main
-  Target       Area       Δ       Crit path   Δ       Fmax      Setup slack   Time    Status
-  ──────────   ────────   ─────   ─────────   ─────   ───────   ───────────   ─────   ──────
-  synth_core   45.2 kGE   +2.7%   2,380 ps    +3.5%   420 MHz   +0.120 ns     61.0s   PASS
+  Target       Area                      Δ       Crit path   Δ       Fmax          Setup slack   Time    Status
+  ──────────   ───────────────────────   ─────   ─────────   ─────   ───────────   ───────────   ─────   ──────
+  synth_core   45.2 kGE (36,069.6 µm²)   +2.7%   2,380 ps    +3.5%   420.168 MHz   +0.120 ns     61.0s   PASS
 
-  synth_core: 12,345 cells, hold slack +0.020 ns, reg2reg Fmax 420 MHz
+  synth_core: 12,345 cells, hold slack +0.020 ns, reg2reg Fmax 420.168 MHz
   synth_core: log: .booley/flow-reports/synth/3/artifacts/synth_synth_core/run.log
 
 RESULT: PASS
@@ -69,7 +69,7 @@ RESULT: PASS
 
 | Column | Meaning |
 |---|---|
-| Area | Cell area in kGE: thousands of NAND2 gates of the same area. |
+| Area | Cell area in kGE (thousands of NAND2 gates of the same area) and µm². |
 | Crit path | Delay of the worst path on the slowest clock that has one, in ps. |
 | Fmax | Highest frequency that clock's worst path would meet; the clock is named when there are several. |
 | Setup slack | Worst setup slack across clocks; negative means the constraints are not met. |
@@ -99,10 +99,10 @@ Everything else is in the run's numbered directory (`synth/3/` above; see
 
 | File | What it holds |
 |---|---|
-| `targets/<target>.json` | The Target's results. `area_kge` and `cell_count`, each with its source (`area_source`, `cell_count_source`: `openroad_post_optimization` for the placed netlist after timing repair, `yosys_mapped` for the mapped netlist); `per_clock`, one entry per clock with its `period_ns`, setup slack `wns_ns`, hold slack `whs_ns`, `critical_path_ps` and `fmax_mhz` (both `null` when the clock's worst path starts on another clock); `reg2reg_fmax_mhz` (`null` when the worst register-to-register path crosses clocks); `conditions` with the latch, combinational-loop and multi-driven counts; `total_warnings` and `warning_summary`, the warnings grouped with a few sample messages. With `--baseline`: `baseline` (the same metrics at that revision), and `delta_pct` (area) and `timing_delta_pct` (critical path) in percent. In physical mode, `unconstrained` gives the count and a sample of names for `endpoints`, `inputs_without_delay` and `outputs_without_delay`. A logical-mode run has `estimated_fmax_mhz` instead of clock timing. The implementation report's `wire_count` is the mapped netlist's count in both modes. |
+| `targets/<target>.json` | The Target's results. `area_kge` and `cell_count`, each with its source (`area_source`, `cell_count_source`: `openroad_post_optimization` for the placed netlist after timing repair, `yosys_mapped` for the mapped netlist); `per_clock`, one entry per clock with its `period_ns`, setup slack `wns_ns`, hold slack `whs_ns`, `critical_path_ps` and `fmax_mhz` (both `null` when the clock's worst path starts on another clock); `reg2reg_fmax_mhz` (`null` when the worst register-to-register path crosses clocks); `conditions` with the latch, combinational-loop and multi-driven counts; `total_warnings` and `warning_summary`, the warnings grouped with a few sample messages. With `--baseline`: `baseline` (the same metrics at that revision, plus `reused` and `measurement_run_id`), and `delta_pct` (area) and `timing_delta_pct` (critical path) in percent. In physical mode, `unconstrained` gives the count and a sample of names for `endpoints`, `inputs_without_delay` and `outputs_without_delay`. A logical-mode run has `estimated_fmax_mhz` instead of clock timing. The implementation report's `wire_count` is the mapped netlist's count in both modes. |
 | `artifacts/synth_<target>/run.log` | The full Yosys and OpenROAD output: every warning and error. |
 | `artifacts/synth_<target>/timing/` | The STA reports, physical mode only (see [`timing_report_paths`](#configuration-flowssynth)). |
-| `artifacts/synth_<target>/baseline_timing/` | With `--baseline`: the baseline run's STA reports. |
+| `artifacts/synth_<target>/baseline_timing/` | With `--baseline` (fresh baseline run): the baseline run's STA reports. Absent when the baseline was reused from a stored Measurement Run. |
 
 For the rest of the EDA tools' output, such as the netlist and OpenROAD's
 intermediate files, go to the build directory in your checkout,
@@ -116,7 +116,7 @@ sanitized file name with a hash suffix.
 | Verdict | Meaning | Exit |
 |---|---|---:|
 | `PASS` | Synthesis finished, the netlist is clean, timing is met. | `0` |
-| `WARN` | Timing is violated, the EDA tools reported actionable warnings, or the baseline turned out to be the same source. | `0` |
+| `WARN` | Timing is violated or the EDA tools reported actionable warnings. | `0` |
 | `FAIL` | The design cannot be synthesized, or the final netlist has latches beyond `expected_latches`, combinational loops beyond `expected_comb_loops`, multi-driven nets, or logic that never became cells; or timing is violated while `fail_on_timing_violation = true`. | `1` |
 | `ERROR` | No verdict: missing constraints, bad configuration, timeout, out of memory, or a crash. | `2` |
 
@@ -138,6 +138,12 @@ the warning names and fix it. For a removed loop you accept, declare its
 warnings with
 [`expected_comb_loops`](#configuration-flowssynth): they are then listed as
 notes and don't cause `WARN`.
+
+### Finding where the area is
+
+Ask the agent to synthesize with `--no-flatten`, then check the
+`design hierarchy` section of `run.log` for mapped area by module. Keeping
+hierarchy with `slang` is experimental.
 
 ## Synthesis Target
 
@@ -277,7 +283,8 @@ SDC files that use Tcl beyond plain constraint commands (variables, `set`,
 `expr`, `source`, `;`) always run OpenROAD, as do runs outside the Sandbox,
 a library that includes other files, and a preloaded library (`LD_PRELOAD`). The stored results survive
 cleaning the Target's build directory. Pass `--no-cache`, or ask the agent
-for a fresh run, to run OpenROAD anyway and replace them.
+for a fresh run, to run OpenROAD anyway, run `--baseline` fresh instead of
+reusing a stored Measurement Run, and replace the stored OpenROAD results.
 
 ## Fast logical estimates
 

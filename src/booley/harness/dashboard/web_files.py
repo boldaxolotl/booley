@@ -30,7 +30,12 @@ from booley.harness.dashboard.jobs import (
     safe_segment,
     verify_no_symlink_components,
 )
-from booley.runtime.regular_file import open_regular_nofollow
+from booley.runtime.regular_file import (
+    open_dir_from_pinned_root,
+    open_from_pinned_root,
+    open_regular_nofollow,
+    pin_trusted_root,
+)
 
 VIEW_MAX_BYTES = 256 * 1024
 MAX_DIRECTORY_ENTRIES = 200
@@ -279,70 +284,6 @@ def trusted_side_artifacts(
         seen_ids.add((st.st_dev, st.st_ino))
         out.append(PinnedFile(anchor, rel, raw, "artifact", st.st_size))
     return tuple(out)
-
-
-def pin_trusted_root(root: Path) -> int:
-    """Open *root* on POSIX by walking every component from ``/`` with ``O_NOFOLLOW``."""
-    if not root.is_absolute() or ".." in root.parts:
-        raise OSError(errno.EINVAL, "trusted root must be an absolute path without '..'", root)
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(root.anchor, flags)
-    try:
-        for part in root.parts[1:]:
-            child = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
-        return fd
-    except OSError:
-        os.close(fd)
-        raise
-
-
-def open_from_pinned_root(root_fd: int, relative: Path) -> tuple[int, os.stat_result]:
-    """Open regular file *relative* under pinned *root_fd* without following symlinks."""
-    parts = relative.parts
-    if not parts or relative.is_absolute() or any(p in {"", ".", ".."} for p in parts):
-        raise OSError(errno.EINVAL, "invalid relative path", relative)
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-    file_flags = (
-        os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
-    )
-    cur = root_fd
-    try:
-        for part in parts[:-1]:
-            nxt = os.open(part, dir_flags, dir_fd=cur)
-            if cur != root_fd:
-                os.close(cur)
-            cur = nxt
-        file_fd = os.open(parts[-1], file_flags, dir_fd=cur)
-    finally:
-        if cur != root_fd:
-            os.close(cur)
-    st = os.fstat(file_fd)
-    if not stat.S_ISREG(st.st_mode):
-        os.close(file_fd)
-        raise OSError(errno.EINVAL, "not a regular file", relative)
-    return file_fd, st
-
-
-def open_dir_from_pinned_root(root_fd: int, relative: Path) -> int:
-    """Open directory *relative* under pinned *root_fd* without following symlinks."""
-    parts = relative.parts
-    if not parts or relative.is_absolute() or any(p in {"", ".", ".."} for p in parts):
-        raise OSError(errno.EINVAL, "invalid relative path", relative)
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-    cur = root_fd
-    try:
-        for part in parts:
-            nxt = os.open(part, dir_flags, dir_fd=cur)
-            if cur != root_fd:
-                os.close(cur)
-            cur = nxt
-        return cur
-    except OSError:
-        if cur != root_fd:
-            os.close(cur)
-        raise
 
 
 def open_pinned_regular_file(root: Path, relative: Path) -> tuple[int, os.stat_result]:

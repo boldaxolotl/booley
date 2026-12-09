@@ -13,7 +13,8 @@ from booley.core import sandbox_layout
 from booley.core.models import AgentCallParams
 from booley.harness import web_isolation
 from booley.runtime import mcp_config
-from booley.runtime.agent_backend import ClaudeSDKBackend, CodexBackend
+from booley.runtime.agents._claude_backend import ClaudeSDKBackend
+from booley.runtime.agents._codex_backend import CodexBackend
 from tests.claude_cli_fake import record_sdk_options
 from tests.codex_cli_fake import replay_codex_run
 
@@ -51,7 +52,15 @@ def test_shipped_t3code_policy_turns_off_remote_features_and_limits_drivers() ->
         "connect": False,
         "telemetry": False,
         "updates": {"mode": "off"},
-        "providers": {"allowedDrivers": ["claudeAgent", "codex"]},
+        "providers": {
+            "allowedDrivers": ["claudeAgent", "codex"],
+            "instances": {
+                "codex": {
+                    "locked": True,
+                    "binaryPath": "/usr/local/libexec/booley/t3code_codex_launcher.py",
+                }
+            },
+        },
     }
 
 

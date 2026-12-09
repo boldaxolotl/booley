@@ -6,12 +6,13 @@ import json
 import logging
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Protocol, cast
 
-from booley.core.booley_dir import main_booley_dir_of, resolve_checkout_booley_dir
+from booley.core import boundary
+from booley.core.booley_dir import BooleyPaths
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.sim import faults
 from booley.flows.sim.build_session import SimulationBuildLeaseStoppedError
@@ -24,13 +25,19 @@ from booley.flows.sim.coverage_reference import (
     encode_coverage_record_reference,
     publish_coverage_record_reference,
 )
-from booley.flows.sim.execution.contract import PreSimScopeStoppedError, SimulationOptions
+from booley.flows.sim.custom_metrics import validate_observation_custom_metrics
+from booley.flows.sim.execution.contract import (
+    PreSimEvidence,
+    PreSimScopeStoppedError,
+    SimulationOptions,
+)
 from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY, RECORD_DIRECTORY
 from booley.flows.sim.record_reports import (
+    is_report_link,
+    report_link_ancestor,
     simulation_record_invocation_lock,
     target_report_directory,
 )
-from booley.flows.sim.staged_input_ledger import sweep_cancelled_run_inputs
 from booley.runtime.endpoint_execution import (
     note_final_work_item_oom_kill,
     work_item_attempt_requeues,
@@ -39,8 +46,19 @@ from booley.runtime.supervised_execution import current_supervised_execution
 from booley.targets.domain import TargetHandle
 
 from .capacity import SimulationRecordCapacity, SimulationRecordCapacityError
+from .checkpoint import (
+    CheckpointRecovery,
+    SimulationCheckpointWriter,
+    checkpoint_manifest,
+    probe_simulation_checkpoint,
+    recover_simulation_checkpoint,
+)
 from .child_protocol import recover_interrupted_attempts
-from .codec import SimulationRecordIntegrityError, reads_simulation_record_documents
+from .codec import (
+    SimulationRecordIntegrityError,
+    canonical_json_bytes,
+    reads_simulation_record_documents,
+)
 from .facts import ACCEPTANCE_FACTS_SCHEMA, AcceptanceFacts
 from .flow_claim import FlowClaim, WorkItemRequest
 from .model import (
@@ -48,14 +66,24 @@ from .model import (
     ExecutionObservation,
     FailureClass,
     FunctionalObservation,
+    SimulationAttempt,
     SimulationRecordManifest,
     SimulationRecordPlan,
     SimulationResult,
+    StrictGrade,
+    aggregate_grade,
 )
 from .own_run_directory import plans_own_run_directory
 from .planning import manifest_digest, verify_workload
-from .pre_sim_evidence import PreSimFiring, PreSimFiringDecoder
+from .pre_sim_collection import collect_pre_sim_firings
+from .pre_sim_evidence import (
+    PreSimFiring,
+    PreSimFiringDecoder,
+    encode_pre_sim_firing,
+    pre_sim_reference,
+)
 from .project_writes import ProjectWriteWatch
+from .record_paths import attempt_directory_name
 from .resume import ValidatedResumeManifest
 from .run_directory import (
     RunDirectory,
@@ -72,7 +100,7 @@ from .run_directory_retention import (
     retire_kept_run_directories,
 )
 from .scheduler import BoundedSimulationRecordScheduler, ScheduledAttempt, work_item_label
-from .store import SimulationRecordRecovery, SimulationRecordStore, collect_pre_sim_firings
+from .store import SimulationRecordStore
 from .test_run_binding import observation_test_runs
 
 logger = logging.getLogger(__name__)
@@ -211,10 +239,38 @@ class WorkExecutionRequest:
     pre_sim_firing_published: Callable[[tuple[str, str, str, int]], None] | None = None
     #: Called by the executor once the item's shared build is ready (built, reused or recovered).
     build_settled: Callable[[], None] | None = None
+    attempt_published: Callable[[SimulationAttempt], None] | None = None
     pre_sim_decoder: PreSimFiringDecoder = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "pre_sim_decoder", PreSimFiringDecoder(self.manifest))
+
+
+def publish_pre_sim_firing(
+    request: WorkExecutionRequest, evidence: PreSimEvidence, *, ordinal: int = 1
+) -> Mapping[str, object]:
+    """Publish before later build checks or simulator work can fail."""
+    raw, key = encode_pre_sim_firing(
+        request.pre_sim_decoder,
+        request.work_item,
+        request.attempt_id,
+        request.producer_invocation_id,
+        evidence,
+        ordinal=ordinal,
+    )
+    faults.fault_point("before:pre_sim_evidence")
+    observer = request.pre_sim_firing_published
+    path = request.store.publish_pre_sim_evidence(
+        request.attempt_directory,
+        ordinal,
+        raw,
+        on_published=(lambda: observer(key)) if observer is not None else None,
+    )
+    faults.fault_point("after:pre_sim_evidence")
+    scope = current_supervised_execution()
+    if scope is not None and scope.cancelled():
+        raise PreSimScopeStoppedError("execution scope stopped after Pre-Sim Commands")
+    return pre_sim_reference(path, raw, request.attempt_id)
 
 
 class SerialWorkExecutor(Protocol):
@@ -241,23 +297,31 @@ class SimulationRecordOutcome:
     acceptance_facts: AcceptanceFacts
     acceptance_ready: bool
     recovery: SimulationRecordRecoveryStatus
+    manifest: SimulationRecordManifest
     diagnostics: tuple[str, ...] = ()
     pre_sim_firings: tuple[PreSimFiring, ...] = ()
     current_pre_sim_keys: frozenset[tuple[str, str, str, int]] = frozenset()
     producer_invocation_directory: Path | None = None
+    target_root: Path | None = None
 
 
-def _coverage_attempt_directory(
-    store: SimulationRecordStore, work_item_id: str, result: SimulationResult
+def coverage_attempt_directory(
+    store: SimulationRecordStore, work_item_id: str, result: Mapping[str, object]
 ) -> Path:
-    attempt = store.latest_attempt(work_item_id)
-    result_document = result.document
-    if attempt is None or attempt.document["attempt_id"] != result_document["attempt_id"]:
+    """The attempt directory a committed coverage result names."""
+    ordinal = result.get("attempt_ordinal")
+    attempt_id = result.get("attempt_id")
+    if type(ordinal) is not int or not isinstance(attempt_id, str):
         raise SimulationRecordIntegrityError(
             "coverage aggregate result has no matching Simulation Attempt"
         )
-    directory = store.work_item_directory(work_item_id) / "attempts"
-    return directory / f"{result_document['attempt_ordinal']:04d}-{result_document['attempt_id']}"
+    try:
+        attempt_name = attempt_directory_name(ordinal, attempt_id)
+    except SimulationRecordIntegrityError as exc:
+        raise SimulationRecordIntegrityError(
+            "coverage aggregate result has no matching Simulation Attempt"
+        ) from exc
+    return store.bundle_store.work_item_directory(work_item_id) / "attempts" / attempt_name
 
 
 class SimulationRecord:
@@ -274,6 +338,7 @@ class SimulationRecord:
         # Sizes a work item's own Memory Reservation; without it items stay under the Flow's.
         self._work_item_request = work_item_request
         self._flow_claim: FlowClaim | None = None
+        self._checkpoint_writer: SimulationCheckpointWriter | None = None
         self._executor = executor
         self._publication_gate = threading.Lock()
 
@@ -281,9 +346,8 @@ class SimulationRecord:
         return _new_preview(request)
 
     def inspect_resume(self, validated: ValidatedResumeManifest) -> SimulationRecordRecoveryStatus:
-        """Return an observational recovery status for one validated manifest."""
-        _recovery, status = self._inspect_resume(validated)
-        return status
+        """Return an observational recovery status for one validated simulation.json checkpoint."""
+        return self._inspect_resume(validated)
 
     @staticmethod
     def resume_origin_lock(validated: ValidatedResumeManifest) -> AbstractContextManager[None]:
@@ -295,12 +359,15 @@ class SimulationRecord:
         return simulation_record_invocation_lock(validated.origin_invocation)
 
     @staticmethod
-    def _inspect_resume(
-        validated: ValidatedResumeManifest,
-    ) -> tuple[SimulationRecordRecovery, SimulationRecordRecoveryStatus]:
-        store = SimulationRecordStore(validated.path.parent)
-        recovery = store.scan(validated.manifest, validated.sha256)
-        return recovery, _recovery_status(validated.path, validated.sha256, recovery)
+    def _inspect_resume(validated: ValidatedResumeManifest) -> SimulationRecordRecoveryStatus:
+        recovery = recover_simulation_checkpoint(validated.path)
+        return SimulationRecordRecoveryStatus(
+            manifest_path=validated.path,
+            manifest_sha256=recovery.manifest_sha256,
+            completed=recovery.completed,
+            interrupted=recovery.interrupted,
+            pending=recovery.pending,
+        )
 
     def preflight(self, request: NewSimulationRecordPreviewRequest) -> None:
         """Fail before any publication or build when a literal run_cwd is unusable."""
@@ -309,8 +376,9 @@ class SimulationRecord:
             _preflight_run_directory(request.plan.manifest, request.project_root)
             return
         # Identity first: a changed workload is reported before a run_cwd problem.
-        stored = _stored_manifest(continued, request.plan.manifest)
-        self._preflight_incomplete(stored, continued.scan(stored), request)
+        recovery, stored = _continued_checkpoint(continued, request.plan.manifest)
+        if any(item.state != "complete" for item in recovery.items):
+            _preflight_run_directory(stored, request.project_root)
 
     def iter_batch(
         self, requests: Sequence[NewSimulationRecordRunRequest]
@@ -358,10 +426,10 @@ class SimulationRecord:
 
         kept = KeptRunDirectories()
         request = replace(request, pre_sim_firing_published=record_firing, kept_directories=kept)
-        store, manifest = self._open_simulation_record(request)
+        store, manifest, opened_checkpoint = self._open_simulation_record(request)
         with store.mutation_lock():
             try:
-                outcome = self._run_locked(store, manifest, request)
+                outcome = self._run_locked(store, manifest, request, opened_checkpoint)
             except BaseException as exc:
                 cancelled = isinstance(exc, KeyboardInterrupt | SimulationRecordCancellationError)
                 if cancelled or request.admission.cancellation():
@@ -375,48 +443,61 @@ class SimulationRecord:
 
     def _open_simulation_record(
         self, request: NewSimulationRecordRunRequest
-    ) -> tuple[SimulationRecordStore, SimulationRecordManifest]:
+    ) -> tuple[SimulationRecordStore, SimulationRecordManifest, CheckpointRecovery | None]:
         store = _new_store(request)
-        manifest = _continued_manifest(store, request)
-        if manifest is None:
-            manifest = request.plan.manifest
-            self._publish_manifest(store, manifest)
-        return store, manifest
+        if request.record_directory is not None:
+            recovery, manifest = _continued_checkpoint(store, request.plan.manifest)
+            return store, manifest, recovery
+        if store.manifest_path.exists():
+            checkpoint_path = _checkpoint_path(store)
+            recovery = probe_simulation_checkpoint(checkpoint_path, allow_elab_only=False)
+            if recovery is not None:
+                manifest = checkpoint_manifest(recovery)
+                verify_workload(manifest, request.plan.manifest)
+                return store, manifest, recovery
+            if checkpoint_path.exists():
+                raise SimulationRecordIntegrityError(
+                    "simulation.json has no versioned checkpoint and cannot be resumed; start a fresh run"
+                )
+            stored = _stored_manifest(store, request.plan.manifest)
+            _refuse_pre_checkpoint_work_items(store)
+            return store, stored, None
+        manifest = request.plan.manifest
+        self._publish_manifest(store, manifest, request.project_root)
+        return store, manifest, recover_simulation_checkpoint(_checkpoint_path(store))
 
     def _run_locked(
         self,
         store: SimulationRecordStore,
         manifest: SimulationRecordManifest,
         request: NewSimulationRecordRunRequest,
+        opened_checkpoint: CheckpointRecovery | None = None,
     ) -> SimulationRecordOutcome:
         self._raise_if_cancelled(request)
-        recovery = store.scan(manifest)
-        warnings = (
-            *request.plan.diagnostics,
-            *self._run_pending(store, manifest, recovery, request),
-        )
+        recovery = _initial_recovery(store, manifest, request, opened_checkpoint)
+        with self._checkpoint_session(store, manifest, recovery, request.project_root):
+            warnings = (
+                *request.plan.diagnostics,
+                *self._run_pending(store, manifest, recovery, request),
+            )
         self._raise_if_cancelled(request)
+        final, manifest_sha256 = _recover_final_checkpoint(store, manifest)
         target = cast(Mapping[str, str], manifest.document["target"])
         coverage = cast(Mapping[str, object], manifest.document["workload"])["coverage"] is True
         failure: SimulationRecordPublicationFailure | None = None
         reference: CoverageRecordReference | None = None
         try:
             if coverage:
-                # The one scan that feeds both the reference and any publication failure.
-                work_item_id, result = _committed_coverage_result(store, manifest)
+                work_item_id, result = _committed_coverage_result(final, manifest)
                 failure = SimulationRecordPublicationFailure(
-                    store.root.parent,
-                    target["selector"],
-                    cast(tuple[Mapping[str, object], ...], result.document["observations"]),
+                    store.root.parent, target["selector"], _committed_observations(final)
                 )
                 nested = (
-                    _coverage_attempt_directory(store, work_item_id, result)
+                    coverage_attempt_directory(store, work_item_id, result)
                     / f"{COVERAGE_RECORD_DIRECTORY}/coverage.json"
                 )
                 failure = replace(failure, nested_coverage_record=nested)
-            faults.fault_point("before:summary_replace")
-            summary = store.regenerate_summary(manifest)
-            faults.fault_point("after:summary_replace")
+            summary = _publish_final_summary(store, manifest, manifest_sha256, final)
             if failure is not None:
                 reference = self._publish_coverage_reference(
                     store, manifest, work_item_id, result, nested
@@ -428,8 +509,39 @@ class SimulationRecord:
             raise SimulationRecordPublicationError(
                 str(exc), replace(failure, coverage_reference=reference)
             ) from exc
-        final = store.scan(manifest)
         return _outcome(store, manifest, summary, final, reference, warnings)
+
+    @staticmethod
+    def _open_checkpoint_writer(
+        store: SimulationRecordStore,
+        manifest: SimulationRecordManifest,
+        recovery: CheckpointRecovery,
+        project_root: Path,
+    ) -> SimulationCheckpointWriter:
+        return SimulationCheckpointWriter.open(
+            store.root.parent,
+            manifest,
+            manifest_path=store.manifest_path,
+            checkout_root=project_root,
+            recovery_items=recovery.items,
+        )
+
+    @contextmanager
+    def _checkpoint_session(
+        self,
+        store: SimulationRecordStore,
+        manifest: SimulationRecordManifest,
+        recovery: CheckpointRecovery,
+        project_root: Path,
+    ) -> Iterator[None]:
+        writer = self._open_checkpoint_writer(store, manifest, recovery, project_root)
+        if writer.needs_sync:
+            writer.publish_initial()
+        self._checkpoint_writer = writer
+        try:
+            yield
+        finally:
+            self._checkpoint_writer = None
 
     @staticmethod
     def _raise_if_cancelled(request: NewSimulationRecordRunRequest) -> None:
@@ -442,12 +554,18 @@ class SimulationRecord:
         store: SimulationRecordStore,
         manifest: SimulationRecordManifest,
         work_item_id: str,
-        result: SimulationResult,
+        result: Mapping[str, object],
         nested_path: Path,
     ) -> CoverageRecordReference:
-        result_document = result.document
         target = cast(Mapping[str, str], manifest.document["target"])
         origin = cast(Mapping[str, object], manifest.document["origin"])
+        try:
+            producer_invocation_id = boundary.require_int(
+                result.get("producer_invocation_id"), field="producer_invocation_id"
+            )
+            attempt_id = boundary.require_str_value(result.get("attempt_id"), field="attempt_id")
+        except boundary.BoundaryError as exc:
+            raise SimulationRecordIntegrityError(str(exc)) from exc
         try:
             reference = build_coverage_record_reference(
                 simulation_record_id=cast(str, manifest.document["simulation_record_id"]),
@@ -455,9 +573,9 @@ class SimulationRecord:
                 target_identity=f"{target['vlnv']}#{target['name']}",
                 target_selector=target["selector"],
                 origin_invocation_id=cast(int, origin["invocation_id"]),
-                producer_invocation_id=cast(int, result_document["producer_invocation_id"]),
+                producer_invocation_id=producer_invocation_id,
                 simulation_work_item_id=work_item_id,
-                simulation_attempt_id=cast(str, result_document["attempt_id"]),
+                simulation_attempt_id=attempt_id,
                 origin_target_directory=store.root.parent,
                 coverage_record_path=nested_path,
             )
@@ -486,7 +604,7 @@ class SimulationRecord:
             self._flow_claim.expect(store.root, manifest, items)
 
     def publish_new(self, request: NewSimulationRecordRunRequest) -> Path:
-        """Atomically publish one planned manifest without starting work."""
+        """Atomically publish one planned manifest and checkpoint without starting work."""
         store = _new_store(request)
         manifest = request.plan.manifest
         self._expect_builds(
@@ -495,44 +613,56 @@ class SimulationRecord:
             manifest,
             cast(tuple[Mapping[str, object], ...], manifest.document["work_items"]),
         )
-        if _continued_manifest(store, request) is not None:
+        checkpoint_path = _checkpoint_path(store)
+        if request.record_directory is not None:
+            _continued_checkpoint(store, manifest)
             if self._manifest_published is not None:
-                self._manifest_published(store.manifest_path)
-            return store.manifest_path
-        self._publish_manifest(store, request.plan.manifest)
-        return store.manifest_path
+                self._manifest_published(checkpoint_path)
+            return checkpoint_path
+        if store.manifest_path.exists():
+            recovery = probe_simulation_checkpoint(checkpoint_path, allow_elab_only=False)
+            if recovery is not None:
+                verify_workload(checkpoint_manifest(recovery), manifest)
+            elif checkpoint_path.exists():
+                _stored_manifest(store, manifest)
+            else:
+                continued = _stored_manifest(store, manifest)
+                _refuse_pre_checkpoint_work_items(store)
+                with store.mutation_lock():
+                    _bootstrap_initial_checkpoint_locked(store, continued, request.project_root)
+            if self._manifest_published is not None:
+                self._manifest_published(checkpoint_path)
+            return checkpoint_path
+        self._publish_manifest(store, manifest, request.project_root)
+        return checkpoint_path
 
     def _publish_manifest(
-        self, store: SimulationRecordStore, manifest: SimulationRecordManifest
+        self, store: SimulationRecordStore, manifest: SimulationRecordManifest, project_root: Path
     ) -> None:
         faults.fault_point("before:manifest_commit")
         store.publish_manifest(manifest)
+        SimulationCheckpointWriter.open(
+            store.root.parent,
+            manifest,
+            manifest_path=store.manifest_path,
+            checkout_root=project_root,
+        ).publish_initial()
         if self._manifest_published is not None:
-            self._manifest_published(store.manifest_path)
+            self._manifest_published(_checkpoint_path(store))
         faults.fault_point("after:manifest_commit")
-
-    @staticmethod
-    def _preflight_incomplete(
-        manifest: SimulationRecordManifest,
-        recovery: SimulationRecordRecovery,
-        request: NewSimulationRecordPreviewRequest,
-    ) -> None:
-        """Preflight one record's run_cwd when it still has work to run."""
-        if all(item.state == "complete" for item in recovery.items):
-            return
-        _preflight_run_directory(manifest, request.project_root)
 
     def _run_pending(
         self,
         store: SimulationRecordStore,
         manifest: SimulationRecordManifest,
-        recovery: SimulationRecordRecovery,
+        recovery: CheckpointRecovery,
         request: NewSimulationRecordRunRequest,
     ) -> tuple[str, ...]:
         project_root = request.project_root
-        project_data = resolve_checkout_booley_dir(project_root)
-        main_dir = main_booley_dir_of(project_root)  # records are Common Booley State
-        _clean_up_earlier_runs(store, manifest, recovery, project_root, project_data, main_dir)
+        paths = BooleyPaths.for_checkout(project_root)
+        project_data = paths.checkout_dir
+        main_dir = paths.common_dir  # records are Common Booley State
+        _clean_up_earlier_runs(manifest, recovery, project_root, project_data, main_dir)
         items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
         by_id = {cast(str, item["work_item_id"]): item for item in items}
         invocation = _invocation_number(request.invocation_directory)
@@ -541,29 +671,33 @@ class SimulationRecord:
             for recovered in recovery.items
             if recovered.state != "complete"
         ]
+        _clear_uncommitted_results(store, pending)
         if pending:
             _preflight_run_directory(manifest, project_root)
         self._raise_if_cancelled(request)
         self._expect_builds(request.admission, store, manifest, pending)
         flow_claim = self._flow_claim
-        capacity = SimulationRecordCapacity(
-            request.admission,
-            manifest,
-            main_dir,
-            None
-            if flow_claim is None
-            else lambda item: flow_claim.item_claim(store.root, manifest, item),
-        )
         watch = ProjectWriteWatch.begin(
             manifest,
             pending,
             project_root,
             (project_data, main_dir, store.root, request.invocation_directory),
         )
-        self._scheduler(capacity, store, manifest, project_root, invocation, request, watch).run(
-            pending
-        )
-        self._raise_if_cancelled(request)
+        for phase in _scheduling_phases(pending):
+            # The scheduler borrows the Flow's outer permit once per capacity.
+            capacity = SimulationRecordCapacity(
+                request.admission,
+                manifest,
+                main_dir,
+                None
+                if flow_claim is None
+                else lambda item: flow_claim.item_claim(store.root, manifest, item),
+            )
+            scheduler = self._scheduler(
+                capacity, store, manifest, project_root, invocation, request, watch
+            )
+            scheduler.run(phase)
+            self._raise_if_cancelled(request)
         return () if watch is None else watch.warnings()
 
     def _scheduler(
@@ -679,7 +813,8 @@ class SimulationRecord:
                 self._flow_claim.release(store.root)
             raise_if_cancelled_before_publication()
             note_final_work_item_oom_kill(work_item_label(work_item), passed=passed)
-            if own is not None and keeps_run_directories(manifest, request.project_root):
+            _verify_result_identity(manifest, attempt, result)
+            if own is not None and keeps_run_directories(manifest):
                 marked = mark_run_directory_kept(
                     own.run,
                     own.identity,
@@ -740,6 +875,7 @@ class SimulationRecord:
     def _work_execution_request(
         self, store, manifest, attempt, invocation, request, child_execution_id
     ) -> WorkExecutionRequest:
+        writer = self._checkpoint_writer
         return WorkExecutionRequest(
             store,
             manifest,
@@ -754,6 +890,7 @@ class SimulationRecord:
             child_execution_id=child_execution_id,
             pre_sim_firing_published=request.pre_sim_firing_published,
             build_settled=self._build_settled(store, attempt),
+            attempt_published=None if writer is None else writer.record_active_attempt,
         )
 
     def _publish_scheduled_result(
@@ -762,6 +899,8 @@ class SimulationRecord:
         with self._publication_gate:
             faults.fault_point("before:simulation_result")
             store.publish_result(work_item_id, result)
+            if self._checkpoint_writer is not None:
+                self._checkpoint_writer.record_result(work_item_id, result)
             faults.fault_point("after:simulation_result")
 
 
@@ -784,34 +923,100 @@ def _invocation_number(directory: Path) -> int:
 
 
 def _clean_up_earlier_runs(
-    store: SimulationRecordStore,
     manifest: SimulationRecordManifest,
-    recovery: SimulationRecordRecovery,
+    recovery: CheckpointRecovery,
     project_root: Path,
     project_data: Path,
     main_dir: Path,
 ) -> None:
     """Before scheduling, clean up after this record's interrupted attempts and older runs."""
     recover_interrupted_attempts(
-        manifest, store.interrupted_attempts(recovery), project_data, main_booley_dir=main_dir
+        manifest, recovery.interrupted_attempts, project_data, main_booley_dir=main_dir
     )
-    if keeps_run_directories(manifest, project_root):
+    if keeps_run_directories(manifest):
         retire_kept_run_directories(manifest, project_root)
-    sweep_cancelled_run_inputs(project_data)
+
+
+def _clear_uncommitted_results(
+    store: SimulationRecordStore, pending: Sequence[Mapping[str, object]]
+) -> None:
+    """Remove stale uncommitted ``result.json`` files before retrying pending items."""
+    for item in pending:
+        result_path = store.work_item_directory(cast(str, item["work_item_id"])) / "result.json"
+        if report_link_ancestor(result_path) is not None:
+            raise SimulationRecordIntegrityError(
+                f"simulation record path must not contain links: {result_path}"
+            )
+        if result_path.exists():
+            result_path.chmod(0o600)
+            result_path.unlink()
+
+
+def _verify_result_identity(
+    manifest: SimulationRecordManifest, attempt: ScheduledAttempt, result: SimulationResult
+) -> None:
+    work_item_id = cast(str, attempt.item["work_item_id"])
+    document = result.document
+    expected_workload = cast(Mapping[str, str], manifest.document["fingerprints"])[
+        "workload_sha256"
+    ]
+    if (
+        document.get("simulation_record_id") != manifest.document["simulation_record_id"]
+        or document.get("work_item_id") != work_item_id
+        or document.get("manifest_sha256") != manifest_digest(manifest)
+        or document.get("workload_sha256") != expected_workload
+    ):
+        raise SimulationRecordIntegrityError(f"result identity disagrees for {work_item_id}")
+    ordinal = document.get("attempt_ordinal")
+    if (
+        document.get("attempt_id") != attempt.attempt_id
+        or type(ordinal) is not int
+        or ordinal != attempt.ordinal
+    ):
+        raise SimulationRecordIntegrityError("result does not bind the final published attempt")
+
+
+def _scheduling_phases(
+    pending: Sequence[Mapping[str, object]],
+) -> tuple[list[Mapping[str, object]], ...]:
+    """The merge runs once every Test Run has its result, even after an out-of-memory requeue."""
+    merges = [item for item in pending if item["kind"] == "coverage_merge"]
+    others = [item for item in pending if item["kind"] != "coverage_merge"]
+    return tuple(phase for phase in (others, merges) if phase)
 
 
 def _committed_coverage_result(
-    store: SimulationRecordStore, manifest: SimulationRecordManifest
-) -> tuple[str, SimulationResult]:
-    recovery = store.scan(manifest)
-    completed = [item for item in recovery.items if item.result is not None]
+    recovery: CheckpointRecovery, manifest: SimulationRecordManifest
+) -> tuple[str, Mapping[str, object]]:
+    """The committed result that holds the Target's nested Coverage Record."""
+    items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
+    publishing = {
+        item["work_item_id"]
+        for item in items
+        if item["kind"] in {"coverage_aggregate", "coverage_merge"}
+    }
+    completed = [
+        item
+        for item in recovery.items
+        if item.work_item_id in publishing and item.state == "complete" and item.result is not None
+    ]
     if len(completed) != 1:
         raise SimulationRecordIntegrityError(
-            "coverage aggregate must have one committed Simulation result"
+            "coverage record must have one committed Coverage Record result"
         )
     result = completed[0].result
     assert result is not None
     return completed[0].work_item_id, result
+
+
+def _committed_observations(recovery: CheckpointRecovery) -> tuple[Mapping[str, object], ...]:
+    """Every committed observation in manifest order (a coverage merge commits none)."""
+    return tuple(
+        observation
+        for item in recovery.items
+        if item.state == "complete" and item.result is not None
+        for observation in result_observations(item.result)
+    )
 
 
 def _scheduled_run_directory(
@@ -919,6 +1124,118 @@ def _continued_store(request: NewSimulationRecordPreviewRequest) -> SimulationRe
     return SimulationRecordStore(request.record_directory)
 
 
+def _refuse_pre_checkpoint_work_items(store: SimulationRecordStore) -> None:
+    work_items = store.root / "work-items"
+    if work_items.exists() or is_report_link(work_items):
+        raise SimulationRecordIntegrityError(
+            "simulation.json has no versioned checkpoint and cannot be resumed; start a fresh run"
+        )
+
+
+def _bootstrap_initial_checkpoint_locked(
+    store: SimulationRecordStore, manifest: SimulationRecordManifest, project_root: Path
+) -> CheckpointRecovery:
+    checkpoint_path = _checkpoint_path(store)
+    probed = probe_simulation_checkpoint(checkpoint_path, allow_elab_only=False)
+    if probed is not None:
+        verify_workload(checkpoint_manifest(probed), manifest)
+        return probed
+    if checkpoint_path.exists():
+        raise SimulationRecordIntegrityError(
+            "simulation.json has no versioned checkpoint and cannot be resumed; start a fresh run"
+        )
+    _refuse_pre_checkpoint_work_items(store)
+    SimulationCheckpointWriter.open(
+        store.root.parent, manifest, manifest_path=store.manifest_path, checkout_root=project_root
+    ).publish_initial()
+    return recover_simulation_checkpoint(checkpoint_path)
+
+
+def _initial_recovery(
+    store: SimulationRecordStore,
+    manifest: SimulationRecordManifest,
+    request: NewSimulationRecordRunRequest,
+    opened_checkpoint: CheckpointRecovery | None = None,
+) -> CheckpointRecovery:
+    if opened_checkpoint is not None:
+        return opened_checkpoint
+    if request.record_directory is not None:
+        return recover_simulation_checkpoint(_checkpoint_path(store))
+    return _bootstrap_initial_checkpoint_locked(store, manifest, request.project_root)
+
+
+def _recover_final_checkpoint(
+    store: SimulationRecordStore, manifest: SimulationRecordManifest
+) -> tuple[CheckpointRecovery, str]:
+    expected_sha256 = manifest_digest(manifest)
+    path = _checkpoint_path(store)
+    if report_link_ancestor(path) is not None:
+        raise SimulationRecordIntegrityError(
+            f"simulation.json path must not contain links: {path}"
+        )
+    recovery = recover_simulation_checkpoint(path)
+    expected_items = tuple(
+        cast(str, item["work_item_id"])
+        for item in cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
+    )
+    recovered_items = tuple(item.work_item_id for item in recovery.items)
+    if (
+        recovery.simulation_record_id != manifest.document["simulation_record_id"]
+        or recovery.manifest_sha256 != expected_sha256
+        or recovered_items != expected_items
+    ):
+        raise SimulationRecordIntegrityError("simulation.json checkpoint disagrees with manifest")
+    return recovery, expected_sha256
+
+
+def _checkpoint_grade(recovery: CheckpointRecovery) -> tuple[bool, str]:
+    valid_grades = {grade.value for grade in StrictGrade}
+    grades: list[str] = []
+    for item in recovery.items:
+        if item.state == "complete" and item.result is not None:
+            grade = item.result.get("grade")
+            if not isinstance(grade, str) or grade not in valid_grades:
+                raise SimulationRecordIntegrityError("Simulation Result grade is invalid")
+            grades.append(grade)
+    complete = not recovery.pending and not recovery.interrupted
+    return complete, aggregate_grade(grades, complete=complete)
+
+
+def _publish_final_summary(
+    store: SimulationRecordStore,
+    manifest: SimulationRecordManifest,
+    manifest_sha256: str,
+    final: CheckpointRecovery,
+) -> Mapping[str, object]:
+    complete, grade = _checkpoint_grade(final)
+    faults.fault_point("before:summary_replace")
+    summary = store.publish_summary(
+        manifest,
+        manifest_sha256,
+        complete=complete,
+        aggregate_grade_value=grade,
+        completed=final.completed,
+        interrupted=final.interrupted,
+        pending=final.pending,
+    )
+    faults.fault_point("after:summary_replace")
+    return summary
+
+
+def _checkpoint_path(store: SimulationRecordStore) -> Path:
+    return store.root.parent / "simulation.json"
+
+
+def _continued_checkpoint(
+    store: SimulationRecordStore, planned: SimulationRecordManifest
+) -> tuple[CheckpointRecovery, SimulationRecordManifest]:
+    """The record's checkpoint and manifest, once *planned* has the same workload identity."""
+    recovery = recover_simulation_checkpoint(_checkpoint_path(store))
+    stored = checkpoint_manifest(recovery)
+    verify_workload(stored, planned)
+    return recovery, stored
+
+
 def _stored_manifest(
     store: SimulationRecordStore, planned: SimulationRecordManifest
 ) -> SimulationRecordManifest:
@@ -926,18 +1243,6 @@ def _stored_manifest(
     stored = store.load_manifest()
     verify_workload(stored, planned)
     return stored
-
-
-def _continued_manifest(
-    store: SimulationRecordStore, request: NewSimulationRecordRunRequest
-) -> SimulationRecordManifest | None:
-    """The stored manifest this run continues; None when it publishes its own.
-
-    A named ``record_directory`` never gets a new manifest: a missing one is refused.
-    """
-    if request.record_directory is None and not store.manifest_path.exists():
-        return None
-    return _stored_manifest(store, request.plan.manifest)
 
 
 def _new_store(request: NewSimulationRecordRunRequest) -> SimulationRecordStore:
@@ -955,7 +1260,7 @@ def _outcome(
     store: SimulationRecordStore,
     manifest: SimulationRecordManifest,
     summary: Mapping[str, object],
-    recovery: SimulationRecordRecovery,
+    recovery: CheckpointRecovery,
     coverage_reference: CoverageRecordReference | None = None,
     warnings: tuple[str, ...] = (),
 ) -> SimulationRecordOutcome:
@@ -974,17 +1279,19 @@ def _outcome(
         _acceptance_ready(manifest, observations, complete, grade),
         _recovery_status(store.manifest_path, manifest_digest(manifest), recovery),
         diagnostics=warnings,
-        pre_sim_firings=collect_pre_sim_firings(store.manifest_path),
+        pre_sim_firings=collect_pre_sim_firings(_checkpoint_path(store)),
+        manifest=manifest,
+        target_root=store.root.parent,
     )
 
 
 def _recovery_status(
-    manifest_path: Path, manifest_sha256: str, recovery: SimulationRecordRecovery
+    manifest_path: Path, manifest_sha256: str, recovery: CheckpointRecovery
 ) -> SimulationRecordRecoveryStatus:
     return SimulationRecordRecoveryStatus(
         manifest_path=manifest_path,
         manifest_sha256=manifest_sha256,
-        completed=recovery.complete,
+        completed=recovery.completed,
         interrupted=recovery.interrupted,
         pending=recovery.pending,
     )
@@ -1029,7 +1336,7 @@ def _acceptance_ready(
 def _acceptance_facts(
     store: SimulationRecordStore,
     manifest: SimulationRecordManifest,
-    recovery: SimulationRecordRecovery,
+    recovery: CheckpointRecovery,
     coverage_reference: CoverageRecordReference | None = None,
 ) -> tuple[AcceptanceFacts, tuple[Mapping[str, object], ...]]:
     items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
@@ -1082,9 +1389,10 @@ def _coverage_acceptance_reference(
     }
 
 
+@reads_simulation_record_documents
 def collected_result_facts(
     store: SimulationRecordStore,
-    recovery: SimulationRecordRecovery,
+    recovery: CheckpointRecovery,
     by_id: Mapping[object, Mapping[str, object]],
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     """The consumed-result and observation facts of every terminal result in *recovery*.
@@ -1094,36 +1402,40 @@ def collected_result_facts(
     """
     consumed: list[dict[str, object]] = []
     observations: list[dict[str, object]] = []
+    invocation = store.root.parents[2]
+    checkpoint_relative = _checkpoint_path(store).relative_to(invocation).as_posix()
     for recovered in recovery.items:
-        if recovered.result is None:
+        if recovered.state != "complete" or recovered.result is None:
             continue
         item = by_id[recovered.work_item_id]
-        result_path = store.work_item_directory(recovered.work_item_id) / "result.json"
-        raw = result_path.read_bytes()
+        document = recovered.result
+        raw = canonical_json_bytes(document)
         digest = content_digest(raw)
-        invocation = store.root.parents[2]
-        relative = result_path.relative_to(invocation).as_posix()
-        document = recovered.result.document
+        # "bytes" and "sha256" describe this item's result entry in "path", not the whole file.
         reference = {
             "path_base": "origin_invocation",
-            "path": relative,
+            "path": checkpoint_relative,
             "bytes": len(raw),
             "sha256": digest,
             "kind": "simulation_result",
             "owner": document["attempt_id"],
         }
-        consumed.append(
-            {
-                "work_item_id": recovered.work_item_id,
-                "role": item["role"],
-                "revision": item["revision"],
-                "target": item["target"],
-                "attempt_id": document["attempt_id"],
-                "result": reference,
-                "finished_at": document["finished_at"],
-            }
-        )
-        results = result_observations(recovered.result)
+        entry: dict[str, object] = {
+            "work_item_id": recovered.work_item_id,
+            "role": item["role"],
+            "revision": item["revision"],
+            "target": item["target"],
+            "attempt_id": document["attempt_id"],
+            "attempt_ordinal": document["attempt_ordinal"],
+            "evidence": document["evidence"],
+            "diagnostics": document["diagnostics"],
+            "result": reference,
+            "finished_at": document["finished_at"],
+        }
+        if "kept_run_directory" in document:
+            entry["kept_run_directory"] = document["kept_run_directory"]
+        consumed.append(entry)
+        results = result_observations(document)
         observations.extend(_observation_facts(recovered.work_item_id, item, digest, results))
     return consumed, observations
 
@@ -1144,20 +1456,26 @@ _OBSERVATION_MEMBERS = frozenset(
 
 
 @reads_simulation_record_documents
-def result_observations(result: SimulationResult) -> tuple[Mapping[str, object], ...]:
+def result_observations(
+    result: SimulationResult | Mapping[str, object],
+) -> tuple[Mapping[str, object], ...]:
     """The observations of a stored *result*, each checked for the members facts read.
 
     The result decoder checks only the document boundary (#1744), so the
     enum values, test name and cycle count that feed acceptance are checked
     here. A bad value raises the record integrity error.
     """
-    observations = cast(tuple[Mapping[str, object], ...], result.document["observations"])
-    if not isinstance(observations, tuple):
+    document = result.document if isinstance(result, SimulationResult) else result
+    raw_observations = document["observations"]
+    if not isinstance(raw_observations, list | tuple):
         raise TypeError("result observations must be a list")
-    for item in observations:
+    validated: list[Mapping[str, object]] = []
+    for item in raw_observations:
+        if not isinstance(item, Mapping):
+            raise TypeError("observation must be a mapping")
         # Facts spread each observation after the identity members, so an extra key would
         # override them.
-        if set(item) != _OBSERVATION_MEMBERS:
+        if set(item) - {"custom_metrics"} != _OBSERVATION_MEMBERS:
             raise ValueError("observation must have exactly the recorded members")
         ExecutionObservation(item["execution"])
         FunctionalObservation(item["functional"])
@@ -1169,7 +1487,10 @@ def result_observations(result: SimulationResult) -> tuple[Mapping[str, object],
         cycle_count = item["cycle_count"]
         if cycle_count is not None and (type(cycle_count) is not int or cycle_count < 0):
             raise ValueError("observation cycle count must be a nonnegative integer or null")
-    return observations
+        if "custom_metrics" in item:
+            validate_observation_custom_metrics(item["custom_metrics"])
+        validated.append(cast(Mapping[str, object], item))
+    return tuple(validated)
 
 
 def _observation_facts(
@@ -1212,4 +1533,5 @@ __all__ = [
     "SimulationRecordOutcome",
     "SimulationRecordPolicy",
     "WorkExecutionRequest",
+    "publish_pre_sim_firing",
 ]

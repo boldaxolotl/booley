@@ -92,7 +92,7 @@ jobs:
         run: |
           {
             echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            echo "recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.base"),)))')"
+            echo "recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.base"),)))')"
             echo "tag=candidate-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           } >> "${GITHUB_OUTPUT}"
 
@@ -185,31 +185,25 @@ jobs:
             echo "version=$(cat VERSION)"
             echo "revision=$(git rev-parse --short HEAD)"
             echo "source_updated_at=$(git log -1 --format=%cI HEAD)"
-            echo "wheel_source_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
-            echo "runtime_base_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
-            echo "substrate_inputs=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
-            echo "substrate_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.substrate"),)))')"
-            echo "overlay_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
+            echo "wheel_source_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
+            echo "runtime_base_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
+            echo "substrate_inputs=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
+            echo "substrate_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.substrate"),)))')"
+            echo "overlay_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
           } >> "$GITHUB_OUTPUT"
 
+      # This job builds the published wheel and images, so it restores no
+      # cache; see .github/ci/README.md#release-jobs-restore-no-cache.
       - name: Set up Python
-        id: setup-python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-          cache: pip
-
-      # A prefix-restored pip cache never shrinks; see .github/ci/README.md#pip-cache.
-      - name: Drop pip cache restored from an older dependency set
-        if: steps.setup-python.outputs.cache-hit != 'true'
-        timeout-minutes: 3
-        run: python -m pip cache purge
 
       - name: Build wheel
         id: wheel
         run: |
           pip install -r .github/ci/requirements-build.txt
-          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.RUNTIME_IMAGE)'
+          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.RUNTIME_IMAGE)'
           trap 'rm -f src/booley/_build_commit.py' EXIT
           rm -rf build/
           python -m build --wheel --outdir dist/
@@ -253,7 +247,6 @@ jobs:
             io.booley.build.parent-artifact-kind=registry-digest
             io.booley.build.parent-artifact=${{ needs.runtime-base.outputs.image }}
             io.booley.build.origin=registry
-          cache-from: type=gha,scope=sandbox-substrate
 
       - name: Build complete standard image
         id: build
@@ -285,10 +278,6 @@ jobs:
             io.booley.build.parent-artifact-kind=registry-digest
             io.booley.build.parent-artifact=${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}@${{ steps.substrate.outputs.digest }}
             io.booley.build.origin=registry
-          cache-from: type=gha,scope=sandbox-wheel
-          # The shared scope has one writer: main pushes in test.yml. Release
-          # builds reuse it without replacing it with tag- or dispatch-specific
-          # state.
 
   # RISC-V uses the exact standard-substrate digest, then applies the same wheel
   # bytes as the standard final image.
@@ -314,11 +303,11 @@ jobs:
             echo "version=$(cat VERSION)"
             echo "revision=$(git rev-parse --short HEAD)"
             echo "source_updated_at=$(git log -1 --format=%cI HEAD)"
-            echo "wheel_source_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
-            echo "runtime_base_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
-            echo "standard_substrate_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
-            echo "substrate_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.riscv"),)))')"
-            echo "overlay_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
+            echo "wheel_source_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
+            echo "runtime_base_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
+            echo "standard_substrate_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
+            echo "substrate_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.riscv"),)))')"
+            echo "overlay_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
           } >> "$GITHUB_OUTPUT"
 
       - name: Restore exact release wheel
@@ -457,10 +446,10 @@ jobs:
           EXPECTED_WHEEL_SHA256: ${{ needs.build-and-push.outputs.wheel-sha256 }}
         run: |
           mkdir -p "${RUNNER_TEMP}/standard-image-evidence"
-          expected_wheel_source="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
-          expected_runtime_base_contract="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
-          expected_standard_substrate_contract="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
-          expected_recipe="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
+          expected_wheel_source="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
+          expected_runtime_base_contract="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
+          expected_standard_substrate_contract="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
+          expected_recipe="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
           python .github/scripts/release_validation/image_provenance.py \
             --image "${IMAGE}" --candidate-sha "${GITHUB_SHA}" \
             --image-digest "${IMAGE_DIGEST}" --expected-wheel-source "${expected_wheel_source}" \
@@ -574,7 +563,7 @@ jobs:
       - name: Build official-release wheel from the candidate
         run: |
           pip install -r .github/ci/requirements-build.txt
-          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.OFFICIAL_RELEASE)'
+          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.OFFICIAL_RELEASE)'
           trap 'rm -f src/booley/_build_commit.py' EXIT
           rm -rf build/
           python -m build --wheel --outdir dist/
@@ -749,10 +738,10 @@ jobs:
           docker run --rm --network none --entrypoint cat "${BASE_IMAGE}" /usr/local/share/booley/base-package-inventory.json > "${evidence}/standard-package-inventory.json"
           docker run --rm --network none --entrypoint cat "${RISCV_IMAGE}" /usr/local/share/booley/base-package-inventory.json > "${evidence}/package-inventory.json"
           cmp "${evidence}/standard-package-inventory.json" "${evidence}/package-inventory.json"
-          expected_wheel_source="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
-          expected_runtime_base_contract="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
-          expected_standard_substrate_contract="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
-          expected_recipe="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
+          expected_wheel_source="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
+          expected_runtime_base_contract="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
+          expected_standard_substrate_contract="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
+          expected_recipe="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
           python .github/scripts/release_validation/image_provenance.py \
             --image "${RISCV_IMAGE}" --candidate-sha "${GITHUB_SHA}" \
             --image-digest "${RISCV_DIGEST}" --expected-wheel-source "${expected_wheel_source}" \

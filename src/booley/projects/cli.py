@@ -15,15 +15,13 @@ from booley.projects import image_keepers, inventory
 
 
 class KeeperOperations(Protocol):
-    """Host-coordinated keeper operations supplied by the command composition layer."""
+    """Host-coordinated Project cleanup operations supplied by the command composition layer."""
 
     def forget_project(
         self, project: Path, *, purge: bool = False
-    ) -> tuple[Path, image_keepers.KeeperRelease, image_keepers.PurgeResult | None]: ...
+    ) -> tuple[Path, image_keepers.PurgeResult | None]: ...
 
     def project_leftovers(self, project: Path) -> tuple[image_keepers.Leftover, ...]: ...
-
-    def prune_keepers(self, confirm: str | None = None) -> image_keepers.PruneResult: ...
 
     def prune_stamps(self, roots: tuple[str, ...]) -> image_keepers.StampPrune: ...
 
@@ -39,7 +37,7 @@ def add_subparser(subparsers: argparse._SubParsersAction) -> None:
     )
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     actions = parser.add_subparsers(
-        dest="projects_action", metavar="{discover,forget,prune-keepers,prune-stamps}"
+        dest="projects_action", metavar="{discover,forget,prune-stamps}"
     )
     discover = actions.add_parser(
         "discover", help="Remember initialized Projects beneath explicit search roots"
@@ -59,10 +57,6 @@ def add_subparser(subparsers: argparse._SubParsersAction) -> None:
     forget.add_argument(
         "--json", action="store_true", default=argparse.SUPPRESS, help="Emit machine-readable JSON"
     )
-
-    prune = actions.add_parser("prune-keepers", help="Preview orphan issued image keepers")
-    prune.add_argument("--confirm", metavar="DIGEST", help="Release exactly the confirmed preview")
-    prune.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     stamps = actions.add_parser(
         "prune-stamps",
@@ -87,17 +81,13 @@ def run(
         if action == "discover":
             discovered = inventory.discover_projects(tuple(args.search_roots))
             return _render_discovered(discovered, json_output=getattr(args, "json", False))
-        if action in {"forget", "prune-keepers", "prune-stamps"} and keeper_operations is None:
+        if action in {"forget", "prune-stamps"} and keeper_operations is None:
             raise inventory.ProjectInventoryError(
-                "Project keeper access requires host lifecycle coordination"
+                "Project lifecycle cleanup requires host lifecycle coordination"
             )
         if action == "forget":
             assert keeper_operations is not None
             return _run_forget(args, keeper_operations, leftovers_view)
-        if action == "prune-keepers":
-            assert keeper_operations is not None
-            result = keeper_operations.prune_keepers(args.confirm)
-            return _render_prune(result, json_output=getattr(args, "json", False))
         if action == "prune-stamps":
             assert keeper_operations is not None
             pruned = keeper_operations.prune_stamps(tuple(args.roots))
@@ -118,16 +108,10 @@ def run(
 def _run_forget(
     args: argparse.Namespace, keeper_operations: KeeperOperations, leftovers_view: LeftoversView
 ) -> int:
-    forgotten, keeper, purged = keeper_operations.forget_project(args.project, purge=args.purge)
-    try:
-        left = keeper_operations.project_leftovers(forgotten)
-    except inventory.ProjectInventoryError as exc:
-        raise inventory.ProjectInventoryError(
-            f"{exc} (keeper {keeper.status}: {keeper.tag})"
-        ) from exc
+    forgotten, purged = keeper_operations.forget_project(args.project, purge=args.purge)
+    left = keeper_operations.project_leftovers(forgotten)
     return _render_forgotten(
         forgotten,
-        keeper,
         purged,
         left,
         json_output=getattr(args, "json", False),
@@ -151,7 +135,6 @@ def _render_discovered(discovered: tuple[Path, ...], *, json_output: bool) -> in
 
 def _render_forgotten(
     forgotten: Path,
-    keeper: image_keepers.KeeperRelease,
     purged: image_keepers.PurgeResult | None,
     left: tuple[image_keepers.Leftover, ...],
     *,
@@ -162,15 +145,12 @@ def _render_forgotten(
         document = {
             "schema": 1,
             "forgotten": str(forgotten),
-            "keeper": asdict(keeper),
             "purge": asdict(purged) if purged is not None else None,
             "leftovers": [asdict(item) for item in left],
         }
         print(json.dumps(document, indent=2))
         return 0
     print(f"Forgot Project path: {forgotten}")
-    image = f" ({keeper.image_id})" if keeper.image_id is not None else ""
-    print(f"Keeper {keeper.status}: {keeper.tag}{image}")
     for name in purged.removed if purged else ():
         print(f"Removed: {name}")
     for line in purged.kept if purged else ():
@@ -195,26 +175,6 @@ def _render_forgotten(
             f"Remove the unused ones with: booley projects forget --purge {quote_arg(str(forgotten))}"
         )
     return 0
-
-
-def _render_prune(result: image_keepers.PruneResult, *, json_output: bool) -> int:
-    if json_output:
-        print(json.dumps(asdict(result), indent=2))
-    else:
-        for candidate in result.candidates:
-            print(f"{candidate.tag} {candidate.image_id} [{candidate.reason}]")
-        if result.digest is None:
-            print("Nothing to release.")
-        else:
-            print(f"Preview digest: {result.digest}")
-            print("Confirm with: booley projects prune-keepers --confirm " + result.digest)
-        for tag in result.released:
-            print(f"Keeper tag released: {tag}")
-        for tag in result.retained:
-            print(f"Keeper tag retained or unresolved: {tag}")
-        for error in result.errors:
-            print(f"ERROR: {error}", file=sys.stderr)
-    return 2 if result.errors else 0
 
 
 def _render_pruned_stamps(

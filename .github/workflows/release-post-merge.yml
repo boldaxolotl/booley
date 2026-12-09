@@ -1,8 +1,8 @@
 name: Release post-merge
 
 # Default-branch post-merge release workflow: tags the approved merged candidate once,
-# verifies publication read-only outside the release Environment, reports blockers, and
-# deletes the workflow-created release branch on close.
+# verifies publication read-only outside the release Environment, repins the demo and
+# opens Booley's demo-pins PR, reports failures, and deletes workflow-created branches.
 on:
   pull_request_target:
     branches: [main]
@@ -38,7 +38,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: {python-version: "3.13"}
       - id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
@@ -116,8 +116,73 @@ jobs:
           cat "${verdict}" >> "${GITHUB_OUTPUT}"
           { sed 's/^/- /' "${verdict}"; printf '\n```json\n'; cat "${evidence}"; printf '```\n'; } >> "${GITHUB_STEP_SUMMARY}"
 
-  notify:
+  repin:
     needs: [tag, verify]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+      needs.tag.result == 'success' && needs.tag.outputs.tagged == 'true' &&
+      needs.verify.result == 'success' && needs.verify.outputs.verdict == 'pass' &&
+      needs.verify.outputs.wait_status == 'completed' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: release
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: main, persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.13"}
+      - name: Install the text scanner dependency
+        run: python -m pip install -r .github/ci/requirements-scanner.txt
+      - id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: |
+            booley
+            booley-prj-picorv32
+          permission-contents: write
+          permission-pull-requests: write
+          permission-actions: read
+          permission-statuses: read
+      - id: repin
+        name: Repin demo Sandbox Image
+        env: {GH_TOKEN: "${{ steps.app-token.outputs.token }}", BOOLEY_LEAK_GUARD_KEY_B64: "${{ secrets.BOOLEY_LEAK_GUARD_KEY_B64 }}", BOOLEY_LEAK_GUARD_ALLOWED_AUTHORS: "363449203+booley-release[[]bot[]]@users.noreply.github.com", VERSION: "${{ needs.tag.outputs.version }}", NAME: "booley-release[bot]", EMAIL: "363449203+booley-release[bot]@users.noreply.github.com"}
+        run: |
+          out="${RUNNER_TEMP}/repin-demo"
+          python .github/scripts/release.py repin-demo --target "${VERSION}" --git-name "${NAME}" --git-email "${EMAIL}" --push | tee "${out}" >> "${GITHUB_OUTPUT}"
+          sed 's/^/- /' "${out}" >> "${GITHUB_STEP_SUMMARY}"
+      - id: merge-demo
+        name: Wait for demo checks and merge repin PR
+        env: {GH_TOKEN: "${{ steps.app-token.outputs.token }}", DEMO_PR: "${{ steps.repin.outputs.pull_request_number }}", DEMO_COMMIT: "${{ steps.repin.outputs.commit }}"}
+        run: |
+          out="${RUNNER_TEMP}/merge-demo"
+          python .github/scripts/release.py wait-and-merge-demo-pr --pull-request "${DEMO_PR}" --commit "${DEMO_COMMIT}" --timeout-seconds 1800 | tee "${out}" >> "${GITHUB_OUTPUT}"
+          sed 's/^/- /' "${out}" >> "${GITHUB_STEP_SUMMARY}"
+      - id: commit-demo-pins
+        name: Commit updated Booley demo pins
+        env: {VERSION: "${{ needs.tag.outputs.version }}", DEMO_MERGE_COMMIT: "${{ steps.merge-demo.outputs.merge_commit }}", NAME: "booley-release[bot]", EMAIL: "363449203+booley-release[bot]@users.noreply.github.com"}
+        run: |
+          git switch -c "demo-pins/booley-${VERSION}"
+          python .github/scripts/release.py update-demo-pins --commit "${DEMO_MERGE_COMMIT}"
+          git add -A
+          git -c "user.name=${NAME}" -c "user.email=${EMAIL}" -c "commit.gpgsign=false" commit -m "chore: update demo pins for Booley ${VERSION}"
+      - id: open-demo-pins-pr
+        name: Open Booley demo-pins PR
+        env: {GH_TOKEN: "${{ steps.app-token.outputs.token }}", BOOLEY_LEAK_GUARD_KEY_B64: "${{ secrets.BOOLEY_LEAK_GUARD_KEY_B64 }}", VERSION: "${{ needs.tag.outputs.version }}", DEMO_MERGE_COMMIT: "${{ steps.merge-demo.outputs.merge_commit }}"}
+        run: |
+          out="${RUNNER_TEMP}/open-demo-pins-pr"
+          python .github/scripts/release.py open-demo-pins-pr --target "${VERSION}" --demo-commit "${DEMO_MERGE_COMMIT}" | tee "${out}" >> "${GITHUB_OUTPUT}"
+          sed 's/^/- /' "${out}" >> "${GITHUB_STEP_SUMMARY}"
+      - id: cleanup-demo-branch
+        name: Delete workflow-created demo repin branch
+        if: ${{ !cancelled() && steps.repin.outcome == 'success' }}
+        env: {GH_TOKEN: "${{ steps.app-token.outputs.token }}", DEMO_PR: "${{ steps.repin.outputs.pull_request_number }}", DEMO_BRANCH: "${{ steps.repin.outputs.branch }}", DEMO_COMMIT: "${{ steps.repin.outputs.commit }}"}
+        run: python .github/scripts/release.py delete-branch --repository boldaxolotl/booley-prj-picorv32 --pull-request "${DEMO_PR}" --branch "${DEMO_BRANCH}" --head-sha "${DEMO_COMMIT}" --allow-open
+
+  notify:
+    needs: [tag, verify, repin]
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event.pull_request.merged == true &&
       github.event.pull_request.base.ref == 'main' &&
@@ -126,7 +191,7 @@ jobs:
       startsWith(github.event.pull_request.head.ref, 'release/') &&
       (needs.tag.result != 'success' || needs.tag.outputs.tagged != 'true' ||
       needs.verify.result != 'success' || needs.verify.outputs.verdict != 'pass' ||
-      needs.verify.outputs.wait_status != 'completed') }}
+      needs.verify.outputs.wait_status != 'completed' || needs.repin.result != 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release
@@ -143,7 +208,7 @@ jobs:
       - name: Install the text scanner dependency
         run: python -m pip install -r .github/ci/requirements-scanner.txt
       - id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
@@ -176,7 +241,10 @@ jobs:
           python .github/scripts/release.py notify "${args[@]}"
       - id: report-publication
         name: Report publication
-        if: ${{ needs.tag.outputs.tagged == 'true' }}
+        if: >-
+          ${{ needs.tag.outputs.tagged == 'true' &&
+          (needs.tag.result != 'success' || needs.verify.result != 'success' ||
+          needs.verify.outputs.verdict != 'pass' || needs.verify.outputs.wait_status != 'completed') }}
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           BOOLEY_LEAK_GUARD_KEY_B64: ${{ secrets.BOOLEY_LEAK_GUARD_KEY_B64 }}
@@ -202,15 +270,32 @@ jobs:
           args=(--stage publication --job-result "${job_result}" --outcome "${outcome}" --reason "${reason}" --version "${VERSION}" --run-url "${RUN_URL}" --assignee "${MAINTAINER}" --blocker)
           [[ "${VERIFIED}" == "success" ]] && args+=(--published "${PUBLISHED}")
           python .github/scripts/release.py notify "${args[@]}"
+      - id: report-repin
+        name: Report repin
+        if: >-
+          ${{ needs.tag.result == 'success' && needs.tag.outputs.tagged == 'true' &&
+          needs.verify.result == 'success' && needs.verify.outputs.verdict == 'pass' &&
+          needs.verify.outputs.wait_status == 'completed' && needs.repin.result != 'success' }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BOOLEY_LEAK_GUARD_KEY_B64: ${{ secrets.BOOLEY_LEAK_GUARD_KEY_B64 }}
+          JOB_RESULT: ${{ needs.repin.result }}
+        run: |
+          job_result="${JOB_RESULT}"; outcome=""; reason=""
+          if [[ "${job_result}" != "failure" && "${job_result}" != "cancelled" ]]; then
+            job_result="success"; outcome="fail"; reason="repin job ended with result ${JOB_RESULT:-empty}"
+          fi
+          python .github/scripts/release.py notify --stage repin --job-result "${job_result}" --outcome "${outcome}" --reason "${reason}" --version "${VERSION}" --run-url "${RUN_URL}" --assignee "${MAINTAINER}"
 
   cleanup-branch:
-    needs: [tag, verify, notify]
+    needs: [tag, verify, repin, notify]
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/main' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.user.login == 'booley-release[bot]' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'release/') }}
+      (startsWith(github.event.pull_request.head.ref, 'release/') ||
+      startsWith(github.event.pull_request.head.ref, 'demo-pins/booley-')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release
@@ -221,12 +306,12 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: {python-version: "3.13"}
       - id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: read
-      - name: Delete workflow-created release branch
+      - name: Delete workflow-created branch
         env: {GH_TOKEN: "${{ steps.app-token.outputs.token }}", PR_NUMBER: "${{ github.event.pull_request.number }}", HEAD_REF: "${{ github.event.pull_request.head.ref }}", HEAD_SHA: "${{ github.event.pull_request.head.sha }}"}
         run: python .github/scripts/release.py delete-branch --pull-request "${PR_NUMBER}" --branch "${HEAD_REF}" --head-sha "${HEAD_SHA}"

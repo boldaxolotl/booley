@@ -548,7 +548,7 @@ def test_declared_stream_monitor_stops_with_the_run(tmp_path: Path, request, mon
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     session = TraceSession(tmp_path / "work")
-    streams = DeclaredTraceStreams.start(session, ("fpu.vcd",), run_dir, tmp_path / ".booley")
+    streams = DeclaredTraceStreams.start(session, ("fpu.vcd",), run_dir)
     before = set(threading.enumerate())
 
     try:
@@ -562,3 +562,22 @@ def test_declared_stream_monitor_stops_with_the_run(tmp_path: Path, request, mon
 
     assert termination.kind == "timeout"
     assert leaked == []
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="oom_score_adj is a Linux /proc file"
+)
+def test_supervised_simulator_launch_inherits_static_oom_score_adj(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.runtime.test_oom_launcher import (
+        CHILD_AND_GRANDCHILD_SCRIPT,
+        select_target_oom_score_adj,
+    )
+
+    proc_oom = Path("/proc/self/oom_score_adj")
+    parent_before, target_adj = select_target_oom_score_adj(monkeypatch)
+    lines, proc, termination = run_supervised(_launch(tmp_path, CHILD_AND_GRANDCHILD_SCRIPT))
+    assert (proc.returncode, termination.kind) == (0, "completed")
+    assert lines[0].strip() == f"{target_adj},{target_adj}"
+    assert int(proc_oom.read_text(encoding="utf-8").strip()) == parent_before

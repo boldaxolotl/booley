@@ -13,7 +13,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -23,7 +23,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.core.build_paths import work_root_for
 from booley.core.file_lock import LockContentionError, acquire_file_lock, release_file_lock
 from booley.flows import run_log
@@ -204,6 +203,8 @@ def _write_runtime_input_project(
 ) -> Path:
     state = root / ".booley"
     state.mkdir(parents=True)
+    if not (root / ".git").exists():
+        run_bounded_child(["git", "-C", str(root), "init", "-q"], check=True)
     (state / "booley.toml").write_text("", encoding="utf-8")
     (root / "tb.sv").write_text("module tb; endmodule\n", encoding="utf-8")
     firmware = root / "data" / "firmware.hex"
@@ -262,8 +263,11 @@ def _write_fake_icarus_tools(root: Path) -> Path:
 
 def _write_stale_compiler_fixture(root: Path) -> tuple[Path, Path]:
     """A compiler that deliberately leaves an existing image stale."""
+    from tests.booley_checkouts_support import init_repo
+
     project = root / "project"
     project.mkdir()
+    init_repo(project)
     (project / ".booley").mkdir()
     source = project / "tb.sv"
     source.write_text("module tb; // OLD\nendmodule\n", encoding="utf-8")
@@ -1427,7 +1431,6 @@ def test_projected_core_bad_overlay_reaches_design_failure(
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
     monkeypatch.setenv("BOOLEY_DIR", str(state))
-    reset_cache()
 
     handle = TargetCatalog.build(project).select("sim", for_flow="sim")
     previous_booley_dir = os.environ.get("BOOLEY_DIR")
@@ -1447,7 +1450,6 @@ def test_projected_core_bad_overlay_reaches_design_failure(
             monkeypatch.delenv("BOOLEY_DIR", raising=False)
         else:
             monkeypatch.setenv("BOOLEY_DIR", previous_booley_dir)
-        reset_cache()
 
 
 @dataclass
@@ -1484,6 +1486,8 @@ def stale_icarus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _StaleIcaru
     pytest.importorskip("fusesoc")
     pytest.importorskip("edalize")
     project, source = _write_stale_compiler_fixture(tmp_path)
+    if not (project / ".git").exists():
+        run_bounded_child(["git", "-C", str(project), "init", "-q"], check=True)
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
     return _StaleIcarus(project, source)
 
@@ -2088,24 +2092,20 @@ def test_doctor_bad_preview_uses_placeholder_without_filesystem_side_effects(
     ("configured", "shown"),
     [
         ("runs/{target}/{attempt}", "runs/<target>/<attempt>"),
-        ("tests/work", "tests/work"),
-        pytest.param(
-            None, ".booley/.runtime/sim-runs/<record>/<test>/<attempt>", id="own"
-        ),  # sim-run-view (#6424)
+        ("/abs/work", "/abs/work"),
+        pytest.param(None, ".booley/.runtime/sim-runs/<record>/<test>/<attempt>", id="own"),
         pytest.param(
             "tests/work",
             ".booley/.runtime/sim-runs/<record>/<test>/<attempt>/tests/work",
             id="view",
-        ),  # sim-run-view with a literal run_cwd (#6413)
+        ),
     ],
 )
 def test_preview_shows_unfilled_run_cwd_placeholders(
     tmp_path: Path, configured: str | None, shown: str
 ) -> None:
     (tmp_path / ".booley").mkdir()
-    toml = '[features]\nenable = ["sim-run-view"]\n' if "sim-runs" in shown else ""
-    if configured is not None:
-        toml = f'[flows.sim]\nrun_cwd = "{configured}"\n' + toml
+    toml = f'[flows.sim]\nrun_cwd = "{configured}"\n' if configured is not None else ""
     (tmp_path / ".booley/booley.toml").write_text(toml, encoding="utf-8")
 
     script = _preview(_handle(tmp_path), NamedTests(("smoke",))).commands[0][2]
@@ -2657,7 +2657,6 @@ def test_trace_declarations_are_frozen_at_planning(tmp_path: Path) -> None:
     assert outcome.verdict == "pass"
     (work,) = (launched_work(command) for command in launches)
     assert work.trace_files == ("../first/*.fst",)
-    assert work.booley_dir == str(tmp_path / ".booley")
     assert (work.timeout_s, work.trace_convert_timeout_s) == (1, 7)
     # simulation timeout + conversion budget + the fixed 90 s margin
     assert launch_timeouts == [1 + 7 + 90]
@@ -3242,9 +3241,7 @@ def test_private_launch_falls_back_to_shared_run_directory_when_symlinks_fail(
     from booley.flows.test_runs import build_test_run
 
     (tmp_path / ".booley").mkdir()
-    toml = (
-        f'[flows.sim]\nrun_cwd = "{run_cwd}"\n' if run_cwd else ""
-    ) + '[features]\nenable = ["sim-run-view"]\n'
+    toml = f'[flows.sim]\nrun_cwd = "{run_cwd}"\n' if run_cwd else ""
     (tmp_path / ".booley/booley.toml").write_bytes(toml.encode())
     if run_cwd:
         (tmp_path / run_cwd).mkdir(parents=True)
@@ -3275,3 +3272,120 @@ def test_private_launch_falls_back_to_shared_run_directory_when_symlinks_fail(
         == (tmp_path / (run_cwd or ".")).resolve()
     )
     assert any("symlink denied" in rec.message for rec in caplog.records)
+
+
+def _unified_run_invoker(project: Path, *, fail_rc: int = 0) -> Callable[..., SubprocessResult]:
+    fusesoc_invoke = _subprocess_invoker(project)
+
+    def _invoke(cmd: list[str], *, timeout: int, cwd: Path | None = None) -> SubprocessResult:
+        if is_fusesoc_command(cmd):
+            return fusesoc_invoke(cmd, timeout=timeout)
+        script = cmd[-1]
+        token_match = re.search(r"BOOLEY_BUILD_STAGE token=([0-9a-f]+)", script)
+        if token_match is not None:
+            words = shlex.split(script)
+            build_dir = Path(words[words.index("-C") + 1])
+            if not build_dir.is_absolute():
+                build_dir = (cwd or project) / build_dir
+            (build_dir / "acme_lib_runtime_input_1").write_bytes(b"sim-image")
+            return SubprocessResult(
+                returncode=0,
+                stdout=f"BOOLEY_BUILD_STAGE token={token_match.group(1)} rc=0 duration_ms=1\n",
+            )
+        work = launched_work(cmd)
+        result_path = Path(work.adapter_result_path)
+        write_adapter_result(
+            AdapterTransportIdentity(
+                adapter=work.adapter,
+                attempt_token=work.attempt_token,
+                target_identity=work.target_identity,
+                selected_tests=work.tests,
+                result_path=result_path,
+            ),
+            AdapterResult(
+                True,
+                False,
+                0,
+                work.tests,
+                test_results=(AdapterTestResult(name="smoke", verdict="pass"),),
+            ),
+        )
+        return SubprocessResult(returncode=fail_rc, stdout="contradiction" if fail_rc else "")
+
+    return _invoke
+
+
+def test_unified_execution_path_serves_record_and_private_runs(tmp_path: Path) -> None:
+    import importlib.util
+    import uuid
+
+    assert importlib.util.find_spec("booley.flows.sim.execution.record_executor") is not None, (
+        "unified record executor module booley.flows.sim.execution.record_executor is missing"
+    )
+    from booley.flows.endpoint_admission import AdmissionContext
+    from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
+    from booley.flows.sim.record.coordinator import SimulationRecordPolicy, WorkExecutionRequest
+    from booley.flows.sim.record.flow_planning import plan_ordinary_hdl_simulation_record
+    from booley.flows.sim.record.store import SimulationRecordStore
+    from booley.flows.test_runs import build_test_run
+
+    project = tmp_path / "project"
+    _write_runtime_input_project(project)
+    catalog = TargetCatalog.build(project)
+    handle = catalog.select("sim", for_flow="sim")
+    invoke = _unified_run_invoker(project)
+    execution = SimulationExecution(invoke=invoke, options=SimulationOptions())
+    plan = plan_ordinary_hdl_simulation_record(
+        handle=handle,
+        inspection=catalog.inspect(handle),
+        preview=execution.preview(handle, NamedTests(("smoke",))),
+        groups=(("smoke",),),
+        required_suite=("smoke",),
+        required_suite_catalog_backed=False,
+        revision="0" * 40,
+        invocation_id=1,
+        execution_id=str(uuid.uuid4()),
+        trace=False,
+    )
+    store = SimulationRecordStore(tmp_path / "record")
+    store.publish_manifest(plan.manifest)
+    manifest = store.load_manifest()
+    work_item = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])[0]
+    attempt_id = str(uuid.uuid4())
+    attempt_ordinal, attempt_dir = store.allocate_attempt_directory(
+        cast(str, work_item["work_item_id"]), attempt_id
+    )
+    request = WorkExecutionRequest(
+        store=store,
+        manifest=manifest,
+        work_item=work_item,
+        attempt_id=attempt_id,
+        attempt_ordinal=attempt_ordinal,
+        attempt_directory=attempt_dir,
+        producer_invocation_id=1,
+        policy=SimulationRecordPolicy(),
+        admission=AdmissionContext(
+            "unmanaged", None, None, "interactive", "", None, lambda: False
+        ),
+        project_root=project,
+        target_handle=handle,
+    )
+    executor = SimulationRecordExecutor(invoke=invoke)
+    executor.prepare_attempt(request)
+    assert executor.execute(request).document["grade"] == "pass"
+
+    private_build = execution.build(handle, build_root=tmp_path / "private-build")
+    assert private_build.handle is not None
+    assert (
+        execution.launch(private_build.handle, (build_test_run("smoke"),)).outcome.verdict
+        == "pass"
+    )
+
+    bad_launch = SimulationExecution(
+        invoke=_unified_run_invoker(project, fail_rc=1), options=SimulationOptions()
+    ).launch(private_build.handle, (build_test_run("smoke"),))
+    assert bad_launch.outcome.infrastructure_failure is not None
+    assert bad_launch.outcome.infrastructure_failure.kind == "adapter_protocol"
+    assert bad_launch.process is not None and bad_launch.process.returncode == 1
+    assert bad_launch.process.stdout == "contradiction"
+    assert bad_launch.adapter is not None and bad_launch.adapter.passed

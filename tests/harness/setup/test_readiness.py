@@ -7,21 +7,15 @@ from pathlib import Path
 import pytest
 
 from booley.audit.diagnostic_results import Severity
-from booley.core.booley_dir import reset_cache, resolve_booley_dir
 from booley.core.host_shell import quote_arg
 from booley.harness.setup import readiness
 from booley.harness.setup.guidance_links import ensure_guidance_links
-from booley.harness.setup.project_origin import record_scaffold_origin
-from booley.harness.setup.scaffold import ScaffoldChoices, scaffold_files
 from booley.runtime.paths import skills_dir
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import isolate_git, main_project, snapshot
-from tests.fusesoc_test_support import shadowed_stealth_project
-from tests.git_command_fake import GitCommandFake
 from tests.harness.doctor_run_support import write_project
 from tests.project_runtime_git_support import git
 from tests.sandbox_venue_fake import place
-from tests.subprocess_budget import run_bounded_child
 
 
 def test_doctor_prefers_linked_checkout_project_snapshot(tmp_path, monkeypatch):
@@ -37,15 +31,15 @@ def test_doctor_prefers_linked_checkout_project_snapshot(tmp_path, monkeypatch):
         checkout_toml.read_text(encoding="utf-8").replace('name = "unit"', 'name = "ticket"'),
         encoding="utf-8",
     )
-    reset_cache()
     monkeypatch.setenv("BOOLEY_DIR", str(canonical_dir))
-    assert resolve_booley_dir() == canonical_dir.resolve()  # pre-warm session-global cache
 
     audit = readiness.load_project(checkout_root).project
 
     assert audit is not None
     assert audit.booley_dir == checkout_dir.resolve()
     assert audit.booley_toml["project"]["name"] == "ticket"
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    assert audit.common_booley_dir == checkout_dir.resolve()
 
 
 def test_doctor_names_enabled_flags_without_changing_its_verdict(
@@ -73,216 +67,65 @@ def _core(name: str) -> str:
 
 
 @pytest.mark.parametrize(
-    ("cores", "stealth", "failure"),
+    ("cores", "failure", "left"),
     [
+        pytest.param({"repo.core": "repo"}, None, False, id="clean"),
+        # Cores directly under .booley/ are skipped, so their Targets silently vanish.
+        pytest.param({".booley/stranded.core": "s"}, "stranded.core", False, id="stranded"),
         pytest.param(
-            {"repo.core": "repo", ".booley/cores/s.core": "stealth"}, True, None, id="clean"
+            {".booley/.git": "gitdir: ../.git/worktrees/vbd\n", ".booley/stranded.core": "s"},
+            "stranded.core",
+            False,
+            id="versioned-booley-dir-still-fails-stranded",
         ),
-        # The original stealth layout: cores directly under .booley/ are skipped, so their
-        # Targets silently vanish.
-        pytest.param({".booley/stranded.core": "s"}, False, "stranded.core", id="stranded"),
         pytest.param(
             {
                 ".booley/worktrees/t1/copy.core": "c",
+                ".booley/.baseline-wt-7-abc/.git": "gitdir: ../../.git/worktrees/old\n",
                 ".booley/.baseline-wt-7-abc/copy.core": "c",
                 ".booley/tmp/fusesoc-isolated-cores/copy.core": "c",
                 # A T3 Code thread's checkout and its Paired Checkout.
                 ".booley/t3-worktrees/work/t3-1a2b/rtl/copy.core": "c",
                 ".booley/t3-worktrees/work/t3-1a2b/.booley/cores/copy.core": "c",
             },
-            False,
             None,
+            False,
             id="worktree-and-registry-copies",
         ),
         pytest.param(
-            {".booley/notes/worktrees/x.core": "n"}, False, "notes", id="nested-worktrees-name"
+            {".booley/notes/worktrees/x.core": "n"}, "notes", False, id="nested-worktrees-name"
         ),
         pytest.param(
             {"repo.core": "dup", ".booley/cores/s.core": "dup"},
-            False,
             "both core roots",
+            True,
             id="cross-root-collision",
         ),
-        pytest.param(
-            {".booley/cores/s.core": "stealth"},
-            False,
-            "stealth mode is disabled",
-            id="hidden-without-stealth",
-        ),
+        pytest.param({".booley/cores/s.core": "old"}, None, True, id="left-in-booley-cores"),
+        # The core scan reads cores/tmp too, so the transient-folder filter must not hide it.
+        pytest.param({".booley/cores/tmp/s.core": "old"}, None, True, id="left-in-cores-tmp"),
     ],
 )
-def test_stealth_cores_live_only_in_booley_cores(
-    tmp_path: Path, cores: dict[str, str], stealth: bool, failure: str | None
+def test_booley_dir_cores_are_graded(
+    tmp_path: Path, cores: dict[str, str], failure: str | None, left: bool
 ):
-    """ADR 0036: authored cores live in .booley/cores/ (and nowhere else in the Booley
-    Directory), and never share a VLNV with a repo core."""
+    """Cores left in .booley/cores warn; other cores in the Booley Directory fail; no VLNV twice."""
     root = tmp_path / "repo"
     (root / ".booley" / "cores").mkdir(parents=True)
     for rel, name in cores.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
-        (root / rel).write_text(_core(name), encoding="utf-8")
-    if stealth:
-        (root / ".booley/booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
-    audit = readiness.ProjectAudit(root, root / ".booley", {"stealth": {"enabled": stealth}}, "")
+        (root / rel).write_text(_core(name) if rel.endswith(".core") else name, encoding="utf-8")
+    audit = readiness.ProjectAudit(root, root / ".booley", {}, "")
 
-    report = readiness.check_stealth_cores(audit)
+    findings = readiness.check_booley_dir_cores(audit).findings
 
+    warned = [f.check_id for f in findings if f.severity is Severity.WARN]
+    assert warned == (["stealth.booley-dir-cores"] if left else []), findings
+    failures = [f.message for f in findings if f.severity is Severity.FAIL]
     if failure is None:
-        assert all(f.severity is Severity.PASS for f in report.findings), report.findings
+        assert failures == [], findings
     else:
-        failures = [f.message for f in report.findings if f.severity is Severity.FAIL]
-        assert any(failure in message for message in failures), report.findings
-
-
-@pytest.mark.parametrize("beside", [True, False], ids=["both", "beside-only"])
-def test_stealth_path_beside_core_and_at_root_fails(tmp_path: Path, beside: bool):
-    cores = shadowed_stealth_project(tmp_path, "own-core", beside=True, rooted=beside)
-    audit = readiness.ProjectAudit(
-        tmp_path, tmp_path / ".booley", {"stealth": {"enabled": True}}, ""
-    )
-
-    findings = readiness.check_stealth_cores(audit).findings
-
-    fails = [f for f in findings if f.severity is Severity.FAIL]
-    if not beside:
-        assert fails == []
-        return
-    (fail,) = fails
-    assert str(cores / "rtl" / "x.sv") in fail.message
-    assert str(tmp_path / "rtl" / "x.sv") in fail.message
-    assert fail.fix == f"remove or rename {cores / 'rtl' / 'x.sv'}"
-
-
-def test_stealth_malformed_files_do_not_crash_the_shadow_check(tmp_path: Path):
-    cores = shadowed_stealth_project(tmp_path, "own-core", beside=False, rooted=False)
-    core = cores / "stealth.core"
-    core.write_text(
-        core.read_text(encoding="utf-8").replace("files: ['rtl/x.sv']", "files: 42"),
-        encoding="utf-8",
-    )
-    audit = readiness.ProjectAudit(
-        tmp_path, tmp_path / ".booley", {"stealth": {"enabled": True}}, ""
-    )
-
-    findings = readiness.check_stealth_cores(audit).findings
-
-    assert [f for f in findings if f.severity is Severity.FAIL] == []
-
-
-_SCAFFOLD_CHECK = "stealth.scaffold-core-tracked"
-_SCAFFOLD_TEXT = "CAPI=2:\nname: ::my_ip:0\ndescription: {}\n"
-_SCAFFOLD_DESCRIPTION = "my_ip starter IP (scaffolded by booley init --scaffold)"
-_SELFTEST_CORE = "verif/booley_doctor_selftest.core"
-
-
-def _commit_all(root: Path) -> None:
-    for args in (["init", "-q"], ["add", "-f", "."], ["commit", "-qm", "scaffold"]):
-        run_bounded_child(
-            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
-            cwd=root,
-            check=True,
-        )
-
-
-def _scaffold_core_findings(root: Path):
-    audit = readiness.ProjectAudit(root, root / ".booley", {"stealth": {"enabled": True}}, "")
-    report = readiness.check_stealth_cores(audit)
-    return [f for f in report.findings if f.check_id == _SCAFFOLD_CHECK]
-
-
-def _write_scaffold(root: Path) -> None:
-    choices = ScaffoldChoices("my_ip", "verilator", "sv", "verilator", False, None)
-    for rel, content in scaffold_files(choices).items():
-        target = root / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-    record_scaffold_origin(root / ".booley/booley.toml")
-
-
-def test_tracked_scaffold_cores_warn_in_stealth(tmp_path: Path, monkeypatch):
-    _write_scaffold(tmp_path)
-    _commit_all(tmp_path)
-    # "Switched to Stealth Mode" after the cores were committed.
-    toml = tmp_path / ".booley/booley.toml"
-    toml.write_text(
-        toml.read_text(encoding="utf-8").replace("enabled = false", "enabled = true"),
-        encoding="utf-8",
-    )
-    monkeypatch.chdir(tmp_path.parent)  # relative git paths must not read from cwd
-
-    findings = _scaffold_core_findings(tmp_path)
-
-    assert {f.subject for f in findings} == {"my_ip.core", _SELFTEST_CORE}
-    assert all(".booley/cores/" in f.fix for f in findings)
-    assert all(f.subject in f.message for f in findings)
-
-
-def _native_core(root: Path, _scaffolded: str) -> None:
-    (root / "ip.core").write_text(_SCAFFOLD_TEXT.format("A hand-written IP"), encoding="utf-8")
-
-
-def _port_origin(root: Path, _scaffolded: str) -> None:
-    toml = root / ".booley/booley.toml"
-    toml.write_text(
-        toml.read_text(encoding="utf-8").replace(
-            "# booley-init-origin: scaffold", "# booley-init-origin: port"
-        ),
-        encoding="utf-8",
-    )
-    (root / "my_ip.core").write_text(
-        _SCAFFOLD_TEXT.format(_SCAFFOLD_DESCRIPTION), encoding="utf-8"
-    )
-
-
-def _projection(root: Path, _scaffolded: str) -> None:
-    (root / ".booley-projected-my_ip.core").write_text(
-        _SCAFFOLD_TEXT.format(_SCAFFOLD_DESCRIPTION), encoding="utf-8"
-    )
-
-
-def _unreadable_core(root: Path, _scaffolded: str) -> None:
-    (root / "my_ip.core").write_text("CAPI=2:\nname: [unclosed\n", encoding="utf-8")
-
-
-def _relocated_core(root: Path, scaffolded: str) -> None:
-    (root / ".booley/cores").mkdir(parents=True)
-    (root / ".booley/cores/my_ip.core").write_text(scaffolded, encoding="utf-8")
-
-
-@pytest.mark.parametrize(
-    "edit",
-    [
-        pytest.param(_native_core, id="native-core"),
-        pytest.param(_port_origin, id="port-origin"),
-        pytest.param(_projection, id="projection"),
-        # A tracked core Booley cannot parse is the core audit's finding, not this one.
-        pytest.param(_unreadable_core, id="unreadable-core"),
-        pytest.param(_relocated_core, id="relocated-stealth-core"),
-    ],
-)
-def test_scaffold_core_warning_skips_cores_that_are_not_tracked_scaffold_cores(
-    tmp_path: Path, edit
-):
-    _write_scaffold(tmp_path)
-    scaffolded = (tmp_path / "my_ip.core").read_text(encoding="utf-8")
-    for rel in ("my_ip.core", _SELFTEST_CORE):
-        (tmp_path / rel).unlink()
-    edit(tmp_path, scaffolded)
-    _commit_all(tmp_path)
-
-    assert _scaffold_core_findings(tmp_path) == []
-
-
-@pytest.mark.parametrize("git", ["no-repository", "no-git-executable"])
-def test_scaffold_core_warning_needs_git_to_say_what_is_tracked(
-    tmp_path: Path, monkeypatch, git: str
-):
-    _write_scaffold(tmp_path)
-    if git == "no-git-executable":
-        _commit_all(tmp_path)
-        GitCommandFake.install(monkeypatch).crash("ls-files", error=FileNotFoundError("git"))
-
-    assert _scaffold_core_findings(tmp_path) == []
+        assert any(failure in message for message in failures), findings
 
 
 _SCOPED = "- The MCP tools below exist only {}.\n- At the start of a tab, call `booley_status`.\n"
@@ -336,7 +179,6 @@ def test_linked_worktree_remedies_do_not_name_booley_init(tmp_path: Path, monkey
     worktree = snapshot(main)
     booley_dir = worktree / ".booley"
     (booley_dir / "AGENTS.md").write_text("# Guidance\n", encoding="utf-8")
-    reset_cache()
     audit = readiness.ProjectAudit(worktree, booley_dir, {"stealth": {"enabled": True}}, "")
     [finding] = [
         f
@@ -355,7 +197,6 @@ def test_linked_worktree_remedies_name_the_checkout_that_owns_them(tmp_path: Pat
     worktree = snapshot(main)
     init = f"booley init --project {quote_arg(str(main.resolve()))}"
     booley_dir = worktree / ".booley"
-    reset_cache()
     audit = readiness.ProjectAudit(worktree, booley_dir, {"stealth": {"enabled": True}}, "")
 
     # The repository config belongs to the main checkout.
@@ -392,7 +233,6 @@ def test_booley_toml_remedies_name_main_only_when_the_worktree_reads_mains_direc
         config.unlink()
     else:
         config.write_text(toml, encoding="utf-8")
-    reset_cache()
 
     [finding] = [
         f

@@ -20,8 +20,16 @@ from typing import Any
 
 import pytest
 
-from booley.flows.sim.record import codec, serial_execution
-from booley.flows.sim.record.codec import canonical_json_bytes
+from booley.flows.sim.execution import record_executor
+from booley.flows.sim.record import codec, store_records
+from booley.flows.sim.record.bundle import verify_bundle_in_place
+from booley.flows.sim.record.codec import (
+    canonical_json_bytes,
+    decode_bundle_build_attempt,
+    decode_bundle_build_result,
+    decode_simulator_bundle,
+    encode_simulation_record_document,
+)
 from booley.flows.sim.record.model import SimulationResult
 from booley.flows.sim.record.planning import finalize_manifest
 from booley.flows.sim.record.store import SimulationRecordStore
@@ -52,7 +60,11 @@ _PINNED_RECORDS = {
 
 
 def _digest(path: Path) -> str:
-    return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    return _sha256_bytes(path.read_bytes())
+
+
+def _sha256_bytes(raw: bytes) -> str:
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
 def _execute_route(
@@ -64,9 +76,9 @@ def _execute_route(
     monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=next(sequence), version=4))
     # Private seams: the executor's clock and hook runner are frozen so the byte-pinned
     # records (the persisted format) do not vary; neither has a public injection point.
-    monkeypatch.setattr(serial_execution, "_now", lambda: "2026-09-21T10:00:00Z")
-    monkeypatch.setattr(serial_execution, "time", SimpleNamespace(monotonic=lambda: 0.0))
-    monkeypatch.setattr(serial_execution, "_run_hook", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(store_records, "_now", lambda: "2026-09-21T10:00:00Z")
+    monkeypatch.setattr(record_executor, "time", SimpleNamespace(monotonic=lambda: 0.0))
+    monkeypatch.setattr(record_executor, "_run_hook", lambda *_args, **_kwargs: None)
     if route == "shared-design-failure":
         failed = _failed_shared_outcome()
         failed = replace(failed, tests=(replace(failed.tests[0], name="alpha"),))
@@ -99,17 +111,46 @@ def _execute_route(
 def test_build_records_are_byte_identical_to_base(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
 ) -> None:
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+
     store, result = _execute_route(tmp_path, monkeypatch, route)
+    bundle_store = SimulatorBundleStore(store.root)
 
     (build_result,) = store.root.rglob("build-result.json")
     directory = build_result.parent
     sharing, attempt_digest, bundle_digest, result_digest = _PINNED_RECORDS[route]
+    expected_digests = (attempt_digest, bundle_digest, result_digest)
     assert result.document["build_result"]["sharing"] == sharing
     assert (
         _digest(directory / "build-attempt.json"),
         _digest(directory / "evidence" / "bundle.json"),
         _digest(build_result),
-    ) == (attempt_digest, bundle_digest, result_digest)
+    ) == expected_digests
+
+    attempt_doc = decode_bundle_build_attempt((directory / "build-attempt.json").read_bytes())
+    if route == "shared":
+        recovered = bundle_store.recover_shared_build(
+            str(attempt_doc.document["build_variant_id"]), 1
+        )
+        assert recovered is not None and recovered.bundle is not None
+        assert recovered.directory == directory
+        attempt_val, bundle_val, result_val = recovered.attempt, recovered.bundle, recovered.result
+    else:
+        work_item_id = str(result.document["work_item_id"])
+        assert directory.is_relative_to(bundle_store.work_item_directory(work_item_id))
+        attempt_val = attempt_doc
+        bundle_val = decode_simulator_bundle((directory / "evidence" / "bundle.json").read_bytes())
+        result_val = decode_bundle_build_result(build_result.read_bytes())
+
+    assert (
+        verify_bundle_in_place(bundle_val, result_val, directory)
+        == bundle_val.document["inventory_sha256"]
+    )
+    assert (
+        _sha256_bytes(encode_simulation_record_document(attempt_val)),
+        _sha256_bytes(encode_simulation_record_document(bundle_val)),
+        _sha256_bytes(encode_simulation_record_document(result_val)),
+    ) == expected_digests
 
 
 @pytest.mark.parametrize(

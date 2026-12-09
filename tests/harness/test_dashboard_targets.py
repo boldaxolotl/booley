@@ -11,9 +11,9 @@ from booley.harness.dashboard.targets import enabled_flows
     "layout",
     [
         {".booley/booley.toml": "[flows.elab]\n"},
-        {".booley/booley.toml": "", ".booley_project/booley.toml": ""},
+        {"booley.toml": '[project]\ndir = "state"\n', ".booley/booley.toml": ""},
     ],
-    ids=["retired-key", "two-booley-directories"],
+    ids=["retired-key", "removed-project-dir"],
 )
 def test_enabled_flows_keeps_a_flow_whose_setting_cannot_be_read(tmp_path, layout):
     for name, text in layout.items():

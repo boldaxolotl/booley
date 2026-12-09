@@ -37,7 +37,6 @@ from booley.flows import edam as edam_layer
 from booley.flows.run_log import RUN_LOG_NAME
 from booley.flows.terminal_progress import announce_unit
 from booley.fusesoc import fusesoc_registry, selftest_overlay
-from booley.fusesoc.stealth_cores import stealth_cores_enabled
 from booley.runtime.supervised_execution import current_supervised_execution
 from booley.targets.catalog import TargetCatalog, TargetCompileSurface
 from booley.targets.domain import TargetHandle
@@ -112,7 +111,7 @@ _RESERVED_PREFIXES = (".booley-adapter-", ".a-")
 def _has_unhashed_source_name(prepared: PreparedSimulationBuild) -> bool:
     """Report a generation file the build-input snapshot skips by its name or folder.
 
-    A Stealth Project exports its sources and headers into the generation, where
+    FuseSoC exports sources and headers into the generation, where
     a listed file named like one Booley writes (a reserved prefix, ``run.log`` or a
     file under the runtime-input folder) would escape the reuse key, so its edit
     would reuse a stale build. Only Booley's own run log and overlay are exempt.
@@ -230,14 +229,6 @@ def project_compile_surface(surface: TargetCompileSurface) -> dict[str, str]:
             if not path.is_file():
                 raise SimulationBuildSlotError(f"Project compile input is not a file: {path}")
             result[identity] = file_sha256(path)
-        for path in surface.optional_paths:
-            identity = _compile_input_identity(surface.project_root, path)
-            if path.is_file():
-                result[identity] = file_sha256(path)
-            elif path.is_symlink() or path.exists():
-                raise SimulationBuildSlotError(f"Project compile input is not a file: {path}")
-            else:
-                result[identity] = "absent"
     except OSError as exc:
         raise SimulationBuildSlotError(f"cannot capture Project compile inputs: {exc}") from exc
     return result
@@ -280,6 +271,7 @@ def _recipe_package_versions() -> dict[str, str]:
 
 # Make variables that can rewrite the recipe out of sight; reuse declines.
 _REUSE_DECLINING_ENVIRONMENT = ("EDALIZE_LAUNCHER", "MAKEFLAGS", "MFLAGS")
+_REUSE_SCHEMA = 2
 
 
 def _verilator_reuse_key(
@@ -303,11 +295,17 @@ def _verilator_reuse_key(
     ):
         return None
     try:
-        recipe = _stock_verilator_recipe(prepared)
-        if recipe is None:
+        if not _stock_verilator_recipe(prepared):
             return None
         build_environment = {**environment, **_generation_neutral(prepared)}
-        identity = build_reuse.verilator_identity(build_environment, recipe.system_libraries)
+        identity_environment = dict(build_environment)
+        if build_reuse.SANDBOX_IMAGE_ID_ENV in environment:
+            identity_environment[build_reuse.SANDBOX_IMAGE_ID_ENV] = environment[
+                build_reuse.SANDBOX_IMAGE_ID_ENV
+            ]
+        else:
+            identity_environment.pop(build_reuse.SANDBOX_IMAGE_ID_ENV, None)
+        identity = build_reuse.verilator_identity(identity_environment)
         python_recipe = _python_recipe_identity()
         if identity is None or python_recipe is None:
             return None
@@ -322,13 +320,11 @@ def _verilator_reuse_key(
         return None
 
 
-def _stock_verilator_recipe(
-    prepared: PreparedSimulationBuild,
-) -> build_reuse.VerilatorRecipe | None:
+def _stock_verilator_recipe(prepared: PreparedSimulationBuild) -> bool:
     """Accept an EDAM without hooks or VPI whose Makefile is the stock recipe."""
     edam = as_dict(yaml.safe_load(prepared.resolved.edam_path.read_text(encoding="utf-8")))
     if edam is None or edam.get("hooks") or edam.get("vpi"):
-        return None
+        return False
     return build_reuse.stock_verilator_recipe(prepared.build_root)
 
 
@@ -342,7 +338,7 @@ def _verilator_key_record(
 ) -> dict[str, object]:
     """Assemble everything a Verilator reuse key hashes."""
     return {
-        "schema": 1,
+        "schema": _REUSE_SCHEMA,
         "tool_kind": "verilator",
         "target": prepared.target_identity,
         "variant": variant,
@@ -560,17 +556,10 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
         """
         # A declined call must not leave an earlier identity scoping closures.
         self._verilator_identity = None
-        if (
-            hooks
-            or prepared.eda_tool != "verilator"
-            or (
-                stealth_cores_enabled(self.handle.project_root)
-                and _has_unhashed_source_name(prepared)
-            )
-        ):
+        if hooks or prepared.eda_tool != "verilator":
             return None
         keyed = _verilator_reuse_key(prepared, inputs, os.environ, self.variant)
-        if keyed is None:
+        if keyed is None or _has_unhashed_source_name(prepared):
             return None
         key, self._verilator_identity = keyed
         return key
@@ -651,7 +640,11 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
         root: Path, build_root: Path, manifest: Mapping[str, Any], key: str
     ) -> CacheDecision | None:
         """Name why a manifest does not match the candidate, or ``None`` for a hit."""
-        if manifest.get("reusable") is not True or manifest.get("input_key") != key:
+        if (
+            manifest.get("schema") != _REUSE_SCHEMA
+            or manifest.get("reusable") is not True
+            or manifest.get("input_key") != key
+        ):
             return CacheDecision.CHANGED_KEY
         if not _matching_hashes(root, manifest["inputs"]):
             return CacheDecision.CHANGED_SOURCE
@@ -724,7 +717,7 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
         reason: str,
     ) -> None:
         manifest = {
-            "schema": 1,
+            "schema": _REUSE_SCHEMA,
             "target_identity": prepared.target_identity,
             "generation": prepared.work_root.name,
             "reusable": key is not None,

@@ -7,7 +7,8 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from types import TracebackType
+from typing import TYPE_CHECKING, Self, cast
 
 from booley.core.boundary import BoundaryError, require_int, require_str_value
 from booley.core.sandbox_layout import canonical_project_alias_path
@@ -17,7 +18,6 @@ from booley.flows.sim.coverage_record_store import (
     COVERAGE_RECORD_SCHEMA,
     MAX_MANIFEST_BYTES,
     LoadedCoverageRecord,
-    load_coverage_record_bytes,
 )
 from booley.flows.sim.record_files import canonical_json, parse_json_object, read_bounded
 from booley.flows.sim.record_layout import (
@@ -27,7 +27,7 @@ from booley.flows.sim.record_layout import (
 )
 
 if TYPE_CHECKING:
-    from booley.flows.sim.record import SimulationRecordWorkItemEvidence
+    from booley.flows.sim.coverage_sqlite import SqliteCoveragePointQuery
 
 REFERENCE_SCHEMA = "booley.coverage-record-reference/v1"
 MAX_REFERENCE_BYTES = 1024 * 1024
@@ -58,6 +58,31 @@ class ResolvedCoverageRecord:
     reference_path: Path
     coverage_record_path: Path
     loaded: LoadedCoverageRecord
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedCoverageQuery:
+    """Open SQLite Coverage Point query selected by a public reference."""
+
+    reference: CoverageRecordReference
+    reference_path: Path
+    coverage_record_path: Path
+    query: SqliteCoveragePointQuery
+
+    def close(self) -> None:
+        self.query.close()
+
+    def __enter__(self) -> Self:
+        self.query.__enter__()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
 
 def encode_coverage_record_reference(value: CoverageRecordReference) -> bytes:
@@ -99,23 +124,36 @@ def publish_coverage_record_reference(
     return value
 
 
-def resolve_coverage_record_reference(path: Path) -> ResolvedCoverageRecord:
-    """Load the reference and only its selected nested Coverage Record."""
+def open_coverage_record_reference_query(path: Path) -> ResolvedCoverageQuery:
+    """Validate the reference and open its nested ``coverage.sqlite`` without hydrating points."""
     try:
         absolute = canonical_project_alias_path(path.absolute())
     except ValueError as exc:
         raise CoverageRecordReferenceError(str(exc)) from exc
     raw = read_bounded(absolute, limit=MAX_REFERENCE_BYTES, error=CoverageRecordReferenceError)
-    return _resolve_located(absolute, raw)
+    return _resolve_located_query(absolute, raw)
 
 
-def _resolve_located(absolute: Path, raw: bytes) -> ResolvedCoverageRecord:
+def resolve_coverage_record_reference(path: Path) -> ResolvedCoverageRecord:
+    """Load the reference and only its selected nested Coverage Record."""
+    from booley.flows.sim.coverage_sqlite import hydrate_coverage_sqlite_record
+
+    with open_coverage_record_reference_query(path) as resolved:
+        return ResolvedCoverageRecord(
+            resolved.reference,
+            resolved.reference_path,
+            resolved.coverage_record_path,
+            hydrate_coverage_sqlite_record(resolved.query),
+        )
+
+
+def _resolve_located_query(absolute: Path, raw: bytes) -> ResolvedCoverageQuery:
     """Resolve the reference bytes; an older-Booley refusal names the directory to delete."""
     # Imported here: ``booley.flows.sim.record`` imports this module through its coordinator.
     from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
 
     try:
-        return _resolve_coverage_record_reference_bytes(absolute, raw)
+        return _resolve_coverage_record_reference_query_bytes(absolute, raw)
     except UnsupportedSimulationRecordFormatError as exc:
         # ``<invocation>/targets/<target>/coverage.json``: name the directory to delete.
         if absolute.parent.parent.name == "targets":
@@ -123,25 +161,41 @@ def _resolve_located(absolute: Path, raw: bytes) -> ResolvedCoverageRecord:
         raise
 
 
-def _resolve_coverage_record_reference_bytes(absolute: Path, raw: bytes) -> ResolvedCoverageRecord:
-    """Resolve one public reference byte sequence."""
+def _resolve_coverage_record_reference_query_bytes(
+    absolute: Path, raw: bytes
+) -> ResolvedCoverageQuery:
+    """Resolve one public reference byte sequence into an open SQLite query."""
+    from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query_bytes
+
     reference = decode_coverage_record_reference(raw)
     document = reference.document
     nested = cast(Mapping[str, object], document["coverage_record"])
-    target_root = absolute.parent
-    coverage_record_path = _contained_relative(target_root, cast(str, nested["path"]))
+    coverage_record_path = _contained_relative(absolute.parent, cast(str, nested["path"]))
     coverage_record_raw = read_bounded(
         coverage_record_path, limit=MAX_MANIFEST_BYTES, error=CoverageRecordReferenceError
     )
-    loaded = load_coverage_record_bytes(coverage_record_path, coverage_record_raw)
-    coverage_record = loaded.coverage_record
+    query = open_coverage_sqlite_query_bytes(coverage_record_path, coverage_record_raw)
+    try:
+        _verify_resolved_query_identity(document, nested, query)
+    except BaseException:
+        query.close()
+        raise
+    return ResolvedCoverageQuery(reference, absolute, coverage_record_path, query)
+
+
+def _verify_resolved_query_identity(
+    document: Mapping[str, object], nested: Mapping[str, object], query: SqliteCoveragePointQuery
+) -> None:
+    meta = query.metadata
+    summary = meta.summary
+    assert summary is not None
     target = cast(Mapping[str, str], document["target"])
     if (
-        coverage_record.coverage_record_id != nested["coverage_record_id"]
-        or coverage_record.target.identity != target["identity"]
-        or coverage_record.target.selector != target["selector"]
-        or coverage_record.invocation["id"] != document["origin_invocation_id"]
-        or loaded.summary.source_schema != nested["schema"]
+        meta.coverage_record_id != nested["coverage_record_id"]
+        or meta.target.identity != target["identity"]
+        or meta.target.selector != target["selector"]
+        or meta.invocation["id"] != document["origin_invocation_id"]
+        or summary.source_schema != nested["schema"]
     ):
         raise CoverageRecordReferenceError(
             "nested Coverage Record identity disagrees with reference"
@@ -162,7 +216,6 @@ def _resolve_coverage_record_reference_bytes(absolute: Path, raw: bytes) -> Reso
         raise CoverageRecordReferenceError(
             "nested Coverage Record path disagrees with Simulation Attempt identity"
         )
-    return ResolvedCoverageRecord(reference, absolute, coverage_record_path, loaded)
 
 
 def build_coverage_record_reference(
@@ -179,10 +232,16 @@ def build_coverage_record_reference(
     coverage_record_path: Path,
 ) -> CoverageRecordReference:
     """Construct a reference from an already committed nested Coverage Record."""
+    from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query_bytes
+
     raw = read_bounded(
         coverage_record_path, limit=MAX_MANIFEST_BYTES, error=CoverageRecordReferenceError
     )
-    loaded = load_coverage_record_bytes(coverage_record_path, raw)
+    with open_coverage_sqlite_query_bytes(coverage_record_path, raw) as query:
+        summary = query.metadata.summary
+        assert summary is not None
+        coverage_record_id = query.metadata.coverage_record_id
+        source_schema = summary.source_schema
     relative = coverage_record_path.relative_to(origin_target_directory).as_posix()
     return CoverageRecordReference(
         freeze_coverage_mapping(
@@ -200,67 +259,12 @@ def build_coverage_record_reference(
                     "path": relative,
                     "bytes": len(raw),
                     "sha256": content_digest(raw),
-                    "coverage_record_id": loaded.coverage_record.coverage_record_id,
-                    "schema": loaded.summary.source_schema,
+                    "coverage_record_id": coverage_record_id,
+                    "schema": source_schema,
                 },
             }
         )
     )
-
-
-def authenticate_coverage_record_owner(
-    resolved: ResolvedCoverageRecord,
-) -> SimulationRecordWorkItemEvidence:
-    """Authenticate the enclosing Simulation manifest, result, and nested evidence."""
-    from booley.flows.sim.record import (
-        SimulationRecordIntegrityError,
-        SimulationRecordManifestView,
-        SimulationRecordWorkItemError,
-        authenticate_work_item,
-    )
-
-    document = resolved.reference.document
-    nested = cast(Mapping[str, object], document["coverage_record"])
-    manifest_path = resolved.reference_path.parent / RECORD_DIRECTORY / "manifest.json"
-    try:
-        authenticated = authenticate_work_item(
-            manifest_path, cast(str, document["simulation_work_item_id"])
-        )
-    except SimulationRecordWorkItemError as exc:
-        raise CoverageRecordReferenceError(
-            "reference has no exact enclosing Simulation result"
-        ) from exc
-    except SimulationRecordIntegrityError as exc:
-        raise CoverageRecordReferenceError(
-            "enclosing Simulation Record cannot be authenticated"
-        ) from exc
-    manifest = authenticated.manifest
-    view = SimulationRecordManifestView(manifest)
-    result = authenticated.result
-    evidence = cast(tuple[Mapping[str, object], ...], result.document["evidence"])
-    try:
-        # The result decoder checks only the document boundary (#1744).
-        nested_evidence = [
-            (item["bytes"], item["sha256"], Path(cast(str, item["path"])).parts)
-            for item in evidence
-            if item["kind"] == "coverage_record_manifest"
-        ]
-    except (KeyError, TypeError) as exc:
-        raise CoverageRecordReferenceError(
-            "enclosing Simulation result evidence is malformed"
-        ) from exc
-    if (
-        view.simulation_record_id != document["simulation_record_id"]
-        or authenticated.manifest_sha256 != document["simulation_manifest_sha256"]
-        or view.target.selector != cast(Mapping[str, str], document["target"])["selector"]
-        or view.target.identity != cast(Mapping[str, str], document["target"])["identity"]
-        or result.document["attempt_id"] != document["simulation_attempt_id"]
-        or result.document["producer_invocation_id"] != document["producer_invocation_id"]
-        or nested_evidence
-        != [(nested["bytes"], nested["sha256"], Path(cast(str, nested["path"])).parts[5:])]
-    ):
-        raise CoverageRecordReferenceError("enclosing Simulation Record disagrees with reference")
-    return authenticated
 
 
 def _validate_reference(value: Mapping[str, object]) -> None:
@@ -399,7 +403,6 @@ __all__ = [
     "CoverageRecordReference",
     "CoverageRecordReferenceError",
     "ResolvedCoverageRecord",
-    "authenticate_coverage_record_owner",
     "build_coverage_record_reference",
     "decode_coverage_record_reference",
     "encode_coverage_record_reference",

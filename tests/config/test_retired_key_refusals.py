@@ -25,7 +25,6 @@ from tests.source_checkout_support import source_checkout_files
 
 from booley.audit import agent_schema, flow_schema, project_schema
 from booley.audit.config_common import ConfigTableAudit
-from booley.commit_policy import policy as commit_policy_policy
 from booley.config import agent as agent_config
 from booley.config.flow_enablement import flow_enabled_from_config
 from booley.config.host_config import (
@@ -35,17 +34,16 @@ from booley.config.host_config import (
 )
 from booley.config.jobs import RETIRED_JOBS_KEYS
 from booley.config.retired import refuse_retired_config
-from booley.core import booley_dir as booley_dir_module
 from booley.core import booley_layout
 from booley.flows.sim.config import parse_run_cwd_template
 from booley.flows.synth.backends.yosys import core as yosys_core
-from booley.flows.synth.ppa_config import append_ppa_args
+from booley.flows.synth.ppa_config import resolve_ppa_recipe
 from booley.flows.synth.recipe import resolve_synth_mode
 from booley.flows.synth.timing import SynthMode
 from booley.fusesoc.fusesoc_registry import core_schema_errors
 from booley.mcp.endpoint_config import parse_endpoint_config
 from booley.mcp.endpoint_validation import validate_custom_endpoints
-from booley.mcp.live_catalog import custom_directory
+from booley.mcp.registry import custom_directory
 from booley.targets.flow_names import LEGACY_TO_CANONICAL, RETIRED_SPECIALIST_TO_FLOW
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -151,7 +149,6 @@ def _refuse_config(toml: str) -> Callable[[Env], str]:
     def trigger(env: Env) -> str:
         _booley_dir(env, toml)
         env.mp.setenv("BOOLEY_DIR", str(env.tmp / ".booley"))
-        booley_dir_module.reset_cache()
         return _raised(lambda: refuse_retired_config(env.tmp))
 
     return trigger
@@ -165,9 +162,9 @@ def _jobs_doctor(toml: str) -> Callable[[Env], str]:
     return trigger
 
 
-def _goals_doctor(env: Env) -> str:
-    path = _booley_dir(env, "[goals]\n") / "booley.toml"
-    return _audit(project_schema.audit_retired_goals_section(path))
+def _stealth_doctor(env: Env) -> str:
+    path = _booley_dir(env, "[stealth]\nenabled = false\n") / "booley.toml"
+    return _audit(project_schema.audit_retired_stealth_table(path))
 
 
 def _host_file(toml: str) -> Callable[[Env], Path]:
@@ -228,8 +225,8 @@ def _synth_timing_engine(_env: Env) -> str:
 
 def _synth_expert_table(table: str) -> Callable[[Env], str]:
     return lambda _env: _raised(
-        lambda: append_ppa_args(
-            [], {table: {}}, argparse.Namespace(ppa_profile=None), synth_mode=SynthMode.PHYSICAL
+        lambda: resolve_ppa_recipe(
+            {table: {}}, argparse.Namespace(ppa_profile=None), synth_mode=SynthMode.PHYSICAL
         )
     )
 
@@ -273,38 +270,6 @@ def _doctor_auth_auto(env: Env) -> str:
     return "\n".join(f"{item.message}\n{item.fix or ''}" for item in findings)
 
 
-def _env_project_dir(env: Env) -> str:
-    env.mp.setenv("BOOLEY_PROJECT_DIR", "")
-    return _raised(booley_layout.validate_environment)
-
-
-def _layout_retired_path(env: Env) -> str:
-    return _raised(lambda: booley_layout.reject_retired_path(env.tmp / ".booley_project"))
-
-
-def _layout_retired_dir(env: Env) -> str:
-    (env.tmp / ".booley_project").mkdir()
-    return _raised(lambda: booley_layout.require_current_layout(env.tmp))
-
-
-def _layout_retired_dir_beside_current(env: Env) -> str:
-    (env.tmp / ".booley_project").mkdir()
-    (env.tmp / ".booley").mkdir()
-    return _raised(lambda: booley_layout.require_current_layout(env.tmp))
-
-
-def _layout_migration_journal(env: Env) -> str:
-    (env.tmp / ".git" / "booley").mkdir(parents=True)
-    (env.tmp / ".git" / "booley" / "directory-migration.json").write_bytes(b"{}\n")
-    return _raised(lambda: booley_layout.require_current_layout(env.tmp))
-
-
-def _layout_retired_git_pointer(env: Env) -> str:
-    target = (env.tmp / ".booley_project" / "worktrees" / "x").as_posix()
-    (env.tmp / ".git").write_bytes(f"gitdir: {target}\n".encode())
-    return _raised(lambda: booley_layout.git_common_directory(env.tmp))
-
-
 # --- Cases ---
 
 _FLOW_ENABLEMENT = "src/booley/config/flow_enablement.py"
@@ -318,12 +283,11 @@ _RECIPE = "src/booley/flows/synth/recipe_migrations.py"
 _RETIRED_FLOW = f"{_FLOW_ENABLEMENT}::retired_config_errors"
 _RETIRED_FLOW_KEYS = f"{_FLOW_SCHEMA}::_retired_flow_key_findings"
 _RETIRED_FLOWS = f"{_FLOW_SCHEMA}::_retired_flow_findings"
-_SANDBOX_PARSE = f"{_AGENT}::_parse_sandbox_config"
+_SANDBOX_PARSE = f"{_AGENT}::parse_sandbox_config"
 _RETIRED_MODELS = f"{_AGENT}::_retired_models_error"
 _UNKNOWN_MODELS = f"{_AGENT}::unknown_models_key_message"
 _RETIRED_OPTION = f"{_RECIPE}::retired_option_message"
 _YOSYS_TIMING = f"{_YOSYS}::load_timing_config"
-_RETIRED_CONFIG = "src/booley/config/retired.py::refuse_retired_config"
 
 # A new member of one of these production mappings gets a case with no edit to the cases
 # below, and a new member with no entry here fails with ``KeyError``.
@@ -342,7 +306,7 @@ def _mapping_cases() -> Iterator[Refusal]:
     for key in RETIRED_JOBS_KEYS:
         yield Refusal(
             f"jobs-{key}",
-            ("src/booley/config/jobs.py::retired_jobs_keys_message", _RETIRED_CONFIG),
+            ("src/booley/config/jobs.py::retired_jobs_keys_message",),
             key,
             None,
             _refuse_config(f"[jobs]\n{key} = 1\n"),
@@ -454,16 +418,19 @@ CASES: list[Refusal] = [
         None,
         _jobs_doctor("[jobs]\nmax_heavy = 1\n"),
     ),
-    Refusal("goals-section", (_RETIRED_CONFIG,), "[goals]", None, _refuse_config("[goals]\n")),
     Refusal(
-        "goals-doctor",
-        (
-            f"{_PROJECT_SCHEMA}::audit_retired_goals_section",
-            "src/booley/config/retired.py::goals_section_fix",
-        ),
-        "[goals]",
+        "stealth-disabled",
+        ("src/booley/config/retired.py::retired_stealth_message",),
+        "[stealth]",
         None,
-        _goals_doctor,
+        _refuse_config("[stealth]\nenabled = false\n"),
+    ),
+    Refusal(
+        "stealth-doctor",
+        ("src/booley/config/retired.py::retired_stealth_message",),
+        "[stealth]",
+        None,
+        _stealth_doctor,
     ),
     Refusal(
         "host-interactive",
@@ -512,9 +479,9 @@ CASES: list[Refusal] = [
         ),
     ),
     Refusal(
-        "feedback-mode",
-        (f"{_PROJECT_SCHEMA}::_feedback_field_findings",),
-        "[feedback].mode",
+        "feedback-table",
+        (f"{_PROJECT_SCHEMA}::audit_feedback_table",),
+        "[feedback]",
         None,
         lambda _env: _audit(project_schema.audit_feedback_table({"feedback": {"mode": "off"}})),
     ),
@@ -631,13 +598,6 @@ CASES: list[Refusal] = [
         _doctor_auth_auto,
     ),
     Refusal(
-        "env-booley-project-dir",
-        (f"{_LAYOUT}::retired_layout_error",),
-        "BOOLEY_PROJECT_DIR",
-        "Booley 0.4.x",
-        _env_project_dir,
-    ),
-    Refusal(
         "layout-project-dir",
         (f"{_LAYOUT}::project_dir_refusal_message",),
         "[project].dir",
@@ -653,51 +613,6 @@ CASES: list[Refusal] = [
         "[project].dir",
         None,
         lambda _env: _audit(project_schema.audit_project_table({"project": {"dir": "state"}})),
-    ),
-    Refusal(
-        "commit-policy-project-dir",
-        ("src/booley/commit_policy/policy.py::reject_project_dir_config",),
-        "[project].dir",
-        None,
-        lambda env: (
-            (env.tmp / "booley.toml").write_bytes(b'[project]\ndir = "state"\n'),
-            _raised(lambda: commit_policy_policy.stealth_enabled(env.tmp)),
-        )[1],
-    ),
-    Refusal(
-        "layout-retired-path",
-        (f"{_LAYOUT}::retired_layout_error",),
-        ".booley_project",
-        "Booley 0.4.x",
-        _layout_retired_path,
-    ),
-    Refusal(
-        "layout-retired-dir",
-        (f"{_LAYOUT}::retired_layout_error",),
-        ".booley_project",
-        "Booley 0.4.x",
-        _layout_retired_dir,
-    ),
-    Refusal(
-        "layout-retired-dir-beside-current",
-        (f"{_LAYOUT}::retired_layout_error",),
-        ".booley_project",
-        "Booley 0.4.x",
-        _layout_retired_dir_beside_current,
-    ),
-    Refusal(
-        "layout-migration-journal",
-        (f"{_LAYOUT}::retired_layout_error",),
-        "directory-migration.json",
-        "Booley 0.4.x",
-        _layout_migration_journal,
-    ),
-    Refusal(
-        "layout-retired-git-pointer",
-        (f"{_LAYOUT}::retired_layout_error",),
-        "Git pointer",
-        "Booley 0.4.x",
-        _layout_retired_git_pointer,
     ),
     Refusal(
         "endpoint-tools",
@@ -722,7 +637,7 @@ CASES: list[Refusal] = [
     ),
     Refusal(
         "mcp-tools-directory",
-        ("src/booley/mcp/live_catalog.py::custom_directory",),
+        ("src/booley/mcp/registry.py::custom_directory",),
         "tools",
         "mcp_tools",
         _mcp_tools_directory,
@@ -765,13 +680,7 @@ NOT_A_KEY: dict[str, str] = {
     "src/booley/harness/auth_cmd.py::_host_policy": (
         "an environment hand-off outside a Sandbox, not a retired key"
     ),
-    "src/booley/harness/doctor.py::_check_goal_leftovers": (
-        "leftover Goal record files, not configuration"
-    ),
     "src/booley/harness/host_sidecars.py::_remove_egress": "reports a removed Docker resource",
-    "src/booley/harness/init_cmd.py::_sandbox_precondition_failed": (
-        "a repository precondition, not a retired key"
-    ),
     "src/booley/harness/setup/scaffold.py::_cocotb_testbench": (
         "scaffold text about a renamed cocotb file, not configuration"
     ),
@@ -809,7 +718,6 @@ class _Texts:
                 try:
                     self.seen[case.id] = case.trigger(Env(self._factory.mktemp(case.id), mp))
                 finally:
-                    booley_dir_module.reset_cache()
                     agent_config.set_agent_settings(None)  # settings a trigger installed
         return self.seen[case.id]
 

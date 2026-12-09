@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from booley.runtime import incontainer_setup
+from booley.runtime.session import incontainer_setup
 from tests.time_budget import hang_guard_s
 
 TOKEN = "pairing-token-0123"

@@ -21,6 +21,9 @@ def test_git_checkout_without_a_booley_directory_uses_the_temporary_store(
     commit_all(checkout)
     monkeypatch.chdir(checkout)
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "temporary"))
+    other_booley = tmp_path / "other" / ".booley"
+    other_booley.mkdir(parents=True)
+    monkeypatch.setenv("BOOLEY_DIR", str(other_booley))
 
     for store in (session_store(checkout), current_session_store(), session_store(None)):
         assert store.checkout is None
@@ -44,14 +47,9 @@ def test_a_trace_outside_the_checkout_is_recorded_absolute(tmp_path: Path) -> No
 def test_an_unresolvable_booley_directory_falls_back_to_the_temporary_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.bwave import sessions
-    from booley.core.booley_layout import BooleyLayoutError
-
-    def refuse(_checkout: Path) -> Path:
-        raise BooleyLayoutError("unusable layout")
-
-    monkeypatch.setattr(sessions, "resolve_authoritative_booley_dir", refuse)
-    monkeypatch.setattr(sessions, "session_store_checkout", lambda _cwd: tmp_path)
+    (tmp_path / ".booley").mkdir()
+    (tmp_path / "booley.toml").write_text('[project]\ndir = "state"\n', encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
 
     assert session_store(tmp_path).checkout is None
     assert current_session_store().checkout is None

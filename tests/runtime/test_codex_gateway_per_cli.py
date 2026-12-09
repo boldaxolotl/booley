@@ -19,15 +19,16 @@ from tests.sandbox_venue_fake import place
 
 from booley.config import agent as agent_config
 from booley.core.models import AgentCallParams
-from booley.runtime import auth_token, session_issuance
-from booley.runtime import devcontainer as dc
-from booley.runtime._claude_backend import ClaudeSDKBackend
+from booley.runtime import auth_token
+from booley.runtime.agents._claude_backend import ClaudeSDKBackend
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import session_issuance
 
 # The sealed preview pins an image and a trusted launcher on the Docker fake.
 docker = issuance_fixtures.docker
-trusted_validator = issuance_fixtures.trusted_validator
-pytestmark = pytest.mark.usefixtures("trusted_validator")
+installed_host = issuance_fixtures.installed_host
+pytestmark = pytest.mark.usefixtures("installed_host")
 
 _CLAUDE_CREDS_SEED = f"{dc.AGENT_HOME}/.claude-creds-seed.json"
 _GATEWAY_URL = "https://gw.example/v1"

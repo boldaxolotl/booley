@@ -13,13 +13,17 @@ from pathlib import Path
 import pytest
 
 from booley.audit.diagnostic_results import DiagnosticFinding, Severity
+from booley.config.sandbox import project_image_name
 from booley.harness import doctor, web_isolation
-from booley.runtime import devcontainer as dc
 from booley.runtime import project_gitignore, runtime_context
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.sandbox_spec import SandboxSpec
+from booley.runtime.session import devcontainer as dc
 from tests.devcontainer_spec_support import build_spec
+from tests.git_command_fake import REAL_RUN
 from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.sandbox_venue_fake import place
+from tests.session_issuance_support import store_issued_spec
 from tests.subprocess_budget import run_bounded_child
 
 
@@ -54,11 +58,7 @@ def findings(result: doctor.DoctorRunResult, check_id: str) -> list[DiagnosticFi
 
 
 def write_project(
-    root: Path,
-    *,
-    sandbox_image: str | None = None,
-    seed_interactive: bool = True,
-    write_tickets: bool = True,
+    root: Path, *, sandbox_image: str | None = None, seed_interactive: bool = True
 ) -> Path:
     (root / "rtl").mkdir()
     (root / "tb").mkdir()
@@ -119,21 +119,25 @@ auth = "subscription"
     (root / "tb" / "tb.sv").write_text(
         'module tb; initial $display("[SIM_RESULT] PASSED"); endmodule\n', encoding="utf-8"
     )
-    if write_tickets:
-        for name in ("board", "state", "logs", "locks"):
-            (booley_dir / "tickets" / name).mkdir(parents=True, exist_ok=True)
     if seed_interactive:
         seed_sandbox_files(root)
     return booley_dir
 
 
 def seed_sandbox_files(root: Path) -> None:
-    """Seed the ADR-0018 artifacts a healthy interactive setup has: an untracked
-    devcontainer spec and the git info/exclude entries."""
-    dc.write_devcontainer(root, build_spec(dc.APP_NONE, image=doctor.pi.project_image_name(root)))
+    """Seed what a healthy interactive setup has: an issued Sandbox spec, the
+    devcontainer spec init still writes, and the git info/exclude entries."""
+    dc.write_devcontainer(root, build_spec(dc.APP_NONE, image=project_image_name(root)))
+    store_issued_spec(root, SandboxSpec(image=project_image_name(root)))
     info_dir = root / ".git" / "info"
     info_dir.mkdir(parents=True, exist_ok=True)
-    (info_dir / "exclude").write_text("/.devcontainer\n/.booley\n", encoding="utf-8")
+    (info_dir / "exclude").write_text("/.devcontainer\n", encoding="utf-8")
+
+
+def hide_booley_dir(root: Path) -> None:
+    """Keep ``.booley/`` out of the fixture repository for a test that commits everything."""
+    with (root / ".git" / "info" / "exclude").open("a", encoding="utf-8") as stream:
+        stream.write("/.booley\n")
 
 
 def finding_messages(
@@ -238,3 +242,16 @@ def runtime_setup(
         else:
             monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
     return calls
+
+
+def forward_to_git(monkeypatch: pytest.MonkeyPatch, *tokens: str) -> None:
+    """Run the Git commands naming any of *tokens* for real; every other one uses the current fake."""
+    other_commands = doctor.subprocess.run
+
+    def run(cmd, **kwargs):
+        argv = [str(part) for part in cmd]
+        if argv[:1] == ["git"] and any(token in argv for token in tokens):
+            return REAL_RUN(cmd, **kwargs)
+        return other_commands(cmd, **kwargs)
+
+    monkeypatch.setattr(doctor.subprocess, "run", run)

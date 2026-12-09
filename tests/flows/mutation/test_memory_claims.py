@@ -28,7 +28,6 @@ from booley.flows.tool_runs import OomKill, ToolRun
 from booley.runtime import job_slots, resource_history
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 from booley.runtime.job_records import proc_cmdline
-from booley.runtime.oom_priority import COORDINATOR_GAP, tool_adj
 from tests.flows.mutation.test_flow import (
     _SCOPE,
     _fake_proc,
@@ -40,7 +39,6 @@ from tests.flows.mutation.test_flow import (
     answer_build,
 )
 from tests.memory_budget_support import pin_budget
-from tests.oom_priority_support import FakeProc, inert_oom_proc  # noqa: F401  (fixture)
 
 pytestmark = pytest.mark.skipif(
     os.name == "nt", reason="slot entries are matched to the live process's POSIX argv"
@@ -110,11 +108,7 @@ class _Managed:
 
 
 @pytest.fixture
-def managed(
-    tmp_path: Path,
-    inert_oom_proc: FakeProc,  # noqa: F811  (pytest fixture re-declared as a parameter)
-    monkeypatch: pytest.MonkeyPatch,
-) -> Iterator[_Managed]:
+def managed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Managed]:
     booley_dir = tmp_path / "admission"
     booley_dir.mkdir()
     pin_budget(monkeypatch, 1000)
@@ -131,7 +125,6 @@ class _Observed:
 
     holders: list[tuple[int, job_slots.MemoryClaim | None]]
     waiters: int
-    oom_adj: int | None
 
 
 def _answered(cmd: list[str], proc: Any) -> Any:
@@ -139,19 +132,13 @@ def _answered(cmd: list[str], proc: Any) -> Any:
     return answer_build(cmd, proc) if _is_build_script(cmd) else proc
 
 
-def _watch(monkeypatch: pytest.MonkeyPatch, managed: _Managed, proc: FakeProc) -> list[_Observed]:
+def _watch(monkeypatch: pytest.MonkeyPatch, managed: _Managed) -> list[_Observed]:
     """Replace the tools' ``subprocess.run`` with one that records the memory class."""
     seen: list[_Observed] = []
 
     def run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         holders, waiters = managed.store.snapshot(job_slots.CLASS_MEMORY)
-        seen.append(
-            _Observed(
-                [(holder.pid, holder.memory) for holder in holders],
-                len(waiters),
-                proc.values.get(os.getpid()),
-            )
-        )
+        seen.append(_Observed([(holder.pid, holder.memory) for holder in holders], len(waiters)))
         return _answered(cmd, _fake_proc(rc=0, stdout="ok"))
 
     monkeypatch.setattr("booley.flows.mutation.flow.run_tool", run)
@@ -190,13 +177,10 @@ def _reserved(seen: _Observed) -> list[float | None]:
 
 
 def test_builds_and_simulations_hold_a_reservation_sized_from_the_target_history(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    managed: _Managed,
-    inert_oom_proc: FakeProc,  # noqa: F811  (pytest fixture re-declared as a parameter)
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed: _Managed
 ) -> None:
     managed.record_history()
-    seen = _watch(monkeypatch, managed, inert_oom_proc)
+    seen = _watch(monkeypatch, managed)
 
     _admitted_run(tmp_path, monkeypatch, managed.context())
 
@@ -210,12 +194,9 @@ def test_builds_and_simulations_hold_a_reservation_sized_from_the_target_history
 
 
 def test_unsized_build_and_simulation_run_alone(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    managed: _Managed,
-    inert_oom_proc: FakeProc,  # noqa: F811  (pytest fixture re-declared as a parameter)
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed: _Managed
 ) -> None:
-    seen = _watch(monkeypatch, managed, inert_oom_proc)  # no Resource History
+    seen = _watch(monkeypatch, managed)  # no Resource History
 
     _admitted_run(tmp_path, monkeypatch, managed.context())
 
@@ -228,10 +209,7 @@ def test_unsized_build_and_simulation_run_alone(
 
 
 def test_a_job_queued_behind_a_build_or_simulation_names_the_mutation_job(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    managed: _Managed,
-    inert_oom_proc: FakeProc,  # noqa: F811  (pytest fixture re-declared as a parameter)
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed: _Managed
 ) -> None:
     managed.record_history()
     said: list[str] = []
@@ -263,35 +241,14 @@ def test_a_job_queued_behind_a_build_or_simulation_names_the_mutation_job(
     assert said == [build, simulation, build, simulation]
 
 
-def test_campaign_processes_rank_as_the_held_claim(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    managed: _Managed,
-    inert_oom_proc: FakeProc,  # noqa: F811  (pytest fixture re-declared as a parameter)
-) -> None:
-    managed.record_history()
-    inert_oom_proc.add(os.getpid(), value=0)
-    seen = _watch(monkeypatch, managed, inert_oom_proc)
-
-    _admitted_run(tmp_path, monkeypatch, managed.context())
-
-    # The only claim is the newest of none: the first tool level, the coordinator just below.
-    assert seen[0].oom_adj == tool_adj(0) - COORDINATOR_GAP
-    assert inert_oom_proc.values[os.getpid()] == 0
-
-
 @pytest.mark.parametrize("withdrawn_by", ["cancellation", "booley_cancel"])
 def test_queued_claim_is_withdrawn_when_the_run_is_cancelled_or_removed(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    managed: _Managed,
-    inert_oom_proc: FakeProc,  # noqa: F811  (pytest fixture re-declared as a parameter)
-    withdrawn_by: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed: _Managed, withdrawn_by: str
 ) -> None:
     # The coordinator's claim comes first: a run-alone holder would stop it.
     context = managed.context()
     managed.hold_budget()
-    ran = _watch(monkeypatch, managed, inert_oom_proc)
+    ran = _watch(monkeypatch, managed)
 
     def cancel() -> bool:
         if not managed.store.snapshot(job_slots.CLASS_MEMORY)[1]:
@@ -365,16 +322,13 @@ def test_a_target_that_cannot_be_sized_runs_alone(
 
 
 def test_an_item_that_ran_alone_over_budget_warns_in_the_campaign_result(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    managed: _Managed,
-    inert_oom_proc: FakeProc,  # noqa: F811  (pytest fixture re-declared as a parameter)
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed: _Managed
 ) -> None:
     resource_history.append_records(
         managed.booley_dir,
         [_record("sim_prepare", 100), _record("sim_build", 4000), _record("sim_run", 200)],
     )
-    _watch(monkeypatch, managed, inert_oom_proc)
+    _watch(monkeypatch, managed)
     context = managed.context()
     _prepare_scope_files(tmp_path, [_SCOPE])
     _patch_resolve_target(monkeypatch)
@@ -398,7 +352,7 @@ def _kill_runs(
 
     def run(cmd: list[str], **_kwargs: object) -> ToolRun:
         holders, waiters = managed.store.snapshot(job_slots.CLASS_MEMORY)
-        seen.append(_Observed([(h.pid, h.memory) for h in holders], len(waiters), None))
+        seen.append(_Observed([(h.pid, h.memory) for h in holders], len(waiters)))
         kill = pending.pop(0) if len(seen) >= first_killed and pending else None
         return _answered(cmd, ToolRun([], -9 if kill else 0, "ok", "", kill))
 
@@ -424,7 +378,6 @@ def test_a_run_killed_at_the_sandbox_limit_runs_once_more_alone(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     managed: _Managed,
-    inert_oom_proc: FakeProc,  # noqa: F811  (pytest fixture re-declared as a parameter)
     capsys: pytest.CaptureFixture[str],
     first_killed: int,
     kills: list[OomKill],
@@ -463,7 +416,6 @@ def test_a_killed_baseline_blames_the_kill_not_the_source(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     managed: _Managed,
-    inert_oom_proc: FakeProc,  # noqa: F811  (pytest fixture re-declared as a parameter)
     killed_run: int,
     result: str,
 ) -> None:

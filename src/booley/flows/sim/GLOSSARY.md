@@ -9,9 +9,8 @@ defined in the [shared glossary](../../../../docs/GLOSSARY.md).
 ## Language
 
 **Coverage Record**:
-One durable native RTL coverage record for exactly one Target in one Simulation
-Flow invocation; a [Simulation Record](../../../../docs/GLOSSARY.md) may contain
-a Coverage Record.
+One durable native RTL coverage record for exactly one Target in one
+[Simulation Record](../../../../docs/GLOSSARY.md), which may contain it.
 _Avoid_: Coverage Campaign, coverage collection, latest coverage, waveform score
 
 **Coverage Point**:

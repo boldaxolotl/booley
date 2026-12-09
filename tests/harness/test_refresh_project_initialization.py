@@ -7,12 +7,12 @@ from unittest.mock import patch
 
 import pytest
 
-from booley.fusesoc.stealth_cores import PROJECTED_CORE_GLOB
+from booley.fusesoc.projected_core_cleanup import PROJECTED_CORE_GLOB
 from booley.harness import init_cmd
 from booley.harness import session_refresh as harness_refresh
-from booley.runtime import session_refresh as runtime_refresh
 from booley.runtime.lifecycle_lock import LifecycleLockError
-from booley.runtime.session_runtime import SessionError
+from booley.runtime.session import session_refresh as runtime_refresh
+from booley.runtime.session.session_runtime import SessionError
 from tests.harness import test_init_rerun as init_fixtures
 from tests.subprocess_budget import run_bounded_child
 
@@ -31,17 +31,18 @@ def _refresh(root: Path) -> runtime_refresh.RefreshResult:
     """Run Session refresh with the runtime (Docker) half replaced by a fixed outcome."""
     image = runtime_refresh.RefreshImage("sha256:fresh", "payload", None, False)
     outcome = runtime_refresh.RefreshResult(image, "kept", None, "container-1")
-    with patch.object(harness_refresh.runtime_refresh, "refresh", return_value=outcome):
+    with patch.object(harness_refresh.session, "refresh", return_value=outcome):
         return harness_refresh.refresh(root)
 
 
 @pytest.fixture
 def initialized(repo: Path) -> Path:
-    """A fully initialized Stealth Project with one authored core."""
+    """A fully initialized Project, with its own Booley repository and one authored core."""
     booley_dir = repo / ".booley"
     (booley_dir / "cores").mkdir(parents=True)
     (booley_dir / "AGENTS.md").write_text("# Project guide\n", encoding="utf-8")
-    (booley_dir / "booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
+    (booley_dir / "booley.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+    _git(booley_dir, "init", "-q")
     (booley_dir / "cores" / "cpu.core").write_text(CORE_TEXT, encoding="utf-8")
     assert init_fixtures._run_full_init(repo) == 0
     return repo
@@ -50,7 +51,6 @@ def initialized(repo: Path) -> Path:
 def test_refresh_restores_project_file_drift(initialized: Path) -> None:
     root = initialized
     (root / "AGENTS.md").unlink()
-    (root / ".git" / "hooks" / "commit-msg").unlink()
     _git(root, "config", "--unset", "gc.worktreePruneExpire")
     exclude = root / ".git" / "info" / "exclude"
     assert PROJECTED_CORE_GLOB in exclude.read_text(encoding="utf-8")
@@ -67,7 +67,6 @@ def test_refresh_restores_project_file_drift(initialized: Path) -> None:
     _refresh(root)
 
     assert (root / "AGENTS.md").exists()
-    assert (root / ".git" / "hooks" / "commit-msg").is_file()
     assert _git(root, "config", "--get", "gc.worktreePruneExpire").strip() == "never"
     assert PROJECTED_CORE_GLOB in exclude.read_text(encoding="utf-8")
 
@@ -153,6 +152,7 @@ def test_refresh_leaves_legacy_hooks_and_a_tracked_bundle_alone(initialized: Pat
     legacy = hooks / "commit_msg_hook.py"
     legacy.write_bytes(b"# diverged legacy hook\n")
     bundle = booley_dir / ".managed" / "project-git-hooks.pyz"
+    bundle.parent.mkdir(exist_ok=True)
     bundle.write_bytes(b"stale tracked bundle")
     _git(booley_dir, "add", "-f", "hooks", ".managed/project-git-hooks.pyz")
 

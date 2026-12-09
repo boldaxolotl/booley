@@ -26,7 +26,8 @@ from booley.config.agent import AgentSettings
 from booley.core.models import AgentCallParams, AgentResult
 from booley.flows import job_resources
 from booley.mcp.base import EXIT_FAILURE, EXIT_SUCCESS, McpToolResult
-from booley.runtime import agent_config, resource_history
+from booley.runtime import resource_history
+from booley.runtime.agents import _config as agent_config
 from booley.specialists.specialist import Specialist
 from tests.mcp_tools.test_specialist import _env_with_state
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
@@ -233,8 +234,13 @@ def test_failed_measurement_never_changes_the_specialist_result(
     env.respond = lambda _params: AgentResult(structured={"approved": True})
     expected = env.run(MeasuredSpecialist())
     assert len(env.records()) == 1
-    history = resource_history.history_path(env.booley_dir)
-    history.unlink()
+    db_path = env.booley_dir / "runtime" / "jobs" / "slots" / "admission.db"
+
+    def remove_history() -> None:
+        for path in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+            path.unlink(missing_ok=True)
+
+    remove_history()
 
     def fail(error: Exception):
         def raiser(*_a, **_k):
@@ -250,7 +256,7 @@ def test_failed_measurement_never_changes_the_specialist_result(
     (record,) = env.records()
     assert record["peak_rss_mb"] is None and record["cpu_user_s"] is None
     assert record["wall_s"] is not None
-    history.unlink()
+    remove_history()
 
     # The monitor cannot finish: the run is still recorded, with nothing measured.
     with monkeypatch.context() as patched:
@@ -263,14 +269,15 @@ def test_failed_measurement_never_changes_the_specialist_result(
     assert (outcome.exit_code, outcome.report_text) == (expected.exit_code, expected.report_text)
     (record,) = env.records()
     assert record["peak_rss_mb"] is None and record["wall_s"] is not None
-    history.unlink()
+    remove_history()
 
-    # The history cannot be written: a warning, no record.
+    # The history cannot be written: a warning, no record (admission.db still exists from claims).
     with monkeypatch.context() as patched:
         patched.setattr(job_resources, "append_records", fail(OSError("read-only")))
         outcome = env.run(MeasuredSpecialist())
     assert (outcome.exit_code, outcome.report_text) == (expected.exit_code, expected.report_text)
-    assert not history.exists()
+    assert db_path.exists()
+    assert env.records() == []
     assert "Job resource history not recorded" in caplog.text
 
 

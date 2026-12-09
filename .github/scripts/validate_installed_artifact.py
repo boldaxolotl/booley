@@ -12,8 +12,8 @@ import zipfile
 from pathlib import Path
 
 import booley
-from booley.runtime.image_build_contracts import embedded_image_build_contracts
-from booley.runtime.packaged_docs import SHIPPED_DOCS
+from booley.runtime.images.image_build_contracts import embedded_image_build_contracts
+from booley.runtime.images.packaged_docs import SHIPPED_DOCS
 
 EXPECTED_ENTRY_POINTS = {
     "booley": "booley.harness.booley:main",
@@ -28,7 +28,6 @@ EXPECTED_RESOURCES = {
     "booley/data/docker/export_project_dependencies.py",
     "booley/data/docker/stable-base-inputs.txt",
     "booley/data/edalize/verible.py",
-    "booley/dev_support/pre-commit-ruff.sh",
     # The Sandbox links /booley-docs to these packaged copies of the shipped docs.
     *(f"booley/data/docs/{Path(source).name}" for source in SHIPPED_DOCS),
 }

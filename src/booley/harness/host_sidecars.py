@@ -27,15 +27,8 @@ from booley.core.boundary import (
 from booley.core.differences import format_differences
 from booley.core.egress_modes import EGRESS_MODES
 from booley.runtime import host_docker as legacy
-from booley.runtime.devcontainer import PROXY_PORT
-from booley.runtime.docker_capacity import (
-    BuildEstimateClass,
-    DockerBuildPlan,
-    DockerBuildRequest,
-    DockerCacheEvidence,
-    ensure_docker_build_capacity,
-)
-from booley.runtime.image_lifecycle import Intent
+from booley.runtime.host_docker import PROXY_PORT
+from booley.runtime.images import THIN_OVERLAY_REQUIRED_GIB, Intent, ensure_docker_build_capacity
 from booley.runtime.platform_paths import host_path_from_docker_mount
 
 IMAGE_SCHEMA = "1"
@@ -184,18 +177,14 @@ def policy_fingerprint(policy: SandboxHostPolicy, docker_socket: str = legacy.DO
 
 
 def reconcile_sidecars(
-    policy: SandboxHostPolicy,
-    intent: Intent,
-    *,
-    booley_root: Path | None = None,
-    capacity_plan: DockerBuildPlan | None = None,
+    policy: SandboxHostPolicy, intent: Intent, *, booley_root: Path | None = None
 ) -> SidecarResult:
     """Inspect or converge all global Docker objects in dependency order."""
     docker = _docker_adapter()
     specs = _required_image_specs(booley_root, policy.egress)
     if policy.egress == _UNPROXIED:
-        return _reconcile_unproxied(policy, intent, specs, docker, capacity_plan)
-    findings = list(_reconcile_images(specs, intent, docker, capacity_plan))
+        return _reconcile_unproxied(policy, intent, specs, docker)
+    findings = list(_reconcile_images(specs, intent, docker))
     if findings and findings[-1].state is SidecarState.ERROR:
         return SidecarResult(tuple(findings))
     network = _reconcile_network(intent, docker)
@@ -243,11 +232,7 @@ def _inspect_images(
 
 
 def _reconcile_unproxied(
-    policy: SandboxHostPolicy,
-    intent: Intent,
-    specs: tuple[_ImageSpec, ...],
-    docker: _DockerPort,
-    capacity_plan: DockerBuildPlan | None,
+    policy: SandboxHostPolicy, intent: Intent, specs: tuple[_ImageSpec, ...], docker: _DockerPort
 ) -> SidecarResult:
     """Converge the reaper and retire the proxy-mode egress resources.
 
@@ -256,7 +241,7 @@ def _reconcile_unproxied(
     before any retirement mutation.
     """
     findings = [_proxy_image_not_required()]
-    findings.extend(_reconcile_images(specs, intent, docker, capacity_plan))
+    findings.extend(_reconcile_images(specs, intent, docker))
     if findings[-1].state is SidecarState.ERROR:
         return SidecarResult(tuple(findings))
     findings.extend(_retire_egress(intent, docker, inspect=False))
@@ -600,15 +585,12 @@ def _reconcile_containers(
 
 
 def _reconcile_images(
-    specs: tuple[_ImageSpec, ...],
-    intent: Intent,
-    docker: _DockerPort,
-    capacity_plan: DockerBuildPlan | None,
+    specs: tuple[_ImageSpec, ...], intent: Intent, docker: _DockerPort
 ) -> tuple[SidecarFinding, ...]:
     """Reconcile the ordered sidecar image prefix, stopping on its first error."""
     findings = []
     for spec in specs:
-        finding = _reconcile_image(spec, intent, docker, capacity_plan=capacity_plan)
+        finding = _reconcile_image(spec, intent, docker)
         findings.append(finding)
         if finding.state is SidecarState.ERROR:
             break
@@ -621,10 +603,10 @@ def plan_image_builds(
     egress: str = _PROXY,
     booley_root: Path | None = None,
     docker: _DockerPort | None = None,
-) -> tuple[DockerBuildRequest, ...]:
-    """Inspect the sidecar images ``egress`` requires and return their builds without mutation."""
+) -> tuple[str, ...]:
+    """Inspect the sidecar images ``egress`` requires and return references needing builds."""
     resolved_docker = docker or _docker_adapter()
-    requests = []
+    builds: list[str] = []
     for spec in _required_image_specs(booley_root, egress):
         current = _inspect_image(spec.reference, resolved_docker)
         _verify_image_ownership(spec, current)
@@ -633,15 +615,8 @@ def plan_image_builds(
             current[1].get(key) == value for key, value in labels.items()
         )
         if not is_current or intent is Intent.REFRESH:
-            requests.append(
-                DockerBuildRequest(
-                    spec.reference,
-                    spec.reference,
-                    BuildEstimateClass.THIN_OVERLAY,
-                    DockerCacheEvidence(spec.reference, tuple(labels.items())),
-                )
-            )
-    return tuple(requests)
+            builds.append(spec.reference)
+    return tuple(builds)
 
 
 def _required_image_specs(booley_root: Path | None, egress: str) -> tuple[_ImageSpec, ...]:
@@ -696,13 +671,7 @@ def _image_labels(spec: _ImageSpec) -> dict[str, str]:
     }
 
 
-def _reconcile_image(
-    spec: _ImageSpec,
-    intent: Intent,
-    docker: _DockerPort,
-    *,
-    capacity_plan: DockerBuildPlan | None = None,
-) -> SidecarFinding:
+def _reconcile_image(spec: _ImageSpec, intent: Intent, docker: _DockerPort) -> SidecarFinding:
     try:
         current = _inspect_image(spec.reference, docker)
         _verify_image_ownership(spec, current)
@@ -724,10 +693,7 @@ def _reconcile_image(
             detail = f"{spec.reference} refresh requested"
         if intent is Intent.CHECK:
             return SidecarFinding(spec.resource, SidecarState.PENDING, detail)
-        tail = capacity_plan
-        if tail is not None:
-            tail = tail.tail_from_output(spec.reference)
-        _build_image(spec, expected, docker, capacity_plan=tail)
+        _build_image(spec, expected, docker)
         verified = _inspect_image(spec.reference, docker)
         if verified is None:
             raise SidecarError(f"{spec.reference} build completed but the image is missing")
@@ -756,32 +722,13 @@ def _verify_image_ownership(spec: _ImageSpec, current: tuple[str, dict[str, str]
         )
 
 
-def _build_image(
-    spec: _ImageSpec,
-    labels: dict[str, str],
-    docker: _DockerPort,
-    *,
-    capacity_plan: DockerBuildPlan | None = None,
-) -> None:
+def _build_image(spec: _ImageSpec, labels: dict[str, str], docker: _DockerPort) -> None:
     args = ["build", "-t", spec.reference, "-f", str(spec.dockerfile)]
     for key, value in labels.items():
         args += ["--label", f"{key}={value}"]
     args.append(str(spec.context))
-    request = (
-        capacity_plan.current
-        if capacity_plan is not None
-        else DockerBuildRequest(
-            spec.reference,
-            spec.reference,
-            BuildEstimateClass.THIN_OVERLAY,
-            DockerCacheEvidence(spec.reference, tuple(labels.items())),
-        )
-    )
     ensure_docker_build_capacity(
-        ("docker", "build"),
-        image=spec.reference,
-        current_request=request,
-        remaining_plan=capacity_plan or DockerBuildPlan((request,)),
+        THIN_OVERLAY_REQUIRED_GIB, command=("docker", "build"), image=spec.reference
     )
     result = docker.run(args, timeout=600)
     if result.returncode:

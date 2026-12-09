@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable
@@ -12,6 +14,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 import pytest
+from tests.ci.https_opener_fake import Answer, HttpsOpenerFake
 from tests.conftest import add_git_command_config
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.git_support import commit_files, git, repository
@@ -24,6 +27,7 @@ _REPOSITORY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_REPOSITORY / ".github/scripts"))
 
 import release
+import release_github
 
 _SCRIPT = _REPOSITORY / ".github/scripts/release.py"
 _REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
@@ -296,7 +300,14 @@ args, records = sys.argv[1:], sys.stdin.read()
 found = subprocess.run(
     ["git", "-C", args[1], "cat-file", "-e", records.split()[1]], check=False, timeout=60
 ).returncode == 0
-entry = {{"args": args, "records": records, "env": sorted(os.environ), "found": found}}
+entry = {{
+    "args": args,
+    "records": records,
+    "env": sorted(os.environ),
+    "config_b64": os.environ.get("BOOLEY_LEAK_GUARD_CONFIG_B64"),
+    "config_path": os.environ.get("BOOLEY_LEAK_GUARD_CONFIG"),
+    "found": found,
+}}
 with open({log!r}, "a", encoding="utf-8") as handle:
     handle.write(json.dumps(entry) + "\\n")
 raise SystemExit({code})
@@ -376,6 +387,7 @@ def _demo(
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.delenv("BOOLEY_LEAK_GUARD_CONFIG", raising=False)
+    monkeypatch.delenv("BOOLEY_LEAK_GUARD_CONFIG_B64", raising=False)
     monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_DIR", str(tmp_path / "keys"))
     booley = _sealed_booley(tmp_path, term)
     remote = repository(tmp_path / "demo")
@@ -422,6 +434,7 @@ def test_repin_demo_pins_only_the_image_by_digest(
     main = git(demo.remote, "rev-parse", "main")
     monkeypatch.setenv("GH_TOKEN", "token")
     monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_B64", "key")
+    monkeypatch.setenv("BOOLEY_LEAK_GUARD_CONFIG", "   \t ")
     monkeypatch.setenv("GIT_AUTHOR_NAME", "Somebody Else")
 
     result = _repin(demo, "--push")
@@ -437,7 +450,12 @@ def test_repin_demo_pins_only_the_image_by_digest(
     assert scan["args"][2:] == ["pre-push"]
     assert scan["records"] == f"refs/heads/{_BRANCH} {head} refs/heads/main {main}\n"
     assert scan["found"]
-    assert not {"GH_TOKEN", "BOOLEY_LEAK_GUARD_KEY_B64"} & set(scan["env"])
+    assert scan["config_path"] is None
+    assert scan["config_b64"] is not None
+    assert "zzqx-forbidden-codename" in base64.b64decode(scan["config_b64"]).decode("utf-8")
+    assert not {"GH_TOKEN", "BOOLEY_LEAK_GUARD_KEY_B64", "BOOLEY_LEAK_GUARD_KEY_DIR"} & set(
+        scan["env"]
+    )
     (call,) = [call for call in demo.gh.calls() if call.args[0] == "pr"]
     # Acceptance contract of #6134: the public pull request body names the Fly demo image.
     assert "Fly demo image" in (call.input or "")
@@ -446,7 +464,46 @@ def test_repin_demo_pins_only_the_image_by_digest(
     assert created[created.index("--repo") + 1] == "boldaxolotl/booley-prj-picorv32"
     assert created[created.index("--head") + 1] == _BRANCH
     lines = result.stdout.splitlines()
-    assert {f"old_image={image}", f"pull_request={_PR_URL}"} <= set(lines)
+    assert {f"old_image={image}", f"pull_request={_PR_URL}", "pull_request_number=7"} <= set(lines)
+
+
+@pytest.mark.parametrize(
+    ("mode", "config_env"),
+    [
+        ("key-b64-only", {}),
+        ("explicit-config-path", {"BOOLEY_LEAK_GUARD_CONFIG": "/custom/vocab.toml"}),
+        ("explicit-config-b64", {"BOOLEY_LEAK_GUARD_CONFIG_B64": "Y3VzdG9t"}),
+    ],
+    ids=["key-b64-only", "explicit-config-path", "explicit-config-b64"],
+)
+@_TOOLS_BY_NAME
+def test_repin_demo_unseals_via_key_b64_and_preserves_explicit_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, config_env: dict[str, str]
+) -> None:
+    demo = _demo(tmp_path, monkeypatch)
+    (key_file,) = list((tmp_path / "keys").iterdir())
+    monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_B64", key_file.read_text(encoding="ascii").strip())
+    empty_keys = tmp_path / "empty-keys"
+    empty_keys.mkdir()
+    monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_DIR", str(empty_keys))
+    for k, v in config_env.items():
+        monkeypatch.setenv(k, v)
+
+    result = _repin(demo)
+
+    assert result.returncode == 0, result.stderr
+    scan = json.loads(demo.guard_log.read_text(encoding="utf-8"))
+    assert not {"GH_TOKEN", "BOOLEY_LEAK_GUARD_KEY_B64", "BOOLEY_LEAK_GUARD_KEY_DIR"} & set(
+        scan["env"]
+    )
+    if mode == "key-b64-only":
+        assert scan["config_path"] is None
+        assert "zzqx-forbidden-codename" in base64.b64decode(scan["config_b64"]).decode("utf-8")
+    elif mode == "explicit-config-path":
+        assert scan["config_path"] == "/custom/vocab.toml"
+        assert scan["config_b64"] is None
+    else:
+        assert scan["config_b64"] == "Y3VzdG9t"
 
 
 @_TOOLS_BY_NAME
@@ -796,12 +853,6 @@ def test_prepare_dry_run_marks_a_missing_final_newline(tmp_path: Path) -> None:
         ),
         pytest.param(
             {},
-            ".booley/project/notes.md",
-            ["prepare step 'extract' failed"],
-            id="notes-in-a-retired-layout",
-        ),
-        pytest.param(
-            {},
             "repo/CHANGELOG.md",
             ["prepare step 'extract' failed", "reads or writes"],
             id="notes-over-a-release-file",
@@ -890,6 +941,23 @@ class _Publisher(NamedTuple):
     gh: PathToolFake
 
 
+def _graphql_script(docs_postreview_prs: list[dict[str, Any]] | None = None) -> str:
+    data = json.dumps(docs_postreview_prs or [])
+    return (
+        "import json\n"
+        f"prs = json.loads({data!r})\n"
+        "q = json.loads(text)['query']\n"
+        "page = {'hasNextPage': False, 'endCursor': None}\n"
+        "if 'docs-postreview-digest' in q:\n"
+        "    rep = {'issues': {'nodes': [], 'pageInfo': page}}\n"
+        "elif '\"release\"' in q:\n"
+        "    rep = {'pullRequests': {'nodes': [], 'pageInfo': page}}\n"
+        "else:\n"
+        "    rep = {'pullRequests': {'nodes': prs, 'pageInfo': page}}\n"
+        "stdout = json.dumps({'data': {'repository': rep}})\n"
+    )
+
+
 def _publisher(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -897,13 +965,15 @@ def _publisher(
     notes: str = _NOTES,
     issues: str = "[]",
     pr_code: int = 0,
+    term: str = _TERM,
 ) -> _Publisher:
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.delenv("BOOLEY_LEAK_GUARD_CONFIG", raising=False)
+    monkeypatch.delenv("BOOLEY_LEAK_GUARD_CONFIG_B64", raising=False)
     monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_DIR", str(tmp_path / "keys"))
     monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_B64", "key")
-    repo = _sealed_booley(tmp_path, _TERM)
+    repo = _sealed_booley(tmp_path, term)
     files = _tree("1.2.3")
     files["CHANGELOG.md"] = files["CHANGELOG.md"].replace(_NOTES, notes)
     commit_files(repo, files)
@@ -913,6 +983,7 @@ def _publisher(
     git(repo, "push", "-q", "origin", "main")
     commit_files(repo, {"released.txt": "release\n"})
     gh = PathToolFake.install(tmp_path / "gh", "gh", monkeypatch)
+    gh.answer("api", "graphql", reads_input=True, script=_graphql_script())
     gh.answer("pr", "create", stdout=f"{_PR_URL}\n", returncode=pr_code, reads_input=True)
     gh.answer("issue", "list", stdout=issues)
     gh.answer("issue", "create", stdout=f"{_NEW_URL}\n", reads_input=True)
@@ -920,8 +991,11 @@ def _publisher(
     return _Publisher(repo, origin, gh)
 
 
-def _open_release_pr(publisher: _Publisher) -> subprocess.CompletedProcess[str]:
-    return _run(publisher.repo, "open-release-pr", "1.2.3")
+def _open_release_pr(
+    publisher: _Publisher, *, cutoff: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    extra = ("--cutoff", cutoff) if cutoff is not None else ()
+    return _release("--repo", str(publisher.repo), "open-release-pr", "--target", "1.2.3", *extra)
 
 
 def _notify(
@@ -950,19 +1024,69 @@ def test_open_release_pr_pushes_the_commit_and_describes_it_with_the_changelog_e
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     publisher = _publisher(tmp_path, monkeypatch)
+    commit_files(publisher.repo, {"docs/user/USAGE.md": "# Usage\n\n## Commands\n"})
+    git(publisher.repo, "checkout", "-b", "doc-pr", "HEAD")
+    commit_files(
+        publisher.repo,
+        {
+            "docs/internals/ARCHITECTURE.md": "# Architecture\n\nUpdated.\n",
+            "docs/user/USAGE.md": "# Usage\n\n## Commands\n\nUpdated.\n",
+        },
+    )
+    git(publisher.repo, "checkout", "main")
+    git(publisher.repo, "merge", "--no-ff", "doc-pr", "-m", "Merge pull request #42")
+    merge_sha = git(publisher.repo, "rev-parse", "HEAD")
+    pr_record = {
+        "number": 42,
+        "title": "Document architecture update",
+        "url": "https://github.com/boldaxolotl/booley/pull/42",
+        "mergedAt": "2026-11-12T08:00:00Z",
+        "mergeCommit": {"oid": merge_sha},
+    }
+    publisher.gh.rules[0]["script"] = _graphql_script(docs_postreview_prs=[pr_record])
+    publisher.gh.save()
 
-    result = _open_release_pr(publisher)
+    real_git = shutil.which("git")
+    assert real_git is not None
+    git_spy = PathToolFake.install(tmp_path / "git-spy", "git", monkeypatch)
+    git_spy.answer(
+        script=(
+            "import subprocess\n"
+            f"res = subprocess.run([{real_git!r}, *args], capture_output=True)\n"
+            "stdout = res.stdout.decode('utf-8', errors='replace')\n"
+            "stderr = res.stderr.decode('utf-8', errors='replace')\n"
+            "returncode = res.returncode\n"
+        )
+    )
+
+    result = _open_release_pr(publisher, cutoff="2026-11-16T06:00:00Z")
+    git_calls = git_spy.calls()
 
     assert result.returncode == 0, result.stderr
     head = git(publisher.repo, "rev-parse", "HEAD")
     assert git(publisher.origin, "rev-parse", _RELEASE_REF) == head
-    (call,) = publisher.gh.calls()
-    assert call.args[:2] == ["pr", "create"]
+    calls = publisher.gh.calls()
+    # Exclude `git -C <repo> ...` invoked inside the confidential-content scanner itself.
+    tool_git_calls = [c for c in git_calls if c.args and c.args[0] != "-C"]
+    assert {"merge-base", "diff", "show", "rev-parse"} <= {c.args[0] for c in tool_git_calls}
+    assert any("push" in c.args for c in tool_git_calls)
+    for tool_call in [*calls, *tool_git_calls]:
+        assert "BOOLEY_LEAK_GUARD_KEY_B64" not in tool_call.env
+        assert "BOOLEY_LEAK_GUARD_KEY_DIR" not in tool_call.env
+    (call,) = [c for c in calls if c.args[:2] == ["pr", "create"]]
     assert _option(call.args, "--head") == "release/1.2.3"
     assert _option(call.args, "--base") == "main"
     assert _option(call.args, "--label") == "release"
     assert _option(call.args, "--title") == "chore: release 1.2.3"
-    assert call.input == _NOTES
+    assert call.input is not None
+    assert call.input.startswith(f"{_NOTES}\n## Docs post-review\n")
+    assert "<!-- docs-postreview cutoff=2026-11-16T06:00:00Z -->" in call.input
+    assert "#### #42 Document architecture update" in call.input
+    assert "- `docs/internals/ARCHITECTURE.md`: `default`" in call.input
+    assert "- `docs/user/USAGE.md`: `default`" in call.input
+    assert "- [ ] reviewed" in call.input
+    assert "- [ ] needed edits" in call.input
+    assert "### Edit rate" in call.input
     assert result.stdout.splitlines() == [
         "branch=release/1.2.3",
         f"candidate={head}",
@@ -1002,7 +1126,8 @@ def test_open_release_pr_failure_after_the_scan_names_its_step(
     assert result.returncode == 2
     pushed = git(publisher.origin, "rev-parse", _RELEASE_REF)
     assert pushed == git(publisher.repo, "rev-parse", "HEAD~1" if taken else "HEAD")
-    assert len(publisher.gh.calls()) == (0 if taken else 1)
+    writes = [c for c in publisher.gh.calls() if c.args[:2] == ["pr", "create"]]
+    assert len(writes) == (0 if taken else 1)
 
 
 @_TOOLS_BY_NAME
@@ -1101,6 +1226,16 @@ def test_open_release_pr_failure_after_the_scan_names_its_step(
             None,
             id="tag-refuse",
         ),
+        pytest.param(
+            "repin",
+            "failure",
+            "",
+            "1.2.3",
+            "[]",
+            "Release 1.2.3: repin failed",
+            None,
+            id="repin-fail",
+        ),
     ],
 )
 def test_notify_reports_a_failure_or_skip_once_per_title(
@@ -1155,22 +1290,46 @@ def test_notify_without_a_maintainer_opens_an_unassigned_issue(
 
 
 @_TOOLS_BY_NAME
-@pytest.mark.parametrize("command", ["open-release-pr", "notify"])
+@pytest.mark.parametrize("command", ["open-release-pr", "open-release-pr-postreview", "notify"])
 def test_release_text_with_a_confidential_term_is_never_sent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
-    publisher = _publisher(tmp_path, monkeypatch, notes=f"\n- Fixed the {_TERM} flow.\n")
+    if command == "open-release-pr-postreview":
+        publisher = _publisher(tmp_path, monkeypatch)
+        git(publisher.repo, "checkout", "-b", "doc-leak", "HEAD~1")
+        commit_files(
+            publisher.repo, {"docs/internals/ARCHITECTURE.md": "# Architecture\n\nNew.\n"}
+        )
+        git(publisher.repo, "checkout", "main")
+        git(publisher.repo, "merge", "--no-ff", "doc-leak", "-m", "Merge pull request #77")
+        merge_sha = git(publisher.repo, "rev-parse", "HEAD")
+        pr_record = {
+            "number": 77,
+            "title": f"Document {_TERM} flow",
+            "url": "https://github.com/boldaxolotl/booley/pull/77",
+            "mergedAt": "2026-11-12T08:00:00Z",
+            "mergeCommit": {"oid": merge_sha},
+        }
+        publisher.gh.rules[0]["script"] = _graphql_script(docs_postreview_prs=[pr_record])
+        publisher.gh.save()
+    else:
+        publisher = _publisher(tmp_path, monkeypatch, notes=f"\n- Fixed the {_TERM} flow.\n")
     refs = git(publisher.origin, "for-each-ref")
 
     if command == "notify":
         result = _notify(publisher, "readiness", "success", "fail", "1.2.3", f"{_TERM} is red")
     else:
-        result = _open_release_pr(publisher)
+        result = _open_release_pr(publisher, cutoff="2026-11-16T06:00:00Z")
 
     assert "leak guard blocked this operation" in result.stderr, result.stderr
     assert _TERM not in result.stderr
     assert result.returncode == 2
-    assert not publisher.gh.calls()
+    writes = [
+        c
+        for c in publisher.gh.calls()
+        if c.args[:2] in (["pr", "create"], ["issue", "create"], ["issue", "comment"])
+    ]
+    assert not writes
     assert git(publisher.origin, "for-each-ref") == refs
 
 
@@ -1881,3 +2040,395 @@ def test_delete_branch_deletes_closed_release_branch_and_refuses_others(
     git(publisher.repo, "push", "-q", "origin", f"{other}:refs/heads/release/1.2.3")
     assert run_del("release/1.2.3").returncode == 2
     assert git(publisher.origin, "rev-parse", _RELEASE_REF) == other
+
+
+_DEMO_API = "https://api.github.com/repos/boldaxolotl/booley-prj-picorv32"
+_DEMO_COMMIT = "c" * 40
+_DEMO_MERGE_COMMIT = "d" * 40
+
+
+def _st(
+    sid: int, state: str, context: str = "confidential-content", login: str = "github-actions[bot]"
+) -> dict[str, Any]:
+    return {"id": sid, "context": context, "state": state, "creator": {"login": login}}
+
+
+def _wrun(
+    rid: int,
+    status: str = "completed",
+    conclusion: str | None = "success",
+    sha: str = _DEMO_COMMIT,
+) -> dict[str, Any]:
+    return {"id": rid, "head_sha": sha, "status": status, "conclusion": conclusion}
+
+
+def _demo_wait_answers(
+    *,
+    commit: str = _DEMO_COMMIT,
+    pr: dict[str, Any] | None = None,
+    statuses: list[dict[str, Any]] | None = None,
+    runs: list[dict[str, Any]] | None = None,
+) -> dict[str, Answer | OSError]:
+    pr_body: dict[str, Any] = {
+        "state": "open",
+        "draft": False,
+        "base": {"ref": "main"},
+        "user": {"login": "booley-release[bot]"},
+        "head": {
+            "ref": "repin/booley-1.2.3",
+            "sha": commit,
+            "repo": {"full_name": "boldaxolotl/booley-prj-picorv32"},
+        },
+        **(pr or {}),
+    }
+    return {
+        f"{_DEMO_API}/pulls/7": Answer(pr_body),
+        f"{_DEMO_API}/commits/{commit}/statuses?per_page=100&page=1": Answer(
+            [_st(10, "success")] if statuses is None else statuses
+        ),
+        f"{_DEMO_API}/actions/runs?head_sha={commit}&per_page=100&page=1": Answer(
+            {"workflow_runs": [_wrun(1), _wrun(2, conclusion="skipped")] if runs is None else runs}
+        ),
+    }
+
+
+@_TOOLS_BY_NAME
+def test_wait_and_merge_demo_pr_merges_pinned_commit_when_checks_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("GH_TOKEN", "ghs_test")
+    gh = PathToolFake.install(tmp_path / "gh", "gh", monkeypatch)
+    gh.answer(
+        "api",
+        "--method",
+        "PUT",
+        "repos/boldaxolotl/booley-prj-picorv32/pulls/7/merge",
+        stdout=json.dumps({"merged": True, "sha": _DEMO_MERGE_COMMIT}),
+        reads_input=True,
+    )
+    st_url = f"{_DEMO_API}/commits/{_DEMO_COMMIT}/statuses?per_page=100&page=1"
+    runs_url = f"{_DEMO_API}/actions/runs?head_sha={_DEMO_COMMIT}&per_page=100&page=1"
+    null_creator_st = {"id": 9, "context": "other-ci", "state": "success", "creator": None}
+    fake = HttpsOpenerFake(_demo_wait_answers(statuses=[_st(1, "pending")], runs=[]))
+    steps: list[dict[str, Answer | OSError]] = [
+        {runs_url: Answer({}, 502)},
+        {
+            st_url: Answer([_st(2, "success"), null_creator_st]),
+            runs_url: Answer({"workflow_runs": [_wrun(1, "in_progress", None)]}),
+        },
+        {runs_url: _demo_wait_answers()[runs_url]},
+    ]
+    now = [0.0]
+
+    def advance(dt: float) -> None:
+        now[0] += dt
+        if steps:
+            fake.answers.update(steps.pop(0))
+
+    lines = release_github.wait_and_merge_demo_pr(
+        tmp_path,
+        7,
+        _DEMO_COMMIT,
+        poll_interval=5.0,
+        timeout_seconds=60.0,
+        opener=fake,
+        clock=lambda: now[0],
+        sleep=advance,
+    )
+    assert lines == ["merged=true", f"merge_commit={_DEMO_MERGE_COMMIT}"]
+    assert now[0] == 15.0
+    assert sum(req.url == runs_url for req in fake.requests) == 4
+    assert not any("/check-runs" in req.url for req in fake.requests)
+    (merge_call,) = gh.calls()
+    assert json.loads(merge_call.input or "{}") == {"sha": _DEMO_COMMIT}
+    cli = ["--repo", str(tmp_path), "wait-and-merge-demo-pr", "--pull-request", "7"]
+    cli += ["--commit", _DEMO_COMMIT, "--timeout-seconds", "0"]
+    assert release.main(cli, opener=HttpsOpenerFake(_demo_wait_answers())) == 0
+    assert capsys.readouterr().out.splitlines() == lines
+
+
+_DEMO_FAIL_CASES: list[tuple[str, dict[str, Any], int, str, int]] = [
+    ("cc-failure", {"statuses": [_st(2, "failure")]}, 0, "confidential-content status", 0),
+    (
+        "cc-shadowed",
+        {"statuses": [_st(1, "failure"), _st(2, "success", login="attacker")]},
+        0,
+        "confidential-content status",
+        0,
+    ),
+    (
+        "other-error",
+        {"statuses": [_st(1, "success"), _st(2, "error", "other", "bot")]},
+        0,
+        "demo commit status 'other' is error",
+        0,
+    ),
+    (
+        "unexpected-status-state",
+        {"statuses": [_st(1, "success"), _st(2, "bogus", "other", "bot")]},
+        0,
+        "unexpected answer:",
+        0,
+    ),
+    ("run-failure", {"runs": [_wrun(1, conclusion="failure")]}, 0, "conclusion 'failure'", 0),
+    (
+        "run-fail-while-cc-pending",
+        {"statuses": [_st(1, "pending")], "runs": [_wrun(1, conclusion="failure")]},
+        0,
+        "conclusion 'failure'",
+        0,
+    ),
+    ("all-skipped", {"runs": [_wrun(1, conclusion="skipped")]}, 0, "timed out", 2),
+    ("timeout-pending", {"runs": [_wrun(1, "in_progress", None)]}, 0, "timed out", 2),
+    ("spoofed-cc-timeout", {"statuses": [_st(1, "success", login="attacker")]}, 0, "timed out", 2),
+    (
+        "null-creator-cc",
+        {
+            "statuses": [
+                {"id": 1, "context": "confidential-content", "state": "success", "creator": None}
+            ]
+        },
+        0,
+        "timed out",
+        2,
+    ),
+    ("wrong-base", {"pr": {"base": {"ref": "develop"}}}, 0, "does not match open repin", 0),
+    ("draft-pr", {"pr": {"draft": True}}, 0, "does not match open repin", 0),
+    (
+        "moved-sha",
+        {
+            "pr": {
+                "head": {
+                    "ref": "repin/booley-1.2.3",
+                    "sha": "e" * 40,
+                    "repo": {"full_name": "boldaxolotl/booley-prj-picorv32"},
+                }
+            }
+        },
+        0,
+        "does not match open repin",
+        0,
+    ),
+    ("closed-pr", {"pr": {"state": "closed"}}, 0, "does not match open repin", 0),
+    ("http-403", {"http_403": True}, 0, "HTTP 403", 0),
+    ("5xx-exhausted", {"http_502": True}, 0, "HTTP 502", 4),
+    ("invalid-pagination", {"bad_pagination": True}, 0, "invalid pagination", 0),
+    ("merge-api-failure", {}, 1, "merge the pull request", 0),
+]
+
+
+def _fail_case_answers(override: dict[str, Any]) -> dict[str, Answer | OSError]:
+    runs_url = f"{_DEMO_API}/actions/runs?head_sha={_DEMO_COMMIT}&per_page=100&page=1"
+    if override.get("http_403"):
+        return {f"{_DEMO_API}/pulls/7": Answer({}, 403)}
+    if override.get("http_502"):
+        return {**_demo_wait_answers(), runs_url: Answer({}, 502)}
+    if override.get("bad_pagination"):
+        bad = Answer({"workflow_runs": [_wrun(1)]}, headers={"Link": '<https://x>; rel="next"'})
+        return {**_demo_wait_answers(), runs_url: bad}
+    return _demo_wait_answers(**override)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "override", "merge_rc", "match", "expected_sleeps"),
+    _DEMO_FAIL_CASES,
+    ids=[case[0] for case in _DEMO_FAIL_CASES],
+)
+@_TOOLS_BY_NAME
+def test_wait_and_merge_demo_pr_fails_without_merging_on_failed_or_timed_out_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_id: str,
+    override: dict[str, Any],
+    merge_rc: int,
+    match: str,
+    expected_sleeps: int,
+) -> None:
+    monkeypatch.setenv("GH_TOKEN", "ghs_test")
+    gh = PathToolFake.install(tmp_path / "gh", "gh", monkeypatch)
+    gh.answer(
+        "api",
+        "--method",
+        "PUT",
+        "repos/boldaxolotl/booley-prj-picorv32/pulls/7/merge",
+        stdout=json.dumps({"merged": True, "sha": _DEMO_MERGE_COMMIT}) if merge_rc == 0 else "",
+        stderr="" if merge_rc == 0 else "merge conflict\n",
+        returncode=merge_rc,
+        reads_input=True,
+    )
+    fake = HttpsOpenerFake(_fail_case_answers(override))
+    now, sleeps = [0.0], []
+
+    def advance(dt: float) -> None:
+        sleeps.append(dt)
+        now[0] += dt
+
+    timeout = 60.0 if case_id == "5xx-exhausted" else 10.0
+    with pytest.raises(release_github.GitHubWriteError, match=match):
+        release_github.wait_and_merge_demo_pr(
+            tmp_path,
+            7,
+            _DEMO_COMMIT,
+            poll_interval=5.0,
+            timeout_seconds=timeout,
+            opener=fake,
+            clock=lambda: now[0],
+            sleep=advance,
+        )
+    assert len(sleeps) == expected_sleeps
+    assert not any("/check-runs" in req.url for req in fake.requests)
+    assert len(gh.calls()) == (1 if merge_rc else 0)
+
+
+def _run_open_demo_pins(repo: Path, target: str = "1.2.3") -> subprocess.CompletedProcess[str]:
+    return _release(
+        "--repo",
+        str(repo),
+        "open-demo-pins-pr",
+        "--target",
+        target,
+        "--demo-commit",
+        _DEMO_MERGE_COMMIT,
+    )
+
+
+def _fail_pr_create(publisher: _Publisher, api_kwargs: dict[str, Any]) -> None:
+    publisher.gh.rules.clear()
+    publisher.gh.answer("pr", "create", stderr="boom\n", returncode=1, reads_input=True)
+    publisher.gh.answer("api", **api_kwargs)
+    assert _run_open_demo_pins(publisher.repo).returncode == 2
+
+
+@_TOOLS_BY_NAME
+def test_open_demo_pins_pr_pushes_scans_and_reconciles_failed_pr_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ok_dir = tmp_path / "ok"
+    ok_dir.mkdir()
+    publisher = _publisher(ok_dir, monkeypatch)
+    head, other = (
+        git(publisher.repo, "rev-parse", "HEAD"),
+        git(publisher.repo, "rev-parse", "HEAD~1"),
+    )
+    ref = "refs/heads/demo-pins/booley-1.2.3"
+
+    ok = _run_open_demo_pins(publisher.repo)
+    assert ok.returncode == 0, ok.stderr
+    assert git(publisher.origin, "rev-parse", ref) == head
+    (call,) = publisher.gh.calls()
+    assert call.args[:2] == ["pr", "create"] and "--label" not in call.args
+    assert _kv(ok.stdout) == {
+        "branch": "demo-pins/booley-1.2.3",
+        "commit": head,
+        "pull_request": _PR_URL,
+    }
+
+    # Pre-existing branch refused without deleting.
+    git(publisher.origin, "update-ref", ref, other)
+    assert _run_open_demo_pins(publisher.repo).returncode == 2
+    assert git(publisher.origin, "rev-parse", ref) == other
+    git(publisher.origin, "branch", "-D", "demo-pins/booley-1.2.3")
+
+    # Failed PR creation: no open PR deletes; open PR, lookup error, or moved tip preserves.
+    _fail_pr_create(publisher, {"stdout": "[]"})
+    assert ref not in git(publisher.origin, "for-each-ref")
+
+    open_pr = [
+        {
+            "state": "open",
+            "head": {"ref": "demo-pins/booley-1.2.3", "repo": {"full_name": "boldaxolotl/booley"}},
+        }
+    ]
+    _fail_pr_create(publisher, {"stdout": json.dumps(open_pr)})
+    assert git(publisher.origin, "rev-parse", ref) == head
+    git(publisher.origin, "branch", "-D", "demo-pins/booley-1.2.3")
+
+    _fail_pr_create(publisher, {"stderr": "502\n", "returncode": 1})
+    assert git(publisher.origin, "rev-parse", ref) == head
+
+    git(publisher.origin, "update-ref", ref, other)
+    publisher.gh.rules.clear()
+    publisher.gh.answer("api", stdout="[]")
+    note = release_github._reconcile_failed_demo_pins_pr(
+        publisher.repo, "demo-pins/booley-1.2.3", head
+    )
+    assert "moved" in note and git(publisher.origin, "rev-parse", ref) == other
+
+    # Confidential term is blocked before pushing.
+    blocked_dir = tmp_path / "blocked"
+    blocked_dir.mkdir()
+    blocked_pub = _publisher(blocked_dir, monkeypatch, term="picorv32")
+    blocked_refs = git(blocked_pub.origin, "for-each-ref")
+    blocked = _run_open_demo_pins(blocked_pub.repo)
+    assert blocked.returncode == 2 and "leak guard blocked" in blocked.stderr
+    assert git(blocked_pub.origin, "for-each-ref") == blocked_refs
+
+
+@_TOOLS_BY_NAME
+def test_delete_branch_handles_demo_pins_and_demo_repin_branches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publisher = _publisher(tmp_path, monkeypatch)
+    head, other = (
+        git(publisher.repo, "rev-parse", "HEAD"),
+        git(publisher.repo, "rev-parse", "HEAD~1"),
+    )
+    demo_remote = repository(tmp_path / "demo-remote")
+    commit_files(demo_remote, {"README.md": "demo\n"})
+    demo_other = git(demo_remote, "rev-parse", "HEAD")
+    commit_files(demo_remote, {"README.md": "demo2\n"})
+    demo_head = git(demo_remote, "rev-parse", "HEAD")
+    git(demo_remote, "branch", "repin/booley-1.2.3", demo_head)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    add_git_command_config(monkeypatch, f"url.{demo_remote.as_posix()}.insteadOf", _DEMO_URL)
+    git(publisher.repo, "push", "-q", "origin", f"{head}:refs/heads/demo-pins/booley-1.2.3")
+
+    def run_del(branch: str, sha: str, *extra: str) -> subprocess.CompletedProcess[str]:
+        return _release(
+            *("--repo", str(publisher.repo), "delete-branch", "--pull-request", "42"),
+            *("--branch", branch, "--head-sha", sha, *extra),
+        )
+
+    demo_repo = "boldaxolotl/booley-prj-picorv32"
+    assert run_del("repin/booley-1.2.3", head).returncode == 2
+    assert run_del("demo-pins/booley-1.2.3", demo_head, "--repository", demo_repo).returncode == 2
+    assert run_del("demo-pins/booley-v1.2.3", head).returncode == 2
+    assert publisher.gh.calls() == []
+
+    booley_open = _pr_payload(state="open", head_ref="demo-pins/booley-1.2.3", head_sha=head)
+    publisher.gh.answer("api", "repos/boldaxolotl/booley/pulls/42", stdout=booley_open)
+    assert run_del("demo-pins/booley-1.2.3", head, "--allow-open").returncode == 2
+    publisher.gh.rules.clear()
+    booley_closed = _pr_payload(state="closed", head_ref="demo-pins/booley-1.2.3", head_sha=head)
+    publisher.gh.answer("api", "repos/boldaxolotl/booley/pulls/42", stdout=booley_closed)
+    assert _kv(run_del("demo-pins/booley-1.2.3", head).stdout) == {
+        "branch": "demo-pins/booley-1.2.3",
+        "deleted": "true",
+    }
+    assert _kv(run_del("demo-pins/booley-1.2.3", head).stdout) == {
+        "branch": "demo-pins/booley-1.2.3",
+        "deleted": "false",
+    }
+    git(publisher.repo, "push", "-q", "origin", f"{other}:refs/heads/demo-pins/booley-1.2.3")
+    assert run_del("demo-pins/booley-1.2.3", head).returncode == 2
+
+    demo_open = _pr_payload(
+        state="open", head_ref="repin/booley-1.2.3", head_sha=demo_head, head_repo=demo_repo
+    )
+    publisher.gh.rules.clear()
+    publisher.gh.answer("api", f"repos/{demo_repo}/pulls/42", stdout=demo_open)
+    assert run_del("repin/booley-1.2.3", demo_head, "--repository", demo_repo).returncode == 2
+    assert _kv(
+        run_del("repin/booley-1.2.3", demo_head, "--repository", demo_repo, "--allow-open").stdout
+    ) == {"branch": "repin/booley-1.2.3", "deleted": "true"}
+    assert _kv(
+        run_del("repin/booley-1.2.3", demo_head, "--repository", demo_repo, "--allow-open").stdout
+    ) == {"branch": "repin/booley-1.2.3", "deleted": "false"}
+    git(demo_remote, "branch", "repin/booley-1.2.3", demo_other)
+    assert (
+        run_del(
+            "repin/booley-1.2.3", demo_head, "--repository", demo_repo, "--allow-open"
+        ).returncode
+        == 2
+    )
+    assert git(demo_remote, "rev-parse", "refs/heads/repin/booley-1.2.3") == demo_other

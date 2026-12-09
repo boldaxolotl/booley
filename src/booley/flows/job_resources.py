@@ -18,6 +18,7 @@ hold its commands' records until it has judged them (``judged_commands``, or
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 import os
 import re
@@ -36,6 +37,7 @@ from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.memory_admission import job_thread_count
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import current_job
+from booley.runtime.oom_launcher import oom_launch_command
 from booley.runtime.pid import is_pid_alive
 from booley.runtime.resource_history import DOCTOR_RUN_ENV, append_records
 
@@ -77,8 +79,8 @@ _CGROUP_MEMORY_CURRENT = Path("/sys/fs/cgroup/memory.current")
 # Bounds one sample's walk of a temporary directory.
 _SAMPLE_ENTRY_LIMIT = 100_000
 
-# Synthesis runs sv2v, Yosys and OpenROAD under one ``make``; attribute each
-# tool's processes (by ``/proc/<pid>/comm``) to its own history phase.
+# Attribute each synthesis tool's processes (by ``/proc/<pid>/comm``) to its own
+# history phase.
 SYNTH_PHASES: Mapping[str, str] = {
     "sv2v": "sv2v",
     "yosys": "yosys",
@@ -121,6 +123,10 @@ class JudgedCommands:
         self._unchanged_repeats: set[int] = set()
         # An enclosing block that nested blocks join: it writes and judges for them.
         self.joinable = False
+
+    def __len__(self) -> int:
+        """How many commands are held, so a Flow can tell which index each one got."""
+        return len(self._builders)
 
     def judge(self, succeeded: bool, command: int | None = None) -> None:
         """Record the Flow's judgment of every held command, or of the one at *command*.
@@ -346,12 +352,28 @@ class MeasuredPopen(subprocess.Popen[str]):
     reaped_peak_bytes: int | None = None
     _spawner_peak_bytes: int | None = None
 
-    if hasattr(os, "wait4"):
-
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
+    def __init__(self, args: Any, *rest: Any, **kwargs: Any) -> None:
+        bound = (
+            inspect.signature(subprocess.Popen.__init__)
+            .bind_partial(self, args, *rest, **kwargs)
+            .arguments
+            if rest
+            else kwargs
+        )
+        launch_args = oom_launch_command(
+            args,
+            cwd=bound.get("cwd"),
+            env=bound.get("env"),
+            shell=bool(bound.get("shell", False)),
+            executable=bound.get("executable"),
+        )
+        super().__init__(launch_args, *rest, **kwargs)
+        self.args = args
+        if hasattr(os, "wait4"):
             # The child's peak includes its parent's at exec; see ``_beyond``.
             self._spawner_peak_bytes = _own_peak_bytes()
+
+    if hasattr(os, "wait4"):
 
         def _try_wait(self, wait_flags: int) -> tuple[int, int]:
             try:
@@ -622,7 +644,7 @@ def _other_jobs_hold_slots() -> bool | None:
     store = job_slots.SlotStore(root)
     try:
         holders = store.observe(job_slots.CLASS_MEMORY)[0]
-    except OSError:
+    except (OSError, ValueError):
         return None
     own = {os.getpid(), os.getppid()}
     return any(token.pid not in own and is_pid_alive(token.pid) for token in holders)
@@ -1100,10 +1122,10 @@ def _append_to_history(make_records: Callable[[], list[dict[str, Any]]]) -> None
         return
     booley_dir = _common_booley_dir.get()
     if booley_dir is None:
-        from booley.core.booley_dir import resolve_common_booley_dir
+        from booley.core.booley_dir import BooleyPaths
 
         try:
-            booley_dir = resolve_common_booley_dir()
+            booley_dir = BooleyPaths.from_ambient().common_dir
         except (OSError, RuntimeError, ValueError):
             return
     try:

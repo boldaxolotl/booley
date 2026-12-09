@@ -65,6 +65,12 @@ These rules apply to you whether you type the commands or a Developer Agent runs
 
 `metrics.toml` holds one `[<target>.<flow>]` table per Target and Flow. A `<metric>_max` or `<metric>_min` key is an enforced bound, `track` lists metrics that are only reported, and `off` removes a bound that `[defaults.<flow>]` would add. `[defaults.<flow>]` adds bounds to every table of that Flow.
 
+Declare your own simulation number as `[sim_metrics.<name>]`, with
+`better = "higher"` or `"lower"` and optional `unit` and `sentinel`. A `sim`
+table can then bound or track it per test. The testbench prints it as
+`<test> <name> <value>` after the tag `[SIM_METRIC]`, or as `<test> <value>`
+after your `sentinel` text.
+
 The listing `booley cheat --metrics` prints below is `metrics.toml` text: add the blocks you keep to `.booley/metrics.toml`, give each bound you keep a number, delete the rest, and check the file with `booley measure --validate`.
 
 <!-- BEGIN GENERATED: metrics -->
@@ -88,7 +94,7 @@ Common controls: repeat `--target` or use comma-separated values; `--target a --
 
 Key Flow-specific controls:
 
-- `sim`: `--mode elab-only` compiles, elaborates, and links without running tests; `--mode elab-only-standalone` adds the stronger module sweep. Repeat `--test <test-run>` for an exact ordered suite or use `--tests-file <path>`; a Test Run is `test`, `test+variant`, `test@seed`, `test+variant@seed`, or `test[+variant]@xN` for N drawn seeds, and `--seed <N>|random` sets or draws the seed of every selected Test Run; there is no CLI `--skip`, and configured skips apply only to unfiltered selection. A Developer Agent's MCP tool call passes the same suite as a `test` array. Resume one exact durable Simulation Record with `--resume-from <exact-manifest.json>` (optionally with `--dry-run`): Cocotb retries the whole batch; a coverage Simulation Record never resumes (exit 2: the refusal prints the new `booley flow sim --coverage` run that repeats its Test Runs, seeds and report directory). `--coverage` / `--cov` collects a native Coverage Record, and `--trace` captures waveforms for the simulation run. Focused Cocotb output summarizes unselected skips; the complete XML and JSON results are always retained
+- `sim`: `--mode elab-only` compiles, elaborates, and links without running tests; `--mode elab-only-standalone` adds the stronger module sweep. Repeat `--test <test-run>` for an exact ordered suite or use `--tests-file <path>`; a Test Run is `test`, `test+variant`, `test@seed`, `test+variant@seed`, or `test[+variant]@xN` for N drawn seeds, and `--seed <N>|random` sets or draws the seed of every selected Test Run; there is no CLI `--skip`, and configured skips apply only to unfiltered selection. A Developer Agent's MCP tool call passes the same suite as a `test` array. Resume one exact durable Simulation Record with `--resume-from <simulation.json>` (optionally with `--dry-run`): Cocotb retries the whole batch; a coverage Simulation Record never resumes (exit 2: the refusal prints the new `booley flow sim --coverage` run that repeats its Test Runs, seeds and report directory). `--coverage` / `--cov` collects a native Coverage Record, and `--trace` captures waveforms for the simulation run. Each attempt runs in its own Run View by default so a Target's Test Runs run in parallel (`--coverage` stays serial), and kept Run Views appear under `run directories:` in the report. Focused Cocotb output summarizes unselected skips; the complete XML and JSON results are always retained
 - `lint`: `--scope <file,...>` filters reported findings to selected files
 - `synth`: `--baseline <ref>` compares metrics against a git revision; physical Targets must own an SDC fileset that creates a clock
 - `fpga`: `--baseline <ref>` compares metrics against a git revision; `--ppa-profile compact|balanced|max_frequency` selects portable optimization intent; `--no-cache` forces a fresh implementation
@@ -228,7 +234,7 @@ do not need these files.
 |-------|-------------|--------|
 | `/booley-setup` | Set up an initialized Project; start on the host | `SETUP-PLAN.md`; configured Project; Doctor audit |
 | `/booley-heal` | Doctor or Flow health has drifted | Repair safe findings; verify Doctor |
-| `/booley-feedback` | Report bugs, friction, praise, or ideas | Redact evidence; export for manual sharing |
+| `/booley-feedback` | Report bugs, friction, praise, or ideas | Draft sanitized GitHub issue for manual submission |
 
 ### Sandbox & Docker
 

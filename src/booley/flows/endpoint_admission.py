@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from booley.config.jobs import SeatCapError, required_seats
-from booley.core.booley_dir import main_booley_dir_of, resolve_common_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import as_float
 from booley.flows.endpoint_reporting import RunRootEndpoint, removed_root
 from booley.flows.memory_admission import (
@@ -26,7 +26,7 @@ from booley.flows.memory_admission import (
 )
 from booley.flows.prepared_invocation import PreparedExecution
 from booley.flows.reservation_phases import PhasePlan, ReservationShrinker, shrinking
-from booley.runtime import job_slots, oom_priority
+from booley.runtime import job_slots
 from booley.runtime.cpu_budget import available_cpu_count
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
@@ -193,8 +193,6 @@ class AdmissionGate:
                     phase_plan = PhasePlan(memory_plan.phases, memory_plan.claim.reservation_mb)
                     scope.enter_context(shrinking(ReservationShrinker(phase_plan, store, token)))
                 scope.enter_context(fixed_job_threads(claim.threads))
-                # Entered last, so ranking stops before the claim is released.
-                scope.enter_context(oom_priority.job_oom_priority(store, token))
                 yield AdmissionContext(
                     mode="managed" if store is not None else "unmanaged",
                     slot_store=store,
@@ -322,13 +320,13 @@ def _admission_root(endpoint: AdmissionEndpoint) -> tuple[Path | None, Path] | N
         logger.debug("%s runs under its parent's %s Memory Reservation", endpoint.name, inherited)
         return None
     try:
-        project = resolve_common_booley_dir()
-    except (OSError, ValueError, RuntimeError):
+        project = BooleyPaths.from_ambient().common_dir
+    except (OSError, RuntimeError, ValueError):
         work_dir = getattr(getattr(endpoint, "_args", None), "work_dir", None)
         if work_dir is not None:
             try:
-                project = main_booley_dir_of(Path(work_dir))
-            except (OSError, ValueError, RuntimeError):
+                project = BooleyPaths.for_checkout(Path(work_dir)).common_dir
+            except (OSError, RuntimeError, ValueError):
                 project = None
         else:
             project = None

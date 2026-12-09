@@ -79,14 +79,9 @@ Points worth knowing in that example:
 - **`tags: [tb]`** is how Booley tells testbench files from RTL; reviews and
   change tracking rely on it, so tag every testbench fileset.
 - **`file_type: user` with `copyto:`** puts a data file (a `$readmemh` image,
-  a vectors file) at the path the testbench opens. Booley places it in the
-  simulation's working directory ([`run_cwd`](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd))
-  for the run and removes it afterwards. When a run is cancelled before it
-  removes the file, the next Simulation or Mutation Flow run removes it, also
-  when the Sandbox was stopped or restarted in between. If a *different* file
-  already sits at that path, the run fails rather than overwrite it, and
-  Doctor warns ahead of time: rename the `copyto` destination or remove the
-  checked-in copy.
+  a vectors file) at that path in the simulation's working directory
+  ([`run_cwd`](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd)) for the run
+  without modifying your checkout.
 
 ### Fileset file types
 
@@ -115,22 +110,13 @@ override it. Untyped files count as `user`. Spell the types exactly as shown:
 
 ### What Doctor rejects in a `.core`
 
-Doctor checks the `.core` files your Targets use for anything that would let
-the Developer Agent change how its own results are produced:
+Doctor rejects two constructs in the `.core` files your Targets use:
 
 - **No `hooks:` on an fpga Target.** Run an extra step from a `generators:`
   entry or outside the `.core`.
 - **Parameters hold literal values.** A parameter's `datatype` is `bool`,
   `file`, `int`, `real`, or `str`. Booley can't pass an HDL expression such
-  as `WIDTH*2` to the tool as a parameter, so write out its value.
-- **Scripts live outside the source directories.** A file that a `scripts:`
-  or `generators:` entry runs must sit outside the Project's RTL and
-  testbench directories, for example in `scripts/`, so the Developer
-  Agent does not edit it as part of its design work. While the agent's write
-  Scope covers the whole Project (`*`), every such script is flagged.
-
-The first two fail Doctor; the script rule is a warning. Each finding names
-the change to make.
+  as `WIDTH*2` to the EDA tool as a parameter, so write out its value.
 
 ### Target authoring
 

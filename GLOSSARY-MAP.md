@@ -1,6 +1,6 @@
 # Booley glossary map
 
-This map lists Booley's six canonical glossaries and the rules that keep them
+This map lists Booley's four canonical glossaries and the rules that keep them
 apart. It is for contributors and agents who need a term's meaning or are
 adding one. Read the shared glossary first, then only the context that owns
 the work at hand.
@@ -12,18 +12,14 @@ the work at hand.
 | Shared Booley | [docs/GLOSSARY.md](docs/GLOSSARY.md) | Product lifecycle, execution modes, Sandbox, Jobs, Projects, Booley Directory and Project Root, Stealth, Targets, Booley Flows and Specialists, EDA provisioning, simulation evidence, Metric-Driven Development, and presentation |
 | B-Wave | [crates/bwave/GLOSSARY.md](crates/bwave/GLOSSARY.md) | Agent-facing waveform queries, virtual signals, markers, and human waveform viewing |
 | Simulation Coverage | [src/booley/flows/sim/GLOSSARY.md](src/booley/flows/sim/GLOSSARY.md) | Coverage Records, measurement points, evaluation policy, waivers, and analysis |
-| Feedback | [src/booley/feedback/GLOSSARY.md](src/booley/feedback/GLOSSARY.md) | Findings, their kinds, and their durable log |
-| Public QA | [qa/GLOSSARY.md](qa/GLOSSARY.md) | Missions, Mission Areas, QA Runs, Operator, Release Smoke List, and Capability Map |
+| Public QA | [qa/GLOSSARY.md](qa/GLOSSARY.md) | Missions, Mission Areas, QA Runs, Operator, Findings, Release Smoke List, and Capability Map |
 
 ## Relationships
 
 - **Shared Booley → B-Wave**: a traced Simulation Flow produces a shared
   Trace Artifact, which B-Wave queries or opens in a Waveform Viewer.
 - **Simulation Coverage → Shared Booley**: a Coverage Record measures one
-  shared Target through one Simulation Flow invocation; a Simulation Record may
-  contain a Coverage Record.
-- **Shared Booley and Public QA → Feedback**: product use records observations; Public
-  QA triage files confirmed product and documentation problems as issues.
+  shared Target in one Simulation Record, which may contain it.
 - **Public QA → all product contexts**: QA missions hunt for bugs across the
   other contexts. Its capability map (`qa/AREAS.md`) is suite mapping, distinct
   from the RTL measurements owned by Simulation Coverage.

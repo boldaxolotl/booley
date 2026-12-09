@@ -19,9 +19,6 @@ BOOLEY_DIR_TARGET = "/booley"
 WORK_DIR = "/work"
 PROJECT_DATA_MOUNT_PATH = "/work/.booley"
 
-# Read-only bind of the issued devcontainer spec; only Session Issuance mounts it.
-DEVCONTAINER_TARGET = "/work/.devcontainer"
-
 # The web Dashboard's loopback port in the Sandbox. The preview URL of T3 Code's locked
 # button (``data/docker/t3code-policy.json``) names it.
 DASHBOARD_PORT = 8090
@@ -37,6 +34,11 @@ T3_BASE_DIR_ENV = "BOOLEY_T3_BASE_DIR"
 HEADLESS_CHROME_DIR = "/opt/chrome-headless-shell"
 CHROME_VERSION_RECORD = f"{HEADLESS_CHROME_DIR}/VERSION"
 T3_BROWSER_VERSION_RECORD = "/opt/t3code/preview-browser-version"
+
+
+def devcontainer_path(folder: Path) -> Path:
+    """Return the ``.devcontainer/devcontainer.json`` path under *folder*."""
+    return folder / ".devcontainer" / "devcontainer.json"
 
 
 def t3_project_base_dir(project_id: str) -> str:

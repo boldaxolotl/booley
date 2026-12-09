@@ -29,10 +29,7 @@ off. To turn it off again, set `enabled = false` or delete the key. Turning
 Stealth off stops the hooks at once, but `.booley/` stays hidden and
 stays its own repository. Booley doesn't undo that, because `.booley/` now holds
 its own Git history, and only you can choose whether to merge, keep, or discard
-it. `booley init` warns about the hidden files instead. The one exception is a
-new IP: an open `/booley-setup new` run removes a still-empty inner repository and the
-`/.booley` exclusion, and refuses (changing nothing) if the inner repository
-already has commits.
+it.
 
 ## What changes
 

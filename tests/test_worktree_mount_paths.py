@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.runtime.worktrees import prepare_worktree
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.git_command_fake import answer_git_version
@@ -27,7 +26,6 @@ def linked_versioned_worktree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     """A linked worktree of a Project with a Versioned Booley Directory asking Git for relative worktree pointers."""
     isolate_git(tmp_path, monkeypatch)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     root = tmp_path / "project"
     init_repo(root)
     (root / "rtl.v").write_bytes(b"module m; endmodule\n")

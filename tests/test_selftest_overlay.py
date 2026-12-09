@@ -432,7 +432,6 @@ def test_sim_doctor_overlay_reads_the_checkouts_selftest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The bad fixture comes from the checkout's ``selftest/``, not from ``$BOOLEY_DIR``."""
-    from booley.core import booley_dir
     from booley.flows.sim import build
 
     checkout = tmp_path / "checkout"
@@ -443,12 +442,8 @@ def test_sim_doctor_overlay_reads_the_checkouts_selftest(
     build_root.mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(other))
     monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
-    booley_dir.reset_cache()
-    try:
-        # private: the sim build stages the overlay inside a larger build; no lighter public entry.
-        build._stage_doctor_overlay(checkout, build_root)
-    finally:
-        booley_dir.reset_cache()
+    # private: the sim build stages the overlay inside a larger build; no lighter public entry.
+    build._stage_doctor_overlay(checkout, build_root)
 
     assert (build_root / "bad.hex").read_text(encoding="utf-8") == "bad\n"
 
@@ -459,7 +454,6 @@ def test_prepared_group_runtime_view_reads_the_checkouts_selftest(
     """The Doctor view of a prepared group mirrors the checkout's ``selftest/``, not ``$BOOLEY_DIR``'s."""
     from types import SimpleNamespace
 
-    from booley.core import booley_dir
     from booley.flows.sim.execution.engine import PreparedOrdinaryGroup
 
     checkout = tmp_path / "checkout"
@@ -479,9 +473,5 @@ def test_prepared_group_runtime_view_reads_the_checkouts_selftest(
     )
     monkeypatch.setenv("BOOLEY_DIR", str(other))
     monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
-    booley_dir.reset_cache()
-    try:
-        with group.runtime_view(run_cwd, "e" * 32) as view:
-            assert (view / "bad.hex").read_text(encoding="utf-8") == "bad\n"
-    finally:
-        booley_dir.reset_cache()
+    with group.runtime_view(run_cwd, "e" * 32) as view:
+        assert (view / "bad.hex").read_text(encoding="utf-8") == "bad\n"

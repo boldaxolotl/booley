@@ -20,7 +20,7 @@ import pytest
 from booley.config import agent as bc
 from booley.core.models import AgentCallParams
 from booley.runtime import auth_token
-from booley.runtime._claude_backend import ClaudeSDKBackend
+from booley.runtime.agents._claude_backend import ClaudeSDKBackend
 from tests.claude_cli_fake import record_sdk_options
 from tests.harness.agent_auth_support import credential_findings, install_agent_clis, pin_venue
 from tests.path_tool_fake import PathToolFake
@@ -34,7 +34,7 @@ _BLANK = {"ANTHROPIC_API_KEY": ""}
 
 
 docker = issuance_fixtures.docker
-trusted_validator = issuance_fixtures.trusted_validator
+installed_host = issuance_fixtures.installed_host
 
 
 @pytest.fixture
@@ -156,7 +156,7 @@ def test_claude_child_env_follows_the_policy(clean_env, monkeypatch, mode, env, 
 def test_health_check_fails_loud_without_the_policy_credential(
     clean_env, monkeypatch, backend, mode, env, fragment
 ):
-    from booley.runtime import _codex_backend
+    from booley.runtime.agents import _codex_backend
 
     monkeypatch.delenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", raising=False)
     for name, value in env.items():
@@ -273,13 +273,12 @@ def _give_credentials(app, key, stored, login, monkeypatch):
 
 
 @pytest.fixture
-def sealed_host(trusted_validator):
-    """The Docker fake and the trusted launcher a sealed preview needs."""
-    return trusted_validator
+def sealed_host(installed_host):
+    """The Docker fake a sealed preview needs."""
 
 
 def _issue_spec(clean_env, app, policy) -> dict:
-    from booley.runtime import session_issuance
+    from booley.runtime.session import session_issuance
 
     root = clean_env / "project"
     project_data = root / ".booley"
@@ -350,7 +349,7 @@ def test_workspace_id_is_forwarded_as_a_host_reference_only_under_api_key(
 )
 @pytest.mark.usefixtures("sealed_host")
 def test_malformed_workspace_id_refuses_issuance_naming_it(clean_env, monkeypatch, value):
-    from booley.runtime.session_issuance import RuntimeSpecError
+    from booley.runtime.session.session_issuance import RuntimeSpecError
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
     monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", value)
@@ -538,7 +537,8 @@ async def test_registrar_and_child_policy_matrix(
     clean_env, monkeypatch, app, policy, key, stored, login
 ):
     """Registrar results and captured native child env cannot bypass pinned billing."""
-    from booley.runtime import _claude_backend, incontainer_setup
+    from booley.runtime.agents import _claude_backend
+    from booley.runtime.session import incontainer_setup
 
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", policy)
     pin_venue(monkeypatch, inside=False)
@@ -577,7 +577,7 @@ async def test_registrar_and_child_policy_matrix(
 async def _captured_codex_child(root, monkeypatch, policy, key, stored, login):
     import asyncio
 
-    from booley.runtime import _codex_backend
+    from booley.runtime.agents import _codex_backend
 
     captured = {}
 
@@ -843,13 +843,12 @@ def test_auth_status_in_sandbox_mounted_booley_dir(clean_env, monkeypatch, capsy
     assert "revoke" not in output
 
 
-def test_auth_status_host_external_booley_dir_expands_tilde_bypasses_cache_and_rejects_retired(
+def test_auth_status_host_external_booley_dir_expands_tilde_and_rejects_retired(
     clean_env, monkeypatch, capsys
 ):
-    """Host auth --status expands ~, ignores a warmed cache, and surfaces retired-layout errors."""
+    """Host auth --status expands ~ and surfaces retired-layout errors."""
     import argparse
 
-    from booley.core import booley_dir
     from booley.core.booley_layout import BooleyLayoutError
     from booley.harness import auth_cmd
 
@@ -866,11 +865,6 @@ def test_auth_status_host_external_booley_dir_expands_tilde_bypasses_cache_and_r
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
 
-    # Warm the module cache with the local .booley directory first.
-    booley_dir.reset_cache()
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    assert booley_dir.resolve_booley_dir(root) == (root / ".booley").resolve()
-
     # Tilde-prefixed external BOOLEY_DIR must still be expanded and read.
     monkeypatch.setenv("BOOLEY_DIR", "~/ext-booley")
     code = auth_cmd.run_auth(argparse.Namespace(status=True, app=None), root)
@@ -879,9 +873,10 @@ def test_auth_status_host_external_booley_dir_expands_tilde_bypasses_cache_and_r
     assert "claude: auth policy 'subscription'" in output
     assert "codex" not in output
 
-    # A retired .booley_project path must raise instead of falling back to local .booley.
-    retired = clean_env / "legacy" / ".booley_project"
-    retired.mkdir(parents=True)
-    monkeypatch.setenv("BOOLEY_DIR", str(retired))
+    # An external BOOLEY_DIR setting [project].dir must raise instead of falling back to local .booley.
+    invalid = clean_env / "legacy" / "state"
+    invalid.mkdir(parents=True)
+    (invalid / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
+    monkeypatch.setenv("BOOLEY_DIR", str(invalid))
     with pytest.raises(BooleyLayoutError):
         auth_cmd.run_auth(argparse.Namespace(status=True, app=None), root)

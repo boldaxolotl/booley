@@ -13,13 +13,7 @@ from booley.core.host_shell import quote_arg
 from booley.core.private_store import ProjectStore, ProjectStoreEntry
 from booley.harness import bootstrap
 from booley.projects import inventory
-from booley.runtime import (
-    image_keepers,
-    issuance_invalidation,
-    runtime_context,
-    session_admission,
-    session_issuance,
-)
+from booley.runtime import runtime_context, session
 from booley.runtime.host_install import (
     SHADOWED_INSTALL_FIX,
     HostInstallationError,
@@ -28,7 +22,7 @@ from booley.runtime.host_install import (
     load_host_installation,
     shadowing_installs,
 )
-from booley.runtime.image_lifecycle import Intent
+from booley.runtime.images import Intent
 from booley.runtime.paths import skills_dir
 from booley.runtime.platform_paths import run_captured_bounded, same_host_path
 
@@ -102,7 +96,7 @@ def _store_repair(project_root: Path) -> str:
 def _inspect_session_stores(project_root: Path, report: Findings) -> None:
     """Scan each per-Project Session store read-only for files that fail closed at use."""
     repair = _store_repair(project_root)
-    stamp_store = session_issuance.stamp_store()
+    stamp_store = session.stamp_store()
     healthy = True
     count = 0
     stamps: tuple[ProjectStoreEntry, ...] = ()  # stays empty when the stamp scan fails
@@ -115,7 +109,7 @@ def _inspect_session_stores(project_root: Path, report: Findings) -> None:
         healthy = False
     # The journal store is scanned host-wide at use, so a bad file of any Project
     # fails this Project's commands too.
-    journals = issuance_invalidation.journal_store()
+    journals = session.journal_store()
     try:
         count += len(journals.scan())
     except journals.private.error_type as exc:
@@ -151,7 +145,7 @@ def _report_bad_stamps(
 def _inspect_forgotten_stamps(stamps: tuple[ProjectStoreEntry, ...], report: Findings) -> None:
     """NOTE once about stamps of deleted Projects that the Project Inventory no longer holds."""
     try:
-        orphans = image_keepers.orphan_stamp_roots(stamps, inventory.known_roots())
+        orphans = session.orphan_stamp_roots(stamps, inventory.known_roots())
     except inventory.ProjectInventoryError as exc:
         report.skip(f"forgotten-Project stamp check skipped: {exc}")
         return
@@ -177,8 +171,8 @@ def _inspect_sandbox_egress(
         report.skip("running Sandbox egress check skipped - Docker is not ready")
         return
     try:
-        sandboxes = session_admission.running_sandboxes()
-    except session_admission.AdmissionError as exc:
+        sandboxes = session.running_sandboxes()
+    except session.AdmissionError as exc:
         report.fail(
             f"cannot check running Sandboxes against host egress mode: {exc}",
             "resolve the reported Sandbox problem (Sandbox starts are refused for the same "
@@ -191,7 +185,7 @@ def _inspect_sandbox_egress(
             f"Sandbox {item.name} (Project {item.project_root}) runs with egress "
             f"'{item.egress}' but host [sandbox] egress = '{host_egress}'"
         )
-        fix = session_admission.recreate_remedy(item)
+        fix = session.recreate_remedy(item)
         if same_host_path(item.project_root, str(project_root)):
             report.warn(
                 message, fix, check_id="host.sandbox-egress-mismatch", subject=item.project_root
@@ -212,12 +206,12 @@ def _inspect_devcontainers_containers(
         report.skip("Dev Containers container check skipped - Docker is not ready")
         return
     try:
-        names = session_admission.devcontainers_containers(sandbox_root)
-    except session_admission.AdmissionError as exc:
+        names = session.devcontainers_containers(sandbox_root)
+    except session.AdmissionError as exc:
         report.fail(str(exc), "restore Docker, then rerun booley doctor")
         return
     if names:
-        message, fix = session_admission.devcontainers_finding(names)
+        message, fix = session.devcontainers_finding(names)
         report.fail(message, fix)
         return
     report.pass_("no container that Dev Containers created for this Project")

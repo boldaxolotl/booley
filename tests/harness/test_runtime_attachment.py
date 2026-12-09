@@ -13,8 +13,9 @@ from pathlib import Path
 
 import pytest
 
-from booley.runtime import execution_records, job_slots, runtime_attachment
+from booley.runtime import execution_records, job_slots
 from booley.runtime.pid import RUNNING, UNKNOWN, ProcessIdentity, observe_process
+from booley.runtime.session import runtime_attachment
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.sharing_error_support import hold_opens
 from tests.time_budget import hang_guard_s
@@ -227,8 +228,8 @@ def test_sigint_during_slot_queue_wait_withdraws_waiter(project: Path) -> None:
     command = (
         "import os\n"
         "from booley.runtime import job_slots\n"
-        "from booley.core.booley_dir import resolve_booley_dir\n"
-        "root=resolve_booley_dir()/'runtime'/'jobs'/'slots'\n"
+        "from booley.core.booley_dir import BooleyPaths\n"
+        "root=BooleyPaths.from_ambient().checkout_dir/'runtime'/'jobs'/'slots'\n"
         "store=job_slots.SlotStore(root)\n"
         "alone=job_slots.MemoryClaim(budget_mb=1024,run_alone=True)\n"
         "store.acquire(job_slots.CLASS_MEMORY,pid=os.getpid(),poll_interval=0.02,memory=alone)\n"
@@ -249,8 +250,8 @@ def test_sigint_after_promotion_allows_repeated_slot_cleanup(
     command = (
         "import os,time\n"
         "from booley.runtime import job_slots\n"
-        "from booley.core.booley_dir import resolve_booley_dir\n"
-        "root=resolve_booley_dir()/'runtime'/'jobs'/'slots'\n"
+        "from booley.core.booley_dir import BooleyPaths\n"
+        "root=BooleyPaths.from_ambient().checkout_dir/'runtime'/'jobs'/'slots'\n"
         "store=job_slots.SlotStore(root)\n"
         "alone=job_slots.MemoryClaim(budget_mb=1024,run_alone=True)\n"
         "store.acquire(job_slots.CLASS_MEMORY,pid=os.getpid(),poll_interval=0.02,memory=alone)\n"
@@ -444,3 +445,30 @@ def test_lost_execution_names_its_cause(
     # A hung inspection after the loss must stay interruptible by Ctrl-C.
     assert inspecting == ([interrupt] if cause == "recovery_timeout" else [])
     assert [call[0] for call in docker.calls].count("ps") == len(inspecting)
+
+
+def test_run_command_resolution_branches_honor_checkout_and_authoritative_root(
+    tmp_path: Path, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker.containers["session-name"] = {"Image": "sha256:session"}
+    docker.answer(*_NO_SUPERVISOR, code=127)
+    ambient_project = tmp_path / "ambient"
+    uninit_checkout = tmp_path / "uninit-checkout"
+    uninit_auth = tmp_path / "uninit-auth"
+    (ambient_project / ".booley").mkdir(parents=True)
+    uninit_checkout.mkdir()
+    uninit_auth.mkdir()
+
+    monkeypatch.setenv("BOOLEY_DIR", str(ambient_project / ".booley"))
+
+    runtime_attachment.run_command(uninit_checkout, "session-name", ["true"], tty=False)
+    assert list(
+        (ambient_project / ".booley" / ".runtime" / "executions").glob("*/attachment-heartbeat")
+    )
+
+    runtime_attachment.run_command(
+        uninit_auth, "session-name", ["true"], tty=False, cwd=str(tmp_path)
+    )
+    assert list(
+        (uninit_auth / ".booley" / ".runtime" / "executions").glob("*/attachment-heartbeat")
+    )

@@ -8,9 +8,9 @@ mechanics. Local checks
 and the path from branch to `main` are in
 [CONTRIBUTING.md](../../docs/internals/CONTRIBUTING.md), the merge queue in
 [merge-queue.md](../../docs/internals/agents/merge-queue.md), Renovate in
-[dependency-updates.md](../../docs/internals/agents/dependency-updates.md), and
-the image checks in
-[session-runtime.toml](../contracts/session-runtime.toml).
+[dependency-updates.md](../../docs/internals/agents/dependency-updates.md),
+releases in [RELEASES.md](../../docs/internals/RELEASES.md), and the image
+checks in [session-runtime.toml](../contracts/session-runtime.toml).
 
 ## Which Python and OS runs which tests
 
@@ -376,6 +376,80 @@ exact text, so any edit inside the stage, a comment included, mints a new key.
 Repeated `local-compat-fallback` records for one key mean the published image
 has drifted from the runtime base: republish it by editing the stage.
 
+## Security scans
+
+The `Security scans` workflow (`security-scans.yml`) runs weekly and on
+`workflow_dispatch`. It holds the checks whose result changes with no repository
+change, each scan in its own jobs. A job that runs a scanner holds no write
+token, and only the upload job has `security-events: write`.
+
+The Sandbox Image scan resolves the `latest` tag of each published
+[Sandbox Image](../../docs/GLOSSARY.md#using-booley) flavor to a digest and
+scans that digest with Trivy for known vulnerabilities. Read the results in two
+places:
+
+- The run's job summary counts findings by severity for each flavor. It names no
+  vulnerability, because run pages are public.
+- Security → Code scanning lists the findings to people with write access:
+  filter by tool `Trivy`. The API for an alert's instances gives each one's
+  `category`, `sandbox-image-standard` or `sandbox-image-riscv`. The SARIF (the
+  result file that feeds code scanning) passes between jobs as a public artifact
+  kept for one day.
+
+Of the findings, only a High or Critical one with a fix fails its flavor.
+Unfixed findings are uploaded but do not fail it. An image that cannot be
+resolved or scanned also fails the run, and the error names it.
+
+To accept a finding, add it to `.github/ci/trivyignore` with a reason and an
+expiry date, in the format that file's header shows. Until that date the scan
+leaves that ID out of the counts, the verdict, and the upload, for every package
+of both images, so the reason must hold for all of them. The file is public, so
+give public facts only. Report an exploitable finding privately, as
+[SECURITY.md](../../SECURITY.md) describes, never in an issue or pull request.
+
+Renovate updates the Trivy pin in its `ci-tooling` group, and
+`pin_checksums.py` rewrites the download's checksum.
+
+The `rust-advisories` job runs `cargo-deny check advisories` on both B-Wave
+lockfiles against `.github/ci/deny.toml`. A vulnerability, or an unmaintained,
+unsound, or yanked crate, that the file does not ignore fails the run, as does
+a check that cannot finish. The job summary counts findings by kind and names no
+advisory or crate, because run pages are public. To see them, run the [local
+command](#rust-dependency-policy) with `advisories`. No merge waits for this
+job. Renovate updates the cargo-deny pin, in
+`.github/actions/install-cargo-deny`, the same way as the Trivy pin.
+
+## Rust dependency policy
+
+The `cargo-deny` job in `test.yml` checks the bans, licenses, and sources of
+`crates/bwave/Cargo.lock` and `crates/bwave/fuzz/Cargo.lock` against
+`.github/ci/deny.toml`. It runs when the Rust tests run or the policy file
+changes, and `ci-required` fails with it. Duplicate versions of a crate only
+warn.
+
+Change the policy in `.github/ci/deny.toml`:
+
+- **License:** add the SPDX ID to `licenses.allow` with a comment saying why it
+  is compatible with Apache-2.0. For a license that one crate needs, add a
+  `licenses.exceptions` entry with the reason in a comment above it.
+- **Source:** only crates.io is allowed. Add a registry to
+  `sources.allow-registry`, or a Git repository to `sources.allow-git`, with the
+  reason in a comment.
+- **Advisory ignore:** add `{ id = "RUSTSEC-YYYY-NNNN", reason = "..." }` to
+  `advisories.ignore`. For a yanked crate, which has no advisory ID, add
+  `{ crate = "name@version", reason = "..." }`. The file is public, so give
+  public facts only. Report an exploitable finding privately, as
+  [SECURITY.md](../../SECURITY.md) describes, never in an issue or pull request.
+
+To run a check locally with cargo-deny installed, from the repository root:
+
+```bash
+cargo-deny --locked --manifest-path crates/bwave/Cargo.toml \
+  --config .github/ci/deny.toml check bans licenses sources
+```
+
+Use `crates/bwave/fuzz/Cargo.toml` for the fuzz lockfile.
+
 ## Dependency constraints
 
 `.github/ci/constraints.txt` pins every package the project and its extras can
@@ -397,3 +471,15 @@ entry would carry every older wheel forward. Windows Python 3.11 is frozen at
 against about 180 MB fresh and pushed other caches out of the repository's 50 GB
 limit. `test_pip_caches_start_empty_after_a_prefix_restore` in
 `tests/ci/test_ci_requirements.py` requires the step.
+
+## Release jobs restore no cache
+
+Jobs in `publish.yml` and `docker-publish.yml` build and push release
+artifacts, so they restore no Actions cache: no setup-python `cache:`, no
+`rust-cache`, no `actions/cache`, and no Docker `cache-from`. A tag run can
+restore entries that another run saved, and these jobs would build from them
+unchecked. Each build starts cold instead; BWave and the image's small
+substrate and wheel layers rebuild in minutes. The one exception is the
+candidate stable-base build in `docker-publish.yml`, which runs only on a
+dispatch and is never promoted. `tests/ci/test_release_cache_isolation.py`
+enforces this.

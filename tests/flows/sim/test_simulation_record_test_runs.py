@@ -185,7 +185,9 @@ def test_interrupted_simulation_record_resumes_with_byte_identical_test_runs(
 ):
     """Resume re-plans from the manifest's own Test Runs: no seed is drawn again."""
     reports, manifest, executions = _interrupted(tmp_path, monkeypatch, fields)
-    published = json.loads(manifest.read_bytes())
+    record_manifest = manifest.parent / "record" / "manifest.json"
+    record_bytes = record_manifest.read_bytes()
+    published = json.loads(manifest.read_bytes())["checkpoint"]
     recorded = [item["test_runs"] for item in published["work_items"]]
     seeds = [run["seed"] for runs in recorded for run in runs]
     assert all(isinstance(seed, int) and seed >= 1 for seed in seeds)
@@ -200,7 +202,10 @@ def test_interrupted_simulation_record_resumes_with_byte_identical_test_runs(
     # The resume compares its re-planned manifest with the recorded one before it executes:
     # a Test Run drawn again would be refused as a mismatch, with no second execution.
     assert len(executions) == 2, "resume must reach execution, not a mismatch refusal"
-    assert json.loads(manifest.read_bytes()) == published
+    assert record_manifest.read_bytes() == record_bytes
+    assert [
+        item["test_runs"] for item in json.loads(manifest.read_bytes())["checkpoint"]["work_items"]
+    ] == recorded
 
 
 def _interrupted(root, monkeypatch, fields):
@@ -277,12 +282,12 @@ def test_an_observation_without_a_test_run_in_its_work_item_is_refused():
 
 def _stored_result(tmp_path: Path):
     """Run a Cocotb batch record through the real result writer."""
+    from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
     from booley.flows.sim.record import (
         NewSimulationRecordRunRequest,
         SimulationRecord,
         SimulationRecordPolicy,
     )
-    from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
     from booley.flows.sim.record.store import SimulationRecordStore
     from tests.flows.sim.simulation_record_test_support import _admission, _plan
     from tests.flows.sim.test_simulation_record_characterization import (
@@ -294,7 +299,7 @@ def _stored_result(tmp_path: Path):
     execution = _without_verdict(_AdapterAbortExecution, "界" * 4000)(
         eda_tool="verilator", cocotb=True
     )
-    executor = OrdinaryHdlSerialExecutor(
+    executor = SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None, execution_factory=lambda _options: execution
     )
     invocation = tmp_path / "reports/1"

@@ -13,8 +13,9 @@ with ``--notes-file``, also validates the changelog against those release notes.
 repository, a pin of the Fly demo image's Sandbox Image to that release by
 digest; only with ``--push`` does it push that branch and open a pull request
 (see ``release_demo``).
-``open-release-pr --target X.Y.Z`` pushes the release commit at HEAD to ``release/X.Y.Z``
-and opens its pull request, described by the changelog entry; ``notify`` opens an issue
+``open-release-pr --target X.Y.Z [--cutoff RFC3339]`` pushes the release commit at HEAD
+to ``release/X.Y.Z`` and opens its pull request, described by the changelog entry followed
+by the Docs post-review section; ``notify`` opens an issue
 for a release stage that failed or skipped for cause, or comments on the open one with
 that title (see ``release_github``).
 ``gather-readiness-evidence --event E [--requested-version V]`` prints the evidence
@@ -72,7 +73,6 @@ import release_tag
 import release_tag_evidence
 
 from booley.core.atomic_files import atomic_replace_bytes
-from booley.core.booley_layout import BooleyLayoutError, reject_retired_path
 from booley.core.boundary import as_str, parse_positive_int_arg
 from booley.runtime.changelog import ChangelogError, parse_stable_version
 
@@ -336,13 +336,12 @@ def _step(name: str, after_failure: str = "") -> Iterator[None]:
     """Name the prepare step in any failure raised inside the block."""
     try:
         yield
-    except (BooleyLayoutError, OSError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         raise ReleaseError(f"prepare step {name!r} failed: {exc}{after_failure}") from exc
 
 
 def _check_notes_destination(repo: Path, notes_file: Path, surfaces: list[Surface]) -> None:
     """Refuse, before any write, a notes path that cannot or must not be written."""
-    reject_retired_path(notes_file.absolute())
     destination = notes_file.resolve()
     if destination.is_dir():
         raise ReleaseError(f"notes file {notes_file} is a directory")
@@ -543,15 +542,30 @@ def _add_post_merge_parsers(commands: argparse._SubParsersAction[argparse.Argume
     pusher.add_argument("--target", required=True)
     pusher.add_argument("--commit", required=True)
     pusher.add_argument("--reconcile-only", action="store_true")
-    deleter = commands.add_parser("delete-branch", help="delete closed workflow release branch")
+    deleter = commands.add_parser("delete-branch", help="delete workflow-created release branch")
     deleter.add_argument("--pull-request", type=parse_positive_int_arg, required=True)
     deleter.add_argument("--branch", required=True)
     deleter.add_argument("--head-sha", required=True)
+    deleter.add_argument("--repository", default=release_demo.BOOLEY_REPOSITORY)
+    deleter.add_argument("--allow-open", action="store_true")
+    merger = commands.add_parser(
+        "wait-and-merge-demo-pr", help="wait for demo checks and merge the repin pull request"
+    )
+    merger.add_argument("--pull-request", type=parse_positive_int_arg, required=True)
+    merger.add_argument("--commit", required=True)
+    merger.add_argument("--poll-interval", type=float, default=30.0)
+    merger.add_argument("--timeout-seconds", type=float, default=1800.0)
+    demo_pins = commands.add_parser(
+        "open-demo-pins-pr", help="push demo-pins branch and open its Booley pull request"
+    )
+    demo_pins.add_argument("--target", required=True)
+    demo_pins.add_argument("--demo-commit", required=True)
 
 
 def _add_github_parsers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     opener = commands.add_parser("open-release-pr", help="push and open the release pull request")
     opener.add_argument("--target", required=True)
+    opener.add_argument("--cutoff", default=None, help="Docs post-review cut-off, RFC 3339 UTC")
     notifier = commands.add_parser("notify", help="report a failed or skipped stage in an issue")
     notifier.add_argument("--stage", required=True, help="release stage, such as prepare")
     notifier.add_argument(
@@ -657,7 +671,9 @@ def _add_repin_parser(commands: argparse._SubParsersAction[argparse.ArgumentPars
     )
 
 
-def _post_merge_write(args: argparse.Namespace) -> list[str] | None:
+def _post_merge_write(
+    args: argparse.Namespace, opener: release_readiness_evidence.Opener | None
+) -> list[str] | None:
     if args.command == "prepare-tag":
         return release_github.prepare_tag(args.repo, args.target, args.commit)
     if args.command == "push-tag":
@@ -666,8 +682,24 @@ def _post_merge_write(args: argparse.Namespace) -> list[str] | None:
         )
     if args.command == "delete-branch":
         return release_github.delete_branch(
-            args.repo, args.pull_request, args.branch, args.head_sha
+            args.repo,
+            args.pull_request,
+            args.branch,
+            args.head_sha,
+            repository=args.repository,
+            allow_open=args.allow_open,
         )
+    if args.command == "wait-and-merge-demo-pr":
+        return release_github.wait_and_merge_demo_pr(
+            args.repo,
+            args.pull_request,
+            args.commit,
+            poll_interval=args.poll_interval,
+            timeout_seconds=args.timeout_seconds,
+            opener=opener,
+        )
+    if args.command == "open-demo-pins-pr":
+        return release_github.open_demo_pins_pr(args.repo, args.target, args.demo_commit)
     return None
 
 
@@ -675,14 +707,14 @@ def _write_command(
     args: argparse.Namespace, opener: release_readiness_evidence.Opener | None
 ) -> list[str]:
     """Run a command that changes something and return the lines it reports."""
-    post_merge = _post_merge_write(args)
+    post_merge = _post_merge_write(args, opener)
     if post_merge is not None:
         return post_merge
     if args.command == "repin-demo":
         identity = release_demo.Identity(args.git_name, args.git_email)
         lines = release_demo.repin_demo(args.repo, args.target, identity, push=args.push)
     elif args.command == "open-release-pr":
-        lines = release_github.open_release_pr(args.repo, args.target)
+        lines = release_github.open_release_pr(args.repo, args.target, cutoff=args.cutoff)
     elif args.command == "dispatch-candidate-validation":
         lines = release_github.dispatch_candidate_validation(
             args.repo, args.target, args.candidate

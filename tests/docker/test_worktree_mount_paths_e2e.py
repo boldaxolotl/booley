@@ -15,7 +15,7 @@ from tests.docker.isolation.container_names import next_ci_container_name
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
-from booley.runtime import project_image
+from booley.runtime.images import project_image
 
 
 def _run(args: list[str], *, cwd: Path | None = None):
@@ -120,19 +120,6 @@ def _container(image: str, root: Path, mounts: dict[str, Path], script: str):
             script,
         ]
     )
-
-
-# Current images resolve the alias bind canonically; reproduce metadata written
-# by the retired directory layout without introducing a legacy image producer.
-_LEGACY_RELATIVE_METADATA = """
-from pathlib import Path
-checkout = Path('/work/.booley/worktrees/demo')
-metadata = Path('/work/.git/worktrees/demo')
-subprocess.run(['git', '-C', '/work', 'config', 'core.repositoryformatversion', '1'], check=True)
-subprocess.run(['git', '-C', '/work', 'config', 'extensions.relativeWorktrees', 'true'], check=True)
-(checkout / '.git').write_text('gitdir: ../../../work/.git/worktrees/demo\\n')
-(metadata / 'gitdir').write_text('../../../../former-mount/worktrees/demo/.git\\n')
-"""
 
 
 @pytest.mark.slow

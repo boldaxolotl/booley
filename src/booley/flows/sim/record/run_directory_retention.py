@@ -1,9 +1,9 @@
-"""Keep a Target's failed run directories and its last run's, retire the rest (#6425).
+"""Keep a Target's failed Run Views and its last run's, retire the rest (#6425).
 
-Under the ``sim-run-view`` Feature Flag a finished attempt's own run directory stays on
-disk. Starting a run of a Target retires what older runs kept: everything older than the
-previous run, and the previous run's passed attempts. The last runs of each Target are
-listed in a ledger beside the directories, because the previous run may have kept nothing.
+A finished attempt's Run View stays on disk when ``run_cwd`` is unset. Starting a run of a
+Target retires what older runs kept: everything older than the previous run, and the previous
+run's passed attempts. The last runs of each Target are listed in a ledger beside the
+directories, because the previous run may have kept nothing.
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 
-from booley.config.feature_flags import feature_enabled, readable_features
 from booley.core.atomic_files import Durability, atomic_replace_bytes
 from booley.core.directories import make_directories
 from booley.core.file_lock import LockContentionError
@@ -31,7 +30,6 @@ from .run_directory import (
     read_kept_marker,
     remove_kept_run_directory,
     retention_lock,
-    stored_run_path,
     target_run_key,
 )
 
@@ -42,18 +40,15 @@ _IDENTITY = ("simulation_record_id", "work_item_id", "attempt_id")
 _FAILURES = (OSError, ValueError, SimulationRecordIntegrityError)
 
 
-def keeps_run_directories(manifest: SimulationRecordManifest, project_root: Path) -> bool:
-    """Whether finished attempts of *manifest* keep their run directories.
+def keeps_run_directories(manifest: SimulationRecordManifest) -> bool:
+    """Whether finished attempts of *manifest* keep their Run Views.
 
-    The record plans an own run directory for an unset ``run_cwd`` (a literal one is frozen as
-    ``cwd`` and keeps nothing) and ``sim-run-view`` is on now: a record planned before the
-    flag was turned off keeps nothing.
+    The record plans a Run View for an unset ``run_cwd`` (a literal one is frozen as
+    ``cwd`` and keeps nothing).
     """
     workload = cast(Mapping[str, object], manifest.document["workload"])
     run_cwd = cast(Mapping[str, object], workload["run_cwd"])
-    if run_cwd["kind"] != "own" or "cwd" in run_cwd:
-        return False
-    return feature_enabled("sim-run-view", readable_features(project_root))
+    return run_cwd["kind"] == "own" and "cwd" not in run_cwd
 
 
 @dataclass(slots=True)
@@ -182,7 +177,7 @@ def _kept_directories(
 
 def _record_lock(directories: list[_Kept]) -> AbstractContextManager[None]:
     """The invocation lock of the record that kept *directories*; none when it is gone."""
-    invocation = stored_run_path({"resolved": directories[0].document["invocation"]})
+    invocation = Path(str(directories[0].document["invocation"]))
     if not invocation.is_dir():
         return nullcontext()
     return simulation_record_invocation_lock(invocation)

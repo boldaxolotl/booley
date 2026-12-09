@@ -9,16 +9,23 @@ import sys
 from collections.abc import Iterable
 from pathlib import Path
 
-from booley.commit_policy import validate_message
 from booley.core import scope_matching
 from booley.runtime import platform_paths
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.git_facts import run_remembered
 from booley.runtime.guarded_write import SymlinkTargetError, replace_regular_file
 
-from .agent_errors import BlockingError
-
 logger = logging.getLogger(__name__)
+
+
+class BlockingError(Exception):
+    """A workflow step cannot proceed without corrective action."""
+
+    def __init__(self, reason: str, questions: list[str] | None = None) -> None:
+        self.reason = reason
+        self.questions = questions
+        super().__init__(reason)
+
 
 # Header that groups Booley-generated entries inside ``.git/info/exclude``.
 BOOLEY_EXCLUDE_HEADER = "# Booley (generated; local, uncommitted)"
@@ -467,12 +474,6 @@ def commit_scope(wt: Path, scope: list[str], message: str, *, literal: bool = Fa
     scope = list(scope) if literal else expand_scope_globs(wt, list(scope))
     _stage_scope_files(wt, scope, literal=literal)
     _isolate_scope_staging(wt, scope, literal=literal)
-
-    errors = validate_message(message, project_root=wt)
-    if errors:
-        raise BlockingError(
-            f"Commit message validation failed: {'; '.join(errors)} — message={message!r}"
-        )
 
     _run_commit(wt, scope, message)
 

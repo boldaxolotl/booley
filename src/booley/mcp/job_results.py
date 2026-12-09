@@ -16,7 +16,7 @@ from typing import Any
 
 from booley.core.sharing_retry import is_transient_read_error, read_file_bytes
 from booley.flows.progress_lifecycle import read_progress_for_run
-from booley.mcp.call_context import CallContext, container_jobs_root, project_booley_dir
+from booley.mcp.call_context import CallContext, container_jobs_root
 from booley.measurement.mcp_job import COMMAND_ENDPOINTS, read_progress, read_result
 from booley.runtime import job_records as jobrec
 from booley.runtime import job_slots
@@ -109,7 +109,7 @@ def _phase_for_record(rec: jobrec.JobRecord | None) -> str:
             return "RUNNING"
         # Only a memory waiter (admitted by Memory Reservation) has a wait to report.
         wait = store.memory_wait(rec.pid)
-    except OSError:
+    except (OSError, ValueError):
         return "RUNNING"
     if wait is not None:
         return f"QUEUED (position {wait.position}): {wait.describe()}"
@@ -436,10 +436,6 @@ class JobRepository:
         return _report_for_run_id(
             endpoint, run_id, report_dirs=self.report_dirs(self.locate(run_id))
         )
-
-    def report_booley_dir(self) -> Path | None:
-        """The Booley Directory the Job's report roots live under, if any."""
-        return project_booley_dir()
 
     def progress_for_run(self, endpoint: str, run_id: str) -> dict[str, Any] | None:
         if endpoint in COMMAND_ENDPOINTS:

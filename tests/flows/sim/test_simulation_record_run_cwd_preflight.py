@@ -9,8 +9,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from booley.flows.sim.execution import record_executor
 from booley.flows.sim.flow import SimulateFlow
-from booley.flows.sim.record import coordinator, serial_execution
+from booley.flows.sim.record import coordinator
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
@@ -121,12 +122,12 @@ class _Harness:
         # Private seam: the legacy per-test hook runs inside the serial executor
         # and no public result reports whether it was invoked.
         monkeypatch.setattr(
-            serial_execution,
+            record_executor,
             "_run_hook",
             lambda _handle, _root, names, *_args, **_kwargs: self.hooks.append(names),
         )
         monkeypatch.setattr(
-            serial_execution.TargetCatalog,
+            record_executor.TargetCatalog,
             "build",
             lambda _root: SimpleNamespace(select=lambda *_a, **_k: _handle(self.project)),
         )
@@ -297,9 +298,7 @@ def test_iter_batch_publishes_all_manifests_before_executing_any_target(tmp_path
         )
         for selector in ("sim_a", "sim_b")
     ]
-    manifests = [
-        invocation / f"targets/{name}/record/manifest.json" for name in ("sim_a", "sim_b")
-    ]
+    manifests = [invocation / f"targets/{name}/simulation.json" for name in ("sim_a", "sim_b")]
     events: list[tuple[str, bool, bool]] = []
 
     class _RecordingExecutor(_NoEdaExecutor):
@@ -343,12 +342,7 @@ def test_iter_batch_without_executor_refuses_before_publishing(tmp_path: Path) -
     assert not tuple(invocation.glob("targets/*/record/*manifest*"))
 
 
-def test_missing_literal_run_cwd_fails_coverage_before_attempt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(
-        "booley.flows.sim.record.flow_planning.resolve_run_cwd", lambda _root: "missing-run"
-    )
+def test_missing_literal_run_cwd_fails_coverage_before_attempt(tmp_path: Path) -> None:
     builds: list[object] = []
 
     class CountingNative(NativeExecution):
@@ -357,7 +351,7 @@ def test_missing_literal_run_cwd_fails_coverage_before_attempt(
             return SimulationBuildResult(True)
 
     with pytest.raises(SimulationRecordIntegrityError, match=_MISSING):
-        _run_coverage_simulation_record(tmp_path, CountingNative())
+        _run_coverage_simulation_record(tmp_path, CountingNative(), run_cwd="missing-run")
 
     store = tmp_path / "reports/1/targets/sim_0/record"
     assert builds == []
@@ -458,7 +452,7 @@ def test_dry_run_and_run_accept_usable_run_cwd(
         (tmp_path / "run").mkdir()
         done = _ordinary_runs(tmp_path, monkeypatch, "run")(False)
         assert done.exit_code == 0
-        manifest = tmp_path / "reports/sim/1/targets/sim_0/record/manifest.json"
+        manifest = tmp_path / "reports/sim/1/targets/sim_0/simulation.json"
         (tmp_path / "run").rmdir()
 
         def run(dry_run: bool):
@@ -487,10 +481,7 @@ def test_missing_literal_run_cwd_fails_under_the_run_view_before_any_launch(
     isolate_git(tmp_path, monkeypatch)
     init_repo(tmp_path)
     commit_all(tmp_path)
-    files = {
-        ".booley/booley.toml": '[flows.sim]\nrun_cwd = "tests/work"\n'
-        '[features]\nenable = ["sim-run-view"]\n'
-    }
+    files = {".booley/booley.toml": '[flows.sim]\nrun_cwd = "tests/work"\n'}
     run = run_simulation_record_sim(
         tmp_path, monkeypatch, {"sim": ["t0"]}, PASS_PROCESS, target="sim", files=files
     )

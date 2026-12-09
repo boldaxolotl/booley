@@ -15,13 +15,10 @@ import pytest
 from booley.config.host_config import HostConfigError, SandboxHostPolicy
 from booley.harness import bootstrap, bootstrap_cli, init_cmd
 from booley.harness.setup.skills import HostSkillReconciliation
-from booley.runtime import issuance_invalidation
-from booley.runtime.docker_capacity import (
-    BuildEstimateClass,
-    DockerBuildRequest,
-    DockerCapacityError,
-)
-from booley.runtime.image_lifecycle import ImageCleanup, Intent, LifecycleResult, Status
+from booley.runtime.images import docker_capacity
+from booley.runtime.images.docker_capacity import DockerCapacityError
+from booley.runtime.images.image_lifecycle import ImageCleanup, Intent, LifecycleResult, Status
+from booley.runtime.session import issuance_invalidation
 from booley.runtime.skill_links import Outcome, SkillLinkEvent, SkillLinkReport
 from tests.conftest import require_symlinks
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
@@ -56,12 +53,14 @@ def _prepare_empty_invalidation_store(config_root: Path, project: Path) -> Path:
     return config_root / "booley"
 
 
-def _wire_current(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+def _wire_current(
+    monkeypatch: pytest.MonkeyPatch, *, image_kwargs: list[dict[str, object]] | None = None
+) -> list[str]:
     """Fake each collaborator as current so the real steps run; return the consulted ones."""
     calls: list[str] = []
     set_importable(monkeypatch, ensurepip=True)
     route_bounded_capture_through_subprocess_run(monkeypatch, bootstrap)
-    monkeypatch.setattr(bootstrap, "host_capacity_requests", lambda _intent: ())
+    monkeypatch.setattr(bootstrap, "host_required_capacity_gib", lambda _intent: None)
     monkeypatch.setattr(
         bootstrap.host_sidecars, "plan_image_builds", lambda _intent, **_kwargs: ()
     )
@@ -102,9 +101,14 @@ def _wire_current(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         lambda _source: SimpleNamespace(error=None, pending=False),
     )
     base = LifecycleResult("booley-sandbox", "sha256:base", Status.CURRENT)
-    monkeypatch.setattr(
-        bootstrap, "reconcile_images", lambda *_args, **_kwargs: calls.append("base-image") or base
-    )
+
+    def _reconcile_images(*_args, **kwargs):
+        calls.append("base-image")
+        if image_kwargs is not None:
+            image_kwargs.append(kwargs)
+        return base
+
+    monkeypatch.setattr(bootstrap, "reconcile_images", _reconcile_images)
     monkeypatch.setattr(
         bootstrap.host_sidecars,
         "reconcile_sidecars",
@@ -164,30 +168,23 @@ def test_bootstrap_refuses_aggregate_image_plan_before_first_build(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls = _wire_current(monkeypatch)
-    base = DockerBuildRequest("runtime base", "base")
-    sandbox = DockerBuildRequest("Sandbox Image", "sandbox")
-    proxy = DockerBuildRequest("proxy", "proxy", BuildEstimateClass.THIN_OVERLAY)
-    reaper = DockerBuildRequest("reaper", "reaper", BuildEstimateClass.THIN_OVERLAY)
-    monkeypatch.setattr(bootstrap, "host_capacity_requests", lambda _intent: (base, sandbox))
+    monkeypatch.setattr(bootstrap, "host_required_capacity_gib", lambda _intent: 40)
     monkeypatch.setattr(
-        bootstrap.host_sidecars, "plan_image_builds", lambda _intent, **_kwargs: (proxy, reaper)
+        bootstrap.host_sidecars,
+        "plan_image_builds",
+        lambda _intent, **_kwargs: ("proxy", "reaper"),
     )
     observed = []
 
-    def refuse(*_args, **kwargs):
-        observed.extend(kwargs["remaining_plan"].requests)
+    def refuse(required_gib, **_kwargs):
+        observed.append(required_gib)
         raise DockerCapacityError("capacity refused")
 
     monkeypatch.setattr(bootstrap, "ensure_docker_build_capacity", refuse)
 
     result = bootstrap.reconcile_bootstrap(Intent.ENSURE)
 
-    assert [request.managed_image for request in observed] == [
-        "runtime base",
-        "Sandbox Image",
-        "proxy",
-        "reaper",
-    ]
+    assert observed == [40]
     assert "base-image" not in calls
     assert "sidecars" not in calls
     assert result.findings[-1].resource == "image-capacity"
@@ -207,8 +204,9 @@ def test_missing_ensurepip_stops_bootstrap_before_any_image_build(
 ) -> None:
     calls = _wire_current(monkeypatch)
     set_importable(monkeypatch, **{"ensurepip": False, "virtualenv": False, **importable})
-    request = DockerBuildRequest("Sandbox Image", "sandbox")
-    monkeypatch.setattr(bootstrap, "host_capacity_requests", lambda _i: (request,) * planned)
+    monkeypatch.setattr(
+        bootstrap, "host_required_capacity_gib", lambda _i: 40 if planned else None
+    )
     monkeypatch.setattr(
         bootstrap, "ensure_docker_build_capacity", lambda *_a, **_k: calls.append("capacity")
     )
@@ -229,8 +227,7 @@ def test_check_only_reports_missing_ensurepip_for_a_planned_wheel_build(
 ):
     _inspection_environment(monkeypatch, tmp_path)
     set_importable(monkeypatch, ensurepip=False, virtualenv=False)
-    request = DockerBuildRequest("Sandbox Image", "sandbox")
-    monkeypatch.setattr(bootstrap, "host_capacity_requests", lambda _intent: (request,))
+    monkeypatch.setattr(bootstrap, "host_required_capacity_gib", lambda _intent: 40)
 
     status, output = _run_inspection(capsys)
 
@@ -243,27 +240,27 @@ def test_check_only_reports_missing_ensurepip_for_a_planned_wheel_build(
 
 
 @pytest.mark.parametrize("refuse", [False, True], ids=["passes", "mid-sequence-refusal"])
-def test_bootstrap_threads_aggregate_plan_through_every_build(
+def test_bootstrap_reports_mid_sequence_capacity_refusal(
     monkeypatch: pytest.MonkeyPatch, refuse: bool
 ) -> None:
     _wire_current(monkeypatch)
-    base = DockerBuildRequest("runtime base", "base")
-    proxy = DockerBuildRequest("proxy", "proxy", BuildEstimateClass.THIN_OVERLAY)
-    monkeypatch.setattr(bootstrap, "host_capacity_requests", lambda _intent: (base,))
+    monkeypatch.setattr(bootstrap, "host_required_capacity_gib", lambda _intent: 35)
     monkeypatch.setattr(
-        bootstrap.host_sidecars, "plan_image_builds", lambda _intent, **_kwargs: (proxy,)
+        bootstrap.host_sidecars, "plan_image_builds", lambda _intent, **_kwargs: ("proxy",)
     )
     monkeypatch.setattr(bootstrap, "ensure_docker_build_capacity", lambda *_a, **_kw: None)
-    observed = []
+    observed: list[str] = []
 
-    def reconcile_images(_intent, *, capacity_plan, **_kwargs):
-        observed.append(capacity_plan)
+    def reconcile_images(_intent, **_kwargs):
+        assert "capacity_plan" not in _kwargs
+        observed.append("images")
         if refuse:
             raise DockerCapacityError("capacity refused")
         return LifecycleResult("booley-sandbox", "sha256:base", Status.CURRENT)
 
     def reconcile_sidecars(_policy, _intent, **kwargs):
-        observed.append(kwargs["capacity_plan"])
+        assert "capacity_plan" not in kwargs
+        observed.append("sidecars")
         return _current_sidecars()
 
     monkeypatch.setattr(bootstrap, "reconcile_images", reconcile_images)
@@ -271,43 +268,59 @@ def test_bootstrap_threads_aggregate_plan_through_every_build(
 
     result = bootstrap.reconcile_bootstrap(Intent.ENSURE)
     assert result.exit_status == (2 if refuse else 0)
-    assert [plan.requests for plan in observed] == [(base, proxy)] * (1 if refuse else 2)
+    assert observed == (["images"] if refuse else ["images", "sidecars"])
     if refuse:
         assert result.findings[-1] == bootstrap.BootstrapFinding(
             "image-capacity", bootstrap.BootstrapState.ERROR, "capacity refused"
         )
 
 
-def test_unproxied_capacity_plan_omits_proxy_image(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("reaper_current", [True, False], ids=["reaper-current", "reaper-missing"])
+def test_unproxied_capacity_plan_omits_proxy_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reaper_current: bool
+) -> None:
     sidecars = bootstrap.host_sidecars
     plan_image_builds = sidecars.plan_image_builds
+    reconcile_sidecars = sidecars.reconcile_sidecars
     _wire_current(monkeypatch)
     monkeypatch.setattr(sidecars, "plan_image_builds", plan_image_builds)
-    monkeypatch.setattr(
-        bootstrap, "load_host_policy", lambda **_kwargs: SandboxHostPolicy(egress="unproxied")
+    policy = SandboxHostPolicy(egress="unproxied")
+    monkeypatch.setattr(bootstrap, "load_host_policy", lambda **_kwargs: policy)
+    docker = install_fake_docker(
+        tmp_path / "docker-bin",
+        monkeypatch,
+        {
+            "context inspect": (0, '"unix:///var/run/docker.sock"'),
+            "version": (0, "linux\tDocker Engine - Community"),
+            "info --format {{.ID}}": (0, "daemon-a"),
+        },
+        images={},
     )
-    # private: the sidecar adapter is the only Docker seam; there is no public factory to fake.
-    monkeypatch.setattr(
-        sidecars,
-        "_docker_adapter",
-        lambda: Mock(
-            run=Mock(return_value=subprocess.CompletedProcess([], 1, "", "No such image"))
-        ),
-    )
-    observed = []
+    if reaper_current:
+        monkeypatch.setenv(docker_capacity.SKIP_PREFLIGHT_ENV, "1")
+        seeded = reconcile_sidecars(policy, Intent.ENSURE)
+        monkeypatch.delenv(docker_capacity.SKIP_PREFLIGHT_ENV, raising=False)
+        assert seeded.ready, seeded.findings
+        assert sidecars.legacy.REAPER_IMAGE in docker.images
+        docker.forget_calls()
+    observed: list[int] = []
 
-    def refuse(*_args, **kwargs):
-        observed.extend(kwargs["remaining_plan"].requests)
+    def refuse(required_gib, **_kwargs):
+        observed.append(required_gib)
         raise DockerCapacityError("capacity refused")
 
     monkeypatch.setattr(bootstrap, "ensure_docker_build_capacity", refuse)
 
     result = bootstrap.reconcile_bootstrap(Intent.ENSURE)
 
-    assert result.findings[-1].resource == "image-capacity"
-    assert [request.output_tag for request in observed] == [sidecars.legacy.REAPER_IMAGE], (
-        "the capacity plan must not charge the unused egress-proxy image"
-    )
+    assert any(sidecars.legacy.REAPER_IMAGE in args for args in docker.calls)
+    assert all(sidecars.legacy.PROXY_IMAGE not in args for args in docker.calls)
+    if reaper_current:
+        assert observed == []
+        assert result.exit_status == 0
+    else:
+        assert observed == [docker_capacity.THIN_OVERLAY_REQUIRED_GIB]
+        assert result.findings[-1].resource == "image-capacity"
 
 
 def test_noncanonical_install_stops_before_host_mutation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -630,9 +643,16 @@ def test_public_adapter_recovers_before_registering_installation(
     assert "Recovered interrupted Sandbox host state" in capsys.readouterr().out
 
 
-def test_public_adapter_rejects_update_in_check_only(capsys):
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({"update": True}, id="update"),
+        pytest.param({"source_checkout": Path("candidate-src")}, id="source-checkout"),
+    ],
+)
+def test_public_adapter_rejects_update_in_check_only(capsys, extra):
     status = bootstrap_cli.run_bootstrap(
-        SimpleNamespace(force=False, check_only=True, verbose=False, update=True)
+        SimpleNamespace(force=False, check_only=True, verbose=False, **extra)
     )
 
     assert status == 2
@@ -1266,10 +1286,13 @@ def test_cli_bootstrap_registers_persistent_wheel_venv(tmp_path, monkeypatch, up
     monkeypatch.setattr(
         issuance_invalidation, "shared_recovery_blocks_command", lambda **_kwargs: False
     )
+    reconcile_kwargs: list[dict[str, object]] = []
     monkeypatch.setattr(
         bootstrap_cli,
         "reconcile_bootstrap",
-        lambda intent, **_kwargs: bootstrap.BootstrapResult(intent, ()),
+        lambda intent, **kwargs: (
+            reconcile_kwargs.append(kwargs) or bootstrap.BootstrapResult(intent, ())
+        ),
     )
     if update:
         from dataclasses import replace
@@ -1278,9 +1301,24 @@ def test_cli_bootstrap_registers_persistent_wheel_venv(tmp_path, monkeypatch, up
         host_install._write_identity(
             replace(identity, revision="old"), host_install.host_installation_path()
         )
-    assert bootstrap_cli.run_bootstrap(SimpleNamespace(update=update)) == 0
+    checkout = tmp_path / "src"
+    assert (
+        bootstrap_cli.run_bootstrap(SimpleNamespace(update=update, source_checkout=checkout)) == 0
+    )
+    assert reconcile_kwargs[-1].get("source_checkout") == checkout
+    assert bootstrap_cli.run_bootstrap(SimpleNamespace(update=update, source_checkout="")) == 2
     assert host_install.load_host_installation() == identity
     assert host_install.host_install_error(source) is None
+
+
+def test_reconcile_bootstrap_forwards_source_checkout_to_image_reconcile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    image_kwargs: list[dict[str, object]] = []
+    _wire_current(monkeypatch, image_kwargs=image_kwargs)
+    result = bootstrap.reconcile_bootstrap(Intent.ENSURE, source_checkout=tmp_path)
+    assert result.exit_status == 0
+    assert image_kwargs == [{"verbose": False, "source_checkout": tmp_path}]
 
 
 @pytest.mark.parametrize("intent", [Intent.CHECK, Intent.ENSURE])
@@ -1355,7 +1393,7 @@ def test_cli_invalid_registration_never_prints_update_success(
     if failure == "empty-revision":
         assert "revision" in output
         assert "complete source checkout" in output
-        assert "python3 -P .github/scripts/build_development_wheel.py" in output
+        assert "CONTRIBUTING.md#building-a-candidate-wheel" in output
         assert state.read_bytes() == before
         assert host_install.load_host_installation(state) == identity
     else:
@@ -1640,7 +1678,7 @@ def test_check_only_pending_recovery_lists_resources_without_recovering(
 
 
 def test_check_only_recovery_error_preserves_other_findings(monkeypatch, tmp_path, capsys):
-    from booley.runtime import session_runtime
+    from booley.runtime.session import session_runtime
 
     _inspection_environment(monkeypatch, tmp_path)
 

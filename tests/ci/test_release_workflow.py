@@ -130,6 +130,11 @@ def test_app_token_only_in_release_environment_on_default_branch_code() -> None:
 
     release_minting = minting_by_wf["release.yml"]
     assert {"prepare", "dispatch-validation", "candidate-status", "notify"} <= set(release_minting)
+    assert _app_token_permissions(release_minting["prepare"]) == {
+        "permission-contents": "write",
+        "permission-issues": "read",
+        "permission-pull-requests": "write",
+    }
     assert _app_token_permissions(release_minting["dispatch-validation"]) == {
         "permission-actions": "write",
         "permission-contents": "read",
@@ -148,12 +153,29 @@ def test_app_token_only_in_release_environment_on_default_branch_code() -> None:
     }
     assert minting_by_wf["release-review-relay.yml"] == {}
     post_minting = minting_by_wf["release-post-merge.yml"]
-    assert set(post_minting) == {"tag", "notify", "cleanup-branch"}
+    assert set(post_minting) == {"tag", "repin", "notify", "cleanup-branch"}
     assert _app_token_permissions(post_minting["tag"]) == {
         "permission-contents": "write",
         "permission-pull-requests": "read",
         "permission-statuses": "read",
     }
+    assert _app_token_permissions(post_minting["repin"]) == {
+        "permission-contents": "write",
+        "permission-pull-requests": "write",
+        "permission-actions": "read",
+        "permission-statuses": "read",
+    }
+    repin_token_step = next(
+        s
+        for s in post_minting["repin"]["steps"]
+        if s.get("uses", "").startswith("actions/create-github-app-token@")
+    )
+    repin_repos = {
+        line.strip()
+        for line in str(repin_token_step["with"].get("repositories", "")).splitlines()
+        if line.strip()
+    }
+    assert repin_repos == {"booley", "booley-prj-picorv32"}
     assert _app_token_permissions(post_minting["notify"]) == {"permission-issues": "write"}
     assert _app_token_permissions(post_minting["cleanup-branch"]) == {
         "permission-contents": "write",
@@ -340,11 +362,55 @@ def _assert_no_tag_mutation_or_rerun(workflow: dict[Any, Any]) -> None:
         r"gh\s+release\s+delete",
         r"workflow_dispatch|/dispatches\b|/rerun\b|gh\s+(run\s+rerun|workflow\s+run)",
         r"dispatch-candidate-validation",
-        r"permission-actions\s*:",
+        r"permission-actions\s*:(?!\s*read\b)",
+        r"/check-runs\b",
     )
     text = yaml.safe_dump(workflow)
     for pattern in forbidden:
         assert re.search(pattern, text) is None, f"forbidden pattern matched: {pattern}"
+
+
+def _assert_post_merge_repin(repin_job: dict[str, Any]) -> None:
+    assert repin_job["needs"] == ["tag", "verify"]
+    assert repin_job["environment"] == "release"
+    assert repin_job["permissions"] == {"contents": "read"}
+    assert {
+        "!cancelled()",
+        _MAIN_ONLY,
+        "needs.tag.result == 'success'",
+        "needs.tag.outputs.tagged == 'true'",
+        "needs.verify.result == 'success'",
+        "needs.verify.outputs.verdict == 'pass'",
+        "needs.verify.outputs.wait_status == 'completed'",
+    } <= set(_conjuncts(repin_job))
+    by_id = {s["id"]: s for s in repin_job["steps"] if "id" in s}
+    repin_step = by_id["repin"]
+    assert repin_step["env"]["BOOLEY_LEAK_GUARD_KEY_B64"] == (
+        "${{ secrets.BOOLEY_LEAK_GUARD_KEY_B64 }}"
+    )
+    assert (
+        "363449203+booley-release[[]bot[]]@users.noreply.github.com"
+        in repin_step["env"]["BOOLEY_LEAK_GUARD_ALLOWED_AUTHORS"]
+    )
+    merge_step = by_id["merge-demo"]
+    assert "BOOLEY_LEAK_GUARD_KEY_B64" not in merge_step.get("env", {})
+    assert merge_step["env"]["DEMO_PR"] == "${{ steps.repin.outputs.pull_request_number }}"
+    assert merge_step["env"]["DEMO_COMMIT"] == "${{ steps.repin.outputs.commit }}"
+    assert "wait-and-merge-demo-pr" in merge_step["run"]
+    for step_id in ("commit-demo-pins", "open-demo-pins-pr"):
+        assert (
+            by_id[step_id]["env"]["DEMO_MERGE_COMMIT"]
+            == "${{ steps.merge-demo.outputs.merge_commit }}"
+        )
+    assert by_id["open-demo-pins-pr"]["env"]["BOOLEY_LEAK_GUARD_KEY_B64"] == (
+        "${{ secrets.BOOLEY_LEAK_GUARD_KEY_B64 }}"
+    )
+    cleanup_step = by_id["cleanup-demo-branch"]
+    assert {"!cancelled()", "steps.repin.outcome == 'success'"} <= set(_conjuncts(cleanup_step))
+    assert "BOOLEY_LEAK_GUARD_KEY_B64" not in cleanup_step.get("env", {})
+    assert cleanup_step["env"]["DEMO_COMMIT"] == "${{ steps.repin.outputs.commit }}"
+    assert "--repository boldaxolotl/booley-prj-picorv32" in cleanup_step["run"]
+    assert "--allow-open" in cleanup_step["run"]
 
 
 def _assert_post_merge_verify_and_notify(jobs: dict[str, dict[str, Any]]) -> None:
@@ -359,32 +425,52 @@ def _assert_post_merge_verify_and_notify(jobs: dict[str, dict[str, Any]]) -> Non
     assert "!cancelled()" in str(verify_step.get("if", ""))
     assert "gather-publication-evidence" in verify_step["run"]
 
+    assert notify_job["needs"] == ["tag", "verify", "repin"]
     assert "!cancelled()" in _conjuncts(notify_job)
     assert "needs.tag.result != 'success'" in str(notify_job["if"])
+    assert "needs.repin.result != 'success'" in str(notify_job["if"])
     tag_report = next(s for s in notify_job["steps"] if s.get("id") == "report-tag")
     pub_report = next(s for s in notify_job["steps"] if s.get("id") == "report-publication")
+    repin_report = next(s for s in notify_job["steps"] if s.get("id") == "report-repin")
     assert str(tag_report.get("if", "")) == "${{ needs.tag.outputs.tagged != 'true' }}"
-    assert str(pub_report.get("if", "")) == "${{ needs.tag.outputs.tagged == 'true' }}"
-    for step in (tag_report, pub_report):
+    pub_if = str(pub_report.get("if", ""))
+    assert "needs.tag.outputs.tagged == 'true'" in _conjuncts(pub_report)
+    assert "needs.verify.result != 'success'" in pub_if
+    assert "needs.verify.outputs.verdict != 'pass'" in pub_if
+    assert "needs.verify.outputs.wait_status != 'completed'" in pub_if
+    assert {
+        "needs.tag.result == 'success'",
+        "needs.tag.outputs.tagged == 'true'",
+        "needs.verify.result == 'success'",
+        "needs.verify.outputs.verdict == 'pass'",
+        "needs.verify.outputs.wait_status == 'completed'",
+        "needs.repin.result != 'success'",
+    } <= set(_conjuncts(repin_report))
+    assert "--stage repin" in repin_report["run"] and "--blocker" not in repin_report["run"]
+    for step in (tag_report, pub_report, repin_report):
         assert step["env"]["BOOLEY_LEAK_GUARD_KEY_B64"] == (
             "${{ secrets.BOOLEY_LEAK_GUARD_KEY_B64 }}"
         )
 
+    assert cleanup_job["needs"] == ["tag", "verify", "repin", "notify"]
     assert "!cancelled()" in _conjuncts(cleanup_job)
     assert "github.event.pull_request.merged == true" not in _conjuncts(cleanup_job)
+    assert "startsWith(github.event.pull_request.head.ref, 'demo-pins/booley-')" in str(
+        cleanup_job["if"]
+    )
     delete_step = next(s for s in cleanup_job["steps"] if "delete-branch" in s.get("run", ""))
     assert delete_step["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
     assert '--head-sha "${HEAD_SHA}"' in delete_step["run"]
 
 
 def test_release_post_merge_structure_and_invariants() -> None:
-    """Post-merge workflow enforces tag/verify/notify/cleanup trust boundaries (AC1, AC3, AC4)."""
+    """Post-merge workflow enforces tag/verify/repin/notify/cleanup trust boundaries."""
     wf = _workflow("release-post-merge.yml")
     triggers = wf[True]
     assert set(triggers) == {"pull_request_target"}
     assert triggers["pull_request_target"] == {"branches": ["main"], "types": ["closed"]}
     jobs = wf["jobs"]
-    assert set(jobs) == {"tag", "verify", "notify", "cleanup-branch"}
+    assert set(jobs) == {"tag", "verify", "repin", "notify", "cleanup-branch"}
 
     tag_job = jobs["tag"]
     assert tag_job["environment"] == "release"
@@ -408,6 +494,7 @@ def test_release_post_merge_structure_and_invariants() -> None:
         "steps.push.outcome == 'failure'",
         "steps.push.outputs.tagged == ''",
     } <= set(_conjuncts(reconcile))
+    _assert_post_merge_repin(jobs["repin"])
     _assert_post_merge_verify_and_notify(jobs)
     _assert_no_tag_mutation_or_rerun(wf)
 
@@ -416,7 +503,8 @@ def _run_notify_step(
     step_id: str, extra_env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> list[str]:
     steps = _workflow("release-post-merge.yml")["jobs"]["notify"]["steps"]
-    step = next(s for s in steps if s.get("id") == step_id)
+    step = next((s for s in steps if s.get("id") == step_id), None)
+    assert step is not None, f"missing notify step {step_id}"
     fake_py = PathToolFake.install(tmp_path / step_id, "python", monkeypatch)
     fake_py.answer(".github/scripts/release.py", "notify", stdout="opened=ok\n")
     env = {
@@ -626,6 +714,36 @@ def _flag_value(args: list[str], flag: str) -> str:
             "fail",
             "did not pass",
         ),
+        pytest.param(
+            "report-repin",
+            {"JOB_RESULT": "failure"},
+            False,
+            None,
+            "failure",
+            "",
+            "",
+            id="repin-failure",
+        ),
+        pytest.param(
+            "report-repin",
+            {"JOB_RESULT": "cancelled"},
+            False,
+            None,
+            "cancelled",
+            "",
+            "",
+            id="repin-cancelled",
+        ),
+        pytest.param(
+            "report-repin",
+            {"JOB_RESULT": "skipped"},
+            False,
+            None,
+            "success",
+            "fail",
+            "skipped",
+            id="repin-skipped",
+        ),
     ],
 )
 def test_release_post_merge_notify_routing(
@@ -656,3 +774,33 @@ def test_release_post_merge_notify_routing(
     assert (
         release_github._report(_flag_value(args, "--stage"), job_res, outcome, reason) is not None
     )
+
+
+def test_release_workflow_wires_docs_postreview_cutoff_and_full_history() -> None:
+    """readiness captures cutoff before checkout; prepare fetches full history and passes --cutoff."""
+    jobs = _workflow("release.yml")["jobs"]
+    readiness = jobs["readiness"]
+    assert readiness["outputs"]["cutoff"] == "${{ steps.cutoff.outputs.cutoff }}"
+    r_steps = readiness["steps"]
+    cutoff_idx = next(i for i, s in enumerate(r_steps) if s.get("id") == "cutoff")
+    checkout_idx = next(
+        i for i, s in enumerate(r_steps) if str(s.get("uses", "")).startswith("actions/checkout@")
+    )
+    assert cutoff_idx < checkout_idx
+    assert "date -u +%Y-%m-%dT%H:%M:%SZ" in r_steps[cutoff_idx]["run"]
+
+    dry_checkout = next(
+        s
+        for s in jobs["prepare-dry-run"]["steps"]
+        if str(s.get("uses", "")).startswith("actions/checkout@")
+    )
+    assert "fetch-depth" not in dry_checkout["with"]
+
+    prepare = jobs["prepare"]
+    prep_checkout = next(
+        s for s in prepare["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")
+    )
+    assert prep_checkout["with"].get("fetch-depth") == 0
+    open_pr = next(s for s in prepare["steps"] if s.get("id") == "open-pr")
+    assert open_pr["env"]["CUTOFF"] == "${{ needs.readiness.outputs.cutoff }}"
+    assert '--cutoff "${CUTOFF}"' in open_pr["run"]

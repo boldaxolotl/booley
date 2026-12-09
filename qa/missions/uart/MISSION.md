@@ -97,11 +97,12 @@ Try:
 - Repeat `init` and Bootstrap: source, config, generated state, images and skills must not
   drift. A repeated scaffold must keep authored files and Target names. Inspect the core,
   counter, skills, image and Stealth state, then set `[stealth] enabled = false`.
-- Init flags: `--check-only` on stale disposable state reports work and changes nothing;
-  `--force` restores owned generated state and keeps a user sentinel file; `--seed` writes only
-  the folder's devcontainer; `--skip-credentials` touches no credentials; the
-  `--provider`/`--auth` choice matches the issued auth and client policy. `init` inside a
-  Booley-issued Sandbox gets an actionable refusal.
+- Init flags: `--check-only` on stale disposable state reports work and changes
+  nothing; `--force` restores owned generated state and keeps a user sentinel
+  file; `--seed` issues only this folder's Sandbox spec and writes nothing under
+  `.devcontainer`; `--skip-credentials` touches no credentials; the
+  `--provider`/`--auth` choice matches the issued auth and client policy. `init`
+  inside a Booley-issued Sandbox gets an actionable refusal.
 - Break a run-owned managed resource and force-repair it: caches and sentinel survive, then
   check-only reports ready. Windows CRLF fixture: automatic LF reconciliation, the
   `--fix-line-endings` compatibility flag, dirty/hardlinked/protected files refused with bytes
@@ -239,9 +240,9 @@ Try:
 - `session refresh` after a permitted change gives a new immutable identity; an injected
   replacement failure names the failing step and what is still running, and
   rerunning `session refresh` converges.
-- Running the issued Sandbox spec's `initializeCommand` (`booley session
-  prepare --project <root>`) on the host exits 2 with a refusal naming
-  `booley session up`; no container, network or relay is created.
+- Running `booley session prepare --project <root>` on the host exits 2 with a
+  refusal naming `booley session up`; no container, network or relay is
+  created.
 - Dev Containers container refusal and removal
   ([fixtures/legacy-client/README.md](fixtures/legacy-client/README.md)): when
   a container labeled as created by Dev Containers exists for the Project,
@@ -259,11 +260,7 @@ Try:
 - Create a Project with the previous release, then install the candidate: a pending review
   (`booley upgrade status`) names both versions; after `/booley-heal` and
   `booley upgrade acknowledge`, nothing is pending and Doctor is clean.
-- A Project Root that still holds Booley 0.3.x's `.booley_project/`:
-  `booley init` and `booley doctor` refuse with one message to upgrade through
-  Booley 0.4.x first, and init creates no `.booley/`.
-Look for: waivers that hide failures, a pending review that never clears, a
-0.3.x layout migrated or half-initialized.
+Look for: waivers that hide failures, a pending review that never clears.
 
 ### 12. host-policy — Host policy file (~25 min, optional follow-up)
 Follow `fixtures/host-policy/README.md`.
@@ -305,13 +302,13 @@ Try:
 - Custom Flow: install a deterministic Flow with an endpoint. Discovery shows
   its schema; a dry run validates inputs without artifacts; a real run reports success;
   Doctor flags a syntax fault; disabling hides it; restoring brings discovery and runs back.
-- Feedback (`booley feedback`): add a defect, friction, impression and win, then list them.
-  Concurrent appends keep every entry; test triage and a filed mark (filed entries leave the
-  next export); regenerate the report after a restart. A local export with a planted, benign
-  private-looking string redacts exactly that string, and ordinary report generation makes no
-  redacted companion.
+- Feedback (`/booley-feedback`): ask the skill to draft a GitHub issue for a
+  planted bug or friction note; confirm it collects Booley version, OS, and
+  Sandbox details, omits private project names and paths, and presents the
+  draft for manual review without submitting anything.
 - Seed a fault mid-Flow and resume using only the documented recovery.
-Look for: docs, help and MCP disagreeing; lost feedback entries; incomplete redaction.
+Look for: docs, help and MCP disagreeing; leaked project names or paths in the
+feedback draft.
 
 ### 15. sim-record — Simulation Record attempt contract (~20 min)
 Setup: copy `fixtures/simulation-record/` to `qa-campaign/` in the Project,
@@ -401,8 +398,8 @@ starting state.
 - If the Interactive work overshoots the baseline, area 4 starts from a moved baseline; record it.
 - Evaluator controls validate the evaluator's observation paths, not candidate conformance.
 - Host policy is daemon-wide; without a dedicated daemon, cap and egress cases disrupt others.
-- `session`, `feedback` and `upgrade` work but are hidden from top-level
-  `booley --help`; their absence there is not a discovery finding.
+- `session` and `upgrade` work but are hidden from top-level `booley --help`;
+  their absence there is not a discovery finding.
 - The Simulation Record fixture is SystemVerilog under Icarus, so its core sets
   `flow: sim` with
   `flow_options.iverilog_options: [-g2012]`. Without it the build fails on `string`.

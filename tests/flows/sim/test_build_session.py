@@ -16,7 +16,7 @@ import pytest
 
 from booley.core.file_lock import LockContentionError, acquire_file_lock
 from booley.flows.run_log import RUN_LOG_NAME
-from booley.flows.sim import build_reuse, build_session
+from booley.flows.sim import build_session
 from booley.flows.sim.build_session import (
     SimulationBuildSession,
     SimulationBuildSlotError,
@@ -73,8 +73,8 @@ def test_resolved_compile_surface_is_target_scoped_and_snapshot_is_walk_free(
     assert project_compile_surface(surface) == before
     config = tmp_path / ".booley/booley.toml"
     config.parent.mkdir(exist_ok=True)
-    config.write_text("[stealth]\nenabled = true\n", encoding="utf-8")
-    assert project_compile_surface(surface) != before
+    config.write_text("[flows.sim]\n", encoding="utf-8")
+    assert project_compile_surface(surface) == before
 
 
 def test_compile_surface_resolution_normalizes_a_stale_target(tmp_path: Path) -> None:
@@ -126,27 +126,6 @@ def test_generated_inputs_reject_symlinks(tmp_path: Path) -> None:
     (root / "alias.sv").symlink_to(source)
     with pytest.raises(SimulationBuildSlotError, match="symlinked"):
         build_session.snapshot_build_inputs(prepared)
-
-
-def test_elf_dependency_scan_declines_missing_library(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    binary = tmp_path / "compiler"
-    binary.write_bytes(b"script")
-    assert build_reuse.elf_dependencies(binary) is None
-    binary.write_bytes(b"\x7fELF")
-    monkeypatch.setattr(
-        build_reuse.subprocess,
-        "run",
-        lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stdout="lib => not found"),
-    )
-    assert build_reuse.elf_dependencies(binary) is None
-    monkeypatch.setattr(
-        build_reuse.subprocess,
-        "run",
-        lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stdout="lib => /tmp/lib.so"),
-    )
-    assert build_reuse.elf_dependencies(binary) == (Path("/tmp/lib.so"),)
 
 
 def test_discard_candidate_removes_only_its_generation(tmp_path: Path) -> None:

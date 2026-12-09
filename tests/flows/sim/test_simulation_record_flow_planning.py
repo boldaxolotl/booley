@@ -11,10 +11,11 @@ from booley.flows.sim.execution.contract import SimulationPreview
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.flow_planning import plan_ordinary_hdl_simulation_record
 from booley.targets.domain import TargetHandle, TargetInput, TargetInspection
-from tests.conftest import symlink_or_skip
+from tests.conftest import require_symlinks, symlink_or_skip
 
 
 def test_resolved_target_plans_one_private_serial_item_per_exact_test(tmp_path: Path) -> None:
+    require_symlinks(tmp_path)
     project, handle, inspection, preview = _planning_fixture(tmp_path)
     document = _plan(handle, inspection, preview, ("reset", "count"))
     assert "build_timeout" not in repr(document)
@@ -23,7 +24,11 @@ def test_resolved_target_plans_one_private_serial_item_per_exact_test(tmp_path: 
         ("count",),
     ]
     assert document["required_suite"]["names"] == ("reset", "count")  # type: ignore[index]
-    assert document["workload"]["run_cwd"]["configured"] == "."  # type: ignore[index]
+    assert document["workload"]["run_cwd"]["kind"] == "own"  # type: ignore[index]
+    assert (
+        document["workload"]["run_cwd"]["configured"]  # type: ignore[index]
+        == ".booley/.runtime/sim-runs/{record}/{test}/{attempt}"
+    )
     assert document["workload"]["eda"]["kind"] == "icarus"  # type: ignore[index]
     assert all(item["kind"] == "ordinary_hdl" for item in document["work_items"])  # type: ignore[union-attr]
     catalog_empty = _plan(handle, inspection, preview, (), catalog_backed=True)

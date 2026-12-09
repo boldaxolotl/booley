@@ -26,7 +26,9 @@ def _make_parser(**kwargs) -> argparse.ArgumentParser:
 
 
 def test_custom_flow_keeps_its_model_and_turn_arguments() -> None:
-    from booley.mcp.server import _params_to_argv  # no public entry short of a running server
+    from booley.mcp._endpoint_dispatch import (
+        params_to_argv,  # no public entry short of a running server
+    )
 
     class CustomFlow(McpTool):
         name = "custom_flow"
@@ -48,7 +50,7 @@ def test_custom_flow_keeps_its_model_and_turn_arguments() -> None:
 
     async def dispatch(_name, arguments, _source):
         # The conversion the server applies to MCP arguments before the endpoint parses them.
-        args = endpoint.parse_args(_params_to_argv(arguments))
+        args = endpoint.parse_args(params_to_argv(arguments))
         received.append((args.model, args.max_turns))
         return []
 
@@ -236,7 +238,7 @@ def test_specialist_custom_schema_keeps_public_agent_controls() -> None:
     schema = flow_schema(CustomSchemaReviewer())
 
     assert schema["additionalProperties"] is False
-    assert set(schema["properties"]) == {"custom"}
+    assert set(schema["properties"]) == {"custom", "wait_seconds"}
     assert schema["required"] == ["custom"]
 
 

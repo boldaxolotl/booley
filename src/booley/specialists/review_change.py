@@ -50,6 +50,7 @@ class ReviewChange:
     context: tuple[str, ...] = ()
     diff: str = ""
     commits: str = ""
+    source_root: Path | None = None
 
 
 def _git(work_dir: Path, *args: str) -> str:
@@ -215,7 +216,7 @@ def resolve_review_change(work_dir: Path, base: str, scope: Sequence[str]) -> Re
     )
     changed = tuple(entry for entry in entries if entry in every_change)
     if not changed:
-        return ReviewChange(base=base, merge_base=merge_base)
+        return ReviewChange(base=base, merge_base=merge_base, source_root=work_dir.resolve())
     unchanged = [entry for entry in entries if entry not in every_change]
     commits = _git(work_dir, "log", "--reverse", "--format=commit %h%n%B", f"{merge_base}..HEAD")
     return ReviewChange(
@@ -225,6 +226,7 @@ def resolve_review_change(work_dir: Path, base: str, scope: Sequence[str]) -> Re
         context=_users_of(work_dir, changed, unchanged),
         diff=_diff_text(work_dir, merge_base, changed, untracked),
         commits=_cap(commits.strip(), MAX_COMMITS_CHARS, "COMMITS"),
+        source_root=work_dir.resolve(),
     )
 
 
@@ -285,4 +287,5 @@ def committed_review_change(
         context=_users_of(checkout, touched, unchanged),
         diff=_cap_per_file("".join(parts), MAX_DIFF_CHARS),
         commits=_cap(commits.strip(), MAX_COMMITS_CHARS, "COMMITS"),
+        source_root=repository.resolve(),
     )

@@ -5,10 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import cast
 
 from booley.core.boundary import (
     BoundaryError,
@@ -23,24 +22,28 @@ from booley.flows.sim.coverage_json import coverage_mapping_document
 
 from .coverage_analysis_input import CoverageSourceClosure
 from .coverage_json import FrozenJson, freeze_coverage_mapping
-from .coverage_point_query import coverage_point_matches
+from .coverage_point_query import (
+    COVERAGE_POINT_QUERY_CONTRACT,
+    CoveragePointQuery,
+    CoveragePointQueryError,
+    CoverageRecordMetadata,
+    IndexedCoveragePoint,
+)
 from .coverage_record import (
     CoverageFinding,
     CoveragePoint,
-    CoverageRecord,
     CoverageRollup,
     decode_coverage_point_id,
     encode_coverage_point,
 )
-from .coverage_source_gaps import source_gap_overview, source_gap_paths
 
-#: The largest Coverage Record one Analyst evidence session indexes.
+#: The largest Coverage Record one Analyst evidence session serves.
 MAX_POINTS = 1_000_000
-MAX_RESPONSE_BYTES = 64 * 1024
-DEFAULT_TOTAL_BUDGET_BYTES = 384 * 1024
-MAX_POINT_LIMIT = 100
-MAX_SOURCE_POINTS = 10
-MAX_CONTEXT_LINES = 20
+MAX_RESPONSE_BYTES = COVERAGE_POINT_QUERY_CONTRACT.max_response_bytes
+DEFAULT_TOTAL_BUDGET_BYTES = COVERAGE_POINT_QUERY_CONTRACT.default_total_budget_bytes
+MAX_POINT_LIMIT = COVERAGE_POINT_QUERY_CONTRACT.max_point_limit
+MAX_SOURCE_POINTS = COVERAGE_POINT_QUERY_CONTRACT.max_source_points
+MAX_CONTEXT_LINES = COVERAGE_POINT_QUERY_CONTRACT.max_context_lines
 COVERAGE_POINT_REFERENCE_PATTERN = r"^point:[1-9][0-9]*$"
 
 
@@ -179,33 +182,38 @@ def _audit_queries(value: object) -> tuple[list[dict[str, object]], set[str]]:
     return validated, queried_ids
 
 
+@dataclass(frozen=True)
+class _ViewResult:
+    payload: dict[str, object]
+    returned: int
+    point_ids: list[str]
+    references: dict[str, str]
+
+
+def _point_ref(ordinal: int) -> str:
+    assert ordinal >= 1
+    return f"point:{ordinal}"
+
+
 class CoverageEvidenceSession:
     """Filter, page and audit evidence without exposing Coverage Record storage."""
 
     def __init__(
         self,
-        coverage_record: CoverageRecord,
+        query: CoveragePointQuery,
         sources: CoverageSourceClosure | None,
         *,
         total_budget_bytes: int = DEFAULT_TOTAL_BUDGET_BYTES,
     ) -> None:
         if total_budget_bytes <= 0:
             raise CoverageEvidenceError("Evidence budget must be positive")
-        if len(coverage_record.points) > MAX_POINTS:
+        total_points = query.metadata.total_points
+        if total_points > MAX_POINTS:
             raise CoverageEvidenceError("Coverage Point count exceeds session limit")
-        self._coverage_record = coverage_record
+        self._query = query
+        self._total_points = total_points
         self._sources = sources
-        self._points = tuple(sorted(coverage_record.points, key=_point_id))
-        self._by_id = {point.id: point for point in self._points}
-        self._point_counts, self._uncovered_metrics, self._uncovered_sources = _overview_counts(
-            self._points
-        )
-        self._ref_by_id = {
-            point.id: f"point:{index}" for index, point in enumerate(self._points, start=1)
-        }
         self._delivered_references: dict[str, str] = {}
-        self._cached_filter: tuple[object, ...] | None = None
-        self._cached_points: tuple[CoveragePoint, ...] = ()
         self._total_budget_bytes = total_budget_bytes
         self._delivered_bytes = 0
         self._budget_exhausted = False
@@ -214,6 +222,10 @@ class CoverageEvidenceSession:
     @property
     def delivered_bytes(self) -> int:
         return self._delivered_bytes
+
+    def close(self) -> None:
+        """Close the underlying bounded Coverage Point query handle."""
+        self._query.close()
 
     def query(self, value: Mapping[str, object]) -> dict[str, object]:
         """Return one bounded view and charge it to the session evidence budget."""
@@ -234,6 +246,8 @@ class CoverageEvidenceSession:
                 )
         except BoundaryError as exc:
             raise CoverageEvidenceError(f"Malformed evidence query: {exc}") from exc
+        except CoveragePointQueryError as exc:
+            raise CoverageEvidenceError(str(exc)) from exc
         return self._deliver(view, result)
 
     def analysis_scope(self) -> dict[str, object]:
@@ -246,7 +260,7 @@ class CoverageEvidenceSession:
             }
         )
         return {
-            "total_points": len(self._points),
+            "total_points": self._total_points,
             "points_retrieved": len(point_ids),
             "point_ids": point_ids,
             "point_references": dict(sorted(self._delivered_references.items())),
@@ -256,62 +270,68 @@ class CoverageEvidenceSession:
             "queries": list(self._queries),
         }
 
-    def _overview(self, request: Mapping[str, object]) -> dict[str, object]:
+    def _overview(self, request: Mapping[str, object]) -> _ViewResult:
         _closed(request, {"view"})
-        source_groups = sorted(
-            self._uncovered_sources.items(), key=lambda item: (-item[1], item[0])
-        )
-        return {
-            "rtl_sources_without_points": source_gap_overview(self._coverage_record),
-            "coverage_record_id": self._coverage_record.coverage_record_id,
-            "target": {
-                "identity": self._coverage_record.target.identity,
-                "selector": self._coverage_record.target.selector,
+        overview = self._query.overview(max_source_groups=100, gap_preview=50)
+        meta = self._query.metadata
+        gaps = overview.zero_point_sources
+        payload: dict[str, object] = {
+            "rtl_sources_without_points": {
+                "total_sources": gaps.total_sources,
+                "paths": list(gaps.paths),
+                "omitted": max(0, gaps.total_sources - len(gaps.paths)),
+                "query": {"view": "zero_point_sources", "limit": 50},
             },
-            "collection": coverage_mapping_document(self._coverage_record.collection),
+            "coverage_record_id": meta.coverage_record_id,
+            "target": {"identity": meta.target.identity, "selector": meta.target.selector},
+            "collection": coverage_mapping_document(meta.collection),
             "normalization": {
-                "status": self._coverage_record.normalization["status"],
+                "status": meta.normalization["status"],
                 "unrecognized_record_count": len(
-                    cast(
-                        tuple[object, ...],
-                        self._coverage_record.normalization["unrecognized_records"],
-                    )
+                    cast(tuple[object, ...], meta.normalization["unrecognized_records"])
                 ),
             },
-            "evaluation": coverage_mapping_document(self._coverage_record.evaluation),
-            "rollups": [_rollup(rollup) for rollup in self._coverage_record.rollups],
-            "point_counts": dict(sorted(self._point_counts.items())),
-            "uncovered_eligible_by_metric": dict(sorted(self._uncovered_metrics.items())),
+            "evaluation": coverage_mapping_document(meta.evaluation),
+            "rollups": [_rollup(rollup) for rollup in meta.rollups],
+            "point_counts": dict(sorted(overview.point_counts.items())),
+            "uncovered_eligible_by_metric": dict(
+                sorted(overview.uncovered_eligible_by_metric.items())
+            ),
             "uncovered_eligible_by_source": [
-                {"source": source, "points": count} for source, count in source_groups[:100]
+                {"source": source, "points": count}
+                for source, count in overview.uncovered_eligible_by_source
             ],
-            "uncovered_source_groups_omitted": max(0, len(source_groups) - 100),
-            "tests": _tests(self._coverage_record),
-            "findings": [_finding(item) for item in self._coverage_record.findings[:100]],
-            "findings_omitted": max(0, len(self._coverage_record.findings) - 100),
+            "uncovered_source_groups_omitted": overview.uncovered_source_groups_omitted,
+            "tests": _tests(meta),
+            "findings": [_finding(item) for item in meta.findings[:100]],
+            "findings_omitted": max(0, len(meta.findings) - 100),
             "source_access": "verified" if self._sources is not None else "report_only",
         }
+        return _ViewResult(payload, 0, [], {})
 
-    def _zero_point_sources(self, request: Mapping[str, object]) -> dict[str, object]:
+    def _zero_point_sources(self, request: Mapping[str, object]) -> _ViewResult:
         _closed(request, {"view", "limit", "cursor"})
         limit = _bounded_int(request.get("limit", 50), "limit", 1, MAX_POINT_LIMIT)
-        all_paths = source_gap_paths(self._coverage_record)
-        offset = _cursor_offset(request, len(all_paths))
-        paths = []
-        for path in all_paths[offset : offset + limit]:
+        offset = _cursor_offset(request)
+        page = self._query.zero_point_sources(offset=offset, limit=limit)
+        if offset > page.total_sources:
+            raise CoverageEvidenceError("Points cursor is outside the result set")
+        paths: list[str] = []
+        for path in page.paths:
             if _encoded_size({"paths": [*paths, path]}) > MAX_RESPONSE_BYTES - 1024:
                 break
             paths.append(path)
-        if not paths and offset < len(all_paths):
+        if not paths and offset < page.total_sources:
             raise CoverageEvidenceError("One source path exceeds the response limit")
         end = offset + len(paths)
-        return {
-            "total_sources": len(all_paths),
+        payload: dict[str, object] = {
+            "total_sources": page.total_sources,
             "paths": paths,
-            "next_cursor": _cursor(request, end) if end < len(all_paths) else None,
+            "next_cursor": _cursor(request, end) if end < page.total_sources else None,
         }
+        return _ViewResult(payload, len(paths), [], {})
 
-    def _point_page(self, request: Mapping[str, object]) -> dict[str, object]:
+    def _point_page(self, request: Mapping[str, object]) -> _ViewResult:
         allowed = {
             "view",
             "metric",
@@ -327,17 +347,34 @@ class CoverageEvidenceSession:
         _validate_point_filters(request)
         limit = _bounded_int(request.get("limit", 50), "limit", 1, MAX_POINT_LIMIT)
         point_ids = self._query_point_ids(request, MAX_POINT_LIMIT)
-        selected = self._select_points(request, point_ids)
-        offset = _cursor_offset(request, len(selected))
-        records, end = _bounded_records(selected, offset, limit, "points", self._encode_point)
-        return {
-            "matched_points": len(selected),
+        offset = _cursor_offset(request)
+        page = self._query.points(
+            metric=cast("str | None", request.get("metric")),
+            source=cast("str | None", request.get("source")),
+            covered=cast("bool | None", request.get("covered")),
+            disposition=cast("str | None", request.get("disposition")),
+            point_ids=point_ids,
+            order="id",
+            offset=offset,
+            limit=limit,
+        )
+        if offset > page.matched_points:
+            raise CoverageEvidenceError("Points cursor is outside the result set")
+        records, audited_ids, references, end = _bounded_records(
+            page.items, offset, page.matched_points, self._encode_point
+        )
+        payload: dict[str, object] = {
+            "matched_points": page.matched_points,
             "points": records,
-            "next_cursor": _cursor(request, end) if end < len(selected) else None,
+            "next_cursor": _cursor(request, end) if end < page.matched_points else None,
         }
+        return _ViewResult(payload, len(records), audited_ids, references)
 
-    def _encode_point(self, point: CoveragePoint) -> dict[str, object]:
-        return self._with_line_digest(encode_coverage_point(point), point)
+    def _encode_point(self, item: IndexedCoveragePoint) -> dict[str, object]:
+        record = self._with_line_digest(encode_coverage_point(item.point), item.point)
+        record.pop("id", None)
+        record["point_ref"] = _point_ref(item.ordinal)
+        return record
 
     def _with_line_digest(
         self, record: dict[str, object], point: CoveragePoint
@@ -348,37 +385,34 @@ class CoverageEvidenceSession:
                 record["source_lines_sha256"] = digest
         return record
 
-    def _select_points(
-        self, request: Mapping[str, object], point_ids: list[str] | None
-    ) -> tuple[CoveragePoint, ...]:
-        if point_ids is not None:
-            candidates = (
-                point
-                for point_id in sorted(set(point_ids))
-                if (point := self._by_id.get(point_id)) is not None
-            )
-            return tuple(point for point in candidates if _matches(point, request))
-        key = _filter_key(request)
-        if all(value is None for value in key):
-            return self._points
-        if key != self._cached_filter:
-            self._cached_points = tuple(
-                point for point in self._points if _matches(point, request)
-            )
-            self._cached_filter = key
-        return self._cached_points
-
-    def _source_excerpts(self, request: Mapping[str, object]) -> dict[str, object]:
+    def _source_excerpts(self, request: Mapping[str, object]) -> _ViewResult:
         _closed(request, {"view", "point_ids", "point_refs", "context_lines"})
         point_ids = self._query_point_ids(request, MAX_SOURCE_POINTS, required=True)
         assert point_ids is not None
         context = _bounded_int(
             request.get("context_lines", 8), "context_lines", 0, MAX_CONTEXT_LINES
         )
-        if self._sources is None:
-            return {"source_access": "report_only", "excerpts": []}
-        excerpts = [self._excerpt(point_id, context) for point_id in point_ids]
-        return {"source_access": "verified", "excerpts": excerpts}
+        view = self._query.source(point_ids, self._sources, context_lines=context)
+        excerpts: list[dict[str, object]] = []
+        audited_ids: list[str] = []
+        references: dict[str, str] = {}
+        for excerpt in view.excerpts:
+            ref = _point_ref(excerpt.ordinal)
+            item: dict[str, object] = {
+                "path": excerpt.path,
+                "sha256": excerpt.sha256,
+                "start_line": excerpt.start_line,
+                "end_line": excerpt.end_line,
+                "text": excerpt.text,
+                "point_ref": ref,
+            }
+            if excerpt.source_lines_sha256 is not None:
+                item["source_lines_sha256"] = excerpt.source_lines_sha256
+            excerpts.append(item)
+            audited_ids.append(excerpt.point_id)
+            references[ref] = excerpt.point_id
+        payload: dict[str, object] = {"source_access": view.source_access, "excerpts": excerpts}
+        return _ViewResult(payload, len(excerpts), audited_ids, references)
 
     def _query_point_ids(
         self, request: Mapping[str, object], maximum: int, *, required: bool = False
@@ -399,32 +433,8 @@ class CoverageEvidenceSession:
             raise CoverageEvidenceError("Unknown Coverage Point reference")
         return point_id
 
-    def _excerpt(self, point_id: str, context: int) -> dict[str, object]:
-        point = self._by_id.get(point_id)
-        if point is None:
-            raise CoverageEvidenceError(f"Unknown Coverage Point: {point_id}")
-        location = cast(Mapping[str, Any], point.identity.location)
-        source_path = point.identity.source
-        source = self._sources.files.get(source_path) if self._sources is not None else None
-        if not isinstance(source, Mapping) or not isinstance(source.get("text"), str):
-            raise CoverageEvidenceError(
-                f"Verified source unavailable for Coverage Point: {point_id}"
-            )
-        lines = str(source["text"]).splitlines(keepends=True)
-        first = max(1, int(location["start"]["line"]) - context)
-        last = min(len(lines), int(location["end"]["line"]) + context)
-        excerpt: dict[str, object] = {
-            "point_id": point_id,
-            "path": source_path,
-            "sha256": source.get("sha256"),
-            "start_line": first,
-            "end_line": last,
-            "text": "".join(lines[first - 1 : last]),
-        }
-        return self._with_line_digest(excerpt, point)
-
-    def _deliver(self, view: str, result: dict[str, object]) -> dict[str, object]:
-        presented, references = self._present_result(view, result)
+    def _deliver(self, view: str, view_result: _ViewResult) -> dict[str, object]:
+        presented = view_result.payload
         encoded = _encoded_size(presented)
         if encoded > MAX_RESPONSE_BYTES and view == "overview":
             presented = _minimal_overview(presented)
@@ -439,46 +449,15 @@ class CoverageEvidenceSession:
                 "total_budget_bytes": self._total_budget_bytes,
             }
         self._delivered_bytes += encoded
-        self._delivered_references.update(references)
-        records = result.get("points", result.get("excerpts", result.get("paths", [])))
+        self._delivered_references.update(view_result.references)
         self._queries.append(
             {
                 "view": view,
-                "returned": len(records) if isinstance(records, list) else 0,
-                "point_ids": [
-                    str(item["id" if view == "points" else "point_id"]) for item in records
-                ]
-                if isinstance(records, list) and view != "zero_point_sources"
-                else [],
+                "returned": view_result.returned,
+                "point_ids": list(view_result.point_ids),
             }
         )
         return presented
-
-    def _present_result(
-        self, view: str, result: dict[str, object]
-    ) -> tuple[dict[str, object], dict[str, str]]:
-        key = "points" if view == "points" else "excerpts" if view == "source" else None
-        if key is None:
-            return result, {}
-        records = cast(list[dict[str, object]], result.get(key, []))
-        id_key = "id" if view == "points" else "point_id"
-        references: dict[str, str] = {}
-        presented = []
-        for item in records:
-            point_id = str(item[id_key])
-            point_ref = self._ref_by_id[point_id]
-            references[point_ref] = point_id
-            presented.append(
-                {
-                    **{name: value for name, value in item.items() if name != id_key},
-                    "point_ref": point_ref,
-                }
-            )
-        return {**result, key: presented}, references
-
-
-def _point_id(point: CoveragePoint) -> str:
-    return point.id
 
 
 def _closed(value: Mapping[str, object], allowed: set[str]) -> None:
@@ -505,38 +484,6 @@ def _string_list(
     return list(items)
 
 
-def _disposition(point: CoveragePoint) -> Mapping[str, Any]:
-    return cast(Mapping[str, Any], point.disposition)
-
-
-def _matches(point: CoveragePoint, request: Mapping[str, object]) -> bool:
-    return coverage_point_matches(
-        point,
-        metric=cast("str | None", request.get("metric")),
-        source=cast("str | None", request.get("source")),
-        covered=cast("bool | None", request.get("covered")),
-        disposition=cast("str | None", request.get("disposition")),
-    )
-
-
-def _filter_key(request: Mapping[str, object]) -> tuple[object, ...]:
-    return tuple(request.get(key) for key in ("metric", "source", "covered", "disposition"))
-
-
-def _overview_counts(
-    points: tuple[CoveragePoint, ...],
-) -> tuple[Counter[str], Counter[str], Counter[str]]:
-    dispositions: Counter[str] = Counter()
-    metrics: Counter[str] = Counter()
-    sources: Counter[str] = Counter()
-    for point in points:
-        dispositions[str(_disposition(point)["kind"])] += 1
-        if coverage_point_matches(point, covered=False, disposition="eligible"):
-            metrics[point.identity.metric] += 1
-            sources[point.identity.source] += 1
-    return dispositions, metrics, sources
-
-
 def _validate_point_filters(request: Mapping[str, object]) -> None:
     require_opt_str(request, "metric")
     require_opt_str(request, "source")
@@ -557,7 +504,7 @@ def _cursor(request: Mapping[str, object], offset: int) -> str:
     return f"{_query_fingerprint(request)}:{offset}"
 
 
-def _cursor_offset(request: Mapping[str, object], count: int) -> int:
+def _cursor_offset(request: Mapping[str, object]) -> int:
     value = request.get("cursor")
     if value is None:
         return 0
@@ -570,27 +517,30 @@ def _cursor_offset(request: Mapping[str, object], count: int) -> int:
         offset = int(raw_offset)
     except ValueError as exc:
         raise CoverageEvidenceError("Malformed points cursor") from exc
-    if not 0 <= offset <= count:
+    if offset < 0:
         raise CoverageEvidenceError("Points cursor is outside the result set")
     return offset
 
 
 def _bounded_records(
-    values: tuple[CoveragePoint, ...],
+    items: Sequence[IndexedCoveragePoint],
     offset: int,
-    limit: int,
-    key: str,
-    encode: Callable[[CoveragePoint], dict[str, object]],
-) -> tuple[list[dict[str, object]], int]:
+    matched_points: int,
+    encode: Callable[[IndexedCoveragePoint], dict[str, object]],
+) -> tuple[list[dict[str, object]], list[str], dict[str, str], int]:
     records: list[dict[str, object]] = []
-    for point in values[offset : offset + limit]:
-        value = encode(point)
-        if _encoded_size({key: [*records, value]}) > MAX_RESPONSE_BYTES - 1024:
+    point_ids: list[str] = []
+    references: dict[str, str] = {}
+    for item in items:
+        value = encode(item)
+        if _encoded_size({"points": [*records, value]}) > MAX_RESPONSE_BYTES - 1024:
             break
         records.append(value)
-    if not records and offset < len(values):
+        point_ids.append(item.point.id)
+        references[_point_ref(item.ordinal)] = item.point.id
+    if not records and offset < matched_points:
         raise CoverageEvidenceError("One Coverage Point exceeds the response limit")
-    return records, offset + len(records)
+    return records, point_ids, references, offset + len(records)
 
 
 def _rollup(value: CoverageRollup) -> dict[str, object]:
@@ -605,7 +555,7 @@ def _rollup(value: CoverageRollup) -> dict[str, object]:
     }
 
 
-def _tests(coverage_record: CoverageRecord) -> dict[str, object]:
+def _tests(metadata: CoverageRecordMetadata) -> dict[str, object]:
     runs = [
         {
             "id": run.id,
@@ -614,13 +564,13 @@ def _tests(coverage_record: CoverageRecord) -> dict[str, object]:
             "simulation_verdict": run.simulation_verdict,
             "collection": run.collection,
         }
-        for run in coverage_record.runs[:100]
+        for run in metadata.runs[:100]
     ]
     return {
-        "declared_count": len(coverage_record.declared_tests),
-        "selected_count": len(coverage_record.selected_tests),
+        "declared_count": len(metadata.declared_tests),
+        "selected_count": len(metadata.selected_tests),
         "runs": runs,
-        "runs_omitted": max(0, len(coverage_record.runs) - 100),
+        "runs_omitted": max(0, len(metadata.runs) - 100),
     }
 
 

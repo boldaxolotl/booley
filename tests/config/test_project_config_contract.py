@@ -26,9 +26,6 @@ class TestProjectName:
         """The default-name contract assumes no intentional legacy ambient Project override."""
         monkeypatch.delenv("BOOLEY_DIR", raising=False)
         monkeypatch.chdir(tmp_path)
-        reset_cache()
-        yield
-        reset_cache()
 
     def test_missing_toml_uses_default_without_warning(self, tmp_path: Path, caplog):
         assert project_name(tmp_path) == "rtl_project"
@@ -134,12 +131,8 @@ class TestTestsTomlNameRules:
         monkeypatch.chdir(tmp_path)
         # private: no public function empties the memoized Project configuration
         monkeypatch.setattr(project_config, "_CONFIG_CACHE", None)
-        reset_cache()
-        try:
-            with pytest.raises(ValueError, match=r"tests\.toml \[sim\]\.tests: .*'\+'"):
-                _ = project_config.TEST_NAMES
-        finally:
-            reset_cache()
+        with pytest.raises(ValueError, match=r"tests\.toml \[sim\]\.tests: .*'\+'"):
+            _ = project_config.TEST_NAMES
 
 
 class TestTestsTomlClosedKeySet:
@@ -462,6 +455,3 @@ class TestEnvTableValidation:
             f"tests.toml [k].env key {name!r} is not a valid environment variable "
             "name ([A-Za-z_][A-Za-z0-9_]*)"
         )
-
-
-from booley.core.booley_dir import reset_cache

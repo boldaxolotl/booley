@@ -306,7 +306,6 @@ def test_actual_reviewer_evidence_keeps_versioned_project_clean(
     payload: dict[str, Any],
     code: int,
 ) -> None:
-    from booley.core import booley_dir
     from tests.project_runtime_git_support import assert_clean, initialize_repository
 
     data = project / ".booley"
@@ -314,15 +313,11 @@ def test_actual_reviewer_evidence_keeps_versioned_project_clean(
     (data / "booley.toml").write_text('[project]\nname = "fixture"\n', encoding="utf-8")
     monkeypatch.setenv("BOOLEY_DIR", str(data))
     initialize_repository(project, data, monkeypatch)
-    booley_dir.reset_cache()
-    try:
-        agent.answer(payload)
-        result, _ = run_review(argv(project))
-        assert result.exit_code == code
-        path = Path(result.detail["audit_evidence"])
-        assert path.parent == data / "reviewer-evidence"
-        assert path.is_file()
-        assert evidence(result) == result.detail
-        assert_clean(project)
-    finally:
-        booley_dir.reset_cache()
+    agent.answer(payload)
+    result, _ = run_review(argv(project))
+    assert result.exit_code == code
+    path = Path(result.detail["audit_evidence"])
+    assert path.parent == data / "reviewer-evidence"
+    assert path.is_file()
+    assert evidence(result) == result.detail
+    assert_clean(project)

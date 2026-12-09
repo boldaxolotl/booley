@@ -17,9 +17,10 @@ on:
       - src/booley/data/docker/openroad-source-manifest.json
       - src/booley/data/docker/t3code-denied-tools.txt
       - src/booley/data/docker/t3code-policy.json
+      - src/booley/data/docker/t3code_codex_launcher.py
       - src/booley/data/docker/t3code_tool_deny_hook.py
       - src/booley/data/docker/vivado-wrapper
-      - src/booley/runtime/docker_base_contract.py
+      - src/booley/runtime/images/docker_base_contract.py
       - src/booley/data/docker/stable-base-inputs.txt
   workflow_dispatch:
 
@@ -94,7 +95,7 @@ jobs:
           {
             echo "revision=$(git rev-parse HEAD)"
             echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            echo "recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.base"),)))')"
+            echo "recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.base"),)))')"
           } >> "${GITHUB_OUTPUT}"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1

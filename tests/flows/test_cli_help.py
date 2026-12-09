@@ -252,7 +252,7 @@ def test_expert_pairs_defer_and_override_configuration(
     name: str, configured: bool, explicit: bool | None
 ) -> None:
     from booley.flows.synth.mode import SynthMode
-    from booley.flows.synth.ppa_config import append_ppa_args
+    from booley.flows.synth.ppa_config import resolve_ppa_recipe
     from booley.flows.synth.request import SynthRequest
 
     dest = name.replace("-", "_")
@@ -261,13 +261,11 @@ def test_expert_pairs_defer_and_override_configuration(
         if name == "generic-abc-before-mapping"
         else "advanced_settings_openroad"
     )
-    cmd = []
-    append_ppa_args(
-        cmd,
+    cmd = resolve_ppa_recipe(
         {section: {dest: configured}},
         SynthRequest(target="synth_example", **{dest: explicit}),
         synth_mode=SynthMode.PHYSICAL,
-    )
+    ).args()
     flags = [flag for flag in cmd if flag in {f"--{name}", f"--no-{name}"}]
     expected = configured if explicit is None else explicit
     assert flags[-1] == f"--{'' if expected else 'no-'}{name}"

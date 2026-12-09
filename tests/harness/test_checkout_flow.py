@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from booley.core import booley_dir
 from booley.flows.metric_declarations import FlowMetricValues
 from booley.harness.dashboard.jobs import JobReader
 from booley.harness.standalone_job import (
@@ -287,13 +286,11 @@ def make_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Worl
         (live / ".booley" / "booley.toml").write_bytes(settings.replace("SLOTS", "1").encode())
         checkout = tmp_path / "scratch" / "checkout"
         export_commit(live, commit, checkout)
-        booley_dir.reset_cache()
         world = World(live, live / ".booley", checkout, tmp_path / "reports", ctl)
         built.append(world)
         return world
 
     yield build
-    booley_dir.reset_cache()
     # A failed assertion must not leave a Flow running into other tests.
     for world in built:
         for record in job_records.list_records(
@@ -533,14 +530,12 @@ def test_checkout_flow_refuses_booley_config_outside_the_checkout(
         "several-targets",
         "nan-timeout",
         "outside-sandbox",
-        "runner-env",
         "unwritable-record",
     ],
 )
 def test_checkout_flow_refuses_an_unusable_request_or_runner(
     world: World, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    from booley.core.booley_layout import RETIRED_ENV
     from booley.harness import checkout_flow
     from booley.harness.checkout_flow import CheckoutFlowError, run_checkout_flow
 
@@ -549,9 +544,6 @@ def test_checkout_flow_refuses_an_unusable_request_or_runner(
 
     if case == "outside-sandbox":
         place(monkeypatch, RuntimeLocation.HOST)
-    if case == "runner-env":
-        # A retired selection variable in the runner's environment is not the checkout's fault.
-        monkeypatch.setenv(RETIRED_ENV, "")
     if case == "unwritable-record":
         monkeypatch.setattr(checkout_flow.job_records, "write_record_strict", unwritable)
     request, message = {
@@ -562,7 +554,6 @@ def test_checkout_flow_refuses_an_unusable_request_or_runner(
         "several-targets": (world.request("a,b"), "exactly one Target"),
         "nan-timeout": (world.request("pass", timeout_s=float("nan")), "positive"),
         "outside-sandbox": (world.request("pass"), "only inside the Sandbox"),
-        "runner-env": (world.request("pass"), "runner's environment is unusable"),
         "unwritable-record": (world.request("pass"), "read-only file system"),
     }[case]
 
@@ -774,7 +765,6 @@ def test_child_main_runs_the_adopted_record_with_the_checkout_selected(
     monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
     monkeypatch.setenv("BOOLEY_RUN_ID", "outer-run")
     monkeypatch.setattr(sys, "argv", ["pytest"])
-    booley_dir.reset_cache()
 
     code = checkout_flow_child.child_main(
         [str(world.main), run_id, FLOW, "--target", "pass", "--report-dir", str(world.report_dir)]

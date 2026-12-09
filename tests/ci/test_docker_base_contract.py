@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import subprocess
 import sys
@@ -19,7 +18,7 @@ from tests.fake_docker_executable import (
 )
 from tests.subprocess_budget import run_bounded_child
 
-from booley.runtime import docker_base_contract
+from booley.runtime.images import docker_base_contract
 
 _SCRIPT = Path(".github/scripts/docker_base_contract.py").resolve()
 _MANIFEST = Path("src/booley/data/docker/stable-base-inputs.txt")
@@ -49,13 +48,6 @@ def _registry(
         edit(documents)
     rules = registry_replies(documents) | dict(replies or {})
     return install_fake_docker(tmp_path / "bin", monkeypatch, rules)
-
-
-def _pulled(
-    label: str = '"contract-value"', found: str = f'["ghcr.io/acme/base@{_INDEX_DIGEST}"]'
-) -> dict[str, tuple[int, str]]:
-    """Reply rules for ``docker pull`` and the inspections of the pulled image."""
-    return {"pull": (0, ""), "image inspect": (0, label), "image inspect .RepoDigests": (0, found)}
 
 
 def _fingerprint(repo: Path) -> str:
@@ -118,18 +110,6 @@ def test_manifest_inputs_trigger_classifier_and_publisher() -> None:
 
     for path in inputs:
         assert f"      - {path}\n" in workflow, path
-
-
-def test_image_resolution_selects_repository_digest_and_verifies_contract(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    digests = json.dumps([f"mirror/base@sha256:{'b' * 64}", f"ghcr.io/acme/base@{_INDEX_DIGEST}"])
-    docker = install_fake_docker(tmp_path, monkeypatch, _pulled(found=digests))
-
-    resolved = docker_base_contract.resolve_image_pull(_REFERENCE, "contract-value")
-
-    assert resolved == f"ghcr.io/acme/base@{_INDEX_DIGEST}"
-    assert docker.calls[0] == ["pull", _REFERENCE]
 
 
 def _put(key: str, *path: str | int, value: object) -> _Edit:
@@ -291,64 +271,34 @@ def test_remote_registry_failure_keeps_the_docker_error(tmp_path: Path, monkeypa
     assert (caught.value.returncode, caught.value.stderr.strip()) == (1, detail)
 
 
-@pytest.mark.parametrize(
-    ("replies", "message"),
-    [
-        (_pulled(label="null"), "image has <none>"),
-        (_pulled(found="null"), "invalid Docker RepoDigests"),
-        (_pulled(found='["ghcr.io/acme/base@sha256:abc"]'), "did not resolve to an immutable"),
-    ],
-    ids=["missing-label", "digest-inventory", "matching-digest"],
-)
-def test_image_resolution_pull_rejects(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    replies: dict[str, tuple[int, str]],
-    message: str,
-) -> None:
-    install_fake_docker(tmp_path, monkeypatch, replies)
-
-    with pytest.raises(ValueError, match=message):
-        docker_base_contract.resolve_image_pull(_REFERENCE, "contract-value")
-
-
-@pytest.mark.parametrize(
-    ("resolver", "pulled_digest", "pulls", "reads_registry"),
-    [
-        ("shadow", _INDEX_DIGEST, True, True),
-        ("remote", _INDEX_DIGEST, False, True),
-        ("pull", _INDEX_DIGEST, True, False),
-        ("shadow", f"sha256:{'e' * 64}", True, True),
-    ],
-    ids=["shadow", "remote", "pull", "shadow-disagree"],
-)
 def test_cli_resolves_the_image_with_the_requested_resolver(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    resolver: str,
-    pulled_digest: str,
-    pulls: bool,
-    reads_registry: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    assert not hasattr(docker_base_contract, "resolve_image_pull")
+    assert not hasattr(docker_base_contract, "resolve_image")
     repo = _metadata_repo(tmp_path)
     contract = docker_base_contract.contract(repo, "inputs.txt")
-    pulled = _pulled(json.dumps(contract), f'["ghcr.io/acme/base@{pulled_digest}"]')
-    docker = _registry(tmp_path, monkeypatch, labels={_LABEL: contract}, replies=pulled)
-    arguments = ["--repo", str(repo), "--manifest", "inputs.txt"]
-    arguments += ["--resolve-image", _REFERENCE, "--resolver", resolver]
-    monkeypatch.setattr(sys, "argv", ["docker_base_contract.py", *arguments])
+    for resolver_args in (("--resolver", "remote"), ()):
+        docker = _registry(tmp_path, monkeypatch, labels={_LABEL: contract})
+        arguments = ["--repo", str(repo), "--manifest", "inputs.txt"]
+        arguments += ["--resolve-image", _REFERENCE, *resolver_args]
+        monkeypatch.setattr(sys, "argv", ["docker_base_contract.py", *arguments])
 
-    status = docker_base_contract.main()
+        status = docker_base_contract.main()
 
-    captured = capsys.readouterr()
-    if pulled_digest == _INDEX_DIGEST:
+        captured = capsys.readouterr()
         assert (status, captured.out.strip()) == (0, f"ghcr.io/acme/base@{_INDEX_DIGEST}")
-    else:
-        assert status == 2
-        assert "remote and pull resolvers disagree" in captured.err
-    assert any(call[0] == "pull" for call in docker.calls) is pulls
-    assert any("imagetools" in call for call in docker.calls) is reads_registry
+        assert all(call[0] != "pull" for call in docker.calls)
+        assert any("imagetools" in call for call in docker.calls)
+
+    for removed in ("shadow", "pull"):
+        arguments = ["--repo", str(repo), "--manifest", "inputs.txt"]
+        arguments += ["--resolve-image", _REFERENCE, "--resolver", removed]
+        monkeypatch.setattr(sys, "argv", ["docker_base_contract.py", *arguments])
+        with pytest.raises(SystemExit) as caught:
+            docker_base_contract.main()
+        assert caught.value.code == 2
+        assert "invalid choice" in capsys.readouterr().err
 
 
 _PYPROJECT = """\
@@ -514,11 +464,9 @@ def test_contract_tag_resolution_fallback_and_rejection(
     [
         (["--resolver", "remote", "--resolve-image", f"ghcr.io/acme/base@{_INDEX_DIGEST}"], "tag"),
         (["--publish-decision", f"ghcr.io/acme/base@{_INDEX_DIGEST}"], "tag"),
-        (["--resolver", "pull", "--resolve-image", _REFERENCE], "--resolver remote"),
-        (["--resolver", "shadow", "--resolve-image", _REFERENCE], "--resolver remote"),
         ([], "--resolve-image or --publish-decision"),
     ],
-    ids=["resolve-digest", "publish-digest", "resolver-pull", "resolver-shadow", "standalone"],
+    ids=["resolve-digest", "publish-digest", "standalone"],
 )
 def test_try_contract_tag_rejects_invalid_cli_combinations(
     tmp_path: Path,

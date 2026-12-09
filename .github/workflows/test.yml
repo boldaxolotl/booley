@@ -801,7 +801,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy, rustfmt
 
@@ -849,6 +849,34 @@ jobs:
           -A clippy::writeln-empty-string
           -A clippy::wrong-self-convention
 
+  # Bans, licenses and sources of both B-Wave lockfiles (#7055). They depend
+  # only on the repository's files, so they gate ci-required; advisories change
+  # with no repository change and run in security-scans.yml.
+  cargo-deny:
+    name: cargo-deny / ${{ matrix.lockfile }}
+    needs: changes
+    if: fromJSON(needs.changes.outputs.jobs)['cargo-deny']
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        lockfile: [crates/bwave/Cargo.lock, crates/bwave/fuzz/Cargo.lock]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: ./.github/actions/install-cargo-deny
+      - name: Check bans, licenses and sources
+        env:
+          LOCKFILE: ${{ matrix.lockfile }}
+        run: >-
+          cargo-deny --locked --manifest-path "${LOCKFILE%.lock}.toml"
+          --config .github/ci/deny.toml check --show-stats bans licenses sources
+
   bwave-integration:
     needs: changes
     if: fromJSON(needs.changes.outputs.jobs)['bwave-integration']
@@ -872,7 +900,7 @@ jobs:
         timeout-minutes: 3
         run: python -m pip cache purge
 
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -946,8 +974,8 @@ jobs:
       - name: Build wheel and source distribution
         run: |
           pip install -r .github/ci/requirements-build.txt
-          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.DEVELOPMENT_WHEEL)'
-          trap 'rm -f src/booley/_build_commit.py src/booley/data/development-build-context.tar.gz' EXIT
+          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.RUNTIME_IMAGE)'
+          trap 'rm -f src/booley/_build_commit.py' EXIT
           python -m build
           twine check dist/*
 
@@ -1429,7 +1457,7 @@ jobs:
       - name: Prepare isolated validation temp directories
         shell: bash
         run: |
-          for validation in agent-policy t3code t3code-policy t3code-tools claude-headers openroad verible chrome isolation fifo native-fst verilator coverage-release simulator cocotb; do
+          for validation in agent-policy t3code t3code-policy t3code-tools t3code-specialists claude-headers openroad verible chrome isolation fifo native-fst verilator coverage-release simulator cocotb; do
             install -d -m 0777 "${RUNNER_TEMP}/bwave-smoke/${validation}"
           done
 
@@ -1493,6 +1521,7 @@ jobs:
               .github/scripts/run_with_container_cleanup.sh
               booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-agent-tools
               docker run --rm --init --network none --user agent
+              --cap-drop ALL --security-opt no-new-privileges:true
               --name booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-agent-tools
               --tmpfs /home/agent:uid=1000,gid=1000,mode=700
               --mount type=bind,src="${{ github.workspace }}",dst=/work,readonly
@@ -1517,6 +1546,21 @@ jobs:
               -e TMPDIR=/validation-tmp
               booley-test python /work/.github/scripts/verify_t3code_claude_headers.py
               --evidence /validation-tmp/claude-headers.json
+
+          - name: Run T3 Code specialist capability probe
+            env:
+              VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/t3code-specialists
+            run: >-
+              .github/scripts/run_with_container_cleanup.sh
+              booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-t3spec
+              docker run --rm --init --network none --user agent
+              --name booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-t3spec
+              --tmpfs /home/agent:uid=1000,gid=1000,mode=700
+              --mount type=bind,src="${{ github.workspace }}",dst=/work,readonly
+              --mount type=bind,src="${VALIDATION_TMP}",dst=/validation-tmp
+              -e TMPDIR=/validation-tmp
+              booley-test python /work/.github/scripts/verify_t3code_specialists.py
+              --evidence /validation-tmp/t3code-specialists.json
 
           - name: Run Verible production-image end-to-end test
             env:
@@ -1656,6 +1700,7 @@ jobs:
               --mount type=bind,src="${VALIDATION_TMP}",dst=/validation-tmp
               booley-test bash -c "cp -a /work/tests/fixtures/cocotb_counter /validation-tmp/project &&
               cd /validation-tmp/project &&
+              git init -q &&
               test \"\$(cocotb-config --version)\" = \"\$(sed -n 's/^cocotb==//p' /work/src/booley/data/docker/base-python-requirements.txt)\" &&
               python3 -m booley.flows.sim --project /validation-tmp/project --target sim_icarus &&
               python3 -m booley.flows.sim --project /validation-tmp/project --target sim_verilator"
@@ -1745,6 +1790,7 @@ jobs:
           path: |
             ${{ runner.temp }}/bwave-smoke/t3code/t3code.json
             ${{ runner.temp }}/bwave-smoke/t3code-tools/t3code-tools.json
+            ${{ runner.temp }}/bwave-smoke/t3code-specialists/t3code-specialists.json
             ${{ runner.temp }}/bwave-smoke/claude-headers/claude-headers.json
             ${{ runner.temp }}/bwave-smoke/t3code-policy/junit.xml
           if-no-files-found: warn
@@ -2192,6 +2238,7 @@ jobs:
       - coverage-shards
       - coverage
       - rust-test
+      - cargo-deny
       - bwave-integration
       - build-dist
       - package-artifacts

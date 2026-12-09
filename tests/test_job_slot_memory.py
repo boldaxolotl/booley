@@ -5,16 +5,13 @@ A memory claim holds while the reservations of all holders fit its budget.
 
 from __future__ import annotations
 
-import contextlib
-import json
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
-from booley.core.sharing_retry import read_file_bytes, write_file_text
 from booley.core.timefmt import rfc3339_from_epoch
-from booley.runtime import job_slots
+from booley.runtime import admission_db, job_slots
 from booley.runtime.job_slots import (
     HOLDING,
     LOST,
@@ -24,16 +21,7 @@ from booley.runtime.job_slots import (
     SlotStore,
     TokenState,
 )
-from tests.job_slot_steps import held_gate
-from tests.sharing_error_support import hold_opens
-from tests.test_job_slots import (
-    PROMOTION_GATE,
-    FakeWorld,
-    interleave,
-    is_lease_gate,
-    make_store,
-    spawn,
-)
+from tests.test_job_slots import FakeWorld, make_store, spawn
 
 BUDGET_MB = 1000.0
 
@@ -154,7 +142,7 @@ def test_dead_holder_is_reaped_and_its_reservation_freed(root, world):
     assert store.refresh(waiter).state == QUEUED
     del world.alive[101]
     assert store.refresh(waiter).state == HOLDING
-    assert not holder.path.exists()
+    assert store.token_absent(holder) is True
 
 
 def test_queued_claim_is_reported_and_withdrawn_by_pid(root, world):
@@ -174,37 +162,6 @@ def test_a_long_memory_queue_refuses_no_claim(root, world):
     waiters = [join(store, world, 102 + n, claim(400)) for n in range(12)]
     assert [store.refresh(waiter).state for waiter in waiters] == [QUEUED] * 12
     assert [store.refresh(waiter).position for waiter in waiters] == list(range(12))
-
-
-def test_promotion_rereads_holders_inside_the_gate(root, world, monkeypatch):
-    store = make_store(root, world)
-    rival = make_store(root, world)
-    head = join(store, world, 101, claim(600), role=ROLE_BACKGROUND)
-    winners = []
-
-    def rival_promotes():
-        # Another process takes the budget between B's check and B's gate.
-        rival_token = join(rival, world, 102, claim(600))
-        winners.append(rival.refresh(rival_token))
-
-    interleave(
-        monkeypatch, "hardlink_to", lambda path: path.name == PROMOTION_GATE, rival_promotes
-    )
-    assert store.refresh(head).state == QUEUED
-    assert winners == [TokenState(HOLDING)]
-    assert sorted(path.name[0] for path in (root / "memory").glob("*.json")) == ["h", "w"]
-
-
-def test_unreadable_holder_blocks_promotion(root, world, monkeypatch):
-    store = make_store(root, world)
-    holder = join(store, world, 101, claim(100))
-    assert store.refresh(holder).state == HOLDING
-    waiter = join(store, world, 102, claim(100))
-    held = {holder.path: 10**6}
-    hold_opens(monkeypatch, held)
-    assert store.refresh(waiter).state == QUEUED  # unknown reservation: fail closed
-    held[holder.path] = 0
-    assert store.refresh(waiter).state == HOLDING
 
 
 @pytest.mark.parametrize(
@@ -251,78 +208,6 @@ def test_zero_budget_admits_only_run_alone_claims(root, world):
     assert store.refresh(alone).state == HOLDING
 
 
-LABEL = label("r", "sim", "a")
-GONE = object()  # the key is removed instead of set
-
-# id: (claim, job label, path of the key to edit, its new value, what the field then reads as).
-# A foreign or old writer's entry reads as no claim, no label or no reason, never an error.
-MALFORMED_FIELDS = {
-    "bad-budget": (
-        claim(100),
-        None,
-        ("memory",),
-        {"budget_mb": "lots", "reservation_mb": 1, "run_alone": False},
-        None,
-    ),
-    "missing-budget": (claim(100), None, ("memory",), {"reservation_mb": 1}, None),
-    "unconvertible-budget": (
-        claim(100),
-        None,
-        ("memory",),
-        {"budget_mb": 10**400, "reservation_mb": 1, "run_alone": False},
-        None,
-    ),
-    "bad-wall": (
-        claim(100),
-        None,
-        ("memory",),
-        {"budget_mb": 10, "reservation_mb": 1, "run_alone": False, "wall_s": "slow"},
-        None,
-    ),
-    "not-a-table": (claim(100), None, ("memory",), "junk", None),
-    **{
-        f"seats-{value!r}": (seated(100, 2), None, ("memory", "seats"), value, None)
-        for value in ({"vivado": 0}, {"vivado": True}, {"vivado": "two"}, ["vivado"])
-    },
-    "written-before-seats": (seated(100, 2), None, ("memory", "seats"), GONE, claim(100)),
-    **{
-        f"queue-reason-{value!r}": (claim(100), None, ("queue_reason",), value, None)
-        for value in (7, ["x"], {"a": 1}, True)
-    },
-    **{
-        f"label-{name}": (claim(100), LABEL, ("job",), value, None)
-        for name, value in {
-            "not-a-table": "run-1",
-            "bad-run-id": {"run_id": 1, "flow": "sim", "target": "a"},
-            "missing-fields": {"run_id": "r"},
-            "bad-work-item": {"run_id": "r", "flow": "sim", "target": "a", "work_item": "yes"},
-        }.items()
-    },
-}
-
-
-@pytest.mark.parametrize("row", sorted(MALFORMED_FIELDS))
-def test_a_malformed_entry_field_reads_as_absent(root, world, row):
-    memory, job, path, value, expected = MALFORMED_FIELDS[row]
-    store = make_store(root, world)
-    holder = join(store, world, 101, memory, job=job)
-    assert store.refresh(holder).state == HOLDING
-    payload = json.loads(holder.path.read_text(encoding="utf-8"))
-    table = payload
-    for key in path[:-1]:
-        table = table[key]
-    if value is GONE:
-        del table[path[-1]]
-    else:
-        table[path[-1]] = value
-    holder.path.write_text(json.dumps(payload), encoding="utf-8")
-
-    assert getattr(stored(store, holder), path[0]) == expected
-    if path[0] == "memory" and expected is None:
-        waiter = join(store, world, 102, claim(100))
-        assert store.refresh(waiter).state == QUEUED  # a holder with no readable claim blocks
-
-
 def test_only_the_first_waiter_promotes(root, world):
     store = make_store(root, world)
     holder = join(store, world, 101, claim(500))
@@ -333,39 +218,6 @@ def test_only_the_first_waiter_promotes(root, world):
     assert store.refresh(second).state == QUEUED
     assert store.refresh(first).state == HOLDING
     assert store.refresh(second).state == HOLDING
-
-
-def test_unreadable_waiter_blocks_the_claim_behind_it(root, world, monkeypatch):
-    store = make_store(root, world)
-    holder = join(store, world, 101, claim(100))
-    assert store.refresh(holder).state == HOLDING
-    unreadable = join(store, world, 102, claim(100))
-    behind = join(store, world, 103, claim(100))
-    hold_opens(monkeypatch, {unreadable.path: 10**6})
-    assert store.refresh(behind) == TokenState(
-        QUEUED, position=1
-    )  # blocked: its waiter is unknown
-
-
-def test_vanished_holder_does_not_hold_back_a_claim_that_fits(root, world, monkeypatch):
-    store = make_store(root, world)
-    holder = join(store, world, 101, claim(1000))
-    assert store.refresh(holder).state == HOLDING
-    # private: the holder must vanish between the ranking's listing and its read; reap reads the
-    # same entry first, so no file-level hook isolates that window.
-    real_read = store._read_memory_entry
-    released = False
-
-    def read_after_release(path):
-        # The holder releases between the listing and the read of its entry.
-        nonlocal released
-        if path == holder.path and not released:
-            released = True
-            store.release(holder)
-        return real_read(path)
-
-    monkeypatch.setattr(store, "_read_memory_entry", read_after_release)
-    assert store.refresh(join(store, world, 102, claim(100))).state == HOLDING
 
 
 # --- Seat Caps for licensed EDA tools (#3244, ADR 0087) ------------------------------
@@ -418,9 +270,14 @@ def test_seat_blocked_front_starts_when_the_seat_holder_finishes_so_a_short_clai
 
 
 def _on_disk_reservation(token) -> float | None:
-    """The reservation the token's entry file carries right now."""
-    payload = json.loads(read_file_bytes(token.path))
-    return payload["memory"]["reservation_mb"]
+    """The reservation the token's SQLite row carries right now."""
+    db_path = admission_db.slots_db_path(token.path.parent.parent)
+    with admission_db.open_read(db_path) as conn:
+        row = conn.execute(
+            "SELECT reservation_mb FROM claims WHERE lease_id = ?", (token.lease_id,)
+        ).fetchone()
+    assert row is not None
+    return row[0]
 
 
 def test_shrunk_holder_admits_a_waiter_that_fits_only_after_the_shrink(root, world):
@@ -442,18 +299,14 @@ def test_shrink_never_grows_a_reservation(root, world):
     store = make_store(root, world)
     holder = join(store, world, 101, claim(500))
     assert store.refresh(holder).state == HOLDING
-    before = holder.path.read_bytes()
     for value in (500, 700, -1):
         assert not store.shrink_reservation(holder, value)
-    assert holder.path.read_bytes() == before
+    assert _on_disk_reservation(holder) == 500
     assert holder.memory == claim(500)
     # A lease recovery has taken the entry: the holder may no longer rewrite it.
-    on_disk = json.loads(before)
-    on_disk["lease_state"] = job_slots.LEASE_CANCELLING
-    holder.path.write_text(json.dumps(on_disk) + "\n", encoding="utf-8")
-    taken_bytes = holder.path.read_bytes()
+    assert store.begin_token_recovery(holder) is True
     assert not store.shrink_reservation(holder, 100)
-    assert holder.path.read_bytes() == taken_bytes
+    assert _on_disk_reservation(holder) == 500
 
 
 def test_shrink_refuses_a_run_alone_or_vanished_entry(root, world):
@@ -480,9 +333,10 @@ def test_holder_drops_to_zero_from_a_reservation_or_run_alone(root, world):
     assert store.refresh(alone).state == HOLDING
     assert not store.shrink_reservation(alone, 100)
     assert store.shrink_reservation(alone, 0)
-    on_disk = json.loads(alone.path.read_text(encoding="utf-8"))["memory"]
-    assert (on_disk["reservation_mb"], on_disk["run_alone"], on_disk["wall_s"]) == (0, False, 30.0)
-    assert on_disk["budget_mb"] == BUDGET_MB
+    reloaded = stored(store, alone).memory
+    assert reloaded is not None
+    assert (reloaded.reservation_mb, reloaded.run_alone, reloaded.wall_s) == (0, False, 30.0)
+    assert reloaded.budget_mb == BUDGET_MB
 
 
 def test_zero_holder_blocks_no_claim(root, world):
@@ -496,7 +350,7 @@ def test_zero_holder_blocks_no_claim(root, world):
     store.release(full)
     alone = join(store, world, 103, claim(run_alone=True))
     assert store.refresh(alone).state == HOLDING
-    assert holder.path.exists()  # the zero holder keeps its lease
+    assert store.token_absent(holder) is False  # the zero holder keeps its lease
     with pytest.raises(ValueError, match="must reserve memory or run alone"):
         store.submit(job_slots.CLASS_MEMORY, pid=1, memory=claim(0))
 
@@ -533,10 +387,11 @@ def test_shrink_keeps_the_claims_seats_and_wall_clock_estimate(root, world):
     assert store.refresh(holder).state == HOLDING
     waiter = join(store, world, 102, seated(100, 1))
     assert store.shrink_reservation(holder, 300)
-    on_disk = json.loads(holder.path.read_text(encoding="utf-8"))["memory"]
-    assert on_disk["reservation_mb"] == 300
-    assert on_disk["seats"] == {"vivado": 1}
-    assert on_disk["wall_s"] == 60.0
+    reloaded = stored(store, holder).memory
+    assert reloaded is not None
+    assert reloaded.reservation_mb == 300
+    assert reloaded.seats == (("vivado", 1),)
+    assert reloaded.wall_s == 60.0
     # Memory now fits the waiter, but the shrunk holder still owns the only seat.
     assert store.refresh(waiter) == TokenState(QUEUED, position=0)
     store.release(holder)
@@ -554,10 +409,13 @@ def hold(store: SlotStore, world: FakeWorld, pid: int, memory) -> job_slots.Slot
 
 
 def start_age(token: job_slots.SlotToken, world: FakeWorld, seconds: float) -> None:
-    """Rewrite a holder's promotion stamp to *seconds* before now (the clock stays put)."""
-    payload = json.loads(read_file_bytes(token.path))
-    payload["promoted_at"] = rfc3339_from_epoch(world.clock - seconds)
-    write_file_text(token.path, json.dumps(payload))
+    """Rewrite a holder's promotion stamp in SQLite to *seconds* before now."""
+    db_path = admission_db.slots_db_path(token.path.parent.parent)
+    with admission_db.open_write(db_path) as conn:
+        conn.execute(
+            "UPDATE claims SET promoted_at = ? WHERE lease_id = ?",
+            (rfc3339_from_epoch(world.clock - seconds), token.lease_id),
+        )
 
 
 def test_jumpers_start_in_queue_order(root, world):
@@ -669,19 +527,6 @@ def test_jump_past_a_holder_overdue_by_its_estimate_waits(root, world):
     assert store.refresh(join(store, world, 202, claim(100, wall_s=180.0))).state == QUEUED
 
 
-def test_unreadable_waiter_behind_the_front_ends_jumping(root, world, monkeypatch):
-    store = make_store(root, world)
-    hold(store, world, 101, claim(800, wall_s=600.0))
-    join(store, world, 102, claim(400))
-    unreadable = join(store, world, 103, claim(50, wall_s=60.0))
-    behind = join(store, world, 104, claim(100, wall_s=60.0))
-    held = {unreadable.path: 10**6}
-    hold_opens(monkeypatch, held)
-    assert store.refresh(behind).state == QUEUED
-    held[unreadable.path] = 0
-    assert store.refresh(behind).state == QUEUED  # the claim ahead of it still has to start
-
-
 def test_wall_clock_survives_the_entry_file(root, world):
     store = make_store(root, world)
     token = hold(store, world, 101, claim(100, wall_s=42.5))
@@ -717,8 +562,8 @@ def test_requeued_claim_reports_its_queue_reason(root, world):
     expected = TokenState(QUEUED, position=0, reason=REQUEUE_REASON)
     assert store.state_for_pid(102) == expected
     assert make_store(root, world).state_for_pid(102) == expected
-    # The reason lives in the entry file itself.
-    assert json.loads(waiter.path.read_text(encoding="utf-8"))["queue_reason"] == REQUEUE_REASON
+    # The reason lives in the SQLite row itself.
+    assert stored(store, waiter).queue_reason == REQUEUE_REASON
 
     # Promoted: the holder entry keeps carrying the reason.
     store.release(holder)
@@ -728,9 +573,9 @@ def test_requeued_claim_reports_its_queue_reason(root, world):
     assert make_store(root, world).state_for_pid(102) == held
     store.release(waiter)
 
-    # A first claim writes no key and reads no reason.
+    # A first claim stores NULL and reads no reason.
     plain = join(store, world, 103, claim(100))
-    assert "queue_reason" not in json.loads(plain.path.read_text(encoding="utf-8"))
+    assert stored(store, plain).queue_reason is None
     state = store.state_for_pid(103)
     assert state is not None and state.reason is None
 
@@ -751,20 +596,6 @@ def test_reason_of_a_later_holder_entry_of_one_pid_is_reported(root, world):
     assert store.refresh(first).state == HOLDING
     assert store.refresh(second).state == HOLDING
     assert store.state_for_pid(101) == TokenState(HOLDING, reason=REQUEUE_REASON)
-
-
-@pytest.mark.parametrize("foreign", [7, ["x"], {"a": 1}, True])
-def test_non_string_queue_reason_reads_as_none(root, world, foreign):
-    store = make_store(root, world)
-    holder = join(store, world, 101, claim(800))
-    waiter = join(store, world, 102, claim(400))
-    # Rewrite the waiter's entry with a foreign-typed reason, as another writer might.
-    payload = json.loads(waiter.path.read_text(encoding="utf-8"))
-    payload["queue_reason"] = foreign
-    waiter.path.write_text(json.dumps(payload), encoding="utf-8")
-    state = store.state_for_pid(102)
-    assert state is not None and state.state == QUEUED and state.reason is None
-    assert store.refresh(holder).state == HOLDING
 
 
 # --- queue reports: what a queued claim waits for (#3245) ----------------------------
@@ -1068,18 +899,6 @@ def test_the_coordinator_does_not_reduce_how_many_specialists_fit(root, world):
     )
 
 
-def test_entry_creation_exhaustion_names_the_memory_reservation(root, world, monkeypatch):
-    spawn(world, 100)
-    store = make_store(root, world)
-
-    def always_taken(_path, _target):
-        raise FileExistsError
-
-    monkeypatch.setattr(Path, "hardlink_to", always_taken)
-    with pytest.raises(RuntimeError, match="unique Memory Reservation entry"):
-        store.submit(job_slots.CLASS_MEMORY, memory=claim(1.0), pid=100)
-
-
 def take_over(store: SlotStore, holder: job_slots.SlotToken, memory) -> job_slots.SlotToken:
     """Submit *memory* from the holder's own process, taking over the holder's place (#4482)."""
     return store.submit(job_slots.CLASS_MEMORY, pid=holder.pid, memory=memory, succeeds=holder)
@@ -1116,52 +935,6 @@ def test_a_claim_takes_over_only_a_holder_that_still_reserves(root, world):
     assert [token.pid for token in store.observe(job_slots.CLASS_MEMORY)[1]] == []
 
 
-def test_no_waiter_ranks_while_a_claim_takes_over_a_holder(root, world, monkeypatch):
-    store = make_store(root, world)
-    rival = make_store(root, world)
-    flow = hold(store, world, 101, claim(None, run_alone=True))
-    later = join(rival, world, 102, claim(100))
-    # The takeover shrinks the holder under the lease gate: a ranking may not start then.
-    seen: list[tuple[bool, str]] = []
-    interleave(
-        monkeypatch,
-        "hardlink_to",
-        is_lease_gate,
-        lambda: seen.append(
-            ((flow.path.parent / PROMOTION_GATE).exists(), rival.refresh(later).state)
-        ),
-    )
-    successor = take_over(store, flow, claim(None, run_alone=True))
-    assert seen == [(True, QUEUED)]
-    assert rival.refresh(later).state == QUEUED
-    assert store.refresh(successor).state == HOLDING
-
-
-def test_a_busy_promotion_gate_leaves_a_takeover_unsubmitted(root, world):
-    store = make_store(root, world)
-    rival = make_store(root, world)
-    flow = hold(store, world, 101, claim(None, run_alone=True))
-    join(rival, world, 102, claim(100))
-    with held_gate(flow.path.parent / PROMOTION_GATE, 102, world.capture_identity(102)):
-        with pytest.raises(job_slots.TakeoverBusyError):
-            take_over(store, flow, claim(None, run_alone=True))
-        with pytest.raises(job_slots.ClaimAbortedError):
-            store.acquire(
-                job_slots.CLASS_MEMORY,
-                pid=101,
-                memory=claim(None, run_alone=True),
-                succeeds=flow,
-                should_abort=lambda: True,
-            )
-    assert stored(store, flow).memory.run_alone
-    assert [token.pid for token in store.observe(job_slots.CLASS_MEMORY)[1]] == [102]
-    # Once the gate is free the takeover goes through at the holder's place.
-    successor = store.acquire(
-        job_slots.CLASS_MEMORY, pid=101, memory=claim(None, run_alone=True), succeeds=flow
-    )
-    assert successor.seq == flow.seq
-
-
 def test_a_waiting_claim_replanned_in_place_keeps_its_queue_place(root, world):
     plans = [claim(None, run_alone=True)]
     other = make_store(root, world)
@@ -1177,7 +950,7 @@ def test_a_waiting_claim_replanned_in_place_keeps_its_queue_place(root, world):
             later.append(other.submit(job_slots.CLASS_MEMORY, pid=103, memory=claim(300)))
             plans.append(claim(500))
             return
-        assert submitted[0].path.exists()  # the same entry, resized in place
+        assert not other.token_absent(submitted[0])  # the same entry, resized in place
         waiting = other.memory_wait(102)
         assert waiting is not None
         assert waiting.describe().startswith("needs 500 MiB; 400 MiB free")
@@ -1197,35 +970,63 @@ def test_a_waiting_claim_replanned_in_place_keeps_its_queue_place(root, world):
     assert _on_disk_reservation(token) == 500
 
 
-def test_a_busy_lease_gate_postpones_the_resize_and_the_promotion(root, world):
-    plans = [claim(None, run_alone=True)]
-    other = make_store(root, world)
-    holder = join(other, world, 101, claim(600))
-    assert other.refresh(holder).state == HOLDING
-    spawn(world, 102)
-    gate_held: list[contextlib.ExitStack] = []
+def test_exclusive_fit_check_constraint_and_shrink_to_zero_scenarios(
+    root: Path, world: FakeWorld
+) -> None:
+    """AC2: SQLite CHECK constraint, two exclusive waiters, 0 MiB coordinator, and multi-build takeover."""
+    store = make_store(root, world)
+    db_path = root / admission_db.DB_FILENAME
 
-    def on_sleep(_seconds: float) -> None:
-        if not gate_held:
-            gate = store_token[0].path.parent / f".{store_token[0].lease_id}.lease.lock"
-            gate_held.append(contextlib.ExitStack())
-            gate_held[0].enter_context(held_gate(gate, 101, world.capture_identity(101)))
-            plans.append(claim(500))
-            other.release(holder)
-            return
-        # The run-alone claim would start now (nothing holds); it must not.
-        assert not store_token[0].is_holder
-        assert _on_disk_reservation(store_token[0]) is None
-        gate_held[0].close()
+    # Scenario 1 & 2: 0 MiB coordinator holds alongside exclusive holder; second exclusive waiter waits.
+    coord = join(store, world, 100, companion(0))
+    assert store.refresh(coord).state == HOLDING
+    assert db_path.is_file()
 
-    store_token: list[job_slots.SlotToken] = []
-    store = make_store(root, world, sleep=on_sleep)
-    token = store.acquire(
-        job_slots.CLASS_MEMORY,
-        pid=102,
-        memory=claim(None, run_alone=True),
-        replan=lambda _held: plans[-1],
-        on_submitted=store_token.append,
-    )
-    assert token.memory == claim(500)
-    assert _on_disk_reservation(token) == 500
+    alone1 = join(store, world, 101, claim(run_alone=True))
+    alone2 = join(store, world, 102, claim(run_alone=True))
+    assert store.refresh(alone1).state == HOLDING
+    assert store.refresh(alone2).state == QUEUED
+
+    with admission_db.open_read(db_path) as conn:
+        row = conn.execute(
+            "SELECT run_alone, reservation_mb, companion FROM claims WHERE lease_id = ?",
+            (alone1.lease_id,),
+        ).fetchone()
+    assert row == (1, None, 0)
+
+    # SQLite CHECK constraint rejects run_alone=1 with non-NULL reservation_mb.
+    with pytest.raises(ValueError), admission_db.open_write(db_path) as conn:
+        conn.execute(
+            "UPDATE claims SET reservation_mb = 100.0 WHERE lease_id = ?", (alone1.lease_id,)
+        )
+
+    # Shrinking exclusive holder to 0 atomically clears run_alone and admits the second exclusive waiter.
+    assert store.shrink_reservation(alone1, 0) is True
+    with admission_db.open_read(db_path) as conn:
+        row = conn.execute(
+            "SELECT run_alone, reservation_mb FROM claims WHERE lease_id = ?", (alone1.lease_id,)
+        ).fetchone()
+    assert row == (0, 0.0)
+    assert store.refresh(alone2).state == HOLDING
+
+    store.release(alone1)
+    store.release(alone2)
+    store.release(coord)
+
+    # Scenario 3: multi-build Simulation Record with another waiter between parent and child.
+    parent = join(store, world, 201, claim(run_alone=True))
+    assert store.refresh(parent).state == HOLDING
+    bystander = join(store, world, 202, claim(400))
+    assert store.refresh(bystander).state == QUEUED
+
+    child = store.submit(job_slots.CLASS_MEMORY, pid=201, memory=claim(500), succeeds=parent)
+    with admission_db.open_read(db_path) as conn:
+        parent_row = conn.execute(
+            "SELECT run_alone, reservation_mb FROM claims WHERE lease_id = ?", (parent.lease_id,)
+        ).fetchone()
+    assert parent_row == (0, 0.0)
+    # Child took parent's place ahead of bystander, so child promotes first.
+    assert store.refresh(bystander).state == QUEUED
+    assert store.refresh(child).state == HOLDING
+    store.release(child)
+    assert store.refresh(bystander).state == HOLDING

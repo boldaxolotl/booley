@@ -12,15 +12,15 @@ from tests.docker_cli_guard import (
     route_docker_helper_through_subprocess_run,
 )
 from tests.sandbox_venue_fake import place
-from tests.session_issuance_support import install_trusted_validator
+from tests.session_issuance_support import rewrite_stamp, store_issued_spec
 
 from booley.audit.diagnostic_results import Severity
 from booley.config.eda import EdaConfig
-from booley.core.booley_dir import reset_cache
 from booley.eda.provisioning import authority
-from booley.runtime import devcontainer as dc
-from booley.runtime import inspection, session_issuance
+from booley.runtime.images import image_identity
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.sandbox_spec import SandboxSpec
+from booley.runtime.session import inspection, session_issuance
 
 
 @pytest.fixture(autouse=True)
@@ -37,11 +37,9 @@ def _configured_project(tmp_path, monkeypatch, *, active: bool):
     (data / "booley.toml").write_text(
         f"[flows.fpga]\nenabled = {str(active).lower()}\n[eda.vivado]\nprovisioning = 'image'\n"
     )
-    reset_cache()
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    executable = install_trusted_validator(tmp_path, monkeypatch)
-    monkeypatch.setenv("PATH", str(executable.parent))
+    monkeypatch.setenv("PATH", str(tmp_path / "no-host-commands"))
     place(monkeypatch, RuntimeLocation.HOST)
     return project
 
@@ -55,12 +53,8 @@ def _fake_runtime_transport(monkeypatch):
         "inspection_error": None,
         "listing_error": False,
     }
-    host_identity = inspection.image_identity.BooleyBuildIdentity(
-        "1.0", "abc123", None, "wheel-source"
-    )
-    monkeypatch.setattr(
-        inspection.image_identity, "current_host_build_identity", lambda: host_identity
-    )
+    host_identity = image_identity.BooleyBuildIdentity("1.0", "abc123", None, "wheel-source")
+    monkeypatch.setattr(image_identity, "current_host_build_identity", lambda: host_identity)
 
     def run(argv, **kwargs):
         calls.append((list(argv), kwargs))
@@ -143,12 +137,16 @@ def test_inspection_preserves_stamp_and_conditional_authority_effects(issued_env
     assert identity_call[0][3] == request.image
 
 
+def test_host_issuance_check_reads_the_stored_spec(issued_environment):
+    request, _, _calls = issued_environment
+    report = inspection.inspect_runtime(request).issuance
+    assert any("valid host issuance" in f.message for f in report.findings)
+    assert all(f.severity is Severity.PASS for f in report.findings)
+
+
 def test_owner_detects_issuance_drift_without_doctor_wiring_changes(issued_environment):
     request, _, calls = issued_environment
-    path = dc.devcontainer_path(request.project_root)
-    spec = json.loads(path.read_text())
-    spec["runArgs"].append("--privileged")
-    path.write_text(json.dumps(spec))
+    rewrite_stamp(request.project_root, lambda doc: doc["sandbox_spec"].update(cap_drop=[]))
     report = inspection.inspect_runtime(request).issuance
     assert any(
         f.severity is Severity.FAIL and "host issuance is invalid" in f.message
@@ -195,20 +193,19 @@ def test_malformed_spec_returns_independent_configuration_and_issuance_failures(
     tmp_path, monkeypatch, raw
 ):
     place(monkeypatch, RuntimeLocation.HOST)
-    path = dc.devcontainer_path(tmp_path)
-    path.parent.mkdir()
-    path.write_text(raw)
+    store_issued_spec(tmp_path, SandboxSpec(image="image"))
+    session_issuance.stamp_path(tmp_path).write_text(raw, encoding="utf-8")
     result = inspection.inspect_runtime(
         inspection.RuntimeInspectionRequest(tmp_path, "image", None)
     )
-    assert any(f.severity is Severity.FAIL for f in result.configuration.findings)
+    assert any("no issued Sandbox spec" in f.message for f in result.configuration.findings)
     assert any(f.severity is Severity.FAIL for f in result.issuance.findings)
 
 
 def test_doctor_issuance_owner_reports_alias_probe_failure_without_mutation(
     issued_environment, monkeypatch
 ):
-    from booley.runtime import project_image
+    from booley.runtime.images import project_image
 
     request, _observations, _calls = issued_environment
     project = request.project_root

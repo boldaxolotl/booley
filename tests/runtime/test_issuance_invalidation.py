@@ -14,12 +14,7 @@ from unittest.mock import Mock
 import pytest
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.lifecycle_lock_support import observe_lifecycle_contention
-from tests.session_issuance_support import (
-    SANDBOX_IMAGE_ID,
-    install_trusted_validator,
-    issue_project,
-    sandbox_image,
-)
+from tests.session_issuance_support import SANDBOX_IMAGE_ID, issue_project, sandbox_image
 from tests.time_budget import hang_guard_s
 
 from booley.audit.diagnostic_results import Findings, Severity
@@ -28,7 +23,7 @@ from booley.core.user_paths import config_dir
 from booley.eda.provisioning import authority
 from booley.eda.provisioning.licensing import flexnet_docker
 from booley.harness import eda_grants, host_diagnostics
-from booley.runtime import (
+from booley.runtime.session import (
     issuance_invalidation,
     session_issuance,
     session_refresh,
@@ -245,15 +240,14 @@ def test_leftover_refresh_journal_blocks_no_command(
         {"run --rm --entrypoint=python3": (0, "directory")},
         images={SANDBOX_IMAGE_ID: sandbox_image(SANDBOX_IMAGE_ID)},
     )
-    validator = install_trusted_validator(tmp_path, monkeypatch)
-    monkeypatch.setenv("PATH", os.pathsep.join((str(validator.parent), str(docker.path.parent))))
+    monkeypatch.setenv("PATH", str(docker.path.parent))
     leftover = _leftover_refresh_journal(hashlib.sha256(str(project).encode()).hexdigest())
     report = Findings()
     # Private: Doctor's public inspect_host also probes the host installation and the network
     # clock, which only patches of Booley names could replace.
     host_diagnostics._inspect_session_stores(project, report)
     assert not [f for f in report.report().findings if f.severity is Severity.FAIL]
-    _, _, issuance = issue_project(project, sandbox_image_id=SANDBOX_IMAGE_ID)
+    _, issuance = issue_project(project, sandbox_image_id=SANDBOX_IMAGE_ID)
 
     assert session_runtime.status(project) == "absent"
     assert session_runtime.validate(project) == issuance.spec_sha256

@@ -25,7 +25,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
-from unittest import mock
 
 import pytest
 
@@ -35,12 +34,20 @@ from booley.dev_support import agent_readiness
 from booley.eda.provisioning.licensing.flexnet_docker import resources_for_session
 from booley.flows import runtime_reality
 from booley.flows.fpga import vivado_startup
-from booley.harness import bootstrap, doctor, sandbox, sandbox_stop_warning
-from booley.harness import image_lifecycle as harness_lifecycle
+from booley.harness import (
+    bootstrap,
+    doctor,
+    doctor_deep,
+    host_doctor,
+    sandbox,
+    sandbox_stop_warning,
+)
 from booley.harness.setup import readiness
 from booley.mcp import server_inspection
-from booley.runtime import host_docker, license_relay
-from booley.runtime.session_admission import Sandbox
+from booley.runtime import host_docker
+from booley.runtime.images import ImageBuildReporter, build_execution
+from booley.runtime.session import license_relay
+from booley.runtime.session.session_admission import Sandbox
 from tests.pipe_holding_tree import (
     heartbeat_tree,
     parent_argv,
@@ -128,8 +135,7 @@ def _sandbox_probe_returncode() -> int:
 
 def _build_cache_messages() -> list[str]:
     messages: list[str] = []
-    with mock.patch.object(harness_lifecycle, "info", messages.append):
-        harness_lifecycle._report_build_cache()
+    build_execution._report_build_cache(reporter=ImageBuildReporter(info=messages.append))
     return messages
 
 
@@ -187,11 +193,8 @@ def _container_uid_events(root: Path) -> list[tuple[str, str]]:
 
 
 def _runtime_marker_events() -> list[tuple[str, str]]:
-    events = _Events()
-    doctor._check_image_bakes_runtime_marker(
-        "docker", "img", events.pass_, events.warn, events.skip
-    )
-    return events.log
+    report = host_doctor.inspect_image_runtime_marker("docker", "img")
+    return [(finding.severity.value, finding.message) for finding in report.findings]
 
 
 def _container_check_events() -> list[tuple[str, str]]:
@@ -308,7 +311,7 @@ def _sites() -> list[_Site]:
         ),
         _Site(
             "docker_image build cache",
-            harness_lifecycle,
+            build_execution,
             ["docker", "system", "df"],
             15,
             lambda _root: _build_cache_messages(),
@@ -318,26 +321,26 @@ def _sites() -> list[_Site]:
         ),
         _Site(
             "doctor sandbox identity",
-            doctor,
+            doctor_deep,
             ["docker", "exec"],
             15,
-            lambda root: doctor._observe_sandbox_identity(root, "cid"),
+            lambda root: doctor_deep.observe_sandbox_identity(root, "cid"),
             f"{_IMAGE_ID}\n1.2.3\n",
             {"ok": f"returned:('{_IMAGE_ID}', '1.2.3')"} | _same("returned:(None, None)"),
             kwargs={"stdin": subprocess.DEVNULL},
         ),
         _Site(
             "doctor image env value",
-            doctor,
+            host_doctor,
             ["docker", "image", "inspect", "img"],
             10,
-            lambda _root: doctor._image_env_value("docker", "img", "KEY"),
+            lambda _root: host_doctor.image_env_value("docker", "img", "KEY"),
             '["KEY=value"]',
             {"ok": "returned:'value'"} | _same("returned:None"),
         ),
         _Site(
             "doctor runtime marker",
-            doctor,
+            host_doctor,
             ["docker", "image", "inspect", "img"],
             10,
             lambda _root: _runtime_marker_events(),
@@ -360,10 +363,10 @@ def _sites() -> list[_Site]:
         ),
         _Site(
             "doctor image created epoch",
-            doctor,
+            host_doctor,
             ["docker", "image", "inspect", "img"],
             10,
-            lambda _root: doctor._image_created_epoch("docker", "img"),
+            lambda _root: host_doctor.image_created_epoch("docker", "img"),
             '"2024-01-01T00:00:00Z"',
             {"ok": "returned:1704067200.0"} | _same("returned:None"),
         ),

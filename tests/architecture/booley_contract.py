@@ -7,8 +7,8 @@ import that no rule covers is unclassified: neither endorsed nor forbidden, and 
 never earns it a permission. When this file and any prose disagree, this file is right.
 
 The analyzer (`import_graph.py`) counts every import in `src/booley`, including deferred imports
-inside functions and `if TYPE_CHECKING:` blocks. It cannot see run-time imports (`importlib`,
-generated hook bundles), so those need their own test.
+inside functions and `if TYPE_CHECKING:` blocks. It cannot see run-time imports (`importlib`),
+so those need their own test.
 
 Where shared code lives. Most rules exist because code both sides need was moved below them. When
 a rule blocks an import, put the shared piece in the owner named here, not behind a permission.
@@ -19,7 +19,8 @@ a rule blocks an import, put the shared piece in the owner named here, not behin
   the roots its caller passes; `harness.dashboard.jobs.JobReader` picks those roots and adds Goal
   and Target meaning. `runtime.project_repositories` owns repository discovery and bounded Git
   inspection. The MCP Job owners (`mcp.job_lifecycle`, `mcp.job_results`, `mcp.endpoint_process`,
-  `mcp.report_encoding`) never reach `mcp.server`, so Job behavior does not depend on the MCP SDK.
+  `mcp.report_encoding`) never reach `mcp.server` or its internal adapter modules, so Job behavior
+  does not depend on the MCP SDK.
 - Config, EDA, and Runtime (D18-D20, D23-D25): Config parses declarative values and builds nothing.
   EDA owns installation, License Profile registration, Project Grants, and host validation.
   Runtime builds the agent backend from `AgentSettings` and owns Sandbox Issuance. Both use the
@@ -27,9 +28,8 @@ a rule blocks an import, put the shared piece in the owner named here, not behin
   `core.resources`, `core.docker_cli`, and `core.user_paths`; D25 keeps these mechanisms free of
   caller policy. `runtime.paths.package_data_dir` only re-exports; new code imports the owner.
 - Targets and FuseSoC (D12, D13, D27, D28): `core.build_paths.work_root_for` owns the Edalize
-  build directory name and `core.scope_matching` owns pure Scope matching, so neither package
-  needs Runtime or Flows. Runtime keeps glob expansion and Git staging. These two packages are the
-  one approved cyclic group.
+  build directory name, so neither package needs Runtime or Flows. Runtime keeps glob expansion
+  and Git staging. These two packages are the one approved cyclic group.
 - Flows (D8-D11, D16, D38): `booley.evidence` holds the values that cross from an evidence
   producer into Criteria, so both depend downward. Source scanning and fingerprints stay in Flows
   (`flows.source_fingerprint`).
@@ -41,13 +41,12 @@ a rule blocks an import, put the shared piece in the owner named here, not behin
   manifests, publication, and the decision that a store is a Trace Artifact.
 - Simulation Record storage (D31): callers use the public `booley.flows.sim.record` package
   (`authenticate_work_item()`, `collect_pre_sim_firings()`), which
-  return immutable results and hide store layout and recovery. Only the coordinator and the
-  inspection module touch the store; an AST check keeps `SimulationRecordStore`,
-  `SimulationRecordRecovery`, `WorkItemRecovery`, and `SharedBuildRecovery` inside them.
-- Commit policy and Feedback (D32-D34): `booley.commit_policy` is the one commit-policy
-  implementation, Project Git hooks included; `booley.dev_support` keeps only command and hook
-  adapters. Feedback renders reports from an `Environment` value the commands build, so it never
-  imports them.
+  return immutable results and hide store layout and recovery. Only the coordinator, the
+  inspection module, and the dedicated `bundle_store` touch the store; an AST check keeps
+  `SimulationRecordStore`, `SimulatorBundleStore`, `SimulationRecordRecovery`,
+  `WorkItemRecovery`, and `SharedBuildRecovery` inside them.
+- Contributor tooling (D32): `booley.dev_support` keeps only contributor and CI helpers, and
+  Runtime never imports it.
 - Presentation (D40): terminal colors, tables, and the heartbeat sit below every owner.
 
 Interface widths. A unit is a top-level package of `src/booley`, or a package directly beneath one;
@@ -98,6 +97,15 @@ _D1_REASON = (
     "environment/configuration analysis and Target policy must not know Harness, MCP, "
     "or Specialist mechanisms"
 )
+MCP_SERVER_ADAPTER_MODULES: tuple[str, ...] = (
+    "booley.mcp._subprocess_runner",
+    "booley.mcp._job_dispatch",
+    "booley.mcp._endpoint_dispatch",
+    "booley.mcp._protocol_handlers",
+    "booley.mcp._bootstrap",
+    "booley.mcp.server",
+)
+
 _D3_REASON = (
     "a Specialist returns evidence without depending on its Harness or MCP composition mechanism"
 )
@@ -192,27 +200,19 @@ DIRECTION_RULES = (
         "booley.core and never imports a Flow",
     ),
     DirectionRule(
-        "D34",
-        (prefix("booley.commit_policy"),),
-        (prefix("booley.dev_support"), prefix("booley.harness"), prefix("booley.runtime")),
-        "shared commit policy remains independent of scripts and execution composition",
-    ),
-    DirectionRule(
-        "D33",
-        (prefix("booley.feedback"),),
-        (prefix("booley.harness"),),
-        "Feedback consumes resolved observations without command or Ticket Mode composition",
-    ),
-    DirectionRule(
         "D32",
         (prefix("booley.runtime"),),
         (prefix("booley.dev_support"),),
-        "packaged execution consumes commit policy through its shared owner",
+        "packaged execution never depends on contributor and CI helpers",
     ),
     DirectionRule(
         "D31",
         (prefix("booley"),),
-        (exact("booley.flows.sim.record.store"), exact("booley.flows.sim.record.inspection")),
+        (
+            exact("booley.flows.sim.record.store"),
+            exact("booley.flows.sim.record.bundle_store"),
+            exact("booley.flows.sim.record.inspection"),
+        ),
         "Simulation Record durable storage is private implementation behind the "
         "public Simulation Record interface",
     ),
@@ -232,7 +232,7 @@ DIRECTION_RULES = (
         "D28",
         (prefix("booley.fusesoc"),),
         (prefix("booley.runtime"),),
-        "FuseSoC provenance consumes pure Scope matching without Runtime or Git execution",
+        "FuseSoC inspection and validation stay independent of Runtime and Git execution",
     ),
     DirectionRule(
         "D23",
@@ -265,14 +265,12 @@ DIRECTION_RULES = (
                 "agent_workspace",
                 "audit",
                 "bwave",
-                "commit_policy",
                 "config",
                 "criteria",
                 "dev_support",
                 "docker",
                 "eda",
                 "evidence",
-                "feedback",
                 "flows",
                 "fusesoc",
                 "harness",
@@ -314,13 +312,13 @@ DIRECTION_RULES = (
         (
             exact("booley.harness.host_diagnostics"),
             exact("booley.harness.setup.readiness"),
-            exact("booley.runtime.inspection"),
+            exact("booley.runtime.session.inspection"),
             exact("booley.flows.sim.backends.cocotb_target_checks"),
             exact("booley.flows.target_test_plan_inspection"),
             exact("booley.audit.core_tree_inspection"),
             exact("booley.runtime.core_repository_hygiene"),
             exact("booley.runtime.core_resolution"),
-            exact("booley.runtime.project_image"),
+            exact("booley.runtime.images.project_image"),
             exact("booley.mcp.server_inspection"),
             exact("booley.flows.runtime_reality"),
             exact("booley.flows.fpga.vivado_startup"),
@@ -336,9 +334,16 @@ DIRECTION_RULES = (
     ),
     DirectionRule("D21", (prefix("booley.review"),), (prefix("booley.harness"),), _D21_REASON),
     DirectionRule(
+        "D43",
+        (prefix("booley.runtime.images"),),
+        (prefix("booley.runtime.session"),),
+        "Sandbox Image lifecycle, provenance, and build modules remain independent of"
+        " Sandbox Issuance and invalidation",
+    ),
+    DirectionRule(
         "D20",
         (prefix("booley.eda"),),
-        (exact("booley.runtime.session_issuance"), exact("booley.runtime.issuance_invalidation")),
+        (prefix("booley.runtime.session"),),
         "EDA supplies provisioning facts without knowing Runtime issuance or invalidation",
     ),
     DirectionRule(
@@ -371,7 +376,7 @@ DIRECTION_RULES = (
     DirectionRule(
         "D3",
         (prefix("booley.specialists"),),
-        (prefix("booley.harness"), exact("booley.mcp.server")),
+        (prefix("booley.harness"), *(exact(name) for name in MCP_SERVER_ADAPTER_MODULES)),
         _D3_REASON,
     ),
     DirectionRule(
@@ -458,18 +463,18 @@ DIRECTION_RULES = (
 
 COMPOSITION_PERMISSIONS = (
     CompositionPermission(
+        "C15",
+        "D31",
+        "booley.flows.sim.record.store",
+        "booley.flows.sim.record.bundle_store",
+        "Legacy Simulation Record store delegates bundle and attempt storage to the dedicated bundle store.",
+    ),
+    CompositionPermission(
         "C10",
         "D31",
         "booley.flows.sim.record.coordinator",
         "booley.flows.sim.record.store",
         "Simulation Record execution composes durable transaction, recovery, and publication.",
-    ),
-    CompositionPermission(
-        "C14",
-        "D31",
-        "booley.flows.sim.record.run_directory_sweep",
-        "booley.flows.sim.record.store",
-        "The dead-run sweep reads each unfinished record's attempts through the private store.",
     ),
     CompositionPermission(
         "C12",
@@ -503,12 +508,11 @@ APPROVED_LEGACY_SCCS = (frozenset(("booley.fusesoc", "booley.targets")),)
 
 # See "Interface widths" above before changing a ceiling.
 INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
-    "booley.agent_workspace": InterfaceCeiling(6, 2),
-    "booley.audit": InterfaceCeiling(34, 14),
+    "booley.agent_workspace": InterfaceCeiling(4, 1),
+    "booley.audit": InterfaceCeiling(33, 14),
     "booley.bwave": InterfaceCeiling(15, 5),
-    "booley.commit_policy": InterfaceCeiling(13, 2),
-    "booley.config": InterfaceCeiling(147, 17),
-    "booley.core": InterfaceCeiling(177, 33),
+    "booley.config": InterfaceCeiling(144, 17),
+    "booley.core": InterfaceCeiling(168, 33),
     "booley.data": InterfaceCeiling(0, 0),
     "booley.data.docker": InterfaceCeiling(1, 1),
     "booley.data.edalize": InterfaceCeiling(0, 0),
@@ -516,26 +520,28 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.docker": InterfaceCeiling(1, 1),
     "booley.eda": InterfaceCeiling(1, 1),
     "booley.eda.provisioning": InterfaceCeiling(19, 5),
-    "booley.evidence": InterfaceCeiling(42, 8),
-    "booley.feedback": InterfaceCeiling(8, 5),
-    "booley.flows": InterfaceCeiling(225, 52),
+    "booley.evidence": InterfaceCeiling(53, 9),
+    "booley.flows": InterfaceCeiling(226, 52),
     "booley.flows.fpga": InterfaceCeiling(3, 2),
     "booley.flows.lint": InterfaceCeiling(1, 1),
     "booley.flows.mutation": InterfaceCeiling(2, 1),
     "booley.flows.sim": InterfaceCeiling(84, 18),
     "booley.flows.synth": InterfaceCeiling(4, 3),
-    "booley.fusesoc": InterfaceCeiling(27, 6),
+    "booley.fusesoc": InterfaceCeiling(20, 5),
     "booley.harness": InterfaceCeiling(7, 4),
     "booley.harness.dashboard": InterfaceCeiling(1, 1),
-    "booley.harness.setup": InterfaceCeiling(44, 12),
+    "booley.harness.setup": InterfaceCeiling(42, 12),
     "booley.mcp": InterfaceCeiling(17, 5),
     "booley.measurement": InterfaceCeiling(59, 15),
     "booley.presentation": InterfaceCeiling(32, 6),
-    "booley.projects": InterfaceCeiling(12, 3),
+    "booley.projects": InterfaceCeiling(9, 3),
     "booley.review": InterfaceCeiling(30, 4),
-    "booley.runtime": InterfaceCeiling(382, 92),
+    "booley.runtime": InterfaceCeiling(313, 66),
+    "booley.runtime.agents": InterfaceCeiling(14, 1),
+    "booley.runtime.images": InterfaceCeiling(40, 1),
     "booley.runtime.job_observation": InterfaceCeiling(2, 1),
-    "booley.runtime.worktrees": InterfaceCeiling(14, 1),
+    "booley.runtime.session": InterfaceCeiling(15, 1),
+    "booley.runtime.worktrees": InterfaceCeiling(13, 1),
     "booley.specialists": InterfaceCeiling(10, 6),
     "booley.targets": InterfaceCeiling(46, 8),
 }

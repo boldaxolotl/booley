@@ -441,7 +441,9 @@ Booley UI runs under a managed policy:
 - Telemetry, remote connections and update checks are off.
 - Threads run only with Claude or Codex, and only with those listed in
   [`[agent] clis`](#agent-cli-logins-in-the-sandbox).
-- A thread's runtime mode is capped at `auto`, below **Full access**.
+- A thread's runtime mode is capped at `auto`, below **Full access**. In Codex
+  threads, the Sandbox itself provides filesystem and network isolation instead
+  of Codex's nested sandbox, while approval checks remain active.
 - **Start from remote** is off by default for a new thread you start, but not
   for a scheduled task; see
   [Starting a worktree from the remote](#starting-a-worktree-from-the-remote).
@@ -494,7 +496,7 @@ If Claude reports `No such tool available` for one of them, or Codex reports
   `list_scheduled_tasks`, `run_scheduled_task_now`.
 - **Linking machines:** `t3_environment_link`, `t3_environment_links`,
   `t3_environment_unlink`.
-- **Moving a thread:** `t3_thread_transfer`.
+- **Moving a thread:** `t3_thread_transfer`, `t3_thread_handoff`.
 - **Managing UI projects:** `t3_project_create`, `t3_project_delete`,
   `t3_project_clone`.
 - **Devices:** `device_open`, `device_close`, `device_list`,
@@ -502,6 +504,8 @@ If Claude reports `No such tool available` for one of them, or Codex reports
 - **Secrets:** `request_secret`. Booley
   [handles Agent CLI sign-in and API keys](#agent-cli-logins-in-the-sandbox)
   itself.
+- **External tool servers:** `t3_mcp_servers_read`, `t3_mcp_server_update`.
+- **Booley UI feedback:** `t3_feedback`.
 
 ### Opening files in a host editor
 

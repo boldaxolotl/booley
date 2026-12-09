@@ -18,14 +18,25 @@ def test_the_policy_reports_nothing_missing_from_itself() -> None:
     assert missing_gitignore_patterns(PROJECT_GITIGNORE) == []
 
 
+def test_nested_gitignore_patterns_treat_leading_slash_as_equivalent() -> None:
+    from booley.runtime.project_gitignore import _gitignore_line_key
+
+    assert _gitignore_line_key("/sub/dir/") == _gitignore_line_key("sub/dir/")
+    assert _gitignore_line_key("!/sub/dir/") == _gitignore_line_key("!sub/dir/")
+    assert _gitignore_line_key("/worktrees/") != _gitignore_line_key("worktrees/")
+
+
 def test_managed_patterns_classify_through_the_booley_directory_table() -> None:
-    from booley.runtime.project_gitignore import is_common_state_pattern
+    from booley.runtime.project_gitignore import is_common_state_pattern, is_project_transient_path
 
     # Raises, so fails, for an anchored managed pattern the table does not classify.
     common = {p for p in PROJECT_GITIGNORE_PATTERNS if is_common_state_pattern(p)}
 
-    assert {"/t3-worktrees/", "/measurements/", "tickets/board/"} <= common
+    assert {"/t3-worktrees/", "/measurements/"} <= common
     assert common.isdisjoint({"flow-reports/", "job_logs/", "__pycache__/"})
+    for name in ("board", "state", "waiver-candidates", "logs", "locks"):
+        assert not is_project_transient_path(f"tickets/{name}/entry")
+    assert "tickets/" not in PROJECT_GITIGNORE
 
 
 @pytest.fixture
@@ -165,9 +176,7 @@ def test_reconciled_checkout_stays_clean_after_real_reviewer(tmp_path, monkeypat
     install_agent(monkeypatch, {"issues": []})  # the otherwise real Reviewer run's agent call
     selected_rtl = worktree
     monkeypatch.chdir(worktree)
-    from booley.core.booley_dir import reset_cache
 
-    reset_cache()
     result = ReviewerSpecialist().execute_cli(
         ["-C", str(selected_rtl), "--scope", "rtl/top.sv", "--category", "rtl", "--focus", "bugs"]
     )

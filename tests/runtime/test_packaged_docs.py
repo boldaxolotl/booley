@@ -1,6 +1,6 @@
 """The packaged user-doc renderer: link rewriting and unclassified-link errors.
 
-The copies are build output written by ``booley.runtime.build_stamp`` (#2495, #3658)."""
+The copies are build output written by ``booley.runtime.images.build_stamp`` (#2495, #3658)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.runtime import packaged_docs
+from booley.runtime.images import packaged_docs
 
 SOURCE = "docs/user/CONFIG.md"
 MARKER = "(host doc, not shipped)"
@@ -61,8 +61,10 @@ _EXTERNAL_AND_FENCED = (
         pytest.param(
             "[Setup](SETUP.md#first) [roadmap](../internals/ROADMAP.md) "
             "[doctor](https://booley.dev/docs/doctor/#checks) "
+            "[Windows support](FEATURES.md#windows-support) "
             '[`[models]`](STEALTH.md "Stealth") done',
-            f"Setup {MARKER} roadmap {MARKER} doctor {MARKER} `[models]` {MARKER} done",
+            f"Setup {MARKER} roadmap {MARKER} doctor {MARKER} "
+            f"Windows support {MARKER} `[models]` {MARKER} done",
             id="unshipped-docs-become-marked-plain-text",
         ),
         pytest.param(

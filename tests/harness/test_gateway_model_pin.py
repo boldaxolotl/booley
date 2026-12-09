@@ -10,7 +10,7 @@ from booley.config import agent as agent_config
 from booley.config.agent import load_agent_settings, set_agent_settings
 from booley.config.gateway import GatewayConfigError
 from booley.harness import developer_probe
-from booley.runtime.agent_config import set_backend_config
+from booley.runtime.agents import set_backend_config
 from booley.specialists.coverage_analyst import CoverageAnalystSpecialist
 from booley.specialists.reviewer import ReviewerSpecialist
 from tests.agent_call_fake import install_agent

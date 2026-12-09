@@ -31,7 +31,6 @@ from booley.flows.mutation.flow import (
 )
 from booley.flows.mutation.generator import Mutant
 from booley.flows.mutation.variants import MutationVariantPlan
-from booley.mcp import job_results
 from booley.mcp.call_context import CallContext
 from booley.mcp.job_lifecycle import JobLifecycle
 from booley.runtime import job_records
@@ -247,7 +246,6 @@ async def test_public_job_cancel_preserves_dirty_scope(
     overrides = _environment(tmp_path)
     for key, value in overrides.items():
         monkeypatch.setenv(key, value)
-    monkeypatch.setattr(job_results, "project_booley_dir", lambda: None)
     runtime = tmp_path / "runtime"
     context = CallContext(dirty_worktree, runtime / "jobs", tmp_path / "logs", runtime, overrides)
     before = _snapshot(dirty_worktree)

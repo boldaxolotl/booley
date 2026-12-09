@@ -7,7 +7,7 @@ FROM docker:29-dind AS engine
 
 FROM ubuntu:26.04
 # iptables: the inner daemon's bridge networking. git, python3: Booley host
-# prerequisites; python3-venv: a development wheel builds its own wheel in a
+# prerequisites; python3-venv: an unpublished wheel builds its own wheel in a
 # venv. socat: forwards the T3 Code relay port to the outer host.
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -16,7 +16,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=engine /usr/local/bin/ /usr/local/bin/
 COPY --from=engine /usr/local/libexec/docker/ /usr/local/libexec/docker/
-COPY --from=ghcr.io/astral-sh/uv:0.11.28 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /usr/local/bin/uv
 
 # Booley must run as uid 1000 (the Sandbox `agent` uid). Ubuntu ships an
 # `ubuntu` user with uid 1000; rename it to `qa`. The `docker` group owns the

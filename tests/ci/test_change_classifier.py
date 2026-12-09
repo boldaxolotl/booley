@@ -508,6 +508,11 @@ _STABLE_BASE_JOBS = _ORDINARY_PYTHON_JOBS | {"bwave-smoke", "riscv-image"}
         pytest.param(
             ["src/booley/data/docker/Dockerfile.base"], _STABLE_BASE_JOBS, id="stable-base"
         ),
+        pytest.param(
+            [".github/ci/deny.toml"],
+            {"changes", "release-semantic", "cargo-deny"},
+            id="cargo-deny-config",
+        ),
     ],
 )
 def test_changes_select_their_exact_job_sets(paths: list[str], expected: set[str]) -> None:
@@ -537,6 +542,7 @@ def test_readme_and_website_pull_request_outputs_the_narrow_set(tmp_path: Path) 
 _NOT_SELECTED_BY_SOURCE = {
     "bwave-integration",
     "bwave-smoke",
+    "cargo-deny",
     "renovate-config",
     "riscv-image",
     "rust-test",
@@ -823,7 +829,7 @@ def test_rename_classifies_both_old_and_new_paths(tmp_path: Path) -> None:
             # RISC-V candidate composes, so they must run the full lane.
             ".github/scripts/riscv_tooling.py",
             ".github/workflows/riscv-tooling-publish.yml",
-            "src/booley/runtime/dockerfile_syntax.py",
+            "src/booley/dev_support/dockerfile_syntax.py",
             ".github/actions/prepare-picorv32-demo/action.yml",
             "demo/picorv32.core",
             # The demo evidence input needs no git to select the RISC-V validation.
@@ -856,7 +862,7 @@ def test_riscv_image_input_requests_extended_image_smoke(path: str) -> None:
         # PR #351: synthesis changes must exercise the OpenROAD promotion probe.
         ("src/booley/flows/synth/flow.py", False),
         ("src/booley/mcp/project_flow_loader.py", False),
-        ("src/booley/runtime/agent_execution.py", False),
+        ("src/booley/runtime/agents/_execution.py", False),
         ("tests/runtime/test_agent_execution.py", False),
         # #4781: the T3 Code binary probe runs in bwave-smoke.
         (".github/scripts/verify_t3code_runtime.py", False),
@@ -886,7 +892,7 @@ def test_release_regression_paths_request_focused_image_smoke(path: str, riscv: 
                 "src/booley/data/docker/Dockerfile.reaper",
                 "src/booley/docker/egress_proxy.py",
                 "src/booley/eda/provisioning/licensing/relay.py",
-                "src/booley/runtime/dockerfile_syntax.py",
+                "src/booley/dev_support/dockerfile_syntax.py",
                 "tests/docker/test_sidecar_image_helpers.py",
                 "tests/sidecar_image_helpers.py",
                 "tests/docker/test_egress_proxy.py",
@@ -1139,11 +1145,12 @@ def test_paired_jobs_run_together(category: str, stress: bool) -> None:
     """A consumer without build-dist would be skipped; build-dist alone wastes a runner.
 
     ``coverage-shards`` produces the data ``coverage`` combines, so either alone is a bug
-    (914c8401d decoupled them once).
+    (914c8401d decoupled them once). ``cargo-deny`` checks the lockfiles the Rust tests build.
     """
     jobs = required_jobs({category}, stress=stress)
     assert ("build-dist" in jobs) == bool(jobs & _DIST_CONSUMERS), sorted(jobs)
     assert ("coverage" in jobs) == ("coverage-shards" in jobs), sorted(jobs)
+    assert "rust-test" not in jobs or "cargo-deny" in jobs, sorted(jobs)
 
 
 def test_build_dist_selection_covers_both_outcomes() -> None:

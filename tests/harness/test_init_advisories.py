@@ -41,9 +41,7 @@ def project(tmp_path: Path, monkeypatch) -> Path:
     root = tmp_path / "proj"
     (root / ".booley").mkdir(parents=True)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    from booley.core.booley_dir import reset_cache
 
-    reset_cache()
     return root
 
 

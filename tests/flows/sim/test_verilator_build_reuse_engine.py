@@ -54,6 +54,9 @@ args = sys.argv[1:]
 if args == ["--getenv", "VERILATOR_ROOT"]:
     print(ROOT)
     sys.exit(0)
+if args == ["--version"]:
+    print("Verilator 5.028")
+    sys.exit(0)
 
 
 def expand(tokens):
@@ -160,20 +163,12 @@ if "NODEP" not in args:
     obj.with_suffix(".d").write_text(f"{obj}: " + " \\\n ".join(prerequisites) + "\n")
 """
 
-# A C++ driver that answers the identity probes ``verilator_identity`` runs.
+# A minimal C++ driver that answers only ``--version``.
 _FAKE_CXX = """#!/bin/sh
-case "$1" in
-  --version) echo 'fakecxx 1.0'; exit 0 ;;
-  -dumpmachine) echo 'x86_64-linux-gnu'; exit 0 ;;
-  -print-search-dirs) echo 'install: @ROOT@/'; exit 0 ;;
-  -print-prog-name=*) echo "$0"; exit 0 ;;
-  -print-file-name=*) echo "${1#-print-file-name=}"; exit 0 ;;
-  -E)
-    echo '#include <...> search starts here:' >&2
-    echo ' @SYSINC@' >&2
-    echo 'End of search list.' >&2
-    exit 0 ;;
-esac
+if [ "$1" = "--version" ] && [ "$#" -eq 1 ]; then
+  echo 'fakecxx 1.0'
+  exit 0
+fi
 exit 1
 """
 
@@ -188,28 +183,26 @@ def _write_fake_verilator(root: Path) -> Path:
     vroot = root / "vroot"
     (vroot / "bin").mkdir(parents=True)
     (vroot / "include").mkdir()
-    sysinc = root / "sysinc"
-    sysinc.mkdir()
-    (sysinc / "cstdio").write_text("// system header\n", encoding="utf-8")
     _write_executable(vroot / "bin" / "verilator", _FAKE_VERILATOR)
     _write_executable(vroot / "bin" / "verilator_bin", "#!/bin/sh\nexit 0\n")
     _write_executable(vroot / "bin" / "fake_compile", _FAKE_COMPILE)
     (vroot / "include" / "verilated.h").write_text("// verilated\n", encoding="utf-8")
     (vroot / "include" / "verilated.mk").write_text(
-        "CXX = fakecxx\nLINK = fakecxx\nAR = ar\n", encoding="utf-8"
+        "CXX = fakecxx\nLINK = fakecxx\n", encoding="utf-8"
     )
     tools = root / "toolbin"
     tools.mkdir()
-    _write_executable(
-        tools / "fakecxx", _FAKE_CXX.replace("@ROOT@", str(vroot)).replace("@SYSINC@", str(sysinc))
-    )
+    _write_executable(tools / "fakecxx", _FAKE_CXX)
     return vroot / "bin"
 
 
 def _write_project(root: Path, *, options: str = "--timing") -> Path:
     """A Verilator Target with an include, an include dir, and a DPI source."""
+    from tests.booley_checkouts_support import init_repo
+
     project = root / "project"
     (project / ".booley").mkdir(parents=True)
+    init_repo(project)
     (project / ".booley" / "booley.toml").write_text("", encoding="utf-8")
     for name, text in (
         ("rtl/tb.sv", '`include "defs.svh"\nmodule tb; // OLD\nendmodule\n'),
@@ -307,6 +300,27 @@ class _Recorder:
         )
 
 
+_AMBIENT_TOOLCHAIN_ENV = (
+    "VERILATOR_ROOT",
+    "MAKEFLAGS",
+    "MFLAGS",
+    "EDALIZE_LAUNCHER",
+    "CPATH",
+    "C_INCLUDE_PATH",
+    "CPLUS_INCLUDE_PATH",
+    "LIBRARY_PATH",
+    "LD_LIBRARY_PATH",
+    "COMPILER_PATH",
+    "GCC_EXEC_PREFIX",
+)
+
+
+def _clear_ambient_toolchain_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Strip host toolchain/make variables so runner env cannot disable reuse."""
+    for name in _AMBIENT_TOOLCHAIN_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def verilator_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Put the fake toolchain on PATH and return the Project Root."""
@@ -315,8 +329,8 @@ def verilator_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     verilator_bin = _write_fake_verilator(tmp_path)
     path = os.pathsep.join((str(verilator_bin), str(tmp_path / "toolbin"), os.environ["PATH"]))
     monkeypatch.setenv("PATH", path)
-    for name in ("VERILATOR_ROOT", "MAKEFLAGS", "MFLAGS", "EDALIZE_LAUNCHER"):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("BOOLEY_SANDBOX_IMAGE_ID", "sha256:test-sandbox-image")
+    _clear_ambient_toolchain_env(monkeypatch)
     # The fake installation is written moments before the first build; the
     # production race guard would (correctly) refuse to trust its files.
     monkeypatch.setattr(build_reuse, "RACE_MARGIN_NS", 0)
@@ -601,3 +615,40 @@ def test_native_fst_trace_mode_survives_a_reuse_hit(verilator_env: Path) -> None
     assert all(
         launched_work(command).trace_mode == "native_fst" for command in recorder.launch_commands
     )
+
+
+def test_sandbox_image_id_controls_verilator_build_reuse(
+    verilator_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = _Recorder(verilator_env)
+    first = _run(verilator_env, recorder)
+    second = _run(verilator_env, recorder)
+    _assert_passed(first)
+    _assert_passed(second)
+    assert recorder.builds == 1
+    assert second.builds[0].ran is False
+    assert second.builds[0].cache_decision.startswith("hit;")
+
+    slot = simulation_build_slot(_select(verilator_env))
+    pointer_before = (slot / "current.json").read_text(encoding="utf-8")
+
+    monkeypatch.setenv("BOOLEY_SANDBOX_IMAGE_ID", "sha256:test-sandbox-image-v2")
+    rebuilt = _run(verilator_env, recorder)
+    _assert_passed(rebuilt)
+    assert recorder.builds == 2
+    assert rebuilt.builds[0].ran is True
+    assert rebuilt.builds[0].cache_decision.startswith("changed source, recipe, or tool;")
+    pointer_after = (slot / "current.json").read_text(encoding="utf-8")
+    assert pointer_after != pointer_before
+
+    for missing in (None, ""):
+        if missing is None:
+            monkeypatch.delenv("BOOLEY_SANDBOX_IMAGE_ID", raising=False)
+        else:
+            monkeypatch.setenv("BOOLEY_SANDBOX_IMAGE_ID", missing)
+        declined = _run(verilator_env, recorder)
+        _assert_passed(declined)
+        assert declined.builds[0].ran is True
+        assert declined.builds[0].cache_decision.startswith("reuse unsupported;")
+        assert (slot / "current.json").read_text(encoding="utf-8") == pointer_after
+    assert recorder.builds == 4

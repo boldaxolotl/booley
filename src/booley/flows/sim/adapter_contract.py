@@ -89,8 +89,8 @@ class PreparedSimulationWork:
     trace_scope: str = ""
     trace_args: tuple[str, ...] = ()
     trace_files: tuple[str, ...] = ()
-    #: Booley Directory whose ownership record this launch writes and sweeps.
-    booley_dir: str = ""
+    #: Stream declared VCD traces through FIFOs (only safe inside a Booley-owned run directory).
+    stream_declared_traces: bool = True
     #: Budget of every post-run trace conversion in this attempt (seconds).
     trace_convert_timeout_s: int = DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S
     runtime_inputs: tuple[str, ...] = ()

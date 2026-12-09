@@ -93,9 +93,9 @@ class CanonicalJsonForm:
 POINT_ID_JSON = CanonicalJsonForm(
     ensure_ascii=False, allow_nan=True, indent=None, trailing_newline=False
 )
-#: One line of the gzip JSONL point store.
-POINT_STORE_LINE_JSON = CanonicalJsonForm(
-    ensure_ascii=False, allow_nan=False, indent=None, trailing_newline=True
+#: Compact JSON text columns in ``coverage.sqlite``.
+SQLITE_TEXT_JSON = CanonicalJsonForm(
+    ensure_ascii=False, allow_nan=False, indent=None, trailing_newline=False
 )
 #: The Coverage Record manifest, ``coverage.json``.
 MANIFEST_JSON = CanonicalJsonForm(

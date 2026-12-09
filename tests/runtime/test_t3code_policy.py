@@ -27,7 +27,12 @@ def _providers(raw: bytes) -> dict[str, object]:
 def test_narrowed_policy_always_locks_codex() -> None:
     both = {"claude": "api_key", "codex": "api_key"}
     claude, codex = {"claude": "api_key"}, {"codex": "api_key"}
-    lock = {"codex": {"locked": True}}
+    lock = {
+        "codex": {
+            "locked": True,
+            "binaryPath": "/usr/local/libexec/booley/t3code_codex_launcher.py",
+        }
+    }
     locked_both = narrowed_policy(SHIPPED_T3_POLICY, both)
     assert _providers(locked_both) == {
         "allowedDrivers": ["claudeAgent", "codex"],
@@ -97,7 +102,12 @@ def test_sandbox_login_adds_signin_actions_only_for_subscription_clis() -> None:
     assert _script_ids(codex_only) == [*base_ids, "booley-signin-codex"]
     non_sub = narrowed_policy(SHIPPED_T3_POLICY, {"claude": "api_key", "codex": "gateway"})
     assert _script_ids(non_sub) == base_ids
-    assert json.loads(non_sub)["limits"]["providers"]["instances"] == {"codex": {"locked": True}}
+    assert json.loads(non_sub)["limits"]["providers"]["instances"] == {
+        "codex": {
+            "locked": True,
+            "binaryPath": "/usr/local/libexec/booley/t3code_codex_launcher.py",
+        }
+    }
     assert _script_ids(narrowed_policy(SHIPPED_T3_POLICY, {"claude": "visitor"})) == base_ids
     codex_image = json.dumps(
         json.loads(SHIPPED_T3_POLICY) | {"limits": {"providers": {"allowedDrivers": ["codex"]}}}

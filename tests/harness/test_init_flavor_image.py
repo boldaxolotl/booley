@@ -12,9 +12,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
+from booley.dev_support.dockerfile_syntax import build_context_imports
 from booley.harness.setup import docker_image as idi
-from booley.runtime import project_image as pi
-from booley.runtime.dockerfile_syntax import build_context_imports
+from booley.runtime.images import project_image as pi
 from booley.runtime.paths import docker_data_dir
 
 FLAVOR = "booley-sandbox-riscv"

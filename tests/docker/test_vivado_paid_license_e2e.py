@@ -29,9 +29,10 @@ from tests.time_budget import hang_guard_s, scaled
 from booley.eda.provisioning import authority
 from booley.eda.provisioning.licensing.flexnet_docker import resources_for_session
 from booley.eda.provisioning.policies.vivado import CONTAINER_TARGET
-from booley.runtime import devcontainer as dc
-from booley.runtime import host_docker, session_runtime
-from booley.runtime import session_issuance as runtime_spec
+from booley.runtime import host_docker
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import session_issuance as runtime_spec
+from booley.runtime.session import session_runtime
 
 _FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "vivado_mount_poc"
 _PART_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,79}$")

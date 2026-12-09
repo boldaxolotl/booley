@@ -90,6 +90,7 @@ required_paths = [
   "/usr/local/share/verilator/include/vltstd/vpi_user.h",
   "/usr/local/libexec/booley/base_package_inventory.py",
   "/usr/local/libexec/booley/t3code-denied-tools.txt",
+  "/usr/local/libexec/booley/t3code_codex_launcher.py",
   "/usr/local/libexec/booley/t3code_tool_deny_hook.py",
   "/usr/local/share/booley/base-package-inventory.json",
   "/opt/chrome-headless-shell/VERSION",
@@ -265,6 +266,7 @@ name = "T3 Code and Codex retained helpers"
 command = '''
 t3 --version >/dev/null
 t3 policy check /etc/t3code/policy.json >/dev/null
+test -x /usr/local/libexec/booley/t3code_codex_launcher.py
 /opt/agent-clis/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/codex-path/rg --version >/dev/null
 test -n "$(find /opt/t3code/node_modules/@transcribe-cpp -type f -print -quit)"
 test -n "$(find /opt/t3code/node_modules/@cursor -type f -print -quit)"

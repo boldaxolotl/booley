@@ -9,7 +9,8 @@ from typing import Any
 
 import pytest
 
-from booley.flows.metric_declarations import FlowMetricValues
+from booley.flows.metric_declarations import Better, FlowMetricValues
+from booley.flows.sim.custom_metrics import CustomSimMetric
 from booley.measurement import run_store
 from booley.measurement.report import (
     agent_summary,
@@ -349,19 +350,31 @@ def test_delta_reads_no_base_run_then_no_base_value(tmp_path: Path) -> None:
         Entry("area_kge", "area_kge", 12.3),
     )
     table = Table("synth", entries, values(plain={"cell_count": 90, "tests_total": 5}))
-    stored = store.write(build_run(key_of(repo, head), "head", (table,)), [])
+    ipc = (CustomSimMetric("ipc", Better.HIGHER, "instr/cycle"),)
+    sim = Table(
+        "sim",
+        (Entry("smoke.ipc", "ipc", 1.1, prefix="smoke", test_run="smoke@1"),),
+        values(per_test={"ipc": {"smoke@1": 1.1}}),
+        custom=ipc,
+    )
+    stored = store.write(build_run(key_of(repo, head), "head", (table, sim)), [])
+    document = json.loads(stored.path.read_text(encoding="utf-8"))
+    assert document["rules"][1]["custom_metrics"] == [
+        {"name": "ipc", "better": "higher", "unit": "instr/cycle", "sentinel": None}
+    ]
 
     without = markdown_report(view_of(repo, store, stored, head))
 
-    assert section(without, "Metrics").count("no base run") == 3
+    assert section(without, "Metrics").count("no base run") == 4
     assert f"no base run; create it with `booley measure --all {base}`" in without
 
     base_values = values(plain={"cell_count": 80, "area_kge": 12.0, "tests_total": 5})
+    base_sim = Table("sim", values=values(per_test={"ipc": {"smoke@1": 1.3}}), custom=ipc)
     store.write(
         build_run(
             key_of(repo, base),
             "base",
-            (Table("synth", values=base_values),),
+            (Table("synth", values=base_values), base_sim),
             toolchain=fingerprint("sha256:b"),
         ),
         [],
@@ -374,6 +387,8 @@ def test_delta_reads_no_base_run_then_no_base_value(tmp_path: Path) -> None:
     assert "base run `base`" in compared
     assert "toolchain differs from the base run: booley" in compared
     assert "worse than base: core synth cell_count_max 80 → 90" in compared
+    assert metric_row(compared, "ipc (instr/cycle)")[6] == "-0.2"
+    assert "worse than base: core sim smoke.ipc 1.3 → 1.1" in compared
 
     # The commit on ``main`` is its own base: no Base, no Δ, nothing compared.
     own = store.write(make_run(key_of(repo, base), "own", flow="synth"), [])

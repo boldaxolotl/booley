@@ -17,7 +17,7 @@ import booley
 from booley.audit import host_environment
 from booley.audit.diagnostic_results import Severity
 from booley.harness import doctor
-from booley.runtime import agent_config as runtime_agent_config
+from booley.runtime import agents as runtime_agents
 from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
 from tests.diagnostic_helpers import _Rec, _record_environment
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
@@ -101,7 +101,7 @@ def test_backend_config_failure_is_a_warning_not_a_crash(project, monkeypatch):
 
     # load_backend_config re-reads the [agent] settings that Project load already validated,
     # so no Project file makes this later read fail; only the replaced load can.
-    monkeypatch.setattr(runtime_agent_config, "load_backend_config", unreadable)
+    monkeypatch.setattr(runtime_agents, "load_backend_config", unreadable)
 
     warnings = finding_messages(run_doctor(root), Severity.WARN, check_id="agent.backend-health")
 

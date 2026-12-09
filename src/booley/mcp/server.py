@@ -20,20 +20,14 @@ bwave uses subparsers + REMAINDER, not cleanly auto-extractable.
 from __future__ import annotations
 
 import asyncio
-import collections
 import contextlib
 import hashlib
-import json
 import logging
 import os
-import socket
 import sys
 import time
-import tomllib
-import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -56,55 +50,33 @@ from mcp.types import (
 from mcp.types import Tool as McpSdkTool
 
 from booley import __version__
-from booley.config.feature_flags import FeatureConfigError, enabled_features, readable_features
-from booley.config.retired import RetiredConfigError, refuse_retired_config
-from booley.core.booley_dir import resolve_booley_dir, resolve_common_booley_dir
-from booley.core.booley_layout import BOOLEY_DIR_NAME, JOB_LOGS_DIR_NAME, BooleyLayoutError
-from booley.core.boundary import BoundaryError, require_finite_number
+from booley.config.feature_flags import FeatureConfigError
+from booley.core.booley_dir import BooleyPaths
+from booley.core.booley_layout import BOOLEY_DIR_NAME, JOB_LOGS_DIR_NAME
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.sandbox_layout import canonical_project_alias_path
-from booley.core.timefmt import format_human_datetime
 from booley.mcp import (
-    call_context,
+    _bootstrap,
+    _job_dispatch,
+    _protocol_handlers,
+    _subprocess_runner,
     caller_checkout,
     catalog,
-    endpoint_process,
     handle_pruning,
     job_ownership,
-    job_results,
-    measure_tool,
-    review_tool,
 )
 from booley.mcp.agent_thread import resolve_agent_thread
 from booley.mcp.application import (
     McpApplication,
-    McpDispatchResult,
     McpInputRequired,
     McpRequestContext,
     McpToolDefinition,
     McpToolPayload,
     UnknownMcpToolError,
 )
-from booley.mcp.call_context import CallContext, resolve_call_context, resolve_work_dir
 from booley.mcp.caller_checkout import CallerCheckout
-from booley.mcp.job_lifecycle import JobLifecycle, JobPoll, JobResult, OwnedPoll
-from booley.mcp.job_notice import UnreadNotice, target_label
-from booley.mcp.job_ownership import Caller
-from booley.mcp.live_catalog import (
-    LiveCatalog,
-    custom_directory,
-    ensure_unique_names,
-    project_fingerprint,
-    selected_directory,
-)
-from booley.mcp.report_encoding import ReportEncoder
-from booley.mcp.tool_changes import ChangingToolsServer, ToolChanges
-from booley.measurement import mcp_job
-from booley.runtime import job_records as jobrec
-from booley.runtime import loopback_http, pid, runtime_context
-from booley.runtime.build_metadata import format_status_line
-from booley.runtime.endpoint_execution import OOM_REQUEUE_REASON
-from booley.runtime.git import is_linked_worktree
+from booley.mcp.registry import custom_directory, selected_directory
+from booley.runtime import loopback_http, runtime_context
 from booley.runtime.heartbeat import REAPER_HEARTBEAT_PATH, touch_reaper_heartbeat
 from booley.runtime.mcp_config import (
     DEFAULT_HTTP_PORT,
@@ -116,18 +88,9 @@ from booley.runtime.mcp_config import (
     http_port,
 )
 from booley.runtime.owned_scratch import sweep_stale_scratch
-from booley.runtime.session_paths import logs_runtime_dir
 
 if TYPE_CHECKING:
     from mcp.server.context import ServerRequestContext
-
-
-is_pid_alive = pid.is_pid_alive
-
-
-_REPORT_ENCODER = ReportEncoder()
-_structured_from_report = _REPORT_ENCODER.structured_report
-_format_mcp_tool_result = _REPORT_ENCODER.text_result
 
 logger = logging.getLogger(__name__)
 
@@ -135,31 +98,6 @@ logger = logging.getLogger(__name__)
 logging.basicConfig(
     level=logging.INFO, stream=sys.stderr, format="[mcp] %(levelname)s %(message)s"
 )
-
-# ADR 0027 / ADR 0087: a Job that memory admission admits can wait in the queue
-# for as long as other Jobs hold the memory, so its MCP call runs as a detached
-# background Job (submit -> poll) and hands back a run_id once the inline wait
-# ends. The catalog derives each definition's ``memory_admitted`` from the
-# endpoint class; every other endpoint runs inline.
-
-# How long a submit (and each poll) blocks inline before handing back a run_id.
-# Must sit safely under the generic MCP client's ~60-90s call cap so the caller
-# never times out mid-wait. Short runs finish inside this window and return
-# their full result inline — indistinguishable from the old synchronous path.
-# The historical 50s ceiling came from the clients' default MCP-tool-call caps
-# (Claude Code kills at 60s out of the box — measured on 2.1.205, ADR 0027
-# amendment 2026-07-09). Both sandbox clients now get a 2h cap from the same
-# image this server ships in (Dockerfile ENV MCP_TOOL_TIMEOUT + the
-# registrar's per-server timeout / tool_timeout_sec), so the waits are sized
-# for token economics instead: 240s keeps the polling agent inside the
-# Anthropic prompt-cache TTL (~5 min), so every RUNNING round-trip is a cheap
-# cache read. Do not raise past ~270s: besides the per-poll cache miss, the
-# client's HTTP layer kills a header-less (json_response=True) request at
-# ~300s no matter what the MCP-tool timeout is set to — see
-# _POLL_WAIT_SECONDS_MAX. Interactive Claude Code also moves an MCP call to the
-# background after 120s by default; the image ENV
-# CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS lifts that past this wait (issue #2627).
-_DEFAULT_JOB_INLINE_WAIT_SECONDS = 240.0
 
 # In-Sandbox MCP servers are Docker containers spawned by Codex/Claude tabs.
 # Clients do not always tear them down promptly, so the server exits itself
@@ -171,34 +109,6 @@ _MCP_WATCHDOG_POLL_SECONDS = 30.0
 # HTTP transport (the Sandbox, ADR 0023). Loopback only — the URL is
 # reachable from agent apps inside the same container, never from the host.
 _HTTP_HOST = "127.0.0.1"
-
-
-def _exposure() -> catalog.Exposure:
-    # Unreadable configuration keeps every gate closed; the catalog refresh and
-    # startup report the problem, and poll and cancel stay usable meanwhile.
-    return replace(catalog.Exposure.from_mapping(os.environ), features=readable_features())
-
-
-def _validate_features() -> None:
-    """Refuse to start on an invalid ``[features]`` table, like an invalid ``[specialists]``."""
-    with contextlib.suppress(BooleyLayoutError, OSError, tomllib.TOMLDecodeError):
-        enabled_features()
-
-
-def _env_timeout_seconds(name: str, default: float | None) -> float | None:
-    """Read a timeout env var; non-positive values disable that timeout."""
-    raw = os.environ.get(name)
-    if raw is None or raw == "":
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        logger.warning("Ignoring invalid %s=%r", name, raw)
-        return default
-    if value <= 0:
-        return None
-    return value
-
 
 # The reaper (booley.docker.reaper) reads this epoch-seconds heartbeat via
 # ``docker exec`` to decide if a Sandbox is idle (ADR 0018 WS2/WS4).
@@ -247,10 +157,12 @@ class _McpLifetime:
         if not self_exit:
             return cls(None, None, heartbeat_path=_MCP_HEARTBEAT_PATH)
         return cls(
-            _env_timeout_seconds(
+            _subprocess_runner.env_timeout_seconds(
                 "BOOLEY_MCP_IDLE_TIMEOUT_SECONDS", _DEFAULT_MCP_IDLE_TIMEOUT_SECONDS
             ),
-            _env_timeout_seconds("BOOLEY_MCP_MAX_AGE_SECONDS", _DEFAULT_MCP_MAX_AGE_SECONDS),
+            _subprocess_runner.env_timeout_seconds(
+                "BOOLEY_MCP_MAX_AGE_SECONDS", _DEFAULT_MCP_MAX_AGE_SECONDS
+            ),
             heartbeat_path=_MCP_HEARTBEAT_PATH,
         )
 
@@ -295,1385 +207,15 @@ class _McpLifetime:
         return ""
 
 
-def _reconcile_orphaned_jobs() -> None:
-    """Delegate startup reconciliation to the Job lifecycle owner."""
-    _JobManager().reconcile_orphaned()
-
-
-# ---------------------------------------------------------------------------
-# MCP tool discovery
-# ---------------------------------------------------------------------------
-
-
-def _discover_booley_mcp_tools() -> tuple[list[dict[str, Any]], list[str]]:
-    """Import endpoint classes and extract MCP tool definitions.
-
-    Uses ``discover_mcp_tools()`` for filtering (respects booley.toml allowlists),
-    then imports + extracts schemas only for surviving endpoints.
-    Handles built-ins and custom endpoints from ``.booley/mcp_tools/``.
-
-    Returns (MCP tools, errors) where:
-      - MCP tools: list of dicts {name, module, description, schema}
-      - errors: list of human-readable failure messages (empty on success)
-    """
-    from booley.mcp.registry import discover_mcp_tools
-
-    project_mcp_tools_dir = get_project_mcp_tools_dir()
-    specialist_config, flow_config = _get_endpoint_config()
-    filtered_endpoints = discover_mcp_tools(
-        project_mcp_tools_dir=project_mcp_tools_dir,
-        specialist_config=specialist_config,
-        flow_config=flow_config,
-    )
-    ensure_unique_names(filtered_endpoints)
-    allowed_names = {t.name for t in filtered_endpoints}
-
-    custom_mcp_tool_paths = _index_custom_mcp_tools(project_mcp_tools_dir, allowed_names)
-    builtin_results, builtin_errors = catalog.discover_builtin_definitions(
-        filtered_endpoints, _exposure()
-    )
-    custom_results, custom_errors = _discover_custom_mcp_tools(custom_mcp_tool_paths)
-    results = builtin_results + custom_results
-    errors = builtin_errors + custom_errors
-    return results, errors
-
-
-def _index_custom_mcp_tools(
-    project_mcp_tools_dir: Path | None, allowed_names: set[str]
-) -> dict[str, Path]:
-    """Build path index for custom MCP tools that passed the allowlist filter."""
-    custom_mcp_tool_paths: dict[str, Path] = {}
-    if not project_mcp_tools_dir or not project_mcp_tools_dir.is_dir():
-        return custom_mcp_tool_paths
-    for py_file in project_mcp_tools_dir.glob("*.py"):
-        if py_file.stem.startswith("_"):
-            continue
-        from booley.mcp.registry import extract_mcp_tool_info
-
-        info = extract_mcp_tool_info(py_file, builtin=False)
-        if info and info.name in allowed_names:
-            custom_mcp_tool_paths[info.name] = py_file
-    return custom_mcp_tool_paths
-
-
-def _discover_custom_mcp_tools(
-    custom_mcp_tool_paths: dict[str, Path],
-) -> tuple[list[dict[str, Any]], list[str]]:
-    """Import custom MCP tool files and extract schemas.
-
-    Returns (results, errors).
-    """
-    from booley.mcp.catalog_worker import run_schema_worker
-
-    definitions, errors = run_schema_worker(custom_mcp_tool_paths)
-    return [
-        item for item in definitions if catalog.tool_visible(item["name"], _exposure())
-    ], errors
-
-
-def get_project_mcp_tools_dir() -> Path | None:
-    """Resolve custom endpoints through the runtime-selected Booley Directory."""
-    return custom_directory(selected_directory())
-
-
-def _get_endpoint_config() -> tuple[dict[str, Any], dict[str, Any]]:
-    from booley.mcp.endpoint_config import get_endpoint_config
-
-    return get_endpoint_config()
-
-
-# ---------------------------------------------------------------------------
-# B-Wave MCP tool definitions (hand-authored)
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Dispatch helpers
-# ---------------------------------------------------------------------------
-
-
-def _resolve_transcript_dir(
-    mcp_tool_name: str, call_counts: dict[str, int], context: CallContext | None = None
-) -> Path:
-    """Build a per-invocation transcript directory for an an agent capability.
-
-    Raw path: $BOOLEY_RUNTIME_DIR/transcripts/<mcp_tool_name>/<N>/
-    Rendered Markdown sidecars are written under human-logs/transcripts.
-    where N is the 1-based invocation counter for that Specialist.
-    Falls back to a tempdir if BOOLEY_LOGS_DIR is not set (with a warning).
-    """
-    runtime_env = (
-        str(context.runtime_dir)
-        if context is not None and context.runtime_dir
-        else os.environ.get("BOOLEY_RUNTIME_DIR", "")
-    )
-    logs_dir = (
-        str(context.logs_dir)
-        if context is not None and context.logs_dir
-        else os.environ.get("BOOLEY_LOGS_DIR", "")
-    )
-    if runtime_env:
-        runtime_dir = Path(runtime_env)
-    elif logs_dir:
-        runtime_dir = logs_runtime_dir(logs_dir)
-    else:
-        # The Sandbox sets neither env var. Writing transcripts to an
-        # ephemeral OS tempdir made a failed specialist impossible to
-        # post-mortem — the raw agent output vanished with the session and was
-        # never where `booley cheat` advertises (QA_REPORT C1: an ~$0.85
-        # reviewer failure could not be inspected at all). Persist under the
-        # project's own .runtime tree so the transcript survives and is
-        # discoverable. Fall back to a tempdir only when no project exists.
-        try:
-            from booley.core.booley_dir import runtime_dir as _project_runtime_dir
-
-            runtime_dir = _project_runtime_dir()
-            logger.info(
-                "BOOLEY_LOGS_DIR not set — persisting agent transcripts under "
-                "the project runtime dir %s",
-                runtime_dir,
-            )
-        except (FileNotFoundError, ImportError, SourceCheckoutProjectError):
-            import tempfile
-
-            runtime_dir = Path(tempfile.mkdtemp(prefix="booley_logs_"))
-            logger.warning(
-                "BOOLEY_LOGS_DIR not set and no project found — agent "
-                "transcripts go to %s (may be lost after the session)",
-                runtime_dir,
-            )
-
-    call_counts[mcp_tool_name] += 1
-    seq = call_counts[mcp_tool_name]
-    transcript_dir = runtime_dir / "transcripts" / mcp_tool_name / str(seq)
-    transcript_dir.mkdir(parents=True, exist_ok=True)
-    return transcript_dir
-
-
-def _params_to_argv(
-    params: dict[str, Any], negative_flags: Mapping[str, str] | None = None
-) -> list[str]:
-    """Convert MCP params dict to CLI argv list.
-
-    ``True`` sends the flag. ``False`` sends nothing, except for a paired option
-    named in *negative_flags* (param -> ``--no-x``), where it sends the negative
-    flag so the call can override a Target default.
-
-    Option-like values (a ``--test`` selector such as ``--meminit=...``) are
-    rendered in the one-token ``--flag=value`` form: as the *next* argv item,
-    argparse would read them as a new option and drop the selector — the F-12
-    bug class, fixed here at the top of the forwarding chain.
-    """
-    argv: list[str] = []
-
-    def emit(flag: str, value: str) -> None:
-        argv.extend([f"{flag}={value}"] if value.startswith("-") else [flag, value])
-
-    for key, value in params.items():
-        flag = f"--{key.replace('_', '-')}"
-
-        if isinstance(value, bool):
-            if value:
-                argv.append(flag)
-            elif negative_flags and key in negative_flags:
-                argv.append(negative_flags[key])
-            continue
-
-        if isinstance(value, list):
-            for item in value:
-                if isinstance(item, list):
-                    argv.extend([flag, *map(str, item)])
-                else:
-                    emit(flag, str(item))
-            continue
-
-        emit(flag, str(value))
-
-    return argv
-
-
-async def _run_subprocess(
-    cmd: list[str],
-    *,
-    timeout: int = 600,
-    on_spawn: Callable[[int], None] | None = None,
-    env: dict[str, str] | None = None,
-    is_queued: Callable[[], bool] | None = None,
-    on_first_active: Callable[[], None] | None = None,
-    is_requeued: Callable[[], bool] | None = None,
-    stop_grace: float | None = None,
-    log_path: Path | None = None,
-    cwd: Path | None = None,
-) -> tuple[int, str, str, bool]:
-    """Delegate process supervision with adapter-configured diagnostic timings."""
-    return await endpoint_process.run_subprocess(
-        cmd,
-        timeout=timeout,
-        on_spawn=on_spawn,
-        env=env,
-        is_queued=is_queued,
-        on_first_active=on_first_active,
-        is_requeued=is_requeued,
-        watchdog_tick=endpoint_process.WATCHDOG_TICK_SECONDS,
-        cancel_grace=endpoint_process.CANCEL_GRACE_SECONDS,
-        stop_grace=stop_grace,
-        log_path=log_path,
-        cwd=cwd,
-    )
-
-
-# One MCP tool call's MCP payload: plain text blocks, or the SDK's combination
-# form ``(blocks, structured_dict)``, which attaches ``structuredContent`` to
-# the CallToolResult while keeping the text blocks exactly as they were
-# (mcp 1.28 ``CombinationContent``). No MCP tool declares an ``outputSchema``,
-# so the SDK performs no output validation on the attached dict — a tuple
-# return without a schema is explicitly supported.
-McpRawContent = list[TextContent] | tuple[list[TextContent], dict[str, Any]]
-McpToolContent = McpRawContent | McpDispatchResult
-
-
-def _dispatch_result(content: McpRawContent, *, is_error: bool) -> McpToolContent:
-    """Attach an explicit MCP error disposition to existing result content."""
-    if not is_error:
-        return content
-    return McpDispatchResult(value=content, is_error=True)
-
-
-def _error_result(message: str) -> McpDispatchResult:
-    """Return one caller-visible MCP error without raising a protocol error."""
-    return McpDispatchResult(value=[TextContent(type="text", text=message)], is_error=True)
-
-
-def _with_structured_report(
-    content: list[TextContent], report: dict[str, Any] | None
-) -> McpRawContent:
-    """Attach *report* as structuredContent when possible, else pass through.
-
-    The text blocks are returned untouched either way — structured output is
-    additive, never a substitute for the card the agent already parses.
-    """
-    structured = _structured_from_report(report)
-    if structured is None:
-        return content
-    return content, structured
-
-
-def _latest_report(
-    endpoint: str | None = None,
-    *,
-    located: job_results.LocatedJob | None = None,
-    context: CallContext | None = None,
-) -> dict[str, Any] | None:
-    return _MCP_JOB_REPOSITORY.latest_report(endpoint, located=located, context=context)
-
-
-def _try_read_report() -> dict[str, Any] | None:
-    return _latest_report()
-
-
-# ---------------------------------------------------------------------------
-# MCP server
-# ---------------------------------------------------------------------------
-
-
-def _log_discovery_errors(mcp_tools: list[dict[str, Any]], discovery_errors: list[str]) -> None:
-    """Log and print MCP tool discovery failures to stderr."""
-    logger.error(
-        "MCP TOOL DISCOVERY FAILURES (%d endpoints failed to load):\n  %s",
-        len(discovery_errors),
-        "\n  ".join(discovery_errors),
-    )
-    print(
-        f"[mcp] ERROR: {len(discovery_errors)} endpoint(s) failed to load. "
-        f"Only {len(mcp_tools)} MCP tools available. Failures:",
-        file=sys.stderr,
-        flush=True,
-    )
-    for err in discovery_errors:
-        print(f"[mcp]   - {err}", file=sys.stderr, flush=True)
-
-
-def _build_mcp_tool_index(mcp_tools: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Build name -> mcp_tool_def lookup for Booley + B-Wave MCP tools."""
-    index: dict[str, dict[str, Any]] = {}
-    for t in mcp_tools:
-        index[t["name"]] = t
-    for t in [
-        tool for tool in catalog.BWAVE_MCP_TOOLS if catalog.tool_visible(tool["name"], _exposure())
-    ]:
-        index[t["name"]] = t
-    return index
-
-
-def _checkout_lines(checkout: Path | None) -> tuple[str, str]:
-    """Branch and checkout lines of *checkout*, with what Git metadata cannot say as unknown."""
-    try:
-        metadata = caller_checkout.git_checkout_metadata((checkout or Path.cwd()).resolve())
-    except (OSError, ValueError, UnicodeError):
-        metadata = None
-    if metadata is None:
-        return "Branch: unknown", "Checkout: unknown"
-    root, git_dir, common_dir = metadata
-    kind = "main checkout" if git_dir == common_dir else "worktree"
-    return (
-        f"Branch: {caller_checkout.git_branch(git_dir) or 'unknown'}",
-        f"Checkout: {root} ({kind})",
-    )
-
-
-def _format_status_card(mcp_tool_names: list[str], checkout: Path | None) -> str:
-    """Return the concise user-facing Sandbox status card.
-
-    *checkout* is the caller's routed checkout; ``None`` is the server's own cwd.
-    """
-    session_id = _interactive_session_id()
-    mcp_tools_text = ", ".join(mcp_tool_names) if mcp_tool_names else "none"
-    try:
-        from booley.runtime.health_presentation import current_summary
-
-        health = current_summary(Path.cwd())
-    except Exception:  # noqa: BLE001 — status must survive corrupt/missing advisory state
-        health = "Automatic Doctor status unavailable."
-    identity = "\n".join(_checkout_lines(checkout))
-    return (
-        "```text\n"
-        f"Booley ready. Sandbox container {session_id} is running.\n"
-        f"{identity}\n"
-        f"{format_status_line()}\n"
-        f"Available MCP tools: {mcp_tools_text}.\n"
-        f"Health: {health}\n"
-        "```"
-    )
-
-
-def _dispatch_status(
-    mcp_tool_names: list[str], request_context: McpRequestContext | None
-) -> list[TextContent]:
-    """Handle the synthetic status MCP tool without spawning a subprocess."""
-    checkout = request_context.checkout if request_context is not None else None
-    return [TextContent(type="text", text=_format_status_card(mcp_tool_names, checkout))]
-
-
-def _prepend_changed_health_alert(content: McpToolContent) -> McpToolContent:
-    """Prepend a changed automatic-health issue to the first interactive result."""
-    if not catalog.status_visible(_exposure()):
-        return content
-    try:
-        from booley.runtime.health_presentation import consume_changed_summary
-
-        alert = consume_changed_summary(Path.cwd(), channel="mcp-tool", issues_only=True)
-    except Exception:  # noqa: BLE001 — health reporting must never break a Booley Flow result
-        return content
-    if alert is None:
-        return content
-    block = TextContent(type="text", text=f"HEALTH WARNING: {alert}")
-    if isinstance(content, McpDispatchResult):
-        return McpDispatchResult(
-            value=_prepend_health_block(content.value, block), is_error=content.is_error
-        )
-    return _prepend_health_block(content, block)
-
-
-def _prepend_health_block(content: object, block: TextContent) -> McpRawContent:
-    """Prepend one health block while retaining optional structured content."""
-    if isinstance(content, tuple):
-        blocks, structured = content
-        return [block, *blocks], structured
-    if not isinstance(content, list):
-        raise TypeError("MCP tool returned content that is not a list")
-    return [block, *content]
-
-
-def _frame_content(content: McpToolContent, head: str, tail: str) -> McpToolContent:
-    """Surround a result with text blocks, keeping its structured content and error flag."""
-    payload = content.value if isinstance(content, McpDispatchResult) else content
-    payload = _prepend_health_block(payload, TextContent(type="text", text=head))
-    if tail:
-        blocks, structured = payload if isinstance(payload, tuple) else (payload, None)
-        blocks = [*blocks, TextContent(type="text", text=tail)]
-        payload = blocks if structured is None else (blocks, structured)
-    return replace(content, value=payload) if isinstance(content, McpDispatchResult) else payload
-
-
-def _dispatch_targets(arguments: dict[str, Any]) -> list[TextContent]:
-    """Handle the synthetic targets-listing MCP tool in-process (no subprocess).
-
-    The same cheap ``.core``-YAML surface as ``booley targets --json``
-    (:mod:`booley.targets.target_surface`); the expensive resolved detail view stays
-    CLI-only — an agent that needs resolved files runs the Booley Flow itself.
-    """
-    import json as _json
-
-    from booley.flows.synth.recipe import synth_target_tools
-    from booley.fusesoc import fusesoc_registry
-    from booley.targets import target_surface
-
-    work_dir_error = _validate_work_dir(arguments.get("work_dir"))
-    if work_dir_error is not None:
-        return [TextContent(type="text", text=work_dir_error)]
-    project_root = resolve_work_dir(arguments)
-
-    try:
-        surface = target_surface.collect_surface(project_root)
-        surface = target_surface.filter_surface(
-            surface, for_flow=arguments.get("for_flow"), glob=arguments.get("glob")
-        )
-    except (fusesoc_registry.FuseSocError, ValueError) as exc:
-        return [TextContent(type="text", text=f"ERROR: {exc}")]
-
-    payload = target_surface.surface_payload(surface, project_root, synth_tools=synth_target_tools)
-    return [TextContent(type="text", text=_json.dumps(payload, indent=2))]
-
-
-def _format_report_card(
-    report: dict[str, Any] | None, endpoint: str | None, *, context: CallContext | None = None
-) -> str:
-    """Render a fetched run report (or a helpful not-found message)."""
-    if report is None:
-        which = f" for endpoint {endpoint!r}" if endpoint else ""
-        available = _MCP_JOB_REPOSITORY.available_report_endpoints(context=context)
-        hint = (
-            f" Reports on disk: {', '.join(available)}."
-            if available
-            else " No endpoint reports have been written in this run yet."
-        )
-        return f"No completed run report found{which}.{hint}"
-
-    header_fields = ("flow", "mcp_tool", "target", "passed", "exit_code", "timestamp", "elapsed_s")
-    lines = [
-        f"{field}: {report[field]}"
-        for field in header_fields
-        if report.get(field) not in (None, "")
-    ]
-    detail = report.get("detail")
-    if isinstance(detail, dict) and detail:
-        lines.append(f"detail: {json.dumps(detail)}")
-    card = "```text\n" + "\n".join(lines) + "\n```"
-    report_text = report.get("report_text")
-    if report_text:
-        card += f"\n--- report ---\n{report_text}"
-    return card
-
-
-def _dispatch_report(arguments: dict[str, Any]) -> McpToolContent:
-    """Handle the synthetic report-fetch MCP tool without spawning a subprocess."""
-    raw = arguments.get("endpoint")
-    endpoint = raw.strip() if isinstance(raw, str) and raw.strip() else None
-    work_dir_error = _validate_work_dir(arguments.get("work_dir"))
-    if work_dir_error is not None:
-        return _error_result(work_dir_error)
-    context = resolve_call_context(arguments)
-    try:
-        report = _latest_report(endpoint, context=context)
-    except jobrec.JobRecordError as exc:
-        return _error_result(str(exc))
-    content = [
-        TextContent(type="text", text=_format_report_card(report, endpoint, context=context))
-    ]
-    return _with_structured_report(content, report)
-
-
-async def _dispatch_bwave(
-    name: str, arguments: dict[str, Any], request_context: McpRequestContext | None = None
-) -> list[TextContent] | None:
-    """Handle B-Wave MCP tool calls. Returns None if *name* is not a B-Wave MCP tool.
-
-    The child runs in the calling agent's routed checkout, so ``@<alias>`` resolves
-    from that checkout's session store; unrouted callers keep the server cwd.
-    """
-    bwave_subcmds = {
-        "bwave": lambda a: [sys.executable, "-m", "booley.bwave.cli", *a.get("extra_args", [])]
-    }
-    builder = bwave_subcmds.get(name)
-    if builder is None:
-        return None
-    if not catalog.tool_visible(name, _exposure()):
-        return None
-    cmd = builder(arguments)
-    checkout = request_context.checkout if request_context is not None else None
-    exit_code, stdout, stderr, _timed_out = await _run_subprocess(cmd, cwd=checkout)
-    return [TextContent(type="text", text=_format_mcp_tool_result(exit_code, stdout, stderr))]
-
-
-def _job_inline_wait_seconds() -> float:
-    """Inline wait before a submit hands back a run_id (0 → detach immediately)."""
-    val = _env_timeout_seconds(
-        "BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", _DEFAULT_JOB_INLINE_WAIT_SECONDS
-    )
-    return val if val is not None else 0.0
-
-
-def _job_poll_wait_seconds() -> float:
-    """How long a single poll blocks waiting for the job (0 → return at once)."""
-    val = _env_timeout_seconds(
-        "BOOLEY_MCP_JOB_POLL_WAIT_SECONDS", catalog.DEFAULT_JOB_POLL_WAIT_SECONDS
-    )
-    return val if val is not None else 0.0
-
-
-# Ceiling for the caller-supplied booley_poll 'wait_seconds'. The binding
-# limit is NOT the configured 2h client cap but the HTTP layer beneath it:
-# With json_response=True the response carries no headers until the MCP tool
-# returns, and Node's undici kills a header-less request at ~300s (measured
-# 295s, ADR 0027 amendment 2026-07-09) regardless of MCP_TOOL_TIMEOUT. 270s
-# stays under that with margin — and also inside the Anthropic prompt-cache
-# TTL, so even a max-length poll costs the caller only a cheap cache read.
-# Claude Code's 120s default auto-background limit would cut a poll short too;
-# the image ENV CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS must stay above this ceiling.
-_POLL_WAIT_SECONDS_MAX = 270
-
-
-def _requested_poll_wait_seconds(arguments: dict[str, Any]) -> float:
-    """Resolve how long this poll call should block waiting for the job.
-
-    A caller-supplied 'wait_seconds' (long-poll, ADR 0027 amendment 2026-07-06)
-    is clamped to [0, _POLL_WAIT_SECONDS_MAX]. When absent — or not a number,
-    the same tolerant stance as the env knobs — the server default applies.
-    ``require_finite_number`` rejects both the bool trap (``True``/``False``
-    here is always a caller bug, not a duration) and NaN/inf, which would
-    otherwise poison the ``min``/``max`` clamp below.
-    """
-    raw = arguments.get("wait_seconds")
-    try:
-        seconds = require_finite_number(raw, field="wait_seconds")
-    except BoundaryError:
-        return _job_poll_wait_seconds()
-    return float(min(max(seconds, 0), _POLL_WAIT_SECONDS_MAX))
-
-
-def job_roots() -> tuple[Path, ...]:
-    """Retained roots resolved by the durable Job owner."""
-    return job_results.job_roots(container_root=call_context.container_jobs_root)
-
-
-def _job_record(run_id: str) -> jobrec.JobRecord | None:
-    return _MCP_JOB_REPOSITORY.record(run_id)
-
-
-def _job_phase(run_id: str) -> str:
-    return _MCP_JOB_REPOSITORY.phase(run_id)
-
-
-def _format_job_attached(name: str, run_id: str) -> str:
-    """Message for a duplicate submit attached to the identical in-flight run."""
-    return (
-        f"{_job_phase(run_id)}: an identical '{name}' run is already in "
-        f"flight — attached to it instead of starting a duplicate "
-        f"(run_id={run_id}). This is NOT the result. It belongs to the agent that "
-        f"started it, so call the '{catalog.POLL_MCP_TOOL_NAME}' MCP tool with "
-        f"run_id={run_id} and keep polling until it returns an EXIT_CODE."
-    )
-
-
-def _format_job_running(name: str, run_id: str) -> str:
-    """Message returned when a heavy endpoint detaches past the inline wait."""
-    phase = _job_phase(run_id)
-    retry = (
-        "the retry has not started" if OOM_REQUEUE_REASON in phase else "the run has not started"
-    )
-    status = (
-        f"is queued and has not started yet (run_id={run_id}). This is NOT the result — {retry}."
-        if phase.startswith("QUEUED")
-        else f"is taking longer than the inline wait and is now running in the background "
-        f"(run_id={run_id}). This is NOT the result — the run has not finished."
-    )
-    return (
-        f"{phase}: '{name}' {status} With several Jobs running, call "
-        f"'{catalog.POLL_MCP_TOOL_NAME}' with no run_id to get whichever of your Jobs "
-        f"finishes first; pass run_id={run_id} only to wait for this Job alone. Keep "
-        f"polling until you have its EXIT_CODE. Pass/fail criteria are recorded only "
-        f"when the run actually completes, so do not conclude the step until then."
-    )
-
-
-def _format_job_running_poll(run_id: str, owned: bool = True) -> str:
-    """Message for a poll whose job is still running (or queued).
-
-    *owned*: the polling agent started the Job, so an argument-free poll covers it.
-    """
-    advice = (
-        f"With several Jobs running, call '{catalog.POLL_MCP_TOOL_NAME}' with no run_id to "
-        f"handle whichever finishes first; pass run_id={run_id} again only to keep waiting "
-        f"for this one."
-        if owned
-        else f"Call '{catalog.POLL_MCP_TOOL_NAME}' with run_id={run_id} again to keep waiting; "
-        f"a poll with no run_id covers only Jobs you started."
-    )
-    message = f"{_job_phase(run_id)}: job {run_id} is still in progress. {advice}"
-    progress = _running_progress(run_id)
-    if progress is None:
-        return message
-    rec = _job_record(run_id)
-    if rec is not None and rec.endpoint in mcp_job.COMMAND_ENDPOINTS:
-        return f"{message} {mcp_job.running_text(rec.endpoint, progress)}"
-    completed = progress.get("completed_targets", [])
-    pending = progress.get("pending_targets", [])
-    phase = progress.get("phase", "running")
-    return (
-        f"{message} Nonterminal checkpoint ({phase}): completed targets "
-        f"{completed}; pending targets {pending}. This partial checkpoint is "
-        "not a final Flow verdict."
-    )
-
-
-def _running_progress(run_id: str) -> dict[str, Any] | None:
-    return _MCP_JOB_REPOSITORY.progress(run_id)
-
-
-def _running_handoff_content(text: str, run_id: str) -> McpToolContent:
-    """Running handoff text plus progress; an unreadable checkpoint is noted, not fatal."""
-    try:
-        progress = _running_progress(run_id)
-    except jobrec.JobRecordError as exc:
-        return [TextContent(type="text", text=f"{text}\nProgress unavailable: {exc}")]
-    return _with_structured_report([TextContent(type="text", text=text)], progress)
-
-
-def _running_poll_content(run_id: str, caller: Caller | None = None) -> McpToolContent:
-    """Running poll card enriched with the latest durable matrix checkpoint."""
-    rec = _job_record(run_id)
-    owned = caller is None or rec is None or job_ownership.owns(rec, caller)
-    content = [TextContent(type="text", text=_format_job_running_poll(run_id, owned))]
-    return _with_structured_report(content, _running_progress(run_id))
-
-
-class _McpJobRepository(job_results.JobRepository):
-    """Wire the adapter's ``job_roots`` substitution point to shared lookup."""
-
-    def roots(self) -> tuple[Path, ...]:
-        return job_roots()
-
-
-_MCP_JOB_REPOSITORY = _McpJobRepository()
-
-
-class _JobManager(JobLifecycle):
-    """MCP composition adapter; all lifecycle decisions belong to JobLifecycle."""
-
-    _repository = _MCP_JOB_REPOSITORY
-
-    @staticmethod
-    def _is_alive(process_id: int) -> bool:
-        return is_pid_alive(process_id)
-
-    @staticmethod
-    async def _run_process(cmd: list[str], **kwargs: Any) -> tuple[int, str, str, bool]:
-        return await _run_subprocess(cmd, **kwargs)
-
-    def result_text(self, run_id: str) -> str:
-        """Render a finished job's result exactly like the synchronous path."""
-        result = self.terminal_result(run_id)
-        return self._result_card(result)
-
-    @staticmethod
-    def _result_card(result: JobResult) -> str:
-        """The result text: a ``measure`` Job's own summary layout, else the generic card."""
-        report = result.report if result.report_fresh else None
-        if report is not None and report.get("endpoint") == measure_tool.MEASURE_ENDPOINT:
-            return measure_tool.result_text(result.exit_code, result.stdout, result.stderr, report)
-        return _format_mcp_tool_result(
-            result.exit_code, result.stdout, result.stderr, result.report
-        )
-
-    def result_content(self, run_id: str, *, result: JobResult | None = None) -> McpToolContent:
-        """``result_text`` as MCP content, with structuredContent attached.
-
-        Only a *fresh* report (one that provably belongs to this run, see
-        ``JobRepository.report``) is attached — the structured verdict must vouch for
-        the run's outcome, unlike the text card, which may show a non-fresh
-        report with its caveats spelled out.
-        """
-        result = result or self.terminal_result(run_id)
-        exit_code, report, report_fresh = result.exit_code, result.report, result.report_fresh
-        content = [TextContent(type="text", text=self._result_card(result))]
-        rendered = _with_structured_report(content, report if report_fresh else None)
-        return _dispatch_result(rendered, is_error=exit_code != 0)
-
-
-def _render_job_poll(
-    state: JobPoll, jobs: _JobManager, caller: Caller | None = None
-) -> McpToolContent:
-    if state.status == "unknown":
-        return _error_result(
-            f"Unknown run_id {state.run_id!r}. It may belong to a different project "
-            f"run, or the job record has been cleaned up."
-        )
-    if state.status == "finished":
-        content = jobs.result_content(state.run_id, result=state.result)
-        if caller is not None:
-            jobs.mark_read(state.run_id, caller)
-        return content
-    return _running_poll_content(state.run_id, caller)
-
-
-def _job_listing(outcome: OwnedPoll) -> str:
-    """Trailing block naming the caller's other Jobs; empty when there are none."""
-
-    def line(rec: jobrec.JobRecord, state: str) -> str:
-        text = f"- {rec.run_id}: {rec.endpoint}, Target {target_label(rec.argv)}, {state}"
-        progress = (
-            _running_progress(rec.run_id) if rec.endpoint in mcp_job.COMMAND_ENDPOINTS else None
-        )
-        return (
-            text if progress is None else f"{text}. {mcp_job.running_text(rec.endpoint, progress)}"
-        )
-
-    sections = []
-    if outcome.running:
-        lines = [line(rec, _MCP_JOB_REPOSITORY.phase_for_record(rec)) for rec in outcome.running]
-        sections.append("Still running:\n" + "\n".join(lines))
-    return "\n\n".join(sections)
-
-
-def _render_owned_poll(outcome: OwnedPoll, jobs: _JobManager, caller: Caller) -> McpToolContent:
-    """Render an argument-free poll: first finished result, nothing to wait for, or timeout."""
-    listing = _job_listing(outcome)
-    if outcome.finished is not None:
-        head = f"Result of job {outcome.finished.run_id}:"
-        return _frame_content(_render_job_poll(outcome.finished, jobs, caller), head, listing)
-    if not outcome.running:
-        text = (
-            "NOTHING TO WAIT FOR: no Job started by this agent is running, "
-            "and none has a result you have not read."
-        )
-    else:
-        text = (
-            f"RUNNING: none of your Jobs finished within the wait.\n\n{listing}\n\n"
-            f"Call '{catalog.POLL_MCP_TOOL_NAME}' with no run_id again to keep waiting."
-        )
-    return [TextContent(type="text", text=text)]
-
-
-async def _dispatch_poll_impl(
-    arguments: dict[str, Any], jobs: _JobManager, caller: Caller | None = None
-) -> McpToolContent:
-    """Validate wire inputs and compose the lifecycle's bounded poll outcome."""
-    raw = arguments.get("run_id")
-    run_id = raw.strip() if isinstance(raw, str) else ""
-    wait_seconds = _requested_poll_wait_seconds(arguments)
-    if not run_id:
-        caller = caller or Caller("", None)
-        outcome = await jobs.poll_owned(wait_seconds, caller)
-        return _render_owned_poll(outcome, jobs, caller)
-    state = await jobs.poll_status(run_id, wait_seconds)
-    return _render_job_poll(state, jobs, caller)
-
-
-async def _dispatch_sleep(arguments: dict[str, Any]) -> list[TextContent]:
-    """Handle the diagnostic sleep MCP tool: hold the call open, then report timing.
-
-    Sleeps in short ticks and logs each one, so when the client kills the call
-    before it returns, the server log still shows exactly how far the call got
-    — that log line IS the measurement. A cancelled handler (client disconnect
-    on the streamable-HTTP transport) is logged with its elapsed time and
-    re-raised.
-    """
-    raw = arguments.get("seconds")
-    try:
-        parsed = require_finite_number(raw, field="seconds")
-    except BoundaryError:
-        parsed = -1.0  # any negative sentinel trips the "non-negative" check below
-    if parsed < 0:
-        return [TextContent(type="text", text="Provide 'seconds' as a non-negative number.")]
-    requested = min(parsed, 86400.0)
-    started_wall = datetime.now(UTC)
-    started = time.monotonic()
-    deadline = started + requested
-    logger.info(
-        "booley_sleep: holding call open for %.1fs (started %s, pid %d)",
-        requested,
-        format_human_datetime(started_wall, seconds=True),
-        os.getpid(),
-    )
-    try:
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            await asyncio.sleep(min(10.0, remaining))
-            logger.info(
-                "booley_sleep: still holding, %.1fs elapsed of %.1fs",
-                time.monotonic() - started,
-                requested,
-            )
-    except asyncio.CancelledError:
-        logger.warning(
-            "booley_sleep: CANCELLED after %.1fs of %.1fs — the client "
-            "killed the call at this point",
-            time.monotonic() - started,
-            requested,
-        )
-        raise
-    elapsed = time.monotonic() - started
-    logger.info("booley_sleep: completed after %.1fs", elapsed)
-    return [
-        TextContent(
-            type="text",
-            text=(
-                f"SLEEP_COMPLETE: requested={requested:.1f}s "
-                f"elapsed={elapsed:.1f}s "
-                f"started={format_human_datetime(started_wall, seconds=True)} "
-                f"finished={format_human_datetime(datetime.now(UTC), seconds=True)} "
-                f"pid={os.getpid()}. If you are reading this, the call survived "
-                f"the client's MCP-tool-call cap at this duration."
-            ),
-        )
-    ]
-
-
-async def _dispatch_cancel_impl(arguments: dict[str, Any], jobs: _JobManager) -> list[TextContent]:
-    """Handle the synthetic cancel MCP tool for queued and running jobs."""
-    raw = arguments.get("run_id")
-    run_id = raw.strip() if isinstance(raw, str) else ""
-    if not run_id:
-        return [TextContent(type="text", text="Provide the 'run_id' of a queued job.")]
-    record = jobs._read_run(run_id)
-    phase = await jobs.cancel(run_id)
-    if phase is None:
-        return [TextContent(type="text", text=f"Unknown run_id {run_id!r}.")]
-    if phase == "already_finished":
-        return [
-            TextContent(
-                type="text",
-                text=f"Job {run_id} already finished — nothing to cancel. "
-                f"Fetch its result with '{catalog.POLL_MCP_TOOL_NAME}'.",
-            )
-        ]
-    if phase == "finished":
-        return [
-            TextContent(
-                type="text",
-                text=f"Job {run_id} finished before cancellation took effect. "
-                f"Fetch its result with '{catalog.POLL_MCP_TOOL_NAME}'.",
-            )
-        ]
-    grace_endpoint = "" if record is None else record.endpoint
-    return [
-        TextContent(
-            type="text",
-            text=(
-                f"CANCELLED: {phase} job {run_id} was withdrawn before it started."
-                if phase == "queued"
-                else f"CANCELLED: running job {run_id} received SIGTERM; any process "
-                f"still alive after {endpoint_process.cancel_grace_seconds(grace_endpoint):.0f}s "
-                "was force-killed."
-            ),
-        )
-    ]
-
-
-async def _dispatch_async_job(
-    name: str,
-    cmd: list[str],
-    mcp_tool_timeout: int,
-    jobs: _JobManager,
-    *,
-    context: CallContext,
-    caller: Caller | None = None,
-    inline_wait: float | None = None,
-    attach: bool = True,
-) -> McpToolContent:
-    """Compose inline completion or a background handoff from the lifecycle.
-
-    *inline_wait* replaces the configured inline wait; 0 hands the ``run_id`` back at once.
-    *attach* False never joins identical live work.
-    """
-    try:
-        submission = await jobs.submit_and_wait(
-            name,
-            cmd,
-            mcp_tool_timeout,
-            context=context,
-            wait_seconds=_job_inline_wait_seconds() if inline_wait is None else inline_wait,
-            caller=caller,
-            attach=attach,
-        )
-        state = submission.poll
-        if state.status != "running" or (submission.attached and not state.tracked):
-            return _render_job_poll(state, jobs, caller)
-    except jobrec.JobRecordError as exc:
-        return _error_result(str(exc))
-    text = (
-        _format_job_attached(name, state.run_id)
-        if submission.attached
-        else _format_job_running(name, state.run_id)
-    )
-    return _running_handoff_content(text, state.run_id)
-
-
-async def _attach_to_job(name: str, run_id: str, jobs: _JobManager) -> McpToolContent:
-    """Compose an attached live Job after the lifecycle's inline wait."""
-    state = await jobs.poll(run_id, _job_inline_wait_seconds())
-    if state.status != "running" or not state.tracked:
-        return _render_job_poll(state, jobs)
-    return _running_handoff_content(_format_job_attached(name, run_id), run_id)
-
-
-def _validate_work_dir(value: Any) -> str | None:
-    """Reject a ``work_dir`` argument that is not a usable checkout root.
-
-    The agent-facing ``work_dir`` retargets an endpoint at another checkout (a
-    linked git worktree, e.g. a T3 Code thread's). Fail-closed
-    validation: an arbitrary directory would silently scan zero cores or —
-    worse — a stale copy of the RTL, so anything that is not the session
-    workspace itself or the root of a linked worktree (``.git`` is a *file*
-    pointing at the parent repo's ``.git/worktrees/``) is refused up front
-    with guidance, before a subprocess is ever spawned.
-
-    Returns an error message, or None when the argument is absent or valid.
-    """
-    if value is None:
-        return None
-    work_dir = Path(str(value))
-    if not work_dir.is_absolute():
-        work_dir = Path.cwd() / work_dir
-    try:
-        resolved = work_dir.resolve()
-    except OSError as exc:
-        return f"ERROR: work_dir {value!r} cannot be resolved: {exc}"
-    if resolved == Path.cwd().resolve():
-        return None  # explicit spelling of the default
-    if not resolved.is_dir():
-        return (
-            f"ERROR: work_dir {value!r} does not exist. Pass the root of an "
-            "existing linked worktree, such as a T3 Code thread's."
-        )
-    if not is_linked_worktree(resolved):
-        return (
-            f"ERROR: work_dir {value!r} is not the root of a linked git "
-            "worktree (no .git pointer file). Pass the root of a linked "
-            "worktree of this repository, or omit work_dir to run against the session workspace."
-        )
-    return None
-
-
-def _endpoint_command(
-    name: str, arguments: dict[str, Any], definition: dict[str, Any], call_counts: dict[str, int]
-) -> list[str]:
-    """Build the canonical subprocess command for one endpoint definition."""
-    arguments = dict(arguments)
-    argv = _params_to_argv(arguments, definition.get("negative_flags"))
-    if definition.get("is_specialist"):
-        transcript_dir = _resolve_transcript_dir(name, call_counts)
-        argv.extend(["--transcript-dir", str(transcript_dir)])
-    module = definition["module"]
-    if definition.get("is_custom") and definition.get("custom_path"):
-        return ["python", definition["custom_path"], *argv]
-    module_path = definition.get("module_path") or f"booley.mcp.{module}"
-    return ["python", "-m", module_path, *argv]
-
-
-async def _run_inline_endpoint(
-    name: str,
-    cmd: list[str],
-    timeout: int,
-    jobs: _JobManager,
-    *,
-    context: CallContext,
-    publish_activity: bool,
-) -> tuple[int, str, str, bool]:
-    """Run inline work, recording only user-visible endpoint activity."""
-    if publish_activity:
-        return await jobs.run_synchronous(name, cmd, timeout, context=context)
-    return await _run_subprocess(
-        cmd,
-        timeout=timeout,
-        env=endpoint_process.endpoint_subprocess_env(
-            context, pytest_scope=name, BOOLEY_DISPLAY_INVOCATION_ID=uuid.uuid4().hex
-        ),
-    )
-
-
-def _unroutable_endpoint_error(
-    arguments: Mapping[str, Any], request_context: McpRequestContext | None
-) -> str | None:
-    """Refuse a routed caller's call that still names no ``work_dir`` after routing.
-
-    The endpoint cannot be retargeted at the caller's checkout (it gets one only
-    through ``--work-dir``); running it would silently use the server cwd while the
-    Session shows the worktree.
-    """
-    if request_context is None or request_context.checkout is None or arguments.get("work_dir"):
-        return None
-    return (
-        "ERROR: Project-defined endpoints must declare `work_dir` to run for a caller "
-        "working in a linked worktree."
-    )
-
-
-async def _dispatch_booley_mcp_tool(
-    name: str,
-    arguments: dict[str, Any],
-    mcp_tool_def: dict[str, Any],
-    mcp_tool_call_counts: dict[str, int],
-    jobs: _JobManager,
-    request_context: McpRequestContext | None = None,
-    caller: Caller | None = None,
-) -> McpToolContent:
-    """Run a Booley Flow subprocess and return an MCP result.
-
-    Memory-admitted endpoints (``memory_admitted`` in the definition) go through
-    the submit/poll job model (ADR 0027): admission can queue them past the MCP
-    client's call cap, so holding the call open orphans the subprocess and BLOCKs
-    the next call. Everything else stays synchronous and returns its full result
-    inline.
-    """
-    work_dir_error = _validate_work_dir(arguments.get("work_dir")) or _unroutable_endpoint_error(
-        arguments, request_context
-    )
-    if work_dir_error is not None:
-        return _error_result(work_dir_error)
-    context = resolve_call_context(arguments)
-
-    cmd = _endpoint_command(name, arguments, mcp_tool_def, mcp_tool_call_counts)
-
-    try:
-        mcp_tool_timeout = _mcp_tool_timeout_seconds(arguments, mcp_tool_def, context=context)
-    except ValueError as exc:
-        return _error_result(f"ERROR: invalid Flow timeout: {exc}")
-    logger.info("Dispatching %s (timeout=%ds): %s", name, mcp_tool_timeout, " ".join(cmd))
-
-    if mcp_tool_def.get("memory_admitted"):
-        return await _dispatch_async_job(
-            name, cmd, mcp_tool_timeout, jobs, context=context, caller=caller
-        )
-
-    exit_code, stdout, stderr, _timed_out = await _run_inline_endpoint(
-        name,
-        cmd,
-        mcp_tool_timeout,
-        jobs,
-        context=context,
-        publish_activity=bool(mcp_tool_def.get("is_flow") or mcp_tool_def.get("is_specialist")),
-    )
-    skip_report = bool(arguments.get("dry_run")) and bool(
-        mcp_tool_def.get("non_persisting_dry_run")
-    )
-    report_note = ""
-    try:
-        report = None if skip_report else _try_read_report()
-    except jobrec.JobRecordError as exc:
-        # The run finished: keep its verdict and say the report was unreadable.
-        report = None
-        report_note = f"\nReport unavailable: {exc}"
-    content = [
-        TextContent(
-            type="text",
-            text=_format_mcp_tool_result(exit_code, stdout, stderr, report) + report_note,
-        )
-    ]
-    rendered = _with_structured_report(content, report)
-    return _dispatch_result(rendered, is_error=exit_code != 0)
-
-
-def _mcp_tool_timeout_seconds(
-    arguments: dict[str, Any], mcp_tool_def: dict[str, Any], *, context: CallContext
-) -> int:
-    """Outer kill budget for an endpoint subprocess.
-
-    The Flow's Job time budget for this call, never less than the definition's
-    default timeout; an endpoint that declares no budget gets that default.
-    """
-    default = int(mcp_tool_def.get("default_timeout") or 600)
-    budget = mcp_tool_def.get("job_time_budget")
-    if budget is None:
-        return default
-    return max(default, budget(arguments, context.explicit_work_dir))
-
-
-def _dispatch_coverage_evidence(arguments: dict[str, Any]) -> McpToolContent:
-    """Serve one bounded query from the Coverage Record-scoped evidence module."""
-    from booley.mcp.coverage_evidence import query_active_coverage_evidence
-
-    try:
-        result = query_active_coverage_evidence(arguments)
-    except (OSError, ValueError) as exc:
-        result = {"error": "coverage_evidence_rejected", "message": str(exc)}
-    return [TextContent(type="text", text=json.dumps(result, sort_keys=True))]
-
-
-async def _dispatch_command_job(
-    endpoint: str,
-    argv: list[str],
-    arguments: dict[str, Any],
-    jobs: _JobManager,
-    caller: Caller | None,
-) -> McpToolContent:
-    """Submit ``booley measure`` or ``booley review`` as a Job; hand its ``run_id`` back at once.
-
-    The command runs with the plain call context. It never
-    attaches to an identical live Job: ``HEAD`` and the base branch move while one runs, so
-    the same argv can name another commit.
-    """
-    work_dir_error = _validate_work_dir(arguments.get("work_dir"))
-    if work_dir_error is not None:
-        return _error_result(work_dir_error)
-    context = resolve_call_context(arguments)
-    return await _dispatch_async_job(
-        endpoint,
-        argv,
-        mcp_job.COMMAND_JOB_TIMEOUT_S,
-        jobs,
-        context=context,
-        caller=caller,
-        inline_wait=0,
-        attach=False,
-    )
-
-
-# Command Job tool name -> its endpoint, its argv builder and whether the tool is offered.
-_COMMAND_TOOLS: dict[
-    str, tuple[str, Callable[[dict[str, Any]], list[str]], Callable[[catalog.Exposure], bool]]
-] = {
-    measure_tool.MEASURE_TOOL_NAME: (
-        mcp_job.MEASURE_ENDPOINT,
-        measure_tool.measure_argv,
-        catalog.measure_visible,
-    ),
-    review_tool.REVIEW_TOOL_NAME: (
-        mcp_job.REVIEW_ENDPOINT,
-        review_tool.review_argv,
-        catalog.review_visible,
-    ),
-}
-
-
-async def _dispatch_command_or_cancel(
-    name: str, arguments: dict[str, Any], jobs: _JobManager, caller: Caller | None
-) -> McpToolContent | None:
-    """Route a command Job tool and ``booley_cancel``; ``None`` when the tool is hidden."""
-    exposure = _exposure()
-    if name == catalog.CANCEL_MCP_TOOL_NAME:
-        return (
-            await _dispatch_cancel(arguments, jobs)
-            if catalog.utilities_visible(exposure)
-            else None
-        )
-    endpoint, argv_of, visible = _COMMAND_TOOLS[name]
-    if not visible(exposure):
-        return None
-    return await _dispatch_command_job(endpoint, argv_of(arguments), arguments, jobs, caller)
-
-
-async def _dispatch_special_mcp_tool(
-    name: str,
-    arguments: dict[str, Any],
-    jobs: _JobManager,
-    status_mcp_tool_names: list[str],
-    request_context: McpRequestContext | None = None,
-    caller: Caller | None = None,
-) -> McpToolContent | McpInputRequired | None:
-    """Route the fixed, always-nameable meta MCP tools (status/report/poll/cancel/sleep).
-
-    Returns ``None`` when *name* isn't one of these — the caller falls through
-    to Booley/B-Wave MCP-tool dispatch.
-    """
-    # The synchronous meta MCP tools share one shape (visibility gate + handler);
-    # a hidden-but-named MCP tool falls through to None like an unknown name.
-    sync_meta: dict[str, tuple[Callable[[], bool], Callable[[], McpToolContent]]] = {
-        catalog.STATUS_MCP_TOOL_NAME: (
-            lambda: catalog.status_visible(_exposure()),
-            lambda: _dispatch_status(status_mcp_tool_names, request_context),
-        ),
-        catalog.REPORT_MCP_TOOL_NAME: (
-            lambda: catalog.report_visible(_exposure()),
-            lambda: _dispatch_report(arguments),
-        ),
-        catalog.TARGETS_MCP_TOOL_NAME: (
-            lambda: catalog.utilities_visible(_exposure()),
-            lambda: _dispatch_targets(arguments),
-        ),
-        catalog.COVERAGE_EVIDENCE_TOOL_NAME: (
-            lambda: catalog.coverage_visible(_exposure()),
-            lambda: _dispatch_coverage_evidence(arguments),
-        ),
-    }
-    entry = sync_meta.get(name)
-    if entry is not None:
-        visible, handler = entry
-        return handler() if visible() else None
-    if name == catalog.POLL_MCP_TOOL_NAME and catalog.utilities_visible(_exposure()):
-        return await _dispatch_poll(arguments, jobs, caller)
-    if name in _COMMAND_TOOLS or name == catalog.CANCEL_MCP_TOOL_NAME:
-        return await _dispatch_command_or_cancel(name, arguments, jobs, caller)
-    if name == catalog.SLEEP_MCP_TOOL_NAME and _exposure().debug:
-        return await _dispatch_sleep(arguments)
-    return None
-
-
-async def _dispatch_application_tool(
-    name: str,
-    arguments: dict[str, Any],
-    mcp_tool_def: Mapping[str, Any],
-    *,
-    jobs: _JobManager,
-    status_mcp_tool_names: list[str],
-    mcp_tool_call_counts: dict[str, int],
-    request_context: McpRequestContext | None = None,
-    server_identity: str | None = None,
-) -> McpToolContent | McpInputRequired:
-    """Dispatch one validated application call to its concrete endpoint."""
-    caller = (
-        None
-        if server_identity is None
-        else job_ownership.caller_for(server_identity, request_context)
-    )
-    special_result = await _dispatch_special_mcp_tool(
-        name,
-        arguments,
-        jobs,
-        status_mcp_tool_names,
-        request_context=request_context,
-        caller=caller,
-    )
-    if special_result is not None:
-        return special_result
-    bwave_result = await _dispatch_bwave(name, arguments, request_context)
-    if bwave_result is not None:
-        return _prepend_changed_health_alert(bwave_result)
-    # Status, poll, cancel and report tools were dispatched above and stay open, so
-    # an agent can still inspect and cancel; running a Flow or Specialist refuses.
-    try:
-        refuse_retired_config(None)
-    except RetiredConfigError as exc:
-        return _error_result(f"ERROR: {exc}")
-    args = (name, arguments, dict(mcp_tool_def), mcp_tool_call_counts, jobs)
-    result = (
-        await _dispatch_booley_mcp_tool(*args, caller=caller)
-        if request_context is None
-        else await _dispatch_booley_mcp_tool(*args, request_context=request_context, caller=caller)
-    )
-    return _prepend_changed_health_alert(result)
-
-
-def _build_mcp_application(
-    mcp_tools: list[dict[str, Any]],
-    discovery_errors: list[str],
-    lifetime: _McpLifetime,
-    *,
-    live: bool = False,
-    server_identity: str | None = None,
-) -> McpApplication:
-    """Build the SDK-independent catalog and endpoint dispatcher.
-
-    *server_identity* names the owner of Jobs this server starts (see
-    :mod:`booley.mcp.job_ownership`); a client-spawned server derives its own.
-    """
-    server_identity = server_identity or job_ownership.server_identity()
-    from booley.targets.flow_names import canonical
-
-    mcp_tool_index = _build_mcp_tool_index(mcp_tools)
-    status_mcp_tool_names: list[str] = []
-    jobs = _JobManager(lifetime)
-    mcp_tool_call_counts: dict[str, int] = collections.defaultdict(int)
-
-    async def dispatch(
-        name: str, arguments: dict[str, Any], mcp_tool_def: Mapping[str, Any]
-    ) -> McpToolContent | McpInputRequired:
-        return await _dispatch_application_tool(
-            name,
-            arguments,
-            mcp_tool_def,
-            jobs=jobs,
-            status_mcp_tool_names=status_mcp_tool_names,
-            mcp_tool_call_counts=mcp_tool_call_counts,
-            server_identity=server_identity,
-        )
-
-    async def request_dispatch(
-        name: str,
-        arguments: dict[str, Any],
-        mcp_tool_def: Mapping[str, Any],
-        context: McpRequestContext,
-    ) -> McpToolContent | McpInputRequired:
-        return await _dispatch_application_tool(
-            name,
-            arguments,
-            mcp_tool_def,
-            jobs=jobs,
-            status_mcp_tool_names=status_mcp_tool_names,
-            mcp_tool_call_counts=mcp_tool_call_counts,
-            server_identity=server_identity,
-            request_context=context,
-        )
-
-    notice = UnreadNotice(jobs)
-
-    def append_unread_notice(
-        payload: McpToolPayload, context: McpRequestContext
-    ) -> McpToolPayload:
-        """End every tool response with the caller's finished-but-unread Jobs."""
-        return notice.append(payload, job_ownership.caller_for(server_identity, context))
-
-    application = McpApplication(
-        catalog.visible_definitions(_exposure(), mcp_tools),
-        dispatch=dispatch,
-        canonicalize=canonical,
-        on_discovery_error=discovery_errors.append,
-        request_dispatch=request_dispatch,
-        finalize=append_unread_notice,
-    )
-    status_mcp_tool_names.extend(
-        tool.name for tool in application.list_tools() if tool.name in mcp_tool_index
-    )
-
-    def publish_names(endpoints: list[dict[str, Any]]) -> None:
-        advertised = {tool.name for tool in application.list_tools()}
-        endpoint_index = _build_mcp_tool_index(endpoints)
-        status_mcp_tool_names[:] = sorted(advertised.intersection(endpoint_index))
-
-    if live:
-        from booley.core.checkout_role import SourceCheckoutProjectError
-
-        # Schema-only adapters may supply definitions without selecting a Project.
-        # Real discovery still enforces the source-checkout guard.
-        with contextlib.suppress(SourceCheckoutProjectError):
-            application.live_catalog = LiveCatalog(
-                application,
-                mcp_tools,
-                definitions_provider=lambda endpoints: catalog.visible_definitions(
-                    _exposure(), endpoints
-                ),
-                builtin_provider=lambda discovered: catalog.discover_builtin_definitions(
-                    discovered, _exposure()
-                ),
-                visible=lambda name: catalog.tool_visible(name, _exposure()),
-                on_publish=publish_names,
-            )
-
-    return application
-
-
-def _build_mcp_catalog(
-    lifetime: _McpLifetime, server_identity: str | None = None
-) -> tuple[McpApplication, list[dict[str, Any]], list[str]]:
-    """Discover and validate the catalog shared by live startup and probes."""
-    from booley.core.checkout_role import SourceCheckoutProjectError
-
-    directory = None
-    with contextlib.suppress(SourceCheckoutProjectError):
-        directory = selected_directory()
-    initial_fingerprint = project_fingerprint(directory)
-    mcp_tools, discovery_errors = _discover_booley_mcp_tools()
-    logger.info("Discovered %d Booley MCP tools", len(mcp_tools))
-    application = _build_mcp_application(
-        mcp_tools, discovery_errors, lifetime, live=True, server_identity=server_identity
-    )
-    if (
-        application.live_catalog is not None
-        and application.live_catalog.fingerprint() != initial_fingerprint
-    ):
-        raise RuntimeError("MCP catalog inputs changed during startup; retry startup")
-    return application, mcp_tools, discovery_errors
-
-
 def build_mcp_probe_payload() -> dict[str, Any]:
     """Build the real Sandbox catalog and return Doctor's payload, creating nothing.
 
     The log location is resolved and checked, not made.
     """
     _load_agent_settings_from_toml()
-    application, _mcp_tools, discovery_errors = _build_mcp_catalog(_McpLifetime(None, None))
+    application, _mcp_tools, discovery_errors = _bootstrap.build_mcp_catalog(
+        _McpLifetime(None, None)
+    )
     logs_dir = os.environ.get("BOOLEY_LOGS_DIR") or str(_job_logs_dir() or "")
     return {
         "tools": [tool.name for tool in application.list_tools()],
@@ -1825,15 +367,26 @@ def _application_request_context(
     return McpRequestContext(context.protocol_version, form, params.request_state, responses)
 
 
-def _build_sdk_server(application: McpApplication, lifetime: _McpLifetime) -> Server:
+_BOUNDARY_EXEMPT_TOOLS = frozenset({catalog.POLL_MCP_TOOL_NAME, catalog.CANCEL_MCP_TOOL_NAME})
+
+
+def _validate_project_boundary(validate_project: bool) -> None:
+    """Re-check Project selection and retired custom-tool directory on requests."""
+    if not validate_project:
+        return
+    custom_directory(BooleyPaths.from_ambient().checkout_dir)
+
+
+def _build_sdk_server(
+    application: McpApplication, lifetime: _McpLifetime, *, validate_project: bool = False
+) -> Server:
     """Adapt the Booley MCP application to the MCP SDK server callbacks."""
 
     async def handle_list_tools(
         _ctx: ServerRequestContext, _params: PaginatedRequestParams | None
     ) -> ListToolsResult:
         lifetime.mark_activity()
-        if application.live_catalog is not None:
-            await application.live_catalog.refresh()
+        _validate_project_boundary(validate_project)
         return ListToolsResult(tools=[_sdk_tool(tool) for tool in application.list_tools()])
 
     async def handle_call_tool(
@@ -1843,30 +396,18 @@ def _build_sdk_server(application: McpApplication, lifetime: _McpLifetime) -> Se
         try:
             from booley.targets.flow_names import canonical
 
-            catalog = application.live_catalog
-            if catalog is not None and catalog.needs_refresh(canonical(params.name)):
-                await catalog.refresh()
+            if canonical(params.name) not in _BOUNDARY_EXEMPT_TOOLS:
+                _validate_project_boundary(validate_project)
             return await _call_application_tool(application, params, _ctx)
         finally:
             lifetime.mark_mcp_endpoint_end()
 
-    changes = (
-        ToolChanges(application.live_catalog) if application.live_catalog is not None else None
-    )
-    server_type = ChangingToolsServer if changes is not None else Server
-    server = server_type(
+    server = Server(
         "booley",
         version=__version__,
         on_list_tools=handle_list_tools,
         on_call_tool=handle_call_tool,
-        **(
-            {"lifespan": changes.lifespan, "on_subscriptions_listen": changes.listen}
-            if changes is not None
-            else {}
-        ),
     )
-    if changes is not None:
-        server.middleware.append(changes.remember_legacy_peer)
     server.middleware.append(
         RequestStateBoundary(
             RequestStateSecurity.ephemeral(audience="booley"), default_audience="booley"
@@ -1879,12 +420,17 @@ def _build_server(
     lifetime: _McpLifetime | None = None, *, server_identity: str | None = None
 ) -> tuple[Server, list[dict[str, Any]]]:
     """Build the MCP v2 adapter around the Booley MCP application."""
-    _reconcile_orphaned_jobs()
+    _job_dispatch.reconcile_orphaned_jobs()
     lifetime = lifetime or _McpLifetime(None, None)
-    application, mcp_tools, discovery_errors = _build_mcp_catalog(lifetime, server_identity)
+    application, mcp_tools, discovery_errors = _bootstrap.build_mcp_catalog(
+        lifetime, server_identity
+    )
     if discovery_errors:
-        _log_discovery_errors(mcp_tools, discovery_errors)
-    server = _build_sdk_server(application, lifetime)
+        _bootstrap.log_discovery_errors(mcp_tools, discovery_errors)
+    project_dir = None
+    with contextlib.suppress(SourceCheckoutProjectError):
+        project_dir = selected_directory()
+    server = _build_sdk_server(application, lifetime, validate_project=project_dir is not None)
     return server, mcp_tools
 
 
@@ -1898,23 +444,6 @@ def _sdk_tool(tool: McpToolDefinition) -> McpSdkTool:
     )
 
 
-def _interactive_session_id() -> str:
-    """Stable per-tab identifier for the Sandbox logs directory.
-
-    The container hostname is Docker's short container ID by default — so
-    this also identifies which tab the logs belong to.  Falls back to the
-    MCP server's PID when the hostname is missing or degenerate (e.g.
-    running directly on the host instead of in the sandbox container).
-    """
-    try:
-        hostname = socket.gethostname().strip()
-    except OSError:
-        hostname = ""
-    if hostname and hostname != "localhost":
-        return hostname
-    return f"pid{os.getpid()}"
-
-
 def _job_logs_dir() -> Path | None:
     """The Sandbox's per-session logs directory under the Main Booley Directory, unmade.
 
@@ -1922,8 +451,10 @@ def _job_logs_dir() -> Path | None:
     and CWD; ``None`` means there is no Project or no usable Booley Directory.
     """
     try:
-        selected = resolve_booley_dir()
-        booley_dir = canonical_project_alias_path(resolve_common_booley_dir())
+        paths = BooleyPaths.from_ambient()
+        selected = paths.checkout_dir
+        common = paths.common_dir
+        booley_dir = canonical_project_alias_path(common)
     except (FileNotFoundError, SourceCheckoutProjectError):
         return None
     except (OSError, ValueError, RuntimeError) as exc:
@@ -1931,8 +462,8 @@ def _job_logs_dir() -> Path | None:
         return None
     if not booley_dir.is_dir():
         return None
-    session_id = _interactive_session_id()
-    if selected.resolve() != resolve_common_booley_dir().resolve():
+    session_id = _protocol_handlers.interactive_session_id()
+    if selected.resolve() != common.resolve():
         # Host servers of different checkouts share a hostname: keep their Job
         # records, reports and Specialist sessions apart in the shared directory.
         session_id += "-" + hashlib.sha256(str(selected.resolve()).encode()).hexdigest()[:8]
@@ -1943,7 +474,7 @@ def _maybe_configure_job_logs_dir() -> None:
     """In the Sandbox, point ``BOOLEY_LOGS_DIR`` at the Main Booley Directory.
 
     Without this, transcripts from MCP-driven endpoint
-    calls land in an OS tempdir (see ``_resolve_transcript_dir``), which
+    calls land in an OS tempdir (see ``_endpoint_dispatch.resolve_transcript_dir``), which
     disappears on container exit. An explicitly configured ``BOOLEY_LOGS_DIR``
     takes precedence over this default.
 
@@ -2029,7 +560,9 @@ def _run_http(port: int) -> None:
     lifetime = _McpLifetime.from_env(self_exit=False)
     server, _ = _build_server(
         lifetime,
-        server_identity=job_ownership.http_server_identity(_interactive_session_id(), port),
+        server_identity=job_ownership.http_server_identity(
+            _protocol_handlers.interactive_session_id(), port
+        ),
     )
     handle_pruning.prune_at_start()
     app = _streamable_http_app(server)
@@ -2120,7 +653,7 @@ def main() -> None:
     )
     args = parser.parse_args()
     try:
-        _validate_features()
+        _bootstrap.validate_features()
         if args.transport == "http":
             _run_http(args.port if args.port is not None else http_port())
         else:
@@ -2128,22 +661,6 @@ def main() -> None:
     except (EndpointConfigError, FeatureConfigError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
-
-
-async def _dispatch_poll(
-    arguments: dict[str, Any], jobs: _JobManager, caller: Caller | None = None
-) -> McpToolContent:
-    try:
-        return await _dispatch_poll_impl(arguments, jobs, caller)
-    except jobrec.JobRecordError as exc:
-        return _error_result(str(exc))
-
-
-async def _dispatch_cancel(arguments: dict[str, Any], jobs: _JobManager) -> McpToolContent:
-    try:
-        return await _dispatch_cancel_impl(arguments, jobs)
-    except jobrec.JobRecordError as exc:
-        return _error_result(str(exc))
 
 
 if __name__ == "__main__":

@@ -19,8 +19,8 @@ from tests.owned_scratch_support import (
 )
 from tests.time_budget import scaled
 
-from booley.runtime import _codex_backend as cb
 from booley.runtime import auth_token
+from booley.runtime.agents import _codex_backend as cb
 
 
 @pytest.fixture

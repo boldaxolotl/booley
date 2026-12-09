@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from booley.core.booley_dir import BooleyPaths
 from booley.mcp.endpoint_config import endpoint_is_enabled, parse_specialist_config
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,33 @@ SKIP_MODULES = frozenset({"__init__", "base", "specialist", "registry"})
 BUILTIN_FLOW_PACKAGES = ("sim", "lint", "synth", "fpga", "mutation")
 _FLOW_BASE_NAMES = frozenset({"BooleyFlow", "BuiltinFlow", "ImplementationFlow"})
 _ENDPOINT_BASE_NAMES = _FLOW_BASE_NAMES | {"McpTool", "Specialist"}
+
+
+def selected_directory() -> Path | None:
+    """Preserve built-in-only startup when no Project has been selected."""
+    try:
+        return BooleyPaths.from_ambient().checkout_dir
+    except FileNotFoundError:
+        return None
+
+
+def custom_directory(directory: Path | None) -> Path | None:
+    """Validate the retired directory boundary, including later installations."""
+    if directory is None:
+        return None
+    current, retired = directory / "mcp_tools", directory / "tools"
+    if retired.is_dir() and not current.is_dir():
+        raise RuntimeError(
+            f"{retired} is retired; rename it to {current} and migrate legacy `Tool` classes "
+            "to McpTool, Specialist, or BooleyFlow"
+        )
+    return current if current.is_dir() else None
+
+
+def ensure_unique_names(candidates: list[McpToolInfo]) -> None:
+    """Reject ambiguous metadata before a path index could discard a duplicate."""
+    if len({item.name for item in candidates}) != len(candidates):
+        raise ValueError("Duplicate MCP endpoint name in discovery")
 
 
 def flow_blurb(description: str) -> str:

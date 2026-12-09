@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from booley.harness import doctor
-from booley.runtime import project_image as pi
+from booley.runtime.images import project_image as pi
 
 _GIB = 1024**3
 

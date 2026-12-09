@@ -6,8 +6,8 @@ from types import SimpleNamespace
 import pytest
 
 from booley.config.sandbox import project_image_name
-from booley.runtime import image_lifecycle as lifecycle
-from booley.runtime.image_identity import ImageMetadata
+from booley.runtime.images import image_lifecycle as lifecycle
+from booley.runtime.images.image_identity import ImageMetadata
 from tests.harness.test_image_lifecycle import (
     RISCV_ENVIRONMENT,
     FakeDocker,
@@ -185,7 +185,7 @@ def test_other_project_compatible_artifact_is_reused_without_shared_retag(tmp_pa
 
 
 def test_manual_final_scratch_cannot_claim_parent_with_labels(tmp_path, monkeypatch):
-    from booley.harness import image_lifecycle as harness
+    from booley.runtime.images import build_execution
 
     # Private seam: the real adapter checks ancestry and build context only inside a
     # real `docker build`, so the manual-final-scratch check is called directly.
@@ -193,7 +193,7 @@ def test_manual_final_scratch_cannot_claim_parent_with_labels(tmp_path, monkeypa
     docker = SimpleNamespace(
         inspect=lambda ref: ImageMetadata(ref, f"sha256:{ref}", {}, {}, layers[ref])
     )
-    adapter = harness._IncrementalBuildAdapter(tmp_path, docker, verbose=False)
+    adapter = build_execution._IncrementalBuildAdapter(tmp_path, docker, verbose=False)
     with pytest.raises(lifecycle.ImageLifecycleError, match="does not descend"):
         adapter._verify_manual_ancestry("child", "parent")
 
@@ -377,7 +377,7 @@ def test_run_init_observes_bootstrap_only_and_fails_base_before_project_mutation
 def test_init_ignores_a_journal_in_the_real_home_config(tmp_path, monkeypatch):
     """A journal under the real home config must not be recovered by init (#3837)."""
     from booley.harness import init_cmd
-    from booley.runtime import issuance_invalidation
+    from booley.runtime.session import issuance_invalidation
     from tests.harness.test_init_bootstrap import _args
 
     home = tmp_path / "home"
@@ -409,7 +409,7 @@ def test_init_ignores_a_journal_in_the_real_home_config(tmp_path, monkeypatch):
 
 
 def test_generated_file_symlink_is_user_owned(tmp_path):
-    from booley.runtime import project_image
+    from booley.runtime.images import project_image
 
     target = tmp_path / "user-recipe"
     target.write_text("FROM scratch\n")
@@ -443,7 +443,7 @@ class _PreservingDependencyBuilder(TransactionBuilder):
         self.root = root
 
     def prepare(self, node, **kwargs):
-        from booley.harness.image_lifecycle import _IncrementalBuildAdapter
+        from booley.runtime.images.build_execution import _IncrementalBuildAdapter
 
         directory = self.root / ".booley/docker"
         before = (directory / "requirements.txt").read_bytes()

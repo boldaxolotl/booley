@@ -98,9 +98,9 @@ RUN printf 'Acquire::Retries "8";\n' > /etc/apt/apt.conf.d/99-network-retries \
 # fetched full (NOT --shallow-submodules): sv-elab/slang pin non-tip commits a
 # shallow submodule fetch can miss.
 # renovate: datasource=github-tags depName=YosysHQ/yosys
-ARG YOSYS_VERSION=v0.70
+ARG YOSYS_VERSION=v0.71
 # pin-companion: YOSYS_VERSION
-ARG YOSYS_REF=28ba3cb926fe376fa05ebfc1b921747d011d4557
+ARG YOSYS_REF=b4c586fd37d0ec61bb38fc1a85fd6a2fde48fcd1
 RUN echo ">>> Building Yosys ${YOSYS_VERSION} (${YOSYS_REF}) + slang from source (this takes a while)..." \
     && apt-get update && apt-get install -y --no-install-recommends \
         cmake gawk pkg-config tcl-dev libreadline-dev libffi-dev zlib1g-dev \
@@ -313,9 +313,9 @@ RUN echo ">>> Installing sv2v ${SV2V_VERSION}..." \
 # Verible (pinned prebuilt static binary — the sv2v pattern). Bundled
 # lint EDA tool for .core lint Targets with flow_options.tool: verible (ADR 0033).
 # renovate: datasource=github-releases depName=chipsalliance/verible versioning=regex:^v(?<major>\d+)\.(?<minor>\d+)-(?<patch>\d+)-g[0-9a-f]+$
-ARG VERIBLE_VERSION=v0.0-4298-g085eef05
+ARG VERIBLE_VERSION=v0.0-4306-g230db676
 # pin-companion: VERIBLE_VERSION
-ARG VERIBLE_SHA256=ca83778c7c2b73272277bd670d1851c8caf973fd3283688aeb0d36d4b3598a90
+ARG VERIBLE_SHA256=8d9b868f57b092511e94a9e5706de718fa95bae6a48f8aeb3c297323760d4203
 RUN echo ">>> Installing Verible ${VERIBLE_VERSION}..." \
     && curl --proto '=https' --tlsv1.2 -fsSL --retry 8 --retry-delay 30 --retry-all-errors "https://github.com/chipsalliance/verible/releases/download/${VERIBLE_VERSION}/verible-${VERIBLE_VERSION}-linux-static-x86_64.tar.gz" \
     -o /tmp/verible.tar.gz \
@@ -337,11 +337,11 @@ RUN echo ">>> Installing Verible ${VERIBLE_VERSION}..." \
 # block (#5906). --version loads every shared library, so a missing one fails
 # the build.
 # The T3 Code release in agent-clis-package.json pins this version; hold
-# 157.0.8103.78 and move the hold in .github/renovate.json with each bump.
+# 158.0.8127.88 and move the hold in .github/renovate.json with each bump.
 # renovate: datasource=custom.chrome-for-testing depName=chrome-headless-shell versioning=regex:^(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)\.(?<build>\d+)$
-ARG CHROME_HEADLESS_SHELL_VERSION=157.0.8103.78
+ARG CHROME_HEADLESS_SHELL_VERSION=158.0.8127.88
 # pin-companion: CHROME_HEADLESS_SHELL_VERSION
-ARG CHROME_HEADLESS_SHELL_SHA256=f90329720fb61e5a76da9b6b509b6ad12a484c9c5df0359403e935177c6d153a
+ARG CHROME_HEADLESS_SHELL_SHA256=63401333cc587645bfaeea7f0c90958b327d249251e23954a47f30112ca23d5b
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 \
         libgbm1 libnspr4 libnss3 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
@@ -429,8 +429,6 @@ RUN t3code_pin() { python3 -I -c 'import json, sys; print(json.load(open(sys.arg
     && T3_FFF_GNU=/opt/t3code/node_modules/@ff-labs/fff-bin-linux-x64-gnu/libfff_c.so \
     && T3_FFF_MUSL=/opt/t3code/node_modules/@ff-labs/fff-bin-linux-x64-musl \
     && test -f "$T3_FFF_GNU" \
-    && test -d "$T3_FFF_MUSL" \
-    && rm -rf "$T3_FFF_MUSL" \
     && test ! -e "$T3_FFF_MUSL" \
     && printf '%s\n' '#!/bin/sh' 'export NODE_USE_ENV_PROXY=1' 'exec /opt/t3code/t3 "$@"' \
         > /usr/local/bin/t3 \
@@ -454,6 +452,10 @@ RUN chmod 0755 /etc/t3code \
 # Codex's requirements run this hook to block the T3 Code tools the list names.
 COPY src/booley/data/docker/t3code_tool_deny_hook.py /usr/local/libexec/booley/t3code_tool_deny_hook.py
 COPY src/booley/data/docker/t3code-denied-tools.txt /usr/local/libexec/booley/t3code-denied-tools.txt
+# Managed Codex app-server launcher for Booley UI (uses outer Docker Sandbox instead of nested bwrap).
+COPY src/booley/data/docker/t3code_codex_launcher.py /usr/local/libexec/booley/t3code_codex_launcher.py
+RUN chmod 0755 /usr/local/libexec/booley /usr/local/libexec/booley/t3code_codex_launcher.py \
+    && test "$(/usr/local/libexec/booley/t3code_codex_launcher.py --version)" = "$(codex --version)"
 
 # Non-root user for agent execution.
 # Pin agent to uid/gid 1000 so it matches the typical first host user on native

@@ -20,8 +20,7 @@ from typing import Any
 import pytest
 
 from booley.harness.measure_children import ChildrenOutcome
-from booley.mcp import catalog, endpoint_process
-from booley.mcp import server as mcp_server
+from booley.mcp import _job_dispatch, catalog, endpoint_process
 from booley.measurement.metrics_file import TableRules
 from booley.runtime import job_records as jobrec
 from booley.runtime.session_paths import session_jobs_dir
@@ -333,11 +332,11 @@ def test_a_server_that_lost_the_measurement_recovers_its_exit_code_and_summary(
         exit_code, f"SUMMARY {exit_code}"
     )
     monkeypatch.setattr(
-        mcp_server, "is_pid_alive", lambda _pid: False
+        _job_dispatch, "is_pid_alive", lambda _pid: False
     )  # boundary: process liveness
     # Private: a restarted server reconciles its Jobs in `main()` only, which then serves
     # until the client leaves.
-    mcp_server._reconcile_orphaned_jobs()
+    _job_dispatch.reconcile_orphaned_jobs()
 
     text = _text(asyncio.run(_booley_poll(app, _context(), wait=0, run_id=run_id)))
 

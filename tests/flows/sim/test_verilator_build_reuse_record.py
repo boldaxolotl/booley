@@ -1,7 +1,7 @@
 """Verilator build reuse through the real ``booley flow sim`` path.
 
 ``SimulateFlow.execute`` runs every ordinary Simulation as a Simulation
-Simulation Record: ``OrdinaryHdlSerialExecutor`` drives
+Simulation Record: ``SimulationRecordExecutor`` drives
 ``SimulationExecution.ordinary_group`` and ``PreparedOrdinaryGroup.compile``.
 These tests pin build reuse on that path, so a
 second identical ``sim`` call is served by the retained image and its durable
@@ -25,6 +25,7 @@ from booley.flows.sim.build_session import simulation_build_slot
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.request import SimRequest
 from tests.flows.sim.test_verilator_build_reuse_engine import (
+    _clear_ambient_toolchain_env,
     _edit_keeping_mtime,
     _isolate_native_cores,
     _select,
@@ -49,8 +50,8 @@ def flow_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     verilator_bin = _write_fake_verilator(tmp_path)
     path = os.pathsep.join((str(verilator_bin), str(tmp_path / "toolbin"), os.environ["PATH"]))
     monkeypatch.setenv("PATH", path)
-    for name in ("VERILATOR_ROOT", "MAKEFLAGS", "MFLAGS", "EDALIZE_LAUNCHER"):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("BOOLEY_SANDBOX_IMAGE_ID", "sha256:test-sandbox-image")
+    _clear_ambient_toolchain_env(monkeypatch)
     # The adapter runs as ``python -m``; it must import this checkout's source.
     python_path = os.pathsep.join(
         part for part in (str(_SRC_ROOT), os.environ.get("PYTHONPATH", "")) if part

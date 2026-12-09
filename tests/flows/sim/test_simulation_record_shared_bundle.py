@@ -14,16 +14,30 @@ from typing import Any
 
 import pytest
 
+from booley.core.file_lock import LockContentionError
 from booley.flows.base import SubprocessResult
+from booley.flows.sim.coverage_record import DurableTargetIdentity
+from booley.flows.sim.coverage_record_store import publish_coverage_record
+from booley.flows.sim.coverage_reference import (
+    build_coverage_record_reference,
+    publish_coverage_record_reference,
+    resolve_coverage_record_reference,
+)
+from booley.flows.sim.execution import record_executor
 from booley.flows.sim.execution.contract import SimulationOptions
 from booley.flows.sim.execution.engine import PreparedOrdinaryGroup, SimulationBuildSlotError
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.flow import SimulateFlow
-from booley.flows.sim.record import serial_execution
+from booley.flows.sim.record.bundle import verify_bundle_in_place
 from booley.flows.sim.record.codec import (
+    MANIFEST_MAX_BYTES,
     MANIFEST_SCHEMA,
     RESULT_SCHEMA,
     SimulationRecordIntegrityError,
     canonical_json_bytes,
+    decode_bundle_build_attempt,
+    decode_bundle_build_result,
+    decode_simulator_bundle,
 )
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
@@ -32,15 +46,14 @@ from booley.flows.sim.record.coordinator import (
 )
 from booley.flows.sim.record.model import create_simulation_record_plan
 from booley.flows.sim.record.planning import finalize_manifest
-from booley.flows.sim.record.serial_execution import (
-    OrdinaryHdlSerialExecutor,
-    capture_private_image,
-)
 from booley.flows.sim.record.store import SimulationRecordStore
+from booley.flows.sim.record.store_records import capture_private_image
 from booley.flows.sim.runtime_inputs import (
     RuntimeInputError,
     materialize_simulation_record_runtime_inputs,
 )
+from tests.conftest import symlink_or_skip
+from tests.flows.sim.coverage_record_test_support import decode_document
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.simulation_record_boundary import (
     PASS_PROCESS,
@@ -68,6 +81,7 @@ from tests.flows.sim.simulation_record_test_support import (
     _write_cocotb_core,
     mutate_bundle_directory,
 )
+from tests.flows.sim.test_coverage_record import _valid_document
 from tests.flows.sim.test_simulation_record_manifest_codec import _selection_test_runs, _sha
 
 
@@ -123,7 +137,7 @@ def _run_new_simulation_record(
         (project / "run").mkdir()  # a literal run_cwd must exist before any build (#881)
     handle = _handle(project)
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: handle),
     )
     invocation = tmp_path / "reports" / "000001"
@@ -240,6 +254,19 @@ def _seed_failed_simulation_record(store, manifest, project, build_root):
     request = _request(store, manifest, items[0], project, invocation=1)
     result = _failed_shared_executor(build_root, counters).execute(request)
     store.publish_result(items[0]["work_item_id"], result)
+    from booley.flows.sim.record import CheckpointWorkItemRecovery, SimulationCheckpointWriter
+
+    SimulationCheckpointWriter.open(
+        store.root.parent,
+        manifest,
+        manifest_path=store.manifest_path,
+        checkout_root=project,
+        recovery_items=(
+            CheckpointWorkItemRecovery(
+                items[0]["work_item_id"], "complete", 1, None, result.document
+            ),
+        ),
+    ).publish_initial()
     return items, counters
 
 
@@ -291,7 +318,6 @@ def test_literal_runtime_input_materialization_is_attempt_owned_or_a_typed_confl
         run_cwd=run,
         declarations=(declaration,),
         owned_run_directory=False,
-        booley_dir=tmp_path / ".booley",
     )
 
     if conflict:
@@ -305,167 +331,67 @@ def test_literal_runtime_input_materialization_is_attempt_owned_or_a_typed_confl
             assert (run / "generated/nested/input.bin").read_bytes() == b"runtime input"
             assert bindings[0].owned is True
         assert not (run / "generated").exists()
-        assert not (tmp_path / ".booley/.runtime/staged-runtime-inputs").exists() or not list(
-            (tmp_path / ".booley/.runtime/staged-runtime-inputs").glob("*.json")
-        )
         assert (attempt / "runtime-inputs/generated/nested/input.bin").read_bytes() == (
             b"runtime input"
         )
     assert existing.read_bytes() == b"project-owned"
 
 
-_STAGED_DECLARATION = {
-    "declaration_id": "sha256:" + "2" * 64,
-    "source_artifact_path": "input.bin",
-    "destination": "generated/input.bin",
-}
-
-
-def _staging(tmp_path: Path, attempt: str):
-    """Stage ``generated/input.bin`` into the literal run of *tmp_path* for one attempt."""
+def test_literal_runtime_input_refuses_symlinked_parent(tmp_path: Path) -> None:
     bundle = tmp_path / "bundle"
-    bundle.mkdir(exist_ok=True)
+    bundle.mkdir()
     (bundle / "input.bin").write_bytes(b"runtime input")
-    (tmp_path / attempt).mkdir()
-    (tmp_path / "run").mkdir(exist_ok=True)
-    return materialize_simulation_record_runtime_inputs(
-        bundle_root=bundle,
-        attempt_root=tmp_path / attempt,
-        run_cwd=tmp_path / "run",
-        declarations=(_STAGED_DECLARATION,),
-        owned_run_directory=False,
-        booley_dir=tmp_path / ".booley",
-    )
-
-
-def _die_staging(tmp_path: Path, *, inside_copy: bool = False) -> None:
-    """Stage in a forked worker that dies, like a SIGKILL, before it can clean up."""
-    from tests.flows.sim.test_simulation_record_crash_matrix import _KILLED, _run_killed
-
-    def worker() -> None:
-        if inside_copy:
-            real = shutil.copyfile
-
-            def dying(source, destination, **kwargs):
-                if Path(destination).is_relative_to(tmp_path / "run"):
-                    os._exit(_KILLED)
-                return real(source, destination, **kwargs)
-
-            shutil.copyfile = dying  # type: ignore[assignment]
-        with _staging(tmp_path, "attempt-killed"):
-            os._exit(_KILLED)
-
-    _run_killed(worker, tmp_path / "trace.txt")
-
-
-def _records(tmp_path: Path) -> list[Path]:
-    return list((tmp_path / ".booley/.runtime/staged-runtime-inputs").glob("*.json"))
-
-
-def _fails_with(tmp_path: Path, attempt: str, match: str) -> str:
-    """Stage once more and return the message of the error that fails the run."""
-    with pytest.raises(RuntimeInputError, match=match) as caught, _staging(tmp_path, attempt):
-        pytest.fail("the run must fail before it exposes its inputs")
-    return str(caught.value)
-
-
-def _modified_leftover_is_named(tmp_path: Path, destination: Path) -> None:
-    with destination.open("r+b") as stream:
-        stream.write(b"RUNTIME")
-    message = _fails_with(tmp_path, "attempt-2", "cancelled Booley run left it there")
-    assert "generated/input.bin" in message
-    assert "safe to delete" in message
-    assert destination.read_bytes() == b"RUNTIME input"
-    assert len(_records(tmp_path)) == 1
-
-
-def _symlinked_parent_is_refused(tmp_path: Path) -> None:
+    attempt = tmp_path / "attempt"
+    attempt.mkdir()
+    run = tmp_path / "run"
+    run.mkdir()
     user = tmp_path / "user"
     user.mkdir()
     (user / "input.bin").write_bytes(b"runtime input")
-    (tmp_path / "run/generated").rename(tmp_path / "moved")
-    (tmp_path / "run/generated").symlink_to(user, target_is_directory=True)
-    _fails_with(tmp_path, "attempt-2", "contains a symlink")
+    symlink_or_skip(run / "generated", user, target_is_directory=True)
+    declaration = {
+        "declaration_id": "sha256:" + "2" * 64,
+        "source_artifact_path": "input.bin",
+        "destination": "generated/input.bin",
+    }
+
+    with (
+        pytest.raises(RuntimeInputError, match="contains a symlink"),
+        materialize_simulation_record_runtime_inputs(
+            bundle_root=bundle,
+            attempt_root=attempt,
+            run_cwd=run,
+            declarations=(declaration,),
+            owned_run_directory=False,
+        ),
+    ):
+        pytest.fail("a symlinked parent must be refused")
+
     assert (user / "input.bin").read_bytes() == b"runtime input"
-
-
-def _replayed_record_deletes_nothing(tmp_path: Path, destination: Path) -> None:
-    """The record of an already-swept run, replayed against a new file, deletes nothing."""
-    record = _records(tmp_path)[0]
-    stale = record.read_bytes()
-    swept = destination.stat().st_ino
-    with _staging(tmp_path, "attempt-2"):
-        pass
-    assert not destination.parent.exists()
-    destination.parent.mkdir()
-    holders = tmp_path / "holders"
-    holders.mkdir()
-    # A filesystem may hand the swept inode number to the next file; hold it so the
-    # replacement is a different file, as the record's identity check assumes.
-    for index in range(1000):
-        destination.write_bytes(b"runtime input")
-        if destination.stat().st_ino != swept:
-            break
-        destination.rename(holders / str(index))
-    assert destination.stat().st_ino != swept
-    record.write_bytes(stale)
-    record.with_suffix(".lock").touch()
-    _fails_with(tmp_path, "attempt-3", "cancelled Booley run left it there")
-    assert destination.read_bytes() == b"runtime input"
-
-
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="the kill worker forks")
-@pytest.mark.parametrize(
-    "case",
-    ["unchanged", "modified", "user-file", "pending", "parent-symlink", "stale-record-replay"],
-)
-def test_killed_staging_leftover_is_removed_or_named(tmp_path: Path, case: str) -> None:
-    """A killed run's copy goes; a user's file, or one the user changed, stays."""
-    destination = tmp_path / "run/generated/input.bin"
-    if case == "user-file":
-        destination.parent.mkdir(parents=True)
-        destination.write_bytes(b"runtime input")
-    _die_staging(tmp_path, inside_copy=case == "pending")
-    assert destination.exists() is (case != "pending")
-    assert len(_records(tmp_path)) == (case != "user-file")
-
-    if case == "modified":
-        return _modified_leftover_is_named(tmp_path, destination)
-    if case == "parent-symlink":
-        return _symlinked_parent_is_refused(tmp_path)
-    if case == "stale-record-replay":
-        return _replayed_record_deletes_nothing(tmp_path, destination)
-    if case == "pending":
-        destination.write_bytes(b"runtime input")
-    with _staging(tmp_path, "attempt-2") as bindings:
-        assert destination.read_bytes() == b"runtime input"
-        assert bindings[0].owned is (case == "unchanged")
-    assert destination.exists() is (case in {"user-file", "pending"})
-    assert destination.parent.exists() is (case in {"user-file", "pending"})
-    assert _records(tmp_path) == []
-    return None
 
 
 def _recording_executor(
     build_root: Path, seen: list[SimulationOptions]
-) -> OrdinaryHdlSerialExecutor:
+) -> SimulationRecordExecutor:
     def factory(options: SimulationOptions) -> _TestExecution:
         seen.append(options)
         return _TestExecution(build_root)
 
-    return OrdinaryHdlSerialExecutor(
+    return SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=factory,  # type: ignore[arg-type]
     )
 
 
 def test_shared_recovery_refuses_two_settled_builds_of_one_invocation(tmp_path: Path) -> None:
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+
     completed = _completed(tmp_path)
     variant = _read(completed.build_dir / "build-attempt.json")["build_variant_id"]
     shutil.copytree(completed.build_dir, completed.build_dir.with_name(f"0002-{uuid.uuid4()}"))
 
     with pytest.raises(SimulationRecordIntegrityError, match="multiple settled shared builds"):
-        completed.store.recover_shared_build(variant, 1)
+        SimulatorBundleStore(completed.store.root).recover_shared_build(variant, 1)
 
 
 def test_reused_shared_bundle_changed_on_disk_is_refused_at_launch(tmp_path: Path) -> None:
@@ -490,9 +416,11 @@ def test_reused_shared_bundle_changed_on_disk_is_refused_at_launch(tmp_path: Pat
 
 
 def test_shared_recovery_ignores_a_build_attempt_of_another_invocation(tmp_path: Path) -> None:
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+
     completed = _completed(tmp_path)
     variant = _read(completed.build_dir / "build-attempt.json")["build_variant_id"]
-    assert completed.store.recover_shared_build(variant, 2) is None
+    assert SimulatorBundleStore(completed.store.root).recover_shared_build(variant, 2) is None
 
 
 def _compatibility_manifest():
@@ -630,10 +558,10 @@ def test_shared_build_is_recovered_by_a_fresh_executor_and_scoped_per_invocation
             recovered_reads.append(self.resolve())
         return real_open(self, mode, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", spy_open)
-    recovering = _executor(build_root, counters, launched_bundles=launched)
-    second = recovering.execute(_request(store, manifest, items[1], project, invocation=1))
-    monkeypatch.undo()
+    with monkeypatch.context() as scoped:
+        scoped.setattr(Path, "open", spy_open)
+        recovering = _executor(build_root, counters, launched_bundles=launched)
+        second = recovering.execute(_request(store, manifest, items[1], project, invocation=1))
     third = _executor(build_root, counters, launched_bundles=launched).execute(
         _request(store, manifest, items[0], project, invocation=2)
     )
@@ -706,8 +634,8 @@ def test_legacy_mode_builds_and_discloses_each_work_item_privately(
         assert [test_run_document(run) for run in test_runs] == _selection_test_runs(test_names)
         hooks.append((test_names, expose_build_root, run_cwd))
 
-    monkeypatch.setattr(serial_execution, "run_pre_sim_commands", record_hook)
-    monkeypatch.setattr(serial_execution, "simulation_target_environment", lambda _handle: {})
+    monkeypatch.setattr(record_executor, "run_pre_sim_commands", record_hook)
+    monkeypatch.setattr(record_executor, "simulation_target_environment", lambda _handle: {})
     outcome, store = _run_new_simulation_record(
         tmp_path,
         monkeypatch,
@@ -781,11 +709,11 @@ def _bundle_run(
     hooks: list[dict[str, object]] = []
     if observe_hooks:
         monkeypatch.setattr(
-            serial_execution, "run_pre_sim_commands", lambda *_args, **kwargs: hooks.append(kwargs)
+            record_executor, "run_pre_sim_commands", lambda *_args, **kwargs: hooks.append(kwargs)
         )
-        monkeypatch.setattr(serial_execution, "simulation_target_environment", lambda _h: {})
+        monkeypatch.setattr(record_executor, "simulation_target_environment", lambda _h: {})
     monkeypatch.setattr(
-        serial_execution.TargetCatalog,
+        record_executor.TargetCatalog,
         "build",
         lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: _handle(project)),
     )
@@ -810,7 +738,9 @@ def _bundle_run(
 
 
 def _bundle_directories(invocation: Path, kind: str) -> list[Path]:
-    store = SimulationRecordStore(invocation / "targets/sim/record")
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
     return sorted(store.root.glob(_BUNDLE_KINDS[kind][1]))
 
 
@@ -1087,7 +1017,7 @@ def test_resume_configures_its_recovered_shared_build_once(tmp_path: Path, monke
     flow = SimulateFlow()
     with pytest.raises(KeyboardInterrupt, match="interrupted at t1"):
         run_simulation_record_sim(tmp_path, monkeypatch, targets, interrupt_at_t1, flow=flow)
-    (manifest,) = (tmp_path / "reports").rglob("manifest.json")
+    (manifest,) = (tmp_path / "reports").rglob("simulation.json")
 
     resumed = run_simulation_record_sim(
         tmp_path, monkeypatch, targets, PASS_PROCESS, flow=flow, resume_from=manifest
@@ -1099,18 +1029,305 @@ def test_resume_configures_its_recovered_shared_build_once(tmp_path: Path, monke
     assert resumed.configures == 5
 
 
-def test_a_failed_confirmation_unwinds_the_copy_it_follows(tmp_path: Path, monkeypatch) -> None:
-    from booley.flows.sim.staged_input_ledger import StagedInputLedger
+def _assert_coverage_reference_layout(
+    target_dir: Path, work_item_id: str, attempt_id: str, attempt_dir: Path
+) -> None:
+    target_identity = "acme:demo:counter:1.0#sim_counter"
+    coverage_record = decode_document(_valid_document(), DurableTargetIdentity(target_identity))
+    nested = publish_coverage_record(
+        attempt_dir / "coverage-record", coverage_record
+    ).coverage_record
+    assert nested.relative_to(target_dir).parts == (
+        "record",
+        "work-items",
+        "0001-0123456789abcdef",
+        "attempts",
+        f"0001-{attempt_id}",
+        "coverage-record",
+        "coverage.json",
+    )
+    reference = build_coverage_record_reference(
+        simulation_record_id="12345678-1234-4234-9234-123456789abc",
+        simulation_manifest_sha256="sha256:" + "a" * 64,
+        target_identity=target_identity,
+        target_selector="sim_counter",
+        origin_invocation_id=12,
+        producer_invocation_id=19,
+        simulation_work_item_id=work_item_id,
+        simulation_attempt_id=attempt_id,
+        origin_target_directory=target_dir,
+        coverage_record_path=nested,
+    )
+    ref_path = target_dir / "coverage.json"
+    publish_coverage_record_reference(ref_path, reference)
+    resolved = resolve_coverage_record_reference(ref_path)
+    assert resolved.coverage_record_path.resolve() == nested.resolve()
 
-    real_created = StagedInputLedger.created
 
-    def failing(self: StagedInputLedger, relative: Path) -> None:
-        if relative.name == "input.bin":
-            raise OSError("disk full")
-        real_created(self, relative)
+def _assert_pre_sim_sidecars_without_manifest(
+    store: Any, attempt_dir: Path, attempt_id: str
+) -> None:
+    callbacks: list[str] = []
+    first = store.publish_pre_sim_evidence(
+        attempt_dir, 2, b'{"ordinal":2}\n', on_published=lambda: callbacks.append("second")
+    )
+    second = store.publish_pre_sim_evidence(attempt_dir, 1, b'{"ordinal":1}\n')
+    assert callbacks == ["second"]
+    assert first.name == "0002.json" and second.name == "0001.json"
+    with pytest.raises(FileExistsError):
+        store.publish_pre_sim_evidence(attempt_dir, 1, b'{"ordinal":1}\n')
+    with pytest.raises(SimulationRecordIntegrityError, match="exceeds byte limit"):
+        store.publish_pre_sim_evidence(attempt_dir, 3, b"x" * (MANIFEST_MAX_BYTES + 1))
+    refs = store.pre_sim_references(attempt_dir)
+    assert [ref["path"] for ref in refs] == ["pre-sim/0001.json", "pre-sim/0002.json"]
+    assert [ref["owner"] for ref in refs] == [attempt_id, attempt_id]
 
-    monkeypatch.setattr(StagedInputLedger, "created", failing)
-    with pytest.raises(OSError, match="disk full"), _staging(tmp_path, "attempt"):
-        pytest.fail("a failed confirmation must not expose the input")
 
-    assert not (tmp_path / "run/generated").exists()
+def _assert_invalid_identities_refused(store: Any, work_item_id: str) -> None:
+    for bad_item in (123, "bad", "item:0000:../escape", "item:0000:not-hex-digest!!"):
+        with pytest.raises(SimulationRecordIntegrityError):
+            store.work_item_directory(bad_item)
+    for bad_attempt in (123, "", " padded", "a/b", "a\\b", "a\x00b"):
+        with pytest.raises(SimulationRecordIntegrityError):
+            store.allocate_attempt_directory(work_item_id, bad_attempt)
+
+
+def test_bundle_store_manifest_free_root_lock_and_attempt_layout(tmp_path: Path) -> None:
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore, require_safe_parents
+
+    target_dir = tmp_path / "targets" / "sim_counter"
+    record_root = target_dir / "record"
+    store = SimulatorBundleStore(record_root)
+    with (
+        pytest.raises(SimulationRecordIntegrityError, match="directory disappeared"),
+        store.mutation_lock(),
+    ):
+        pytest.fail("lock must not open a missing record root")
+    assert not record_root.exists()
+
+    assert store.ensure_root() == record_root.absolute()
+    assert store.ensure_root() == record_root.absolute()
+    assert not (record_root / "manifest.json").exists()
+
+    file_root = tmp_path / "file-root"
+    file_root.write_bytes(b"not-a-dir")
+    with pytest.raises(SimulationRecordIntegrityError, match="not a directory"):
+        SimulatorBundleStore(file_root).ensure_root()
+
+    target_staged = target_dir / ".report.json.0123456789abcdef.tmp"
+    record_staged = record_root / ".summary.json.tmp"
+    target_staged.write_bytes(b"staged")
+    record_staged.write_bytes(b"staged")
+    with store.mutation_lock():
+        assert not target_staged.exists() and not record_staged.exists()
+        with pytest.raises(LockContentionError), store.mutation_lock():
+            pytest.fail("concurrent lock must be rejected")
+
+    work_item_id = "item:0000:0123456789abcdef"
+    attempt_id = "87654321-4321-4432-a234-cba987654321"
+    ordinal, attempt_dir = store.allocate_attempt_directory(work_item_id, attempt_id)
+    assert ordinal == 1 and not (record_root / "manifest.json").exists()
+    _assert_coverage_reference_layout(target_dir, work_item_id, attempt_id, attempt_dir)
+    _assert_pre_sim_sidecars_without_manifest(store, attempt_dir, attempt_id)
+    _assert_invalid_identities_refused(store, work_item_id)
+
+    with pytest.raises(SimulationRecordIntegrityError, match="escapes store"):
+        require_safe_parents(record_root / ".." / "escape", record_root)
+    with pytest.raises(SimulationRecordIntegrityError, match="escapes store"):
+        store.publish_pre_sim_evidence(record_root / ".." / "escape", 1, b"{}")
+
+
+def test_bundle_store_refuses_symlinked_paths(tmp_path: Path) -> None:
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore, attempt_directories
+
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    link_parent = tmp_path / "link-parent"
+    symlink_or_skip(link_parent, real_parent, target_is_directory=True)
+    with pytest.raises(SimulationRecordIntegrityError, match="contains a link"):
+        SimulatorBundleStore(link_parent / "record").ensure_root()
+
+    dangling_attempts = tmp_path / "dangling-attempts"
+    symlink_or_skip(dangling_attempts, tmp_path / "missing-target", target_is_directory=True)
+    with pytest.raises(SimulationRecordIntegrityError, match="invalid attempts directory"):
+        attempt_directories(dangling_attempts)
+
+    variant_id = "variant:" + "a" * 64
+    link_root = tmp_path / "link-variants" / "record"
+    link_store = SimulatorBundleStore(link_root)
+    link_store.ensure_root()
+    symlink_or_skip(link_root / "build-variants", real_parent, target_is_directory=True)
+    with pytest.raises(SimulationRecordIntegrityError, match="contains a link"):
+        link_store.recover_shared_build(variant_id, 1)
+
+    dangling_store = SimulatorBundleStore(tmp_path / "dangling-files" / "record")
+    dangling_store.ensure_root()
+    _, attempt_dir = dangling_store.allocate_build_attempt_directory(variant_id, "attempt-1")
+    symlink_or_skip(attempt_dir / "build-attempt.json", tmp_path / "missing-attempt.json")
+    with pytest.raises(SimulationRecordIntegrityError):
+        dangling_store.recover_shared_build(variant_id, 1)
+
+    src_dangling = tmp_path / "src-dangling"
+    src_dangling.mkdir()
+    completed = _completed(src_dangling)
+    attempt_raw = (completed.build_dir / "build-attempt.json").read_bytes()
+    dangling_result_store = SimulatorBundleStore(tmp_path / "dangling-result" / "record")
+    dangling_result_store.ensure_root()
+    _, res_dir = dangling_result_store.allocate_build_attempt_directory(variant_id, "attempt-2")
+    dangling_result_store.publish_build_attempt(res_dir, decode_bundle_build_attempt(attempt_raw))
+    symlink_or_skip(res_dir / "build-result.json", tmp_path / "missing-result.json")
+    with pytest.raises(SimulationRecordIntegrityError):
+        dangling_result_store.recover_shared_build(variant_id, 1)
+
+
+def _copy_ready_build_into_bundle_store(
+    source_build_dir: Path, store: Any, variant_id: str, attempt_id: str
+) -> tuple[Path, dict[str, Any]]:
+    ordinal, directory = store.allocate_build_attempt_directory(variant_id, attempt_id)
+    assert ordinal == 1
+    attempt_doc = decode_bundle_build_attempt(
+        (source_build_dir / "build-attempt.json").read_bytes()
+    )
+    bundle_doc = decode_simulator_bundle((source_build_dir / "evidence/bundle.json").read_bytes())
+    result_doc = decode_bundle_build_result((source_build_dir / "build-result.json").read_bytes())
+    for artifact in bundle_doc.document["artifacts"]:
+        rel = Path(artifact["path"])
+        dest = directory / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source_build_dir / rel, dest)
+    (directory / "evidence").mkdir(exist_ok=True)
+    (directory / "evidence" / "build-execution.json").write_bytes(
+        (source_build_dir / "evidence" / "build-execution.json").read_bytes()
+    )
+    store.publish_build_attempt(directory, attempt_doc)
+    store.publish_bundle_manifest(directory, bundle_doc)
+    store.publish_build_result(directory, result_doc)
+    return directory, json.loads((source_build_dir / "build-result.json").read_bytes())
+
+
+def _assert_non_ready_and_escaping_shared_builds(
+    tmp_path: Path,
+    source_build_dir: Path,
+    directory: Path,
+    result_json: dict[str, Any],
+    variant_id: str,
+    attempt_id: str,
+) -> None:
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+
+    for state, expect_none in (("infrastructure_error", True), ("design_failure", False)):
+        sub_store = SimulatorBundleStore(tmp_path / state / "record")
+        sub_store.ensure_root()
+        _, sub_dir = sub_store.allocate_build_attempt_directory(variant_id, attempt_id)
+        sub_store.publish_build_attempt(
+            sub_dir,
+            decode_bundle_build_attempt((source_build_dir / "build-attempt.json").read_bytes()),
+        )
+        mutated = json.loads(json.dumps(result_json))
+        mutated["state"] = state
+        mutated["bundle"] = None
+        mutated["observation"] = {
+            "kind": "build_failure",
+            "category": "infrastructure" if state == "infrastructure_error" else "design",
+            "message": "failed",
+        }
+        (sub_dir / "build-result.json").write_bytes(canonical_json_bytes(mutated))
+        got = sub_store.recover_shared_build(variant_id, 1)
+        assert got is None if expect_none else (got is not None and got.bundle is None)
+
+    for field in ("bundle", "evidence"):
+        esc_store = SimulatorBundleStore(tmp_path / f"esc-{field}" / "record")
+        esc_store.ensure_root()
+        esc_dir, esc_result = _copy_ready_build_into_bundle_store(
+            source_build_dir, esc_store, variant_id, attempt_id
+        )
+        src_name = "build-execution.json" if field == "evidence" else "bundle.json"
+        (esc_dir.parent / "escaped.json").write_bytes(
+            (directory / "evidence" / src_name).read_bytes()
+        )
+        if field == "bundle":
+            esc_result["bundle"]["manifest_path"] = "../escaped.json"
+        else:
+            esc_result["evidence"][0]["path"] = "../escaped.json"
+        (esc_dir / "build-result.json").write_bytes(canonical_json_bytes(esc_result))
+        with pytest.raises(SimulationRecordIntegrityError):
+            esc_store.recover_shared_build(variant_id, 1)
+
+
+def _assert_large_bundle_and_invalid_state_recovery(
+    tmp_path: Path,
+    source_build_dir: Path,
+    result_json: dict[str, Any],
+    variant_id: str,
+    attempt_id: str,
+) -> None:
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+    from booley.flows.sim.record.codec import RECORD_MAX_BYTES
+    from booley.flows.sim.record.model import SimulatorBundle
+
+    bad_state_store = SimulatorBundleStore(tmp_path / "bad-state" / "record")
+    bad_state_store.ensure_root()
+    bad_dir, bad_result = _copy_ready_build_into_bundle_store(
+        source_build_dir, bad_state_store, variant_id, attempt_id
+    )
+    bad_result["state"] = "corrupt"
+    (bad_dir / "build-result.json").write_bytes(canonical_json_bytes(bad_result))
+    with pytest.raises(SimulationRecordIntegrityError, match="unexpected shared build state"):
+        bad_state_store.recover_shared_build(variant_id, 1)
+
+    large_store = SimulatorBundleStore(tmp_path / "large-bundle" / "record")
+    large_store.ensure_root()
+    _, large_dir = large_store.allocate_build_attempt_directory(variant_id, attempt_id)
+    large_store.publish_build_attempt(
+        large_dir,
+        decode_bundle_build_attempt((source_build_dir / "build-attempt.json").read_bytes()),
+    )
+    (large_dir / "evidence").mkdir(exist_ok=True)
+    (large_dir / "evidence" / "build-execution.json").write_bytes(
+        (source_build_dir / "evidence" / "build-execution.json").read_bytes()
+    )
+    bundle_dict = json.loads((source_build_dir / "evidence/bundle.json").read_bytes())
+    bundle_dict["padding"] = "x" * (RECORD_MAX_BYTES + 1024)
+    large_store.publish_bundle_manifest(large_dir, SimulatorBundle(bundle_dict))
+    large_store.publish_build_result(
+        large_dir, decode_bundle_build_result(canonical_json_bytes(result_json))
+    )
+    recovered = large_store.recover_shared_build(variant_id, 1)
+    assert recovered is not None and recovered.bundle is not None
+
+
+def test_bundle_store_shared_build_persistence_and_recovery_without_manifest(
+    tmp_path: Path,
+) -> None:
+    from booley.flows.sim.record.bundle_store import SharedBuildRecovery, SimulatorBundleStore
+
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    completed = _completed(source_root)
+    attempt_raw = _read(completed.build_dir / "build-attempt.json")
+    variant_id = attempt_raw["build_variant_id"]
+    attempt_id = attempt_raw["build_attempt_id"]
+
+    fresh_root = tmp_path / "fresh" / "targets" / "sim" / "record"
+    store = SimulatorBundleStore(fresh_root)
+    store.ensure_root()
+    directory, result_json = _copy_ready_build_into_bundle_store(
+        completed.build_dir, store, variant_id, attempt_id
+    )
+    assert not (fresh_root / "manifest.json").exists()
+
+    recovered = store.recover_shared_build(variant_id, 1)
+    assert isinstance(recovered, SharedBuildRecovery)
+    assert recovered.directory == directory
+    assert recovered.bundle is not None and recovered.build_execution is not None
+    assert (
+        verify_bundle_in_place(recovered.bundle, recovered.result, recovered.directory)
+        == recovered.bundle.document["inventory_sha256"]
+    )
+    assert store.recover_shared_build(variant_id, 99) is None
+    _assert_non_ready_and_escaping_shared_builds(
+        tmp_path, completed.build_dir, directory, result_json, variant_id, attempt_id
+    )
+    _assert_large_bundle_and_invalid_state_recovery(
+        tmp_path, completed.build_dir, result_json, variant_id, attempt_id
+    )

@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 
 from booley.runtime import host_docker as idk
-from booley.runtime import image_identity, project_image
+from booley.runtime.images import image_identity, image_inspection, project_image
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.pipe_holding_tree import (
     heartbeat_tree,
@@ -64,20 +64,20 @@ def _record(image_id: str, **labels: str) -> dict[str, Any]:
 
 def test_image_lookups_read_the_stored_image(docker: FakeDocker) -> None:
     large = "x" * 1_048_577
-    docker.images["keeper"] = _record(_ID_A, large=large)
+    docker.images["sample"] = _record(_ID_A, large=large)
 
-    assert idk.image_id("keeper") == _ID_A
-    metadata = idk.inspect_image_metadata("keeper")
+    assert idk.image_id("sample") == _ID_A
+    metadata = image_inspection.inspect_image_metadata("sample")
 
     assert metadata is not None
     assert (metadata.layers, metadata.labels) == (("sha256:l",), {"large": large})
     assert docker.calls == [
-        ["image", "inspect", "keeper", "--format", "{{json .Id}}"],
-        ["image", "inspect", "keeper", "--format", "{{json .}}"],
+        ["image", "inspect", "sample", "--format", "{{json .Id}}"],
+        ["image", "inspect", "sample", "--format", "{{json .}}"],
     ]
     assert idk.image_id("gone") is None
     docker.answer("image", "inspect", code=1, stderr="Error: no such object: gone")
-    assert idk.inspect_image_metadata("keeper") is None
+    assert image_inspection.inspect_image_metadata("sample") is None
 
 
 _LOOKUP_FAILURES = {
@@ -89,7 +89,7 @@ _LOOKUP_FAILURES = {
     "no-id": ((0, "", ""), "no image ID", "image_id"),
     # Only Docker's own no-such-image answer is absence.
     "no-such-container": (
-        (1, "", "Error: No such container: keeper:tag"),
+        (1, "", "Error: No such container: sample:tag"),
         "No such container",
         "inspect_image_metadata",
     ),
@@ -109,42 +109,11 @@ def test_image_lookups_refuse_to_answer_when_docker_cannot(
     reply, cause, lookup = _LOOKUP_FAILURES[failure]
 
     broken = _broken(docker, monkeypatch, {"": reply})
+    owner = image_inspection if lookup == "inspect_image_metadata" else idk
     with broken, pytest.raises(idk.ImageInspectError, match=cause) as caught:
-        getattr(idk, lookup)("keeper:tag")
+        getattr(owner, lookup)("sample:tag")
 
-    assert "'keeper:tag'" in str(caught.value)
-
-
-_KEEPER = "booley-issued-" + "a" * 64 + ":session"
-_KEEPER_FAILURES = {
-    # A daemon-failure remove must surface, while an already-missing keeper is fine (acfa2af08).
-    "remove-missing": ("image rm", (1, "", "No such image: keeper"), None),
-    "remove-daemon-down": ("image rm", _DAEMON_DOWN, "Cannot connect"),
-    "remove-missing-cli": ("image rm", "absent", "cannot remove"),
-    "tag-no-space": ("image tag", (1, "", "no space"), "no space"),
-    "tag-missing-cli": ("image tag", "absent", "cannot retain"),
-}
-
-
-@pytest.mark.parametrize("change", _KEEPER_FAILURES)
-def test_keeper_tag_changes_surface_docker_failures(
-    change: str, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    words, reply, cause = _KEEPER_FAILURES[change]
-    action = idk.remove_image_tag if "rm" in words else lambda t: idk.tag_image("sha256:a", t)
-
-    with _broken(docker, monkeypatch, {words: reply}):
-        if cause is None:
-            action(_KEEPER)
-            return
-        with pytest.raises(RuntimeError, match=cause):
-            action(_KEEPER)
-
-
-def test_lists_only_well_formed_keeper_tags(docker: FakeDocker) -> None:
-    docker.images = dict.fromkeys([_KEEPER, "ubuntu", "booley-issued-bad:session"], _ID_A)
-
-    assert idk.issued_image_tags() == (_KEEPER,)
+    assert "'sample:tag'" in str(caught.value)
 
 
 _LISTING = {"container ls": (0, "c" * 64, "")}
@@ -155,14 +124,12 @@ def _inspected(image_id_json: str) -> dict[str, Any]:
 
 
 _UNAVAILABLE = {"": (1, "", "daemon unavailable")}
-_TAGS, _IMAGES = "issued_image_tags", "container_image_ids_strict"
+_IMAGES = "container_image_ids_strict"
 _INVENTORY_FAILURES = {
     "empty-image-id": (_inspected('""'), "invalid immutable", _IMAGES),
     "short-image-id": (_inspected('"short"'), "invalid immutable", _IMAGES),
     "uppercase-image-id": (_inspected('"sha256:' + "A" * 64 + '"'), "invalid immutable", _IMAGES),
-    "tags-daemon-failure": (_UNAVAILABLE, "daemon unavailable", _TAGS),
     "containers-daemon-failure": (_UNAVAILABLE, "daemon unavailable", _IMAGES),
-    "tags-missing-cli": ({"": "absent"}, "cannot observe", _TAGS),
     "containers-timeout": ({"": "timeout"}, "cannot observe", _IMAGES),
     "non-string-image-id": (_inspected("7"), "invalid inspection .*must be", _IMAGES),
     "inspect-timeout": (_LISTING | {"container inspect": "timeout"}, "cannot observe", _IMAGES),
@@ -172,13 +139,18 @@ _INVENTORY_FAILURES = {
 
 
 @pytest.mark.parametrize("failure", _INVENTORY_FAILURES)
-def test_keeper_inventory_fails_closed(
+def test_container_inventory_fails_closed(
     failure: str, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rules, cause, operation = _INVENTORY_FAILURES[failure]
 
     with _broken(docker, monkeypatch, rules), pytest.raises(RuntimeError, match=cause):
         getattr(idk, operation)()
+
+
+def test_removed_keeper_docker_helpers_are_absent() -> None:
+    for removed in ("_ISSUED_IMAGE_RE", "issued_image_tags", "tag_image", "remove_image_tag"):
+        assert not hasattr(idk, removed)
 
 
 def test_ensure_unproxied_network_creates_only_a_missing_routed_network(
@@ -235,7 +207,7 @@ def test_issued_image_comparison_follows_provenance(
     docker.images.update({_ID_A: same, "external": same, managed: same, "rebuilt": rebuilt})
 
     def compare(configured: str) -> image_identity.Status:
-        return idk.compare_issued_image(
+        return image_inspection.compare_issued_image(
             _ID_A, configured, project_root=tmp_path, executable=str(docker.path)
         ).status
 
@@ -247,7 +219,7 @@ def test_issued_image_comparison_follows_provenance(
     assert ["image", "inspect", managed, "--format", "{{json .}}"] in docker.calls
     docker.forget_calls()
     monkeypatch.setenv("PATH", str(docker.path.parent))  # record any bare `docker` call
-    old = idk.compare_issued_image("old-tag", "external", project_root=tmp_path)
+    old = image_inspection.compare_issued_image("old-tag", "external", project_root=tmp_path)
     assert old.status is image_identity.Status.MISMATCH
     assert docker.calls == []
 
@@ -255,9 +227,9 @@ def test_issued_image_comparison_follows_provenance(
 def test_issued_comparisons_report_inspect_failure_cause(docker: FakeDocker) -> None:
     docker.answer(code=125, stderr=_DAEMON_DOWN[2])
     comparisons = {
-        "build": lambda: idk.compare_issued_build("issued"),
-        "reference": lambda: idk.compare_issued_reference("issued", "configured"),
-        "selection": lambda: idk.compare_issued_selection("issued", "configured"),
+        "build": lambda: image_inspection.compare_issued_build("issued"),
+        "reference": lambda: image_inspection.compare_issued_reference("issued", "configured"),
+        "selection": lambda: image_inspection.compare_issued_selection("issued", "configured"),
     }
 
     for name, compare in comparisons.items():

@@ -18,7 +18,7 @@ from booley.config.gateway import (
     gateway_model_pin_from_env,
 )
 from booley.config.sandbox import SANDBOX_IMAGE, project_sandbox_image
-from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.core.boundary import as_dict
 from booley.core.config_paths import resolve_toml
 from booley.core.sandbox_detection import inside_session_runtime
@@ -242,7 +242,7 @@ class AgentSettings:
 
         For a fallback list this is the first entry: the configured first choice, used
         for logging and the initial call parameters. The launch picks the entry that
-        really runs (``booley.runtime.model_fallback``).
+        really runs (``booley.runtime.agents``).
         """
         if self.model_pin and self.cli_for_specialist(name) == "codex":
             return self.model_pin
@@ -708,11 +708,12 @@ def worktree_agent_settings(worktree: Path) -> AgentSettings:
     (``BackendConfigError``, layout ``RuntimeError``, ``FileNotFoundError``); a
     ``booley.toml`` that does not parse is skipped with a warning and gives defaults.
 
-    Limit: a checkout without a local Booley Directory resolves through
-    ``resolve_booley_dir``, which may read or fill the process-wide Booley Directory
-    cache (the agent settings cache is never touched).
+    A checkout without a local Booley Directory falls back to ambient resolution
+    via ``BooleyPaths.for_checkout`` without touching process-wide caches.
     """
-    return settings_from_data(_project_toml_in(resolve_checkout_booley_dir(worktree)), lazy=True)
+    return settings_from_data(
+        _project_toml_in(BooleyPaths.for_checkout(worktree).checkout_dir), lazy=True
+    )
 
 
 def set_agent_settings(settings: AgentSettings | None) -> None:
@@ -750,7 +751,7 @@ def _read_toml(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _parse_sandbox_config(data: dict) -> SandboxConfig:
+def parse_sandbox_config(data: dict) -> SandboxConfig:
     """Parse [sandbox] from booley.toml (single container memory limit).
 
     Legacy pre-ADR-0028 memory tier knobs are warned about and ignored; the
@@ -829,7 +830,7 @@ def load_agent_settings(project_root: Path, *, booley_dir: Path | None = None) -
     if data is not None:
         try:
             sandbox = replace(
-                _parse_sandbox_config(data), image=project_sandbox_image(project_root)
+                parse_sandbox_config(data), image=project_sandbox_image(project_root)
             )
             settings = replace(settings, sandbox=sandbox)
         except (OSError, KeyError, TypeError, ValueError) as e:
@@ -953,12 +954,7 @@ def project_credential_policies(
     import tomllib
 
     if booley_dir is None:
-        from booley.core.booley_dir import resolve_authoritative_booley_dir
-
-        try:
-            booley_dir = resolve_authoritative_booley_dir(project_root)
-        except FileNotFoundError:
-            booley_dir = project_root / ".booley"
+        booley_dir = BooleyPaths.for_authoritative_root(project_root).checkout_dir
     path = _resolve_booley_toml(booley_dir)
     data: dict[str, Any] = {}
     if path.exists():

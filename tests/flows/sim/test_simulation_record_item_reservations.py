@@ -40,8 +40,10 @@ from booley.flows.sim.build_session import (
     SimulationBuildSession,
     simulation_build_slot,
 )
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.record import capacity, coordinator
 from booley.flows.sim.record.capacity import LeaseLostError, SimulationRecordCapacity
+from booley.flows.sim.record.checkpoint import SimulationCheckpointWriter
 from booley.flows.sim.record.codec import canonical_json_bytes
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
@@ -51,10 +53,9 @@ from booley.flows.sim.record.coordinator import (
 from booley.flows.sim.record.model import SimulationRecordManifest, create_simulation_record_plan
 from booley.flows.sim.record.planning import finalize_manifest
 from booley.flows.sim.record.scheduler import ScheduledAttempt
-from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
 from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.runtime import job_slots, oom_priority, resource_history
+from booley.runtime import job_slots, resource_history
 from booley.runtime.endpoint_execution import (
     EndpointOutcome,
     job_attempt,
@@ -92,7 +93,6 @@ from tests.job_slot_steps import (
     thread_name,
 )
 from tests.memory_budget_support import pin_budget
-from tests.oom_priority_support import FakeProc
 from tests.test_job_slot_lane_step_machine import (
     _PARENT_EXECUTION,
     LaneStepMachine,
@@ -101,7 +101,6 @@ from tests.test_job_slot_lane_step_machine import (
     _stepped_record_lock,  # noqa: F401 -- an autouse fixture of the lane step machine
     _waits,
     build_machine,  # noqa: F401 -- a fixture
-    refuse_renewal_at_busy_gate,
 )
 from tests.time_budget import hang_guard_s
 
@@ -282,7 +281,7 @@ class _Scenario:
         )
 
     def simulation_record(self) -> SimulationRecord:
-        executor = OrdinaryHdlSerialExecutor(
+        executor = SimulationRecordExecutor(
             invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
             execution_factory=lambda _options: _ObservedExecution(self.state),  # type: ignore[arg-type,return-value]
         )
@@ -332,7 +331,7 @@ def _scenario(
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({"$schema": SCHEMA, "records": list(history)}), encoding="utf-8")
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: SimpleNamespace(
             select=lambda *_args, **_kwargs: state.handle,
             # A synthesis Job plans its tools from the Target's flow options.
@@ -342,14 +341,12 @@ def _scenario(
     # Private seam: the fake simulators stand in for the Pre-Sim hook runner, which has no public
     # injection point on the executor.
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution._run_hook", lambda *_args, **_kwargs: None
+        "booley.flows.sim.execution.record_executor._run_hook", lambda *_args, **_kwargs: None
     )
-    # A fake /proc with no process: ranking never touches the worker's real OOM priority.
-    monkeypatch.setattr("booley.runtime.oom_priority.PROC", FakeProc())
     monkeypatch.setenv("BOOLEY_RUNTIME_EXECUTION_ID", "a" * 32)
     monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
     monkeypatch.delenv(job_slots.INHERITED_SLOT_ENV, raising=False)
-    monkeypatch.setattr(endpoint_admission, "resolve_common_booley_dir", lambda: booley_dir)
+    monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
     prepared = (
         None
         if flow_requests is None
@@ -672,6 +669,12 @@ def test_resumed_simulation_record_items_take_their_own_claims_after_the_build(
     with _scenario(tmp_path, monkeypatch, flow_requests=None, history=history) as scenario:
         store = scenario.record()
         store.publish_manifest(manifest)
+        SimulationCheckpointWriter.open(
+            store.root.parent,
+            manifest,
+            manifest_path=store.manifest_path,
+            checkout_root=scenario.project,
+        ).publish_initial()
         invocation = scenario.tmp_path / "reports" / "000001"
         outcome = scenario.simulation_record().run(
             NewSimulationRecordRunRequest(
@@ -821,7 +824,7 @@ def test_stepped_front_run_item_starts_before_a_later_job(
 
     assert started_before_item == [False], "the later Job started before the Record's first item"
     # The item ran alone: the Flow reserves nothing and no other claim holds memory.
-    assert sorted(map(str, holders)) == ["0", "alone"]
+    assert set(holders) == {0.0, "alone"} and len(holders) == 2
 
 
 def test_flow_claim_waits_only_for_the_running_simulation_records_builds(
@@ -1077,7 +1080,7 @@ def _lose_item_lease(
 ) -> None:
     """Reap the item's entry, then let its renewal and the supervisor find the lease lost."""
     token = scenario.item_tokens[str(scope.execution_id)]
-    token.path.unlink()
+    scenario.store.release(token)
     # One tick of R's renewal thread, which the machine does not run.
     tick = machine.scheduler.start(machine.record, "tick", lambda: scenario.store.renew(token))
     machine.scheduler.finish(tick)
@@ -1298,13 +1301,8 @@ def _killed_beside_beta(
     _close(machine, scenario, name, "beta")  # the kill is noted before beta looks
     _step(machine, lambda: worker.state == "done" or scenario.idle[name] is not first)
     if scenario.idle[name] is not first:
-        lane, scope = scenario.idle[name]
-        close = functools.partial(_close, machine, scenario, name)
-        if record is None:
-            token = scenario.item_tokens[str(scope.execution_id)]
-            machine.scheduler.finish(refuse_renewal_at_busy_gate(machine, token, lane, close))
-        else:
-            close()
+        _lane, _scope = scenario.idle[name]
+        _close(machine, scenario, name)
     _finish(machine, run)
     return run, seen
 
@@ -1378,38 +1376,6 @@ def test_oom_kill_under_the_flow_claim_keeps_the_flow_requeue(
     assert {name: count for name, (count, _result) in attempts.items()} == dict.fromkeys(NAMES, 1)
     assert flow_attempt.oom_killed.is_set()
     assert scenario.launches == {}  # nothing launched after the failed build
-
-
-@pytest.mark.parametrize("pre_sim", [False, True], ids=["no-pre-sim", "pre-sim"])
-def test_only_items_holding_their_own_claim_are_registered_for_oom_ranking(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pre_sim: bool
-) -> None:
-    """An own-claim item's commands rank as its own Job; the Flow-claim item's do not."""
-    registered: dict[str, int] = {}
-
-    def record(name: str) -> Callable[[], None]:
-        def hook() -> None:
-            holders, _waiters = scenario.store.observe(CLASS_MEMORY)
-            # Private seam: the scheduler's OOM registration has no public view.
-            ranked = oom_priority._item_roots({token.lease_id for token in holders})
-            registered[name] = len(ranked)
-
-        return hook
-
-    manifest = _manifest_for(NAMES)
-    if pre_sim:
-        # The build-settled signal does not depend on Pre-Sim Commands, which run after it.
-        document = json.loads(canonical_json_bytes(manifest.document))
-        document.pop("fingerprints")
-        document["workload"]["source_recipe"]["pre_sim_commands"] = ["make prepare"]
-        manifest = finalize_manifest(document)
-    with _scenario(tmp_path, monkeypatch, history=_history("sim")) as scenario:
-        for name in NAMES:
-            scenario.hooks[name] = record(name)
-        scenario.simulation_record().run(scenario.request(manifest))
-
-    # The first item took its own claim when its build settled: each item holds one.
-    assert registered == {"alpha": 1, "beta": 1, "gamma": 1}
 
 
 # --- Each item's own thread count (#3788) ---

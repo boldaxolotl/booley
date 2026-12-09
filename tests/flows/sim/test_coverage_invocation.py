@@ -13,9 +13,12 @@ from booley.flows.sim.coverage_invocation import (
 from booley.flows.sim.coverage_policy import CoverageCriterion, CoverageThreshold
 from booley.flows.sim.coverage_record import DurableTargetIdentity
 from booley.targets.catalog import PreparedTargetSelection
+from tests.subprocess_budget import run_bounded_child
 
 
 def project(root: Path, tools: tuple[str, ...] = ("verilator",)) -> CoverageProjectContext:
+    if not (root / ".git").exists():
+        run_bounded_child(["git", "-C", str(root), "init", "-q"], check=True)
     (root / "rtl").mkdir()
     (root / "rtl/counter.sv").write_text("module counter; endmodule\n")
     targets = "".join(
@@ -43,7 +46,7 @@ def _criterion(tests: tuple[str, ...] | None) -> CoverageCriterion:
 
 
 def test_coverage_context_prefers_checkout_local_project_data(tmp_path, monkeypatch):
-    from booley.core.booley_dir import reset_cache, resolve_booley_dir
+    from booley.core.booley_dir import BooleyPaths
     from booley.flows.sim import coverage_flow_context
 
     checkout = tmp_path / "checkout"
@@ -52,8 +55,7 @@ def test_coverage_context_prefers_checkout_local_project_data(tmp_path, monkeypa
     unrelated = tmp_path / "unrelated-project-data"
     unrelated.mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(unrelated))
-    reset_cache()
-    assert resolve_booley_dir() == unrelated.resolve()
+    assert BooleyPaths.from_ambient().checkout_dir == unrelated.resolve()
     monkeypatch.setattr(coverage_flow_context, "load_test_configuration_field", lambda *_args: {})
 
     context = coverage_flow_context.coverage_project_context(checkout)

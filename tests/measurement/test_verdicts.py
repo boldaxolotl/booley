@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
-from booley.flows.metric_declarations import FlowMetricValues
+from booley.flows.metric_declarations import Better, FlowMetricValues
+from booley.flows.sim.custom_metrics import CustomSimMetric
 from booley.measurement.metrics_file import Bound, TableRules, TrackedMetric
 from booley.measurement.run_document import Verdict
 from booley.measurement.verdicts import (
@@ -52,11 +54,14 @@ def _flow_values(values: FlowMetricValues, clocks: tuple[str, ...] = ()) -> Any:
 def test_enforced_metric_is_met_at_its_bound_and_unmet_past_it() -> None:
     max_rules = _rules("synth", (_bound("cell_count_max", "cell_count", "max", 100),))
     min_rules = _rules("sim", (_bound("tests_total_min", "tests_total", "min", 5),))
+    r2r = _rules("synth", (_bound("reg2reg_fmax_mhz_min", "reg2reg_fmax_mhz", "min", 250.0),))
     cases = [
         (max_rules, "cell_count", 100, Verdict.MET, 100),
         (max_rules, "cell_count", 101, Verdict.UNMET, 100),
         (min_rules, "tests_total", 5, Verdict.MET, 5),
         (min_rules, "tests_total", 4, Verdict.UNMET, 5),
+        (r2r, "reg2reg_fmax_mhz", 250.0, Verdict.MET, 250.0),
+        (r2r, "reg2reg_fmax_mhz", 249.5, Verdict.UNMET, 250.0),
     ]
     for rules, metric, value, verdict, bound in cases:
         (result,) = evaluate_table(rules, _flow_values(_values({metric: value})))
@@ -71,6 +76,7 @@ def test_enforced_metric_is_met_at_its_bound_and_unmet_past_it() -> None:
     assert "above" in above.detail
     (below,) = evaluate_table(min_rules, _flow_values(_values({"tests_total": 4})))
     assert "below" in below.detail
+    assert evaluate_table(r2r, _flow_values(_values()))[0].verdict is Verdict.ERROR
 
 
 def test_tracked_metric_is_tracked_and_a_missing_metric_is_error() -> None:
@@ -201,6 +207,35 @@ def test_per_test_metric_reads_its_test_run() -> None:
     )
     assert error.verdict is Verdict.ERROR
     assert "smoke@1" in error.detail
+
+    custom = TableRules(
+        "t",
+        "vlnv:x#t",
+        "sim",
+        (_bound("smoke.ipc_min", "ipc", "min", 1.0, "smoke", "smoke@1"),),
+        (TrackedMetric("smoke.queue_depth", "queue_depth", "smoke", "smoke@1"),),
+        custom_metrics=(
+            CustomSimMetric("ipc", Better.HIGHER),
+            CustomSimMetric("queue_depth", Better.LOWER),
+        ),
+    )
+    for ipc, verdict in ((1.2, Verdict.MET), (0.8, Verdict.UNMET)):
+        per_test = {"ipc": {"smoke@1": ipc}, "queue_depth": {"smoke@1": 3}}
+        results = evaluate_table(custom, _flow_values(_values(per_test=per_test)))
+        assert [r.verdict for r in results] == [verdict, Verdict.TRACKED]
+    unobserved = replace(
+        _values(),
+        per_test_reasons={
+            "ipc": {"smoke@1": "its record has no number"},
+            "queue_depth": {"smoke@1": "its log has no record of it"},
+        },
+    )
+    assert [(r.verdict, r.detail) for r in evaluate_table(custom, _flow_values(unobserved))] == [
+        (Verdict.ERROR, "no ipc for Test Run smoke@1: its record has no number"),
+        (Verdict.ERROR, "no queue_depth for Test Run smoke@1: its log has no record of it"),
+    ]
+    bare = evaluate_table(custom, _flow_values(_values()))[0]
+    assert (bare.verdict, bare.detail) == (Verdict.ERROR, "no ipc for Test Run smoke@1")
 
 
 def test_exit_code_of_a_set_of_verdicts() -> None:

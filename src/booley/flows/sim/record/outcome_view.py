@@ -15,6 +15,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar, cast
 
+from booley.flows.sim.custom_metrics import CustomMetricObservation, deserialize_custom_metrics
 from booley.flows.test_runs import TestRun
 from booley.targets.domain import immutable_mapping
 
@@ -112,6 +113,10 @@ class OutcomeObservation:
     def cycle_count(self) -> int | None:
         value = self.document.get("cycle_count")
         return value if type(value) is int else None
+
+    @property
+    def custom_metrics(self) -> Mapping[str, CustomMetricObservation]:
+        return deserialize_custom_metrics(self.document.get("custom_metrics"))
 
     def _detail(self, member: str) -> object:
         detail = self.document.get("detail")
@@ -224,7 +229,9 @@ class SimulationRecordOutcomeView:
     @property
     def target_root(self) -> Path:
         """The Target's report directory, which holds the record directory."""
-        return self.outcome.manifest_path.parents[1]
+        if self.outcome.target_root is None:
+            raise SimulationRecordIntegrityError("Simulation Record outcome has no target root")
+        return self.outcome.target_root
 
     @property
     def simulation_report_path(self) -> Path:

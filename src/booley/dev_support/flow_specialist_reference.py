@@ -74,12 +74,15 @@ _FLOW_KEY_CONTROLS: dict[str, str] = {
         "there is no CLI `--skip`, and configured skips apply only to unfiltered selection. "
         "A Developer Agent's MCP tool call passes the same suite as a `test` array. "
         "Resume one exact durable "
-        "Simulation Record with `--resume-from <exact-manifest.json>` (optionally with "
+        "Simulation Record with `--resume-from <simulation.json>` (optionally with "
         "`--dry-run`): Cocotb retries the whole batch; a coverage Simulation Record never "
         "resumes (exit 2: the refusal prints the new `booley flow sim --coverage` run that "
         "repeats its Test Runs, seeds and report directory). "
         "`--coverage` / `--cov` collects a native Coverage Record, "
-        "and `--trace` captures waveforms for the simulation run. Focused Cocotb "
+        "and `--trace` captures waveforms for the simulation run. "
+        "Each attempt runs in its own Run View by default so a Target's Test Runs run in "
+        "parallel (`--coverage` stays serial), and kept Run Views appear under `run directories:` "
+        "in the report. Focused Cocotb "
         "output summarizes unselected skips; the complete XML and JSON results are always retained"
     ),
     "synth": (

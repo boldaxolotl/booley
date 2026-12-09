@@ -15,10 +15,11 @@ from tests.conftest import require_symlinks
 from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place
 
+from booley.config.sandbox import project_image_name
 from booley.core import host_shell
-from booley.runtime import sandbox_apply, session_admission, session_issuance, session_runtime
-from booley.runtime.project_image import project_image_name
+from booley.runtime import sandbox_apply
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import session_admission, session_issuance, session_runtime
 
 HEADLESS_REFRESH = "run `booley session refresh` on the host"
 HEADLESS_RESEED = (

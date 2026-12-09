@@ -5,9 +5,11 @@ import os
 import re
 import shlex
 import shutil
+import tempfile
 from collections.abc import MutableMapping
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -17,9 +19,9 @@ from booley.config.host_config import SandboxHostPolicy
 from booley.core import docker_cli
 from booley.harness import bootstrap
 from booley.harness import host_sidecars as sidecars
-from booley.harness.host_sidecars import plan_image_builds
-from booley.runtime.docker_capacity import SKIP_PREFLIGHT_ENV
-from booley.runtime.image_lifecycle import Intent
+from booley.runtime.images import docker_capacity
+from booley.runtime.images.docker_capacity import SKIP_PREFLIGHT_ENV
+from booley.runtime.images.image_lifecycle import Intent
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.harness.session_support import isolate_session_cli, run_cli
 
@@ -61,12 +63,21 @@ def _edit(section: MutableMapping[str, Any], name: str, **fields: object) -> Non
     section[name] = section[name] | fields
 
 
+_CURRENT_IMAGE_LABELS: dict[str, dict[str, str]] = {}
+
+
+def _current_image_labels() -> dict[str, dict[str, str]]:
+    if not _CURRENT_IMAGE_LABELS:
+        with pytest.MonkeyPatch.context() as mp, tempfile.TemporaryDirectory() as tmp:
+            seed = _egress_docker(Path(tmp), mp)
+            sidecars.reconcile_sidecars(_POLICY, Intent.ENSURE)
+            for ref in (sidecars.legacy.PROXY_IMAGE, sidecars.legacy.REAPER_IMAGE):
+                _CURRENT_IMAGE_LABELS[ref] = dict(seed.images[ref]["Labels"])
+    return _CURRENT_IMAGE_LABELS
+
+
 def _add_current_image(docker: FakeDocker, reference: str) -> None:
-    # The labels a build would stamp come from the public planner. It is imported by name:
-    # Bootstrap tests replace the module attribute with an empty plan.
-    request = next(r for r in plan_image_builds(Intent.REFRESH) if r.output_tag == reference)
-    assert request.cache_evidence is not None
-    labels = dict(request.cache_evidence.expected_labels)
+    labels = dict(_current_image_labels()[reference])
     docker.images[reference] = {"Id": f"sha256:{reference}", "Labels": labels}
     docker.forget_calls()  # seeding is not the step under test
 
@@ -344,19 +355,25 @@ def test_ensure_repairs_damaged_resources(
 
 
 def test_plan_image_builds_selects_missing_and_refresh_requested_images(
-    docker: FakeDocker,
+    docker: FakeDocker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _add_current_image(docker, sidecars.legacy.PROXY_IMAGE)
 
     ensure = sidecars.plan_image_builds(Intent.ENSURE)
     refresh = sidecars.plan_image_builds(Intent.REFRESH)
 
-    assert [request.output_tag for request in ensure] == [sidecars.legacy.REAPER_IMAGE]
-    assert [request.output_tag for request in refresh] == [
-        sidecars.legacy.PROXY_IMAGE,
-        sidecars.legacy.REAPER_IMAGE,
-    ]
-    assert all(request.estimate_class.value == "thin-overlay" for request in (*ensure, *refresh))
+    assert ensure == (sidecars.legacy.REAPER_IMAGE,)
+    assert refresh == (sidecars.legacy.PROXY_IMAGE, sidecars.legacy.REAPER_IMAGE)
+
+    monkeypatch.delenv(SKIP_PREFLIGHT_ENV, raising=False)
+    docker.answer("info", "--format", "{{.DockerRootDir}}", stdout=str(tmp_path))
+    monkeypatch.setattr(
+        "shutil.disk_usage",
+        lambda _path: SimpleNamespace(total=0, used=0, free=9 * docker_capacity.GIB),
+    )
+    low_space = sidecars.reconcile_sidecars(_POLICY, Intent.ENSURE)
+    assert low_space.findings[-1].state is _ERROR
+    assert "10.0 GiB required" in low_space.findings[-1].detail
 
     docker.images[sidecars.legacy.PROXY_IMAGE] = {"Id": "sha256:foreign", "Labels": {}}
     with pytest.raises(sidecars.SidecarError, match="foreign image collision"):

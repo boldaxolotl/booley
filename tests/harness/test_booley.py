@@ -20,14 +20,13 @@ import pytest
 
 import booley
 from booley import __version__
-from booley.core.booley_dir import reset_cache
 from booley.harness import booley as tlr
 from booley.harness import bootstrap_cli, sandbox_stop_warning
 from booley.runtime import health, host_install, job_records
 from booley.runtime.lifecycle_lock import LifecycleLockError
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
-from booley.runtime.session_runtime import SessionError
+from booley.runtime.session.session_runtime import SessionError
 from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
 from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place, point_mounts
@@ -64,11 +63,8 @@ def _parse_argv(monkeypatch, *argv):
             ["init", "--provider", "codex", "--auth", "api-key"],
             {"provider": "codex", "auth": "api_key"},
         ),
-        (["init", "--scaffold", "demo"], {"stealth": False, "style_lint": None}),
-        (
-            ["init", "--scaffold", "demo", "--stealth", "--no-style-lint"],
-            {"stealth": True, "style_lint": False},
-        ),
+        (["init", "--scaffold", "demo"], {"style_lint": None}),
+        (["init", "--scaffold", "demo", "--no-style-lint"], {"style_lint": False}),
         (["init", "--scaffold", "demo", "--style-lint"], {"style_lint": True}),
         (["init", "--skip-credentials"], {"skip_credentials": True}),
         (
@@ -81,6 +77,14 @@ def _parse_argv(monkeypatch, *argv):
         (["bootstrap"], {"egress": None}),
         (["bootstrap", "--egress", "unproxied"], {"egress": "unproxied"}),
         (["bootstrap", "--check-only", "--egress", "proxy"], {"egress": "proxy"}),
+        pytest.param(
+            ["bootstrap"], {"source_checkout": None}, id="bootstrap-source-checkout-default"
+        ),
+        pytest.param(
+            ["bootstrap", "--source-checkout", "candidate-src"],
+            {"source_checkout": Path("candidate-src")},
+            id="bootstrap-source-checkout-path",
+        ),
     ],
 )
 def test_parser_reads_command_flags(argv, expected, monkeypatch):
@@ -124,9 +128,20 @@ def test_session_enter_help_names_the_t3_code_terminal(monkeypatch, capsys):
         (["bootstrap", "--check-only", "--force"], "not allowed with argument"),
         (["bootstrap", "--with-qa-skills", "--without-qa-skills"], "not allowed with argument"),
         (["bootstrap", "--egress", "open"], "invalid choice"),
+        pytest.param(
+            ["bootstrap", "--source-checkout", ""],
+            "source-checkout path must not be empty",
+            id="bootstrap-source-checkout-empty",
+        ),
         *(
             ([removed], "invalid choice")
             for removed in ["mcp-tool", "link-guidance", "tool", "chat"]
+        ),
+        pytest.param(["feedback"], "invalid choice", id="removed-feedback"),
+        pytest.param(
+            ["init", "--scaffold", "demo", "--stealth"],
+            "unrecognized arguments: --stealth",
+            id="removed-stealth",
         ),
     ],
 )
@@ -167,7 +182,6 @@ def host_main(tmp_path, monkeypatch):
     (tmp_path / ".booley").mkdir()
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
-    reset_cache()
     place(monkeypatch, RuntimeLocation.HOST)
     monkeypatch.setattr(tlr.runtime_context, "ensure_proxy_env", lambda: False)
     monkeypatch.setattr(host_install, "host_install_error", lambda _source: None)
@@ -183,20 +197,12 @@ def _no_project_discovery():
     raise AssertionError("Project discovery must not run")
 
 
-def test_source_checkout_refuses_project_commands_but_not_feedback(
-    host_main, tmp_path, monkeypatch, capsys
-):
-    from booley.feedback import cli as feedback_cli
-
+def test_source_checkout_refuses_project_commands(host_main, tmp_path, capsys):
     shutil.rmtree(tmp_path / ".booley")
     (tmp_path / "pyproject.toml").write_text("[tool.booley]\nsource_checkout = true\n")
-    roots = []
-    monkeypatch.setattr(feedback_cli, "run", lambda _args, root, **_kw: roots.append(root) or 0)
 
     assert host_main("doctor") == 2
     assert "cannot be initialized or used as a Project" in capsys.readouterr().err
-    assert host_main("feedback", "list") == 0
-    assert roots == [tmp_path]
 
 
 def test_bootstrap_dispatch_precedes_project_discovery(host_main, monkeypatch):
@@ -208,7 +214,7 @@ def test_bootstrap_dispatch_precedes_project_discovery(host_main, monkeypatch):
 def test_projects_dispatch_precedes_active_project_discovery(host_main, monkeypatch):
     from booley.harness import projects_view
     from booley.projects import cli as project_inventory_cli
-    from booley.runtime import image_keepers
+    from booley.runtime.session import keeper_operations
 
     seen = {}
     monkeypatch.setattr(project_inventory_cli, "run", lambda _args, **kw: seen.update(kw) or 19)
@@ -216,7 +222,7 @@ def test_projects_dispatch_precedes_active_project_discovery(host_main, monkeypa
 
     assert host_main("projects", "--json") == 19
     assert seen == {
-        "keeper_operations": image_keepers,
+        "keeper_operations": keeper_operations,
         "leftovers_view": projects_view.render_leftovers,
     }
 
@@ -251,7 +257,7 @@ def _fail_init(monkeypatch, failure):
 
 def _fail_doctor(monkeypatch, failure):
     from booley.harness import doctor
-    from booley.runtime import session_runtime
+    from booley.runtime.session import session_runtime
 
     def exercise_runtime(*_args, **_kwargs):
         # Kept private: only Doctor's own flow runtime starts the Sandbox, and through Docker.
@@ -333,8 +339,8 @@ def _serve_one_standalone_job(fake, monkeypatch):
 @pytest.fixture
 def stub_session(tmp_path, monkeypatch):
     """`session up` against a stub Sandbox; records upgrade observation and Sandbox start."""
-    from booley.harness import doctor, upgrade_review
-    from booley.runtime import session_runtime
+    from booley.harness import doctor_deep, upgrade_review
+    from booley.runtime.session import session_runtime
 
     (tmp_path / ".booley").mkdir()
     events = []
@@ -351,7 +357,7 @@ def stub_session(tmp_path, monkeypatch):
 
     monkeypatch.setattr(session_runtime, "ensure", ensure)
     monkeypatch.setattr(
-        doctor, "observe_deep_status", lambda *_a, **_kw: MagicMock(render=lambda: "deep")
+        doctor_deep, "observe_deep_status", lambda *_a, **_kw: MagicMock(render=lambda: "deep")
     )
     monkeypatch.setattr(
         health, "consume_changed_snapshot", lambda *_a, **_kw: pytest.fail("summary consumed")
@@ -439,11 +445,10 @@ def _fix_session_health_clock(monkeypatch):
 
 @pytest.fixture
 def mounted_health_project(tmp_path, monkeypatch, request):
-    from booley.harness import auto_doctor, doctor
-    from booley.runtime import session_runtime
+    from booley.harness import auto_doctor, doctor, doctor_deep
+    from booley.runtime.session import session_runtime
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     host, sandbox, directory = _health_project_views(
         tmp_path, force_copy=getattr(request, "param", False)
     )
@@ -458,14 +463,12 @@ def mounted_health_project(tmp_path, monkeypatch, request):
                 dirs_exist_ok=True,
                 ignore=shutil.ignore_patterns("doctor"),
             )
-        reset_cache()
         result = auto_doctor.run_if_due(sandbox, trigger=trigger)
         if result is not None and not sandbox.is_symlink():
             for path_fn in (health.report_path, health.transcript_path):
                 target = path_fn(directory)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(path_fn(sandbox / ".booley"), target)
-        reset_cache()
         return result
 
     def ensure(*_args, **_kwargs):
@@ -479,13 +482,10 @@ def mounted_health_project(tmp_path, monkeypatch, request):
         doctor, "run_doctor_result", lambda *_a, **_kw: _healthy_session_probe(calls)
     )
     monkeypatch.setattr(
-        doctor, "observe_deep_status", lambda *_a, **_kw: MagicMock(render=lambda: "deep")
+        doctor_deep, "observe_deep_status", lambda *_a, **_kw: MagicMock(render=lambda: "deep")
     )
     monkeypatch.setattr(session_runtime, "ensure", ensure)
-    try:
-        yield host, sandbox, directory, calls, starts, run
-    finally:
-        reset_cache()
+    yield host, sandbox, directory, calls, starts, run
 
 
 @pytest.mark.parametrize(
@@ -668,7 +668,7 @@ class TestVersionCommitDate:
         (RuntimeLocation.HAND_WRITTEN_SANDBOX, False, "`booley init --seed` is host-side setup"),
         (RuntimeLocation.ISSUED_SANDBOX, False, "cannot run inside a Booley-issued Sandbox"),
         # BOOLEY_CONTAINER=0 makes a container the host (#5584), unless it is an issued Sandbox.
-        (RuntimeLocation.HOST, True, "upgrade through Booley 0.4.x"),
+        (RuntimeLocation.HOST, True, "[project].dir"),
         (RuntimeLocation.ISSUED_SANDBOX, True, "cannot run inside a Booley-issued Sandbox"),
     ],
     ids=["hand-written", "issued", "container-host", "container-host-in-issued"],
@@ -678,8 +678,8 @@ def test_init_seed_follows_the_venue(
 ):
     from booley.harness import init_cmd
 
-    # An old-only layout: host init refuses it with the 0.4.x upgrade guidance.
-    (tmp_path / ".booley_project").mkdir()
+    # An unsupported [project].dir layout: host init refuses it with the [project].dir error.
+    (tmp_path / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
     if container_host:
         place(monkeypatch, RuntimeLocation.HOST, container_host=True)
         point_mounts(monkeypatch, location)
@@ -909,7 +909,7 @@ def test_session_start_failure_is_one_error_line(
     session_main, monkeypatch, capsys, command, failure
 ):
     """At the cap (#728) or on a runtime failure (#785): exit 2, one line, no `Sandbox ready`."""
-    from booley.runtime import session_runtime
+    from booley.runtime.session import session_runtime
 
     def fail(*_args, **_kwargs):
         raise failure
@@ -925,7 +925,7 @@ def test_session_start_failure_is_one_error_line(
 
 def test_session_leaves_lifecycle_timeout_to_the_main_boundary(session_main, monkeypatch):
     """#785: `session` re-raises lock contention instead of its RuntimeError handling."""
-    from booley.runtime import session_runtime
+    from booley.runtime.session import session_runtime
 
     def contend(*_args, **_kwargs):
         raise LifecycleLockError("host Docker lifecycle timed out")
@@ -956,7 +956,7 @@ def test_session_refresh_capacity_refusal_precedes_spec_and_sandbox_change(
     session_main, tmp_path, monkeypatch, capsys
 ):
     from booley.harness import session_refresh as harness_refresh
-    from booley.runtime.docker_capacity import DockerCapacityError
+    from booley.runtime.images import DockerCapacityError
 
     spec = tmp_path / ".devcontainer/devcontainer.json"
     spec.parent.mkdir()
@@ -999,7 +999,7 @@ def test_refresh_reports_the_verified_container_outcome(
 ):
     """`session refresh` reports what happened to the container, not a fixed success (#1552)."""
     from booley.harness import session_refresh
-    from booley.runtime.session_refresh import RefreshImage, RefreshResult
+    from booley.runtime.session.session_refresh import RefreshImage, RefreshResult
 
     result = RefreshResult(
         RefreshImage("sha256:image", None, None, False),

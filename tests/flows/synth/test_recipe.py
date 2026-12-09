@@ -1,18 +1,23 @@
 """Transport changes cannot reuse older synthesis recipe evidence."""
 
 import dataclasses
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from booley.core.boundary import BoundaryError
+from booley.flows.synth import recipe
 from booley.flows.synth.backends.openroad import ppa as openroad_ppa
+from booley.flows.synth.backends.yosys import discovery
 from booley.flows.synth.backends.yosys import ppa as yosys_ppa
 from booley.flows.synth.recipe import (
     default_recipe_args,
     synthesis_recipe_snapshot,
     synthesis_recipe_snapshot_fingerprint,
 )
+from booley.flows.target_parameters import ParameterValue
+from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
 
 
 @pytest.mark.parametrize("datatype,value", [("int", 12), ("str", "MAC"), ("file", "a.mem")])
@@ -158,7 +163,11 @@ def test_snapshot_records_the_settings_in_effect(
 @pytest.mark.parametrize(
     ("call", "message"),
     [
-        pytest.param({"setup_margin_ns": float("-inf")}, "setup-margin-ns", id="argv-parse"),
+        pytest.param(
+            {"setup_margin_ns": float("-inf")},
+            "setup_margin_ns must be a finite number",
+            id="argv-parse",
+        ),
         pytest.param({"utilization_pct": float("nan")}, "utilization_pct", id="range-check"),
         pytest.param({"abc_delay_ps": 0}, "abc_delay_ps", id="abc-delay"),
         pytest.param({"utilization_pct": 150.0}, "utilization_pct", id="utilization"),
@@ -180,3 +189,180 @@ def test_default_profile_is_resolved_when_unset(tmp_path):
     assert _fingerprint(tmp_path, mode="logical") == _fingerprint(
         tmp_path, mode="logical", profile="balanced"
     )
+
+
+_LIBERTY = Path("cell", "lib", "NangateOpenCellLibrary_typical_ccs.lib")
+
+
+def _parameter(paramtype, datatype, default):
+    return {"paramtype": paramtype, "datatype": datatype, "default": default}
+
+
+_PARAMETERS = {
+    "BARE": _parameter("vlogdefine", "bool", True),
+    "VALUED": _parameter("vlogdefine", "int", 16),
+    "UNSET": _parameter("vlogdefine", "str", ""),
+    "OFF": _parameter("vlogdefine", "bool", False),
+    "WIDTH": _parameter("vlogparam", "int", 8),
+    "ENABLED": _parameter("vlogparam", "bool", True),
+    "DISABLED": _parameter("vlogparam", "bool", False),
+    "R": _parameter("vlogparam", "real", 1.25),
+    "NAME": _parameter("vlogparam", "str", ' a"b\\c '),
+    "FILE": _parameter("vlogparam", "file", "a.mem"),
+}
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    """A checkout holding a Target's staged files and a Liberty under ``PRJ_LIB_DIR``."""
+    root = tmp_path.resolve()
+    for name in (
+        "build/rtl/dut.sv",
+        "build/rtl/include/defs.svh",
+        "build/tb/tb.sv",
+        "build/tb/tb.sdc",
+        "build/constraints/dut.sdc",
+        Path("pdk", _LIBERTY).as_posix(),
+    ):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\n")
+    monkeypatch.setenv("PRJ_LIB_DIR", str(root / "pdk"))
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    return root
+
+
+def _target(project, flow_options, *, toplevel="dut", parameters=None):
+    verilog = "systemVerilogSource"
+    return ResolvedTarget(
+        name="synth",
+        vlnv="proof:lib:top:1",
+        toplevel=toplevel,
+        eda_tool="yosys",
+        files=(
+            ResolvedFile("rtl/dut.sv", verilog),
+            ResolvedFile("rtl/include/defs.svh", verilog, is_include=True),
+            ResolvedFile("tb/tb.sv", verilog, tags=("tb",)),
+            ResolvedFile("tb/tb.sdc", "SDC", tags=("tb",)),
+            ResolvedFile("constraints/dut.sdc", "SDC"),
+        ),
+        parameters=parameters or {},
+        build_root=project / "build",
+        edam_path=project / "build" / "top.eda.yml",
+        flow_options=flow_options,
+    )
+
+
+def _spec(project, resolved, args=None):
+    return recipe.synthesis_spec(
+        resolved,
+        args or default_recipe_args(),
+        target="synth",
+        project_root=project,
+        report_paths=3,
+    )
+
+
+@pytest.mark.parametrize("mode", ["logical", "physical"])
+def test_synthesis_spec_maps_the_resolved_target(project, mode):
+    options = {"synth_mode": mode, "frontend": "slang", "slang_options": ["--single-unit"]}
+
+    spec = _spec(project, _target(project, options, parameters=_PARAMETERS))
+
+    build = project / "build"
+    assert spec.design_name == "dut"
+    assert spec.sources == (build / "rtl" / "dut.sv",)
+    assert spec.inc_dirs == (build / "rtl" / "include",)
+    assert spec.defines == ("BARE", "VALUED=16")
+    assert spec.params == {
+        "WIDTH": "8",
+        "ENABLED": "1",
+        "DISABLED": "0",
+        "R": "1.25",
+        "NAME": ParameterValue("str", ' a"b\\c '),
+        "FILE": ParameterValue("file", "a.mem"),
+    }
+    assert (spec.liberty, spec.liberty_found) == (project / "pdk" / _LIBERTY, True)
+    assert (spec.frontend, spec.slang_options) == ("slang", ("--single-unit",))
+    assert (spec.flatten, spec.target) == (True, "synth")
+    assert (spec.timing.mode, spec.timing.report_paths) == (mode, 3)
+    expected_sdc = (build / "constraints" / "dut.sdc",) if mode == "physical" else ()
+    assert tuple(Path(path) for path in spec.timing.sdc) == expected_sdc
+
+
+@pytest.mark.parametrize(
+    ("options", "call", "abc", "utilization", "density", "delay", "repair_hold"),
+    [
+        pytest.param({}, {}, "balanced", 50.0, 0.80, None, False, id="balanced-defaults"),
+        pytest.param({"ppa_profile": "compact"}, {}, None, 40.0, 0.65, None, False, id="compact"),
+        pytest.param(
+            {
+                "advanced_settings_openroad": {"utilization_pct": 55.1234567},
+                "advanced_settings_yosys": {"abc_delay_ps": 3333},
+            },
+            {"placement_density": 0.72, "repair_hold": True},
+            "balanced",
+            55.1235,
+            0.72,
+            3333,
+            True,
+            id="overrides",
+        ),
+    ],
+)
+def test_synthesis_spec_runs_the_recorded_recipe(
+    project, options, call, abc, utilization, density, delay, repair_hold
+):
+    resolved = _target(project, options)
+    args = default_recipe_args()
+    vars(args).update(call)
+
+    spec = _spec(project, resolved, args)
+    snapshot = synthesis_recipe_snapshot(resolved, args, target="synth")
+
+    assert spec.abc_recipe == abc
+    assert spec.abc_delay_ps == delay
+    assert spec.timing.utilization_pct == utilization
+    assert spec.timing.placement_density == density
+    assert spec.timing.repair_hold is repair_hold
+    recorded = snapshot["effective_ppa_settings"]
+    assert recorded["yosys"]["abc_delay_ps"] == delay
+    assert recorded["openroad"]["utilization_pct"] == utilization
+    assert recorded["openroad"]["placement_density"] == density
+    if "advanced_settings_openroad" in options:
+        # The recorded recipe text and the value that runs are the same number.
+        assert "55.1235" in snapshot["recipe_args"]
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("no-sources", "ERROR: --extra-rtl is required (use with -t/--top to name the design)."),
+        ("no-top", "ERROR: -t/--top is required."),
+        ("missing-source", "ERROR: Extra RTL file not found: {build}/rtl/dut.sv"),
+        ("missing-include-dir", "ERROR: Include directory not found: {build}/rtl/include"),
+        ("no-liberty", "ERROR: Liberty file not found."),
+    ],
+    ids=["no-sources", "no-top", "missing-source", "missing-include-dir", "no-liberty"],
+)
+def test_synthesis_spec_rejects_missing_inputs(project, monkeypatch, case, message):
+    build = project / "build"
+    resolved = _target(project, {}, toplevel="" if case == "no-top" else "dut")
+    if case == "no-sources":
+        resolved = dataclasses.replace(resolved, files=())
+    elif case == "missing-source":
+        (build / "rtl" / "dut.sv").unlink()
+    elif case == "missing-include-dir":
+        (build / "rtl" / "include" / "defs.svh").unlink()
+        (build / "rtl" / "include").rmdir()
+    elif case == "no-liberty":
+        monkeypatch.delenv("PRJ_LIB_DIR")
+        # boundary: the Sandbox liberty install path
+        monkeypatch.setattr(discovery, "DEFAULT_LIBERTY", project / "absent.lib")
+
+    with pytest.raises(SystemExit) as caught:
+        _spec(project, resolved)
+
+    # The paths in the messages are native, so compare with one separator.
+    expected = message.format(build=build.as_posix())
+    assert str(caught.value.code).replace("\\", "/").startswith(expected)

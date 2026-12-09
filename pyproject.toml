@@ -21,9 +21,9 @@ classifiers = [
 ]
 
 dependencies = [
-    # Development wheels rebuild their matching Sandbox Image from an embedded,
-    # verified source context. The build frontend is therefore a runtime need,
-    # not only a repository-development convenience.
+    # Local Sandbox Image builds invoke `python -P -m build` to package the
+    # wheel baked into the overlay image. The build frontend is therefore a
+    # runtime need, not only a repository-development convenience.
     "build>=1.0",
     # 0.2.140 admits MCP SDK 2.x while retaining safe CLI discovery: native executables are
     # preferred on Windows and .cmd/.bat launchers fail closed instead of
@@ -138,10 +138,6 @@ include = ["booley*"]
 [tool.setuptools.package-data]
 booley = [
     "data/**/*",
-    # Runtime resources resolved relative to the installed package (__file__),
-    # not just present in the dev tree — omitting these ships a wheel/image that
-    # blocks at runtime: pre-commit-ruff.sh (git hook).
-    "dev_support/*.sh",
 ]
 
 [tool.setuptools.exclude-package-data]
@@ -287,9 +283,12 @@ filterwarnings = [
     "ignore:BOOLEY_DIR=.* does not exist; using anyway:UserWarning",
     # Coverage.py's per-thread SQLite data connections can be finalized by the
     # garbage collector after pytest's last unraisable-exception sweep, failing
-    # an all-green coverage shard at shutdown. Booley never imports sqlite3
-    # (tests/test_pytest_configuration.py enforces that), so only tool-owned
-    # connections match. The "." stands for the ":" the filter syntax reserves.
+    # an all-green coverage shard at shutdown. Booley confines sqlite3 to
+    # src/booley/runtime/admission_db.py and src/booley/flows/sim/coverage_sqlite.py
+    # (enforced by tests/test_pytest_configuration.py), closing every connection
+    # deterministically, which unit tests verify directly with explicit post-exit
+    # closure checks and ResourceWarning and PytestUnraisableExceptionWarning set
+    # to "error". The "." stands for the ":" the filter syntax reserves.
     # CPython 3.14 words it "while finalizing database connection".
     "ignore:Exception ignored (in.|while finalizing database connection) <sqlite3.Connection object:pytest.PytestUnraisableExceptionWarning",
 ]

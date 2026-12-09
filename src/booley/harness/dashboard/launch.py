@@ -397,7 +397,7 @@ def run_choice(settings: AgentSettings, name: str) -> tuple[str, str]:
     ``[models]`` fallback list: its first entry the launch's no-model-call skip rule accepts.
     ``ValueError`` (with every entry's reason) when no entry is usable.
     """
-    from booley.runtime.model_fallback import entry_skip_reason
+    from booley.runtime.agents import entry_skip_reason
 
     candidates = settings.model_candidates(name)
     if candidates is None:
@@ -436,7 +436,7 @@ def _agent_facts(name: str, asked_ms: int, timeout_ms: int) -> dict[str, Any]:
     from booley.config.agent import set_agent_settings, wire_auth, worktree_agent_settings
     from booley.harness.dashboard.targets import first_line
     from booley.runtime import auth_token
-    from booley.runtime.agent_config import get_backend_config
+    from booley.runtime.agents import get_backend_config
 
     facts: dict[str, Any] = {
         "model": "",

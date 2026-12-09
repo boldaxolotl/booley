@@ -7,8 +7,8 @@ host login file into a ``subscription`` Sandbox (ADR 0100).
 Under ``api_key``, credentials come from the shell environment or, for Codex,
 from Booley's private host credential store (``~/.config/booley/openai-api-key``,
 mode 0600). Storage lives outside every repository and every bind mount rather
-than baked into the generated ``.devcontainer/devcontainer.json``; the on-disk
-spec keeps the ``${localEnv:...}`` indirection and stays secret-free.
+than baked into the Sandbox spec, which keeps the ``${localEnv:...}``
+indirection and stays secret-free.
 
 Resolution order everywhere: **environment variable first, stored file second.**
 An explicitly exported value always wins, so a shell can override the stored one
@@ -231,6 +231,20 @@ def effective_credential(
     return _native_credential(app, policy, home=home, include_login_file=include_login_file)
 
 
+def is_registrar_codex_key_file(path: Path) -> bool:
+    """Whether *path* is exactly the single-key ``auth.json`` the registrar writes.
+
+    Such a file is a copy of a stored or exported API key, not a Codex login,
+    so it must not count as the visitor's credential on a later start.
+    """
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    var = CREDENTIALS[APP_CODEX].env_var
+    return isinstance(existing, dict) and set(existing) == {var}
+
+
 def login_credential(
     app: str, policy: str = "subscription", *, home: Path | None = None
 ) -> EffectiveCredential | None:
@@ -241,12 +255,13 @@ def login_credential(
     ``auth.json`` copy of an API key, which is not a visitor's login.
     """
     credential = effective_credential(app, policy, home=home)
-    if credential is not None and app == APP_CODEX and credential.mode == MODE_SUBSCRIPTION:
-        # Function-local: incontainer_setup imports this module.
-        from booley.runtime.incontainer_setup import is_registrar_codex_key_file
-
-        if is_registrar_codex_key_file(Path(credential.source)):
-            return None
+    if (
+        credential is not None
+        and app == APP_CODEX
+        and credential.mode == MODE_SUBSCRIPTION
+        and is_registrar_codex_key_file(Path(credential.source))
+    ):
+        return None
     return credential
 
 

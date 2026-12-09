@@ -49,7 +49,6 @@ def context(tmp_path, monkeypatch):
     }
     for key, value in overrides.items():
         monkeypatch.setenv(key, value)
-    monkeypatch.setattr(job_results, "project_booley_dir", lambda: None)
     monkeypatch.delenv("BOOLEY_MCP_NESTED", raising=False)
     return CallContext(tmp_path, runtime / "jobs", tmp_path / "logs", runtime, overrides)
 
@@ -135,7 +134,7 @@ async def test_job_creation_allocates_handles_and_broken_maps_do_not_gate_execut
 ):
     project = tmp_path / "project-data"
     project.mkdir()
-    monkeypatch.setattr("booley.core.booley_dir.resolve_common_booley_dir", lambda: project)
+    monkeypatch.setenv("BOOLEY_DIR", str(project))
     store = HandleStore(project)
     if broken:
         store.root.mkdir(parents=True)
@@ -171,7 +170,6 @@ async def test_job_progress_refuses_symlinked_booley_dir_entry(context, tmp_path
     real.mkdir()
     symlink_or_skip(entry, real, target_is_directory=True)
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(entry / "runtime"))
-    monkeypatch.setattr(job_results, "project_booley_dir", lambda: entry)
     rec = job_records.JobRecord("run-1", "sim", utc_now_rfc3339(), JOB_TIMEOUT)
     job_records.write_record(rec, root=entry / "runtime" / "jobs")
     checkpoint = real / "runtime" / "flow-reports" / "sim" / "1" / "progress.json"
@@ -278,41 +276,6 @@ async def test_running_cancel_is_terminal_after_process_stops_and_root_stays_pin
         assert "CANCELLED" in result.result.stderr
         assert activity.starts == activity.ends == 1
         assert not (context.work_dir / "different-runtime/jobs").exists()
-    finally:
-        await stop_jobs(jobs, run_id)
-
-
-@pytest.mark.asyncio
-async def test_cancelled_job_staged_inputs_are_removed_on_recovery(context, monkeypatch):
-    """A cancelled Job's staged input is swept once the child is reaped."""
-    build, run, booley_dir = (context.work_dir / name for name in ("build", "run", "booley"))
-    for directory in (build, run, booley_dir):
-        directory.mkdir()
-    (build / "firmware.hex").write_text("01\n", encoding="utf-8")
-    monkeypatch.setattr(job_results, "project_booley_dir", lambda: booley_dir)
-    jobs = JobLifecycle()
-    script = f"""
-        from pathlib import Path
-        import time
-        from booley.flows.sim.runtime_inputs import materialize_runtime_inputs
-        with materialize_runtime_inputs(
-            Path({str(build)!r}), Path({str(run)!r}), ("firmware.hex",),
-            booley_dir=Path({str(booley_dir)!r}),
-        ):
-            Path({str(context.work_dir / "ready")!r}).write_text("ready")
-            time.sleep({2 * hang_guard_s()})
-    """
-    run_id = jobs.submit("lint", command(script), JOB_TIMEOUT, context=context)
-    try:
-        await wait_until((context.work_dir / "ready").exists)
-        assert (run / "firmware.hex").is_symlink()
-        records = booley_dir / ".runtime/staged-runtime-inputs"
-        assert len(list(records.glob("*.json"))) == 1
-        assert await jobs.cancel(run_id) == "running"
-        await jobs.poll(run_id)
-        assert not (run / "firmware.hex").is_symlink()
-        assert list(run.iterdir()) == []
-        assert list(records.glob("*.json")) == []
     finally:
         await stop_jobs(jobs, run_id)
 
@@ -449,9 +412,17 @@ def test_import_and_execution_work_when_sdk_and_adapter_imports_are_blocked(cont
         import asyncio, importlib.abc, sys
         from pathlib import Path
         sys.path.insert(0, {str(SOURCE_ROOT)!r})
+        adapter_modules = {{
+            'booley.mcp._subprocess_runner',
+            'booley.mcp._job_dispatch',
+            'booley.mcp._endpoint_dispatch',
+            'booley.mcp._protocol_handlers',
+            'booley.mcp._bootstrap',
+            'booley.mcp.server',
+        }}
         class BlockSdk(importlib.abc.MetaPathFinder):
             def find_spec(self, fullname, path=None, target=None):
-                if fullname == 'mcp' or fullname.startswith('mcp.') or fullname == 'booley.mcp.server':
+                if fullname == 'mcp' or fullname.startswith('mcp.') or fullname in adapter_modules:
                     raise AssertionError('forbidden dependency: ' + fullname)
         sys.meta_path.insert(0, BlockSdk())
         from booley.mcp.call_context import CallContext
@@ -467,7 +438,7 @@ def test_import_and_execution_work_when_sdk_and_adapter_imports_are_blocked(cont
             assert 'ok' in ReportEncoder().text_result(state.result.exit_code, state.result.stdout, '')
             assert ReportEncoder().structured_report({{'passed': True}})['passed'] is True
         asyncio.run(run())
-        assert 'mcp' not in sys.modules and 'booley.mcp.server' not in sys.modules
+        assert 'mcp' not in sys.modules and not (adapter_modules & set(sys.modules))
     """)
     result = run_bounded_child(
         [sys.executable, "-c", script], cwd=context.work_dir, timeout=2 * hang_guard_s()
@@ -626,55 +597,6 @@ def test_child_requeued_reads_the_reason_of_its_own_claim(context):
         assert jobs._child_requeued(dataclasses.replace(rec, pid=None)) is False
     finally:
         store.release(token)
-
-
-def _sharing_violation() -> PermissionError:
-    """The error Windows raises when unlinking a file another handle holds open."""
-    exc = PermissionError(13, "The process cannot access the file")
-    exc.winerror = 32  # type: ignore[attr-defined]  # POSIX lacks the field
-    return exc
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("fault", "expected"),
-    [
-        pytest.param(_sharing_violation, "queued", id="sharing-once"),
-        pytest.param(lambda: FileNotFoundError("promoted"), "running", id="not-found"),
-    ],
-)
-async def test_queued_cancel_withdrawal_unlink_faults(context, monkeypatch, fault, expected):
-    """A transient sharing error on the withdrawal unlink is retried (queued, #2089);
-    a missing entry means promotion won the race (running)."""
-    store = job_slots.SlotStore(job_slots.slots_dir())
-    holder = store.acquire(
-        "memory", pid=os.getpid(), timeout_s=2 * hang_guard_s(), memory=_RUN_ALONE
-    )
-    jobs = FastSupervisor()
-    real_unlink = Path.unlink
-    raised: list[Path] = []
-
-    def faulty_unlink(path, *args, **kwargs):
-        is_waiter = path.parent.name == "memory" and path.name.startswith("w-")
-        if is_waiter and not raised:
-            raised.append(path)
-            raise fault()
-        return real_unlink(path, *args, **kwargs)
-
-    run_id = jobs.submit("lint", queued_command(context), JOB_TIMEOUT, context=context)
-    try:
-        await wait_until((context.work_dir / "queued").exists)
-        monkeypatch.setattr(Path, "unlink", faulty_unlink)
-        outcome = await jobs.cancel(run_id)
-        monkeypatch.setattr(Path, "unlink", real_unlink)
-        assert raised, "the withdrawal never unlinked a waiter entry"
-        assert outcome == expected
-        assert (await jobs.poll(run_id)).result.exit_code == 130
-        assert not (context.work_dir / "started").exists()
-    finally:
-        monkeypatch.setattr(Path, "unlink", real_unlink)
-        store.release(holder)
-        await stop_jobs(jobs, run_id)
 
 
 def descendant_command(context):
@@ -1149,3 +1071,29 @@ async def test_a_cancel_before_the_process_publishes_its_pid_stops_the_job(conte
         assert activity.starts == activity.ends == 1
     finally:
         await stop_jobs(jobs, run_id)
+
+
+def test_corrupt_admission_db_degrades_cleanly_in_job_lifecycle_and_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.mcp import job_results
+    from booley.runtime import admission_db
+
+    slots_root = tmp_path / "slots"
+    db_path = admission_db.slots_db_path(slots_root)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_path.write_bytes(b"corrupt-admission-db")
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(slots_root))
+
+    rec = job_records.JobRecord(
+        run_id="r-corrupt",
+        endpoint="lint",
+        pid=os.getpid(),
+        status="running",
+        started_at=utc_now_rfc3339(),
+        timeout_s=60,
+    )
+    jobs = JobLifecycle()
+    assert jobs._child_slot_state(rec) is None
+    assert jobs._cancel_waiter(rec) is False
+    assert job_results._phase_for_record(rec) == "RUNNING"

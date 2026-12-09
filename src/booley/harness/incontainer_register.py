@@ -15,8 +15,8 @@ from booley.config.gateway import (
     gateway_settings_from_env,
 )
 from booley.core import atomic_files
-from booley.core.booley_dir import resolve_booley_dir, resolve_common_booley_dir
-from booley.runtime import auth_token, health, incontainer_setup
+from booley.core.booley_dir import BooleyPaths
+from booley.runtime import auth_token, health, session
 
 
 def launch_auto_doctor(project_root: Path | None = None) -> str:
@@ -34,7 +34,9 @@ def observe_upgrade(project_root: Path | None = None) -> str:
     try:
         from booley.harness import upgrade_cli, upgrade_review
 
-        status = upgrade_review.observe(resolve_common_booley_dir(project_root or Path.cwd()))
+        status = upgrade_review.observe(
+            BooleyPaths.from_ambient(project_root or Path.cwd()).common_dir
+        )
         if status.condition is not upgrade_review.ReviewCondition.CURRENT:
             print(f"warning: {upgrade_cli.render_status(status)}", file=sys.stderr)
         return status.condition.value
@@ -53,7 +55,7 @@ def sandbox_trust_paths(start: Path) -> tuple[str, ...]:
     """
     candidates = [start]
     try:
-        candidates.append(resolve_booley_dir(start, cache_result=False))
+        candidates.append(BooleyPaths.from_ambient(start).checkout_dir)
     except Exception as exc:  # noqa: BLE001 -- trust for the Booley Directory is fail-soft
         print(f"warning: workspace trust for the Booley Directory skipped: {exc}", file=sys.stderr)
     if env_dir := os.environ.get("BOOLEY_DIR"):
@@ -64,7 +66,7 @@ def sandbox_trust_paths(start: Path) -> tuple[str, ...]:
     # Project Root's own ancestors.
     root = start.resolve()
     candidates = [path for path in candidates if path == start or not _is_ancestor(path, root)]
-    return incontainer_setup.trust_keys(candidates)
+    return session.trust_keys(candidates)
 
 
 def _is_ancestor(path: Path, descendant: Path) -> bool:
@@ -87,13 +89,7 @@ def start_ui(clis: tuple[str, ...]) -> str:
     Neither starts when this start has no UI (both ``off``) or no Agent CLI (``skipped``).
     The Dashboard starts whatever T3 Code's own outcome is.
     """
-    if os.environ.get(incontainer_setup.NO_UI_ENV) == "1":
-        return "t3:off dashboard:off"
-    if not clis:
-        return "t3:skipped dashboard:skipped"
-    start = hook_start_directory()
-    t3 = incontainer_setup.ensure_t3_server(start)
-    return f"t3:{t3} dashboard:{incontainer_setup.ensure_dashboard_server(start)}"
+    return session.start_incontainer_ui(hook_start_directory, clis)
 
 
 _LABELS = {auth_token.APP_CLAUDE: "Claude", auth_token.APP_CODEX: "Codex"}
@@ -117,7 +113,7 @@ def resolve_auto_choice() -> agent_app.AgentAppChoice:
     lookups = {app: policy or agent.unrecorded_cli_policy(app, start) for app in _LABELS}
     # Look where registration looks ($HOME), so the published reason names a
     # credential the registered app will really use.
-    home = incontainer_setup.agent_home()
+    home = session.agent_home()
     logged_in = {
         app: credential
         for app in _LABELS
@@ -207,26 +203,6 @@ def _guarded_step(label: str, step: Callable[[], str]) -> str:
         return "refused"
 
 
-def _repair_worktrees() -> str:
-    """Repair worktree pointers naming a former mount; fail-soft, never blocks registration.
-
-    Returns ``current``, ``repaired``, ``problems`` or ``failed``.
-    """
-    from booley.runtime.worktrees import repair_mount_registrations
-
-    try:
-        result = repair_mount_registrations(hook_start_directory())
-    except (OSError, RuntimeError) as exc:
-        # MountHistoryError is a RuntimeError; either way the Sandbox still starts.
-        print(f"warning: worktree pointers not repaired: {exc}", file=sys.stderr)
-        return "failed"
-    for problem in result.problems:
-        print(f"warning: {problem.message()}", file=sys.stderr)
-    if result.problems:
-        return "problems"
-    return "repaired" if result.repaired or result.pruned else "current"
-
-
 def _register_clis(clis: tuple[str, ...], trust: tuple[str, ...]) -> str:
     """Register every allowed CLI; one CLI's refusal never stops the others.
 
@@ -234,11 +210,11 @@ def _register_clis(clis: tuple[str, ...], trust: tuple[str, ...]) -> str:
     unreadable user config is left untouched), or ``none`` when no CLI is allowed.
     """
     if not clis:
-        return incontainer_setup.register("none")
+        return session.register_incontainer_cli("none")
     statuses: list[str] = []
     for cli in clis:
         try:
-            statuses.append(incontainer_setup.register(cli, trust_paths=trust))
+            statuses.append(session.register_incontainer_cli(cli, trust_paths=trust))
         except ValueError as exc:
             # The rest of the hook (the other CLIs, upgrade note, auto-doctor) must
             # still run to help diagnose it.
@@ -254,9 +230,7 @@ def _hide_issued_gateway(status: str) -> str:
     gateway provider needs no step here: an issued Sandbox lists Codex whenever its
     record routes it through the gateway, so its registration writes the provider.
     """
-    return (
-        f"{status} {_guarded_step('claude-gateway', incontainer_setup.hide_gateway_from_claude)}"
-    )
+    return f"{status} {_guarded_step('claude-gateway', session.hide_gateway_from_claude)}"
 
 
 def _drop_unchosen_gateway(status: str, choice: agent_app.AgentAppChoice | None) -> str:
@@ -268,7 +242,7 @@ def _drop_unchosen_gateway(status: str, choice: agent_app.AgentAppChoice | None)
     if choice is None or auth_token.APP_CODEX in choice.clis:
         return status
     try:
-        return f"{status} codex-gateway:{incontainer_setup.drop_codex_gateway()}"
+        return f"{status} codex-gateway:{session.drop_codex_gateway()}"
     except ValueError:
         # Codex is not chosen, so an unparsable config of it must not fail this start.
         return f"{status} codex-gateway:unreadable"
@@ -289,9 +263,8 @@ def main() -> None:
     # Right after the record changes, so no run that already sees the new app is
     # marked stale.
     invalidation = _invalidate_health() if choice_changed else ""
-    worktrees = _repair_worktrees()
     clis = agent.sandbox_agent_clis()
-    server = incontainer_setup.ensure_http_server() if clis else "skipped"
+    server = session.ensure_http_server() if clis else "skipped"
     ui = start_ui(clis)
     trust = sandbox_trust_paths(hook_start_directory()) if clis else ()
     status = _hide_issued_gateway(_register_clis(clis, trust))
@@ -299,7 +272,7 @@ def main() -> None:
     upgrade = observe_upgrade()
     doctor_launch = launch_auto_doctor()
     print(
-        f"booley incontainer-register: worktrees:{worktrees} server:{server} {ui} upgrade:{upgrade} "
+        f"booley incontainer-register: server:{server} {ui} upgrade:{upgrade} "
         f"health:{doctor_launch} {status}{_auto_suffix(choice)}{invalidation}",
         file=sys.stderr,
     )

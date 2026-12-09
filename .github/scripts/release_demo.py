@@ -4,16 +4,20 @@ In the demo repository's ``fly/Dockerfile`` it rewrites the image reference of t
 ``FROM`` that names the Sandbox Image repository, and nothing else.
 
 Run as ``release.py repin-demo``. The caller provides, in the environment, what
-the tools it runs need; this module only hands the environment on to them:
+the tools it runs need:
 
 * ``GH_TOKEN`` with write access to the demo repository, for ``gh`` and, through
   the Git credential helper, ``git push``;
 * Booley's confidential vocabulary key (``BOOLEY_LEAK_GUARD_KEY_B64``, or the key
-  directory ``BOOLEY_LEAK_GUARD_KEY_DIR``), for the pull request text scan;
-* the demo guard's vocabulary (``BOOLEY_LEAK_GUARD_CONFIG_B64`` or the file
+  directory ``BOOLEY_LEAK_GUARD_KEY_DIR``), for the pull request text scan and
+  fallback unsealing;
+* optionally, the demo guard's vocabulary (``BOOLEY_LEAK_GUARD_CONFIG_B64`` or
   ``BOOLEY_LEAK_GUARD_CONFIG``) and an allowlist that admits the commit identity
-  (``BOOLEY_LEAK_GUARD_ALLOWED_AUTHORS``, or the vocabulary's own). The demo guard
-  sees only these three variables, ``PATH`` and ``HOME``.
+  (``BOOLEY_LEAK_GUARD_ALLOWED_AUTHORS``, or the vocabulary's own). When neither
+  vocabulary variable is set (or is blank), this module unseals Booley's sealed
+  vocabulary in memory and passes it as ``BOOLEY_LEAK_GUARD_CONFIG_B64``. The
+  demo guard sees only these variables, ``PATH``, and ``HOME`` (never ``GH_TOKEN``
+  or Booley's decryption key).
 
 ``gh``, ``git`` and ``docker`` come from ``PATH``. Docker reads the registry only;
 those calls have no timeout of their own, so the caller bounds the whole run.
@@ -21,6 +25,7 @@ those calls have no timeout of their own, so the caller bounds the whole run.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -32,9 +37,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
+import confidential_content_guard
+
 from booley.core.boundary import require_dict
 from booley.runtime.changelog import parse_stable_version
-from booley.runtime.docker_base_contract import resolve_labeled_image_remote
+from booley.runtime.images.docker_base_contract import resolve_labeled_image_remote
 
 BOOLEY_REPOSITORY = "boldaxolotl/booley"
 DEMO_REPOSITORY = "boldaxolotl/booley-prj-picorv32"
@@ -64,6 +71,9 @@ _DEMO_GUARD_ENV = (
     "BOOLEY_LEAK_GUARD_CONFIG_B64",
     "BOOLEY_LEAK_GUARD_CONFIG",
     "BOOLEY_LEAK_GUARD_ALLOWED_AUTHORS",
+)
+_DEMO_PR_URL = re.compile(
+    rf"https://github\.com/{re.escape(DEMO_REPOSITORY)}/pull/(?P<number>[1-9][0-9]*)"
 )
 _COMMAND_TIMEOUT_S = 600
 _DETAIL_CHARS = 2000
@@ -224,7 +234,26 @@ def _commit(
     return _git(clone, "rev-parse", "HEAD").strip()
 
 
-def _scan_commit(change: _Change) -> None:
+def _demo_guard_environment(repo: Path) -> dict[str, str]:
+    environment = {name: os.environ[name] for name in _DEMO_GUARD_ENV if name in os.environ}
+    for key in ("BOOLEY_LEAK_GUARD_CONFIG_B64", "BOOLEY_LEAK_GUARD_CONFIG"):
+        if key in environment and not environment[key].strip():
+            del environment[key]
+    if (
+        "BOOLEY_LEAK_GUARD_CONFIG_B64" not in environment
+        and "BOOLEY_LEAK_GUARD_CONFIG" not in environment
+    ):
+        try:
+            config_bytes = confidential_content_guard.unseal_config_bytes(repo)
+        except confidential_content_guard.GuardError as exc:
+            raise ValueError(str(exc)) from exc
+        environment["BOOLEY_LEAK_GUARD_CONFIG_B64"] = base64.b64encode(config_bytes).decode(
+            "ascii"
+        )
+    return environment
+
+
+def _scan_commit(repo: Path, change: _Change) -> None:
     """Scan the commit with the demo's own guard, as its CI scans a pull request."""
     guard = change.clone / DEMO_GUARD
     if not guard.is_file():
@@ -232,7 +261,7 @@ def _scan_commit(change: _Change) -> None:
     record = (
         f"refs/heads/{change.branch} {change.head} refs/heads/{change.default} {change.base}\n"
     )
-    environment = {name: os.environ[name] for name in _DEMO_GUARD_ENV if name in os.environ}
+    environment = _demo_guard_environment(repo)
     command = [sys.executable, str(guard), "--repo", str(change.clone), "pre-push"]
     _run(command, stdin=record, env=environment)
 
@@ -261,8 +290,10 @@ def _push(change: _Change) -> None:
     _git(change.clone, *helper, "push", "--quiet", "origin", f"{ref}:{ref}")
 
 
-def _open_pull_request(repo: Path, change: _Change, title_file: Path, body_file: Path) -> str:
-    """Scan and publish the pull request through Booley's guard; return its URL."""
+def _open_pull_request(
+    repo: Path, change: _Change, title_file: Path, body_file: Path
+) -> tuple[str, int]:
+    """Scan and publish the pull request through Booley's guard; return its URL and number."""
     output = _booley_guard(
         repo,
         "publish-pr",
@@ -280,11 +311,15 @@ def _open_pull_request(repo: Path, change: _Change, title_file: Path, body_file:
     )
     for line in output.splitlines():
         if line.startswith("GitHub reference: "):
-            return line.removeprefix("GitHub reference: ")
+            url = line.removeprefix("GitHub reference: ").strip()
+            match = _DEMO_PR_URL.fullmatch(url)
+            if match is None:
+                raise ValueError(f"unexpected pull request URL {url!r}")
+            return url, int(match.group("number"))
     raise ValueError("gh reported no pull request URL")
 
 
-def _prepare(directory: Path, version: str, image: str, identity: Identity) -> _Change:
+def _prepare(repo: Path, directory: Path, version: str, image: str, identity: Identity) -> _Change:
     """Clone the demo, commit the new pin and scan the commit."""
     branch = f"repin/booley-{version}"
     title = f"chore: pin the Sandbox Image to Booley {version} by digest"
@@ -296,7 +331,7 @@ def _prepare(directory: Path, version: str, image: str, identity: Identity) -> _
         head = _commit(clone, branch, base, content, title, identity)
     change = _Change(clone, default, base, head, branch, title, old_image, image)
     with _step("scan the commit"):
-        _scan_commit(change)
+        _scan_commit(repo, change)
     return change
 
 
@@ -316,7 +351,7 @@ def repin_demo(repo: Path, version: str, identity: Identity, *, push: bool) -> l
         image = released_image(version)
     with tempfile.TemporaryDirectory(prefix="repin-demo-") as temporary:
         directory = Path(temporary)
-        change = _prepare(directory, version, image, identity)
+        change = _prepare(repo, directory, version, image, identity)
         with _step("scan the pull request text"):
             title_file, body_file = _pr_files(directory, version, change)
             _booley_guard(repo, "pr-text", "--file", str(title_file), "--file", str(body_file))
@@ -332,11 +367,11 @@ def repin_demo(repo: Path, version: str, identity: Identity, *, push: bool) -> l
             _push(change)
         try:
             with _step("open the pull request"):
-                url = _open_pull_request(repo, change, title_file, body_file)
+                url, number = _open_pull_request(repo, change, title_file, body_file)
         except RepinError as exc:
             # The request may exist: gh can time out or lose the URL after creating it.
             raise RepinError(
                 f"{exc}\nif no pull request was opened for {change.branch}, delete that "
                 f"branch from {DEMO_REPOSITORY} before running again"
             ) from exc
-    return [*report, f"pull_request={url}"]
+    return [*report, f"pull_request={url}", f"pull_request_number={number}"]

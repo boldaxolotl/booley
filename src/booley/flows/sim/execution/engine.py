@@ -26,7 +26,7 @@ from booley.config.tests_toml_rules import (
     option_key,
     validate_env_table,
 )
-from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.flows import edam as edam_layer
 from booley.flows import source_paths
 from booley.flows.base import SubprocessResult
@@ -89,6 +89,11 @@ from booley.flows.sim.config import (
     unfilled_run_cwd,
 )
 from booley.flows.sim.coverage_patch import coverage_option_patch
+from booley.flows.sim.custom_metrics import (
+    CustomSimMetric,
+    extract_custom_metrics,
+    load_custom_sim_metrics,
+)
 from booley.flows.sim.live_progress import (
     attempt_scope,
     end_phase,
@@ -240,6 +245,7 @@ class _Attempt:
     simulator_environment: tuple[tuple[str, str], ...]
     cycle_sentinels: tuple[str, ...]
     setup_s: float
+    custom_metrics: tuple[CustomSimMetric, ...] = ()
     log: RunLogIdentity | None = None
     build_inputs: Mapping[str, str] = field(default_factory=dict)
     cache_key: str | None = None
@@ -461,7 +467,7 @@ class PreparedOrdinaryGroup:
         if not selftest_overlay.bad_selftest_requested(os.environ):
             yield run_cwd
             return
-        booley_dir = resolve_checkout_booley_dir(self._handle.project_root)
+        booley_dir = BooleyPaths.for_checkout(self._handle.project_root).checkout_dir
         with selftest_overlay.managed_runtime_view(
             self._handle.project_root,
             booley_dir,
@@ -555,6 +561,7 @@ class PreparedOrdinaryGroup:
                 test_runs=test_runs,
                 open_log=False,
                 coverage=coverage,
+                custom_metrics=self._attempt.custom_metrics,
             )
         # Measured while the generation existed; stat-ing it now would find it pruned.
         attempt = replace(attempt, source_bytes=self._attempt.source_bytes)
@@ -613,26 +620,23 @@ class PreparedOrdinaryGroup:
     def _build_fresh_image(self, attempt: _Attempt) -> BuildOutcome:
         """Compile the candidate generation and retain it when its key is proven."""
         inputs = attempt.build_inputs or self._session.capture_inputs(attempt.prepared)
-        script = simulation_build_script(attempt.prepared, attempt.identity.attempt_token)
-        timeout_s = self._execution._build_timeout_s()
-        announce_unit("build/elaboration", target=self._handle.selector)
-        observe_stage(
-            self._handle.selector,
-            "building",
-            evidence_root=attempt.prepared.build_root,
-            attempt_token=attempt.identity.attempt_token,
-            source_bytes=attempt.source_bytes,
-        )
-        with judged_commands_failing_on_error() as commands:
-            process = self._execution._invoke(["sh", "-c", script], timeout=timeout_s)
-            build = _fresh_build_outcome(attempt, process, timeout_s)
+
+        def _record_compiled(process: SubprocessResult, build: BuildOutcome) -> None:
             self._build_process = process
             self._build = build
             if build.passed and process.returncode == 0 and not process.timed_out:
                 self._artifact_paths = self._session.authorize_fresh_image(
                     attempt.prepared, inputs, attempt.cache_key
                 )
-            commands.judge(build.passed)
+
+        _, build = self._execution._compile_prepared(
+            self._handle,
+            attempt.prepared,
+            attempt.identity.attempt_token,
+            source_bytes=attempt.source_bytes,
+            cache_decision=attempt.cache_decision,
+            on_compiled=_record_compiled,
+        )
         return build
 
     def finish_build_failure(self) -> SimulationTargetOutcome:
@@ -747,7 +751,7 @@ class PreparedOrdinaryGroup:
             self._handle, self._attempt, bundle_root, evidence_root, run_cwd
         )
         policies = _artifact_policies(self._handle, attempt)
-        executed = self._execution._launch_attempt(self._handle, attempt)
+        executed = self._execution._launch_attempt(self._handle, attempt, in_place=False)
         process = replace(
             executed.process,
             stdout=build_process.stdout + "\n" + executed.process.stdout,
@@ -779,12 +783,15 @@ def _relocated_attempt(
         attempt.identity,
         result_path=evidence_root / f"adapter-{attempt.identity.attempt_token}.json",
     )
+    from booley.flows.sim.record.run_directory import is_owned_run_directory
+
     work = replace(
         attempt.work,
         build_dir=str(bundle_root),
         run_cwd=str(run_cwd),
         work_dir=str(evidence_root),
         adapter_result_path=str(identity.result_path),
+        stream_declared_traces=is_owned_run_directory(run_cwd),
     )
     log = prepare_attempt_log(
         evidence_root, handle.selector, identity.attempt_token, handle.project_root
@@ -814,16 +821,6 @@ def _reused_build_outcome(attempt: _Attempt) -> BuildOutcome:
         failure_kind=None,
         returncode=0,
         reason=_REUSE_REASON,
-        cache_decision=attempt.cache_decision,
-    )
-
-
-def _fresh_build_outcome(
-    attempt: _Attempt, process: SubprocessResult, timeout_s: int
-) -> BuildOutcome:
-    """Classify a real compiler run and stamp the cache decision that caused it."""
-    return replace(
-        classify_build_outcome(process, attempt.identity.attempt_token, timeout_s=timeout_s),
         cache_decision=attempt.cache_decision,
     )
 
@@ -1009,10 +1006,16 @@ class SimulationExecution:
             return result, None
         return result, self.launch(result.handle, test_runs)
 
-    def _compile_private(
-        self, handle: TargetHandle, prepared: PreparedSimulationBuild
-    ) -> BuildOutcome:
-        token = new_attempt_token()
+    def _compile_prepared(
+        self,
+        handle: TargetHandle,
+        prepared: PreparedSimulationBuild,
+        token: str,
+        *,
+        source_bytes: int | None = None,
+        cache_decision: str = "",
+        on_compiled: Callable[[SubprocessResult, BuildOutcome], None] | None = None,
+    ) -> tuple[SubprocessResult, BuildOutcome]:
         script = simulation_build_script(prepared, token)
         timeout_s = self._build_timeout_s()
         announce_unit("build/elaboration", target=handle.selector)
@@ -1021,12 +1024,27 @@ class SimulationExecution:
             "building",
             evidence_root=prepared.build_root,
             attempt_token=token,
-            source_bytes=resolved_source_bytes(prepared.resolved),
+            source_bytes=source_bytes,
         )
         with judged_commands_failing_on_error() as commands:
             process = self._invoke(["sh", "-c", script], timeout=timeout_s)
             build = classify_build_outcome(process, token, timeout_s=timeout_s)
+            if cache_decision:
+                build = replace(build, cache_decision=cache_decision)
+            if on_compiled is not None:
+                on_compiled(process, build)
             commands.judge(build.passed)
+        return process, build
+
+    def _compile_private(
+        self, handle: TargetHandle, prepared: PreparedSimulationBuild
+    ) -> BuildOutcome:
+        _, build = self._compile_prepared(
+            handle,
+            prepared,
+            new_attempt_token(),
+            source_bytes=resolved_source_bytes(prepared.resolved),
+        )
         return build
 
     def _private_attempt(
@@ -1040,6 +1058,7 @@ class SimulationExecution:
             adapter_override=build._adapter,
             test_runs=test_runs,
             open_log=False,
+            custom_metrics=(),
         )
         launches = prepared.work_root / "launches"
         launches.mkdir(mode=0o700, exist_ok=True)
@@ -1058,14 +1077,22 @@ class SimulationExecution:
         handle = build._target
         stack = ExitStack()
         try:
-            run_cwd = stack.enter_context(_private_run_directory(handle, attempt))
+            run_cwd = stack.enter_context(
+                private_run_directory(handle, attempt.work, attempt.identity.attempt_token)
+            )
         except (ValueError, OSError) as exc:  # an unusable run directory, not a Target defect
             return SimulationLaunch(
                 _infrastructure_outcome(
                     handle, attempt, build._build, "run_directory", str(exc), started
                 )
             )
-        work = replace(attempt.work, run_cwd=str(run_cwd))
+        from booley.flows.sim.record.run_directory import is_owned_run_directory
+
+        work = replace(
+            attempt.work,
+            run_cwd=str(run_cwd),
+            stream_declared_traces=is_owned_run_directory(run_cwd),
+        )
         launch: SimulationLaunch | None = None
         try:
             with stack:
@@ -1088,10 +1115,7 @@ class SimulationExecution:
         policies = _artifact_policies(handle, attempt)
         try:
             with materialize_runtime_inputs(
-                build._prepared.build_root,
-                Path(attempt.work.run_cwd),
-                attempt.work.runtime_inputs,
-                booley_dir=resolve_checkout_booley_dir(handle.project_root),
+                build._prepared.build_root, Path(attempt.work.run_cwd), attempt.work.runtime_inputs
             ):
                 executed = self._launch_attempt(handle, attempt, in_place=True)
         except RuntimeInputError as exc:
@@ -1257,29 +1281,25 @@ class SimulationExecution:
                 source_bytes=attempt.source_bytes,
             )
 
-    def _prepare_attempt(
+    def _resolve_custom_metrics(
+        self, handle: TargetHandle, override: tuple[CustomSimMetric, ...] | None
+    ) -> tuple[CustomSimMetric, ...]:
+        if override is not None:
+            return override
+        if self._options.custom_metrics is not None:
+            return self._options.custom_metrics
+        return load_custom_sim_metrics(handle.project_root)
+
+    def _attempt_work(
         self,
         handle: TargetHandle,
-        test_names: tuple[str, ...],
-        *,
-        prepared_override: tuple[PreparedSimulationBuild, TraceMode] | None = None,
-        adapter_override: SimulationAdapter | None = None,
-        test_runs: tuple[TestRun, ...] | None = None,
-        open_log: bool = True,
-        coverage: CoverageRunStep | None = None,
-    ) -> _Attempt:
-        """Prepare a fresh candidate, or rebind *prepared_override*'s retained image.
-
-        The override carries the candidate's resolved trace mode: a retained
-        image was built from the same trace recipe, so it must launch with it.
-        Without *open_log* the generation's preparation log is left alone: the
-        launch opens its own under the item's evidence.
-        """
-        started = time.monotonic()
-        observe_stage(handle.selector, "preparing", tests=test_names)
-        prepared, trace_mode = prepared_override or self._prepare_build(handle)
-        adapter = adapter_override or _select_adapter(prepared)
-        identity = _adapter_identity(handle, prepared, test_names, adapter.kind)
+        prepared: PreparedSimulationBuild,
+        identity: AdapterTransportIdentity,
+        trace_mode: TraceMode,
+        coverage: CoverageRunStep | None,
+        test_runs: tuple[TestRun, ...] | None,
+        adapter: SimulationAdapter,
+    ) -> PreparedSimulationWork:
         work = prepare_simulation_work(
             handle,
             prepared,
@@ -1293,8 +1313,36 @@ class SimulationExecution:
             adapter=adapter,
         )
         _adapter_invocation(work)  # fail unsupported adapters before any build starts
+        return work
+
+    def _prepare_attempt(
+        self,
+        handle: TargetHandle,
+        test_names: tuple[str, ...],
+        *,
+        prepared_override: tuple[PreparedSimulationBuild, TraceMode] | None = None,
+        adapter_override: SimulationAdapter | None = None,
+        test_runs: tuple[TestRun, ...] | None = None,
+        open_log: bool = True,
+        coverage: CoverageRunStep | None = None,
+        custom_metrics: tuple[CustomSimMetric, ...] | None = None,
+    ) -> _Attempt:
+        """Prepare a fresh candidate, or rebind *prepared_override*'s retained image.
+
+        The override carries the candidate's resolved trace mode: a retained
+        image was built from the same trace recipe, so it must launch with it.
+        Without *open_log* the generation's preparation log is left alone: the
+        launch opens its own under the item's evidence.
+        """
+        started = time.monotonic()
+        observe_stage(handle.selector, "preparing", tests=test_names)
+        prepared, trace_mode = prepared_override or self._prepare_build(handle)
+        adapter = adapter_override or _select_adapter(prepared)
+        identity = _adapter_identity(handle, prepared, test_names, adapter.kind)
+        work = self._attempt_work(
+            handle, prepared, identity, trace_mode, coverage, test_runs, adapter
+        )
         log = _open_preparation_log(handle, prepared, identity, test_names) if open_log else None
-        paths = _observe_attempt_paths(handle, prepared)
         return _Attempt(
             log=log,
             prepared=prepared,
@@ -1308,10 +1356,11 @@ class SimulationExecution:
             simulator_environment=tuple(simulation_target_environment(handle).items()),
             cycle_sentinels=tuple(resolve_cycle_sentinels(handle.project_root)),
             setup_s=time.monotonic() - started,
+            custom_metrics=self._resolve_custom_metrics(handle, custom_metrics),
             test_runs=test_runs,
             history_tests=history_test_names(handle, prepared, work.test_runs, adapter),
             source_bytes=resolved_source_bytes(prepared.resolved),
-            project_paths=paths,
+            project_paths=_observe_attempt_paths(handle, prepared),
             coverage=coverage,
         )
 
@@ -1652,8 +1701,8 @@ def _configured_run_cwd(root: Path) -> Path:
     """Freeze the configured source runtime directory for one attempt.
 
     A templated value keeps its placeholders as ``<name>``: the attempt that
-    launches claims the filled directory. A literal value under ``sim-run-view`` is that
-    directory's ``run_cwd`` inside it.
+    launches claims the filled directory. A relative literal value is placed inside
+    each attempt's Run View.
     """
     return (root / _unfilled_view_run_cwd(root)).resolve()
 
@@ -1665,33 +1714,43 @@ def _unfilled_view_run_cwd(root: Path) -> str:
     return f"{shown}/{view}" if view else shown
 
 
+def _private_run_view_fallback(root: Path) -> Path | None:
+    """Return the shared run directory when Run View symlinks fail; ``None`` otherwise."""
+    from booley.flows.sim.record.own_run_directory import (
+        probe_run_view_symlinks,
+        run_view_fallback_warning,
+    )
+
+    reason = probe_run_view_symlinks(root)
+    if reason is None:
+        return None
+    shared = configured_run_cwd(root) or "."
+    logger.warning("%s", run_view_fallback_warning(shared, reason))
+    return root / shared
+
+
 @contextmanager
-def _private_run_directory(handle: TargetHandle, attempt: _Attempt) -> Iterator[Path]:
+def private_run_directory(
+    handle: TargetHandle, work: PreparedSimulationWork, attempt_token: str
+) -> Iterator[Path]:
     """Yield the directory a private launch runs in; claim and later remove a templated one.
 
     ``{target}`` is filled as for a Simulation Record; ``{record}``, ``{test}`` and
-    ``{attempt}`` take the launch's attempt token, which keeps each launch's directory its own.
+    ``{attempt}`` take *attempt_token*, which keeps each launch's directory its own.
     """
     root = handle.project_root
     if selftest_overlay.bad_selftest_requested(os.environ):
-        yield root / attempt.work.run_cwd
+        yield root / work.run_cwd
         return
     own = own_run_cwd(root)
     if own is not None:
-        from booley.flows.sim.record.own_run_directory import (
-            probe_run_view_symlinks,
-            run_view_fallback_warning,
-        )
-
-        reason = probe_run_view_symlinks(root)
-        if reason is not None:
-            shared = configured_run_cwd(root) or "."
-            logger.warning("%s", run_view_fallback_warning(shared, reason))
-            yield root / shared
+        fallback = _private_run_view_fallback(root)
+        if fallback is not None:
+            yield fallback
             return
     configured = own or resolve_run_cwd(root)
     if not parse_run_cwd_template(configured):
-        yield root / attempt.work.run_cwd
+        yield root / work.run_cwd
         return
     # Imported here: ``booley.flows.sim.record`` imports this module.
     from booley.flows.sim.record.run_directory import (
@@ -1700,43 +1759,35 @@ def _private_run_directory(handle: TargetHandle, attempt: _Attempt) -> Iterator[
         target_run_key,
     )
 
-    token = attempt.identity.attempt_token
     run = expand_run_directory(
         configured,
         project_root=root,
-        simulation_record_id=token,
+        simulation_record_id=attempt_token,
         target_key=target_run_key(handle.selector),
-        work_item_key=token,
-        attempt_key=token,
+        work_item_key=attempt_token,
+        attempt_key=attempt_token,
     )
-    identity = {"simulation_record_id": token, "work_item_id": token, "attempt_id": token}
+    identity = {
+        "simulation_record_id": attempt_token,
+        "work_item_id": attempt_token,
+        "attempt_id": attempt_token,
+    }
     with claimed_run_directory(run, identity=identity) as path:
         if own is not None:
             cwd = PurePosixPath(run_view_cwd(root) or ".")
-            _build_own_run_directory(handle, attempt, path, cwd)
+            _build_own_run_directory(handle, work, path, cwd)
             yield path / cwd
         else:
             yield path
 
 
 def _build_own_run_directory(
-    handle: TargetHandle, attempt: _Attempt, path: Path, cwd: PurePosixPath
+    handle: TargetHandle, work: PreparedSimulationWork, path: Path, cwd: PurePosixPath
 ) -> None:
-    """Fill the claimed own run directory of a ``sim-run-view`` launch (#6424, #6413)."""
-    from booley.flows.sim.record.own_run_directory import (
-        OwnRunDirectory,
-        OwnRunDirectoryError,
-        written_paths,
-    )
+    """Fill the claimed Run View of a private launch (#6424, #6413)."""
+    from booley.flows.sim.record.own_run_directory import OwnRunDirectoryError, own_run_directory
 
-    root = handle.project_root.resolve()
-    view = OwnRunDirectory(
-        directory=path,
-        project_root=root,
-        booley_dir=resolve_checkout_booley_dir(handle.project_root),
-        written=written_paths(root / cwd, attempt.work.runtime_inputs, attempt.work.trace_files),
-        cwd=cwd,
-    )
+    view = own_run_directory(path, handle.project_root, work.runtime_inputs, work.trace_files, cwd)
     try:
         view.build()
     except OwnRunDirectoryError as exc:
@@ -1804,7 +1855,6 @@ def _project_run_fields(root: Path) -> dict[str, Any]:
         "max_rundir_bytes": resolve_max_rundir_bytes(root),
         "trace_args": tuple(resolve_trace_args(root)),
         "trace_files": tuple(resolve_trace_files(root)),
-        "booley_dir": str(resolve_checkout_booley_dir(root)),
         "pass_sentinels": tuple(passes),
         "fail_sentinels": tuple(fails),
         "sim_time_grace_s": resolve_sim_time_grace_s(root),
@@ -2099,6 +2149,31 @@ def _target_phase_timings(
     return {name: round(duration, 3) for name, duration in phases.items()}
 
 
+def _resolve_test_verdict(
+    item: Any, adapter: AdapterResult | None, process: SubprocessResult
+) -> SimulationVerdict:
+    if item:
+        return item.verdict
+    # A completed result with a trace incident and no per-test row is the
+    # pending partial of an unnamed invocation killed mid-conversion: keep
+    # the simulation verdict, never timeout or crash.
+    sim_finished = (
+        adapter is not None
+        and adapter.termination == "completed"
+        and adapter.trace is not None
+        and adapter.trace.status == "incident"
+    )
+    if sim_finished:
+        return _adapter_verdict(adapter)
+    # A native adapter that times out writes no per-test entry; its termination
+    # (not the wrapper exit status) decides the timeout verdict then.
+    if process.timed_out or (adapter is not None and adapter.termination == "timeout"):
+        return "timeout"
+    if process.returncode < 0:
+        return "crash"
+    return _adapter_verdict(adapter)
+
+
 def _test_outcomes(
     handle: TargetHandle,
     attempt: _Attempt,
@@ -2114,46 +2189,35 @@ def _test_outcomes(
         return (_build_failure_test(handle, attempt, process, build, _run_log_for(logs, name)),)
     names = _outcome_names(handle, attempt, adapter)
     by_name = {test.name: test for test in adapter.test_results} if adapter else {}
-    # A native adapter that times out writes no per-test entry; its termination
-    # (not the wrapper exit status) decides the timeout verdict then.
+    custom_sentinels = tuple(
+        spec.sentinel for spec in attempt.custom_metrics if spec.sentinel is not None
+    )
     results = []
     for index, name in enumerate(names):
         item = by_name.get(name)
-        # A completed result with a trace incident and no per-test row is the
-        # pending partial of an unnamed invocation killed mid-conversion: keep
-        # the simulation verdict, never timeout or crash.
-        sim_finished = (
-            adapter is not None
-            and adapter.termination == "completed"
-            and adapter.trace is not None
-            and adapter.trace.status == "incident"
+        verdict = _resolve_test_verdict(item, adapter, process)
+        cycle = cycle_observation(
+            output, name, attempt.cycle_sentinels, ignored_sentinels=custom_sentinels
         )
-        verdict = (
-            item.verdict
-            if item
-            else _adapter_verdict(adapter)
-            if sim_finished
-            else "timeout"
-            if process.timed_out or (adapter is not None and adapter.termination == "timeout")
-            else "crash"
-            if process.returncode < 0
-            else _adapter_verdict(adapter)
+        custom = extract_custom_metrics(
+            output, name, attempt.custom_metrics, cycle_sentinels=attempt.cycle_sentinels
         )
-        cycle_status, cycles = cycle_observation(output, name, attempt.cycle_sentinels)
         results.append(
-            _test_outcome(
-                attempt,
-                process,
-                build,
-                adapter,
-                item,
-                name,
-                verdict,
-                cycle_status,
-                cycles,
-                _run_log_for(logs, name),
-                trace if index == 0 else None,
-                adapter.sva_errors if adapter is not None and index == 0 else 0,
+            replace(
+                _test_outcome(
+                    attempt,
+                    process,
+                    build,
+                    adapter,
+                    item,
+                    name,
+                    verdict,
+                    cycle,
+                    _run_log_for(logs, name),
+                    trace if index == 0 else None,
+                    adapter.sva_errors if adapter is not None and index == 0 else 0,
+                ),
+                custom_metrics=custom,
             )
         )
     return tuple(results)
@@ -2183,8 +2247,7 @@ def _test_outcome(
     item: Any,
     name: str,
     verdict: SimulationVerdict,
-    cycle_status: str,
-    cycles: int | None,
+    cycle: tuple[str, int | None],
     log: SimulationArtifactEvidence | None,
     trace: SimulationArtifactEvidence | None,
     sva_errors: int,
@@ -2210,8 +2273,8 @@ def _test_outcome(
         verdict=verdict,
         passed=passed,
         elapsed_s=item.elapsed_s if item and item.elapsed_s else process.duration_s,
-        cycles=cycles,
-        cycle_status=cycle_status,
+        cycles=cycle[1],
+        cycle_status=cycle[0],
         inconclusive=inconclusive,
         termination=termination,
         failure_kind=failure_kind,
@@ -2402,7 +2465,7 @@ def _trace_candidates_clause(
     work_dir = (work_dir if work_dir.is_absolute() else root / work_dir).resolve()
     owned = attempt.adapter.owned_trace_paths(work_dir, trace_policy.run_cwd)
     ignored = {(root / BOOLEY_DIR_NAME / ".runtime").resolve()}
-    ignored.add((resolve_checkout_booley_dir(root) / ".runtime").resolve())
+    ignored.add(BooleyPaths.for_checkout(root).checkout_runtime_dir.resolve())
     listed, omitted = trace_policy.fresh_candidates(
         owned=owned, ignored_dirs=tuple(sorted(ignored)), limit=_MAX_TRACE_CANDIDATES
     )
@@ -2436,7 +2499,11 @@ def _with_trace_diagnosis(adapter: AdapterResult, clause: str) -> AdapterResult:
 
 
 def cycle_observation(
-    output: str, name: str, configured_sentinels: tuple[str, ...]
+    output: str,
+    name: str,
+    configured_sentinels: tuple[str, ...],
+    *,
+    ignored_sentinels: Sequence[str] = (),
 ) -> tuple[str, int | None]:
     """Classify the Cycle Count records of *output* for test *name*.
 
@@ -2449,7 +2516,7 @@ def cycle_observation(
     # A line matches the longest sentinel it contains, so a sentinel that is a
     # prefix of another cannot swallow its longer sibling.
     sentinels = sorted(configured_sentinels or (_DEFAULT_CYCLE_SENTINEL,), key=len, reverse=True)
-    records = _cycle_records(output, sentinels)
+    records = _cycle_records(output, sentinels, ignored_sentinels)
     named = [parts for parts in records if len(parts) >= 2 and " ".join(parts[:-1]) == name]
     legacy = [parts[0] for parts in records if len(parts) == 1]
     if len(named) == 1:
@@ -2470,12 +2537,17 @@ def _counted(status: str, count: str) -> tuple[str, int | None]:
     return status, int(count)
 
 
-def _cycle_records(output: str, sentinels: Sequence[str]) -> list[list[str]]:
+def _cycle_records(
+    output: str, sentinels: Sequence[str], ignored_sentinels: Sequence[str] = ()
+) -> list[list[str]]:
+    candidates: list[tuple[str, bool]] = [(value, True) for value in sentinels]
+    candidates.extend((value, False) for value in ignored_sentinels if value)
+    candidates.sort(key=lambda item: len(item[0]), reverse=True)
     records: list[list[str]] = []
     for line in output.splitlines():
-        sentinel = next((value for value in sentinels if value in line), None)
-        if sentinel is not None:
-            records.append(line.split(sentinel, 1)[1].strip().split())
+        matched = next(((value, keep) for value, keep in candidates if value in line), None)
+        if matched is not None and matched[1]:
+            records.append(line.split(matched[0], 1)[1].strip().split())
     return records
 
 

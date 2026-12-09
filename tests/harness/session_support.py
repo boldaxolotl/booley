@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from booley.harness import booley as cli
-from booley.runtime import runtime_attachment
+from booley.runtime.session import runtime_attachment
 
 
 def attach_commands(

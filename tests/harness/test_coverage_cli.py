@@ -2,19 +2,27 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from booley.flows.sim import coverage_point_query as cpq
 from booley.flows.sim import coverage_record
 from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.coverage_provenance import coverage_digest
 from booley.flows.sim.coverage_record import DurableTargetIdentity, encode_coverage_point_id
 from booley.flows.sim.coverage_record_store import publish_coverage_record
-from booley.flows.sim.coverage_waiver_entries import parse_waiver_entries, source_lines_sha256
+from booley.flows.sim.coverage_waiver_entries import (
+    parse_waiver_entries,
+    point_id_lines,
+    source_lines_sha256,
+)
 from booley.harness import booley as cli
+from booley.harness import coverage_cli
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.flows.sim.coverage_record_test_support import decode_document
 from tests.flows.sim.test_coverage_record import _valid_document
@@ -495,3 +503,170 @@ def test_coverage_help_lists_waiver_commands_without_flags(tmp_path, monkeypatch
 
     assert "convert-waivers" in _booley(monkeypatch, capsys, "coverage", "--help")[1]
     assert "--waiver-entries" in _booley(monkeypatch, capsys, "coverage", "uncovered", "--help")[1]
+
+
+def _multipage_project(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, dict[str, bytes]]:
+    """Project with 105 uncovered eligible points (100 line + 5 branch) and 2 waived points."""
+    _checkout(root)
+    (root / ".booley").mkdir()
+    (root / ".booley/booley.toml").write_bytes(b"")
+    (root / "rtl").mkdir()
+    rtl = {
+        f"rtl/{name}.sv": "".join(f"  logic {name}_{i};\n" for i in range(1, 65)).encode("utf-8")
+        for name in "ab"
+    }
+    for rel, raw in rtl.items():
+        (root / rel).write_bytes(raw)
+    points: list[dict[str, object]] = [
+        *(_point("rtl/a.sv", i, "line", {"basic_block": i}) for i in range(1, 51)),
+        *(_point("rtl/b.sv", i, "line", {"basic_block": i}) for i in range(1, 51)),
+        *(_point("rtl/a.sv", 50 + i, "branch", {"outcome": "if"}) for i in range(1, 6)),
+        _point("rtl/a.sv", 60, "line", {"basic_block": 60}, disposition=_waiver("w:line")),
+        _point("rtl/b.sv", 60, "branch", {"outcome": "else"}, disposition=_waiver("w:branch")),
+    ]
+    path = persist_record(root, points)
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc["source_closure"]["rtl"] = [
+        {"path": rel, "sha256": content_digest(raw)} for rel, raw in rtl.items()
+    ]
+    doc["fingerprints"]["rtl_sources"] = coverage_digest(doc["source_closure"]["rtl"])
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
+    monkeypatch.chdir(root)
+    return path, rtl
+
+
+def test_uncovered_uses_bounded_query_interface_across_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert coverage_cli.__file__ is not None
+    tree = ast.parse(Path(coverage_cli.__file__).read_text(encoding="utf-8"))
+    imported = {
+        (n.module, a.name)
+        for n in ast.walk(tree)
+        if isinstance(n, ast.ImportFrom)
+        for a in n.names
+    }
+    cpq_mod = "booley.flows.sim.coverage_point_query"
+    assert {
+        (cpq_mod, "open_coverage_point_query"),
+        (cpq_mod, "COVERAGE_POINT_QUERY_CONTRACT"),
+    } <= imported
+    assert not (
+        {n for _, n in imported} & {"read_coverage_record", "uncovered_points", "UncoveredPoints"}
+    )
+    run_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "run")
+    assert any(
+        isinstance(n, ast.With)
+        and any(
+            isinstance(item.context_expr, ast.Name) and item.context_expr.id == "query"
+            for item in n.items
+        )
+        for n in ast.walk(run_fn)
+    )
+    assert not any(
+        isinstance(n, ast.While) and isinstance(n.test, ast.Constant) and n.test.value is True
+        for n in ast.walk(tree)
+    )
+    path, rtl_bytes = _multipage_project(tmp_path, monkeypatch)
+    code, out, err = _run(monkeypatch, capsys, str(path))
+    assert (code, err, len(out.splitlines()), out.splitlines()[-1]) == (
+        0,
+        "",
+        106,
+        "105 uncovered points; 2 waived points not listed",
+    )
+    code, out, err = _run(monkeypatch, capsys, str(path), "--metric", "line")
+    assert (code, err, len(out.splitlines()), out.splitlines()[-1]) == (
+        0,
+        "",
+        cpq.COVERAGE_POINT_QUERY_CONTRACT.max_point_limit + 1,
+        "100 uncovered points; 1 waived point not listed",
+    )
+    code, out, err = _run(monkeypatch, capsys, str(path), "--waiver-entries")
+    assert (code, err, out.splitlines()[-1]) == (
+        0,
+        "",
+        "# 105 uncovered points; 2 waived points not listed",
+    )
+    filled = out.replace("<excluded or unreachable>", "excluded").replace(
+        "<why this point need not be covered>", "Reserved."
+    )
+    entries, findings = parse_waiver_entries(
+        ('schema = "booley.coverage-waivers/v2"\n' + filled).encode("utf-8"), "waivers.toml"
+    )
+    assert (findings, len(entries)) == ((), 105)
+    for entry in entries:
+        loc = point_id_lines(entry.point_id)
+        assert loc is not None
+        assert entry.source_lines_sha256 == source_lines_sha256(rtl_bytes[loc[0]], loc[1], loc[2])
+
+
+class _FakePagedQuery:
+    """Protocol-conforming fake; no real SqliteCoveragePointQuery can stall or runaway."""
+
+    def __init__(
+        self, metadata: cpq.CoverageRecordMetadata, pages: list[cpq.CoveragePointPage]
+    ) -> None:
+        self._fake_meta, self._pages, self.offsets = metadata, pages, []
+
+    @property
+    def metadata(self) -> cpq.CoverageRecordMetadata:
+        return self._fake_meta
+
+    def overview(self, **_kwargs: object) -> cpq.CoveragePointOverview:
+        raise AssertionError("unexpected overview call")
+
+    def points(self, *_args: object, offset: int = 0, **_kwargs: object) -> cpq.CoveragePointPage:
+        page = self._pages[min(len(self.offsets), len(self._pages) - 1)]
+        self.offsets.append(offset)
+        return page
+
+    def source(self, *_args: object, **_kwargs: object) -> cpq.CoverageSourceView:
+        raise AssertionError("unexpected source call")
+
+    def zero_point_sources(self, **_kwargs: object) -> cpq.ZeroPointSourcesPage:
+        raise AssertionError("unexpected zero_point_sources call")
+
+    def close(self) -> None:
+        return None
+
+    def __enter__(self) -> _FakePagedQuery:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+
+def test_uncovered_pagination_guard_rejects_stalled_or_runaway_query(tmp_path: Path) -> None:
+    from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
+    from booley.harness.coverage_cli import _iter_uncovered_points
+
+    raw_doc = _valid_document()
+    _bind_closure(raw_doc)
+    raw_doc["points"] = [_point("rtl/a.sv", i, "line", {"basic_block": i}) for i in (1, 2)]
+    rec = decode_document(raw_doc, DurableTargetIdentity(raw_doc["target"]["identity"]))
+    paths = publish_coverage_record(tmp_path / "rec", rec)
+    with open_coverage_sqlite_query(paths.coverage_record) as real_query:
+        meta = replace(real_query.metadata, total_points=2)
+    p0 = cpq.IndexedCoveragePoint(0, rec.points[0])
+    p1 = cpq.IndexedCoveragePoint(1, rec.points[1])
+    stalled = _FakePagedQuery(meta, [cpq.CoveragePointPage(2, (), 0, True)])
+    with pytest.raises(RuntimeError, match="did not terminate"):
+        list(_iter_uncovered_points(stalled, metric=None, source=None))
+    assert stalled.offsets == [0]
+    runaway = _FakePagedQuery(meta, [cpq.CoveragePointPage(99, (p0,), 0, True)])
+    with pytest.raises(RuntimeError, match="did not terminate"):
+        list(_iter_uncovered_points(runaway, metric=None, source=None))
+    assert runaway.offsets == [0, 1, 2]
+    short = _FakePagedQuery(
+        meta, [cpq.CoveragePointPage(2, (p0,), 0, True), cpq.CoveragePointPage(2, (p1,), 1, False)]
+    )
+    assert [p.id for p in _iter_uncovered_points(short, metric=None, source=None)] == [
+        rec.points[0].id,
+        rec.points[1].id,
+    ]
+    assert short.offsets == [0, 1]

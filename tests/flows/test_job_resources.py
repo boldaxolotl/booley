@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import io
 import json
 import math
@@ -241,18 +242,18 @@ def test_tmpfs_detection_uses_the_longest_mount_point(tmp_path, monkeypatch):
 
 
 @linux_only
-def test_synth_make_records_yosys_and_openroad_phases(flow, tmp_path):
+def test_synth_stages_record_yosys_and_openroad_phases(flow, tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for tool in ("yosys", "openroad"):
         (bin_dir / tool).symlink_to(os.path.realpath(sys.executable))
     stage = "import time; b = bytearray({mb} << 20); time.sleep(0.6)"
-    script = f"yosys -c '{stage.format(mb=8)}' && openroad -c '{stage.format(mb=24)}'"
     with (
         patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}),
         job_resources.resource_phase("core", "synth", split=job_resources.SYNTH_PHASES),
     ):
-        assert _execute(flow, ["sh", "-c", script]).returncode == 0
+        for tool, mb in (("yosys", 8), ("openroad", 24)):  # one command per tool
+            assert _execute(flow, [tool, "-c", stage.format(mb=mb)]).returncode == 0
 
     records = {record["key"]["phase"]: record for record in _history(tmp_path)}
     assert set(records) == {"synth", "yosys", "openroad"}
@@ -262,6 +263,39 @@ def test_synth_make_records_yosys_and_openroad_phases(flow, tmp_path):
         assert records[phase]["wall_s"] >= 0.25 and records[phase]["cpu_user_s"] is not None
 
 
+def _synth_tool_fakes(tmp_path: Path, monkeypatch, argv_log: Path) -> SimpleNamespace:
+    """Shell stand-ins that leave each tool's outputs; returns a physical plan for them."""
+    outputs = {
+        "sv2v": "sv2v_converted.v",
+        "yosys": "stat_core.txt premap_check_core.txt check_core.txt synth_core.v yosys.log",
+        "openroad": "reports/timing/overall.rpt reports/timing/overall.csv.rpt openroad_core.v",
+    }
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool, names in outputs.items():
+        script = f'#!/bin/sh\necho "{tool} $@" >> {argv_log}\n'
+        script += "".join(f"echo x > {name}\n" for name in names.split())
+        (bin_dir / tool).write_bytes(script.encode())
+        (bin_dir / tool).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    pdk = tmp_path / "lib" / "nangate45"
+    pdk.mkdir(parents=True)
+    for name in ("cells.lib", "Nangate45_tech.lef", "Nangate45_stdcell.lef", "Nangate45.rc"):
+        (pdk / name).write_text("library(cells) {}\n")
+    monkeypatch.setenv("PRJ_LIB_DIR", str(tmp_path / "lib"))
+    (tmp_path / "build" / "reports" / "timing").mkdir(parents=True)
+    spec = SimpleNamespace(
+        timing=SimpleNamespace(mode="physical"),
+        frontend="sv2v",
+        design_name="core",
+        liberty=pdk / "cells.lib",
+        sources=(),
+        inc_dirs=(),
+        defines=(),
+    )
+    return SimpleNamespace(build_dir=tmp_path / "build", spec=spec)
+
+
 @linux_only
 def test_synth_history_threads_equal_the_openroad_thread_count(tmp_path, monkeypatch):
     from booley.flows.memory_admission import fixed_job_threads
@@ -269,28 +303,40 @@ def test_synth_history_threads_equal_the_openroad_thread_count(tmp_path, monkeyp
     synth = AsicSynthesizeFlow()
     with patch.dict(os.environ, _flow_env()):
         synth.parse_args(["--target", "core", "--work-dir", str(tmp_path)])
+    synth.begin_invocation()
     synth._execution_role = "baseline"  # no reuse slot
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    argv_log = tmp_path / "make.argv"
-    fake_make = bin_dir / "make"
-    fake_make.write_bytes(f'#!/bin/sh\necho "$@" >> {argv_log}\n'.encode())
-    fake_make.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-    plan = SimpleNamespace(
-        build_dir=tmp_path / "build", spec=SimpleNamespace(timing=SimpleNamespace(mode="physical"))
-    )
+    argv_log = tmp_path / "tools.argv"
+    plan = _synth_tool_fakes(tmp_path, monkeypatch, argv_log)
     job_resources.label_commands("core", "synth")
 
-    with fixed_job_threads(3):
-        # Private seam: the synth make step runs only after Yosys configuration.
-        synth._run_synth_make("core", plan, None)
+    with fixed_job_threads(3), job_resources.judged_commands() as commands:
+        # Private seam: the synth stages run only after Yosys configuration.
+        synth._run_synth_stages("core", plan, None, commands)
 
-    commands = argv_log.read_text(encoding="utf-8").splitlines()
-    assert commands[-1].endswith(" openroad BOOLEY_OPENROAD_THREAD_OPTION=-threads 3")
+    ran = argv_log.read_text(encoding="utf-8").splitlines()
+    assert ran[-1] == "openroad -threads 3 -no_init -exit run_openroad.tcl"
     records = _history(tmp_path)
     assert records
     assert {record["threads"] for record in records} == {3}
+
+
+@linux_only
+def test_synth_kill_line_in_a_stage_log_is_an_own_kill(tmp_path, monkeypatch):
+    synth = AsicSynthesizeFlow()
+    with patch.dict(os.environ, _flow_env()):
+        synth.parse_args(["--target", "core", "--work-dir", str(tmp_path)])
+    synth.begin_invocation()
+    synth._execution_role = "baseline"  # no reuse slot
+    plan = _synth_tool_fakes(tmp_path, monkeypatch, tmp_path / "tools.argv")
+    # Yosys outlives a helper the OOM killer took, and says so only in its log.
+    (tmp_path / "bin" / "yosys").write_bytes(b"#!/bin/sh\n/bin/sleep 0.05\necho Killed\nexit 1\n")
+    _oom_counter(monkeypatch, iter([0, 0, 0, 1]), iter([0, 0, 0, 0]))
+
+    with job_resources.judged_commands() as commands:
+        # Private seam: the synth stages run only after Yosys configuration.
+        run = synth._run_synth_stages("core", plan, None, commands)
+
+    assert run.result.oom_killed
 
 
 def test_unmeasurable_values_are_absent_not_zero(run, tmp_path, monkeypatch):
@@ -865,6 +911,15 @@ def test_other_jobs_are_holders_from_another_process(tmp_path, monkeypatch):
     monkeypatch.undo()
     store.release(token)
 
+    # Corrupt admission.db returns None (unknown) rather than falsely reporting solo=True.
+    from booley.runtime import admission_db
+
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "corrupt-slots"))
+    bad_db = admission_db.slots_db_path(tmp_path / "corrupt-slots")
+    bad_db.parent.mkdir(parents=True, exist_ok=True)
+    bad_db.write_bytes(b"not-a-sqlite-database")
+    assert holders() is None
+
 
 def _label_seen(flow_object, method: str, *args: Any) -> job_resources.ResourceLabel | None:
     # Private seam: a built-in Flow labels its command only inside its run step,
@@ -878,8 +933,13 @@ def _label_seen(flow_object, method: str, *args: Any) -> job_resources.ResourceL
     with (
         patch.object(flow_object, "_execute_boundary", side_effect=execute),
         patch.object(flow_object, "_get_timeout", return_value=60),
-        # Only synth builds its boundary command from a configured plan.
-        patch.object(flow_object, "_synth_boundary_cmd", return_value=["make"], create=True),
+        # Only synth builds its commands from a configured plan.
+        patch.object(
+            flow_object,
+            "_stage_commands",
+            return_value=(SimpleNamespace(tool="sv2v", argv=(sys.executable,)),),
+            create=True,
+        ),
     ):
         getattr(flow_object, method)(*args)
     return seen[0]
@@ -910,7 +970,7 @@ def _recorded_keys(
         pytest.param(FpgaImplFlow, "_run_vivado", "fpga_impl", "fpga", None, id="fpga"),
         pytest.param(
             AsicSynthesizeFlow,
-            "_run_synth_make",
+            "_run_synth_stages",
             "synth",
             "synth",
             job_resources.SYNTH_PHASES,
@@ -919,15 +979,24 @@ def _recorded_keys(
     ],
 )
 def test_flows_label_their_commands_and_requests_map_to_their_keys(
-    flow_class, method, phase, flow_name, split
+    tmp_path, flow_class, method, phase, flow_name, split
 ):
     from booley.flows.job_estimates import JobRequest, phase_keys
 
-    # A logical synth plan; the other Flows take the command itself.
-    plan = SimpleNamespace(spec=SimpleNamespace(timing=SimpleNamespace(mode="logical")))
-    command = plan if flow_class is AsicSynthesizeFlow else ["make"]
-    label = _label_seen(flow_class(), method, "core", command, 4096)
-    assert label == job_resources.ResourceLabel("core", phase, split=split, source_bytes=4096)
+    flow = flow_class()
+    args: tuple[Any, ...] = ("core", ["make"], 4096)  # these Flows take the command itself
+    if flow_class is AsicSynthesizeFlow:  # synth takes a configured plan and the judged commands
+        flow.begin_invocation()
+        spec = SimpleNamespace(
+            timing=SimpleNamespace(mode="logical"), frontend="sv2v", design_name="core"
+        )
+        plan = SimpleNamespace(build_dir=tmp_path, spec=spec)
+        args = ("core", plan, 4096, job_resources.JudgedCommands())
+    label = _label_seen(flow, method, *args)
+    logs = tuple(tmp_path / f"{tool}.log" for tool in ("sv2v", "yosys", "openroad"))
+    assert label == job_resources.ResourceLabel(
+        "core", phase, split=split, source_bytes=4096, kill_logs=logs if split else ()
+    )
     assert job_resources.current_label() is None
 
     # Synthesis also records a split tool row; a request plans the whole command or the tools.
@@ -1043,7 +1112,8 @@ def test_a_joinable_block_has_the_last_word_on_a_nested_judgment(tmp_path):
 
 def test_a_run_the_bundle_check_refuses_after_exit_records_a_failure(tmp_path, monkeypatch):
     """The simulator exited zero and passed, but its bundle changed: the Flow refuses the run (#4964)."""
-    from booley.flows.sim.record import serial_execution
+    from booley.flows.sim.execution import record_executor
+    from booley.flows.sim.record import store_records
 
     label = job_resources.ResourceLabel("test", "sim_run")
     process = SimpleNamespace(
@@ -1065,16 +1135,16 @@ def test_a_run_the_bundle_check_refuses_after_exit_records_a_failure(tmp_path, m
             raise RuntimeError("bundle artifact changed")
         return "digest"
 
-    monkeypatch.setattr(serial_execution, "verify_bundle_in_place", verify)
+    monkeypatch.setattr(store_records, "verify_bundle_in_place", verify)
     request = SimpleNamespace(attempt_directory=tmp_path / "attempt")
 
     with pytest.raises(RuntimeError, match="bundle artifact changed"):
-        serial_execution._launch_bundle(
+        record_executor.launch_bundle_attempt(
             request,  # type: ignore[arg-type]
             tmp_path,
             None,  # type: ignore[arg-type]
             None,  # type: ignore[arg-type]
-            _Group(),
+            _Group(),  # type: ignore[arg-type]
             tmp_path,
             (),
             0.0,
@@ -1149,6 +1219,28 @@ def test_history_counts_and_keeps_jobs_not_records(tmp_path):
     assert counted[resource_history.HistoryKey("core", "synth", (), "")] == 1
 
 
+_ADMISSION_DB_REL = Path("runtime/jobs/slots/admission.db")
+
+
+def _admission_db_file(booley_dir: Path) -> Path:
+    return booley_dir / _ADMISSION_DB_REL
+
+
+def _create_sqlite_db(path: Path, sql: str = "") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    code = (
+        "import sqlite3, sys; "
+        "conn = sqlite3.connect(sys.argv[1]); "
+        "conn.executescript(sys.argv[2]); "
+        "conn.commit(); conn.close()"
+    )
+    run_bounded_child([sys.executable, "-c", code, str(path), sql], check=True)
+
+
+def _create_foreign_sqlite_db(path: Path) -> None:
+    _create_sqlite_db(path, "CREATE TABLE other (id INTEGER PRIMARY KEY);")
+
+
 @pytest.mark.parametrize(
     "unreadable",
     [
@@ -1160,13 +1252,20 @@ def test_history_counts_and_keeps_jobs_not_records(tmp_path):
 )
 def test_unreadable_history_is_kept_aside(tmp_path, caplog, unreadable):
     path = resource_history.history_path(tmp_path)
+    db_path = _admission_db_file(tmp_path)
     path.parent.mkdir(parents=True)
     first = path.with_name("history.json.unreadable-20261118T000000Z")
     second = path.with_name("history.json.unreadable-20261118T000000Z-2")
 
     with patch("booley.core.timefmt.compact_utc_now", return_value="20261118T000000Z"):
         path.write_bytes(unreadable.encode())
+        with pytest.raises(ValueError):
+            resource_history.load_records(tmp_path)
+        assert not db_path.exists()
+        assert path.is_file() and not first.exists()
+
         resource_history.append_records(tmp_path, [_record("a")])
+        assert db_path.is_file()
         assert first.is_file()
         assert first.read_text(encoding="utf-8") == unreadable
         assert str(first) in caplog.text
@@ -1175,13 +1274,163 @@ def test_unreadable_history_is_kept_aside(tmp_path, caplog, unreadable):
         assert not second.exists()
         assert [r["key"]["target"] for r in _history(tmp_path)] == ["a", "b"]
 
+        # Once imported, recreating corrupt legacy JSON does not disturb the SQLite store.
         path.write_bytes((unreadable + "\n").encode())
+        assert [r["key"]["target"] for r in _history(tmp_path)] == ["a", "b"]
         resource_history.append_records(tmp_path, [_record("c")])
 
     assert first.read_text(encoding="utf-8") == unreadable
-    assert second.read_text(encoding="utf-8") == unreadable + "\n"
-    assert str(second) in caplog.text
-    assert [r["key"]["target"] for r in _history(tmp_path)] == ["c"]
+    assert not second.exists()
+    assert [r["key"]["target"] for r in _history(tmp_path)] == ["a", "b", "c"]
+
+
+def test_legacy_history_imports_idempotently_with_retention_and_expiry(tmp_path):
+    legacy = resource_history.history_path(tmp_path)
+    db_path = _admission_db_file(tmp_path)
+    legacy.parent.mkdir(parents=True)
+    stale_at = rfc3339_from_datetime(datetime.now(UTC) - timedelta(days=91))
+    legacy_records = [
+        _record("k", seq=-1),  # missing Job ID sorts older than explicit Job IDs
+        *(_record("k", job=f"{n:03d}", seq=n) for n in range(21)),
+        _record("nullable", peak_memory_mb=None, peak_swap_mb=None, wall_s=None, solo=None),
+        _record("stale", finished_at=stale_at),
+    ]
+    legacy.write_bytes(
+        json.dumps({"$schema": resource_history.SCHEMA, "records": legacy_records}).encode("utf-8")
+    )
+
+    assert len(resource_history.load_records(tmp_path)) == len(legacy_records)
+    assert not db_path.exists()
+    assert resource_history.history_revision(tmp_path) == 0
+    assert not db_path.exists()
+
+    resource_history.append_records(tmp_path, [_record("new", job="001")])
+    assert db_path.is_file()
+    assert legacy.is_file()
+    assert resource_history.history_revision(tmp_path) == 1
+    first_records = resource_history.load_records(tmp_path)
+    assert [r["job"] for r in first_records if r["key"]["target"] == "k"] == [
+        f"{n:03d}" for n in range(1, 21)
+    ]
+    (nullable,) = [r for r in first_records if r["key"]["target"] == "nullable"]
+    assert nullable["peak_memory_mb"] is None and "job" not in nullable
+    assert not any(r["key"]["target"] == "stale" for r in first_records)
+
+    resource_history.append_records(tmp_path, [_record("new", job="002")])
+    assert resource_history.history_revision(tmp_path) == 2
+    second_records = resource_history.load_records(tmp_path)
+    assert sum(1 for r in second_records if r["key"]["target"] == "nullable") == 1
+    assert [r["job"] for r in second_records if r["key"]["target"] == "new"] == ["001", "002"]
+
+
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+@pytest.mark.filterwarnings("error::ResourceWarning")
+def test_admission_db_closes_connections_deterministically(tmp_path):
+    resource_history.append_records(tmp_path, [_record("a")])
+    db_path = _admission_db_file(tmp_path)
+    assert db_path.is_file()
+
+    from booley.runtime import admission_db
+
+    with admission_db.open_read(db_path) as read_conn:
+        mode = read_conn.execute("PRAGMA journal_mode").fetchone()
+        assert mode is not None and str(mode[0]).lower() == "wal"
+    with pytest.raises(Exception, match="closed database"):
+        read_conn.execute("SELECT 1")
+
+    with (
+        pytest.raises(RuntimeError, match="read boom"),
+        admission_db.open_read(db_path) as failed_read,
+    ):
+        raise RuntimeError("read boom")
+    with pytest.raises(Exception, match="closed database"):
+        failed_read.execute("SELECT 1")
+
+    with admission_db.open_write(db_path) as write_conn:
+        assert admission_db.read_store_meta(write_conn, db_path) is not None
+    with pytest.raises(Exception, match="closed database"):
+        write_conn.execute("SELECT 1")
+
+    with (
+        pytest.raises(RuntimeError, match="write boom"),
+        admission_db.open_write(db_path) as failed_write,
+    ):
+        failed_write.execute("UPDATE store_meta SET value = '999' WHERE key = 'history_revision'")
+        raise RuntimeError("write boom")
+    with pytest.raises(Exception, match="closed database"):
+        failed_write.execute("SELECT 1")
+    assert resource_history.history_revision(tmp_path) == 1
+
+    # Pre-yield setup failure (foreign DB during WAL switch) also closes cleanly.
+    foreign_db = tmp_path / "foreign.db"
+    _create_foreign_sqlite_db(foreign_db)
+    with pytest.raises(ValueError), admission_db.open_write(foreign_db):
+        pass
+
+    del read_conn, failed_read, write_conn, failed_write
+    gc.collect()
+
+
+@pytest.mark.parametrize("bad_peak", [True, float("nan")], ids=["bool-peak", "nan-peak"])
+def test_invalid_typed_legacy_and_new_records_are_rejected(tmp_path, bad_peak):
+    db_path = _admission_db_file(tmp_path)
+    with pytest.raises(ValueError):
+        resource_history.append_records(tmp_path, [{**_record("bad"), "peak_memory_mb": bad_peak}])
+    assert not db_path.exists()
+
+    legacy = resource_history.history_path(tmp_path)
+    legacy.parent.mkdir(parents=True)
+    bad_record = {**_record("bad"), "peak_memory_mb": bad_peak}
+    legacy.write_bytes(
+        json.dumps({"$schema": resource_history.SCHEMA, "records": [bad_record]}).encode("utf-8")
+    )
+    resource_history.append_records(tmp_path, [_record("good")])
+    assert len(list(legacy.parent.glob("history.json.unreadable-*"))) == 1
+    assert [r["key"]["target"] for r in resource_history.load_records(tmp_path)] == ["good"]
+
+
+def test_admission_db_uninitialized_and_version_mismatch_reads(tmp_path):
+    legacy = resource_history.history_path(tmp_path)
+    db_path = _admission_db_file(tmp_path)
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(
+        json.dumps({"$schema": resource_history.SCHEMA, "records": [_record("legacy")]}).encode(
+            "utf-8"
+        )
+    )
+
+    # Empty 0-table DB (e.g. aborted first write) falls back read-only to legacy JSON.
+    _create_sqlite_db(db_path)
+    before_empty = db_path.read_bytes()
+    assert resource_history.history_revision(tmp_path) == 0
+    assert [r["key"]["target"] for r in resource_history.load_records(tmp_path)] == ["legacy"]
+    assert db_path.read_bytes() == before_empty
+
+    # store_meta initialized before resource_history also falls back read-only.
+    db_path.unlink()
+    _create_sqlite_db(
+        db_path,
+        "CREATE TABLE store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "INSERT INTO store_meta (key, value) VALUES ('schema_version', '1');",
+    )
+    assert resource_history.history_revision(tmp_path) == 0
+    assert [r["key"]["target"] for r in resource_history.load_records(tmp_path)] == ["legacy"]
+
+    # Unsupported schema_version raises ValueError on read and write without mutating disk.
+    db_path.unlink()
+    _create_sqlite_db(
+        db_path,
+        "CREATE TABLE store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "INSERT INTO store_meta (key, value) VALUES ('schema_version', '99');",
+    )
+    before_bad = db_path.read_bytes()
+    with pytest.raises(ValueError):
+        resource_history.history_revision(tmp_path)
+    with pytest.raises(ValueError):
+        resource_history.load_records(tmp_path)
+    with pytest.raises(ValueError):
+        resource_history.append_records(tmp_path, [_record("x")])
+    assert db_path.read_bytes() == before_bad
 
 
 def test_key_expires_ninety_days_after_its_newest_record(tmp_path):
@@ -1213,7 +1462,8 @@ def test_history_is_ignored_by_git(tmp_path):
     booley_dir.mkdir()
     (booley_dir / ".gitignore").write_text(PROJECT_GITIGNORE)
     resource_history.append_records(booley_dir, [_record("x")])
-    path = resource_history.history_path(booley_dir)
+    path = _admission_db_file(booley_dir)
+    assert path.is_file()
     run_bounded_child(["git", "-C", str(tmp_path), "check-ignore", "-q", str(path)], check=True)
 
 
@@ -1286,14 +1536,42 @@ def test_report_handles_empty_unreadable_and_unmeasured_history(tmp_path, capsys
     from booley.harness import resources_cli
 
     args = type("Args", (), {"json": False})()
+    db_path = _admission_db_file(tmp_path)
     assert resources_cli.run(args, tmp_path) == 0
     assert "No Job resource history yet" in capsys.readouterr().out
+    assert not db_path.exists()
 
     resource_history.append_records(tmp_path, [_record("core")])
     assert resources_cli.run(args, tmp_path) == 0
     assert "peak memory unmeasured; wall unmeasured" in capsys.readouterr().out
 
-    resource_history.history_path(tmp_path).write_text("not json", encoding="utf-8")
+    # Corrupt bytes translate to ValueError (never sqlite3.Error) and exit 2.
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    for sidecar in (Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+        sidecar.unlink(missing_ok=True)
+    db_path.write_bytes(b"not a sqlite database")
+    with pytest.raises(ValueError):
+        resource_history.load_records(tmp_path)
+    assert resources_cli.run(args, tmp_path) == 2
+    assert "cannot read the Job resource history" in capsys.readouterr().err
+
+    # Foreign SQLite DB fails without mutating its tables or journal mode.
+    db_path.unlink()
+    _create_foreign_sqlite_db(db_path)
+    before = db_path.read_bytes()
+    with pytest.raises(ValueError):
+        resource_history.load_records(tmp_path)
+    with pytest.raises(ValueError):
+        resource_history.append_records(tmp_path, [_record("core")])
+    assert db_path.read_bytes() == before
+    assert resources_cli.run(args, tmp_path) == 2
+    assert "cannot read the Job resource history" in capsys.readouterr().err
+
+    # Unopenable path (directory) translates to OSError and exit 2.
+    db_path.unlink()
+    db_path.mkdir()
+    with pytest.raises(OSError):
+        resource_history.load_records(tmp_path)
     assert resources_cli.run(args, tmp_path) == 2
     assert "cannot read the Job resource history" in capsys.readouterr().err
 

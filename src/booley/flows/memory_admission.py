@@ -31,7 +31,7 @@ from booley.flows.job_estimates import (
 )
 from booley.runtime.job_slots import CLASS_MEMORY, MemoryClaim, SlotStore, SlotToken
 from booley.runtime.memory_budget import compute_memory_budget
-from booley.runtime.resource_history import HistoryKey, history_path, load_records
+from booley.runtime.resource_history import HistoryKey, history_revision, load_records
 
 logger = logging.getLogger(__name__)
 
@@ -228,10 +228,9 @@ def _read_history_and_budget(
     The margin is the memory estimate margin: smaller with a swap allowance,
     :data:`ESTIMATE_MARGIN` when the budget is unavailable.
 
-    An unreadable or foreign history reads as empty (every Job unknown), as
-    ``append_records`` treats it; an uncomputable budget is ``None`` with its
-    reason. *booley_dir* is ``None`` without a resolvable Booley Directory,
-    which has no history.
+    An unreadable or foreign history reads as empty (every Job unknown); an
+    uncomputable budget is ``None`` with its reason. *booley_dir* is ``None``
+    without a resolvable Booley Directory, which has no history.
     """
     records: list[dict[str, Any]] = []
     if booley_dir is not None:
@@ -270,23 +269,23 @@ def measure_coordinator_claim() -> MemoryAdmissionPlan:
     return plan_coordinator_claim(budget_mb)
 
 
-def _history_signature(booley_dir: Path | None) -> tuple[int, int, int] | None:
-    """Which Resource History file is there now; ``None`` without one."""
+def _history_revision(booley_dir: Path | None) -> int | None:
+    """Committed Resource History revision; ``None`` without a readable Booley Directory."""
     if booley_dir is None:
         return None
     try:
-        stat = history_path(booley_dir).stat()
-    except OSError:
+        return history_revision(booley_dir)
+    except (OSError, ValueError):
         return None
-    return stat.st_ino, stat.st_mtime_ns, stat.st_size
 
 
 class PlannedClaim:
     """A claim planned from the Resource History, planned again while it waits unsized.
 
     A claim that runs alone only because a phase has no estimate is planned
-    again, as at submission, whenever the history file changed since the last
-    plan. Sized, over-budget and requeued claims never read the history again.
+    again, as at submission, whenever the committed ``history_revision``
+    changed since the last plan. Sized, over-budget and requeued claims never
+    read the history again.
     """
 
     def __init__(
@@ -294,8 +293,8 @@ class PlannedClaim:
     ) -> None:
         self._planner = planner
         self._booley_dir = booley_dir
-        # The signature is read first: a record appended between the two reads shows at the next poll.
-        self._signature = _history_signature(booley_dir)
+        # The revision is read first: a commit between the two reads shows at the next poll.
+        self._revision = _history_revision(booley_dir)
         self.plan = planner()
 
     @property
@@ -305,9 +304,9 @@ class PlannedClaim:
     def replan(self, _current: MemoryClaim) -> MemoryClaim:
         """The claim now, planned again when it is unsized and the history changed."""
         if self.plan.unsized:
-            signature = _history_signature(self._booley_dir)
-            if signature != self._signature:
-                self._signature = signature
+            revision = _history_revision(self._booley_dir)
+            if revision != self._revision:
+                self._revision = revision
                 self.plan = self._planner()
         return self.plan.claim
 

@@ -16,8 +16,7 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-from booley.core.booley_dir import resolve_checkout_booley_dir
-from booley.flows.sim.config import resolve_run_cwd
+from booley.flows.sim.config import configured_run_cwd
 from booley.flows.sim.execution import SimulationExecution, SimulationTargetOutcome
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.runtime_inputs import materialize_simulation_record_runtime_inputs
@@ -93,7 +92,7 @@ def run_prepared_group(
         )
     # Like a record, launch from the configured source cwd, not group.work.run_cwd:
     # under a Doctor fail-path run the latter already names the attempt's view.
-    cwd = (handle.project_root / resolve_run_cwd(handle.project_root)).resolve()
+    cwd = (handle.project_root / (configured_run_cwd(handle.project_root) or ".")).resolve()
     # Simulation Record planning declares each copyto destination as its own source path.
     declarations = [
         {"declaration_id": name, "source_artifact_path": name, "destination": name}
@@ -108,7 +107,6 @@ def run_prepared_group(
             run_cwd=Path(view),
             declarations=declarations,
             owned_run_directory=False,
-            booley_dir=resolve_checkout_booley_dir(handle.project_root),
         ),
     ):
         return group.launch_bundle(

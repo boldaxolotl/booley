@@ -7,9 +7,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.commit_policy import stealth_choice_unset
-from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
-from booley.core.booley_dir_parts import RETIRED_TICKET_HISTORY_DIR
+from booley.core.booley_dir import BooleyPaths
 from booley.runtime import platform_paths, runtime_context
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.project_gitignore import project_transient_pattern
@@ -17,15 +15,7 @@ from booley.runtime.project_repositories import is_git_worktree_root, run_git
 
 _SEEDS = (".gitignore", "booley.toml", "tests.toml", "FUSESOC_IGNORE")
 _OPTIONAL = ("AGENTS.md", "doctor-waivers.toml", "SETUP-PLAN.md", "pipeline.toml")
-_INPUT_TREES = (
-    "cores",
-    "selftest",
-    "hooks",
-    "generators",
-    "mcp_tools",
-    "docker",
-    RETIRED_TICKET_HISTORY_DIR,  # An upgraded Project's leftover Ticket History.
-)
+_INPUT_TREES = ("cores", "selftest", "hooks", "generators", "mcp_tools", "docker")
 
 
 def fix(checkout: Path | None = None) -> str:
@@ -41,21 +31,6 @@ def fix(checkout: Path | None = None) -> str:
     return (
         "edit the reported exclusion (including excluded ancestors) to allow the named paths, "
         f"then rerun {rerun}"
-    )
-
-
-STEALTH_UNSET = (
-    "git info/exclude hides /{name}, but booley.toml leaves [stealth] enabled unset, "
-    "so Stealth Mode is off (commit messages are not checked)"
-)
-
-
-def stealth_unset_fix(checkout: Path | None = None) -> str:
-    """Return how to record the Stealth Mode choice, naming where to rerun `booley init`."""
-    return (
-        "keep Stealth Mode: add `[stealth] enabled = true` to booley.toml and rerun "
-        f"{runtime_context.booley_init_command(checkout)}; "
-        "or record it off with `enabled = false`"
     )
 
 
@@ -79,7 +54,6 @@ class IgnoredInputs:
     line: int
     pattern: str
     paths: tuple[str, ...]
-    history: bool
     source_identity: str
 
     @property
@@ -254,23 +228,16 @@ def _candidates(selected: Path, owners: set[Path], errors: list[str]) -> list[Pa
     return paths
 
 
-def _groups(
-    owner: Path, role: str, selected: Path, matches: tuple[IgnoreMatch, ...], embedded: bool
-) -> list[IgnoredInputs]:
+def _groups(owner: Path, role: str, matches: tuple[IgnoreMatch, ...]) -> list[IgnoredInputs]:
     if not matches:
         return []
-    grouped: dict[tuple[str, int, str, str], list[str]] = {}
+    grouped: dict[tuple[str, int, str], list[str]] = {}
     info_exclude = Path(
         os.fsdecode(_git(owner, ["rev-parse", "--git-path", "info/exclude"])).removesuffix("\n")
     )
     info_exclude = (owner / info_exclude).resolve()
     for match in matches:
-        path = owner / match.path
-        family = ""
-        if embedded:
-            history = selected / RETIRED_TICKET_HISTORY_DIR
-            family = RETIRED_TICKET_HISTORY_DIR if path.is_relative_to(history) else ""
-        key = (match.source, match.line, match.pattern, family)
+        key = (match.source, match.line, match.pattern)
         grouped.setdefault(key, []).append(match.path)
     return [
         IgnoredInputs(
@@ -280,10 +247,9 @@ def _groups(
             line,
             pattern,
             tuple(paths),
-            bool(family),
             _source_identity(owner, source, info_exclude),
         )
-        for (source, line, pattern, family), paths in grouped.items()
+        for (source, line, pattern), paths in grouped.items()
     ]
 
 
@@ -313,30 +279,12 @@ def _inspect_owner(
     return _matches(owner, paths)
 
 
-def unrecorded_stealth_exclusions(root: Path, booley_dir: Path) -> tuple[str, ...]:
-    """Booley Directory names ``info/exclude`` hides in a Project that never chose Stealth.
-
-    Stealth Mode used to default on, so ``booley init`` hid the Booley Directory
-    without recording ``[stealth] enabled``. A missing key now means off, which
-    silently stops the commit check there. Unreadable Git metadata yields no names:
-    the trackability inspection reports repository access problems itself.
-    """
-    if not stealth_choice_unset(root, booley_dir=booley_dir):
-        return ()
-    try:
-        relative = os.fsdecode(_git(root, ["rev-parse", "--git-path", "info/exclude"]))
-        lines = (root / relative.removesuffix("\n")).read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
-        return ()
-    return (BOOLEY_DIR_NAME,) if f"/{BOOLEY_DIR_NAME}" in lines else ()
-
-
 def inspect_project_trackability(
     root: Path, booley_dir: Path | None = None
 ) -> TrackabilityInspection:
     """Inspect durable inputs in their physical owners without changing repository policy."""
     selected = (
-        booley_dir if booley_dir is not None else resolve_checkout_booley_dir(root)
+        booley_dir if booley_dir is not None else BooleyPaths.for_checkout(root).checkout_dir
     ).resolve()
     root = root.resolve()
     errors: list[str] = []
@@ -347,7 +295,6 @@ def inspect_project_trackability(
         paths = _candidates(selected, owners, errors)
         rtl_owner = _owner(root)
         owners.add(rtl_owner)
-        embedded = primary == rtl_owner
         batches: dict[Path, list[str]] = {owner: [] for owner in sorted(owners)}
         for path in sorted(set(paths)):
             owner = max((o for o in owners if path.is_relative_to(o)), key=lambda o: len(o.parts))
@@ -358,9 +305,7 @@ def inspect_project_trackability(
                 role = "RTL repository" if owner == rtl_owner else "Booley repository"
                 if owner not in {primary, rtl_owner}:
                     role += f" ({owner.relative_to(selected).as_posix()})"
-                ignored.extend(
-                    _groups(owner, role, selected, matches, embedded and owner == primary)
-                )
+                ignored.extend(_groups(owner, role, matches))
             except OSError as exc:
                 errors.append(str(exc))
     except (OSError, RuntimeError) as exc:

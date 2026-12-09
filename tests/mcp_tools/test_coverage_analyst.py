@@ -21,7 +21,7 @@ except ModuleNotFoundError:
 from booley.core.models import AgentResult
 from booley.flows.sim.coverage_record import DurableTargetIdentity
 from booley.flows.sim.coverage_record_store import publish_coverage_record
-from booley.runtime.agent_errors import (
+from booley.runtime.agents import (
     AgentProviderError,
     AgentTimeoutError,
     ModelUnavailableError,
@@ -31,7 +31,7 @@ from booley.runtime.agent_errors import (
 from booley.specialists.coverage_analysis import CoverageAnalysisError
 from booley.specialists.coverage_analyst import CoverageAnalystSpecialist
 from tests.flows.sim.coverage_record_test_support import (
-    corrupt_coverage_record_with_duplicate_negative_point,
+    corrupt_coverage_record_with_invalid_thresholds,
     decode_document,
 )
 from tests.flows.sim.test_coverage_record import _valid_document
@@ -80,7 +80,7 @@ class Model:
 
 def test_cli_reports_invalid_findings_before_calling_model(tmp_path: Path) -> None:
     path = persist_coverage_record(tmp_path)
-    corrupt_coverage_record_with_duplicate_negative_point(path)
+    corrupt_coverage_record_with_invalid_thresholds(path)
     model = Model()
 
     outcome = CoverageAnalystSpecialist(model=model).execute_cli(
@@ -89,18 +89,17 @@ def test_cli_reports_invalid_findings_before_calling_model(tmp_path: Path) -> No
 
     assert outcome.exit_code == 2
     assert model.calls == []
-    assert "COV_POINT_ID_DUPLICATE at /points/1/id" in outcome.outcome.report_text
+    assert "COV_FIELD_TYPE at /evaluation/thresholds/run:reset" in outcome.outcome.report_text
     assert (
-        "COV_POINT_HIT_NONPOSITIVE at /points/1/hits_by_run/run:reset"
-        in outcome.outcome.report_text
+        "COV_FIELD_TYPE at /evaluation/thresholds/extra_bad_metric" in outcome.outcome.report_text
     )
     assert outcome.outcome.detail == {}
 
 
 def test_cli_invalid_report_is_bounded_and_control_safe(tmp_path: Path) -> None:
     path = persist_coverage_record(tmp_path)
-    run_id = "run:bad\n\t\x1b[31m" + "x" * 2_000
-    corrupt_coverage_record_with_duplicate_negative_point(path, run_id=run_id)
+    threshold_key = "run:bad\n\t\x1b[31m" + "x" * 2_000
+    corrupt_coverage_record_with_invalid_thresholds(path, threshold_key=threshold_key)
     model = Model()
 
     outcome = CoverageAnalystSpecialist(model=model).execute_cli(
@@ -207,7 +206,8 @@ def test_large_current_coverage_record_uses_scoped_evidence_tool_without_oversiz
     assert len(calls[0].prompt) < 16_384
     assert calls[0].nested_mcp_tools == ["coverage_evidence"]
     assert calls[0].nested_mcp_env["BOOLEY_COVERAGE_RECORD"] == str(path)
-    assert "coverage-points.jsonl.gz" in calls[0].prompt
+    assert "coverage.sqlite" in calls[0].prompt
+    assert "coverage-points.jsonl.gz" not in calls[0].prompt
     assert "points" not in result.outcome.detail["observed_evidence"]
     assert result.outcome.detail["observed_evidence"]["point_store_sha256"].startswith("sha256:")
 
@@ -215,7 +215,9 @@ def test_large_current_coverage_record_uses_scoped_evidence_tool_without_oversiz
 def test_persisted_current_analysis_does_not_encode_the_complete_coverage_record(
     tmp_path, monkeypatch
 ):
+    from booley.flows.sim.coverage_record_store import load_coverage_record
     from booley.specialists import coverage_analysis
+    from booley.specialists.coverage_analysis import CoverageAnalyzer
 
     path = persist_coverage_record(tmp_path)
 
@@ -229,6 +231,11 @@ def test_persisted_current_analysis_does_not_encode_the_complete_coverage_record
     )
 
     assert result.exit_code == 0
+    loaded = load_coverage_record(path)
+    report = CoverageAnalyzer(
+        lambda _prompt: {"hypotheses": [], "recommendations": [], "waiver_candidates": []}
+    ).analyze_coverage_record(loaded.coverage_record, None, "", summary=loaded.summary)
+    assert report.to_dict()["$schema"] == "booley.coverage-analysis/v4"
 
 
 def test_persisted_collector_error_rejects_before_provider_and_evidence_session(
@@ -856,7 +863,7 @@ def test_cli_does_not_misclassify_internal_runtime_error_as_provider_failure(tmp
 
 
 def test_cli_reports_backend_input_limit_as_actionable_error(tmp_path):
-    from booley.runtime.agent_errors import ContextExhaustedError
+    from booley.runtime.agents import ContextExhaustedError
 
     path = persist_coverage_record(tmp_path)
 
@@ -954,9 +961,8 @@ def test_relative_coverage_record_resolves_against_selected_work_dir(tmp_path):
 
 def test_default_wrapper_keeps_role_usage_and_exposes_only_evidence_tool(tmp_path, monkeypatch):
     from booley.config.agent import AgentSettings
-    from booley.runtime import _claude_backend
-    from booley.runtime.agent_backend import ClaudeSDKBackend
-    from booley.runtime.agent_config import BackendConfig, set_backend_config
+    from booley.runtime.agents import BackendConfig, _claude_backend, set_backend_config
+    from booley.runtime.agents._claude_backend import ClaudeSDKBackend
 
     path = persist_coverage_record(tmp_path)
     options_seen = []
@@ -996,6 +1002,52 @@ def test_default_wrapper_keeps_role_usage_and_exposes_only_evidence_tool(tmp_pat
     assert list((tmp_path / "transcripts").rglob("*.jsonl"))
 
 
+class _TrackedPointQuery:
+    def __init__(self, inner, index: int, events: list[tuple[str, int]]) -> None:
+        self._inner, self._index, self._events, self._closed = inner, index, events, False
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._events.append(("close", self._index))
+        self._inner.close()
+
+    def __enter__(self):
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        try:
+            self._inner.__exit__(exc_type, exc, tb)
+        finally:
+            if not self._closed:
+                self._closed = True
+                self._events.append(("close", self._index))
+
+
+def _track_point_query_lifecycle(monkeypatch) -> list[tuple[str, int]]:
+    from booley.specialists import coverage_analyst as coverage_analyst_mod
+
+    events: list[tuple[str, int]] = []
+    counter = 0
+    real_open = coverage_analyst_mod.open_coverage_point_query
+
+    def tracked_open(path: Path):
+        nonlocal counter
+        counter += 1
+        query = real_open(path)
+        events.append(("open", counter))
+        return _TrackedPointQuery(query, counter, events)
+
+    monkeypatch.setattr(  # boundary: observe CoveragePointQuery open/close lifecycle at storage seam
+        coverage_analyst_mod, "open_coverage_point_query", tracked_open
+    )
+    return events
+
+
 def test_in_memory_composition_stages_v2_evidence_for_the_scoped_tool(monkeypatch):
     from booley.flows.sim.coverage_record import DurableTargetIdentity
     from booley.specialists.coverage_analyst import analyze_coverage_record
@@ -1004,12 +1056,13 @@ def test_in_memory_composition_stages_v2_evidence_for_the_scoped_tool(monkeypatc
         _valid_document(), DurableTargetIdentity("acme:demo:counter:1.0#sim_counter")
     )
     staged_paths = []
+    events = _track_point_query_lifecycle(monkeypatch)
 
     def invoke(_self, params):
         coverage_record_path = Path(params.nested_mcp_env["BOOLEY_COVERAGE_RECORD"])
         staged_paths.append(coverage_record_path)
         assert coverage_record_path.is_file()
-        assert coverage_record_path.with_name("coverage-points.jsonl.gz").is_file()
+        assert coverage_record_path.with_name("coverage.sqlite").is_file()
         return AgentResult(
             structured={"hypotheses": [], "recommendations": [], "waiver_candidates": []}
         )
@@ -1021,6 +1074,49 @@ def test_in_memory_composition_stages_v2_evidence_for_the_scoped_tool(monkeypatc
 
     assert report["$schema"] == "booley.coverage-analysis/v4"
     assert staged_paths and not staged_paths[0].exists()
+    assert events == [("open", 1), ("close", 1)]
+
+
+def test_specialist_opens_and_closes_bounded_point_query(tmp_path: Path, monkeypatch) -> None:
+    import ast
+
+    from booley.specialists import coverage_analyst as coverage_analyst_mod
+
+    tree = ast.parse(Path(coverage_analyst_mod.__file__).read_text(encoding="utf-8"))
+    referenced_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            referenced_names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.Name):
+            referenced_names.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            referenced_names.add(node.attr)
+    assert "read_coverage_record" not in referenced_names
+    assert "LoadedCoverageRecord" not in referenced_names
+
+    path = persist_coverage_record(tmp_path)
+    events = _track_point_query_lifecycle(monkeypatch)
+
+    ok_result = CoverageAnalystSpecialist(model=Model()).execute_cli(
+        ["--work-dir", str(tmp_path), "--record", str(path)]
+    )
+    assert ok_result.exit_code == 0
+    assert events == [("open", 1), ("close", 1)]
+
+    def failing_model(_params):
+        return AgentResult(
+            structured={
+                "hypotheses": [{"point_ids": ["invented"], "explanation": "bad"}],
+                "recommendations": [],
+                "waiver_candidates": [],
+            }
+        )
+
+    fail_result = CoverageAnalystSpecialist(model=failing_model).execute_cli(
+        ["--work-dir", str(tmp_path), "--record", str(path)]
+    )
+    assert fail_result.exit_code == 2
+    assert events == [("open", 1), ("close", 1), ("open", 2), ("close", 2)]
 
 
 def test_image_alias_analyst_binds_canonical_coverage_record(project_alias):

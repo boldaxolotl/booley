@@ -26,10 +26,10 @@ from booley.config.settings import set_agent_settings
 from booley.harness import auth_cmd, doctor
 from booley.harness import booley as booley_cli
 from booley.harness import incontainer_register as entry
-from booley.runtime import devcontainer as dc
-from booley.runtime import incontainer_setup as reg
-from booley.runtime import inspection
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import incontainer_setup as reg
+from booley.runtime.session import inspection
 
 _GATEWAY_URL = "https://gateway.example/v1"
 _CREDENTIAL_ENV = (
@@ -240,7 +240,6 @@ def test_signing_in_after_a_gateway_start_makes_the_stored_health_result_due(
     lands afterwards (an automatic Doctor still in flight).
     """
     from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
-    from booley.core.booley_dir import reset_cache
     from booley.runtime import health
 
     booley_dir = sandbox.project / ".booley"
@@ -249,7 +248,6 @@ def test_signing_in_after_a_gateway_start_makes_the_stored_health_result_due(
         '[project]\nname="auto-health"\n[agent]\nauth = "visitor"\n'
     )
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
 
     def publish_token_warning(started_at: str) -> None:
         finding = DiagnosticFinding(
@@ -282,7 +280,6 @@ def test_signing_in_after_a_gateway_start_makes_the_stored_health_result_due(
 
     publish_token_warning(health.run_start_stamp())  # a run started after the sign-in
     assert health.due_reason(sandbox.project) is None
-    reset_cache()
 
 
 @pytest.mark.parametrize(

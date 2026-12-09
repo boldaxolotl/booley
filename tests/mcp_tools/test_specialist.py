@@ -13,7 +13,7 @@ import pytest
 
 from booley.core.models import AgentCallParams
 from booley.mcp.base import EXIT_FAILURE, EXIT_SUCCESS, McpToolResult
-from booley.runtime.agent_errors import (
+from booley.runtime.agents import (
     AgentAuthError,
     AgentTimeoutError,
     TransientAPIError,
@@ -145,7 +145,7 @@ def per_cli_backends(monkeypatch):
     ``respond(params)`` replaces the default approving reply (it may raise).
     """
     from booley.core.models import AgentResult
-    from booley.runtime import agent_config
+    from booley.runtime.agents import _config as agent_config
 
     built: list[tuple[str, str]] = []
     calls: list[tuple[str, AgentCallParams]] = []
@@ -248,7 +248,7 @@ def test_refused_model_raises_refusal_and_tries_no_other_model(
     tmp_path: Path, per_cli_backends, pinned: bool
 ) -> None:
     from booley.config.agent import AgentSettings
-    from booley.runtime.agent_errors import model_unavailable_error
+    from booley.runtime.agents import model_unavailable_error
 
     refused = "gpt-6-luna" if pinned else "gpt-built-in"  # no `[models]` key selects the latter
 
@@ -298,7 +298,7 @@ def _refusal_memory() -> dict:
     fixture setup, on a base that predates the list form.
     """
     try:
-        from booley.runtime import model_fallback
+        from booley.runtime.agents import _fallback as model_fallback
     except ImportError:
         return {}
     # The module-global refusal memory has no public reset; each test must start it empty.
@@ -334,7 +334,7 @@ def _list_settings(models=_OPUS_THEN_LUNA, *, clis=("claude", "codex"), default=
 def _refuse_model(refused: str):
     """A backend reply that refuses *refused* as the real backends do, else approves."""
     from booley.core.models import AgentResult
-    from booley.runtime.agent_errors import model_unavailable_error
+    from booley.runtime.agents import model_unavailable_error
 
     def respond(params: AgentCallParams):
         if params.model == refused:
@@ -541,25 +541,34 @@ def test_transcript_path_exists_only_when_a_directory_is_given(tmp_path: Path, w
         assert path is None
 
 
-@pytest.mark.parametrize("where", ["logs_dir", "project_runtime", "no_project", "no_session"])
+@pytest.mark.parametrize(
+    "where", ["logs_dir", "project_runtime", "no_project", "no_session", "env_project"]
+)
 def test_session_id_persists_where_resume_can_find_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
 ):
     """SETUP-F-42: outside Ticket Mode there is no BOOLEY_LOGS_DIR, and returning nothing
     there silently disabled resume, so every retry round cold-started the agent."""
-    from booley.core.booley_dir import reset_cache
-
     logs = tmp_path / "logs"
     logs.mkdir()
     if where == "logs_dir":
         monkeypatch.setenv("BOOLEY_LOGS_DIR", str(logs))
     else:
         monkeypatch.delenv("BOOLEY_LOGS_DIR", raising=False)
+    if where == "env_project":
+        active = tmp_path / "active" / ".booley"
+        active.mkdir(parents=True)
+        monkeypatch.setenv("BOOLEY_DIR", str(active))
+        endpoint, expected = ReviewSpecialist(), active / ".runtime" / "sessions" / "k.session_id"
+        endpoint._last_session_id = "sess-abc-123"
+        assert endpoint._session_file_path("k") == expected and not (active / ".runtime").exists()
+        endpoint._persist_session_id("k")
+        assert expected.read_text(encoding="utf-8") == "sess-abc-123"
+        return
     if where == "no_project":
         # No ticket and no Project on disk: nowhere to persist.
         monkeypatch.delenv("BOOLEY_DIR", raising=False)
         monkeypatch.chdir(logs)
-        reset_cache()
     endpoint = ReviewSpecialist()
     # The session id is set by an agent call; this test only covers where it is written.
     endpoint._last_session_id = None if where == "no_session" else "sess-abc-123"

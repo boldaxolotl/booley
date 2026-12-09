@@ -11,12 +11,12 @@ import os
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from booley.core.booley_dir import resolve_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.mcp.call_context import CallContext
 from booley.mcp.report_encoding import max_stderr_bytes, max_stdout_bytes
 from booley.measurement.mcp_job import MEASURE_ENDPOINT, REVIEW_ENDPOINT
@@ -193,6 +193,20 @@ async def _wait_with_queue_credit(
                 active_used += clock() - started
 
 
+def effective_runtime_root(env: Mapping[str, str]) -> Path:
+    """Resolve the runtime root for endpoint subprocesses and handoff report roots."""
+    runtime = env.get("BOOLEY_RUNTIME_DIR")
+    if runtime:
+        return Path(runtime)
+    logs_dir = env.get("BOOLEY_LOGS_DIR", "")
+    if logs_dir:
+        return logs_runtime_dir(logs_dir)
+    try:
+        return BooleyPaths.from_ambient().checkout_runtime_dir
+    except (OSError, RuntimeError, ValueError):
+        return Path(tempfile.gettempdir()) / "booley-runtime"
+
+
 def endpoint_subprocess_env(
     context: CallContext, *, pytest_scope: str = "endpoint", **overrides: str
 ) -> dict[str, str]:
@@ -205,18 +219,8 @@ def endpoint_subprocess_env(
 
     env = {**os.environ, **context.subprocess_env_overrides, **overrides}
     env[INVOCATION_ORIGIN_ENV] = "transport"
-    logs_dir = env.get("BOOLEY_LOGS_DIR", "")
-    if logs_dir and not env.get("BOOLEY_RUNTIME_DIR"):
-        env["BOOLEY_RUNTIME_DIR"] = str(logs_runtime_dir(logs_dir))
-    runtime = env.get("BOOLEY_RUNTIME_DIR")
-    if runtime:
-        runtime_root = Path(runtime)
-    else:
-        try:
-            runtime_root = resolve_booley_dir() / ".runtime"
-        except (OSError, RuntimeError, ValueError):
-            runtime_root = Path(tempfile.gettempdir()) / "booley-runtime"
-        env["BOOLEY_RUNTIME_DIR"] = str(runtime_root)
+    runtime_root = effective_runtime_root(env)
+    env["BOOLEY_RUNTIME_DIR"] = str(runtime_root)
     return relocate_python_artifacts(
         env, runtime_root / "python-artifacts", pytest_scope=pytest_scope
     )

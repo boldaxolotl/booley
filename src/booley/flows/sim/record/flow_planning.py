@@ -36,6 +36,9 @@ from .model import SimulationRecordPlan, create_simulation_record_plan
 from .own_run_directory import probe_run_view_symlinks, run_view_fallback_warning
 from .planning import derive_runtime_input_declarations, finalize_manifest
 
+_PER_TEST_RUN = "coverage_test_run"
+_COVERAGE_KINDS = frozenset({"coverage_aggregate", _PER_TEST_RUN})
+
 
 def _require_ordinary_hdl_inputs(
     handle: TargetHandle, inspection: TargetInspection, preview: SimulationPreview, revision: str
@@ -100,6 +103,17 @@ def plan_ordinary_hdl_simulation_record(
     return create_simulation_record_plan(manifest, diagnostics=warnings)
 
 
+def _item_runs(
+    kind: str, run_groups: Sequence[tuple[TestRun, ...]]
+) -> tuple[str, Sequence[tuple[TestRun, ...]]]:
+    """Split one coverage group into per-Test-Run items plus an empty merge item."""
+    if kind != _PER_TEST_RUN:
+        return kind, run_groups
+    if len(run_groups[0]) + 1 > MAX_WORK_ITEMS:
+        return "coverage_aggregate", run_groups
+    return kind, (*((run,) for run in run_groups[0]), ())
+
+
 def plan_coarse_simulation_record(
     *,
     handle: TargetHandle,
@@ -117,14 +131,17 @@ def plan_coarse_simulation_record(
     no_waivers: bool = False,
     recorded_run_cwd: Mapping[str, object] | None = None,
 ) -> SimulationRecordPlan:
-    """Plan honest coarse work: Cocotb batches, or one native coverage aggregate.
+    """Plan honest coarse work: Cocotb batches, or one Target's native coverage.
 
     ``preview.run_groups`` holds each work item's Test Runs: one group per Cocotb
-    batch (shared environment and seed), or the one group a coverage aggregate
-    collects. Only a coverage aggregate may freeze ``no_waivers`` into its workload.
+    batch (shared environment and seed), or the one group a coverage run
+    collects. ``coverage_test_run`` (Feature Flag ``coverage-resume``) plans that
+    group as one item per Test Run plus a ``coverage_merge`` item, or as today's
+    ``coverage_aggregate`` when those would exceed the record's work-item
+    ceiling. Only coverage may freeze ``no_waivers`` into its workload.
     """
     _validate_coarse_inputs(handle, inspection, preview, selected_tests, kind, no_waivers)
-    runs = preview.run_groups
+    kind, runs = _item_runs(kind, preview.run_groups)
     root = handle.project_root.resolve()
     sources = _source_entries(root, inspection.inputs)
     workload, sources, warnings = _workload_document(
@@ -132,7 +149,7 @@ def plan_coarse_simulation_record(
         inspection,
         sources,
         trace,
-        coverage=kind == "coverage_aggregate",
+        coverage=kind in _COVERAGE_KINDS,
         no_waivers=no_waivers,
         recorded_run_cwd=recorded_run_cwd,
     )
@@ -166,9 +183,9 @@ def _validate_coarse_inputs(
     no_waivers: bool,
 ) -> None:
     run_groups = preview.run_groups
-    if kind not in {"cocotb_batch", "coverage_aggregate"}:
+    if kind not in {"cocotb_batch", *_COVERAGE_KINDS}:
         raise SimulationRecordIntegrityError("coarse record kind is invalid")
-    if no_waivers and kind != "coverage_aggregate":
+    if no_waivers and kind not in _COVERAGE_KINDS:
         raise SimulationRecordIntegrityError("no_waivers requires a coverage aggregate")
     if inspection.handle != handle or preview.target_identity != handle.identity:
         raise SimulationRecordIntegrityError("record planning Target facts disagree")
@@ -177,8 +194,8 @@ def _validate_coarse_inputs(
         raise SimulationRecordIntegrityError("coarse record kind disagrees with Target")
     names = tuple(selected_tests)
     planned = tuple(_selection_names(group) for group in run_groups)
-    if kind == "coverage_aggregate":
-        # One aggregate collects every selected Test Run, however many of one Test.
+    if kind in _COVERAGE_KINDS:
+        # One coverage run collects every selected Test Run, however many of one Test.
         if len(run_groups) != 1 or planned != (names,) or not names:
             raise SimulationRecordIntegrityError(
                 "coverage aggregate requires one group of named Test Runs"
@@ -261,8 +278,8 @@ def _planned_run_cwd(
 
     A resume with ``run_cwd`` unset keeps its record's setting: the default
     may change between releases, and each work item identity hashes it. So does a resume
-    of a record planned as a literal directory while ``run_cwd`` still names it, so turning
-    ``sim-run-view`` on or falling back on symlink failure never refuses a running record.
+    of a record planned as a literal directory while ``run_cwd`` still names it, so
+    changing defaults or falling back on symlink failure never refuses a running record.
     """
     set_cwd = configured_run_cwd(root)
     if recorded is not None and (
@@ -525,7 +542,7 @@ def _work_items(
             selection_kind = "unfiltered"
         identity = {
             "ordinal": ordinal,
-            "kind": kind,
+            "kind": "coverage_merge" if kind == _PER_TEST_RUN and not runs else kind,
             "role": target["role"],
             "revision": target["revision"],
             "target": target,

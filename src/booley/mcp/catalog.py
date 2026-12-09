@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from booley.mcp.schema_extractor import WAIT_SECONDS_MAX
+
 logger = logging.getLogger(__name__)
 DEFAULT_JOB_POLL_WAIT_SECONDS = 240.0
 STATUS_MCP_TOOL_NAME = "booley_status"
@@ -35,7 +37,6 @@ _POLL_MCP_TOOL_DESCRIPTION = (
 )
 CANCEL_MCP_TOOL_NAME = "booley_cancel"
 TARGETS_MCP_TOOL_NAME = "booley_targets"
-SLEEP_MCP_TOOL_NAME = "booley_sleep"
 
 
 BWAVE_MCP_TOOLS: list[dict[str, Any]] = [
@@ -243,7 +244,7 @@ def _poll_mcp_tool_def() -> dict[str, Any]:
                 "wait_seconds": {
                     "type": "integer",
                     "minimum": 0,
-                    "maximum": 270,
+                    "maximum": WAIT_SECONDS_MAX,
                     "description": (
                         "Long-poll: block up to this many seconds for the run to finish "
                         "before answering (clamped to 0-270; longer would die at the HTTP "
@@ -333,7 +334,9 @@ def _targets_mcp_tool_def() -> dict[str, Any]:
 def _coverage_evidence_tool_def() -> dict[str, Any]:
     """Return the bound Coverage Analyst evidence-tool definition."""
     from booley.flows.sim.coverage_evidence import COVERAGE_POINT_REFERENCE_PATTERN
+    from booley.flows.sim.coverage_point_query import COVERAGE_POINT_QUERY_CONTRACT
 
+    contract = COVERAGE_POINT_QUERY_CONTRACT
     return {
         "name": COVERAGE_EVIDENCE_TOOL_NAME,
         "description": (
@@ -346,51 +349,26 @@ def _coverage_evidence_tool_def() -> dict[str, Any]:
         "schema": {
             "type": "object",
             "properties": {
-                "view": {
-                    "type": "string",
-                    "enum": ["overview", "points", "source", "zero_point_sources"],
-                },
+                "view": {"type": "string", "enum": list(contract.views)},
                 "metric": {"type": "string"},
                 "source": {"type": "string"},
                 "covered": {"type": "boolean"},
-                "disposition": {"type": "string", "enum": ["eligible", "waived", "unscored"]},
+                "disposition": {"type": "string", "enum": list(contract.dispositions)},
                 "point_refs": {
                     "type": "array",
                     "items": {"type": "string", "pattern": COVERAGE_POINT_REFERENCE_PATTERN},
                     "minItems": 1,
-                    "maxItems": 10,
+                    "maxItems": contract.max_source_points,
                 },
                 "cursor": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
-                "context_lines": {"type": "integer", "minimum": 0, "maximum": 20},
+                "limit": {"type": "integer", "minimum": 1, "maximum": contract.max_point_limit},
+                "context_lines": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": contract.max_context_lines,
+                },
             },
             "required": ["view"],
-            "additionalProperties": False,
-        },
-    }
-
-
-def _sleep_mcp_tool_def() -> dict[str, Any]:
-    """Return the diagnostic sleep MCP tool definition."""
-    return {
-        "name": SLEEP_MCP_TOOL_NAME,
-        "description": (
-            "Diagnostic MCP tool (exposed only when BOOLEY_MCP_DEBUG_TOOLS is set): hold this MCP "
-            "tool call open for 'seconds' server-side, then return timing details. Exists to measure"
-            " the MCP client's MCP-tool-call kill ceiling — it does no RTL work and is "
-            "intended for timing diagnostics."
-        ),
-        "schema": {
-            "type": "object",
-            "properties": {
-                "seconds": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 86400,
-                    "description": ("How long to hold the call open server-side."),
-                }
-            },
-            "required": ["seconds"],
             "additionalProperties": False,
         },
     }
@@ -415,7 +393,6 @@ class Exposure:
     developer_agent: bool = True
     nested: frozenset[str] | None = None
     explicit: frozenset[str] | None = None
-    debug: bool = False
     coverage_record: bool = False
     project: bool = False
     features: frozenset[str] = frozenset()
@@ -436,8 +413,6 @@ class Exposure:
             if values.get("BOOLEY_NESTED_AGENT") == "1"
             else None,
             explicit=names("BOOLEY_MCP_TOOLS") if "BOOLEY_MCP_TOOLS" in values else None,
-            debug=values.get("BOOLEY_MCP_DEBUG_TOOLS", "").strip().lower()
-            not in {"", "0", "false", "no"},
             coverage_record=bool(values.get("BOOLEY_COVERAGE_RECORD")),
             project=bool(values.get("BOOLEY_COVERAGE_PROJECT")),
         )
@@ -544,7 +519,6 @@ def visible_definitions(
         (utilities_visible(exposure), _cancel_mcp_tool_def),
         (utilities_visible(exposure), _targets_mcp_tool_def),
         (coverage_visible(exposure), _coverage_evidence_tool_def),
-        (exposure.debug, _sleep_mcp_tool_def),
     ):
         if visible:
             definitions.append(builder())

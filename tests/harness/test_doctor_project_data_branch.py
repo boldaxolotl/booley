@@ -17,7 +17,13 @@ from booley.runtime.project_gitignore import PROJECT_GITIGNORE_PATTERNS
 from booley.runtime.worktrees import untracked_common_paths
 from tests.conftest import symlink_or_skip
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
-from tests.harness.doctor_run_support import enter_sandbox, findings, run_doctor, write_project
+from tests.harness.doctor_run_support import (
+    enter_sandbox,
+    findings,
+    hide_booley_dir,
+    run_doctor,
+    write_project,
+)
 from tests.harness.git_support import git_stdout as _git
 
 
@@ -29,6 +35,7 @@ def _repositories(
     root.mkdir()
     _git(root, "init", "-b", outer_branch)
     booley_dir = write_project(root)
+    hide_booley_dir(root)
     if project_branch:
         _git(booley_dir, "init", "-b", project_branch)
     return root, booley_dir
@@ -256,12 +263,13 @@ def test_common_state_in_worktree_warns_on_planted_path(tmp_path, monkeypatch, l
     assert "runtime/job-handles" in warning.message
     assert "measurements" in warning.message
     assert "findings.jsonl" not in warning.message
-    # Retired leftovers: Common ones are reported, versioned ones are not.
-    assert ".baseline-wt-1-ab" in warning.message
-    assert "goals/G1" in warning.message
+    # Retired pre-0.5 leftovers are no longer classified as Common Booley State.
+    assert ".baseline-wt-1-ab" not in warning.message
+    assert "goals/G1" not in warning.message
     assert "tickets/history" not in warning.message
     assert "git worktree remove" in warning.fix
-    assert ".baseline-wt-*" in warning.fix
+    assert "worktrees/ or t3-worktrees/" in warning.fix
+    assert ".baseline-wt-*" not in warning.fix
     assert planted.is_file()  # Doctor reports; it never deletes.
     assert all(leftover.is_file() for leftover in leftovers)
     assert _messages(result, "pass", "Common Booley State") == []
@@ -289,10 +297,10 @@ def test_common_state_in_worktree_ignores_tracked_paths_in_paired_checkout(tmp_p
     worktree = _linked_worktree(tmp_path, versioned=True, paired=True)
     paired = worktree / ".booley"
     # Committed in the Versioned Booley Directory, so present in every Paired Checkout.
-    _plant(paired / "goalsets" / "x.md")
+    _plant(paired / "plans" / "p.md")
     _plant(paired / "docker" / "Dockerfile")
     _identify(paired)
-    _git(paired, "add", "-f", "goalsets", "docker")
+    _git(paired, "add", "-f", "plans", "docker")
     _git(paired, "commit", "-m", "common files")
 
     clean = _doctor(monkeypatch, tmp_path / "project")
@@ -304,7 +312,7 @@ def test_common_state_in_worktree_ignores_tracked_paths_in_paired_checkout(tmp_p
         _doctor(monkeypatch, tmp_path / "project"), "project-data.common-state-in-worktree"
     )
     assert "job-handles" in warning.message
-    assert "goalsets" not in warning.message and "docker" not in warning.message
+    assert "plans" not in warning.message and "docker" not in warning.message
 
 
 @pytest.mark.parametrize(
@@ -321,11 +329,7 @@ def test_unclassified_path_in_worktree_booley_directory_warns(tmp_path, monkeypa
         config.write('[coverage.waivers]\nanchor = "project_data_repository"\n')
         config.write('directory = "coverage-waivers"\n')
     # Booley writes these in a checkout's Booley Directory in normal use.
-    for written in (
-        ".runtime/dashboard.log",
-        ".runtime/staged-runtime-inputs/r.json",
-        "reviews.toml",
-    ):
+    for written in (".runtime/dashboard.log", "reviews.toml"):
         _plant(booley_dir / written)
     if stray:
         # runtime/ is gitignored: Git's exclusions do not hide a missing row.
@@ -454,10 +458,10 @@ def test_common_state_scan_outcomes(tmp_path, monkeypatch, outcome, skip_text):
 
 
 def test_common_state_check_skips_when_the_project_is_the_booley_source(tmp_path, monkeypatch):
-    def refuse(_root: Path) -> Path:
-        raise doctor.SourceCheckoutProjectError("Booley's own source")
-
-    monkeypatch.setattr(doctor, "resolve_common_booley_dir", refuse)
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.booley]\nsource_checkout = true\n", encoding="utf-8"
+    )
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
     # private: a whole run resolves the main Booley Directory unguarded in
     # `_run_project_phase` before this check, so this fault never reaches it there.
     reporter = doctor._Reporter.create()
@@ -466,7 +470,7 @@ def test_common_state_check_skips_when_the_project_is_the_booley_source(tmp_path
 
     [skipped] = reporter.findings or ()
     assert skipped.severity == "skip"
-    assert "Booley's own source" in skipped.message
+    assert "Booley's own Source Checkout" in skipped.message
 
 
 @pytest.mark.parametrize(
@@ -497,27 +501,6 @@ def test_tracked_paths_lookup_raises_with_git_stderr_on_failure(tmp_path: Path):
         untracked_common_paths(tmp_path, tmp_path / ".booley")
 
     assert raised.value.stderr
-
-
-def test_common_state_scan_skips_a_worktree_with_a_retired_layout(tmp_path, monkeypatch):
-    root = tmp_path / "project"
-    root.mkdir()
-    _git(root, "init", "-q")
-    _identify(root)
-    write_project(root)
-    (root / "rtl.v").write_text("module m; endmodule\n", encoding="utf-8")
-    _git(root, "add", "rtl.v")
-    _git(root, "commit", "-qm", "base")
-    worktree = tmp_path / "linked"
-    _git(root, "worktree", "add", "--detach", str(worktree), "HEAD")
-    (worktree / ".booley_project").mkdir()
-
-    result = _doctor(monkeypatch, root)
-
-    assert _warnings(result, "project-data.common-state-in-worktree") == []
-    assert _messages(result, "pass", "Common Booley State") == [
-        "no Common Booley State in 0 worktree Booley Directories"
-    ]
 
 
 def _paired_checkout(booley_dir: Path, folder: Path, name: str) -> Path:

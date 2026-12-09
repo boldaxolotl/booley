@@ -8,7 +8,6 @@ import json
 import os
 import re
 import signal
-import threading
 import time
 import traceback
 from contextlib import contextmanager
@@ -18,7 +17,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.flows.sim.execution.contract import (
     PreSimEvidence,
     SimulationArtifactEvidence,
@@ -26,6 +24,7 @@ from booley.flows.sim.execution.contract import (
     SimulationTargetOutcome,
     SimulationTestOutcome,
 )
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.record import collect_pre_sim_firings
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError, canonical_json_bytes
 from booley.flows.sim.record.coordinator import (
@@ -36,16 +35,12 @@ from booley.flows.sim.record.coordinator import (
 from booley.flows.sim.record.coverage_execution import CoverageAggregateExecutor
 from booley.flows.sim.record.model import create_simulation_record_plan
 from booley.flows.sim.record.planning import finalize_manifest
-from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
 from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.record_reports import write_compatibility_projection
-from booley.runtime.supervised_execution import current_supervised_execution
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.simulation_record_test_support import (
     _admission,
     _coverage_simulation_record_plan,
-    _wait_until,
-    as_if_the_sandbox_restarted,
 )
 from tests.flows.sim.test_coverage_transaction import NativeExecution
 from tests.flows.sim.test_simulation_record_manifest_codec import _manifest
@@ -135,7 +130,7 @@ class _CrashGroup:
         self.launches = launches
         self.artifact_paths = (build_root / "simv",)
         self.compile_surface = SimpleNamespace(
-            project_root=build_root.parent.resolve(), authored_paths=(), optional_paths=()
+            project_root=build_root.parent.resolve(), authored_paths=()
         )
 
     def compile(self):
@@ -508,10 +503,10 @@ def _serial_case(root: Path, monkeypatch: pytest.MonkeyPatch, shared: bool):
     launches: list[int] = []
     group = _CrashGroup(build_root, run_log, launches)
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: _CrashCatalog(project),
     )
-    executor = OrdinaryHdlSerialExecutor(
+    executor = SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: _CrashExecution(group),  # type: ignore[arg-type,return-value]
     )
@@ -552,7 +547,13 @@ _TIMING_KEYS = {
 }
 
 
-_ROOT_KEYS = {"manifest_sha256", "simulation_record_id", "work_item_id", "workload_sha256"}
+_ROOT_KEYS = {
+    "kept_run_directory",
+    "manifest_sha256",
+    "simulation_record_id",
+    "work_item_id",
+    "workload_sha256",
+}
 
 
 def _comparable(value, *, per_root: bool = False):
@@ -660,9 +661,9 @@ def _fresh_native_execution(_plan, _options, _commands, _access) -> NativeExecut
     return native
 
 
-def _coverage_case(root: Path):
+def _coverage_case(root: Path, *, run_cwd: str | None = None):
     root.mkdir()
-    plan, target = _coverage_simulation_record_plan(root, runtime_input=True)
+    plan, target = _coverage_simulation_record_plan(root, runtime_input=True, run_cwd=run_cwd)
     record = SimulationRecord(
         CoverageAggregateExecutor(
             plans={target.handle.identity: target}, execution_factory=_fresh_native_execution
@@ -740,15 +741,16 @@ def _pre_sim_kill_case(root: Path, monkeypatch: pytest.MonkeyPatch, access: str)
     from tests.flows.sim.simulation_record_test_support import _handle
 
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: _handle(root / "project")),
     )
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.simulation_target_environment",
+        "booley.flows.sim.execution.record_executor.simulation_target_environment",
         lambda _handle: {},
     )
 
-    assert collect_pre_sim_firings(store.manifest_path) == ()
+    report = store.root.parent / "simulation.json"
+    assert collect_pre_sim_firings(report) == ()
     assert store.scan().interrupted
     resumed, counters = _resume_real_hook_crash(root, invocation, store)
     assert counters["launch"] == 1
@@ -756,7 +758,7 @@ def _pre_sim_kill_case(root: Path, monkeypatch: pytest.MonkeyPatch, access: str)
     assert all(
         firing.document["stdout_tail"] == "hook-out\n" for firing in resumed.pre_sim_firings
     )
-    assert collect_pre_sim_firings(store.manifest_path) != ()
+    assert collect_pre_sim_firings(report) != ()
     _assert_no_staged_files(invocation)
 
 
@@ -814,10 +816,16 @@ def test_invalid_committed_result_fails_closed_before_executor_entry(tmp_path: P
     invocation = tmp_path / "reports" / "000001"
     store = SimulationRecordStore(invocation / "targets" / "sim" / "record")
     store.publish_manifest(manifest)
-    work_item_id = manifest.document["work_items"][0]["work_item_id"]  # type: ignore[index]
-    result_path = store.work_item_directory(work_item_id) / "result.json"
-    result_path.parent.mkdir(parents=True)
-    result_path.write_bytes(b'{"truncated":')
+    from booley.flows.sim.record.checkpoint import SimulationCheckpointWriter
+
+    SimulationCheckpointWriter.open(
+        store.root.parent, manifest, manifest_path=store.manifest_path, checkout_root=tmp_path
+    ).publish_initial()
+    sim_json = store.root.parent / "simulation.json"
+    doc = json.loads(sim_json.read_text(encoding="utf-8"))
+    doc["checkpoint"]["work_items"][0]["state"] = "complete"
+    doc["checkpoint"]["work_items"][0]["result"] = None
+    sim_json.write_text(json.dumps(doc), encoding="utf-8")
     entered: list[str] = []
 
     class MustNotExecute:
@@ -910,13 +918,13 @@ def _failed_build_case(tmp_path, monkeypatch, failure_path):
         identity="acme:lib:dut:1#sim", project_root=project, selector="sim", eda_tool="icarus"
     )
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: handle),
     )
     if failure_path.startswith("legacy"):
         status = "spawn_error" if infrastructure else "failed"
         monkeypatch.setattr(
-            "booley.flows.sim.record.serial_execution.run_pre_sim_commands",
+            "booley.flows.sim.execution.record_executor.run_pre_sim_commands",
             lambda _handle, *, test_names, commands, **_kwargs: PreSimEvidence(
                 commands, test_names, status, 0.1, "hook failed", 127 if infrastructure else 7
             ),
@@ -925,7 +933,7 @@ def _failed_build_case(tmp_path, monkeypatch, failure_path):
     execution = SimpleNamespace(
         ordinary_group=lambda *_args: contextmanager(lambda: (yield group))()
     )
-    executor = OrdinaryHdlSerialExecutor(
+    executor = SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: execution,  # type: ignore[arg-type,return-value]
     )
@@ -1071,7 +1079,7 @@ def test_baseline_disclosure_uses_exact_format_without_run_reopening_duplicates(
     simulation_record.publish_new(requests[0])
     assert paths[0].is_file()
     assert len(set(paths)) == 2
-    assert paths[0].parents[1].name == "sim%40baseline-abc123"
+    assert paths[0].parent.name == "sim%40baseline-abc123"
     assert capsys.readouterr().err == "".join(
         f"Simulation Record manifest: {path.resolve()}\n" for path in paths
     )
@@ -1142,7 +1150,8 @@ def test_process_death_at_actual_hook_publication_recovers_immutable_evidence(
     assert crash.tripped
     invocation = tmp_path / "reports/1"
     store = SimulationRecordStore(invocation / "targets/sim/record")
-    old = collect_pre_sim_firings(store.manifest_path)
+    report = store.root.parent / "simulation.json"
+    old = collect_pre_sim_firings(report)
     assert len(old) == int(side == "after")
     assert store.scan().interrupted
     before_bytes = {firing.path: firing.path.read_bytes() for firing in old}
@@ -1154,6 +1163,12 @@ def test_process_death_at_actual_hook_publication_recovers_immutable_evidence(
     assert all(
         firing.document["stdout_tail"] == "hook-out\n" for firing in resumed.pre_sim_firings
     )
+    for name in ("attempt.json", "result.json", "summary.json", "manifest.json"):
+        for legacy in tuple(store.root.rglob(name)):
+            legacy.unlink()
+    collected = collect_pre_sim_firings(report)
+    assert [firing.key for firing in collected] == [f.key for f in resumed.pre_sim_firings]
+    assert [firing.terminal for firing in collected] == [False] * len(old) + [True]
 
 
 def test_result_commit_and_scan_trust_evidence_changed_after_publication(
@@ -1176,80 +1191,181 @@ def test_result_commit_and_scan_trust_evidence_changed_after_publication(
     assert [item.state for item in case.store.scan().items] == ["complete"]
 
 
-class _CancelAfterInputs:
-    """Fault hook: the forked worker is cancelled once its inputs are staged.
+def test_checkpoint_decode_and_active_attempt_guards(tmp_path: Path) -> None:
+    """Checkpoint decoder refuses missing checkpoint, bad digest, and malformed active_attempt."""
+    from booley.flows.sim.record import checkpoint as cp_mod
+    from booley.flows.sim.record.projection import SIMULATION_PROJECTION_SCHEMA
 
-    ``kill`` exits like a SIGKILL. ``sigint`` signals the worker's own process
-    twice and waits: the first Ctrl-C makes the scheduler drain its lanes, the
-    second abandons them. The test
-    process records whether the destination survived into the next attempt.
-    """
+    document = _manifest()
+    document.pop("fingerprints")
+    manifest = finalize_manifest(document)
+    plan = create_simulation_record_plan(manifest)
+    invocation = tmp_path / "reports" / "000001"
+    request = NewSimulationRecordRunRequest(
+        plan,
+        tmp_path,
+        invocation.parent,
+        SimulationRecordPolicy(),
+        invocation_directory=invocation,
+        admission=_admission(),
+    )
+    sim_json = SimulationRecord().publish_new(request)
+    base_doc = json.loads(sim_json.read_text(encoding="utf-8"))
 
-    def __init__(self, how: str) -> None:
-        self.how = how
-        self.destination: Path | None = None
-        self.test_process = os.getpid()
-        self.present_at_restage: list[bool] = []
-
-    def __call__(self, name: str) -> None:
-        if os.getpid() == self.test_process:
-            if name == "before:runtime_inputs" and self.destination is not None:
-                self.present_at_restage.append(self.destination.exists())
-            return
-        if name != "after:runtime_inputs":
-            return
-        if self.how != "sigint":
-            os._exit(_KILLED)
-        os.kill(os.getpid(), signal.SIGINT)
-        scope = current_supervised_execution()
-        assert scope is not None
-        _wait_until(scope.cancelled)  # the scheduler is now draining
-        os.kill(os.getpid(), signal.SIGINT)
-        threading.Event().wait(hang_guard_s())
-
-
-def _interrupted(run) -> None:
-    """Run in the worker like the CLI: an abandoned drain ends the process, lanes unwound or not."""
-    try:
-        run()
-    except KeyboardInterrupt:
-        os._exit(_KILLED)
-
-
-@_needs_fork
-@pytest.mark.timeout(180)
-@pytest.mark.parametrize("how", ["kill", "sigint", "kill-then-restart"])
-@pytest.mark.parametrize("route", ["serial", "coverage"])
-def test_cancelled_attempt_leaves_no_runtime_input(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, how: str
-) -> None:
-    """A run cancelled while its inputs are staged leaves none for the next attempt."""
-    checkpoint = _CancelAfterInputs(how)
-    if route == "serial":
-        case = _serial_case(tmp_path / "case", monkeypatch, True)
-        run = lambda: case.record.run(case.request)  # noqa: E731
-        project = case.request.project_root
-        destination, parent = project / "run/inputs/input.bin", project / "run/inputs"
-        resume = lambda: _resume_crashed_simulation_record(  # noqa: E731
-            case.record, case.request, case.store, case.plan, "x"
+    with pytest.raises(SimulationRecordIntegrityError, match="no versioned checkpoint"):
+        cp_mod.decode_simulation_checkpoint(
+            {"$schema": SIMULATION_PROJECTION_SCHEMA, "complete": False}
         )
-    else:
-        record, request, resume_request, _store, _target = _coverage_case(tmp_path / "case")
-        run = lambda: record.run(request)  # noqa: E731
-        project = request.project_root
-        destination, parent = project / "data/stimulus.bin", project / "data"
-        resume = lambda: record.run(resume_request)  # noqa: E731
-    checkpoint.destination = destination
+    bad_digest = json.loads(json.dumps(base_doc))
+    bad_digest["checkpoint"]["manifest_sha256"] = "0" * 64
+    with pytest.raises(SimulationRecordIntegrityError, match="digest disagrees"):
+        cp_mod.checkpoint_manifest(cp_mod.decode_simulation_checkpoint(bad_digest))
 
-    with inject_faults(checkpoint):
-        _run_killed(lambda: _interrupted(run), tmp_path / "trace.txt")
-        assert destination.is_file()
-        if how == "kill-then-restart":
-            as_if_the_sandbox_restarted(resolve_checkout_booley_dir(project))
-        assert resume().complete is True
+    bad_act = json.loads(json.dumps(base_doc))
+    bad_act["checkpoint"]["work_items"][0].update(
+        state="running", attempt_count=1, active_attempt={}
+    )
+    with pytest.raises(SimulationRecordIntegrityError, match="active_attempt missing"):
+        cp_mod.decode_simulation_checkpoint(bad_act)
 
-    assert checkpoint.present_at_restage == [False]
-    assert not destination.exists()
-    assert not parent.exists()
-    ledger = resolve_checkout_booley_dir(project) / ".runtime/staged-runtime-inputs"
-    assert list(ledger.glob("*.json")) == []
+    omitted_act = json.loads(json.dumps(base_doc))
+    omitted_act["checkpoint"]["work_items"][0].update(state="running", attempt_count=1)
+    omitted_act["checkpoint"]["work_items"][0].pop("active_attempt")
+    rec_omitted = cp_mod.decode_simulation_checkpoint(omitted_act)
+    assert rec_omitted.interrupted == (manifest.document["work_items"][0]["work_item_id"],)
+    cp_mod._reconcile_items(omitted_act["checkpoint"]["work_items"], rec_omitted.items)
+
+    sim_json.write_text('{"corrupt":', encoding="utf-8")
+    with pytest.raises(SimulationRecordIntegrityError):
+        SimulationRecord().publish_new(request)
+    assert sim_json.read_text(encoding="utf-8") == '{"corrupt":'
+
+
+def test_coordinator_coexistence_symlink_and_v4_guards(tmp_path: Path) -> None:
+    """Coexistence check, uncommitted result cleanup, and complete v4 handling fail closed."""
+    from booley.flows.sim.record import coordinator as coord_mod
+    from booley.flows.sim.record.projection import SIMULATION_PROJECTION_SCHEMA
+    from tests.flows.sim import simulation_record_test_support as support
+
+    (tmp_path / "run").mkdir()
+    document = _manifest()
+    document.pop("fingerprints")
+    manifest = finalize_manifest(document)
+    plan = create_simulation_record_plan(manifest)
+    invocation = tmp_path / "reports" / "000001"
+    store = SimulationRecordStore(invocation / "targets" / "sim" / "record")
+    request = NewSimulationRecordRunRequest(
+        plan,
+        tmp_path,
+        invocation.parent,
+        SimulationRecordPolicy(),
+        invocation_directory=invocation,
+        admission=_admission(),
+    )
+    sim_json = SimulationRecord().publish_new(request)
+    base_doc = json.loads(sim_json.read_text(encoding="utf-8"))
+
+    sim_json.unlink()
+    with pytest.raises(SimulationRecordIntegrityError):
+        coord_mod._recover_final_checkpoint(store, manifest)
+    mismatch = json.loads(json.dumps(base_doc))
+    mismatch["checkpoint"]["simulation_record_id"] = "00000000-0000-4000-8000-000000000000"
+    sim_json.write_text(json.dumps(mismatch), encoding="utf-8")
+    with pytest.raises(SimulationRecordIntegrityError, match="disagrees with manifest"):
+        coord_mod._recover_final_checkpoint(store, manifest)
+
+    wid = str(manifest.document["work_items"][0]["work_item_id"])  # type: ignore[index]
+    _assert_uncommitted_result_symlink_rejected(
+        tmp_path, store, wid, manifest.document["work_items"]
+    )
+
+    sim_json.write_text(json.dumps(base_doc), encoding="utf-8")
+    SimulationRecord(support._NoEdaExecutor()).run(request)
+    legacy_v4 = {
+        "$schema": SIMULATION_PROJECTION_SCHEMA,
+        "flow": "sim",
+        "mode": "simulate",
+        "target": "sim",
+        "target_identity": "a:b:c:1#sim",
+        "passed": True,
+        "inconclusive": False,
+        "tests": [],
+        "test_runs": [],
+        "simulation_record_id": manifest.document["simulation_record_id"],
+        "simulation_record_manifest": {},
+        "complete": True,
+    }
+    sim_json.write_bytes(json.dumps(legacy_v4).encode("utf-8"))
+    with pytest.raises(SimulationRecordIntegrityError, match="no versioned checkpoint"):
+        SimulationRecord(support._NoEdaExecutor()).run(request)
+    SimulationRecord().publish_new(request)
+    assert json.loads(sim_json.read_text(encoding="utf-8")) == legacy_v4
+    with pytest.raises(SimulationRecordIntegrityError, match="no versioned checkpoint"):
+        coord_mod._recover_final_checkpoint(store, manifest)
+
+    elab_doc = {"flow": "sim", "mode": "elab_only", "target": "sim", "passed": True}
+    sim_json.write_bytes(json.dumps(elab_doc).encode("utf-8"))
+    with pytest.raises(SimulationRecordIntegrityError):
+        coord_mod._recover_final_checkpoint(store, manifest)
+
+    _assert_probe_and_work_items_symlinks_rejected(tmp_path, store, request)
+
+
+def _assert_probe_and_work_items_symlinks_rejected(
+    tmp_path: Path, store: SimulationRecordStore, request: NewSimulationRecordRunRequest
+) -> None:
+    import shutil
+
+    from booley.flows.sim.record import coordinator as coord_mod
+    from booley.flows.sim.record.checkpoint import probe_simulation_checkpoint
+
+    sim_json = store.root.parent / "simulation.json"
+    outside_sim = tmp_path / "outside_sim.json"
+    outside_sim.write_bytes(b"{}\n")
+    sim_json.unlink()
+    try:
+        sim_json.symlink_to(outside_sim)
+    except OSError:
+        return
+    with pytest.raises(SimulationRecordIntegrityError, match="must not contain links"):
+        probe_simulation_checkpoint(sim_json)
+    with pytest.raises(SimulationRecordIntegrityError, match="must not contain links"):
+        coord_mod._recover_final_checkpoint(store, request.plan.manifest)
+    sim_json.unlink()
+
+    outside_dir = tmp_path / "missing_work_items"
+    work_items = store.root / "work-items"
+    if work_items.exists():
+        shutil.rmtree(work_items)
+    try:
+        work_items.symlink_to(outside_dir, target_is_directory=True)
+    except OSError:
+        return
+    assert not work_items.exists()
+    with pytest.raises(SimulationRecordIntegrityError):
+        SimulationRecord().publish_new(request)
+    work_items.unlink()
+
+
+def _assert_uncommitted_result_symlink_rejected(
+    tmp_path: Path, store: SimulationRecordStore, wid: str, work_items: object
+) -> None:
+    from booley.flows.sim.record import coordinator as coord_mod
+
+    outside = tmp_path / "outside.json"
+    outside.write_text("keep", encoding="utf-8")
+    res_path = store.work_item_directory(wid) / "result.json"
+    res_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        res_path.symlink_to(outside)
+    except OSError:
+        return
+    if os.name != "nt":
+        outside.chmod(0o400)
+    with pytest.raises(SimulationRecordIntegrityError, match="must not contain links"):
+        coord_mod._clear_uncommitted_results(store, work_items)  # type: ignore[arg-type]
+    assert outside.read_text(encoding="utf-8") == "keep"
+    if os.name != "nt":
+        assert (outside.stat().st_mode & 0o777) == 0o400
+        outside.chmod(0o600)
+    res_path.unlink()

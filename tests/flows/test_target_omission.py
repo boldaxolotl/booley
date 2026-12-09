@@ -16,13 +16,15 @@ from booley.flows.builtin_cli import build_cli_parser, execute_cli
 from booley.flows.cli_selection import CliInvocation
 from booley.flows.fpga.flow import FpgaImplFlow
 from booley.flows.lint.flow import LintConfigResult, LintFlow
+from booley.flows.mutation.flow import MutationFlow
 from booley.flows.plan import FlowPlan
 from booley.flows.sim.execution import SimulationExecution
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.watchdog_sizing import resolve_simulation_record_work_units
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc.fusesoc_registry import FuseSocError
-from booley.mcp import server
+from booley.mcp import _endpoint_dispatch, _job_dispatch, _protocol_handlers, server
+from booley.mcp.application import McpDispatchResult
 from booley.mcp.flow_adapter import flow_schema
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.runtime.runtime_context import RuntimeLocation
@@ -170,7 +172,7 @@ def invoke(entry, name, project, arguments=None):
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
             try:
                 # Builds the argv the MCP server builds, so both routes agree.
-                result = execute_cli(FLOWS[name](), server._params_to_argv(params))
+                result = execute_cli(FLOWS[name](), _endpoint_dispatch.params_to_argv(params))
                 code = result.exit_code
             except SystemExit as exc:
                 code = exc.code
@@ -187,8 +189,8 @@ def invoke(entry, name, project, arguments=None):
     async def scenario():
         # The dispatchers are the closest seam that keeps schema, argv, sizing, Job
         # handling and polling real without a live SDK session.
-        jobs = server._JobManager(server._McpLifetime(None, None))
-        result = await server._dispatch_booley_mcp_tool(
+        jobs = _job_dispatch.JobManager(server._McpLifetime(None, None))
+        result = await _endpoint_dispatch.dispatch_booley_mcp_tool(
             name,
             params,
             {"module": name, "is_flow": True, "memory_admitted": True},
@@ -199,11 +201,11 @@ def invoke(entry, name, project, arguments=None):
         # The call returns at once with the Job's run id; poll it to the result.
         run_id = re.search(r"run_id=([\w-]+)", started)
         assert run_id, started
-        result = await server._dispatch_special_mcp_tool(
+        result = await _protocol_handlers.dispatch_special_mcp_tool(
             "booley_poll", {"run_id": run_id[1]}, jobs, []
         )
-        error = isinstance(result, server.McpDispatchResult) and result.is_error
-        raw = result.value if isinstance(result, server.McpDispatchResult) else result
+        error = isinstance(result, McpDispatchResult) and result.is_error
+        raw = result.value if isinstance(result, McpDispatchResult) else result
         blocks = raw[0] if isinstance(raw, tuple) else raw
         text = "\n".join(block.text for block in blocks)
         return (2 if error else 0), text
@@ -281,7 +283,8 @@ def test_omitted_target_with_resume_is_accepted(entry, project, monkeypatch):
     validated = SimpleNamespace(
         target_handles=(handle,),
         manifest=manifest,
-        path=project / "manifest.json",
+        path=project / "simulation.json",
+        record_directory=project / "record",
         candidate=SimpleNamespace(manifest=manifest),
     )
     # The authenticated manifest boundary already owns an exact Target. Stub
@@ -521,6 +524,7 @@ SHAPES = {
     "elab": ("sim", {"mode": "elab_only"}),
     "simulate": ("sim", {"mode": "simulate"}),
     "coverage": ("sim", {"mode": "simulate", "coverage": True}),
+    "mutation": ("mutation", {}),
 }
 # Each shape's own request-validation refusal: (booley.toml key, parameters, text).
 NO_CATALOG = ("", {"test": ["smoke"]}, "to have a registered test catalog")
@@ -529,6 +533,12 @@ INVALID = {
     "elab": ("", {"test": ["smoke"]}, "--test conflicts with --mode"),
     "simulate": NO_CATALOG,
     "coverage": NO_CATALOG,
+    # Mutation runs on sim Targets and takes exactly one; the scope file fails planning.
+    "mutation": (
+        "",
+        {"target": "chosen0,chosen1", "scope": "rtl/missing.sv"},
+        "--target must select exactly one Target",
+    ),
 }
 PREAMBLE_CASES = (
     "no-target+disabled",
@@ -580,7 +590,8 @@ def _fail_planning(monkeypatch):
 )
 def test_the_run_preamble_refuses_in_one_order(shape, case, project, executed, monkeypatch):
     flow, params = SHAPES[shape]
-    write_targets(project, flow, 2)
+    mutation = shape == "mutation"
+    write_targets(project, "sim" if mutation else flow, 2)
     key, invalid, invalid_text = INVALID[shape] if "invalid" in case else ("", {}, "")
     if "disabled" in case:
         key += "enabled = false\n"
@@ -588,11 +599,14 @@ def test_the_run_preamble_refuses_in_one_order(shape, case, project, executed, m
     if case.endswith("planning"):
         _fail_planning(monkeypatch)
     target = "," if case.startswith("no-target") else "chosen0,chosen1"
+    if mutation:  # an omitted Target must not be selected automatically
+        target = "" if case.startswith("no-target") else "chosen1"
     params = {"work_dir": str(project), "target": target, **params, **invalid}
     if case.startswith("dry-run"):
         params["dry_run"] = True
 
-    outcome = execute_cli(FLOWS[flow](), server._params_to_argv(params)).outcome
+    endpoint = MutationFlow() if mutation else FLOWS[flow]()
+    outcome = execute_cli(endpoint, _endpoint_dispatch.params_to_argv(params)).outcome
 
     text = outcome.report_text
     assert (outcome.exit_code, executed) == (2, []), text
@@ -604,9 +618,13 @@ def test_the_run_preamble_refuses_in_one_order(shape, case, project, executed, m
         assert (text.splitlines()[0], outcome.refused) == (disabled, True), text
     elif case == "invalid+planning":
         assert invalid_text in text and "planning failed" not in text, text
-    elif case == "planning":
-        assert text.splitlines()[0] == f"{flow} planning failed: chosen1: broken", text
     else:
-        assert "Dry-run planning failed: chosen1: broken" in text, text
-        assert outcome.detail["aggregate_errors"] == ["chosen1: broken"]
+        # Mutation plans for real: the test Targets declare no RTL.
+        error = "Target 'chosen1' has no mutable RTL" if mutation else "chosen1: broken"
+        if case == "planning":
+            assert text.splitlines()[0].startswith(f"{flow} planning failed: {error}"), text
+            return
+        assert f"Dry-run planning failed: {error}" in text, text
+        (reported,) = outcome.detail["aggregate_errors"]
+        assert reported.startswith(error)
         assert shape != "simulate" or "chosen0: 1 pending work item(s)" in text, text

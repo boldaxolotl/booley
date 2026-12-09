@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from typing import TextIO
 
 from booley.core.file_lock import LockTimeoutError, release_file_lock, wait_for_file_lock
-from booley.runtime.auth_token import config_dir
+from booley.core.user_paths import config_dir
 
 _LOCK_DIR = "locks"
 _LOCK_NAME = "docker-lifecycle.lock"

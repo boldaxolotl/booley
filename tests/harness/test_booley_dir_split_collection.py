@@ -19,17 +19,11 @@ _BOOLEY_DIR_DEPENDENTS = (
     "tests/harness/test_cheatsheet.py::TestCheatCommand::test_commands_are_grouped_by_execution_location",
     "tests/harness/test_session_runtime.py::"
     "test_enter_preserves_container_credentials_without_literal_placeholder_overrides",
-    "tests/harness/setup/test_git_hooks.py::TestProjectCommitMsgHookVendoring::"
-    "test_vendors_runtime_helpers_alongside_scripts",
-    "tests/harness/setup/test_git_hooks.py::TestProjectCommitMsgHookVendoring::"
-    "test_installed_hook_is_lf_not_crlf",
+    "tests/harness/setup/test_git_repo_policy.py::TestProjectGitHookMigration::"
+    "test_check_only_lists_every_pending_action_without_writing",
+    "tests/harness/setup/test_git_repo_policy.py::TestProjectGitHookRetirement::"
+    "test_exact_shims_retire_and_backup_returns",
     "tests/harness/test_endpoint_help.py::test_missing_project_error_precedes_host_venue_error",
-)
-# Leaves a resolved Booley Directory cached; it must run right before the
-# test_endpoint_help dependent, which needs an empty cache.
-_CACHE_WARMER = (
-    "tests/harness/test_image_lifecycle.py::"
-    "test_incremental_plan_builds_only_wheel_overlay_for_python_change"
 )
 
 
@@ -56,9 +50,7 @@ def test_booley_dir_dependents_pass_without_harness_conftest(tmp_path: Path) -> 
             "python",
             f"--basetemp={tmp_path / 'child'}",
             *_SPLIT_PREFIX,
-            *_BOOLEY_DIR_DEPENDENTS[:-1],
-            _CACHE_WARMER,
-            _BOOLEY_DIR_DEPENDENTS[-1],
+            *_BOOLEY_DIR_DEPENDENTS,
         ],
         cwd=REPO_ROOT,
         env=environment,

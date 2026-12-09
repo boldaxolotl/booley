@@ -7,13 +7,17 @@ import os
 import shutil
 import subprocess
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.time_budget import hang_guard_s
 
-from booley.runtime import auth_token, host_docker, session_argv, session_issuance
+from booley.runtime import auth_token, host_docker
+from booley.runtime.platform_paths import docker_mount_path
+from booley.runtime.sandbox_spec import BindMount
+from booley.runtime.session import session_argv, session_issuance
 
 pytestmark = pytest.mark.docker_cli  # a real Docker integration test
 
@@ -105,20 +109,26 @@ def _issued_transport_spec(root, image, app, policy, monkeypatch):
     ask = session_issuance.IssuanceRequest(project, image_id, agent_app=app)
     outcome = session_issuance.issue(ask)
     assert session_issuance.preview_issuance(ask).issued == outcome.issuance
-    document = session_issuance.devcontainer_path(project)
-    return project, json.loads(document.read_text(encoding="utf-8"))
+    return session_issuance.validate_issued(project).spec
 
 
-def _probe_spec(spec, root):
+def _probe_spec(spec):
     """Keep generated credential transport; replace execution authority for this probe."""
-    spec = json.loads(json.dumps(spec))
-    spec["mounts"] = [mount for mount in spec["mounts"] if "seed" in mount]
     src = Path(__file__).resolve().parents[2] / "src"
-    spec["mounts"].append(f"source={src},target=/probe-src,type=bind,readonly")
-    spec["runArgs"] = ["--network", "none"]
-    spec["remoteUser"] = "root"
-    spec["remoteEnv"].update({"HOME": "/home/agent", "PYTHONPATH": "/probe-src"})
-    return spec
+    binds = tuple(
+        bind
+        for bind in spec.bind_mounts
+        if bind.target == "/work" or "seed" in bind.source or "seed" in bind.target
+    )
+    probe = BindMount(source=docker_mount_path(src), target="/probe-src", readonly=True)
+    return replace(
+        spec,
+        network="none",
+        extra_networks=(),
+        volume_mounts=(),
+        bind_mounts=(*binds, probe),
+        env={**spec.env, "HOME": "/home/agent", "PYTHONPATH": "/probe-src"},
+    )
 
 
 def _exec(name, *command):
@@ -152,10 +162,10 @@ def _exec(name, *command):
 )
 def test_actual_local_credential_transport(transport_host, monkeypatch, app, policy, route):
     root, image = transport_host
-    project, issued = _issued_transport_spec(root, image, app, policy, monkeypatch)
-    spec = _probe_spec(issued, root)
+    issued = _issued_transport_spec(root, image, app, policy, monkeypatch)
+    spec = _probe_spec(issued)
     name = f"booley-auth-probe-{uuid.uuid4().hex[:12]}"
-    argv = session_argv.docker_run_argv(spec, project, name)
+    argv = session_argv.docker_run_argv_from_spec(spec, name)
     environment = argv.environment
     if route == "editor-contract":
         # VS Code resolves localEnv against its own process env, with no store fallback.
@@ -188,14 +198,14 @@ def test_actual_local_credential_transport(transport_host, monkeypatch, app, pol
         assert (".booley-api-key-seed" in observed["seeds"]) == (
             app == "codex" and policy == "api_key"
         )
-        fragments = spec["postCreateCommand"].split("; ")[:-1]
+        fragments = spec.post_create_command.split("; ")[:-1]
         if fragments:
             _exec(name, "sh", "-c", "; ".join(fragments))
         _exec(
             name,
             "python3",
             "-c",
-            f'from pathlib import Path;from booley.runtime.incontainer_setup import apply_stored_credential;print(apply_stored_credential({app!r},Path("/home/agent")))',
+            f'from pathlib import Path;from booley.runtime.session.incontainer_setup import apply_stored_credential;print(apply_stored_credential({app!r},Path("/home/agent")))',
         )
         if app == "claude" and policy != "subscription":
             auth = json.loads(_exec(name, "claude", "auth", "status", "--json"))
@@ -203,15 +213,14 @@ def test_actual_local_credential_transport(transport_host, monkeypatch, app, pol
             assert auth["apiKeySource"] == "ANTHROPIC_API_KEY"
     finally:
         run_bounded_child(["docker", "rm", "-f", name])
-        run_bounded_child(["docker", "image", "rm", session_issuance.keeper_image(project)])
 
 
 def test_editor_missing_api_key_cannot_fall_back(transport_host, monkeypatch):
     root, image = transport_host
-    project, issued = _issued_transport_spec(root, image, "claude", "api_key", monkeypatch)
-    spec = _probe_spec(issued, root)
+    issued = _issued_transport_spec(root, image, "claude", "api_key", monkeypatch)
+    spec = _probe_spec(issued)
     name = f"booley-auth-probe-{uuid.uuid4().hex[:12]}"
-    argv = session_argv.docker_run_argv(spec, project, name)
+    argv = session_argv.docker_run_argv_from_spec(spec, name)
     environment = {**argv.environment, "ANTHROPIC_API_KEY": ""}
     try:
         result = run_bounded_child(argv, env=environment)
@@ -220,11 +229,10 @@ def test_editor_missing_api_key_cannot_fall_back(transport_host, monkeypatch):
             name,
             "python3",
             "-c",
-            'from pathlib import Path;from booley.runtime.incontainer_setup import apply_stored_credential;apply_stored_credential("claude",Path("/home/agent"))',
+            'from pathlib import Path;from booley.runtime.session.incontainer_setup import apply_stored_credential;apply_stored_credential("claude",Path("/home/agent"))',
         )
         result = run_bounded_child(["docker", "exec", name, "claude", "auth", "status", "--json"])
         assert not json.loads(result.stdout)["loggedIn"]
         assert result.returncode != 0
     finally:
         run_bounded_child(["docker", "rm", "-f", name])
-        run_bounded_child(["docker", "image", "rm", session_issuance.keeper_image(project)])

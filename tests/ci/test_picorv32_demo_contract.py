@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
@@ -14,10 +15,11 @@ from typing import Any
 
 import pytest
 import yaml
+from tests.git_support import commit_files, git, repository
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 
-from booley.runtime import dockerfile_syntax
-from booley.runtime.docker_base_contract import stable_base_inputs
+from booley.dev_support import dockerfile_syntax
+from booley.runtime.images.docker_base_contract import stable_base_inputs
 
 sys.path.insert(0, str(Path(__file__).parents[2] / ".github/scripts"))
 
@@ -346,18 +348,21 @@ def test_shared_action_reads_repository_and_revision_pins_from_contract() -> Non
     assert materializer["if"] == "inputs.materialize == 'true'"
     assert "picorv32_demo_contract.py" in materializer["run"]
 
-    excludes = next(
-        step for step in steps if step.get("name") == "Apply documented local checkout excludes"
-    )
+    assert checkouts[1]["with"]["path"] == "demo-project"
+    assert "--project-checkout demo-project" in materializer["run"]
     ancestry = next(
+        step for step in steps if step.get("name") == "Require reviewed revisions on public main"
+    )
+    overlay = next(
         step
         for step in steps
-        if step.get("name") == "Require reviewed revisions and materialize destination refs"
+        if step.get("name") == "Commit the demo overlay onto the upstream checkout"
     )
-    assert steps.index(checkouts[1]) < steps.index(excludes) < steps.index(ancestry)
-    assert "'/.booley'" in excludes["run"]
-    assert "'/.booley-projected-*.core'" in excludes["run"]
-    assert "git -C demo/.booley merge-base --is-ancestor HEAD origin/main" in ancestry["run"]
+    assert steps.index(checkouts[1]) < steps.index(ancestry) < steps.index(overlay)
+    assert "git -C demo-project merge-base --is-ancestor HEAD origin/main" in ancestry["run"]
+    assert f"cp -R demo-project/{demo_contract_module.OVERLAY_DIR}/. demo/" in overlay["run"]
+    assert "git -C demo branch --force main HEAD" in overlay["run"]
+    assert "info/exclude" not in PREPARE_ACTION.read_text(encoding="utf-8")
 
     action_strings = _yaml_strings(action)
     references = {
@@ -747,7 +752,7 @@ def test_validate_demo_aggregates_readiness_and_idempotence_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(demo_contract_module, "load_contract", lambda _path: _demo_contract())
-    monkeypatch.setattr(demo_contract_module, "_require_checkout_ref", lambda *_args: None)
+    monkeypatch.setattr(demo_contract_module, "_require_reviewed_checkouts", lambda *_args: None)
     statuses = iter(["", "", "dirty", ""])
     monkeypatch.setattr(demo_contract_module, "_status", lambda _root: next(statuses))
     monkeypatch.setattr(demo_contract_module, "_prepare_demo_project", lambda *_args: [])
@@ -777,6 +782,7 @@ def test_validate_demo_aggregates_readiness_and_idempotence_failures(
             subprocess.CalledProcessError(3, ["git"], stderr="bad revision\n"),
             "Git inspection failed (rc=3): bad revision",
         ),
+        (OSError("gone"), "demo checkout is unreadable: gone"),
     ],
 )
 def test_validate_demo_reports_checkout_inspection_failures(
@@ -787,7 +793,7 @@ def test_validate_demo_reports_checkout_inspection_failures(
     def fail(*_args: object) -> None:
         raise error
 
-    monkeypatch.setattr(demo_contract_module, "_require_checkout_ref", fail)
+    monkeypatch.setattr(demo_contract_module, "_require_reviewed_checkouts", fail)
 
     assert demo_contract_module.validate_demo(tmp_path / "c", tmp_path, tmp_path) == [expected]
 
@@ -800,7 +806,7 @@ def test_demo_contract_cli_reports_success_and_errors(
         str(tmp_path / "c"),
         "--demo-root",
         str(tmp_path),
-        "--booley-dir",
+        "--project-checkout",
         str(tmp_path),
     ]
     monkeypatch.setattr(demo_contract_module, "validate_demo", lambda *_args: [])
@@ -817,7 +823,9 @@ def test_demo_contract_cli_reports_success_and_errors(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="verifier executes inside the Linux image")
-def test_demo_verifier_uses_explicit_directory_for_both_stages(tmp_path, monkeypatch):
+def test_demo_verifier_validates_the_overlay_and_measures_the_single_repository(
+    tmp_path, monkeypatch
+):
     import json
     import os
     import sys
@@ -829,17 +837,81 @@ def test_demo_verifier_uses_explicit_directory_for_both_stages(tmp_path, monkeyp
         f"#!{sys.executable}\n"
         "import json, os, sys\n"
         "with open(os.environ['DEMO_COMMAND_LOG'], 'a') as handle:\n"
-        "    handle.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "    safe = os.environ.get('GIT_CONFIG_VALUE_0')\n"
+        "    handle.write(json.dumps([*sys.argv[1:], safe]) + '\\n')\n"
     )
     binary.chmod(0o755)
-    configured = "/work/Project inputs/.booley"
     monkeypatch.setenv("PATH", str(binary.parent) + os.pathsep + os.environ["PATH"])
-    monkeypatch.setenv("BOOLEY_DIR", configured)
     monkeypatch.setenv("DEMO_COMMAND_LOG", str(commands))
     monkeypatch.setenv("BOOLEY_RUN_PICORV32_FLOWS", "0")
     monkeypatch.setenv("BOOLEY_IMAGE_DIGEST", "sha256:image")
     run_bounded_child(["bash", str(VERIFY_SCRIPT.resolve())], check=True)
     calls = [json.loads(line) for line in commands.read_text().splitlines()]
     assert len(calls) == 2
-    for arguments, option in zip(calls, ("--booley-dir", "--project-state"), strict=True):
-        assert arguments[arguments.index(option) + 1] == configured
+    project_checkout = str(VERIFY_SCRIPT.resolve().parents[2] / "demo-project")
+    contract_call, round_trip_call = calls
+    assert contract_call[contract_call.index("--demo-root") + 1] == "/work"
+    assert contract_call[contract_call.index("--project-checkout") + 1] == project_checkout
+    assert contract_call[-1] == project_checkout  # safe.directory for the runner's checkout
+    assert round_trip_call[round_trip_call.index("--project") + 1] == "/work"
+    assert "--project-state" not in round_trip_call
+    assert round_trip_call[-1] != project_checkout
+
+
+def _overlay_demo(tmp_path: Path) -> tuple[Path, Path, str]:
+    """An upstream checkout with the demo project's overlay committed on top."""
+    project = repository(tmp_path / "project")
+    overlay = {".booley/booley.toml": "[project]\n", "demo.core": "CAPI=2:\n"}
+    commit_files(
+        project, {"README.md": "demo\n"} | {f"overlay/{k}": v for k, v in overlay.items()}
+    )
+    demo = repository(tmp_path / "demo")
+    upstream = commit_files(demo, {"README.md": "upstream\n"})
+    commit_files(demo, overlay)
+    return demo, project, upstream
+
+
+def test_reviewed_checkouts_require_the_pinned_project_and_its_overlay(tmp_path: Path) -> None:
+    demo, project, upstream = _overlay_demo(tmp_path)
+    pinned = dataclasses.replace(
+        _demo_contract(), upstream_ref=upstream, project_ref=git(project, "rev-parse", "HEAD")
+    )
+
+    demo_contract_module._require_reviewed_checkouts(demo, project, pinned)
+    with pytest.raises(DemoContractError, match="project checkout is"):
+        demo_contract_module._require_reviewed_checkouts(
+            demo, project, dataclasses.replace(pinned, project_ref="e" * 40)
+        )
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("parent", "upstream checkout is"),
+        ("extra", "does not add exactly the project overlay"),
+        ("missing", "does not add exactly the project overlay"),
+        ("edited", "differs from the project overlay"),
+        ("empty", "has no tracked overlay/ files"),
+    ],
+)
+def test_overlay_commit_refuses_a_demo_that_is_not_the_reviewed_overlay(
+    tmp_path: Path, change: str, message: str
+) -> None:
+    demo, project, upstream = _overlay_demo(tmp_path)
+    if change == "parent":
+        upstream = "f" * 40
+    elif change == "extra":
+        (demo / "extra.txt").write_text("x\n")
+        git(demo, "add", "-A")
+        git(demo, "commit", "-q", "--amend", "--no-edit")
+    elif change == "missing":
+        git(demo, "rm", "-q", "demo.core")
+        git(demo, "commit", "-q", "--amend", "--no-edit")
+    elif change == "edited":
+        (demo / "demo.core").write_text("CAPI=2:\nname: other\n")
+    else:
+        git(project, "rm", "-q", "-r", "overlay")
+        git(project, "commit", "-q", "-m", "drop overlay")
+
+    with pytest.raises(DemoContractError, match=message):
+        demo_contract_module._require_overlay_commit(demo, project, upstream)
