@@ -14,10 +14,6 @@ sys.path.insert(0, str(ROOT / ".github/scripts"))
 
 from release_validation import simulation_selftest
 
-pytestmark = pytest.mark.skipif(
-    sys.platform == "win32", reason="release container validation requires POSIX executables"
-)
-
 _GOOD = "[OK] sim self-test good case 'smoke' passes"
 _BAD = "[OK] sim self-test bad case 'smoke + bad overlay' correctly graded a failure"
 _FALSE_PASS = "[XX] sim self-test bad case 'smoke + bad overlay' FALSE-PASSED"

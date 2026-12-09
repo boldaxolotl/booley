@@ -22,9 +22,6 @@ from booley.runtime.platform_paths import popen_new_group_kwargs
 from booley.runtime.process_group import own_process_group, release_process_group
 from booley.runtime.supervised_execution import SupervisedProcessSet
 
-_LINUX_ONLY = pytest.mark.skipif(
-    not sys.platform.startswith("linux"), reason="oom_score_adj is a Linux /proc file"
-)
 _PROC_SELF_OOM = Path("/proc/self/oom_score_adj")
 CHILD_AND_GRANDCHILD_SCRIPT = (
     "import pathlib, subprocess, sys\n"
@@ -68,7 +65,6 @@ def _wait_pid_gone(pid: int, timeout_s: float) -> bool:
     return False
 
 
-@_LINUX_ONLY
 def test_concurrent_multithreaded_eda_launches_inherit_static_oom_score_adj_without_preexec_fn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pin_project_root: object
 ) -> None:
@@ -103,7 +99,6 @@ def test_concurrent_multithreaded_eda_launches_inherit_static_oom_score_adj_with
     assert int(_PROC_SELF_OOM.read_text(encoding="utf-8").strip()) == parent_before
 
 
-@_LINUX_ONLY
 def test_launcher_ignores_missing_or_unwritable_proc_oom_score_adj(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -139,7 +134,6 @@ def test_launcher_ignores_missing_or_unwritable_proc_oom_score_adj(
         assert ro_path.read_text(encoding="utf-8") == "0\n"
 
 
-@_LINUX_ONLY
 def test_launcher_preserves_process_group_cancellation_and_exit_codes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -194,7 +188,6 @@ def test_launcher_preserves_process_group_cancellation_and_exit_codes(
     assert int(_PROC_SELF_OOM.read_text(encoding="utf-8").strip()) == parent_before
 
 
-@_LINUX_ONLY
 def test_launcher_preserves_spawn_errors_without_running_shell(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

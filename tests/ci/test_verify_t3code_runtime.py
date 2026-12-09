@@ -48,7 +48,6 @@ def _show(
 _WITHOUT_CONNECT = {k: v for k, v in _LIMITS.items() if k != "connect"}
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the fake t3 is a shebang script")
 @pytest.mark.parametrize(
     ("fake", "failure"),
     [
@@ -180,7 +179,6 @@ def test_t3code_runtime_check(tmp_path: Path, fake: dict[str, Any], failure: str
             os.kill(int((bin_dir / "serve.pid").read_text(encoding="utf-8")), 0)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the T3 Code harness imports pwd")
 @pytest.mark.parametrize(
     ("offered", "problems"),
     [
@@ -204,7 +202,6 @@ def test_claude_tool_list_comparison(offered: set[str], problems: list[str]) -> 
     assert compare(offered, denied={"schedule_task"}, kept={"html_render"}) == problems
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the T3 Code harness imports pwd")
 def test_claude_shim_exits_with_claude_while_its_stdin_stays_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -232,7 +229,6 @@ def test_claude_shim_exits_with_claude_while_its_stdin_stays_open(
     assert capture.read_bytes() == b'{"mcp_set_servers": 1}\n'
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the T3 Code harness imports pwd")
 def test_agent_tools_codex_shell_and_delegated_shell_judges() -> None:
     mod = importlib.import_module("verify_t3code_agent_tools")
     assert hasattr(mod, "judge_codex_shell"), "missing judge_codex_shell"

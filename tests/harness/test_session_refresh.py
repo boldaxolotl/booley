@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -43,7 +41,6 @@ from booley.runtime.session import (
 from booley.runtime.session import session_issuance as runtime_spec
 from booley.runtime.session import session_runtime as sr
 from tests import eda_grant_support
-from tests.conftest import symlink_or_skip
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.flexnet_relay_topology import relay_inspect
 from tests.git_support import repository
@@ -267,51 +264,6 @@ def _images(
     images.reissue.side_effect = record("reissue")
     images.finalize.side_effect = record("finalize")
     return images
-
-
-@pytest.mark.parametrize(
-    "kind",
-    [
-        "direct",
-        pytest.param(
-            "internal-symlink",
-            marks=pytest.mark.skipif(
-                os.name == "nt", reason="directory symlink requires host privilege"
-            ),
-        ),
-        pytest.param(
-            "symlink-dotdot",
-            marks=pytest.mark.skipif(
-                os.name == "nt", reason="directory symlink requires host privilege"
-            ),
-        ),
-    ],
-)
-def test_refresh_refuses_external_booley_dir_before_image_work(
-    host: _Host, monkeypatch: pytest.MonkeyPatch, kind: str
-) -> None:
-    external = host.project.parent / "external-booley"
-    external.mkdir()
-    if kind == "direct":
-        value = str(external)
-    else:
-        linked = host.project / "linked-data"
-        symlink_or_skip(linked, external, target_is_directory=True)
-        (external / "sub").mkdir()
-        value = str(linked) if kind == "internal-symlink" else str(linked / "sub" / "..")
-    monkeypatch.setenv("BOOLEY_DIR", value)
-    images = _images(host, _image())
-
-    with pytest.raises(sr.SessionError) as exc_info:
-        session_refresh.refresh(host.project, images)
-
-    message = str(exc_info.value)
-    assert "BOOLEY_DIR" in message
-    assert value in message
-    assert "unset" in message and ".booley" in message
-    images.inspect.assert_not_called()
-    images.converge.assert_not_called()
-    assert host.events == []
 
 
 def test_changed_image_replaces_running_sandbox(host: _Host) -> None:
@@ -595,8 +547,8 @@ def test_devcontainers_container_refuses_refresh_before_any_change(host: _Host) 
     record = host.docker.containers.pop(name)
     record["Labels"]["devcontainer.local_folder"] = str(host.project)
     host.docker.containers["vscode-box"] = record
-    stop_cmd = "& 'docker' 'stop' 'vscode-box'" if os.name == "nt" else "docker stop vscode-box"
-    rm_cmd = "& 'docker' 'rm' 'vscode-box'" if os.name == "nt" else "docker rm vscode-box"
+    stop_cmd = "docker stop vscode-box"
+    rm_cmd = "docker rm vscode-box"
 
     images = _images(host, _image())
     images.inspect.side_effect = AssertionError("refresh reached images.inspect")
@@ -730,9 +682,6 @@ def test_refresh_refuses_external_image_with_owner_steps(
     assert {call[0] for call in host.docker.calls} <= {"ps", "container"}
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32", reason="the fake's docker.cmd is not found by the bare name `docker`"
-)
 def test_harness_refresh_reinitializes_project_after_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -49,7 +49,6 @@ def test_every_promoted_sandbox_image_is_scanned() -> None:
     assert {entry.partition("=")[2] for entry in listed.split()} == promoted
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
 @pytest.mark.parametrize(("packages", "usable"), [([], False), ([{"Name": "synthetic"}], True)])
 def test_scan_step_writes_sarif_only_for_a_usable_report(
     packages: list[dict[str, str]], usable: bool, tmp_path: Path
@@ -207,7 +206,6 @@ _IGNORED = _diagnostic("note", "advisory-ignored", "synthetic", "RUSTSEC-0000-00
 _SUMMARY = {"type": "summary", "fields": {"advisories": {}}}
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
 @pytest.mark.parametrize(
     ("records", "tool_status", "status", "expected"),
     [

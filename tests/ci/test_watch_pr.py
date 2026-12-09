@@ -761,7 +761,6 @@ CONFIDENTIAL_RUN = run_json(
 )
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Popen(['gh', ...]) does not resolve a .cmd launcher")
 @pytest.mark.parametrize(
     ("mode", "reads", "code", "expected"),
     [
@@ -870,10 +869,6 @@ def test_cli_rejects_invalid_arguments(
     assert all(len(line) <= watch_pr.MAX_OUTPUT_LINE_LENGTH for line in stderr.splitlines())
 
 
-@pytest.mark.skipif(
-    os.name == "nt",
-    reason="the fake is a .cmd wrapper there: terminate() ends only it and the child keeps the pipes",
-)
 def test_cancel_terminates_active_child_process(gh: PathToolFake) -> None:
     gh.answer("pr", "view", hang_s=4 * hang_guard_s())
     clock = watch_pr.SystemClock()
@@ -898,7 +893,6 @@ def test_cancel_terminates_active_child_process(gh: PathToolFake) -> None:
     assert errors and isinstance(errors[0], watch_pr.CancelledWatchError)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX signal behavior")
 def test_cancel_interrupts_quiet_polling_sleep(gh: PathToolFake) -> None:
     answer_reads(gh)
     # The test drives this Popen itself (SIGTERM, communicate).

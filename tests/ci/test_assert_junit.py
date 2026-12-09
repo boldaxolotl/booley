@@ -167,10 +167,15 @@ def test_flaky_copy_rejects_several_reports(
 
 _GITHUB_DIR = Path(__file__).parents[2] / ".github"
 
-# The one evidence floor allowed to exceed 1: a deliberate order-of-magnitude
-# sanity floor against collection collapse of the full suite; its source
-# (measured size) is documented in the workflow itself.
-_DOCUMENTED_SANITY_FLOORS = {(".github/workflows/full-python-matrix.yml", "10000")}
+# The evidence floors allowed to exceed 1: deliberate order-of-magnitude sanity
+# floors against collection collapse of the weekly full matrix, one per leg OS (a
+# verify matrix `min_tests` value); the workflow documents their measured sizes.
+_DOCUMENTED_SANITY_FLOORS = {
+    (".github/workflows/full-python-matrix.yml", "10000"),
+    (".github/workflows/full-python-matrix.yml", "3000"),
+}
+# How an invocation reads its leg's floor from the matrix.
+_MATRIX_FLOOR = '"${MIN_TESTS}"'
 
 # Files whose assert_junit.py invocations deliberately set no skip limit
 # (sharded legs and the full suite may skip legitimately).
@@ -206,7 +211,10 @@ def test_ci_junit_floors_do_not_encode_suite_sizes() -> None:
     violations: list[str] = []
     floor_one_count = 0
     for rel, text in sorted(files.items()):
-        for value in re.findall(r"--min-tests[=\s]+(\S+)", text):
+        matrix_floors = re.findall(r"^\s*min_tests:\s*(\S+)\s*$", text, re.MULTILINE)
+        for value in [*re.findall(r"--min-tests[=\s]+(\S+)", text), *matrix_floors]:
+            if value == _MATRIX_FLOOR and matrix_floors:
+                continue
             if value == "1":
                 floor_one_count += 1
             elif (rel, value) not in _DOCUMENTED_SANITY_FLOORS:
