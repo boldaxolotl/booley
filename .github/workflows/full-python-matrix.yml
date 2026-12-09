@@ -20,9 +20,10 @@ env:
   SHARD_COUNT: "4"
 
 jobs:
-  # Each leg runs the complete suite as four duration-balanced shards; one job per
-  # leg outgrew its timeout (#7147). `verify` proves each leg's shards together ran
-  # every collected test exactly once.
+  # Each leg runs as four duration-balanced shards; one job per leg outgrew its
+  # timeout (#7147). Ubuntu legs run the complete suite; Windows legs run the
+  # registered OS-specific modules, as the Tests workflow's Windows legs do. `verify`
+  # proves each leg's shards together ran every collected test exactly once.
   test:
     name: full / ${{ matrix.os }} / Python ${{ matrix.python }} / shard ${{ matrix.shard }}
     runs-on: ${{ matrix.os }}
@@ -35,6 +36,11 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         python: ["3.11", "3.13", "3.14"]
         shard: [0, 1, 2, 3]
+        # The Tests workflow runs these Windows modules on Python 3.14 for every pull
+        # request, so a weekly Windows 3.14 leg would only repeat it.
+        exclude:
+          - os: windows-latest
+            python: "3.14"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,7 +74,7 @@ jobs:
         run: >-
           pytest tests/ -q --tb=short -n 4
           --dist=${{ matrix.os == 'windows-latest' && 'worksteal' || 'loadscope' }}
-          --basetemp "${{ runner.temp }}/pytest" -m "not native_bwave"
+          --basetemp "${{ runner.temp }}/pytest" -m "${{ runner.os == 'Windows' && 'os_specific and ' || '' }}not native_bwave"
           --timeout=${{ runner.os == 'Windows' && 120 || 60 }} ${{ runner.os == 'Windows' && '--timeout-headroom-warn=0.5' || '' }} --durations=30
           --junitxml="${{ runner.temp }}/junit.xml"
           -p ci_pytest_shard --ci-shard-group "${{ matrix.os }}-py${{ matrix.python }}"
@@ -123,6 +129,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         python: ["3.11", "3.13", "3.14"]
+        # The Tests workflow runs these Windows modules on Python 3.14 for every pull
+        # request, so a weekly Windows 3.14 leg would only repeat it.
+        exclude:
+          - os: windows-latest
+            python: "3.14"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -148,9 +159,10 @@ jobs:
       - name: Prove the full suite executed
         if: ${{ !cancelled() }}
         # The 10000 floor is a collection-collapse sanity check, not the suite size:
-        # about 22.3k tests were collected on 2026-10-23 (Linux, Python 3.13,
-        # `pytest --collect-only -q tests/ -m "not native_bwave"`; other legs differ
-        # slightly). Adding or removing tests needs no edit unless the suite nears it.
+        # on 2026-12-09 Linux collected about 21.3k tests
+        # (`pytest --collect-only -q tests/ -m "not native_bwave"`) and Windows about
+        # 14.0k (`-m "os_specific and not native_bwave"`). Adding or removing tests
+        # needs no edit unless a leg nears it.
         # pytest writes a report only when it finishes, so a shard killed by its
         # timeout leaves the leg short of reports.
         env:
