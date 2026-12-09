@@ -625,6 +625,7 @@ def _auth_reseed_boundaries(project, monkeypatch, issue_error=None):
     monkeypatch.setattr(session_issuance, "_resolve_image_id", lambda _: "sha256:" + "a" * 64)
     monkeypatch.setattr(session_issuance, "_project_data_alias_capable", lambda *a: False)
     unsealed = SandboxSpec(image="sha256:" + "a" * 64)
+    # private: sealing checks a real image and host files; this test is about reseeding.
     monkeypatch.setattr(session_issuance, "_seal_with_requirements", lambda *a: unsealed)
     issued = SimpleNamespace(license_profile=None, project_data_layout="legacy")
     monkeypatch.setattr(session_issuance, "_issuance", lambda *a, **k: issued)

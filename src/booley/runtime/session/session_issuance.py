@@ -2196,6 +2196,11 @@ def _seal_sandbox_spec(
 def _typed_issuance_requirements(
     project_root: Path, spec: sandbox_spec.SandboxSpec, prior: Issuance
 ) -> Iterator[eda_requirements.SessionEdaRequirements]:
+    """Resolve EDA authority only when the runtime has an active consumer.
+
+    Validating the issuance of a Project that requests neither a host install nor
+    a licence must not create or open the writable EDA authority store.
+    """
     prior_eda = (
         "XILINXD_LICENSE_FILE" in spec.env
         or prior.installation is not None
@@ -2419,8 +2424,9 @@ def _validate_sealed_spec(
     """Admission's typed checks of one sealed spec.
 
     *t3_policy* is the narrowed T3 Code policy and whether it differs from the
-    image's, or ``None`` to read it from the spec's image. *published* adds the checks of the host files issuance creates (the
-    published policy file and the bind sources), which preparation lacks.
+    image's, or ``None`` to read it from the spec's image. *published* adds the
+    checks of the host files issuance creates (the published policy file and the
+    bind sources), which preparation lacks.
     """
     _validate_typed_core(spec, requirements, egress)
     primary, t3_label_sha = _validate_typed_mounts(

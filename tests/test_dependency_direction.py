@@ -29,5 +29,5 @@ def test_session_issuance_is_one_deep_boundary_for_independent_callers() -> None
     eda_provider = (_PACKAGE / "eda/provisioning/session_requirements.py").read_text(
         encoding="utf-8"
     )
-    runtime_authority = {"def issue(", "def authenticate(", "def invalidate_project("}
+    runtime_authority = {"def issue(", "def validate_issued(", "def invalidate_project("}
     assert all(symbol not in eda_provider for symbol in runtime_authority)

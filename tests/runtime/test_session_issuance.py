@@ -700,7 +700,7 @@ _CONFIG_REMEDY = "fix {toml}, then start the Sandbox again"
                 project, lambda doc: doc.__setitem__("spec_sha256", "f" * 64)
             ),
             None,
-            id="pre-change-spec",
+            id="stale-spec-digest",
         ),
         pytest.param(
             _write_host_egress,
@@ -2155,7 +2155,7 @@ def _mixed_toml(claude: str, codex: str) -> str:
             {},
             {"claude": "subscription"},
             "subscription",
-            id="legacy-record",
+            id="legacy-provider-key",
         ),
         # No CLI is seeded for ``none``.
         pytest.param(
@@ -3016,8 +3016,6 @@ def test_atomic_t3_policy_publication_0644_readable_by_container_agent(
 
         for bad_mode in (0o600, 0o664):
             policy_file.chmod(bad_mode)
-            with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy"):
-                runtime_spec.validate_issued(project)
             with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy"):
                 runtime_spec.validate_issued(project)
         policy_file.chmod(0o644)

@@ -19,20 +19,20 @@ from tests.subprocess_budget import run_bounded_child
 
 from booley.core.resources import package_data_dir
 from booley.dev_support import dockerfile_syntax
+from booley.runtime.sandbox_spec import SandboxSpec
 
 _IMAGE = os.environ.get("BOOLEY_CHROME_E2E_IMAGE", "booley-sandbox")
 _CHROME = "/opt/chrome-headless-shell/chrome-headless-shell"
 # The Sandbox's hardening flags, with no network.
+_DEFAULTS = SandboxSpec(image=_IMAGE)
 _HARDENING_FLAGS = (
     "--init",
     "--network",
     "none",
-    "--cap-drop",
-    "ALL",
-    "--security-opt",
-    "no-new-privileges",
+    *(arg for cap in _DEFAULTS.cap_drop for arg in ("--cap-drop", cap)),
+    *(arg for option in _DEFAULTS.security_opt for arg in ("--security-opt", option)),
     "--pids-limit",
-    "4096",
+    str(_DEFAULTS.pids_limit),
 )
 _SCRIPT = f"""set -eu
 test "$(id -u)" -ne 0
