@@ -49,9 +49,6 @@ from tests.flows.sim.test_simulation_record_unsupported_formats import (
     _assert_refused,
     _assert_unsupported_type,
 )
-from tests.runtime.test_sandbox_layout import project_alias
-
-__all__ = ["project_alias"]
 
 TARGET = DurableTargetIdentity("acme:demo:counter:1.0#sim_counter")
 
@@ -529,27 +526,6 @@ def test_large_coverage_record_keeps_manifest_and_summary_work_constant(tmp_path
     assert len(large_manifest) - len(small_manifest) < 128
     assert point_store["point_count"] == 40_000
     assert large.points.stat().st_size == point_store["bytes"]
-
-
-def test_image_alias_store_readers_and_suffix_links(project_alias):
-    alias, target = project_alias
-    published = publish_coverage_record(target / "record", _coverage_record())
-    path = alias / "record/coverage.json"
-    assert (
-        load_coverage_record(path).coverage_record
-        == load_coverage_record(published.coverage_record).coverage_record
-    )
-    assert (
-        load_coverage_record_bytes(path, published.coverage_record.read_bytes()).coverage_record
-        == _coverage_record()
-    )
-    (target / "linked").symlink_to(target / "record", target_is_directory=True)
-    for read in (
-        load_coverage_record,
-        lambda p: load_coverage_record_bytes(p, published.coverage_record.read_bytes()),
-    ):
-        with pytest.raises((ValueError, OSError), match=r"link|regular|unsafe"):
-            read(alias / "linked/coverage.json")
 
 
 def _publish_coverage_record_as_written_by_booley_0_3_0(root: Path):

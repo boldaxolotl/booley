@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, ClassVar, Protocol
 
 from booley.core.booley_dir import BooleyPaths
 from booley.core.directories import run_roots
-from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.endpoint_reporting import (
     ElapsedClockEndpoint,
@@ -103,27 +102,6 @@ def _apply_default_endpoint_report_root(endpoint: SessionEndpoint) -> EndpointOu
     return None
 
 
-def _canonicalize_flow_report_root(endpoint: SessionEndpoint) -> EndpointOutcome | None:
-    """Normalize the image's authenticated Project alias before side effects."""
-    if endpoint.endpoint_kind != "flow":
-        return None
-    try:
-        endpoint.args.report_dir = canonical_project_alias_path(
-            Path(endpoint.args.report_dir).absolute()
-        )
-    except ValueError as exc:
-        result = EndpointOutcome(exit_code=EXIT_ERROR, report_text=str(exc))
-        endpoint._publish_console_report(result)
-        return result
-    return None
-
-
-def _prepare_endpoint_report_root(endpoint: SessionEndpoint) -> EndpointOutcome | None:
-    """Select the default root and canonicalize Flow report inputs."""
-    result = _apply_default_endpoint_report_root(endpoint)
-    return result if result is not None else _canonicalize_flow_report_root(endpoint)
-
-
 def _record_run_roots(endpoint: SessionEndpoint) -> None:
     """Remember the checkout and its existing Booley Directory, which the run must not recreate."""
     checkout = Path(endpoint.args.work_dir).absolute()
@@ -151,7 +129,7 @@ def prepare_execution(endpoint: SessionEndpoint) -> PreparedExecution | Endpoint
     endpoint._stdout_witness = None
     if (early_outcome := endpoint._apply_pre_state_gate()) is not None:
         return early_outcome
-    if (early_outcome := _prepare_endpoint_report_root(endpoint)) is not None:
+    if (early_outcome := _apply_default_endpoint_report_root(endpoint)) is not None:
         return early_outcome
     _record_run_roots(endpoint)
     endpoint._default_target_args()

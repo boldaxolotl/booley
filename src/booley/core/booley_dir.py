@@ -302,7 +302,7 @@ def is_main_checkout(project_root: Path) -> bool:
     separate git dir), nor another repository whose selected Booley Directory
     belongs to a different checkout. Outside Git, only the directory owning the
     Main Booley Directory counts. Directories are compared by file identity, so
-    the Sandbox's ``/booley`` and ``/work`` mounts of one directory match.
+    a Project Root reached through two spellings matches itself.
     """
     root = project_root.absolute()
     checkout = root if (root / ".git").exists() else owning_checkout(root)

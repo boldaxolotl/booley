@@ -83,10 +83,10 @@ def test_main_guards_every_worktree_repository_and_records_evidence(
     monkeypatch.setenv(
         "PYTHONPATH", f"{src_path}{os.pathsep}{existing_py}" if existing_py else src_path
     )
-    # Reproduce docker-publish.yml's Sandbox env, /booley mount, and inherited exposure-narrowing.
+    # Reproduce docker-publish.yml's Sandbox env, /work/.booley mount, and inherited exposure-narrowing.
     monkeypatch.setenv("BOOLEY_IN_SANDBOX", "1")
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    monkeypatch.setenv("BOOLEY_DIR", "/booley")
+    monkeypatch.setenv("BOOLEY_DIR", "/work/.booley")
     monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "external-logs"))
     monkeypatch.setenv("BOOLEY_MCP_TOOLS", "booley_status")
     monkeypatch.setenv("BOOLEY_NESTED_AGENT", "1")

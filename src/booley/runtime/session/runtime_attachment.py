@@ -309,8 +309,8 @@ def _lost_sandbox_message(project_root: Path, container: str, sandbox_name: str)
 def probe_command_cwd(container_id: str, cwd: str) -> None:
     """Refuse a selected Sandbox directory the agent user cannot enter.
 
-    Discovery only maps into the issued ``/work`` and ``/booley``
-    mounts, so a probe inside the container is the whole check.
+    Discovery only maps into the issued ``/work``
+    mount, so a probe inside the container is the whole check.
     """
     probe = _session_ops.run_argv(
         [

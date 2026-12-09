@@ -18,12 +18,11 @@ def _no_ambient_selection(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
-def _sandbox(monkeypatch, work, data):
-    """Describe a Sandbox mounting checkout *work* and Project data *data*."""
+def _sandbox(monkeypatch, work):
+    """Describe a Sandbox mounting checkout *work*."""
     from booley.runtime import project_discovery as discovery
 
     monkeypatch.setattr(discovery, "WORK_DIR", str(work))
-    monkeypatch.setattr(discovery, "BOOLEY_DIR_TARGET", str(data))
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
 
 
@@ -162,7 +161,7 @@ def test_sandbox_requires_checkout_local_ownership(tmp_path, monkeypatch, owned)
     outer.mkdir()
     data.mkdir()
     _git("init", str(outer))
-    _sandbox(monkeypatch, outer, data)
+    _sandbox(monkeypatch, outer)
     monkeypatch.setenv("BOOLEY_DIR", str(data))
     if owned:
         assert discovery.discover_project_root(data) == outer

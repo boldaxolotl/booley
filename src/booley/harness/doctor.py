@@ -51,7 +51,6 @@ from booley.config.gateway import (
 )
 from booley.config.jobs import SeatCapError, parse_seat_caps, seat_cap_fix
 from booley.config.project_config import lookup_target_section, normalize_tests_toml
-from booley.core import sandbox_layout
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, contains, is_main_checkout
 from booley.core.booley_layout import DOCTOR_TMP_DIR
 from booley.core.boundary import (
@@ -239,7 +238,7 @@ def _sandbox_venue(checkout: Path) -> _SandboxVenue:
     """Place *checkout* in the Sandbox that serves it, or say why its checks skip."""
     main = runtime_context.linked_worktree_owner(checkout)
     if main is None:
-        return _SandboxVenue(checkout, WORK_DIR, sandbox_layout.BOOLEY_DIR_TARGET, None)
+        return _SandboxVenue(checkout, WORK_DIR, PROJECT_DATA_MOUNT_PATH, None)
     local = BooleyPaths.for_checkout(checkout).checkout_dir.resolve()
     if not local.is_relative_to(checkout.resolve()):
         reason = (
@@ -247,9 +246,8 @@ def _sandbox_venue(checkout: Path) -> _SandboxVenue:
             "run `booley worktree prepare` in it"
         )
         return _SandboxVenue(main, None, None, reason)
-    data = BooleyPaths.for_authoritative_root(main).checkout_dir
-    work_dir = sandbox_mount_path(main.resolve(), data, checkout.resolve())
-    booley_dir = sandbox_mount_path(main.resolve(), data, local)
+    work_dir = sandbox_mount_path(main.resolve(), checkout.resolve())
+    booley_dir = sandbox_mount_path(main.resolve(), local)
     if work_dir is None or booley_dir is None:
         reason = (
             f"linked worktree {checkout} is outside the issued Sandbox mounts; "
@@ -4299,16 +4297,12 @@ def _display_report_dir(project: ProjectAudit, report_dir: Path) -> str:
     """Render *report_dir* so the hint is valid where it is READ, not where run.
 
     Doctor may run inside the Sandbox, where the Booley Directory is the
-    ``/booley`` bind mount — a path that exists in no other runtime, while
-    the FAIL hint is often read from the host (where the same files sit under
-    ``<repo>/.booley/``). For that well-known mount, print the
+    ``/work/.booley`` bind mount, while the FAIL hint is often read from the host
+    (where the same files sit under ``<repo>/.booley/``). For that well-known mount, print the
     repo-relative rendering that resolves on both host and runtime; any other Booley Directory
     (host default, or an explicit ``BOOLEY_DIR`` override) is printed as-is.
     """
-    if project.booley_dir.as_posix() not in {
-        sandbox_layout.BOOLEY_DIR_TARGET,
-        PROJECT_DATA_MOUNT_PATH,
-    }:
+    if project.booley_dir.as_posix() != PROJECT_DATA_MOUNT_PATH:
         return str(report_dir)
     canonical = contains(report_dir, booley_dir=project.booley_dir)
     if canonical is None:

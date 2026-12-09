@@ -67,7 +67,6 @@ from booley.config.agent import (
 )
 from booley.config.feature_flags import directory_features, feature_enabled
 from booley.config.host_config import retired_project_policy_message
-from booley.core import sandbox_layout
 from booley.core.booley_dir import (
     BOOLEY_DIR_NAME,
     BooleyPaths,
@@ -1007,8 +1006,7 @@ def _report_seeded_mounts(mounts: session.SandboxMounts) -> None:
     if mounts.mask_paths:
         ok(
             f"masking {len(mounts.mask_paths)} path(s) from the container: "
-            f"{', '.join(mounts.mask_paths)} (read-only empty binds over /work — and "
-            f"over {sandbox_layout.BOOLEY_DIR_TARGET} for .booley subtrees)"
+            f"{', '.join(mounts.mask_paths)} (read-only empty binds over /work)"
         )
 
 
@@ -1734,8 +1732,8 @@ BOOLEY_MASCOT = r"""
 def _step_guidance_links(ctx: InitContext, planned: InitPlan | None = None) -> None:
     """Create/repair the root AGENTS.md & CLAUDE.md links, host-side (F-13).
 
-    The Booley Directory lives at ``/booley`` inside the Sandbox, so
-    a link written relative to that mount dangles on the host. A host-side
+    The Booley Directory is ``/work/.booley`` inside the Sandbox, so
+    a link written to that absolute path dangles on the host. A host-side
     editor or agent then reads no guidance at all. ``ensure_guidance_links``
     targets a repo-local path valid on both host and runtime and falls back to a
     hardlink/copy where Windows forbids symlinks.

@@ -88,7 +88,7 @@ def _validate_mcp_exposure(project: Path, python: Path) -> list[str]:
     env = os.environ.copy()
     for name in _EXPOSURE_OVERRIDE_ENV_VARS:
         env.pop(name, None)
-    # Use <project>/.booley rather than a separate /booley bind-mount alias so logs_dir matches.
+    # Use <project>/.booley, the one Booley Directory spelling, so logs_dir matches.
     env["BOOLEY_DIR"] = str(project / ".booley")
     env["BOOLEY_MCP_DEVELOPER_AGENT"] = "1"
     try:

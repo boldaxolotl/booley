@@ -54,7 +54,7 @@ from booley.core.egress_modes import declared_egress
 from booley.core.private_store import PrivateStore, ProjectStore
 from booley.core.project_identity import project_label_id
 from booley.core.sandbox_layout import (
-    BOOLEY_DIR_TARGET,
+    PROJECT_DATA_MOUNT_PATH,
     T3_BASE_DIR,
     T3_BASE_DIR_ENV,
     T3_POLICY_TARGET,
@@ -104,7 +104,7 @@ _PROXY_REMOTE_ENV = {
 }
 _FIXED_REMOTE_ENV = {
     DEVELOPER_AGENT_ENV: "1",
-    "BOOLEY_DIR": BOOLEY_DIR_TARGET,
+    "BOOLEY_DIR": PROJECT_DATA_MOUNT_PATH,
     COMPILER_CACHE_ROOT_ENV: ISSUED_COMPILER_CACHE_ROOT,
 }
 
@@ -178,7 +178,6 @@ class Issuance:
     wrapper_sha256: str | None
     relay_image_id: str | None
     project_data_source: str | None = None
-    project_data_layout: str = "legacy"
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,7 +251,6 @@ def issuance_from_document(raw: object) -> Issuance:
             wrapper_sha256=require_opt_str(values, "wrapper_sha256"),
             relay_image_id=require_opt_str(values, "relay_image_id"),
             project_data_source=require_opt_str(values, "project_data_source"),
-            project_data_layout=require_str(values, "project_data_layout"),
         )
     except BoundaryError as exc:
         raise RuntimeSpecError(f"host-issued spec stamp is invalid: {exc}") from exc
@@ -277,7 +275,6 @@ def _validate_issuance_fields(issuance: Issuance) -> None:
             and re.fullmatch(r"sha256:[0-9a-f]{64}", issuance.relay_image_id) is None
         )
         or issuance.project_data_source is None
-        or issuance.project_data_layout not in {"legacy", "canonical-alias"}
     ):
         raise RuntimeSpecError("host-issued spec stamp contains invalid field types or values")
 
@@ -489,9 +486,6 @@ def _prepare_spec(
     inputs = _session_spec_inputs(project, requirements)
     project_data_path = inputs.project_data_source
     spec = pin_image(sources._build(inputs), expected_image_id=expected_image_id)
-    spec = _pin_project_data_mount(
-        spec, docker_mount_path(project_data_path), project, project_data_path
-    )
     t3_policy, t3_policy_sha256 = _issued_t3_policy(spec)
     t3_policy_file_sha256 = (
         hashlib.sha256(t3_policy).hexdigest() if t3_policy is not None else None
@@ -502,10 +496,6 @@ def _prepare_spec(
         project, spec, project_data_path, requirements, inputs.egress, t3_policy, t3_policy_sha256
     )
     digest = sandbox_spec.spec_digest(unsealed)
-    # The Booley Directory layout is derived from the sealed spec (and the pinned
-    # image's alias capability), so it belongs to the prospective issuance, not
-    # to the host inputs: `issue` compares the whole seal with an expected
-    # preview, while a fresh authority snapshot can never observe a derived layout.
     prospective = _issuance(
         project,
         unsealed,
@@ -1132,7 +1122,6 @@ def _issuance(
         wrapper_sha256=requirements.wrapper_sha256,
         relay_image_id=relay_image_id,
         project_data_source=project_data_source,
-        project_data_layout=spec_project_data_layout(spec),
     )
 
 
@@ -1214,11 +1203,9 @@ def _validate_overlaps(mounts: list[str]) -> None:
             raise RuntimeSpecError(f"mount overlaps protected target: {target}")
 
 
-def _validate_mount_surfaces(mounts: list[str], project_data_workspace_target: str | None) -> None:
+def _validate_mount_surfaces(mounts: list[str]) -> None:
     """Reject broad authority mounts and writable host binds outside fixed state."""
-    writable_targets = {BOOLEY_DIR_TARGET}
-    if project_data_workspace_target is not None:
-        writable_targets.add(project_data_workspace_target)
+    writable_targets = {PROJECT_DATA_MOUNT_PATH}
     forbidden = {"/", "/var/run/docker.sock", "/run/docker.sock", "/root", "/home"}
     for raw in mounts:
         fields = _mount_fields(raw)
@@ -1681,7 +1668,7 @@ def _validate_project_data_bind_source(project: Path, candidate: Path) -> Path:
     except RuntimeSpecError as exc:
         source = docker_mount_path(candidate)
         raise RuntimeSpecError(
-            f"generated bind source for {BOOLEY_DIR_TARGET} could not be validated: {source}: {exc}"
+            f"generated bind source for {PROJECT_DATA_MOUNT_PATH} could not be validated: {source}: {exc}"
         ) from exc
 
 
@@ -1745,26 +1732,6 @@ def _validate_project_data_source(project: Path, candidate: Path) -> Path:
     return source
 
 
-def _pin_project_data_mount(
-    spec: sandbox_spec.SandboxSpec, expected_source: str, project: Path, project_data: Path
-) -> sandbox_spec.SandboxSpec:
-    binds = list(spec.bind_mounts)
-    # The builder binds the authorized source as its one Booley Directory mount;
-    # `index` raises ValueError if that stops holding.
-    index = binds.index(sandbox_spec.BindMount(expected_source, BOOLEY_DIR_TARGET))
-    shadow_target = _project_data_shadow_target(project, project_data)
-    assert shadow_target is not None
-    binds.insert(index + 1, sandbox_spec.BindMount(expected_source, shadow_target))
-    if _project_data_alias_capable(_resolve_image_id(spec.image)):
-        binds = [
-            bind
-            for bind in binds
-            if bind.target != BOOLEY_DIR_TARGET
-            and not bind.target.startswith(f"{BOOLEY_DIR_TARGET}/")
-        ]
-    return replace(spec, bind_mounts=tuple(binds))
-
-
 def _mount_t3_policy(
     spec: sandbox_spec.SandboxSpec, policy_sha256: str
 ) -> sandbox_spec.SandboxSpec:
@@ -1774,14 +1741,6 @@ def _mount_t3_policy(
     return replace(spec, bind_mounts=(*spec.bind_mounts, policy))
 
 
-def _project_data_shadow_target(project: Path, source: Path) -> str | None:
-    try:
-        relative = source.relative_to(project)
-    except ValueError:
-        return None
-    return f"/work/{relative.as_posix()}"
-
-
 def _require_project_data_source(source: str | None) -> Path:
     """Return the host-authorized Booley Directory mount source, or refuse its absence."""
     if not source:
@@ -1789,40 +1748,15 @@ def _require_project_data_source(source: str | None) -> Path:
     return Path(source)
 
 
-def _require_project_data_mount(
-    mounts: list[str], source: str | None, project_root: Path, *, layout: str = "legacy"
-) -> str:
+def _require_project_data_mount(mounts: list[str], source: str | None, project_root: Path) -> None:
     project = _require_project_data_source(source)
     canonical = _validate_project_data_bind_source(project_root, project)
     if canonical != project:
         raise RuntimeSpecError("issued Booley Directory mount source is no longer canonical")
-    expected_source = docker_mount_path(project)
-    expected = f"source={expected_source},target={BOOLEY_DIR_TARGET},type=bind"
-    matches = [item for item in mounts if _mount_target(item) == BOOLEY_DIR_TARGET]
-    if layout == "canonical-alias":
-        if project != project_root / ".booley":
-            raise RuntimeSpecError(
-                "canonical alias layout requires checkout-local Booley Directory"
-            )
-        if any(
-            _mount_target(raw) == BOOLEY_DIR_TARGET
-            or str(_mount_target(raw)).startswith(f"{BOOLEY_DIR_TARGET}/")
-            for raw in mounts
-        ):
-            raise RuntimeSpecError("canonical alias layout forbids alias-subtree mounts")
-    elif layout != "legacy" or matches != [expected]:
+    expected = f"source={docker_mount_path(project)},target={PROJECT_DATA_MOUNT_PATH},type=bind"
+    matches = [item for item in mounts if _mount_target(item) == PROJECT_DATA_MOUNT_PATH]
+    if matches != [expected]:
         raise RuntimeSpecError("Booley Directory target must have one exact host-authorized bind")
-    shadow_target = _project_data_shadow_target(project_root, project)
-    assert shadow_target is not None
-    expected_shadow = f"source={expected_source},target={shadow_target},type=bind"
-    shadows = [item for item in mounts if _mount_target(item) == shadow_target]
-    if shadows != [expected_shadow] or (
-        layout != "canonical-alias" and mounts.index(expected_shadow) < mounts.index(expected)
-    ):
-        raise RuntimeSpecError(
-            "Booley Directory workspace view must be pinned by the exact host-authorized bind"
-        )
-    return shadow_target
 
 
 def _validate_state_volume(mounts: list[str], record: dict[str, str], project: Path) -> None:
@@ -2148,17 +2082,9 @@ def _validate_typed_mounts(
     published: bool,
 ) -> tuple[str, str | None]:
     raw_mounts = _typed_mounts_to_raw(project, spec)
-    shadow = _require_project_data_mount(
-        raw_mounts, stamp.project_data_source, project, layout=stamp.project_data_layout
-    )
+    _require_project_data_mount(raw_mounts, stamp.project_data_source, project)
     assert stamp.project_data_source is not None
     primary = _validate_typed_agent_config(project, Path(stamp.project_data_source), spec)
-    if stamp.project_data_layout == "canonical-alias" and not _project_data_alias_capable(
-        stamp.image_id
-    ):
-        raise RuntimeSpecError(
-            "issued image no longer proves the canonical Booley Directory alias"
-        )
     _validate_state_volume(raw_mounts, dict(spec.cli_policies), project)
     _validate_seed_targets(raw_mounts, dict(spec.cli_policies))
     if requirements.installation_mount is not None:
@@ -2176,7 +2102,7 @@ def _validate_typed_mounts(
     elif any(_mount_target(m) == T3_POLICY_TARGET for m in raw_mounts):
         raise RuntimeSpecError("unexpected T3 Code policy mount without allowed Agent CLIs")
     _validate_overlaps(raw_mounts)
-    _validate_mount_surfaces(raw_mounts, shadow)
+    _validate_mount_surfaces(raw_mounts)
     _validate_physical_disjointness((project, *_writable_bind_sources(raw_mounts)))
     if published:
         _validate_bind_sources(raw_mounts)
@@ -2336,23 +2262,3 @@ def validate_issued(project_root: Path, *, read_only: bool = False) -> IssuedSan
         _validate_sealed_spec(project, spec, stamp, requirements, egress, None, published=True)
         _validate_grant_identity(stamp, requirements)
     return record
-
-
-def spec_project_data_layout(spec: sandbox_spec.SandboxSpec) -> str:
-    """Return the Booley Directory layout the spec mounts: `legacy` or `canonical-alias`."""
-    return (
-        "legacy"
-        if any(bind.target == BOOLEY_DIR_TARGET for bind in spec.bind_mounts)
-        else "canonical-alias"
-    )
-
-
-def _project_data_alias_capable(image_id: str) -> bool:
-    from booley.runtime.images import DockerImageError, project_data_alias_capable
-
-    if not isinstance(image_id, str):
-        raise RuntimeSpecError("Sandbox image identity is unavailable for Booley Directory proof")
-    try:
-        return project_data_alias_capable(image_id)
-    except DockerImageError as exc:
-        raise RuntimeSpecError(str(exc)) from exc

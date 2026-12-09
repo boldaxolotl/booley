@@ -69,7 +69,7 @@ def test_shipped_t3code_policy_locks_worktrees_prepare_and_the_dashboard_button(
     settings = json.loads(_shipped("t3code-policy.json"))["settings"]
 
     assert settings["worktreesDirectory"] == {
-        "value": f"{sandbox_layout.BOOLEY_DIR_TARGET}/t3-worktrees",
+        "value": "/work/.booley/t3-worktrees",
         "locked": True,
     }
     # Fixed by #5907, not ADR 0082: T3 Code's fetch of origin fails under default egress.

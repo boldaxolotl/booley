@@ -29,13 +29,12 @@ import logging
 import re
 import subprocess
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.audit.resource_policy import HostMemory, parse_meminfo
 from booley.config.sandbox import SANDBOX_IMAGE, project_image_name, project_sandbox_image
-from booley.core import docker_cli, sandbox_layout
+from booley.core import docker_cli
 from booley.runtime.platform_paths import run_captured_bounded
 
 logger = logging.getLogger(__name__)
@@ -86,10 +85,6 @@ _PARENT_DIRECTIVE_RE = re.compile(r"^\s*#\s*booley:parent=(?P<image>\S+)\s*$", r
 
 class DockerImageError(RuntimeError):
     """Docker could not authoritatively inspect a Sandbox Image."""
-
-
-class ImageLayoutMissingError(DockerImageError):
-    """A Sandbox Image lacks the root-owned Booley Directory mount point."""
 
 
 def _content_digest(text: str) -> str:
@@ -390,59 +385,6 @@ def managed_project_image_files(
         _stamp_content_hash(_dockerfile_body(parent_image)),
         _stamp_content_hash(requirements_body),
     )
-
-
-@lru_cache(maxsize=256)
-def project_data_alias_capable(image_id: str) -> bool:
-    """Probe an image's root-owned Booley Directory mount point: alias True, directory False.
-
-    An image with neither raises ``ImageLayoutMissingError`` rather than guess a layout.
-    """
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
-        return False
-    target = sandbox_layout.BOOLEY_DIR_TARGET
-    script = (
-        f"import os,stat; p={target!r}; "
-        "s=os.lstat(p) if os.path.lexists(p) else None; r=os.stat('/'); "
-        "alias=s is not None and stat.S_ISLNK(s.st_mode); "
-        f"assert not alias or (s.st_uid == 0 and os.readlink(p) == {sandbox_layout.PROJECT_DATA_MOUNT_PATH!r} "
-        "and r.st_uid == 0 and not r.st_mode & 0o022); "
-        "directory=s is not None and stat.S_ISDIR(s.st_mode) and s.st_uid == 0; "
-        "print('canonical-alias' if alias else 'directory' if directory else 'absent')"
-    )
-    try:
-        result = run_captured_bounded(
-            [
-                "docker",
-                "run",
-                "--rm",
-                "--pull=never",
-                "--network=none",
-                "--user=0:0",
-                "--entrypoint=python3",
-                image_id,
-                "-c",
-                script,
-            ],
-            timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise DockerImageError(
-            f"cannot probe Booley Directory layout of {image_id}: {exc}"
-        ) from exc
-    if not result.returncode and result.stdout.strip() == "absent":
-        raise ImageLayoutMissingError(
-            f"Sandbox Image {image_id} has no root-owned {target} Booley Directory mount point; "
-            "it was built for an older Booley. `booley init` rebuilds an image Booley manages; "
-            "rebuild or pull an image you manage yourself from the current Booley Sandbox image, "
-            "then run `booley init --seed` on the host"
-        )
-    if result.returncode or result.stdout.strip() not in {"canonical-alias", "directory"}:
-        raise DockerImageError(
-            f"cannot prove Booley Directory layout of {image_id}: "
-            f"{docker_cli.failure_detail(result)}"
-        )
-    return result.stdout.strip() == "canonical-alias"
 
 
 def probe_docker_host_memory(image: str) -> HostMemory:
