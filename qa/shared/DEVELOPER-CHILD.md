@@ -22,9 +22,9 @@ would run outside the Sandbox. To stop a child, stop its turn or end its
 session; a restarted child is a new thread or session.
 
 - Before the request, commit the area's Target Metrics: merge the named
-  `metrics.toml` fixture into the Booley Directory's `metrics.toml` (in
-  Stealth Mode, commit it in the Booley Directory's own repository with
-  `git -C .booley commit`), then run `booley measure --validate`: no error.
+  `metrics.toml` fixture into the Booley Directory's `metrics.toml` and commit
+  it in the Project repository (`git add .booley/metrics.toml`, `git commit`),
+  then run `booley measure --validate`: no error.
 - Give the child a new worktree for the area, and note its path and its
   branch. A T3 Code thread started in a new worktree gets one that T3 Code
   creates, names and prepares. For the agent CLI way, make it in the Sandbox
@@ -50,9 +50,8 @@ session; a restarted child is a new thread or session.
 - From the host, run container commands as
   `booley session enter -- booley ...`; a Sandbox command written without that
   prefix is meant for the child's terminal inside the container.
-- Integration: merge the worktree's branch (in Stealth Mode also
-  `booley-worktree/<folder>`) into its run-owned destination, record in
-  `resources.md` only the branches actually created, then remove the
+- Integration: merge the worktree's branch into its run-owned destination,
+  record in `resources.md` only the branches actually created, then remove the
   worktree: delete its T3 Code thread, or run `git worktree remove` for one
   made with Git. Commits stay on the branches. Leave every participating
   destination clean before the next worktree.

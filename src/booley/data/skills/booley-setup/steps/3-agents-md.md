@@ -16,10 +16,6 @@ file is high leverage: do not auto-write, pad, or invent facts.
 - The canonical file lives in the Booley Directory as `<booley_dir>/AGENTS.md`
   (usually `.booley/AGENTS.md`), so it is versioned with the rest of
   the project config. Normally, do not write a real file at the Project Root.
-- Exception: when plan row 16 selects the hybrid port/integration footprint,
-  write and track a content-identical regular root `AGENTS.md` so a fresh clone
-  remains self-describing while `.booley/` stays local. `booley init` preserves
-  this matching tracked copy and refuses to overwrite a stale one.
 - The Project Root carries only generated `AGENTS.md` and `CLAUDE.md` links to
   the canonical file. `booley init` creates or repairs them after the canonical
   file is written; Doctor only reports `guidance.links-unhealthy` and changes
@@ -41,18 +37,13 @@ file is high leverage: do not auto-write, pad, or invent facts.
 - When `booley.toml` selects `booley-sandbox-riscv`, keep the template's RISC-V
   reference-docs bullet verbatim so Developer Agents can find the image's offline manuals.
   Remove that conditional bullet for every other sandbox image.
-- When `booley.toml` has `[stealth].enabled = true`, keep the template's stealth
-  mode bullet verbatim so Developer Agents treat `.booley/` as a separate Git
-  repository and do not expose its changes in the main repository.
-  Remove that conditional bullet when stealth mode is disabled.
 - Keep the template's Metric-Driven Development bullet verbatim. The pointer is
   present when the file already contains `booley cheat --metrics`; add the
   bullet only when the file does not contain that text, so a merge or a re-run
   never adds it twice and a reworded pointer is not duplicated. This applies to
   every row 15 fate that leaves a canonical file (create, merge, overwrite, and
   leave; under leave, the pointer is the one line this step adds). With no
-  canonical `AGENTS.md` (row 15 = not wanted), add nothing. The hybrid tracked
-  root copy gets the same bytes, as for every Step 3 write.
+  canonical `AGENTS.md` (row 15 = not wanted), add nothing.
 - Do not read RTL, testbench, or test contents by default. Stable docs and
   config are enough for this task.
 - Bad content — omit all of it: repo maps and large directory listings;
@@ -113,8 +104,7 @@ approval question in either case beyond the plan-gap stop above.
 ### 4. Write and Report
 
 1. Write the canonical file to `<booley_dir>/AGENTS.md` (resolve
-   `<booley_dir>` from `.booley/`; do not hardcode). For the explicit
-   hybrid footprint, also write the same bytes to tracked root `AGENTS.md`.
+   `<booley_dir>` from `.booley/`; do not hardcode).
 2. Run `booley init` (on the host, or in place in a hand-written Sandbox); it
    creates or repairs the root `AGENTS.md` and `CLAUDE.md` links and adds them
    to `.git/info/exclude`. Doctor then reports whether the links are current.

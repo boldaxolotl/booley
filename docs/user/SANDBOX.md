@@ -171,17 +171,6 @@ packages (cocotb BFMs, test helpers) are baked into its image:
    `image`. The file is read only at build time, so apply again after each
    edit.
 
-<details markdown>
-<summary>In stealth mode</summary>
-
-Keep the file in the Booley Directory instead, for example
-`.booley/sim-requirements.txt`, but not `.booley/docker/requirements.txt`:
-Booley generates that one. A fresh clone won't have the file, so `booley init`
-there builds without your pins. See
-[Stealth Mode: What changes](STEALTH.md#what-changes).
-
-</details>
-
 **What is left out.** Booley skips these lines and warns about each one:
 
 - Lines that need files outside the requirements: editable installs (`-e`),
