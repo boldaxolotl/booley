@@ -5178,7 +5178,7 @@ def test_doctor_ignores_files_older_versions_left(
         leftover = tmp_path / ".booley-projected-b.core"
         leftover.write_bytes(b"CAPI=2:\nname: ::b:0\n")
     if case == "non-utf8":
-        (booley_dir / "cores" / "a.core").write_bytes(b"CAPI=2:\nname: ::a:\xff\n")
+        (tmp_path / "a.core").write_bytes(b"CAPI=2:\nname: ::a:\xff\n")
     before = leftover.read_bytes()
 
     result = run_doctor(tmp_path)

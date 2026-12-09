@@ -5,10 +5,13 @@
 
 from __future__ import annotations
 
+import itertools
 import subprocess
 import textwrap
 from collections.abc import Callable, Mapping
 from pathlib import Path
+
+import pytest
 
 from booley.fusesoc.fusesoc_registry import read_core
 from booley.targets.domain import FuseSocError
@@ -110,38 +113,6 @@ def write_core(directory: Path, text: str = CORE_TEXT, *, create_sources: bool =
     return core
 
 
-def shadowed_stealth_project(
-    project: Path, shape: str, *, beside: bool = True, rooted: bool = True, name: str = "x.sv"
-) -> Path:
-    """A Stealth Project whose core names ``rtl/<name>`` in the way *shape* says.
-
-    The file sits beside the core, at the Project Root, or both. Returns the
-    core directory, ``.booley/cores``.
-    """
-    cores = project / ".booley" / "cores"
-    cores.mkdir(parents=True)
-    (project / ".booley" / "booley.toml").write_text(
-        "[stealth]\nenabled = true\n", encoding="utf-8"
-    )
-    fileset = f"files_append: ['tool_verilator ? (rtl/{name})']"
-    if shape != "conditional-append":
-        fileset = f"files: ['rtl/{name}']"
-    core_name = {"dependency-core": "dep", "virtual-provider": "impl"}.get(shape, "top")
-    stealth = f"CAPI=2:\nname: ::{core_name}:0\n"
-    if shape == "virtual-provider":
-        stealth += "virtual: ['::dep:0']\n"
-    stealth += f"filesets:\n  rtl: {{{fileset}}}\ntargets:\n  sim: {{filesets: [rtl]}}\n"
-    (cores / "stealth.core").write_text(stealth, encoding="utf-8")
-    if shape in {"dependency-core", "virtual-provider"}:
-        top = "CAPI=2:\nname: ::top:0\ntargets:\n  sim: {depend: ['::dep:0']}\n"
-        (project / "top.core").write_text(top, encoding="utf-8")
-    for there, make in ((cores, beside), (project, rooted)):
-        if make:
-            (there / "rtl").mkdir(exist_ok=True)
-            (there / "rtl" / name).write_text(f"// {there.name}\n", encoding="utf-8")
-    return cores
-
-
 def symlinked_booley_dir(project: Path, external: Path) -> Path:
     """Make ``<project>/.booley`` a directory symlink to *external* (#2157).
 
@@ -193,3 +164,16 @@ def fusesoc_setup_runner(
 def is_fusesoc_command(command: list[str]) -> bool:
     """Whether *command* is ``fusesoc`` or Booley's launcher (ADR 0099); it must not import FuseSoC."""
     return any(Path(arg).stem in {"fusesoc", "launcher"} for arg in command[:3])
+
+
+def edit_while_read(monkeypatch: pytest.MonkeyPatch, core: Path) -> None:
+    """Change *core* between reads, so no Target catalog can be built from it."""
+    read_bytes = Path.read_bytes
+    revisions = itertools.count()
+
+    def edited(path: Path) -> bytes:
+        if path.name == core.name:
+            return read_bytes(path) + f"# revision {next(revisions)}\n".encode()
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", edited)

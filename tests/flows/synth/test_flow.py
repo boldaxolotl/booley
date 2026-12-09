@@ -42,7 +42,6 @@ from booley.flows.synth.recipe import (
 from booley.flows.synth.request import SynthRequest
 from booley.flows.synth.timing import StaTimingConfig
 from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.stealth_cores import stealth_cores_enabled
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult
 from booley.targets.catalog import TargetCatalog
@@ -317,9 +316,8 @@ def _fusesoc_cmd() -> list[str]:
 
 
 def _real_resolve_handle(handle, **kwargs):
-    """Run the genuine Target-handle resolver; a Stealth Project runs through the launcher."""
-    if not stealth_cores_enabled(handle.project_root):
-        kwargs["fusesoc_cmd"] = _fusesoc_cmd()
+    """Run the genuine Target-handle resolver on the installed FuseSoC."""
+    kwargs["fusesoc_cmd"] = _fusesoc_cmd()
     return _REAL_RESOLVE_HANDLE(handle, **kwargs)
 
 
@@ -671,40 +669,17 @@ def test_physical_dry_run_discloses_runtime_clock_validation(
     assert "clock creation is validated by OpenROAD at runtime" in recipe["clock_validation"]
 
 
-def test_dry_run_records_evidence_for_projected_stealth_core(
-    synth_cli: SynthCli, tmp_path: Path
-) -> None:
-    work_dir = tmp_path / "proj"
-    _write_syn_demo_project(work_dir)
-    booley_dir = work_dir / ".booley"
-    cores = booley_dir / "cores"
-    cores.mkdir(parents=True)
-    (work_dir / "syn_demo.core").replace(cores / "syn_demo.core")
-    (booley_dir / "booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
-    (booley_dir / "FUSESOC_IGNORE").write_text("", encoding="utf-8")
-    synth_cli.project = work_dir
-    synth_cli.resolution.resolve = _REAL_RESOLVE_HANDLE
-
-    dry = synth_cli.plan(target="syn")
-    synth_cli.run(target="syn")
-
-    assert dry["work_units"][0]["selector"] == "syn"
-    assert dry["semantic_plan_fingerprint"] == synth_cli.run_plan.semantic_plan_fingerprint
-    assert synth_cli.report("syn")["run_evidence"]["source_sha256"]
-
-
 @pytest.mark.skipif(
     shutil.which("git") is None or os.name == "nt",
     reason="`booley worktree prepare` runs only in the Sandbox on POSIX with git",
 )
-@pytest.mark.parametrize("isolation", ["isolated", "projected"])
 def test_synth_plan_identity_matches_in_booley_worktree(
-    isolation: str, synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The same Target and inputs plan identically in the main and a worktree checkout.
 
-    Both Stealth variants name sources by FuseSoC's export name, so the
-    identity does not depend on the checkout.
+    Sources are named by FuseSoC's export name, so the identity does not
+    depend on the checkout.
     """
     import argparse
 
@@ -717,18 +692,14 @@ def test_synth_plan_identity_matches_in_booley_worktree(
     root = tmp_path / "repo"
     _write_syn_demo_project(root)
     booley_dir = root / ".booley"
-    (booley_dir / "cores").mkdir(parents=True)
-    (root / "syn_demo.core").replace(booley_dir / "cores" / "syn_demo.core")
-    isolate = "ignore_native_cores = true\n" if isolation == "isolated" else ""
-    (booley_dir / "booley.toml").write_text(
-        f"[stealth]\nenabled = true\n{isolate}", encoding="utf-8"
-    )
+    booley_dir.mkdir()
+    (booley_dir / "booley.toml").write_text("[flows.synth]\n", encoding="utf-8")
     (booley_dir / "FUSESOC_IGNORE").write_text("", encoding="utf-8")
     for args in (
         ("init",),
         ("config", "user.name", "Test User"),
         ("config", "user.email", "test@example.com"),
-        ("add", "rtl", "tb", "constraints"),
+        ("add", "rtl", "tb", "constraints", "syn_demo.core"),
         ("commit", "-m", "init"),
     ):
         run_bounded_child(["git", *args], cwd=root, check=True)

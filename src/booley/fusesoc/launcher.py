@@ -1,18 +1,13 @@
-"""Run FuseSoC with Stealth core filesets rooted at the Project Root (ADR 0099).
+"""Run FuseSoC with one run's option patch applied (ADR 0099).
 
-FuseSoC resolves a local core's fileset paths against the directory of its ``.core``
-file. A Stealth core lives in the Booley Directory but names files of the Project, so
-this launcher gives every local core under the Stealth core root the Project Root as
-its fileset root and leaves its core root alone. Booley runs it by path as
-``python -P launcher.py --stealth-core-root=R --project-root=P <fusesoc arguments>``;
-see ``launcher_command``. The ``=`` form makes a plain FuseSoC reject the options as
-unrecognized arguments instead of reading their values as a subcommand.
+``--option-patch=JSON`` (``OptionPatch``) edits the resolved build description of this one
+run: tool options to add or remove, and extra files. Booley runs this launcher by path as
+``python -P launcher.py --option-patch=JSON <fusesoc arguments>``; see ``launcher_command``.
+The ``=`` form makes a plain FuseSoC reject the option as an unrecognized argument instead
+of reading its value as a subcommand.
 
 The launcher imports only FuseSoC and the standard library: it runs where ``booley``
 cannot be imported (a Measured Commit's environment, a checkout-run preflight).
-
-A third leading option, ``--option-patch=JSON`` (``OptionPatch``), edits the resolved build
-description of this one run: tool options to add or remove, and extra files. It needs no roots.
 """
 
 from __future__ import annotations
@@ -20,21 +15,18 @@ from __future__ import annotations
 import argparse
 import functools
 import json
-import os
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-import fusesoc.coremanager
 import fusesoc.edalizer
 import fusesoc.fusesoc
-from fusesoc.coremanager import CoreDB
 
 LAUNCHER = Path(__file__).resolve()
 
-_LEADING = ("--stealth-core-root=", "--project-root=", "--option-patch=")
+_LEADING = ("--option-patch=",)
 
 
 @dataclass(frozen=True)
@@ -154,38 +146,14 @@ class OptionPatch:
         return problems
 
 
-def launcher_options(
-    *,
-    stealth_core_root: Path | None = None,
-    project_root: Path | None = None,
-    option_patch: OptionPatch | None = None,
-) -> list[str]:
-    """Return the leading options in the ``--option=value`` form the launcher parses."""
-    options: list[str] = []
-    if stealth_core_root is not None and project_root is not None:
-        options += [f"--stealth-core-root={stealth_core_root}", f"--project-root={project_root}"]
-    if option_patch is not None:
-        options.append(f"--option-patch={option_patch.to_json()}")
-    return options
+def launcher_options(option_patch: OptionPatch) -> list[str]:
+    """Return the leading option in the ``--option=value`` form the launcher parses."""
+    return [f"--option-patch={option_patch.to_json()}"]
 
 
-def launcher_command(
-    *,
-    stealth_core_root: Path | None = None,
-    project_root: Path | None = None,
-    option_patch: OptionPatch | None = None,
-) -> list[str]:
+def launcher_command(option_patch: OptionPatch) -> list[str]:
     """Return the command that runs FuseSoC through this launcher; append FuseSoC's arguments."""
-    return [
-        sys.executable,
-        "-P",
-        str(LAUNCHER),
-        *launcher_options(
-            stealth_core_root=stealth_core_root,
-            project_root=project_root,
-            option_patch=option_patch,
-        ),
-    ]
+    return [sys.executable, "-P", str(LAUNCHER), *launcher_options(option_patch)]
 
 
 class PatchedEdalizer(fusesoc.edalizer.Edalizer):
@@ -200,73 +168,14 @@ class PatchedEdalizer(fusesoc.edalizer.Edalizer):
         self._option_patch.apply(self.edam)
 
 
-# Mirror booley.fusesoc.projected_core_cleanup's constants: this file imports no Booley.
-_PROJECTED_CORE_PREFIX = ".booley-projected-"
-_PROJECTION_MARKER = b"# Booley stealth core projection: "
-
-
-def _is_owned_projection(path: Path) -> bool:
-    """Whether *path* is a copy older Booley versions wrote: that name, then the marker line."""
-    if not path.name.startswith(_PROJECTED_CORE_PREFIX):
-        return False
-    try:
-        with path.open("rb") as stream:
-            stream.readline()
-            return stream.readline().startswith(_PROJECTION_MARKER)
-    except OSError:
-        return False
-
-
-class StealthCoreDB(CoreDB):
-    """A core database that roots local Stealth cores' filesets at the Project Root."""
-
-    def __init__(self, *, stealth_core_root: Path, project_root: Path) -> None:
-        super().__init__()
-        self._stealth_stat = Path(stealth_core_root).stat()
-        self._project_root = os.path.realpath(project_root)
-        self._stealth_names: set[str] = set()
-
-    def add(self, core: Any, library: Any) -> None:
-        if _is_owned_projection(Path(str(core.core_file))):
-            return  # a copy older Booley versions left in the Project Root; never a core
-        stealth = core.provider is None and self._under_stealth_core_root(core.core_file)
-        if stealth:
-            core.files_root = self._project_root
-            self._stealth_names.add(str(core.name))
-        elif str(core.name) in self._stealth_names:
-            return  # a Stealth core is never replaced by a core of the same name elsewhere
-        super().add(core, library)
-
-    def _under_stealth_core_root(self, core_file: str | Path) -> bool:
-        # Directory identity, not spelling: a case-insensitive file system names one
-        # directory several ways, and a symlink names another.
-        # The core file's real path: a symlink under the root that leaves it is outside.
-        for parent in Path(os.path.realpath(core_file)).parents:
-            if os.path.samestat(parent.stat(), self._stealth_stat):
-                return True
-        return False
-
-
 def main(argv: Sequence[str]) -> None:
     """Run FuseSoC's command line, *argv* being the leading options and then FuseSoC's."""
     parser = argparse.ArgumentParser(prog="fusesoc", allow_abbrev=False, add_help=False)
-    parser.add_argument("--stealth-core-root", type=Path)
-    parser.add_argument("--project-root", type=Path)
     parser.add_argument("--option-patch")
     leading = 0
     while leading < len(argv) and argv[leading].startswith(_LEADING):
         leading += 1
     options = parser.parse_args(list(argv[:leading]))
-    roots = (options.stealth_core_root, options.project_root)
-    if (roots[0] is None) != (roots[1] is None):
-        parser.error("--stealth-core-root and --project-root go together")
-    for flag, root in zip(("--stealth-core-root", "--project-root"), roots, strict=True):
-        if root is not None and not root.is_dir():
-            parser.error(f"{flag} is not a directory: {root}")
-    if roots[0] is not None:
-        fusesoc.coremanager.CoreDB = functools.partial(
-            StealthCoreDB, stealth_core_root=roots[0], project_root=roots[1]
-        )
     if options.option_patch is not None:
         try:
             patch = OptionPatch.from_json(options.option_patch)

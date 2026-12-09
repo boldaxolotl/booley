@@ -1,1 +1,1 @@
-"""FuseSoC integration and Stealth core helpers."""
+"""FuseSoC integration."""

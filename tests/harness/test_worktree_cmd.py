@@ -514,33 +514,6 @@ def test_prepare_runs_the_hook_and_rolls_back_its_failure(
     assert worktree.as_posix() in _listed(root)
 
 
-@pytest.mark.parametrize("layout", ["snapshot", "versioned", "ignore-native", "stealth-off"])
-def test_prepared_worktree_resolves_an_added_core(layout: str, request) -> None:
-    from booley.fusesoc.fusesoc_registry import setup_command_for_handle
-    from booley.targets.catalog import TargetCatalog
-    from tests.git_support import git
-
-    versioned = layout in ("versioned", "ignore-native")
-    root = request.getfixturevalue("versioned_project" if versioned else "project")
-    config = root / ".booley/booley.toml"
-    if layout == "snapshot":
-        _write(config, "[stealth]\nenabled=true\n")
-    if layout == "ignore-native":
-        text = config.read_text(encoding="utf-8")
-        _write(config, text.replace("enabled=true", "enabled=true\nignore_native_cores=true"))
-        git(root / ".booley", "commit", "-qam", "ignore native")
-    worktree = _git_worktree(root, "t3-cores")
-
-    assert _prepare(worktree) == 0
-
-    _write(
-        worktree / ".booley/cores/added.core",
-        "CAPI=2:\nname: ::added:0\ntargets:\n  added: {toplevel: added, default_tool: verilator}\n",
-    )
-    handle = TargetCatalog.build(worktree).select("added")
-    setup_command_for_handle(handle, build_root=worktree / "build")
-
-
 def test_prepared_worktree_runs_every_flow_dry_run(
     versioned_project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

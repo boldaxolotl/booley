@@ -1,8 +1,7 @@
 """Standalone listing and sweeping of projected-core leftovers from older Booley versions.
 
 Those leftovers are owned root copies, the isolated core registry, source mirrors,
-and interrupted-publication state. This module has no dependency on Stealth core
-resolution.
+and interrupted-publication state.
 """
 
 from __future__ import annotations

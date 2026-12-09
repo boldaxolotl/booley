@@ -205,14 +205,6 @@ def test_vendored_core_schema_violation_is_a_note(tmp_path):
     )
 
 
-def test_state_zone_core_schema_violation_fails_unconfigured(tmp_path):
-    """State-zone cores (ADR 0036) are always Booley-authored, so a violation is ours."""
-    state_cores = tmp_path / ".booley" / "cores"
-    state_cores.mkdir(parents=True)
-    _write_core(state_cores, _BAD_DEPEND_CORE)
-    assert any("depend must be array" in m for m in _rows(_tree_report(tmp_path), Severity.FAIL))
-
-
 def test_clean_core_passes_both_rows(tmp_path):
     _write_core(tmp_path, _GOOD_CORE)
     report = _tree_report(tmp_path)
@@ -484,18 +476,6 @@ def test_owned_core_files_are_the_selected_ones(tmp_path):
 
     assert core_tree_inspection.owned_core_files(tmp_path, seeds) == {selected}
     assert core_tree_inspection.owned_core_files(tmp_path, ("no_such_target",)) == set()
-
-
-def test_selected_core_behind_a_linked_folder_stays_owned(tmp_path):
-    real = tmp_path / ".booley" / "real-cores"
-    real.mkdir(parents=True)
-    symlink_or_skip(tmp_path / ".booley" / "cores", "real-cores", target_is_directory=True)
-    _write_core(real, _BAD_DEPEND_CORE)
-    core = tmp_path / ".booley" / "cores" / "design.core"
-    rejected = core_tree_inspection.fusesoc_rejected_cores(tmp_path)
-
-    assert core_tree_inspection.owned_core_files(tmp_path, ("sim",)) == {core}
-    assert core_tree_inspection.rejected_target_core(tmp_path, "sim", rejected) == core
 
 
 def test_rejected_target_core_names_the_core_fusesoc_ignores(tmp_path):

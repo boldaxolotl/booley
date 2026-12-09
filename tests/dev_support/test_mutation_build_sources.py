@@ -157,12 +157,12 @@ def test_identical_basename_dependency_uses_declaring_core_identity(tmp_path, de
 
 
 # ---------------------------------------------------------------------------
-# #2851: ignore_native_cores Projects mutate the build export, never the checkout
+# #2851: a variant build mutates the build export, never the checkout
 # ---------------------------------------------------------------------------
 
 _DUT = "module dut; initial begin $display(`MESSAGE); $finish; end endmodule\n"
 _HEADER = '`define MESSAGE "BASELINE"\n'
-_STEALTH_CORE = {
+_PROJECT_CORE = {
     "name": "acme:lib:dut:1",
     "filesets": {
         "rtl": {
@@ -177,22 +177,11 @@ _STEALTH_CORE = {
 }
 
 
-def _write_ignore_native_project(root: Path, *, ignore_native: bool = True) -> None:
-    """Write sources and one stealth-authored core, and, to be ignored, a broken native core."""
+def _write_project(root: Path) -> None:
     (root / "rtl" / "inc").mkdir(parents=True, exist_ok=True)
     (root / "rtl" / "dut.sv").write_text(_DUT, encoding="utf-8")
     (root / "rtl" / "inc" / "message.svh").write_text(_HEADER, encoding="utf-8")
-    if ignore_native:
-        (root / "native.core").write_text("CAPI=2:\nname: [broken\n", encoding="utf-8")
-    booley = root / ".booley"
-    (booley / "cores").mkdir(parents=True, exist_ok=True)
-    toml = "[stealth]\nenabled = true\n" + (
-        "ignore_native_cores = true\n" if ignore_native else ""
-    )
-    (booley / "booley.toml").write_text(toml, encoding="utf-8")
-    (booley / "cores" / "dut.core").write_text(
-        "CAPI=2:\n" + yaml.safe_dump(_STEALTH_CORE), encoding="utf-8"
-    )
+    (root / "dut.core").write_text("CAPI=2:\n" + yaml.safe_dump(_PROJECT_CORE), encoding="utf-8")
 
 
 def _tree_snapshot(root: Path, excluded: Path) -> dict[Path, bytes]:
@@ -207,19 +196,17 @@ def _tree_snapshot(root: Path, excluded: Path) -> dict[Path, bytes]:
     }
 
 
-def _ignore_native_layout(
-    tmp_path: Path, monkeypatch, layout: str, *, ignore_native: bool = True
-) -> tuple[Path, Path]:
+def _checkout_layout(tmp_path: Path, monkeypatch, layout: str) -> tuple[Path, Path]:
     """Return ``(project root, build path)`` for one Project layout."""
     isolate_git(tmp_path, monkeypatch)
     if layout == "main":
         root = tmp_path / "main"
         init_repo(root)
-        _write_ignore_native_project(root, ignore_native=ignore_native)
+        _write_project(root)
         return root, root / ".booley" / ".runtime" / "mutant_1"
     main = tmp_path / "main"
     init_repo(main)
-    _write_ignore_native_project(main, ignore_native=ignore_native)
+    _write_project(main)
     (main / ".gitignore").write_text(".booley/\n", encoding="utf-8")
     commit_all(main)
     worktree = snapshot(main, name="wt")
@@ -242,8 +229,8 @@ def _prepare_variant(target, root, build_path, mutation=None):
 
 
 @pytest.mark.parametrize("layout", ["main", "linked-worktree"])
-def test_ignore_native_cores_mutation_writes_only_private_export(tmp_path, monkeypatch, layout):
-    root, build_path = _ignore_native_layout(tmp_path, monkeypatch, layout)
+def test_mutation_writes_only_private_export(tmp_path, monkeypatch, layout):
+    root, build_path = _checkout_layout(tmp_path, monkeypatch, layout)
     resolve = _prepare_variant
     resolve("sim", root, tmp_path / "pristine-build")
     spec = MutationSpec(1, "literal", "rtl/inc/message.svh", 1, "BASELINE", "MUTANT")
@@ -261,15 +248,12 @@ def test_ignore_native_cores_mutation_writes_only_private_export(tmp_path, monke
         assert "MUTANT" in _run(["make", "run"], Path(prepared.resolved.build_root))
 
 
-@pytest.mark.parametrize("ignore_native", [True, False], ids=["isolated", "stealth"])
-def test_out_of_checkout_link_mutates_only_the_export(tmp_path, monkeypatch, ignore_native):
-    root, build_path = _ignore_native_layout(
-        tmp_path, monkeypatch, "main", ignore_native=ignore_native
-    )
+def test_out_of_checkout_link_mutates_only_the_export(tmp_path, monkeypatch):
+    root, build_path = _checkout_layout(tmp_path, monkeypatch, "main")
     outside = tmp_path / "outside.sv"
     outside.write_text(_DUT, encoding="utf-8")
     symlink_or_skip(root / "rtl" / "ext.sv", outside)
-    core = root / ".booley" / "cores" / "dut.core"
+    core = root / "dut.core"
     data = yaml.safe_load(core.read_text(encoding="utf-8"))
     data.pop("CAPI=2")  # FuseSoC reads this core itself and rejects the header as a key
     data["filesets"]["rtl"]["files"].append("rtl/ext.sv")

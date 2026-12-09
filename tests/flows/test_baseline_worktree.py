@@ -687,15 +687,7 @@ def _project_topology_checkout(tmp_path: Path, monkeypatch, topology: str) -> tu
     (outer / ".git/info/exclude").write_text("/.booley\n", encoding="utf-8")
     (outer / "rtl").mkdir()
     (outer / "rtl/top.v").write_text("module top; // historical\nendmodule\n", encoding="utf-8")
-    _commit_all(outer, "historical RTL")
-    revision = run_bounded_child(
-        ["git", "rev-parse", "HEAD"], cwd=outer, check=True
-    ).stdout.strip()
-    (outer / "rtl/top.v").write_text("module top; // current\nendmodule\n", encoding="utf-8")
-    _commit_all(outer, "current RTL")
-    _stealth_core_linking_to_rtl(outer)
-    project = outer / ".booley"
-    (project / "cores/ip/top.core").write_text(
+    (outer / "top.core").write_text(
         "CAPI=2:\nname: acme:lib:top:1\nfilesets:\n"
         "  rtl:\n    files: [rtl/top.v]\n    file_type: verilogSource\n"
         "targets:\n"
@@ -704,6 +696,14 @@ def _project_topology_checkout(tmp_path: Path, monkeypatch, topology: str) -> tu
         "  fpga_core:\n    default_tool: vivado\n    filesets: [rtl]\n    toplevel: top\n",
         encoding="utf-8",
     )
+    _commit_all(outer, "historical RTL")
+    revision = run_bounded_child(
+        ["git", "rev-parse", "HEAD"], cwd=outer, check=True
+    ).stdout.strip()
+    (outer / "rtl/top.v").write_text("module top; // current\nendmodule\n", encoding="utf-8")
+    _commit_all(outer, "current RTL")
+    project = outer / ".booley"
+    project.mkdir()
     (project / "booley.toml").write_text(
         "[flows.sim]\nrun_cwd = '.'\n[flows.synth]\nenabled = true\n"
         "[flows.fpga]\nenabled = true\n[jobs.seats]\nvivado = 1\n",
@@ -712,7 +712,7 @@ def _project_topology_checkout(tmp_path: Path, monkeypatch, topology: str) -> tu
     _git(project, "init", "-q", "-b", "project-owner")
     _git(project, "config", "user.name", "Test")
     _git(project, "config", "user.email", "test@example.invalid")
-    _commit_all(project, "Project Targets")
+    _commit_all(project, "Project configuration")
     if topology == "linked":
         _link_project_checkout(tmp_path, project)
     monkeypatch.setenv("BOOLEY_DIR", str(project))
@@ -725,8 +725,6 @@ def _assert_topology_baseline(root: Path, candidate: Path, selector: str) -> Non
     assert root != candidate
     assert "historical" in (root / "rtl/top.v").read_text(encoding="utf-8")
     assert "current" in (candidate / "rtl/top.v").read_text(encoding="utf-8")
-    assert (root / ".booley/cores/ip/top.core").is_file()
-    assert "historical" in (root / ".booley/cores/ip/rtl/top.v").read_text(encoding="utf-8")
     config = tomllib.loads((root / ".booley" / "booley.toml").read_text(encoding="utf-8"))
     assert config["flows"]["sim"]["run_cwd"] == "."
     assert TargetCatalog.build(root).select(selector).identity == f"acme:lib:top:1#{selector}"
@@ -737,7 +735,7 @@ def test_standalone_project_baseline_failure_cleans_worktree(tmp_path, monkeypat
     root, revision = _project_topology_checkout(tmp_path, monkeypatch, "standalone")
     if failure == "planning":
         (root / "missing.v").write_text("generated\n", encoding="utf-8")
-        (root / ".booley/cores/ip/missing").symlink_to("../../../missing.v")
+        (root / ".booley/missing").symlink_to("../missing.v")
         _commit_all(root / ".booley", "link missing target")
         with (
             pytest.raises(BaselineWorktreeError, match="no source for Booley Directory link"),
