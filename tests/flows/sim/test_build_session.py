@@ -16,7 +16,7 @@ import pytest
 
 from booley.core.file_lock import LockContentionError, acquire_file_lock
 from booley.flows.run_log import RUN_LOG_NAME
-from booley.flows.sim import build_session
+from booley.flows.sim import build_session, selftest_overlay
 from booley.flows.sim.build_session import (
     SimulationBuildSession,
     SimulationBuildSlotError,
@@ -27,7 +27,6 @@ from booley.flows.sim.build_session import (
     snapshot_build_inputs,
     snapshot_generation_files,
 )
-from booley.fusesoc import selftest_overlay
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.flows.sim.test_build_reuse import _handle

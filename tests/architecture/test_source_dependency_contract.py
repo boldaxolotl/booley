@@ -1534,7 +1534,6 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "diagnostic_helpers.py",
         "docker/agent_policy_probe.py",
         "docker/test_sandbox_dockerfile.py",
-        "docker/test_sandbox_headless_chrome_e2e.py",
         "docker/test_vivado_mount_e2e.py",
         "docker/test_vivado_paid_license_e2e.py",
         "docker_cli_guard.py",

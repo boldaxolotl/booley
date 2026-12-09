@@ -27,6 +27,7 @@ from booley.config.tests_toml_rules import (
     validate_env_table,
 )
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
+from booley.core.doctor_selftest import bad_selftest_requested
 from booley.flows import edam as edam_layer
 from booley.flows import source_paths
 from booley.flows.base import SubprocessResult
@@ -37,7 +38,7 @@ from booley.flows.job_resources import (
     resolved_source_bytes,
 )
 from booley.flows.run_log import RunLogIdentity, write_run_log
-from booley.flows.sim import trace_patch
+from booley.flows.sim import selftest_overlay, trace_patch
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.adapter_transport import (
     AdapterResult,
@@ -111,7 +112,7 @@ from booley.flows.target_test_plan import TargetTestPlan, TestRunLaunch, batch_t
 from booley.flows.target_test_plan_loading import load_target_test_plan, plusarg_parameter_names
 from booley.flows.terminal_progress import announce_unit, observe_source_names
 from booley.flows.test_runs import TestRun
-from booley.fusesoc import fusesoc_registry, selftest_overlay
+from booley.fusesoc import fusesoc_registry
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 
@@ -464,7 +465,7 @@ class PreparedOrdinaryGroup:
     @contextmanager
     def runtime_view(self, run_cwd: Path, attempt_token: str) -> Iterator[Path]:
         """Expose the attempt-scoped Doctor view when fail-path testing is active."""
-        if not selftest_overlay.bad_selftest_requested(os.environ):
+        if not bad_selftest_requested(os.environ):
             yield run_cwd
             return
         booley_dir = BooleyPaths.for_checkout(self._handle.project_root).checkout_dir
@@ -1512,7 +1513,7 @@ def _adapter_attempt_error(attempt: AdapterAttemptOutcome, build: BuildOutcome) 
 
 def _build_variant(trace: bool) -> str:
     variants = ["trace"] if trace else []
-    if selftest_overlay.bad_selftest_requested(os.environ):
+    if bad_selftest_requested(os.environ):
         variants.append("doctor-selftest-bad")
     return "-".join(variants)
 
@@ -1739,7 +1740,7 @@ def private_run_directory(
     ``{attempt}`` take *attempt_token*, which keeps each launch's directory its own.
     """
     root = handle.project_root
-    if selftest_overlay.bad_selftest_requested(os.environ):
+    if bad_selftest_requested(os.environ):
         yield root / work.run_cwd
         return
     own = own_run_cwd(root)
@@ -1801,7 +1802,7 @@ def _simulation_run_cwd(
     attempt_token: str | None = None,
     configured_run_cwd: Path | None = None,
 ) -> str:
-    if selftest_overlay.bad_selftest_requested(os.environ):
+    if bad_selftest_requested(os.environ):
         if attempt_token is None:
             return "<attempt>"
         return (

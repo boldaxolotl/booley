@@ -23,12 +23,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from booley.core import doctor_selftest
 from booley.core.build_paths import work_root_for
 from booley.core.file_lock import LockContentionError, acquire_file_lock, release_file_lock
 from booley.flows import run_log
 from booley.flows.base import SubprocessResult
 from booley.flows.memory_admission import JOB_THREADS_ENV
 from booley.flows.observed_process import communicate_observed
+from booley.flows.sim import selftest_overlay
 from booley.flows.sim.adapter_transport import (
     AdapterResult,
     AdapterTestResult,
@@ -64,7 +66,7 @@ from booley.flows.sim.live_progress import LiveProgressSink, install_progress
 from booley.flows.sim.trace_recipe import TraceMode
 from booley.flows.sim.trace_session import TraceSession
 from booley.flows.terminal_progress import TerminalProgress, current_progress
-from booley.fusesoc import fusesoc_registry, selftest_overlay
+from booley.fusesoc import fusesoc_registry
 from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
 from booley.runtime import cpu_budget, resource_history
 from booley.runtime import paths as runtime_paths
@@ -1427,7 +1429,7 @@ def test_projected_core_bad_overlay_reaches_design_failure(
         encoding="utf-8",
     )
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+    monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
     monkeypatch.setenv("BOOLEY_DIR", str(state))
 
     handle = TargetCatalog.build(project).select("sim", for_flow="sim")
@@ -2019,8 +2021,8 @@ def _assert_live_and_preview_build_variant(tmp_path: Path, *, trace: bool, expec
     [
         (False, None, ""),
         (True, None, "trace"),
-        (False, selftest_overlay.BAD_KIND, "doctor-selftest-bad"),
-        (True, selftest_overlay.BAD_KIND, "trace-doctor-selftest-bad"),
+        (False, doctor_selftest.BAD_KIND, "doctor-selftest-bad"),
+        (True, doctor_selftest.BAD_KIND, "trace-doctor-selftest-bad"),
     ],
 )
 def test_live_and_preview_use_the_same_build_variant(
@@ -2031,9 +2033,9 @@ def test_live_and_preview_use_the_same_build_variant(
     expected: str,
 ) -> None:
     if doctor_kind is None:
-        monkeypatch.delenv(selftest_overlay.INTERNAL_KIND_ENV, raising=False)
+        monkeypatch.delenv(doctor_selftest.INTERNAL_KIND_ENV, raising=False)
     else:
-        monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, doctor_kind)
+        monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_kind)
     _assert_live_and_preview_build_variant(tmp_path, trace=trace, expected=expected)
 
 
@@ -2069,7 +2071,7 @@ def _preview(handle: TargetHandle, selection: Any, inspection: Any = None) -> An
 def test_doctor_bad_preview_uses_placeholder_without_filesystem_side_effects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+    monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
     preview = _preview(_handle(tmp_path), NamedTests(("smoke",)))
 
     assert launched_work(preview.commands[0]).run_cwd == "<attempt>"

@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 import yaml
 
+from booley.core import doctor_selftest
 from booley.flows import artifacts as flow_artifacts
 from booley.flows.base import SubprocessResult
 from booley.flows.lint.flow import (
@@ -21,7 +22,7 @@ from booley.flows.lint.flow import (
     parse_verible_warnings,
     parse_warnings,
 )
-from booley.fusesoc import fusesoc_registry, selftest_overlay
+from booley.fusesoc import fusesoc_registry
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import MissingTargetToplevelError, TargetHandle
@@ -364,7 +365,7 @@ def test_public_lint_rejects_doctor_only_target_before_resolution(
 ) -> None:
     """An ordinary Flow invocation cannot cross Doctor's private seam."""
     _author_lint_core(tmp_path, "doctor.core", "acme:ip:doctor:1.0", doctor_selftest=True)
-    monkeypatch.delenv(selftest_overlay.INTERNAL_KIND_ENV, raising=False)
+    monkeypatch.delenv(doctor_selftest.INTERNAL_KIND_ENV, raising=False)
     monkeypatch.setattr(
         TargetCatalog, "build", classmethod(lambda _cls, root: _REAL_CATALOG_BUILD(root))
     )
@@ -393,11 +394,11 @@ def test_selected_doctor_target_keeps_its_core_and_parser(
     _author_lint_core(tmp_path, "doctor.core", "acme:ip:doctor:1.0", doctor_selftest=True)
 
     def build_for_doctor(_cls: object, project_root: Path) -> TargetCatalog:
-        monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+        monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
         try:
             return _REAL_CATALOG_BUILD(project_root)
         finally:
-            monkeypatch.delenv(selftest_overlay.INTERNAL_KIND_ENV)
+            monkeypatch.delenv(doctor_selftest.INTERNAL_KIND_ENV)
 
     monkeypatch.setattr(TargetCatalog, "build", classmethod(build_for_doctor))
     monkeypatch.setattr(
