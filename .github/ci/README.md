@@ -36,9 +36,9 @@ repeats only the changed modules that are registered, and is absent when none
 is.
 
 The weekly `full-python-matrix.yml` runs the complete suite on Ubuntu and
-Windows for Python 3.11, 3.13, and 3.14, so a Windows failure in an
+Windows for Python 3.11, 3.13, 3.14, and 3.15, so a Windows failure in an
 unregistered module still shows within a week. It is the only complete-suite run
-on Windows and on Python 3.13.
+on Windows and on Python 3.13 and 3.15.
 
 Every Linux and weekly complete-suite run uses `-m "not native_bwave"`; the
 `bwave-integration` job runs the `native_bwave` tests, which need the compiled
