@@ -3086,7 +3086,11 @@ def test_container_swap_limit_unsupported_host_reports_unlimited(
 
 
 def test_docker_run_carries_literal_identity_and_cleanup_hooks(tmp_path):
-    spec = build_spec(sandbox_spec.APP_NONE, workspace_source=docker_mount_path(tmp_path))
+    spec = build_spec(
+        sandbox_spec.APP_NONE,
+        workspace_source=docker_mount_path(tmp_path),
+        booley_dir_source=docker_mount_path(tmp_path / ".booley"),
+    )
     argv = session_argv.docker_run_argv_from_spec(spec, "test")
     identity = {k: v for k, v in spec.env.items() if k.startswith("GIT_CONFIG_")}
     assert identity
