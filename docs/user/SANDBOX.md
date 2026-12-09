@@ -379,18 +379,17 @@ The Sandbox allows only the Agent CLIs listed in
 never reads or copies host logins; sign each listed CLI in inside Booley UI
 (**Sign in to Claude** / **Sign in to Codex**), and the login and session
 history stay across restarts and rebuilds. Under `api_key`, keys come from your
-shell environment or, for Codex, from `booley auth --cli codex`. Booley records
-which key variables your shell exported when you last applied the Sandbox
-settings; starting the Sandbox from a shell that exports a different set is
-refused until you [apply the change](#after-changing-sandbox-settings).
+shell environment or, for Codex, from `booley auth --cli codex`. After you
+export a different set of key variables or run `booley auth --cli codex`,
+[apply the change](#after-changing-sandbox-settings) before the Sandbox starts
+again.
 
 Booley's tools and skills work in every listed CLI, so a plain `claude` or
 `codex` in a container terminal has them. Specialists use the `default` CLI
 unless their model needs another listed one.
 
 After changing `clis`, `auth`, or `default`,
-[apply the change](#after-changing-sandbox-settings). Until you do, a changed
-CLI set or `auth` stops the Sandbox from starting. Changing `clis` or `auth`
+[apply the change](#after-changing-sandbox-settings). Changing `clis` or `auth`
 changes which Agent CLIs Booley UI offers and which API keys the Sandbox
 receives, and the agent inside can edit `booley.toml`, so review `[agent]`
 edits before you apply them.
@@ -522,8 +521,10 @@ only `booley bootstrap`.
 
 Run `booley session refresh` on the host.
 
-Until you do, Doctor reports that the Sandbox differs from the settings, and
-the Sandbox does not start (`booley session up`, `booley session enter`).
+Until you do, Doctor reports that the Sandbox differs from the settings. A
+running Sandbox keeps working, but `booley session up` and
+`booley session enter` do not start a stopped one; after an image change they
+start it from the old image.
 
 ### After upgrading Booley
 

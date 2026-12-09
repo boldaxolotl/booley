@@ -4216,7 +4216,8 @@ def _real_issued_project(
     docker = install_fake_docker(tmp_path / "docker-bin", monkeypatch, {}, images=images)
     docker.networks[sandbox_spec.EGRESS_NETWORK] = {}
     monkeypatch.setenv("PATH", str(docker.path.parent))
-    # Restores the real configuration comparison and Docker container selection.
+    # These tests issue a real spec, so the comparison the autouse fixture stubs can run;
+    # Docker container selection is real too.
     real = _REAL_REQUIRE_CURRENT_SPEC
     monkeypatch.setattr(runtime_spec, "require_current_spec", real, raising=False)
     monkeypatch.setattr(

@@ -696,12 +696,13 @@ def spec_differences(expected: SandboxSpec, actual: SandboxSpec) -> list[str]:
     ]
 
 
-def bounded_spec_differences(
-    expected: SandboxSpec, actual: SandboxSpec, limit: int = 20
-) -> list[str]:
-    """`spec_differences` cut to *limit* lines, the rest summarized as a count."""
+_MAX_DIFF_LINES = 20
+
+
+def bounded_spec_differences(expected: SandboxSpec, actual: SandboxSpec) -> list[str]:
+    """`spec_differences` cut to `_MAX_DIFF_LINES` lines, the rest summarized as a count."""
     lines = spec_differences(expected, actual)
-    shown = lines[:limit]
+    shown = lines[:_MAX_DIFF_LINES]
     if len(lines) > len(shown):
         shown.append(f"... {len(lines) - len(shown)} more")
     return shown

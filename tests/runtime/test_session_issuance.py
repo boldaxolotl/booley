@@ -3281,6 +3281,7 @@ _GENERATOR_BUGS: dict[str, tuple[Any, Callable[..., sandbox_spec.SandboxSpec], s
         lambda s, f: _add_bind(s, CONTAINER_TARGET.replace("/vivado", "/./vivado"), f),
         "Vivado without host authorization",
     ),
+    "unclassified-target": (_no_setup, lambda s, f: _add_bind(s, "/opt/extra", f), _SOURCE),
     "nested-overlap": (
         _no_setup,
         lambda s, f: _add_bind(s, f"{CONTAINER_TARGET}/nested", f),
