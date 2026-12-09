@@ -22,6 +22,7 @@ from booley.config.sandbox import project_image_name
 from booley.core.booley_dir import BooleyPaths
 from booley.core.project_identity import project_label_id
 from booley.core.sandbox_layout import devcontainer_path
+from booley.core.user_paths import config_dir
 from booley.eda.provisioning.licensing import flexnet_docker
 from booley.flows.implementation_comparison import target_pair_plans_for_handles
 from booley.flows.sim.flow import SimulateFlow
@@ -300,8 +301,9 @@ def test_sandbox_writes_no_spec_file_and_excludes_claude(project: Path, monkeypa
     assert not (project / ".mcp.json").exists()
 
 
-def test_spec_mounts_the_setup_pdk_cache_read_only(project: Path, tmp_path: Path) -> None:
-    pdk = tmp_path / "host-cache" / "pdk"
+def test_spec_mounts_the_setup_pdk_cache_read_only(project: Path) -> None:
+    session_issuance.stamp_store().private.ensure_directory()  # the private config chain comes first
+    pdk = config_dir() / "pdk" / "nangate45-test"  # where the real cache lives
     pdk.mkdir(parents=True)
 
     _sandbox(project, nangate_pdk_root=pdk)
