@@ -392,7 +392,7 @@ def test_immutable_image_pin_is_not_stale_when_resolution_unavailable(tmp_path, 
     assert rec.fails() == []
     assert not any(level == "warn" for level, _ in rec.events)
     assert any(
-        level == "note" and "host `booley doctor` is authoritative" in message
+        level == "note" and "`booley host doctor` is authoritative" in message
         for level, message in rec.events
     )
 

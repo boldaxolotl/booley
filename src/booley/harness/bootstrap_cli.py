@@ -241,7 +241,7 @@ def _report_sandboxes_on_old_mode(mode: str) -> None:
             status_line(
                 LineStatus.WARN,
                 f"cannot list running Sandboxes to check the egress change: {exc}; "
-                "run `booley doctor` once Docker is available",
+                "run `booley host doctor` once Docker is available",
             )
         )
     for item in sandboxes:
