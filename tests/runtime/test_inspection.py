@@ -10,16 +10,17 @@ from unittest.mock import Mock
 
 import pytest
 from tests.booley_checkouts_support import isolate_git, main_project, snapshot
-from tests.devcontainer_spec_support import build_spec
 from tests.diagnostic_helpers import _isolate_runtime_files, _issued_runtime_state, _Rec
 from tests.fake_docker_executable import install_fake_docker
 from tests.harness import test_session_runtime as resolution_fixtures
+from tests.sandbox_spec_support import write_hand_written_devcontainer
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import store_issued_spec
 from tests.sharing_error_support import hold_opens
 from tests.subprocess_budget import run_bounded_child
 
 from booley.config import gateway
+from booley.config.agent import SANDBOX_IMAGE
 from booley.config.eda import EdaConfig
 from booley.core.host_shell import quote_arg
 from booley.eda.provisioning.licensing.flexnet_docker import (
@@ -32,7 +33,6 @@ from booley.runtime import host_docker as idk
 from booley.runtime.images import image_identity, image_inspection, project_image
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_spec import BindMount, SandboxSpec
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import inspection, license_relay, session_admission, session_runtime
 from booley.runtime.session import session_issuance as runtime_spec
 
@@ -64,8 +64,8 @@ def _messages(report, severity: str) -> list[str]:
     return [item.message for item in report.findings if item.severity == severity]
 
 
-def _typed(app: str, *, image: str = dc.SANDBOX_IMAGE, clis: tuple[str, ...] = ()) -> SandboxSpec:
-    clis = clis or (() if app == dc.APP_NONE else (app,))
+def _typed(app: str, *, image: str = SANDBOX_IMAGE, clis: tuple[str, ...] = ()) -> SandboxSpec:
+    clis = clis or (() if app == sandbox_spec.APP_NONE else (app,))
     return SandboxSpec(
         image=image, agent_app=app, cli_policies=dict.fromkeys(clis, "subscription")
     )
@@ -266,7 +266,7 @@ def test_tracked_devcontainer_is_not_a_sandbox_failure(tmp_path) -> None:
 
 
 def test_retained_resources_recognize_this_projects_resources(tmp_path, retained_docker) -> None:
-    mine = f"booley-claude-state-{dc.canonical_project_id(tmp_path)}"
+    mine = f"booley-claude-state-{sandbox_spec.canonical_project_id(tmp_path)}"
     retained_docker([mine])
     report = inspection.inspect_retained_resources(tmp_path, "docker")
     assert {item.severity for item in report.findings} == {"pass"}
@@ -274,7 +274,7 @@ def test_retained_resources_recognize_this_projects_resources(tmp_path, retained
 
 
 def test_retained_resources_flag_other_projects_as_prunable(tmp_path, retained_docker) -> None:
-    mine = f"booley-claude-state-{dc.canonical_project_id(tmp_path)}"
+    mine = f"booley-claude-state-{sandbox_spec.canonical_project_id(tmp_path)}"
     orphans = ["booley-codex-state-someoldproject", "booley-claude-state-anotherproject"]
     retained_docker([mine, *orphans])
     report = inspection.inspect_retained_resources(tmp_path, "docker")
@@ -312,7 +312,7 @@ def _configuration(
     rec = _Rec()
     request = inspection.RuntimeInspectionRequest(
         root,
-        image or dc.SANDBOX_IMAGE,
+        image or SANDBOX_IMAGE,
         docker_exe,
         declared_provider=declared_provider,
         **({"declared_clis": declared_clis} if declared_clis else {}),
@@ -331,7 +331,7 @@ _OLD_ID = "sha256:" + "a" * 64
 def test_image_comparison_uses_shared_dispatch(tmp_path, monkeypatch, docker):
     # No bare `docker` can be found: every recorded call went through the named executable.
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))
-    spec = _typed(dc.APP_CLAUDE, image=_OLD_ID)
+    spec = _typed(sandbox_spec.APP_CLAUDE, image=_OLD_ID)
     rec = _configuration(
         tmp_path, monkeypatch, spec, image="configured", docker_exe=str(docker.path)
     )
@@ -345,15 +345,15 @@ def test_image_comparison_uses_shared_dispatch(tmp_path, monkeypatch, docker):
 @pytest.mark.parametrize(
     ("spec", "kwargs"),
     [
-        pytest.param(_typed(dc.APP_CLAUDE), {}, id="fresh-or-undeclared-provider"),
+        pytest.param(_typed(sandbox_spec.APP_CLAUDE), {}, id="fresh-or-undeclared-provider"),
         pytest.param(
-            _typed(dc.APP_CLAUDE, image=_CUSTOM_IMAGE),
+            _typed(sandbox_spec.APP_CLAUDE, image=_CUSTOM_IMAGE),
             {"image": _CUSTOM_IMAGE},
             id="matching-custom-image",
         ),
         pytest.param(
-            _typed(dc.APP_CODEX),
-            {"declared_provider": dc.APP_CODEX},
+            _typed(sandbox_spec.APP_CODEX),
+            {"declared_provider": sandbox_spec.APP_CODEX},
             id="app-matches-declared-provider",
         ),
     ],
@@ -365,7 +365,9 @@ def test_current_spec_passes(tmp_path, monkeypatch, spec, kwargs):
 def test_image_drift_warns_not_fails(tmp_path, monkeypatch):
     # Spec frozen on the base image while [sandbox].image now names a custom
     # project image (extra toolchain) — the openc910/Xuantie blocker shape.
-    rec = _configuration(tmp_path, monkeypatch, _typed(dc.APP_CLAUDE), image=_CUSTOM_IMAGE)
+    rec = _configuration(
+        tmp_path, monkeypatch, _typed(sandbox_spec.APP_CLAUDE), image=_CUSTOM_IMAGE
+    )
     assert rec.fails() == []
     assert any(
         lvl == "warn" and _CUSTOM_IMAGE in m and "booley session refresh" in m
@@ -385,7 +387,7 @@ def test_immutable_image_pin_is_not_stale_when_resolution_unavailable(tmp_path, 
         lambda *_args, **_kwargs: image_identity.Comparison(image_identity.Status.UNKNOWN),
     )
     managed = project_image.project_image_name(tmp_path)
-    spec = _typed(dc.APP_CLAUDE, image=_OLD_ID)
+    spec = _typed(sandbox_spec.APP_CLAUDE, image=_OLD_ID)
     rec = _configuration(tmp_path, monkeypatch, spec, image=managed)
     assert rec.fails() == []
     assert not any(level == "warn" for level, _ in rec.events)
@@ -403,7 +405,7 @@ def test_same_source_immutable_image_tag_move_passes(tmp_path, monkeypatch):
         lambda *_args, **_kwargs: image_identity.Comparison(image_identity.Status.MATCH),
     )
     managed = project_image.project_image_name(tmp_path)
-    spec = _typed(dc.APP_CLAUDE, image=_OLD_ID)
+    spec = _typed(sandbox_spec.APP_CLAUDE, image=_OLD_ID)
     rec = _configuration(tmp_path, monkeypatch, spec, image=managed)
     assert rec.fails() == []
     assert not any(level == "warn" for level, _message in rec.events)
@@ -419,7 +421,7 @@ def test_changed_image_warns_stale(tmp_path, monkeypatch, comparator, image):
     # the one the image kind selects answers MISMATCH, so a swapped dispatch finds no warn.
     monkeypatch.setattr(image_inspection, comparator, lambda *_a, **_kw: mismatch)
     selected = project_image.project_image_name(tmp_path) if image == "managed" else image
-    spec = _typed(dc.APP_CLAUDE, image=_OLD_ID)
+    spec = _typed(sandbox_spec.APP_CLAUDE, image=_OLD_ID)
     rec = _configuration(tmp_path, monkeypatch, spec, image=selected)
     assert any(level == "warn" and "stale" in message for level, message in rec.events), comparator
 
@@ -431,7 +433,10 @@ def test_agent_app_drift_fails(tmp_path, monkeypatch):
     # entry into ~/.claude.json while the Codex session — the only agent
     # actually running — saw no Booley MCP tools at all.
     rec = _configuration(
-        tmp_path, monkeypatch, _typed(dc.APP_CLAUDE), declared_provider=dc.APP_CODEX
+        tmp_path,
+        monkeypatch,
+        _typed(sandbox_spec.APP_CLAUDE),
+        declared_provider=sandbox_spec.APP_CODEX,
     )
     assert rec.fails() and all("BOOLEY_AGENT_APP" in m and "codex" in m for m in rec.fails())
     assert not any(lvl == "warn" for lvl, _ in rec.events)
@@ -440,8 +445,10 @@ def test_agent_app_drift_fails(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     ("app", "fragments"),
     [
-        pytest.param(dc.APP_CLAUDE, ["['claude']", "['claude', 'codex']"], id="other-cli-set"),
-        pytest.param(dc.APP_NONE, ["BOOLEY_AGENT_APP 'none'"], id="none-spec"),
+        pytest.param(
+            sandbox_spec.APP_CLAUDE, ["['claude']", "['claude', 'codex']"], id="other-cli-set"
+        ),
+        pytest.param(sandbox_spec.APP_NONE, ["BOOLEY_AGENT_APP 'none'"], id="none-spec"),
     ],
 )
 def test_cli_record_failures_name_the_problem(tmp_path, monkeypatch, app, fragments):
@@ -459,16 +466,21 @@ def test_cli_record_failures_name_the_problem(tmp_path, monkeypatch, app, fragme
 def _hand_written_failures(root: Path, monkeypatch, spec: dict) -> list[str]:
     """Configuration failures for *spec* as a Sandbox Booley did not create ships it."""
     place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
-    dc.write_devcontainer(root, spec)
+    write_hand_written_devcontainer(root, spec)
     request = inspection.RuntimeInspectionRequest(
-        root, dc.SANDBOX_IMAGE, None, declared_provider="claude"
+        root, SANDBOX_IMAGE, None, declared_provider="claude"
     )
     return _messages(inspection.inspect_runtime(request).configuration, "fail")
 
 
 def test_hand_written_malformed_cli_record_fails(tmp_path, monkeypatch):
-    spec = build_spec(dc.APP_CLAUDE)
-    spec["remoteEnv"]["BOOLEY_AGENT_CLIS"] = "claude=subscription,bogus=subscription"
+    spec = {
+        "image": SANDBOX_IMAGE,
+        "remoteEnv": {
+            "BOOLEY_AGENT_APP": "claude",
+            "BOOLEY_AGENT_CLIS": "claude=subscription,bogus=subscription",
+        },
+    }
 
     (failure,) = _hand_written_failures(tmp_path, monkeypatch, spec)
 
@@ -478,9 +490,10 @@ def test_hand_written_malformed_cli_record_fails(tmp_path, monkeypatch):
 def test_handwritten_spec_primary_auth_auto_is_not_malformed(tmp_path, monkeypatch):
     # A hand-written spec has no issued record: ``BOOLEY_PRIMARY_AUTH=auto`` is the
     # env-only visitor mode, never a retired record.
-    spec = build_spec(dc.APP_CLAUDE, policy=auth_token.VISITOR_AUTH)
-    spec["remoteEnv"].pop("BOOLEY_AGENT_CLIS", None)
-    assert spec["remoteEnv"]["BOOLEY_PRIMARY_AUTH"] == "auto"
+    spec = {
+        "image": SANDBOX_IMAGE,
+        "remoteEnv": {"BOOLEY_AGENT_APP": "claude", "BOOLEY_PRIMARY_AUTH": "auto"},
+    }
     assert sandbox_spec.spec_cli_policies(spec) == {"claude": auth_token.VISITOR_AUTH}
 
     failures = _hand_written_failures(tmp_path, monkeypatch, spec)
@@ -492,7 +505,7 @@ def test_spec_for_allowed_cli_set_raises_no_cli_set_failure(tmp_path, monkeypatc
     # Either listed CLI may be the registered one: the Sandbox seeds both. (The
     # rebuild uses the [agent] default, so a non-default app is drift, not a FAIL.)
     clis = ("claude", "codex")
-    spec = _typed(dc.APP_CODEX, clis=clis)
+    spec = _typed(sandbox_spec.APP_CODEX, clis=clis)
     rec = _configuration(
         tmp_path, monkeypatch, spec, declared_provider="claude", declared_clis=clis
     )

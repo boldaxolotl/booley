@@ -15,15 +15,16 @@ from typing import Any
 from booley.core import docker_cli
 from booley.core.private_store import PrivateStore, ProjectStore
 from booley.core.project_identity import project_label_id
-from booley.core.sandbox_layout import T3_POLICY_TARGET
+from booley.core.sandbox_layout import T3_POLICY_TARGET, devcontainer_path
 from booley.core.user_paths import config_dir
 from booley.eda.provisioning.policies.vivado import wrapper_path
 from booley.runtime import sandbox_spec
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import session_issuance as runtime_spec
 from booley.runtime.session.private_store import session_store_repair
 
-SHIPPED_T3_POLICY = (Path(dc.__file__).parents[2] / "data/docker/t3code-policy.json").read_bytes()
+SHIPPED_T3_POLICY = (
+    Path(sandbox_spec.__file__).parents[1] / "data/docker/t3code-policy.json"
+).read_bytes()
 
 
 def issue_project(
@@ -41,7 +42,7 @@ def issue_project(
 
 def write_v5_spec_file(project: Path, mounts: list[str]) -> bytes:
     """Write the version-5 spec file of *project*; its reader takes only *mounts*."""
-    path = dc.devcontainer_path(project)
+    path = devcontainer_path(project)
     path.parent.mkdir(exist_ok=True)
     content = (json.dumps({"mounts": mounts}) + "\n").encode("utf-8")
     path.write_bytes(content)

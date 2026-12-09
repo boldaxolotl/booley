@@ -27,7 +27,7 @@ from booley.runtime.session_errors import SessionError
 KEEPALIVE_CMD = ("sleep", "infinity")
 
 # Shell used to run the devcontainer lifecycle hooks. They are `;`-joined shell
-# strings (see devcontainer.build_devcontainer_spec), not argv, so they need one.
+# strings (see sandbox_spec.build_sandbox_spec), not argv, so they need one.
 _HOOK_SHELL = ("bash", "-lc")
 
 

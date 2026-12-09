@@ -18,10 +18,9 @@ from booley.harness import doctor, web_isolation
 from booley.runtime import project_gitignore, runtime_context
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_spec import SandboxSpec
-from booley.runtime.session import devcontainer as dc
-from tests.devcontainer_spec_support import build_spec
 from tests.git_command_fake import REAL_RUN
 from tests.harness.doctor_environment_support import patch_doctor_environment
+from tests.sandbox_spec_support import write_hand_written_devcontainer
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import store_issued_spec
 from tests.subprocess_budget import run_bounded_child
@@ -126,8 +125,10 @@ auth = "subscription"
 
 def seed_sandbox_files(root: Path) -> None:
     """Seed what a healthy interactive setup has: an issued Sandbox spec, the
-    devcontainer spec init still writes, and the git info/exclude entries."""
-    dc.write_devcontainer(root, build_spec(dc.APP_NONE, image=project_image_name(root)))
+    ``devcontainer.json`` a hand-written Sandbox ships, and the git info/exclude entries."""
+    write_hand_written_devcontainer(
+        root, {"image": project_image_name(root), "remoteEnv": {"BOOLEY_AGENT_APP": "none"}}
+    )
     store_issued_spec(root, SandboxSpec(image=project_image_name(root)))
     info_dir = root / ".git" / "info"
     info_dir.mkdir(parents=True, exist_ok=True)

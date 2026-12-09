@@ -28,6 +28,7 @@ from booley.core import doctor_selftest, sandbox_layout
 from booley.core.booley_dir import BooleyPaths
 from booley.core.host_shell import quote_arg
 from booley.core.models import AgentCallParams, AgentResult
+from booley.core.sandbox_layout import devcontainer_path
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc import target_inspection
@@ -52,7 +53,6 @@ from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.runtime.sandbox_spec import SandboxSpec
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import (
     incontainer_setup,
     issuance_invalidation,
@@ -544,7 +544,7 @@ def test_doctor_checks_the_main_checkouts_sandbox_spec_from_a_linked_worktree(
     # Interactive Git reads the checkout's own Booley Directory, not the main checkout's.
     assert [o["cwd"] for _, o in git.calls("job_logs")] == [root / ".booley"]
     drift = findings(result, "interactive.devcontainer-drift")
-    assert [Path(f.subject) for f in drift] == [dc.devcontainer_path(main)]
+    assert [Path(f.subject) for f in drift] == [devcontainer_path(main)]
     assert findings(result, "guidance.links-unhealthy") == []
     assert not any("no issued Sandbox spec" in f.message for f in result.findings)
     notes = [f for f in result.findings if "this is a linked worktree of" in f.message]
@@ -4677,7 +4677,9 @@ def test_seed_mount_policy_no_app_does_not_inspect_invalid_policy(tmp_path, monk
 def test_seed_mount_policy_state_partitions_belong_to_same_project(tmp_path, monkeypatch, policy):
     from booley.runtime.session import inspection
 
-    own = dc.state_volume_name("claude", dc.canonical_project_id(tmp_path), policy)
+    own = sandbox_spec.state_volume_name(
+        "claude", sandbox_spec.canonical_project_id(tmp_path), policy
+    )
     foreign = "booley-claude-state-foreign-project"
     monkeypatch.setattr(inspection.idk, "state_volumes", lambda: [own, foreign])
     report = inspection.inspect_retained_resources(tmp_path, "docker")

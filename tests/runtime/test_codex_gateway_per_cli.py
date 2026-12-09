@@ -20,11 +20,10 @@ from tests.sandbox_venue_fake import place
 
 from booley.config import agent as agent_config
 from booley.core.models import AgentCallParams
-from booley.runtime import auth_token
+from booley.runtime import auth_token, sandbox_spec
 from booley.runtime.agents._claude_backend import ClaudeSDKBackend
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_spec import SandboxSpec
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import session_issuance
 
 # The sealed preview pins an image and a trusted launcher on the Docker fake.
@@ -32,7 +31,7 @@ docker = issuance_fixtures.docker
 installed_host = issuance_fixtures.installed_host
 pytestmark = pytest.mark.usefixtures("installed_host")
 
-_CLAUDE_CREDS_SEED = f"{dc.AGENT_HOME}/.claude-creds-seed.json"
+_CLAUDE_CREDS_SEED = f"{sandbox_spec.AGENT_HOME}/.claude-creds-seed.json"
 _GATEWAY_URL = "https://gw.example/v1"
 _GATEWAY_KEYS = (
     "BOOLEY_GATEWAY_URL",
@@ -107,16 +106,16 @@ def test_issuance_forwards_gateway_refs_and_seeds_no_codex_login(tmp_path, monke
     assert _CLAUDE_CREDS_SEED not in targets
     assert not [t for t in targets if t.endswith(auth_token.TOKEN_SEED_BASENAME["codex"])]
     assert ".codex/auth.json" not in _hooks(spec)
-    project_id = dc.canonical_project_id(project)
+    project_id = sandbox_spec.canonical_project_id(project)
     volumes = [f"source={m.source},target={m.target},type=volume" for m in spec.volume_mounts]
     assert volumes == [
-        dc.state_volume_mount("claude", project_id, "subscription"),
-        dc.state_volume_mount("codex", project_id, "gateway"),
-        dc.t3_state_volume_mount(project_id),
+        sandbox_spec.state_volume_mount("claude", project_id, "subscription"),
+        sandbox_spec.state_volume_mount("codex", project_id, "gateway"),
+        sandbox_spec.t3_state_volume_mount(project_id),
     ]
-    assert dc.state_volume_name("codex", project_id, "gateway") in dc.state_volume_names(
-        project_id
-    )
+    assert sandbox_spec.state_volume_name(
+        "codex", project_id, "gateway"
+    ) in sandbox_spec.state_volume_names(project_id)
     assert "SYNTHETIC" not in json.dumps(spec.to_dict())  # keys only, never a value
 
 

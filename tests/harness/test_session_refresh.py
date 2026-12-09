@@ -33,7 +33,6 @@ from booley.runtime.images.image_lifecycle import (
     Status,
 )
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import (
     issuance_invalidation,
     license_relay,
@@ -502,7 +501,7 @@ def test_start_failure_keeps_reissued_spec_for_session_up(
     assert runtime_spec.stamp_path(project).exists()
     assert sr.validate(project)
     assert sr.status(project) == "absent"
-    host.docker.networks[dc.EGRESS_NETWORK] = {}
+    host.docker.networks[sandbox_spec.EGRESS_NETWORK] = {}
     assert sr.up(project) == sr.session_container_name(project)
     assert sr.session_container_name(project) in host.docker.containers
 
@@ -827,7 +826,7 @@ def test_refresh_prepares_spec_in_host_egress_mode(project_local_booley_dir, iss
     images.prepare_spec(project, _image(stamp.image_id))
 
     spec = images._preview.spec
-    assert spec.networks == (dc.UNPROXIED_NETWORK,)
+    assert spec.networks == (sandbox_spec.UNPROXIED_NETWORK,)
     assert spec.env["BOOLEY_EGRESS"] == "unproxied"
     assert not images.spec_is_current(project)
 
@@ -885,7 +884,7 @@ def _setup_licensed_v5_project(project: Path, docker: FakeDocker):
     )
     issuance_fixtures._enable_vivado(project, "image")
     docker.images[flexnet_docker.RELAY_IMAGE] = issuance_fixtures._RELAY_ID
-    docker.networks[dc.EGRESS_NETWORK] = {}
+    docker.networks[sandbox_spec.EGRESS_NETWORK] = {}
     eda_grant_support.add_grant(project, "vivado", license_profile="site")
     _spec, stamp = issue_project(project)
     v5_digest = hashlib.sha256(write_v5_spec_file(project, [])).hexdigest()
