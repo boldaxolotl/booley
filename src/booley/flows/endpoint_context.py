@@ -11,8 +11,8 @@ from abc import abstractmethod
 
 from booley.flows import endpoint_cli, endpoint_session
 from booley.flows.cli_selection import CliInvocation
-from booley.flows.endpoint_session import PreparedExecution
 from booley.flows.endpoint_state import EndpointState
+from booley.flows.prepared_invocation import PreparedExecution
 from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult
 
 
