@@ -95,36 +95,19 @@ def test_listed_docs_name_no_vs_code_route(doc: str) -> None:
     )
 
 
-_RETIRED_LAYOUT = re.compile(
-    r"stealth|versioned booley director|paired checkout|\.booley/cores"
-    r"|ignore_native_cores|booley-worktree/",
-    re.IGNORECASE,
-)
-_RETIRED_LAYOUT_SCOPE = (
-    "docs/user",
-    "website/docs/docs",
-    "src/booley/data",
-    "qa",
-    "docs/GLOSSARY.md",
-    "GLOSSARY-MAP.md",
-)
-
-
 def test_user_facing_text_names_no_stealth_layout() -> None:
-    """User docs, skills, QA text, glossaries and the site index describe one tracked `.booley/`."""
-    hits: list[str] = []
-    for path in source_checkout_files(ROOT, *_RETIRED_LAYOUT_SCOPE):
-        try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-        except UnicodeDecodeError:
-            continue
-        hits += [
-            f"{path.relative_to(ROOT).as_posix()}:{number}"
-            for number, line in enumerate(lines, 1)
-            if _RETIRED_LAYOUT.search(line)
-        ]
-
-    assert hits == []
+    scope = "docs/user website/docs/docs src/booley/data qa docs/GLOSSARY.md GLOSSARY-MAP.md"
+    retired = re.compile(
+        r"stealth|versioned booley director|paired checkout|\.booley/cores"
+        r"|ignore_native_cores|booley-worktree/",
+        re.IGNORECASE,
+    )
+    hits = [
+        path.relative_to(ROOT).as_posix()
+        for path in source_checkout_files(ROOT, *scope.split())
+        if retired.search(path.read_text(encoding="utf-8", errors="replace"))
+    ]
+    assert not hits, hits
 
 
 def _hook():

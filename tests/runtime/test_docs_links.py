@@ -61,13 +61,10 @@ def _exempt_ids(tree: ast.AST) -> set[int]:
     return ids
 
 
-@pytest.mark.parametrize(
-    ("file", "slug"),
-    [("GOAL-MODE.md", "goal-mode"), ("STEALTH.md", "stealth")],
-    ids=["goal-mode", "stealth"],
-)
-def test_retired_guide_is_gone_and_unlinked(file: str, slug: str) -> None:
+@pytest.mark.parametrize("slug", ["goal-mode", "stealth"])
+def test_retired_guide_is_gone_and_unlinked(slug: str) -> None:
     """A retired user guide and every registration or link that pointed at it are gone."""
+    file = f"{slug.upper()}.md"
     assert not (USER_DOCS_DIR / file).exists()
     assert file not in {doc.file for doc in USER_DOCS}
     assert slug not in {doc.slug for doc in USER_DOCS}
