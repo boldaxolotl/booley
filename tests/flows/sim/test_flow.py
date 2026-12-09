@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -397,7 +396,6 @@ def test_simulation_run_leaves_declared_criteria_untouched(tmp_path: Path, monke
     assert state_path.read_bytes() == before
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX unreadable-directory regression")
 @pytest.mark.parametrize("relative", ["unreadable", ".booley/unreadable"])
 def test_unreadable_unrelated_directory_does_not_block_plain_simulation(
     tmp_path: Path, monkeypatch, relative: str

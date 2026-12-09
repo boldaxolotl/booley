@@ -154,7 +154,6 @@ _EVIDENCE = {
 _UNRETAINED = "Could not retain all OpenROAD runtime evidence"
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX shell runtime probe")
 @pytest.mark.parametrize(
     ("failure", "blocked_export", "returncode", "message"),
     [

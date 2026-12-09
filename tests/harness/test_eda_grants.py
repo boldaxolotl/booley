@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
@@ -136,7 +135,6 @@ def test_failed_add_commits_nothing_and_writes_no_journal(
     assert issuance_invalidation.pending_invalidations() == ()
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX mode validation")
 def test_pending_recovery_probe_preserves_private_store_diagnostic(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

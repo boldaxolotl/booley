@@ -15,10 +15,6 @@ sys.path.insert(0, str(ROOT / ".github/scripts"))
 
 from release_validation import demo_surface
 
-pytestmark = pytest.mark.skipif(
-    sys.platform == "win32", reason="validates a POSIX release container with uid/gid"
-)
-
 
 def _python(tmp_path: Path, *, version: str = "1.2.3", registration: int = 0) -> PathToolFake:
     """The image's interpreter: it answers the version query and the registration module."""

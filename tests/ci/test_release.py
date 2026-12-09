@@ -15,7 +15,7 @@ from typing import Any, NamedTuple
 
 import pytest
 from tests.ci.https_opener_fake import Answer, HttpsOpenerFake
-from tests.conftest import add_git_command_config
+from tests.conftest import add_git_command_config, running_as_root
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.git_support import commit_files, git, repository
 from tests.path_tool_fake import PathToolFake
@@ -211,9 +211,7 @@ def test_a_surface_without_its_version_is_refused(
     assert _contents(repo, files) == _encoded(files)
 
 
-@pytest.mark.skipif(
-    os.name == "nt" or os.geteuid() == 0, reason="needs a directory that refuses writes"
-)
+@pytest.mark.skipif(running_as_root(), reason="needs a directory that refuses writes")
 def test_set_version_can_be_rerun_after_a_failed_write(tmp_path: Path) -> None:
     repo = _commit(tmp_path, _tree("1.2.2"))
     locked = repo / "crates/bwave/schema"
@@ -288,10 +286,6 @@ _DEMO_GUARD = ".github/scripts/confidential_content_guard.py"
 _BRANCH = "repin/booley-1.2.3"
 _PR_URL = "https://github.com/boldaxolotl/booley-prj-picorv32/pull/7"
 _RELEASE_CALL = ["api", "--method", "GET", "repos/boldaxolotl/booley/releases/tags/v1.2.3"]
-_TOOLS_BY_NAME = pytest.mark.skipif(
-    os.name == "nt",
-    reason="the tool runs gh and docker by name, so Windows finds no .cmd launcher",
-)
 # Stands for the demo repository's own guard: logs what it was given and exits as told.
 _GUARD_STUB = """\
 import json, os, subprocess, sys
@@ -425,7 +419,6 @@ def _blob(repo: Path, revision: str) -> bytes:
     ).stdout
 
 
-@_TOOLS_BY_NAME
 @pytest.mark.parametrize("image", [_TAG_PIN, _DIGEST_PIN], ids=["tag", "digest"])
 def test_repin_demo_pins_only_the_image_by_digest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, image: str
@@ -476,7 +469,6 @@ def test_repin_demo_pins_only_the_image_by_digest(
     ],
     ids=["key-b64-only", "explicit-config-path", "explicit-config-b64"],
 )
-@_TOOLS_BY_NAME
 def test_repin_demo_unseals_via_key_b64_and_preserves_explicit_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, config_env: dict[str, str]
 ) -> None:
@@ -506,7 +498,6 @@ def test_repin_demo_unseals_via_key_b64_and_preserves_explicit_config(
         assert scan["config_b64"] == "Y3VzdG9t"
 
 
-@_TOOLS_BY_NAME
 def test_repin_demo_without_push_writes_nothing_remote(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -557,7 +548,6 @@ def _rewrite_line_endings(remote: Path) -> None:
     git(remote, "commit", "-q", "-m", "attributes")
 
 
-@_TOOLS_BY_NAME
 @pytest.mark.parametrize(
     ("setup", "change", "step"),
     [
@@ -639,7 +629,6 @@ def test_repin_demo_failure_writes_nothing_remote(
     assert not [call for call in demo.gh.calls() if call.args[0] == "pr"]
 
 
-@_TOOLS_BY_NAME
 def test_repin_demo_names_the_pushed_branch_when_the_pull_request_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -751,7 +740,7 @@ def test_qa_upstream_pins_match_the_demo_contract() -> None:
 
 
 _NEEDS_REFUSED_WRITES = pytest.mark.skipif(
-    os.name == "nt" or os.geteuid() == 0, reason="needs a directory that refuses writes"
+    running_as_root(), reason="needs a directory that refuses writes"
 )
 _FRAGMENT = "changelog.d/10.fix.md"
 _PREPARED_NOTES = "\n### Bug fixes\n\n- Prepared.\n\n"
@@ -1019,7 +1008,6 @@ def _option(args: list[str], name: str) -> str:
     return args[args.index(name) + 1]
 
 
-@_TOOLS_BY_NAME
 def test_open_release_pr_pushes_the_commit_and_describes_it_with_the_changelog_entry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1099,7 +1087,6 @@ def _branch_exists(publisher: _Publisher) -> None:
     git(publisher.origin, "branch", "release/1.2.3", "main")
 
 
-@_TOOLS_BY_NAME
 @pytest.mark.parametrize(
     ("pr_code", "step", "advice", "taken"),
     [
@@ -1130,7 +1117,6 @@ def test_open_release_pr_failure_after_the_scan_names_its_step(
     assert len(writes) == (0 if taken else 1)
 
 
-@_TOOLS_BY_NAME
 @pytest.mark.parametrize(
     ("stage", "job_result", "outcome", "version", "issues", "title", "comment_on"),
     [
@@ -1275,7 +1261,6 @@ def test_notify_reports_a_failure_or_skip_once_per_title(
     assert _option(write.args, "--assignee") == "maintainer"
 
 
-@_TOOLS_BY_NAME
 def test_notify_without_a_maintainer_opens_an_unassigned_issue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1289,7 +1274,6 @@ def test_notify_without_a_maintainer_opens_an_unassigned_issue(
     assert "--assignee" not in create.args
 
 
-@_TOOLS_BY_NAME
 @pytest.mark.parametrize("command", ["open-release-pr", "open-release-pr-postreview", "notify"])
 def test_release_text_with_a_confidential_term_is_never_sent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
@@ -1333,7 +1317,6 @@ def test_release_text_with_a_confidential_term_is_never_sent(
     assert git(publisher.origin, "for-each-ref") == refs
 
 
-@_TOOLS_BY_NAME
 def test_dispatch_candidate_validation_verifies_branch_and_dispatches_all_workflows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1385,7 +1368,6 @@ def test_dispatch_candidate_validation_verifies_branch_and_dispatches_all_workfl
         assert payload == {"ref": "release/1.2.3", "return_run_details": True}
 
 
-@_TOOLS_BY_NAME
 def test_dispatch_candidate_validation_refuses_wrong_commit_or_invalid_args(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1424,7 +1406,6 @@ def test_dispatch_candidate_validation_refuses_wrong_commit_or_invalid_args(
     assert len(gh.calls()) == 1
 
 
-@_TOOLS_BY_NAME
 def test_set_candidate_status_posts_context_and_truncates_long_description(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1476,7 +1457,6 @@ def test_set_candidate_status_posts_context_and_truncates_long_description(
     assert len(gh.calls()) == 2
 
 
-@_TOOLS_BY_NAME
 def test_invalidate_release_posts_branch_guard_and_approval_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1604,7 +1584,6 @@ def _approval_guard_answers(
     }
 
 
-@_TOOLS_BY_NAME
 def test_publish_approval_revalidates_before_posting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1725,7 +1704,6 @@ def _kv(stdout: str) -> dict[str, str]:
     return dict(line.split("=", 1) for line in stdout.splitlines() if "=" in line)
 
 
-@_TOOLS_BY_NAME
 def test_notify_blocker_records_published_surfaces_from_verdict_and_unknown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1839,7 +1817,6 @@ def _shallow_clone(tmp_path: Path, repo: Path, origin: Path) -> Path:
     return shallow
 
 
-@_TOOLS_BY_NAME
 def test_push_tag_creates_annotated_tag_and_reconciles_without_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1934,7 +1911,6 @@ def test_push_tag_creates_annotated_tag_and_reconciles_without_retry(
     assert len(_git_pushes(git_fake)) == before_pushes
 
 
-@_TOOLS_BY_NAME
 def test_push_tag_refuses_lightweight_or_wrong_commit_local_tag(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1973,7 +1949,6 @@ def _pr_payload(
     )
 
 
-@_TOOLS_BY_NAME
 def test_delete_branch_deletes_closed_release_branch_and_refuses_others(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2092,7 +2067,6 @@ def _demo_wait_answers(
     }
 
 
-@_TOOLS_BY_NAME
 def test_wait_and_merge_demo_pr_merges_pinned_commit_when_checks_pass(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2234,7 +2208,6 @@ def _fail_case_answers(override: dict[str, Any]) -> dict[str, Answer | OSError]:
     _DEMO_FAIL_CASES,
     ids=[case[0] for case in _DEMO_FAIL_CASES],
 )
-@_TOOLS_BY_NAME
 def test_wait_and_merge_demo_pr_fails_without_merging_on_failed_or_timed_out_checks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2299,7 +2272,6 @@ def _fail_pr_create(publisher: _Publisher, api_kwargs: dict[str, Any]) -> None:
     assert _run_open_demo_pins(publisher.repo).returncode == 2
 
 
-@_TOOLS_BY_NAME
 def test_open_demo_pins_pr_pushes_scans_and_reconciles_failed_pr_creation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2364,7 +2336,6 @@ def test_open_demo_pins_pr_pushes_scans_and_reconciles_failed_pr_creation(
     assert git(blocked_pub.origin, "for-each-ref") == blocked_refs
 
 
-@_TOOLS_BY_NAME
 def test_delete_branch_handles_demo_pins_and_demo_repin_branches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

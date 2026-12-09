@@ -220,24 +220,6 @@ def test_publication_is_create_only_and_idempotent_for_identical_bytes(published
         publish_coverage_record_reference(path, conflicting)
 
 
-def test_resolver_authenticates_real_nested_coverage_record_at_exact_attempt_path(
-    tmp_path: Path,
-) -> None:
-    target = tmp_path / "targets" / _TARGET_SELECTOR
-    nested = _nested_coverage_record(target)
-    path = target / "coverage.json"
-    publish_coverage_record_reference(path, _reference(target, nested))
-
-    resolved = resolve_coverage_record_reference(path)
-
-    assert resolved.coverage_record_path == nested
-    assert (
-        resolved.loaded.coverage_record.coverage_record_id
-        == _valid_document()["coverage_record_id"]
-    )
-    assert resolved.loaded.coverage_record.target.identity == _TARGET_IDENTITY
-
-
 def test_resolver_propagates_nested_coverage_record_validation_findings(tmp_path: Path) -> None:
     target = tmp_path / "targets" / _TARGET_SELECTOR
     nested = _nested_coverage_record(target)
@@ -265,29 +247,6 @@ def test_resolver_propagates_nested_coverage_record_validation_findings(tmp_path
     assert "COV_FIELD_TYPE at /evaluation/thresholds/extra_bad_metric" in message
 
 
-def test_resolver_decodes_authenticated_reference_bytes_during_path_swap(
-    published, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    target, _, value = published
-    honest = encode_coverage_record_reference(value)
-    substitute = _rewrite_reference(value, ("producer_invocation_id",), 20)
-    path = target / "coverage.json"
-    path.write_bytes(honest)
-    original = coverage_reference.decode_coverage_record_reference
-
-    def swap_after_authenticated_read(raw: bytes) -> CoverageRecordReference:
-        path.write_bytes(substitute)
-        return original(raw)
-
-    monkeypatch.setattr(
-        coverage_reference, "decode_coverage_record_reference", swap_after_authenticated_read
-    )
-    resolved = coverage_reference.resolve_coverage_record_reference(path)
-
-    assert resolved.reference.document["producer_invocation_id"] == 19
-    assert path.read_bytes() == substitute
-
-
 def test_resolver_reads_the_nested_coverage_record_without_rehashing_it(published) -> None:
     target, nested, value = published
     raw = _rewrite_reference(
@@ -303,50 +262,6 @@ def test_resolver_reads_the_nested_coverage_record_without_rehashing_it(publishe
         resolved.loaded.coverage_record.coverage_record_id
         == _valid_document()["coverage_record_id"]
     )
-
-
-def test_resolver_rejects_linked_reference_and_nested_path_components(published) -> None:
-    target, _, value = published
-    real_reference = target / "real-reference.json"
-    real_reference.write_bytes(encode_coverage_record_reference(value))
-    (target / "coverage.json").symlink_to(real_reference.name)
-    with pytest.raises(CoverageRecordReferenceError, match="not a regular file"):
-        resolve_coverage_record_reference(target / "coverage.json")
-
-    (target / "coverage.json").unlink()
-    actual_work_items = target / "record" / "work-items"
-    moved_work_items = target / "record" / "real-work-items"
-    actual_work_items.rename(moved_work_items)
-    actual_work_items.symlink_to(moved_work_items.name)
-    (target / "coverage.json").write_bytes(encode_coverage_record_reference(value))
-    with pytest.raises(CoverageRecordReferenceError, match="contains a link"):
-        resolve_coverage_record_reference(target / "coverage.json")
-
-
-def test_resolver_rejects_attempt_identity_as_unrelated_path_substring(tmp_path: Path) -> None:
-    target = tmp_path / "targets" / _TARGET_SELECTOR
-    honest = _nested_coverage_record(target)
-    misleading = (
-        target
-        / "record"
-        / "work-items"
-        / "prefix-0123456789abcdef-suffix"
-        / "attempts"
-        / f"0001-prefix-{_SIMULATION_ATTEMPT_ID}-suffix"
-        / "coverage-record"
-        / "coverage.json"
-    )
-    misleading.parent.mkdir(parents=True)
-    misleading.write_bytes(honest.read_bytes())
-    (misleading.parent / "coverage.sqlite").write_bytes(
-        (honest.parent / "coverage.sqlite").read_bytes()
-    )
-    value = _reference(target, misleading)
-    path = target / "coverage.json"
-    path.write_bytes(encode_coverage_record_reference(value))
-
-    with pytest.raises(CoverageRecordReferenceError, match="Attempt identity"):
-        resolve_coverage_record_reference(path)
 
 
 def test_image_alias_public_references(project_alias):

@@ -114,12 +114,68 @@ def test_malformed_junit_file_failure_names_the_file(
     assert str(excinfo.value).startswith(f"malformed JUnit file at {junit}")
 
 
+def test_shard_reports_are_summed_against_the_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A sharded leg passes the floor only when its shard reports reach it together."""
+    reports = []
+    for index, body in enumerate(
+        ['<testsuite tests="6" failures="1" skipped="2"/>', '<testsuite tests="5" errors="1"/>']
+    ):
+        report = tmp_path / f"shard-{index}.xml"
+        report.write_text(body, encoding="utf-8")
+        reports.append(str(report))
+    monkeypatch.setattr(sys, "argv", ["assert_junit.py", *reports, "--min-tests", "11"])
+
+    assert assert_junit.main() == 0
+    assert capsys.readouterr().out == "- pytest: 11 collected, 2 skipped, 1 failed, 1 errors\n"
+
+    monkeypatch.setattr(sys, "argv", ["assert_junit.py", reports[0], "--min-tests", "11"])
+    with pytest.raises(ValueError, match="at least 11 tests, collected 6"):
+        assert_junit.main()
+
+
+def test_missing_shard_report_fails_the_leg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    present = tmp_path / "shard-0.xml"
+    present.write_text('<testsuite tests="20000"/>', encoding="utf-8")
+    missing = tmp_path / "shard-1.xml"
+    monkeypatch.setattr(sys, "argv", ["assert_junit.py", str(present), str(missing)])
+
+    with pytest.raises(SystemExit) as excinfo:
+        assert_junit.main()
+
+    assert str(excinfo.value).startswith(f"no JUnit file at {missing}")
+
+
+def test_flaky_copy_rejects_several_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One marker copy cannot stand for several reports, so the call fails instead."""
+    report = tmp_path / "junit.xml"
+    report.write_text('<testsuite tests="1"/>', encoding="utf-8")
+    argv = ["assert_junit.py", str(report), str(report), "--flaky-copy", str(tmp_path / "f")]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(SystemExit) as excinfo:
+        assert_junit.main()
+
+    assert excinfo.value.code == 2
+    assert not (tmp_path / "f").exists()
+
+
 _GITHUB_DIR = Path(__file__).parents[2] / ".github"
 
-# The one evidence floor allowed to exceed 1: a deliberate order-of-magnitude
-# sanity floor against collection collapse of the full suite; its source
-# (measured size) is documented in the workflow itself.
-_DOCUMENTED_SANITY_FLOORS = {(".github/workflows/full-python-matrix.yml", "10000")}
+# The evidence floors allowed to exceed 1: deliberate order-of-magnitude sanity
+# floors against collection collapse of the weekly full matrix, one per leg OS (a
+# verify matrix `min_tests` value); the workflow documents their measured sizes.
+_DOCUMENTED_SANITY_FLOORS = {
+    (".github/workflows/full-python-matrix.yml", "10000"),
+    (".github/workflows/full-python-matrix.yml", "3000"),
+}
+# How an invocation reads its leg's floor from the matrix.
+_MATRIX_FLOOR = '"${MIN_TESTS}"'
 
 # Files whose assert_junit.py invocations deliberately set no skip limit
 # (sharded legs and the full suite may skip legitimately).
@@ -155,7 +211,10 @@ def test_ci_junit_floors_do_not_encode_suite_sizes() -> None:
     violations: list[str] = []
     floor_one_count = 0
     for rel, text in sorted(files.items()):
-        for value in re.findall(r"--min-tests[=\s]+(\S+)", text):
+        matrix_floors = re.findall(r"^\s*min_tests:\s*(\S+)\s*$", text, re.MULTILINE)
+        for value in [*re.findall(r"--min-tests[=\s]+(\S+)", text), *matrix_floors]:
+            if value == _MATRIX_FLOOR and matrix_floors:
+                continue
             if value == "1":
                 floor_one_count += 1
             elif (rel, value) not in _DOCUMENTED_SANITY_FLOORS:

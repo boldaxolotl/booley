@@ -11,7 +11,6 @@ from tests.conftest import symlink_or_skip
 from booley.runtime.regular_file import open_regular_nofollow
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor traversal contract")
 @pytest.mark.parametrize(
     ("relative", "match"),
     [(".", "regular file"), ("child/../evidence.json", "traversal")],
@@ -22,7 +21,6 @@ def test_open_regular_nofollow_refuses(tmp_path: Path, relative: str, match: str
         open_regular_nofollow(tmp_path / relative)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor traversal contract")
 def test_open_regular_nofollow_rejects_booley_directory_entry(tmp_path: Path) -> None:
     project = tmp_path / "proj"
     project.mkdir()
