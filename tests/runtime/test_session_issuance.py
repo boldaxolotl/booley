@@ -1785,6 +1785,28 @@ def test_refresh_keeps_a_current_sandbox_and_replaces_a_drifted_one(
     assert any(mount.target == "/work/private" for mount in reissued.bind_mounts)
 
 
+def test_refresh_refuses_a_reissued_spec_the_configuration_no_longer_builds(
+    issued, init_host: Path, docker: FakeDocker
+) -> None:
+    """Refresh compares the reissued spec before it removes the running Sandbox."""
+    project, _spec, stamp = issued
+    docker.networks[sandbox_spec.EGRESS_NETWORK] = {}
+    first = session_refresh.refresh(project, _HeldImages(stamp.image_id))
+    _set_toml(project, _SOURCE_TOMLS["masks"])
+    adapter = _HeldImages(stamp.image_id)
+    reissue = adapter.reissue
+
+    def reissue_then_edit(root: Path) -> None:
+        reissue(root)
+        _set_toml(project, _SOURCE_TOMLS["memory"])
+
+    adapter.reissue = reissue_then_edit  # type: ignore[method-assign]
+
+    with pytest.raises(session_runtime.SessionError, match=r"(?s)out of date.*memory"):
+        session_refresh.refresh(project, adapter)
+    assert session_runtime.refresh_container_id(project) == first.container_id
+
+
 def test_refresh_reissue_refuses_config_changed_since_preparation(issued, init_host: Path) -> None:
     project, _spec, stamp = issued
     adapter = _HeldImages(stamp.image_id)
@@ -3254,6 +3276,16 @@ _GENERATOR_BUGS: dict[str, tuple[Any, Callable[..., sandbox_spec.SandboxSpec], s
         lambda s, f: replace(s, bind_mounts=(*s.bind_mounts, _mask_bind(s))),
         "duplicate mount target",
     ),
+    "unnormalized-target": (
+        _no_setup,
+        lambda s, f: _add_bind(s, CONTAINER_TARGET.replace("/vivado", "/./vivado"), f),
+        "Vivado without host authorization",
+    ),
+    "nested-overlap": (
+        _no_setup,
+        lambda s, f: _add_bind(s, f"{CONTAINER_TARGET}/nested", f),
+        "overlaps protected target",
+    ),
     "foreign-volume": (
         _no_setup,
         lambda s, f: replace(
@@ -3302,7 +3334,8 @@ def test_deny_list_refuses_a_generator_bug_the_rebuild_shares(
         return bug(real(*args, **kwargs), foreign)
 
     with monkeypatch.context() as generator:
-        generator.setattr(sandbox_spec, "build_sandbox_spec", buggy)  # boundary: simulated bug
+        # The brief asks for a simulated generator bug; no Project input makes the generator emit one.
+        generator.setattr(sandbox_spec, "build_sandbox_spec", buggy)
         with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
             issue_project(project)
     assert stamp_file.read_bytes() == saved

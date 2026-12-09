@@ -87,11 +87,13 @@ def _isolate_session_admission(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     from booley.runtime.session import session_admission
 
     _ISSUED_SPECS.clear()
-    # These tests issue no real spec, so there is no configuration to rebuild it from.
-    stub = lambda *_args, **_kwargs: None  # noqa: E731
-    monkeypatch.setattr(
-        runtime_spec, "require_current_spec", stub, raising=False
-    )  # boundary: no configuration
+
+    def stub(*_args: object, **_kwargs: object) -> None:
+        """Skip the comparison: these tests issue no spec to rebuild from configuration."""
+
+    # No public entry point starts a Sandbox without the comparison, and these tests issue
+    # no spec it could rebuild; `_real_issued_project` restores it.
+    monkeypatch.setattr(runtime_spec, "require_current_spec", stub, raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setattr(session_admission, "admit_start", lambda *_args, **_kwargs: None)
     if hasattr(session_admission, "devcontainers_containers"):
@@ -4216,9 +4218,7 @@ def _real_issued_project(
     monkeypatch.setenv("PATH", str(docker.path.parent))
     # Restores the real configuration comparison and Docker container selection.
     real = _REAL_REQUIRE_CURRENT_SPEC
-    monkeypatch.setattr(
-        runtime_spec, "require_current_spec", real, raising=False
-    )  # boundary: undo
+    monkeypatch.setattr(runtime_spec, "require_current_spec", real, raising=False)
     monkeypatch.setattr(
         _session_admission_mod, "running_project_sandboxes", real_running_project_sandboxes
     )
@@ -4314,7 +4314,11 @@ def test_config_change_since_issuance_refuses_start_until_reissued(
     assert docker.containers[name] == stopped
     del docker.containers[name]
     runs = sum(1 for call in docker.calls if call[:1] == ["run"])
-    for refuse in (lambda: sr.up(project), lambda: sr.validate(project)):
+    for refuse in (
+        lambda: sr.up(project),
+        lambda: sr.enter(project, ["true"], tty=False),
+        lambda: sr.validate(project),
+    ):
         with pytest.raises(sr.SessionError, match=out_of_date):
             refuse()
     assert sum(1 for call in docker.calls if call[:1] == ["run"]) == runs

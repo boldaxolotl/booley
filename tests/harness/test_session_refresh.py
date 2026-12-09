@@ -251,10 +251,10 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) ->
     monkeypatch.setattr(sr, "container_matches_issuance", fake.container_matches_issuance)
     monkeypatch.setattr(sr, "verify_refreshed_session", fake.verify_refreshed_session)
     monkeypatch.setattr(sandbox_up, "prepare_up_request", fake.prepare_up_request)
-    stub = fake.require_current_spec
+    # The fake issues no spec, so the comparison has no configuration to rebuild it from.
     monkeypatch.setattr(
-        sandbox_up, "require_current_spec", stub, raising=False
-    )  # boundary: no configuration
+        sandbox_up, "require_current_spec", fake.require_current_spec, raising=False
+    )
     monkeypatch.setattr(sandbox_up, "run_up_transaction", fake.run_up_transaction)
     monkeypatch.setattr(license_relay, "remove", fake.remove_relay)
     return fake
