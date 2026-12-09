@@ -253,15 +253,6 @@ doesn't replace your own review.
 > review the commits, then push them yourself from a terminal outside the
 > container.
 
-<details markdown>
-<summary>In stealth mode</summary>
-
-A Git hook rejects commit messages that name AI tools or Booley, and
-`Co-Authored-By` lines. If a commit is rejected, the agent rewords the message
-and commits again. See [STEALTH.md](STEALTH.md#commit-messages).
-
-</details>
-
 Logs of the Flow and Specialist calls made through Booley's tool server are
 saved under `job_logs/` in the Main Booley Directory (`.booley/job_logs/` in
 the main checkout), for threads on a worktree too. Chat transcripts live in
@@ -276,14 +267,6 @@ file, so editing any of them changes the same text. Booley creates the links
 and keeps them out of Git.
 
 To save your edits, commit the real file (`git add .booley/AGENTS.md`).
-
-<details markdown>
-<summary>In stealth mode</summary>
-
-The Booley Directory is its own Git repository, so commit `AGENTS.md` there
-instead: `git -C .booley commit`. See [STEALTH.md](STEALTH.md#turning-it-on).
-
-</details>
 
 ### Viewing waveforms
 

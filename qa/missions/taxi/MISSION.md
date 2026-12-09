@@ -53,7 +53,7 @@ Try:
   Expect Targets `sim_mac_10g`, `lint_mac_10g`, `lint_mac_10g_verible`, `synth_mac_10g`,
   `synth_mac_10g_physical`; a derived image from the
   pinned `tox.ini` stack with cocotb at 2.1.0;
-  explicit `[stealth] enabled = false`; the prompt's inlined SDC as
+  the prompt's inlined SDC as
   Project-owned config, byte-identical to `fixtures/taxi_mac_10g.sdc`.
 - Copy the full text of `prompts/setup.md` into outer `docs/taxi-contract.md`
   and verify the bytes match: the spec reviewer inlines this file, not linked
@@ -69,8 +69,9 @@ Try:
   post-setup hook in a new worktree prepared with `booley worktree prepare`
   runs once; status/resume does not rerun it; nonzero hook blocks, fix +
   documented retry; opted-in disposable host skill is read-only.
-Look for: re-approval requests, Taxi edits, missing `cocotb_test`/`pytest` (imported at TB module
-scope), implicit stealth, symlink loops, stale Session Runtime after `init` rebuilds the image.
+Look for: re-approval requests, Taxi edits, missing `cocotb_test`/`pytest`
+(imported at TB module scope), a `.booley/` hidden from Git, symlink loops,
+stale Session Runtime after `init` rebuilds the image.
 
 ### 2. targets-doctor — Target catalog, selection and Doctor (~25 min)
 Intent: discovery shows exactly what will run, and CLI and MCP agree.
@@ -194,20 +195,22 @@ Try, inside the Sandbox:
 ### 8. submodules — Disposable submodule companion Project (~35 min, optional follow-up)
 Intent: offline pinned-submodule rebuilds; a missing required one breaks simulation.
 Try:
-- `python3 fixtures/build_submodules.py <new-dir>` (uses `fixtures/fixture.core`) builds outer A/B,
-  `deps/data` with nested `deps/data/nested/leaf`, `deps/unselected`, and a paired `.booley`
-  pinning `deps/control`. Init it at B as a separate Project (same build/image), set `.gitmodules`
-  URLs to unreachable `example.invalid` SSH, keep default-deny egress.
+- `python3 fixtures/build_submodules.py <new-dir>` (uses `fixtures/fixture.core`)
+  builds outer A/B, `deps/data` with nested `deps/data/nested/leaf` and
+  `deps/unselected`. Init it at B as a separate Project (same build/image),
+  commit `.booley/` with the `[sim_submodule_fixture_b.sim]` table on top of B,
+  set `.gitmodules` URLs to unreachable `example.invalid` SSH, keep default-deny
+  egress.
 - Positive: in a linked worktree at B, `sim_submodule_fixture_b` passes fresh
   (DATA 16'h2468, LEAF 8'h34),
-  and `booley measure` of B with a `[sim_submodule_fixture_b.sim]` table runs it
-  in a clean checkout at B's pins;
-  baseline-relative `synth_submodule_transport` A→B uses A, leaf A, control A for the baseline,
-  never the newer checkout; materialized repos are detached, standalone (own `.git`, no
-  remotes/alternates) and offline-built.
-- `[submodules].paths`: omitted → all; `["deps/data"]` → data and leaf only; `[]` → nothing, and the
-  simulation needing data fails; a non-gitlink path → no invented repo; paired `control` always
-  materializes.
+  and `booley measure` of the commit that adds the
+  `[sim_submodule_fixture_b.sim]` table runs it in a clean checkout at B's pins;
+  baseline-relative `synth_submodule_transport` A→B uses A and leaf A for the
+  baseline, never the newer checkout; materialized repos are detached,
+  standalone (own `.git`, no remotes/alternates) and offline-built.
+- `[submodules].paths`: omitted → all; `["deps/data"]` → data and leaf only;
+  `[]` → nothing, and the simulation needing data fails; a non-gitlink path →
+  no invented repo.
 - Key proof: after a pass, move `deps/data` outside every search path, change nothing else; a
   warm-cache rerun must fail, then pass after restore. Repeat with only the leaf, and the top-level
   case in a cold fixture.

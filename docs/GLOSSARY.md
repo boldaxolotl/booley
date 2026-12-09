@@ -175,24 +175,11 @@ and the main checkout's Checkout Booley State, and so owns the **Project**'s
 lifecycle files.
 _Avoid_: control Project, control Project directory, session Project
 
-**Paired Checkout**:
-A linked worktree's **Booley Directory** when the Booley Directory is a **Versioned Booley Directory**: a Git checkout on the worktree's own branch.
-_Avoid_: paired Project checkout, paired Project repository, paired copy
-
 **Snapshot**:
-A linked worktree's **Booley Directory** when the Booley Directory is not
-versioned: a copy of its configuration taken when the worktree is prepared.
+A linked worktree's **Booley Directory** when Git does not track it: a copy of
+its configuration taken when the worktree is prepared.
 Results, logs, and Common Booley State stay in the Main Booley Directory.
 _Avoid_: clean snapshot, project copy
-
-**Versioned Booley Directory**:
-A **Booley Directory** that is its own Git repository, separate from the RTL repository.
-_Avoid_: Project repository, versioned Project
-
-**Stealth**:
-The Project mode, Stealth Mode in user docs, set by `[stealth] enabled = true`,
-that keeps Booley out of the RTL repository and its history. It is off unless
-enabled.
 
 **Feature Flag**:
 A maintainer-only switch, registered in `FEATURE_FLAGS` and enabled per

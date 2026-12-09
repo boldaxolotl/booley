@@ -34,7 +34,6 @@ glossary and its rejected synonyms.
     - [Waveform-Based Debug](#waveform-based-debug)
 - [Safety and Privacy](#safety-and-privacy)
     - [Docker Sandboxing](#docker-sandboxing)
-    - [Stealth Mode](#stealth-mode)
 - [Setup and Extension](#setup-and-extension)
     - [Guided Project Setup](#guided-project-setup)
     - [Extensible Toolkit](#extensible-toolkit)
@@ -381,16 +380,6 @@ Internet access is limited to the LLM API through a Booley proxy, so a
 prompt-injection payload has nowhere else to reach. The Sandbox Image comes
 with the open-source EDA tools and both Claude Code and Codex preinstalled, and
 you can extend it with your own.
-
-### Stealth Mode
-
-Some teams can't add AI tooling files or AI attribution to their RTL
-repository. Stealth Mode keeps your AI-assisted workflow out of your repository
-and its history. Booley's configuration, and any FuseSoC cores it writes for
-your design, live in a `.booley/` folder that Git ignores, so your RTL repo
-gains no Booley files. A commit-message hook keeps AI attribution lines and
-words you ban out of commit messages, such as tool or internal project names.
-Setup asks whether you want it. See [STEALTH.md](STEALTH.md).
 
 ## Setup and Extension
 
