@@ -119,6 +119,7 @@ def _write_review(
     outcome: str,
     *,
     markdown: str | None = "# Review\n",
+    older: bool = False,
 ) -> Path:
     doc = {
         "schema_version": SCHEMA_VERSION,
@@ -127,8 +128,9 @@ def _write_review(
         "commit": commit,
         "outcome": outcome,
         "reviews": [],
-        "booley_commit": "c" * 40,  # an earlier record's separate Booley Directory commit
     }
+    if older:  # an earlier record's separate Booley Directory commit
+        doc["booley_commit"] = "c" * 40
     json_path = store_review_run(booley_dir, doc, markdown or "")
     md_path = json_path.with_suffix(".md")
     if markdown is None:
@@ -296,7 +298,7 @@ def test_snapshot_reviewed_commit_status_and_feature_flag(world, monkeypatch):
     anc = _commit(world.wt, "a.sv", b"module a; endmodule\n", "anc")
     head = _commit(world.wt, "b.sv", b"module b; endmodule\n", "head")
     _write_review(world.booley, pre_base, "r0", PASS)
-    _write_review(world.booley, head, "r-open", OPEN)
+    _write_review(world.booley, head, "r-open", OPEN, older=True)
     _write_review(world.booley, head, "r-err", ERROR)
 
     with _client(world, monkeypatch) as client:
@@ -311,7 +313,7 @@ def test_snapshot_reviewed_commit_status_and_feature_flag(world, monkeypatch):
         anc_md.with_suffix(".json").unlink()
         assert "review" not in _snapshot(client, world.wt)["header"]
         # Flag on + passing anc + damaged JSON on head (skipped) -> Reviewed <anc>
-        anc_md = _write_review(world.booley, anc, "r2", PASS, markdown="# Review 2\n")
+        anc_md = _write_review(world.booley, anc, "r2", PASS, markdown="# Review 2\n", older=True)
         (world.booley / "reviews" / head / "r-bad.json").write_bytes(b"{bad json")
         review = _snapshot(client, world.wt)["header"].get("review")
         assert review is not None, "review status missing from header"
@@ -479,10 +481,6 @@ def test_snapshot_omits_status_on_missing_invalid_or_corrupt_inputs(world, monke
         measuring = _snapshot(client, world.wt)["header"].get("measurement")
         assert measuring is not None
         assert (measuring["text"], measuring["state"]) == ("measuring 1/2 · 20s", "measuring")
-        # Broken Paired Checkout (.booley/.git) omits stored status without returning HTTP 500.
-        _commit_metrics(world.other)
-        (world.other / ".booley" / ".git").write_bytes(b"gitdir: /nonexistent-booley-paired-git\n")
-        assert "measurement" not in _snapshot(client, world.other)["header"]
 
     unborn = tmp_path / "unborn"
     unborn.mkdir()

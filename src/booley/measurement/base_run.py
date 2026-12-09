@@ -98,7 +98,7 @@ class BaseRunView:
     worsened: tuple[Worsened, ...]
     tests_dropped: tuple[TestsDropped, ...]
     toolchain_changes: tuple[str, ...]  # differing fingerprint fields; empty = same toolchain
-    rules_differ: bool = False  # the base run was measured under another rules tree than preferred
+    rules_differ: bool = False  # the base run records a separate rules tree
 
 
 @dataclass(frozen=True)

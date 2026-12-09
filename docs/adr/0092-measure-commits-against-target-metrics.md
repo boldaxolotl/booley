@@ -69,10 +69,9 @@ Metrics belong to **Targets**, not to sessions or tasks, and Booley measures
   tree it measured, not to the commit sha. A rewrite that leaves the files
   identical (an amended message, a squash or rebase with the same content)
   keeps the commit Measured. The rules are in that tree, because `.booley/`
-  is committed in the Project repository. A run stored by an older release
-  that read the rules from a separate `.booley/` repository also records that
-  repository's tree: it never makes a commit Measured, and it serves as a run
-  of the **Base** only behind any run under the Base's own rules, marked as
+  is committed in the Project repository. A stored run that also records a
+  separate rules tree never makes a commit Measured, and it serves as a run of
+  the **Base** only behind any run under the Base's own rules, marked as
   measured under other rules. The toolchain is recorded with each run and is
   not part of the key.
 - **Tree facts are stored, the comparison is recomputed.** A run stores what
@@ -135,8 +134,8 @@ Metrics belong to **Targets**, not to sessions or tasks, and Booley measures
 
 - A commit must exist before anything is accepted. The inner loop stays plain
   `booley flow`; `booley measure` is an end-of-task check.
-- `metrics.toml`, `tests.toml` and `booley.toml` must be versioned. A Booley
-  Directory outside any repository cannot be measured.
+- `metrics.toml`, `tests.toml` and `booley.toml` must be committed in the
+  Project repository, or the commit cannot be measured.
 - A file that needs a Git filter (Git LFS included) cannot be exported, so
   such a Project cannot be measured in v1. A generator or Pre-Sim Command
   that calls Git fails in the checkout with a clear error.
