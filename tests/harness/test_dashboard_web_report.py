@@ -1986,6 +1986,11 @@ def test_report_page_renders_measurement_reports(world, monkeypatch):
     )
     _write_root_job(world, "meas-green", "measure", _measure_doc(failing=False))
     _write_root_job(world, "meas-green-nz", "measure", _measure_doc(failing=False), exit_code=1)
+    older = _measure_doc(failing=False)  # stored by a release that read a separate .booley/
+    older["view"]["commit"].update(booley_tree="d" * 40, booley_commit="e" * 40)
+    older["view"]["rules_base"] = {"commit": "f" * 40, "choice": "merge-base", "no_base": None}
+    older["view"]["protected_edits"]["booley_directory"] = ["metrics.toml"]
+    _write_root_job(world, "meas-older", "measure", older)
 
     pages = _fetch_reports(world, monkeypatch)
     red_html = pages["meas-red"].text
@@ -2028,6 +2033,8 @@ def test_report_page_renders_measurement_reports(world, monkeypatch):
         "report-banner-pass" in pages["meas-green-nz"].text
         and "Job exited with code 1" in pages["meas-green-nz"].text
     )
+    older_html = pages["meas-older"].text
+    assert "rules Base" in older_html and "protected edits in the Booley Directory" in older_html
 
 
 def test_report_page_renders_review_reports(world, monkeypatch):

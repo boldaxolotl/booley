@@ -1,8 +1,7 @@
 """The Base of a measured commit: how it is chosen, what changed since, and config edits.
 
 Contract for the caller (``booley measure``, #3507; rendering is #3505): resolve the
-Base with :func:`resolve_base` (a Versioned Booley Directory's rules Base:
-:func:`resolve_rules_base`), list what the commit changed since it with
+Base with :func:`resolve_base`, list what the commit changed since it with
 :func:`changed_files`, then report which of those changes touch Booley configuration or
 waiver files (:func:`config_edits`). Everything reads Git objects of the live RTL
 repository, never its working tree, and only reports: nothing here blocks a measurement.
@@ -18,7 +17,7 @@ from pathlib import Path
 
 from booley.config.coverage_waiver_inputs import parse_coverage_waiver_config
 from booley.core.booley_dir import BOOLEY_DIR_NAME
-from booley.runtime.commit_export import has_commit, versioned_booley_dir
+from booley.runtime.commit_export import has_commit
 from booley.runtime.pinned_history import FileCommitError, commit_file, raw_git
 
 _GITLINK_MODE = "160000"
@@ -127,34 +126,12 @@ def resolve_base(repository: Path, commit: str, requested: str | None = None) ->
     """
     if requested is not None:
         return _requested_base(repository, commit, requested)
-    return _default_base(repository, commit, _DEFAULT_REFERENCES)
+    return _default_base(repository, commit)
 
 
-def resolve_rules_base(repository: Path, commit: str) -> Base:
-    """Choose the rules Base of *commit* in a Versioned Booley Directory *repository*.
-
-    As the default Base of :func:`resolve_base`, except that local ``main`` comes first
-    when it holds commits ``origin/HEAD`` lacks: unpushed rules are still the rules the
-    measured commit is compared with. ``--base`` never moves it.
-    """
-    local, remote = (
-        _rev(repository, "refs/heads/main"),
-        _rev(repository, "refs/remotes/origin/HEAD"),
-    )
-    if (
-        local is not None
-        and remote is not None
-        and _merge_base(repository, local, remote) != local
-    ):
-        return _default_base(repository, commit, _DEFAULT_REFERENCES[::-1])
-    return _default_base(repository, commit, _DEFAULT_REFERENCES)
-
-
-def _default_base(
-    repository: Path, commit: str, references: tuple[tuple[str, str, BaseChoice], ...]
-) -> Base:
-    """The merge-base of *commit* with the first of *references* that resolves."""
-    for ref, label, choice in references:
+def _default_base(repository: Path, commit: str) -> Base:
+    """The merge-base of *commit* with the first default reference that resolves."""
+    for ref, label, choice in _DEFAULT_REFERENCES:
         reference = _rev(repository, ref)
         if reference is None:
             continue
@@ -248,13 +225,10 @@ def changed_files(repository: Path, base: str, commit: str) -> ChangedFiles:
     return ChangedFiles(tuple(files), tuple(submodules))
 
 
-def waiver_prefix_for(repository: Path, commit: str, *, versioned_booley: bool) -> str | None:
+def waiver_prefix_for(repository: Path, commit: str) -> str | None:
     """Configured waiver directory prefix for *commit*, or None if unset or unreadable."""
-    candidates = (
-        ("booley.toml",) if versioned_booley else (f"{BOOLEY_DIR_NAME}/booley.toml", "booley.toml")
-    )
     raw: bytes | None = None
-    for name in candidates:
+    for name in (f"{BOOLEY_DIR_NAME}/booley.toml", "booley.toml"):
         try:
             raw = commit_file(repository, commit, name)
         except FileCommitError:
@@ -267,93 +241,41 @@ def waiver_prefix_for(repository: Path, commit: str, *, versioned_booley: bool) 
         config = parse_coverage_waiver_config(tomllib.loads(raw.decode("utf-8")))
     except (UnicodeDecodeError, ValueError):
         return None
-    if config is None:
-        return None
-    expected_anchor = "project_data_repository" if versioned_booley else "rtl_repository"
-    if config.anchor != expected_anchor:
+    if config is None or config.anchor != "rtl_repository":
         return None
     return f"{config.directory.rstrip('/')}/"
 
 
-def _is_waiver_path(
-    path: str, *, versioned_booley: bool, waiver_prefix: str | None = None
-) -> bool:
+def _is_waiver_path(path: str, waiver_prefix: str | None) -> bool:
     if waiver_prefix is not None and path.startswith(waiver_prefix):
         return True
-    if path.startswith(_WAIVER_DIR):
-        return True
-    return not versioned_booley and path.startswith(f"{BOOLEY_DIR_NAME}/{_WAIVER_DIR}")
+    return path.startswith((_WAIVER_DIR, f"{BOOLEY_DIR_NAME}/{_WAIVER_DIR}"))
 
 
-def is_config_or_waiver(
-    path: str, *, versioned_booley: bool = False, waiver_prefix: str | None = None
-) -> bool:
+def is_config_or_waiver(path: str, *, waiver_prefix: str | None = None) -> bool:
     """Whether *path* is a Booley config file or coverage waiver path."""
-    if _is_waiver_path(path, versioned_booley=versioned_booley, waiver_prefix=waiver_prefix):
+    if _is_waiver_path(path, waiver_prefix) or path == "booley.toml":
         return True
-    if not versioned_booley and path == "booley.toml":
-        return True
-    relative = path
-    if not versioned_booley:
-        prefix = f"{BOOLEY_DIR_NAME}/"
-        if not path.startswith(prefix):
-            return False
-        relative = path.removeprefix(prefix)
-    return relative in _CONFIG_FILES
+    prefix = f"{BOOLEY_DIR_NAME}/"
+    return path.startswith(prefix) and path.removeprefix(prefix) in _CONFIG_FILES
 
 
-def config_edits(
-    changed: ChangedFiles, *, versioned_booley: bool = False, waiver_prefix: str | None = None
-) -> tuple[str, ...]:
+def config_edits(changed: ChangedFiles, *, waiver_prefix: str | None = None) -> tuple[str, ...]:
     """Changed Booley config or waiver paths, in diff order."""
     return tuple(
         file.path
         for file in changed.files
-        if is_config_or_waiver(
-            file.path, versioned_booley=versioned_booley, waiver_prefix=waiver_prefix
-        )
+        if is_config_or_waiver(file.path, waiver_prefix=waiver_prefix)
     )
 
 
-def amber_reasons(
-    repo_edits: tuple[str, ...],
-    booley_edits: tuple[str, ...],
-    *,
-    repo_waiver_prefix: str | None = None,
-    booley_waiver_prefix: str | None = None,
-) -> list[str]:
+def amber_reasons(edits: tuple[str, ...], *, waiver_prefix: str | None = None) -> list[str]:
     """Concise amber reasons when rules, tests, or waivers changed since Base."""
-    touched = (*repo_edits, *booley_edits)
     reasons: list[str] = []
-    if any(path == "metrics.toml" or path.endswith("/metrics.toml") for path in touched):
+    if any(path == "metrics.toml" or path.endswith("/metrics.toml") for path in edits):
         reasons.append("metrics.toml changed")
-    if any(path == "tests.toml" or path.endswith("/tests.toml") for path in touched):
+    if any(path == "tests.toml" or path.endswith("/tests.toml") for path in edits):
         reasons.append("tests.toml changed")
-    waiver_changed = any(
-        _is_waiver_path(path, versioned_booley=False, waiver_prefix=repo_waiver_prefix)
-        for path in repo_edits
-    ) or any(
-        _is_waiver_path(path, versioned_booley=True, waiver_prefix=booley_waiver_prefix)
-        for path in booley_edits
-    )
-    if waiver_changed:
+    if any(_is_waiver_path(path, waiver_prefix) for path in edits):
         reasons.append("coverage waivers changed")
     return reasons
-
-
-def rules_base_tree(
-    repository: Path, booley_commit: str | None, booley_tree: str | None, rules_base: Base | None
-) -> str | None:
-    """The tree of the paired rules Base, or None when rules live in the RTL repository."""
-    if booley_commit is None:
-        return None
-    if rules_base is None or rules_base.commit is None:
-        return booley_tree
-    paired = versioned_booley_dir(repository)
-    if paired is None:
-        return booley_tree
-    return (
-        raw_git(paired, "rev-parse", "--verify", f"{rules_base.commit}^{{tree}}")
-        .decode("ascii")
-        .strip()
-    )
