@@ -25,8 +25,7 @@ from tests.time_budget import hang_guard_s
 from booley.eda.provisioning import authority
 from booley.eda.provisioning.policies.vivado import CONTAINER_TARGET, wrapper_sha256
 from booley.harness import host_sidecars
-from booley.runtime import host_docker
-from booley.runtime.session import devcontainer as dc
+from booley.runtime import host_docker, sandbox_spec
 from booley.runtime.session import session_issuance as runtime_spec
 from booley.runtime.session import session_runtime
 
@@ -49,7 +48,7 @@ def _require_prerequisites() -> tuple[str, Path]:
         pytest.fail(f"{_VIVADO_ENV} must contain executable Vivado/bin/vivado: {root}")
     if not (root / "tps").is_dir():
         pytest.fail(f"{_VIVADO_ENV} must be the release root containing tps/: {root}")
-    for kind, name in (("image", _IMAGE), ("network", dc.EGRESS_NETWORK)):
+    for kind, name in (("image", _IMAGE), ("network", sandbox_spec.EGRESS_NETWORK)):
         probe = run_bounded_child([docker, kind, "inspect", name], timeout=2 * hang_guard_s())
         if probe.returncode != 0:
             pytest.skip(f"Docker {kind} {name!r} is absent; run `booley init --force`")
@@ -60,7 +59,7 @@ def _require_prerequisites() -> tuple[str, Path]:
     )
     if network.state is not host_sidecars.SidecarState.CURRENT:
         pytest.fail(
-            f"Docker network {dc.EGRESS_NETWORK!r} is not host-isolated; "
+            f"Docker network {sandbox_spec.EGRESS_NETWORK!r} is not host-isolated; "
             "stop Sessions, remove the stale network and booley-proxy, then run "
             f"`booley init --force` ({network.detail})"
         )
@@ -80,7 +79,9 @@ def _issue_runtime(workspace: Path, vivado_root: Path) -> None:
     # The fixture enables the fpga Flow, so issuance requests the registered Vivado.
     image_id = host_docker.image_id(_IMAGE)
     assert image_id is not None
-    runtime_spec.issue(runtime_spec.IssuanceRequest(workspace, image_id, agent_app=dc.APP_NONE))
+    runtime_spec.issue(
+        runtime_spec.IssuanceRequest(workspace, image_id, agent_app=sandbox_spec.APP_NONE)
+    )
 
 
 def _assert_runtime_boundary(docker: str, container: str) -> None:
@@ -128,7 +129,7 @@ def test_runtime_boundary_guard_rejects_successful_writes(command: str) -> None:
 def _assert_host_gateway_is_unreachable(docker: str, container: str) -> None:
     """Prove a process listening on every host address is unreachable from Session."""
     inspected = run_bounded_child(
-        [docker, "network", "inspect", dc.EGRESS_NETWORK], timeout=2 * hang_guard_s()
+        [docker, "network", "inspect", sandbox_spec.EGRESS_NETWORK], timeout=2 * hang_guard_s()
     )
     assert inspected.returncode == 0, inspected.stderr
     network = json.loads(inspected.stdout)[0]

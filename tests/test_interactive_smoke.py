@@ -21,17 +21,18 @@ from booley.config.host_config import host_config_path
 from booley.config.sandbox import project_image_name
 from booley.core.booley_dir import BooleyPaths
 from booley.core.project_identity import project_label_id
+from booley.core.sandbox_layout import devcontainer_path
 from booley.eda.provisioning.licensing import flexnet_docker
 from booley.flows.implementation_comparison import target_pair_plans_for_handles
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.request import SimRequest
 from booley.harness import init_cmd
 from booley.mcp.base import EXIT_ERROR, EXIT_SUCCESS
-from booley.runtime import auth_token
+from booley.runtime import auth_token, sandbox_spec
 from booley.runtime.endpoint_execution import ExecutionResult
 from booley.runtime.platform_paths import docker_mount_path
 from booley.runtime.sandbox_spec import SandboxSpec
-from booley.runtime.session import devcontainer, session_issuance, session_runtime
+from booley.runtime.session import session_issuance, session_runtime
 from booley.targets.catalog import TargetCatalog
 from tests.conftest import symlink_or_skip
 from tests.docker_cli_guard import docker_cli_absent
@@ -318,7 +319,7 @@ def test_spec_applies_the_host_egress_mode(project: Path) -> None:
     _sandbox(project)
 
     spec = _spec(project)
-    assert spec.network == devcontainer.UNPROXIED_NETWORK
+    assert spec.network == sandbox_spec.UNPROXIED_NETWORK
     assert spec.env["BOOLEY_EGRESS"] == "unproxied"
     assert "HTTP_PROXY" not in spec.env
 
@@ -368,11 +369,11 @@ def test_tracked_devcontainer_is_issued(project: Path, check_only: bool) -> None
 
 
 def _remove_spec(project: Path, _docker: FakeDocker) -> None:
-    devcontainer.devcontainer_path(project).unlink(missing_ok=True)
+    devcontainer_path(project).unlink(missing_ok=True)
 
 
 def _stale_spec(project: Path, _docker: FakeDocker) -> None:
-    path = devcontainer.devcontainer_path(project)
+    path = devcontainer_path(project)
     path.parent.mkdir(exist_ok=True)
     path.write_bytes(b"{}\n")
 
@@ -554,7 +555,7 @@ def test_seed_without_project_data_fails_closed(
     failed = "interactive — " if check_only else "agent_config — Booley Directory missing"
     assert f"✗  {failed}" in capsys.readouterr().out
     assert not booley_dir.exists()
-    assert not devcontainer.devcontainer_path(project).exists()
+    assert not devcontainer_path(project).exists()
 
 
 @pytest.mark.parametrize("provider", [None, "codex"])

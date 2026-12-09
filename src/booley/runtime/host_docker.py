@@ -21,7 +21,7 @@ from booley.runtime.platform_paths import run_captured_bounded
 
 logger = logging.getLogger(__name__)
 
-# --- Object names / labels (network and proxy names shared with devcontainer.py) ---
+# --- Object names / labels (network and proxy names shared with sandbox_spec.py) ---
 EGRESS_NETWORK = "booley-egress-v2"
 PROXY_HOST = "booley-proxy"
 PROXY_PORT = 8080
@@ -190,7 +190,7 @@ def image_id(reference: str) -> str | None:
     )
 
 
-# Per-project persistent home-state volumes (see devcontainer.state_volume_name):
+# Per-project persistent home-state volumes (see sandbox_spec.state_volume_name):
 # booley-<app>-state-<canonical-project-hash>, and T3 Code's booley-t3-state-<hash>.
 _STATE_VOLUME_RE = re.compile(r"^booley-(?:claude|codex|t3)-state-.+")
 

@@ -150,18 +150,11 @@ def _assert_callers_issue_through_requests() -> None:
     assert printed == [], "Sandbox Issuance prints"
 
 
-def test_no_production_module_imports_the_legacy_devcontainer_module(
-    production_source: SourceTreeAnalysis,
-) -> None:
-    """Remove with the module (#7087), which only tests still use."""
+def test_legacy_devcontainer_module_is_retired() -> None:
+    """The dict-spec builder is gone: Sandbox Issuance builds the typed spec (#7087)."""
     legacy = "booley.runtime.session.devcontainer"
-    importers = {
-        dependency.source
-        for dependency in production_source.dependencies
-        if dependency.target == legacy
-    }
 
-    assert importers - {legacy} == set()
+    assert importlib.util.find_spec(legacy) is None, f"{legacy} must be retired"
 
 
 def test_production_source_interface_widths_match_their_ceilings(
@@ -1530,7 +1523,6 @@ _SESSION_PREFIX = "booley.runtime.session"
 _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
     {
         "architecture/test_retired_vscode_terms.py",
-        "devcontainer_spec_support.py",
         "diagnostic_helpers.py",
         "docker/agent_policy_probe.py",
         "docker/test_sandbox_dockerfile.py",
@@ -1542,11 +1534,9 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "flows/fpga/test_vivado_startup.py",
         "flows/test_runtime_reality.py",
         "harness/doctor_environment_support.py",
-        "harness/doctor_run_support.py",
         "harness/session_support.py",
         "harness/setup/test_interactive.py",
         "harness/setup/test_project_origin.py",
-        "harness/setup/test_scaffold.py",
         "harness/test_auth_policy.py",
         "harness/test_auth_token.py",
         "harness/test_auto_doctor.py",
@@ -1554,7 +1544,6 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "harness/test_bootstrap.py",
         "harness/test_bootstrap_egress.py",
         "harness/test_bounded_docker_host_calls.py",
-        "harness/test_devcontainer.py",
         "harness/test_doctor.py",
         "harness/test_doctor_deep.py",
         "harness/test_doctor_deep_execution.py",
@@ -1585,7 +1574,6 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "runtime/test_credential_policy_transport.py",
         "runtime/test_image_keepers.py",
         "runtime/test_incontainer_gateway_provider.py",
-        "runtime/test_incontainer_git_identity.py",
         "runtime/test_incontainer_http_server_inspection.py",
         "runtime/test_inspection.py",
         "runtime/test_inspection_authority.py",
@@ -1596,7 +1584,6 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "runtime/test_license_relay.py",
         "runtime/test_project_resources.py",
         "runtime/test_sandbox_remedy_workflows.py",
-        "runtime/test_sandbox_spec.py",
         "runtime/test_session_admission.py",
         "runtime/test_session_argv.py",
         "runtime/test_session_issuance.py",

@@ -24,17 +24,12 @@ from booley.presentation.terminal_table import render_table
 from booley.projects import cli as project_inventory_cli
 from booley.projects import image_keepers as project_image_keepers
 from booley.projects import inventory as project_inventory
-from booley.runtime import host_install
+from booley.runtime import host_install, sandbox_spec
 from booley.runtime.images import image_lifecycle, project_image
 from booley.runtime.lifecycle_lock import LifecycleLockError
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.session import (
-    devcontainer,
-    issuance_invalidation,
-    session_issuance,
-    session_runtime,
-)
 from booley.runtime.session import image_keepers as runtime_image_keepers
+from booley.runtime.session import issuance_invalidation, session_issuance, session_runtime
 from tests import eda_grant_support
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.sandbox_venue_fake import place
@@ -249,7 +244,7 @@ def test_forget_lists_leftovers_with_sizes_and_tags(
     project = _remember(tmp_path)
     docker.images.update({f"{project_image_name(project)}:latest": _A, "mirror:x": _A})
     root = str(project.resolve())
-    volume = min(devcontainer.state_volume_names(project_name_id(root)))
+    volume = min(sandbox_spec.state_volume_names(project_name_id(root)))
     docker.volumes[volume] = {}
     docker.containers[_CONTAINER] = {"Image": _B, "Volumes": [volume]}
     docker.networks["licensed"] = {"booley.project-id": min(accepted_project_labels(root))}
@@ -273,7 +268,7 @@ def test_forget_purge_removes_unused_own_tags_and_names_the_rest(
     project = _remember(tmp_path, "it's a project")
     family = project_image_name(project)
     docker.images.update({f"{family}:latest": _A, f"{family}-wheel:latest": _B, "mirror:x": _B})
-    volume = min(devcontainer.state_volume_names(project_name_id(str(project.resolve()))))
+    volume = min(sandbox_spec.state_volume_names(project_name_id(str(project.resolve()))))
     docker.volumes[volume] = {}
     assert _cli("projects", "forget", str(project)) == 0
     first = capsys.readouterr().out

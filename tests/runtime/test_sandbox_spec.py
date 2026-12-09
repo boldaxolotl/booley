@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import zoneinfo
 from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.sandbox_spec_support import build_spec
 
 from booley.core.boundary import BoundaryError
-from booley.runtime.session import devcontainer
 
 
 def test_sandbox_spec_codec_round_trip_and_canonical_json() -> None:
@@ -283,43 +284,21 @@ def test_spec_differences_reports_structured_field_drift() -> None:
     assert "actual-pw" not in joined
 
 
-def test_shared_constants_and_helpers_reexported_from_devcontainer() -> None:
-    """Moved Sandbox constants and helpers live in sandbox_spec and are re-exported identically."""
+def test_shared_constants_and_helpers() -> None:
+    """The Sandbox helpers live in sandbox_spec and name volumes and masks as the CLI expects."""
     import booley.runtime.sandbox_spec
 
     sandbox_spec = booley.runtime.sandbox_spec
 
-    constants = (
-        "APP_CLAUDE",
-        "APP_CODEX",
-        "APP_NONE",
-        "SUPPORTED_APPS",
-        "EGRESS_NETWORK",
-        "UNPROXIED_NETWORK",
-        "PROXY_HOST",
-        "PROXY_PORT",
-        "PROXY_URL",
-        "INTERACTIVE_ROLE_LABEL",
-        "SESSION_PIDS_LIMIT",
-        "AGENT_HOME",
-        "BOOLEY_DIR_BASENAME",
-        "APP_STATE_DIR",
-    )
-    for name in constants:
-        assert getattr(devcontainer, name) is getattr(sandbox_spec, name)
-
-    helpers = (
+    for name in (
         "state_volume_name",
         "t3_state_volume_name",
         "t3_state_volume_mount",
         "state_volume_names",
         "mask_paths_error",
         "spec_name",
-    )
-    for name in helpers:
-        fn = getattr(sandbox_spec, name)
-        assert getattr(devcontainer, name) is fn
-        assert fn.__module__ == "booley.runtime.sandbox_spec"
+    ):
+        assert getattr(sandbox_spec, name).__module__ == "booley.runtime.sandbox_spec"
 
     assert sandbox_spec.state_volume_name("codex", "proj", "api_key") == (
         "booley-codex-state-proj-api_key"
@@ -335,22 +314,6 @@ def test_shared_constants_and_helpers_reexported_from_devcontainer() -> None:
     )
 
 
-def _build(app: str = "claude", policy: str = "subscription", token: str | None = None, **options):
-    from booley.runtime import auth_token, sandbox_spec
-
-    plan = auth_token.CredentialPlan(app, policy, None, (), (), token_seed=token and Path(token))
-    return sandbox_spec.build_sandbox_spec(
-        app,
-        cli_seeds=[sandbox_spec.CliSeeds(plan, token)],
-        image="img",
-        workspace_source="/repo",
-        booley_dir_source="/repo/.booley",
-        project_id="proj",
-        project_label="label",
-        **options,
-    )
-
-
 _BASE_BINDS = (("/repo", "/work", False), ("/repo/.booley", "/booley", False))
 _CLAUDE_VOLUMES = (
     ("booley-claude-state-proj", "/home/agent/.claude"),
@@ -362,11 +325,18 @@ _CLAUDE_VOLUMES = (
     ("options", "binds", "volumes"),
     [
         pytest.param(
-            {"mask_paths": (".booley/private", "notes/"), "mask_source": "/empty"},
+            {
+                "mask_paths": (".booley/private", "notes/", "a/./b/", "c//d"),
+                "mask_source": "/empty",
+                "host_skills": (("custom", "/skills/custom"),),
+            },
             (
+                ("/skills/custom", "/home/agent/.booley-host-skills/custom", True),
                 ("/empty", "/work/.booley/private", True),
                 ("/empty", "/booley/private", True),
                 ("/empty", "/work/notes", True),
+                ("/empty", "/work/a/b", True),
+                ("/empty", "/work/c/d", True),
             ),
             _CLAUDE_VOLUMES,
             id="masks",
@@ -403,6 +373,9 @@ _CLAUDE_VOLUMES = (
             id="codex-api-key-seed",
         ),
         pytest.param(
+            {"app": "none", "token": "/whatever"}, (), (), id="none-has-no-seed-or-state"
+        ),
+        pytest.param(
             {"legacy_clis": frozenset({"claude"})},
             (),
             (("booley-claude-state-proj-subscription", "/home/agent/.claude"), _CLAUDE_VOLUMES[1]),
@@ -411,7 +384,7 @@ _CLAUDE_VOLUMES = (
     ],
 )
 def test_build_sandbox_spec_mounts_each_setting(options, binds, volumes) -> None:
-    spec = _build(**options)
+    spec = build_spec(**options)
 
     assert tuple((m.source, m.target, m.readonly) for m in spec.bind_mounts) == _BASE_BINDS + binds
     assert tuple((m.source, m.target) for m in spec.volume_mounts) == volumes
@@ -442,7 +415,7 @@ _PROXY = "http://booley-proxy:8080"
     ids=["proxy", "unproxied", "memory"],
 )
 def test_build_sandbox_spec_egress_limits_and_hardening(options, network, env, limits) -> None:
-    spec = _build(**options)
+    spec = build_spec(**options)
 
     assert spec.network == network
     assert {key: spec.env.get(key) for key in env} == env
@@ -454,3 +427,190 @@ def test_build_sandbox_spec_egress_limits_and_hardening(options, network, env, l
         " && python -m booley.harness.incontainer_register"
     )
     assert (spec.post_create_command, spec.post_start_command) == (start, start)
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        pytest.param({"mask_paths": ["secret"]}, "mask_source", id="mask-without-source"),
+        pytest.param({"app": "emacs"}, "unknown app", id="unknown-app"),
+    ],
+)
+def test_build_sandbox_spec_rejects_unusable_inputs(options, message) -> None:
+    """Silently dropping a mask would give the agent the visibility the Project configured away."""
+    with pytest.raises(ValueError, match=message):
+        build_spec(**options)
+
+
+@pytest.mark.parametrize(
+    ("paths", "message"),
+    [
+        pytest.param(None, None, id="absent"),
+        pytest.param([], None, id="empty"),
+        pytest.param(["secret/oracle", ".booley/lanes/b", "notes.md"], None, id="valid"),
+        pytest.param("secret", "list of strings", id="not-a-list"),
+        pytest.param(["ok", 3], "list of strings", id="not-strings"),
+        *(
+            pytest.param([entry], "workspace-relative", id=f"unsafe-{entry or 'blank'}")
+            for entry in ["/etc", "../outside", "a/../b", ".", "", "win\\path"]
+        ),
+        pytest.param([".booley"], "subtrees", id="whole-booley-dir"),
+        pytest.param([".booley/"], "subtrees", id="whole-booley-dir-slash"),
+    ],
+)
+def test_mask_paths_error(paths, message) -> None:
+    """The ``[sandbox].mask_paths`` shape: workspace-relative subtrees, never the whole ``.booley``."""
+    from booley.runtime import sandbox_spec
+
+    error = sandbox_spec.mask_paths_error(paths)
+    if message is None:
+        assert error is None
+    else:
+        assert error is not None and message in error
+
+
+def test_project_resource_names(tmp_path: Path) -> None:
+    """One name format, shared with ``booley doctor``'s orphan check, keyed by canonical identity."""
+    import hashlib
+    import os
+
+    from booley.runtime import sandbox_spec
+
+    assert sandbox_spec.state_volume_name("claude", "myproj") == "booley-claude-state-myproj"
+    assert sandbox_spec.state_volume_name("codex", "myproj") == "booley-codex-state-myproj"
+    assert sandbox_spec.state_volume_name("none", "myproj") is None
+    first = tmp_path / "one" / "project"
+    second = tmp_path / "two" / "project"
+    first.mkdir(parents=True)
+    second.mkdir(parents=True)
+    first_id = sandbox_spec.canonical_project_id(first)
+    second_id = sandbox_spec.canonical_project_id(second)
+    assert first_id != second_id
+    assert sandbox_spec.state_volume_name("claude", first_id) != sandbox_spec.state_volume_name(
+        "claude", second_id
+    )
+    expected = hashlib.sha256(os.path.normcase(str(first.resolve())).encode()).hexdigest()[:32]
+    assert first_id == expected
+    assert expected in (sandbox_spec.state_volume_mount("claude", expected) or "")
+
+
+def test_subscription_keeps_the_unsuffixed_login_volume() -> None:
+    from booley.runtime import auth_token, sandbox_spec
+
+    def claude_volume(policy: str) -> str:
+        spec = build_spec("claude", policy=policy, project_id="one-project")
+        return next(m.source for m in spec.volume_mounts if m.target.endswith("/.claude"))
+
+    subscription = claude_volume("subscription")
+    assert subscription == sandbox_spec.state_volume_name(
+        "claude", "one-project", auth_token.VISITOR_AUTH
+    )
+    assert "-subscription" not in subscription
+    assert claude_volume("api_key") == f"{subscription}-api_key"
+    current = sandbox_spec.state_volume_mount("claude", "one-project")
+    legacy = sandbox_spec.state_volume_mount("claude", "one-project", "subscription", legacy=True)
+    assert current is not None and legacy is not None
+    assert "-subscription," in legacy
+    assert sandbox_spec.legacy_subscription_clis([legacy, current], "one-project") == {"claude"}
+    assert sandbox_spec.legacy_subscription_clis([current], "one-project") == frozenset()
+    assert sandbox_spec.legacy_subscription_clis([legacy], "other-project") == frozenset()
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        pytest.param({}, id="empty"),
+        pytest.param({"remoteEnv": {}}, id="no-record"),
+        pytest.param({"remoteEnv": "not-a-table"}, id="not-a-table"),
+        pytest.param({"remoteEnv": {"BOOLEY_AGENT_APP": 42}}, id="not-a-string"),
+    ],
+)
+def test_spec_agent_app_of_a_hand_written_spec(spec) -> None:
+    """A hand-written ``devcontainer.json`` that names no usable app configures none."""
+    from booley.runtime import sandbox_spec
+
+    assert sandbox_spec.spec_agent_app(spec) is None
+    assert sandbox_spec.spec_agent_app({"remoteEnv": {"BOOLEY_AGENT_APP": "codex"}}) == "codex"
+
+
+_CACHE_ROOT = "/booley/.runtime/compiler-cache/ccache"
+_HAS_TBILISI = "Asia/Tbilisi" in zoneinfo.available_timezones()
+
+
+@pytest.mark.parametrize(
+    ("options", "env", "forwarded"),
+    [
+        pytest.param(
+            {},
+            {"BOOLEY_COMPILER_CACHE_ROOT": _CACHE_ROOT, "GIT_CONFIG_KEY_0": "user.name"},
+            (),
+            id="cache-identity-and-defaults",
+        ),
+        pytest.param(
+            {"fixed_env": {"XILINXD_LICENSE_FILE": "2100@booley-license-xilinx"}},
+            {
+                "XILINXD_LICENSE_FILE": "2100@booley-license-xilinx",
+                "BOOLEY_COMPILER_CACHE_ROOT": _CACHE_ROOT,
+                "GIT_CONFIG_KEY_0": None,
+            },
+            (),
+            id="fixed-host-policy",
+        ),
+        pytest.param(
+            {"local_timezone": "Asia/Tbilisi"},
+            {"BOOLEY_LOCAL_TIMEZONE": "Asia/Tbilisi", "TZ": "Asia/Tbilisi"},
+            (),
+            id="iana-timezone",
+            marks=pytest.mark.skipif(
+                not _HAS_TBILISI, reason="needs the IANA zone database (Windows has no tzdata)"
+            ),
+        ),
+        pytest.param(
+            {"local_timezone": "+04:00"},
+            {"BOOLEY_LOCAL_TIMEZONE": "+04:00", "TZ": None},
+            (),
+            id="offset-timezone-keeps-utc",
+        ),
+        pytest.param(
+            {"local_timezone": "posixrules"},
+            {"BOOLEY_LOCAL_TIMEZONE": "posixrules", "TZ": None},
+            (),
+            id="loadable-non-zone",
+        ),
+        pytest.param(
+            {"local_timezone": ""},
+            {"BOOLEY_LOCAL_TIMEZONE": None, "TZ": None},
+            (),
+            id="no-timezone",
+        ),
+        pytest.param(
+            {"project_id": "aaa"},
+            {"BOOLEY_T3_BASE_DIR": "/home/agent/.t3-aaa"},  # users' pairings depend on it
+            (),
+            id="t3-base-dir-of-the-project",
+        ),
+        pytest.param(
+            {"app": "none", "project_id": "aaa"},
+            {"BOOLEY_T3_BASE_DIR": None},
+            (),
+            id="no-agent-no-t3-base-dir",
+        ),
+        pytest.param(
+            {
+                "app": "codex",
+                "policy": "api_key",
+                "token": "/home/u/api-key",
+                "credentials": {"OPENAI_API_KEY": "SYNTHETIC_KEY"},
+            },
+            {"BOOLEY_AGENT_APP": "codex"},
+            ("OPENAI_API_KEY",),
+            id="credential-is-named-never-valued",
+        ),
+    ],
+)
+def test_build_sandbox_spec_environment(options, env, forwarded) -> None:
+    spec = build_spec(**options)
+
+    assert {key: spec.env.get(key) for key in env} == env
+    assert spec.forwarded_env_keys == forwarded
+    assert "SYNTHETIC_KEY" not in json.dumps(spec.to_dict())
