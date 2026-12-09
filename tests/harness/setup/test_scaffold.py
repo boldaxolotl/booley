@@ -17,8 +17,10 @@ import yaml
 
 from booley.audit import target_matrix
 from booley.config.sandbox import project_image_name
+from booley.core import doctor_selftest
 from booley.core.booley_dir import init_booley_dir_scope
-from booley.fusesoc import fusesoc_registry, selftest_overlay
+from booley.flows.sim import selftest_overlay
+from booley.fusesoc import fusesoc_registry
 from booley.fusesoc.fusesoc_registry import core_schema_errors, read_core
 from booley.harness import doctor, init_cmd
 from booley.harness.init_cmd import BOOLEY_TOML_SKELETON, TESTS_TOML_SKELETON
@@ -46,7 +48,7 @@ from tests.subprocess_budget import run_bounded_child
 def _resolve(root, selector, build_root, *, doctor_private=False):
     with pytest.MonkeyPatch.context() as patch:
         if doctor_private:
-            patch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+            patch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
         handle = TargetCatalog.build(root).select(selector)
     return fusesoc_registry.resolve_target_handle(handle, build_root=build_root)
 
@@ -273,7 +275,7 @@ def test_scaffold_supplies_doctor_fail_path_fixtures(
     assert {"sim_my_ip", "synth_my_ip", *lint_targets} <= public
     assert "lint_selftest_bad" not in public
     assert "lint_selftest_bad" not in {entry.name for entry in collect_surface(tmp_path).entries()}
-    monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+    monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
     assert TargetCatalog.build(tmp_path).select("lint_selftest_bad").doctor_private
 
 
