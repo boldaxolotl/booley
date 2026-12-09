@@ -9,7 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
 
-from booley.fusesoc import fusesoc_registry, selftest_overlay
+from booley.core.doctor_selftest import bad_selftest_requested
+from booley.fusesoc import fusesoc_registry
 from booley.fusesoc.target_inspection import (
     # Intentional private adapter seam: TargetCatalog is the only production
     # owner allowed to drive source inspection.
@@ -51,7 +52,7 @@ def selector_is_alias(authored: str, displayed: str) -> bool:
 
 
 def _doctor_private_authority() -> bool:
-    return os.environ.get(selftest_overlay.INTERNAL_KIND_ENV) == selftest_overlay.BAD_KIND
+    return bad_selftest_requested(os.environ)
 
 
 @dataclass
