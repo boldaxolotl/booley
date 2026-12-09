@@ -122,7 +122,7 @@ def inspect_sandbox_recovery() -> SandboxRecoveryResult:
     findings = Findings()
     findings.warn(
         f"{error}; Doctor skips the checks that need the Sandbox",
-        "run `booley session up`, which completes the recovery, then rerun `booley doctor`",
+        "run `booley session up`, which completes the recovery, then rerun `booley host doctor`",
         check_id="host.sandbox-recovery-pending",
     )
     return SandboxRecoveryResult(findings.report(), startup_error=error)
@@ -471,7 +471,6 @@ def inspect_host_subscription_note(cli: str) -> DiagnosticReport:
     label = _AGENT_APP_LABELS[cli]
     findings.note(
         f"{label}: subscription sign-in is checked inside the Sandbox; "
-        "run `booley doctor` in a T3 Code thread's terminal to check it "
-        "(from a host shell: `booley session enter -- booley doctor`)"
+        f"run {sandbox_detection.sandbox_doctor()} to check it"
     )
     return findings.report()

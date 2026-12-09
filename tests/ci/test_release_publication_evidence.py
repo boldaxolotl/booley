@@ -13,7 +13,6 @@ import gzip
 import importlib
 import io
 import json
-import os
 import random
 import subprocess
 import sys
@@ -268,7 +267,7 @@ def test_gather_runs_the_archived_member_as_an_executable(fake: HttpsOpenerFake)
 
     [(data, mode)] = ran
     assert data == _BINARY
-    assert os.name == "nt" or mode & 0o111 == 0o111
+    assert mode & 0o111 == 0o111
 
 
 def test_gather_finds_the_release_on_a_later_page(fake: HttpsOpenerFake) -> None:

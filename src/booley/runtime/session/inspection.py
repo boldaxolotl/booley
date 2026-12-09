@@ -149,7 +149,7 @@ def _check_sandbox_spec(request: RuntimeInspectionRequest, report: Findings) -> 
     """
     location = runtime_context.runtime_location()
     if location is runtime_context.RuntimeLocation.ISSUED_SANDBOX:
-        report.note("Sandbox spec drift is checked by host `booley doctor`")
+        report.note("Sandbox spec drift is checked by `booley host doctor`")
     elif location is runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX:
         _check_hand_written_spec(request, report)
     else:
@@ -291,7 +291,7 @@ def _image_current(
         authority = (
             ""
             if runtime_context.in_hand_written_sandbox()
-            else " and host `booley doctor` is authoritative"
+            else " and `booley host doctor` is authoritative"
         )
         report.note(
             f"{spec.source} has an immutable image pin, but [sandbox].image "
@@ -373,7 +373,7 @@ def _compare_with_expected_spec(
         report.warn(
             "Sandbox spec drift cannot be checked: the spec `booley init` would issue "
             f"cannot be built: {exc}",
-            "fix the error, then rerun `booley doctor`",
+            "fix the error, then rerun `booley host doctor`",
             check_id="interactive.devcontainer-unverified",
             subject=str(devcontainer_path(request.project_root)),
         )
@@ -436,9 +436,9 @@ def _check_issued_session_runtime(request: RuntimeInspectionRequest, report: Fin
         issued = runtime_spec.validate_issued(request.project_root, read_only=True)
     except (OSError, ValueError, runtime_spec.RuntimeSpecError) as exc:
         if isinstance(exc, runtime_spec.ProjectConfigError):
-            remedy = f"fix {exc.location}, then rerun `booley doctor`"
+            remedy = f"fix {exc.location}, then rerun `booley host doctor`"
         elif isinstance(exc, runtime_spec.DockerUnavailableError):
-            remedy = "check that Docker is running and responsive, then rerun `booley doctor`"
+            remedy = "check that Docker is running and responsive, then rerun `booley host doctor`"
         else:
             remedy = request.remedy
         report.fail(f"Sandbox host issuance is invalid: {exc}", remedy)

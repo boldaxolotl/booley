@@ -35,14 +35,24 @@ differ by OS tells us nothing new there. The `flake-stress` Windows leg likewise
 repeats only the changed modules that are registered, and is absent when none
 is.
 
-The weekly `full-python-matrix.yml` runs the complete suite on Ubuntu and
-Windows for Python 3.11, 3.13, and 3.14, so a Windows failure in an
-unregistered module still shows within a week. It is the only complete-suite run
-on Windows and on Python 3.13.
+The weekly `full-python-matrix.yml` runs the complete suite on Ubuntu for
+Python 3.11, 3.13, and 3.14, and the registered OS-specific modules on Windows
+for Python 3.11 and 3.13. Most Booley code runs in the Sandbox, so a Windows
+failure outside those modules is rarely a host bug: register a test that meets
+the [OS-specific](#os-specific-tests) rule instead of relying on a Windows run
+of everything. The Tests workflow
+already covers Windows Python 3.14. This weekly run is the only complete-suite
+run on Python 3.13 and the only OS-specific run on Windows Python 3.11 and 3.13.
+
+Each leg runs as four duration-balanced shards, because one job per leg outgrew
+the 30-minute job limit. A `verify` job per leg proves the shards together
+selected every collected test once and reported at least the leg's
+collection-collapse floor (`min_tests`): 10,000 on Ubuntu, 3,000 on Windows.
 
 Every Linux and weekly complete-suite run uses `-m "not native_bwave"`; the
 `bwave-integration` job runs the `native_bwave` tests, which need the compiled
-B-Wave binary. The Windows `test` legs add `os_specific` to that expression.
+B-Wave binary. The Windows legs of both workflows add `os_specific` to that
+expression.
 
 ## Main pushes and the nightly run
 
@@ -78,12 +88,18 @@ text, argument parsing, and config loaders on Windows.
 
 ## OS-specific tests
 
-A test module is OS-specific when its subject depends on OS behavior: paths,
-file locks, process trees, signals, subprocess launching, console encoding,
-symlinks, or a platform branch. Register it by that rule in
-`tests/os_specific.py`, the only place that applies the `os_specific` marker.
+A test runs on Windows only when the code it exercises runs on a Windows host
+and the test drives real OS behavior there; a faked platform or a mocked process
+does not count (see [principle 16][principle-16]).
+Register only such tests in `tests/os_specific.py`, the only place that applies
+the `os_specific` marker. Keep them in small modules: when a module mixes them
+with other tests, move them into a registered `<module>_host.py` sibling. A test
+module of Sandbox-only code that branches on the platform stays registered and
+is listed in `tests/sandbox_only.py`, so Windows collects and skips it.
 The marker skips nothing; the Windows `test` legs select on it (see
 [Which Python and OS runs which tests](#which-python-and-os-runs-which-tests)).
+
+[principle-16]: ../../docs/internals/CODING_PRINCIPLES.md#16-verification-is-deterministic-and-bounded
 
 `tests/architecture/test_os_specific_tests.py` fails on:
 

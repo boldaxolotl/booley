@@ -664,7 +664,6 @@ def test_post_commit_collection_failure_reports_incomplete_collection(
     assert "coverage_record" not in detail
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX unreadable-directory regression")
 @pytest.mark.parametrize("relative", ["unreadable", ".booley/unreadable"])
 def test_unreadable_unrelated_directory_does_not_block_coverage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: str

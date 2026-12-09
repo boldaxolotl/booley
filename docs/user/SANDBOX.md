@@ -28,8 +28,8 @@ host Git writes outside the Project. This is
 [issue #1529](https://github.com/boldaxolotl/Booley/issues/1529); a fix is
 scheduled for reconsideration on **31 DEC 2026**, not promised for that date.
 
-Doctor does not detect the tampering, and host-side Doctor can itself trigger
-it. A clean Doctor run or a clean diff is not a security clearance: Git
+Doctor does not detect the tampering, and `booley host doctor` can itself
+trigger it. A clean Doctor run or a clean diff is not a security clearance: Git
 configuration and hooks don't show up in the diff.
 
 Until it is fixed, after untrusted agent work:
@@ -37,7 +37,7 @@ Until it is fixed, after untrusted agent work:
 - Inspect Git only inside an already-running Sandbox.
 - Avoid host Git on that checkout, including your editor's automatic Git
   integration and Booley commands that call Git (`booley init`,
-  `booley session refresh`, host-side `booley doctor`). No host Booley command
+  `booley session refresh`, `booley host doctor`). No host Booley command
   is known to be safe there.
 - Don't approve host execution of Project files such as workspace tasks or
   `.envrc`.
@@ -320,7 +320,7 @@ Run these commands on the host, outside the Sandbox:
 5. [Apply the change](#after-changing-sandbox-settings).
 
 `booley projects` lists every Project on this machine with its Grants. If
-Vivado will not start, run `booley doctor` on the host.
+Vivado will not start, run `booley host doctor`.
 Flow options and optimization profiles are in [FLOW-FPGA.md](FLOW-FPGA.md).
 
 **Floating licenses are experimental.** `booley eda license register` records a
@@ -364,8 +364,8 @@ unknown key or an invalid value.
 
 After editing the file, run `booley bootstrap`. A changed `egress` also needs
 [each Project's Sandbox recreated](#after-changing-sandbox-settings); until
-then a running Sandbox keeps its previous mode. Host-side Doctor warns about
-this Project's own Sandbox and notes other Projects' Sandboxes.
+then a running Sandbox keeps its previous mode. `booley host doctor` warns
+about this Project's own Sandbox and notes other Projects' Sandboxes.
 
 To switch `egress` without editing the file, run
 `booley bootstrap --egress unproxied` (or `proxy`). It records the mode,

@@ -253,7 +253,7 @@ def _sandbox_venue(checkout: Path) -> _SandboxVenue:
     if work_dir is None or booley_dir is None:
         reason = (
             f"linked worktree {checkout} is outside the issued Sandbox mounts; "
-            f"run `booley doctor` from the Project Root {main}"
+            f"run {runtime_context.sandbox_doctor()} on the main checkout {main}"
         )
         return _SandboxVenue(main, None, None, reason)
     return _SandboxVenue(main, work_dir, booley_dir, None)
@@ -1576,7 +1576,7 @@ def _no_docker_skip_reason() -> str:
     )
     if runtime_context.in_hand_written_sandbox():
         return inside
-    return f"{inside}. Run `booley doctor` on the host to audit the sandbox images"
+    return f"{inside}. Run `booley host doctor` on the host to check the Sandbox Image"
 
 
 def _check_current_runtime_web_isolation(_pass: Check, _fail: Fail) -> None:
@@ -2540,7 +2540,7 @@ def _check_project_trackability(root: Path, booley_dir: Path, _warn: Warn) -> No
         )
     for error in inspection.errors:
         _warning_sink(_warn, "project.trackability-inspection", subject="inspection-incomplete")(
-            error, "repair repository access and rerun booley doctor"
+            error, f"repair repository access and rerun {runtime_context.sandbox_doctor()}"
         )
 
 
@@ -2757,7 +2757,7 @@ def _check_agent_backend_health(
             f"worker backend configured locally: {cfg.active_backend.name}; "
             "provider authorization was not exercised and the CLI was not started "
             "by plain Doctor "
-            "(run `booley doctor --deep` for a live check)"
+            f"(run {runtime_context.sandbox_doctor(' --deep')} for a live check)"
         )
 
 

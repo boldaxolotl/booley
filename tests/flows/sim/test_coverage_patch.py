@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import pytest
@@ -25,13 +24,9 @@ from tests.flows.sim.test_verilator_coverage_build_reuse import (
 )
 from tests.fusesoc_test_support import CORE_TEXT, write_core
 
-_posix_build = pytest.mark.skipif(
-    os.name == "nt", reason="Verilator coverage builds are proven in the POSIX Sandbox"
-)
 _AUTHORED = ["--timing", "--coverage", "--coverage-line", "-CFLAGS", "-DKEEP", "--no-timing"]
 
 
-@_posix_build
 @pytest.mark.parametrize("trace", [False, True], ids=["coverage", "trace-coverage"])
 def test_coverage_builds_replace_authored_collector_switches(
     coverage_env: Path,  # noqa: F811
@@ -61,7 +56,6 @@ def test_coverage_builds_replace_authored_collector_switches(
     assert (coverage_env / "demo.core").read_bytes() == authored_core
 
 
-@_posix_build
 @pytest.mark.parametrize(
     ("section", "bridged"),
     [

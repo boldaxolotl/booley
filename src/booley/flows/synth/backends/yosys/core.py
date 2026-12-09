@@ -28,6 +28,12 @@ from booley.flows.synth.backends.yosys.discovery import (
     resolve_liberty,
 )
 from booley.flows.synth.backends.yosys.parsing import NAND2_AREA_UM2, area_to_kge
+from booley.flows.synth.backends.yosys.tristate import (
+    TRISTATE_MERGE,
+    TRISTATE_RESOLVE,
+    TristateBuffer,
+    tristate_mapping_commands,
+)
 from booley.flows.synth.mode import SYNTH_MODE_CHOICES, SynthMode
 from booley.flows.synth.timing import (
     DEFAULT_STA_UTILIZATION_PCT,
@@ -436,7 +442,12 @@ def _yosys_output_commands(lib_path: str, out_dir: str, design_name: str) -> str
 
 
 def build_yosys_script(
-    spec: SynthSpec, *, sources: list[Path], inc_dirs: list[Path], work_dir: Path
+    spec: SynthSpec,
+    *,
+    sources: list[Path],
+    inc_dirs: list[Path],
+    work_dir: Path,
+    tristate_buffer: TristateBuffer | None,
 ) -> str:
     """Build the Yosys synthesis command script string for *spec*.
 
@@ -447,8 +458,10 @@ def build_yosys_script(
 
     ``spec.frontend`` selects how the RTL enters Yosys — see
     :func:`_rtl_frontend_commands`, which builds the shared read-design prefix.
-    The tech-mapping tail (dfflibmap → ABC → stat) added here is identical for
-    both frontends.
+    The tech-mapping tail (dfflibmap → tristate map → ABC → stat) added here is
+    identical for both frontends. *tristate_buffer* is the liberty's tristate
+    buffer (:func:`~booley.flows.synth.backends.yosys.tristate.write_tristate_map`);
+    with ``None``, a tristate that still drives a port stops the run.
 
     The middle is Yosys's own ``synth`` pass. It used to be a hand-rolled
     ``opt; check -noinit; memory; fsm; techmap``, which skipped the
@@ -480,6 +493,13 @@ def build_yosys_script(
     )
     parameter_guard = _parameter_guard_commands(design_name, work_dir, defines)
     synth, premap_check = _yosys_synth_commands(spec, out_dir)
+    # Tristates are merged before ``synth`` (after an explicit flatten, so
+    # drivers in different instances share a net) and resolved after it.
+    merge = "; ".join((["flatten"] if spec.flatten else []) + list(TRISTATE_MERGE))
+    resolve = "; ".join(TRISTATE_RESOLVE)
+    tristate_map = tristate_mapping_commands(
+        tristate_buffer, design_name, work_dir, _quote_yosys_path
+    )
     dfflibmap = f"dfflibmap -liberty {lib_path}"
     abc = _build_abc_command(
         lib_path,
@@ -493,7 +513,10 @@ def build_yosys_script(
     final_check = _yosys_final_check_commands(lib_path, out_dir, design_name)
     wout = _yosys_output_commands(lib_path, out_dir, design_name)
 
-    return f"{hls}; {parameter_guard}; {synth}; {premap_check}; {dfflibmap}; {abc}; {final_check}; {wout}"
+    return (
+        f"{hls}; {parameter_guard}; {merge}; {synth}; {resolve}; {premap_check}; "
+        f"{dfflibmap}; {tristate_map}; {abc}; {final_check}; {wout}"
+    )
 
 
 def _build_abc_command(

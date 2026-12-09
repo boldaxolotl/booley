@@ -492,9 +492,12 @@ def sandbox_project(project: ProjectAudit | None, reporter: Reporter) -> Project
         return project
     sandbox = readiness.load_project(main).project
     if sandbox is None:
+        command = (
+            "booley doctor" if runtime_context.inside_session_runtime() else "booley host doctor"
+        )
         reporter.fail_(
             f"Sandbox checks skipped - the main checkout {main} has no valid project config",
-            f"run `booley doctor` in {main}",
+            f"run `{command}` in {main}",
         )
     return sandbox
 

@@ -244,8 +244,8 @@ Try:
 - Dev Containers container refusal and removal
   ([fixtures/legacy-client/README.md](fixtures/legacy-client/README.md)): when
   a container labeled as created by Dev Containers exists for the Project,
-  `booley session up`, `booley session refresh` and `booley doctor` refuse or
-  fail without changing it and print its removal commands; removing it lets
+  `booley session up`, `booley session refresh` and `booley host doctor` refuse
+  or fail without changing it and print its removal commands; removing it lets
   `booley session up` start a Sandbox.
 Look for: orphaned processes, a container stopped or removed, a failure that
 names no step or leaves a rerun unable to converge.

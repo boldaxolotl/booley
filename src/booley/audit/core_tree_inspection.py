@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
+from booley.core.sandbox_detection import sandbox_doctor
 from booley.fusesoc import core_security, fusesoc_registry
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle
@@ -207,7 +208,9 @@ def _report_recursive_symlink_group(
     relative = sorted(path.relative_to(root).as_posix() for path in paths)
     shown = ", ".join(relative[:3])
     if len(relative) > 3:
-        shown += f", +{len(relative) - 3} more; run booley doctor --verbose for all link paths"
+        shown += (
+            f", +{len(relative) - 3} more; run {sandbox_doctor(' --verbose')} for all link paths"
+        )
     noun = "link" if len(relative) == 1 else "links"
     verb = "resolves" if len(relative) == 1 else "resolve"
     findings.fail(

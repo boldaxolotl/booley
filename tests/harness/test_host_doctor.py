@@ -380,6 +380,11 @@ def test_booley_doctor_dispatches_to_host_and_sandbox_producers_preserving_cli(
         assert any("BOOLEY_CONTAINER=1" in m for m in finding_messages(result, Severity.PASS))
         assert not finding_messages(result, check_id="session.agent-on-host")
         assert not finding_messages(result, check_id="sandbox.image-stale")
+        assert "`booley host doctor`" in out
+        assert not re.search(
+            r"booley doctor`? on the host|host `booley doctor`|on the host run `booley doctor`",
+            out,
+        )
 
 
 # `container create`/`cp`/`rm` are absent: the issuance rebuild that uses them is faked here and
@@ -411,6 +416,22 @@ def _host_project(
     )
     monkeypatch.chdir(tmp_path)
     return booley_dir, commands
+
+
+def test_host_doctor_sends_its_reruns_to_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _host_project(tmp_path, monkeypatch)
+    place(monkeypatch, RuntimeLocation.HOST)
+    session.prepare_invalidation(str(tmp_path))  # a pending Sandbox recovery
+
+    run_booley(monkeypatch, "host", "doctor")
+    out = capsys.readouterr().out
+
+    assert "then rerun `booley host doctor`" in out
+    # Plain `booley doctor` appears only in the Sandbox route.
+    sandbox_route = "`booley doctor` in a T3 Code thread's terminal"
+    assert out.count("`booley doctor`") == out.count(sandbox_route)
 
 
 def _tree(*roots: Path) -> dict[Path, bytes | None]:

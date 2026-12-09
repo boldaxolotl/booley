@@ -19,9 +19,9 @@ work="$2"
 if (( $# == 2 )); then
   exit 0
 fi
-mkdir -p "$work/abc-control" "$work/collision-preserve" "$work/collision-attribute" "$work/comb-loop"
+mkdir -p "$work/abc-control" "$work/collision-preserve" "$work/collision-attribute" "$work/comb-loop" "$work/tristate"
 mkdir -p "$work/repair-off/reports" "$work/repair-on/reports"
-for path in synth.ys synth-undriven.ys abc-control/synth.ys collision-preserve/synth.ys collision-attribute/synth.ys comb-loop/synth.ys run_openroad-repair-off.tcl run_openroad-repair-on.tcl repair-off/run_openroad.tcl repair-on/run_openroad.tcl; do
+for path in synth.ys synth-undriven.ys abc-control/synth.ys collision-preserve/synth.ys collision-attribute/synth.ys comb-loop/synth.ys tristate/synth.ys run_openroad-repair-off.tcl run_openroad-repair-on.tcl repair-off/run_openroad.tcl repair-on/run_openroad.tcl; do
   echo generated > "$work/$path"
 done
 """
@@ -42,6 +42,12 @@ case "$work" in
   */comb-loop)
     printf 'Warning: found logic loop in module dut:\nFound and reported 1 problems.\n' > "$work/premap_check_dut.txt"
     echo 'Found and reported 0 problems.' > "$work/check_dut.txt"
+    ;;
+  */tristate)
+    echo 'Found and reported 0 problems.' > "$work/check_dut.txt"
+    echo 'Found and reported 0 problems.' > "$work/premap_check_dut.txt"
+    echo 'TBUF_X1 1' > "$work/stat_dut.txt"
+    echo 'module dut; endmodule' > "$work/synth_dut.v"
     ;;
   *)
     echo healthy > "$work/log_abc_dut.txt"
@@ -136,12 +142,18 @@ _EVIDENCE = {
     "none": dict.fromkeys(
         ("check_dut_driven.txt", "check_dut_undriven.txt", "premap_check_dut.txt")
     )
-    | dict.fromkeys(("comb-loop/premap_check_dut.txt", "repair-on/reports/placement.txt")),
+    | dict.fromkeys(
+        (
+            "comb-loop/premap_check_dut.txt",
+            "tristate/yosys.log",
+            "tristate/stat_dut.txt",
+            "repair-on/reports/placement.txt",
+        )
+    ),
 }
 _UNRETAINED = "Could not retain all OpenROAD runtime evidence"
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX shell runtime probe")
 @pytest.mark.parametrize(
     ("failure", "blocked_export", "returncode", "message"),
     [

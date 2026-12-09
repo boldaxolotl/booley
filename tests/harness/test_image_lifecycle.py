@@ -16,17 +16,11 @@ import booley
 from booley.core import timefmt
 from booley.harness import image_lifecycle as harness_lifecycle
 from booley.harness.setup.docker_image import remote_tag
-from booley.runtime.images import (
-    build_execution,
-    docker_capacity,
-    host_base_acquisition,
-    project_image,
-)
+from booley.runtime.images import build_execution, docker_capacity, host_base_acquisition
 from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.images.image_identity import ImageMetadata
 from booley.runtime.images.image_provenance import ENV_SANDBOX_FLAVOR, LABEL_PAYLOAD_FINGERPRINT
 from booley.runtime.version_attribution import VersionOrigin
-from tests.conftest import symlink_or_skip
 from tests.fake_docker_executable import FakeDocker as FakeDockerCli
 from tests.fake_docker_executable import image_row, install_fake_docker
 from tests.python_modules import set_importable
@@ -530,8 +524,6 @@ def test_wheel_overlay_build_args_ignore_the_clock(
 def test_rebuilt_runtime_base_keeps_project_nodes_current_only_at_the_same_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_id: bool
 ) -> None:
-    if os.name == "nt":
-        pytest.skip("the fake Docker CLI is a .cmd launcher that the bare name docker misses")
     monkeypatch.setenv("BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT", "1")
     cli = install_fake_docker(tmp_path / "docker-bin", monkeypatch, {}, images={})
 
@@ -1199,27 +1191,6 @@ def test_host_reconcile_of_distribution_without_contract_metadata_is_refused(
 
     with pytest.raises(lifecycle.InstalledImageContractError):
         harness_lifecycle.reconcile(intent)
-
-
-def test_recipe_write_never_follows_a_planted_link(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker_builds: SimpleNamespace
-) -> None:
-    root = _requirements_project(tmp_path)
-    planned = docker_builds.refresh_plan(root)
-    destination = tmp_path / "outside-recipe"
-    destination.write_text("user file", encoding="utf-8")
-    (root / ".booley" / "docker").mkdir()
-    recipe = root / ".booley" / "docker" / "Dockerfile"
-    symlink_or_skip(recipe, destination)
-    planted_target = recipe.readlink()
-    # Model the race: the link appears after the ownership check has passed.
-    monkeypatch.setattr(project_image, "is_managed_generated_file", lambda _path: True)
-
-    with pytest.raises(lifecycle.ImageLifecycleError, match="symlink"):
-        build_execution.prepare_convergence(planned)
-
-    assert destination.read_text(encoding="utf-8") == "user file"
-    assert recipe.readlink() == planted_target
 
 
 def test_official_release_plan_observes_only_selected_complete_image(

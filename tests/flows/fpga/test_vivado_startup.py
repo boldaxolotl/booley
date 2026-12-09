@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -208,7 +207,6 @@ def test_sandbox_command_that_cannot_start_is_a_probe_error(tmp_path, monkeypatc
 # The probe only runs inside the Linux Sandbox, and termination is observed via
 # /proc. Elsewhere (MSYS sh/timeout on Windows) the 0.2s budget races shell
 # startup and process-group semantics differ, so the test would prove nothing.
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux Sandbox process-group contract")
 def test_timeout_kills_child_process_group(tmp_path, monkeypatch):
     """The startup script kills Vivado's whole process group, even a child that lingers."""
     for delayed_exit in (False, True):

@@ -109,7 +109,7 @@ booley eda installation register vivado_2025_2 \
 booley eda grant add /canonical/project/root \
   --kind vivado --installation vivado_2025_2
 booley init --seed
-booley doctor
+booley host doctor
 ```
 
 If the administrator has approved a fixed floating-license topology, register
@@ -123,7 +123,7 @@ booley eda license register <name> \
 
 Do not invent those values from Project files. When the approved paid-site
 inputs are unavailable, omit the License Profile and record floating licensing
-as an experimental, unverified limitation. After the authority and host Doctor
+as an experimental, unverified limitation. After the authority and `booley host doctor`
 are clean, create the issued Sandbox and move into it as item 3 of the
 [execution phase](../SKILL.md#execution-phase-after-an-approved-plan) says,
 then continue the rest of this step there; in a one-step run, the skill to

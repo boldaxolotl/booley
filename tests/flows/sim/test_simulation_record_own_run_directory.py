@@ -33,7 +33,7 @@ from booley.flows.sim.record.run_directory import claimed_run_directory, expand_
 from booley.flows.sim.record.run_directory_retention import KeptRunDirectories
 from booley.flows.sim.record_reports import simulation_record_invocation_lock
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
-from tests.conftest import require_symlinks
+from tests.conftest import require_symlinks, running_as_root
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.simulation_record_boundary import (
     FAIL_PROCESS,
@@ -761,7 +761,7 @@ def test_an_unlistable_directory_leaves_no_snapshot_to_compare(tmp_path: Path) -
         "data/sub/f.txt": _snapshot_entry(sub / "f.txt")
     }
     assert project_snapshot(tmp_path / "absent", frozenset()) is None
-    if os.name == "nt" or os.geteuid() == 0:
+    if running_as_root():
         return
     sub.chmod(0)
     try:
