@@ -4402,6 +4402,67 @@ def test_captured_comb_loop_cases_reach_verdict(
 
 
 @pytest.mark.parametrize(
+    ("fixture", "frontend", "exit_code", "multi_driven", "area_um2"),
+    [
+        ("tristate_sv2v_yosys_0_71.txt", "sv2v", EXIT_SUCCESS, 0, 28.196),
+        ("tristate_slang_yosys_0_71.txt", "slang", EXIT_SUCCESS, 0, 28.196),
+        ("tristate_hier_sv2v_yosys_0_71.txt", "sv2v", EXIT_SUCCESS, 0, None),
+        ("tristate_short_sv2v_yosys_0_71.txt", "sv2v", EXIT_FAILURE, 4, None),
+    ],
+    ids=["sv2v", "slang", "hier", "short"],
+)
+def test_captured_tristate_cases_reach_verdict(
+    synth_cli: SynthCli, fixture, frontend, exit_code, multi_driven, area_um2
+):
+    # Real Yosys 0.71 output (#7057). Tristate buses synthesize with no finding,
+    # and their mapped buffers count in the area. The short design drives
+    # outputs and internal nets from two ordinary drivers, a tristate plus an
+    # ordinary driver, and a constant tristate plus an ordinary driver: all four
+    # still fail as multi-driven.
+    captured = load_capture(fixture)
+    result, report = _run_latch_case(
+        synth_cli, {"cell": "NAND2", "frontend": frontend, "artifacts": captured}
+    )
+
+    assert result.exit_code == exit_code
+    assert report["structural_checks_complete"] is True
+    conditions = report["implementation"]["conditions"]
+    assert conditions["multi_driven"] == multi_driven
+    assert "$_TBUF_" not in captured["stat_dut.txt"]
+    assert "TBUF_X1" in captured["stat_dut.txt"]
+    if multi_driven:
+        assert report["passed"] is False
+        assert "4 multi-driven" in result.report_text
+    else:
+        assert report["passed"] is True
+        area_kge = report["implementation"]["metrics"]["area_kge"]
+        assert area_kge > 0
+        if area_um2 is not None:
+            assert area_kge == pytest.approx(yosys_parsing.area_to_kge(area_um2), rel=1e-3)
+
+
+@pytest.mark.parametrize("listing", ["dut/pad\ndut/y\n", ""], ids=["ports", "empty-listing"])
+def test_captured_missing_tristate_cell_fails_naming_ports(synth_cli: SynthCli, listing):
+    # Real Yosys 0.71 output (#7057): a liberty with no tristate-buffer cell stops
+    # Yosys at the port guard, before stat, with exit 1. With an empty listing the
+    # failure still comes from the guard's assertion in the log.
+    captured = load_capture("tristate_no_cell_sv2v_yosys_0_71.txt")
+    captured["tristate_ports_dut.txt"] = listing
+    result, report = _run_latch_case(
+        synth_cli, {"artifacts": captured, "process": {"returncode": 1}}
+    )
+
+    assert result.exit_code == EXIT_FAILURE
+    assert report["termination"] == "design_failure"
+    named = "dut.pad, dut.y" if listing else "the design's tristate outputs"
+    for text in (report["failure_output"], result.report_text):
+        assert named in text
+        assert "no tristate-buffer cell" in text
+    for wording in ("multi-driven", "conflicting", "unknown"):
+        assert wording not in report["failure_output"]
+
+
+@pytest.mark.parametrize(
     ("declared", "grade", "label"), [(8, "pass", "NOTE"), (7, "warn", "WARNING")]
 )
 def test_declared_removed_loops_pass_and_one_more_warns(
