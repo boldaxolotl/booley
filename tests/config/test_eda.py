@@ -10,7 +10,6 @@ import pytest
 from tests.subprocess_budget import run_bounded_child
 
 from booley.config import eda, project_config, settings
-from booley.core.booley_dir import reset_cache
 
 
 @pytest.fixture
@@ -21,9 +20,7 @@ def document(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     # private: no public function empties the memoized Project configuration
     monkeypatch.setattr(project_config, "_CONFIG_CACHE", None)
-    reset_cache()
     yield booley_dir / "booley.toml"
-    reset_cache()
 
 
 @pytest.mark.parametrize(
@@ -154,3 +151,33 @@ def test_toml_error_line_reads_only_the_trailing_location_suffix():
     quoted = Old("Cannot declare ('at line 9, column 9',) twice (at line 4, column 2)")
     assert eda.toml_error_line(quoted) == 4
     assert eda.toml_error_line(Old("Unclosed array (at end of document)")) is None
+
+
+def test_config_readers_read_the_target_project(
+    document: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.config import feature_flags, flow_enablement, protected_inputs, retired, sandbox
+
+    del document
+    target = tmp_path / "target"
+    nested = target / "nested"
+    (target / ".booley").mkdir(parents=True)
+    nested.mkdir()
+    (target / ".booley" / "booley.toml").write_bytes(
+        b'[project]\nname = "target"\nprotected_inputs = ["rtl/dut.sv"]\n'
+        b'[eda.vivado]\nprovisioning = "image"\n[flows.sim]\nenabled = true\n'
+        b'[sandbox]\nimage = "target-img"\n'
+    )
+    (target / ".booley" / "tests.toml").write_bytes(b'[t1]\ntests = ["smoke"]\n')
+
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.chdir(target)
+
+    assert eda.load_eda_config(target) == {"vivado": eda.EdaConfig("vivado", "image")}
+    retired.refuse_retired_config(target)
+    assert flow_enablement.flow_enabled("sim", None) is True
+    assert project_config.project_name() == "target"
+    assert sandbox.project_sandbox_image(nested) == "target-img"
+    assert protected_inputs.protected_input_declarations(nested) == ("rtl/dut.sv",)
+    assert "t1" in project_config.load_test_configuration(nested)
+    assert feature_flags.enabled_features(nested) == frozenset()

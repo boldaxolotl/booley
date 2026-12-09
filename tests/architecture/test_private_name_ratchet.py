@@ -15,7 +15,7 @@ import pytest
 _SOURCE_ROOT = Path(__file__).parents[2] / "src"
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 
-PRIVATE_NAME_CEILING = 32
+PRIVATE_NAME_CEILING = 25
 
 # A local name keeps every import target it gets, as in a try/except ImportError fallback.
 _Bindings = dict[str, set[str]]

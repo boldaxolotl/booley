@@ -13,7 +13,7 @@ from booley.harness.setup import run_root_cleanup
 _OPERATIONS = {
     "prepare": ("create a marked run root", run_root_cleanup.prepare),
     "preview": ("list what apply would remove", run_root_cleanup.preview),
-    "apply": ("snapshot Findings attachments, then remove the run root", run_root_cleanup.apply),
+    "apply": ("remove the marked run root", run_root_cleanup.apply),
 }
 
 
@@ -34,7 +34,7 @@ def _text(report: dict) -> str:
     """Human rendering: a header, one line per file, one line per kept reason."""
     rows = [f"{report['status']}: {report['run_root']} ({report['bytes']} bytes)"]
     for item in report["files"]:
-        rows.append(f"  {item['path']} ({item['bytes']} bytes){' [attached]' * item['attached']}")
+        rows.append(f"  {item['path']} ({item['bytes']} bytes)")
     return "\n".join(rows + [f"kept: {k['reason']}: {k['path']}" for k in report["kept"]])
 
 

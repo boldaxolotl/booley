@@ -124,7 +124,7 @@ booley eda license register <name> \
 Do not invent those values from Project files. When the approved paid-site
 inputs are unavailable, omit the License Profile and record floating licensing
 as an experimental, unverified limitation. After the authority and host Doctor
-are clean, create the issued Sandbox and move into it as item 4 of the
+are clean, create the issued Sandbox and move into it as item 3 of the
 [execution phase](../SKILL.md#execution-phase-after-an-approved-plan) says,
 then continue the rest of this step there; in a one-step run, the skill to
 invoke again is `booley-setup 2`.
@@ -500,28 +500,22 @@ For CDC or synchronizer replacement, also verify exact stage count and reset
 semantics, preservation or `dont_touch` intent, applicable timing exceptions,
 and that the selected cell/library data supports the claimed metastability use.
 
-#### Security & confinement
+#### .core security rules
 
-The generated config must pass Booley's `.core` validator (`booley doctor`
-runs it). "Validated" means **provenance + confinement**, not a content scan.
-Author within these limits:
+The generated config must pass Booley's structural `.core` validator (`booley
+doctor` runs it). Author within these limits:
 
 - **No `fpga` hooks.** A Target classified by its `fpga` name axis (or an
   unprefixed vendored Target using the `tool: vivado` fallback) must not declare
   a `hooks:` block. Commercial provisioning is a fixed, reviewed Booley policy;
   Project-supplied imperative hooks are not part of that policy.
-  Resolution-time `generators` are fine for `fpga` (they run inside the Session
-  Runtime).
+  Resolution-time `generators` are fine for `fpga` (they run inside the
+  Sandbox).
 - **No expr-params.** Every `parameters:` entry must use a CAPI2 literal
   `datatype` (`bool`/`file`/`int`/`real`/`str`). An HDL expression cannot be
   a faithful `-G` vlogparam and Booley ships no evaluator, so
   resolve it to a literal, or express it as a `vlogdefine` whose value is the
   expression text.
-- **Imperative scripts stay out of the Developer Agent's write Scope.** Any
-  `generators`/`hooks` script files must live **outside** the writable
-  category dirs (`rtl/`, `tb/`, …) — e.g. under `scripts/` — so the Scope
-  pre-commit hook makes them agent-immutable. Scripts the Developer Agent could edit
-  are rejected.
 
 #### Data files & built artifacts
 
@@ -760,25 +754,11 @@ What goes here:
   `firmware/**/*.c` to `firmware/` when compilation writes into `firmware/`.
   Keep existing entries. Entry forms and refusals: `/booley-docs/CONFIG.md` → "Additional
   Protected Inputs".
-- **Stealth mode — always write what rows 16 and 20 settled.** Step 0 row 16
-  owns the merged git-history policy. Write the plan's `[stealth]` values
-  exactly, including hand-set values, volunteered exceptions, and unattended
-  fallbacks.
-  Do not omit the block: a missing `enabled` key means Stealth Mode is off,
-  so omission would silently drop a hidden answer and leave the choice
-  unrecorded (Doctor warns `stealth.enabled-unset` while `.booley/` is excluded).
-  If row 16 explicitly chose to exclude repository-native `.core` files, also
-  write `ignore_native_cores = true`; otherwise omit it (default false). This
-  switch is valid only with `enabled = true`.
 - **Agent backend — preserve row 19 exactly.** `booley init` has already written
   explicit `default` (older Projects: `provider`) and `auth` values. Carry them forward unchanged; for a
   Project with a missing field, write only the missing field settled during planning. Preserve
   an existing `[agent.git]` identity unchanged; it controls the default author
   and committer for Developer Agent checkouts.
-- **Feedback redaction — preserve it when present.** Booley never transmits
-  feedback. Keep any user-supplied `redact_extra = ["…"]` and
-  `redact_identifiers` settings; they affect only an explicit local export. See
-  `/booley-docs/CONFIG.md` → "Feedback".
 - **MCP tool availability — exactly what the plan decided.** Every installed
   built-in and every valid MCP tool under `.booley/mcp_tools/` is discovered
   automatically. Write `[flows.<name>].enabled = false` for an explicit Flow
@@ -911,8 +891,8 @@ Before writing:
 - Parse the `.core` as YAML and `tests.toml`/`booley.toml` as TOML.
 - Confirm referenced source/include files and category dirs exist.
 - Confirm every sim target has a `tags: [tb]` fileset, target names are
-  project-unique, parameters use literal datatypes, and no `fpga` hooks
-  / in-Scope imperative scripts are present (the security rules in 2a).
+  project-unique, parameters use literal datatypes, and no `fpga` hooks are
+  present (the security rules in 2a).
 - Confirm `tests.toml` `select` templates are single well-formed option tokens.
 - Confirm Doctor's `tests.toml` lines: the file is valid, and each sim Target
   is reported as seeded through the mechanism you intended, or as unseeded

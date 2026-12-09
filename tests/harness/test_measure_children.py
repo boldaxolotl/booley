@@ -16,14 +16,15 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from booley.flows.metric_declarations import FlowMetricValues
+from booley.flows.metric_declarations import Better, FlowMetricValues
+from booley.flows.sim.custom_metrics import CustomSimMetric
 from booley.harness.checkout_flow import (
     CheckoutFlowError,
     CheckoutFlowRequest,
     CheckoutFlowResult,
     CheckoutFlowStatus,
 )
-from booley.measurement.metrics_file import Bound, TableRules
+from booley.measurement.metrics_file import Bound, TableRules, TrackedMetric
 from booley.measurement.run_document import RunStatus, Verdict
 from booley.measurement.verdicts import measure_exit_code
 from booley.runtime import job_slots
@@ -87,7 +88,9 @@ def sim_table(target: str = "a") -> TableRules:
         Bound("tests_failed_max", "tests_failed", "max", 0, None, None, None),
         Bound("smoke.cycle_count_max", "cycle_count", "max", 50, "smoke", "smoke@1", None),
     )
-    return TableRules(target, f"core#{target}", "sim", bounds, ())
+    tracked = (TrackedMetric("smoke.ipc", "ipc", "smoke", "smoke@1"),)
+    custom = (CustomSimMetric("ipc", Better.HIGHER),)
+    return TableRules(target, f"core#{target}", "sim", bounds, tracked, custom_metrics=custom)
 
 
 def coverage_table(target: str = "a") -> TableRules:
@@ -99,7 +102,7 @@ LINE_VALUES = FlowMetricValues(plain={"line_coverage": 50.0}, per_clock={})
 SIM_VALUES = FlowMetricValues(
     plain={"tests_failed": 0, "tests_total": 2},
     per_clock={},
-    per_test={"cycle_count": {"smoke@1": 40}},
+    per_test={"cycle_count": {"smoke@1": 40}, "ipc": {"smoke@1": 1.2}},
 )
 
 
@@ -185,7 +188,7 @@ class FakeChild:
             self.finish(ERRORED)
 
     def wait(self, timeout_s: float) -> bool:
-        if not self.ended and self.token is not None and not self.token.path.exists():
+        if not self.ended and self.token is not None and self.fleet.store.token_absent(self.token):
             self.finish(ERRORED)  # a withdrawn claim ends the child by itself
         if self.raise_on_first_wait:
             self.raise_on_first_wait = False
@@ -372,8 +375,11 @@ def test_a_failing_verdict_withdraws_waiting_children_and_keeps_running_ones(
     root_dir: Path, world: FakeWorld, failing: CheckoutFlowResult
 ):
     from booley.harness.measure_children import STOPPED_REASON
+    from booley.runtime import admission_db
 
     fleet, scheduler = failing_script(root_dir, world, all_tables=False)
+    assert (root_dir / admission_db.DB_FILENAME).is_file()
+    assert list(root_dir.rglob("*.json")) == []
     waiting = [fleet.child(name) for name in WAITING]
 
     fleet.child("a").finish(failing)
@@ -742,7 +748,11 @@ def test_the_sim_table_is_evaluated_from_the_shared_coverage_runs_verdicts(
     runs = by_table(scheduler.outcome())
     sim, coverage = runs["a", "sim"], runs["a", "coverage"]
 
-    assert [(r.value, r.verdict) for r in sim.run.results] == [(0, Verdict.MET), (40, Verdict.MET)]
+    assert [(r.value, r.verdict) for r in sim.run.results] == [
+        (0, Verdict.MET),
+        (40, Verdict.MET),
+        (1.2, Verdict.TRACKED),
+    ]
     assert sim.run.values == SIM_VALUES
     assert (sim.run.evaluated_from, coverage.run.evaluated_from) == ("coverage", None)
     assert (sim.run.wall_time_s, sim.reports) == (1.5, (Path("report.json"),))
@@ -816,7 +826,11 @@ def test_an_unmet_sim_bound_from_a_shared_run_withdraws_the_waiting_children(
     runs = by_table(outcome)
 
     assert outcome.status is RunStatus.STOPPED
-    assert [r.verdict for r in runs["a", "sim"].run.results] == [Verdict.UNMET, Verdict.MET]
+    assert [r.verdict for r in runs["a", "sim"].run.results] == [
+        Verdict.UNMET,
+        Verdict.MET,
+        Verdict.TRACKED,
+    ]
     assert [r.verdict for r in runs["a", "coverage"].run.results] == [Verdict.MET]
     for flow in ("sim", "coverage"):
         assert {(r.verdict, r.detail) for r in runs["b", flow].run.results} == {

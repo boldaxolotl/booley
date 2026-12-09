@@ -2,19 +2,15 @@
 
 from __future__ import annotations
 
-import io
 import os
-import shlex
 import subprocess
-import zipfile
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from booley.core.booley_dir import init_booley_dir_scope, reset_cache, resolve_booley_dir
-from booley.core.host_shell import quote_arg
+from booley.core.booley_dir import init_booley_dir_scope
 from booley.harness import init_cmd
 from booley.harness.setup import git_repo_policy, line_endings
 from booley.harness.setup import project_git_hook_reconcile as reconcile
@@ -44,12 +40,12 @@ from booley.harness.setup.line_endings import LineEndingActionResult as ActionRe
 from booley.harness.setup.line_endings import LineEndingActionState as ActionState
 from booley.harness.setup.line_endings import LineEndingObservation as Observation
 from booley.harness.setup.line_endings import LineEndingObservationCode as ObservationCode
-from booley.harness.setup.project_git_hook_bundle import BUNDLE_NAME, build_project_git_hook_bundle
-from booley.harness.setup.project_git_hook_reconcile import step_project_git_hooks
+from booley.harness.setup.project_git_hook_reconcile import BUNDLE_NAME, step_project_git_hooks
 from booley.runtime.init_plan import InitPlan
 from booley.runtime.sandbox_apply import shell_command
 from tests.conftest import symlink_or_skip
-from tests.harness.booley_dir_support import select_booley_dir
+from tests.harness import test_init_rerun as init_fixtures
+from tests.harness.setup.hook_shim_support import install_old_hooks, shim, write_hook
 from tests.subprocess_budget import run_bounded_child
 
 pytestmark = pytest.mark.usefixtures("isolated_git_attributes")
@@ -98,7 +94,6 @@ def _initialize(
     # Initialization input sets it.
     monkeypatch.setattr(git_repo_policy, "_host_git_version", lambda: host)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     ctx = InitContext(
         project_root=root, check_only=check_only, interactive=False, show_step_banners=False
     )
@@ -110,11 +105,8 @@ def _initialize(
         guidance_plan=guidance_plan,
         line_ending_baseline=line_ending_baseline,
     )
-    try:
-        with init_booley_dir_scope(root):
-            init_cmd.initialize_project(ctx, request)
-    finally:
-        reset_cache()
+    with init_booley_dir_scope(root):
+        init_cmd.initialize_project(ctx, request)
     return {result.name: result for result in ctx.results}
 
 
@@ -226,12 +218,11 @@ def test_policy_repositories_follow_the_resolved_booley_directory(
     custom.mkdir()
     _git_init(custom)
 
-    def resolve(_root: Path) -> Path:
-        if project_data == "missing":
-            raise FileNotFoundError
-        return custom
-
-    monkeypatch.setattr(git_repo_policy, "resolve_checkout_booley_dir", resolve)
+    if project_data == "custom":
+        monkeypatch.setenv("BOOLEY_DIR", str(custom))
+    else:
+        monkeypatch.delenv("BOOLEY_DIR", raising=False)
+        monkeypatch.chdir(tmp_path)
 
     repositories = git_repo_policy.worktree_policy_repositories(tmp_path)
 
@@ -279,233 +270,12 @@ def test_rollback_failure_is_reported(
     assert f"rollback {tmp_path}: rollback failed" in capsys.readouterr().out
 
 
-class TestProjectCommitMsgHookVendoring:
-    """Project Git policy is one managed bundle plus two outer adapters."""
-
-    def test_vendors_runtime_helpers_alongside_scripts(self, tmp_path: Path, monkeypatch, request):
-        select_booley_dir(request, monkeypatch, tmp_path)
-        _git_init(tmp_path)
-        ctx = _ctx(tmp_path)
-
-        step_project_git_hooks(ctx)
-
-        booley_dir = resolve_booley_dir(tmp_path)
-        assert (booley_dir / ".managed" / BUNDLE_NAME).is_file()
-        # The step creates only `.managed/`; no retired helper is vendored under `hooks/`.
-        assert not (booley_dir / "hooks").exists()
-        assert ctx.results[-1].name == "project_git_hooks"
-        assert ctx.results[-1].status == "ok"
-
-    def test_installed_hook_is_lf_not_crlf(self, tmp_path: Path, monkeypatch, request):
-        """QA_REPORT D0a: the hook must be written with LF newlines.
-
-        On a Windows host, Path.write_text with the default newline translates
-        every \\n to \\r\\n, so the shebang lands as ``#!/bin/sh\\r``. The Linux
-        Sandbox then tries to exec ``/bin/sh\\r`` (ENOENT) and EVERY
-        in-container commit fails — hence all of Ticket Mode.
-        """
-
-        select_booley_dir(request, monkeypatch, tmp_path)
-        _git_init(tmp_path)
-        ctx = _ctx(tmp_path)
-
-        step_project_git_hooks(ctx)
-
-        hook = tmp_path / ".git" / "hooks" / "commit-msg"
-        assert hook.is_file(), "commit-msg hook not installed"
-        assert b"\r" not in hook.read_bytes(), "hook written with CRLF (D0a)"
-
-    def test_installed_hook_rejects_compound_attribution_without_rewriting(
-        self, tmp_path: Path, monkeypatch, request: pytest.FixtureRequest
-    ):
-        """The standalone bundle hook rejects before either attribution form is altered."""
-        repo, baseline = self._stealth_hook_repo(
-            tmp_path,
-            monkeypatch,
-            request,
-            '[stealth]\nenabled = true\nbanned_words = ["generated", "assistant-identity"]\n',
-        )
-
-        (repo / "change.txt").write_text("change\n", encoding="utf-8")
-        _run_git(repo, "add", "change.txt")
-        original = (
-            "fix(core): repair edge case\n\n"
-            "Useful rationale.\n\n"
-            "Co-Authored-By: Person <person@example.test>\n"
-            "Generated with assistant-identity\n"
-        )
-        message = tmp_path / "message.txt"
-        message.write_text(original, encoding="utf-8")
-
-        result = _run_git(repo, "commit", "-F", str(message), check=False)
-
-        assert result.returncode != 0
-        assert _run_git(repo, "rev-parse", "HEAD").stdout.strip() == baseline
-        assert (repo / ".git" / "COMMIT_EDITMSG").read_text(encoding="utf-8") == original
-        assert "assistant-identity" not in result.stderr
-        assert "person@example.test" not in result.stderr
-        assert "remove" in result.stderr.lower()
-        assert "retry" in result.stderr.lower()
-
-    def _stealth_hook_repo(
-        self, tmp_path: Path, monkeypatch, request: pytest.FixtureRequest, config_text: str
-    ) -> tuple[Path, str]:
-        """Return a repository with the installed commit-msg hook and its baseline commit."""
-        repo = tmp_path / "project"
-        _run_git(tmp_path, "init", "-q", "-b", "main", str(repo))
-        _run_git(repo, "config", "user.name", "T")
-        _run_git(repo, "config", "user.email", "t@example.test")
-        (repo / ".gitignore").write_text(".booley/\n", encoding="utf-8")
-        config = repo / ".booley" / "booley.toml"
-        config.parent.mkdir()
-        config.write_text(config_text, encoding="utf-8")
-        (repo / "baseline.txt").write_text("baseline\n", encoding="utf-8")
-        _run_git(repo, "add", ".gitignore", "baseline.txt")
-        _run_git(repo, "commit", "-qm", "baseline")
-        baseline = _run_git(repo, "rev-parse", "HEAD").stdout.strip()
-
-        booley_dir = tmp_path / "project-state"
-        booley_dir.mkdir()
-        monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
-        reset_cache()
-        request.addfinalizer(reset_cache)
-        step_project_git_hooks(_ctx(repo))
-        return repo, baseline
-
-    @pytest.mark.parametrize("mode", ["staged", "all"])
-    def test_rejected_banned_message_retries_with_same_text(
-        self, tmp_path: Path, monkeypatch, request: pytest.FixtureRequest, mode: str
-    ):
-        """A banned-term rejection keeps the text and the printed command reuses it."""
-        repo, baseline = self._stealth_hook_repo(
-            tmp_path,
-            monkeypatch,
-            request,
-            '[stealth]\nenabled = true\nbanned_words = ["quokka"]\n',
-        )
-        if mode == "staged":
-            (repo / "change.txt").write_text("change\n", encoding="utf-8")
-            _run_git(repo, "add", "change.txt")
-            options = ["commit"]
-        else:
-            (repo / "baseline.txt").write_text("changed\n", encoding="utf-8")
-            options = ["commit", "-a"]
-        original = "fix(core): repair quokka path\n\nBody line.\n"
-        message = tmp_path / "message.txt"
-        message.write_text(original, encoding="utf-8")
-
-        rejected = _run_git(repo, *options, "-F", str(message), check=False)
-
-        kept = (repo / ".git" / "COMMIT_EDITMSG").resolve()
-        assert rejected.returncode != 0
-        assert _run_git(repo, "rev-parse", "HEAD").stdout.strip() == baseline
-        assert kept.read_text(encoding="utf-8") == original
-        assert f"-v -e -F {quote_arg(str(kept))}" in rejected.stderr
-        assert "-a" in rejected.stderr and "--amend" in rejected.stderr
-        assert "'quokka' in the subject" in rejected.stderr
-
-        # Remove the term from the vocabulary and rerun the printed command.
-        (repo / ".booley" / "booley.toml").write_text(
-            "[stealth]\nenabled = true\nbanned_words = []\n", encoding="utf-8"
-        )
-        env = {**os.environ, "GIT_EDITOR": "true"}
-        retried = run_bounded_child(
-            ["git", "-C", str(repo), *options, "-v", "-e", "-F", str(kept)], env=env
-        )
-        assert retried.returncode == 0, retried.stderr
-        assert _run_git(repo, "log", "-1", "--format=%B").stdout.strip() == original.strip()
-        files = _run_git(repo, "show", "--name-only", "--format=").stdout.split()
-        assert files == (["change.txt"] if mode == "staged" else ["baseline.txt"])
-
-    def test_generated_merge_subject_rejected_with_merge_hint(
-        self, tmp_path: Path, monkeypatch, request: pytest.FixtureRequest
-    ):
-        """Git's generated merge subject can carry a banned branch name; say how to finish."""
-        repo, baseline = self._stealth_hook_repo(
-            tmp_path, monkeypatch, request, "[stealth]\nenabled = true\n"
-        )
-        _run_git(repo, "checkout", "-q", "-b", "booley/feature")
-        (repo / "feature.txt").write_text("feature\n", encoding="utf-8")
-        _run_git(repo, "add", "feature.txt")
-        _run_git(repo, "commit", "-qm", "fix(core): feature work")
-        _run_git(repo, "checkout", "-q", "main")
-
-        rejected = _run_git(repo, "merge", "--no-ff", "--no-edit", "booley/feature", check=False)
-
-        assert rejected.returncode != 0
-        assert _run_git(repo, "rev-parse", "HEAD").stdout.strip() == baseline
-        assert "'booley' in the subject" in rejected.stderr
-        assert 'git commit -m "<message>"' in rejected.stderr
-        assert "git merge" in rejected.stderr and '-m "<message>"' in rejected.stderr
-
-        # The merge is still in progress, so a message from -m is also a merge message.
-        again = _run_git(repo, "commit", "-m", "fix(core): booley merge", check=False)
-        assert again.returncode != 0
-        assert "git commit -v -e -F " in again.stderr
-
-        _run_git(repo, "commit", "-m", "Merge feature work")
-        parents = _run_git(repo, "rev-list", "--parents", "-n", "1", "HEAD").stdout.split()
-        assert len(parents) == 3
-
-
-@pytest.mark.parametrize("runtime_dir", [None, "runtime-project-state"])
-def test_tracked_project_state_is_refused_at_push(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, runtime_dir
-):
-    main = tmp_path / "main"
-    origin = tmp_path / "origin"
-    _run_git(tmp_path, "init", "-q", str(main))
-    _run_git(tmp_path, "init", "-q", "--bare", str(origin))
-    _run_git(main, "remote", "add", "origin", str(origin))
-    (main / ".booley").mkdir()
-    (main / ".booley" / "booley.toml").write_text("[stealth]\nenabled = true\n")
-    if runtime_dir is None:
-        monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    else:
-        (tmp_path / runtime_dir).mkdir()
-        monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / runtime_dir))
-    reset_cache()
-    request.addfinalizer(reset_cache)
-    step_project_git_hooks(_ctx(main))
-
-    leaked = main / ".booley" / "docs" / "example.md"
-    leaked.parent.mkdir(parents=True)
-    leaked.write_text("private project state\n", encoding="utf-8")
-    _run_git(main, "add", "-f", ".booley/docs/example.md")
-    _run_git(
-        main,
-        *("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "docs", "--no-verify"),
-    )
-
-    result = _run_git(main, "push", "origin", "HEAD:main", check=False)
-
-    assert result.returncode != 0, "tracked Project state reached the remote"
-    assert "tracked path exposes project state" in result.stderr
-    assert ".booley/docs/example.md" in result.stderr
-    assert not _run_git(origin, "for-each-ref", "--format=%(refname)").stdout.strip()
-
-
-# File names older releases vendored into the Booley Directory's `hooks/`; the migration
-# step removes or backs them up.
-LEGACY_HOOKS = (
-    "boundary.py",
-    "checkout_role.py",
-    "run_command.py",
-    "commit_msg_utils.py",
-    "validate_commit_msg.py",
-    "commit_msg_hook.py",
-    "pre_push_hook.py",
+# The exact checkout_role.py that v0.2.15 copied into the Booley Directory's `hooks/`.
+_RELEASED_CHECKOUT_ROLE = (
+    (Path(__file__).parent / "data" / "legacy-hooks" / "checkout_role.py.v0.2.15")
+    .read_bytes()
+    .replace(b"\r\n", b"\n")
 )
-
-
-def _bundle_sources() -> dict[str, bytes]:
-    """Return the canonical bytes of every hook source the bundle ships, by file name."""
-    with zipfile.ZipFile(io.BytesIO(build_project_git_hook_bundle().content)) as archive:
-        return {
-            name: archive.read(name)
-            for name in archive.namelist()
-            if name.endswith(".py") and name != "__main__.py"
-        }
 
 
 def _tree_snapshot(root: Path) -> dict[Path, tuple[bytes | None, int]]:
@@ -518,18 +288,14 @@ def _tree_snapshot(root: Path) -> dict[Path, tuple[bytes | None, int]]:
 
 class TestProjectGitHookMigration:
     @pytest.fixture(autouse=True)
-    def booley_directory(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    def booley_directory(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("BOOLEY_DIR", raising=False)
         (tmp_path / ".booley").mkdir()
-        reset_cache()
-        yield
-        reset_cache()
 
     @staticmethod
     def _seed(root: Path, files: dict[str, bytes]) -> Path:
-        """Install hooks once, then write *files* into the Booley Directory's hooks/."""
+        """Write *files* into the Booley Directory's hooks/ of a fresh repository."""
         _git_init(root)
-        step_project_git_hooks(_ctx(root))
         hooks = root / ".booley" / "hooks"
         hooks.mkdir(exist_ok=True)
         for name, data in files.items():
@@ -545,42 +311,6 @@ class TestProjectGitHookMigration:
 
         assert (ctx.results[-1].status, ctx.results[-1].detail) == ("current", "current")
         assert _tree_snapshot(tmp_path) == before
-
-    @pytest.mark.skipif(os.name == "nt", reason="POSIX exec bit")
-    def test_check_only_reports_non_executable_delegator_without_chmod(self, tmp_path: Path):
-        self._seed(tmp_path, {})
-        hook = tmp_path / ".git" / "hooks" / "pre-push"
-        hook.chmod(0o644)
-
-        ctx = _ctx(tmp_path, check_only=True)
-        step_project_git_hooks(ctx)
-
-        assert ctx.results[-1].detail == "update pre-push"
-        assert hook.stat().st_mode & 0o111 == 0
-
-    def test_symlinked_adapter_is_refused(self, tmp_path: Path):
-        self._seed(tmp_path, {})  # installs both adapters
-        git_hooks_dir = tmp_path / ".git" / "hooks"
-        outside = tmp_path / "outside-commit-msg"
-        outside.write_text("# someone else's hook\n", encoding="utf-8")
-        (git_hooks_dir / "commit-msg").unlink()
-        symlink_or_skip(git_hooks_dir / "commit-msg", outside)
-        planted_target = (git_hooks_dir / "commit-msg").readlink()
-        (git_hooks_dir / "pre-push").write_text("# stale\n", encoding="utf-8")
-
-        check = _ctx(tmp_path, check_only=True)
-        step_project_git_hooks(check)
-        assert "refuse symlinked commit-msg adapter" in check.results[-1].detail
-        assert "back up existing pre-push adapter" in check.results[-1].detail
-
-        ctx = _ctx(tmp_path)
-        step_project_git_hooks(ctx)
-
-        assert ctx.results[-1].status == "err"
-        assert "commit-msg adapter: refused" in ctx.results[-1].detail
-        assert (git_hooks_dir / "commit-msg").readlink() == planted_target
-        assert outside.read_text(encoding="utf-8") == "# someone else's hook\n"
-        assert "pre_push_hook.py" in (git_hooks_dir / "pre-push").read_text(encoding="utf-8")
 
     def test_non_git_project_skips_project_hook_reconciliation(self, tmp_path: Path) -> None:
         ctx = _ctx(tmp_path)
@@ -602,57 +332,14 @@ class TestProjectGitHookMigration:
         assert ctx.results[-1].status == "skip"
         assert "timed out" in ctx.results[-1].detail
 
-    @staticmethod
-    def _installed_bundle_line(root: Path) -> str:
-        """Install the adapters in *root* and return the `BUNDLE=` line of the commit-msg one."""
-        reset_cache()
-        _git_init(root)
-        step_project_git_hooks(_ctx(root))
-        hook = (root / ".git" / "hooks" / "commit-msg").read_text(encoding="utf-8")
-        return next(line for line in hook.splitlines(keepends=True) if line.startswith("BUNDLE="))
-
-    def test_adapter_reaches_an_external_bundle_by_absolute_path(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        external = tmp_path / "external"
-        external.mkdir()
-        monkeypatch.setenv("BOOLEY_DIR", str(external))
-        reset_cache()
-
-        line = self._installed_bundle_line(tmp_path / "project")
-
-        bundle = external / ".managed" / BUNDLE_NAME
-        assert line == f"BUNDLE={shlex.quote(str(bundle.resolve()))}\n"
-
-    def test_adapter_falls_back_to_absolute_bundle_for_symlink_below_booley_dir(
-        self, tmp_path: Path
-    ) -> None:
-        # A link below the entry still points outside the checkout: absolute fallback.
-        plain = tmp_path / "plain"
-        (plain / ".booley").mkdir(parents=True)
-        elsewhere = tmp_path / "elsewhere"
-        elsewhere.mkdir()
-        symlink_or_skip(plain / ".booley" / ".managed", elsewhere)
-        below = self._installed_bundle_line(plain)
-        assert below == f"BUNDLE={shlex.quote(str(elsewhere / BUNDLE_NAME))}\n"
-
-    @staticmethod
-    def _real_directory(tmp_path: Path) -> Path:
-        real = tmp_path / "real-booley-dir"
-        real.mkdir()
-        return real
-
     def test_check_only_lists_every_pending_action_without_writing(self, tmp_path: Path) -> None:
         hooks = self._seed(
-            tmp_path,
-            {"boundary.py": _bundle_sources()["boundary.py"], "run_command.py": b"edit\n"},
+            tmp_path, {"checkout_role.py": _RELEASED_CHECKOUT_ROLE, "run_command.py": b"edit\n"}
         )
         (hooks / "__pycache__").mkdir()
-        (hooks / "__pycache__" / "boundary.cpython-314.pyc").write_bytes(b"managed")
-        (tmp_path / ".booley" / ".managed" / "project-git-hooks.pyz").unlink()
-        commit_msg = tmp_path / ".git" / "hooks" / "commit-msg"
-        commit_msg.write_bytes(commit_msg.read_bytes() + b"# older revision\n")
-        (commit_msg.parent / "pre-push").write_bytes(b"#!/bin/sh\necho foreign\n")
+        (hooks / "__pycache__" / "checkout_role.cpython-314.pyc").write_bytes(b"managed")
+        git_hooks = install_old_hooks(tmp_path)
+        write_hook(git_hooks / "commit-msg.pre-booley", b"#!/bin/sh\nexit 0\n")
         before = _tree_snapshot(tmp_path)
 
         ctx = _ctx(tmp_path, check_only=True)
@@ -660,44 +347,42 @@ class TestProjectGitHookMigration:
 
         assert ctx.results[-1].status == "warn"
         assert ctx.results[-1].detail.split("; ") == [
-            "publish project-git-hooks.pyz",
-            "update commit-msg",
-            "back up existing pre-push adapter",
-            "remove legacy boundary.py",
+            "replace Booley's commit-msg shim with your commit-msg.pre-booley",
+            "remove Booley's pre-push shim",
+            "remove project-git-hooks.pyz",
+            "remove legacy checkout_role.py",
             "rename divergent run_command.py to run_command.py.pre-booley",
-            "remove managed bytecode boundary.cpython-314.pyc",
+            "remove managed bytecode checkout_role.cpython-314.pyc",
             "remove empty hooks/__pycache__",
         ]
         assert _tree_snapshot(tmp_path) == before
 
     def test_crlf_only_legacy_sources_are_not_backed_up(self, tmp_path: Path) -> None:
-        hooks = self._seed(
-            tmp_path,
-            {name: _bundle_sources()[name].replace(b"\n", b"\r\n") for name in LEGACY_HOOKS},
-        )
+        crlf = _RELEASED_CHECKOUT_ROLE.replace(b"\n", b"\r\n")
+        hooks = self._seed(tmp_path, {"checkout_role.py": crlf})
         (hooks / "__pycache__").mkdir()
-        (hooks / "__pycache__" / "boundary.cpython-314.pyc").write_bytes(b"managed")
+        (hooks / "__pycache__" / "checkout_role.cpython-314.pyc").write_bytes(b"managed")
 
         step_project_git_hooks(_ctx(tmp_path))
 
         assert not list(hooks.glob("*.pre-booley*"))
-        assert not any((hooks / name).exists() for name in LEGACY_HOOKS)
+        assert not (hooks / "checkout_role.py").exists()
         assert not (hooks / "__pycache__").exists()
 
     def test_legacy_sources_and_managed_bytecode_are_removed(self, tmp_path: Path) -> None:
-        sources = _bundle_sources()
-        hooks = self._seed(tmp_path, {**sources, "post-setup.sh": b"#!/bin/sh\n"})
+        files = {"checkout_role.py": _RELEASED_CHECKOUT_ROLE, "post-setup.sh": b"#!/bin/sh\n"}
+        hooks = self._seed(tmp_path, files)
         cache = hooks / "__pycache__"
         cache.mkdir()
-        (cache / "boundary.cpython-314.pyc").write_bytes(b"managed")
+        (cache / "checkout_role.cpython-314.pyc").write_bytes(b"managed")
         (cache / "booley_commit_policy.cpython-314.pyc").write_bytes(b"foreign")
 
         step_project_git_hooks(_ctx(tmp_path))
 
-        assert not any((hooks / name).exists() for name in LEGACY_HOOKS)
-        assert all((hooks / name).is_file() for name in set(sources) - set(LEGACY_HOOKS))
+        assert not (hooks / "checkout_role.py").exists()
+        assert not (hooks / "checkout_role.py.pre-booley").exists()
         assert (hooks / "post-setup.sh").is_file()
-        assert not (cache / "boundary.cpython-314.pyc").exists()
+        assert not (cache / "checkout_role.cpython-314.pyc").exists()
         assert (cache / "booley_commit_policy.cpython-314.pyc").is_file()
 
     def test_divergent_legacy_source_is_renamed_to_pre_booley(
@@ -725,166 +410,175 @@ class TestProjectGitHookMigration:
     @pytest.mark.skipif(os.name == "nt", reason="symlink privileges are unavailable on CI")
     def test_non_regular_legacy_paths_are_preserved(self, tmp_path: Path, capsys) -> None:
         hooks = self._seed(tmp_path, {})
-        (tmp_path / "boundary-copy.py").write_bytes(_bundle_sources()["boundary.py"])
-        (hooks / "boundary.py").symlink_to(tmp_path / "boundary-copy.py")
-        (hooks / "checkout_role.py").mkdir()
+        (tmp_path / "role-copy.py").write_bytes(_RELEASED_CHECKOUT_ROLE)
+        (hooks / "checkout_role.py").symlink_to(tmp_path / "role-copy.py")
+        (hooks / "boundary.py").mkdir()
         (hooks / "run_command.py").symlink_to(tmp_path / "missing.py")
 
         step_project_git_hooks(_ctx(tmp_path))
 
-        assert (hooks / "boundary.py").is_symlink()
-        assert (hooks / "checkout_role.py").is_dir()
+        assert (hooks / "checkout_role.py").is_symlink()
+        assert (hooks / "boundary.py").is_dir()
         assert (hooks / "run_command.py").is_symlink()
         out = capsys.readouterr().out
         for name in ("boundary.py", "checkout_role.py", "run_command.py"):
             assert f"unrecognized legacy path {name}" in out
 
-    def test_adapter_write_failure_keeps_hooks_working_and_rerun_converges(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _run_git(tmp_path, "init", "-q", "--bare", str(tmp_path / ".booley" / "origin.git"))
-        hooks = self._seed(tmp_path, {name: _bundle_sources()[name] for name in LEGACY_HOOKS})
-        (tmp_path / ".booley" / ".managed" / "project-git-hooks.pyz").unlink()
-        pre_push = tmp_path / ".git" / "hooks" / "pre-push"
-        pre_push.write_bytes(pre_push.read_bytes() + b"# older revision\n")
-        real_write = reconcile.guarded_write
 
-        def fail_pre_push(target: Path, *args: Any, **kwargs: Any) -> Any:
-            if target.name == "pre-push" and not kwargs.get("dry_run"):
-                raise OSError("simulated adapter write failure")
-            return real_write(target, *args, **kwargs)
-
-        monkeypatch.setattr(reconcile, "guarded_write", fail_pre_push)
-        failed = _ctx(tmp_path)
-        step_project_git_hooks(failed)
-
-        assert failed.results[-1].status == "err"
-        assert all((hooks / name).is_file() for name in LEGACY_HOOKS)
-        (tmp_path / ".gitignore").write_text(".booley/\n", encoding="utf-8")
-        _run_git(tmp_path, "add", ".gitignore")
-        commit = _run_git(
-            tmp_path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "chore: ignore"
-        )
-        push = _run_git(
-            tmp_path, "push", str(tmp_path / ".booley" / "origin.git"), "HEAD:main", check=False
-        )
-        assert "bundle not found" not in commit.stderr + push.stderr
-        assert push.returncode == 0, push.stderr
-
-        monkeypatch.setattr(reconcile, "guarded_write", real_write)
-        step_project_git_hooks(_ctx(tmp_path))
-        check = _ctx(tmp_path, check_only=True)
-        step_project_git_hooks(check)
-        assert check.results[-1].detail == "current"
-        assert not any((hooks / name).exists() for name in LEGACY_HOOKS)
+repo = init_fixtures.repo
+_USER_HOOK = b"#!/bin/sh\nexit 0\n"
 
 
-@pytest.fixture
-def bundle_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """A repository with a bare origin, the managed bundle, and both adapters."""
-    main = tmp_path / "main"
-    _run_git(tmp_path, "init", "-q", "-b", "main", str(main))
-    _run_git(tmp_path, "init", "-q", "--bare", str(tmp_path / "origin"))
-    _run_git(main, "remote", "add", "origin", str(tmp_path / "origin"))
-    for key, val in (("user.email", "t@example.com"), ("user.name", "T")):
-        _run_git(main, "config", key, val)
-    (main / ".booley").mkdir()
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
-    step_project_git_hooks(_ctx(main))
-    (main / ".gitignore").write_text(".booley/\n", encoding="utf-8")
-    _run_git(main, "add", ".gitignore")
-    _run_git(main, "commit", "-qm", "init")
-    yield main
-    reset_cache()
+def _push(root: Path) -> subprocess.CompletedProcess[str]:
+    return _run_git(root, "push", "origin", "HEAD:main", check=False)
 
 
-def _commit(repo: Path, msg: str) -> subprocess.CompletedProcess[str]:
-    (repo / f"{msg}.txt").write_text("x", encoding="utf-8")
-    _run_git(repo, "add", "-A")
-    return _run_git(repo, "commit", "-m", msg, check=False)
+class TestProjectGitHookRetirement:
+    """Init removes only the hooks Booley wrote and never leaves one without its bundle."""
 
+    @pytest.fixture
+    def project(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+        """A Project with a bare origin, one commit, and the old hooks installed."""
+        root = tmp_path / "main"
+        _run_git(tmp_path, "init", "-q", "-b", "main", str(root))
+        _run_git(tmp_path, "init", "-q", "--bare", str(tmp_path / "origin"))
+        _run_git(root, "remote", "add", "origin", str(tmp_path / "origin"))
+        for key, value in (("user.email", "t@example.com"), ("user.name", "T")):
+            _run_git(root, "config", key, value)
+        (root / ".gitignore").write_bytes(b".booley/\n")
+        _run_git(root, "add", ".gitignore")
+        _run_git(root, "commit", "-qm", "init")
+        (root / ".booley").mkdir()
+        monkeypatch.delenv("BOOLEY_DIR", raising=False)
+        install_old_hooks(root)
+        yield root
 
-class TestHookInSecondaryWorktree:
-    """A user-made secondary worktree resolves the main checkout's bundle."""
+    @staticmethod
+    def _retire(root: Path) -> StepResult:
+        ctx = _ctx(root)
+        step_project_git_hooks(ctx)
+        return ctx.results[-1]
 
-    def test_commit_succeeds_in_a_secondary_worktree(self, tmp_path: Path, bundle_repo: Path):
-        main = bundle_repo
-        wt = tmp_path / "wt"
-        _run_git(main, "worktree", "add", "-q", str(wt), "-b", "side")
+    def test_exact_shims_retire_and_backup_returns(self, project: Path):
+        hooks = project / ".git" / "hooks"
+        write_hook(hooks / "commit-msg.pre-booley", _USER_HOOK)
 
-        result = _commit(wt, "from-worktree")
+        assert self._retire(project).status == "ok"
 
-        assert result.returncode == 0, result.stderr
-        # It did not merely skip: the bundle was found via the shared git dir.
-        assert "bundle not found" not in result.stderr
-        assert _run_git(wt, "log", "-1", "--format=%s").stdout.strip() == "from-worktree"
+        assert (hooks / "commit-msg").read_bytes() == _USER_HOOK
+        assert not (hooks / "commit-msg.pre-booley").exists()
+        assert not (hooks / "pre-push").exists()
+        assert not (project / ".booley" / ".managed").exists()
+        pushed = _push(project)
+        assert pushed.returncode == 0, pushed.stderr
+        assert self._retire(project).status == "current"
 
-    def test_missing_script_skips_instead_of_blocking_the_commit(
-        self, tmp_path: Path, bundle_repo: Path
-    ):
-        main = bundle_repo
-        (main / ".booley" / ".managed" / "project-git-hooks.pyz").unlink()
-
-        result = _commit(main, "no-script")
-
-        assert result.returncode == 0, result.stderr
-        assert "project-git-hooks.pyz" in result.stderr
-
-    def test_main_worktree_still_runs_the_hook(self, tmp_path: Path, bundle_repo: Path):
-        main = bundle_repo
-
-        result = _commit(main, "from-main")
-
-        assert result.returncode == 0, result.stderr
-        assert "bundle not found" not in result.stderr
-        assert _run_git(main, "log", "-1", "--format=%s").stdout.strip() == "from-main"
-
-
-class TestPrePushFailsClosed:
-    """The missing-bundle fallback must differ per hook.
-
-    commit-msg is a convenience — a missing script skips so local work is never
-    wedged (F-42). pre-push is the leak guard (F-17): banned-term scan plus the
-    `[stealth] allowed_authors` allowlist. `.booley/` is git-ignored, so
-    `git clean -xdf` deletes the managed bundle while `.git/hooks/pre-push`
-    survives; sharing commit-msg's `exit 0` there let the next push sail past
-    both checks with one stderr line.
-    """
-
-    def test_push_succeeds_while_the_guard_is_installed(self, tmp_path: Path, bundle_repo: Path):
-        main = bundle_repo
-
-        result = _run_git(main, "push", "-u", "origin", "main", check=False)
-
-        assert result.returncode == 0, result.stderr
-
-    def test_missing_pre_push_script_blocks_the_push(self, tmp_path: Path, bundle_repo: Path):
-        main = bundle_repo
-        (main / ".booley" / ".managed" / "project-git-hooks.pyz").unlink()
-
-        result = _run_git(main, "push", "-u", "origin", "main", check=False)
-
-        assert result.returncode != 0, "fail-open leak guard: push went through"
-        assert "REFUSED" in result.stderr
-        assert "booley init" in result.stderr
-        # And nothing reached the remote.
-        assert not _run_git(tmp_path / "origin", "for-each-ref").stdout.strip()
-
-    def test_adapters_probe_an_isolated_python(self, bundle_repo: Path):
-        """F-7: a bare `exec python3` breaks every commit on stock Windows (the Store
-        alias exits non-zero), so each candidate interpreter is RUN in the isolated mode
-        used for the real invocation."""
+    @pytest.mark.skipif(os.name == "nt", reason="creating a symlink needs privileges")
+    def test_tracked_bundle_symlink_is_kept(self, project: Path):
         for name in ("commit-msg", "pre-push"):
-            adapter = (bundle_repo / ".git" / "hooks" / name).read_text(encoding="utf-8")
+            (project / ".git" / "hooks" / name).unlink()
+        bundle = project / ".booley" / ".managed" / BUNDLE_NAME
+        bundle.rename(bundle.with_name("real.pyz"))
+        bundle.symlink_to("real.pyz")
+        _run_git(project, "add", "-f", f".booley/.managed/{BUNDLE_NAME}")
 
-            assert adapter.startswith("#!/bin/sh\n")
-            assert (
-                "    if \"$cand\" -I -S -c '' >/dev/null 2>&1; then PY=$cand; break; fi\n"
-                in adapter
-            )
-            assert "py -3 -I -S -c ''" in adapter
-            assert f'exec $PY -I -S "$BUNDLE" {name} "$@"' in adapter
+        result = self._retire(project)
+
+        assert "tracked by Git" in result.detail
+        assert bundle.is_symlink()
+
+    def test_backup_without_a_shim_is_left_for_the_user(self, project: Path):
+        hooks = project / ".git" / "hooks"
+        (hooks / "commit-msg").unlink()
+        write_hook(hooks / "commit-msg.pre-booley", _USER_HOOK)
+
+        result = self._retire(project)
+
+        assert result.status == "warn"
+        assert "commit-msg.pre-booley" in result.detail
+        assert not (hooks / "commit-msg").exists()
+        assert (hooks / "commit-msg.pre-booley").read_bytes() == _USER_HOOK
+
+    @pytest.mark.parametrize("backups", ["two", "runs-bundle"])
+    def test_ambiguous_backups_are_reported(self, project: Path, backups: str):
+        hooks = project / ".git" / "hooks"
+        names = ["commit-msg.pre-booley"]
+        content = shim("commit-msg") + b"# edited\n"
+        if backups == "two":
+            names.append("commit-msg.pre-booley.1")
+            content = _USER_HOOK
+        for name in names:
+            write_hook(hooks / name, content)
+
+        result = self._retire(project)
+
+        assert result.status == "warn"
+        assert all(name in result.detail for name in names)
+        assert not (hooks / "commit-msg").exists()
+        assert [(hooks / name).read_bytes() for name in names] == [content] * len(names)
+
+    @pytest.mark.parametrize("case", ["edited-shim", "shared-hooks-path", "symlinked-shim"])
+    def test_unowned_hooks_keep_the_bundle(self, tmp_path: Path, project: Path, case: str):
+        hooks = project / ".git" / "hooks"
+        if case == "edited-shim":
+            write_hook(hooks / "pre-push", shim("pre-push") + b"# mine\n")
+            kept = [hooks / "pre-push"]
+        elif case == "shared-hooks-path":
+            hooks = install_old_hooks(project, hooks_dir=tmp_path / "shared-hooks")
+            write_hook(hooks / "commit-msg.pre-booley", _USER_HOOK)
+            _run_git(project, "config", "core.hooksPath", str(hooks))
+            kept = sorted(hooks.iterdir())
+        else:
+            write_hook(tmp_path / "linked-shim", shim("commit-msg"))
+            (hooks / "commit-msg").unlink()
+            symlink_or_skip(hooks / "commit-msg", tmp_path / "linked-shim")
+            kept = [hooks / "commit-msg"]
+        bundle = project / ".booley" / ".managed" / BUNDLE_NAME
+        before = {path: path.read_bytes() for path in [*kept, bundle]}
+
+        result = self._retire(project)
+
+        assert result.status == "warn"
+        assert all(path.name in result.detail for path in [*kept, bundle])
+        assert {path: path.read_bytes() for path in [*kept, bundle]} == before
+        assert (hooks / "commit-msg").is_symlink() == (case == "symlinked-shim")
+        pushed = _push(project)
+        assert pushed.returncode == 0, pushed.stderr
+
+    @pytest.mark.skipif(
+        os.name == "nt" or os.geteuid() == 0, reason="needs a directory the user cannot write"
+    )
+    def test_failed_shim_removal_keeps_the_bundle(self, project: Path):
+        hooks = project / ".git" / "hooks"
+        bundle = project / ".booley" / ".managed" / BUNDLE_NAME
+        hooks.chmod(0o500)
+        try:
+            failed = self._retire(project)
+        finally:
+            hooks.chmod(0o755)
+
+        assert failed.status == "err"
+        assert (hooks / "commit-msg").is_file() and (hooks / "pre-push").is_file()
+        assert bundle.is_file()
+        pushed = _push(project)
+        assert pushed.returncode == 0, pushed.stderr
+        assert self._retire(project).status == "ok"
+        assert not (hooks / "pre-push").exists() and not bundle.exists()
+
+    def test_declared_stealth_keeps_the_hooks(self, repo: Path):
+        booley_dir = repo / ".booley"
+        booley_dir.mkdir()
+        (booley_dir / "booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
+        hooks = install_old_hooks(repo)
+        before = _tree_snapshot(hooks)
+
+        results = init_cmd.reinitialize_project(repo, init_cmd.ProjectFacts(None))
+
+        result = next(item for item in results if item.name == "project_git_hooks")
+        assert result.status == "warn"
+        assert "[stealth]" in result.detail
+        assert _tree_snapshot(hooks) == before
+        assert (booley_dir / ".managed" / BUNDLE_NAME).is_file()
 
 
 LF = b"module a;\nendmodule\n"
@@ -1774,8 +1468,7 @@ def _tracked_bundle_fixture(tmp_path, monkeypatch, topology, staged):
         _tracking_git(repo, "config", "user.name", "Fixture")
         _tracking_git(repo, "config", "user.email", "fixture@example.invalid")
     (data / ".gitignore").write_text(PROJECT_GITIGNORE)
-    reset_cache()
-    step_project_git_hooks(InitContext(project_root=root))
+    install_old_hooks(root)
     bundle = data / ".managed/project-git-hooks.pyz"
     _tracking_git(owner, "add", "-f", str(bundle))
     if not staged:
@@ -1785,14 +1478,11 @@ def _tracked_bundle_fixture(tmp_path, monkeypatch, topology, staged):
 
 @pytest.mark.parametrize("topology", ["standalone", "nested"])
 @pytest.mark.parametrize("staged", [False, True])
-@pytest.mark.parametrize("outdated", [False, True])
 @pytest.mark.parametrize("check_only", [False, True])
 def test_tracked_bundle_reports_untrack_command(
-    tmp_path, monkeypatch, capsys, topology, staged, outdated, check_only
+    tmp_path, monkeypatch, capsys, topology, staged, check_only
 ):
     root, owner, bundle = _tracked_bundle_fixture(tmp_path, monkeypatch, topology, staged)
-    if outdated:
-        bundle.write_bytes(b"outdated bundle")
     index = _tracking_git(owner, "ls-files", "--stage", "-z")
     diff = _tracking_git(owner, "diff", "--cached", "--binary")
     before = bundle.read_bytes()
@@ -1802,100 +1492,14 @@ def test_tracked_bundle_reports_untrack_command(
     relative = bundle.relative_to(owner).as_posix()
     command = shell_command(["git", "-C", str(owner.resolve()), "rm", "--cached", "--", relative])
     assert command in capsys.readouterr().out
-    # `booley init` exits 1 only for a check-mode `warn`, which an outdated bundle yields.
-    expected = {
-        (False, False): "current",
-        (False, True): "ok",
-        (True, False): "current",
-        (True, True): "warn",
-    }[check_only, outdated]
-    assert [(r.name, r.status) for r in ctx.results] == [
-        ("project_git_hook_tracking", "skip"),
-        ("project_git_hooks", expected),
-    ]
+    assert [(r.name, r.status) for r in ctx.results] == [("project_git_hooks", "warn")]
     detail = ctx.results[0].detail
     assert command in detail
-    assert "Commit the intentional removal" in detail
-    assert "rerun init" in detail
+    assert "commit its removal" in detail
     assert _tracking_git(owner, "ls-files", "--stage", "-z") == index
     assert _tracking_git(owner, "diff", "--cached", "--binary") == diff
-    if check_only:
-        assert bundle.read_bytes() == before
-    reset_cache()
-
-
-def _paired_hook_fixture(tmp_path, monkeypatch):
-    from tests.harness.test_worktree_cmd import _git_worktree, _prepare, versioned_project
-
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    monkeypatch.delenv("BOOLEY_SKIP_PUSH_GUARD", raising=False)
-    root = versioned_project.__wrapped__(tmp_path)
-    data = root / ".booley"
-    for owner in (root, data):
-        _tracking_git(owner, "config", "user.name", "Fixture")
-        _tracking_git(owner, "config", "user.email", "fixture@example.invalid")
-    primary_policy = data / "booley.toml"
-    primary_policy.write_text(
-        "[stealth]\nenabled=true\nbanned_words=['primaryphrase']\n"
-        "[agent.git]\nname='Fixture'\nemail='fixture@example.invalid'\n"
-    )
-    _tracking_git(data, "add", "booley.toml")
-    _tracking_git(data, "commit", "-qm", "authored primary policy")
-    reset_cache()
-    ctx = InitContext(project_root=root)
-    step_project_git_hooks(ctx)
-    assert ctx.results[-1].status == "ok"
-    linked = _git_worktree(root, "policy-fallback")
-    assert _prepare(linked) == 0
-    paired_data = linked / ".booley"
-    assert (paired_data / ".git").is_file()
-    assert not (paired_data / ".managed/project-git-hooks.pyz").exists()
-    assert not (data / ".git/hooks/commit-msg").exists()
-    (paired_data / "booley.toml").write_text(
-        "[stealth]\nenabled=true\nbanned_words=['pairedphrase']\n"
-    )
-    return root, linked
-
-
-@pytest.mark.parametrize("checkout", ["main", "paired"])
-def test_paired_hooks_use_main_bundle_without_local_copy(tmp_path, monkeypatch, checkout):
-    root, linked = _paired_hook_fixture(tmp_path, monkeypatch)
-    repo = root if checkout == "main" else linked
-    for key, value in (("user.name", "Fixture"), ("user.email", "fixture@example.invalid")):
-        _tracking_git(repo, "config", key, value)
-    (repo / "change.v").write_text("module changed; endmodule\n")
-    _tracking_git(repo, "add", "change.v")
-    head = _tracking_git(repo, "rev-parse", "HEAD")
-    rejected = run_bounded_child(
-        ["git", "-C", str(repo), "commit", "-qm", "fix(core): primaryphrase pairedphrase"]
-    )
-    # Each checkout's own policy rejects its own phrase and names only that one.
-    present, absent = (
-        ("primaryphrase", "pairedphrase")
-        if checkout == "main"
-        else ("pairedphrase", "primaryphrase")
-    )
-    assert rejected.returncode != 0
-    assert f"'{present}' in the subject" in rejected.stderr
-    assert f"'{absent}'" not in rejected.stderr
-    assert _tracking_git(repo, "rev-parse", "HEAD") == head
-    _tracking_git(repo, "commit", "-qm", "fix(core): ordinary change")
-    remote = tmp_path / "local-remote.git"
-    _tracking_git(tmp_path, "init", "--bare", "-q", str(remote))
-    banned = "primaryphrase" if checkout == "main" else "pairedphrase"
-    _tracking_git(repo, "commit", "--amend", "--no-verify", "-qm", f"fix(core): {banned}")
-    refused = run_bounded_child(
-        ["git", "-C", str(repo), "push", str(remote), "HEAD:refs/heads/policy-test"]
-    )
-    assert refused.returncode != 0, refused.stderr
-    assert "push blocked by leak-guard pre-push hook" in refused.stderr
-    assert not _tracking_git(remote, "for-each-ref", "--format=%(refname)")
-    _tracking_git(repo, "commit", "--amend", "-qm", "fix(core): safe content")
-    _tracking_git(repo, "push", str(remote), "HEAD:refs/heads/policy-test")
-    assert _tracking_git(remote, "rev-parse", "refs/heads/policy-test") == _tracking_git(
-        repo, "rev-parse", "HEAD"
-    )
-    reset_cache()
+    assert bundle.read_bytes() == before
+    assert (root / ".git" / "hooks" / "pre-push").exists() == check_only
 
 
 @pytest.mark.parametrize("location", ["fresh", "external", "untracked"])
@@ -1907,27 +1511,20 @@ def test_tracked_bundle_advisory_absent_without_index_entry(
     _git_init(root)
     data = tmp_path / "external" if location == "external" else root / ".booley"
     if location != "fresh":
-        data.mkdir()
+        (data / ".managed").mkdir(parents=True)
+        (data / ".managed" / BUNDLE_NAME).write_bytes(b"bundle")
     monkeypatch.setenv("BOOLEY_DIR", str(data))
-    reset_cache()
     ctx = InitContext(project_root=root, check_only=True)
     reconcile.step_project_git_hooks(ctx)
     output = capsys.readouterr().out
     assert "rm --cached" not in output
-    assert "already tracked" not in output
-    tracking = [result for result in ctx.results if result.name == "project_git_hook_tracking"]
-    if tracking:
-        assert location == "external"
-        assert len(tracking) == 1
-        assert tracking[0].status == "skip"
-        assert "Stopping at filesystem boundary" in tracking[0].detail
-    assert ctx.results[-1].status == "warn"
-    assert not (data / ".managed").exists()
-    reset_cache()
+    assert "tracked by Git" not in output
+    assert ctx.results[-1].status == ("current" if location == "fresh" else "warn")
+    assert (data / ".managed").exists() == (location != "fresh")
 
 
 @pytest.mark.parametrize("failure", ["timeout", "empty-owner", "index-error", "owner-error"])
-def test_tracked_bundle_unexpected_probe_diagnostic_continues(
+def test_tracked_bundle_unexpected_probe_diagnostic_keeps_the_bundle(
     tmp_path, monkeypatch, capsys, failure
 ):
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
@@ -1935,7 +1532,7 @@ def test_tracked_bundle_unexpected_probe_diagnostic_continues(
     root.mkdir()
     _git_init(root)
     (root / ".booley").mkdir()
-    reset_cache()
+    install_old_hooks(root)
     original = reconcile.subprocess.run
 
     def fail_probe(args, **kwargs):
@@ -1955,11 +1552,9 @@ def test_tracked_bundle_unexpected_probe_diagnostic_continues(
     output = capsys.readouterr().out
     assert "Could not inspect" in output
     assert ("dubious ownership" in output) == (failure == "owner-error")
-    assert ctx.results[-2].name == "project_git_hook_tracking"
-    assert ctx.results[-2].status == "skip"
-    assert ctx.results[-1].status == "ok"
+    assert ctx.results[-1].status == "warn"
     assert (root / ".booley/.managed/project-git-hooks.pyz").is_file()
-    reset_cache()
+    assert not (root / ".git" / "hooks" / "pre-push").exists()
 
 
 @pytest.mark.parametrize("selectors", ["ceiling", "all"])
@@ -1970,6 +1565,7 @@ def test_tracked_bundle_advisory_ignores_ambient_git_selectors(
     foreign = tmp_path / "foreign"
     foreign.mkdir()
     _git_init(foreign)
+    install_old_hooks(foreign)
     overrides = {"GIT_CEILING_DIRECTORIES": str(owner)}
     if selectors == "all":
         overrides.update(
@@ -1983,7 +1579,6 @@ def test_tracked_bundle_advisory_ignores_ambient_git_selectors(
             GIT_DISCOVERY_ACROSS_FILESYSTEM="0",
             GIT_ATTR_SOURCE="HEAD",
         )
-    (root / ".git" / "hooks" / "commit-msg").unlink()
     capsys.readouterr()
     ctx = InitContext(project_root=root)
     with monkeypatch.context() as ambient:
@@ -1995,15 +1590,11 @@ def test_tracked_bundle_advisory_ignores_ambient_git_selectors(
     command = shell_command(["git", "-C", str(owner), "rm", "--cached", "--", relative])
     assert command in output
     assert "Could not inspect" not in output
-    assert [(r.name, r.status) for r in ctx.results] == [
-        ("project_git_hook_tracking", "skip"),
-        ("project_git_hooks", "ok"),
-    ]
-    assert (root / ".git" / "hooks" / "commit-msg").is_file()
-    assert not list((foreign / ".git" / "hooks").glob("commit-msg"))
-    assert not list((foreign / ".git" / "hooks").glob("pre-push"))
+    assert [(r.name, r.status) for r in ctx.results] == [("project_git_hooks", "warn")]
+    assert not (root / ".git" / "hooks" / "commit-msg").exists()
+    assert (foreign / ".git" / "hooks" / "commit-msg").is_file()
+    assert (foreign / ".git" / "hooks" / "pre-push").is_file()
     assert _tracking_git(owner, "ls-files", "--error-unmatch", str(bundle))
-    reset_cache()
 
 
 def test_tracked_bundle_broken_gitfile_reports_diagnostic(tmp_path, monkeypatch, capsys):
@@ -2013,10 +1604,7 @@ def test_tracked_bundle_broken_gitfile_reports_diagnostic(tmp_path, monkeypatch,
     capsys.readouterr()
     ctx = InitContext(project_root=root, check_only=True)
     step_project_git_hooks(ctx)
-    assert "Could not inspect Project Git-hook bundle tracking" in capsys.readouterr().out
-    assert ctx.results[-2].name == "project_git_hook_tracking"
-    assert ctx.results[-2].status == "skip"
-    assert ctx.results[-1].detail == "current"
+    assert "Could not inspect Git tracking" in capsys.readouterr().out
+    assert [r.status for r in ctx.results] == ["warn"]
     assert _tracking_git(owner, "ls-files", "--stage", "-z") == index
     assert bundle.is_file()
-    reset_cache()

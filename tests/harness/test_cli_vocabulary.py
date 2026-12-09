@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import resolve_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.flows.builtin_cli import build_cli_parser, build_parser, parse_request
 from booley.flows.cli_arguments import add_timeout_args
 from booley.flows.cli_selection import (
@@ -95,33 +95,6 @@ def option_actions(parser):
     return {option: action for action in actions(parser) for option in action.option_strings}
 
 
-def test_feedback_help_explains_checkout_context_and_shared_storage(capsys):
-    parsers = dict(routes(root_parser()))
-    feedback_routes = [route for route in parsers if route and route[0] == "feedback"]
-    assert ("feedback",) in feedback_routes
-
-    for route in feedback_routes:
-        with pytest.raises(SystemExit) as exit_info:
-            parsers[route].parse_args(["--help"])
-        assert exit_info.value.code == 0
-        help_text = " ".join(capsys.readouterr().out.split())
-        assert help_text.count("does not move the shared Project Findings Log") == 2
-        assert "checkout for feedback context" in help_text
-        if route == ("feedback",):
-            assert "worktrees share one Findings Log" in help_text
-            assert "configured names and redaction settings" in help_text
-            assert "booley.toml in the feedback storage directory" in help_text
-            assert "BOOLEY_DIR" in help_text
-            assert "may find a separate log" in help_text
-            assert "Git's shared metadata directory" in help_text
-            assert "regardless of BOOLEY_DIR" in help_text
-
-    for route in ((), ("doctor",)):
-        help_text = " ".join(parsers[route].format_help().split())
-        assert "Select the Project Root (default: discover from cwd)" in help_text
-        assert "shared Project Findings Log" not in help_text
-
-
 def assert_controls(parser, *, timeout=False):
     controls = option_actions(parser)
     assert not {"--directory", "--time-limit"} & controls.keys()
@@ -151,6 +124,7 @@ def test_recursive_command_inventory():
     # A gated command is absent from the flag-off parser, so build it with every flag on.
     found = list(routes(root_parser(frozenset(cli.GATED_COMMANDS.values()))))
     top = {route[0] for route, _ in found if len(route) == 1}
+    assert "feedback" not in top
     assert top == cli.COMMAND_PROJECT_BINDINGS.keys()
     for route, parser in found:
         if route and (cli.COMMAND_PROJECT_BINDINGS[route[0]] is cli.ProjectBinding.INDEPENDENT):
@@ -163,8 +137,6 @@ def test_recursive_command_inventory():
         "cleanup": {"prepare", "preview", "apply"},
         "upgrade": {"status", "acknowledge"},
         "worktree": {"prepare"},
-        "feedback": {"add", "friction", "say", "win", "triage", "filed"}
-        | {"list", "report", "export", "redact"},
     }
     actual = {route for route, _ in found if len(route) > 1 and route[0] in nested}
     expected = {
@@ -210,8 +182,7 @@ def test_project_conflicts_and_exclusions(projects, argv, diagnostic, monkeypatc
 def test_discovery_precedence_and_literal_aliases(projects, monkeypatch):
     a, b = projects
     monkeypatch.setenv("RTL_PROJECT_ROOT", str(a))
-    resolve_booley_dir(start=a)  # warms the cache that a selection must drop
-    assert resolve_booley_dir(start=resolve_selection(b / "rtl")) == b / ".booley"
+    assert BooleyPaths.from_ambient(resolve_selection(b / "rtl")).checkout_dir == b / ".booley"
     assert resolve_selection(b / "rtl", legacy=True) == b / "rtl"
     assert discover_project_root(b / "rtl") == a
 
@@ -266,7 +237,6 @@ def test_real_handlers_run_in_the_selected_checkout(projects, monkeypatch, capsy
         (["session", "down", "--project-root", "../b"], 1, 1),
         (["doctor", "--project-r", "../b"], 1, 1),
         (["cleanup", "preview", "--run-id", "r", "-C", "../b/rtl"], 1, 0),
-        (["feedback", "list", "-C", "../b/rtl"], 1, 0),
         (["upgrade", "status", "-C", "../b"], 1, 0),
         (["init", "-C", "../b/rtl"], 1, 0),
         (["auth", "--status", "-C", "../b/rtl"], 1, 0),
@@ -281,8 +251,7 @@ def test_dispatch_hands_the_selected_checkout_to_the_handler(
 ):
     place(monkeypatch, RuntimeLocation.HOST)
     calls = record_dispatch(
-        monkeypatch,
-        *("session", "doctor", "cleanup", "feedback", "upgrade", "init", "auth", "cheat", "shell"),
+        monkeypatch, *("session", "doctor", "cleanup", "upgrade", "init", "auth", "cheat", "shell")
     )
     assert run_booley(monkeypatch, *argv) == 0
     assert [root for _, root in calls] == [projects[selected]]

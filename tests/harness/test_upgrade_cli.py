@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.harness import incontainer_register, upgrade_cli, upgrade_review
 from booley.runtime import sandbox_apply
 from booley.runtime.runtime_context import RuntimeLocation
@@ -197,9 +196,81 @@ def test_acknowledge_from_worktree_clears_main_review(
     changelog.write_text("# Changelog\n\n## 1.2.3 - 31 AUG 2026\n\n- Review.\n", encoding="utf-8")
     monkeypatch.setattr(upgrade_review, "changelog_path", lambda: changelog)
     assert upgrade_review.observe(common).condition is upgrade_review.ReviewCondition.PENDING
-    reset_cache()
     assert _upgrade(worktree, "acknowledge", "--expected-target", "1.2.3") == 0
 
-    reset_cache()
     assert incontainer_register.observe_upgrade(main) == "current"
     assert not (worktree / ".booley" / "runtime" / "upgrade_review.json").exists()
+
+
+def _seed_linked_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path, Path]:
+    import booley
+    from booley.harness import doctor_deep
+    from booley.runtime import resource_history
+
+    main, worktree = linked_worktree(tmp_path, monkeypatch, layout=LAYOUTS[0], runtime="host")
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    other = tmp_path / "other"
+    (other / ".booley").mkdir(parents=True)
+    common = main / ".booley"
+    (common / "runtime").mkdir(exist_ok=True)
+    (common / "runtime" / "doctor_stamp.json").write_bytes(
+        json.dumps({"booley_version": "0.0.1"}).encode("utf-8")
+    )
+    resource_history.append_records(
+        common,
+        [
+            {
+                "key": {"target": "sim", "phase": "run", "flags": [], "test_run": ""},
+                "finished_at": "2026-12-01T00:00:00Z",
+                "peak_memory_mb": 64.0,
+                "peak_swap_mb": 0.0,
+                "container_peak_delta_mb": 64.0,
+                "wall_s": 1.0,
+                "solo": True,
+            }
+        ],
+    )
+    doctor_deep.record_deep_attempt(
+        common,
+        doctor_deep.DeepRecord(
+            "2026-12-01T00:00:00Z",
+            booley.__version__,
+            "sha256:" + "a" * 64,
+            doctor_deep.DeepOutcome.SUCCESS,
+        ),
+    )
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    return common, worktree, other
+
+
+def test_harness_common_and_checkout_callers_in_linked_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from booley.harness import doctor_deep, resources_cli, standalone_job
+
+    common, worktree, other = _seed_linked_worktree(tmp_path, monkeypatch)
+    monkeypatch.chdir(other)
+
+    assert _upgrade(worktree, "status", "--json") == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["condition"] == "pending"
+    assert Path(payload["state_path"]).resolve() == upgrade_review.state_path(common).resolve()
+    assert incontainer_register.observe_upgrade(worktree) == "pending"
+    assert resources_cli.run(argparse.Namespace(json=True), worktree) == 0
+    assert len(json.loads(capsys.readouterr().out)) == 1
+    status = doctor_deep.observe_deep_status(worktree)
+    assert status.record is not None and status.record.outcome is doctor_deep.DeepOutcome.SUCCESS
+    job = standalone_job.StandaloneJob.prepare(
+        worktree, "sim", ["booley", "sim"], report_root=None, own_run=True
+    )
+    assert job is not None
+    try:
+        job.record_progress(1, 1)
+        assert standalone_job.StandaloneJob.adopt(common, job.run_id) is not None
+    finally:
+        job.discard()
+    trust = incontainer_register.sandbox_trust_paths(worktree)
+    assert str((worktree / ".booley").resolve()) in trust
+    assert str((other / ".booley").resolve()) not in trust

@@ -10,7 +10,7 @@ from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Literal, overload
 
-from booley.core.booley_dir import BOOLEY_DIR_NAME, contains, resolve_authoritative_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, contains
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.checkout_role import SourceCheckoutProjectError, require_project_checkout
 from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, WORK_DIR
@@ -141,7 +141,7 @@ def discover_project_root(
     @cache
     def checkout_data(root: Path) -> Path | None:
         try:
-            return resolve_authoritative_booley_dir(require_project_checkout(root))
+            return BooleyPaths.for_authoritative_root(root).checkout_dir
         except BooleyLayoutError as exc:
             layout_errors[root] = exc
             return None
@@ -226,7 +226,10 @@ def _session_checkout(selected: Path | None) -> Path:
         return checkouts[0]
     # Initialized non-Git Projects retain ordinary directory discovery.
     for parent in (current, *current.parents):
-        if parent != Path.home() and resolve_authoritative_booley_dir(parent).is_dir():
+        if (
+            parent != Path.home()
+            and BooleyPaths.for_authoritative_root(parent).checkout_dir.is_dir()
+        ):
             return parent
     raise _session_error()
 
@@ -274,8 +277,7 @@ def discover_session_context(
     checkout = _session_checkout(selected)
     require_project_checkout(checkout)
     owner = _session_owner(checkout) if (checkout / ".git").is_file() else checkout
-    require_project_checkout(owner)
-    data = resolve_authoritative_booley_dir(owner)
+    data = BooleyPaths.for_authoritative_root(owner).checkout_dir
     if not data.is_dir():
         raise _session_error()
     cwd = None

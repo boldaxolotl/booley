@@ -109,7 +109,6 @@ def test_typed_request_executes_without_constructing_a_parser(flow_type, runtime
 def test_flow_fails_naming_its_removed_root(
     case, publishes, dry_run, runtime, monkeypatch, capsys
 ):
-    from booley.core.booley_dir import reset_cache
     from booley.core.directories import safe_rmtree
     from booley.runtime.endpoint_execution import EndpointOutcome
     from booley.targets.selection import UnknownTargetError
@@ -118,7 +117,6 @@ def test_flow_fails_naming_its_removed_root(
         removed = runtime / "bd"
         removed.mkdir()
         monkeypatch.setenv("BOOLEY_DIR", str(removed))
-        reset_cache()
         work_dir, report_dir = runtime, None
         expected = f"lint failed: Booley Directory {removed} was removed during the run"
     else:
@@ -215,7 +213,6 @@ def test_report_outside_a_removed_checkout_is_still_written(runtime, monkeypatch
 
 @NEEDS_PROC
 def test_removed_checkout_fails_a_standalone_job(runtime, monkeypatch, capsys):
-    from booley.core.booley_dir import reset_cache
     from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
     from booley.harness.standalone_job import StandaloneJob, standalone_jobs_dir
     from booley.runtime import job_records
@@ -226,7 +223,6 @@ def test_removed_checkout_fails_a_standalone_job(runtime, monkeypatch, capsys):
     monkeypatch.setenv("BOOLEY_DIR", str(common))
     for name in ("BOOLEY_RUN_ID", INVOCATION_ORIGIN_ENV):
         monkeypatch.delenv(name, raising=False)
-    reset_cache()
     flow, removal = LintFlow(), RemovalRun(checkout, runtime, recreate=True)
     replace_run(monkeypatch, flow, removal)
     argv = ["--target", "demo", "--work-dir", str(checkout)]
@@ -334,13 +330,11 @@ def test_direct_simulation_invocations_share_report_numbering(runtime, monkeypat
 
 
 def test_uninitialized_flow_fails_before_execution(runtime, monkeypatch):
-    from booley.core.booley_dir import reset_cache
 
     uninitialized = runtime / "uninitialized"
     uninitialized.mkdir()
     monkeypatch.chdir(uninitialized)
     monkeypatch.delenv("BOOLEY_DIR")
-    reset_cache()
     flow = LintFlow()
     replace_run(monkeypatch, flow, lambda: pytest.fail("executed uninitialized Flow"))
 

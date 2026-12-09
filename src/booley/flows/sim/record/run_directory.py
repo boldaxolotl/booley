@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import IO
 
 from booley.core.atomic_files import Durability, atomic_replace_bytes
-from booley.core.booley_dir import checkout_runtime_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.directories import make_directories
 from booley.core.file_lock import (
     LockContentionError,
@@ -136,7 +136,11 @@ def expand_run_directory(
         path=resolved,
         collision_key=collision_key,
         owned=rendered != configured,
-        lock_path=checkout_runtime_dir(project_root) / "simulation-run-locks" / lock_name,
+        lock_path=(
+            BooleyPaths.for_checkout(project_root).checkout_runtime_dir
+            / "simulation-run-locks"
+            / lock_name
+        ),
         template_root=_template_root(configured, resolved) if rendered != configured else None,
     )
 

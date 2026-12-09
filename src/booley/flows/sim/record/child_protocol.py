@@ -13,7 +13,7 @@ from time import monotonic
 from typing import cast
 
 from booley.core.atomic_files import Durability, atomic_replace_bytes
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim.record_files import read_bounded
 from booley.runtime.execution_records import (
@@ -65,7 +65,7 @@ class ChildExecutionRegistry:
     """Give parallel lanes execution identities and make interrupted ones terminal."""
 
     def __init__(self, manifest: SimulationRecordManifest, project_root: Path) -> None:
-        self._configure(manifest, resolve_checkout_booley_dir(project_root))
+        self._configure(manifest, BooleyPaths.for_checkout(project_root).checkout_dir)
 
     @classmethod
     def from_project_data(

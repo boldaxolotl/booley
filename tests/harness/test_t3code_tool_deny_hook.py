@@ -61,7 +61,16 @@ def test_hook_blocks_listed_t3code_tools(
             assert _run_hook(SCRIPT, _event(tool_name), monkeypatch) == 2
             assert name in capsys.readouterr().err
 
-    kept = [prefix + "html_render", prefix + "t3_thread_wait"]
+    for name in (
+        "t3_thread_handoff",
+        "t3_mcp_servers_read",
+        "t3_mcp_server_update",
+        "t3_feedback",
+    ):
+        assert _run_hook(SCRIPT, _event(prefix + name), monkeypatch) == 2
+        assert name in capsys.readouterr().err
+
+    kept = [prefix + "html_render", prefix + "t3_thread_wait", prefix + "t3_submit_output"]
     for tool_name in [*kept, "mcp__booley__list_scheduled_tasks"]:
         assert _run_hook(SCRIPT, _event(tool_name), monkeypatch) == 0
         assert capsys.readouterr().err == ""

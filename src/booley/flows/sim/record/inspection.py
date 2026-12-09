@@ -12,7 +12,7 @@ from booley.flows.sim.record_layout import RECORD_DIRECTORY, refuse_older_manife
 from .codec import SimulationRecordIntegrityError
 from .model import SimulationRecordManifest, SimulationResult
 from .planning import manifest_digest
-from .store import SimulationRecordStore, collect_pre_sim_firings
+from .store import SimulationRecordStore
 
 
 class SimulationRecordWorkItemError(SimulationRecordIntegrityError):
@@ -76,5 +76,4 @@ __all__ = [
     "SimulationRecordWorkItemError",
     "SimulationRecordWorkItemEvidence",
     "authenticate_work_item",
-    "collect_pre_sim_firings",
 ]

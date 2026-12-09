@@ -427,7 +427,7 @@ def _write_t3code_fixture_tarball(tarball: Path, case: str) -> None:
             b"gnu-fff",
             0o644,
         )
-    if case != "missing-musl":
+    if case == "unexpected-musl":
         files["t3-9.9.9-linux-x64/node_modules/@ff-labs/fff-bin-linux-x64-musl/libfff_c.so"] = (
             b"musl-fff",
             0o644,
@@ -442,7 +442,7 @@ def _write_t3code_fixture_tarball(tarball: Path, case: str) -> None:
 
 @pytest.mark.skipif(os.name == "nt", reason="the build steps need a POSIX shell")
 @pytest.mark.parametrize(
-    "case", ["good", "checksum", "policy-refused", "missing-gnu", "missing-musl"]
+    "case", ["good", "checksum", "policy-refused", "missing-gnu", "unexpected-musl"]
 )
 def test_t3code_install_verifies_the_manifest_pin(tmp_path: Path, case: str) -> None:
     """Run the shipped install and policy steps against a fixture manifest and tarball."""
@@ -492,7 +492,7 @@ def test_t3code_install_verifies_the_manifest_pin(tmp_path: Path, case: str) -> 
         "checksum": (False, False),
         "policy-refused": (True, False),
         "missing-gnu": (False, False),
-        "missing-musl": (False, False),
+        "unexpected-musl": (False, False),
     }[case]
     assert (root / "opt/t3code").exists() == (case != "checksum")
     if case == "good":

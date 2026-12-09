@@ -25,12 +25,7 @@ from booley.flows.test_runs import (
     test_run_from_document,
 )
 
-from .codec import (
-    SimulationRecordIntegrityError,
-    SimulationRecordManifest,
-    UnsupportedSimulationRecordFormatError,
-    decode_simulation_record_manifest,
-)
+from .codec import SimulationRecordIntegrityError, SimulationRecordManifest
 from .planning import manifest_digest
 from .test_run_files import TestRunFiles, simulation_record_test_run_files
 
@@ -63,7 +58,7 @@ PATH_ROW_LIMIT = 8
 
 class _Outcome(Protocol):
     @property
-    def manifest_path(self) -> Path: ...
+    def manifest(self) -> SimulationRecordManifest: ...
 
     @property
     def observations(self) -> tuple[Mapping[str, object], ...]: ...
@@ -115,12 +110,8 @@ def observation_grade(observation: Mapping[str, object]) -> str:
     )
 
 
-def _recorded_test_runs(manifest_path: Path) -> dict[tuple[object, str], TestRun]:
-    """Every Test Run the manifest at *manifest_path* records; none if unreadable."""
-    try:
-        manifest = decode_simulation_record_manifest(manifest_path.read_bytes())
-    except (OSError, SimulationRecordIntegrityError, UnsupportedSimulationRecordFormatError):
-        return {}
+def _recorded_test_runs(manifest: SimulationRecordManifest) -> dict[tuple[object, str], TestRun]:
+    """Every Test Run *manifest* records; none when one of them is not valid."""
     try:
         return _manifest_test_runs(manifest)
     except TestRunNameError:
@@ -175,7 +166,7 @@ def _observed_run(
 
 def _observed_rows(outcome: _Outcome) -> list[tuple[dict[str, object], int]]:
     """Each observed Test Run's row with the index of its observation."""
-    recorded = _recorded_test_runs(outcome.manifest_path)
+    recorded = _recorded_test_runs(outcome.manifest)
     rows: list[tuple[dict[str, object], int]] = []
     for index, observation in enumerate(outcome.observations):
         run = _observed_run(observation, recorded)
@@ -189,7 +180,7 @@ def simulation_record_test_run_rows(outcome: _Outcome) -> list[dict[str, object]
 
     Each row holds the recorded ``name``, ``test``, ``variant``, ``seed``,
     ``args``, ``env`` and ``fingerprint`` plus ``grade``. A record whose
-    manifest cannot be read has no rows.
+    manifest holds an invalid Test Run has no rows.
     """
     return [row for row, _ in _observed_rows(outcome)]
 
@@ -208,7 +199,7 @@ def simulation_record_test_run_lines(
     A failed Test that the unfiltered batch discovered is answered with the
     command that reruns the batch, since it has no registered Test to select.
     """
-    recorded = _recorded_test_runs(outcome.manifest_path)
+    recorded = _recorded_test_runs(outcome.manifest)
     evidence = simulation_record_test_run_files(outcome)
     rows: list[dict[str, object]] = []
     files: list[TestRunFiles] = []
@@ -253,6 +244,9 @@ def simulation_record_run_directory_lines(outcome: _EvidenceOutcome) -> list[str
 
 class _EvidenceOutcome(_Outcome, Protocol):
     @property
+    def target_root(self) -> Path | None: ...
+
+    @property
     def acceptance_facts(self) -> _Facts: ...
 
 
@@ -265,23 +259,17 @@ def evidence_test_run_rows(outcome: _EvidenceOutcome) -> list[dict[str, object]]
     """The rows of :func:`simulation_record_test_run_rows`, authenticated for evidence.
 
     A record that later matches evidence on a Test Run's ``name`` and
-    ``fingerprint`` must not take them from a file that merely sits where the
-    manifest should be. The manifest read here must be the one the acceptance
-    facts name by digest, and every row must carry the fingerprint its
-    observation recorded.
+    ``fingerprint`` must not take them from a manifest that is not the record's.
+    The outcome's manifest must be the one the acceptance facts name by digest,
+    and every row must carry the fingerprint its observation recorded.
 
-    Raises :class:`SimulationRecordIntegrityError` when the manifest is
-    missing or is not the record's, or when an observation has no recorded
-    Test Run with its fingerprint.
+    Raises :class:`SimulationRecordIntegrityError` when the manifest is not the
+    record's, or when an observation has no recorded Test Run with its
+    fingerprint.
     """
     facts = outcome.acceptance_facts.document
     observations = cast(tuple[Mapping[str, object], ...], facts["observations"])
-    try:
-        manifest = decode_simulation_record_manifest(outcome.manifest_path.read_bytes())
-    except OSError as exc:
-        raise SimulationRecordIntegrityError(
-            f"Simulation Record manifest cannot be read for its Test Runs: {exc}"
-        ) from exc
+    manifest = outcome.manifest
     if manifest_digest(manifest) != facts["manifest_sha256"]:
         raise SimulationRecordIntegrityError(
             "Simulation Record manifest is not the one its acceptance facts name"

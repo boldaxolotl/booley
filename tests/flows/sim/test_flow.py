@@ -121,13 +121,11 @@ def _preview(
 
     *targets* maps each selector to its configured Tests (empty: none configured).
     """
-    from booley.core.booley_dir import reset_cache
     from booley.flows.sim.request import SimRequest
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     data = write_sim_preview_project(tmp_path, targets)
     monkeypatch.setenv("BOOLEY_DIR", str(data))
-    reset_cache()
     return SimulateFlow().execute(
         SimRequest(dry_run=True, work_dir=tmp_path, report_dir=tmp_path / "reports", **request)
     )
@@ -692,3 +690,91 @@ class TestMissingExecutableIsEdaToolError:
         )
         assert run.result.exit_code == EXIT_FAILURE
         assert "eda_tool_error" not in run.result.outcome.detail
+
+
+def test_booley_flow_sim_fails_fast_on_malformed_sim_metrics_or_toml_syntax(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cases = (
+        ("malformed", '[sim_metrics.bad]\nbetter = "sideways"\n', "sim_metrics.bad"),
+        ("syntax", "[sim_metrics.broken\n", "metrics.toml"),
+    )
+    for subdir, content, expected_fragment in cases:
+        work = tmp_path / subdir
+        booley_dir = work / ".booley"
+        booley_dir.mkdir(parents=True)
+        (booley_dir / "metrics.toml").write_text(content, encoding="utf-8", newline="\n")
+        run = run_simulation_record_sim(
+            work, monkeypatch, {"lite": ["smoke"]}, PASS_PROCESS, target="lite"
+        )
+        assert run.result.exit_code == EXIT_ERROR
+        assert run.launched == []
+        assert expected_fragment in run.result.outcome.report_text
+
+
+def test_custom_sim_metrics_reach_record_verdict_card_report_and_do_not_alter_verdicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    booley_dir = tmp_path / ".booley"
+    booley_dir.mkdir()
+    (booley_dir / "metrics.toml").write_text(
+        "[sim_metrics.loop_cycles]\n"
+        'better = "lower"\n'
+        'unit = "cycles"\n'
+        "[sim_metrics.ipc]\n"
+        'better = "higher"\n'
+        'sentinel = "IPC:"\n'
+        "[sim_metrics.stall_rate]\n"
+        'better = "lower"\n'
+        "[sim_metrics.dup_metric]\n"
+        'better = "lower"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    def process(launch: Launch) -> SubprocessResult:
+        if launch.tests == ("smoke",):
+            stdout = (
+                "[SIM_RESULT] PASSED\n"
+                "[SIM_CYCLES] smoke 120\n"
+                "[SIM_METRIC] smoke loop_cycles 42\n"
+                "IPC: smoke 1.25\n"
+                "[SIM_METRIC] smoke stall_rate NaN\n"
+                "[SIM_METRIC] smoke dup_metric 1\n"
+                "[SIM_METRIC] smoke dup_metric 2\n"
+                "[SIM_METRIC] smoke ignored_undeclared 7\n"
+                '[SIM_SUMMARY] {"passed":true,"sva_errors":0}\n'
+            )
+        else:
+            stdout = (
+                '[SIM_RESULT] PASSED\nIPC: 0.5\n[SIM_SUMMARY] {"passed":true,"sva_errors":0}\n'
+            )
+        return SubprocessResult(returncode=0, stdout=stdout, duration_s=0.1)
+
+    run = run_simulation_record_sim(
+        tmp_path, monkeypatch, {"lite": ["smoke", "stress"]}, process, target="lite"
+    )
+    assert run.result.exit_code == EXIT_SUCCESS
+    report_text = run.result.outcome.report_text
+    assert "smoke: cycles=120, loop_cycles=42, ipc=1.25" in report_text
+    assert "stress: ipc=0.5" in report_text
+
+    record_detail = run.result.outcome.detail["records"]["lite"]
+    by_test = {obs["test"]: obs for obs in record_detail["observations"]}
+    assert by_test["smoke"]["custom_metrics"] == {
+        "loop_cycles": {"status": "observed", "value": 42},
+        "ipc": {"status": "observed", "value": 1.25},
+        "stall_rate": {"status": "malformed", "value": None},
+        "dup_metric": {"status": "duplicate", "value": None},
+    }
+    assert by_test["stress"]["custom_metrics"] == {
+        "loop_cycles": {"status": "missing", "value": None},
+        "ipc": {"status": "unnamed", "value": 0.5},
+        "stall_rate": {"status": "missing", "value": None},
+        "dup_metric": {"status": "missing", "value": None},
+    }
+    assert record_detail["metrics"]["per_test"] == {
+        "cycle_count": {"smoke@1": 120},
+        "loop_cycles": {"smoke@1": 42},
+        "ipc": {"smoke@1": 1.25, "stress@1": 0.5},
+    }

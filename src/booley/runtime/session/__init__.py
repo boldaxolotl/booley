@@ -15,8 +15,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from booley.runtime import sandbox_spec
 from booley.runtime.session import (
-    devcontainer,
     image_keepers,
     incontainer_setup,
     issuance_invalidation,
@@ -65,12 +65,15 @@ from booley.runtime.session.session_issuance import (
     Issuance,
     IssuancePreview,
     IssuanceRequest,
+    IssuedSandboxSpec,
     RuntimeSpecError,
     SandboxMounts,
-    devcontainer_tracked,
+    load_issued_snapshot,
+    rebuild_sandbox_spec,
     reject_external_booley_dir,
     stamp_store,
     validate_auth_reseed_storage,
+    validate_issued,
 )
 from booley.runtime.session.session_refresh import RefreshImage, RefreshResult, finalize_project
 from booley.runtime.session.session_runtime import (
@@ -200,7 +203,7 @@ def resolve_running_sandbox(workspace: Path) -> Sandbox | None:
 
 def session_container_name(workspace: Path) -> str:
     """Return the deterministic Sandbox container name for *workspace*."""
-    return devcontainer.session_container_name(workspace)
+    return sandbox_spec.session_container_name(workspace)
 
 
 def sandbox_remedy(workspace: Path, *, checkout: Path | None = None) -> str:
@@ -295,6 +298,7 @@ __all__ = [
     "Issuance",
     "IssuancePreview",
     "IssuanceRequest",
+    "IssuedSandboxSpec",
     "PairingLink",
     "RecoveryPendingError",
     "RefreshImage",
@@ -310,7 +314,6 @@ __all__ = [
     "apply_claude_post_signin",
     "authorized_project_data_source",
     "create_pairing_link",
-    "devcontainer_tracked",
     "devcontainers_containers",
     "devcontainers_finding",
     "down",
@@ -334,6 +337,7 @@ __all__ = [
     "journal_store",
     "keeper_operations",
     "license_relay_exists",
+    "load_issued_snapshot",
     "orphan_stamp_roots",
     "own_tag_snapshot",
     "pair_t3_ui",
@@ -341,6 +345,7 @@ __all__ = [
     "plan_stopped_headless_runtime_reconciliation",
     "prepare_invalidation",
     "preview_issuance",
+    "rebuild_sandbox_spec",
     "reconcile_stopped_headless_runtime",
     "record_superseded_images",
     "recover_project_locked",
@@ -367,4 +372,5 @@ __all__ = [
     "up_without_recovery",
     "validate",
     "validate_auth_reseed_storage",
+    "validate_issued",
 ]

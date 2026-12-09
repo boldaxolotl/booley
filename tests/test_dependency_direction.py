@@ -16,7 +16,7 @@ def test_session_issuance_is_one_deep_boundary_for_independent_callers() -> None
             {"preview_issuance", "issue"},
         ),
         "runtime/session/inspection.py": ("session_issuance", {"validate", "requested_license"}),
-        "runtime/session/session_runtime.py": ("session_issuance", {"validate", "labels"}),
+        "runtime/session/session_runtime.py": ("session_issuance", {"validate_issued", "labels"}),
     }
     for relative, (import_token, capabilities) in consumers.items():
         source = (_PACKAGE / relative).read_text(encoding="utf-8")

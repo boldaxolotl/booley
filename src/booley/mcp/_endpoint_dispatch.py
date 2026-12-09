@@ -11,7 +11,9 @@ from typing import Any
 
 from mcp.types import TextContent
 
+from booley.core.booley_dir import BooleyPaths
 from booley.core.checkout_role import SourceCheckoutProjectError
+from booley.core.directories import make_directories
 from booley.mcp import _job_dispatch, _subprocess_runner, endpoint_process
 from booley.mcp._job_dispatch import JobManager
 from booley.mcp._subprocess_runner import McpToolContent
@@ -23,6 +25,28 @@ from booley.runtime.git import is_linked_worktree
 from booley.runtime.session_paths import logs_runtime_dir
 
 logger = logging.getLogger(__name__)
+
+
+def _fallback_transcript_runtime_dir() -> Path:
+    """Resolve Common Booley State ``.runtime`` for transcripts, else a tempdir."""
+    try:
+        runtime_dir = BooleyPaths.from_ambient().common_runtime_dir
+        logger.info(
+            "BOOLEY_LOGS_DIR not set — persisting agent transcripts under "
+            "the project runtime dir %s",
+            runtime_dir,
+        )
+        return runtime_dir
+    except (FileNotFoundError, SourceCheckoutProjectError):
+        import tempfile
+
+        runtime_dir = Path(tempfile.mkdtemp(prefix="booley_logs_"))
+        logger.warning(
+            "BOOLEY_LOGS_DIR not set and no project found — agent "
+            "transcripts go to %s (may be lost after the session)",
+            runtime_dir,
+        )
+        return runtime_dir
 
 
 def resolve_transcript_dir(
@@ -50,36 +74,12 @@ def resolve_transcript_dir(
     elif logs_dir:
         runtime_dir = logs_runtime_dir(logs_dir)
     else:
-        # The Sandbox sets neither env var. Writing transcripts to an
-        # ephemeral OS tempdir made a failed specialist impossible to
-        # post-mortem — the raw agent output vanished with the session and was
-        # never where `booley cheat` advertises (QA_REPORT C1: an ~$0.85
-        # reviewer failure could not be inspected at all). Persist under the
-        # project's own .runtime tree so the transcript survives and is
-        # discoverable. Fall back to a tempdir only when no project exists.
-        try:
-            from booley.core.booley_dir import runtime_dir as _project_runtime_dir
-
-            runtime_dir = _project_runtime_dir()
-            logger.info(
-                "BOOLEY_LOGS_DIR not set — persisting agent transcripts under "
-                "the project runtime dir %s",
-                runtime_dir,
-            )
-        except (FileNotFoundError, ImportError, SourceCheckoutProjectError):
-            import tempfile
-
-            runtime_dir = Path(tempfile.mkdtemp(prefix="booley_logs_"))
-            logger.warning(
-                "BOOLEY_LOGS_DIR not set and no project found — agent "
-                "transcripts go to %s (may be lost after the session)",
-                runtime_dir,
-            )
+        runtime_dir = _fallback_transcript_runtime_dir()
 
     call_counts[mcp_tool_name] += 1
     seq = call_counts[mcp_tool_name]
     transcript_dir = runtime_dir / "transcripts" / mcp_tool_name / str(seq)
-    transcript_dir.mkdir(parents=True, exist_ok=True)
+    make_directories(transcript_dir)
     return transcript_dir
 
 

@@ -6,13 +6,20 @@ import difflib
 import hashlib
 import itertools
 import json
-from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field, fields
-from pathlib import PurePosixPath
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, field, fields, replace
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any, TypeVar
 
-from booley.config.agent import AGENT_CLIS, DEFAULT_AUTH, VALID_AUTH_MODES
+from booley.config.agent import (
+    AGENT_CLIS,
+    AGENT_CLIS_ENV,
+    DEFAULT_AUTH,
+    VALID_AUTH_MODES,
+    decode_cli_policies,
+    env_auth_mode,
+)
 from booley.config.gateway import GATEWAY_AUTH, GATEWAY_ENV_KEYS, VISITOR_AUTH
 from booley.core import docker_cli, sandbox_layout
 from booley.core.boundary import (
@@ -25,7 +32,10 @@ from booley.core.boundary import (
 )
 from booley.core.credential_mask import mask_credentials
 from booley.core.egress_modes import EGRESS_MODES
+from booley.core.private_store import PrivateStore, ProjectStore
+from booley.core.project_identity import project_name_id
 from booley.core.sandbox_layout import T3_BASE_DIR
+from booley.core.user_paths import config_dir
 from booley.runtime import auth_token
 
 APP_CLAUDE = "claude"
@@ -108,6 +118,65 @@ def state_volume_names(project_id: str) -> frozenset[str]:
         if (base := state_volume_name(app, project_id)) is not None
         for suffix in ("", "-subscription", "-api_key", "-gateway")
     ) | {t3_state_volume_name(project_id)}
+
+
+def issued_spec_store(
+    error_type: type[RuntimeError], repair: Callable[[Path, str], str]
+) -> ProjectStore:
+    """The host-private store of one issued Sandbox record per Project Root."""
+    private = PrivateStore(
+        config_dir() / "runtime" / "session-specs",
+        config_dir().parent,
+        "host-issued Sandbox spec",
+        error_type,
+    )
+    return ProjectStore(private, repair)
+
+
+def canonical_project_id(project_root: Path) -> str:
+    """Stable collision-resistant identity for one canonical Project Root."""
+    return project_name_id(str(project_root.resolve(strict=True)))
+
+
+def session_container_name(workspace: Path) -> str:
+    """Container name for *workspace*'s session (one per canonical Project).
+
+    The identity resolves non-strictly: it equals :func:`canonical_project_id` for an
+    existing directory, and for a deleted Project it still names the container
+    ``session up`` created, so ``session down`` can stop it.
+    """
+    return f"booley-session-{project_name_id(str(workspace.resolve()))}"
+
+
+def spec_agent_app(spec: dict) -> str | None:
+    """The agent app a ``devcontainer.json`` configures, from ``remoteEnv.BOOLEY_AGENT_APP``.
+
+    The in-container registrar reads it as the default app (it also registers the other
+    CLIs of ``BOOLEY_AGENT_CLIS``). ``None`` when absent or malformed.
+    """
+    remote_env = spec.get("remoteEnv")
+    app = remote_env.get("BOOLEY_AGENT_APP") if isinstance(remote_env, dict) else None
+    return app if isinstance(app, str) else None
+
+
+def spec_cli_policies(spec: dict) -> dict[str, str]:
+    """The Agent CLIs a ``devcontainer.json`` allows, each with its recorded auth policy.
+
+    Reads ``remoteEnv.BOOLEY_AGENT_CLIS``. A spec issued before that record existed
+    allows its single ``BOOLEY_AGENT_APP`` under ``BOOLEY_PRIMARY_AUTH`` (``auto`` reads
+    as the env-only ``visitor``); ``none`` allows no CLI. Raises ``ValueError`` when the
+    record is malformed or records the retired ``auto`` policy.
+    """
+    remote = spec.get("remoteEnv")
+    remote = remote if isinstance(remote, dict) else {}
+    raw = remote.get(AGENT_CLIS_ENV)
+    if isinstance(raw, str):
+        return decode_cli_policies(raw)
+    app = spec_agent_app(spec)
+    if app is not None and app in APP_STATE_DIR:
+        hand_off = env_auth_mode(str(remote.get("BOOLEY_PRIMARY_AUTH") or ""))
+        return {app: hand_off or VISITOR_AUTH}
+    return {}
 
 
 def mask_paths_error(value: object) -> str | None:
@@ -475,14 +544,19 @@ _SPEC_FIELD_ORDER = tuple(item.name for item in fields(SandboxSpec))
 _SPEC_FIELD_NAMES = frozenset(_SPEC_FIELD_ORDER)
 
 
+def comparable(spec: SandboxSpec) -> SandboxSpec:
+    """*spec* without what issuance derives from it: the digest variable and issuance labels."""
+    return replace(
+        spec,
+        env={k: v for k, v in spec.env.items() if k != SPEC_DIGEST_ENV},
+        labels={k: v for k, v in spec.labels.items() if k not in DERIVED_ISSUANCE_LABELS},
+    )
+
+
 def spec_digest(spec: SandboxSpec) -> str:
     """Deterministic SHA-256 hex digest excluding derived issuance labels and ``BOOLEY_SPEC_DIGEST``."""
-    payload = spec.to_dict()
+    payload = comparable(spec).to_dict()
     payload["cli_policies"] = [[cli, policy] for cli, policy in spec.cli_policies.items()]
-    payload["env"] = {k: v for k, v in payload["env"].items() if k != SPEC_DIGEST_ENV}
-    payload["labels"] = {
-        k: v for k, v in payload["labels"].items() if k not in DERIVED_ISSUANCE_LABELS
-    }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 

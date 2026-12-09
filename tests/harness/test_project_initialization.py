@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import shutil
-import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from booley.audit.diagnostic_results import Severity
-from booley.core.booley_dir import init_booley_dir_scope, reset_cache
+from booley.core.booley_dir import init_booley_dir_scope
 from booley.harness import init_cmd
 from booley.harness.setup import readiness
 from booley.harness.setup.common import InitContext, StepResult
@@ -31,14 +30,14 @@ HOST_PRIVATE_ENVIRONMENT = (
 
 @pytest.fixture
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """A git repo with a Booley guide and a Stealth core, host-private state absent."""
+    """A git repo with a Booley guide and an authored core, host-private state absent."""
     root = tmp_path / "proj"
     root.mkdir()
     run_bounded_child(["git", "init", str(root)], check=True)
-    (root / ".booley" / "cores").mkdir(parents=True)
+    (root / ".booley").mkdir()
     (root / ".booley" / "AGENTS.md").write_text("# Project guide\n", encoding="utf-8")
-    (root / ".booley" / "booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
-    (root / ".booley" / "cores" / "cpu.core").write_text(CORE_TEXT, encoding="utf-8")
+    (root / ".booley" / "booley.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+    (root / "cpu.core").write_text(CORE_TEXT, encoding="utf-8")
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     # Every host-private location points at a path that does not exist.
     monkeypatch.setattr(shutil, "which", lambda _name: None)
@@ -46,7 +45,6 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
         monkeypatch.setenv(name, str(tmp_path / "absent" / name))
     for name in (*auth_token.CREDENTIAL_ENV_KEYS, "CODEX_HOME"):
         monkeypatch.delenv(name, raising=False)
-    reset_cache()
     yield root
 
 
@@ -105,12 +103,10 @@ def test_second_project_initialization_changes_nothing(project: Path) -> None:
 def test_project_initialization_runs_without_docker_or_host_private_state(
     project: Path, tmp_path: Path
 ) -> None:
-    audit = readiness.ProjectAudit(
-        project, project / ".booley", {"stealth": {"enabled": True}}, ""
-    )
+    audit = readiness.ProjectAudit(project, project / ".booley", {}, "")
 
     def readiness_findings() -> list[tuple[str | None, str]]:
-        reports = (readiness.check_guidance(audit), readiness.check_stealth_cores(audit))
+        reports = (readiness.check_guidance(audit), readiness.check_booley_dir_cores(audit))
         return [
             (finding.check_id, finding.fix)
             for report in reports
@@ -138,79 +134,3 @@ def _outer_branch(root: Path, branch: str, monkeypatch: pytest.MonkeyPatch) -> N
     global_config.write_text("[init]\n\tdefaultBranch = master\n", encoding="utf-8")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_config))
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(root.parent / "missing-system-config"))
-
-
-@pytest.mark.parametrize(
-    ("branch", "prior", "expected"),
-    [
-        ("main", None, "main"),
-        ("release/next", None, "release/next"),
-        ("main", "legacy", "legacy"),
-        ("main", "partial", "main"),
-    ],
-    ids=["main", "release-next", "existing", "partial"],
-)
-def test_stealth_booley_dir_repository_follows_the_outer_branch(
-    project: Path, monkeypatch: pytest.MonkeyPatch, branch: str, prior: str | None, expected: str
-) -> None:
-    _outer_branch(project, branch, monkeypatch)
-    inner = project / ".booley"
-    if prior == "legacy":
-        _git(inner, "init", "-b", "legacy")  # an existing repository is left alone
-    elif prior == "partial":
-        (inner / ".git").mkdir()  # a half-created repository is repaired
-
-    _initialize(project)
-
-    # Read HEAD from the repository's own directory: a missing `.git` would fall through to the
-    # outer repository's branch.
-    assert (inner / ".git" / "HEAD").read_text(encoding="utf-8") == f"ref: refs/heads/{expected}\n"
-
-
-def test_check_only_names_the_inner_branch_without_creating_it(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _outer_branch(project, "release/next", monkeypatch)
-
-    _initialize(project, check_only=True)
-
-    assert not (project / ".booley" / ".git").exists()
-    assert "git init -b release/next" in capsys.readouterr().out
-
-
-def test_inner_git_init_failure_leaves_no_repository(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    real_run = subprocess.run
-
-    def run(command: list[str], *args: object, **kwargs: object) -> object:
-        if "init" in command and "-b" in command:
-            raise subprocess.TimeoutExpired(command, 30)
-        return real_run(command, *args, **kwargs)  # pyright: ignore[reportCallIssue]
-
-    monkeypatch.setattr(subprocess, "run", run)
-
-    _initialize(project)
-
-    assert "could not `git init`" in capsys.readouterr().out
-    assert not (project / ".booley" / ".git").exists()
-
-
-def test_detached_outer_checkout_defers_the_inner_repository(
-    project: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    identity = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid")
-    _git(project, *identity, "commit", "--allow-empty", "-m", "initial")
-    _git(project, "checkout", "--detach")
-
-    for check_only in (True, False):
-        results = _initialize(project, check_only=check_only)
-        deferred = [r for r in results if r.name == "booley_dir" and r.status == "warn"]
-        assert any("inner git branch unavailable" in r.detail for r in deferred)
-        assert "attach the outer checkout to a branch" in capsys.readouterr().out
-        assert not (project / ".booley" / ".git").exists()
-
-    _git(project, "switch", "-c", "feature/retry")
-    _initialize(project)
-
-    assert _git(project / ".booley", "symbolic-ref", "HEAD") == "refs/heads/feature/retry"

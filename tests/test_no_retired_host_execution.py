@@ -5,11 +5,16 @@ from pathlib import Path
 
 import pytest
 
-from booley.feedback import materialize
 from booley.runtime import process_group
 from booley.targets.domain import TargetRef, flow_can_drive
 
-_FORBIDDEN_MODULES = ("booley.host_mcp", "booley.mcp_tools", "booley.tools")
+_FORBIDDEN_MODULES = (
+    "booley.feedback",
+    "booley.flows.synth.backends.configure",
+    "booley.host_mcp",
+    "booley.mcp_tools",
+    "booley.tools",
+)
 _FORBIDDEN_SYMBOLS = (
     "CLASS_HOST",
     "max_host",
@@ -44,7 +49,6 @@ def test_retired_setup_cleanup_transaction_is_absent() -> None:
     root = Path(__file__).resolve().parents[1]
     assert not (root / "src/booley/harness/setup/cleanup.py").exists()
     assert not hasattr(process_group, "is_process_group_alive")
-    assert not hasattr(materialize, "referenced_sources")
 
 
 def test_production_has_no_retired_host_execution_symbols() -> None:
@@ -59,11 +63,10 @@ def test_production_has_no_retired_host_execution_symbols() -> None:
             if isinstance(node, ast.Import)
             for alias in node.names
         }
-        imports.update(
-            node.module or ""
-            for node in ast.walk(tree)
-            if isinstance(node, ast.ImportFrom) and node.level == 0
-        )
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 0:
+                imports.add(node.module or "")
+                imports.update(f"{node.module}.{alias.name}" for alias in node.names)
         for forbidden in _FORBIDDEN_MODULES:
             assert not any(
                 module == forbidden or module.startswith(f"{forbidden}.") for module in imports
@@ -81,20 +84,18 @@ def test_production_has_no_retired_host_execution_symbols() -> None:
         )
 
 
-def test_yosys_configure_surface_has_no_run_action() -> None:
-    # private: the argparse parser has no public builder; this pins that it has no ``run`` action.
-    from booley.flows.synth.backends.configure import _build_parser
-
-    with pytest.raises(SystemExit):
-        _build_parser().parse_args(["run"])
-
-
 def test_retired_packages_and_flat_root_modules_are_absent() -> None:
     root = Path(__file__).resolve().parents[1]
     package = root / "src/booley"
-    retired_packages = ("host_mcp", "mcp_tools", "tools")
+    retired_packages = ("feedback", "host_mcp", "mcp_tools", "tools")
     for name in retired_packages:
         assert not list((package / name).glob("*.py")), f"retired package remains: booley.{name}"
+
+    assert not (package / "harness/feedback_view.py").exists()
+    assert not (package / "harness/feedback_environment.py").exists()
+    assert not list((root / "tests/feedback").glob("*.py"))
+    assert not (root / "tests/harness/test_feedback_view.py").exists()
+    assert not (root / "tests/harness/test_feedback_environment.py").exists()
 
     root_modules = sorted(path.name for path in package.glob("*.py"))
     assert root_modules == ["__init__.py"], (

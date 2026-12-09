@@ -130,7 +130,7 @@ class _CrashGroup:
         self.launches = launches
         self.artifact_paths = (build_root / "simv",)
         self.compile_surface = SimpleNamespace(
-            project_root=build_root.parent.resolve(), authored_paths=(), optional_paths=()
+            project_root=build_root.parent.resolve(), authored_paths=()
         )
 
     def compile(self):
@@ -749,7 +749,8 @@ def _pre_sim_kill_case(root: Path, monkeypatch: pytest.MonkeyPatch, access: str)
         lambda _handle: {},
     )
 
-    assert collect_pre_sim_firings(store.manifest_path) == ()
+    report = store.root.parent / "simulation.json"
+    assert collect_pre_sim_firings(report) == ()
     assert store.scan().interrupted
     resumed, counters = _resume_real_hook_crash(root, invocation, store)
     assert counters["launch"] == 1
@@ -757,7 +758,7 @@ def _pre_sim_kill_case(root: Path, monkeypatch: pytest.MonkeyPatch, access: str)
     assert all(
         firing.document["stdout_tail"] == "hook-out\n" for firing in resumed.pre_sim_firings
     )
-    assert collect_pre_sim_firings(store.manifest_path) != ()
+    assert collect_pre_sim_firings(report) != ()
     _assert_no_staged_files(invocation)
 
 
@@ -1149,7 +1150,8 @@ def test_process_death_at_actual_hook_publication_recovers_immutable_evidence(
     assert crash.tripped
     invocation = tmp_path / "reports/1"
     store = SimulationRecordStore(invocation / "targets/sim/record")
-    old = collect_pre_sim_firings(store.manifest_path)
+    report = store.root.parent / "simulation.json"
+    old = collect_pre_sim_firings(report)
     assert len(old) == int(side == "after")
     assert store.scan().interrupted
     before_bytes = {firing.path: firing.path.read_bytes() for firing in old}
@@ -1161,6 +1163,12 @@ def test_process_death_at_actual_hook_publication_recovers_immutable_evidence(
     assert all(
         firing.document["stdout_tail"] == "hook-out\n" for firing in resumed.pre_sim_firings
     )
+    for name in ("attempt.json", "result.json", "summary.json", "manifest.json"):
+        for legacy in tuple(store.root.rglob(name)):
+            legacy.unlink()
+    collected = collect_pre_sim_firings(report)
+    assert [firing.key for firing in collected] == [f.key for f in resumed.pre_sim_firings]
+    assert [firing.terminal for firing in collected] == [False] * len(old) + [True]
 
 
 def test_result_commit_and_scan_trust_evidence_changed_after_publication(
@@ -1258,16 +1266,13 @@ def test_coordinator_coexistence_symlink_and_v4_guards(tmp_path: Path) -> None:
     base_doc = json.loads(sim_json.read_text(encoding="utf-8"))
 
     sim_json.unlink()
-    final = store.scan(manifest)
-    with pytest.raises(SimulationRecordIntegrityError, match="checkpoint is missing"):
-        coord_mod._verify_checkpoint_coexistence(store, final)
+    with pytest.raises(SimulationRecordIntegrityError):
+        coord_mod._recover_final_checkpoint(store, manifest)
     mismatch = json.loads(json.dumps(base_doc))
-    mismatch["checkpoint"]["work_items"][0].update(
-        state="complete", attempt_count=1, result={"grade": "pass"}
-    )
+    mismatch["checkpoint"]["simulation_record_id"] = "00000000-0000-4000-8000-000000000000"
     sim_json.write_text(json.dumps(mismatch), encoding="utf-8")
-    with pytest.raises(SimulationRecordIntegrityError, match="disagree on completed"):
-        coord_mod._verify_checkpoint_coexistence(store, final)
+    with pytest.raises(SimulationRecordIntegrityError, match="disagrees with manifest"):
+        coord_mod._recover_final_checkpoint(store, manifest)
 
     wid = str(manifest.document["work_items"][0]["work_item_id"])  # type: ignore[index]
     _assert_uncommitted_result_symlink_rejected(
@@ -1290,8 +1295,56 @@ def test_coordinator_coexistence_symlink_and_v4_guards(tmp_path: Path) -> None:
         "simulation_record_manifest": {},
         "complete": True,
     }
-    sim_json.write_text(json.dumps(legacy_v4), encoding="utf-8")
-    assert SimulationRecord(support._NoEdaExecutor()).run(request).complete is True
+    sim_json.write_bytes(json.dumps(legacy_v4).encode("utf-8"))
+    with pytest.raises(SimulationRecordIntegrityError, match="no versioned checkpoint"):
+        SimulationRecord(support._NoEdaExecutor()).run(request)
+    SimulationRecord().publish_new(request)
+    assert json.loads(sim_json.read_text(encoding="utf-8")) == legacy_v4
+    with pytest.raises(SimulationRecordIntegrityError, match="no versioned checkpoint"):
+        coord_mod._recover_final_checkpoint(store, manifest)
+
+    elab_doc = {"flow": "sim", "mode": "elab_only", "target": "sim", "passed": True}
+    sim_json.write_bytes(json.dumps(elab_doc).encode("utf-8"))
+    with pytest.raises(SimulationRecordIntegrityError):
+        coord_mod._recover_final_checkpoint(store, manifest)
+
+    _assert_probe_and_work_items_symlinks_rejected(tmp_path, store, request)
+
+
+def _assert_probe_and_work_items_symlinks_rejected(
+    tmp_path: Path, store: SimulationRecordStore, request: NewSimulationRecordRunRequest
+) -> None:
+    import shutil
+
+    from booley.flows.sim.record import coordinator as coord_mod
+    from booley.flows.sim.record.checkpoint import probe_simulation_checkpoint
+
+    sim_json = store.root.parent / "simulation.json"
+    outside_sim = tmp_path / "outside_sim.json"
+    outside_sim.write_bytes(b"{}\n")
+    sim_json.unlink()
+    try:
+        sim_json.symlink_to(outside_sim)
+    except OSError:
+        return
+    with pytest.raises(SimulationRecordIntegrityError, match="must not contain links"):
+        probe_simulation_checkpoint(sim_json)
+    with pytest.raises(SimulationRecordIntegrityError, match="must not contain links"):
+        coord_mod._recover_final_checkpoint(store, request.plan.manifest)
+    sim_json.unlink()
+
+    outside_dir = tmp_path / "missing_work_items"
+    work_items = store.root / "work-items"
+    if work_items.exists():
+        shutil.rmtree(work_items)
+    try:
+        work_items.symlink_to(outside_dir, target_is_directory=True)
+    except OSError:
+        return
+    assert not work_items.exists()
+    with pytest.raises(SimulationRecordIntegrityError):
+        SimulationRecord().publish_new(request)
+    work_items.unlink()
 
 
 def _assert_uncommitted_result_symlink_rejected(

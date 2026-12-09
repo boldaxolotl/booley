@@ -242,18 +242,18 @@ def test_tmpfs_detection_uses_the_longest_mount_point(tmp_path, monkeypatch):
 
 
 @linux_only
-def test_synth_make_records_yosys_and_openroad_phases(flow, tmp_path):
+def test_synth_stages_record_yosys_and_openroad_phases(flow, tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for tool in ("yosys", "openroad"):
         (bin_dir / tool).symlink_to(os.path.realpath(sys.executable))
     stage = "import time; b = bytearray({mb} << 20); time.sleep(0.6)"
-    script = f"yosys -c '{stage.format(mb=8)}' && openroad -c '{stage.format(mb=24)}'"
     with (
         patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}),
         job_resources.resource_phase("core", "synth", split=job_resources.SYNTH_PHASES),
     ):
-        assert _execute(flow, ["sh", "-c", script]).returncode == 0
+        for tool, mb in (("yosys", 8), ("openroad", 24)):  # one command per tool
+            assert _execute(flow, [tool, "-c", stage.format(mb=mb)]).returncode == 0
 
     records = {record["key"]["phase"]: record for record in _history(tmp_path)}
     assert set(records) == {"synth", "yosys", "openroad"}
@@ -263,6 +263,39 @@ def test_synth_make_records_yosys_and_openroad_phases(flow, tmp_path):
         assert records[phase]["wall_s"] >= 0.25 and records[phase]["cpu_user_s"] is not None
 
 
+def _synth_tool_fakes(tmp_path: Path, monkeypatch, argv_log: Path) -> SimpleNamespace:
+    """Shell stand-ins that leave each tool's outputs; returns a physical plan for them."""
+    outputs = {
+        "sv2v": "sv2v_converted.v",
+        "yosys": "stat_core.txt premap_check_core.txt check_core.txt synth_core.v yosys.log",
+        "openroad": "reports/timing/overall.rpt reports/timing/overall.csv.rpt openroad_core.v",
+    }
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool, names in outputs.items():
+        script = f'#!/bin/sh\necho "{tool} $@" >> {argv_log}\n'
+        script += "".join(f"echo x > {name}\n" for name in names.split())
+        (bin_dir / tool).write_bytes(script.encode())
+        (bin_dir / tool).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    pdk = tmp_path / "lib" / "nangate45"
+    pdk.mkdir(parents=True)
+    for name in ("cells.lib", "Nangate45_tech.lef", "Nangate45_stdcell.lef", "Nangate45.rc"):
+        (pdk / name).write_text("library(cells) {}\n")
+    monkeypatch.setenv("PRJ_LIB_DIR", str(tmp_path / "lib"))
+    (tmp_path / "build" / "reports" / "timing").mkdir(parents=True)
+    spec = SimpleNamespace(
+        timing=SimpleNamespace(mode="physical"),
+        frontend="sv2v",
+        design_name="core",
+        liberty=pdk / "cells.lib",
+        sources=(),
+        inc_dirs=(),
+        defines=(),
+    )
+    return SimpleNamespace(build_dir=tmp_path / "build", spec=spec)
+
+
 @linux_only
 def test_synth_history_threads_equal_the_openroad_thread_count(tmp_path, monkeypatch):
     from booley.flows.memory_admission import fixed_job_threads
@@ -270,28 +303,40 @@ def test_synth_history_threads_equal_the_openroad_thread_count(tmp_path, monkeyp
     synth = AsicSynthesizeFlow()
     with patch.dict(os.environ, _flow_env()):
         synth.parse_args(["--target", "core", "--work-dir", str(tmp_path)])
+    synth.begin_invocation()
     synth._execution_role = "baseline"  # no reuse slot
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    argv_log = tmp_path / "make.argv"
-    fake_make = bin_dir / "make"
-    fake_make.write_bytes(f'#!/bin/sh\necho "$@" >> {argv_log}\n'.encode())
-    fake_make.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-    plan = SimpleNamespace(
-        build_dir=tmp_path / "build", spec=SimpleNamespace(timing=SimpleNamespace(mode="physical"))
-    )
+    argv_log = tmp_path / "tools.argv"
+    plan = _synth_tool_fakes(tmp_path, monkeypatch, argv_log)
     job_resources.label_commands("core", "synth")
 
-    with fixed_job_threads(3):
-        # Private seam: the synth make step runs only after Yosys configuration.
-        synth._run_synth_make("core", plan, None)
+    with fixed_job_threads(3), job_resources.judged_commands() as commands:
+        # Private seam: the synth stages run only after Yosys configuration.
+        synth._run_synth_stages("core", plan, None, commands)
 
-    commands = argv_log.read_text(encoding="utf-8").splitlines()
-    assert commands[-1].endswith(" openroad BOOLEY_OPENROAD_THREAD_OPTION=-threads 3")
+    ran = argv_log.read_text(encoding="utf-8").splitlines()
+    assert ran[-1] == "openroad -threads 3 -no_init -exit run_openroad.tcl"
     records = _history(tmp_path)
     assert records
     assert {record["threads"] for record in records} == {3}
+
+
+@linux_only
+def test_synth_kill_line_in_a_stage_log_is_an_own_kill(tmp_path, monkeypatch):
+    synth = AsicSynthesizeFlow()
+    with patch.dict(os.environ, _flow_env()):
+        synth.parse_args(["--target", "core", "--work-dir", str(tmp_path)])
+    synth.begin_invocation()
+    synth._execution_role = "baseline"  # no reuse slot
+    plan = _synth_tool_fakes(tmp_path, monkeypatch, tmp_path / "tools.argv")
+    # Yosys outlives a helper the OOM killer took, and says so only in its log.
+    (tmp_path / "bin" / "yosys").write_bytes(b"#!/bin/sh\n/bin/sleep 0.05\necho Killed\nexit 1\n")
+    _oom_counter(monkeypatch, iter([0, 0, 0, 1]), iter([0, 0, 0, 0]))
+
+    with job_resources.judged_commands() as commands:
+        # Private seam: the synth stages run only after Yosys configuration.
+        run = synth._run_synth_stages("core", plan, None, commands)
+
+    assert run.result.oom_killed
 
 
 def test_unmeasurable_values_are_absent_not_zero(run, tmp_path, monkeypatch):
@@ -866,6 +911,15 @@ def test_other_jobs_are_holders_from_another_process(tmp_path, monkeypatch):
     monkeypatch.undo()
     store.release(token)
 
+    # Corrupt admission.db returns None (unknown) rather than falsely reporting solo=True.
+    from booley.runtime import admission_db
+
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "corrupt-slots"))
+    bad_db = admission_db.slots_db_path(tmp_path / "corrupt-slots")
+    bad_db.parent.mkdir(parents=True, exist_ok=True)
+    bad_db.write_bytes(b"not-a-sqlite-database")
+    assert holders() is None
+
 
 def _label_seen(flow_object, method: str, *args: Any) -> job_resources.ResourceLabel | None:
     # Private seam: a built-in Flow labels its command only inside its run step,
@@ -879,8 +933,13 @@ def _label_seen(flow_object, method: str, *args: Any) -> job_resources.ResourceL
     with (
         patch.object(flow_object, "_execute_boundary", side_effect=execute),
         patch.object(flow_object, "_get_timeout", return_value=60),
-        # Only synth builds its boundary command from a configured plan.
-        patch.object(flow_object, "_synth_boundary_cmd", return_value=["make"], create=True),
+        # Only synth builds its commands from a configured plan.
+        patch.object(
+            flow_object,
+            "_stage_commands",
+            return_value=(SimpleNamespace(tool="sv2v", argv=(sys.executable,)),),
+            create=True,
+        ),
     ):
         getattr(flow_object, method)(*args)
     return seen[0]
@@ -911,7 +970,7 @@ def _recorded_keys(
         pytest.param(FpgaImplFlow, "_run_vivado", "fpga_impl", "fpga", None, id="fpga"),
         pytest.param(
             AsicSynthesizeFlow,
-            "_run_synth_make",
+            "_run_synth_stages",
             "synth",
             "synth",
             job_resources.SYNTH_PHASES,
@@ -920,15 +979,24 @@ def _recorded_keys(
     ],
 )
 def test_flows_label_their_commands_and_requests_map_to_their_keys(
-    flow_class, method, phase, flow_name, split
+    tmp_path, flow_class, method, phase, flow_name, split
 ):
     from booley.flows.job_estimates import JobRequest, phase_keys
 
-    # A logical synth plan; the other Flows take the command itself.
-    plan = SimpleNamespace(spec=SimpleNamespace(timing=SimpleNamespace(mode="logical")))
-    command = plan if flow_class is AsicSynthesizeFlow else ["make"]
-    label = _label_seen(flow_class(), method, "core", command, 4096)
-    assert label == job_resources.ResourceLabel("core", phase, split=split, source_bytes=4096)
+    flow = flow_class()
+    args: tuple[Any, ...] = ("core", ["make"], 4096)  # these Flows take the command itself
+    if flow_class is AsicSynthesizeFlow:  # synth takes a configured plan and the judged commands
+        flow.begin_invocation()
+        spec = SimpleNamespace(
+            timing=SimpleNamespace(mode="logical"), frontend="sv2v", design_name="core"
+        )
+        plan = SimpleNamespace(build_dir=tmp_path, spec=spec)
+        args = ("core", plan, 4096, job_resources.JudgedCommands())
+    label = _label_seen(flow, method, *args)
+    logs = tuple(tmp_path / f"{tool}.log" for tool in ("sv2v", "yosys", "openroad"))
+    assert label == job_resources.ResourceLabel(
+        "core", phase, split=split, source_bytes=4096, kill_logs=logs if split else ()
+    )
     assert job_resources.current_label() is None
 
     # Synthesis also records a split tool row; a request plans the whole command or the tools.

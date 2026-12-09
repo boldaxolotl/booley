@@ -8,8 +8,6 @@ directory, with its own fake PID, and the test controls which PIDs are
 
 from __future__ import annotations
 
-import json
-import logging
 import os
 import subprocess
 import sys
@@ -19,27 +17,17 @@ from pathlib import Path
 
 import pytest
 
-from booley.core import booley_dir as runtime_booley_dir
 from booley.core.atomic_files import atomic_write_json
-from booley.core.sharing_retry import read_file_bytes, write_file_text
-from booley.runtime import execution_records, job_slots
+from booley.runtime import admission_db, execution_records, job_slots, resource_history
 from booley.runtime.execution_records import (
     PROTOCOL_VERSION,
     RUNTIME_EXECUTION_ENV,
     execution_paths,
     read_json,
 )
-from booley.runtime.job_slots import (
-    CLASS_MEMORY,
-    HOLDING,
-    LOST,
-    QUEUED,
-    ROLE_INTERACTIVE,
-    SlotStore,
-)
-from booley.runtime.pid import DEAD, REUSED, RUNNING, ProcessIdentity, ProcessObservation
-from tests.job_slot_steps import PROMOTION_GATE, held_gate, lease_gate
-from tests.sharing_error_support import hold_opens, hold_unlinks
+from booley.runtime.job_slots import CLASS_MEMORY, HOLDING, QUEUED, ROLE_INTERACTIVE, SlotStore
+from booley.runtime.pid import DEAD, REUSED, RUNNING, UNKNOWN, ProcessIdentity, ProcessObservation
+from tests.sharing_error_support import hold_opens
 from tests.time_budget import hang_guard_s
 
 
@@ -87,79 +75,6 @@ def root(tmp_path: Path) -> Path:
     return tmp_path / "slots"
 
 
-def windows_sharing_error() -> PermissionError:
-    """The error Windows raises when a handle without FILE_SHARE_DELETE races a replace."""
-    exc = PermissionError(13, "The process cannot access the file")
-    exc.winerror = 32  # type: ignore[attr-defined]  # POSIX lacks the field
-    return exc
-
-
-class BackoffClock:
-    """Accumulates the sleeps a store requests so a fault can end after N seconds."""
-
-    def __init__(self) -> None:
-        self.elapsed = 0.0
-
-    def sleep(self, seconds: float) -> None:
-        self.elapsed += seconds
-
-
-def deny_until(
-    monkeypatch, method: str, target: Path, clock: BackoffClock, seconds: float
-) -> None:
-    """Make ``Path.<method>`` on *target* raise a Windows sharing error until the
-    store has backed off for *seconds*."""
-    original = getattr(Path, method)
-
-    def flaky(path, *args, **kwargs):
-        denied = path == target or (args and args[0] == target)
-        if denied and clock.elapsed < seconds:
-            raise windows_sharing_error()
-        return original(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, method, flaky)
-
-
-# Far past the store's age rule for unreadable entries and owner-less gates.
-OLD_S = 3600.0
-# A gate a dead process left behind: a bare PID, as gates were written before
-# they named their owner's identity. The PID is above the kernel limit.
-_DEAD_GATE_PID = 4_194_305
-
-
-def is_lease_gate(path: Path) -> bool:
-    return path.name.endswith(".lease.lock")
-
-
-def is_rewrite_tmp(path: Path) -> bool:
-    return path.name.endswith(".rewrite.tmp")
-
-
-def interleave(monkeypatch, method: str, matches, action, *, after: bool = False) -> list[Path]:
-    """Run *action* once, around the first ``Path.<method>`` call on a path *matches* accepts.
-
-    The action runs before the call, or with ``after`` once it has returned or
-    raised. Returns the paths the action fired on.
-    """
-    original = getattr(Path, method)
-    fired: list[Path] = []
-
-    def hooked(path, *args, **kwargs):
-        if fired or not matches(path):
-            return original(path, *args, **kwargs)
-        fired.append(path)
-        if not after:
-            action()
-            return original(path, *args, **kwargs)
-        try:
-            return original(path, *args, **kwargs)
-        finally:
-            action()
-
-    monkeypatch.setattr(Path, method, hooked)
-    return fired
-
-
 def verified_inheritance(monkeypatch, world: FakeWorld, ancestors: set[tuple[int, int]]) -> None:
     """Make the fake world's ancestry decide which owners inherit an execution ID.
 
@@ -177,14 +92,6 @@ def verified_inheritance(monkeypatch, world: FakeWorld, ancestors: set[tuple[int
             ancestor_check=lambda owner, ancestor: (owner, ancestor) in ancestors,
         ),
     )
-
-
-@pytest.fixture()
-def booley_dir_cache():
-    """A fresh Booley Directory resolution before and after the test."""
-    runtime_booley_dir.reset_cache()
-    yield
-    runtime_booley_dir.reset_cache()
 
 
 _ONE_MIB_CLAIM = job_slots.MemoryClaim(budget_mb=1024, reservation_mb=1)
@@ -247,14 +154,6 @@ def spawn(world: FakeWorld, pid: int, argv: list[str] | None = None):
     world.alive[pid] = argv
 
 
-def advance_renewing(world: FakeWorld, store: SlotStore, holder, seconds: int) -> None:
-    """Advance the clock by *seconds*, renewing *holder*'s lease at the production interval."""
-    step = int(job_slots.LEASE_RENEW_INTERVAL_SECONDS)
-    for _ in range(seconds // step):
-        world.clock += step
-        assert store.renew(holder)
-
-
 def active_execution_record(supervisor: ProcessIdentity) -> dict:
     return {
         "schema_version": PROTOCOL_VERSION,
@@ -269,17 +168,6 @@ def active_execution_record(supervisor: ProcessIdentity) -> dict:
     }
 
 
-GATE_ROWS = {  # gate, content, old, unreadable, recycled PID, state of the refresh
-    "lease-gate-live": ("lease", "live", False, False, False, QUEUED),
-    "promotion-gate-live": ("promotion", "live", False, False, False, QUEUED),
-    "promotion-gate-unreadable-live": ("promotion", "live", True, True, False, QUEUED),
-    "promotion-gate-recycled-pid": ("promotion", "live", False, False, True, HOLDING),
-    "junk-bytes-young": ("promotion", b"\xff\xfe junk\n", False, False, False, QUEUED),
-    "junk-bytes-old": ("promotion", b"\xff\xfe junk\n", True, False, False, HOLDING),
-    "junk-text-old": ("promotion", b"not json\n", True, False, False, HOLDING),
-}
-
-
 class TestSingleProcess:
     def test_first_claim_holds_immediately(self, root, world):
         spawn(world, 100)
@@ -288,248 +176,6 @@ class TestSingleProcess:
         assert store.refresh(tok).state == HOLDING
         assert tok.is_holder
 
-    @pytest.mark.parametrize(
-        ("seconds", "renewed"), [(0.5, True), (1000.0, False)], ids=["brief", "lasting"]
-    )
-    def test_renew_through_a_denied_rewrite(self, root, world, monkeypatch, seconds, renewed):
-        spawn(world, 100)
-        clock = BackoffClock()
-        store = make_store(root, world, sleep=clock.sleep)
-        token = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-        assert store.refresh(token).state == HOLDING
-        deny_until(monkeypatch, "replace", token.path, clock, seconds=seconds)
-
-        assert store.renew(token) is renewed
-        assert token.lease_health.lost.is_set() is not renewed
-        if renewed:
-            assert store.snapshot(CLASS_MEMORY)[0][0].lease_generation == 1
-
-    def test_renew_retries_transient_lease_gate_permission_error(self, root, world, monkeypatch):
-        # Windows denies a new gate while the previous gate's delete is pending (#2024).
-        spawn(world, 100)
-        store = make_store(root, world)
-        token = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-        assert store.refresh(token).state == HOLDING
-        original_link = os.link
-        denials = 0
-
-        def flaky_link(source, target, *args, **kwargs):
-            nonlocal denials
-            if Path(target).name.endswith(".lease.lock") and denials < 2:
-                denials += 1
-                raise PermissionError("delete pending")
-            return original_link(source, target, *args, **kwargs)
-
-        monkeypatch.setattr(os, "link", flaky_link)
-
-        assert store.renew(token) is True
-        assert denials == 2
-        assert not token.lease_health.lost.is_set()
-
-    def test_unreadable_live_entry_is_not_absent(self, root, world, monkeypatch):
-        # A lock outlasting every retry still must not read as cancellation (#2024).
-        spawn(world, 100)
-        store = make_store(root, world)
-        token = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-        assert store.refresh(token).state == HOLDING
-        held = {token.path: 10**6}
-        hold_opens(monkeypatch, held)
-
-        assert store.token_absent(token) is False
-        held[token.path] = 0
-        store.release(token)
-        assert store.token_absent(token) is True
-
-    def test_renew_survives_windows_read_sharing_error_within_budget(
-        self, root, world, monkeypatch
-    ):
-        # Longer than the old private 0.2 s loop, inside the shared helper's budget (#1905).
-        spawn(world, 100)
-        clock = BackoffClock()
-        store = make_store(root, world, sleep=clock.sleep)
-        token = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-        assert store.refresh(token).state == HOLDING
-        deny_until(monkeypatch, "open", token.path, clock, seconds=0.5)
-
-        assert store.renew(token) is True
-        assert not token.lease_health.lost.is_set()
-        assert store.token_absent(token) is False
-
-    def test_unreadable_entry_is_not_treated_as_a_live_lease(self, root, world, monkeypatch):
-        spawn(world, 100)
-        store = make_store(root, world)
-        token = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-        assert store.refresh(token).state == HOLDING
-        token.execution_id = "a" * 32  # recovery only claims execution-bound entries
-        hold_opens(monkeypatch, {token.path: 10**6})
-
-        assert store.renew(token) is False  # unreadable past the budget: lease lost
-        assert token.lease_health.lost.is_set()
-        assert store.begin_token_recovery(token) is False
-        store.release(token)  # still our own entry to release
-        assert not token.path.exists()
-
-    @staticmethod
-    def _queued_waiter(root, world):
-        """A store with a holder and one queued waiter whose backoff sleeps are simulated."""
-        spawn(world, 100)
-        spawn(world, 101)
-        clock = BackoffClock()
-        store = make_store(root, world, sleep=clock.sleep)
-        holder = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-        assert store.refresh(holder).state == HOLDING  # so the next entry stays queued
-        waiter = store.submit(CLASS_MEMORY, memory=_ALONE, pid=101)
-        return store, waiter, clock
-
-    @pytest.mark.parametrize(
-        ("withdraw", "fault", "withdrawn"),
-        [
-            ("pid", "brief", True),
-            ("token", "brief", True),
-            ("pid", "lasting", False),
-            ("token", "lasting", False),
-            ("token", "unreadable", False),
-        ],
-    )
-    def test_withdrawal_is_refused_or_retried(
-        self, root, world, monkeypatch, caplog, withdraw, fault, withdrawn
-    ):
-        store, waiter, clock = self._queued_waiter(root, world)
-        if fault == "unreadable":
-            hold_opens(monkeypatch, {waiter.path: 10**6})
-        else:
-            seconds = 0.005 if fault == "brief" else 1000.0
-            deny_until(monkeypatch, "unlink", waiter.path, clock, seconds=seconds)
-
-        with caplog.at_level(logging.WARNING, logger="booley.runtime.job_slots"):
-            if withdraw == "pid":
-                result = store.cancel_waiter(waiter.pid)
-            else:
-                result = store.cancel_waiter_token(waiter)
-
-        assert result is withdrawn
-        assert waiter.path.exists() is not withdrawn
-        if fault == "lasting":
-            assert [t.lease_id for t in store.snapshot(CLASS_MEMORY)[1]] == [waiter.lease_id]
-            assert "Refusing to withdraw" in caplog.text
-            assert waiter.path.name in caplog.text
-
-    def test_renew_does_not_resurrect_a_deleted_holder(self, root, world, monkeypatch):
-        spawn(world, 100)
-        store = make_store(root, world)
-        token = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-        assert store.refresh(token).state == HOLDING
-        interleave(monkeypatch, "write_text", is_rewrite_tmp, token.path.unlink)
-
-        assert store.renew(token) is False
-        assert not token.path.exists()
-
-    @pytest.mark.parametrize("variant", ["promotion", "recovery"])
-    def test_cancel_in_a_rewrite_window_never_leaves_a_cancelled_entry(
-        self, root, world, monkeypatch, variant
-    ):
-        spawn(world, 100)
-        spawn(world, os.getpid())  # the process the lease gates name
-        cancellations: list[str] = []
-        store = make_execution_store(
-            root,
-            world,
-            execution_terminal=lambda _execution_id: False,
-            cancellations=cancellations,
-        )
-        canceller = make_store(root, world)
-        execution_id = "d" * 32
-        if variant == "recovery":
-            blocker = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-            assert store.refresh(blocker).state == HOLDING
-        waiter = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100, execution_id=execution_id)
-        cancelled: list[bool] = []
-        interleave(
-            monkeypatch,
-            "replace",
-            is_rewrite_tmp,
-            lambda: cancelled.append(canceller.cancel_waiter_token(waiter)),
-        )
-
-        if variant == "promotion":
-            assert store.refresh(waiter).state == HOLDING
-        else:
-            copy = next(t for t in store.observe(CLASS_MEMORY)[1] if t.lease_id == waiter.lease_id)
-            assert store.begin_token_recovery(copy) is True
-
-        assert cancelled == [False]
-        holders, waiters = store.observe(CLASS_MEMORY)
-        entries = [t for t in holders + waiters if t.lease_id == waiter.lease_id]
-        assert len(entries) == 1
-        if variant == "promotion":
-            assert entries[0].is_holder
-        else:
-            assert entries[0].lease_state == job_slots.LEASE_CANCELLING
-
-    def test_promotion_after_a_successful_cancel_reports_lost(self, root, world, monkeypatch):
-        spawn(world, 100)
-        store = make_store(root, world)
-        canceller = make_store(root, world)
-        waiter = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-        cancelled: list[bool] = []
-        interleave(
-            monkeypatch,
-            "hardlink_to",
-            is_lease_gate,
-            lambda: cancelled.append(canceller.cancel_waiter_token(waiter)),
-        )
-
-        assert store.refresh(waiter).state == LOST
-        assert cancelled == [True]
-        holders, waiters = store.observe(CLASS_MEMORY)
-        assert [t for t in holders + waiters if t.lease_id == waiter.lease_id] == []
-
-    @pytest.mark.parametrize("row", sorted(GATE_ROWS))
-    def test_promotion_waits_for_a_live_gate_and_breaks_a_stale_one(
-        self, root, world, monkeypatch, row
-    ):
-        kind, content, old, unreadable, recycled, expected = GATE_ROWS[row]
-        spawn(world, 100)
-        spawn(world, 300)
-        store = make_store(root, world)
-        waiter = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-        gate = lease_gate(waiter) if kind == "lease" else waiter.path.parent / PROMOTION_GATE
-        if content == "live":
-            owner = {"pid": 300, "owner_identity": world.capture_identity(300).to_payload()}
-            content = json.dumps(owner).encode("utf-8") + b"\n"
-        gate.write_bytes(content)
-        if old:
-            world.clock = gate.stat().st_mtime + OLD_S + 1
-        if recycled:
-            world.alive[300] = ["another", "process"]  # PID 300 is live again, as a new process
-        if unreadable:
-            real_read = Path.read_bytes
-
-            def scanned(path, *args, **kwargs):
-                if path == gate:
-                    raise windows_sharing_error()  # a scanner holds the gate file
-                return real_read(path, *args, **kwargs)
-
-            monkeypatch.setattr(Path, "read_bytes", scanned)
-
-        assert store.refresh(waiter).state == expected
-        if expected == QUEUED:
-            assert waiter.path.exists()
-            assert not waiter.is_holder
-            monkeypatch.undo()
-            gate.unlink()
-            assert store.refresh(waiter).state == HOLDING
-
-    def test_promotion_of_an_unreadable_waiter_stays_queued(self, root, world, monkeypatch):
-        spawn(world, 100)
-        store = make_store(root, world)
-        waiter = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-        hold_opens(monkeypatch, {waiter.path: 10**6})
-
-        assert store.refresh(waiter).state == QUEUED
-        assert waiter.path.exists()
-        assert not waiter.is_holder
-
     def test_cancel_refuses_a_holder_token(self, root, world):
         spawn(world, 100)
         store = make_store(root, world)
@@ -537,7 +183,7 @@ class TestSingleProcess:
         assert store.refresh(token).state == HOLDING
 
         assert store.cancel_waiter_token(token) is False
-        assert token.path.exists()
+        assert store.token_absent(token) is False
 
     def test_promotion_never_reactivates_a_recovery_claimed_waiter(self, root, world):
         spawn(world, 100)
@@ -554,111 +200,6 @@ class TestSingleProcess:
         assert holders == []
         assert [t.lease_state for t in waiters] == [job_slots.LEASE_CANCELLING]
 
-    def _release_threads(self, token: job_slots.SlotToken) -> list[threading.Thread]:
-        name = f"booley-slot-release-{token.lease_id[:8]}"
-        return [t for t in threading.enumerate() if t.name == name]
-
-    def test_release_without_a_thread_logs_the_give_up(self, root, world, caplog, monkeypatch):
-        spawn(world, 100)
-        spawn(world, 300)
-        store = make_store(root, world)
-        token = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-        assert store.refresh(token).state == HOLDING
-        caplog.set_level(logging.WARNING, logger="booley.runtime.job_slots")
-
-        def no_thread(self_thread):
-            raise RuntimeError("can't start new thread")
-
-        monkeypatch.setattr(threading.Thread, "start", no_thread)
-        with held_gate(lease_gate(token), 300, world.capture_identity(300)):
-            store.release(token)
-
-        assert any(
-            "Could not release Memory Reservation" in r.getMessage() for r in caplog.records
-        )
-
-    def test_release_of_a_removed_entry_starts_no_retry(self, root, world, caplog):
-        spawn(world, 100)
-        spawn(world, 300)
-        store = make_store(root, world)
-        token = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-        assert store.refresh(token).state == HOLDING
-        caplog.set_level(logging.WARNING, logger="booley.runtime.job_slots")
-
-        with held_gate(lease_gate(token), 300, world.capture_identity(300)):
-            token.path.unlink()
-            store.release(token)
-            assert lease_gate(token).exists()
-
-        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
-        assert self._release_threads(token) == []
-
-    @pytest.mark.parametrize("how", ["release-brief", "release-lasting", "reap-lasting"])
-    def test_entry_removal_retries_and_reports_a_lasting_sharing_violation(
-        self, root, world, monkeypatch, caplog, how
-    ):
-        spawn(world, 100)
-        store = make_store(root, world)
-        token = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-        assert store.refresh(token).state == HOLDING
-        reap = how == "reap-lasting"
-        if reap:
-            del world.alive[100]
-        held = {token.path: 2 if how == "release-brief" else 10**6}
-        hold_unlinks(monkeypatch, held)
-
-        def remove():
-            return store.reap(CLASS_MEMORY) if reap else store.release(token)
-
-        with caplog.at_level(logging.WARNING, logger="booley.runtime.job_slots"):
-            first = remove()
-
-        if how == "release-brief":
-            assert not token.path.exists()
-            assert "Could not remove" not in caplog.text
-            return
-        assert token.path.exists()
-        assert [r.getMessage() for r in caplog.records] == [
-            f"Could not remove Memory Reservation after retries: {token.path.name}"
-        ]
-        held[token.path] = 0  # the next attempt finds the entry released
-        second = remove()
-        assert not token.path.exists()
-        if reap:
-            assert (first, second) == ([], [token.path.name])
-
-    def test_undecodable_entry_reads_as_absent(self, root, world):
-        spawn(world, 100)
-        store = make_execution_store(
-            root, world, execution_terminal=lambda _execution_id: False, cancellations=[]
-        )
-        execution_id = "b" * 32
-        tok = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100, execution_id=execution_id)
-        assert store.execution_token_absent(CLASS_MEMORY, execution_id) is False
-        tok.path.write_bytes(b"\xff")
-
-        assert store.snapshot(CLASS_MEMORY) == ([], [])
-        assert store.execution_token_absent(CLASS_MEMORY, execution_id) is True
-
-    def test_promotion_retries_transient_permission_error(self, root, world, monkeypatch):
-        spawn(world, 100)
-        store = make_store(root, world)
-        tok = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-        original_rename = Path.rename
-        attempts = 0
-
-        def flaky_rename(path, target):
-            nonlocal attempts
-            attempts += 1
-            if attempts < 3:
-                raise PermissionError("file is temporarily in use")
-            return original_rename(path, target)
-
-        monkeypatch.setattr(Path, "rename", flaky_rename)
-
-        assert store.refresh(tok).state == HOLDING
-        assert attempts == 3
-
     def test_queue_positions_are_zero_based_and_ordered(self, root, world):
         spawn(world, 100)
         store = make_store(root, world)
@@ -667,21 +208,12 @@ class TestSingleProcess:
         assert store.refresh(toks[1]).position == 0
         assert store.refresh(toks[2]).position == 1
 
-    def test_a_waiter_without_a_claim_never_starts(self, root, world):
-        spawn(world, 100)
-        store = make_store(root, world)
-        waiter = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-        waiter.memory = None
-        state = store.refresh(waiter)
-        assert (state.state, state.position) == (QUEUED, 0)
-
 
 def test_racing_claims_admit_one_and_the_loser_follows(root, world):
     spawn(world, 100)
     spawn(world, 200)
     a = make_store(root, world)
     b = make_store(root, world)
-    # Both submit before either refreshes: the classic race window.
     tok_a = a.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
     tok_b = b.submit(CLASS_MEMORY, memory=_ALONE, pid=200)
     winner, loser, winner_store, loser_store = (
@@ -692,119 +224,6 @@ def test_racing_claims_admit_one_and_the_loser_follows(root, world):
     winner_store.release(winner)
     winner_store.release(winner)  # idempotent
     assert loser_store.refresh(loser).state == HOLDING
-
-
-@pytest.mark.parametrize(
-    ("same_store", "promote_before_publication"),
-    [(True, False), (False, False), (False, True)],
-    ids=["same-store", "other-store-waiter", "other-store-holder"],
-)
-def test_interleaved_publication_keeps_distinct_entries(
-    root, world, monkeypatch, same_store, promote_before_publication
-):
-    spawn(world, 100)
-    first_store = make_store(root, world)
-    second_store = first_store if same_store else make_store(root, world)
-    seconds: list[job_slots.SlotToken] = []
-
-    def second_submission() -> None:
-        # Both submissions may select the same sequence before either entry is published.
-        second = second_store.submit(CLASS_MEMORY, memory=_HALF, pid=100)
-        if promote_before_publication:
-            assert second_store.refresh(second).state == HOLDING
-        seconds.append(second)
-
-    interleave(monkeypatch, "hardlink_to", lambda path: path.suffix == ".json", second_submission)
-    first = first_store.submit(CLASS_MEMORY, memory=_HALF, pid=100)
-    (second,) = seconds
-    assert second.seq == first.seq
-    # Equal sequence and PID: the lease suffix orders the entries, and a waiter promotes behind it.
-    for token, owner in sorted(
-        ((first, first_store), (second, second_store)), key=lambda pair: pair[0].path.name
-    ):
-        assert owner.refresh(token).state == HOLDING
-    assert first_store.renew(first) and second_store.renew(second)
-    assert first.path != second.path
-    holders, waiters = first_store.snapshot(CLASS_MEMORY)
-    assert {token.lease_id for token in holders} == {first.lease_id, second.lease_id}
-    assert not waiters
-    first_store.release(first)
-    second_store.release(second)
-    assert first_store.snapshot(CLASS_MEMORY) == ([], [])
-
-
-def test_cancelled_publication_never_deletes_replacement(root, world, monkeypatch):
-    spawn(world, 100)
-    first_store = make_store(root, world)
-    replacement_store = make_store(root, world)
-    replacements: list[job_slots.SlotToken] = []
-
-    def cancel_and_replace() -> None:
-        assert first_store.cancel_waiter(100)
-        replacements.append(replacement_store.submit(CLASS_MEMORY, memory=_HALF, pid=100))
-
-    interleave(
-        monkeypatch,
-        "hardlink_to",
-        lambda path: path.suffix == ".json",
-        cancel_and_replace,
-        after=True,
-    )
-    cancelled = first_store.submit(CLASS_MEMORY, memory=_HALF, pid=100)
-    (replacement,) = replacements
-    assert first_store.refresh(cancelled).state == LOST
-    assert replacement.path != cancelled.path
-    assert replacement_store.refresh(replacement).state == HOLDING
-    assert replacement_store.renew(replacement)
-    replacement_store.release(replacement)
-    assert first_store.snapshot(CLASS_MEMORY) == ([], [])
-
-
-def test_legacy_counter_names_coexist_with_lease_names(root, world):
-    spawn(world, 100)
-    store = make_store(root, world)
-    current = store.submit(CLASS_MEMORY, memory=_HALF, pid=100)
-    legacy = store.submit(CLASS_MEMORY, memory=_HALF, pid=100)
-    # The persisted pre-lease name older releases wrote, at the same sequence as `current`.
-    old_name = f"w-p{legacy.priority}-s{current.seq:010d}-{legacy.pid:010d}-0001.json"
-    legacy.path.rename(legacy.path.with_name(old_name))
-    loaded = next(t for t in store.observe(CLASS_MEMORY)[1] if t.lease_id == legacy.lease_id)
-    assert loaded.n == 1 and loaded.seq == current.seq
-    assert store.refresh(loaded).state == HOLDING
-    assert store.refresh(current).state == HOLDING
-    holders, waiters = store.snapshot(CLASS_MEMORY)
-    assert [token.lease_id for token in holders] == [legacy.lease_id, current.lease_id]
-    assert not waiters
-    assert store.renew(loaded) and store.renew(current)
-    store.release(loaded)
-    store.release(current)
-    assert store.snapshot(CLASS_MEMORY) == ([], [])
-
-
-class TestTwoProcessRaces:
-    """Simulated interleavings of two claimant processes over one directory."""
-
-    def test_an_earlier_claim_arriving_inside_the_gate_is_not_overtaken(
-        self, root, world, monkeypatch
-    ):
-        """Submission takes no gate, so the decision is repeated inside it."""
-        spawn(world, 100)
-        spawn(world, 200)
-        a = make_store(root, world)
-        b = make_store(root, world)
-        background = a.submit(CLASS_MEMORY, memory=_ALONE, pid=100, role=job_slots.ROLE_BACKGROUND)
-        arrivals: list[job_slots.SlotToken] = []
-        # Interactive work overtakes the queued background claim after its first look.
-        interleave(
-            monkeypatch,
-            "hardlink_to",
-            lambda path: path.name == PROMOTION_GATE,
-            lambda: arrivals.append(b.submit(CLASS_MEMORY, memory=_ALONE, pid=200)),
-        )
-        assert a.refresh(background).state == QUEUED
-        (interactive,) = arrivals
-        assert b.refresh(interactive).state == HOLDING
-        assert a.refresh(background).state == QUEUED
 
 
 class TestGhostReaping:
@@ -819,9 +238,11 @@ class TestGhostReaping:
             execution_terminal=lambda _execution_id: terminal,
             cancellations=cancellations,
         )
-        token = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100, execution_id=execution_id)
+        token = store.submit(
+            CLASS_MEMORY, memory=_ALONE, pid=100, timeout_s=60.0, execution_id=execution_id
+        )
         assert store.refresh(token).state == HOLDING
-        world.clock += job_slots.LEASE_DURATION_SECONDS + 1
+        world.clock += 60.0 + job_slots.DEADLINE_SLACK_SECONDS + 1
 
         assert store.reap(CLASS_MEMORY) == []
         holder = store.snapshot(CLASS_MEMORY)[0][0]
@@ -830,15 +251,13 @@ class TestGhostReaping:
         assert store.renew(token) is False
         assert token.lease_health.lost.is_set()
         store.release(token)
-        assert token.path.exists()
+        assert store.token_absent(token) is False
 
         terminal = True
         store.release(token)
-        assert not token.path.exists()
+        assert store.token_absent(token) is True
 
-    def test_execution_id_is_inherited_and_persisted(
-        self, tmp_path, world, monkeypatch, booley_dir_cache
-    ):
+    def test_execution_id_is_inherited_and_persisted(self, tmp_path, world, monkeypatch):
         execution_id = "c" * 32
         project = tmp_path / ".booley"
         root = project / "runtime" / "jobs" / "slots"
@@ -868,7 +287,6 @@ class TestGhostReaping:
         assert holder.execution_id == execution_id
         assert holder.owner_kind == "execution"
         assert holder.lease_id
-        assert holder.lease_expires_at is not None
 
         del world.alive[100]
         assert store.reap(CLASS_MEMORY) == []
@@ -920,9 +338,7 @@ class TestGhostReaping:
         "case",
         ["foreign-project", "non-ancestor", "project-unresolvable", "noncanonical-root", "none"],
     )
-    def test_inherited_execution_id_is_refused(
-        self, tmp_path, world, monkeypatch, booley_dir_cache, case
-    ):
+    def test_inherited_execution_id_is_refused(self, tmp_path, world, monkeypatch, case):
         execution_id = "7" * 32
         project = tmp_path / "current" / ".booley"
         project.mkdir(parents=True)
@@ -953,13 +369,7 @@ class TestGhostReaping:
         # Ancestry holds for every case but the owner that is no descendant.
         verified_inheritance(monkeypatch, world, set() if case == "non-ancestor" else {(100, 50)})
         if case == "project-unresolvable":
-            # No file-level setup makes project resolution fail; the patch is the only route.
-
-            def fail_project_resolution(_start=None, *, cache_result=True):
-                del cache_result
-                raise RuntimeError("project unavailable")
-
-            monkeypatch.setattr(runtime_booley_dir, "resolve_booley_dir", fail_project_resolution)
+            monkeypatch.chdir(tmp_path)
         cancellations: list[str] = []
         store = make_store(
             root,
@@ -980,45 +390,12 @@ class TestGhostReaping:
         assert owner.owner_kind == "process"
         del world.alive[100]
         assert store.refresh(waiter).state == HOLDING
-        assert not owner.path.exists()
+        assert store.token_absent(owner) is True
         assert cancellations == []
-
-    @pytest.mark.parametrize("owner", ["execution", "process"])
-    def test_promotion_metadata_missing_falls_back_to_the_lease_deadline(self, root, world, owner):
-        execution_id = "d" * 32 if owner == "execution" else None
-        cancellations: list[str] = []
-        spawn(world, 100)
-        if owner == "process":
-            store = make_store(root, world)
-        else:
-            store = make_execution_store(
-                root,
-                world,
-                execution_terminal=lambda _execution_id: False,
-                cancellations=cancellations,
-            )
-        token = store.submit(
-            CLASS_MEMORY, memory=_ALONE, pid=100, timeout_s=None, execution_id=execution_id
-        )
-        assert store.refresh(token).state == HOLDING
-        payload = json.loads(token.path.read_text(encoding="utf-8"))
-        for key in ("promoted_at", "lease_expires_at"):
-            payload.pop(key)
-        token.path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
-        world.clock += job_slots.LEASE_DURATION_SECONDS + 1
-
-        if owner == "process":
-            assert store.reap(CLASS_MEMORY) == [token.path.name]
-            return
-        assert store.reap(CLASS_MEMORY) == []
-        assert cancellations == [execution_id]
-        assert store.snapshot(CLASS_MEMORY)[0][0].lease_state == job_slots.LEASE_CANCELLING
 
     @pytest.mark.skipif(sys.platform != "linux", reason="recovery scans Linux /proc")
     @pytest.mark.parametrize("owner", ["execution-missing", "execution-unrecoverable", "process"])
-    def test_expired_lease_recovers_only_its_owner(
-        self, tmp_path, monkeypatch, booley_dir_cache, owner
-    ):
+    def test_expired_lease_recovers_only_its_owner(self, tmp_path, monkeypatch, owner):
         project = tmp_path / ".booley"
         project.mkdir()
         monkeypatch.setenv("BOOLEY_DIR", str(project))
@@ -1034,8 +411,11 @@ class TestGhostReaping:
             env={**clean_env, RUNTIME_EXECUTION_ENV: execution_id} if execution else clean_env,
         )
         unrelated = subprocess.Popen(sleeper, env=clean_env)
-        store = SlotStore(project / "runtime" / "jobs" / "slots")
-        claim = {"execution_id": execution_id} if execution else {"timeout_s": None}
+        slots_root = project / "runtime" / "jobs" / "slots"
+        store = SlotStore(slots_root)
+        claim = (
+            {"execution_id": execution_id, "timeout_s": 1.0} if execution else {"timeout_s": 1.0}
+        )
         token = store.submit(CLASS_MEMORY, memory=_ALONE, pid=process.pid, **claim)
         assert store.refresh(token).state == HOLDING
         paths = execution_paths(execution_id, booley_dir=project)
@@ -1048,7 +428,7 @@ class TestGhostReaping:
                     "tree_terminal": False,
                 },
             )
-        edit_entry(token, lease_expires_at="1970-01-01T00:00:00Z")
+        edit_entry(slots_root, token, promoted_at="1970-01-01T00:00:00Z")
         try:
             assert store.reap(CLASS_MEMORY) == [token.path.name]
             assert process.wait(timeout=hang_guard_s()) != 0
@@ -1146,11 +526,15 @@ class TestSnapshot:
         assert waiters[0].role == "background"
 
 
-def edit_entry(token: job_slots.SlotToken, **changes: object) -> None:
-    """Rewrite fields of a slot entry's JSON in place, as a foreign or future writer might."""
-    payload = json.loads(read_file_bytes(token.path))
-    payload.update(changes)
-    write_file_text(token.path, json.dumps(payload))
+def edit_entry(slots_root: Path, token: job_slots.SlotToken, **changes: object) -> None:
+    """Update columns of *token*'s row in SQLite ``claims`` directly."""
+    db_path = admission_db.slots_db_path(slots_root)
+    assignments = ", ".join(f"{column} = ?" for column in changes)
+    with admission_db.open_write(db_path) as conn:
+        conn.execute(
+            f"UPDATE claims SET {assignments} WHERE lease_id = ?",
+            (*changes.values(), token.lease_id),
+        )
 
 
 def _holder(store, world, **kwargs) -> job_slots.SlotToken:
@@ -1160,29 +544,14 @@ def _holder(store, world, **kwargs) -> job_slots.SlotToken:
 
 
 def _dead_owner(**changes):
-    """A holder whose process died, its entry edited by *changes*."""
+    """A holder whose process died, its row edited by *changes*."""
 
-    def setup(store, world, _root, _terminal):
+    def setup(store, world, root, _terminal):
         token = _holder(store, world)
         if changes:
-            edit_entry(token, **changes)
+            edit_entry(root, token, **changes)
         del world.alive[100]
-        return token.path
-
-    return setup
-
-
-def _stray(name: str, age_s: float):
-    """A file that is not a readable entry, last written *age_s* before the simulated now."""
-
-    def setup(_store, world, root, _terminal):
-        directory = root / CLASS_MEMORY
-        directory.mkdir(parents=True, exist_ok=True)
-        path = directory / name
-        write_file_text(path, "{not json")
-        old = world.clock - age_s
-        os.utime(path, (old, old))
-        return path
+        return token
 
     return setup
 
@@ -1190,7 +559,7 @@ def _stray(name: str, age_s: float):
 def _dead_execution_owner(store, world, _root, _terminal):
     token = _holder(store, world, execution_id="a" * 32)
     del world.alive[100]
-    return token.path
+    return token
 
 
 def _dead_waiter(store, world, _root, _terminal):
@@ -1199,40 +568,39 @@ def _dead_waiter(store, world, _root, _terminal):
     assert store.refresh(holder).state == HOLDING
     ghost = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
     del world.alive[100]
-    return ghost.path
+    return ghost
 
 
 def _recycled_pid(store, world, _root, _terminal):
     spawn(world, 100, ["python", "-m", "booley.flows.sim"])
     token = _holder(store, world, argv=["python", "-m", "booley.flows.sim"])
     world.alive[100] = ["sshd"]  # PID 100 is recycled by an unrelated process
-    return token.path
+    return token
 
 
 def _unknown_cmdline(store, world, _root, _terminal):
     spawn(world, 100, None)  # /proc unavailable: cannot judge
-    return _holder(store, world, argv=["python", "-m", "x"]).path
+    return _holder(store, world, argv=["python", "-m", "x"])
 
 
 def _terminal_execution(store, world, _root, terminal):
     token = _holder(store, world, execution_id="b" * 32)
     terminal["value"] = True
-    return token.path
+    return token
 
 
-def _holder_past_lease(store, world, _root, _terminal):
-    token = _holder(store, world)
-    world.clock += job_slots.LEASE_DURATION_SECONDS + 1
-    return token.path
+def _holder_past_work_deadline(store, world, _root, _terminal):
+    token = _holder(store, world, timeout_s=60.0)
+    world.clock += 60.0 + job_slots.DEADLINE_SLACK_SECONDS + 1
+    return token
 
 
-_ENTRY_NAME = "h-p0-s0000000001-0000000100-0001.json"  # the persisted name format
 FUTURE_SCHEMA = job_slots.SLOT_SCHEMA_VERSION + 1
 
 # id: (setup, reaped, executions cancelled). A reap removes an entry only when its
 # owner is provably gone; every other row survives it.
 REAP_ROWS = {
-    "live-holder": (lambda store, world, _r, _t: _holder(store, world).path, False, []),
+    "live-holder": (lambda store, world, _r, _t: _holder(store, world), False, []),
     "dead-process-owner": (_dead_owner(), True, []),
     "dead-waiter": (_dead_waiter, True, []),
     "recycled-pid-argv": (_recycled_pid, True, []),
@@ -1241,12 +609,7 @@ REAP_ROWS = {
     "terminal-execution": (_terminal_execution, True, []),
     "execution-without-id": (_dead_owner(owner_kind="execution", execution_id=None), False, []),
     "future-schema": (_dead_owner(schema_version=FUTURE_SCHEMA), False, []),
-    "future-string-schema": (_dead_owner(schema_version="future"), False, []),
-    "corrupt-young": (_stray(_ENTRY_NAME, 0), False, []),
-    "corrupt-old": (_stray(_ENTRY_NAME, OLD_S), True, []),
-    "junk-young": (_stray("not-an-entry.json", 0), False, []),
-    "junk-old": (_stray("not-an-entry.json", OLD_S), True, []),
-    "holder-past-lease-recovery-fails": (_holder_past_lease, False, []),
+    "holder-past-work-deadline-recovery-fails": (_holder_past_work_deadline, False, []),
 }
 
 
@@ -1262,36 +625,15 @@ def test_reap_removes_only_provably_stale_entries(root, world, row):
         execution_terminal=lambda _execution_id: terminal["value"],
         cancellations=cancellations,
     )
-    path = setup(store, world, root, terminal)
+    token = setup(store, world, root, terminal)
 
-    assert store.reap(CLASS_MEMORY) == ([path.name] if reaped else [])
-    assert path.exists() is not reaped
+    assert store.reap(CLASS_MEMORY) == ([token.path.name] if reaped else [])
+    assert store.token_absent(token) is reaped
     assert cancellations == cancelled
 
 
-@pytest.mark.parametrize(
-    ("age_s", "owner_alive", "reaped"),
-    [(0, False, False), (OLD_S, False, True), (OLD_S, True, False)],
-    ids=["young-dead-owner", "old-dead-owner", "old-live-owner"],
-)
-def test_an_unreadable_entry_is_reaped_only_when_old_and_its_owner_is_dead(
-    root, world, monkeypatch, age_s, owner_alive, reaped
-):
-    # Unreadable is not missing: a live owner's entry survives the junk rule (#1905).
-    spawn(world, 100)
-    store = make_store(root, world)
-    token = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-    old = world.clock - age_s
-    os.utime(token.path, (old, old))
-    if not owner_alive:
-        del world.alive[100]
-    hold_opens(monkeypatch, {token.path: 10**6})
-
-    assert store.reap(CLASS_MEMORY) == ([token.path.name] if reaped else [])
-
-
 @pytest.mark.parametrize("broken", ["directory", "bytes"])
-def test_job_budget_config_read_failure(tmp_path, monkeypatch, caplog, booley_dir_cache, broken):
+def test_job_budget_config_read_failure(tmp_path, monkeypatch, caplog, broken):
     from booley.runtime import shared_infra
 
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))
@@ -1339,15 +681,15 @@ class TestPromotionDeadline:
 
         # Queue far past the waiter's own budget + slack: waiters have no
         # deadline, and the wait must not pre-charge the future holder.
-        advance_renewing(world, store, holder, 1_000)
+        world.clock += 1_000
         assert store.reap(CLASS_MEMORY) == []
         store.release(holder)
         assert store.refresh(waiter).state == HOLDING
 
         # Freshly promoted: inside its (promotion-anchored) budget.
-        advance_renewing(world, store, waiter, 100)
+        world.clock += 100
         assert store.reap(CLASS_MEMORY) == []
-        assert waiter.path.exists()
+        assert store.token_absent(waiter) is False
 
         # Now genuinely past promotion + budget + slack: reaped.
         world.clock += job_slots.DEADLINE_SLACK_SECONDS + 1
@@ -1388,19 +730,15 @@ class TestSlotsDir:
     this path, so "deduping" the two would have gone green."""
 
     def test_is_project_scoped_and_dotless(self, tmp_path, monkeypatch):
-        from booley.core.booley_dir import reset_cache
-
         monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
-        monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))
-        reset_cache()
-        try:
-            assert job_slots.slots_dir() == tmp_path / "runtime" / "jobs" / "slots"
-        finally:
-            reset_cache()
+        target = tmp_path / "target"
+        target.mkdir()
+        monkeypatch.setenv("BOOLEY_DIR", str(target))
+        assert job_slots.slots_dir() == target / "runtime" / "jobs" / "slots"
 
     def test_env_override_wins_and_resolving_it_creates_nothing(self, tmp_path, monkeypatch):
-        # Readers (mcp_server._job_phase) call this on hot paths; it must not
-        # have runtime_dir()'s mkdir side effect.
+        # Readers (mcp_server._job_phase) call this on hot paths; resolving
+        # must not create the directory.
         monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "elsewhere"))
         assert job_slots.slots_dir() == tmp_path / "elsewhere"
         assert not (tmp_path / "elsewhere").exists()
@@ -1418,16 +756,19 @@ def test_retired_class_holders_are_outside_admission(tmp_path, world, retired):
     waiter = store.submit(CLASS_MEMORY, pid=200, memory=alone)
     assert store.refresh(holder).state == HOLDING
     assert store.refresh(waiter).state == QUEUED
-    (root / CLASS_MEMORY).rename(root / retired)
+    edit_entry(root, holder, job_class=retired)
+    edit_entry(root, waiter, job_class=retired)
     reloaded = make_store(root, world)
     assert reloaded.state_for_pid(100) is None
     assert reloaded.state_for_pid(200) is None
     assert reloaded.cancel_waiter(200) is False
-    assert waiter.path.name in {p.name for p in (root / retired).iterdir()}
+    retired_holders, retired_waiters = reloaded.observe(retired)
+    assert [t.lease_id for t in retired_holders] == [holder.lease_id]
+    assert [t.lease_id for t in retired_waiters] == [waiter.lease_id]
     fresh = tmp_path / "fresh"
     with pytest.raises(ValueError):
         make_store(fresh, world).submit(retired, pid=300)
-    assert not (fresh / retired).exists()
+    assert not (fresh / admission_db.DB_FILENAME).exists()
 
 
 def test_retired_class_directory_is_untouched_by_live_classes(tmp_path, world):
@@ -1483,7 +824,7 @@ def test_persisted_legacy_role_reloads_behind_interactive(root, world):
 
 
 def test_default_recovery_keeps_a_cancelling_holder_while_its_record_is_unreadable(
-    tmp_path, monkeypatch, booley_dir_cache
+    tmp_path, monkeypatch
 ) -> None:
     """A lasting sharing error keeps the slot: release() must never raise."""
     project = tmp_path / ".booley"
@@ -1502,95 +843,334 @@ def test_default_recovery_keeps_a_cancelling_holder_while_its_record_is_unreadab
 
     store.release(token)
 
-    assert token.path.exists()
+    assert store.token_absent(token) is False
 
 
-class TestStaleGateBreaking:
-    """Stale gates: who may break one, and the process a gate names."""
+def test_sqlite_wal_transitions_without_gates_or_lease_expiry(
+    root: Path, world: FakeWorld
+) -> None:
+    """AC1: all admission transitions use SQLite WAL with no gates, renewal threads, or 30s expiry."""
+    spawn(world, 101)
+    spawn(world, 102)
+    spawn(world, 103)
+    store = make_store(root, world)
+    db_path = root / admission_db.DB_FILENAME
 
-    def test_unusable_break_lock_is_reported_once(self, root, world, caplog):
-        spawn(world, 100)
-        store = make_store(root, world)
-        token = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-        gate = root / CLASS_MEMORY / PROMOTION_GATE
-        gate.write_text(f"{_DEAD_GATE_PID}\n", encoding="utf-8")
-        world.clock = gate.stat().st_mtime + OLD_S + 1
-        (root / CLASS_MEMORY / ".gate-break.lock").mkdir()  # cannot be opened as a file
-
-        with caplog.at_level(logging.WARNING, logger="booley.runtime.job_slots"):
-            for _attempt in range(2):
-                assert store.refresh(token).state == QUEUED
-        assert gate.exists()
-        assert caplog.text.count("Cannot take the gate break lock") == 1
-
-    def test_lease_gate_names_the_current_process(self, root, world, monkeypatch):
-        current = [500]
-        store = make_store(root, world, getpid=lambda: current[0])
-        spawn(world, 100)
-        token = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-        assert store.refresh(token).state == HOLDING
-
-        def gate_during_renew() -> dict:
-            """The lease gate's text, read while a renewal holds the gate."""
-            seen: list[dict] = []
-            interleave(
-                monkeypatch,
-                "replace",
-                is_rewrite_tmp,
-                lambda: seen.append(json.loads(read_file_bytes(lease_gate(token)))),
-            )
-            assert store.renew(token)
-            return seen[0]
-
-        # This process is not in the fake world yet: the gate names it, with no identity.
-        assert gate_during_renew() == {"pid": 500, "owner_identity": None}
-        # Once it is, the next renewal retries the failed capture.
-        spawn(world, 500)
-        named = gate_during_renew()
-        assert named["pid"] == 500 and named["owner_identity"] is not None
-        # After a fork the child's PID is the one the gate names.
-        current[0] = 501
-        spawn(world, 501)
-        forked = gate_during_renew()
-        assert forked["pid"] == 501 and forked["owner_identity"] is not None
-
-
-class TestLeaseRenewal:
-    @pytest.mark.parametrize(
-        ("elapsed", "lost"), [(10, False), (job_slots.LEASE_DURATION_SECONDS + 1, True)]
+    # Submit and promote through acquire on world.now so renewal runs on the same clock.
+    holder = store.acquire(
+        CLASS_MEMORY, pid=101, memory=job_slots.MemoryClaim(1000.0, reservation_mb=400.0)
     )
-    def test_missed_lease_gate_is_lost_only_after_expiry(self, root, world, elapsed, lost):
-        spawn(world, 100)
-        spawn(world, 300)  # the process holding the other gate
-        store = make_store(root, world)
-        token = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-        assert store.refresh(token).state == HOLDING
-        world.clock += elapsed
-        with held_gate(lease_gate(token), 300, world.capture_identity(300)):
-            assert store.renew(token) is False  # not extended this time
-        assert token.lease_health.lost.is_set() is lost
-        assert store.renew(token) is not lost
-        assert token.lease_generation == (0 if lost else 1)
+    try:
+        assert db_path.is_file()
+        with admission_db.open_read(db_path) as conn:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()
+            assert mode is not None and str(mode[0]).lower() == "wal"
+        assert not any(t.name.startswith("booley-lease-") for t in threading.enumerate())
+        assert list(root.rglob("*.lock")) == []
+        assert list(root.rglob("*.json")) == []
 
-    def test_dead_reapers_lease_gate_does_not_cost_the_holder_its_lease(self, root, world):
-        spawn(world, 100)
-        spawn(world, 300)
-        store = make_store(root, world)
-        token = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-        assert store.refresh(token).state == HOLDING
-        with held_gate(lease_gate(token), 300, world.capture_identity(300)):
-            del world.alive[300]  # the reaper dies holding the gate; no time passes
+        # renew() confirms active holder state and bumps lease_generation without 30s expiry.
+        world.clock += 3600.0
+        assert store.renew(holder) is True
+        assert holder.lease_generation == 1
+        assert not holder.lease_health.lost.is_set()
+        assert store.reap(CLASS_MEMORY) == []
 
-            assert store.renew(token) is True
-        assert not token.lease_health.lost.is_set()
+        # shrink_reservation lowers active holder reservation in SQLite.
+        assert store.shrink_reservation(holder, 200.0) is True
+        holders, _ = store.observe(CLASS_MEMORY)
+        assert len(holders) == 1 and holders[0].memory is not None
+        assert holders[0].memory.reservation_mb == 200.0
 
-    def test_holder_resuming_after_expiry_reports_the_lease_lost(self, root, world):
-        spawn(world, 100)
-        store = make_store(root, world)
-        token = store.submit(CLASS_MEMORY, memory=_ALONE, pid=100)
-        assert store.refresh(token).state == HOLDING
-        world.clock += job_slots.LEASE_DURATION_SECONDS + 1  # stalled; no reaper ran yet
+        # cancel_waiter_token removes an active waiter.
+        waiter = store.submit(
+            CLASS_MEMORY, pid=102, memory=job_slots.MemoryClaim(1000.0, reservation_mb=900.0)
+        )
+        assert store.cancel_waiter_token(waiter) is True
+        assert store.token_absent(waiter) is True
 
-        assert store.renew(token) is False
-        assert token.lease_health.lost.is_set()
-        assert store.snapshot(CLASS_MEMORY) == ([], [])  # the next reap recovers it
+        # dead-PID reap removes a dead holder.
+        third = store.submit(
+            CLASS_MEMORY, pid=103, memory=job_slots.MemoryClaim(1000.0, reservation_mb=100.0)
+        )
+        assert store.refresh(third).state == HOLDING
+        del world.alive[103]
+        assert store.reap(CLASS_MEMORY) == [third.path.name]
+        assert store.token_absent(third) is True
+    finally:
+        store.release(holder)
+    assert store.token_absent(holder) is True
+    assert store.observe(CLASS_MEMORY) == ([], [])
+    assert list(root.rglob("*.lock")) == []
+    assert list(root.rglob("*.json")) == []
+
+
+def _lock_probing_recovery(
+    db_path: Path, terminal: list[bool], lock_free_checks: list[str]
+) -> job_slots.SlotRecovery:
+    def probe(phase: str) -> None:
+        with admission_db.open_write(db_path, busy_timeout_ms=100) as conn:
+            conn.execute("SELECT 1").fetchone()
+        lock_free_checks.append(phase)
+
+    def recover_exec(_execution_id: str) -> bool:
+        probe("recover_execution")
+        return terminal[0]
+
+    def recover_proc(_identity: ProcessIdentity | None) -> bool:
+        probe("recover_process_owner")
+        return terminal[0]
+
+    return job_slots.SlotRecovery(
+        execution_is_terminal=lambda _eid: terminal[0],
+        cancel_execution=lambda _eid: probe("cancel_execution"),
+        recover_execution=recover_exec,
+        recover_process_owner=recover_proc,
+    )
+
+
+@pytest.mark.parametrize("owner_kind", ["execution", "process"])
+def test_promoted_holder_cancel_race_terminates_outside_write_lock_and_waits_for_terminal_proof(
+    root: Path, world: FakeWorld, owner_kind: str
+) -> None:
+    """AC3: promoted holder transitions to cancelling, terminates outside write lock, releases only on proof."""
+    spawn(world, 201)
+    spawn(world, 202)
+    db_path = root / admission_db.DB_FILENAME
+    terminal = [False]
+    lock_free_checks: list[str] = []
+    store = SlotStore(
+        root,
+        is_pid_alive=world.is_pid_alive,
+        read_cmdline=world.read_cmdline,
+        now=world.now,
+        sleep=lambda _s: None,
+        capture_identity=world.capture_identity,
+        observe_identity=world.observe_identity,
+        recovery=_lock_probing_recovery(db_path, terminal, lock_free_checks),
+        getpid=lambda: 201,
+    )
+    exec_id = "e" * 32 if owner_kind == "execution" else None
+    holder = store.submit(
+        CLASS_MEMORY,
+        pid=201,
+        execution_id=exec_id,
+        memory=job_slots.MemoryClaim(1000.0, reservation_mb=400.0, seats=(("sim", 1),)),
+    )
+    assert db_path.is_file()
+    # Capture a stale pre-promotion waiter copy so cancel_waiter_token hits SQLite's state guard.
+    stale_waiter = store.observe(CLASS_MEMORY)[1][0]
+    assert stale_waiter.is_holder is False
+    # Promotion wins the race against waiter cancellation.
+    assert store.refresh(holder).state == HOLDING
+    assert store.cancel_waiter_token(stale_waiter) is False
+    assert store.cancel_waiter(201) is False
+
+    # Transition holder to cancelling; capacity and Seat Cap stay held; cancel runs outside write lock.
+    assert store.begin_token_recovery(holder) is True
+    assert holder.lease_state == job_slots.LEASE_CANCELLING
+    assert holder.lease_health.lost.is_set()
+    if owner_kind == "execution":
+        assert "cancel_execution" in lock_free_checks
+
+    # Both a seated waiter (small memory, same seat) and an exclusive waiter stay queued.
+    seated = store.submit(
+        CLASS_MEMORY,
+        pid=202,
+        memory=job_slots.MemoryClaim(1000.0, reservation_mb=100.0, seats=(("sim", 1),)),
+    )
+    assert store.refresh(seated).state == QUEUED
+
+    # release() and reap() must keep the holder while terminal proof is False.
+    store.release(holder)
+    assert store.token_absent(holder) is False
+    assert store.reap(CLASS_MEMORY) == []
+    expected_recover = (
+        "recover_execution" if owner_kind == "execution" else "recover_process_owner"
+    )
+    assert expected_recover in lock_free_checks
+    assert store.token_absent(holder) is False
+
+    # Once terminal proof is established (even while PID 201 is still alive), reap() removes
+    # the cancelling holder and unblocks the seated waiter.
+    terminal[0] = True
+    assert store.reap(CLASS_MEMORY) == [holder.path.name]
+    assert store.token_absent(holder) is True
+    assert store.refresh(seated).state == HOLDING
+
+
+def test_cancelling_waiter_is_not_withdrawn_by_cancel_waiter(root: Path, world: FakeWorld) -> None:
+    """cancel_waiter and cancel_waiter_token leave a cancelling waiter pinned until terminal proof."""
+    spawn(world, 211)
+    spawn(world, 212)
+    store = make_store(
+        root, world, recovery=job_slots.SlotRecovery(recover_process_owner=lambda _ident: False)
+    )
+    holder = store.submit(
+        CLASS_MEMORY, pid=211, memory=job_slots.MemoryClaim(1000.0, reservation_mb=800.0)
+    )
+    assert store.refresh(holder).state == HOLDING
+    waiter = store.submit(
+        CLASS_MEMORY, pid=212, memory=job_slots.MemoryClaim(1000.0, reservation_mb=500.0)
+    )
+    assert store.begin_token_recovery(waiter) is True
+    assert store.cancel_waiter_token(waiter) is False
+    assert store.cancel_waiter(212) is False
+    assert store.token_absent(waiter) is False
+
+
+def test_observe_read_only_missing_claims_table_and_process_identity_unknown(
+    tmp_path: Path, world: FakeWorld
+) -> None:
+    """AC4: observe() is read-only, treats missing claims table as empty, persists full identity, keeps UNKNOWN."""
+    booley_dir = tmp_path / ".booley"
+    slots_root = booley_dir / "runtime" / "jobs" / "slots"
+    db_path = admission_db.admission_db_path(booley_dir)
+
+    # Missing DB: observe returns empty without creating admission.db.
+    plain_store = make_store(slots_root, world)
+    assert plain_store.observe(CLASS_MEMORY) == ([], [])
+    assert not db_path.exists()
+
+    # Part-0 Resource-History-only DB without a claims table: observe returns empty without creating claims.
+    resource_history.append_records(
+        booley_dir,
+        [
+            {
+                "key": {"target": "core", "phase": "sim", "flags": [], "test_run": ""},
+                "peak_memory_mb": 64.0,
+                "wall_s": 1.0,
+                "finished_at": "2026-10-08T10:00:00Z",
+            }
+        ],
+    )
+    assert db_path.is_file()
+    assert plain_store.observe(CLASS_MEMORY) == ([], [])
+    with admission_db.open_read(db_path) as conn:
+        assert "claims" not in admission_db.list_user_tables(conn)
+
+    # Persist full ProcessIdentity (including unsigned 64-bit start_token > 2^63-1) and never reap UNKNOWN.
+    large_token = (1 << 63) + 42
+    live_identity = ProcessIdentity(
+        pid=301,
+        identity_scope="ps:host-scope",
+        start_token=large_token,
+        identity_kind="posix-ps-start",
+    )
+    spawn(world, 301)
+    spawn(world, 302)
+    observe_states = {301: RUNNING, 302: RUNNING}
+    store = SlotStore(
+        slots_root,
+        is_pid_alive=world.is_pid_alive,
+        read_cmdline=world.read_cmdline,
+        now=world.now,
+        sleep=lambda _s: None,
+        capture_identity=lambda pid: live_identity if pid == 301 else world.capture_identity(pid),
+        observe_identity=lambda ident: ProcessObservation(observe_states.get(ident.pid, DEAD)),
+        getpid=lambda: 301,
+    )
+    holder = store.submit(
+        CLASS_MEMORY, pid=301, memory=job_slots.MemoryClaim(1000.0, reservation_mb=250.0)
+    )
+    assert store.refresh(holder).state == HOLDING
+    dead_waiter = store.submit(
+        CLASS_MEMORY, pid=302, memory=job_slots.MemoryClaim(1000.0, reservation_mb=900.0)
+    )
+    observe_states[302] = DEAD
+    del world.alive[302]
+
+    # observe() is read-only: does not reap dead_waiter and reconstructs full ProcessIdentity.
+    holders, waiters = store.observe(CLASS_MEMORY)
+    assert len(holders) == 1 and len(waiters) == 1
+    assert holders[0].owner_identity == live_identity
+    assert waiters[0].lease_id == dead_waiter.lease_id
+
+    # Verify full ProcessIdentity columns persisted in SQLite claims table.
+    with admission_db.open_read(db_path) as conn:
+        assert "claims" in admission_db.list_user_tables(conn)
+        row = conn.execute(
+            "SELECT owner_pid, owner_identity_kind, owner_identity_scope, owner_start_token "
+            "FROM claims WHERE lease_id = ?",
+            (holder.lease_id,),
+        ).fetchone()
+    assert row == (301, "posix-ps-start", "ps:host-scope", str(large_token))
+
+    # UNKNOWN observation must never reap the holder.
+    observe_states[301] = UNKNOWN
+    reaped = store.reap(CLASS_MEMORY)
+    assert reaped == [dead_waiter.path.name]
+    assert store.token_absent(holder) is False
+
+
+def test_symlink_root_works_while_symlink_or_dir_db_fails_closed(
+    tmp_path: Path, world: FakeWorld
+) -> None:
+    """Symlinked slots_root works end-to-end; symlinked or directory admission.db fails closed."""
+    real_root = tmp_path / "real-slots"
+    real_root.mkdir()
+    link_root = tmp_path / "link-slots"
+    link_root.symlink_to(real_root, target_is_directory=True)
+    spawn(world, 401)
+    store = make_store(link_root, world)
+    holder = store.acquire(
+        CLASS_MEMORY, pid=401, memory=job_slots.MemoryClaim(1000.0, reservation_mb=200.0)
+    )
+    assert holder.is_holder
+    assert len(store.observe(CLASS_MEMORY)[0]) == 1
+    store.release(holder)
+    assert store.token_absent(holder) is True
+
+    # Directory at admission.db must raise on observe/submit/probe and fail closed on absence proofs.
+    dir_root = tmp_path / "dir-slots"
+    (dir_root / admission_db.DB_FILENAME).mkdir(parents=True)
+    dir_store = make_store(dir_root, world)
+    with pytest.raises(OSError):
+        dir_store.observe(CLASS_MEMORY)
+    with pytest.raises(OSError):
+        dir_store.probe_writable()
+    with pytest.raises(OSError):
+        dir_store.submit(
+            CLASS_MEMORY, pid=401, memory=job_slots.MemoryClaim(1000.0, reservation_mb=100.0)
+        )
+    assert dir_store.token_absent(holder) is False
+    assert dir_store.execution_token_absent(CLASS_MEMORY, "a" * 32) is False
+
+    # Symlinked admission.db must be refused consistently across writes and reads.
+    sym_root = tmp_path / "sym-slots"
+    sym_root.mkdir()
+    (sym_root / admission_db.DB_FILENAME).symlink_to(real_root / admission_db.DB_FILENAME)
+    sym_store = make_store(sym_root, world)
+    with pytest.raises(OSError):
+        sym_store.probe_writable()
+    with pytest.raises(OSError):
+        sym_store.submit(
+            CLASS_MEMORY, pid=401, memory=job_slots.MemoryClaim(1000.0, reservation_mb=100.0)
+        )
+    with pytest.raises(OSError):
+        sym_store.observe(CLASS_MEMORY)
+    assert sym_store.token_absent(holder) is False
+    assert sym_store.execution_token_absent(CLASS_MEMORY, "a" * 32) is False
+
+
+def test_malformed_owner_identity_decodes_to_none_instead_of_reaping_live_process(
+    root: Path, world: FakeWorld
+) -> None:
+    """Invalid persisted identity_kind/scope fails closed to None so live PIDs are not reaped."""
+    spawn(world, 402)
+    store = make_store(root, world)
+    holder = store.submit(
+        CLASS_MEMORY, pid=402, memory=job_slots.MemoryClaim(1000.0, reservation_mb=200.0)
+    )
+    assert store.refresh(holder).state == HOLDING
+    db_path = root / admission_db.DB_FILENAME
+    with admission_db.open_write(db_path) as conn:
+        conn.execute(
+            "UPDATE claims SET owner_identity_kind = 'unknown-kind', owner_identity_scope = 'bad' "
+            "WHERE lease_id = ?",
+            (holder.lease_id,),
+        )
+    holders, _ = store.observe(CLASS_MEMORY)
+    assert len(holders) == 1 and holders[0].owner_identity is None
+    assert store.reap(CLASS_MEMORY) == []
+    assert store.token_absent(holder) is False

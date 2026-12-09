@@ -43,6 +43,7 @@ CATEGORIES = (
     "release",
     "ci_tooling",
     "renovate",
+    "cargo_deny",
     "full",
 )
 CONDITIONAL_JOBS = (
@@ -54,6 +55,7 @@ CONDITIONAL_JOBS = (
     "coverage-shards",
     "coverage",
     "rust-test",
+    "cargo-deny",
     "bwave-integration",
     "build-dist",
     "package-artifacts",
@@ -134,6 +136,8 @@ _STABLE_BASE_ORCHESTRATION_FILES = {"src/booley/data/docker/stable-base-inputs.t
 # runs the pin audit of every workflow file; the remaining workflow-wide audits
 # run in the nightly scheduled run on main, which selects every job.
 _RENOVATE_FILES = {".github/renovate.json", ".github/workflows/renovate.yml"}
+# The cargo-deny policy (#7055) selects only its own gate.
+_CARGO_DENY_CONFIG = ".github/ci/deny.toml"
 _PACKAGING_FILES = {
     "LICENSE",
     "MANIFEST.in",
@@ -295,6 +299,8 @@ def _release_categories(path: str) -> set[str]:
 def _path_categories(path: str, *, contract_neutral: bool = False) -> set[str]:
     if path in _RENOVATE_FILES:
         return {"renovate"}
+    if path == _CARGO_DENY_CONFIG:
+        return {"cargo_deny"}
     categories = _documentation_categories(path)
     if path in _PACKAGING_FILES:
         categories.add("packaging")
@@ -412,6 +418,8 @@ def _path_category_jobs(categories: set[str]) -> set[str]:
         jobs.update({"lint", "test", "test-verify", "coverage-shards", "coverage"})
     if "rust" in categories:
         jobs.update({"rust-test", "bwave-integration", "package-artifacts", "bwave-smoke"})
+    if categories & {"rust", "cargo_deny"}:
+        jobs.add("cargo-deny")
     if "native_bwave" in categories:
         jobs.add("bwave-integration")
     if "python_source" in categories:

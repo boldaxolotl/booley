@@ -96,37 +96,35 @@ class _Booley:
         return _completed(0, json.dumps(_document(git(project, "rev-parse", "HEAD"))))
 
 
-def _demo_sources(root: Path) -> tuple[Path, Path]:
-    """The demo source checkout and its Booley Directory."""
-    source, state = repository(root / "source"), repository(root / "state")
-    commit_files(source, {"README": "x\n"})
-    commit_files(state, {"booley.toml": "[project]\n"})
-    return source, state
+def _demo_source(root: Path) -> Path:
+    """The demo checkout: upstream sources with the tracked Booley Directory."""
+    source = repository(root / "source")
+    commit_files(source, {"README": "x\n", ".booley/booley.toml": "[project]\n"})
+    return source
 
 
-def _demo_leg(root: Path, source: Path, state: Path) -> dict[str, Any]:
+def _demo_leg(root: Path, source: Path) -> dict[str, Any]:
     workspace = root / "workspace"
     workspace.mkdir()
-    return trip.demo_leg(source, state, METRICS, workspace)
+    return trip.demo_leg(source, METRICS, workspace)
 
 
 def test_demo_round_trip_commits_contract_metrics_and_requires_a_measured_commit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    source, source_state = _demo_sources(tmp_path)
-    heads = [git(path, "rev-parse", "HEAD") for path in (source, source_state)]
+    source = _demo_source(tmp_path)
+    head = git(source, "rev-parse", "HEAD")
     booley = _Booley(monkeypatch, None, _AGAIN)
 
-    evidence = _demo_leg(tmp_path, source, source_state)
+    evidence = _demo_leg(tmp_path, source)
 
     clone = tmp_path / "workspace" / "demo"
     state = clone / ".booley"
-    committed = git(state, "show", "HEAD:metrics.toml")
+    committed = git(clone, "show", "HEAD:.booley/metrics.toml")
     assert committed == trip.render_metrics(METRICS).strip()
     assert "[lint_core.lint]" in committed and "errors_max = 0" in committed
     assert evidence == {
         "commit": git(clone, "rev-parse", "HEAD"),
-        "booley_directory_commit": git(state, "rev-parse", "HEAD"),
         "run_id": "r-1",
         "verdict": "1 of 1 enforced met",
         "exit_code": 0,
@@ -140,22 +138,22 @@ def test_demo_round_trip_commits_contract_metrics_and_requires_a_measured_commit
             str(state),
             "1",
         )
-    # The caller's checkouts are only cloned.
-    assert [git(path, "rev-parse", "HEAD") for path in (source, source_state)] == heads
-    assert not (source_state / "metrics.toml").exists()
-    assert "/.booley" in (clone / ".git/info/exclude").read_text(encoding="utf-8")
+    # The caller's checkout is only cloned.
+    assert git(source, "rev-parse", "HEAD") == head
+    assert git(clone, "rev-parse", "HEAD^") == head
+    assert not (source / ".booley" / "metrics.toml").exists()
 
 
 def test_demo_round_trip_commits_even_when_the_demo_declares_the_same_metrics(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    source, state = _demo_sources(tmp_path)
-    before = commit_files(state, {"metrics.toml": trip.render_metrics(METRICS)})
+    source = _demo_source(tmp_path)
+    before = commit_files(source, {".booley/metrics.toml": trip.render_metrics(METRICS)})
     _Booley(monkeypatch, None, _AGAIN)
 
-    evidence = _demo_leg(tmp_path, source, state)
+    evidence = _demo_leg(tmp_path, source)
 
-    assert evidence["booley_directory_commit"] != before
+    assert evidence["commit"] != before
 
 
 _OTHER_SHA = "0" * 40
@@ -206,11 +204,11 @@ def test_demo_round_trip_fails_without_two_measured_reports(
     second: subprocess.CompletedProcess[str],
     message: str,
 ) -> None:
-    source, state = _demo_sources(tmp_path)
+    source = _demo_source(tmp_path)
     _Booley(monkeypatch, first, second)
 
     with pytest.raises(trip.RoundTripError, match=message):
-        _demo_leg(tmp_path, source, state)
+        _demo_leg(tmp_path, source)
 
 
 def _good() -> subprocess.CompletedProcess[str]:
@@ -287,10 +285,9 @@ def test_submodule_leg_requires_the_pin_to_decide_the_result(
         trip.submodule_leg(tmp_path)
 
 
-def _cli(tmp_path: Path, project: Path, state: Path, image_digest: str) -> list[str]:
+def _cli(tmp_path: Path, project: Path, image_digest: str) -> list[str]:
     arguments = {
         "--project": project,
-        "--project-state": state,
         "--contract": CONTRACT,
         "--image-digest": image_digest,
         "--evidence": tmp_path / "out" / "measurement.json",
@@ -301,10 +298,10 @@ def _cli(tmp_path: Path, project: Path, state: Path, image_digest: str) -> list[
 def test_main_runs_both_legs_and_writes_the_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    source, state = _demo_sources(tmp_path)
+    source = _demo_source(tmp_path)
     booley = _Booley(monkeypatch, None, _AGAIN, _good(), _bad())
 
-    assert trip.main(_cli(tmp_path, source, state, "sha256:x")) == 0
+    assert trip.main(_cli(tmp_path, source, "sha256:x")) == 0
 
     written = tmp_path / "out" / "measurement.json"
     evidence = json.loads(written.read_text(encoding="utf-8"))
@@ -324,10 +321,10 @@ def test_main_runs_both_legs_and_writes_the_evidence(
 def test_main_fails_without_writing_evidence_when_the_round_trip_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    source, state = _demo_sources(tmp_path)
+    source = _demo_source(tmp_path)
     _Booley(monkeypatch, _completed(1, "", "unmet"))
 
-    assert trip.main(_cli(tmp_path, source, state, "sha256:x")) == 1
+    assert trip.main(_cli(tmp_path, source, "sha256:x")) == 1
     assert "exited 1" in capsys.readouterr().err
     assert not (tmp_path / "out").exists()
 
@@ -337,7 +334,7 @@ def test_main_refuses_a_blank_image_digest(
 ) -> None:
     booley = _Booley(monkeypatch)
 
-    assert trip.main(_cli(tmp_path, tmp_path, tmp_path, " ")) == 2
+    assert trip.main(_cli(tmp_path, tmp_path, " ")) == 2
     assert "must not be blank" in capsys.readouterr().err
     assert booley.runs == []
 
@@ -346,4 +343,4 @@ def test_git_failure_names_the_command(tmp_path: Path) -> None:
     missing = tmp_path / "missing"
 
     with pytest.raises(trip.RoundTripError, match=r"git clone --quiet .* failed"):
-        _demo_leg(tmp_path, missing, missing)
+        _demo_leg(tmp_path, missing)

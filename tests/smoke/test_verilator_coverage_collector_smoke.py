@@ -250,6 +250,8 @@ def test_real_coverage_flow_publishes_canonical_simulation_record(
 def _prepare_cocotb_cache_project(root: Path) -> Path:
     from tests.fixtures.verilator_acceptance.flow_fixture import write_project
 
+    from booley.runtime.project_gitignore import PROJECT_GITIGNORE
+
     write_project(root, "cocotb", "pass")
     helper = root / "project_helper.py"
     helper.write_text("EXPECTED = 42\n", encoding="utf-8")
@@ -274,7 +276,8 @@ def _prepare_cocotb_cache_project(root: Path) -> Path:
         )
     )
     (root / ".booley/tests.toml").write_text('[sim]\ntests = ["check", "another"]\n')
-    (root / ".gitignore").write_text(".booley/.runtime/\nreports/\n", encoding="utf-8")
+    (root / ".booley/.gitignore").write_text(PROJECT_GITIGNORE, encoding="utf-8", newline="\n")
+    (root / ".gitignore").write_text("reports/\n", encoding="utf-8", newline="\n")
     run_bounded_child(["git", "init", "-q"], cwd=root, check=True)
     run_bounded_child(["git", "add", "."], cwd=root, check=True)
     run_bounded_child(
@@ -402,7 +405,10 @@ def _add_module_sources(root: Path) -> None:
 
 def test_real_lexical_scan_reports_unused_module_sources(tmp_path):
     from booley.flows.sim.coverage_evidence import CoverageEvidenceSession
-    from booley.flows.sim.coverage_reference import resolve_coverage_record_reference
+    from booley.flows.sim.coverage_reference import (
+        open_coverage_record_reference_query,
+        resolve_coverage_record_reference,
+    )
     from booley.flows.sim.coverage_source_gaps import source_gap_paths
     from booley.flows.sim.flow import SimulateFlow
     from booley.flows.sim.request import SimRequest
@@ -422,6 +428,7 @@ def test_real_lexical_scan_reports_unused_module_sources(tmp_path):
     assert paths == ("rtl/conditional.sv", "rtl/unused.sv")
     assert "RTL sources without coverage points: 2" in result.outcome.report_text
     assert "rtl/unused.sv" in result.outcome.report_text
-    assert CoverageEvidenceSession(coverage_record, None).query({"view": "zero_point_sources"})[
-        "paths"
-    ] == list(paths)
+    with open_coverage_record_reference_query(path) as resolved:
+        assert CoverageEvidenceSession(resolved.query, None).query({"view": "zero_point_sources"})[
+            "paths"
+        ] == list(paths)

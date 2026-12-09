@@ -301,6 +301,15 @@ tests. Its ID comes from the change and its enclosing design unit, so it
 survives edits elsewhere.
 _Avoid_: mutation (for one change), variant, fault; mutator, mutation rule (for an operator)
 
+**Synth Waiver**:
+An entry, approved by merging, that accepts one latch, combinational loop, or
+multi-driven net of a module definition or, for an FPGA combinational loop, of
+a Target. See
+[ADR 0106](adr/0106-waive-synth-structural-findings-per-module-approved-by-merging.md).
+It is not part of a Simulation Coverage [Waiver
+Set](../src/booley/flows/sim/GLOSSARY.md), which waives Coverage Points.
+_Avoid_: expected count, allowance, structural waiver
+
 ### Simulation evidence
 
 **Test**:

@@ -75,6 +75,13 @@ def _listing(project: Path) -> list[str]:
             id="table-free",
         ),
         pytest.param(None, ["no metrics.toml", "declares nothing"], id="no-file"),
+        pytest.param(
+            '[sim_metrics.queue_depth]\nbetter = "lower"\nunit = "entries"\n'
+            '[sim_metrics.ipc]\nbetter = "higher"\n'
+            '[sim_core.sim]\n"smoke.queue_depth_max" = 4\ntrack = ["smoke.ipc"]\n',
+            ["metrics.toml is valid: 1 table", "[sim_core.sim] 1 bounds, 1 tracked"],
+            id="custom-metrics",
+        ),
     ],
 )
 def test_validate_a_loadable_file_exits_zero_and_writes_nothing(
@@ -203,6 +210,15 @@ BOUND_IS_ABSOLUTE = "; a bound is an absolute number, not a percentage"
                 "got 'zero'\n",
             ],
             id="percentage",
+        ),
+        pytest.param(
+            '[sim_metrics.Bad]\nbetter = "up"\n[sim_metrics.ipc]\nbetter = "sideways"\n',
+            [
+                "[sim_metrics.Bad]",
+                "[sim_metrics.ipc] better: must be 'lower' or 'higher'",
+                "metrics.toml has 3 load errors",
+            ],
+            id="sim-metrics",
         ),
     ],
 )
@@ -1546,3 +1562,28 @@ def test_a_mutation_table_runs_its_child_with_count_and_seed_and_keys_the_run(
     assert len(set(keys)) == 3
     store = MeasurementStore(project / ".booley")
     assert [len(store.history(key)) for key in keys] == [1, 1, 1]
+
+
+def test_measure_in_linked_worktree_stores_in_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    from booley.harness.measure_command import MeasureRequest, run_measure
+
+    main = committed_project(tmp_path, "[sim_core.lint]\nwarnings_max = 0\n")
+    linked = tmp_path / "linked"
+    git(main, "worktree", "add", "-q", "-b", "feature", str(linked), "HEAD")
+    (linked / ".booley" / "metrics.toml").write_bytes(b"[sim_core.lint]\nwarnings_max = 3\n")
+    git(linked, "commit", "-q", "-a", "-m", "linked bound")
+    commit, seen = git(linked, "rev-parse", "HEAD"), []
+    script_children(
+        monkeypatch, lambda t, _c: (seen.append(t[0].bounds[0].value), outcome_of(t, [2]))[1]
+    )
+    assert run_measure(linked, MeasureRequest(commit, None, False, False, False, ())) == 0
+    assert seen == [3] and len(stored_runs(main)) == 1
+    assert not (linked / ".booley" / "measurements").exists()
+    shutil.rmtree(linked / ".booley")
+    monkeypatch.setenv("BOOLEY_DIR", str(main / ".booley"))
+    assert run_measure(linked, MeasureRequest(commit, None, False, True, False, ())) == 0
+    assert len(stored_runs(main)) == 2

@@ -12,7 +12,6 @@ from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, CallToolRequestParams
 from starlette.requests import Request
 
 import tests.mcp_runner_fake as fake
-from booley.core.booley_dir import reset_cache
 from booley.mcp import _bootstrap
 from booley.mcp import server as mcp_server
 
@@ -22,7 +21,6 @@ def _server(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "logs"))
-    reset_cache()
     fake.install(monkeypatch)
     # Private seam: only `main()` builds the SDK server, and it serves until stopped.
     return mcp_server._build_server()[0]
@@ -33,7 +31,6 @@ def sdk(tmp_path, monkeypatch):
     """A server started where no Project is selected: built-ins only."""
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     yield _server(tmp_path, monkeypatch)
-    reset_cache()
 
 
 @pytest.fixture
@@ -47,7 +44,6 @@ def source_sdk(tmp_path, monkeypatch):
     # built-in tools without selecting a Project, and no public entry builds that server.
     monkeypatch.setattr(_bootstrap, "discover_booley_mcp_tools", lambda: ([], []))
     yield _server(tmp_path, monkeypatch)
-    reset_cache()
 
 
 @pytest.fixture
@@ -63,7 +59,6 @@ def catalog_dir(tmp_path, monkeypatch):
 def project_sdk(tmp_path, monkeypatch, catalog_dir):
     """The SDK server built over `catalog_dir`."""
     yield _server(tmp_path, monkeypatch)
-    reset_cache()
 
 
 def _http_app(sdk):

@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from booley.flows.builtin_cli import build_parser
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.flows.synth.recipe import synthesis_recipe_args
+from booley.flows.synth.recipe import synthesis_recipe_snapshot
 from booley.mcp import catalog, catalog_worker
 from booley.mcp.flow_adapter import flow_schema
 from booley.mcp.registry import discover_mcp_tools
@@ -55,13 +56,19 @@ def test_synth_flatten_schema_describes_flattening_without_default() -> None:
 @pytest.mark.parametrize("target_flatten", [True, False])
 @pytest.mark.parametrize("mcp_value", [True, False, None], ids=["true", "false", "omitted"])
 def test_mcp_flatten_reaches_synth_recipe(
-    synth_args, mcp_value: bool | None, target_flatten: bool
+    synth_args, tmp_path: Path, mcp_value: bool | None, target_flatten: bool
 ) -> None:
     """AC2: false disables, true enables, omitted follows the Target."""
     args = synth_args(**({} if mcp_value is None else {"flatten": mcp_value}))
-    recipe = synthesis_recipe_args(
-        {"synth_mode": "logical", "flatten": target_flatten}, args, target="t"
-    )[0]
+    resolved = SimpleNamespace(
+        flow_options={"synth_mode": "logical", "flatten": target_flatten},
+        sdc_files=(),
+        build_root=tmp_path,
+        vlnv="proof:lib:top:1",
+        toplevel="top",
+        parameters={},
+    )
+    recipe = synthesis_recipe_snapshot(resolved, args, target="t")["recipe_args"][0]
 
     expected = target_flatten if mcp_value is None else mcp_value
     assert recipe == ("--flatten" if expected else "--no-flatten")

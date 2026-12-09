@@ -76,8 +76,7 @@ def adapter_subprocesses_import_this_checkout(monkeypatch: pytest.MonkeyPatch) -
 # - An inherited ``GIT_CONFIG_PARAMETERS`` (what ``git -c`` exports) is read after the
 #   numbered entries, so one that sets these keys overrides them.
 # - Test helpers build a child environment from scratch instead of inheriting it, for
-#   example ``tests/commit_policy/test_pre_push_hook.py::_git``,
-#   ``tests/qa/test_uart_evaluator.py`` and
+#   example ``tests/qa/test_uart_evaluator.py`` and
 #   ``tests/runtime/test_incontainer_git_identity.py``. ``sandbox_git`` in
 #   ``tests/harness/test_doctor_sandbox_git_identity.py`` clears command scope because
 #   it needs exact contents.
@@ -673,16 +672,6 @@ def _isolate_bwave_sessions(
     store = sessions.SessionStore(tmp_path / "bwave-sessions" / "bwave_sessions.json", None)
     # private: autouse isolation of the process-wide bwave session store.
     monkeypatch.setattr(sessions, "_temporary_store", lambda: store)
-
-
-@pytest.fixture(autouse=True)
-def _fresh_booley_dir_selection() -> Iterator[None]:
-    """A cached selection names the previous test's tmp_path; clear it around every test (#5261)."""
-    from booley.core.booley_dir import reset_cache
-
-    reset_cache()
-    yield
-    reset_cache()
 
 
 class FeatureFlagHelper:

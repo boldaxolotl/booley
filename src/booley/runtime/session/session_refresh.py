@@ -15,17 +15,16 @@ from typing import Literal, Protocol, TypeVar
 
 from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
 from booley.runtime import host_docker as idk
+from booley.runtime import sandbox_spec
 from booley.runtime.images import DockerCapacityError
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
 from booley.runtime.session import (
-    _session_ops,
     issuance_invalidation,
     license_relay,
     sandbox_up,
     session_argv,
     session_issuance,
 )
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import session_runtime as sr
 
 _T = TypeVar("_T")
@@ -98,7 +97,9 @@ def _step(name: str, state: str | Callable[[], str], call: Callable[[], _T]) -> 
 def _state_after(project: Path, describe: Callable[[sr.Sandbox | None, str], str]) -> str:
     """Describe the Project's Sandboxes after a failure; a failed lookup says so."""
     try:
-        return describe(sr.resolve_running_sandbox(project), dc.session_container_name(project))
+        return describe(
+            sr.resolve_running_sandbox(project), sandbox_spec.session_container_name(project)
+        )
     except sr.SessionError as exc:
         return f"The Sandbox state could not be read: {exc}."
 
@@ -149,28 +150,23 @@ def _start_state(project: Path) -> str:
 def _verified_headless_container(workspace: Path, image: RefreshImage) -> str | None:
     """Return the running canonical Sandbox's ID when it already matches *image*; else None.
 
-    Read-only. It compares the container with the issued spec. A credential or gateway
-    variable the calling shell does not export is skipped (the container holds its own);
-    an exported one must match, as for ``session up``. A licensed Sandbox also needs its
-    relay running as issued.
+    Read-only. It compares the container with the issued PrivateStore SandboxSpec.
+    Forwarded gateway variables must be exported and match (fail closed); optional
+    credentials are checked when exported. A licensed Sandbox also needs its relay
+    running as issued.
     """
     from booley.runtime.session import session_issuance as runtime_spec
 
     try:
-        spec = _session_ops.load_spec(workspace)
-        issuance = runtime_spec.validate(workspace, spec, dc.devcontainer_path(workspace))
-        profile = sr.requested_issued_license(workspace, issuance)
+        issued = runtime_spec.validate_issued(workspace)
+        profile = sr.requested_issued_license(workspace, issued.issuance)
     except runtime_spec.RuntimeSpecError:
         return None
     selected = sr.resolve_running_sandbox(workspace)
-    if selected is None or selected.name != dc.session_container_name(workspace):
+    if selected is None or selected.name != sandbox_spec.session_container_name(workspace):
         return None
     if not sr.container_matches_issuance(
-        selected.container_id,
-        issuance,
-        spec=spec,
-        workspace=workspace,
-        expected_id=selected.container_id,
+        selected.container_id, issued.issuance, spec=issued.spec, expected_id=selected.container_id
     ):
         return None
     try:
@@ -179,8 +175,8 @@ def _verified_headless_container(workspace: Path, image: RefreshImage) -> str | 
                 license_relay.resources(workspace),
                 selected.name,
                 profile,
-                runtime_spec.labels(issuance),
-                issuance.relay_image_id or "",
+                runtime_spec.labels(issued.issuance),
+                issued.issuance.relay_image_id or "",
             )
         sr.verify_refreshed_session(
             workspace,
@@ -200,7 +196,7 @@ def _require_only_canonical_sandbox(workspace: Path) -> sr.Sandbox | None:
     Return the running canonical Sandbox, or ``None`` when none runs.
     """
     selected = sr.resolve_running_sandbox(workspace)
-    if selected is not None and selected.name != dc.session_container_name(workspace):
+    if selected is not None and selected.name != sandbox_spec.session_container_name(workspace):
         raise sr.SessionError(
             f"Sandbox {selected.name!r} is running and is not this Project's canonical "
             "headless Sandbox; stop it before refreshing"
@@ -212,7 +208,7 @@ def _check_refresh_start(workspace: Path) -> sandbox_up.UpRequest:
     """Prove the reissued spec can start a Sandbox here, before the old one is removed."""
     request = sandbox_up.prepare_up_request(workspace)
     # Built and discarded: it checks the gateway export and credential policy with no Docker call.
-    session_argv.docker_run_argv(request.spec, workspace, request.name)
+    session_argv.docker_run_argv_from_spec(request.spec, request.name)
     return request
 
 
@@ -339,12 +335,9 @@ def _current_container(
 
 def finalize_project(project: Path) -> None:
     """Reconcile the ancillary Git excludes; safe to repeat."""
-    from booley.commit_policy import stealth_enabled
-    from booley.core.booley_layout import BOOLEY_DIR_NAME
     from booley.runtime.git import add_git_excludes
 
-    names = (".devcontainer", ".claude")
-    add_git_excludes(project, (*names, BOOLEY_DIR_NAME) if stealth_enabled(project) else names)
+    add_git_excludes(project, (".claude",))
 
 
 def _cleanup_owned_images(project: Path) -> None:

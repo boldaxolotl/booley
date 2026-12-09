@@ -41,6 +41,8 @@
   "run_evidence": null,
   "cache_consumer_run_id": null,
   "baseline_ref": null,
+  "baseline_reused": null,
+  "baseline_measurement_run_id": null,
   "baseline_metrics": null,
   "baseline_recipe_fingerprint": null,
   "baseline_recipe_snapshot": null,

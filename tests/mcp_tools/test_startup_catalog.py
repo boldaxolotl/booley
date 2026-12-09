@@ -12,7 +12,6 @@ from pathlib import Path
 import pytest
 from mcp import Client, MCPError
 
-from booley.core.booley_dir import reset_cache
 from booley.mcp import _bootstrap, _job_dispatch, server
 from tests import mcp_runner_fake
 from tests.time_budget import hang_guard_s, scaled
@@ -31,9 +30,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
     # Startup reconciles orphaned jobs of the real Project; these tests have none.
     monkeypatch.setattr(_job_dispatch, "reconcile_orphaned_jobs", lambda: None)
-    reset_cache()
     yield directory
-    reset_cache()
 
 
 def write_endpoint(

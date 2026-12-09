@@ -18,7 +18,6 @@ from unittest.mock import MagicMock
 import pytest
 
 import tests.mcp_runner_fake as fake
-from booley.core.booley_dir import reset_cache
 from booley.flows.lint.flow import LintFlow
 from booley.mcp import catalog, endpoint_process, job_results, report_encoding, server
 from booley.mcp.application import McpRequestContext
@@ -484,7 +483,6 @@ def test_tool_call_kill_timer_follows_the_flow_budget(
     elif config:
         (tmp_path / ".booley").mkdir()
         (tmp_path / ".booley" / "booley.toml").write_text(config, encoding="utf-8")
-    reset_cache()
     calls = fake.install(monkeypatch)
     app = fake.application(monkeypatch, tmp_path)
     if arguments.get("work_dir") is True or project:
@@ -527,7 +525,6 @@ def test_criterion_baseline_ref_never_changes_the_budget(
 def test_invalid_build_timeout_is_refused_before_spawn(monkeypatch, tmp_path, value):
     rendered = "true" if value is True else repr(value)
     sim_project(tmp_path, f"[flows.sim]\nbuild_timeout_ms = {rendered}\n")
-    reset_cache()
     calls = fake.install(monkeypatch)
     app = fake.application(monkeypatch, tmp_path)
 
@@ -861,7 +858,6 @@ def test_changed_health_warning_leads_the_result(monkeypatch, tmp_path, tool, an
     booley = tmp_path / ".booley"
     booley.mkdir()
     (booley / "booley.toml").write_text('[project]\nname = "health-test"\n', encoding="utf-8")
-    reset_cache()
     fake.install(monkeypatch, answer)
     app = fake.application(monkeypatch, tmp_path, definitions=[_INLINE_LINT])
     failing = DiagnosticFinding(Severity.FAIL, "probe unavailable", "reviewed", "test.health", "x")
@@ -880,7 +876,6 @@ def test_changed_health_warning_leads_the_result(monkeypatch, tmp_path, tool, an
     assert payload.content[0].text.startswith("HEALTH WARNING:")
     assert payload.content[1].text.startswith(f"EXIT_CODE: {exit_code}")
     assert payload.is_error is (exit_code != 0)
-    reset_cache()
 
 
 def test_health_warning_rejects_invalid_content_shape():
@@ -1321,7 +1316,11 @@ def test_cycle_card_fits_exact_stream_boundary_until_completion_append(
         smoke, test="smoke", cycle_count=7, detail={"reason": "x" * 3870}
     )
     outcome = outcome_stub(
-        "sim", manifest_path=manifest, aggregate_grade="fail", observations=[observation]
+        "sim",
+        manifest_path=manifest,
+        target_root=Path("/sim"),
+        aggregate_grade="fail",
+        observations=[observation],
     )
     card = "\n".join(_simulation_record_report_lines([outcome]))
     assert len(card.encode()) + 2 <= budget

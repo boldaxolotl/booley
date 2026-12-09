@@ -48,7 +48,7 @@ from booley.bwave.contract import decode_list_metadata
 from booley.bwave.contract import exit_usage as _exit_usage
 from booley.bwave.waveform_store import ExistingStorePolicy, convert_vcd, inspect_store
 from booley.core.atomic_files import keep_unreadable
-from booley.core.booley_dir import resolve_authoritative_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.boundary import BoundaryError, as_dict
 from booley.core.checkout_role import SourceCheckoutProjectError
@@ -128,13 +128,13 @@ def session_store(checkout: Path | None) -> SessionStore:
     if checkout is None:
         return _temporary_store()
     try:
-        data = resolve_authoritative_booley_dir(checkout)
-        if not data.is_dir():
+        paths = BooleyPaths.for_authoritative_root(checkout)
+        if not paths.checkout_dir.is_dir():
             return _temporary_store()
         root = checkout.resolve()
     except _NO_STORE_ERRORS:
         return _temporary_store()
-    return SessionStore(data / ".runtime" / "bwave" / "bwave_sessions.json", root)
+    return SessionStore(paths.checkout_runtime_dir / "bwave" / "bwave_sessions.json", root)
 
 
 def current_session_store() -> SessionStore:

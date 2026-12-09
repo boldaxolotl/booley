@@ -13,9 +13,6 @@ from tests.project_runtime_git_support import (
 )
 from tests.subprocess_budget import run_bounded_child
 
-from booley.core import booley_dir
-from booley.feedback.findings import Finding, append, rewrite
-
 # The public `initialize_project` also writes skeletons, hooks and Sandbox files,
 # which would hide whether only the tracked evidence changed.
 from booley.harness.init_cmd import InitContext, _backfill_project_gitignore
@@ -48,7 +45,6 @@ RUNTIME_PATHS = (
     "logs/diagnostic.log",
     "hooks/__pycache__/hook.pyc",
     "SETUP-REPORT.md",
-    "FEEDBACK-REPORT.md",
 )
 AUTHORED_PATHS = (
     "booley.toml",
@@ -76,9 +72,7 @@ def versioned_project(tmp_path, monkeypatch, request):
     (data / "booley.toml").write_text('[project]\nname = "fixture"\n')
     repo = data if request.param == "standalone" else root
     initialize_repository(repo, data, monkeypatch)
-    booley_dir.reset_cache()
     yield root, data, repo
-    booley_dir.reset_cache()
 
 
 @pytest.mark.parametrize("path", RUNTIME_PATHS)
@@ -103,49 +97,29 @@ def test_authored_inputs_remain_trackable(versioned_project, path):
     assert result.returncode == 1, (path, result.stderr)
 
 
-def test_findings_append_and_rewrite_are_local(versioned_project):
-    _root, data, repo = versioned_project
-    append(Finding(title="local observation"), data)
-    assert (data / "findings.jsonl").is_file()
-    assert_clean(repo)
-    assert (data / ".runtime" / "findings.lock").is_file()
-    rewritten = rewrite(lambda entries: setattr(entries[0], "notes", "triaged"), data)
-    assert "triaged" in rewritten.read_text()
-    assert_clean(repo)
-
-
-def test_interrupted_findings_rewrite_is_local(versioned_project, monkeypatch):
-    _root, data, repo = versioned_project
-    append(Finding(title="original"), data)
-    before = (data / "findings.jsonl").read_bytes()
-    original = Path.replace
-
-    def interrupted(source, target):
-        if source == data / "findings.jsonl.tmp":
-            raise OSError("interrupted replace")
-        return original(source, target)
-
-    monkeypatch.setattr(Path, "replace", interrupted)
-    with pytest.raises(OSError, match="interrupted replace"):
-        rewrite(lambda entries: setattr(entries[0], "notes", "interrupted"), data)
-    assert (data / ".runtime" / "findings.lock").is_file()
-    assert (data / "findings.jsonl.tmp").is_file()
-    assert (data / "findings.jsonl").read_bytes() == before
-    assert_clean(repo)
-
-
-def test_backfill_preserves_already_tracked_findings(versioned_project):
+def test_backfill_preserves_already_tracked_evidence(versioned_project):
     root, data, repo = versioned_project
-    append(Finding(title="historical"), data)
-    git(repo, "add", "-f", str(data / "findings.jsonl"))
+    evidence_file = data / "PARITY-REPORT.md"
+    evidence_file.write_text("# historical parity report\n", encoding="utf-8")
+    git(repo, "add", "-f", str(evidence_file))
     git(repo, "commit", "-qm", "existing tracked evidence")
-    before = (data / "findings.jsonl").read_bytes()
+    before = evidence_file.read_bytes()
     # Backfill alone, for the reason given at the import.
     _backfill_project_gitignore(data, InitContext(project_root=root))
-    assert (data / "findings.jsonl").read_bytes() == before
-    assert git(repo, "ls-files", str(data / "findings.jsonl"))
-    append(Finding(title="new observation"), data)
+    assert evidence_file.read_bytes() == before
+    assert git(repo, "ls-files", str(evidence_file))
+    evidence_file.write_text("# updated parity report\n", encoding="utf-8")
     assert " M " in git(repo, "status", "--short", "--untracked-files=all")
+
+
+def test_every_project_gitignore_pattern_classifies_without_error():
+    from booley.runtime.project_gitignore import (
+        PROJECT_GITIGNORE_PATTERNS,
+        is_common_state_pattern,
+    )
+
+    for pattern in PROJECT_GITIGNORE_PATTERNS:
+        assert isinstance(is_common_state_pattern(pattern), bool)
 
 
 def _publish_bookkeeping(root, data, repo):
@@ -170,12 +144,13 @@ def _publish_bookkeeping(root, data, repo):
 
 def _publish_logs_and_cache(root, data, repo):
     """Build/trace logs, mutation proposals, diagnostics, MCP transcripts."""
-    from booley.core.booley_dir import runtime_dir
+    from booley.core.booley_dir import BooleyPaths
     from booley.flows.mutation import workspace as mutation_workspace
     from booley.flows.run_log import write_run_log
     from booley.flows.sim.trace_session import TraceSession
 
-    runtime = runtime_dir(root)
+    runtime = BooleyPaths.from_ambient(root).checkout_runtime_dir
+    runtime.mkdir(parents=True, exist_ok=True)
     outputs = []
     for directory in (runtime / "build", data / "logs", data / "job_logs"):
         directory.mkdir(parents=True, exist_ok=True)
@@ -349,7 +324,7 @@ def test_job_slot_publication_keeps_project_clean(versioned_project):
         CLASS_MEMORY, pid=1, argv=["fixture"], memory=MemoryClaim(budget_mb=1024, run_alone=True)
     )
     try:
-        assert token.path.is_file()
+        assert (data / "runtime/jobs/slots/admission.db").is_file()
         assert_clean(repo)
     finally:
         store.release(token)

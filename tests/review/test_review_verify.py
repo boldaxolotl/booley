@@ -404,3 +404,47 @@ def test_the_report_chains_earlier_verify_runs_of_ancestors_only(
     assert "sibling reason" not in report
     assert f"fixed in `{fix[:12]}`:" in report
     assert sibling[:12] not in report
+
+
+def test_review_and_verify_store_in_main(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_flags: FeatureFlagHelper,
+    agent: ScriptedAgent,  # noqa: F811
+) -> None:
+    import shutil
+
+    from booley.harness.review_command import ReviewRequest, run_review
+    from booley.harness.review_support import load_live_settings
+
+    root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
+    linked = tmp_path / "linked"
+    git(root, "worktree", "add", "-q", "-b", "wt-feature", str(linked), "main")
+    write(linked / ".booley" / "reviews.toml", BUGS.format(resolve="minor"))
+    write(linked / "rtl" / "a.sv", A_V2)
+    commit = commit_all(linked, "Linked edit")
+
+    agent.answer({"issues": [finding(summary=RESET)]})
+    assert run_review(linked, ReviewRequest(commit, None, None, False)) == 1
+    (disc,) = stored_runs(root, commit)
+    assert disc["reviews"][0]["resolve"] == "minor"
+    assert not (linked / ".booley" / "reviews").exists()
+
+    shutil.rmtree(linked / ".booley")
+    fid = ids_of(disc)[RESET]
+    steps = (
+        (ReviewRequest(commit, None, None, False), {"issues": [finding(summary=RESET)]}, 1),
+        (
+            ReviewRequest(commit, None, None, False, verify=True),
+            [{"verdicts": [verdict(fid, "fixed")]}],
+            0,
+        ),
+        (ReviewRequest(commit, None, None, False, status=True), None, 0),
+    )
+    for req, ans, code in steps:
+        monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley"))
+        load_live_settings(linked)
+        if ans is not None:
+            agent.answer(ans)
+        assert run_review(linked, req) == code
+    assert [r["kind"] for r in stored_runs(root, commit)] == ["discovery", "discovery", "verify"]

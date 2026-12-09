@@ -62,8 +62,5 @@ def test_prompt_suffix_compatibility(tmp_path: Path, name: str):
 def isolated_owner(tmp_path, monkeypatch):
     import os
 
-    from booley.core.booley_dir import reset_cache
-
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))
-    reset_cache()

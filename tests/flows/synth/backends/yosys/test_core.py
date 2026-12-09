@@ -10,15 +10,17 @@ from pathlib import Path
 import pytest
 
 from booley.core.boundary import BoundaryError
+from booley.flows.job_resources import judged_commands
 from booley.flows.synth import timing as synth_timing
 from booley.flows.synth.backends import pipeline as syn_make
 from booley.flows.synth.backends.openroad import reporting as openroad_reporting
 from booley.flows.synth.backends.pipeline import SynthSpec, configure_synthesis
 from booley.flows.synth.backends.yosys import core as syn_core
+from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.flows.synth.mode import SynthMode
 from booley.flows.synth.timing import OpenRoadPpaSettings, StaTimingConfig
 from tests.conftest import symlink_or_skip
-from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
+from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S
 
 _SYNTH_FIXTURES = Path(__file__).resolve().parents[2] / "fixtures"
 
@@ -218,12 +220,12 @@ class TestAbcDelayTargetReachesMapping:
 
 
 @pytest.mark.skipif(shutil.which("yosys") is None, reason="requires the pinned Yosys executable")
-def test_abc_completes_under_a_long_job_tmpdir(tmp_path):
+def test_abc_completes_under_a_long_job_tmpdir(tmp_path, monkeypatch):
     """The pinned Yosys's ABC hangs once TMPDIR passes 35 characters (#4730)."""
     liberty = tmp_path / "toy.lib"
     liberty.write_text(_MAPPING_LIBERTY, encoding="utf-8")
     build_dir = tmp_path / "build"
-    configure_synthesis(_spec(liberty=liberty), build_dir)
+    plan = configure_synthesis(_spec(liberty=liberty), build_dir)
     (build_dir / "sv2v_converted.v").write_text(
         "module dut(input [7:0] a, input [7:0] b, input [7:0] c, output [7:0] y);\n"
         "  assign y = a * b + c;\nendmodule\n",
@@ -231,46 +233,19 @@ def test_abc_completes_under_a_long_job_tmpdir(tmp_path):
     )
     job_tmp = tmp_path / ("j" * 80)
     job_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(job_tmp))
+    flow = AsicSynthesizeFlow()
+    flow.parse_args(["--target", "dut", "--work-dir", str(tmp_path)])
+    flow.begin_invocation()
+    # Only the Yosys stage: the converted source is written above, so sv2v is not needed.
+    yosys = syn_make.StageCommand("yosys", syn_make.YOSYS_ARGV)
+    monkeypatch.setattr(flow, "_stage_commands", lambda _: (yosys,))
 
-    with syn_make.yosys_tmpdir() as yosys_tmp:
-        result = run_bounded_child(
-            [
-                "make",
-                "-o",
-                "sv2v",
-                "-C",
-                str(build_dir),
-                "yosys",
-                syn_make.yosys_tmpdir_assignment(yosys_tmp),
-            ],
-            env={**os.environ, "TMPDIR": str(job_tmp)},
-        )
+    with judged_commands() as commands:
+        run = flow._run_synth_stages("dut", plan, None, commands)
 
-    assert result.returncode == 0, result.stdout
-
-
-# ---------------------------------------------------------------------------
-# parse_params
-# ---------------------------------------------------------------------------
-
-
-class TestParseParams:
-    @pytest.mark.parametrize(
-        ("raw", "expected"),
-        [
-            (["OP_W=32", "DEPTH=4"], {"OP_W": "32", "DEPTH": "4"}),
-            ([], {}),
-            (["EXPR=a=b"], {"EXPR": "a=b"}),  # a value containing '=' is preserved
-            (["  KEY  =  VAL  "], {"KEY": "VAL"}),
-        ],
-    )
-    def test_valid(self, raw, expected):
-        assert syn_core.parse_params(raw) == expected
-
-    @pytest.mark.parametrize("raw", ["NO_VALUE", "=value"])
-    def test_invalid_exits(self, raw):
-        with pytest.raises(SystemExit):
-            syn_core.parse_params([raw])
+    log = (build_dir / "yosys.log").read_text(encoding="utf-8")
+    assert run.failure is None and run.result.returncode == 0, log
 
 
 # ---------------------------------------------------------------------------
@@ -879,8 +854,8 @@ class TestSynthTimingConfigTomlBoundary:
         assert "file_type: SDC" in msg
 
     def test_cli_sdc_list_resolves_against_project_root(self, tmp_path):
-        # A relative --sta-sdc path resolves against the selected worktree root
-        # (sandbox /work), not the process cwd — mirroring --inc-dir/--extra-rtl.
+        # A relative SDC path resolves against the selected worktree root
+        # (sandbox /work), not the process cwd.
         sdc_file = tmp_path / "constraints" / "false_paths.sdc"
         sdc_file.parent.mkdir()
         sdc_file.write_text("# custom\n", encoding="utf-8")
@@ -1083,6 +1058,22 @@ class TestFormalCellRemoval:
         so the sv2v script (and every area number taken through it) is
         untouched."""
         assert "chformal" not in _script(tmp_path, frontend="sv2v")
+
+
+@pytest.mark.parametrize(
+    ("slang_options", "expected"),
+    [
+        pytest.param(("--single-unit",), ["--keep-hierarchy", "--single-unit"], id="added"),
+        pytest.param(("-keep-hierarchy",), ["-keep-hierarchy"], id="user-single-dash"),
+        pytest.param(("--keep-hierarchy=true",), ["--keep-hierarchy=true"], id="user-value"),
+        pytest.param(("--best-effort-hierarchy",), ["--best-effort-hierarchy"], id="best-effort"),
+    ],
+)
+def test_unflattened_slang_read_requests_hierarchy_once(tmp_path, slang_options, expected):
+    """read_slang rejects a repeated hierarchy option, so a user's own one wins."""
+    script = _script(tmp_path, frontend="slang", flatten=False, slang_options=slang_options)
+    read = next(line for line in script.splitlines() if line.startswith("read_slang"))
+    assert read.split()[3:] == expected
 
 
 class TestSv2vArgv:
