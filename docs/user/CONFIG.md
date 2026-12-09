@@ -237,13 +237,15 @@ codex = "api_key"
 
 A table may name only CLIs listed in `clis`.
 
-`booley doctor` in the Sandbox checks that the credential you picked exists, so
-Booley never quietly bills the other one:
+`booley doctor` checks that the credential you picked exists, so Booley never
+quietly bills the other one:
 
 - **Any CLI in `clis`** whose `auth` is missing: fails, naming the value
   `booley init` would record (`subscription` with a login, `api_key` with only
   a key). Set it under `[agent]` or `[agent.auth]`, or re-run `booley init`.
-- **`subscription`**: every listed CLI fails if it is not signed in.
+- **`subscription`**: inside the Sandbox, every listed CLI fails if it is not
+  signed in. On the host, Doctor defers `subscription` sign-in checks to the
+  Sandbox.
 - **`api_key`**: the default CLI (or any CLI a `[models]` entry runs a
   Specialist on) fails without a key; another CLI in `clis` warns.
 
