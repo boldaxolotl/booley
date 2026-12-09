@@ -14,7 +14,7 @@ import zoneinfo
 from collections import Counter
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -43,6 +43,7 @@ from booley.audit.diagnostic_results import Severity
 from booley.config.agent import SANDBOX_IMAGE
 from booley.config.host_config import host_config_path
 from booley.config.sandbox import project_image_name
+from booley.core import docker_cli
 from booley.core.sandbox_layout import devcontainer_path
 from booley.core.user_paths import config_dir
 from booley.eda.provisioning import authority
@@ -342,7 +343,7 @@ def _skill_mounts_enabled(project: Path, tmp_path: Path, monkeypatch: pytest.Mon
 @pytest.mark.parametrize(
     ("operation", "change", "match"),
     [
-        pytest.param("preview", "agent-config", r"not allowed by \[agent\] clis", id="seal-time"),
+        pytest.param("preview", "agent-config", r"exceed \[agent\] clis", id="seal-time"),
         pytest.param("issue", "egress", "egress mode", id="persist-egress"),
         pytest.param("issue", "skill", "generated bind source", id="persist-bind"),
     ],
@@ -539,17 +540,6 @@ def _move_stamp_to_legacy_location(project: Path) -> None:
     runtime_spec.stamp_path(project).replace(legacy)
 
 
-def _issue_with_retired_mcp_variable(project: Path) -> None:
-    """Re-issue the Sandbox as a Booley that set only the retired MCP variable (issue 4547)."""
-
-    def retire(document: dict) -> None:
-        env = document["sandbox_spec"]["env"]
-        env.pop("BOOLEY_MCP_DEVELOPER_AGENT", None)
-        env["BOOLEY_MCP_MODE"] = "interactive"
-
-    _reseal_v6_stamp(project, retire)
-
-
 def _write_project_toml(text: str):
     def damage(project: Path) -> None:
         (project / ".booley" / "booley.toml").write_bytes(text.encode("utf-8"))
@@ -581,13 +571,6 @@ def _write_project_toml(text: str):
             "booley init --seed",
             None,
             id="missing-layout",
-        ),
-        # A Sandbox issued with only the retired variable is stale: refresh reissues it.
-        pytest.param(
-            _issue_with_retired_mcp_variable,
-            "booley session refresh",
-            "environment has drifted",
-            id="retired-mcp-variable",
         ),
         pytest.param(
             "pruned-image", "booley session refresh", "missing from Docker", id="pruned-image"
@@ -717,9 +700,12 @@ _CONFIG_REMEDY = "fix {toml}, then start the Sandbox again"
         ),
     ],
 )
-def test_spec_refusal_names_the_repair_for_its_cause(issued, monkeypatch, damage, tail) -> None:
+def test_spec_refusal_names_the_repair_for_its_cause(
+    issued, docker: FakeDocker, damage, tail
+) -> None:
     """A Project config error says to fix the file; drift keeps its refresh remedy."""
     project, _spec, _stamp = issued
+    docker.networks[sandbox_spec.EGRESS_NETWORK] = {}
     damage(project)
     toml = project / ".booley" / "booley.toml"
     with pytest.raises(session_runtime.SessionError) as raised:
@@ -733,9 +719,14 @@ def test_spec_refusal_names_the_repair_for_its_cause(issued, monkeypatch, damage
         if damage is _write_host_egress:
             assert "sandbox.egress" in message
     else:
-        assert message.endswith("; run `booley session refresh` on the host")
-        assert "VS Code" not in message
-        assert "headless," not in message
+        remedy = "; run `booley session refresh` on the host"
+        head, _separator, differences = message.partition(remedy)
+        assert _separator and "VS Code" not in message and "headless," not in message
+        if damage is _drift_sandbox_config:
+            assert "out of date with the Project configuration" in head
+            assert "GIT_CONFIG_VALUE_0" in differences
+        else:
+            assert not differences
 
 
 def test_credential_policy_refusal_keeps_the_parser_line_of_the_stamped_directory(
@@ -749,7 +740,7 @@ def test_credential_policy_refusal_keeps_the_parser_line_of_the_stamped_director
     with pytest.raises(runtime_spec.ProjectConfigError) as raised:
         # private: through `validate_issued`, the EDA and Flow readers parse the same
         # booley.toml first and raise, so only a direct call reaches this reader's refusal.
-        runtime_spec._validate_typed_agent_config(
+        runtime_spec._validate_allowed_cli_policies(
             project, stamped, runtime_spec.load_issued_record(project).spec
         )
     assert raised.value.path == stamped / "booley.toml"
@@ -1550,8 +1541,9 @@ def test_seal_pins_project_identity_and_detects_stale_config(
     assert spec.env["GIT_CONFIG_VALUE_0"] == "Mounted Agent"
     assert spec.env["GIT_CONFIG_VALUE_1"] == "mounted@example.invalid"
     config.write_bytes(b'[agent.git]\nname="Changed Agent"\n')
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="environment has drifted"):
-        runtime_spec.validate_issued(project)
+    record = runtime_spec.validate_issued(project)
+    with pytest.raises(runtime_spec.SpecDriftError, match="out of date"):
+        runtime_spec.require_current_spec(project, record)
 
 
 def test_issuance_labels_name_the_project_and_cover_every_value() -> None:
@@ -1661,8 +1653,9 @@ def test_policy_change_requires_refresh_even_when_shell_exports_change(issued, m
         monkeypatch.setenv(key, "SYNTHETIC")
     runtime_spec.validate_issued(project)
     (project / ".booley" / "booley.toml").write_text('[agent]\nauth="api_key"\n')
-    with pytest.raises(runtime_spec.RuntimeSpecError, match=r"environment has drifted$"):
-        runtime_spec.validate_issued(project)
+    record = runtime_spec.validate_issued(project)
+    with pytest.raises(runtime_spec.SpecDriftError, match="out of date"):
+        runtime_spec.require_current_spec(project, record)
 
 
 def _set_toml(project: Path, toml: str) -> None:
@@ -2213,15 +2206,10 @@ _CODEX_TOKEN_SEED = f"{sandbox_spec.AGENT_HOME}/{auth_token.TOKEN_SEED_BASENAME[
         pytest.param(
             '[agent]\ndefault = "claude"\n',
             '[agent]\ndefault = "codex"\n',
-            r"not allowed by \[agent\] clis$",
+            r"exceed \[agent\] clis$",
             id="default-without-clis",
         ),
-        pytest.param(
-            _CLAUDE_ONLY,
-            _CLAUDE_AND_CODEX,
-            r"Agent CLIs.*differ from \[agent\] clis.*",
-            id="clis-change",
-        ),
+        pytest.param(_CLAUDE_ONLY, _CLAUDE_AND_CODEX, None, id="clis-change"),
         pytest.param(
             _CLAUDE_ONLY,
             _CLAUDE_ONLY + '[agent.auth]\ncodex = "subscription"\n',
@@ -2237,6 +2225,11 @@ def test_agent_config_change_after_issuance_requires_refresh(
     issue_project(project, agent_app="claude")
     runtime_spec.validate_issued(project)
     _set_toml(project, changed)
+    if refusal is None:  # the widened list is the rebuild's to refuse, not the validator's
+        record = runtime_spec.validate_issued(project)
+        with pytest.raises(runtime_spec.SpecDriftError, match="out of date"):
+            runtime_spec.require_current_spec(project, record)
+        return
     with pytest.raises(runtime_spec.RuntimeSpecError, match=refusal):
         runtime_spec.validate_issued(project)
 
@@ -2732,8 +2725,9 @@ def test_issue_writes_identical_bytes_and_stamp_for_the_same_inputs(
         skill = home / ".agents" / "skills" / "custom" / "SKILL.md"
         skill.parent.mkdir(parents=True)
         skill.write_bytes(b"fixture")
-    cache = tmp_path / "pdk"
-    cache.mkdir()
+    runtime_spec.stamp_store().private.ensure_directory()  # the private config chain comes first
+    cache = config_dir() / "pdk" / "nangate45-fixture"
+    cache.mkdir(parents=True)
     root = cache if pdk else None
 
     ask = runtime_spec.IssuanceRequest(project, None, nangate_pdk_root=root)
@@ -2968,21 +2962,6 @@ def test_validate_issued_preserves_cli_order_and_rejects_drift(
     with pytest.raises(runtime_spec.RuntimeSpecError, match="digest"):
         runtime_spec.validate_issued(project)
 
-    # Unauthorized agent_app with empty cli_policies (resealed) is refused.
-    stamp_file.write_bytes(saved)
-    _set_toml(project, _CLAUDE_ONLY)
-    doc = json.loads(saved.decode("utf-8"))
-    raw_spec = doc["sandbox_spec"]
-    raw_spec["agent_app"] = "codex"
-    raw_spec["cli_policies"] = {}
-    new_digest = sandbox_spec.spec_digest(sandbox_spec.SandboxSpec.from_dict(raw_spec))
-    doc["spec_sha256"] = new_digest
-    raw_spec["env"][sandbox_spec.SPEC_DIGEST_ENV] = new_digest
-    raw_spec["labels"][sandbox_spec.SPEC_DIGEST_LABEL] = new_digest
-    stamp_file.write_text(json.dumps(doc), encoding="utf-8")
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="not allowed by \\[agent\\] clis"):
-        runtime_spec.validate_issued(project)
-
     # Invalid booley.toml [agent] raises ProjectConfigError before reading T3 policy file.
     stamp_file.write_bytes(saved)
     _issued_t3_policy_file(spec).unlink()
@@ -3079,62 +3058,7 @@ def test_validate_issued_accepts_memory_gateway_and_vivado_specs(
     assert "BOOLEY_GATEWAY_URL" in record.spec.forwarded_env_keys
 
 
-def _mutate_core_or_limits(doc: dict[str, Any], case: str) -> None:
-    raw_spec = doc["sandbox_spec"]
-    if case == "remote-user":
-        raw_spec["remote_user"] = "root"
-    elif case == "bad-memory":
-        raw_spec["memory"] = "not-a-limit"
-    elif case == "bad-swap":
-        raw_spec["memory"] = "4g"
-        raw_spec["memory_swap"] = "2g"
-    elif case == "lifecycle":
-        raw_spec["post_start_command"] = "echo custom"
-    elif case == "egress":
-        raw_spec["egress"] = "unproxied"
-    elif case == "extra-network":
-        raw_spec["extra_networks"] = ["booley-other"]
-
-
-@pytest.mark.parametrize(
-    ("case", "error", "match"),
-    [
-        ("remote-user", runtime_spec.RuntimeSpecError, "core policy or hardening has drifted"),
-        ("bad-memory", runtime_spec.RuntimeSpecError, "memory limit is invalid"),
-        ("bad-swap", runtime_spec.RuntimeSpecError, "swap limit is invalid"),
-        ("lifecycle", runtime_spec.RuntimeSpecError, "lifecycle command differs"),
-        ("egress", runtime_spec.EgressDriftError, "egress mode"),
-        ("extra-network", runtime_spec.RuntimeSpecError, "core policy or hardening has drifted"),
-    ],
-)
-def test_validate_issued_rejects_drifted_core_limits_and_egress(
-    issued, case: str, error: type[Exception], match: str
-) -> None:
-    project, _spec, _stamp = issued
-    _reseal_v6_stamp(project, lambda doc: _mutate_core_or_limits(doc, case))
-
-    with pytest.raises(error, match=match):
-        runtime_spec.validate_issued(project)
-
-
-# case -> a bind issuance does not emit: (target, read-only)
-_ADDED_BINDS = {
-    "forbidden-target": ("/var/run/docker.sock", True),
-    "writable-bind": ("/opt/extra", False),
-    "credential-seed": ("/home/agent/.ssh/id", True),
-}
-
-
-def _mutate_state_or_view(raw_spec: dict[str, Any], case: str) -> None:
-    if case == "foreign-state-volume":
-        foreign = {"source": "booley-other-state", "target": "/home/agent/.claude"}
-        raw_spec["volume_mounts"].append(foreign)
-    elif case == "booley-dir-view-missing":
-        binds = raw_spec["bind_mounts"]
-        binds[:] = [bind for bind in binds if bind["target"] != "/work/.booley"]
-
-
-def _mutate_mounts_or_env(doc: dict[str, Any], case: str) -> None:
+def _mutate_mounts_or_labels(doc: dict[str, Any], case: str) -> None:
     raw_spec = doc["sandbox_spec"]
     binds: list[dict[str, Any]] = raw_spec["bind_mounts"]
     if case == "forbidden-char":
@@ -3143,27 +3067,16 @@ def _mutate_mounts_or_env(doc: dict[str, Any], case: str) -> None:
         binds.insert(1, {"source": "/tmp/src", "target": "relative/path", "readonly": True})
     elif case == "drifted-workspace":
         binds[0]["source"] = "/other/workspace"
-    elif case == "duplicate-target":
-        binds.insert(1, dict(binds[0]))
     elif case == "unauthorized-vivado":
         binds.insert(
             1, {"source": "/opt/Xilinx", "target": runtime_spec.CONTAINER_TARGET, "readonly": True}
         )
-    elif case == "host-mcp":
-        raw_spec["env"]["BOOLEY_HOST_MCP_URL"] = "http://127.0.0.1:9999"
-    elif case == "invalid-tz":
-        raw_spec["env"]["TZ"] = "Not/A_Real_Zone"
-    elif case == "extra-env":
-        raw_spec["env"]["UNEXPECTED_VAR"] = "1"
-    elif case == "disallowed-forwarded":
-        raw_spec["forwarded_env_keys"] = [*raw_spec["forwarded_env_keys"], "OPENAI_API_KEY"]
     elif case == "drifted-labels":
-        raw_spec["labels"]["com.example.extra"] = "1"
-    elif case in _ADDED_BINDS:
-        target, readonly = _ADDED_BINDS[case]
-        binds.append({"source": "/tmp/src", "target": target, "readonly": readonly})
-    else:
-        _mutate_state_or_view(raw_spec, case)
+        raw_spec["labels"]["booley.license-profile"] = "other"
+    elif case == "missing-derived-label":
+        del raw_spec["labels"]["booley.license-profile"]
+    elif case == "booley-dir-view-missing":
+        binds[:] = [bind for bind in binds if bind["target"] != "/work/.booley"]
 
 
 @pytest.mark.parametrize(
@@ -3172,17 +3085,9 @@ def _mutate_mounts_or_env(doc: dict[str, Any], case: str) -> None:
         ("forbidden-char", "forbidden characters"),
         ("relative-target", "must be absolute"),
         ("drifted-workspace", "workspace bind has drifted"),
-        ("duplicate-target", "duplicate mount target"),
         ("unauthorized-vivado", "Vivado without host authorization"),
-        ("host-mcp", "Host MCP environment is forbidden"),
-        ("invalid-tz", "IANA zone name"),
-        ("extra-env", "environment has drifted"),
-        ("disallowed-forwarded", "disallowed environment keys"),
-        ("drifted-labels", "labels differ from host authority"),
-        ("forbidden-target", "forbidden host authority"),
-        ("writable-bind", "host bind must be read-only"),
-        ("credential-seed", "credential seed violates"),
-        ("foreign-state-volume", "not scoped to the canonical Project"),
+        ("drifted-labels", "sealing labels differ"),
+        ("missing-derived-label", "sealing labels differ"),
         ("booley-dir-view-missing", "workspace view must be pinned"),
     ],
 )
@@ -3190,7 +3095,7 @@ def test_validate_issued_rejects_drifted_typed_mounts_env_and_labels(
     issued, case: str, match: str
 ) -> None:
     project, _spec, _stamp = issued
-    _reseal_v6_stamp(project, lambda doc: _mutate_mounts_or_env(doc, case))
+    _reseal_v6_stamp(project, lambda doc: _mutate_mounts_or_labels(doc, case))
 
     with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
         runtime_spec.validate_issued(project)
@@ -3204,18 +3109,7 @@ def test_validate_issued_rejects_gateway_cli_and_policy_mount_drift(
     stamp_file = runtime_spec.stamp_path(project)
     saved = stamp_file.read_bytes()
 
-    _reseal_v6_stamp(
-        project,
-        lambda doc: doc["sandbox_spec"].__setitem__(
-            "forwarded_env_keys",
-            [k for k in doc["sandbox_spec"]["forwarded_env_keys"] if k != "BOOLEY_GATEWAY_URL"],
-        ),
-    )
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="gateway environment has drifted"):
-        runtime_spec.validate_issued(project)
-
     # The Codex token seed belongs to a stored-credential policy, not the gateway.
-    stamp_file.write_bytes(saved)
     token_seed = {"source": "/tmp/src", "target": sandbox_spec.APP_TOKEN_SEED_TARGET["codex"]}
     _reseal_v6_stamp(
         project,
@@ -3226,7 +3120,7 @@ def test_validate_issued_rejects_gateway_cli_and_policy_mount_drift(
 
     stamp_file.write_bytes(saved)
     _set_toml(project, _CLAUDE_ONLY)
-    with pytest.raises(runtime_spec.RuntimeSpecError, match=r"differ from \[agent\] clis"):
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=r"exceed \[agent\] clis"):
         runtime_spec.validate_issued(project)
 
     issue_project(project, agent_app=sandbox_spec.APP_NONE)
@@ -3243,6 +3137,289 @@ def test_validate_issued_rejects_gateway_cli_and_policy_mount_drift(
     )
     with pytest.raises(runtime_spec.RuntimeSpecError, match="unexpected T3 Code policy mount"):
         runtime_spec.validate_issued(project)
+
+
+def _retarget(
+    spec: sandbox_spec.SandboxSpec, target: str, source: Path
+) -> sandbox_spec.SandboxSpec:
+    """*spec* with the bind at *target* reading *source* instead."""
+    binds = tuple(
+        replace(bind, source=docker_mount_path(source)) if bind.target == target else bind
+        for bind in spec.bind_mounts
+    )
+    return replace(spec, bind_mounts=binds)
+
+
+def _add_bind(
+    spec: sandbox_spec.SandboxSpec, target: str, source: Path, *, readonly: bool = True
+) -> sandbox_spec.SandboxSpec:
+    bind = sandbox_spec.BindMount(docker_mount_path(source), target, readonly)
+    return replace(spec, bind_mounts=(*spec.bind_mounts, bind))
+
+
+def _mask_bind(spec: sandbox_spec.SandboxSpec) -> sandbox_spec.BindMount:
+    return next(bind for bind in spec.bind_mounts if bind.target == "/work/private")
+
+
+def _no_setup(_project: Path, _tmp: Path, _mp: pytest.MonkeyPatch) -> None:
+    """The plain Project needs nothing."""
+
+
+def _setup_masks(project: Path, _tmp: Path, _mp: pytest.MonkeyPatch) -> None:
+    _set_toml(project, '[sandbox]\nmask_paths = ["private"]\n')
+
+
+def _setup_codex_token(project: Path, tmp: Path, mp: pytest.MonkeyPatch) -> None:
+    home = tmp / "home"
+    home.mkdir(exist_ok=True)
+    for variable in ("HOME", "USERPROFILE"):
+        mp.setenv(variable, str(home))
+    for key in auth_token.CREDENTIAL_ENV_KEYS:
+        mp.delenv(key, raising=False)
+    runtime_spec.stamp_store().private.ensure_directory()  # the private config chain comes first
+    token = auth_token.token_path("codex")
+    token.parent.mkdir(parents=True, exist_ok=True)
+    token.write_bytes(b"SYNTHETIC")
+    _set_toml(project, '[agent]\nprovider = "codex"\nauth = "api_key"\n')
+
+
+def _setup_pdk_escape(_project: Path, _tmp: Path, _mp: pytest.MonkeyPatch) -> None:
+    runtime_spec.stamp_store().private.ensure_directory()  # the private config chain comes first
+    (config_dir() / "pdk").mkdir()
+    (config_dir() / "elsewhere").mkdir()
+
+
+_HARDENING = {
+    "cap-drop": {"cap_drop": ()},
+    "security-opt": {"security_opt": ()},
+    "init": {"init": False},
+    "pids-limit": {"pids_limit": sandbox_spec.SESSION_PIDS_LIMIT * 2},
+    "remote-user": {"remote_user": "root"},
+    "network": {"network": idk.UNPROXIED_NETWORK},
+}
+_CORE = "core policy or hardening"
+_SOURCE = "unauthorized host source"
+_SKILL_TARGET = f"{sandbox_spec.HOST_SKILLS_SIDECAR}/example-skill"
+_CODEX_SEED = sandbox_spec.APP_TOKEN_SEED_TARGET["codex"]
+# id -> (setup, the simulated generator bug, the refusal)
+_GENERATOR_BUGS: dict[str, tuple[Any, Callable[..., sandbox_spec.SandboxSpec], str]] = {
+    "mask-source": (_setup_masks, lambda s, f: _retarget(s, "/work/private", f), _SOURCE),
+    "skill-source": (_skill_mounts_enabled, lambda s, f: _retarget(s, _SKILL_TARGET, f), _SOURCE),
+    "nangate-source": (_no_setup, lambda s, f: _add_bind(s, "/opt/pdk", f), _SOURCE),
+    "nangate-outside-pdk": (
+        _setup_pdk_escape,
+        lambda s, f: _add_bind(s, "/opt/pdk", config_dir() / "pdk" / ".." / "elsewhere"),
+        _SOURCE,
+    ),
+    "skill-nested-target": (
+        _skill_mounts_enabled,
+        lambda s, f: _add_bind(
+            s,
+            f"{_SKILL_TARGET}/nested",
+            f.parent / "home" / ".agents" / "skills" / "example-skill",
+        ),
+        _SOURCE,
+    ),
+    "codex-token-source": (
+        _setup_codex_token,
+        lambda s, f: _retarget(s, _CODEX_SEED, f / "token"),
+        _SOURCE,
+    ),
+    "mask-writable": (
+        _setup_masks,
+        lambda s, f: replace(
+            s,
+            bind_mounts=tuple(
+                replace(b, readonly=False) if b.target == "/work/private" else b
+                for b in s.bind_mounts
+            ),
+        ),
+        "host bind must be read-only",
+    ),
+    "forbidden-target": (
+        _no_setup,
+        lambda s, f: _add_bind(s, "/var/run/docker.sock", f),
+        "forbidden host authority",
+    ),
+    "credential-seed": (
+        _no_setup,
+        lambda s, f: _add_bind(s, "/home/agent/.ssh/id", f),
+        "credential seed violates",
+    ),
+    "overlap": (
+        _setup_masks,
+        lambda s, f: replace(s, bind_mounts=(*s.bind_mounts, _mask_bind(s))),
+        "duplicate mount target",
+    ),
+    "foreign-volume": (
+        _no_setup,
+        lambda s, f: replace(
+            s,
+            volume_mounts=(
+                *s.volume_mounts,
+                sandbox_spec.VolumeMount("booley-other-state", "/home/agent/.claude"),
+            ),
+        ),
+        "not scoped to the canonical Project",
+    ),
+    "host-mcp": (
+        _no_setup,
+        lambda s, f: replace(s, env={**s.env, "BOOLEY_HOST_MCP_URL": "http://127.0.0.1:9"}),
+        "Host MCP environment is forbidden",
+    ),
+    "forwarded-key": (
+        _no_setup,
+        lambda s, f: replace(s, forwarded_env_keys=("OPENAI_API_KEY",)),
+        "forwards disallowed environment keys",
+    ),
+    **{
+        f"hardening-{name}": (_no_setup, lambda s, f, c=change: replace(s, **c), _CORE)
+        for name, change in _HARDENING.items()
+    },
+}
+
+
+@pytest.mark.parametrize("case", sorted(_GENERATOR_BUGS))
+def test_deny_list_refuses_a_generator_bug_the_rebuild_shares(
+    issuable_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """The deny list refuses a spec the current generator would also build."""
+    project = issuable_project
+    setup, bug, match = _GENERATOR_BUGS[case]
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    (foreign / "token").write_bytes(b"SYNTHETIC")
+    setup(project, tmp_path, monkeypatch)
+    issue_project(project)
+    stamp_file = runtime_spec.stamp_path(project)
+    saved = stamp_file.read_bytes()
+    real = sandbox_spec.build_sandbox_spec
+    monkeypatch.setattr(
+        sandbox_spec, "build_sandbox_spec", lambda *a, **k: bug(real(*a, **k), foreign)
+    )
+
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
+        issue_project(project)
+    assert stamp_file.read_bytes() == saved
+
+    monkeypatch.setattr(sandbox_spec, "build_sandbox_spec", real)
+
+    def store_the_bug(doc: dict[str, Any]) -> None:
+        stored = sandbox_spec.SandboxSpec.from_dict(doc["sandbox_spec"])
+        doc["sandbox_spec"] = bug(stored, foreign).to_dict()
+
+    _reseal_v6_stamp(project, store_the_bug)
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
+        runtime_spec.validate_issued(project)
+
+
+def test_deny_list_refuses_a_stored_extra_network(issued) -> None:
+    """The private relay network comes from the grant; the seal sets it, so only the store can drift."""
+    project, _spec, _stamp = issued
+    _reseal_v6_stamp(
+        project, lambda doc: doc["sandbox_spec"].__setitem__("extra_networks", ["booley-other"])
+    )
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=_CORE):
+        runtime_spec.validate_issued(project)
+
+
+def _store_spec_change(case: str) -> Callable[[dict[str, Any]], None]:
+    def change(doc: dict[str, Any]) -> None:
+        raw = doc["sandbox_spec"]
+        if case == "memory-format":
+            raw["memory"] = "not-a-limit"
+        elif case == "lifecycle":
+            raw["post_start_command"] = "echo custom"
+        elif case == "role-label":
+            raw["labels"][docker_cli.ROLE_LABEL] = "other"
+        elif case == "env-value":
+            raw["env"]["BOOLEY_DIR"] = "/other"
+        elif case == "tz":
+            raw["env"]["TZ"] = "Not/A_Real_Zone"
+        elif case == "gateway-shape":
+            raw["forwarded_env_keys"].remove("BOOLEY_GATEWAY_URL")
+
+    return change
+
+
+@pytest.mark.parametrize(
+    ("case", "field"),
+    [
+        ("memory-format", "memory"),
+        ("lifecycle", "post_start_command"),
+        ("role-label", docker_cli.ROLE_LABEL),
+        ("env-value", "env.BOOLEY_DIR"),
+        pytest.param("tz", "env.TZ"),
+        ("gateway-shape", "forwarded_env_keys"),
+    ],
+)
+def test_validate_issued_leaves_spec_shape_to_the_rebuild(
+    issued, monkeypatch: pytest.MonkeyPatch, case: str, field: str
+) -> None:
+    """The validator no longer repeats the generator; the comparison names what differs."""
+    project = issued[0]
+    if case == "gateway-shape":
+        _multi_cli_host(issued, monkeypatch, _GATEWAY_TOML, env=_GATEWAY_ENV)
+        issue_project(project, agent_app="claude")
+    _reseal_v6_stamp(project, _store_spec_change(case))
+    record = runtime_spec.load_issued_record(project)
+
+    with pytest.raises(runtime_spec.SpecDriftError, match="out of date") as raised:
+        runtime_spec.require_current_spec(project, record)
+    assert any(field in line for line in raised.value.differences)
+    assert runtime_spec.validate_issued(project).issuance == record.issuance
+
+
+def test_a_fresh_issuance_with_a_nangate_cache_is_current(issuable_project: Path) -> None:
+    """The rebuild reads the cache from the issued bind, so a Nangate Sandbox shows no drift."""
+    runtime_spec.stamp_store().private.ensure_directory()  # the private config chain comes first
+    cache = config_dir() / "pdk" / "nangate45-fixture"
+    cache.mkdir(parents=True)
+    issue_project(issuable_project, nangate_pdk_root=cache)
+
+    record = runtime_spec.validate_issued(issuable_project)
+
+    assert any(bind.target == "/opt/pdk" for bind in record.spec.bind_mounts)
+    runtime_spec.require_current_spec(issuable_project, record)
+
+
+def test_rebuild_failure_is_a_spec_refusal(
+    issuable_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = issuable_project
+    skills = _skill_mounts_enabled(project, tmp_path, monkeypatch).parent
+    issue_project(project)
+    record = runtime_spec.load_issued_record(project)
+    listing = Path.iterdir
+
+    def unreadable(path: Path):
+        if path == skills:
+            raise PermissionError("synthetic unreadable skills")
+        return listing(path)
+
+    monkeypatch.setattr(Path, "iterdir", unreadable)
+
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="synthetic unreadable skills"):
+        runtime_spec.require_current_spec(project, record)
+
+
+def test_doctor_issuance_check_leaves_environment_drift_to_the_drift_warning(issued) -> None:
+    """A Sandbox issued with only the retired MCP variable is drift, not an invalid issuance."""
+    project, _spec, _stamp = issued
+
+    def retire(document: dict) -> None:
+        env = document["sandbox_spec"]["env"]
+        env.pop("BOOLEY_MCP_DEVELOPER_AGENT", None)
+        env["BOOLEY_MCP_MODE"] = "interactive"
+
+    _reseal_v6_stamp(project, retire)
+    inspected = inspection.RuntimeInspectionRequest(project, "sha256:" + "a" * 64, None)
+    failures = [
+        finding
+        for finding in inspection.inspect_runtime(inspected).issuance.findings
+        if finding.severity is Severity.FAIL
+    ]
+    assert failures == []
 
 
 def test_validate_issued_and_reissue_handle_corrupt_records_symlinks_and_alias_loss(

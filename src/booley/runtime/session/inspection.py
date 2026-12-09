@@ -349,10 +349,6 @@ def _credential_policy_inspectable(
     return True
 
 
-# Longest diff shown in one finding; the rest is summarized as a count.
-_MAX_DIFF_LINES = 20
-
-
 def _compare_with_expected_spec(
     request: RuntimeInspectionRequest, spec: sandbox_spec.SandboxSpec, report: Findings
 ) -> None:
@@ -378,7 +374,7 @@ def _compare_with_expected_spec(
             subject=str(devcontainer_path(request.project_root)),
         )
         return
-    differences = sandbox_spec.spec_differences(expected, sandbox_spec.comparable(spec))
+    differences = sandbox_spec.bounded_spec_differences(expected, sandbox_spec.comparable(spec))
     if not differences:
         report.pass_("issued Sandbox spec matches the spec `booley init` would issue")
         return
@@ -408,10 +404,7 @@ def _report_drift(
             "; no persistent volume for T3 Code's state - its threads and browser "
             "pairings are lost on every rebuild"
         )
-    shown = differences[:_MAX_DIFF_LINES]
-    if len(differences) > len(shown):
-        shown.append(f"... {len(differences) - len(shown)} more")
-    _spec_warning(request, report, header, shown)
+    _spec_warning(request, report, header, differences)
 
 
 def _spec_warning(

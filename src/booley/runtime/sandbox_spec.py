@@ -696,6 +696,17 @@ def spec_differences(expected: SandboxSpec, actual: SandboxSpec) -> list[str]:
     ]
 
 
+def bounded_spec_differences(
+    expected: SandboxSpec, actual: SandboxSpec, limit: int = 20
+) -> list[str]:
+    """`spec_differences` cut to *limit* lines, the rest summarized as a count."""
+    lines = spec_differences(expected, actual)
+    shown = lines[:limit]
+    if len(lines) > len(shown):
+        shown.append(f"... {len(lines) - len(shown)} more")
+    return shown
+
+
 @dataclass(frozen=True, slots=True)
 class _Seed:
     """What one CLI's seeds and state volume contribute to a spec, after policy filtering."""

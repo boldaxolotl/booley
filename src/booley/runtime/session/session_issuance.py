@@ -15,22 +15,13 @@ from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
-from booley.audit.resource_policy import memory_swap_limit, parse_memory_limit
-from booley.config.agent import (
-    AGENT_CLIS,
-    AGENT_CLIS_ENV,
-    SandboxConfig,
-    encode_cli_policies,
-    parse_agent_section,
-)
+from booley.audit.resource_policy import memory_swap_limit
+from booley.config.agent import AGENT_CLIS, SandboxConfig, parse_agent_section
 from booley.config.eda import toml_error_line
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
 from booley.config.gateway import (
     GATEWAY_AUTH,
     GATEWAY_FORWARDED_ENV,
-    GATEWAY_TOKEN_COMMAND_ENV,
-    GATEWAY_TOKEN_ENV,
-    GATEWAY_URL_ENV,
     GatewayConfigError,
     gateway_forwarded_keys,
 )
@@ -56,13 +47,11 @@ from booley.core.project_identity import project_label_id
 from booley.core.sandbox_layout import (
     BOOLEY_DIR_TARGET,
     T3_BASE_DIR,
-    T3_BASE_DIR_ENV,
     T3_POLICY_TARGET,
     devcontainer_path,
-    t3_project_base_dir,
 )
 from booley.core.sharing_retry import open_with_sharing_retry, replace_file, unlink_file
-from booley.core.timefmt import LOCAL_TIMEZONE_ENV, detect_host_timezone, is_iana_zone
+from booley.core.timefmt import detect_host_timezone
 from booley.core.user_paths import config_dir
 from booley.eda.provisioning import authority
 from booley.eda.provisioning import session_requirements as eda_requirements
@@ -75,7 +64,6 @@ from booley.runtime.incontainer_git_identity import (
     git_identity_environment,
     load_git_identity,
 )
-from booley.runtime.mcp_config import DEVELOPER_AGENT_ENV
 from booley.runtime.paths import skills_dir
 from booley.runtime.platform_paths import docker_mount_path, host_path_from_docker_mount
 from booley.runtime.session import legacy_spec_file
@@ -83,30 +71,12 @@ from booley.runtime.session.private_store import session_store_repair
 from booley.runtime.t3code_policy import narrowed_policy_with_status
 
 STAMP_VERSION = 6
-_FIXED_REGISTRAR = "python -m booley.harness.incontainer_register"
-_FIXED_GIT_IDENTITY = "python -m booley.runtime.incontainer_git_identity_cleanup"
-_ACCEPTED_FIXED_START_TAILS = frozenset(
-    {_FIXED_GIT_IDENTITY, f"{_FIXED_GIT_IDENTITY} && {_FIXED_REGISTRAR}"}
-)
 _SPEC_DIGEST_LABEL = "booley.spec-digest"
 _EDA_POLICY_LABEL = "booley.eda-policy"
 _EDA_INSTALLATION_LABEL = "booley.eda-installation"
 _LICENSE_PROFILE_LABEL = "booley.license-profile"
 # Not a derived issuance label, so ``sandbox_spec.spec_digest`` covers it.
 _T3_POLICY_DIGEST_LABEL = "io.booley.t3-policy-sha256"
-# Proxy environment: required and fixed under host egress "proxy", absent unproxied.
-_PROXY_REMOTE_ENV = {
-    "HTTP_PROXY": "http://booley-proxy:8080",
-    "HTTPS_PROXY": "http://booley-proxy:8080",
-    "http_proxy": "http://booley-proxy:8080",
-    "https_proxy": "http://booley-proxy:8080",
-    "NO_PROXY": "localhost,127.0.0.1",
-}
-_FIXED_REMOTE_ENV = {
-    DEVELOPER_AGENT_ENV: "1",
-    "BOOLEY_DIR": BOOLEY_DIR_TARGET,
-    COMPILER_CACHE_ROOT_ENV: ISSUED_COMPILER_CACHE_ROOT,
-}
 
 
 #: Issued container environment that names the pinned Sandbox Image for deep Doctor.
@@ -153,6 +123,14 @@ def _project_config_error(exc: Exception) -> ProjectConfigError | None:
 
 class EgressDriftError(RuntimeSpecError):
     """A Sandbox spec was issued for the other host ``[sandbox] egress`` mode."""
+
+
+class SpecDriftError(RuntimeSpecError):
+    """The issued spec differs from what the current generator and configuration build."""
+
+    def __init__(self, message: str, differences: tuple[str, ...]) -> None:
+        super().__init__(message)
+        self.differences = differences
 
 
 class IssuedImageMissingError(RuntimeSpecError):
@@ -2080,13 +2058,13 @@ def _validate_typed_core(
     requirements: eda_requirements.SessionEdaRequirements,
     egress: str,
 ) -> None:
+    """The fixed hardening and networks, checked without the generator."""
     expected_net = (
         host_docker.EGRESS_NETWORK if egress == "proxy" else host_docker.UNPROXIED_NETWORK
     )
     expected_extra = (requirements.private_network,) if requirements.private_network else ()
     if (
-        spec.workspace_folder != "/work"
-        or spec.remote_user != "agent"
+        spec.remote_user != "agent"
         or not spec.init
         or spec.cap_drop != ("ALL",)
         or spec.security_opt != ("no-new-privileges:true",)
@@ -2095,21 +2073,6 @@ def _validate_typed_core(
         or spec.extra_networks != expected_extra
     ):
         raise RuntimeSpecError("issued SandboxSpec core policy or hardening has drifted")
-    if spec.memory:
-        pattern = r"[1-9][0-9]*(?:[kKmMgG])?"
-        mem_bytes = parse_memory_limit(spec.memory) or 0
-        if re.fullmatch(pattern, spec.memory) is None or mem_bytes <= 0:
-            raise RuntimeSpecError("issued SandboxSpec memory limit is invalid")
-        if spec.memory_swap and (
-            re.fullmatch(pattern, spec.memory_swap) is None
-            or (parse_memory_limit(spec.memory_swap) or 0) < mem_bytes
-        ):
-            raise RuntimeSpecError("issued SandboxSpec swap limit is invalid")
-    if (
-        spec.post_create_command not in _ACCEPTED_FIXED_START_TAILS
-        or spec.post_start_command not in _ACCEPTED_FIXED_START_TAILS
-    ):
-        raise RuntimeSpecError("issued SandboxSpec lifecycle command differs from fixed policy")
 
 
 def _normalize_typed_mount_target(source: str, target: str) -> str:
@@ -2138,6 +2101,64 @@ def _typed_mounts_to_raw(project: Path, spec: sandbox_spec.SandboxSpec) -> list[
     return raw_mounts
 
 
+def _bind_source_authorized(target: str, source: str) -> bool:
+    """Whether *source* is the one fixed host location a bind at *target* may read."""
+    for app, seed_target in sandbox_spec.APP_TOKEN_SEED_TARGET.items():
+        if target == seed_target:
+            return source == docker_mount_path(auth_token.token_path(app))
+    skills_prefix = f"{sandbox_spec.HOST_SKILLS_SIDECAR}/"
+    if target.startswith(skills_prefix):
+        return _is_host_skill_source(target.removeprefix(skills_prefix), source)
+    if target == NANGATE_PDK_TARGET:
+        return _is_nangate_cache_source(source)
+    if target.startswith(("/work/", f"{BOOLEY_DIR_TARGET}/")):
+        return source == docker_mount_path(_mask_source_dir())
+    return False
+
+
+def _is_host_skill_source(name: str, source: str) -> bool:
+    """Whether *source* is the real directory of the host skill *name*."""
+    host = host_path_from_docker_mount(source)
+    if host is None or not name or "/" in name or name in {".", ".."}:
+        return False
+    home = Path.home()
+    for root in (home / ".claude" / "skills", home / ".agents" / "skills"):
+        try:
+            real = (root / name).resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if os.path.normcase(real) == os.path.normcase(host) and (real / "SKILL.md").is_file():
+            return True
+    return False
+
+
+def _is_nangate_cache_source(source: str) -> bool:
+    """Whether *source* is a directory under the Booley config directory's ``pdk`` folder."""
+    host = host_path_from_docker_mount(source)
+    if host is None or ".." in host.parts:
+        return False
+    pdk = config_dir().absolute() / "pdk"
+    candidate = Path(os.path.normpath(host))
+    return candidate != pdk and candidate.is_relative_to(pdk)
+
+
+def _validate_bind_source_authority(
+    spec: sandbox_spec.SandboxSpec, checked_targets: frozenset[str]
+) -> None:
+    """Refuse a bind that reads a host path its target is not authorized for.
+
+    *checked_targets* are the targets whose exact source other checks already pin.
+    """
+    for bind in spec.bind_mounts:
+        target = posixpath.normpath(bind.target)
+        if target in checked_targets or _bind_source_authorized(target, bind.source):
+            continue
+        host = host_path_from_docker_mount(bind.source)
+        if host is not None and not host.exists():
+            raise RuntimeSpecError(f"generated bind source for {target} is missing: {bind.source}")
+        raise RuntimeSpecError(f"issued SandboxSpec binds an unauthorized host source at {target}")
+
+
 def _validate_typed_mounts(
     project: Path,
     spec: sandbox_spec.SandboxSpec,
@@ -2146,13 +2167,13 @@ def _validate_typed_mounts(
     t3_policy: tuple[bytes | None, bool] | None,
     *,
     published: bool,
-) -> tuple[str, str | None]:
+) -> None:
     raw_mounts = _typed_mounts_to_raw(project, spec)
     shadow = _require_project_data_mount(
         raw_mounts, stamp.project_data_source, project, layout=stamp.project_data_layout
     )
     assert stamp.project_data_source is not None
-    primary = _validate_typed_agent_config(project, Path(stamp.project_data_source), spec)
+    _validate_allowed_cli_policies(project, Path(stamp.project_data_source), spec)
     if stamp.project_data_layout == "canonical-alias" and not _project_data_alias_capable(
         stamp.image_id
     ):
@@ -2165,14 +2186,12 @@ def _validate_typed_mounts(
         _require_exact_readonly_mount(raw_mounts, requirements.installation_mount)
     elif any(_mount_target(m) == CONTAINER_TARGET for m in raw_mounts):
         raise RuntimeSpecError("issued SandboxSpec exposes Vivado without host authorization")
-    policy, changed = t3_policy or _narrowed_t3_policy_for_record(spec.image, spec.cli_policies)
-    t3_label_sha: str | None = None
+    policy, _changed = t3_policy or _narrowed_t3_policy_for_record(spec.image, spec.cli_policies)
     if policy is not None:
         digest = hashlib.sha256(policy).hexdigest()
         _require_t3_policy_mount(raw_mounts, digest)
         if published:
             _validate_t3_policy_artifact(t3_policy_file(digest), policy)
-        t3_label_sha = digest if changed else None
     elif any(_mount_target(m) == T3_POLICY_TARGET for m in raw_mounts):
         raise RuntimeSpecError("unexpected T3 Code policy mount without allowed Agent CLIs")
     _validate_overlaps(raw_mounts)
@@ -2180,38 +2199,28 @@ def _validate_typed_mounts(
     _validate_physical_disjointness((project, *_writable_bind_sources(raw_mounts)))
     if published:
         _validate_bind_sources(raw_mounts)
-    return primary, t3_label_sha
+    _validate_bind_source_authority(
+        spec, frozenset({"/work", BOOLEY_DIR_TARGET, shadow, CONTAINER_TARGET, T3_POLICY_TARGET})
+    )
 
 
-def _validate_typed_forwarded_and_labels(
-    spec: sandbox_spec.SandboxSpec, stamp: Issuance, t3_label_sha: str | None
-) -> None:
+def _validate_forwarded_credentials(spec: sandbox_spec.SandboxSpec) -> None:
+    """No Host MCP endpoint, and no forwarded key beyond what the Agent CLI policies allow."""
+    if "BOOLEY_HOST_MCP_URL" in spec.env or "BOOLEY_HOST_MCP_URL" in spec.forwarded_env_keys:
+        raise RuntimeSpecError("Host MCP environment is forbidden")
     allowed_fwd = frozenset().union(
         *(auth_token.allowed_credential_keys(c, p) for c, p in spec.cli_policies.items())
     )
     if spec.cli_policies.get("codex") == GATEWAY_AUTH:
         allowed_fwd |= frozenset(GATEWAY_FORWARDED_ENV)
-        gw = set(spec.forwarded_env_keys) & set(GATEWAY_FORWARDED_ENV)
-        if (
-            GATEWAY_URL_ENV not in gw
-            or len(gw & {GATEWAY_TOKEN_ENV, GATEWAY_TOKEN_COMMAND_ENV}) != 1
-        ):
-            raise RuntimeSpecError("issued SandboxSpec gateway environment has drifted")
     if not set(spec.forwarded_env_keys).issubset(allowed_fwd):
         raise RuntimeSpecError("issued SandboxSpec forwards disallowed environment keys")
-    expected_labels = {
-        docker_cli.ROLE_LABEL: "interactive",
-        **dict(item.split("=", 1) for item in labels(stamp)),
-    }
-    if t3_label_sha is not None:
-        expected_labels[_T3_POLICY_DIGEST_LABEL] = t3_label_sha
-    if dict(spec.labels) != expected_labels:
-        raise RuntimeSpecError("issued SandboxSpec labels differ from host authority")
 
 
-def _validate_typed_agent_config(
+def _validate_allowed_cli_policies(
     project: Path, project_data: Path, spec: sandbox_spec.SandboxSpec
-) -> str:
+) -> None:
+    """Refuse an Agent CLI policy the current ``[agent]`` section does not list."""
     from booley.config.agent import BackendConfigError, project_credential_policies
 
     try:
@@ -2224,51 +2233,8 @@ def _validate_typed_agent_config(
         raise ProjectConfigError(
             f"booley.toml [agent] is invalid: {exc}", resolve_toml(project_data), line
         ) from exc
-    if spec.agent_app in auth_token.CREDENTIALS and spec.agent_app not in found.clis:
-        raise RuntimeSpecError(
-            f"Sandbox Agent CLI {spec.agent_app!r} is not allowed by [agent] clis"
-        )
-    expected_clis = dict(found.policies) if spec.agent_app in found.clis else {}
-    if list(spec.cli_policies.items()) != list(expected_clis.items()):
-        raise RuntimeSpecError("Sandbox Agent CLIs differ from [agent] clis")
-    return spec.cli_policies.get(spec.agent_app, found.policies[found.default])
-
-
-def _validate_typed_env_and_labels(
-    project: Path,
-    spec: sandbox_spec.SandboxSpec,
-    requirements: eda_requirements.SessionEdaRequirements,
-    stamp: Issuance,
-    egress: str,
-    primary: str,
-    t3_label_sha: str | None,
-) -> None:
-    assert stamp.project_data_source is not None
-    project_data = Path(stamp.project_data_source)
-    if "BOOLEY_HOST_MCP_URL" in spec.env or "BOOLEY_HOST_MCP_URL" in spec.forwarded_env_keys:
-        raise RuntimeSpecError("Host MCP environment is forbidden")
-    expected_env: dict[str, str] = {
-        **_FIXED_REMOTE_ENV,
-        **(_PROXY_REMOTE_ENV if egress == "proxy" else {"BOOLEY_EGRESS": "unproxied"}),
-        **_project_identity_environment(project_data),
-        "BOOLEY_AGENT_APP": spec.agent_app,
-        "BOOLEY_PRIMARY_AUTH": primary,
-        "BOOLEY_CREDENTIAL_SCHEMA": auth_token.CREDENTIAL_SCHEMA,
-        SANDBOX_IMAGE_ID_ENV: spec.image,
-        sandbox_spec.SPEC_DIGEST_ENV: stamp.spec_sha256,
-    }
-    if spec.cli_policies:
-        expected_env[AGENT_CLIS_ENV] = encode_cli_policies(spec.cli_policies)
-        project_id = sandbox_spec.canonical_project_id(project)
-        expected_env[T3_BASE_DIR_ENV] = t3_project_base_dir(project_id)
-    if requirements.license_environment is not None:
-        expected_env["XILINXD_LICENSE_FILE"] = requirements.license_environment
-    if "TZ" in spec.env and not is_iana_zone(spec.env["TZ"]):
-        raise RuntimeSpecError("issued SandboxSpec TZ is not an IANA zone name")
-    extra_keys = set(spec.env) - set(expected_env) - {LOCAL_TIMEZONE_ENV, "TZ"}
-    if extra_keys or any(spec.env.get(k) != v for k, v in expected_env.items()):
-        raise RuntimeSpecError("issued SandboxSpec environment has drifted")
-    _validate_typed_forwarded_and_labels(spec, stamp, t3_label_sha)
+    if any(found.policies.get(cli) != policy for cli, policy in spec.cli_policies.items()):
+        raise RuntimeSpecError("issued Sandbox Agent CLI policies exceed [agent] clis")
 
 
 def _validate_sealed_spec(
@@ -2281,7 +2247,7 @@ def _validate_sealed_spec(
     *,
     published: bool,
 ) -> None:
-    """Admission's typed checks of one sealed spec.
+    """Admission's deny list and host-authority checks of one sealed spec.
 
     *t3_policy* is the narrowed T3 Code policy and whether it differs from the
     image's, or ``None`` to read it from the spec's image. *published* adds the
@@ -2289,12 +2255,8 @@ def _validate_sealed_spec(
     bind sources), which preparation lacks.
     """
     _validate_typed_core(spec, requirements, egress)
-    primary, t3_label_sha = _validate_typed_mounts(
-        project, spec, requirements, stamp, t3_policy, published=published
-    )
-    _validate_typed_env_and_labels(
-        project, spec, requirements, stamp, egress, primary, t3_label_sha
-    )
+    _validate_typed_mounts(project, spec, requirements, stamp, t3_policy, published=published)
+    _validate_forwarded_credentials(spec)
 
 
 def _require_host_egress(spec: sandbox_spec.SandboxSpec, egress: str) -> None:
@@ -2323,6 +2285,10 @@ def validate_issued(project_root: Path, *, read_only: bool = False) -> IssuedSan
         or spec.labels.get(sandbox_spec.SPEC_DIGEST_LABEL) != stamp.spec_sha256
     ):
         raise RuntimeSpecError("host-issued SandboxSpec digest does not match issuance metadata")
+    # The digest ignores these labels, yet the container is labelled from them.
+    sealing = dict(item.split("=", 1) for item in labels(stamp))
+    if any(spec.labels.get(key) != sealing[key] for key in sandbox_spec.DERIVED_ISSUANCE_LABELS):
+        raise RuntimeSpecError("issued SandboxSpec sealing labels differ from its issuance")
     _reject_external_issued_source(project, stamp.project_data_source)
     _require_host_egress(spec, egress)
     with (
@@ -2336,6 +2302,32 @@ def validate_issued(project_root: Path, *, read_only: bool = False) -> IssuedSan
         _validate_sealed_spec(project, spec, stamp, requirements, egress, None, published=True)
         _validate_grant_identity(stamp, requirements)
     return record
+
+
+def require_current_spec(project_root: Path, issued: IssuedSandboxSpec) -> None:
+    """Refuse an issued spec that issuing now would not reproduce; never re-issues.
+
+    The rebuild reads the Nangate cache from the issued bind, because the Runtime
+    layer cannot ask the Harness which cache is ready.
+    """
+    spec = issued.spec
+    nangate = next((b.source for b in spec.bind_mounts if b.target == NANGATE_PDK_TARGET), None)
+    request = IssuanceRequest(
+        project_root,
+        spec.image if spec.image.startswith("sha256:") else None,
+        nangate_pdk_root=host_path_from_docker_mount(nangate) if nangate else None,
+    )
+    try:
+        rebuilt, _mounts = rebuild_sandbox_spec(request)
+    except RuntimeSpecError:
+        raise
+    except (RuntimeError, OSError, ValueError) as exc:
+        raise RuntimeSpecError(str(exc)) from exc
+    if sandbox_spec.spec_digest(rebuilt) != issued.issuance.spec_sha256:
+        raise SpecDriftError(
+            "Sandbox spec is out of date with the Project configuration (- issued, + current)",
+            tuple(sandbox_spec.bounded_spec_differences(rebuilt, sandbox_spec.comparable(spec))),
+        )
 
 
 def spec_project_data_layout(spec: sandbox_spec.SandboxSpec) -> str:
