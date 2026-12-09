@@ -8,18 +8,18 @@ import pytest
 
 from booley.core.atomic_files import atomic_write_json
 from booley.flows.sim.record import child_protocol
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError, canonical_json_bytes
-from booley.flows.sim.record.store import SimulationRecordStore
 from booley.runtime.execution_records import ExecutionId, execution_paths
-from tests.flows.sim.simulation_record_test_support import _two_item_manifest
+from tests.flows.sim.simulation_record_test_support import _two_item_manifest, publish_record
 from tests.fusesoc_test_support import symlinked_booley_dir
 
 
 def test_child_records_reject_unvalidated_linked_project_data(tmp_path: Path) -> None:
     """Recovery handed a linked project-data path refuses to publish child records."""
     manifest = _two_item_manifest()
-    store = SimulationRecordStore(tmp_path / "record")
-    store.publish_manifest(manifest)
+    store = SimulatorBundleStore(tmp_path / "record")
+    publish_record(store.root, manifest, tmp_path)
     project = tmp_path / "project"
     project.mkdir()
     symlinked_booley_dir(project, tmp_path / "external-booley")
@@ -80,8 +80,8 @@ def test_cancel_reports_timeout(tmp_path: Path, monkeypatch) -> None:
 def _lane_registry(tmp_path: Path):
     """A real registry over a stored Simulation Record, plus one prepared (waiting) lane."""
     manifest = _two_item_manifest()
-    store = SimulationRecordStore(tmp_path / "record")
-    store.publish_manifest(manifest)
+    store = SimulatorBundleStore(tmp_path / "record")
+    publish_record(store.root, manifest, tmp_path)
     project = tmp_path / "project"
     (project / ".booley").mkdir(parents=True)
     registry = child_protocol.ChildExecutionRegistry(manifest, project)

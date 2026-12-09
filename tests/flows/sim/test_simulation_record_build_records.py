@@ -23,6 +23,7 @@ import pytest
 from booley.flows.sim.execution import record_executor
 from booley.flows.sim.record import codec, store_records
 from booley.flows.sim.record.bundle import verify_bundle_in_place
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import (
     canonical_json_bytes,
     decode_bundle_build_attempt,
@@ -32,7 +33,6 @@ from booley.flows.sim.record.codec import (
 )
 from booley.flows.sim.record.model import SimulationResult
 from booley.flows.sim.record.planning import finalize_manifest
-from booley.flows.sim.record.store import SimulationRecordStore
 from tests.flows.sim.simulation_record_test_support import (
     _executor,
     _failed_shared_outcome,
@@ -40,6 +40,7 @@ from tests.flows.sim.simulation_record_test_support import (
     _legacy_disclosures,
     _manifest_for,
     _request,
+    publish_record,
 )
 
 #: ``(sharing, digest of build-attempt.json, evidence/bundle.json, build-result.json)``
@@ -69,7 +70,7 @@ def _sha256_bytes(raw: bytes) -> str:
 
 def _execute_route(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
-) -> tuple[SimulationRecordStore, SimulationResult]:
+) -> tuple[SimulatorBundleStore, SimulationResult]:
     """Run one work item through the serial executor on *route* with frozen ids and clock."""
     sequence = iter(range(1, 100))
     # ``version=4`` sets the version and variant bits the codec requires.
@@ -96,8 +97,8 @@ def _execute_route(
     build_root = tmp_path / "engine-build"
     build_root.mkdir()
     (build_root / "simv").write_bytes(b"image")
-    store = SimulationRecordStore(tmp_path / "record")
-    store.publish_manifest(manifest)
+    store = SimulatorBundleStore(tmp_path / "record")
+    publish_record(store.root, manifest, tmp_path)
     item = manifest.document["work_items"][0]
     counters = {"compile": 0, "durable_reuse": 0, "launch": 0}
 

@@ -33,9 +33,8 @@ current attempt's evidence.
   attempt the Target's checkpoint counts and authenticates each firing against
   that checkpoint and its attempt directory. Only the attempt a result binds is
   terminal; earlier firings stay as history across retries and resumes.
-  Store layout and summary generation stay private. Read-only inspection never
-  regenerates projections and keeps incomplete recovery, an incomplete summary
-  and corrupt storage distinct.
+  Store layout stays private. Read-only inspection never regenerates
+  projections and keeps incomplete recovery and corrupt storage distinct.
 
 ### Evidence crosses the seam typed
 

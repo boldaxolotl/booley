@@ -29,18 +29,9 @@ def _assert_explicit_target_root(outcome: object, target_root: Path) -> None:
     with pytest.raises(SimulationRecordIntegrityError, match="target root"):
         _ = SimulationRecordOutcomeView(replace(outcome, target_root=None)).target_root
 
-    shallow_manifest = target_root / "manifest.json"
-    shallow_manifest.write_bytes(outcome.manifest_path.read_bytes())
-    try:
-        shallow = replace(outcome, manifest_path=shallow_manifest)
-        assert SimulationRecordOutcomeView(shallow).target_root.resolve() == target_root.resolve()
-        publish_simulation_record_projections((shallow,))
-        projection = (target_root / "simulation.json").read_text(encoding="utf-8")
-        assert (
-            '"booley.simulation-projection/v4"' in projection and '"complete":true' in projection
-        )
-    finally:
-        shallow_manifest.unlink(missing_ok=True)
+    publish_simulation_record_projections((outcome,))
+    projection = (target_root / "simulation.json").read_text(encoding="utf-8")
+    assert '"booley.simulation-projection/v5"' in projection and '"complete":true' in projection
 
 
 def test_view_types_a_coverage_outcome_and_leaves_its_documents_unchanged(
@@ -113,14 +104,6 @@ def test_consumers_read_outcome_mappings_only_through_the_view() -> None:
         "record_presentation.py",
     ):
         for node in ast.walk(ast.parse((root / name).read_bytes())):
-            receiver = getattr(node, "value", None)
-            if (
-                name == "record_presentation.py"
-                and isinstance(node, ast.Attribute)
-                and node.attr in {"parent", "parents"}
-                and getattr(receiver, "attr", "") == "manifest_path"
-            ):
-                found.append(f"{name}:{node.lineno}:manifest_path.{node.attr}")
             if isinstance(node, ast.Attribute) and node.attr in {
                 "target",
                 "observations",
