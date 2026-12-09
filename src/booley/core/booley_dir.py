@@ -20,13 +20,14 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISDIR
 
 from booley.core.booley_layout import (
     BOOLEY_DIR_NAME,
+    BooleyLayoutError,
     SymlinkedBooleyDirError,
     git_common_directory,
     reject_project_dir_config,
@@ -225,6 +226,26 @@ def owning_checkout(selected: Path) -> Path | None:
         if (parent / ".git").exists():
             return parent
     return None
+
+
+def is_leftover_booley_dir_repository(project_root: Path, booley_dir: Path) -> bool:
+    """Whether *booley_dir* is this Project's Booley Directory and still holds its own ``.git``.
+
+    The Project's Booley Directory is the one at *project_root* or at its main
+    checkout, matched by file identity: the Sandbox mounts it at more than one path.
+    """
+    if not os.path.lexists(booley_dir / ".git"):
+        return False
+    roots = [project_root]
+    with suppress(BooleyLayoutError):
+        roots.append(resolve_main_checkout_root(project_root))
+    for root in roots:
+        try:
+            if (root / BOOLEY_DIR_NAME).samefile(booley_dir):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _main_checkout_root(checkout: Path) -> Path | None:

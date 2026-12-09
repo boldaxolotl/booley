@@ -61,14 +61,14 @@ _IDENTITY = ("-c", "user.name=t", "-c", "user.email=t@t")
 def _crlf_checkout_project_data(booley_dir: Path, files: dict[str, bytes]) -> None:
     """Commit Booley configuration with LF line endings, then re-check it out as Git for Windows would.
 
-    Git for Windows defaults to ``core.autocrlf=true``: every tracked file
-    lands with CRLF while ``git status`` stays clean.
+    The Project repository tracks the files. Git for Windows defaults to
+    ``core.autocrlf=true``: every tracked file lands with CRLF while
+    ``git status`` stays clean.
     """
     booley_dir.mkdir()
-    _git(booley_dir, "init", "-q")
     for name, data in files.items():
         (booley_dir / name).write_bytes(data)
-    _git(booley_dir, "add", "-A")
+    _git(booley_dir, "add", "-f", "--", *files)
     _git(booley_dir, *_IDENTITY, "commit", "-qm", "Booley Directory")
     _git(booley_dir, "config", "core.autocrlf", "true")
     for name in files:

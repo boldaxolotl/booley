@@ -423,7 +423,7 @@ class TestWorktreePortability:
         "root_policy,data_policy",
         [("true", "true"), ("true", "false"), ("true", None), ("false", "true"), (None, "true")],
     )
-    def test_runtime_paired_repository_policy(
+    def test_runtime_policy_ignores_a_leftover_booley_dir_repository(
         self, tmp_path, git_versions, root_policy, data_policy
     ):
         git_init(tmp_path)
@@ -434,12 +434,8 @@ class TestWorktreePortability:
         git_versions((2, 53, 0))
         findings = self._inspect(project, None, True)
         warnings = [item for item in findings if item.severity is Severity.WARN]
-        assert bool(warnings) is (root_policy != "true" or data_policy != "true")
-        if root_policy == "true" and data_policy != "true":
-            scoped = [item for item in warnings if item.subject == str(project.booley_dir)]
-            assert len(scoped) == 1
-            assert "container-only" in scoped[0].message
-            assert "do not run host `git worktree prune`" in scoped[0].message
+        assert bool(warnings) is (root_policy != "true")
+        assert not [item for item in warnings if item.subject == str(project.booley_dir)]
 
     @pytest.mark.parametrize("version", [(2, 47, 9), None])
     @pytest.mark.parametrize("extension", [False, True])
@@ -683,7 +679,6 @@ class TestWorktreePortability:
         problem = {
             "absolute": "absolute .git pointer",
             "unreadable": "unreadable worktree registration",
-            "paired": "absolute core.hooksPath",
         }.get(row)
         if problem is None:
             assert warnings == []
@@ -693,7 +688,8 @@ class TestWorktreePortability:
         if row == "absolute":
             assert any(f"{outer}" in m and "absolute reverse gitdir" in m for m in warnings)
         if row == "paired":
-            assert any(str(paired) in message for message in warnings)
+            # A linked worktree of a leftover `.booley/.git` is not the Project's.
+            assert not any(str(paired) in message for message in warnings)
 
 
 def test_containment_report_alias_and_symlinks(tmp_path, monkeypatch):
@@ -765,16 +761,16 @@ def test_autocrlf_true_warns_before_a_checkout_breaks(tmp_path: Path, true_value
     assert [finding.severity for finding in report.findings] == [Severity.WARN]
 
 
-def test_nested_crlf_failure_names_project_data_repository(tmp_path: Path):
-    _line_endings_repo(tmp_path, "false", _LF_FILE)
-    booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
+def test_external_crlf_failure_names_project_data_repository(tmp_path: Path):
+    project = tmp_path / "project"
+    _line_endings_repo(project, "false", _LF_FILE)
+    booley_dir = tmp_path / "data"
     hook = ("hooks/post-setup.sh", b"#!/bin/sh\nset -euo pipefail\n")
-    (booley_dir / "hooks").mkdir()
+    (booley_dir / "hooks").mkdir(parents=True)
     _line_endings_repo(booley_dir, "true", (hook,))
     _recheckout(booley_dir, hook[0])
 
-    report = _inspect_line_endings(tmp_path, booley_dir)
+    report = _inspect_line_endings(project, booley_dir)
 
     (failed,) = _findings(report, Severity.FAIL)
     assert "Booley Directory" in failed.message
@@ -782,13 +778,13 @@ def test_nested_crlf_failure_names_project_data_repository(tmp_path: Path):
     assert any("Project Root" in f.message for f in _findings(report, Severity.PASS))
 
 
-def test_nested_autocrlf_warning_has_project_data_subject(tmp_path: Path):
-    _line_endings_repo(tmp_path, "false")
-    booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
+def test_external_autocrlf_warning_has_project_data_subject(tmp_path: Path):
+    project = tmp_path / "project"
+    _line_endings_repo(project, "false")
+    booley_dir = tmp_path / "data"
     _line_endings_repo(booley_dir, "true")
 
-    (warning,) = _findings(_inspect_line_endings(tmp_path, booley_dir), Severity.WARN)
+    (warning,) = _findings(_inspect_line_endings(project, booley_dir), Severity.WARN)
 
     assert warning.check_id == "git.autocrlf-risk"
     assert warning.subject == "project-data"
