@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from booley.flows.synth.backends.openroad import reporting as openroad_reporting
 from booley.flows.synth.backends.openroad import timing as openroad_timing
 from booley.flows.synth.timing import StaTimingConfig
 
@@ -285,4 +286,4 @@ class TestWriteScript:
     ],
 )
 def test_parse_openroad_area(text, expected):
-    assert openroad_timing.parse_openroad_area(text) == expected
+    assert openroad_reporting.parse_openroad_area(text) == expected

@@ -6,8 +6,8 @@ Covers the two in-sandbox halves in :mod:`booley.flows.synth.backends.pipeline`:
   timing stage, the read-time clock probe SDC);
 * stages — the tool commands, and the checks around them run by the Flow over
   shell fakes of the tools;
-* interpret — file-based report reconstruction with freshness gating, the
-  re-derived physical STA markers, the false-pass log scan, and the SETUP-26
+* interpret — freshness-gated stage result parsing and run log, the
+  physical STA results, the false-pass log scan, and the SETUP-26
   provenance hint.
 """
 
@@ -329,7 +329,7 @@ class TestBoundarySdc:
 
 
 # ===========================================================================
-# Interpret half — file-based report reconstruction
+# Interpret half — stage result files
 # ===========================================================================
 
 
@@ -373,7 +373,7 @@ class TestBoundaryOutput:
         assert "\\feedback" in loop.message
         assert "completed structural checks find no combinational loops" in loop.rationale
         # Both checks reach run.log, the pre-mapping one first.
-        assert outcome.text.index("--- premap_check_dut.txt ---") < outcome.text.index(
+        assert outcome.run_log.index("--- premap_check_dut.txt ---") < outcome.run_log.index(
             "--- check_dut.txt ---"
         )
 
@@ -390,7 +390,7 @@ class TestBoundaryOutput:
 
         assert outcome.diagnostics.structural.complete is False
 
-    def test_emits_delay_marker_from_final_liberty_mapped_abc_log(self, tmp_path: Path):
+    def test_reads_final_liberty_mapped_abc_delay(self, tmp_path: Path):
         plan = syn_make.configure_synthesis(_spec(tmp_path, mode="logical"), _build_dir(tmp_path))
         (plan.build_dir / "log_abc_dut.txt").write_text(
             "ABC: netlist : i/o = 4/2 area =10.0 delay =83.15 lev = 3\n", encoding="utf-8"
@@ -398,7 +398,9 @@ class TestBoundaryOutput:
 
         outcome = syn_make.boundary_output(plan, 0, is_stale=_fresh)
 
-        assert "YOSYS_ABC_LOGIC_DELAY_PS: 83.150" in outcome.text
+        assert outcome.results.abc_delay_ps == 83.15
+        assert outcome.results.openroad is None
+        assert "YOSYS_ABC_LOGIC_DELAY_PS" not in outcome.run_log
 
     def test_collects_fresh_stage_files(self, tmp_path: Path):
         plan = syn_make.configure_synthesis(_spec(tmp_path), _build_dir(tmp_path))
@@ -407,8 +409,8 @@ class TestBoundaryOutput:
         )
         (plan.build_dir / "stat_dut.txt").write_text("Number of cells: 100\n", encoding="utf-8")
         outcome = syn_make.boundary_output(plan, 0, is_stale=_fresh)
-        assert "Chip area for top module" in outcome.text
-        assert "Number of cells: 100" in outcome.text
+        assert "Chip area for top module" in outcome.run_log
+        assert "Number of cells: 100" in outcome.run_log
         assert outcome.forced_failure is None
 
     def test_recipe_summary_includes_all_expert_controls(self, tmp_path: Path):
@@ -419,11 +421,11 @@ class TestBoundaryOutput:
         )
         plan = syn_make.configure_synthesis(spec, _build_dir(tmp_path))
         outcome = syn_make.boundary_output(plan, 0, is_stale=_fresh)
-        assert "YOSYS_ABC_RECIPE: default" in outcome.text
-        assert "YOSYS_ABC_SCRIPT: +strash;map" in outcome.text
-        assert "YOSYS_ABC_DELAY_PS: 3333" in outcome.text
-        assert "OPENROAD_SETUP_MARGIN_NS: 0.2" in outcome.text
-        assert "OPENROAD_REPAIR_TNS_PERCENT: 75.0" in outcome.text
+        assert "YOSYS_ABC_RECIPE: default" in outcome.run_log
+        assert "YOSYS_ABC_SCRIPT: +strash;map" in outcome.run_log
+        assert "YOSYS_ABC_DELAY_PS: 3333" in outcome.run_log
+        assert "OPENROAD_SETUP_MARGIN_NS: 0.2" in outcome.run_log
+        assert "OPENROAD_REPAIR_TNS_PERCENT: 75.0" in outcome.run_log
 
     def test_stale_files_are_skipped(self, tmp_path: Path):
         plan = syn_make.configure_synthesis(_spec(tmp_path), _build_dir(tmp_path))
@@ -431,26 +433,31 @@ class TestBoundaryOutput:
             "Chip area for top module '\\dut': 6400.0\n", encoding="utf-8"
         )
         outcome = syn_make.boundary_output(plan, 0, is_stale=lambda p: True)
-        assert "Chip area" not in outcome.text
+        assert "Chip area" not in outcome.run_log
+        assert outcome.results.stat.area_um2 is None
         assert outcome.stage_failure is not None
         assert outcome.stage_failure.reason == (
             "sv2v did not produce required output: sv2v_converted.v"
         )
 
+        # A leftover CSV report is not the slack of a fresh log without one.
+        (plan.build_dir / "openroad.log").write_text("no slack marker\n", encoding="utf-8")
+        csv = plan.build_dir / "reports" / "timing" / "overall.csv.rpt"
+        csv.parent.mkdir(parents=True, exist_ok=True)
+        csv.write_text("a,b,-0.250\n", encoding="utf-8")
+        outcome = syn_make.boundary_output(plan, 0, is_stale=lambda p: p == csv)
+        assert outcome.results.openroad is not None
+        assert outcome.results.openroad.worst_slack_ns is None
+        assert "no timing path slack was reported" in outcome.run_log
+
     @pytest.mark.parametrize(
-        ("sdc_text", "overall", "reg2reg", "expected", "absent"),
+        ("sdc_text", "overall", "reg2reg", "reg2reg_fmax"),
         [
             pytest.param(
                 "create_clock -name clk -period 4.0 [get_ports clk]\n",
                 (1, 4.0, 2.0),
                 (1, 4.0, 2.0),
-                (
-                    "STA_CRITICAL_PATH_PS: 2000.000",
-                    "STA_FMAX_MHZ: 500.000",
-                    "STA_REG2REG_CRITICAL_PATH_PS: 2000.000",
-                    "STA_REG2REG_FMAX_MHZ: 500.000",
-                ),
-                (),
+                500.0,
                 id="single-clock",
             ),
             pytest.param(
@@ -458,13 +465,7 @@ class TestBoundaryOutput:
                 "create_clock -name ghost_clk -period 5.0 [get_ports ghost_clk]\n",
                 (1, 6.4, 1.429488),
                 (1, 6.4, 1.429488),
-                (
-                    "STA_CRITICAL_PATH_PS: 4970.512",
-                    "STA_FMAX_MHZ: 201.187",
-                    "STA_REG2REG_CRITICAL_PATH_PS: 4970.512",
-                    "STA_REG2REG_FMAX_MHZ: 201.187",
-                ),
-                (),
+                201.187,
                 id="phantom-clock",
             ),
             pytest.param(
@@ -472,13 +473,7 @@ class TestBoundaryOutput:
                 "create_clock -name ptp_sample_clk -period 8.0 [get_ports ptp_sample_clk]\n",
                 (1, 6.4, 0.9),
                 (0, 8.0, 1.429488),
-                (
-                    "STA_WORST_SLACK_NS: 0.900000",
-                    "STA_CRITICAL_PATH_PS: 5500.000",
-                    "STA_FMAX_MHZ: 181.818",
-                    "STA_REG2REG_SLACK_NS: 1.429488",
-                ),
-                ("STA_REG2REG_CRITICAL_PATH_PS", "STA_REG2REG_FMAX_MHZ"),
+                None,
                 id="cross-clock-reg2reg",
             ),
             pytest.param(
@@ -486,24 +481,18 @@ class TestBoundaryOutput:
                 "create_clock -name ptp_sample_clk -period 8.0 [get_ports ptp_sample_clk]\n",
                 (0, 8.0, 0.9),
                 (1, 6.4, 1.429488),
-                (
-                    "STA_WORST_SLACK_NS: 0.900000",
-                    "STA_REG2REG_CRITICAL_PATH_PS: 4970.512",
-                    "STA_REG2REG_FMAX_MHZ: 201.187",
-                ),
-                ("STA_CRITICAL_PATH_PS", "STA_FMAX_MHZ"),
+                201.187,
                 id="cross-clock-overall",
             ),
         ],
     )
-    def test_rederives_sta_markers_from_log(
+    def test_reads_sta_results_from_log(
         self,
         tmp_path: Path,
         sdc_text: str,
         overall: tuple[int, float, float],
         reg2reg: tuple[int, float, float],
-        expected: tuple[str, ...],
-        absent: tuple[str, ...],
+        reg2reg_fmax: float | None,
     ):
         sdc = tmp_path / "constraints" / "dut.sdc"
         sdc.parent.mkdir(parents=True)
@@ -520,14 +509,18 @@ class TestBoundaryOutput:
             " setup_same_clock=1\n",
             encoding="utf-8",
         )
+
         outcome = syn_make.boundary_output(plan, 0, is_stale=_fresh)
+
+        timing = outcome.results.openroad
+        assert timing is not None
+        assert (timing.worst_slack_ns, timing.reg2reg_slack_ns) == (o_slack, r_slack)
         # The path's own capture clock period minus its slack, never an SDC period.
-        derived = outcome.text.split("STA_REPORT:")[0]
-        for line in expected:
-            assert line in derived
-        for marker in absent:
-            assert f"{marker}:" not in derived
-        assert "STA_REPORT:" in outcome.text
+        assert timing.reg2reg_fmax_mhz == reg2reg_fmax
+        assert timing.per_clock["clk"].wns_ns == 2.0
+        assert "--- openroad.log ---" in outcome.run_log
+        for derived in ("STA_REPORT:", "STA_FMAX_MHZ:", "OPENROAD_DESIGN_AREA_UM2:"):
+            assert derived not in outcome.run_log
 
     def test_ignores_stale_standalone_opensta_log(self, tmp_path: Path):
         plan = syn_make.configure_synthesis(_spec(tmp_path), _build_dir(tmp_path))
@@ -538,16 +531,17 @@ class TestBoundaryOutput:
         (plan.build_dir / "sta.log").write_text("STA_WORST_SLACK_NS: 3.000000\n", encoding="utf-8")
         outcome = syn_make.boundary_output(plan, 0, is_stale=_fresh)
         # The retired standalone OpenSTA path is never consulted.
-        assert "STA_WORST_SLACK_NS: 1.000000" in outcome.text
-        assert "STA_WORST_SLACK_NS: 3.000000" not in outcome.text
-        assert "OPENROAD_DESIGN_AREA_UM2: 235.000" in outcome.text
+        assert outcome.results.openroad is not None
+        assert outcome.results.openroad.worst_slack_ns == 1.0
+        assert outcome.results.openroad.area_um2 == 235.0
+        assert "STA_WORST_SLACK_NS: 3.000000" not in outcome.run_log
 
     def test_scan_forces_failure_on_error_despite_exit_0(self, tmp_path: Path):
         plan = syn_make.configure_synthesis(_spec(tmp_path), _build_dir(tmp_path))
         (plan.build_dir / "yosys.log").write_text("ERROR: ABC gave up\n", encoding="utf-8")
         outcome = syn_make.boundary_output(plan, 0, is_stale=_fresh)
         assert outcome.forced_failure is not None
-        assert "despite exit 0" in outcome.text
+        assert "despite exit 0" in outcome.run_log
 
     @pytest.mark.parametrize(
         ("literal", "forced", "fragments"),
@@ -576,7 +570,7 @@ class TestBoundaryOutput:
 
         assert (outcome.forced_failure is not None) is forced
         for fragment in fragments:
-            assert fragment in outcome.text
+            assert fragment in outcome.run_log
 
     def test_provenance_hint_on_failure(self, tmp_path: Path):
         spec = _spec(tmp_path)
@@ -588,8 +582,8 @@ class TestBoundaryOutput:
             "ERROR: syntax error at sv2v_converted.v:2\n", encoding="utf-8"
         )
         outcome = syn_make.boundary_output(plan, 1, is_stale=_fresh)
-        assert "Source provenance" in outcome.text
-        assert str(spec.sources[0]) in outcome.text
+        assert "Source provenance" in outcome.run_log
+        assert str(spec.sources[0]) in outcome.run_log
 
     def test_4996_provenance_names_the_project_path_of_the_declaring_file(self, tmp_path: Path):
         spec = _spec(tmp_path)
@@ -604,8 +598,8 @@ class TestBoundaryOutput:
 
         outcome = syn_make.boundary_output(plan, 1, is_stale=_fresh, project_paths=paths)
 
-        assert "Offending module 'dut' is declared in: rtl/dut.sv" in outcome.text
-        assert str(spec.sources[0]) not in outcome.text
+        assert "Offending module 'dut' is declared in: rtl/dut.sv" in outcome.run_log
+        assert str(spec.sources[0]) not in outcome.run_log
 
 
 #: Fakes of the tools that leave each stage's required outputs.
@@ -992,4 +986,4 @@ def test_yosys_0_70_verilog_error_is_a_design_diagnostic(tmp_path: Path) -> None
     assert outcome.design_diagnostic.endswith(
         "sv2v_converted.v:3: ERROR: syntax error, unexpected TOK_ASSIGN"
     )
-    assert "Offending module 'dut' is declared in:" in outcome.text
+    assert "Offending module 'dut' is declared in:" in outcome.run_log

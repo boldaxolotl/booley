@@ -5,9 +5,9 @@
   mode, the OpenROAD Tcl that loads the Target-owned SDC files directly.
   :func:`stage_commands` names the tool commands (sv2v → Yosys → OpenROAD),
   and the ``missing_stage_*`` checks classify what a stage lacks or left out.
-* **interpret** (:func:`boundary_output`) — reconstructs the report text the
-  stdout-based flow used to produce, from the stage logs / ``stat`` file /
-  timing reports. Every artifact is freshness-gated by the caller
+* **interpret** (:func:`boundary_output`) — parses the ``stat`` file, ABC log,
+  stage logs and timing reports into :class:`StageResults` and assembles the
+  human-readable run log. Every artifact is freshness-gated by the caller
   (``SubprocessResult.dispatched_unix``) so a leftover file from an earlier run
   is never parsed as a fresh result.
 
@@ -20,14 +20,13 @@ This module never spawns a process itself; the Flow runs the stages.
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import re
 import shutil
 import tempfile
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import NamedTuple
@@ -40,6 +39,7 @@ from booley.flows.synth.backends.openroad import reporting as openroad_reporting
 from booley.flows.synth.backends.openroad import sdc_grammar
 from booley.flows.synth.backends.openroad import timing as openroad_timing
 from booley.flows.synth.backends.yosys import core as syn_core
+from booley.flows.synth.backends.yosys import parsing as yosys_parsing
 from booley.flows.synth.mode import SynthMode, runs_openroad
 from booley.flows.synth.timing import StaTimingConfig
 from booley.flows.synth.warnings import SynthDiagnostics, parse_synth_diagnostics
@@ -91,6 +91,19 @@ class SynthPlan:
 
 
 @dataclass(frozen=True)
+class StageResults:
+    """What the fresh stage result files of one run measured."""
+
+    stat: yosys_parsing.StatSummary
+    #: ``$dlatch`` mentions in the Yosys files, the latch count without an inventory.
+    latch_mentions: int
+    #: Slowest liberty-mapped ABC netlist delay.
+    abc_delay_ps: float | None
+    #: None in a mode without OpenROAD, or without a fresh ``openroad.log``.
+    openroad: openroad_reporting.OpenRoadResults | None
+
+
+@dataclass(frozen=True)
 class BoundaryOutcome:
     """Interpretation of a finished boundary run's file artifacts.
 
@@ -99,7 +112,9 @@ class BoundaryOutcome:
     stages themselves exited 0 — the caller downgrades the run to a failure.
     """
 
-    text: str
+    #: Human-readable run log; metrics come from ``results``.
+    run_log: str
+    results: StageResults
     diagnostics: SynthDiagnostics
     forced_failure: str | None = None
     # A fresh final ``stat_<design>.txt`` is the durable proof that the Yosys
@@ -449,7 +464,7 @@ def read_slang_failure(build_dir: Path) -> EdaFailure | None:
 
 
 # ---------------------------------------------------------------------------
-# Interpret half — reconstruct the report text from file artifacts
+# Interpret half — read the stage result files
 # ---------------------------------------------------------------------------
 
 
@@ -488,9 +503,6 @@ def _collect_yosys_sections(
     stat_text = fresh_text(stat_name)
     if stat_text is not None:
         parts.append(f"--- {stat_name} ---\n{stat_text}")
-    abc_marker = _abc_delay_marker(spec.design_name, fresh_text)
-    if abc_marker is not None:
-        parts.append(abc_marker)
     return parts, parameter_failure
 
 
@@ -571,15 +583,41 @@ def _stale_output_failure(
     return None
 
 
+def _stage_results(plan: SynthPlan, fresh_text: Callable[[str], str | None]) -> StageResults:
+    """Parse the fresh stage result files."""
+    design = plan.spec.design_name
+    stat_text = fresh_text(f"stat_{design}.txt")
+    yosys_log = fresh_text("yosys.log")
+    checks = (fresh_text(f"premap_check_{design}.txt"), fresh_text(f"check_{design}.txt"))
+    delay_ps = syn_core.parse_abc_mapped_delay_ps(fresh_text(f"log_abc_{design}.txt") or "")
+    openroad = None
+    openroad_log = fresh_text("openroad.log") if runs_openroad(plan.spec.timing.mode) else None
+    if openroad_log is not None:
+        openroad = openroad_reporting.parse_openroad_results(
+            openroad_log, fresh_text("reports/timing/overall.csv.rpt")
+        )
+    return StageResults(
+        stat=yosys_parsing.parse_stage_stat(stat_text, yosys_log),
+        latch_mentions=sum(
+            len(re.findall(r"\$dlatch", text or "")) for text in (yosys_log, stat_text, *checks)
+        ),
+        abc_delay_ps=None if delay_ps is None else round(delay_ps, 3),
+        openroad=openroad,
+    )
+
+
 def _boundary_sections(
-    plan: SynthPlan, fresh_text: Callable[[str], str | None]
+    plan: SynthPlan,
+    fresh_text: Callable[[str], str | None],
+    openroad: openroad_reporting.OpenRoadResults | None,
 ) -> tuple[list[str], str | None, dict[str, str]]:
-    """Collect authenticated tool artifacts for interpretation."""
+    """Collect the run log sections and the diagnostic sources."""
     spec = plan.spec
     parts, parameter_failure = _collect_yosys_sections(plan, fresh_text)
-    physical = runs_openroad(spec.timing.mode)
-    if physical:
-        parts.extend(_timing_sections(plan, fresh_text))
+    if openroad is not None:
+        parts.append(f"--- openroad.log ---\n{fresh_text('openroad.log')}")
+        if not openroad.timing_reported:
+            parts.append("WARNING: STA completed but no timing path slack was reported")
     diagnostic_sources = _diagnostic_sources(plan, fresh_text)
     premap_check = diagnostic_sources.get("premap_check")
     if premap_check is not None:
@@ -613,7 +651,7 @@ def boundary_output(
     expected_comb_loops: int = 0,
     project_paths: ProjectSourcePaths | None = None,
 ) -> BoundaryOutcome:
-    """Rebuild synthesis output from freshness-gated stage artifacts.
+    """Interpret the freshness-gated stage artifacts of one run.
 
     *stage* is the tool the run last ran or restored. Warning messages and the source-provenance text name each source
     *project_paths* maps by its Project path; the log sections stay as printed.
@@ -621,7 +659,10 @@ def boundary_output(
     spec = plan.spec
     paths = project_paths or ProjectSourcePaths()
     fresh_text = _fresh_text_reader(plan.build_dir, is_stale)
-    parts, parameter_failure, diagnostic_sources = _boundary_sections(plan, fresh_text)
+    results = _stage_results(plan, fresh_text)
+    parts, parameter_failure, diagnostic_sources = _boundary_sections(
+        plan, fresh_text, results.openroad
+    )
     forced_failure, failure_stage = _false_pass_failure(
         plan, fresh_text, returncode, parameter_failure
     )
@@ -637,7 +678,8 @@ def boundary_output(
         stage_marker = stage
 
     return BoundaryOutcome(
-        text="\n".join(p for p in parts if p),
+        run_log="\n".join(p for p in parts if p),
+        results=results,
         diagnostics=parse_synth_diagnostics(
             diagnostic_sources, paths.project_text, expected_comb_loops=expected_comb_loops
         ),
@@ -686,15 +728,6 @@ def _diagnostic_sources(
         if text is not None:
             sources[source] = text
     return sources
-
-
-def _abc_delay_marker(design: str, fresh_text: Callable[[str], str | None]) -> str | None:
-    """Build a marker from the dedicated final liberty-mapped ABC log."""
-    abc_text = fresh_text(f"log_abc_{design}.txt")
-    if abc_text is None:
-        return None
-    delay_ps = syn_core.parse_abc_mapped_delay_ps(abc_text)
-    return f"YOSYS_ABC_LOGIC_DELAY_PS: {delay_ps:.3f}" if delay_ps is not None else None
 
 
 _RTLIL_ZERO_RE = re.compile(r"(?:0|[0-9]+'s?0+)")
@@ -760,27 +793,6 @@ def _recipe_summary(spec: SynthSpec) -> str:
             f"{timing.repair_tns_percent if timing.repair_tns_percent is not None else 'none'}",
         ]
     )
-
-
-def _timing_sections(plan: SynthPlan, fresh_text: Callable[[str], str | None]) -> list[str]:
-    """OpenROAD log sections plus re-derived physical STA markers."""
-    report_dir = plan.build_dir / "reports" / "timing"
-    parts: list[str] = []
-    openroad_text = fresh_text("openroad.log")
-
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        surfaced = False
-        if openroad_text is not None:
-            parts.append(f"--- openroad.log ---\n{openroad_text}")
-            surfaced = openroad_reporting.emit_timing_markers(openroad_text, report_dir)
-            openroad_timing.print_openroad_area_markers(openroad_text)
-        if not surfaced and openroad_text is not None:
-            print("WARNING: STA completed but no timing path slack was reported")
-    derived = buf.getvalue()
-    if derived:
-        parts.append(derived.rstrip("\n"))
-    return parts
 
 
 # ---------------------------------------------------------------------------

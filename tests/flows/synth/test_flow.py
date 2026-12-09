@@ -30,7 +30,7 @@ from booley.flows.base import SubprocessResult
 from booley.flows.edam import try_work_root_lease, work_root_lease
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.synth.backends import pipeline as syn_make
-from booley.flows.synth.backends.yosys.parsing import parse_stat
+from booley.flows.synth.backends.yosys import parsing as yosys_parsing
 from booley.flows.synth.flow import AsicSynthesizeFlow, SynthMetrics, synth_target_report_slug
 from booley.flows.synth.recipe import (
     default_recipe_args,
@@ -402,8 +402,8 @@ class _Configure:
 def _stub_configure_synth():
     """Default the configure half (ADR 0037 §8) to a canned plan.
 
-    The execution-path tests mock the boundary executor and feed it synthetic
-    output; real script rendering would fail on a host without a Liberty file.
+    The execution-path tests mock the boundary executor and write canned stage
+    files; real script rendering would fail on a host without a Liberty file.
     Tests of what the configure half builds swap the real one back in
     (``SynthCli.configure_for_real``).
     """
@@ -423,12 +423,63 @@ def _stub_configure_synth():
 # Commands and invocation (through the Flow's CLI)
 # ===========================================================================
 
-_PASS_OUTPUT = SubprocessResult(
-    returncode=0,
-    stdout="Chip area for top module '\\dut': 6400.0\nNumber of cells: 100\n",
-    stderr="",
-    duration_s=1.0,
-)
+_CLEAN_CHECK = "Found and reported 0 problems.\n"
+_FINAL_LOOP_WARNING = "Warning: found logic loop in module dut:\n    wire \\feedback\n"
+
+
+def _yosys_outputs(stat: str) -> dict[str, str]:
+    """The files a finished Yosys stage leaves: the stat twice, clean checks, the netlists."""
+    return {
+        "stat_dut.txt": stat,
+        "yosys.log": stat,
+        "premap_check_dut.txt": _CLEAN_CHECK,
+        "check_dut.txt": _CLEAN_CHECK,
+        "synth_dut.v": "module dut; endmodule\n",
+        "sv2v_converted.v": "module dut; endmodule\n",
+    }
+
+
+def _stat_files(area: float, cells: int, log: str = "") -> dict[str, str]:
+    """A finished Yosys stage with *area* and *cells*; *log* is appended to ``yosys.log``."""
+    stat = f"Number of cells: {cells}\nChip area for top module dut: {area}\n"
+    mapped = f"Chip area for top module '\\dut': {area}\nNumber of cells: {cells}\n"
+    return {**_yosys_outputs(stat), "yosys.log": mapped + log}
+
+
+def _latch_loop_files(area: float, latches: int) -> dict[str, str]:
+    """A Yosys stage whose log names *latches* latches and whose check found one loop."""
+    stat = f"Chip area for top module dut: {area}\n"
+    mentions = "".join(f"$dlatch cell {index}\n" for index in range(latches))
+    return {
+        **_yosys_outputs(stat),
+        "yosys.log": stat + mentions,
+        "premap_check_dut.txt": _FINAL_LOOP_WARNING + "Found and reported 1 problems.\n",
+    }
+
+
+def _leave(build: Path, files: dict[str, str]) -> None:
+    """Write *files* under *build* as a run in progress would (newer than its dispatch)."""
+    fresh = time.time() + 1
+    for name, text in files.items():
+        path = build / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+        os.utime(path, (fresh, fresh))
+
+
+#: A fake command's result, alone or with the files it leaves in its build dir.
+_Run = SubprocessResult | tuple[SubprocessResult, dict[str, str]]
+
+
+def _split(run: _Run) -> tuple[SubprocessResult, dict[str, str]]:
+    return run if isinstance(run, tuple) else (run, {})
+
+
+def _ok(**process: Any) -> SubprocessResult:
+    return SubprocessResult(returncode=0, stdout="", stderr="", duration_s=1.0, **process)
+
+
+_PASS_OUTPUT: _Run = (_ok(), _stat_files(6400.0, 100))
 _SYNTH_ROOT = ".booley/.runtime/edalize/synth/lite"
 _STAGED_SRC = f"{_SYNTH_ROOT}/syn_demo_0/syn/src/syn_demo_0"
 
@@ -445,7 +496,7 @@ class SynthCli:
     project: Path
     resolution: _Resolution
     configure: _Configure
-    tool_output: SubprocessResult | Callable[[list[str]], SubprocessResult] = dataclasses.field(
+    tool_output: _Run | Callable[[list[str]], _Run] = dataclasses.field(
         default_factory=lambda: _PASS_OUTPUT
     )
     commands: list[list[str]] = dataclasses.field(default_factory=list)
@@ -500,7 +551,9 @@ class SynthCli:
             if cmd[0] == "sv2v" and self.silent_sv2v:
                 result = SubprocessResult(returncode=0)
             else:
-                result = self.tool_output(cmd) if callable(self.tool_output) else self.tool_output
+                run = self.tool_output(cmd) if callable(self.tool_output) else self.tool_output
+                result, files = _split(run)
+                _leave(child.directory, files)
             if result.returncode == 0:
                 self._leave_outputs(cmd[0], child.directory)
             return result
@@ -1187,7 +1240,7 @@ def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
             staged_rtl.write_bytes(b"// CORRUPTED\n")
         return _real_resolve_handle(handle, build_root=build_root, **kwargs)
 
-    def tool_output(_cmd: list[str]) -> SubprocessResult:
+    def tool_output(_cmd: list[str]) -> _Run:
         if getattr(synth_cli.flow, "_execution_role", "candidate") == "candidate":
             executed_rtl.append(staged_rtl.read_bytes())
         return _PASS_OUTPUT
@@ -1227,7 +1280,7 @@ def test_execution_stale_catalog_error_surfaces_as_infra_error(
             )
         return _real_resolve_handle(handle, build_root=build_root, **kwargs)
 
-    def tool_output(_cmd: list[str]) -> SubprocessResult:
+    def tool_output(_cmd: list[str]) -> _Run:
         nonlocal candidate_dispatched
         if getattr(synth_cli.flow, "_execution_role", "candidate") == "candidate":
             candidate_dispatched += 1
@@ -1271,7 +1324,7 @@ def test_sandbox_gives_yosys_a_short_tmpdir_removed_after_the_run(
     synth_cli: SynthCli,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    result: SubprocessResult,
+    result: _Run,
     physical: bool,
 ) -> None:
     """Yosys's ABC hangs under a TMPDIR over 35 characters (#4730): it gets its own."""
@@ -1281,7 +1334,7 @@ def test_sandbox_gives_yosys_a_short_tmpdir_removed_after_the_run(
     monkeypatch.setattr("tempfile.tempdir", str(long_tmp))
     carried: list[tuple[str, Path, bool]] = []
 
-    def record(cmd: list[str]) -> SubprocessResult:
+    def record(cmd: list[str]) -> _Run:
         if "TMPDIR" in synth_cli.child.env:
             directory = Path(synth_cli.child.env["TMPDIR"])
             carried.append((cmd[0], directory, directory.is_dir()))
@@ -1306,7 +1359,7 @@ def test_synth_label_carries_target_source_bytes(synth_cli: SynthCli) -> None:
 
     labels: list[job_resources.ResourceLabel | None] = []
 
-    def record_label(_cmd: list[str]) -> SubprocessResult:
+    def record_label(_cmd: list[str]) -> _Run:
         labels.append(job_resources.current_label())
         return _PASS_OUTPUT
 
@@ -1628,20 +1681,6 @@ def _perclock_marker(name: str, period_ns, wns_ns, whs_ns, same_clock: bool = Tr
 # Yosys stat grammar and tool output (public parser and the Flow's own run)
 # ===========================================================================
 
-_CLEAN_CHECK = "Found and reported 0 problems.\n"
-
-
-def _yosys_outputs(stat: str) -> dict[str, str]:
-    """The files a finished Yosys stage leaves: the stat twice, clean checks, the netlists."""
-    return {
-        "stat_dut.txt": stat,
-        "yosys.log": stat,
-        "premap_check_dut.txt": _CLEAN_CHECK,
-        "check_dut.txt": _CLEAN_CHECK,
-        "synth_dut.v": "module dut; endmodule\n",
-        "sv2v_converted.v": "module dut; endmodule\n",
-    }
-
 
 def _synthesize(
     synth_cli: SynthCli,
@@ -1703,8 +1742,8 @@ def _report_view(outcome: EndpointOutcome, report: dict[str, Any]) -> dict[str, 
     }
 
 
-def _stat_view(text: str) -> dict[str, Any]:
-    stat = parse_stat(text)
+def _stat_view(stat_text: str, log: str | None = None) -> dict[str, Any]:
+    stat = yosys_parsing.parse_stage_stat(stat_text, log)
     return {
         "area": stat.area_um2,
         "cells": stat.cells,
@@ -1770,9 +1809,7 @@ _STAT_STAGE = "Printing statistics.\n"
         pytest.param("", {"area": None, "cells": None, "wires": 0, "processes": 0}, id="empty"),
         # #1078: a complete but malformed token leaves the area unknown.
         pytest.param("Chip area for top module dut: e+-\n", {"area": None}, id="token-e+-"),
-        pytest.param("Number of wires:   450\n", {"wires": 450}, id="wires"),
         pytest.param("no wire info", {"wires": 0}, id="no-wires"),
-        pytest.param("Number of processes:      3\n", {"processes": 3}, id="processes"),
         pytest.param("synthesis completed", {"processes": 0}, id="no-processes"),
         pytest.param(
             "3. Printing statistics.\n=== child ===\n  1 cells\n  1 $_DLATCH_P_\n"
@@ -1816,7 +1853,7 @@ _STAT_STAGE = "Printing statistics.\n"
             "Printing statistics.\n=== top ===\n  2 cells\n  2 child\n"
             "=== child ===\n  1 cells\n  1 2.66 DLH_X1\n"
             "=== design hierarchy ===\n  2 cells\n  2 5.32 DLH_X1\n"
-            "End of script.\n--- openroad.log ---\n  99 2.66 DLL_X1\n",
+            "End of script.\n",
             {"latches": 2},
             id="mapped-latches-count-hierarchy-once-and-ignore-unused-mapping",
         ),
@@ -1834,13 +1871,14 @@ _STAT_STAGE = "Printing statistics.\n"
             id="top-area-survives-module-inventory-selection",
         ),
         pytest.param(
-            "Printing statistics.\n  8 cells\n  8 $_DLATCH_P_\nEnd of script.\n"
-            "--- stat_dut.txt ---\n=== dut ===\n  2 2e1 cells\n  5 - wires\n"
-            "  10 - wire bits\n  99 - public wires\n  99 - memory bits\n"
-            "  2 - processes\n  2 2e1 NAND2\n"
-            "--- openroad.log ---\n  99 $_DLATCH_P_\n",
+            (
+                "=== dut ===\n  2 2e1 cells\n  5 - wires\n"
+                "  10 - wire bits\n  99 - public wires\n  99 - memory bits\n"
+                "  2 - processes\n  2 2e1 NAND2\n",
+                "Printing statistics.\n  8 cells\n  8 $_DLATCH_P_\nEnd of script.\n",
+            ),
             {"cells": 2, "wires": 5, "processes": 2, "latch_types": {}},
-            id="standalone-final-stat-overrides-earlier-stage-and-lookalikes",
+            id="stat-file-overrides-the-earlier-log-stage",
         ),
         pytest.param(
             "Warning: found $dlatch in cell A\n  9 $_DFF_P_\nPrinting statistics.\n=== dut ===\n",
@@ -1869,7 +1907,6 @@ _STAT_STAGE = "Printing statistics.\n"
             (_STAT_STAGE + "        1   $_DLATCH_P_\n")
             + "Executing Verilog backend.\n"
             + (_STAT_STAGE + "        1   $_DLATCH_P_\n")
-            + "--- stat_top.txt ---\n"
             + (_STAT_STAGE + "        1   $_DLATCH_P_\n"),
             {"latches": 1},
             id="repeated-stat-blocks-are-not-summed",
@@ -1910,10 +1947,37 @@ _STAT_STAGE = "Printing statistics.\n"
             id="stat-ran-with-no-latch-row",
         ),
         pytest.param("proc $dlatch here\nanother $dlatch\n", {"latches": None}, id="no-stat"),
+        pytest.param(
+            "Number of cells: 1234\n"
+            "Chip area for module '\\sub_mod': 100.50\n"
+            "Chip area for top module '\\design': 456.78\n",
+            {"area": 456.78},
+            id="top-module-area",
+        ),
+        pytest.param(
+            "Chip area for module '\\a': 100.0\nChip area for module '\\b': 200.0\n",
+            {"area": 200.0},
+            id="fallback-last-match",
+        ),
+        # #1078: a non-finite or partial number is no area; the latest complete
+        # statistics section is the one selected.
+        *(
+            pytest.param(f"Chip area for top module dut: {token}\n", {"area": None}, id=token)
+            for token in ("1.2.3", "1e999", "NaN", "inf", "-")
+        ),
+        pytest.param(
+            "1. Printing statistics.\n=== dut ===\n  Number of cells: 1\n"
+            "  Chip area for top module dut: 1\n"
+            "2. Printing statistics.\n=== dut ===\n  2 - cells\n"
+            "  Chip area for top module dut: 2e1\n"
+            "3. Printing statistics.\n=== dut ===\n",
+            {"area": 20.0},
+            id="latest-complete-section",
+        ),
     ],
 )
-def test_final_stat_inventory(text: str, expected: dict[str, Any]) -> None:
-    view = _stat_view(text)
+def test_final_stat_inventory(text: str | tuple[str, str], expected: dict[str, Any]) -> None:
+    view = _stat_view(text) if isinstance(text, str) else _stat_view(*text)
     assert {key: view[key] for key in expected} == expected
 
 
@@ -1928,15 +1992,20 @@ def test_modern_stat_latch_columns(area: str, cell_first: bool) -> None:
 @pytest.mark.parametrize("cell", ["DLH_X1", "DLL_X1", "custom_latch"])
 @pytest.mark.parametrize("row", ["  {cell} 2", "  2 {cell}", "  2 5.32 {cell}"])
 def test_mapped_latches_use_dfflibmap_types_and_final_inventory(cell: str, row: str) -> None:
-    text = (
+    log = (
         f"    \\{cell} _DLATCH_P_ (.D( D), .G( E), .Q( Q));\n"
         "    \\DFF_X1 _DFF_P_ (.CK( C), .D( D), .Q( Q));\n"
         "Printing statistics.\n=== top ===\n  3 cells\n  3 $_DLATCH_P_\n"
-        "End of script.\n--- stat_top.txt ---\n"
+        "End of script.\n"
+    )
+    stat = (
         "Printing statistics.\n=== top ===\n  4 10.0 cells\n"
         f"{row.format(cell=cell)}\n  1 2.66 $_DLATCH_N_\n  1 4.52 DFF_X1\n"
     )
-    assert parse_stat(text).latch_types == {cell: 2, "$_DLATCH_N_": 1}
+    expected = {cell: 2, "$_DLATCH_N_": 1}
+    assert yosys_parsing.parse_stage_stat(stat, log).latch_types == expected
+    # A stat file without an inventory falls back to the log's last statistics.
+    assert yosys_parsing.parse_stage_stat("no inventory\n", log + stat).latch_types == expected
 
 
 @pytest.mark.parametrize(
@@ -1948,44 +2017,39 @@ def test_reset_and_set_reset_latch_inventory(cell: str, cell_first: bool) -> Non
     assert _stat_view(f"Printing statistics.\n  3 - cells\n  {row}\n")["latches"] == 3
 
 
-_LOGICAL_TIMING = (
+_MAPPED_STAT = (
     "Chip area for top module '\\design_top': 52480.00\n"
     "Number of cells: 12345\n"
     "Number of wires: 42\n"
+)
+_ABC_NETLIST = "ABC: netlist : i/o = 4/2 area =10.0 delay ={delay} lev = 3\n"
+_PLACED_STAT = "Number of cells: 100\nChip area for top module '\\top': 500.0\n"
+_PLACED_AREA = "Design area 640.25 u^2 50% utilization.\nOPENROAD_INSTANCE_COUNT: 112\n"
+_PHYSICAL_TIMING = (
     # period 2.0 ns, wns +0.75 ns -> crit path (2.0-0.75)*1000 = 1250 ps, Fmax 800 MHz.
     "STA_PERCLOCK: name=clk period_ns=2.000000 wns_ns=0.750000 whs_ns=0.100000"
     " setup_same_clock=1\n"
     # A cross-clock worst path has a slack but no critical path or Fmax.
     "STA_PERCLOCK: name=x period_ns=8.000000 wns_ns=1.429488 whs_ns=0.200000"
     " setup_same_clock=0\n"
+    "STA_PERCLOCK: name=slow period_ns=4.000000 wns_ns=NA whs_ns=NA setup_same_clock=1\n"
     "STA_WORST_SLACK_NS: 0.500000\n"
     "STA_WORST_SLACK_NS: -0.200000\n"
     "STA_REG2REG_SLACK_NS: -0.400000\n"
-    "STA_REG2REG_FMAX_MHZ: 476.190\n"
-    "YOSYS_ABC_LOGIC_DELAY_PS: 125.000\n"
-    "YOSYS_ABC_LOGIC_DELAY_PS: 400.000\n"
-    "OPENROAD_DESIGN_AREA_UM2: 640.250\n"
-    "OPENROAD_INSTANCE_COUNT: 112\n"
-)
-_PHYSICAL_TIMING = (
-    "Number of cells: 100\n"
-    "Chip area for top module '\\top': 500.0\n"
-    "Number of wires: 42\n"
-    "YOSYS_ABC_LOGIC_DELAY_PS: 250.000\n"
-    "OPENROAD_DESIGN_AREA_UM2: 640.250\n"
-    "OPENROAD_INSTANCE_COUNT: 112\n"
-    "STA_PERCLOCK: name=clk period_ns=4.000000 wns_ns=2.000000 whs_ns=0.100000"
-    " setup_same_clock=1\n"
-    "STA_PERCLOCK: name=slow period_ns=4.000000 wns_ns=NA whs_ns=NA setup_same_clock=1\n"
+    "STA_REG2REG_CLOCKS: same_clock=1 capture_period_ns=1.700000\n"
 )
 
 
 @pytest.mark.parametrize(
-    ("mode", "stdout", "expected", "clocks"),
+    ("mode", "files", "expected", "clocks"),
     [
         pytest.param(
             "logical",
-            _LOGICAL_TIMING,
+            {
+                **_yosys_outputs(_MAPPED_STAT),
+                "log_abc_dut.txt": _ABC_NETLIST.format(delay="125.00")
+                + _ABC_NETLIST.format(delay="400.00"),
+            },
             {
                 "area_um2": 52480.0,
                 "area_kge": pytest.approx(65.7644),
@@ -1993,28 +2057,23 @@ _PHYSICAL_TIMING = (
                 "cell_count": 12345,
                 "cell_count_source": "yosys_mapped",
                 "wire_count": 42,
-                "wns_ns": -0.2,
-                "reg2reg_slack_ns": -0.4,
-                "reg2reg_fmax_mhz": 476.19,
+                "wns_ns": None,
+                "reg2reg_slack_ns": None,
+                "reg2reg_fmax_mhz": None,
                 "estimated_fmax_mhz": pytest.approx(2500.0),
                 "yosys_complete": True,
                 "structural_checks_complete": True,
                 "passed": True,
             },
-            {
-                "clk": {
-                    "wns_ns": 0.75,
-                    "whs_ns": 0.1,
-                    "critical_path_ps": 1250.0,
-                    "fmax_mhz": 800.0,
-                },
-                "x": {"wns_ns": 1.429488, "whs_ns": 0.2, "critical_path_ps": None},
-            },
+            {},
             id="logical",
         ),
         pytest.param(
             "logical",
-            "Chip area for top module '\\t': 100.0\nYOSYS_ABC_LOGIC_DELAY_PS: 0.000\n",
+            {
+                **_yosys_outputs("Chip area for top module '\\t': 100.0\n"),
+                "log_abc_dut.txt": _ABC_NETLIST.format(delay="0.00"),
+            },
             {
                 "area_um2": 100.0,
                 "wns_ns": None,
@@ -2026,24 +2085,37 @@ _PHYSICAL_TIMING = (
         ),
         pytest.param(
             "physical",
-            _PHYSICAL_TIMING,
+            {
+                **_yosys_outputs(_PLACED_STAT + "Number of wires: 42\n"),
+                "log_abc_dut.txt": _ABC_NETLIST.format(delay="250.00"),
+                "openroad.log": _PLACED_AREA + _PHYSICAL_TIMING,
+            },
             {
                 "area_um2": 640.25,
                 "area_source": "openroad_post_optimization",
                 "cell_count": 112,
                 "cell_count_source": "openroad_post_optimization",
                 "wire_count": 42,
+                "wns_ns": -0.2,
+                "reg2reg_slack_ns": -0.4,
+                "reg2reg_fmax_mhz": 476.19,
                 "estimated_fmax_mhz": None,
             },
             {
-                "clk": {"wns_ns": 2.0, "critical_path_ps": 2000.0},
+                "clk": {
+                    "wns_ns": 0.75,
+                    "whs_ns": 0.1,
+                    "critical_path_ps": 1250.0,
+                    "fmax_mhz": 800.0,
+                },
+                "x": {"wns_ns": 1.429488, "whs_ns": 0.2, "critical_path_ps": None},
                 "slow": {"wns_ns": None, "whs_ns": None, "critical_path_ps": None},
             },
             id="physical",
         ),
         pytest.param(
             "physical",
-            "Number of cells: 100\nChip area for top module '\\top': 500.0\n",
+            {**_yosys_outputs(_PLACED_STAT), "openroad.log": "no placement report\n"},
             {"cell_count": 100, "cell_count_source": "yosys_mapped"},
             {},
             id="physical-no-instance-count",
@@ -2051,9 +2123,13 @@ _PHYSICAL_TIMING = (
     ],
 )
 def test_tool_output_reaches_the_report(
-    synth_cli: SynthCli, mode: str, stdout: str, expected: dict[str, Any], clocks: dict[str, Any]
+    synth_cli: SynthCli,
+    mode: str,
+    files: dict[str, str],
+    expected: dict[str, Any],
+    clocks: dict[str, Any],
 ) -> None:
-    outcome, report = _synthesize(synth_cli, mode=mode, stdout=stdout)
+    outcome, report = _synthesize(synth_cli, files, mode=mode)
     view = _report_view(outcome, report)
     # An absent value is omitted from the report; the table spells it None.
     assert {key: view.get(key) for key in expected} == expected
@@ -2067,7 +2143,7 @@ _INLINE_AREA = "Chip area for module 'dut': 100.0\n"
 
 
 @pytest.mark.parametrize(
-    ("stdout", "expected"),
+    ("log", "expected"),
     [
         pytest.param(
             _INLINE_AREA + "Warning: found $dlatch in cell A\nWarning: found $dlatch in cell B\n",
@@ -2087,11 +2163,6 @@ _INLINE_AREA = "Chip area for module 'dut': 100.0\n"
             "  NAND2_X1                        41\n" + _INLINE_AREA,
             {"latches": 1},
             id="stat-tally",
-        ),
-        pytest.param(
-            _INLINE_AREA + "ERROR: Combinational loop detected\nWarning: multi-driven net \\sig\n",
-            {"comb_loops": 1, "multi_driven": 1, "has_critical": True},
-            id="loop-and-multi-driven",
         ),
         pytest.param(
             "Number of processes: 3\nNumber of cells: 10\n" + _INLINE_AREA,
@@ -2129,10 +2200,11 @@ _INLINE_AREA = "Chip area for module 'dut': 100.0\n"
         ),
     ],
 )
-def test_inline_structural_output_decides_the_verdict(
-    synth_cli: SynthCli, stdout: str, expected: dict[str, Any]
+def test_yosys_stage_files_decide_the_structural_verdict(
+    synth_cli: SynthCli, log: str, expected: dict[str, Any]
 ) -> None:
-    outcome, report = _synthesize(synth_cli, stdout=stdout)
+    files = {**_yosys_outputs(_INLINE_AREA), "yosys.log": log}
+    outcome, report = _synthesize(synth_cli, files)
     view = _report_view(outcome, report)
     assert {key: view[key] for key in expected} == expected
 
@@ -2202,7 +2274,7 @@ _ECHOED_INPUT_ERROR = "    5 | // BOOLEY_INPUT_ERROR: echoed comment\n      | ^\
         pytest.param(
             "logical",
             None,
-            {"stdout": _INLINE_AREA + _ECHOED_INPUT_ERROR},
+            {"files": _yosys_outputs(_INLINE_AREA), "stdout": _ECHOED_INPUT_ERROR},
             {"returncode": 0, "passed": True},
             [],
             [],
@@ -2284,52 +2356,38 @@ def _sta(
     worst: float,
     *clocks: tuple[str, float, float | None, float | None],
     reg2reg_slack: float | None = None,
-    reg2reg_fmax: float | None = None,
+    reg2reg_period: float | None = None,
 ) -> str:
     """An OpenROAD log with the area, the worst slack, per-clock markers and reg2reg results."""
     text = f"{_OPENROAD_AREA}STA_WORST_SLACK_NS: {worst:.6f}\n"
     if reg2reg_slack is not None:
         text += f"STA_REG2REG_SLACK_NS: {reg2reg_slack:.6f}\n"
-    if reg2reg_fmax is not None:
-        text += f"STA_REG2REG_FMAX_MHZ: {reg2reg_fmax:.3f}\n"
+    if reg2reg_period is not None:
+        text += f"STA_REG2REG_CLOCKS: same_clock=1 capture_period_ns={reg2reg_period:.6f}\n"
     return text + "".join(_perclock_marker(*clock) for clock in clocks)
 
 
-def _stat_files(area: float, cells: int, log: str = "") -> dict[str, str]:
-    """A finished Yosys stage with *area* and *cells*; *log* is appended to ``yosys.log``."""
-    stat = f"Number of cells: {cells}\nChip area for top module dut: {area}\n"
-    mapped = f"Chip area for top module '\\dut': {area}\nNumber of cells: {cells}\n"
-    return {**_yosys_outputs(stat), "yosys.log": mapped + log}
-
-
-def _leave(build: Path, files: dict[str, str]) -> None:
-    """Write *files* under *build* as a run in progress would (newer than its dispatch)."""
-    fresh = time.time() + 1
-    for name, text in files.items():
-        path = build / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(text.encode("utf-8"))
-        os.utime(path, (fresh, fresh))
-
-
-_Run = SubprocessResult | tuple[SubprocessResult, dict[str, str]]
-
-
-def _split(run: _Run) -> tuple[SubprocessResult, dict[str, str]]:
-    return run if isinstance(run, tuple) else (run, {})
+def _violated(slack: float = -0.1, *clocks: tuple[str, float, float, None]) -> _Run:
+    """A finished physical run whose worst setup slack is *slack*."""
+    return _ok(), _physical_files(_sta(slack, *clocks))
 
 
 def _by_target(synth_cli: SynthCli, outputs: dict[str, _Run]) -> None:
-    """Answer each Target's tools from *outputs*; its build dir gets the files."""
+    """Answer each Target's tools from *outputs*; an OpenROAD log makes it physical."""
     synth_cli.silent_sv2v = False
+    physical = {name for name, run in outputs.items() if "openroad.log" in _split(run)[1]}
+    resolve = synth_cli.resolution.resolve
 
-    def run(_argv: list[str]) -> SubprocessResult:
-        build_dir = synth_cli.child.directory
-        result, files = _split(outputs[build_dir.parent.name])
-        _leave(build_dir, files)
-        return result
+    def resolve_mode(handle, **kwargs):
+        resolved = resolve(handle, **kwargs)
+        # The fake stages its SDC under the Project, so a baseline export stays logical.
+        in_project = Path(handle.project_root).resolve() == synth_cli.project.resolve()
+        if in_project and handle.selector in physical:
+            return _with_synth_mode(resolved, "physical")
+        return resolved
 
-    synth_cli.tool_output = run
+    synth_cli.resolution.resolve = resolve_mode
+    synth_cli.tool_output = lambda _argv: outputs[synth_cli.child.directory.parent.name]
 
 
 def _git_project(project: Path) -> str:
@@ -2377,13 +2435,9 @@ def _baseline_then_candidate(
     return roles
 
 
-def _ok(stdout: str, **process: Any) -> SubprocessResult:
-    return SubprocessResult(returncode=0, stdout=stdout, stderr="", duration_s=1.0, **process)
-
-
 _SUMMARY_CASES: dict[str, dict[str, Any]] = {
     "pass": {
-        "openroad": _sta(0.12, ("clk", 2.5, 0.12, 0.1), reg2reg_fmax=263.435),
+        "openroad": _sta(0.12, ("clk", 2.5, 0.12, 0.1), reg2reg_slack=0.12, reg2reg_period=3.916),
         "has": [
             "RESULT: PASS",
             "65.8 kGE (52,480 µm²)",
@@ -2413,7 +2467,10 @@ _SUMMARY_CASES: dict[str, dict[str, Any]] = {
         "has": ["reg2reg slack -0.500 ns"],
     },
     "logical-estimate": {
-        "stdout": "Chip area for top module '\\t': 6400.25\nYOSYS_ABC_LOGIC_DELAY_PS: 3796.000\n",
+        "files": {
+            **_yosys_outputs("Chip area for top module '\\t': 6400.25\n"),
+            "log_abc_dut.txt": "ABC: netlist : area =10.0 delay =3796.00 lev = 3\n",
+        },
         "has": [
             "8.0 kGE (6,400.25 µm²)",
             "logical estimate",
@@ -2444,15 +2501,18 @@ _SUMMARY_CASES: dict[str, dict[str, Any]] = {
         "fields": {"io_bound_critical": False},
     },
     "latches-and-loop": {
-        "stdout": (
-            "Chip area for top module '\\t': 52480.0\n"
-            "$dlatch cell A\n$dlatch cell B\nCombinational loop detected\n"
-        ),
+        "files": _latch_loop_files(52480.0, 2),
         "exit_code": EXIT_FAILURE,
         "has": ["FAIL", "CRITICAL", "2 latches", "1 comb loop"],
     },
     "physical-without-timing": {
-        "stdout": "Chip area for top module '\\t': 6400.0\nNumber of cells: 100\n",
+        "files": {
+            **_stat_files(6400.0, 100),
+            "openroad.log": "no timing\n",
+            "openroad_dut.v": "module dut; endmodule\n",
+            "reports/timing/overall.rpt": "timing report\n",
+            "reports/timing/overall.csv.rpt": "",
+        },
         "mode": "physical",
         "exit_code": EXIT_FAILURE,
         "has": ["RESULT: FAIL", "PARTIAL"],
@@ -2477,8 +2537,9 @@ def test_run_result_reaches_the_summary(synth_cli: SynthCli, name: str) -> None:
     else:
         outcome, report = _synthesize(
             synth_cli,
+            case.get("files"),
             mode=case.get("mode", "logical"),
-            stdout=case["stdout"],
+            stdout=case.get("stdout", ""),
             stderr=case.get("stderr", ""),
             returncode=case.get("returncode", 0),
         )
@@ -2505,9 +2566,9 @@ def test_run_publishes_report_log_and_build_dir(synth_cli: SynthCli, case: str) 
     else:
         outcome, report = _synthesize(
             synth_cli,
-            files,
+            files if failed else {**files, **_stat_files(6400.0, 100)},
             returncode=1 if failed else 0,
-            stdout="Yosys died before stat output\n" if failed else _YOSYS_AREA,
+            stdout="Yosys died before stat output\n" if failed else "",
             stderr=_CORRUPT_RC if failed else "",
         )
     published = report["artifacts"]
@@ -2663,18 +2724,8 @@ class TestSingleConfigRun:
         assert "unlock failed" in outcome.detail["lite"]["infra_error"]
 
 
-_RUN_PASS = SubprocessResult(
-    returncode=0,
-    stdout="Chip area for top module '\\t': 52480.0\nNumber of cells: 100\n",
-    stderr="",
-    duration_s=1.0,
-)
-_RUN_LATCH = SubprocessResult(
-    returncode=0,
-    stdout="Chip area for top module '\\t': 52480.0\n$dlatch cell A\nCombinational loop detected\n",
-    stderr="",
-    duration_s=1.0,
-)
+_RUN_PASS: _Run = (_ok(), _stat_files(52480.0, 100))
+_RUN_LATCH: _Run = (_ok(), _latch_loop_files(52480.0, 1))
 _RUN_CRASH = SubprocessResult(returncode=1, stdout="", stderr="yosys crashed", duration_s=1.0)
 
 
@@ -2688,7 +2739,7 @@ def test_synthesis_run_records_no_criterion(
     synth_cli: SynthCli,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    process: SubprocessResult,
+    process: _Run,
     exit_code: int,
     verdict: int,
     named_state: bool,
@@ -2752,7 +2803,7 @@ def test_timed_out_synthesis_returns_no_values_and_names_the_timeout_on_every_ro
     flow.begin_invocation()
     flow.args.report_dir = outer / "flow-reports"
     timed_out = SubprocessResult(
-        returncode=-9, timed_out=True, stdout="Number of cells: 11954\n", duration_s=1.0
+        returncode=-9, timed_out=True, stdout="Yosys running\n", duration_s=1.0
     )
     with patch.object(flow, "_execute", return_value=timed_out):
         outcome = flow._run()
@@ -2782,7 +2833,6 @@ def test_timed_out_synthesis_returns_no_values_and_names_the_timeout_on_every_ro
 # Stage files (results come from files under the build dir, stale-gated by dispatch time)
 # ===========================================================================
 
-_FINAL_LOOP_WARNING = "Warning: found logic loop in module dut:\n    wire \\feedback\n"
 _UNKNOWN_AREA_STAT = (
     "13. Printing statistics.\n"
     "\n=== dut ===\n"
@@ -2925,6 +2975,15 @@ def test_stage_files_decide_the_verdict(
     assert all(text in run_log for text in log_has)
 
 
+def test_inline_tool_output_cannot_stand_in_for_stale_stage_files(synth_cli: SynthCli) -> None:
+    outcome, report = _synthesize(
+        synth_cli, _stat_files(6400.0, 100), stale=("stat_dut.txt",), stdout=_YOSYS_AREA
+    )
+    assert outcome.exit_code == EXIT_ERROR
+    assert "yosys did not produce required output: stat_dut.txt" in outcome.report_text
+    assert _report_view(outcome, report)["yosys_complete"] is False
+
+
 @pytest.mark.parametrize("returncode", [0, 2])
 def test_final_check_structural_findings_fail_and_reach_every_report_surface(
     synth_cli: SynthCli, returncode: int
@@ -3005,10 +3064,11 @@ def _assert_constraint_outcome(
 
 
 @pytest.mark.parametrize("scenario", ["clock_only", "constrained", "unchecked"])
-def test_timing_markers_rederived_from_openroad_log(synth_cli: SynthCli, scenario: str) -> None:
-    """The Python-derived Fmax/critical-path markers (legacy in-process
-    prints) are reconstructed from the STA log file at interpret time, and
-    the constraint check block becomes a NOTE that never moves the verdict."""
+def test_openroad_log_decides_timing_and_constraint_note(
+    synth_cli: SynthCli, scenario: str
+) -> None:
+    """Timing is read from the STA log file, and the constraint check block
+    becomes a NOTE that never moves the verdict."""
     files = {
         **_yosys_outputs(_STAT_AREA),
         "yosys.log": _YOSYS_AREA,
@@ -3022,7 +3082,7 @@ def test_timing_markers_rederived_from_openroad_log(synth_cli: SynthCli, scenari
 
     assert outcome.exit_code == EXIT_SUCCESS
     # period 4 ns, wns 2 ns -> crit path 2000 ps -> Fmax 500 MHz, derived
-    # at interpret time from the log file (not from process stdout).
+    # from the log file (not from process stdout).
     assert "8.8 kGE (7,000 µm²)" in outcome.report_text
     assert "2,000 ps" in outcome.report_text
     assert "500.000 MHz" in outcome.report_text
@@ -3074,12 +3134,12 @@ class TestBaselineFlow:
         roles = _baseline_then_candidate(
             synth_cli,
             baseline={
-                "lite": (_ok(""), {**_stat_files(51200.0, 100, advisory), **sta(2.0, 7000.0)}),
-                "full": (_ok(""), {**_stat_files(6400.0, 100), **sta(2.0, 7000.0)}),
+                "lite": (_ok(), {**_stat_files(51200.0, 100, advisory), **sta(2.0, 7000.0)}),
+                "full": (_ok(), {**_stat_files(6400.0, 100), **sta(2.0, 7000.0)}),
             },
             candidate={
-                "lite": (_ok(""), {**_stat_files(52480.0, 110), **sta(1.5, 7175.0)}),
-                "full": (_ok(""), {**_stat_files(6300.0, 100), **sta(2.0, 6890.0)}),
+                "lite": (_ok(), {**_stat_files(52480.0, 110), **sta(1.5, 7175.0)}),
+                "full": (_ok(), {**_stat_files(6300.0, 100), **sta(2.0, 6890.0)}),
             },
         )
 
@@ -3163,9 +3223,9 @@ class TestBaselineFlow:
         _by_target(
             synth_cli,
             {
-                "broken": _ok(_YOSYS_AREA + "$dlatch cell A\nCombinational loop detected\n"),
+                "broken": (_ok(), _latch_loop_files(6400.0, 1)),
                 "ok": _PASS_OUTPUT,
-                "slow": _ok(_YOSYS_AREA + "STA_WORST_SLACK_NS: -0.100000\n"),
+                "slow": _violated(),
             },
         )
 
@@ -3304,7 +3364,7 @@ def test_baseline_timing_reports_are_published_beside_candidate(
     if case == "absent":
         baseline = {k: v for k, v in baseline.items() if not k.startswith("reports/")}
     candidate = {**_physical_files(timing), "reports/timing/overall.rpt": "candidate timing"}
-    _baseline_then_candidate(synth_cli, (_ok(""), baseline), (_ok(""), candidate))
+    _baseline_then_candidate(synth_cli, (_ok(), baseline), (_ok(), candidate))
     real_publish = artifacts.publish_file
 
     def failing_publish(invocation_dir, components, source, **kwargs):
@@ -3383,10 +3443,8 @@ def test_fail_on_timing_violation_policy(synth_cli: SynthCli, case: str) -> None
         return
     toml, slack, exit_code, grade, statuses = _TIMING_POLICY_CASES[case]
     synth_cli.config(toml)
-    lite = f"{_YOSYS_AREA}STA_WORST_SLACK_NS: {slack:.6f}\n" + _perclock_marker(
-        "clk", 4.0, slack, None
-    )
-    _by_target(synth_cli, {"lite": _ok(lite), "ok": _PASS_OUTPUT})
+    lite = _violated(slack, ("clk", 4.0, slack, None))
+    _by_target(synth_cli, {"lite": lite, "ok": _PASS_OUTPUT})
 
     outcome = synth_cli.run(target="lite,ok")
 
@@ -3572,7 +3630,7 @@ _OOM_KILL = SubprocessResult(returncode=2, oom_kill_delta=1, oom_killed=True)
         # The container's OOM counter moved, but this command's own process was not killed.
         pytest.param(
             "logical",
-            [SubprocessResult(returncode=1, stdout=_YOSYS_AREA, oom_kill_delta=1)],
+            [SubprocessResult(returncode=1, stdout="Yosys exited\n", oom_kill_delta=1)],
             "infrastructure_error",
             id="other-jobs-oom",
         ),
@@ -4425,7 +4483,7 @@ class _TtyOut(io.StringIO):
 
 
 _LONG_NAME = "a_very_long_target_name_" * 3
-_VIOLATED = _ok(_YOSYS_AREA + "STA_WORST_SLACK_NS: -0.100000\n")
+_VIOLATED = _violated()
 _ADVISORY_FILES = _stat_files(6400.0, 100, "ABC: Warning: The network has multiple outputs.\n")
 _PARSE_ERROR = "dut.sv:2:3: Parse error: unexpected token 'killed'"
 _DESIGN_FAILURE = (SubprocessResult(returncode=2), {"sv2v.log": f"{_PARSE_ERROR}\n"})
@@ -4480,7 +4538,7 @@ class TestSummaryTable:
         self, synth_cli: SynthCli, targets: tuple[str, ...]
     ) -> None:
         runs: dict[str, _Run] = {"lite": _PASS_OUTPUT}
-        runs[_LONG_NAME] = _ok(_YOSYS_AREA.replace("6400.0", "1200.0"))
+        runs[_LONG_NAME] = (_ok(), _stat_files(1200.0, 100))
         _by_target(synth_cli, runs)
 
         outcome = synth_cli.run(target=",".join(targets))
@@ -4521,9 +4579,7 @@ class TestSummaryTable:
             {
                 "lite": _PASS_OUTPUT,
                 "slow": _VIOLATED,
-                "latched": _ok(
-                    _YOSYS_AREA + "$dlatch cell A\n$dlatch cell B\nCombinational loop detected\n"
-                ),
+                "latched": (_ok(), _latch_loop_files(6400.0, 2)),
                 "dead": SubprocessResult(returncode=2, stdout="", stderr="boom"),
             },
         )
@@ -4567,11 +4623,7 @@ class TestSummaryTable:
                 id="pass",
             ),
             pytest.param(
-                {
-                    "core": _PASS_OUTPUT,
-                    "slow": _VIOLATED,
-                    "noisy": (_PASS_OUTPUT, _ADVISORY_FILES),
-                },
+                {"core": _PASS_OUTPUT, "slow": _VIOLATED, "noisy": (_ok(), _ADVISORY_FILES)},
                 {"core": "PASS", "slow": "WARN (timing)", "noisy": "WARN (EDA warnings)"},
                 "WARN",
                 id="warn",
@@ -4748,14 +4800,14 @@ def test_synth_baseline_commit_export_topologies_and_delta(
     monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
     seen: list[tuple[Path, bool, int]] = []
 
-    def run(_argv: list[str]) -> SubprocessResult:
+    def run(_argv: list[str]) -> _Run:
         assert synth_cli.flow is not None
         active = Path(synth_cli.flow.args.work_dir)
         seen.append((active, (active / ".git").exists(), _worktree_count(project)))
         rtl = (active / rtl_rel).read_text(encoding="utf-8")
         area = 6400.0 if "historical" in rtl else 8000.0
         cells = 100 if "historical" in rtl else 125
-        return _ok(f"Chip area for top module '\\dut': {area}\nNumber of cells: {cells}\n")
+        return _ok(), _stat_files(area, cells)
 
     synth_cli.tool_output = run
     outcome = synth_cli.run("--baseline", revision, "--report-dir", str(project / "reports"))
@@ -4823,14 +4875,14 @@ def _setup_synth_reuse_project(
     monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
     runs: list[Path] = []
 
-    def run(_argv: list[str]) -> SubprocessResult:
+    def run(_argv: list[str]) -> _Run:
         assert synth_cli.flow is not None
         active = Path(synth_cli.flow.args.work_dir)
         runs.append(active)
         rtl = (active / rtl_rel).read_text(encoding="utf-8")
         area = 6400.0 if "historical" in rtl else 8000.0
         cells = 100 if "historical" in rtl else 125
-        return _ok(f"Chip area for top module '\\dut': {area}\nNumber of cells: {cells}\n")
+        return _ok(), _stat_files(area, cells)
 
     synth_cli.tool_output = run
     return temp_root, project, revision, runs

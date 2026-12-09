@@ -1,16 +1,15 @@
 """Result parsing for the Yosys synthesis flow.
 
 Pure text/number extraction: chip area from Yosys
-``stat`` output, and area-to-gate-equivalent conversion.  No subprocess or
-external-EDA-tool side effects beyond reading the stat file.  A leaf module — it
-does not import from ``syn_core``.
+``stat`` output, and area-to-gate-equivalent conversion.  No subprocess, file
+or external-EDA-tool side effects.  A leaf module — it does not import from
+``syn_core``.
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from booley.core.boundary import as_float
 
@@ -24,7 +23,6 @@ _NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 _AREA_COLUMN = rf"(?:-|{_NUMBER})"
 _STAT_BOUNDARY_RE = re.compile(
     r"^(?:(?P<stat>(?:\d+(?:\.\d+)*\.\s+)?Printing statistics\.)|"
-    r"(?P<artifact>--- .+ ---)|"
     r"(?P<end>(?:\d+(?:\.\d+)*\.\s+Executing\b|Warnings:|End of script\.|ERROR:)[^\n]*))[^\n]*$",
     re.MULTILINE | re.IGNORECASE,
 )
@@ -118,13 +116,7 @@ def authoritative_stat_section(output: str) -> str | None:
     for boundary in boundaries:
         if active:
             candidates.append(output[start : boundary.start()])
-        active = bool(boundary["stat"]) or bool(
-            boundary["artifact"]
-            and (
-                re.fullmatch(r"--- stat_[^/]+\.txt ---", boundary["artifact"])
-                or (boundary["artifact"] == "--- yosys.log ---" and not has_stat_header)
-            )
-        )
+        active = bool(boundary["stat"])
         start = boundary.end()
     if active:
         candidates.append(output[start:])
@@ -145,17 +137,23 @@ def _chip_area(section: str) -> float | None:
     return _finite_number(preferred[-1]["value"])
 
 
-def parse_stat(output: str) -> StatSummary:
-    """Parse old/logical/liberty stat grammars through one selection policy."""
-    section = authoritative_stat_section(output)
+def parse_stage_stat(stat: str | None, log: str | None) -> StatSummary:
+    """Parse the ``stat`` file, falling back to the Yosys log's last inventory.
+
+    Old, logical and Liberty stat grammars share one selection policy. Without a
+    usable inventory only the chip area is known.
+    """
+    evidence = "\n".join(text for text in (log, stat) if text)
+    section = next(
+        (
+            selected
+            for text in (stat, log)
+            if text and (selected := authoritative_stat_section(text)) is not None
+        ),
+        None,
+    )
     if section is None:
-        # Private Flow helpers also accept isolated legacy summary snippets.
-        counts = _summary_counts(output) if not _STAT_BOUNDARY_RE.search(output) else {}
-        return StatSummary(
-            area_um2=_chip_area(output),
-            wires=counts.get("wires", 0),
-            processes=counts.get("processes", 0),
-        )
+        return StatSummary(area_um2=_chip_area(evidence))
     module = _selected_module(section)
     assert module is not None
     counts = _summary_counts(module)
@@ -164,7 +162,7 @@ def parse_stat(output: str) -> StatSummary:
     # mapping messages or pre-mapping inventories repeated in yosys.log.
     mapped_latches = frozenset(
         match["cell"]
-        for match in _LATCH_MAPPING_RE.finditer(output)
+        for match in _LATCH_MAPPING_RE.finditer(evidence)
         if _LATCH_RE.fullmatch("$" + match["internal"])
     )
     inventory = _cell_inventory(module, mapped_latches)
@@ -181,15 +179,6 @@ def parse_stat(output: str) -> StatSummary:
         processes=counts.get("processes", 0),
         latch_types=latches,
     )
-
-
-def parse_area_from_stat(stat_file: Path) -> float | None:
-    """Extract finite area from the authoritative final stat, or None."""
-    try:
-        text = stat_file.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        return None
-    return parse_stat(text).area_um2
 
 
 def area_to_kge(area_um2: float | None) -> float | None:
