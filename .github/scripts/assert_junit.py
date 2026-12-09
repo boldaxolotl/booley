@@ -58,28 +58,44 @@ def validate(counts: Counts, *, min_tests: int, max_skips: int | None) -> None:
         raise ValueError(f"expected at most {max_skips} skips, observed {counts.skipped}")
 
 
+def _read_reports(paths: list[Path]) -> Counts:
+    """Sum the counts of every report; a sharded suite is one leg across several files."""
+    total = Counts(tests=0, failures=0, errors=0, skipped=0)
+    for path in paths:
+        try:
+            counts = read_counts(path)
+        except FileNotFoundError:
+            raise SystemExit(
+                f"no JUnit file at {path}: pytest didn't run or didn't finish; "
+                "see the earlier failed step"
+            ) from None
+        except ElementTree.ParseError as exc:
+            raise SystemExit(f"malformed JUnit file at {path}: {exc}") from None
+        total = Counts(
+            tests=total.tests + counts.tests,
+            failures=total.failures + counts.failures,
+            errors=total.errors + counts.errors,
+            skipped=total.skipped + counts.skipped,
+        )
+    return total
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("junit", type=Path)
+    parser.add_argument("junit", type=Path, nargs="+")
     parser.add_argument("--label", default="pytest")
     parser.add_argument("--min-tests", type=int, default=1)
     parser.add_argument("--max-skips", type=int)
     parser.add_argument("--summary", type=Path)
     parser.add_argument("--flaky-copy", type=Path, metavar="DIR")
     args = parser.parse_args()
+    if args.flaky_copy is not None and len(args.junit) != 1:
+        parser.error("--flaky-copy takes exactly one JUnit file")
 
-    try:
-        counts = read_counts(args.junit)
-    except FileNotFoundError:
-        raise SystemExit(
-            f"no JUnit file at {args.junit}: pytest didn't run or didn't finish; "
-            "see the earlier failed step"
-        ) from None
-    except ElementTree.ParseError as exc:
-        raise SystemExit(f"malformed JUnit file at {args.junit}: {exc}") from None
+    counts = _read_reports(args.junit)
     # Before validate, so a report that fails a floor still publishes its marker.
     if args.flaky_copy is not None:
-        copy_if_flaky(args.junit, args.flaky_copy)
+        copy_if_flaky(args.junit[0], args.flaky_copy)
     line = summary_line(args.label, counts)
     print(line, end="")
     if args.summary is not None:

@@ -38,7 +38,10 @@ is.
 The weekly `full-python-matrix.yml` runs the complete suite on Ubuntu and
 Windows for Python 3.11, 3.13, and 3.14, so a Windows failure in an
 unregistered module still shows within a week. It is the only complete-suite run
-on Windows and on Python 3.13.
+on Windows and on Python 3.13. Each leg runs as four duration-balanced shards,
+because one job per leg outgrew the 30-minute job limit; a `verify` job per leg
+proves the shards together selected every collected test once and reported at
+least 10,000.
 
 Every Linux and weekly complete-suite run uses `-m "not native_bwave"`; the
 `bwave-integration` job runs the `native_bwave` tests, which need the compiled
