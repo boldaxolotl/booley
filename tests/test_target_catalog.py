@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.flows.baseline_worktree import baseline_worktree
 from booley.fusesoc import fusesoc_registry, selftest_overlay, target_inspection
 from booley.harness import doctor
@@ -432,7 +432,7 @@ def test_external_booley_directory_does_not_retarget_catalog_root(
     catalog = TargetCatalog.build(checkout)
     handle = catalog.select("lint", for_flow="lint")
 
-    assert resolve_checkout_booley_dir(checkout) == external.resolve()
+    assert BooleyPaths.for_checkout(checkout).checkout_dir == external.resolve()
     assert handle.project_root == checkout.resolve()
     assert handle.core_file == (checkout / "external.core").resolve()
 

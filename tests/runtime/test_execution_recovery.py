@@ -23,7 +23,6 @@ from tests.execution_test_support import (
 from tests.time_budget import hang_guard_s
 
 from booley.core.atomic_files import atomic_write_json
-from booley.core.booley_dir import reset_cache
 from booley.runtime import execution_recovery
 from booley.runtime.execution_records import (
     RUNTIME_EXECUTION_ENV,
@@ -135,14 +134,10 @@ def _cleanup_identities(
 def _cleanup_execution(
     execution_id: ExecutionId, paths: ExecutionPaths, known_identities: tuple[ProcessIdentity, ...]
 ) -> None:
-    reset_cache()
     try:
         recover_execution(execution_id)
     finally:
-        try:
-            _cleanup_identities(execution_id, paths, known_identities)
-        finally:
-            reset_cache()
+        _cleanup_identities(execution_id, paths, known_identities)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="execution recovery scans Linux /proc")
@@ -156,7 +151,6 @@ def test_recovers_execution_after_supervisor_is_killed(
     descendant_pid_file = tmp_path / "descendant.pid"
     monkeypatch.delenv(RUNTIME_EXECUTION_ENV, raising=False)
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
-    reset_cache()
     write_attachment_heartbeat(paths, generation=1)
     # Kept on Popen: the test kills the supervisor and waits on it itself.
     supervisor = start_supervisor_with_detached_descendant(
@@ -173,7 +167,6 @@ def test_recovers_execution_after_supervisor_is_killed(
         supervisor.kill()
         assert supervisor.wait(timeout=_PROCESS_TIMEOUT_SECONDS) == -signal.SIGKILL
 
-        reset_cache()
         recovered, terminal_while_running = _recover_while_observing_terminal_order(
             execution_id, paths, descendant
         )

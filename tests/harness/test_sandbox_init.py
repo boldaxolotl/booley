@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import argparse
 import sys
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from booley.core import sandbox_detection
-from booley.core.booley_dir import init_booley_dir_scope, reset_cache
+from booley.core.booley_dir import init_booley_dir_scope
 from booley.harness import booley as cli
 from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
@@ -26,7 +25,7 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="a Sandbox is al
 
 CORE_TEXT = "CAPI=2:\nname: example:lib:cpu:1.0\n"
 GIT_IDENTITY = ("-c", "user.name=Publisher", "-c", "user.email=publisher@example.invalid")
-ISSUED_MOUNTINFO = "1 0 0:1 / /work/.devcontainer ro - ext4 /dev/x ro\n"
+ISSUED_MOUNTINFO = "1 0 0:1 / /booley ro - ext4 /dev/x ro\n"
 PLAIN_MOUNTINFO = "1 0 0:1 / / rw - overlay overlay rw\n2 1 0:2 / /work rw - ext4 /dev/x rw\n"
 
 
@@ -50,12 +49,12 @@ def _publish(publisher: Path) -> None:
     booley_dir = publisher / ".booley"
     (booley_dir / "cores").mkdir(parents=True)
     (booley_dir / "AGENTS.md").write_text("# Project guide\n", encoding="utf-8", newline="\n")
-    # Stealth Mode is opt-in: a published demo records it on so the Booley Directory is its own repository.
-    (booley_dir / "booley.toml").write_bytes(
-        b'[agent]\nprovider = "claude"\n\n[stealth]\nenabled = true\n'
-    )
+    # A published demo ships its Booley Directory as its own repository.
+    _git(booley_dir, "init", "-b", "main")
+    (booley_dir / "booley.toml").write_bytes(b'[agent]\nprovider = "claude"\n')
     (booley_dir / "cores" / "cpu.core").write_text(CORE_TEXT, encoding="utf-8", newline="\n")
     (publisher / "README.md").write_bytes(b"# Demo\n")
+    (publisher / ".gitignore").write_bytes(b"/.booley\n")
     ctx = InitContext(project_root=publisher, interactive=False, show_step_banners=False)
     config_path = booley_dir / "booley.toml"
     selection = init_cmd.AgentSelection("claude", "subscription", auth_record="subscription")
@@ -68,11 +67,11 @@ def _publish(publisher: Path) -> None:
     with init_booley_dir_scope(publisher):
         assert init_cmd.initialize_project(ctx, request)
     _commit_all(booley_dir)
-    _commit_all(publisher, "README.md")
+    _commit_all(publisher, "README.md", ".gitignore")
 
 
 @pytest.fixture(autouse=True)
-def sandbox_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def sandbox_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A container without issued mounts, no Docker and no host-private state."""
     mountinfo = tmp_path / "mountinfo"
     mountinfo.write_text(PLAIN_MOUNTINFO, encoding="utf-8", newline="\n")
@@ -92,8 +91,6 @@ def sandbox_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.delenv(variable, raising=False)
     for name in HOST_PRIVATE_ENVIRONMENT:
         monkeypatch.setenv(name, str(tmp_path / "absent" / name))
-    reset_cache()
-    yield
 
 
 @pytest.fixture
@@ -104,14 +101,12 @@ def project(tmp_path: Path, sandbox_environment: None) -> Path:
     root = tmp_path / "codespace"
     _git(tmp_path, "clone", str(publisher), str(root))
     _git(tmp_path, "clone", str(publisher / ".booley"), str(root / ".booley"))
-    reset_cache()
     return root
 
 
 def _booley_init(root: Path, monkeypatch: pytest.MonkeyPatch, *options: str) -> int:
     """Run the real CLI as `booley init` with the Project Root as the working directory."""
     monkeypatch.chdir(root)
-    reset_cache()
     monkeypatch.setattr(sys, "argv", ["booley", "init", *options])
     try:
         return cli.main()
@@ -132,7 +127,10 @@ def _local_config(root: Path, key: str) -> str:
 
 
 def test_sandbox_init_sets_up_a_fresh_project(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     assert not (project / "AGENTS.md").exists()
     assert not (project / ".vscode").exists()
@@ -148,6 +146,8 @@ def test_sandbox_init_sets_up_a_fresh_project(
     assert _local_config(project, "worktree.useRelativePaths") in {"true", "false"}
     assert _git(project, "status", "--porcelain") == ""
     assert _git(booley_dir, "status", "--porcelain") == ""
+    for name in HOST_PRIVATE_ENVIRONMENT:
+        assert not (tmp_path / "absent" / name).exists()
 
 
 def test_second_sandbox_init_changes_nothing(

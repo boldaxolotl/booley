@@ -74,10 +74,11 @@ run, so you can watch a run or see where an interrupted one stopped. `lint` and
 ## Dry-run plan
 
 `--dry-run` prints a JSON `FlowPlan` and writes it to
-`<report-root>/<flow>/flow_plan.json`, without a numbered directory, and runs no EDA tool. The plan's commands are templates (`template: true`): paths are relative to
-`work_dir` and the environment is left out. For `sim`, only the Elaboration
-Check prints this plan; an ordinary or coverage dry run prints its Record
-preview instead.
+`<report-root>/<flow>/flow_plan.json`, without a numbered directory, and runs no
+EDA tool. The plan's commands are templates (`template: true`): each command's
+`cwd` is relative to `work_dir`, paths in its `argv` are relative to that `cwd`,
+and the environment is left out. For `sim`, only the Elaboration Check prints
+this plan; an ordinary or coverage dry run prints its Record preview instead.
 
 ## `sim`
 
@@ -172,7 +173,7 @@ the attempt it measured:
   simulation.json             the completed Target results
   record/work-items/<item>/attempts/<attempt>/coverage-record/
     coverage.json             booley.coverage-record/v1, the Coverage Record manifest
-    coverage-points.jsonl.gz  booley.coverage-points/v2: every point and which Test Runs hit it
+    coverage.sqlite           booley.coverage-sqlite/v1: immutable SQLite Coverage Point database
     native/raw/               one Verilator database per Test Run
     native/merged/            the merged database
     hooks/                    hook evidence, when collected
@@ -189,9 +190,10 @@ Give the Coverage Analyst the numbered Target-level `coverage.json`: it
 resolves the reference and authenticates against the completed sibling
 `simulation.json` checkpoint, so the nested path alone is not a valid input.
 Booley code reads a Coverage Record through
-`booley.flows.sim.coverage_record_store`, which checks the point store's size
-and digest; never open the point store directly. Keep the reference, the
-attempt, and the sibling `simulation.json` together.
+`booley.flows.sim.coverage_point_query` or `booley.flows.sim.coverage_sqlite`,
+which authenticate the SQLite point store's size, header, and digest; never open
+the point store directly. Keep the reference, the attempt, and the sibling
+`simulation.json` together.
 
 In `report.json`, `detail.targets[<target>]` keeps each Target's results and a
 `coverage_record` reference to the Target-level `coverage.json`.

@@ -22,6 +22,7 @@ from booley.flows.sim.backends.cocotb_results import decode_results_payload, rec
 from booley.flows.sim.build import build_output_tail
 from booley.flows.sim.config import resolve_trace_files
 from booley.flows.sim.coverage_json import content_digest
+from booley.flows.sim.custom_metrics import serialize_custom_metrics
 from booley.flows.sim.execution.contract import (
     PreSimEvidence,
     PreSimScopeStoppedError,
@@ -601,7 +602,7 @@ def publish_ready_build_result(
     """
     bundle = _simulator_bundle(request, build_attempt, artifacts)
     bundle_raw = encode_simulator_bundle(bundle)
-    _create_immutable(build_directory / _BUNDLE_MANIFEST_PATH, bundle_raw)
+    request.store.publish_bundle_manifest(build_directory, bundle)
     document = _ready_result_document(
         request, build_directory, build_attempt, bundle, bundle_raw, execution_ref, elapsed
     )
@@ -1003,8 +1004,12 @@ def simulation_result(
     runtime_inputs: list[dict[str, object]] | None = None,
     diagnostics: tuple[str, ...] = (),
     trace_warnings: tuple[str, ...] = (),
+    grade: str | None = None,
 ) -> SimulationResult:
-    """Build the terminal simulation result for a completed run."""
+    """Build the terminal simulation result for a completed run.
+
+    *grade* is given only for a result without observations (a coverage merge).
+    """
     observations = _named_observations(request.work_item, observations)
     document = {
         "$schema": RESULT_SCHEMA,
@@ -1020,7 +1025,7 @@ def simulation_result(
         "bundle_verification": verification,
         "runtime_inputs": runtime_inputs or [],
         "observations": observations,
-        "grade": _result_grade(observations),
+        "grade": grade or _result_grade(observations),
         "diagnostics": _result_diagnostics(diagnostics, trace_warnings),
         "evidence": [*evidence, *request.store.pre_sim_references(request.attempt_directory)],
     }
@@ -1116,7 +1121,7 @@ def observation_document(
         if test.failure_kind == "infrastructure"
         else {"reason": (test.reason or test.error_tail)[-1536:]}
     )
-    return {
+    document: dict[str, object] = {
         "test": test.name or None,
         "execution": observed_execution,
         "failure_class": failure_class,
@@ -1126,6 +1131,9 @@ def observation_document(
         "detail": detail,
         "cycle_count": test.cycles if observed_execution == "completed" else None,
     }
+    if observed_execution == "completed" and test.custom_metrics:
+        document["custom_metrics"] = serialize_custom_metrics(test.custom_metrics)
+    return document
 
 
 def _bounded_reason(text: str, limit: int = 768) -> str:
@@ -1213,6 +1221,7 @@ def _observed_infrastructure_tests(
                 assertions="not_observed",
                 cycle_count=None,
             )
+            observation.pop("custom_metrics", None)
             observation["detail"] = _compact_build_detail(
                 _build_failure_detail(
                     outcome, outcome.tests[index].reason or outcome.tests[index].error_tail
@@ -1288,6 +1297,7 @@ def settled_state(observations: list[dict[str, object]]) -> str:
                     assertions="not_observed",
                     cycle_count=None,
                 )
+                item.pop("custom_metrics", None)
         return "aborted"
     if "crash" in executions:
         return "crash"

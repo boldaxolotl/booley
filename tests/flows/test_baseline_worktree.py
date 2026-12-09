@@ -23,16 +23,10 @@ from tests.subprocess_budget import run_bounded_child
 
 @pytest.fixture(autouse=True)
 def _select_worktree_state(tmp_path: Path, monkeypatch):
-    from booley.core.booley_dir import reset_cache
 
     state = tmp_path / ".booley"
     state.mkdir(exist_ok=True)
     monkeypatch.setenv("BOOLEY_DIR", str(state))
-    reset_cache()
-    try:
-        yield
-    finally:
-        reset_cache()
 
 
 def _git(repo: Path, *a: str) -> str:
@@ -402,10 +396,8 @@ def test_symlink_outside_the_project_is_left_verbatim(tmp_path: Path, monkeypatc
     core_dir = repo / ".booley" / "cores" / "ip"
     core_dir.mkdir(parents=True)
     (core_dir / "vendor").symlink_to(shared)
-    from booley.core.booley_dir import reset_cache
 
     monkeypatch.setenv("BOOLEY_DIR", str(repo / ".booley"))
-    reset_cache()
 
     with baseline_worktree(repo, "HEAD") as wt:
         copied = wt / ".booley" / "cores" / "ip" / "vendor"
@@ -535,7 +527,7 @@ def test_link_target_missing_from_the_ref_is_refused(
 
     temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
     with (
-        pytest.raises(BaselineWorktreeError, match="no source for stealth-core"),
+        pytest.raises(BaselineWorktreeError, match="no source for Booley Directory link"),
         baseline_worktree(repo, "HEAD"),
     ):
         pass
@@ -590,7 +582,7 @@ def test_linked_worktree_baseline_mirrors_its_own_booley_directory(
     In the Sandbox ``BOOLEY_DIR`` selects the Main Booley Directory, but the
     baseline of a worktree must still be built from the worktree's own files.
     """
-    from booley.core.booley_dir import reset_cache, resolve_checkout_booley_dir
+    from booley.core.booley_dir import BooleyPaths
     from booley.evidence.acceptance import PairedProjectBaseline
     from booley.runtime.worktrees import untracked_common_paths
     from tests.booley_checkouts_support import linked_worktree
@@ -606,7 +598,6 @@ def test_linked_worktree_baseline_mirrors_its_own_booley_directory(
             (core / "top.core").write_text(
                 f"CAPI=2:\nname: {label}:ip:top:1.0\n", encoding="utf-8"
             )
-    reset_cache()
     pair = PairedProjectBaseline.standalone()
     if layout == "paired":  # a Paired Checkout's baseline reads a commit of its own repository
         _commit_all(own, "worktree files")
@@ -617,7 +608,7 @@ def test_linked_worktree_baseline_mirrors_its_own_booley_directory(
         assert baseline.resolve().is_relative_to(temp_root.resolve())
         assert not (baseline / ".git").exists()
         assert untracked_common_paths(worktree, own) == []
-        copied = resolve_checkout_booley_dir(baseline)
+        copied = BooleyPaths.for_checkout(baseline).checkout_dir
         assert copied == baseline / ".booley"
         assert (copied / "booley.toml").read_text(encoding="utf-8") == "# worktree\n"
         if with_cores:
@@ -626,7 +617,7 @@ def test_linked_worktree_baseline_mirrors_its_own_booley_directory(
 
 
 def test_nonstealth_ignored_project_baseline_keeps_live_tests_resolution(tmp_path: Path) -> None:
-    from booley.core.booley_dir import resolve_checkout_booley_dir
+    from booley.core.booley_dir import BooleyPaths
 
     _init_repo(tmp_path)
     (tmp_path / ".git/info/exclude").write_text("/.booley\n", encoding="utf-8")
@@ -635,9 +626,9 @@ def test_nonstealth_ignored_project_baseline_keeps_live_tests_resolution(tmp_pat
     tests = project / "tests.toml"
     tests.write_text('[top]\ntests=["smoke"]\n', encoding="utf-8")
     with baseline_worktree(tmp_path, "HEAD") as worktree:
-        assert resolve_checkout_booley_dir(worktree) == worktree / ".booley"
+        assert BooleyPaths.for_checkout(worktree).checkout_dir == worktree / ".booley"
         assert (
-            resolve_checkout_booley_dir(worktree) / "tests.toml"
+            BooleyPaths.for_checkout(worktree).checkout_dir / "tests.toml"
         ).read_bytes() == tests.read_bytes()
 
 
@@ -653,10 +644,8 @@ def test_git_short_sha_falls_back_on_bad_ref(tmp_path: Path) -> None:
 def test_standalone_project_baseline_copies_stealth_cores(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.core.booley_dir import reset_cache
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     root = tmp_path / "outer"
     root.mkdir()
     (root / "booley.toml").write_text("[project]\n", encoding="utf-8")
@@ -691,7 +680,6 @@ def test_standalone_project_baseline_copies_stealth_cores(
 
 def _project_topology_checkout(tmp_path: Path, monkeypatch, topology: str) -> tuple[Path, str]:
     """Real historical RTL and authored Targets shared by baseline caller regressions."""
-    from booley.core.booley_dir import reset_cache
 
     outer = tmp_path / "topology-source"
     outer.mkdir()
@@ -728,7 +716,6 @@ def _project_topology_checkout(tmp_path: Path, monkeypatch, topology: str) -> tu
     if topology == "linked":
         _link_project_checkout(tmp_path, project)
     monkeypatch.setenv("BOOLEY_DIR", str(project))
-    reset_cache()
     return outer, revision
 
 
@@ -753,7 +740,7 @@ def test_standalone_project_baseline_failure_cleans_worktree(tmp_path, monkeypat
         (root / ".booley/cores/ip/missing").symlink_to("../../../missing.v")
         _commit_all(root / ".booley", "link missing target")
         with (
-            pytest.raises(BaselineWorktreeError, match="no source for stealth-core"),
+            pytest.raises(BaselineWorktreeError, match="no source for Booley Directory link"),
             baseline_worktree(root, revision),
         ):
             pytest.fail("planning must fail before yielding")
@@ -794,7 +781,6 @@ def _baseline_implementation_unit(target, _recipe, *, role, revision):
 
 
 def test_external_standalone_project_baseline_copies_cores(tmp_path, monkeypatch):
-    from booley.core.booley_dir import reset_cache
 
     root = tmp_path / "outer"
     root.mkdir()
@@ -806,7 +792,6 @@ def test_external_standalone_project_baseline_copies_cores(tmp_path, monkeypatch
     (project / "cores/top.core").write_text("CAPI=2:\nname: acme:lib:top:1\n", encoding="utf-8")
     _commit_all(project, "add top core")
     monkeypatch.setenv("BOOLEY_DIR", str(project))
-    reset_cache()
     with baseline_worktree(root, "HEAD~1") as baseline:
         assert (baseline / "f.txt").read_text(encoding="utf-8") == "v1\n"
         assert (baseline / ".booley/cores/top.core").read_bytes() == (
@@ -1231,10 +1216,10 @@ def test_transient_booley_target_uses_booley_dir_class(
         pass
 
 
-def test_main_booley_dir_ignores_other_project_env_and_cache(
+def test_main_booley_dir_ignores_other_project_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.core.booley_dir import reset_cache, resolve_booley_dir
+    from booley.core.booley_dir import BooleyPaths
     from booley.flows.baseline_worktree import _main_booley_dir
 
     project_a = tmp_path / "project_a"
@@ -1242,6 +1227,5 @@ def test_main_booley_dir_ignores_other_project_env_and_cache(
     (project_a / ".booley").mkdir(parents=True)
     (project_b / ".booley").mkdir(parents=True)
     monkeypatch.setenv("BOOLEY_DIR", str(project_a / ".booley"))
-    reset_cache()
-    assert resolve_booley_dir() == (project_a / ".booley").resolve()
+    assert BooleyPaths.from_ambient().checkout_dir == (project_a / ".booley").resolve()
     assert _main_booley_dir(project_b) == (project_b / ".booley").resolve()

@@ -29,9 +29,7 @@ before the Job record and admission, so a refusal leaves no record, like the
 resolution of ``booley targets <t>``; it costs one extra FuseSoC setup (generators
 included) per run and is bounded by ``max(timeout, 60)`` seconds (the standalone
 timeout without one), so the caller's bound caps the call at ``max(t, 60) + t``.
-Outside ``ignore_native_cores`` Projects it prepares the Project's shared core view,
-which projects stealth cores into the checkout exactly as the Flow's own resolution
-does. It resolves the Target's own core, as the Flow does; a Flow's launcher patch
+It resolves the Target's own core, as the Flow does; a Flow's launcher patch
 adds only options and Booley's packaged files.
 
 The caller's ``PRJ_LIB_DIR`` is passed on resolved and refused inside a live root,
@@ -76,7 +74,7 @@ from typing import Any
 
 from booley.config.flow_enablement import flow_enabled
 from booley.core import sandbox_layout
-from booley.core.booley_dir import BOOLEY_DIR_NAME, contains, resolve_authoritative_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, contains
 from booley.core.boundary import as_dict, as_float
 from booley.core.timefmt import compact_utc_now, utc_now_rfc3339
 from booley.flows.implementation_publication import read_implementation_baseline
@@ -242,7 +240,7 @@ def _require_own_booley_dir(checkout: Path, main: Path) -> None:
     the run measure something other than the commit.
     """
     try:
-        selected = resolve_authoritative_booley_dir(checkout)
+        selected = BooleyPaths.for_authoritative_root(checkout).checkout_dir
         own = checkout / BOOLEY_DIR_NAME
     except (OSError, RuntimeError, ValueError) as exc:  # includes BooleyLayoutError
         raise CheckoutFlowError(

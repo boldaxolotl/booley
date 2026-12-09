@@ -26,7 +26,6 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import SplitResult, urlsplit
 
 import booley
-from booley.agent_workspace.isolation import get_category_dirs
 from booley.audit import (
     core_tree_inspection,
     design_size,
@@ -60,14 +59,7 @@ from booley.config.gateway import (
 from booley.config.jobs import SeatCapError, parse_seat_caps, seat_cap_fix
 from booley.config.project_config import lookup_target_section, normalize_tests_toml
 from booley.core import sandbox_layout
-from booley.core.booley_dir import (
-    BOOLEY_DIR_NAME,
-    contains,
-    is_main_checkout,
-    resolve_authoritative_booley_dir,
-    resolve_checkout_booley_dir,
-    resolve_common_booley_dir,
-)
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, contains, is_main_checkout
 from booley.core.booley_layout import DOCTOR_TMP_DIR
 from booley.core.boundary import (
     BoundaryError,
@@ -104,7 +96,6 @@ from booley.flows.sim.config import (
 from booley.flows.target_test_plan_inspection import TargetTestPlanInspectionRequest
 from booley.flows.test_runs import parse_test_selector
 from booley.fusesoc import fusesoc_registry, selftest_overlay
-from booley.fusesoc.stealth_cores import STATE_CORES_SUBDIR
 from booley.harness import (
     doctor_deep,
     egress_probes,
@@ -259,14 +250,14 @@ def _sandbox_venue(checkout: Path) -> _SandboxVenue:
     main = runtime_context.linked_worktree_owner(checkout)
     if main is None:
         return _SandboxVenue(checkout, WORK_DIR, sandbox_layout.BOOLEY_DIR_TARGET, None)
-    local = resolve_checkout_booley_dir(checkout).resolve()
+    local = BooleyPaths.for_checkout(checkout).checkout_dir.resolve()
     if not local.is_relative_to(checkout.resolve()):
         reason = (
             f"linked worktree {checkout} has no Booley Directory of its own; "
             "run `booley worktree prepare` in it"
         )
         return _SandboxVenue(main, None, None, reason)
-    data = resolve_authoritative_booley_dir(main)
+    data = BooleyPaths.for_authoritative_root(main).checkout_dir
     work_dir = sandbox_mount_path(main.resolve(), data, checkout.resolve())
     booley_dir = sandbox_mount_path(main.resolve(), data, local)
     if work_dir is None or booley_dir is None:
@@ -747,7 +738,7 @@ def _load_waivers(project_root: Path) -> tuple[DoctorWaivers, str | None]:
     """Resolve and load project waivers without hiding config failures."""
 
     try:
-        booley_dir = resolve_checkout_booley_dir(project_root)
+        booley_dir = BooleyPaths.for_checkout(project_root).checkout_dir
     except FileNotFoundError:
         booley_dir = project_root / BOOLEY_DIR_NAME
     try:
@@ -933,7 +924,9 @@ def _report_deep_currency(
     if summary is not None and persist:
         try:
             booley_dir = (
-                project.common_booley_dir if project else resolve_common_booley_dir(project_root)
+                project.common_booley_dir
+                if project
+                else BooleyPaths.from_ambient(project_root).common_dir
             )
         except (FileNotFoundError, OSError):
             booley_dir = None
@@ -982,8 +975,11 @@ def _run_project_phase(
     reporter.diagnostics(loaded.report)
     booley_dir, project = loaded.booley_dir, loaded.project
     # Upgrade-review records are Common Booley State, read from main.
-    common_dir = resolve_common_booley_dir(project_root) if booley_dir is not None else None
+    common_dir = (
+        BooleyPaths.from_ambient(project_root).common_dir if booley_dir is not None else None
+    )
     _check_upgrade_review(common_dir, reporter)
+    reporter.diagnostics(readiness.inspect_stealth_leftovers(project_root))
     if project is None:
         reporter.skip_("project setup audit skipped - no valid project config")
     else:
@@ -1002,7 +998,7 @@ def _run_project_phase(
         _check_worktree_core_shadow_guard(
             project.booley_dir, reporter.pass_, reporter.warn_, project_root=project.project_root
         )
-        reporter.diagnostics(readiness.check_stealth_cores(project))
+        reporter.diagnostics(readiness.check_booley_dir_cores(project))
     return docker_exe, project
 
 
@@ -1011,7 +1007,7 @@ def _check_project_data_destination_branch(project_root: Path, reporter: _Report
     project_repo = project_repositories.resolve_inner_project_repo(project_root)
     if project_repo is None:
         try:
-            candidate = resolve_checkout_booley_dir(project_root).resolve()
+            candidate = BooleyPaths.for_checkout(project_root).checkout_dir.resolve()
         except (FileNotFoundError, OSError):
             candidate = None
         if candidate is not None and (candidate / ".git").is_dir():
@@ -1161,7 +1157,7 @@ def _check_common_state_in_worktrees(project_root: Path, reporter: _Reporter) ->
     from booley.runtime.worktrees import list_worktrees, primary_checkout
 
     try:
-        main_dir = resolve_common_booley_dir(project_root).resolve()
+        main_dir = BooleyPaths.from_ambient(project_root).common_dir.resolve()
         # Git lists the primary checkout first; only linked worktrees can hold stale copies.
         linked = list_worktrees(primary_checkout(project_root))[1:]
     except subprocess.CalledProcessError as exc:
@@ -1575,25 +1571,18 @@ def _check_worktree_core_shadow_guard(
             "FUSESOC_IGNORE present (worktree .core copies can't shadow source at the Project Root)"
         )
         return
-    # Marker absent — is there an actual stale worktree .core to shadow right now?
-    # Authored stealth cores (.booley/cores/, ADR 0036) are sources, not
-    # shadow threats — they are scanned deliberately and must not be counted.
-    stealth_root = booley_dir / STATE_CORES_SUBDIR
+    # Marker absent — is there a .core under .booley/ to shadow with right now?
     init = runtime_context.booley_init_hint(
         code=True, checkout=runtime_context.booley_dir_init_checkout(booley_dir, project_root)
     )
     worktrees = worktree_state_dir(project_root, booley_dir=booley_dir) / "worktrees"
     shadow_cores = [
-        p
-        for sub in (worktrees, booley_dir)
-        if sub.is_dir()
-        for p in sub.rglob("*.core")
-        if not p.is_relative_to(stealth_root)
+        p for sub in (worktrees, booley_dir) if sub.is_dir() for p in sub.rglob("*.core")
     ]
     if shadow_cores:
         _warn(
             f".booley/FUSESOC_IGNORE missing and {len(shadow_cores)} "
-            "worktree .core copy/copies can shadow the source at the Project Root in "
+            ".core file(s) under .booley/ can shadow the source at the Project Root in "
             f"FuseSoC's --cores-root scan; run {init} to add the marker"
         )
     else:
@@ -2566,9 +2555,7 @@ def _inspect_sandbox_runtime_inside(
     )
     reporter.diagnostics(session.inspect_runtime(request).report)
     reporter.diagnostics(
-        session.inspect_interactive_git(
-            session.InteractiveGitRequest(project.project_root, project.booley_dir)
-        )
+        session.inspect_interactive_git(session.InteractiveGitRequest(project.booley_dir))
     )
 
 
@@ -3245,21 +3232,8 @@ def _check_project_gitignore(
 
 def _check_project_trackability(root: Path, booley_dir: Path, _warn: Warn) -> None:
     """Inspect durable inputs in their owning repositories, separately from outer history."""
-    from booley.commit_policy import stealth_enabled
-    from booley.runtime.project_trackability import (
-        STEALTH_UNSET,
-        fix,
-        inspect_project_trackability,
-        stealth_unset_fix,
-        unrecorded_stealth_exclusions,
-    )
+    from booley.runtime.project_trackability import fix, inspect_project_trackability
 
-    if stealth_enabled(root, booley_dir=booley_dir):
-        return
-    for name in unrecorded_stealth_exclusions(root, booley_dir):
-        _warning_sink(_warn, "stealth.enabled-unset", subject=name)(
-            STEALTH_UNSET.format(name=name), stealth_unset_fix(root)
-        )
     inspection = inspect_project_trackability(root, booley_dir)
     for group in inspection.ignored:
         _warning_sink(_warn, "project.inputs-ignored", subject=group.subject)(
@@ -3915,9 +3889,7 @@ def _run_core_audit(
         )
     _diagnostics(
         core_tree_inspection.inspect_core_security(
-            core_tree_inspection.CoreSecurityInspectionRequest(
-                project.project_root, tuple(_project_write_scope(project.project_root))
-            )
+            core_tree_inspection.CoreSecurityInspectionRequest(project.project_root)
         )
     )
     _diagnostics(
@@ -4497,32 +4469,6 @@ def _check_sim_run_cwd(project: ProjectAudit, _pass: Check, _warn: Check) -> Non
         )
         return
     _pass(f"sim run_cwd {configured} is committed")
-
-
-def _project_write_scope(root: Path) -> list[str]:
-    """The agent's project-wide writable Scope as glob patterns (category dirs).
-
-    Doctor has no Goal-specific Scope, so the ``.core`` security audit treats the union
-    of the writable category dirs (``rtl/``, ``tb/``, …) as the agent's Scope: an
-    imperative ``.core`` script under one of them is agent-mutable, hence not
-    confined (decision 21). A script under, say, ``scripts/`` is out-of-Scope and
-    passes.
-    """
-    dirs: set[str] = set()
-    try:
-        category_dirs = get_category_dirs(root)
-    except fusesoc_registry.FuseSocError:
-        # No .core at all — the core audit already hard-FAILs that (ADR
-        # 0039); don't crash the audit deriving a Scope from nothing.
-        return []
-    for prefixes in category_dirs.values():
-        for prefix in prefixes:
-            if prefix.endswith(("/", "\\")):
-                stem = prefix.rstrip("/\\")
-                dirs.add(f"{stem}/*")
-            else:
-                dirs.add(prefix)
-    return sorted(dirs)
 
 
 def _load_tests_toml_normalized(project: ProjectAudit) -> dict[str, dict]:

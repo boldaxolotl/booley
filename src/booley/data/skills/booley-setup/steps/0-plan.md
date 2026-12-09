@@ -203,13 +203,6 @@ the only branch that short-circuits the rest is the first.
   generated files to the tracked tree; it does not ask you to delete what an
   earlier run or the maintainer dogfood workflow already committed. Removing
   tracked files is the user's call, not a setup step.
-  **Exception: scaffold-authored root cores under a hidden footprint.** In a
-  scaffold-origin Project (`# booley-init-origin: scaffold`) with row 16 hidden,
-  Doctor warns `stealth.scaffold-core-tracked` for each tracked scaffold core.
-  Do not leave those in place: plan their move under `.booley/cores/` with
-  repository-root-relative paths, as the WARN says. Interactive: confirm with
-  the user, since it removes tracked files. Unattended: star `review` and keep
-  the WARN. Booley never moves the files itself.
   **A tracked `SETUP-REPORT.md` is not proof the port is finished.** Check its
   mtime and `git log -1 --format=%cr -- SETUP-REPORT.md`: on a maintainer
   dogfood repo it is usually the **current** port's report, created hours ago, with
@@ -977,9 +970,9 @@ Fill `../SETUP_PLAN_TEMPLATE.md` and write it to
 
 The standard decision rows also include setup-artifact retention. `minimal` is
 the recommended default: remove the run's scratch root, keeping configuration,
-authored integrations, reports, and Findings evidence. `diagnostic` keeps the
-scratch root. Unattended planning writes that default without a late approval
-gate.
+authored integrations, reports, and `.booley/setup-evidence/`. `diagnostic`
+keeps the scratch root. Unattended planning writes that default without a late
+approval gate.
 
 **Interactive:** show the user the complete plan and ask for exactly one
 action: `approve`, `edit`, or `cancel` (default `cancel` on ambiguity). On

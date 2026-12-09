@@ -380,15 +380,15 @@ def _stale_previous_host_path_image(docker: FakeDocker) -> None:
 
 
 @pytest.mark.parametrize(
-    ("start", "expected"),
+    ("start", "expected", "floor"),
     [
-        pytest.param("empty", {BASE, SUBSTRATE, SANDBOX}, id="empty"),
-        pytest.param("bootstrapped", set(), id="bootstrapped"),
-        pytest.param("previous-host-path", {SUBSTRATE, SANDBOX}, id="previous-host-path"),
+        pytest.param("empty", {BASE, SUBSTRATE, SANDBOX}, 35, id="empty"),
+        pytest.param("bootstrapped", set(), None, id="bootstrapped"),
+        pytest.param("previous-host-path", {SUBSTRATE, SANDBOX}, 10, id="previous-host-path"),
     ],
 )
 def test_bootstrap_check_predicts_the_run_and_a_rerun_builds_nothing(
-    source_checkout, monkeypatch, docker, start, expected
+    source_checkout, monkeypatch, docker, start, expected, floor
 ) -> None:
     if start == "bootstrapped":
         _host_build(monkeypatch, source_checkout)
@@ -403,7 +403,7 @@ def test_bootstrap_check_predicts_the_run_and_a_rerun_builds_nothing(
     required = harness_lifecycle.host_required_capacity_gib(Intent.ENSURE)
     ran = _host_build(monkeypatch, source_checkout)
 
-    assert (required is not None) is bool(expected)
+    assert required == floor
     assert predicted == set(ran.changed_images) == expected
     assert (BASE in _build_tags(docker, first)) is (BASE in expected)
     calls = len(docker.calls)

@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.harness import booley as cli
 from booley.harness.terminal_status import section_header
 from booley.presentation import colors
@@ -92,7 +91,7 @@ def test_help_groups_public_commands_by_location(
     assert len(columns) == 1, "descriptions start at one shared column"
     assert "{" not in help_text and "positional arguments" not in help_text
     assert max(map(len, help_text.splitlines())) <= 100, "a pipe wraps at the cap"
-    for hidden in ("feedback", "cleanup", "upgrade", "session", "shell"):
+    for hidden in ("cleanup", "upgrade", "session", "shell"):
         assert not re.search(rf"^  {hidden}\s", help_text, re.M)
     # Every entry point prints the same listing, then whatever it appends.
     assert _run_cli(monkeypatch, capsys, *argv).startswith(help_text)
@@ -142,7 +141,7 @@ def test_cli_reference_has_the_same_public_inventory() -> None:
 # The boundary audited by ADR 0028.
 COMMAND_LOCATION_TABLE = {
     "Sandbox": "dashboard flow specialist measure review worktree",
-    "either": "cheat coverage doctor help feedback cleanup upgrade resources targets init",
+    "either": "cheat coverage doctor help cleanup upgrade resources targets init",
     "host": "auth bootstrap eda projects session",
 }
 
@@ -153,6 +152,7 @@ def test_command_locations_enforce_the_audited_boundary(
     table = [
         (name, loc) for loc, names in COMMAND_LOCATION_TABLE.items() for name in names.split()
     ]
+    assert set(cli.COMMAND_LOCATIONS) == {name for name, _ in table}
     for command, location in table:
         for inside in (False, True):
             place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX if inside else RuntimeLocation.HOST)
@@ -269,7 +269,6 @@ def test_sim_verbose_follows_the_selected_projects_removal_flag(
         endpoint = ["flow", "sim", *argv]
         words = [*endpoint, *selector] if tail else [*selector, *endpoint]
         monkeypatch.chdir(cwd)
-        reset_cache()
         code = run_booley(monkeypatch, *words)
         captured = capsys.readouterr()
         return code, captured.out, captured.err

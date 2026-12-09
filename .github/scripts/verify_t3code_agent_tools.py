@@ -86,8 +86,9 @@ _DIRECT_NAMESPACE = "mcp__t3_code_direct"
 # Set in the user config along with ``hooks = false``: a model request that carries it shows
 # that Codex read that config.
 _HOOKS_OFF_MARKER = "booley-probe-hooks-off"
-# At the pinned T3 Code version, in a top-level thread with linked environments on and a
-# project whose Git remote is a forge: every tool T3 Code offers, less the shared denials.
+# At the pinned T3 Code version, in a top-level thread with linked environments and
+# agentFeedback enabled on a project whose Git remote is a forge: every tool T3 Code offers,
+# less the shared denials.
 _KEPT_NAMES = """
 ci_logs ci_rerun comment_on_issue create_issue create_threads delegate_task html_preview
 html_render link_issue link_pull_request link_pull_requests list_issues list_thread_issues
@@ -98,8 +99,8 @@ preview_recording_start preview_recording_stop preview_resize preview_set_appear
 preview_snapshot preview_status preview_wait_for read_issue read_pull_request_guide send_to_user
 set_issue_state t3_attachment_discard t3_attachment_prepare_upload t3_background_wait
 t3_environment_preferences_update t3_environment_read t3_pending_request t3_preview_close
-t3_preview_list t3_project_list t3_project_read t3_project_update t3_queue t3_theme_read
-t3_theme_set t3_thread_configure t3_thread_interrupt t3_thread_launch t3_thread_list
+t3_preview_list t3_project_list t3_project_read t3_project_update t3_queue t3_submit_output
+t3_theme_read t3_theme_set t3_thread_configure t3_thread_interrupt t3_thread_launch t3_thread_list
 t3_thread_organize t3_thread_read t3_thread_search t3_thread_send t3_thread_send_attachments
 t3_thread_update t3_thread_wait t3_workflow_stop t3_worktree_handoff t3_worktree_list
 t3_worktree_status task_cancel task_status unlink_issue unlink_pull_request
@@ -704,12 +705,14 @@ def _run_threads(
 
 
 def _prepare_project(root: Path) -> None:
-    # T3 Code hides its environment-link tools until this server setting is on, and its forge
-    # tools until the project's Git remote is a forge it recognizes. Both are set so that the
-    # check sees every tool T3 Code can offer a Claude thread.
+    # T3 Code hides its environment-link tools until linkedEnvironmentsEnabled is on, its feedback
+    # tool until agentFeedback.mode is enabled, and its forge tools until the project's Git remote
+    # is a forge it recognizes. All three are set so that the check sees every tool T3 Code can
+    # offer a Claude thread.
     (root / "home/userdata").mkdir(parents=True)
     (root / "home/userdata/settings.json").write_text(
-        json.dumps({"linkedEnvironmentsEnabled": True}), encoding="utf-8"
+        json.dumps({"linkedEnvironmentsEnabled": True, "agentFeedback": {"mode": "on-request"}}),
+        encoding="utf-8",
     )
     project = root / "project"
     project.mkdir()

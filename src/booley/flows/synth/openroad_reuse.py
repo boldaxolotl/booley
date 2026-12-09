@@ -10,7 +10,7 @@ Keyed, in order:
 
 1. ``netlist``: ``sta_<top>.v`` raw bytes, never normalized.
 2. ``script``: ``run_openroad.tcl``.
-3. ``recipe``: the Makefile's OpenROAD recipe, attempt token fixed.
+3. ``invocation``: the OpenROAD command, without the thread option.
 4. ``tech_lef``, ``stdcell_lef``, ``wire_rc``, ``liberty`` contents. A relative
    path declines (OpenROAD resolves it in the build dir); so does a liberty
    with ``include_file`` (it reads an unkeyed file).
@@ -29,16 +29,16 @@ Keyed, in order:
    ``unknown``, reuse declines.
 8. ``booley_version``: version, revision, payload fingerprint.
 9. ``cpu_identity``: first CPU's vendor, model, flags (shared checkouts).
-10. ``environment``: names OpenROAD, Tcl, the loader, libc, Qt, Kokkos, OpenMP
-    or make read. ``PYTHON*`` is keyed although the shipped build is
+10. ``environment``: names OpenROAD, Tcl, the loader, libc, Qt, Kokkos or
+    OpenMP read. ``PYTHON*`` is keyed although the shipped build is
     ``-Python``. A set ``LD_PRELOAD``/``LD_AUDIT`` declines (unhashed code).
 
 Records 6-9 are computed once per run (:func:`sandbox_identity`); 1-5 and 10
 are re-read after OpenROAD so a change during the run stores nothing.
 
 Not keyed: thread count (spike #2467: same output at 1-16 threads, no seed;
-it reaches OpenROAD as a make command-line variable, so neither the recipe nor
-the keyed environment holds it);
+the Flow inserts it into the command it runs, so neither the keyed invocation
+nor the keyed environment holds it);
 the absolute build dir (all script paths are cwd-relative); Yosys inputs (in
 the netlist); ``HOME`` (init file only, skipped by ``-no_init``); and the
 executor's ``TMPDIR``/``TMP``/``TEMP``, ``PYTHONPYCACHEPREFIX``,
@@ -74,8 +74,7 @@ _MANIFEST = "slot.json"
 # fmt: off
 _ENV_EXACT = frozenset({
     "PATH", "PRJ_LIB_DIR", "LANG", "LANGUAGE", "GLIBC_TUNABLES", "REPORTS_DIR",
-    "BUILD_WORKSPACE_DIRECTORY", "ENABLE_GPU", "ENABLE_EXTRA_DPL", "MAKEFLAGS", "MAKEFILES",
-    "GNUMAKEFLAGS", "MFLAGS",
+    "BUILD_WORKSPACE_DIRECTORY", "ENABLE_GPU", "ENABLE_EXTRA_DPL",
 })
 _ENV_PREFIXES = (
     "LD_", "LC_", "TCL", "TK_", "RSZ_", "GPL_", "KOKKOS_", "OMP_", "QT_", "OPENROAD", "OR_",
@@ -171,7 +170,7 @@ def collect_openroad_inputs(
         *sdc_files,
     )
     texts = (
-        ("recipe", pipeline.openroad_recipe_text(spec)),
+        ("invocation", "\0".join(pipeline.OPENROAD_ARGV)),
         *identity,
         ("environment", environment),
     )

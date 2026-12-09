@@ -5,12 +5,12 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 from booley.flows.sim.coverage_reference import (
     MAX_REFERENCE_BYTES,
+    CoverageRecordReference,
     CoverageRecordReferenceError,
-    ResolvedCoverageRecord,
 )
 from booley.flows.sim.record import (
     ArtifactReferenceError,
@@ -35,8 +35,15 @@ class AuthenticatedCoverageOwner:
     result: Mapping[str, object]
 
 
+class _ReferenceEnvelope(Protocol):
+    @property
+    def reference(self) -> CoverageRecordReference: ...
+    @property
+    def reference_path(self) -> Path: ...
+
+
 def _verify_complete_checkpoint(
-    resolved: ResolvedCoverageRecord, recovery: CheckpointRecovery, owner: str
+    resolved: _ReferenceEnvelope, recovery: CheckpointRecovery, owner: str
 ) -> None:
     if not recovery.complete or recovery.coverage_reference is None:
         raise CoverageRecordReferenceError("enclosing Simulation Record cannot be authenticated")
@@ -75,7 +82,7 @@ def _extract_nested_evidence(
 
 
 def authenticate_coverage_record_owner(
-    resolved: ResolvedCoverageRecord, *, require_complete: bool = True
+    resolved: _ReferenceEnvelope, *, require_complete: bool = True
 ) -> AuthenticatedCoverageOwner:
     """Authenticate the sibling ``simulation.json`` checkpoint, result, and nested evidence."""
     document = resolved.reference.document

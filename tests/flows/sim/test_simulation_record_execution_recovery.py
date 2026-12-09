@@ -274,7 +274,10 @@ def test_scope_stop_after_real_hook_retains_firing_without_simulator_launch(tmp_
     plan, disclosures = _pre_sim_plan("immutable", ("echo actual-hook",), None)
     # A 1s run timeout must not shorten the Pre-Sim Commands' own timeout (#696).
     store, project, build, request = _published_request(
-        tmp_path, plan.manifest, policy=SimulationRecordPolicy(timeout_seconds=1)
+        tmp_path,
+        plan.manifest,
+        policy=SimulationRecordPolicy(timeout_seconds=1),
+        checkpointed=True,
     )
     counters = {"compile": 0, "durable_reuse": 0, "launch": 0}
     executor = _executor(build, counters, disclosures=disclosures)
@@ -301,7 +304,7 @@ def test_scope_stop_after_real_hook_retains_firing_without_simulator_launch(tmp_
         executor.execute(request)
     assert counters["launch"] == 0
     assert timeouts == [DEFAULT_TIMEOUT_S]
-    firings = collect_pre_sim_firings(store.manifest_path)
+    firings = collect_pre_sim_firings(store.root.parent / "simulation.json")
     assert len(firings) == 1
     assert firings[0].document["returncode"] == 0
     assert firings[0].document["stdout_tail"] == "actual-hook\n"
@@ -338,7 +341,7 @@ def test_request_replacement_reauthenticates_manifest_and_attempt(tmp_path, monk
     _publish_request_hook(first)
     _publish_request_hook(changed, "gamma")
     assert len(calls) == 4
-    records = collect_pre_sim_firings(changed.store.manifest_path)
+    records = collect_pre_sim_firings(changed.store.root.parent / "simulation.json")
     assert records[0].document["manifest_sha256"] == changed.pre_sim_decoder.manifest_sha256
     assert records[0].document["producer_invocation_id"] == 2
 
@@ -571,7 +574,7 @@ def test_coverage_aggregate_preserves_pre_sim_failure_observation(tmp_path: Path
         "Pre-Sim Commands failed (failed): vector generator rejected input"
     )
 
-    firings = collect_pre_sim_firings(store.manifest_path)
+    firings = collect_pre_sim_firings(store.root.parent / "simulation.json")
     assert [f.document["ordinal"] for f in firings] == [1, 2]
     assert [f.document["test_names"] for f in firings] == [("reset",), ("wrap",)]
     assert all(f.document["status"] == "failed" for f in firings)
@@ -616,7 +619,7 @@ def test_coverage_aggregate_preserves_spawn_error_detail_and_aborts(tmp_path: Pa
 
     # This injected external adapter has no observed process exit status.
     store = SimulationRecordStore(tmp_path / "reports/1/targets/sim_0/record")
-    (firing,) = collect_pre_sim_firings(store.manifest_path)
+    (firing,) = collect_pre_sim_firings(store.root.parent / "simulation.json")
     assert firing.document["status"] == "spawn_error"
     assert firing.document["returncode"] is None
     assert firing.document["command_count"] == 1
@@ -626,24 +629,54 @@ def test_coverage_aggregate_preserves_spawn_error_detail_and_aborts(tmp_path: Pa
 
 
 def test_foreign_attempt_result_fails_closed_at_the_read_boundary(tmp_path: Path) -> None:
-    class _ForeignAttemptExecutor(_NoEdaExecutor):
-        def execute(self, request: WorkExecutionRequest) -> SimulationResult:
-            result = super().execute(request)
-            return SimulationResult({**result.document, "attempt_id": str(uuid.uuid4())})
+    from booley.flows.sim.record.checkpoint import recover_simulation_checkpoint
 
-    project = tmp_path / "project"
-    (project / ".booley").mkdir(parents=True)
-    request = NewSimulationRecordRunRequest(
-        plan=create_simulation_record_plan(_manifest_for(("smoke",))),
-        project_root=project,
-        report_root=None,
-        policy=SimulationRecordPolicy(),
-        invocation_directory=tmp_path / "reports" / "sim" / "1",
-        admission=_admission(),
+    cases: tuple[tuple[str, object, str], ...] = (
+        ("attempt_id", str(uuid.uuid4()), "final published attempt"),
+        ("attempt_ordinal", 2, "final published attempt"),
+        ("attempt_ordinal", True, "final published attempt"),
+        ("work_item_id", "item:0000:" + "f" * 16, "result identity disagrees"),
+        ("manifest_sha256", "sha256:" + "0" * 64, "result identity disagrees"),
+        ("workload_sha256", "sha256:" + "1" * 64, "result identity disagrees"),
+        ("simulation_record_id", str(uuid.uuid4()), "result identity disagrees"),
     )
+    for index, (field, bad_value, expected_match) in enumerate(cases):
 
-    with pytest.raises(SimulationRecordIntegrityError, match="final published attempt"):
-        SimulationRecord(_ForeignAttemptExecutor()).run(request)
+        class _ForeignAttemptExecutor(_NoEdaExecutor):
+            def execute(
+                self,
+                request: WorkExecutionRequest,
+                *,
+                _field: str = field,
+                _bad: object = bad_value,
+            ) -> SimulationResult:
+                result = super().execute(request)
+                return SimulationResult({**result.document, _field: _bad})
+
+        case_root = tmp_path / f"case_{index}_{field}"
+        project = case_root / "project"
+        (project / ".booley").mkdir(parents=True)
+        invocation = case_root / "reports" / "sim" / "1"
+        request = NewSimulationRecordRunRequest(
+            plan=create_simulation_record_plan(_manifest_for(("smoke",))),
+            project_root=project,
+            report_root=None,
+            policy=SimulationRecordPolicy(),
+            invocation_directory=invocation,
+            admission=_admission(),
+        )
+
+        with pytest.raises(SimulationRecordIntegrityError, match=expected_match):
+            SimulationRecord(_ForeignAttemptExecutor()).run(request)
+
+        record_root = invocation / "targets" / "sim" / "record"
+        assert not list(record_root.glob("work-items/*/result.json")), (
+            f"forged {field} must fail before result.json publication"
+        )
+        checkpoint = recover_simulation_checkpoint(
+            invocation / "targets" / "sim" / "simulation.json"
+        )
+        assert checkpoint.completed == (), f"forged {field} must not be recorded in checkpoint"
 
 
 def test_mark_terminal_never_replaces_the_terminal_record_recovery_writes_mid_update(

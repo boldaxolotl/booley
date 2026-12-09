@@ -911,17 +911,10 @@ def test_declined_key_clears_the_previous_verilator_identity(
     ["src/.a-hidden.v", "src/run.log", "src/.booley-runtime-inputs/m.v"],
     ids=["dot-file", "run-log", "runtime-inputs"],
 )
-@pytest.mark.parametrize(
-    "stealth", ["", "ignore_native_cores = true\n"], ids=["stealth", "isolated"]
-)
-def test_stealth_reuse_declines_source_named_like_a_booley_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hidden: str, stealth: str
+def test_reuse_declines_source_named_like_a_booley_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hidden: str
 ) -> None:
-    """In a Stealth Project a file the input snapshot skips declines reuse."""
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley" / "booley.toml").write_text(
-        f"[stealth]\nenabled = true\n{stealth}", encoding="utf-8"
-    )
+    """A listed file the input snapshot skips declines reuse."""
     session = SimulationBuildSession(_handle(tmp_path), wait_s=60)
     with session:
         prepared, inputs = _keyed_generation(tmp_path, monkeypatch, session)

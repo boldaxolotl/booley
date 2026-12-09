@@ -15,7 +15,7 @@ import tomllib
 from collections.abc import Iterable
 from pathlib import Path
 
-from booley.core.booley_dir import resolve_booley_dir
+from booley.core.booley_dir import BooleyPaths
 
 # ---------------------------------------------------------------------------
 # Predefined configurations (single source of truth)
@@ -99,7 +99,7 @@ def load_rtl_config(project_root: Path | None = None) -> dict | None:
     global _TOML_CACHE
     if _TOML_CACHE is not None:
         return _TOML_CACHE
-    project_path = resolve_toml(resolve_booley_dir())
+    project_path = resolve_toml(BooleyPaths.from_ambient().checkout_dir)
     toml_path = project_path if project_path.exists() else resolve_toml(resolve_project_root())
     if not toml_path.exists():
         return None

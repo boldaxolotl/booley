@@ -8,6 +8,7 @@ import shlex
 import sys
 from collections.abc import Iterator
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
 
@@ -15,8 +16,17 @@ import pytest
 
 from booley.flows.base import SubprocessResult
 from booley.flows.sim.flow import SimulateFlow
+from booley.flows.sim.record.codec import SimulationRecordIntegrityError
+from booley.flows.sim.record.coordinator import (
+    NewSimulationRecordRunRequest,
+    SimulationRecord,
+    SimulationRecordPolicy,
+    WorkExecutionRequest,
+)
+from booley.flows.sim.record.model import SimulationResult
 from booley.flows.sim.record.project_writes import _snapshot as project_snapshot
 from booley.flows.sim.record.run_directory import claimed_run_directory, expand_run_directory
+from booley.flows.sim.record.run_directory_retention import KeptRunDirectories
 from booley.flows.sim.record_reports import simulation_record_invocation_lock
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.conftest import require_symlinks
@@ -26,6 +36,10 @@ from tests.flows.sim.simulation_record_boundary import (
     PASS_PROCESS,
     Launch,
     run_simulation_record_sim,
+)
+from tests.flows.sim.simulation_record_test_support import _admission, _executor, _handle
+from tests.flows.sim.test_simulation_record_execution_recovery import (
+    _project_relative_hook_simulation_record,
 )
 from tests.project_runtime_git_support import git
 from tests.target_test_support import write_sim_preview_project
@@ -528,6 +542,49 @@ def test_flag_cancel_after_the_result_is_published_still_removes_the_directory(
     assert _attempt_dirs(tmp_path / ".booley/.runtime/sim-runs") == []
 
 
+def test_flag_result_with_foreign_identity_leaves_no_run_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    require_symlinks(tmp_path)
+    isolate_git(tmp_path, monkeypatch)
+    project, plan, disclosures = _project_relative_hook_simulation_record(
+        tmp_path, "shared", "own"
+    )
+    build_root = tmp_path / "engine-build"
+    build_root.mkdir()
+    (build_root / "simv").write_bytes(b"image")
+    executor = _executor(
+        build_root, {"compile": 0, "durable_reuse": 0, "launch": 0}, disclosures=disclosures
+    )
+    execute = executor.execute
+    sim_runs = project / ".booley/.runtime/sim-runs"
+    claimed: list[Path] = []
+
+    def forged(request: WorkExecutionRequest) -> SimulationResult:
+        result = execute(replace(request, target_handle=_handle(project)))
+        claimed.extend(_attempt_dirs(sim_runs))
+        return SimulationResult({**result.document, "attempt_id": "foreign"})
+
+    executor.execute = forged  # type: ignore[method-assign]
+    kept = KeptRunDirectories()
+    request = NewSimulationRecordRunRequest(
+        plan,
+        project,
+        None,
+        SimulationRecordPolicy(),
+        invocation_directory=tmp_path / "reports/sim/1",
+        admission=_admission(),
+        kept_directories=kept,
+    )
+
+    with pytest.raises(SimulationRecordIntegrityError, match="final published attempt"):
+        SimulationRecord(executor).run(request)
+
+    assert len(claimed) == 1  # the Run View existed when the result came back
+    assert not claimed[0].exists() and _attempt_dirs(sim_runs) == []
+    assert kept == KeptRunDirectories()
+
+
 def test_flag_marks_a_directory_whose_kept_marker_name_is_a_project_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -865,7 +922,7 @@ def test_commit_export_builds_run_view_with_git_refused_on_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marker_location: str
 ) -> None:
     """Clean commit exports (booley measure / baseline) build Run Views without calling git."""
-    from booley.core.booley_dir import checkout_runtime_dir
+    from booley.core.booley_dir import BooleyPaths
     from booley.flows.sim.record.own_run_directory import OwnRunDirectory
     from booley.measurement.environment import write_git_refusal
 
@@ -874,7 +931,9 @@ def test_commit_export_builds_run_view_with_git_refused_on_path(
     (checkout / ".booley").mkdir(parents=True)
     (checkout / "README.md").write_bytes(b"exported\n")
     if marker_location == "checkout":
-        (checkout_runtime_dir(checkout) / "commit-export").touch(exist_ok=True)
+        marker_dir = BooleyPaths.for_checkout(checkout).checkout_runtime_dir
+        marker_dir.mkdir(parents=True, exist_ok=True)
+        (marker_dir / "commit-export").touch(exist_ok=True)
     else:
         runtime_dir = tmp_path / "scratch-runtime"
         runtime_dir.mkdir()

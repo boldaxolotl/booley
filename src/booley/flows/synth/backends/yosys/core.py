@@ -31,7 +31,6 @@ from booley.flows.synth.backends.yosys.parsing import (
     NAND2_AREA_UM2,
     area_to_kge,
     parse_area_from_stat,
-    parse_params,
 )
 from booley.flows.synth.mode import SYNTH_MODE_CHOICES, SynthMode
 from booley.flows.synth.timing import (
@@ -77,7 +76,6 @@ __all__ = [
     "parse_abc_mapped_delay_ps",
     "parse_area_from_stat",
     "parse_effective_parameters",
-    "parse_params",
     "resolve_frontend",
     "resolve_liberty",
     "resolve_slang_options",
@@ -104,8 +102,8 @@ def parse_abc_mapped_delay_ps(output: str) -> float | None:
 # ============================================================================
 
 
-# The one name every consumer of the transpile agrees on. The make-driven
-# synth recipe writes it, the synth Yosys script reads it, and the provenance
+# The one name every consumer of the transpile agrees on. The sv2v stage
+# command writes it, the synth Yosys script reads it, and the provenance
 # helper greps Yosys errors for it — a second spelling would silently break the
 # last of those.
 SV2V_OUTPUT_NAME = "sv2v_converted.v"
@@ -153,8 +151,8 @@ def sv2v_argv(
 ) -> list[str]:
     """The sv2v transpile command line: SystemVerilog in, one Verilog file out.
 
-    The single source of truth for the transpile invocation, shared by the
-    make-driven synthesis recipe (``syn_make._sv2v_recipe``).
+    The single source of truth for the transpile invocation, used by the
+    sv2v stage command (``syn_make.stage_commands``).
 
     Parameter overrides are deliberately absent: sv2v preserves parameter
     declarations, and the overrides are applied on the Yosys side
@@ -207,13 +205,9 @@ def resolve_frontend(
     """The RTL frontend for the Yosys flows: *override* else the Target recipe.
 
     *recipe* is the selected Target's ``flow_options`` — user-authored, so a
-    wrong value is rejected loudly here rather than becoming an opaque argparse
-    crash inside the sandbox. ``None`` means "neither source picked one", which
-    callers translate to their own default (``sv2v``); it is deliberately
-    distinct from an explicit ``"sv2v"``, so ``asic_synthesize`` can keep
-    forwarding no ``--frontend`` flag at all in that case.
-
-    Shared by the synthesis CLI and Target-driven Flow.
+    wrong value is rejected loudly here rather than failing inside the sandbox.
+    ``None`` means "neither source picked one", which callers translate to
+    their own default (``sv2v``).
     """
     frontend = override or require_opt_str(recipe, "frontend", field=field)
     if frontend is not None and frontend not in FRONTEND_CHOICES:
@@ -692,7 +686,7 @@ def load_timing_config(project_root: Path | None = None) -> dict:
 
     *project_root* pins the booley.toml lookup to an explicit worktree (the
     in-process asic_synthesize configure half, ADR 0037 §8); ``None`` keeps the
-    default project-root resolution path for direct configuration.
+    default project-root resolution path.
     """
     from booley.runtime.shared_infra import load_rtl_config
 
@@ -741,16 +735,12 @@ def _resolve_synth_mode(mode: str | SynthMode | None) -> SynthMode:
 
 
 def _resolve_sta_sdc_paths(sdc: list[str] | None, root: Path | None = None) -> list[Path]:
-    """Resolve ``--sta-sdc`` paths against *root* or the active checkout.
+    """Resolve STA SDC paths against *root* or the active checkout.
 
-    STA constraint SDC files (ADR 0029): one per ``--sta-sdc``, sourced from
-    the Target's ``file_type: SDC`` fileset (the Flow forwards them) or passed
-    directly to the configure surface. A relative path resolves against
-    the Project Root (``/work`` in the Sandbox), not cwd — same
-    convention as ``--inc-dir`` / ``--extra-rtl`` — so a path the caller
-    relativized against the worktree stays valid for the generated boundary
-    command. There is no TOML fallback: ``[flows.synth.timing].sdc`` is a
-    hard-removed key.
+    STA constraint SDC files (ADR 0029) come from the Target's
+    ``file_type: SDC`` fileset. A relative path resolves against the Project
+    Root (``/work`` in the Sandbox), not cwd. There is no TOML fallback:
+    ``[flows.synth.timing].sdc`` is a hard-removed key.
     """
     if not sdc:
         return []
@@ -804,14 +794,14 @@ def synth_timing_config(
     legacy_repair_fallback: bool | None = None,
     project_root: Path | None = None,
 ) -> StaTimingConfig:
-    """Resolve simple-backend timing config from CLI overrides and booley.toml.
+    """Resolve simple-backend timing config from PPA settings and booley.toml.
 
     Physical mode is the default: Yosys mapping followed by OpenROAD placement,
     repair, parasitic estimation, and STA. Logical mode stops after Yosys and
     reports mapped area without timing.
 
     Design constraints are **not** read from ``booley.toml`` (ADR 0029). They
-    arrive only as ``--sta-sdc`` files sourced from the Target's
+    arrive only as *sdc* files sourced from the Target's
     ``file_type: SDC`` fileset. Physical synthesis requires at least one such
     file; logical synthesis does not.
 
@@ -824,11 +814,9 @@ def synth_timing_config(
     an explicit worktree (in-process configure, ADR 0037 §8); ``None`` resolves
     the active checkout lazily.
 
-    The two ``legacy_*_fallback`` controls preserve standalone callers that
-    historically sourced utilization and setup repair from
-    ``[flows.synth.timing]``. ``None`` keeps the old direct-call rule: use TOML
-    only when *ppa* is absent. The profile-aware Booley Flow passes ``False``
-    by forwarding an explicit profile.
+    The two ``legacy_*_fallback`` controls source utilization and setup repair
+    from ``[flows.synth.timing]``. ``None`` means: use TOML only when *ppa* is
+    absent. The profile-aware Booley Flow passes ``False``.
     """
     timing = load_timing_config(project_root)
     _warn_unknown_timing_keys(timing)

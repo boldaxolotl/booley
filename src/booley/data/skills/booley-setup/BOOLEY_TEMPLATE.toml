@@ -15,19 +15,6 @@ name = "<project>"
 # name = "Expected Developer"
 # email = "developer@example.com"
 
-[stealth]
-# Setup enables this when the plan's git-footprint answer (row 16) keeps
-# Booley out of your history; row 20 records the result. Preserve hand-set
-# values and the plan's explicit exception or unattended fallback.
-enabled = false
-# ignore_native_cores = true # ask when the repository already ships .core files
-
-# Setup's Step 6 always writes a local findings report. Booley never transmits
-# feedback; these optional settings affect only an explicit redacted export.
-# [feedback]
-# redact_extra = ["codename"]  # extra terms to scrub from exported feedback
-# redact_identifiers = false   # keep module/Target names (open-source projects)
-
 [flows]
 
 # Flow calls always require an explicit `target`. Doctor's target matrix lives

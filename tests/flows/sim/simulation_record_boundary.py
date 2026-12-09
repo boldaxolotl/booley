@@ -134,7 +134,6 @@ def run_simulation_record_sim(
     ``report_dir=None`` keeps the endpoint default report root; *project_data*
     places ``.booley`` outside *tmp_path*; *flow* reuses one Flow object across requests.
     """
-    from booley.core.booley_dir import reset_cache
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     if git and not (tmp_path / ".git").exists():
@@ -157,7 +156,6 @@ def run_simulation_record_sim(
             text = text.replace(f"[{name}]\n", f"[{name}]\nskip = {json.dumps(names)}\n")
         registry.write_text(text, encoding="utf-8")
     monkeypatch.setenv("BOOLEY_DIR", str(data))
-    reset_cache()
     launches: list[Launch] = []
     configured: list[None] = []
     flow = flow or SimulateFlow()

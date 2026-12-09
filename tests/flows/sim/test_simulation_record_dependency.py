@@ -62,7 +62,9 @@ def test_two_role_hooks_share_one_card_and_sim_json_projection(tmp_path, monkeyp
     from booley.flows.sim.record import collect_pre_sim_firings
 
     invocation, candidate, baseline = _two_role_simulation_records(tmp_path, monkeypatch)
-    firings = collect_pre_sim_firings(candidate.manifest_path, baseline.manifest_path)
+    firings = collect_pre_sim_firings(
+        candidate.target_root / "simulation.json", baseline.target_root / "simulation.json"
+    )
     assert len(firings) == 2
 
     flow = SimulateFlow()

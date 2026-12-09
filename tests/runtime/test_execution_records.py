@@ -453,3 +453,43 @@ def test_cancellation_request_is_rewritten_when_the_cancel_read_stays_held(
     hold_opens(monkeypatch, {paths.cancel: 2})  # the whole retry budget
     request_cancellation(paths, reason="again")  # a held read must not abort the loop
     assert json.loads(paths.cancel.read_bytes())["reason"] == "again"
+
+
+def test_execution_paths_and_runtime_callers_in_linked_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.booley_checkouts_support import LAYOUTS, linked_worktree
+    from tests.subprocess_budget import run_bounded_child
+
+    from booley.agent_workspace import isolation
+    from booley.runtime.worktrees import worktree_state_dir
+
+    main, worktree = linked_worktree(tmp_path, monkeypatch, layout=LAYOUTS[0], runtime="host")
+    (worktree / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "worktree"\n')
+
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.chdir(worktree)
+
+    paths = execution_paths("a" * 32)
+    assert (
+        paths.root.resolve()
+        == (main / ".booley" / ".runtime" / "executions" / ("a" * 32)).resolve()
+    )
+    assert not (main / ".booley" / ".runtime").exists()
+    assert worktree_state_dir(worktree).resolve() == (main / ".booley").resolve()
+    sub = worktree / "sub"
+    sub.mkdir()
+    worktree_runtime = (worktree / ".booley" / ".runtime").resolve()
+    for target in (worktree, sub):
+        roots = {p.resolve() for p in isolation.owned_copy_roots(target)}
+        assert worktree_runtime in roots
+
+    script = (
+        "import os, sys\n"
+        "from booley.runtime.shared_infra import load_rtl_config\n"
+        "os.environ.pop('BOOLEY_DIR', None)\n"
+        "os.chdir(sys.argv[1])\n"
+        "assert load_rtl_config()['project']['name'] == 'worktree'\n"
+    )
+    result = run_bounded_child([sys.executable, "-c", script, str(worktree)])
+    assert result.returncode == 0, result.stderr

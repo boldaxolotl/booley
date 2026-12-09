@@ -4,7 +4,7 @@
 # glibc (2.36) is older than the final image's Ubuntu 26.04 (2.43), so the
 # binary's symbol requirements resolve there.  Identical to the legacy
 # Dockerfile stage so BuildKit shares the cache between the two recipes.
-FROM rust:1.99.1-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd AS bwave-builder
+FROM rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS bwave-builder
 COPY crates/bwave/ /build/bwave/
 RUN CARGO_NET_RETRY=20 CARGO_TARGET_DIR=/build/target cargo build --release --locked \
         --manifest-path /build/bwave/Cargo.toml

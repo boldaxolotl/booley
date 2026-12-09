@@ -85,6 +85,8 @@ class FlowMetricValues:
     # Metric name -> the first items its count counts, one display line each; ordered and
     # capped by the Flow (see :func:`counted_items`), so the count is the whole and this a part.
     counted_items: dict[str, list[str]] = field(default_factory=dict[str, list[str]])
+    # Metric name -> Test Run name -> why it has no value, where the Flow knows why.
+    per_test_reasons: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
 
 
 # Bounds on the lines kept behind a count, so a Measurement Run stays small.
@@ -186,6 +188,7 @@ def metrics_document(measure: Callable[[], FlowMetricValues]) -> dict[str, objec
         "per_test": values.per_test,
         "clocks": list(values.clocks),
         "counted_items": values.counted_items,
+        "per_test_reasons": values.per_test_reasons,
     }
 
 
@@ -208,6 +211,9 @@ def metrics_from_document(raw: object) -> FlowMetricValues | MetricsUnavailable 
         clocks=tuple(document.get("clocks", ())),
         counted_items={
             name: list(lines) for name, lines in document.get("counted_items", {}).items()
+        },
+        per_test_reasons={
+            name: dict(by_test) for name, by_test in document.get("per_test_reasons", {}).items()
         },
     )
 

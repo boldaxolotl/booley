@@ -17,9 +17,8 @@ from booley.core import docker_cli
 from booley.core.boundary import require_dict, require_int, require_list, require_str
 from booley.core.project_identity import accepted_project_labels, project_name_id
 from booley.projects.image_keepers import Leftover, LeftoverKind, LeftoverReason, PurgeResult
-from booley.runtime import host_docker
+from booley.runtime import host_docker, sandbox_spec
 from booley.runtime.images import ImageReference, OwnedImages, cleanup_owned_images
-from booley.runtime.session.devcontainer import state_volume_names
 
 # Docker prints a missing repository or tag as this placeholder.
 _UNTAGGED = "<none>"
@@ -122,7 +121,7 @@ def _volume_in_use(name: str) -> bool:
 
 
 def _present_volumes(identity: str) -> list[str]:
-    names = state_volume_names(project_name_id(identity))
+    names = sandbox_spec.state_volume_names(project_name_id(identity))
     return sorted(names & set(_lines(["volume", "ls", "--format", "{{.Name}}"])))
 
 

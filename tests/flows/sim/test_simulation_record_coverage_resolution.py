@@ -32,7 +32,7 @@ def test_one_outcome_resolves_its_coverage_reference_once_for_its_projection(
         return spy
 
     for name, attribute in (
-        ("resolve", "resolve_coverage_record_reference"),
+        ("resolve", "open_coverage_record_reference_query"),
         ("encode", "encode_coverage_record_reference"),
         ("hash", "content_digest"),
         ("owner", "authenticate_coverage_record_owner"),

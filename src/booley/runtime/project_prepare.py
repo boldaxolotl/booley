@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.runtime import platform_paths
 from booley.runtime.platform_paths import bash_bin
 from booley.runtime.process_group import (
@@ -41,7 +41,7 @@ def _project_content_dir(worktree: Path) -> Path:
     paired = paired_project_repository(worktree)
     if paired is not None:
         return paired.worktree
-    return resolve_checkout_booley_dir(worktree)
+    return BooleyPaths.for_checkout(worktree).checkout_dir
 
 
 def _find_hook(booley_dir: Path) -> Path | None:

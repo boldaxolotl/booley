@@ -86,6 +86,9 @@ class SimulationRecordCapacity:
         self._admission = admission
         self._item_claim = item_claim
         self._target = str(cast(Mapping[str, object], manifest.document["target"])["selector"])
+        self._coverage = (
+            cast(Mapping[str, object], manifest.document["workload"])["coverage"] is True
+        )
         self._lanes = ChildExecutionRegistry.from_project_data(manifest, project_data)
         self._shutdown = threading.Event()
         self._outer_entered = False
@@ -112,8 +115,12 @@ class SimulationRecordCapacity:
     @property
     def max_lanes(self) -> int:
         """Lanes the record may start: the container's cores when each item is admitted
-        by memory (admission decides how many run at once), else one."""
-        return available_cpu_count() if self.items_admitted else 1
+        by memory (admission decides how many run at once), else one.
+
+        A coverage record runs one lane: its Test Runs share one instrumented build
+        and an infrastructure abort stops the Test Runs after it.
+        """
+        return available_cpu_count() if self.items_admitted and not self._coverage else 1
 
     @property
     def managed(self) -> bool:

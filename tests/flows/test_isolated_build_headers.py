@@ -27,6 +27,7 @@ from booley.flows.fpga.flow import FpgaImplFlow
 from booley.flows.implementation_comparison import TargetExecutionRef, resolve_target_execution_ref
 from booley.flows.lint.flow import LintFlow
 from booley.flows.synth.flow import AsicSynthesizeFlow
+from booley.flows.synth.recipe import synthesis_spec
 from booley.fusesoc import fusesoc_registry
 from booley.fusesoc.stealth_cores import stealth_core_root, stealth_cores_enabled
 from booley.targets.catalog import TargetCatalog
@@ -156,9 +157,7 @@ def _real_fusesoc(monkeypatch: pytest.MonkeyPatch, scratch: Path) -> None:
 
 @pytest.fixture
 def real_fusesoc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from booley.core.booley_dir import reset_cache
 
-    reset_cache()
     scratch = tmp_path.parent / f"{tmp_path.name}-fusesoc"
     scratch.mkdir()
     _real_fusesoc(monkeypatch, scratch)
@@ -241,9 +240,25 @@ def test_isolated_include_dirs_hold_only_listed_headers(tmp_path: Path, flow_nam
 
 # Private seam: a public run needs Vivado or Yosys, so only the preparation half shows this.
 @pytest.mark.usefixtures("real_fusesoc")
-@pytest.mark.parametrize("variant", ["isolated", "projected"])
+def test_explicit_default_profile_keeps_the_vivado_key(tmp_path: Path) -> None:
+    """FuseSoC's build description carries the raw spelling; it must stay out of the key."""
+    root = _write_project(tmp_path / "proj", "plain")
+    flow = _fpga_flow(root)
+    before = _fpga_fingerprint(flow)
+    core = _core_path(root, "plain")
+    part = "part: xc7a35tcpg236-1\n"
+    text = core.read_text(encoding="utf-8")
+    assert part in text
+    indent = text[: text.index(part)].rsplit("\n", 1)[1]
+    core.write_text(text.replace(part, f"{part}{indent}ppa_profile: balanced\n"), encoding="utf-8")
+    assert _fpga_fingerprint(_fpga_flow(root)) == before
+
+
+# Private seam: a public run needs Vivado or Yosys, so only the preparation half shows this.
+@pytest.mark.usefixtures("real_fusesoc")
+@pytest.mark.parametrize("variant", ["plain", "isolated", "projected"])
 @pytest.mark.parametrize("folder", ["rtl/inc", "tb"])
-def test_stealth_tb_file_in_exported_sources_is_in_vivado_key(
+def test_tb_file_in_exported_sources_is_in_vivado_key(
     tmp_path: Path, variant: str, folder: str
 ) -> None:
     """A test-only header Vivado can read moves the key: via an include dir or a ``../``."""
@@ -289,20 +304,20 @@ def test_isolated_absolute_in_checkout_include_folder_is_in_vivado_key(tmp_path:
 
 # Private seam: a public run needs Vivado or Yosys, so only the preparation half shows this.
 @pytest.mark.usefixtures("real_fusesoc")
-def test_isolated_synth_include_dirs_hold_only_listed_headers(tmp_path: Path) -> None:
-    """AC1: synthesis ``--inc-dir`` and ``--extra-rtl`` stay inside the synth work root."""
+def test_isolated_synth_include_dirs_hold_only_listed_headers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC1: synthesis include dirs and sources stay inside the synth work root."""
     root = _write_project(tmp_path / "proj", "isolated")
     flow = AsicSynthesizeFlow()
     flow.parse_args(["--target", "synth", "--work-dir", str(root)])
     resolved = flow._resolve_synth_target("synth")
-    cmd: list[str] = []
-    flow._append_rtl_source_args(cmd, resolved, root)
-    folders = {
-        "--inc-dir": [root / cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--inc-dir"],
-        "--extra-rtl": [
-            (root / cmd[i + 1]).parent for i, arg in enumerate(cmd) if arg == "--extra-rtl"
-        ],
-    }
+    liberty = tmp_path / "pdk" / "cell" / "lib" / "NangateOpenCellLibrary_typical_ccs.lib"
+    liberty.parent.mkdir(parents=True)
+    liberty.write_bytes(b"library(cells) {}\n")
+    monkeypatch.setenv("PRJ_LIB_DIR", str(tmp_path / "pdk"))
+    spec = synthesis_spec(resolved, flow.args, target="synth", project_root=root, report_paths=1)
+    folders = {"inc_dirs": list(spec.inc_dirs), "sources": [path.parent for path in spec.sources]}
     work_root = work_root_for(root, "synth", "synth").resolve()
     for flag, paths in folders.items():
         assert paths, flag
@@ -392,7 +407,7 @@ def _export_inc(work_root: Path, target: str) -> Path:
 # Private seam: a public run needs Vivado or Yosys, so only the preparation half shows this.
 @pytest.mark.usefixtures("real_fusesoc")
 def test_non_isolated_builds_are_unchanged(tmp_path: Path) -> None:
-    """AC4: build roots untouched, literal include dirs, key as before."""
+    """AC4: build roots untouched, literal include dirs, key over the reachable folders."""
     root = _write_project(tmp_path / "proj", "plain")
     fpga_root = _fpga_fusesoc_root(root)
     lint_root = work_root_for(root, "lint", "lint")
@@ -401,8 +416,6 @@ def test_non_isolated_builds_are_unchanged(tmp_path: Path) -> None:
     flow = _fpga_flow(root)
     recipe = flow._resolve_fpga_recipe("fpga")
     assert [Path(d).resolve() for d in recipe.include_dirs] == [_export_inc(fpga_root, "fpga")]
-    assert recipe.reachable_dirs == ()
-    # The key is the pre-#2893 one: computed without any reachable_dirs argument.
     with patch.object(edam_layer, "configure", side_effect=_fake_vivado_tcl):
         edam = flow._materialize_fpga_project(recipe, work_root_for(root, "fpga", "fpga"))
         prepared = flow._prepare_fpga_command("fpga")
@@ -411,6 +424,7 @@ def test_non_isolated_builds_are_unchanged(tmp_path: Path) -> None:
         edam,
         out_of_context=recipe.out_of_context,
         recipe_sha256=recipe.recipe_fingerprint,
+        reachable_dirs=recipe.reachable_dirs,
     )
     _build_root, incdirs, _vc = _lint_incdirs(root)
     assert incdirs == [_export_inc(lint_root, "lint")]

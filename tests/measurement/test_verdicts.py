@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
-from booley.flows.metric_declarations import FlowMetricValues
+from booley.flows.metric_declarations import Better, FlowMetricValues
+from booley.flows.sim.custom_metrics import CustomSimMetric
 from booley.measurement.metrics_file import Bound, TableRules, TrackedMetric
 from booley.measurement.run_document import Verdict
 from booley.measurement.verdicts import (
@@ -205,6 +207,35 @@ def test_per_test_metric_reads_its_test_run() -> None:
     )
     assert error.verdict is Verdict.ERROR
     assert "smoke@1" in error.detail
+
+    custom = TableRules(
+        "t",
+        "vlnv:x#t",
+        "sim",
+        (_bound("smoke.ipc_min", "ipc", "min", 1.0, "smoke", "smoke@1"),),
+        (TrackedMetric("smoke.queue_depth", "queue_depth", "smoke", "smoke@1"),),
+        custom_metrics=(
+            CustomSimMetric("ipc", Better.HIGHER),
+            CustomSimMetric("queue_depth", Better.LOWER),
+        ),
+    )
+    for ipc, verdict in ((1.2, Verdict.MET), (0.8, Verdict.UNMET)):
+        per_test = {"ipc": {"smoke@1": ipc}, "queue_depth": {"smoke@1": 3}}
+        results = evaluate_table(custom, _flow_values(_values(per_test=per_test)))
+        assert [r.verdict for r in results] == [verdict, Verdict.TRACKED]
+    unobserved = replace(
+        _values(),
+        per_test_reasons={
+            "ipc": {"smoke@1": "its record has no number"},
+            "queue_depth": {"smoke@1": "its log has no record of it"},
+        },
+    )
+    assert [(r.verdict, r.detail) for r in evaluate_table(custom, _flow_values(unobserved))] == [
+        (Verdict.ERROR, "no ipc for Test Run smoke@1: its record has no number"),
+        (Verdict.ERROR, "no queue_depth for Test Run smoke@1: its log has no record of it"),
+    ]
+    bare = evaluate_table(custom, _flow_values(_values()))[0]
+    assert (bare.verdict, bare.detail) == (Verdict.ERROR, "no ipc for Test Run smoke@1")
 
 
 def test_exit_code_of_a_set_of_verdicts() -> None:

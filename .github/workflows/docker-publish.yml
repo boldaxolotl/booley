@@ -202,18 +202,12 @@ jobs:
             echo "overlay_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
           } >> "$GITHUB_OUTPUT"
 
+      # This job builds the published wheel and images, so it restores no
+      # cache; see .github/ci/README.md#release-jobs-restore-no-cache.
       - name: Set up Python
-        id: setup-python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-          cache: pip
-
-      # A prefix-restored pip cache never shrinks; see .github/ci/README.md#pip-cache.
-      - name: Drop pip cache restored from an older dependency set
-        if: steps.setup-python.outputs.cache-hit != 'true'
-        timeout-minutes: 3
-        run: python -m pip cache purge
 
       - name: Build wheel
         id: wheel
@@ -270,7 +264,6 @@ jobs:
             io.booley.image.schema=1
             io.booley.image.input-hash=${{ steps.version.outputs.substrate_input_hash }}
             io.booley.image.parent-id=${{ needs.runtime-base.outputs.image }}
-          cache-from: type=gha,scope=sandbox-substrate
 
       - name: Compute standard overlay schema-1 input hash
         id: overlay-contract
@@ -321,10 +314,6 @@ jobs:
             io.booley.image.schema=1
             io.booley.image.input-hash=${{ steps.overlay-contract.outputs.input_hash }}
             io.booley.image.parent-id=${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}@${{ steps.substrate.outputs.digest }}
-          cache-from: type=gha,scope=sandbox-wheel
-          # The shared scope has one writer: main pushes in test.yml. Release
-          # builds reuse it without replacing it with tag- or dispatch-specific
-          # state.
 
   # RISC-V uses the exact standard-substrate digest, then applies the same wheel
   # bytes as the standard final image.

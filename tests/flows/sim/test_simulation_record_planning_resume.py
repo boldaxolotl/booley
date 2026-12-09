@@ -156,9 +156,28 @@ def _seed_authenticated_states(
         if index < 1:
             (item_root / "result.json").write_bytes(result.canonical_bytes())
 
+    from booley.flows.sim.record import CheckpointWorkItemRecovery, SimulationCheckpointWriter
+
     manifest = store.load_manifest()
     recovery = store.scan(manifest)
-    SimulationRecord._open_checkpoint_writer(store, manifest, recovery, project).publish_initial()
+    interrupted = store.interrupted_attempts(recovery)
+    items = tuple(
+        CheckpointWorkItemRecovery(
+            i.work_item_id,
+            i.state,
+            i.attempt_count,
+            interrupted.get(i.work_item_id),
+            None if i.result is None else i.result.document,
+        )
+        for i in recovery.items
+    )
+    SimulationCheckpointWriter.open(
+        store.root.parent,
+        manifest,
+        manifest_path=store.manifest_path,
+        checkout_root=project,
+        recovery_items=items,
+    ).publish_initial()
 
 
 def _validated_manifest(store: SimulationRecordStore) -> ValidatedResumeManifest:
@@ -226,6 +245,7 @@ def test_resume_endpoint_refreshes_recovery_after_failure(
         doc = json.loads(sim_json.read_text(encoding="utf-8"))
         for entry in doc["checkpoint"]["work_items"]:
             if entry["state"] == "pending":
+                store.allocate_attempt_directory(entry["work_item_id"], "interrupted")
                 entry["state"] = "running"
                 entry["attempt_count"] = 1
         sim_json.write_text(json.dumps(doc), encoding="utf-8")

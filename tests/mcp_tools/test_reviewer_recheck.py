@@ -18,7 +18,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from booley.config.agent import AgentSettings, set_agent_settings
-from booley.core.booley_dir import resolve_common_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.models import AgentCallParams
 from booley.mcp._endpoint_dispatch import params_to_argv
 from booley.mcp.base import McpToolResult
@@ -572,7 +572,7 @@ def test_recheck_reads_only_the_given_file_and_writes_only_its_evidence(
     elsewhere = project.parent / "elsewhere" / "kept.json"
     elsewhere.parent.mkdir()
     evidence.replace(elsewhere)
-    booley_dir = resolve_common_booley_dir(project)
+    booley_dir = BooleyPaths.from_ambient(project).common_dir
     assert not list((booley_dir / "reviewer-evidence").glob("*.json"))
     before = {p for p in booley_dir.rglob("*") if p.is_file()}
 

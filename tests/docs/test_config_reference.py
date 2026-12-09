@@ -21,8 +21,9 @@ def _config_pages_text() -> str:
 # Project [interactive] recognizes migration inputs only: policy and app are
 # rejected, and no field supplies a current setting. Recognition stays intact;
 # tests/harness/test_doctor.py proves each field's user-visible replacement.
-# [worktree] is recognized so a leftover key gets one warning; it has no setting.
-MIGRATION_ONLY_TABLES = {"interactive", "worktree"}
+# [feedback] and [worktree] are recognized so a leftover key gets one warning;
+# neither has a current setting.
+MIGRATION_ONLY_TABLES = {"feedback", "interactive", "worktree"}
 
 
 @pytest.mark.parametrize("table", sorted(KNOWN_BOOLEY_TOML_TABLES - MIGRATION_ONLY_TABLES))

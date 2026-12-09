@@ -6,7 +6,7 @@ Untrusted JSON becomes one of these values only through :mod:`.codec`.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
@@ -77,6 +77,17 @@ class StrictGrade(StrEnum):
     FAIL = "fail"
     INCONCLUSIVE = "inconclusive"
     ERROR = "error"
+
+
+def aggregate_grade(grades: Sequence[str], *, complete: bool) -> str:
+    """Aggregate strict work-item grades: error > fail > incomplete/inconclusive > pass."""
+    if "error" in grades:
+        return "error"
+    if "fail" in grades:
+        return "fail"
+    if not complete or "inconclusive" in grades:
+        return "inconclusive"
+    return "pass"
 
 
 def grade_observations(

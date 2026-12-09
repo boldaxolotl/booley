@@ -94,6 +94,11 @@ def test_retired_leftovers_are_removed_from_booley_dir_parts() -> None:
         ".runtime/staged-runtime-inputs/0a1b.json",
         "tmp/fusesoc-isolated-cores/a",
         "tmp/core-projection-publication/a",
+        "findings.jsonl",
+        "findings.jsonl.tmp",
+        ".runtime/findings.lock",
+        "BOOLEY-FEEDBACK.md",
+        "FEEDBACK-REPORT.md",
     ):
         with pytest.raises(UnclassifiedBooleyPathError):
             booley_dir_class(path)
@@ -133,40 +138,36 @@ def test_project_with_tracked_retired_histories_and_old_nested_checkout_stays_cl
     """Tracked retired histories and an old nested checkout do not crash or misclassify live state."""
     from tests.booley_checkouts_support import isolate_git
 
-    from booley.core.booley_dir import reset_cache, resolve_booley_dir
+    from booley.core.booley_dir import BooleyPaths
     from booley.core.booley_dir_parts import BooleyDirClass, iter_booley_dir
     from booley.fusesoc.fusesoc_registry import discover_cores
     from booley.runtime.worktrees import copy_snapshot, unclassified_paths, untracked_common_paths
 
     isolate_git(tmp_path, monkeypatch)
-    reset_cache()
     root = tmp_path / "project"
     booley_dir = _seed_legacy_project(root)
 
-    try:
-        assert resolve_booley_dir(root) == booley_dir.resolve()
-        walked = dict(iter_booley_dir(booley_dir))
-        assert walked["booley.toml"] is BooleyDirClass.VERSIONED
-        assert walked["cores"] is BooleyDirClass.VERSIONED
-        assert walked["runtime/jobs"] is BooleyDirClass.COMMON
-        assert all(
-            walked[name] is None for name in ("goals", "tickets", "project", ".baseline-wt-old")
-        )
+    assert BooleyPaths.from_ambient(root).checkout_dir == booley_dir.resolve()
+    walked = dict(iter_booley_dir(booley_dir))
+    assert walked["booley.toml"] is BooleyDirClass.VERSIONED
+    assert walked["cores"] is BooleyDirClass.VERSIONED
+    assert walked["runtime/jobs"] is BooleyDirClass.COMMON
+    assert all(
+        walked[name] is None for name in ("goals", "tickets", "project", ".baseline-wt-old")
+    )
 
-        unclassified = set(unclassified_paths(booley_dir))
-        assert unclassified.isdisjoint({"goals", "tickets", "project"})
+    unclassified = set(unclassified_paths(booley_dir))
+    assert unclassified.isdisjoint({"goals", "tickets", "project"})
 
-        dest = tmp_path / "snapshot"
-        skipped = set(copy_snapshot(booley_dir, dest))
-        assert (dest / "booley.toml").is_file() and (dest / "cores" / "live.core").is_file()
-        assert not (dest / "goals").exists() and not (dest / "tickets").exists()
-        assert not (dest / ".baseline-wt-old").exists()
-        assert skipped.isdisjoint({"goals", "tickets", "project"})
+    dest = tmp_path / "snapshot"
+    skipped = set(copy_snapshot(booley_dir, dest))
+    assert (dest / "booley.toml").is_file() and (dest / "cores" / "live.core").is_file()
+    assert not (dest / "goals").exists() and not (dest / "tickets").exists()
+    assert not (dest / ".baseline-wt-old").exists()
+    assert skipped.isdisjoint({"goals", "tickets", "project"})
 
-        assert untracked_common_paths(root, booley_dir) == ["runtime/jobs"]
-        assert discover_cores(root) == [(booley_dir / "cores" / "live.core").resolve()]
-    finally:
-        reset_cache()
+    assert untracked_common_paths(root, booley_dir) == ["runtime/jobs"]
+    assert discover_cores(root) == [(booley_dir / "cores" / "live.core").resolve()]
 
 
 def test_unclassified_path_is_rejected():

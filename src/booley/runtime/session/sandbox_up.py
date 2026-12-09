@@ -22,10 +22,10 @@ from booley.core.boundary import BoundaryError
 from booley.core.project_identity import project_label_id
 from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
 from booley.runtime import host_docker as idk
+from booley.runtime import sandbox_spec
 from booley.runtime.images import IdentityStatus, compare_issued_build, compare_issued_image
 from booley.runtime.project_prepare import find_post_setup_hook
 from booley.runtime.session import _session_ops as ops
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import (
     incontainer_setup,
     license_relay,
@@ -46,27 +46,28 @@ _T = TypeVar("_T")
 _REBUILD_RERUN = "Run `booley session up --rebuild` again once the cause is fixed."
 
 
-def _preflight(spec: dict, *, license_required: bool = False) -> None:
+def _preflight(spec: sandbox_spec.SandboxSpec, *, license_required: bool = False) -> None:
     """Refuse to start when Booley's Docker objects are absent.
 
     The spec was already validated against host ``[sandbox] egress``, so its
-    ``--network`` flags name the mode's network: the egress network must exist,
+    ``networks`` name the mode's network: the egress network must exist,
     and the routed unproxied network is created on demand.
     """
-    networks = ops.flag_values(spec.get("runArgs"), "--network")
-    if dc.EGRESS_NETWORK in networks and not idk.network_exists(dc.EGRESS_NETWORK):
+    networks = spec.networks
+    if sandbox_spec.EGRESS_NETWORK in networks and not idk.network_exists(
+        sandbox_spec.EGRESS_NETWORK
+    ):
         raise SessionError(
-            f"the '{dc.EGRESS_NETWORK}' network does not exist — run `booley init` "
+            f"the '{sandbox_spec.EGRESS_NETWORK}' network does not exist — run `booley init` "
             "first (it creates the network, egress proxy, and idle reaper)"
         )
-    if dc.UNPROXIED_NETWORK in networks:
+    if sandbox_spec.UNPROXIED_NETWORK in networks:
         try:
             idk.ensure_unproxied_network()
         except RuntimeError as exc:
-            raise SessionError(f"cannot prepare {dc.UNPROXIED_NETWORK}: {exc}") from exc
-    image = str(spec.get("image", ""))
-    if image and not idk.image_exists(image):
-        raise SessionError(f"the sandbox image '{image}' is not built — run `booley init`")
+            raise SessionError(f"cannot prepare {sandbox_spec.UNPROXIED_NETWORK}: {exc}") from exc
+    if not idk.image_exists(spec.image):
+        raise SessionError(f"the sandbox image '{spec.image}' is not built — run `booley init`")
     if license_required:
         from booley.eda.provisioning.licensing.flexnet_docker import RELAY_IMAGE
 
@@ -77,16 +78,14 @@ def _preflight(spec: dict, *, license_required: bool = False) -> None:
             )
 
 
-def _warn_on_stale_sandbox_image(spec: dict, workspace: Path) -> None:
+def _warn_on_stale_sandbox_image(spec: sandbox_spec.SandboxSpec, workspace: Path) -> None:
     """Warn once when the issued Sandbox Image drifts from config or host Booley code.
 
-    Advisory only: the devcontainer spec is the user's to regenerate, never
+    Advisory only: the issued SandboxSpec is the user's to refresh or reseed, never
     rewritten behind their back. Both checks prove mismatch before warning so
     equivalent same-source rebuilds and unlabeled images stay silent.
     """
-    spec_image = spec.get("image")
-    if not isinstance(spec_image, str) or not spec_image:
-        return
+    spec_image = spec.image
     reasons: list[str] = []
     expected = project_sandbox_image(workspace)
     if spec_image != expected:
@@ -98,7 +97,7 @@ def _warn_on_stale_sandbox_image(spec: dict, workspace: Path) -> None:
                 expected,
             )
         elif comparison.status is IdentityStatus.MISMATCH:
-            reasons.append(f"devcontainer.json image != [sandbox].image '{expected}'")
+            reasons.append(f"issued SandboxSpec image != [sandbox].image '{expected}'")
     build = compare_issued_build(spec_image)
     if build.status is IdentityStatus.MISMATCH:
         reasons.append(f"it contains stale Booley code ({build.detail})")
@@ -111,22 +110,19 @@ def _warn_on_stale_sandbox_image(spec: dict, workspace: Path) -> None:
         )
 
 
-def _warn_on_stale_session_containers(spec: dict, workspace: Path) -> None:
+def _warn_on_stale_session_containers(spec: sandbox_spec.SandboxSpec, workspace: Path) -> None:
     """Warn when a live Sandbox was created from a superseded image.
 
     A rebuild moves the tag but never touches running containers, so a fresh
     build is silently not what the open session executes. Uses
     :func:`sessions_on_stale_image`, which compares resolved image IDs.
     """
-    image = spec.get("image")
-    if not isinstance(image, str) or not image:
-        return
-    for name in ops.sessions_on_stale_image(workspace, image):
+    for name in ops.sessions_on_stale_image(workspace, spec.image):
         logger.warning(
             "container '%s' is running an image superseded by a rebuild of "
             "'%s'; to pick up the new image, %s.",
             name,
-            image,
+            spec.image,
             ops.stale_image_advice(workspace),
         )
 
@@ -165,7 +161,7 @@ def probe_headless_container(workspace: Path) -> HeadlessContainer | None:
     Return ``None`` when it does not exist; raise ``SessionError`` when Docker fails or
     answers with something other than a complete inspection.
     """
-    name = dc.session_container_name(workspace)
+    name = sandbox_spec.session_container_name(workspace)
     try:
         # The adapter ignores the bound, so the value passed here has no effect.
         state = docker_cli.inspect(_unbounded_docker_runner, "container", name, timeout=0)
@@ -200,7 +196,7 @@ def remove_headless_container(
     workspace: Path, *, before_stop: Callable[[Sandbox], None] | None = None
 ) -> str | None:
     """Verify ownership, stop if running, and remove this Project's canonical headless Sandbox."""
-    name = dc.session_container_name(workspace)
+    name = sandbox_spec.session_container_name(workspace)
     found = probe_headless_container(workspace)
     if found is None:
         return None
@@ -271,7 +267,7 @@ def _remove_for_rebuild(
 ) -> None:
     """Prove startability before removing the canonical headless Sandbox."""
     # Built and discarded: it checks gateway exports and credential policy with no Docker call.
-    session_argv.docker_run_argv(request.spec, workspace, request.name)
+    session_argv.docker_run_argv_from_spec(request.spec, request.name)
     remove_headless_container(workspace, before_stop=before_stop)
 
 
@@ -285,8 +281,8 @@ def _remove_failed_candidate(request: UpRequest, *, relay_created: bool) -> None
 
 @dataclass(frozen=True)
 class UpRequest:
-    spec: dict
-    issuance: Any
+    spec: sandbox_spec.SandboxSpec
+    issuance: runtime_spec.Issuance
     profile: Any
     name: str
     labels: tuple[str, ...]
@@ -294,29 +290,27 @@ class UpRequest:
     ui: bool = True
 
 
-def validate_up_spec(workspace: Path) -> tuple[dict[str, Any], Any]:
-    """Load and validate the host-issued Sandbox spec and its pinned image."""
-    spec = ops.load_spec(workspace)
+def validate_up_spec(workspace: Path) -> runtime_spec.IssuedSandboxSpec:
+    """Validate the host-issued SandboxSpec in PrivateStore and its pinned image."""
     try:
-        issuance = runtime_spec.validate(workspace, spec, dc.devcontainer_path(workspace))
+        return runtime_spec.validate_issued(workspace)
     except runtime_spec.RuntimeSpecError as exc:
         raise SessionError(
             f"refusing Sandbox startup: {exc}; {ops.spec_refusal_remedy(workspace, exc)}"
         ) from exc
-    return spec, issuance
 
 
 def prepare_up_request(workspace: Path) -> UpRequest:
-    spec, issuance = validate_up_spec(workspace)
-    profile = ops.requested_issued_license(workspace, issuance)
-    _preflight(spec, license_required=profile is not None)
-    _warn_on_stale_sandbox_image(spec, workspace)
+    issued = validate_up_spec(workspace)
+    profile = ops.requested_issued_license(workspace, issued.issuance)
+    _preflight(issued.spec, license_required=profile is not None)
+    _warn_on_stale_sandbox_image(issued.spec, workspace)
     return UpRequest(
-        spec,
-        issuance,
+        issued.spec,
+        issued.issuance,
         profile,
-        dc.session_container_name(workspace),
-        runtime_spec.labels(issuance),
+        sandbox_spec.session_container_name(workspace),
+        runtime_spec.labels(issued.issuance),
         license_relay.resources(workspace),
     )
 
@@ -341,7 +335,6 @@ def _create_or_resume_session(workspace: Path, request: UpRequest, *, exists: bo
     if created:
         _create_session_container(
             request.spec,
-            workspace,
             request.name,
             request.labels,
             request.profile,
@@ -354,12 +347,10 @@ def _create_or_resume_session(workspace: Path, request: UpRequest, *, exists: bo
     env = None if request.ui else {incontainer_setup.NO_UI_ENV: "1"}
     # Both lifecycle commands run the registrar, which launches the Automatic Doctor.
     _run_main_checkout_setup(workspace, request, env, created=created, relay_created=relay_created)
-    if created and request.spec.get("postCreateCommand"):
-        ops.run_hook(
-            request.name, str(request.spec["postCreateCommand"]), "postCreateCommand", env
-        )
-    if request.spec.get("postStartCommand"):
-        ops.run_hook(request.name, str(request.spec["postStartCommand"]), "postStartCommand", env)
+    if created and request.spec.post_create_command:
+        ops.run_hook(request.name, request.spec.post_create_command, "postCreateCommand", env)
+    if request.spec.post_start_command:
+        ops.run_hook(request.name, request.spec.post_start_command, "postStartCommand", env)
     return relay_created
 
 
@@ -389,11 +380,9 @@ def _run_main_checkout_setup(
 
 def _require_resumable(workspace: Path, request: UpRequest) -> None:
     """Refuse to resume an existing Sandbox that does not match the current issuance."""
-    # The match skips a gateway variable this shell lacks, so name it first.
-    session_argv.require_forwarded_gateway(request.spec)
-    if not ops.container_matches_issuance(
-        request.name, request.issuance, spec=request.spec, workspace=workspace
-    ):
+    # Pre-check so a missing gateway variable is named directly instead of a generic mismatch.
+    session_argv.require_forwarded_gateway_for_spec(request.spec)
+    if not ops.container_matches_issuance(request.name, request.issuance, spec=request.spec):
         raise SessionError(
             f"existing Sandbox {request.name!r} does not match the current host "
             f"issuance; {ops.sandbox_remedy(workspace)}"
@@ -418,7 +407,7 @@ def _start_and_verify(
         candidate_ready = True
         if expected_image_id is not None:
             if not ops.container_matches_issuance(
-                request.name, request.issuance, spec=request.spec, workspace=workspace
+                request.name, request.issuance, spec=request.spec
             ):
                 raise SessionError(
                     "refreshed Sandbox labels or network topology do not match "
@@ -482,8 +471,7 @@ def run_up_transaction(
 
 
 def _create_session_container(
-    spec: dict,
-    workspace: Path,
+    spec: sandbox_spec.SandboxSpec,
     name: str,
     labels: tuple[str, ...],
     profile: Any,
@@ -492,7 +480,7 @@ def _create_session_container(
     relay_image_id: str | None,
 ) -> None:
     """Create the issued Session and roll back every owned relay on failure."""
-    result = ops.run_argv(session_argv.docker_run_argv(spec, workspace, name))
+    result = ops.run_argv(session_argv.docker_run_argv_from_spec(spec, name))
     if result.returncode != 0:
         if relay_created:
             license_relay.remove(relay)

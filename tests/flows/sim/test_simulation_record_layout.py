@@ -193,10 +193,11 @@ def test_the_old_directory_names_are_not_aliases(reports: Path) -> None:
     older = copy_older_invocation("0.4.0", "complete", reports)
     older_manifest = _manifest_of(older, "complete")
 
-    # Readers of a manifest path refuse the old name as an older Booley's record.
+    # Readers of a manifest path or a Target's report refuse the old name as an older Booley's.
     for read in (
         lambda: authenticate_work_item(older_manifest, "item:0:0"),
         lambda: collect_pre_sim_firings(older_manifest),
+        lambda: collect_pre_sim_firings(older_manifest.parents[1] / "simulation.json"),
     ):
         with pytest.raises(ValueError) as refused:
             read()

@@ -28,6 +28,7 @@ from booley.mcp.job_results import _read_report_json
 from tests.conftest import symlink_or_skip
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.simulation_record_test_support import (
+    _forge_firing_identity,
     _recorded_simulation_record,
     outcome_stub,
 )
@@ -119,6 +120,7 @@ def test_cycle_card_global_limits_and_utf8_names(tmp_path, monkeypatch, budget):
         outcome_stub(
             str(index),
             manifest_path=Path("/sim/record/manifest.json"),
+            target_root=Path("/sim"),
             aggregate_grade="fail",
             observations=[
                 recorded.fact(run, test="é" * 256, cycle_count=value, detail={})
@@ -131,6 +133,7 @@ def test_cycle_card_global_limits_and_utf8_names(tmp_path, monkeypatch, budget):
         outcome_stub(
             item.target["selector"],
             manifest_path=item.manifest_path,
+            target_root=item.target_root,
             aggregate_grade=item.aggregate_grade,
             observations=[],
         )
@@ -157,6 +160,7 @@ def test_simulation_record_card_renders_each_target_once(tmp_path, monkeypatch):
         outcome_stub(
             name,
             manifest_path=Path("/sim/record/manifest.json"),
+            target_root=Path("/sim"),
             aggregate_grade="pass",
             observations=[recorded.fact(smoke, test="smoke", cycle_count=0, detail={})],
         )
@@ -173,6 +177,7 @@ def test_cycle_card_preserves_complete_reason_strings(reason, tmp_path):
     outcome = outcome_stub(
         "sim",
         manifest_path=Path("/target/record/manifest.json"),
+        target_root=Path("/target"),
         aggregate_grade="fail",
         coverage_reference={},
         observations=[
@@ -384,10 +389,10 @@ def _production_resume_flow(tmp_path, monkeypatch, original, invocation, counter
     # Each flow keeps its own counters: the executor is chosen by the flow that builds it.
     monkeypatch.setattr(
         "booley.flows.sim.flow.SimulationRecordExecutor",
-        lambda *, invoke: (
+        lambda *, invoke, **kwargs: (
             _executor(invocation / "build", counters)
             if invoke.__self__ is flow
-            else build(invoke=invoke)
+            else build(invoke=invoke, **kwargs)
         ),
     )
     return flow, PreparedSimulationEndpoint((), validated, ("sim",), {})
@@ -416,7 +421,7 @@ def test_production_resume_corruption_uses_simulation_record_integrity_outcome(
 
     original, flow, prepared, counters = _third_invocation_resume(tmp_path, monkeypatch)
     flow._args.dry_run = dry_run
-    (original.pre_sim_firings[0].path.parents[3] / "result.json").write_text("{}")
+    _forge_firing_identity(original.pre_sim_firings[0])
     result = flow.run_prepared_simulation(prepared, _admission())
     assert result.exit_code == 2
     assert "Simulation Record integrity failure:" in result.report_text
@@ -486,13 +491,12 @@ def test_production_postscan_corruption_preserves_authenticated_current_evidence
     original, flow, prepared, counters = _third_invocation_resume(
         tmp_path, monkeypatch, interrupted=True
     )
-    result_path = original.pre_sim_firings[0].path.parents[3] / "result.json"
     project = flow._simulation_record_endpoint_outcome
 
     def corrupt_after_authenticated_projection(outcomes):
         result = project(outcomes)
         assert result.detail["pre_sim_current"] == 1
-        result_path.write_text("{}")
+        _forge_firing_identity(original.pre_sim_firings[0])
         return result
 
     monkeypatch.setattr(
@@ -521,9 +525,8 @@ def _observed_hook_request(tmp_path, observer):
     plan, _disclosures = _pre_sim_plan("immutable", commands, lambda document: None)
     store = SimulationRecordStore(tmp_path / "reports/1/targets/sim/record")
     store.publish_manifest(plan.manifest)
-    request = _request(
-        store, plan.manifest, plan.manifest.document["work_items"][0], tmp_path, invocation=1
-    )
+    item = plan.manifest.document["work_items"][0]
+    request = _request(store, plan.manifest, item, tmp_path, invocation=1, checkpointed=True)
     request = replace(request, pre_sim_firing_published=observer)
     _executor(tmp_path / "build", {}).prepare_attempt(request)
     evidence = run_pre_sim_commands(
@@ -560,7 +563,7 @@ def test_actual_publication_observer_checkpoint_and_exception_semantics(tmp_path
     sidecars = tuple((request.attempt_directory / "pre-sim").glob("*.json"))
     assert len(events) == len(sidecars) == int(stop != "before")
     if sidecars:
-        firings = collect_pre_sim_firings(request.store.manifest_path)
+        firings = collect_pre_sim_firings(request.store.root.parent / "simulation.json")
         assert [firing.key for firing in firings] == events
         assert firings[0].document["stdout_tail"] == "observed-hook\n"
 
@@ -570,7 +573,6 @@ def _current_observed_hook_dag(tmp_path, monkeypatch, flow):
     # `_record_pre_sim_firing`; only the Flow's own observer proves its authority.
     from dataclasses import replace
 
-    from booley.flows.sim.record import collect_pre_sim_firings
     from tests.flows.sim.test_endpoint_record_lifecycle import _successful_pre_sim_record
     from tests.flows.sim.test_simulation_record_dependency import _add_observed_cycles
 
@@ -602,7 +604,7 @@ def _current_observed_hook_dag(tmp_path, monkeypatch, flow):
         observer=flow._record_pre_sim_firing,
     )
     # One outcome that holds both roles' firings, which the endpoint retains on a scan error.
-    firings = collect_pre_sim_firings(candidate.manifest_path, baseline.manifest_path)
+    firings = (*candidate.pre_sim_firings, *baseline.pre_sim_firings)
     return replace(candidate, pre_sim_firings=firings)
 
 
@@ -622,7 +624,7 @@ def test_retained_current_baseline_uses_actual_flow_publication_authority(observ
     result = flow._simulation_record_endpoint_outcome([candidate])
     assert result.detail["pre_sim_current"] == 1
     firing = next(f for f in candidate.pre_sim_firings if f.document["role"] == "candidate")
-    (firing.path.parents[3] / "result.json").write_text("{}")
+    _forge_firing_identity(firing)
     result = flow._attach_published_pre_sim(result)
     assert result.exit_code == 2
     assert result.detail["pre_sim_current"] == 2
@@ -633,10 +635,10 @@ def test_retained_current_baseline_uses_actual_flow_publication_authority(observ
     assert all(record["terminal"] is False for record in result.detail["pre_sim_runs"])
 
 
-def test_published_hook_collection_scans_each_simulation_record_once(
+def test_published_hook_collection_reads_checkpoints_without_store_scans(
     observed_hook_flow, monkeypatch
 ):
-    # Private seam: `_attach_published_pre_sim` is the call that scans hook storage, and it runs
+    # Private seam: `_attach_published_pre_sim` is the call that reads hook storage, and it runs
     # only inside a full run after the endpoint outcome.
     from collections import Counter
 
@@ -653,11 +655,11 @@ def test_published_hook_collection_scans_each_simulation_record_once(
 
     monkeypatch.setattr(SimulationRecordStore, "scan", counted)
     result = flow._attach_published_pre_sim(
-        EndpointOutcome(report_text=""), candidate.manifest_path
+        EndpointOutcome(report_text=""), candidate.target_root / "simulation.json"
     )
     assert result.detail["pre_sim_total"] == result.detail["pre_sim_current"] == 2
     assert set(result.detail["pre_sim_roles"]) == {"candidate", "cycle_count_baseline"}
-    assert sorted(scans.values()) == [1, 1], "each Simulation Record is scanned once"
+    assert scans == {}, "collection reads checkpoints, not the record store"
 
 
 def _published_hook_budget_boundary(flow, candidate, roomy):
@@ -716,7 +718,7 @@ def _published_hook_budget_run(tmp_path, monkeypatch, *, roomy=False, corrupt=Fa
             firing = next(
                 f for f in candidate.pre_sim_firings if f.document["role"] == "candidate"
             )
-            (firing.path.parents[3] / "result.json").write_text("{}")
+            _forge_firing_identity(firing)
         result = flow._simulation_record_endpoint_outcome([candidate])
         assert reads == []
         evidence["reads"] = reads
@@ -738,7 +740,7 @@ def test_final_published_baseline_hooks_bound_cycle_text(tmp_path, monkeypatch, 
     assert len(result.detail["pre_sim_lines"]) == 2
     (paths,) = evidence["reads"]
     invocation = flow._reserved_invocation_dir
-    assert set(paths) == set((invocation / "targets").glob("*/record/manifest.json"))
+    assert set(paths) == set((invocation / "targets").glob("*/simulation.json"))
     assert result.report_text.count("pre_run_commands") == 2
     assert result.report_text.count("Candidate:") == 1
     assert result.report_text.count("Cycle Count baseline:") == 1
@@ -882,7 +884,7 @@ def test_alias_normalization_precedes_simulation_preparation(
     from booley.flows.sim.mode import SimulationMode
 
     alias, data = project_alias
-    monkeypatch.setattr("booley.core.booley_dir.resolve_checkout_booley_dir", lambda _root: alias)
+    monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(alias))
     flow = SimulateFlow()
     result = flow.execute(
         SimRequest(
@@ -992,14 +994,12 @@ def test_host_run_refuses_reservation_under_symlinked_booley_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reports_name: str
 ) -> None:
     """A symlinked ``.booley`` is refused at reservation for every report root."""
-    from booley.core.booley_dir import reset_cache
 
     project = tmp_path / "project"
     project.mkdir()
     symlinked_booley_dir(project, tmp_path / "external")
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.chdir(project)
-    reset_cache()
     report_dir = project / ".booley" / reports_name
 
     flow = SimulateFlow()
@@ -1126,6 +1126,7 @@ def test_mcp_simulation_record_details_bound_observations_without_collapsing_axe
     outcome = outcome_stub(
         "sim",
         manifest_path=tmp_path / "targets/sim/record/manifest.json",
+        target_root=tmp_path / "targets/sim",
         summary_path=tmp_path / "targets/sim/record/summary.json",
         coverage_reference=None,
         aggregate_grade="fail",
@@ -1150,6 +1151,7 @@ def test_simulation_record_report_preserves_the_failed_simulator_reason(tmp_path
     outcome = outcome_stub(
         "sim_fail",
         manifest_path=tmp_path / "record/manifest.json",
+        target_root=tmp_path,
         aggregate_grade="fail",
         observations=(
             recorded.fact(unnamed, test=None, detail={"reason": "intentional simulator failure"}),
@@ -1297,6 +1299,7 @@ def _coverage_card(tmp_path: Path, coverage_record: SimpleNamespace) -> list[str
     outcome = outcome_stub(
         "sim_soc",
         manifest_path=tmp_path / "targets/sim_soc/record/manifest.json",
+        target_root=tmp_path / "targets/sim_soc",
         aggregate_grade="pass",
         coverage_reference={},
         observations=(),

@@ -21,7 +21,7 @@ from booley.runtime import auth_token
 from booley.runtime.platform_paths import docker_mount_path
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
-from booley.runtime.session import issuance_invalidation, session_argv, session_runtime
+from booley.runtime.session import issuance_invalidation, session_runtime
 from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import sandbox_image
@@ -175,21 +175,6 @@ class TestAuthStatusReport:
 
 
 class TestInjection:
-    @pytest.mark.parametrize(
-        ("var", "app", "value", "expected"),
-        [
-            ("OPENAI_API_KEY", "codex", _API_KEY, _API_KEY),
-            ("CLAUDE_CODE_OAUTH_TOKEN", None, None, ""),
-            # Only stored token vars get the file fallback; others keep the CLI's empty string.
-            ("NOT_A_TOKEN", "codex", _API_KEY, ""),
-        ],
-    )
-    def test_session_runtime_resolves_localenv_from_store(self, home, var, app, value, expected):
-        if app:
-            auth_token.store_token(value, app)
-
-        assert session_argv.substitute(f"${{localEnv:{var}}}", home) == expected
-
     def test_sandbox_injects_stored_codex_key(self, home, monkeypatch):
         from booley.harness import sandbox
 
@@ -515,7 +500,6 @@ def test_uninitialized_nested_checkout_is_not_adopted_as_ancestor_project(tmp_pa
 
 @pytest.fixture
 def auth_project(home, monkeypatch):
-    from booley.core.booley_dir import reset_cache
 
     (home / "config").mkdir(mode=0o700)
     project = home / "project"
@@ -524,7 +508,6 @@ def auth_project(home, monkeypatch):
     (data / "booley.toml").write_text('[agent]\nprovider="codex"\nauth="api_key"\n')
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
-    reset_cache()
     return project
 
 
@@ -640,7 +623,6 @@ def _auth_reseed_boundaries(project, monkeypatch, issue_error=None):
     # Image lookups run Docker; no shared fake covers issuance's Docker calls yet.
     monkeypatch.setattr(session_issuance, "_resolve_image_id", lambda _: "sha256:" + "a" * 64)
     monkeypatch.setattr(session_issuance, "_project_data_alias_capable", lambda *a: False)
-    monkeypatch.setattr(session_issuance, "_pin_initialize_command", lambda *a: None)
     monkeypatch.setattr(session_issuance, "_seal_with_requirements", lambda *a: "synthetic-digest")
     issued = SimpleNamespace(license_profile=None, project_data_layout="legacy")
     monkeypatch.setattr(session_issuance, "_issuance", lambda *a, **k: issued)

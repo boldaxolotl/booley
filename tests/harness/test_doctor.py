@@ -25,7 +25,7 @@ from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport,
 from booley.config.agent import AgentSettings
 from booley.config.sandbox import project_image_name
 from booley.core import sandbox_layout
-from booley.core.booley_dir import reset_cache, resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.host_shell import quote_arg
 from booley.core.models import AgentCallParams, AgentResult
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
@@ -44,16 +44,18 @@ from booley.harness.setup import readiness
 from booley.harness.setup.guidance_links import ensure_guidance_links
 from booley.presentation import colors
 from booley.runtime import agents as runtime_agents
-from booley.runtime import auth_token, doctor_stamp, project_gitignore, sandbox_apply
+from booley.runtime import auth_token, doctor_stamp, project_gitignore, sandbox_apply, sandbox_spec
 from booley.runtime.images import image_identity, image_inspection, project_image
 from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
+from booley.runtime.sandbox_spec import SandboxSpec
 from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import (
     incontainer_setup,
     issuance_invalidation,
     session_admission,
+    session_issuance,
     session_runtime,
 )
 from booley.targets.catalog import TargetCatalog
@@ -67,7 +69,6 @@ from tests.booley_checkouts_support import (
     linked_worktree,
 )
 from tests.conftest import add_git_command_config
-from tests.devcontainer_spec_support import build_spec
 from tests.diagnostic_helpers import _Rec
 from tests.docker_cli_guard import docker_cli_answers, route_docker_helper_through_subprocess_run
 from tests.docker_host_support import fake_docker_host, fake_sandbox_meminfo
@@ -83,7 +84,9 @@ from tests.harness.doctor_run_support import (
     enter_sandbox,
     finding_messages,
     findings,
+    forward_to_git,
     git_init,
+    hide_booley_dir,
     run_doctor,
     runtime_setup,
     script_flow,
@@ -91,8 +94,10 @@ from tests.harness.doctor_run_support import (
     write_bad_overlay,
     write_project,
 )
+from tests.harness.setup.hook_shim_support import install_old_hooks, write_hook
 from tests.runtime.test_sandbox_remedy_workflows import EXTERNAL, HEADLESS_REFRESH, HEADLESS_RESEED
 from tests.sandbox_venue_fake import place
+from tests.session_issuance_support import store_issued_spec
 from tests.subprocess_budget import run_bounded_child
 
 
@@ -149,19 +154,6 @@ def _answer_command(
     def run(cmd, **kwargs):
         if matches([str(part) for part in cmd]):
             return subprocess.CompletedProcess(cmd, returncode, stdout=stdout, stderr=stderr)
-        return other_commands(cmd, **kwargs)
-
-    monkeypatch.setattr(doctor.subprocess, "run", run)
-
-
-def _forward_to_git(monkeypatch: pytest.MonkeyPatch, *tokens: str) -> None:
-    """Run the Git commands naming any of *tokens* for real; every other one uses the current fake."""
-    other_commands = doctor.subprocess.run
-
-    def run(cmd, **kwargs):
-        argv = [str(part) for part in cmd]
-        if argv[:1] == ["git"] and any(token in argv for token in tokens):
-            return REAL_RUN(cmd, **kwargs)
         return other_commands(cmd, **kwargs)
 
     monkeypatch.setattr(doctor.subprocess, "run", run)
@@ -276,8 +268,7 @@ def test_doctor_passes_interactive_checks_when_seeded(tmp_path, monkeypatch, cap
 
     output = capsys.readouterr().out
     assert rc == 0
-    assert "devcontainer.json matches the spec `booley init` would write" in output
-    assert "Booley files excluded from git" in output
+    assert "issued Sandbox spec matches the spec `booley init` would issue" in output
     assert "Bundled VS Code extensions" not in output
 
 
@@ -323,7 +314,7 @@ permanent = true
     assert rc == 0
     output = capsys.readouterr().out
     # A pass row is "  ✓  <message>"; the counts table's "✓ passed" row always prints.
-    pass_row = "  ✓  devcontainer.json matches the spec `booley init` would write"
+    pass_row = "  ✓  issued Sandbox spec matches the spec `booley init` would issue"
     assert (pass_row not in colors.strip_ansi(output)) is concise
     stamp = doctor_stamp.load_stamp(booley_dir)
     assert stamp is not None, output
@@ -387,14 +378,14 @@ def test_doctor_fails_and_does_not_stamp_agent_app_drift(tmp_path, monkeypatch, 
         encoding="utf-8",
     )
     monkeypatch.setenv("OPENAI_API_KEY", "sk-fixture")
-    dc.write_devcontainer(tmp_path, build_spec(dc.APP_CLAUDE))
+    _issue_claude_spec(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
 
     rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
 
     output = colors.strip_ansi(capsys.readouterr().out)
     assert rc == 1
-    assert "  ✗  devcontainer.json Agent CLIs ['claude'] (BOOLEY_AGENT_APP 'claude')" in output
+    assert "  ✗  issued Sandbox spec Agent CLIs ['claude'] (BOOLEY_AGENT_APP 'claude')" in output
     assert re.search(r"^  ✗ failed +1$", output, re.M)
     assert "[agent] clis ['codex']" in output
     assert doctor_stamp.load_stamp(booley_dir) is None
@@ -470,7 +461,7 @@ def test_mcp_checks_report_spec_issued_for_other_cli_set(tmp_path, monkeypatch, 
         ),
         encoding="utf-8",
     )
-    dc.write_devcontainer(tmp_path, build_spec(dc.APP_CLAUDE))
+    _issue_claude_spec(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
 
     rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
@@ -483,29 +474,31 @@ def test_mcp_checks_report_spec_issued_for_other_cli_set(tmp_path, monkeypatch, 
     )
 
 
-def test_doctor_warns_when_devcontainer_missing(tmp_path, monkeypatch, capsys):
+def test_doctor_warns_when_no_sandbox_spec_is_issued(tmp_path, monkeypatch, capsys):
     booley_dir = write_project(tmp_path, seed_interactive=False)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
 
-    rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
+    doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
 
-    output = capsys.readouterr().out
-    # Configuration currency warns; the independent host issuance check fails.
-    assert rc == 1
-    assert "Sandbox host issuance is invalid" in output
-    assert "no .devcontainer/devcontainer.json" in output
+    assert "no issued Sandbox spec" in capsys.readouterr().out
+
+
+def _issue_claude_spec(root: Path) -> None:
+    """Replace the seeded issued record with one for the Claude CLI."""
+    spec = SandboxSpec(
+        image=project_image_name(root), agent_app="claude", cli_policies={"claude": "subscription"}
+    )
+    store_issued_spec(root, spec)
 
 
 def _doctor_project(root: Path) -> Path:
-    """Commit a Project with a drifted Sandbox spec and guidance; return its booley.toml."""
+    """Commit a Project with an issued Claude spec and guidance; return its booley.toml."""
     init_repo(root)
     booley_dir = write_project(root)
+    hide_booley_dir(root)
     toml = booley_dir / "booley.toml"
     toml.write_text(toml.read_text(encoding="utf-8") + 'default = "claude"\n', encoding="utf-8")
-    spec_path = dc.devcontainer_path(root)
-    spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    spec.setdefault("remoteEnv", {})["BOOLEY_AGENT_APP"] = "auto"
-    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    _issue_claude_spec(root)
     (booley_dir / "AGENTS.md").write_text("# Guidance\n", encoding="utf-8")
     ensure_guidance_links(root, booley_dir)
     commit_all(root)
@@ -530,7 +523,7 @@ def test_doctor_checks_the_main_checkouts_sandbox_spec_from_a_linked_worktree(
     root = main if checkout == "main" else _prepared_worktree(main, tmp_path / "thread")
     if checkout == "invalid-main":
         toml.write_text("sandbox = 1\n", encoding="utf-8")
-    patch_doctor_environment(monkeypatch, root, root / ".booley")
+    patch_doctor_environment(monkeypatch, root, root / ".booley", rebuilt_memory="1g")
     git = subprocess.run.__self__  # the Git fake that environment installed
 
     result = run_doctor(root)
@@ -551,7 +544,7 @@ def test_doctor_checks_the_main_checkouts_sandbox_spec_from_a_linked_worktree(
     drift = findings(result, "interactive.devcontainer-drift")
     assert [Path(f.subject) for f in drift] == [dc.devcontainer_path(main)]
     assert findings(result, "guidance.links-unhealthy") == []
-    assert not any("no .devcontainer/devcontainer.json" in f.message for f in result.findings)
+    assert not any("no issued Sandbox spec" in f.message for f in result.findings)
     notes = [f for f in result.findings if "this is a linked worktree of" in f.message]
     assert len(notes) == (checkout == "worktree")
     # The drift remedy recreates the main checkout's Sandbox via `booley session refresh`.
@@ -768,28 +761,6 @@ def _assert_commands_run_in(commands, flows, venue: str) -> None:
     assert {_option(c, "--report-dir") for c in flows} == {f"{data}/tmp/doctor/flow-reports"}
     targets = {_option(c, "--target") for c in flows if "--dry-run" in c}
     assert "sim_cocotb" in targets
-
-
-def test_doctor_fails_when_devcontainer_tracked(tmp_path, monkeypatch, capsys):
-    booley_dir = write_project(tmp_path)
-    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    # Make `git ls-files -- .devcontainer` report a tracked file.
-    inner = doctor.subprocess.run
-
-    def fake_run(cmd, **kwargs):
-        if cmd[0] == "git" and "ls-files" in cmd and ".devcontainer" in cmd:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=".devcontainer/devcontainer.json\n", stderr=""
-            )
-        return inner(cmd, **kwargs)
-
-    monkeypatch.setattr(doctor.subprocess, "run", fake_run)
-
-    rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
-
-    output = capsys.readouterr().out
-    assert rc == 1
-    assert ".devcontainer/ is tracked by git" in output
 
 
 _MCP_PASS_ROW = "  ✓  MCP server exposes 5 MCP tool(s)"
@@ -1407,28 +1378,12 @@ def test_deep_timeout_honors_configured_timeout_ms(
         assert row in output
 
 
-@pytest.mark.parametrize(
-    ("stealth", "valid"),
-    [
-        ({"enabled": True, "ignore_native_cores": True}, True),
-        ({"enabled": True, "ignore_native_cores": False}, True),
-        ({"enabled": False, "ignore_native_cores": True}, False),
-        ({"enabled": True, "ignore_native_cores": "yes"}, False),
-    ],
-)
-def test_validate_stealth_native_core_ignore(stealth, valid):
-    audit = project_schema.audit_stealth_table({"stealth": stealth})
-
-    assert audit.is_valid is valid
-    assert bool(audit.findings) is not valid
-
-
 # Functions that return the WHOLE parsed booley.toml (not one section), so a
 # `.get("x")` chained straight onto a call to one of them names a top-level
-# table. Only three exist; a fourth would have to be added here, but the
+# table. Only two exist; a third would have to be added here, but the
 # "no call sites found" guard below catches a wholesale rename. These names are read from
 # production source on purpose (the repository-text scan of #4359), not called.
-_ROOT_TOML_LOADERS = frozenset({"_load_booley_toml", "_load_booley_config", "load_rtl_config"})
+_ROOT_TOML_LOADERS = frozenset({"_load_booley_toml", "load_rtl_config"})
 
 
 def _tables_read_by_production_code() -> dict[str, str]:
@@ -1529,7 +1484,7 @@ def _tables_read_by_shell_scripts() -> dict[str, str]:
 
 
 class TestKnownTablesMatchLiveConfig:
-    """F-17: ``[stealth]`` was honored by the commit-msg hook, written by
+    """F-17: a table was honored by the commit-msg hook, written by
     ``booley init --scaffold``, documented — and still WARNed as "unrecognized
     ... its settings are ignored". These checks derive the table names from the
     live code and from the TOML Booley itself emits; a second hardcoded list
@@ -1794,6 +1749,28 @@ def _warnings(result: doctor.DoctorRunResult, check_id: str) -> dict[str, str]:
     }
 
 
+def test_cores_left_in_booley_cores_warn_with_migration_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cores an older Stealth setup left in .booley/cores warn once and say how to move them."""
+    _core_project(
+        tmp_path,
+        monkeypatch,
+        {
+            ".booley/cores/legacy.core": "CAPI=2:\nname: ::legacy:0\n",
+            ".booley/cores/sub/other.core": "CAPI=2:\nname: ::other:0\n",
+        },
+    )
+
+    result = run_doctor(tmp_path)
+
+    (message,) = _warnings(result, "stealth.booley-dir-cores").values()
+    assert "legacy.core" in message and "sub/other.core" in message
+    (fix,) = _fixes(result, message)
+    assert "booley targets" in fix
+    assert not _rows(result, Severity.FAIL, ".booley/cores")
+
+
 class TestCoreAudit:
     def test_project_without_a_core_fails(self, tmp_path, monkeypatch):
         # ADR 0039: a resolvable .core Target is a precondition, so a Project
@@ -1954,6 +1931,48 @@ class TestCoreAudit:
         if waived:
             messages = [f.message for f in result.findings]
             assert messages[messages.index(rows[0].message) - 1].startswith("tests.toml not")
+
+    def test_core_security_structural_failures_and_retired_waiver(self, tmp_path, monkeypatch):
+        waiver = (
+            'version = 1\n\n[[waiver]]\ncheck = "core.security-scope-advisory"\n'
+            'subject = "design.core:-"\nreason = "existing project waiver"\npermanent = true\n'
+        )
+        clean_core = (
+            _core("design", _target("sim_gen", filesets="rtl, tb"))
+            + "generators:\n  gen:\n    command: rtl/gen.py\n"
+        )
+        clean_root = tmp_path / "clean"
+        clean_root.mkdir()
+        files = {
+            "design.core": clean_core,
+            "rtl/gen.py": "print('generated')\n",
+            ".booley/doctor-waivers.toml": waiver,
+        }
+        _core_project(clean_root, monkeypatch, files)
+        clean_result = run_doctor(clean_root, verbose=True)
+        assert clean_result.exit_code == 0 and clean_result.counts["waived"] == 0
+        assert not any(f.check_id == "core.security-scope-advisory" for f in clean_result.findings)
+        pass_msg = ".core security validation passed (no fpga hooks / expr-params)"
+        assert _rows(clean_result, Severity.PASS, pass_msg)
+        note_msg = (
+            "Doctor waiver did not match an active warning: "
+            "core.security-scope-advisory subject='design.core:-'"
+        )
+        assert _rows(clean_result, Severity.NOTE, note_msg)
+
+        failing_core = (
+            f"CAPI=2:\nname: ::design:0\nfilesets:\n{_RTL_TB}"
+            "parameters:\n  width:\n    datatype: expression\n    paramtype: vlogparam\n"
+            "targets:\n  fpga_impl:\n    flow: generic\n    flow_options: {tool: vivado}\n"
+            "    filesets: [rtl]\n    toplevel: dut\n    hooks:\n      post_build: [run_bitstream]\n"
+        )
+        failing_root = tmp_path / "failing"
+        failing_root.mkdir()
+        _core_project(failing_root, monkeypatch, {"design.core": failing_core})
+        failing_result = run_doctor(failing_root)
+        assert failing_result.exit_code == 1
+        assert _rows(failing_result, Severity.FAIL, ".core security [fpga_hook]")
+        assert _rows(failing_result, Severity.FAIL, ".core security [expr_param]")
 
     def test_each_root_target_partition_is_read_once(self, tmp_path, monkeypatch):
         core = _core(
@@ -2401,10 +2420,6 @@ def _write_project_dockerfile(proj: Path, mtime: float) -> Path:
 # ---------------------------------------------------------------------------
 
 
-def _raise_file_not_found(*_args: object) -> None:
-    raise FileNotFoundError
-
-
 @pytest.mark.parametrize("row", ["never", "unset", "wrong-value", "not-a-repo"])
 def test_worktree_prune_guard(row, tmp_path, monkeypatch):
     """Worktrees hold container paths; a host `git gc` prunes them unless the guard is `never`."""
@@ -2448,12 +2463,12 @@ def test_worktree_prune_guard(row, tmp_path, monkeypatch):
 _SHADOW_CORE = "CAPI=2:\nname: ::demo:0\n"
 
 
-@pytest.mark.parametrize("row", ["marker", "no-worktree", "stale-core", "authored-stealth-core"])
+@pytest.mark.parametrize("row", ["marker", "no-worktree", "stale-core", "left-in-cores"])
 def test_worktree_core_shadow_guard(row, tmp_path, monkeypatch):
-    """A stale worktree .core under .booley/ shadows the root source unless FUSESOC_IGNORE is set."""
+    """A .core under .booley/ can shadow the root source unless FUSESOC_IGNORE is set."""
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    core_dirs = {"stale-core": "worktrees/scalar_1bfe1733", "authored-stealth-core": "cores"}
+    core_dirs = {"stale-core": "worktrees/scalar_1bfe1733", "left-in-cores": "cores"}
     if row == "marker":
         (booley_dir / "FUSESOC_IGNORE").write_text("", encoding="utf-8")
     if row in core_dirs:
@@ -2474,8 +2489,8 @@ def test_worktree_core_shadow_guard(row, tmp_path, monkeypatch):
         (warning,) = finding_messages(
             result, Severity.WARN, check_id="fusesoc.worktree-core-shadow"
         )
-        assert ("can shadow the source at the Project Root" in warning) is (row == "stale-core")
-        assert ("future worktree" in warning) is (row != "stale-core")
+        assert ("can shadow the source at the Project Root" in warning) is (row in core_dirs)
+        assert ("future worktree" in warning) is (row not in core_dirs)
 
 
 @pytest.fixture
@@ -2549,7 +2564,7 @@ class TestWorktreePortability:
         registered = {main / ".booley" / "worktrees" / ("s1" if layout == "snapshot" else "p1")}
         project = readiness.ProjectAudit(
             project_root=worktree,
-            booley_dir=resolve_checkout_booley_dir(worktree),
+            booley_dir=BooleyPaths.for_checkout(worktree).checkout_dir,
             booley_toml={},
             first_target="",
         )
@@ -2852,21 +2867,23 @@ class TestWorktreePortability:
         ["absolute", "relative", "unreadable", "worktree-config", "config-unreadable", "paired"],
     )
     def test_live_worktree_metadata(self, tmp_path, monkeypatch, row):
-        git_init(tmp_path)
-        project = self._project(tmp_path)
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        git_init(repo)
+        project = self._project(repo)
+        monkeypatch.delenv("BOOLEY_DIR", raising=False)
         # Git's registry decides what is a worktree, wherever T3 Code put it.
         outer = tmp_path / "t3" / "ticket"
         (project.booley_dir / "worktrees" / "not-a-worktree").mkdir(parents=True)
-        administration = tmp_path / ".git" / "worktrees" / "ticket"
+        administration = repo / ".git" / "worktrees" / "ticket"
         _register_worktree(outer, administration, absolute=row == "absolute")
         if row == "unreadable":
             (outer / ".git").write_text("", encoding="utf-8")
-            monkeypatch.setattr(readiness, "resolve_checkout_booley_dir", _raise_file_not_found)
         if row in ("worktree-config", "config-unreadable"):
             _git_file_config(
                 administration / "config.worktree",
                 "core.worktree",
-                "../../../" + outer.relative_to(tmp_path).as_posix(),
+                "../../../../" + outer.relative_to(tmp_path).as_posix(),
             )
         if row == "config-unreadable":
             real_run = subprocess.run
@@ -4387,7 +4404,7 @@ def _probed_binaries(project_root, target, flow_name) -> list[str]:
             "delete the table",
             "FAIL",
         ),
-        ('[feedback]\nmode = "off"\n', "[feedback].mode", "delete [feedback].mode", "FAIL"),
+        ('[feedback]\nmode = "off"\n', "[feedback]", "delete [feedback] from booley.toml", "WARN"),
         ('[interactive]\napp = "codex"\n', "[interactive].app", "[agent].default", "FAIL"),
     ],
 )
@@ -4426,6 +4443,34 @@ def test_doctor_warns_on_unused_sources_and_preflight_checks(tmp_path, monkeypat
     assert result == 0
     assert any("[sources]" in line and ".core" in line for line in warn_lines)
     assert any("[project].preflight_checks" in line for line in warn_lines)
+
+
+@pytest.mark.parametrize(
+    "toml_text",
+    [
+        '[project]\nname = "unit"\n[agent]\nauth = "subscription"\n[feedback]\nmode = "off"\n',
+        'feedback = "off"\n[project]\nname = "unit"\n[agent]\nauth = "subscription"\n',
+    ],
+    ids=["table", "scalar"],
+)
+def test_doctor_warns_once_on_feedback_table_or_scalar(tmp_path, monkeypatch, capsys, toml_text):
+    booley_dir = write_project(tmp_path)
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    (booley_dir / "booley.toml").write_text(toml_text, encoding="utf-8")
+
+    result = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
+
+    output = colors.strip_ansi(capsys.readouterr().out)
+    feedback_warns = [
+        line
+        for line in output.splitlines()
+        if line.startswith("  !  ") and "feedback" in line.lower()
+    ]
+    assert result == 0
+    assert len(feedback_warns) == 1
+    assert "[feedback]" in feedback_warns[0]
+    assert "config.ignored-table:feedback" in feedback_warns[0]
+    assert "delete [feedback] from booley.toml" in output
 
 
 @pytest.mark.parametrize("key", ["idle_timeout_seconds", "max_sessions", "egress_allowlist"])
@@ -4578,8 +4623,9 @@ def _assert_unavailable_policy_fails_without_comparing(tmp_path, monkeypatch, da
         (data / "booley.toml").write_text(
             '[agent]\nclis = ["claude", "codex"]\ndefault = "codex"\nauth = "subscription"\n'
         )
-    spec = build_spec("codex" if damage == "non-default-ambiguous-seed" else "claude")
-    dc.write_devcontainer(data.parent, spec)
+    app = "codex" if damage == "non-default-ambiguous-seed" else "claude"
+    spec = SandboxSpec(image="test-image", agent_app=app, cli_policies={app: "subscription"})
+    store_issued_spec(data.parent, spec)
     if damage == "invalid-policy":
         (data / "booley.toml").write_text('[agent]\nauth="invalid"\n')
     elif damage in ("ambiguous-seed", "non-default-ambiguous-seed"):
@@ -4587,19 +4633,13 @@ def _assert_unavailable_policy_fails_without_comparing(tmp_path, monkeypatch, da
     else:
         data.rename(data.with_name("moved"))
         data.write_text("directory conflict")
-    report = inspection.Findings()
     built = []
-    # Private: the public `inspect_runtime` report also carries issuance findings that FAIL for these unsigned specs; `_check_devcontainer_spec` is the only seam that returns the seed-mount policy alone.
-    monkeypatch.setattr(inspection, "_image_current", lambda *args: True)
-    inspection._check_devcontainer_spec(
-        inspection.RuntimeInspectionRequest(
-            data.parent,
-            "test-image",
-            None,
-            expected_spec=lambda image: built.append(image) or spec,
-        ),
-        report,
+    request = inspection.RuntimeInspectionRequest(
+        data.parent, "test-image", None, expected_spec=lambda image: built.append(image) or spec
     )
+    report = Findings()
+    # Private: the issuance half of `inspect_runtime` needs a Docker host and a sound layout.
+    inspection._check_sandbox_spec(request, report)
     findings = report.report().findings
     assert any(
         f.severity.value == "fail" and "expectation is unavailable" in f.message for f in findings
@@ -4609,19 +4649,22 @@ def _assert_unavailable_policy_fails_without_comparing(tmp_path, monkeypatch, da
     assert "SYNTHETIC_SECRET" not in str(findings)
 
 
-@pytest.mark.parametrize("app", ["none", "unknown"])
-def test_seed_mount_policy_no_app_does_not_inspect_invalid_policy(tmp_path, monkeypatch, app):
+def test_seed_mount_policy_no_app_does_not_inspect_invalid_policy(tmp_path, monkeypatch):
     from booley.runtime.session import inspection
 
     data = _seed_mount_policy_project(tmp_path, monkeypatch, "claude", "invalid")
-    spec = {"remoteEnv": {"BOOLEY_AGENT_APP": app}}
-    dc.write_devcontainer(data.parent, spec)
+    store_issued_spec(data.parent, SandboxSpec(image="test-image"))
     request = inspection.RuntimeInspectionRequest(
-        data.parent, "test-image", None, expected_spec=lambda _image: spec
+        data.parent,
+        "test-image",
+        None,
+        expected_spec=lambda _image: sandbox_spec.comparable(
+            session_issuance.load_issued_record(data.parent).spec
+        ),
     )
-    report = inspection.Findings()
-    # Private: the invalid-policy spec is a devcontainer state `booley init` never writes, so only this check can be shown not to inspect it.
-    inspection._check_devcontainer_spec(request, report)
+    report = Findings()
+    # Private: the issuance half of `inspect_runtime` needs a Docker host.
+    inspection._check_sandbox_spec(request, report)
     assert {f.severity.value for f in report.report().findings} == {"pass"}
 
 
@@ -4817,7 +4860,7 @@ def _stale_output_project(tmp_path, monkeypatch, *, tracked=(), git=True):
     for name in tracked:
         run_bounded_child(["git", "add", "-f", name], cwd=tmp_path, check=True)
         _git_commit_all(tmp_path)
-    _forward_to_git(monkeypatch, "ls-files")
+    forward_to_git(monkeypatch, "ls-files")
     return booley_dir
 
 
@@ -4987,7 +5030,7 @@ class TestDoctorCommonStateFromWorktree:
         main, worktree = linked_worktree(tmp_path, monkeypatch, layout="snapshot", runtime="host")
         project = readiness.ProjectAudit(
             project_root=worktree,
-            booley_dir=resolve_checkout_booley_dir(worktree),
+            booley_dir=BooleyPaths.for_checkout(worktree).checkout_dir,
             booley_toml={"sandbox": {"memory": "100g"}},
             first_target="",
         )
@@ -5043,7 +5086,6 @@ def test_doctor_refuses_project_dir_key(tmp_path: Path, capsys, spelling: str) -
     value = "tools/booley" if spelling == "relative" else (tmp_path / "ext").as_posix()
     toml_path = root / "booley.toml"
     toml_path.write_bytes(f'[project]\ndir = "{value}"\n'.encode())
-    reset_cache()
 
     rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), root)
     output = capsys.readouterr().out
@@ -5123,7 +5165,7 @@ def test_init_fix_hints_name_where_to_run_init(
 def test_doctor_ignores_files_older_versions_left(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    """Leftover copies and their state change no Doctor row; a core that cannot be read still fails."""
+    """Leftover copies and their state change no Doctor row; an unreadable core is still named."""
     cores = {f".booley/cores/{n}.core": f"CAPI=2:\nname: ::{n}:0\n" for n in ("a", "b")}
     booley_dir = _core_project(tmp_path, monkeypatch, cores, toml="\n[stealth]\nenabled = true\n")
     owned = b"CAPI=2:\n# Booley stealth core projection: .booley/cores/c.core\n"
@@ -5148,18 +5190,11 @@ def test_doctor_ignores_files_older_versions_left(
     ]
     assert "lint dry-run [lint_fast] passed" in messages
     assert leftover.read_bytes() == before
-    unreadable = _rows(result, Severity.FAIL, ".core schema a.core: could not read .core")
+    unreadable = [m for m in messages if ".core schema a.core: could not read .core" in m]
     assert len(unreadable) == (case == "non-utf8")
 
 
-_FIXED_EVIDENCE_PATTERNS = (
-    "/reviewer-evidence/",
-    "/findings.jsonl",
-    "/findings.jsonl.tmp",
-    "/BOOLEY-FEEDBACK.md",
-    "/setup-evidence/",
-    "/PARITY-REPORT.md",
-)
+_FIXED_EVIDENCE_PATTERNS = ("/reviewer-evidence/", "/setup-evidence/", "/PARITY-REPORT.md")
 
 
 def test_project_gitignore_names_each_missing_pattern(
@@ -5179,7 +5214,7 @@ def test_project_gitignore_names_each_missing_pattern(
 
     (message,) = _warnings(result, "project.gitignore").values()
     expected = project_gitignore.missing_gitignore_patterns(original)
-    assert len(expected) == 8
+    assert len(expected) == 5
     assert all(pattern in message for pattern in expected)
     assert _fixes(result, "pattern(s)") == ["booley init"]
     assert (booley_dir / ".gitignore").read_text(encoding="utf-8") == original
@@ -5326,7 +5361,7 @@ def test_repo_footprint_scaffolding_warns(tmp_path, monkeypatch):
     (tmp_path / "firmware" / "README.booley.md").write_text("notes\n", encoding="utf-8")
     _history_git(tmp_path, "add", "firmware")
     _core_project(tmp_path, monkeypatch, {})
-    _forward_to_git(monkeypatch, "*.booley.md")
+    forward_to_git(monkeypatch, "*.booley.md")
 
     result = run_doctor(tmp_path)
 
@@ -5939,7 +5974,7 @@ def test_sim_run_cwd_preflight(tmp_path, monkeypatch, steps, sim, expected):
     _run_cwd_layout(tmp_path, *steps)
     _core_project(tmp_path, monkeypatch, {}, sim=sim)
     # The check asks Git for the committed tree; a staged placeholder must not satisfy it.
-    _forward_to_git(monkeypatch, "ls-tree", "ls-files")
+    forward_to_git(monkeypatch, "ls-tree", "ls-files")
 
     rows = _run_cwd_rows(run_doctor(tmp_path))
 
@@ -5965,7 +6000,7 @@ def test_sim_run_cwd_inside_nested_project_repo_uses_the_innermost_repository(
     (booley_dir / "runs" / "sim" / ".gitkeep").write_text("", encoding="utf-8")
     run_bounded_child(["git", "add", "-f", "runs/sim/.gitkeep"], cwd=booley_dir, check=True)
     _git_commit_all(booley_dir, "placeholder")
-    _forward_to_git(monkeypatch, "ls-tree", "ls-files")
+    forward_to_git(monkeypatch, "ls-tree", "ls-files")
 
     (row,) = _run_cwd_rows(run_doctor(tmp_path))
 
@@ -6037,7 +6072,7 @@ def test_nonstealth_doctor_reports_selectively_ignored_config(tmp_path, monkeypa
         {".git/info/exclude": "/.devcontainer\n"},
         toml="\n[stealth]\nenabled = false\n",
     )
-    _forward_to_git(monkeypatch, "check-ignore")
+    forward_to_git(monkeypatch, "check-ignore")
 
     result = run_doctor(tmp_path)
 
@@ -6236,7 +6271,7 @@ def test_doctor_names_main_for_the_booley_directory_a_worktree_inherits(
     (booley_dir / ".gitignore").unlink(missing_ok=True)
     (booley_dir / "FUSESOC_IGNORE").unlink(missing_ok=True)
     patch_doctor_environment(monkeypatch, root, booley_dir)
-    _forward_to_git(monkeypatch, "--show-toplevel")  # main's directory belongs to main
+    forward_to_git(monkeypatch, "--show-toplevel")  # main's directory belongs to main
 
     result = run_doctor(root)
 
@@ -6309,3 +6344,42 @@ def test_slot_store_probe_verifies_sqlite_wal_writability(
     assert len(passes) == 1 and len(fails) == 1
     assert "database invalid" in str(fails[0][0])
     assert "corrupt admission database" in str(fails[0][1])
+
+
+@pytest.mark.parametrize("inner", ["git-dir", "git-file"])
+def test_doctor_reports_stealth_leftovers_in_one_run(tmp_path, monkeypatch, inner):
+    booley_dir = write_project(tmp_path)
+    git_init(tmp_path)
+    with (booley_dir / "booley.toml").open("a", encoding="utf-8", newline="\n") as stream:
+        stream.write("\n[stealth]\nenabled = false\n")
+    if inner == "git-dir":
+        (booley_dir / ".git").mkdir()
+        (booley_dir / ".git" / "HEAD").write_bytes(b"ref: refs/heads/main\n")
+    else:
+        (booley_dir / ".git").write_bytes(b"gitdir: ../elsewhere\n")
+    exclude = tmp_path / ".git" / "info" / "exclude"
+    exclude.write_bytes(b"/.devcontainer\n# mine\n/.booley\n")
+    hooks = install_old_hooks(tmp_path)
+    write_hook(hooks / "commit-msg.pre-booley", b"#!/bin/sh\nexit 0\n")
+    watched = [exclude, *hooks.iterdir(), booley_dir / ".managed" / "project-git-hooks.pyz"]
+    watched += [booley_dir / ".git" / "HEAD" if inner == "git-dir" else booley_dir / ".git"]
+    before = {path: path.read_bytes() for path in watched}
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    forward_to_git(monkeypatch, "--git-path")
+
+    result = run_doctor(tmp_path)
+
+    assert any("[stealth]" in text for text in finding_messages(result, Severity.FAIL))
+    found = {
+        (finding.check_id, finding.subject)
+        for finding in result.findings
+        if (finding.check_id or "").startswith("stealth.")
+    }
+    assert found == {
+        ("stealth.booley-dir-repository", ".booley/.git"),
+        ("stealth.booley-dir-excluded", ".booley"),
+        ("stealth.project-git-hooks", "commit-msg"),
+        ("stealth.project-git-hooks", "pre-push"),
+        ("stealth.project-git-hooks", "project-git-hooks.pyz"),
+    }
+    assert {path: path.read_bytes() for path in watched} == before

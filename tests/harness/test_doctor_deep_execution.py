@@ -136,9 +136,9 @@ def _real_simulation_transport(monkeypatch, flow_project, alias, data, host):
                 scoped.setenv(name, value)
             flow = SimulateFlow()
             outcome = flow.execute_cli(values).outcome
-            from booley.core.booley_dir import resolve_common_booley_dir
+            from booley.core.booley_dir import BooleyPaths
 
-            launches[-1] += (resolve_common_booley_dir(),)
+            launches[-1] += (BooleyPaths.from_ambient().common_dir,)
         executions.append(outcome)
         return subprocess.CompletedProcess(argv, outcome.exit_code, outcome.report_text, "")
 
@@ -148,13 +148,10 @@ def _real_simulation_transport(monkeypatch, flow_project, alias, data, host):
 
 @pytest.mark.parametrize("run_cwd", ["missing", "existing-literal", "templated"])
 def test_plain_doctor_sim_dry_run_checks_literal_run_cwd(
-    flow_project, tmp_path, monkeypatch, run_cwd, capsys, request
+    flow_project, tmp_path, monkeypatch, run_cwd, capsys
 ):
-    from booley.core.booley_dir import reset_cache
     from booley.presentation import colors
 
-    reset_cache()
-    request.addfinalizer(reset_cache)
     configured = "runs/{attempt}" if run_cwd == "templated" else "run"
     audit, data, alias = _alias_doctor_project(
         flow_project, tmp_path, monkeypatch, False, sim=f'run_cwd = "{configured}"\n'
@@ -204,12 +201,9 @@ def _assert_real_bad_simulation_report(outcome, build_failure):
 @pytest.mark.parametrize("host", [True, False])
 @pytest.mark.parametrize("build_failure", [True, False])
 def test_project_alias_doctor_executes_real_simulation(
-    flow_project, tmp_path, monkeypatch, host, build_failure, capsys, request
+    flow_project, tmp_path, monkeypatch, host, build_failure, capsys
 ):
-    from booley.core.booley_dir import reset_cache
 
-    reset_cache()
-    request.addfinalizer(reset_cache)
     audit, data, alias = _alias_doctor_project(flow_project, tmp_path, monkeypatch, host)
     if not build_failure:
         # The Flow reads the checkout's own Booley Directory (a copy here, the alias in
@@ -893,16 +887,11 @@ def test_real_qualification_applies_warning_waiver_without_inventing_execution(
     assert commands == ["smoke", "good", "bad", "core"]
 
 
-@pytest.mark.parametrize("layout", LAYOUTS)
-def test_core_resolve_snippet_builds_in_the_checkout_from_a_worktree(
-    tmp_path, monkeypatch, layout
-):
-    """The in-Sandbox snippet keeps per-checkout build roots even when ``BOOLEY_DIR`` names main."""
+def _run_core_resolve_snippet(worktree, monkeypatch) -> list:
     from booley.fusesoc import fusesoc_registry
     from booley.runtime import core_resolution
     from booley.targets.catalog import TargetCatalog
 
-    _main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime="sandbox")
     build_roots = []
     monkeypatch.chdir(worktree)
     monkeypatch.setattr(
@@ -918,5 +907,27 @@ def test_core_resolve_snippet_builds_in_the_checkout_from_a_worktree(
 
     # Private: the snippet is source the Sandbox runs; no host entry executes it in-process.
     exec(compile(core_resolution._CORE_RESOLVE_SNIPPET, "<snippet>", "exec"), {})
+    return build_roots
 
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_core_resolve_snippet_builds_in_the_checkout_from_a_worktree(
+    tmp_path, monkeypatch, layout
+):
+    """The in-Sandbox snippet keeps per-checkout build roots even when ``BOOLEY_DIR`` names main."""
+    _main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime="sandbox")
+    build_roots = _run_core_resolve_snippet(worktree, monkeypatch)
     assert build_roots == [worktree / ".booley" / "runtime/doctor/core-resolve" / "key"]
+
+
+def test_core_resolve_snippet_uses_the_env_selected_booley_dir(tmp_path, monkeypatch):
+    external, worktree = tmp_path / "external", tmp_path / "worktree"
+    (external / ".booley").mkdir(parents=True)
+    worktree.mkdir()
+
+    monkeypatch.setenv("BOOLEY_DIR", str(external / ".booley"))
+
+    build_roots = _run_core_resolve_snippet(worktree, monkeypatch)
+    assert build_roots == [
+        (external / ".booley").resolve() / "runtime/doctor/core-resolve" / "key"
+    ]

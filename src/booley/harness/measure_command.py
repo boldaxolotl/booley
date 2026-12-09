@@ -49,6 +49,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Any, NoReturn, TypeVar
 
+from booley.core.booley_dir import BooleyPaths
 from booley.harness.checkout_flow import CheckoutFlowError, run_post_setup_hook
 from booley.harness.measure_children import (
     ChildPlan,
@@ -348,13 +349,11 @@ def _preflight(
 def _measure(
     project_root: Path, request: MeasureRequest, hooks: _JobHooks, signals: _CancelSignals
 ) -> int:
-    from booley.core.booley_dir import main_booley_dir_of
-
     commit = _resolve_commit(project_root, request)
     keyed = _key_of(project_root, commit)  # a refusal now saves the export
     for notice in _uncommitted_notices(project_root, commit):
         print(notice, file=sys.stderr)
-    main = main_booley_dir_of(project_root)
+    main = BooleyPaths.for_checkout(project_root).common_dir
     store = MeasurementStore(main)
     if not request.again and request.target is None:
         stored = _measured_run(store, keyed.key)

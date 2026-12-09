@@ -519,7 +519,7 @@ def memory_runtime(
     booley_dir.mkdir()
     pin_memory_budget(1000)
     monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
-    monkeypatch.setattr(endpoint_admission, "resolve_common_booley_dir", lambda: booley_dir)
+    monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
     return booley_dir
 
 
@@ -1717,3 +1717,40 @@ def test_inherited_slot_env_bypasses_sizing_and_sqlite_admission(
         assert context.outer_token is None
         assert context.memory_sizing is None
     assert not (fresh_slots / admission_db.DB_FILENAME).exists()
+
+
+def test_admission_and_history_resolve_linked_worktree_common_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pin_memory_budget: Callable[[int], None]
+) -> None:
+    from booley.flows import job_resources
+    from tests.subprocess_budget import run_bounded_child
+
+    project_b, wt = tmp_path / "b", tmp_path / "b_wt"
+    (project_b / ".booley").mkdir(parents=True)
+    (project_b / "f.txt").write_bytes(b"v1\n")
+    for args in (
+        ["git", "init", "-q"],
+        ["git", "add", "f.txt"],
+        ["git", "-c", "user.email=t@e.com", "-c", "user.name=T", "commit", "-qm", "init"],
+        ["git", "worktree", "add", "-q", "-b", "wt", str(wt), "HEAD"],
+    ):
+        run_bounded_child(args, cwd=project_b, check=True)
+    (wt / ".booley").mkdir()
+    pin_memory_budget(1000)
+    for name in (
+        "BOOLEY_DIR",
+        "BOOLEY_SLOTS_DIR",
+        job_slots.INHERITED_SLOT_ENV,
+        job_resources.DOCTOR_RUN_ENV,
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(wt)
+    with AdmissionGate(AsicSynthesizeFlow()).enter() as context:
+        assert context.slot_store is not None
+        assert (
+            context.slot_store.root.resolve()
+            == job_slots.slots_dir(project_b / ".booley").resolve()
+        )
+    job_resources.record_specialist("reviewer", [], 0)
+    assert len(resource_history.load_records(project_b / ".booley")) == 1
+    assert resource_history.load_records(wt / ".booley") == []

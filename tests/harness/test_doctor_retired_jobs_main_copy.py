@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 
 from booley.harness import doctor
-from booley.harness.setup import readiness
 from booley.presentation import colors
 from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.harness.doctor_run_support import findings, run_doctor, write_project
@@ -18,14 +17,14 @@ def test_a_linked_worktrees_doctor_reports_the_main_copys_keys(tmp_path, monkeyp
     main_dir = tmp_path / "main-booley"
     main_dir.mkdir()
     (main_dir / "booley.toml").write_bytes(b"[jobs]\nmax_heavy = 2\n")
-    monkeypatch.setattr(readiness, "resolve_common_booley_dir", lambda _start: main_dir)
+    monkeypatch.setenv("BOOLEY_DIR", str(main_dir))
 
     rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
 
     output = colors.strip_ansi(capsys.readouterr().out)
     assert rc != 0
     assert "retired [jobs] key max_heavy (line 2)" in output
-    assert str(main_dir / "booley.toml") in output
+    assert str(main_dir.resolve() / "booley.toml") in output
 
 
 def test_doctor_drops_goal_leftover_and_goals_section_checks_while_keeping_jobs_refusal(
@@ -50,3 +49,22 @@ def test_doctor_drops_goal_leftover_and_goals_section_checks_while_keeping_jobs_
     unknown = [f for f in findings(result, "config.unknown-table") if f.subject == "goals"]
     assert len(unknown) == 1
     assert unknown[0].severity == "warn"
+
+
+def test_doctor_ignores_another_project(tmp_path, monkeypatch):
+    other = tmp_path / "other"
+    other.mkdir()
+    other_booley = write_project(other)
+    (other_booley / "booley.toml").write_bytes(b"[jobs]\nmax_heavy = 2\n")
+    project = tmp_path / "project"
+    project.mkdir()
+    booley_dir = write_project(project)
+    patch_doctor_environment(monkeypatch, project, booley_dir)
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.chdir(other)
+
+    rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), project)
+
+    assert rc == 0
+    assert (booley_dir / "runtime" / "upgrade_review.json").is_file()
+    assert not (other_booley / "runtime" / "upgrade_review.json").exists()

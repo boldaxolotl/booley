@@ -114,21 +114,27 @@ Without `--timeout`, a Flow uses `[flows.<name>].timeout_ms` from
 `[flows.sim].build_timeout_ms`; see
 [Simulation timeouts](FLOW-SIM.md#timeouts).
 
-`synth` and `fpga` also take `--baseline <git-ref>`: they run the Flow a
-second time at that commit and report the difference, so you can see what a
-change cost in area or timing. The baseline runs from an exported copy of
-that commit with no `.git` directory, so generators or post-setup hooks that
-call `git` fail there. Repositories whose committed `.gitattributes` uses Git
-LFS, another Git filter, or `working-tree-encoding` are refused before any
-build runs.
+`synth` and `fpga` also take `--baseline <git-ref>`: they compare your current
+run against that commit and report the difference, so you can see what a change
+cost in area or timing. When `<git-ref>` already has a matching stored
+[Measurement Run](METRIC-DRIVEN-DEVELOPMENT.md#measure-a-commit) whose toolchain
+and inputs match what a fresh baseline run would use, and you did not pass
+`--no-cache` or an option that overrides Target settings (such as
+`--ppa-profile`), Booley reuses its results instead of running the Flow at that
+commit again; otherwise the baseline runs fresh from an exported copy of that
+commit with no `.git` directory (so generators or post-setup hooks that call
+`git` fail there). The `baseline:` header states whether the baseline was reused
+(naming the Measurement Run ID) or run fresh. Repositories whose committed
+`.gitattributes` uses Git LFS, another Git filter, or `working-tree-encoding`
+are refused before any build runs.
 
 <details markdown>
 <summary>In stealth mode</summary>
 
 Your Booley Directory is a Git repository of its own, so the baseline run also
 uses the Target definitions from where your worktree branched off, and both
-runs build the same design. The progress output names the commit it chose. See
-[STEALTH.md](STEALTH.md).
+runs build the same design. In stealth mode `--baseline` always runs fresh, and
+the progress output names the commit it chose. See [STEALTH.md](STEALTH.md).
 
 </details>
 
@@ -210,7 +216,8 @@ Flow's page says which files in it to open.
 **Dry runs.** `--dry-run` prints a JSON plan of each unit of work: Target,
 sources, constraints, parameters, and the exact commands. It exits `0` when
 everything can be planned and `2` otherwise, still showing the parts that
-could be planned. An ordinary or coverage `sim` dry run instead prints how
+could be planned. A `mutation` dry run plans one unit for the whole run and
+lists no commands. An ordinary or coverage `sim` dry run instead prints how
 many work items each Target has pending.
 
 When a Flow fails for a reason you can't explain, run `booley doctor` (see
