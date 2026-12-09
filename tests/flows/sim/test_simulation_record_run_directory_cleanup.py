@@ -422,6 +422,17 @@ _TEMPLATED = '[flows.sim]\nrun_cwd = "runs/{record}/{test}/{attempt}"\n'
 _OWN = ""
 
 
+def _interrupted_attempt(simulation_json: Path) -> dict[str, object]:
+    """The identity and run directory of the attempt ``simulation.json`` left running."""
+    checkpoint = json.loads(simulation_json.read_bytes())["checkpoint"]
+    (item,) = [item for item in checkpoint["work_items"] if item.get("active_attempt")]
+    return {
+        **item["active_attempt"],
+        "simulation_record_id": checkpoint["simulation_record_id"],
+        "work_item_id": item["work_item_id"],
+    }
+
+
 def _killed_with_leftover(
     root: Path, monkeypatch: pytest.MonkeyPatch, reports: Path, booley_toml: str = _TEMPLATED
 ):
@@ -431,8 +442,7 @@ def _killed_with_leftover(
     reports, manifest, executions = _interrupted_simulation_record(
         root, monkeypatch, booley_toml=booley_toml, report_dir=reports
     )
-    attempt = next(manifest.parent.rglob("attempt.json"))
-    document = json.loads(attempt.read_bytes())
+    document = _interrupted_attempt(manifest)
     leftover = Path(document["run_directory"]["resolved"])
     leftover.mkdir(parents=True)
     (leftover / ATTEMPT_MARKER).write_bytes(
@@ -538,7 +548,7 @@ def test_sweep_skips_a_busy_run_lock_without_waiting_and_ignores_other_entries(
     reports, manifest, executions, leftover = _killed_with_leftover(
         tmp_path, monkeypatch, tmp_path / ".booley/flow-reports"
     )
-    document = json.loads(next(manifest.parent.rglob("attempt.json")).read_bytes())
+    document = _interrupted_attempt(manifest)
     data = BooleyPaths.for_checkout(tmp_path).checkout_dir
     run = restore_run_directory_from_project_data(document["run_directory"], project_data=data)
     finished = reports / "sim/0/targets/sim_0/record"

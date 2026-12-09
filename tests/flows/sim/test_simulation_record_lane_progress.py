@@ -21,9 +21,9 @@ import pytest
 
 from booley.flows.job_resources import ResourceLabel
 from booley.flows.sim.execution.pre_sim import _run_pre_sim_process
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.child_protocol import ChildExecutionRegistry
 from booley.flows.sim.record.scheduler import BoundedSimulationRecordScheduler, ScheduledAttempt
-from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.terminal_progress import TerminalProgress, announce_unit
 from booley.runtime.job_slots import SlotStore
 from tests.flows.sim.simulation_record_test_support import (
@@ -32,6 +32,7 @@ from tests.flows.sim.simulation_record_test_support import (
     _outer_claim,
     _scheduled_attempt,
     _two_item_manifest,
+    publish_record,
 )
 from tests.flows.test_terminal_progress import settled_lines
 from tests.time_budget import hang_guard_s
@@ -90,8 +91,8 @@ def _run_two_lanes(
     ``finish`` runs after the scheduler, while the sink is still installed.
     """
     manifest = _two_item_manifest()
-    simulation_record_store = SimulationRecordStore(tmp_path / "record")
-    simulation_record_store.publish_manifest(manifest)
+    simulation_record_store = SimulatorBundleStore(tmp_path / "record")
+    publish_record(simulation_record_store.root, manifest, tmp_path)
     project = tmp_path / "project"
     project.mkdir()
     (project / ".booley").mkdir()

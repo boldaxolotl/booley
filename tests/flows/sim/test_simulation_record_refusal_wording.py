@@ -16,14 +16,13 @@ from booley.flows.sim.acceptance import publish_simulation_record_projections
 from booley.flows.sim.coverage_analysis_input import CoverageAnalysisError
 from booley.flows.sim.record import collect_pre_sim_firings, decode_simulation_projection
 from booley.flows.sim.record.capacity import SimulationRecordCapacityError
+from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.coordinator import SimulationRecord, SimulationRecordPolicy
 from booley.flows.sim.record.flow_planning import (
     plan_coarse_simulation_record,
     plan_ordinary_hdl_simulation_record,
 )
-from booley.flows.sim.record.inspection import authenticate_work_item
 from booley.flows.sim.record.model import SimulationRecordDocument
-from booley.flows.sim.record.store import SimulationRecordIntegrityError
 from booley.flows.test_runs import build_test_run
 from booley.runtime.job_slots import SlotStore
 from tests.flows.sim.simulation_record_test_support import _capacity, _managed, _outer_claim
@@ -77,14 +76,12 @@ def test_store_refusals(tmp_path: Path) -> None:
         require_safe_parents(tmp_path / "a", tmp_path / "b")
     with pytest.raises(SimulationRecordIntegrityError, match="expected a Target's simulation"):
         collect_pre_sim_firings(tmp_path / "x" / "other.json")
-    with pytest.raises(SimulationRecordIntegrityError, match="expected exact record/manifest"):
-        authenticate_work_item(tmp_path / "x" / "other.json", "item")
 
 
 def test_projection_identity_must_be_a_version_four_uuid(tmp_path: Path) -> None:
     outcome = _outcome(tmp_path, _RESET)
     publish_simulation_record_projections((outcome,))
-    path = outcome.manifest_path.parents[1] / "simulation.json"
+    path = outcome.target_root / "simulation.json"
     value = json.loads(path.read_text(encoding="utf-8"))
     for bad in ("not-a-uuid", "00000000-0000-1000-8000-000000000000"):
         value["simulation_record_id"] = bad

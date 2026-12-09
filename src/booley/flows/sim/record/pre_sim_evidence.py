@@ -13,7 +13,6 @@ from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.execution.contract import PreSimEvidence
 from booley.flows.sim.execution.pre_sim_reporting import pre_sim_document
-from booley.flows.sim.record_layout import RECORD_DIRECTORY
 
 from .codec import MANIFEST_MAX_BYTES, SimulationRecordIntegrityError, canonical_json_bytes
 from .model import FrozenJson, SimulationRecordDocument
@@ -40,9 +39,9 @@ class PreSimFiring:
         return _firing_key(self.document)
 
     @property
-    def manifest_path(self) -> Path:
-        """The record manifest ``report.json`` names beside the firing's role."""
-        return self.target_root / RECORD_DIRECTORY / "manifest.json"
+    def simulation_path(self) -> Path:
+        """The Simulation projection ``report.json`` names beside the firing's role."""
+        return self.target_root / "simulation.json"
 
 
 @dataclass(frozen=True)

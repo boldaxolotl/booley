@@ -68,13 +68,17 @@ def test_record_detail_names_the_simulation_record_and_its_dependency(
     ordinary = tmp_path / "ordinary"
     ordinary.mkdir()
     _ordinary_run(ordinary, monkeypatch)
-    manifest = _json(ordinary / "reports/sim/1/targets/lite/record/manifest.json")
-    record_id = manifest["simulation_record_id"]
+    record_id = _json(ordinary / "reports/sim/1/targets/lite/simulation.json")[
+        "simulation_record_id"
+    ]
     report_row = _json(ordinary / "reports/sim/1/report.json")["detail"]["records"]["lite"]
     progress_row = _json(ordinary / "reports/sim/1/progress.json")["detail"]["lite"]
 
     assert report_row["simulation_record_id"] == record_id
     assert report_row["dependency"] == "local_record"
+    assert report_row["dependency_available"] is True
+    assert set(report_row["artifacts"]) == {"simulation"}
+    assert report_row["artifacts"]["simulation"]["kind"] == "simulation_projection"
     # Progress is always built without the invocation, so it names the external value.
     assert progress_row["simulation_record_id"] == record_id
     assert progress_row["dependency"] == "external_origin_record"
@@ -91,7 +95,7 @@ def test_coverage_reports_name_the_coverage_record(
     persisted = _json(run.reports / "sim/1/report.json")
     row = persisted["detail"]["targets"]["sim_0"]
 
-    owner = _json(run.target / "record/manifest.json")["simulation_record_id"]
+    owner = _json(run.target / "simulation.json")["simulation_record_id"]
     failed: dict[str, object] = {}
     _attach_failure_reference(failed, run.public, run.reports / "sim/1", owner)
     assert failed["coverage_record"] == row["coverage_record"]

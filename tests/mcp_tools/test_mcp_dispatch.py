@@ -1442,7 +1442,7 @@ def test_mcp_simulation_dispatch_reaches_alias_normalization(
 
     assert len(results) == 1
     assert results[0].exit_code == 0, results[0].outcome.report_text
-    assert (data / "reports/sim/1/targets/sim/record/manifest.json").is_file()
+    assert (data / "reports/sim/1/targets/sim/simulation.json").is_file()
 
 
 def _deny_reads(monkeypatch: pytest.MonkeyPatch, files: list[Path]) -> None:

@@ -52,7 +52,6 @@ def test_evidence_rows_refuse_a_manifest_the_facts_do_not_name(tmp_path: Path):
     outcome = _outcome(tmp_path, _RESET)
     (tmp_path / "other").mkdir()
     other = _hdl_plan(tmp_path / "other", ((_SOAK,),))
-    outcome.manifest_path.unlink()
     assert evidence_test_run_rows(outcome) == _rows(_RESET)
     with pytest.raises(SimulationRecordIntegrityError, match="not the one its acceptance"):
         evidence_test_run_rows(replace(outcome, manifest=other.manifest))
@@ -62,7 +61,7 @@ def _v3_document(tmp_path: Path) -> dict:
     """The ``simulation.json`` that publishing the one-Test-Run outcome writes."""
     outcome = _outcome(tmp_path, _RESET)
     publish_simulation_record_projections((outcome,))
-    path = outcome.manifest_path.parents[1] / "simulation.json"
+    path = outcome.target_root / "simulation.json"
     return json.loads(path.read_text(encoding="utf-8"))
 
 

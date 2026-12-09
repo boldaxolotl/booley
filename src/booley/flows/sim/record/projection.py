@@ -13,10 +13,12 @@ from booley.flows.test_runs import test_run_from_document
 from .codec import raise_if_retired
 from .test_run_report import TEST_RUN_GRADES
 
-#: Written today: one ``test_runs`` row per observed Test Run (ADR 0072); v4 names the
-#: Simulation Record (``simulation_record_id``, ``simulation_record_manifest``,
-#: ``coverage_record``).
-SIMULATION_PROJECTION_SCHEMA = "booley.simulation-projection/v4"
+#: Written today: one ``test_runs`` row per observed Test Run (ADR 0072), naming the
+#: Simulation Record (``simulation_record_id``, ``coverage_record``).
+SIMULATION_PROJECTION_SCHEMA = "booley.simulation-projection/v5"
+#: Booley 0.5 wrote v4, which also references ``record/manifest.json``; it is only read.
+_V4_PROJECTION_SCHEMA = "booley.simulation-projection/v4"
+READABLE_PROJECTION_SCHEMAS = (SIMULATION_PROJECTION_SCHEMA, _V4_PROJECTION_SCHEMA)
 SIMULATION_CHECKPOINT_SCHEMA = "booley.simulation-checkpoint/v1"
 
 
@@ -50,7 +52,7 @@ def decode_simulation_projection(
             )
         _validate_legacy(value)
         return SimulationProjection(value, ProjectionTrust.TARGET_CONSISTENT_LEGACY)
-    if schema != SIMULATION_PROJECTION_SCHEMA:
+    if schema not in READABLE_PROJECTION_SCHEMAS:
         raise ValueError("unsupported Simulation projection schema")
     _validate_common(value)
     fields = {
@@ -63,17 +65,17 @@ def decode_simulation_projection(
         "inconclusive",
         "tests",
         "simulation_record_id",
-        "simulation_record_manifest",
         "complete",
         "test_runs",
     }
+    if schema == _V4_PROJECTION_SCHEMA:
+        fields.add("simulation_record_manifest")
     if coverage_expected:
         fields.update({"coverage_record", "collection", "evaluation"})
     if (set(value) - {"checkpoint"}) != fields:
         raise ValueError("Simulation projection fields are not exact")
-    manifest_ref = as_dict(value["simulation_record_manifest"])
-    if manifest_ref is None or manifest_ref.get("kind") != "simulation_record_manifest":
-        raise ValueError("Simulation projection manifest reference kind is invalid")
+    if schema == _V4_PROJECTION_SCHEMA:
+        _validate_v4_manifest_reference(value["simulation_record_manifest"])
     if "checkpoint" in value:
         checkpoint = as_dict(value["checkpoint"])
         if checkpoint is None or checkpoint.get("$schema") != SIMULATION_CHECKPOINT_SCHEMA:
@@ -86,6 +88,12 @@ def decode_simulation_projection(
     if record_id.version != 4 or str(record_id) != value["simulation_record_id"]:
         raise ValueError("Simulation projection Simulation Record identity is invalid")
     return SimulationProjection(value, ProjectionTrust.AUTHENTICATED)
+
+
+def _validate_v4_manifest_reference(value: object) -> None:
+    manifest_ref = as_dict(value)
+    if manifest_ref is None or manifest_ref.get("kind") != "simulation_record_manifest":
+        raise ValueError("Simulation projection manifest reference kind is invalid")
 
 
 def _validate_common(value: Mapping[str, object]) -> None:
@@ -127,6 +135,7 @@ def _validate_legacy(value: Mapping[str, object]) -> None:
 
 
 __all__ = [
+    "READABLE_PROJECTION_SCHEMAS",
     "SIMULATION_CHECKPOINT_SCHEMA",
     "SIMULATION_PROJECTION_SCHEMA",
     "ProjectionTrust",
