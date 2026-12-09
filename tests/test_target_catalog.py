@@ -9,9 +9,10 @@ from pathlib import Path
 
 import pytest
 
+from booley.core import doctor_selftest
 from booley.core.booley_dir import BooleyPaths
 from booley.flows.baseline_worktree import baseline_worktree
-from booley.fusesoc import fusesoc_registry, selftest_overlay, target_inspection
+from booley.fusesoc import fusesoc_registry, target_inspection
 from booley.harness import doctor
 from booley.runtime.project_repositories import paired_project_repository
 from booley.targets.catalog import PreparedTargetSelection, TargetCatalog
@@ -537,10 +538,10 @@ def test_inspection_resolves_parameter_supplied_by_dependency(tmp_path: Path) ->
 def test_handle_setup_does_not_resolve_selector_again(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+    monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
     handle = TargetCatalog.build(project).select("lint_private", for_flow="lint")
     # Selecting the token again without Doctor authority would hide the Target.
-    monkeypatch.delenv(selftest_overlay.INTERNAL_KIND_ENV)
+    monkeypatch.delenv(doctor_selftest.INTERNAL_KIND_ENV)
 
     command = fusesoc_registry.setup_command_for_handle(handle, build_root=project / "build")
 

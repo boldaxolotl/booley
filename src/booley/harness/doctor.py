@@ -70,6 +70,7 @@ from booley.core.boundary import (
     require_str,
 )
 from booley.core.checkout_role import SourceCheckoutProjectError
+from booley.core.doctor_selftest import BAD_KIND, INTERNAL_KIND_ENV
 from booley.core.host_shell import quote_arg
 from booley.core.sandbox_layout import (
     CHROME_VERSION_RECORD,
@@ -82,6 +83,7 @@ from booley.flows import runtime_reality, target_test_plan_inspection
 from booley.flows.base import DEFAULT_TIMEOUT_S
 from booley.flows.fpga import vivado_startup
 from booley.flows.invocation import default_timeout_ms
+from booley.flows.sim import selftest_overlay
 from booley.flows.sim.backends import cocotb_target_checks
 from booley.flows.sim.config import (
     LITERAL_RUN_CWD_REMEDY,
@@ -95,7 +97,7 @@ from booley.flows.sim.config import (
 )
 from booley.flows.target_test_plan_inspection import TargetTestPlanInspectionRequest
 from booley.flows.test_runs import parse_test_selector
-from booley.fusesoc import fusesoc_registry, selftest_overlay
+from booley.fusesoc import fusesoc_registry
 from booley.harness import (
     doctor_deep,
     egress_probes,
@@ -4615,8 +4617,8 @@ def _selftest_plan(project: ProjectAudit, flow_name: str, _warn: Check) -> _Self
             good=_SelftestCase(target, test, display),
             bad=_SelftestCase(target, test, f"{display} + bad overlay"),
         )
-    previous_kind = os.environ.get(selftest_overlay.INTERNAL_KIND_ENV)
-    os.environ[selftest_overlay.INTERNAL_KIND_ENV] = selftest_overlay.BAD_KIND
+    previous_kind = os.environ.get(INTERNAL_KIND_ENV)
+    os.environ[INTERNAL_KIND_ENV] = BAD_KIND
     try:
         bad_handle = TargetCatalog.build(project.project_root).select(_LINT_SELFTEST_BAD_TARGET)
     except FuseSocError:
@@ -4624,9 +4626,9 @@ def _selftest_plan(project: ProjectAudit, flow_name: str, _warn: Check) -> _Self
         return None
     finally:
         if previous_kind is None:
-            os.environ.pop(selftest_overlay.INTERNAL_KIND_ENV, None)
+            os.environ.pop(INTERNAL_KIND_ENV, None)
         else:
-            os.environ[selftest_overlay.INTERNAL_KIND_ENV] = previous_kind
+            os.environ[INTERNAL_KIND_ENV] = previous_kind
     if not bad_handle.doctor_private:
         _warn_unvalidated_selftest(flow_name, _warn)
         return None
@@ -4730,7 +4732,7 @@ def _prepare_selftest_invocation(
         )
         return None
     env = _doctor_subprocess_env(project)
-    env[selftest_overlay.INTERNAL_KIND_ENV] = kind
+    env[INTERNAL_KIND_ENV] = kind
     timeout_s = _deep_timeout_s(project, flow_name)
     return cmd, env, timeout_s
 
@@ -5478,7 +5480,7 @@ def _flow_command(
     command_env[INVOCATION_ORIGIN_ENV] = "transport"
     command_env[DOCTOR_RUN_ENV] = "1"
     if doctor_selftest_kind is not None:
-        command_env[selftest_overlay.INTERNAL_KIND_ENV] = doctor_selftest_kind
+        command_env[INTERNAL_KIND_ENV] = doctor_selftest_kind
     return flow_runtime.command(inner, env=command_env)
 
 
