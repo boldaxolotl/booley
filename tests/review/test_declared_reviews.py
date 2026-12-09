@@ -362,14 +362,14 @@ def commit_reviews(layout: str, tmp_path: Path, committed: str, live: str) -> tu
         head = commit_all(repo, "head")
         write(repo / ".booley" / "reviews.toml", live)
         return repo, head
-    repo, booley = make_versioned_booley_directory(tmp_path, layout)
+    repo, booley = make_versioned_booley_directory(tmp_path)
     write(booley / "reviews.toml", committed)
     commit_all(booley, "reviews")
     write(booley / "reviews.toml", live)
     return repo, git(repo, "rev-parse", "HEAD")
 
 
-@pytest.mark.parametrize("layout", ["in-tree", "standalone", "paired-checkout"])
+@pytest.mark.parametrize("layout", ["in-tree", "standalone"])
 def test_effective_reviews_of_a_commit_read_from_git(tmp_path: Path, layout: str) -> None:
     from booley.measurement.run_key import resolve_measurement_key
     from booley.review.declared_reviews import TargetReviews, declared_reviews_at
@@ -424,7 +424,7 @@ def test_reviewer_doc_example_loads(tmp_path: Path) -> None:
 
 
 IN_TREE_REVIEWS = '[sim_core.review]\nrtl = ["bugs"]\nspec = "docs/spec.md"\n'
-PAIRED_REVIEWS = IN_TREE_REVIEWS.replace("docs/spec.md", ".booley/spec.md")
+VERSIONED_REVIEWS = IN_TREE_REVIEWS.replace("docs/spec.md", ".booley/spec.md")
 REVIEWS_PATH = ".booley/reviews.toml"
 IN_TREE_CASES = {
     "unchanged": ({}, (), ()),
@@ -475,7 +475,7 @@ def test_review_rules_changes_since_the_base(tmp_path: Path, case: str) -> None:
     [
         (
             "reviews-edited",
-            {"reviews.toml": PAIRED_REVIEWS + 'resolve = "minor"\n'},
+            {"reviews.toml": VERSIONED_REVIEWS + 'resolve = "minor"\n'},
             ("reviews.toml",),
         ),
         ("spec-edited", {"spec.md": "two\n"}, (".booley/spec.md",)),
@@ -488,12 +488,11 @@ def test_review_rules_changes_compare_a_versioned_booley_directory_with_its_rule
     from booley.measurement.run_key import resolve_measurement_key
     from booley.review.declared_reviews import review_rules_changes
 
-    checkout, booley = make_versioned_booley_directory(tmp_path, "paired-checkout")
-    original = tmp_path / "main" / ".booley"
-    write(original / "reviews.toml", PAIRED_REVIEWS)
-    write(original / "spec.md", "one\n")
-    commit_all(original, "rules base")
-    git(booley, "merge", "-q", "--no-edit", "main")
+    checkout, booley = make_versioned_booley_directory(tmp_path)
+    write(booley / "reviews.toml", VERSIONED_REVIEWS)
+    write(booley / "spec.md", "one\n")
+    commit_all(booley, "rules base")
+    git(booley, "checkout", "-q", "-b", "feature")
     for name, text in edit.items():
         write(booley / name, text)
         git(booley, "add", name)

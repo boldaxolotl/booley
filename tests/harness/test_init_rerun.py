@@ -234,7 +234,12 @@ def test_trackability_check_only_is_read_only(repo, capsys):
     assert init_cmd.run_init(args, repo) == 1
     output = capsys.readouterr().out
     assert "project_trackability" in output and str(ignores) + ":2" in output
+    assert "no longer its own repository" not in output
     assert _filesystem_snapshot(repo) == before
+
+    (repo / ".booley/.git").mkdir()
+    init_cmd.run_init(args, repo)
+    assert "once .booley/ is no longer its own repository, edit" in capsys.readouterr().out
 
 
 class TestFullInitRerun:

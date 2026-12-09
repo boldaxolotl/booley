@@ -833,7 +833,7 @@ def test_rename_classifies_both_old_and_new_paths(tmp_path: Path) -> None:
             ".github/actions/prepare-picorv32-demo/action.yml",
             "demo/picorv32.core",
             # The demo evidence input needs no git to select the RISC-V validation.
-            "src/booley/evidence/acceptance.py",
+            "src/booley/evidence/measurement_runs.py",
         }
     ),
 )

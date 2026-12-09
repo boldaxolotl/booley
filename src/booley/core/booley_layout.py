@@ -36,9 +36,10 @@ class SymlinkedBooleyDirError(BooleyLayoutError):
             f"{entry} is a symlink to {target}; a symlinked {BOOLEY_DIR_NAME} is not supported"
         )
         self.remedy = (
-            "on the host, remove the link; move its target to .booley at the Project Root, or, "
-            "if the target is its own Git repository, clone that repository there as a "
-            "Versioned Booley Directory; rerun `booley init`; then recreate a running Sandbox"
+            "on the host, remove the link; move its target to .booley at the Project Root (if "
+            "the target is its own Git repository, keep a clone or archive of it and commit "
+            "its files without the .git entry in the Project repository); rerun "
+            "`booley init`; then recreate a running Sandbox"
         )
         super().__init__(f"{self.detail}; {self.remedy}")
 

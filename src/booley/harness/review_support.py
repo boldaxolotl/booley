@@ -21,7 +21,7 @@ from booley.measurement.mcp_job import REVIEW_ENDPOINT, McpCommandJob
 from booley.measurement.run_key import KeyedCommit, RulesNotVersionedError, resolve_measurement_key
 from booley.review.declared_reviews import ReviewsFileError
 from booley.review.review_resolution import DeclaredReview, load_declared_reviews
-from booley.runtime.commit_export import CommitExport, CommitExportError, export_commit
+from booley.runtime.commit_export import CommitExportError, export_commit
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.runtime.pinned_history import FileCommitError, raw_git
 from booley.specialists.reviewer import ReviewerSpecialist
@@ -92,10 +92,10 @@ def resolve_base_of(project_root: Path, commit: str, requested: str | None) -> t
     return base, base.commit
 
 
-def key_of(project_root: Path, commit: str, paired_commit: str | None = None) -> KeyedCommit:
+def key_of(project_root: Path, commit: str) -> KeyedCommit:
     """The commit's key: rules that are not versioned cannot be reviewed as of a commit."""
     try:
-        return resolve_measurement_key(project_root, commit, booley_commit=paired_commit)
+        return resolve_measurement_key(project_root, commit)
     except (RulesNotVersionedError, ValueError, FileCommitError) as exc:
         raise ReviewRefusedError(str(exc)) from exc
 
@@ -147,19 +147,17 @@ def load_live_settings(project_root: Path) -> None:
 
 
 @contextmanager
-def exported_commit(
-    project_root: Path, commit: str, main: Path, run_id: str
-) -> Iterator[tuple[Path, CommitExport]]:
+def exported_commit(project_root: Path, commit: str, main: Path, run_id: str) -> Iterator[Path]:
     """A clean, prepared export of *commit*; it goes on exit."""
     scratch = Path(tempfile.mkdtemp(prefix="booley-review-"))
     try:
         checkout = scratch / "checkout"
         try:
-            export = export_commit(project_root, commit, checkout)
+            export_commit(project_root, commit, checkout)
         except CommitExportError as exc:
             raise ReviewRefusedError(f"the commit cannot be exported: {exc}") from exc
         _prepare_checkout(checkout, main, run_id)
-        yield checkout, export
+        yield checkout
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 

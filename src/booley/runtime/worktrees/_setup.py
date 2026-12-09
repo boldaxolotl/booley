@@ -43,21 +43,16 @@ class WorktreeSetupError(WorktreeError):
     """A setup step failed; the message names the cause."""
 
 
-def mark_fusesoc_ignore(booley_dir: Path, *, paired: bool) -> None:
+def mark_fusesoc_ignore(booley_dir: Path) -> None:
     """Keep the worktrees' ``.core`` copies out of FuseSoC's recursive core scan.
 
     Each worktree is a full checkout carrying the project's ``.core`` files, so a
     stale copy could shadow the source at the Project Root. The marker suppresses
-    ``.core`` discovery only. A *paired* (Versioned) Booley Directory may have no
-    committed root marker: it is quarantined from ``worktrees/`` instead, without
-    adding an untracked input to the clean source. An existing marker is kept and
-    a write that fails is ignored.
+    ``.core`` discovery only. An existing marker is kept and a write that fails is
+    ignored.
     """
     booley_dir.mkdir(parents=True, exist_ok=True)
     marker = booley_dir / "FUSESOC_IGNORE"
-    if paired and not marker.is_file():
-        (booley_dir / "worktrees").mkdir(exist_ok=True)
-        marker = booley_dir / "worktrees" / "FUSESOC_IGNORE"
     if not marker.is_file():
         with suppress(OSError):
             marker.write_bytes(_MARKER_LINE)
@@ -94,23 +89,6 @@ def relative_paths_policy(project_root: Path) -> bool:
     """Whether the repository asks Git for relative worktree pointers (unset is no)."""
     result = run_git(project_root, "config", "--bool", "--get", "worktree.useRelativePaths")
     return result.stdout.strip() == "true"
-
-
-def has_absolute_missing_link(repository: Path) -> bool:
-    """Whether an unlocked registration links a missing checkout by an absolute path.
-
-    *repository* owns its ``.git`` directory. Such a path may name a live checkout on
-    the other side of the Sandbox mount, and ``git worktree prune`` would drop it.
-    """
-    for link in (repository / ".git" / "worktrees").glob("*/gitdir"):
-        pointer = os.fsdecode(link.read_bytes()).strip()
-        if (
-            _ABSOLUTE_POINTER.match(pointer)
-            and not Path(pointer).exists()
-            and not (link.parent / "locked").exists()
-        ):
-            return True
-    return False
 
 
 def _pointers_are_relative(git_dir: Path, worktree: Path, configured: str) -> bool:

@@ -2415,9 +2415,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         candidate_handles = self._target_handles
         candidate_refs = self._target_execution_refs
         try:
-            with baseline_worktree(
-                project_root, baseline_ref, paired_project=self._paired_project_baseline
-            ) as worktree:
+            with baseline_worktree(project_root, baseline_ref) as worktree:
                 self.args.work_dir = worktree
                 self._target_handles, self._target_execution_refs = baseline_execution_context(
                     self._target_pairs, worktree

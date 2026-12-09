@@ -6,7 +6,6 @@ import argparse
 import logging
 import os
 import runpy
-import shutil
 import subprocess
 import sys
 import time
@@ -16,7 +15,6 @@ from pathlib import Path
 import pytest
 
 from booley.core.booley_layout import layout_metadata
-from booley.core.host_shell import quote_arg
 from booley.core.worktree_lock import worktree_mutation_lock
 from booley.harness import booley as tlr
 from booley.harness import worktree_cmd
@@ -90,11 +88,11 @@ def project(tmp_path: Path, monkeypatch) -> Path:
 
 @pytest.fixture
 def versioned_project(tmp_path):
-    """A clean Stealth outer repository with a Versioned Booley Directory at its HEAD."""
+    """A clean repository whose Booley Directory is its own Git repository."""
     from booley.runtime.project_gitignore import PROJECT_GITIGNORE
     from tests.git_support import CORE, git
 
-    root = tmp_path / "paired user's" / "main"
+    root = tmp_path / "user's project" / "main"
     root.mkdir(parents=True)
     git(root, "init", "-q", "-b", "main")
     _write(root / "rtl.v", "module top; endmodule\n")
@@ -103,10 +101,7 @@ def versioned_project(tmp_path):
     _write(root / ".git/info/exclude", "/.booley\n/.booley-projected-*.core\n")
     source = root / ".booley"
     _write(source / ".gitignore", PROJECT_GITIGNORE)
-    _write(
-        source / "booley.toml",
-        "[stealth]\nenabled=true\n[agent.git]\nname='Worktree Test'\nemail='wt@test.invalid'\n",
-    )
+    _write(source / "booley.toml", "[agent.git]\nname='Worktree Test'\nemail='wt@test.invalid'\n")
     _write(source / "cores/top.core", CORE)
     _write(source / "cores/constraints/top.sdc", "create_clock -period 10 [get_ports clk]\n")
     git(source, "init", "-q", "-b", "main")
@@ -114,58 +109,6 @@ def versioned_project(tmp_path):
     git(source, "commit", "-qm", "Project")
     _write(source / "runtime/doctor/stale.lock", "ignored\n")
     return root
-
-
-def _assert_creation_absent(root, name):
-    from tests.git_support import git
-
-    nested = root.parent / name / ".booley"
-    assert not nested.exists()
-    assert nested.as_posix() not in git(root / ".booley", "worktree", "list", "--porcelain")
-    assert (
-        _git(
-            root / ".booley",
-            "show-ref",
-            "--verify",
-            "--quiet",
-            f"refs/heads/booley-worktree/{name}",
-        ).returncode
-        != 0
-    )
-
-
-@pytest.mark.parametrize("failure", ["add", "after-add", "configure", "identity"])
-def test_pairing_failure_rolls_back_both_repositories(
-    versioned_project, monkeypatch, capsys, failure
-):
-    from booley.runtime.worktrees import _pairing as pairing
-
-    root = versioned_project
-    name = f"failure-{failure}"
-    if failure == "identity":
-
-        def fail(*_args):
-            raise pairing.ProjectPairingError("injected identity failure")
-
-        monkeypatch.setattr(pairing, "apply_git_identity", fail)
-    else:
-        original = pairing._require_git
-
-        def require(repository, *args):
-            if failure == "after-add" and "add" in args:
-                # Git created the branch (and possibly the checkout) before failing.
-                original(repository, *args)
-                raise pairing.ProjectPairingError("injected failure after add")
-            if (failure == "add" and "add" in args) or (
-                failure == "configure" and args[:2] == ("config", "--worktree")
-            ):
-                raise pairing.ProjectPairingError("injected failure")
-            return original(repository, *args)
-
-        monkeypatch.setattr(pairing, "_require_git", require)
-    assert _prepare(_git_worktree(root, name)) == 1
-    assert "injected" in capsys.readouterr().err
-    _assert_creation_absent(root, name)
 
 
 def test_canonical_transient_classifier_matches_git_including_reincludes(versioned_project):
@@ -205,21 +148,9 @@ print("hook says hi")
 """
 
 
-def _commit_hook(source: Path, body: str) -> None:
-    """Commit a ``post-setup.py`` hook into the Versioned Booley Directory."""
-    from tests.git_support import git
-
-    _write(source / "hooks/post-setup.py", body)
-    git(source, "add", "hooks/post-setup.py")
-    git(source, "commit", "-qm", "Add post-setup hook")
-
-
-def _registrations(root: Path) -> list[Path]:
-    """Every administrative directory of the Project Root's and the Booley Directory's repository."""
-    found: list[Path] = []
-    for repository in (root / ".git", root / ".booley" / ".git"):
-        found.extend(sorted((repository / "worktrees").glob("*")))
-    return found
+def _write_hook(root: Path, body: str) -> None:
+    """Add a ``post-setup.py`` hook to the Project's Booley Directory."""
+    _write(root / ".booley/hooks/post-setup.py", body)
 
 
 def _bytes_of(directory: Path) -> dict[str, bytes]:
@@ -306,14 +237,14 @@ def _wait_until(predicate, *, label: str) -> None:
 
 @pytest.mark.parametrize("phase", ["prepare", "rollback"])
 def test_worktree_changes_of_one_project_wait_for_each_other(
-    versioned_project: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture, phase: str
+    project: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture, phase: str
 ) -> None:
     caplog.set_level(logging.WARNING, logger="booley.core.worktree_lock")
-    worktree = _git_worktree(versioned_project, f"t3-serial-{phase}")
+    worktree = _git_worktree(project, f"t3-serial-{phase}")
 
     if phase == "prepare":
         with ThreadPoolExecutor(max_workers=1) as pool:
-            with worktree_mutation_lock(versioned_project):
+            with worktree_mutation_lock(project):
                 future = pool.submit(_prepare, worktree)
                 _wait_until(lambda: "waiting up to" in caplog.text, label="prepare lock wait")
                 assert not (worktree / ".booley").exists()
@@ -325,8 +256,8 @@ def test_worktree_changes_of_one_project_wait_for_each_other(
 
     entered = tmp_path / "hook-entered"
     release = tmp_path / "hook-release"
-    _commit_hook(
-        versioned_project / ".booley",
+    _write_hook(
+        project,
         (
             "import pathlib, sys, time\n"
             f"pathlib.Path({str(entered)!r}).write_bytes(b'1')\n"
@@ -340,7 +271,7 @@ def test_worktree_changes_of_one_project_wait_for_each_other(
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(_prepare, worktree)
         _wait_until(entered.exists, label="post-setup hook entry")
-        with worktree_mutation_lock(versioned_project):
+        with worktree_mutation_lock(project):
             release.write_bytes(b"1")
             _wait_until(lambda: "waiting up to" in caplog.text, label="rollback lock wait")
             assert (worktree / ".booley").is_dir()
@@ -445,12 +376,14 @@ def test_prepare_refuses_project_dir_key(location: str, tmp_path: Path, capsys) 
     assert not (target / ".booley").exists()
 
 
-@pytest.mark.parametrize("layout", ["tracked", "snapshot", "versioned"])
+@pytest.mark.parametrize("layout", ["tracked", "snapshot", "repository"])
 def test_prepare_gives_the_worktree_its_booley_directory(layout: str, request, capsys) -> None:
-    if layout == "versioned":
+    uncommitted = b"changed after the last commit\r\n"
+    if layout == "repository":
         root = request.getfixturevalue("versioned_project")
         source = root / ".booley"
-        _write(source / "cores/top.core", "changed after the last commit\n")
+        (source / "cores/top.core").write_bytes(uncommitted)
+        refs = _git(source, "for-each-ref").stdout
     else:
         root = request.getfixturevalue("project")
     if layout == "tracked":
@@ -458,11 +391,6 @@ def test_prepare_gives_the_worktree_its_booley_directory(layout: str, request, c
         assert _git(root, "commit", "-m", "track").returncode == 0
     worktree = _git_worktree(root, "t3-one")
     nested = worktree / ".booley"
-    if layout == "versioned":
-        # A stale registration at the very path the Paired Checkout needs.
-        assert _git(source, "worktree", "add", "--detach", str(nested)).returncode == 0
-        shutil.rmtree(nested)
-
     assert _prepare(worktree) == 0
 
     err = capsys.readouterr().err
@@ -475,28 +403,23 @@ def test_prepare_gives_the_worktree_its_booley_directory(layout: str, request, c
             "cores/runtime/local.core" in files and "runtime/sessions/s1/state.json" not in files
         )
     else:
-        assert _git(nested, "symbolic-ref", "--short", "HEAD").stdout.strip() == (
-            "booley-worktree/t3-one"
-        )
-        assert _git(nested, "rev-parse", "HEAD").stdout == _git(source, "rev-parse", "HEAD").stdout
-        assert files["cores/top.core"] != b"changed after the last commit\n"
-        assert "WARNING" in err and "cores/top.core" in err
-        assert _listed(source).count("worktree ") == 2
+        assert files["cores/top.core"] == uncommitted
+        assert not (nested / ".git").exists()
+        assert _git(source, "for-each-ref").stdout == refs
+        assert _listed(source).count("worktree ") == 1
+        assert "snapshot" in err
 
 
 @pytest.mark.parametrize("outcome", ["ok", "fails"])
 def test_prepare_runs_the_hook_and_rolls_back_its_failure(
-    outcome: str, versioned_project: Path, capsys
+    outcome: str, project: Path, capsys
 ) -> None:
-    root = versioned_project
+    root = project
     generate = (
         "pathlib.Path(os.environ['BOOLEY_DIR'], 'cores', 'gen.core')"
         ".write_bytes(b'CAPI=2:\\nname: ::gen:0\\n')\n"
     )
-    _commit_hook(
-        root / ".booley",
-        _HOOK_MARKER + generate if outcome == "ok" else "import sys\nsys.exit(3)\n",
-    )
+    _write_hook(root, _HOOK_MARKER + generate if outcome == "ok" else "import sys\nsys.exit(3)\n")
     worktree = _git_worktree(root, "t3-hook")
     nested = worktree / ".booley"
 
@@ -510,26 +433,17 @@ def test_prepare_runs_the_hook_and_rolls_back_its_failure(
         return
     assert code == 1 and "rc=3" in capsys.readouterr().err
     assert not nested.exists()
-    assert "booley-worktree/t3-hook" not in _git(root / ".booley", "branch", "--list").stdout
     assert worktree.as_posix() in _listed(root)
 
 
-@pytest.mark.parametrize("layout", ["snapshot", "versioned", "ignore-native", "stealth-off"])
-def test_prepared_worktree_resolves_an_added_core(layout: str, request) -> None:
+@pytest.mark.parametrize("layout", ["snapshot", "stealth-off"])
+def test_prepared_worktree_resolves_an_added_core(layout: str, project: Path) -> None:
     from booley.fusesoc.fusesoc_registry import setup_command_for_handle
     from booley.targets.catalog import TargetCatalog
-    from tests.git_support import git
 
-    versioned = layout in ("versioned", "ignore-native")
-    root = request.getfixturevalue("versioned_project" if versioned else "project")
-    config = root / ".booley/booley.toml"
     if layout == "snapshot":
-        _write(config, "[stealth]\nenabled=true\n")
-    if layout == "ignore-native":
-        text = config.read_text(encoding="utf-8")
-        _write(config, text.replace("enabled=true", "enabled=true\nignore_native_cores=true"))
-        git(root / ".booley", "commit", "-qam", "ignore native")
-    worktree = _git_worktree(root, "t3-cores")
+        _write(project / ".booley/booley.toml", "[stealth]\nenabled=true\n")
+    worktree = _git_worktree(project, "t3-cores")
 
     assert _prepare(worktree) == 0
 
@@ -542,26 +456,25 @@ def test_prepared_worktree_resolves_an_added_core(layout: str, request) -> None:
 
 
 def test_prepared_worktree_runs_every_flow_dry_run(
-    versioned_project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from tests.git_support import git
     from tests.harness.doctor_environment_support import patch_doctor_environment
     from tests.harness.doctor_run_support import run_doctor
 
+    _write(project / "rtl.v", "module top; endmodule\n")
     _write(
-        versioned_project / "lint.core",
+        project / "lint.core",
         "CAPI=2:\nname: ::lintme:0\nfilesets:\n  rtl: {files: [rtl.v], file_type: verilogSource}\n"
         "targets:\n  lint_fast:\n    flow: lint\n"
         "    flow_options: {tool: verilator, booley: {doctor: [lint]}}\n"
         "    filesets: [rtl]\n    toplevel: top\n",
     )
-    git(versioned_project, "add", "lint.core")
-    git(versioned_project, "commit", "-qm", "Lint core")
+    git(project, "add", "lint.core", "rtl.v")
+    git(project, "commit", "-qm", "Lint core")
     # Doctor serves a linked worktree only inside the Sandbox mounts.
-    worktree = versioned_project / ".booley" / "t3-worktrees" / "thread"
-    assert (
-        _git(versioned_project, "worktree", "add", "-b", "t3/doc", str(worktree)).returncode == 0
-    )
+    worktree = project / ".booley" / "t3-worktrees" / "thread"
+    assert _git(project, "worktree", "add", "-b", "t3/doc", str(worktree)).returncode == 0
     _write(
         worktree / ".booley-projected-old.core",
         "CAPI=2:\n# Booley stealth core projection: x\nname: ::old:0\n",
@@ -612,10 +525,8 @@ def test_main_checkout_hook_runs_and_a_failure_only_warns(
     assert (project / ".booley").exists() is (outcome == "ok")
 
 
-@pytest.mark.parametrize("layout", ["snapshot", "versioned"])
-def test_prepare_rerun_changes_nothing(layout: str, request) -> None:
-    root = request.getfixturevalue("versioned_project" if layout == "versioned" else "project")
-    tracked = "rtl.v" if layout == "versioned" else "README.md"
+def test_prepare_rerun_changes_nothing(project: Path) -> None:
+    root, tracked = project, "README.md"
     worktree = _git_worktree(root, "t3-again")
     assert _prepare(worktree) == 0
     _write(worktree / tracked, "edited\n")
@@ -635,8 +546,9 @@ def test_prepare_help_documents_the_command(capsys) -> None:
 
     # argparse may wrap a line after the hyphen of "post-setup".
     help_text = " ".join(capsys.readouterr().out.split()).replace("- ", "-")
-    for text in ("PATH", "booley-worktree/<folder>", "post-setup", "Snapshot"):
+    for text in ("PATH", "post-setup", "Snapshot"):
         assert text in help_text
+    assert "booley-worktree/" not in help_text
 
 
 def test_prepare_turns_line_ending_conversion_off_in_a_clean_worktree(project: Path) -> None:
@@ -662,15 +574,13 @@ def test_prepare_refuses_before_it_writes_any_setting(project: Path, capsys) -> 
 def test_prepare_refuses_a_folder_inside_a_booley_directory(
     versioned_project: Path, capsys
 ) -> None:
-    worktree = _git_worktree(versioned_project, "t3-inside")
-    assert _prepare(worktree) == 0
-    capsys.readouterr()
+    source = versioned_project / ".booley"
 
-    assert _prepare(worktree / ".booley") == 1
+    assert _prepare(source) == 1
 
     assert "is a Booley Directory" in capsys.readouterr().err
-    assert _git(versioned_project / ".booley", "status", "--porcelain").stdout == ""
-    assert not (worktree / ".booley/.booley").exists()
+    assert _git(source, "status", "--porcelain").stdout == ""
+    assert not (source / ".booley").exists()
 
 
 def test_prepare_in_a_submodule_prepares_the_worktree(project: Path, tmp_path: Path) -> None:
@@ -708,108 +618,6 @@ def test_prepare_keeps_the_root_fusesoc_marker_a_worktree_has(project: Path) -> 
 
     assert (fresh / "FUSESOC_IGNORE").read_text(encoding="utf-8") == "from main\n"
     assert (edited / "FUSESOC_IGNORE").read_text(encoding="utf-8") == "mine\n"
-
-
-def test_prepare_keeps_a_checkout_that_lost_its_git_file(versioned_project: Path, capsys) -> None:
-    cut_short = _git_worktree(versioned_project, "t3-cut")
-    assert _prepare(cut_short) == 0
-    (cut_short / ".booley/.git").unlink()
-    other = _git_worktree(versioned_project, "t3-other")
-    registered = _registrations(versioned_project)
-
-    assert _prepare(other) == 1
-
-    assert "lost its .git file" in capsys.readouterr().err
-    assert _registrations(versioned_project) == registered
-    assert not (other / ".booley").exists()
-
-
-def _branches(source: Path) -> set[str]:
-    return set(
-        _git(source, "for-each-ref", "--format=%(refname:short)", "refs/heads").stdout.split()
-    )
-
-
-def _prepare_with_own_commits(root: Path, folders: list[str], *, own_commit: bool) -> list[Path]:
-    made = [_git_worktree(root, folder) for folder in folders]
-    for worktree in made:
-        assert _prepare(worktree) == 0
-        if own_commit:
-            assert (
-                _git(worktree / ".booley", "commit", "--allow-empty", "-m", "own").returncode == 0
-            )
-    return made
-
-
-@pytest.mark.parametrize("own_commit", [False, True], ids=["merged", "unmerged"])
-def test_prepare_deletes_only_merged_paired_branches_whose_worktree_is_gone(
-    versioned_project: Path, own_commit: bool
-) -> None:
-    from booley.harness import doctor
-
-    gone, _live = _prepare_with_own_commits(
-        versioned_project, ["t3-gone", "t3-live"], own_commit=own_commit
-    )
-    source = versioned_project / ".booley"
-    assert _git(source, "branch", "keep/merged").returncode == 0
-    shutil.rmtree(gone)
-
-    assert _prepare(_git_worktree(versioned_project, "t3-next")) == 0
-
-    kept = {"main", "keep/merged", "booley-worktree/t3-live", "booley-worktree/t3-next"}
-    assert _branches(source) == kept | ({"booley-worktree/t3-gone"} if own_commit else set())
-    reporter = doctor._Reporter.create()
-    doctor._check_paired_checkout_leftovers(versioned_project, reporter)
-    warned = [finding for finding in reporter.findings or () if finding.severity == "warn"]
-    assert [finding.subject for finding in warned] == (
-        ["booley-worktree/t3-gone"] if own_commit else []
-    )
-    name = quote_arg("booley-worktree/t3-gone")
-    assert all(f"branch -D {name}" in w.fix and f"merge {name}" in w.fix for w in warned)
-
-
-def test_prepare_refuses_a_reused_name_over_an_unmerged_branch(
-    versioned_project: Path, capsys
-) -> None:
-    (old,) = _prepare_with_own_commits(versioned_project, ["t3-o'reused"], own_commit=True)
-    source = versioned_project / ".booley"
-    assert _git(source, "branch", "keep/merged").returncode == 0
-    shutil.rmtree(old)
-    assert _git(versioned_project, "worktree", "prune").returncode == 0
-    assert _git(versioned_project, "worktree", "add", "-b", "t3/renamed", str(old)).returncode == 0
-
-    assert _prepare(old) == 1
-
-    last = capsys.readouterr().err.splitlines()[-1]
-    assert "branch -D 'booley-worktree/t3-o'\"'\"'reused'" in last
-    assert "merge" in last
-    assert "retry" in last
-    assert {"booley-worktree/t3-o'reused", "keep/merged"} <= _branches(source)
-
-
-def test_prepare_keeps_every_branch_while_the_booley_directory_is_detached(
-    versioned_project: Path,
-) -> None:
-    (gone,) = _prepare_with_own_commits(versioned_project, ["t3-gone"], own_commit=True)
-    source = versioned_project / ".booley"
-    shutil.rmtree(gone)
-    assert _git(source, "checkout", "--detach", "booley-worktree/t3-gone").returncode == 0
-
-    assert _prepare(_git_worktree(versioned_project, "t3-next")) == 0
-
-    assert "booley-worktree/t3-gone" in _branches(source)
-
-
-def test_prepare_deletes_a_branch_whole_when_its_name_holds_unicode_whitespace(
-    versioned_project: Path,
-) -> None:
-    source = versioned_project / ".booley"
-    assert _git(source, "branch", "booley-worktree/a\u00a0keep/merged").returncode == 0
-    assert _git(source, "branch", "keep/merged").returncode == 0
-
-    assert _prepare(_git_worktree(versioned_project, "t3-next")) == 0
-
-    assert _branches(source) == {"main", "keep/merged", "booley-worktree/t3-next"}
 
 
 def test_prepare_drops_a_killed_runs_snapshot_leftovers(project: Path) -> None:
