@@ -305,12 +305,12 @@ def _inspect_git_versions(
         elif runtime_context.in_hand_written_sandbox():
             report.note(
                 "host Git capability is unknown in a Sandbox Booley did not create",
-                "if a host also opens this checkout, run `booley doctor` there",
+                "if a host also opens this checkout, run `booley host doctor` on the host",
             )
         else:
             report.warn(
                 "host Git capability is unknown inside the Sandbox",
-                "run `booley doctor` on the host",
+                "run `booley host doctor` on the host",
                 check_id="git.worktree-portability",
                 subject="host-git",
             )

@@ -535,7 +535,7 @@ def test_doctor_checks_the_main_checkouts_sandbox_spec_from_a_linked_worktree(
             f for f in result.findings if "Sandbox checks skipped - the main" in f.message
         ]
         assert skipped.severity is Severity.FAIL
-        assert "run `booley doctor` in" in skipped.fix
+        assert "run `booley host doctor` in" in skipped.fix
         # No Sandbox check falls back to the worktree's own configuration.
         messages = finding_messages(result)
         assert "T3 Code checks skipped - project config invalid" in messages
@@ -680,8 +680,12 @@ _MOUNTED = {
     "container-pointer": "/work/.booley/worktrees/goal",
     "t3-container-pointer": "/work/.booley/t3-worktrees/thread",
 }
+_HOST_RERUN = (
+    "rerun `booley doctor` in a T3 Code thread's terminal "
+    "(from a host shell: `booley session enter -- booley doctor`)"
+)
 _SKIPPED = {
-    "outside": ("outside the issued Sandbox mounts", "from the Project Root"),
+    "outside": ("outside the issued Sandbox mounts", "on the main checkout"),
     "unprepared": ("has no Booley Directory of its own", "`booley worktree prepare`"),
 }
 
@@ -2638,7 +2642,9 @@ class TestWorktreePortability:
         (note,) = [i for i in findings if "host Git capability is unknown" in i.message]
         assert note.severity is Severity.NOTE
         assert note.message.endswith("in a Sandbox Booley did not create")
-        assert note.fix == "if a host also opens this checkout, run `booley doctor` there"
+        assert (
+            note.fix == "if a host also opens this checkout, run `booley host doctor` on the host"
+        )
 
     @pytest.mark.parametrize("policy", ["false", None, "invalid"])
     def test_runtime_nontrue_policy_remains_unknown(self, tmp_path, git_versions, policy):
@@ -2647,6 +2653,7 @@ class TestWorktreePortability:
         git_versions((2, 53, 0))
         findings = self._inspect(self._project(tmp_path), None, True)
         assert any("host Git capability is unknown" in item.message for item in findings)
+        assert any(item.fix == "run `booley host doctor` on the host" for item in findings)
         assert any("container-only" in item.message for item in findings)
         assert not any(item.severity is Severity.NOTE for item in findings)
         if policy is None:
@@ -6202,7 +6209,7 @@ def test_doctor_checks_the_pinned_t3_code_version(
             "fail",
             f"T3 Code {pin} installed check failed: t3 --version exited 127: t3: not found",
         )
-        assert fix.startswith("rerun `booley doctor`; if it fails again, recreate the Sandbox: ")
+        assert fix.startswith(_HOST_RERUN + "; if it fails again, recreate the Sandbox: ")
         assert result.exit_code == 1
     else:
         assert (severity, message) == (
@@ -6211,14 +6218,18 @@ def test_doctor_checks_the_pinned_t3_code_version(
         )
 
 
-def test_a_missing_t3_binary_fails_the_install_check(tmp_path: Path) -> None:
+def test_a_missing_t3_binary_fails_the_install_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from booley.runtime.session import t3_inspection
+
+    place(monkeypatch, RuntimeLocation.HOST)
 
     command = [str(tmp_path / "t3"), "--version"]
     (finding,) = t3_inspection.inspect_install(command, lambda: "steps").findings
 
     assert "installed check failed: t3 --version could not run: " in finding.message
-    assert finding.fix == "rerun `booley doctor`; if it fails again, recreate the Sandbox: steps"
+    assert finding.fix == f"{_HOST_RERUN}; if it fails again, recreate the Sandbox: steps"
 
 
 @pytest.mark.parametrize(

@@ -25,6 +25,7 @@ from booley.config.gateway import GATEWAY_AUTH
 from booley.config.sandbox import project_image_name
 from booley.core import docker_cli, sandbox_detection
 from booley.core.boundary import require_list, require_str_value
+from booley.core.sandbox_detection import sandbox_doctor
 from booley.harness import host_diagnostics, image_lifecycle
 from booley.harness.setup import readiness
 from booley.harness.setup.docker_image import DOCKER_IMAGE, FLAVOR_IMAGES
@@ -122,7 +123,7 @@ def inspect_sandbox_recovery() -> SandboxRecoveryResult:
     findings = Findings()
     findings.warn(
         f"{error}; Doctor skips the checks that need the Sandbox",
-        "run `booley session up`, which completes the recovery, then rerun `booley doctor`",
+        "run `booley session up`, which completes the recovery, then rerun `booley host doctor`",
         check_id="host.sandbox-recovery-pending",
     )
     return SandboxRecoveryResult(findings.report(), startup_error=error)
@@ -471,7 +472,6 @@ def inspect_host_subscription_note(cli: str) -> DiagnosticReport:
     label = _AGENT_APP_LABELS[cli]
     findings.note(
         f"{label}: subscription sign-in is checked inside the Sandbox; "
-        "run `booley doctor` in a T3 Code thread's terminal to check it "
-        "(from a host shell: `booley session enter -- booley doctor`)"
+        f"run {sandbox_doctor()} to check it"
     )
     return findings.report()

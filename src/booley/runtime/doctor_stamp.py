@@ -41,6 +41,7 @@ from booley.core.booley_dir import resolve_main_checkout_root
 from booley.core.boundary import as_str
 from booley.core.differences import format_differences
 from booley.core.file_hash import file_sha256_or_none
+from booley.core.sandbox_detection import sandbox_doctor
 from booley.core.sharing_retry import is_transient_read_error, read_file_bytes, replace_file
 from booley.core.timefmt import format_age, format_human_date, parse_timestamp, utc_now_rfc3339
 from booley.runtime import runtime_context, sandbox_spec
@@ -204,7 +205,7 @@ def check_stamp_advisory(
             unreadable
             or "no warning-free `booley doctor` run is stamped -- Doctor records "
             "freshness only after zero FAILs and zero active WARNs; resolve or "
-            "waive the warnings, then re-run `booley doctor`"
+            f"waive the warnings, then re-run {sandbox_doctor()}"
         )
 
     try:
@@ -212,7 +213,7 @@ def check_stamp_advisory(
     except ValueError:
         # An unparsable timestamp is as good as no stamp.
         return StampAdvisory(
-            "the recorded `booley doctor` stamp is unreadable -- re-run `booley doctor`"
+            f"the recorded `booley doctor` stamp is unreadable -- re-run {sandbox_doctor()}"
         )
     passed_on = format_human_date(passed_at)
 
@@ -225,14 +226,14 @@ def check_stamp_advisory(
         differences = _fingerprint_differences(recorded_fingerprint, current_fingerprint)
         return StampAdvisory(
             f"Doctor config or the issued Sandbox spec changed since the last clean "
-            f"`booley doctor` run ({passed_on}; {differences}) -- re-run `booley doctor`"
+            f"`booley doctor` run ({passed_on}; {differences}) -- re-run {sandbox_doctor()}"
         )
 
     age_days = ((now or datetime.now(tz=UTC)) - passed_at).days
     if age_days > max_age_days:
         return StampAdvisory(
             f"last clean `booley doctor` run was {format_age(passed_at, now=now)} "
-            f"({passed_on}) -- re-run `booley doctor`"
+            f"({passed_on}) -- re-run {sandbox_doctor()}"
         )
     return None
 

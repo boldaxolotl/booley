@@ -571,7 +571,7 @@ def _write_project_toml(text: str):
         ),
         pytest.param(
             _write_project_toml("[flows.lint]\na = true\n[flows.lint]\n"),
-            "booley.toml (line 3), then rerun `booley doctor`",
+            "booley.toml (line 3), then rerun `booley host doctor`",
             None,
             id="project-config",
         ),

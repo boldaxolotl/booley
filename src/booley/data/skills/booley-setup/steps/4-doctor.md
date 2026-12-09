@@ -2,8 +2,7 @@
 
 > Part of the `booley-setup` skill. Run in order, or invoke this step alone
 > with `booley-setup 4`. This step is a plain `booley doctor` in a container
-> terminal (doctor is context-aware — it checks whichever side it runs on, but
-> setup runs it in the Sandbox).
+> terminal, plus one `booley host doctor` on the host.
 
 Use this as the last Booley setup skill. The goal is a fully clean Doctor:
 zero failures and zero active (unwaived) warnings in every required invocation.
@@ -49,12 +48,12 @@ over that severity bug with a project waiver.
    check is needed; reserve the full deep matrix for the final gate.
 5. **Commit `.booley/`** — see below.
    It precedes the final evidence runs, so Doctor sees the committed state.
-6. Run plain Doctor once on the **host** (`booley doctor` from the Project Root there). Each side checks what only it can see — host-side
-   Docker/network/image checks never run in the container. Expect a few
-   Sandbox-specific SKIPs on each side; a *FAIL* that exists on one side only
-   is real. The host-session reminder is a PASS: Project Setup planning expects a
-   Claude Code or Codex session on the host, while Booley Flows and MCP tools live only in the Sandbox. It needs
-   no waiver. Resolve host warnings about this Project. A host finding about
+6. Run `booley host doctor` once on the **host**, from the Project Root. It
+   checks what the container cannot see: the install, Docker, the Sandbox Image
+   and the Sandbox's setup. The host-session reminder is a PASS: Project Setup
+   planning expects a Claude Code or Codex session on the host, while Booley
+   Flows and MCP tools live only in the Sandbox. It needs no waiver. Resolve
+   host warnings about this Project. A host finding about
    state this Project does not own belongs to the user: never waive it in this
    Project's waiver file and do not run its remedy. Another Project's leftovers
    show as notes: they do not block setup, so list each with its `→` remedy for
@@ -62,7 +61,7 @@ over that severity bug with a project waiver.
    clock) and another Project's unusable claim or journal file keep their
    severity: hand each to the user with its remedy.
 7. Run plain `booley doctor` **once more** in the container after the commit
-   and host findings are settled. Host-side waiver changes must land before this
+   and host findings are settled. Waiver changes must land before this
    point.
 8. Run `booley doctor --deep` once in the container. This is the final deep
    evidence over the exact configuration and waiver file being delivered.
@@ -144,7 +143,7 @@ Sandbox if the container limit changed and repeat the heaviest synthesis.
   config as reported by doctor. Re-run `booley init` when doctor recommends it.
 - For container/image failures, verify the container runtime is running,
   inspect the active `[sandbox].image`, rebuild the project image if
-  configured, and re-run doctor.
+  configured, and re-run `booley host doctor` on the host.
 - Never edit board files directly while fixing setup; use Booley CLIs for
   board operations.
 - A dirty git working tree is a NOTE. Settle the intended setup files before the

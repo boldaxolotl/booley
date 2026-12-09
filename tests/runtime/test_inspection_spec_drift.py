@@ -243,7 +243,7 @@ def test_issued_sandbox_leaves_spec_drift_to_host_doctor(
     findings = _inspect(project, monkeypatch, expected_spec=_forbidden_rebuild)
 
     assert [(f.severity.value, f.message) for f in findings] == [
-        ("note", "Sandbox spec drift is checked by host `booley doctor`")
+        ("note", "Sandbox spec drift is checked by `booley host doctor`")
     ]
 
 
@@ -521,7 +521,7 @@ def test_unbuildable_expected_spec_warns_unverified(
     assert finding.severity.value == "warn"
     assert finding.check_id == "interactive.devcontainer-unverified"
     assert "host skills source vanished" in finding.message
-    assert "rerun `booley doctor`" in finding.fix
+    assert "rerun `booley host doctor`" in finding.fix
 
 
 def test_retired_auth_skips_the_drift_check_with_a_note(
@@ -596,7 +596,7 @@ def test_inconclusive_image_comparison_names_host_doctor_only_off_a_hand_written
     findings = inspection.inspect_runtime(request).configuration.findings
 
     (note,) = [f for f in findings if "image drift is unverified" in f.message]
-    assert ("host `booley doctor` is authoritative" in note.message) is not hand_written
+    assert ("`booley host doctor` is authoritative" in note.message) is not hand_written
 
 
 def test_hand_written_sandbox_keeps_compatibility_checks(
