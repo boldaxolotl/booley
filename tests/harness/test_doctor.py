@@ -14,8 +14,9 @@ import shutil
 import subprocess
 import sys
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -29,6 +30,7 @@ from booley.core.host_shell import quote_arg
 from booley.core.models import AgentCallParams, AgentResult
 from booley.core.sandbox_layout import devcontainer_path
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
+from booley.flows.sim.execution import stale_outputs
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc import target_inspection
 from booley.harness import (
@@ -4161,6 +4163,39 @@ def test_stale_sim_output_name_that_is_not_utf8_is_printed_escaped(tmp_path, mon
     [finding] = _stale_findings(run_doctor(tmp_path))
 
     assert finding.message.endswith(", wave.ghw, z\\xe9.vcd")
+
+
+class _Python311Path:
+    """A native path whose ``/`` joins a foreign pure path as Python 3.11 does (#7158).
+
+    Python 3.11 re-reads the parts of a ``PurePath`` of another flavour: the drive part of
+    ``PurePosixPath("C:/a/b")`` becomes a drive-relative ``C:`` on the root's own drive, so the
+    rest lands beneath the root again. A string is joined as text.
+    """
+
+    def __init__(self, text: str) -> None:
+        self._path = PureWindowsPath(text)
+
+    def __truediv__(self, other: str | PurePath) -> _Python311Path:
+        if isinstance(other, str):
+            return _Python311Path(str(self._path / other))
+        first, *rest = other.parts
+        if first.endswith(":"):
+            return _Python311Path(str(self._path.joinpath(*rest)))
+        return _Python311Path(str(self._path.joinpath(*other.parts)))
+
+    def as_posix(self) -> str:
+        return self._path.as_posix()
+
+
+def test_fixed_location_glob_keeps_a_drive_absolute_path_whole_on_python_311(monkeypatch):
+    monkeypatch.setattr(stale_outputs, "Path", _Python311Path)
+
+    glob_pattern = stale_outputs._fixed_location_glob(
+        cast("Path", PureWindowsPath("C:/checkout")), "C:/checkout/top.vcd"
+    )
+
+    assert glob_pattern == "C:/checkout/top.vcd"
 
 
 class TestDoctorCommonStateFromWorktree:
