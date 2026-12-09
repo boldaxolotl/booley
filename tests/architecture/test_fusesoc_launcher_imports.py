@@ -6,9 +6,15 @@ import ast
 import sys
 from pathlib import Path
 
+import pytest
 
-def test_launcher_imports_only_fusesoc_and_the_standard_library() -> None:
-    source = (Path(__file__).parents[2] / "src/booley/fusesoc/launcher.py").read_bytes()
+_FUSESOC_PACKAGE = Path(__file__).parents[2] / "src/booley/fusesoc"
+
+
+# The launcher loads simplesat_compat.py by path, so it has the same constraint (#7146).
+@pytest.mark.parametrize("module", ["launcher.py", "simplesat_compat.py"])
+def test_launcher_imports_only_fusesoc_and_the_standard_library(module: str) -> None:
+    source = (_FUSESOC_PACKAGE / module).read_bytes()
     nodes = list(ast.walk(ast.parse(source)))
     names = [a.name for n in nodes if isinstance(n, ast.Import) for a in n.names]
     names += ["." * n.level + (n.module or "") for n in nodes if isinstance(n, ast.ImportFrom)]

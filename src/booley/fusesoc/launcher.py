@@ -8,8 +8,9 @@ its fileset root and leaves its core root alone. Booley runs it by path as
 see ``launcher_command``. The ``=`` form makes a plain FuseSoC reject the options as
 unrecognized arguments instead of reading their values as a subcommand.
 
-The launcher imports only FuseSoC and the standard library: it runs where ``booley``
-cannot be imported (a Measured Commit's environment, a checkout-run preflight).
+The launcher imports only FuseSoC, the standard library, and its sibling
+``simplesat_compat.py`` by path: it runs where ``booley`` cannot be imported (a Measured
+Commit's environment, a checkout-run preflight).
 
 A third leading option, ``--option-patch=JSON`` (``OptionPatch``), edits the resolved build
 description of this one run: tool options to add or remove, and extra files. It needs no roots.
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import importlib.util
 import json
 import os
 import sys
@@ -27,6 +29,25 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+
+# Coverage measures the booley package by module name, and a script runs as __main__;
+# tests/test_simplesat_compat.py runs this path in a child process.
+def _install_simplesat_compat() -> None:  # pragma: no cover - subprocess entry-point
+    """Load the sibling ``simplesat_compat`` by path: run as a script, booley may be absent."""
+    path = Path(__file__).with_name("simplesat_compat.py")
+    spec = importlib.util.spec_from_file_location("_booley_simplesat_compat", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.install()
+
+
+# Imported as booley.fusesoc.launcher, the package has already installed it (#7146).
+if __name__ == "__main__":  # pragma: no cover - subprocess entry-point
+    _install_simplesat_compat()
+
+# Below the install: fusesoc.coremanager imports simplesat (#7146).
 import fusesoc.coremanager
 import fusesoc.edalizer
 import fusesoc.fusesoc

@@ -17,11 +17,11 @@ would be stale and large.
 
 ## Decision
 
-- **Booley runs FuseSoC through its own launcher** (`booley.fusesoc.launcher`),
-  a script run by path with `python -P`, so its directory is not put on
-  `sys.path`. A local core found under the Stealth core root gets its fileset
-  root at the Project Root and keeps its core root. A `provider:` core and a
-  core outside the Stealth core root keep FuseSoC's roots.
+- **Booley runs FuseSoC through its own launcher** (`booley.fusesoc.launcher`)
+  for every run: a script run by path with `python -P`, so its directory is
+  not put on `sys.path`. A local core found under the Stealth core root gets
+  its fileset root at the Project Root and keeps its core root. A `provider:`
+  core and a core outside the Stealth core root keep FuseSoC's roots.
 - **The roots and the option patch are leading command-line options**, not
   environment variables: a recorded command explains itself, and nothing
   leaks into generators or hooks. The rest of the command line is FuseSoC's
@@ -39,9 +39,10 @@ would be stale and large.
   assign the subclass to their `CoreManager` instead. Directories are compared
   by identity, not spelling, so a symlinked Booley Directory and a
   case-insensitive file system behave as the plain case.
-- **The launcher imports only FuseSoC and the standard library**: it runs
-  where `booley` cannot be imported (a Measured Commit's environment, the
-  preflight of a checkout run). An architecture test enforces it.
+- **The launcher imports only FuseSoC, the standard library, and its sibling
+  simplesat shim**: it runs where `booley` cannot be imported (a Measured
+  Commit's environment, a checkout run's preflight). An architecture test
+  enforces it.
 - **Running `fusesoc` by hand against Stealth cores is unsupported.**
 
 ## Consequences
@@ -52,6 +53,9 @@ would be stale and large.
   and a test fails if FuseSoC ever resolves a Stealth core without the
   launcher, which then may no longer be needed. The same holds for the
   `Edalizer` replacement and option patching.
+- A temporary second exception loads simplesat on Python 3.15 in the launcher
+  and in any process that imports `booley.fusesoc`, until simplesat releases
+  its fix (#7146).
 - A file that exists beside a Stealth core wins in FuseSoC's export, which
   looks in the core root first. Stealth cores must not carry such files.
 

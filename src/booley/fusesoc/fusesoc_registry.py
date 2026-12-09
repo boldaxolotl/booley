@@ -78,11 +78,6 @@ from booley.targets.selection import vlnv_key as _vlnv_key
 
 logger = logging.getLogger(__name__)
 
-# The default fusesoc invocation. In the Sandbox the ``fusesoc`` console script
-# is on PATH (pinned in the image, Phase 0); callers may override for tests or
-# for an interpreter-relative invocation.
-DEFAULT_FUSESOC_CMD: tuple[str, ...] = ("fusesoc",)
-
 # FuseSoC's implicit fallback Target — CAPI2 plumbing, not a Booley config, so
 # it is never enumerated as a selectable ``--target`` name (decision 10).
 _IMPLICIT_TARGET = "default"
@@ -2473,17 +2468,19 @@ def _fusesoc_prefix(
     fusesoc_cmd: Sequence[str] | None,
     option_patch: OptionPatch | None,
 ) -> list[str]:
-    """The command that starts FuseSoC: plain, or through the launcher when it has options."""
+    """The command that starts FuseSoC: the launcher, or *fusesoc_cmd* with its options.
+
+    The launcher even without options, not the ``fusesoc`` console script: only the
+    launcher loads simplesat on Python 3.15 (#7146).
+    """
     stealth_root, project_root = roots or (None, None)
-    options = launcher_options(
-        stealth_core_root=stealth_root, project_root=project_root, option_patch=option_patch
-    )
-    if not options:
-        return list(fusesoc_cmd or DEFAULT_FUSESOC_CMD)
     if fusesoc_cmd is None:
         return launcher_command(
             stealth_core_root=stealth_root, project_root=project_root, option_patch=option_patch
         )
+    options = launcher_options(
+        stealth_core_root=stealth_root, project_root=project_root, option_patch=option_patch
+    )
     return [*fusesoc_cmd, *options]
 
 

@@ -8,7 +8,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
@@ -68,6 +67,7 @@ from booley.flows.sim.trace_session import TraceSession
 from booley.flows.terminal_progress import TerminalProgress, current_progress
 from booley.fusesoc import fusesoc_registry
 from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
+from booley.fusesoc.launcher import launcher_command
 from booley.runtime import cpu_budget, resource_history
 from booley.runtime import paths as runtime_paths
 from booley.targets.catalog import TargetCatalog
@@ -1085,11 +1085,7 @@ def test_declared_staged_runtime_input_is_available_at_run_cwd(
 def _real_fusesoc() -> Iterator[None]:
     """Resolve targets through the real FuseSoC command, not the PATH shim."""
     real_resolve = fusesoc_registry.resolve_target_handle
-    fusesoc_cmd = (
-        list(fusesoc_registry.DEFAULT_FUSESOC_CMD)
-        if shutil.which("fusesoc")
-        else [sys.executable, "-c", "from fusesoc.main import main; main()"]
-    )
+    fusesoc_cmd = launcher_command()
     with patch.object(
         fusesoc_registry,
         "resolve_target_handle",
