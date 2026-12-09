@@ -339,11 +339,6 @@ FUSESOC_IGNORE_BODY = (
     "# worktrees whose .core copies share the project's VLNV — without this\n"
     "# marker FuseSoC's recursive --cores-root scan would let a stale worktree\n"
     "# core shadow the source at the Project Root and silently build the wrong RTL.\n"
-    "#\n"
-    "# One subtree is exempt BY DESIGN: cores/ (stealth authored cores).\n"
-    "# Booley scans it as a second root, so this marker never applies\n"
-    "# to it — do not drop a FUSESOC_IGNORE inside cores/ unless you mean to\n"
-    "# hide those cores from Booley too.\n"
 )
 
 
@@ -1334,7 +1329,7 @@ def _print_configured_advisory(ctx: InitContext) -> None:
 _PUBLISHED_PROJECT_ORIGIN_PREFIX = "github.com/boldaxolotl/booley-prj-"
 
 #: Paths (relative to the Booley Directory) where a new untracked file changes
-#: the published setup — an added core is a new Target. Untracked files
+#: the published setup. Untracked files
 #: elsewhere are ignored on purpose: init writes its own (``.managed/``)
 #: and ordinary use leaves reports and notes behind, so counting
 #: them would flip the send-off on the first re-run.

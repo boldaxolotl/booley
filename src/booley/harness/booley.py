@@ -1876,7 +1876,7 @@ def _cmd_targets(args: argparse.Namespace, project_root: Path) -> int:
         surface = target_surface.collect_surface(project_root)
         nothing_authored = not surface.groups
         surface = target_surface.filter_surface(surface, for_flow=for_flow, glob=selector)
-    except fusesoc_registry.FuseSocError as exc:  # e.g. cross-root VLNV collision
+    except fusesoc_registry.FuseSocError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     except ValueError as exc:  # --for names a non-Target-aware endpoint
