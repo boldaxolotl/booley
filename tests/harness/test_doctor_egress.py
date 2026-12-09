@@ -65,7 +65,7 @@ def _rows(root, needle):
     ("mode", "resolves", "needle", "severity", "check_id", "fix", "flag"),
     [
         ("unproxied", False, "Unproxied Sandbox", Severity.WARN, "sandbox.unproxied", "", False),
-        (None, False, "does not resolve", Severity.FAIL, None, "`booley session up`", False),
+        (None, False, "does not resolve", Severity.FAIL, None, "`booley bootstrap`", False),
         (None, True, "booley-proxy", Severity.PASS, None, "", False),
         ("bogus", True, "BOOLEY_EGRESS", Severity.FAIL, None, "`proxy` or `unproxied`", False),
         ("unproxied", True, "Unproxied Sandbox", Severity.WARN, "sandbox.unproxied", "", True),
@@ -247,7 +247,7 @@ _BLOCK_OPEN = os.strerror(errno.EADDRNOTAVAIL)
             {_PROXY: ConnectionRefusedError()},
             "sandbox.egress-proxy",
             "refused",
-            "`booley session up`",
+            "`booley bootstrap`",
         ),
         (
             "http://proxy.corp:3128",

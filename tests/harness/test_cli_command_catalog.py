@@ -204,7 +204,7 @@ def test_init_help_says_it_runs_in_a_hand_written_sandbox(
     help_text = " ".join(_run_cli(monkeypatch, capsys, "init", "--help").split())
     assert "hand-written Sandbox" in help_text
     assert "Booley-issued Sandbox refuses it" in help_text
-    assert "Issue the Sandbox spec again for the Project" in help_text
+    assert "re-issue the Sandbox spec for the Project" in help_text
 
 
 def test_gated_command_exists_only_while_its_flag_is_on(

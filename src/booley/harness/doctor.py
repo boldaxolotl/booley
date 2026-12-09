@@ -1665,7 +1665,7 @@ def _check_current_runtime_egress(
     except OSError:
         _fail(
             f"egress proxy {host} does not resolve; agent and model-service calls cannot leave this Sandbox",
-            "start a Booley-issued Sandbox with `booley session up` on the host, or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied in a hand-written spec's containerEnv",
+            "on the host, run `booley bootstrap` to restore the egress proxy, or `booley session up` to work in a Booley-issued Sandbox; a hand-written spec can instead declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied in its containerEnv",
         )
         return
     _pass(f"egress proxy {host} resolves")
@@ -1703,7 +1703,7 @@ def _check_egress_probes(proxy_url: str, _pass: Check, _fail: FailWithId) -> Non
         failed = True
         _fail(
             f"egress proxy {target} {result.proxy_error}; agent and model-service calls cannot leave this Sandbox",
-            "start the proxy that HTTPS_PROXY or HTTP_PROXY names in the Sandbox spec's containerEnv (or start a Booley-issued Sandbox with `booley session up` on the host), or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied",
+            "start the proxy that HTTPS_PROXY or HTTP_PROXY names in the Sandbox spec's containerEnv (for a Booley-issued Sandbox, run `booley bootstrap` on the host), or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied in a hand-written spec's containerEnv",
             check_id="sandbox.egress-proxy",
         )
     seen = ", ".join(f"{probe.label}: {probe.observed}" for probe in result.direct if probe.open)
