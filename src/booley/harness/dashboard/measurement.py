@@ -14,11 +14,7 @@ from booley.harness.dashboard.jobs import JobView, job_elapsed_seconds
 from booley.measurement.base import BaseError, resolve_base
 from booley.measurement.mcp_job import MEASURE_ENDPOINT, read_progress
 from booley.measurement.metrics_file import METRICS_FILE, SIM_METRICS
-from booley.measurement.run_key import (
-    MeasurementKey,
-    RulesNotVersionedError,
-    resolve_measurement_key,
-)
+from booley.measurement.run_key import MeasurementKey
 from booley.measurement.run_store import MeasurementStore, MeasurementStoreError, StoredRun
 from booley.runtime.pinned_history import FileCommitError, raw_git
 
@@ -84,13 +80,9 @@ def _stored_status_for(worktree: Path, head: str, store_dir: Path) -> Measuremen
     try:
         history = first_parent_history(worktree, head)
         store = MeasurementStore(store_dir)
-        try:
-            booley_tree: str | None = resolve_measurement_key(worktree, head).key.booley_tree
-        except RulesNotVersionedError:
-            booley_tree = None
     except (FileCommitError, OSError, ValueError, RuntimeError):
         return None
-    return None if not history else _status_from_store(store, head, booley_tree, history)
+    return None if not history else _status_from_store(store, head, history)
 
 
 def stored_measurement_status(
@@ -122,11 +114,11 @@ def read_measurement_status(
 
 
 def _status_from_store(
-    store: MeasurementStore, head: str, booley_tree: str | None, history: list[tuple[str, str]]
+    store: MeasurementStore, head: str, history: list[tuple[str, str]]
 ) -> MeasurementStatus | None:
     short = head[:SHORT]
     try:
-        runs = store.history(MeasurementKey(history[0][1], booley_tree))
+        runs = store.history(MeasurementKey(history[0][1], None))
     except MeasurementStoreError:
         return None
     latest = runs[-1] if runs else None
@@ -136,7 +128,7 @@ def _status_from_store(
     if parsed is None:
         return None
     summary, state = parsed
-    ancestor = _measured_ancestor(store, history[1:], booley_tree)
+    ancestor = _measured_ancestor(store, history[1:])
     if ancestor is None:
         return MeasurementStatus(
             f"latest {short}: {summary}", state, _report(latest) if latest else None
@@ -164,11 +156,11 @@ def _latest_summary(run: StoredRun | None) -> tuple[str, str] | None:
 
 
 def _measured_ancestor(
-    store: MeasurementStore, ancestors: list[tuple[str, str]], booley_tree: str | None
+    store: MeasurementStore, ancestors: list[tuple[str, str]]
 ) -> tuple[str, StoredRun] | None:
     for commit, tree in ancestors:
         try:
-            run = store.measured(MeasurementKey(tree, booley_tree))
+            run = store.measured(MeasurementKey(tree, None))
         except MeasurementStoreError:
             continue
         if run is not None:

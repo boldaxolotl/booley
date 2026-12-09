@@ -20,7 +20,7 @@ from typing import Any, Literal
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import require_dict
 from booley.core.timefmt import parse_timestamp
-from booley.runtime.commit_export import versioned_booley_dir
+from booley.runtime.commit_export import refuse_booley_dir_repository
 from booley.runtime.execution_identity import (
     IdentityError,
     booley_build_identity,
@@ -55,7 +55,7 @@ class MeasurementStoreError(RuntimeError):
 @dataclass(frozen=True)
 class MeasurementKey:
     project_tree: str  # ``<commit>^{tree}`` of the RTL repository
-    booley_tree: str | None  # tree of the Versioned Booley Directory commit, else None
+    booley_tree: str | None  # set only by older releases: a separate rules tree
 
 
 @dataclass(frozen=True)
@@ -64,7 +64,6 @@ class KeyedCommit:
     commit: str  # the full sha that was measured
     message: str
     parents: tuple[str, ...]
-    booley_commit: str | None  # the Versioned Booley Directory commit the rules come from
 
 
 @dataclass(frozen=True)
@@ -110,34 +109,20 @@ def _require_rules_in_commit(repository: Path, commit: str) -> None:
         )
 
 
-def resolve_measurement_key(
-    repository: Path, commit: str, *, booley_commit: str | None = None
-) -> KeyedCommit:
-    """Return the key and recorded identity of *commit* (a full commit id) in *repository*."""
+def resolve_measurement_key(repository: Path, commit: str) -> KeyedCommit:
+    """Return the key and recorded identity of *commit* (a full commit id) in *repository*.
+
+    Raises:
+        CommitExportError: the checkout's ``.booley`` has its own ``.git``.
+        RulesNotVersionedError: the commit's tree holds no Project config.
+    """
     validate_pin(repository, commit)
+    refuse_booley_dir_repository(repository)
+    _require_rules_in_commit(repository, commit)
     project_tree = _text(repository, "rev-parse", "--verify", f"{commit}^{{tree}}")
-    versioned = versioned_booley_dir(repository)
-    booley_tree: str | None = None
-    if versioned is None:
-        if booley_commit is not None:
-            raise ValueError("booley_commit needs a Versioned Booley Directory")
-        _require_rules_in_commit(repository, commit)
-    else:
-        if booley_commit is not None:
-            validate_pin(versioned, booley_commit)
-        else:
-            try:
-                booley_commit = _text(versioned, "rev-parse", "--verify", "HEAD^{commit}")
-            except FileCommitError as exc:
-                raise RulesNotVersionedError(
-                    f"rules must be versioned: the Versioned Booley Directory has no commit ({exc})"
-                ) from exc
-        booley_tree = _text(versioned, "rev-parse", "--verify", f"{booley_commit}^{{tree}}")
     message = raw_git(repository, "log", "-1", "--format=%B", commit).decode("utf-8", "replace")
     parents = tuple(_text(repository, "rev-parse", f"{commit}^@").split())
-    return KeyedCommit(
-        MeasurementKey(project_tree, booley_tree), commit, message, parents, booley_commit
-    )
+    return KeyedCommit(MeasurementKey(project_tree, None), commit, message, parents)
 
 
 def _probe(executable: str, arguments: tuple[str, ...], timeout_s: int) -> str:
