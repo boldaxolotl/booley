@@ -1,2 +1,2 @@
 # Confidential-content scanner dependency: confidential-content.yml, release.yml, test.yml scanner-smoke.
-cryptography==50.0.2
+cryptography==51.0.1
