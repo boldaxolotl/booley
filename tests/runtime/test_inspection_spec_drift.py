@@ -653,29 +653,6 @@ def test_spec_differences_ignores_dict_order_and_keeps_list_order() -> None:
     assert env == ['-a.X: ""', '+a.X: "password=***"']
 
 
-def test_without_issuance_labels_removes_only_issuance_pairs() -> None:
-    spec = {
-        "runArgs": [
-            "--memory=8g",
-            "--label",
-            "booley.spec-digest=abc",
-            "--label",
-            "other=keep",
-            "--label",
-        ]
-    }
-
-    assert runtime_spec.without_issuance_labels(spec)["runArgs"] == [
-        "--memory=8g",
-        "--label",
-        "other=keep",
-        "--label",
-    ]
-    assert len(spec["runArgs"]) == 6
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="runArgs"):
-        runtime_spec.without_issuance_labels({})
-
-
 _VIVADO = '[flows.fpga]\nenabled = true\n[eda.vivado]\nprovisioning = "image"\n'
 
 
