@@ -15,10 +15,10 @@ from booley.flows.sim.coverage_metrics import SCORED_METRICS
 
 if TYPE_CHECKING:
     from booley.config.coverage_waiver_inputs import CoverageWaiverConfig
+    from booley.core.waiver_files import SecureTree
     from booley.flows.sim.coverage_point_query import CoveragePointQuery
     from booley.flows.sim.coverage_record import CoveragePoint
     from booley.flows.sim.coverage_waiver_conversion import DroppedEntry, WaiverConversion
-    from booley.flows.sim.coverage_waiver_files import SecureTree
     from booley.flows.sim.coverage_waivers import CoverageRepositoryRoots
 
 _RECORD_HINT = "Pass sim/<N>/targets/<target>/coverage.json of a retained coverage run."
@@ -241,8 +241,8 @@ def _print_waiver_entries(
     query: CoveragePointQuery, *, metric: str | None, source: str | None
 ) -> int:
     """Print the listing as the body of a waiver file; the listing text becomes comments."""
+    from booley.core.waiver_files import SecureTree
     from booley.flows.sim.coverage_waiver_entries import point_source_lines_sha256
-    from booley.flows.sim.coverage_waiver_files import SecureTree
     from booley.runtime.project_discovery import ProjectRootDiscoveryError, discover_project_root
 
     # RTL comes from the current Project checkout.
@@ -272,8 +272,8 @@ def _verified_source_bytes(
 ) -> bytes | None:
     """Verified RTL bytes for *source*, or None when missing or changed since collection."""
     if source not in cache:
+        from booley.core.waiver_files import SecurePathError
         from booley.flows.sim.coverage_json import content_digest
-        from booley.flows.sim.coverage_waiver_files import SecurePathError
 
         try:
             raw = tree.read_file(source)

@@ -1,4 +1,7 @@
-"""Path-based, no-follow filesystem access for Waiver Set files.
+"""Waiver file access and the source-line digest that waiver entries store.
+
+Shared by coverage waivers (ADR 0097) and Synth Waivers (ADR 0106). Reads are
+path-based and do not follow links.
 
 Every traversed path component is checked with ``lstat`` to refuse symlinks
 (including in-tree symlinks), Windows reparse points, non-regular files, and
@@ -14,6 +17,7 @@ than host-side TOCTOU defense inside the Sandbox).
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import stat
 from dataclasses import dataclass
@@ -107,6 +111,22 @@ def _require_contained(path: Path, root: Path, relative: str, entry_kind: PathEn
         raise SecurePathError(relative, _problem_kind(exc), entry_kind) from exc
     if resolved == root or not resolved.is_relative_to(root):
         raise SecurePathError(relative, "invalid", entry_kind)
+
+
+def source_lines_sha256(source: bytes, start_line: int, end_line: int) -> str | None:
+    """Digest lines *start_line* to *end_line* (1-based, inclusive), or None when absent.
+
+    Each line loses its terminator and the lines are joined with LF. Lines end
+    at LF only, as Verilator numbers them.
+    """
+    lines = source.split(b"\n")
+    if source.endswith(b"\n"):
+        lines.pop()
+    if not 1 <= start_line <= end_line <= len(lines):
+        return None
+    selected = lines[start_line - 1 : end_line]
+    joined = b"\n".join(line.removesuffix(b"\r") for line in selected)
+    return f"sha256:{hashlib.sha256(joined).hexdigest()}"
 
 
 class SecureTree:

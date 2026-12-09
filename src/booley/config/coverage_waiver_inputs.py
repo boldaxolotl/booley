@@ -16,11 +16,14 @@ _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _ANCHORS = frozenset({"rtl_repository", "project_data_repository"})
 
 
+WaiverAnchor = Literal["rtl_repository", "project_data_repository"]
+
+
 @dataclass(frozen=True)
 class CoverageWaiverConfig:
     """Explicit repository anchor and safe relative waiver directory."""
 
-    anchor: Literal["rtl_repository", "project_data_repository"]
+    anchor: WaiverAnchor
     directory: str
 
 
@@ -30,22 +33,24 @@ def parse_coverage_waiver_config(config: Mapping[str, object]) -> CoverageWaiver
     raw = coverage.get("waivers")
     if raw is None:
         return None
+    return CoverageWaiverConfig(*parse_waiver_directory_table(raw, "coverage.waivers"))
+
+
+def parse_waiver_directory_table(raw: object, table: str) -> tuple[WaiverAnchor, str]:
+    """Validate one closed waiver table: a known anchor and a safe relative directory."""
     try:
-        waiver_config = require_dict(raw, field="coverage.waivers")
+        waiver_config = require_dict(raw, field=table)
         anchor = require_str(waiver_config, "anchor")
         directory = require_str(waiver_config, "directory")
     except BoundaryError as exc:
-        raise ValueError("coverage.waivers requires anchor and directory") from exc
+        raise ValueError(f"{table} requires anchor and directory") from exc
     if set(waiver_config) != {"anchor", "directory"}:
-        raise ValueError("coverage.waivers requires anchor and directory")
+        raise ValueError(f"{table} requires anchor and directory")
     if anchor not in _ANCHORS:
-        raise ValueError("coverage.waivers anchor is invalid")
+        raise ValueError(f"{table} anchor is invalid")
     if not is_safe_relative_posix(directory):
-        raise ValueError("coverage.waivers directory must be a safe relative POSIX path")
-    return CoverageWaiverConfig(
-        anchor=cast(Literal["rtl_repository", "project_data_repository"], anchor),
-        directory=directory,
-    )
+        raise ValueError(f"{table} directory must be a safe relative POSIX path")
+    return cast(WaiverAnchor, anchor), directory
 
 
 def is_safe_relative_posix(value: object) -> bool:

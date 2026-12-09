@@ -9,6 +9,13 @@ from types import MappingProxyType
 from typing import Literal, cast
 
 from booley.config.coverage_waiver_inputs import CoverageWaiverConfig, is_safe_relative_posix
+from booley.core.waiver_files import (
+    SecureFileScan,
+    SecurePathError,
+    SecurePathProblem,
+    SecureTree,
+    source_lines_sha256,
+)
 from booley.flows.sim.coverage_json import (
     WAIVER_SET_JSON,
     FrozenJson,
@@ -21,17 +28,7 @@ from booley.flows.sim.coverage_record import (
     CoverageRecord,
     DurableTargetIdentity,
 )
-from booley.flows.sim.coverage_waiver_entries import (
-    WaiverEntry,
-    parse_waiver_entries,
-    source_lines_sha256,
-)
-from booley.flows.sim.coverage_waiver_files import (
-    SecureFileScan,
-    SecurePathError,
-    SecurePathProblem,
-    SecureTree,
-)
+from booley.flows.sim.coverage_waiver_entries import WaiverEntry, parse_waiver_entries
 
 _SET_SCHEMA = "booley.approved-waiver-set/v1"
 _ENTRY_SET_SCHEMA = "booley.waiver-entry-set/v1"

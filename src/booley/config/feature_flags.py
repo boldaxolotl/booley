@@ -59,6 +59,11 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         2712,
     ),
     FeatureFlag(
+        "synth-waivers",
+        "Synth Waivers: [synth_waivers] waiver files replace the synth and FPGA expected_* counts",
+        5251,
+    ),
+    FeatureFlag(
         "waveform-hierarchy-picker",
         "Waveform Viewer: add or remove signals from the trace's hierarchy and build an updated link",
         4373,

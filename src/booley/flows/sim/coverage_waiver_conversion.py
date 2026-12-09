@@ -19,19 +19,15 @@ from booley.config.coverage_waiver_inputs import (
 from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.boundary import BoundaryError, as_str, require_dict, require_str
 from booley.core.sharing_retry import unlink_file
-from booley.flows.sim.coverage_json import content_digest
-from booley.flows.sim.coverage_waiver_entries import (
-    ENTRY_SCHEMA,
-    point_id_lines,
-    source_lines_sha256,
-    toml_string,
-)
-from booley.flows.sim.coverage_waiver_files import (
+from booley.core.waiver_files import (
     SecureFile,
     SecureFileScan,
     SecurePathError,
     SecureTree,
+    source_lines_sha256,
 )
+from booley.flows.sim.coverage_json import content_digest
+from booley.flows.sim.coverage_waiver_entries import ENTRY_SCHEMA, point_id_lines, toml_string
 from booley.flows.sim.coverage_waivers import CoverageRepositoryRoots
 
 

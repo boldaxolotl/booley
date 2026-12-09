@@ -108,5 +108,7 @@ def test_registered_flags_are_well_formed() -> None:
     assert {flag.name: flag.issue for flag in flags.FEATURE_FLAGS}[
         "waveform-hierarchy-picker"
     ] == 4373
+    # Contract of #7077 (ADR 0095): #5251 tracks this flag. Delete with the flag.
+    assert {flag.name: flag.issue for flag in flags.FEATURE_FLAGS}["synth-waivers"] == 5251
     with pytest.raises(flags.FeatureConfigError, match="sandbox-login"):
         flags.parse_enabled_features({"features": {"enable": ["sandbox-login"]}})

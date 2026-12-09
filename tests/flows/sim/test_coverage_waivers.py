@@ -11,7 +11,7 @@ from typing import Literal, cast
 
 import pytest
 
-from booley.flows.sim import coverage_waiver_files
+from booley.core import waiver_files as coverage_waiver_files
 from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.coverage_policy import (
     CoverageCriterion,

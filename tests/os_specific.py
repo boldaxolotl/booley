@@ -204,6 +204,7 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/flows/test_runtime_reality.py",
     "tests/flows/test_source_fingerprint_campaign.py",
     "tests/flows/test_string_parameter_eda.py",
+    "tests/flows/test_synth_waivers.py",
     "tests/flows/test_terminal_progress.py",
     "tests/flows/test_tool_runs.py",
     "tests/flows/test_transport_contract.py",

@@ -1,4 +1,4 @@
-"""Per-point coverage waiver files: parsing and source-line digests (ADR 0097)."""
+"""Per-point coverage waiver files: parsing and point source-line digests (ADR 0097)."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from booley.core.boundary import (
     require_list,
     require_str,
 )
+from booley.core.waiver_files import source_lines_sha256
 from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.coverage_record import (
     CoverageFinding,
@@ -44,21 +45,6 @@ class WaiverEntry:
     source: str
     start_line: int
     end_line: int
-
-
-def source_lines_sha256(source: bytes, start_line: int, end_line: int) -> str | None:
-    """Digest lines *start_line* to *end_line* (1-based, inclusive), or None when absent.
-
-    Each line loses its terminator and the lines are joined with LF. Lines end
-    at LF only, as Verilator numbers them.
-    """
-    lines = source.split(b"\n")
-    if source.endswith(b"\n"):
-        lines.pop()
-    if not 1 <= start_line <= end_line <= len(lines):
-        return None
-    selected = lines[start_line - 1 : end_line]
-    return content_digest(b"\n".join(line.removesuffix(b"\r") for line in selected))
 
 
 def point_id_lines(point_id: object) -> tuple[str, int, int] | None:
