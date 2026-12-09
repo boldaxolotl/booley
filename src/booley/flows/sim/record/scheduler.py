@@ -19,7 +19,13 @@ from booley.runtime.endpoint_execution import OOM_REQUEUE_REASON, job_attempt
 from booley.runtime.job_slots import short_test_list
 from booley.runtime.supervised_execution import supervised_execution_scope
 
-from .capacity import LeaseLostError, PlannedMemory, SimulationRecordCapacity
+from .capacity import (
+    ChildPermit,
+    LeaseLostError,
+    PlannedMemory,
+    SimulationRecordCapacity,
+    SimulationRecordCapacityError,
+)
 from .child_protocol import PreparedChild
 
 logger = logging.getLogger(__name__)
@@ -416,7 +422,8 @@ class BoundedSimulationRecordScheduler:
         ):
             if hold is not None:
                 hold.pass_on()
-            return bool(self._execute(attempt, str(permit.child_execution_id)))
+            with self._failure_stops_record(permit.lease_health.lost.is_set):
+                return bool(self._execute(attempt, str(permit.child_execution_id)))
 
     def _run_under_flow_claim(self, attempt: ScheduledAttempt, hold: _TurnHold) -> bool:
         """Run an item on the Flow's claim until its shared build settles; ``True`` when killed.
@@ -430,7 +437,7 @@ class BoundedSimulationRecordScheduler:
         Flow's and is not reported here.
         """
         work_item_id = str(attempt.item["work_item_id"])
-        taken: list[bool] = []
+        taken: list[ChildPermit] = []
         with (
             self._capacity.child_lane(
                 work_item_id,
@@ -443,7 +450,12 @@ class BoundedSimulationRecordScheduler:
             ExitStack() as own,
         ):
             settled = partial(self._take_own_claim, own, lane, attempt, hold, taken)
-            killed = self._execute(replace(attempt, build_settled=settled), str(lane.execution_id))
+            with self._failure_stops_record(
+                lambda: any(permit.lease_health.lost.is_set() for permit in taken)
+            ):
+                killed = self._execute(
+                    replace(attempt, build_settled=settled), str(lane.execution_id)
+                )
         return bool(killed) and bool(taken)
 
     def _take_own_claim(
@@ -452,7 +464,7 @@ class BoundedSimulationRecordScheduler:
         lane: PreparedChild,
         attempt: ScheduledAttempt,
         hold: _TurnHold,
-        taken: list[bool],
+        taken: list[ChildPermit],
     ) -> None:
         """Take over the Flow's claim as the item's own, entering its contexts into *own*.
 
@@ -469,10 +481,24 @@ class BoundedSimulationRecordScheduler:
             )
         )
         own.enter_context(supervised_execution_scope(permit.scope))
-        taken.append(True)
+        taken.append(permit)
         hold.pass_on()
         # An item under the Flow's claim was never killed under its own claim: it is armed.
         own.enter_context(self._own_job_attempt(requeued=False))
+
+    @contextmanager
+    def _failure_stops_record(self, lease_lost: Callable[[], bool]):
+        """Fail the record as an item raises, before its slot is released (#7160).
+
+        A lane waiting for a slot is then cancelled instead of granted the freed one.
+        Interruptions of one item stay with ``_run_lane_item``.
+        """
+        try:
+            yield
+        except BaseException as exc:
+            if _ends_record(exc, lease_lost()):
+                self._fail_simulation_record(exc)
+            raise
 
     @staticmethod
     @contextmanager
@@ -505,6 +531,17 @@ class BoundedSimulationRecordScheduler:
             with self._collision_condition:
                 self._active_collisions.discard(key)
                 self._collision_condition.notify_all()
+
+
+def _ends_record(exc: BaseException, lease_lost: bool) -> bool:
+    """Whether an item's error fails the record rather than interrupting only its item.
+
+    Mirrors ``_run_lane_item``'s ``except`` clauses and the lease-lost translation in
+    ``SimulationRecordCapacity._held_lane``: change them together.
+    """
+    if isinstance(exc, (LeaseLostError, SimulationBuildLeaseTimeoutError)):
+        return False
+    return not (lease_lost and isinstance(exc, SimulationRecordCapacityError))
 
 
 def _worker_failure_cause(exc: BaseException) -> str:
