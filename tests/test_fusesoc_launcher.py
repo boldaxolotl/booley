@@ -253,8 +253,6 @@ def test_ignored_dirs_option_is_scoped_per_library_root() -> None:
         document, sort_keys=True, separators=(",", ":")
     )
     assert launcher.ignored_dirs_document({root: []}) is None
-    path = root / "ignored.json"
-    assert launcher.launcher_options(ignored_dirs_file=path) == [f"--ignored-dirs-file={path}"]
     manager = launcher.IgnoringCoreManager(
         Config(),
         ignored_dirs={str(root): frozenset({str(root / "build")}), str(other): frozenset()},
@@ -264,7 +262,8 @@ def test_ignored_dirs_option_is_scoped_per_library_root() -> None:
     manager.add_library(Library("l", str(other)), ["cfg"])
     manager.add_library(Library("n", str(root / "build" / "x")), ["cfg"])
     manager.add_library(Library("m", str(root / "elsewhere")), ["cfg"])
-    assert seen == [["cfg"], ["cfg", str(root / "build")]]
+    manager.add_library(Library("up", str(root.parent)), ["cfg"])  # walks the roots below it
+    assert seen == [["cfg"], ["cfg", str(root / "build")], ["cfg", str(root / "build")]]
 
 
 def test_library_inside_a_pruned_symlink_target_outside_every_root_is_skipped() -> None:
@@ -278,7 +277,7 @@ def test_library_inside_a_pruned_symlink_target_outside_every_root_is_skipped() 
     manager._load_cores = lambda library, ignored: seen.append(list(ignored))  # pyright: ignore[reportAttributeAccessIssue]
     manager.add_library(Library("stale", str(target / "stale")), ["cfg"])
     manager.add_library(Library("other", str(root.parent / "other")), ["cfg"])
-    assert seen == [["cfg"]]
+    assert seen == [["cfg", str(target)]]
 
 
 @pytest.mark.parametrize(
@@ -291,8 +290,8 @@ def test_main_rejects_malformed_leading_options(argument: str) -> None:
 
 @pytest.mark.parametrize(
     "contents",
-    [None, b"[]", b'{"rel":[]}', b"ABS", b"nope", b"\xff"],
-    ids=["missing", "list", "relative-root", "relative-dir", "not-json", "not-utf8"],
+    [None, b"[]", b'{"rel":[]}', b"ABS", b"nope", b"\xff", b"[" * 100_000],
+    ids=["missing", "list", "relative-root", "relative-dir", "not-json", "not-utf8", "nested"],
 )
 def test_main_rejects_an_unreadable_ignored_dirs_file(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], contents: bytes | None

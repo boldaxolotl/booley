@@ -2435,7 +2435,8 @@ def setup_command_for_handle(
     names each file at its original place instead of a copy under the work root.
     An *option_patch* runs FuseSoC through the launcher, which applies it.
     With *ignored_dirs_file*, writes the core library plan's ignored directories there and
-    names it to the launcher; without (a preview), the command omits them.
+    names it to the launcher when the plan prunes any; without (a preview), the command omits
+    them.
     """
     root = require_current_target_handle(handle)
     try:
@@ -2666,9 +2667,9 @@ def _ignored_dirs_handoff() -> Iterator[Path]:
     name, so concurrent setups never share a file.
     """
     descriptor, name = tempfile.mkstemp(prefix="booley-ignored-dirs-", suffix=".json")
-    os.close(descriptor)
     path = Path(name)
     try:
+        os.close(descriptor)
         yield path
     finally:
         path.unlink(missing_ok=True)

@@ -24,18 +24,19 @@ would be stale and large.
   core and a core outside the Stealth core root keep FuseSoC's roots.
 - **The roots and the option patch are leading command-line options**, not
   environment variables: a recorded command explains itself, and nothing leaks
-  into generators or hooks. The rest of the command line is FuseSoC's own. The
-  ignored directories travel in a JSON file named by the leading
-  `--ignored-dirs-file` option, because a large tree's list can outgrow one
-  command-line argument. Setup writes it outside the Project Root and deletes
-  it after the run, whatever the outcome; a preview omits it.
+  into generators or hooks. The rest of the command line is FuseSoC's own.
 - **The ignored directories keep a stale copy from replacing a core.** Booley's
   core library plan lists, per library, the directories its own discovery
   skips. The launcher replaces FuseSoC's `CoreManager` for the process with a
-  subclass that adds the directories of the closest mapped library root to each
-  library walk, beside the `ignored_dirs` of the user's FuseSoC configuration,
-  and registers no library inside one. Setup therefore does not depend on the
-  `FUSESOC_IGNORE` marker, which protects FuseSoC runs started by hand.
+  subclass that adds the directories of the closest mapped library root (every
+  root's, for a library above them) to each library walk, beside the
+  `ignored_dirs` of the user's FuseSoC configuration, and registers no library
+  inside one. Setup therefore does not depend on the `FUSESOC_IGNORE` marker,
+  which protects FuseSoC runs started by hand. The directories travel in a JSON
+  file named by the leading `--ignored-dirs-file` option, because a large
+  tree's list can outgrow one argument. Setup writes it outside the Project
+  Root and deletes it after the run, whatever the outcome, so a recorded setup
+  command names a file that is gone; a preview omits it.
 - **The launcher also applies an option patch** to one run: tool options to
   add, authored options to remove, and files or include directories to add,
   by absolute path. It replaces FuseSoC's `Edalizer` for the process with a

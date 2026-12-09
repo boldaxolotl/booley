@@ -18,8 +18,7 @@ description of this one run: tool options to add or remove, and extra files. It 
 A fourth, ``--ignored-dirs-file=PATH``, names a JSON file mapping a library root to the real
 paths its walk must prune (the directories Booley's core library plan ignores);
 ``IgnoringCoreManager`` adds them to the user's FuseSoC configuration ``ignored_dirs``. It needs
-no roots either. A file, because the list can outgrow one command-line argument: Booley writes
-it outside the Project Root and deletes it after the run.
+no roots either. It is a file because the list can outgrow one command-line argument.
 """
 
 from __future__ import annotations
@@ -292,7 +291,8 @@ class IgnoringCoreManager(CoreManager):
     """A core manager that prunes each library's walk by Booley's ignored directories.
 
     The closest mapped root containing a library's location picks the set, so a Stealth core
-    root is never pruned by the Project root's set. The configuration's ``ignored_dirs`` stay.
+    root is never pruned by the Project root's set; a library outside every mapped root, such as
+    one above the Project Root, gets every root's set. The configuration's ``ignored_dirs`` stay.
     """
 
     def __init__(
@@ -306,7 +306,6 @@ class IgnoringCoreManager(CoreManager):
         root = max(
             (r for r in self._ignored_by_root if _is_within(location, r)), key=len, default=None
         )
-        # Outside every mapped root, only a symlink target a root's walk prunes still applies.
         pruned = (
             self._ignored_by_root[root]
             if root is not None
@@ -314,9 +313,7 @@ class IgnoringCoreManager(CoreManager):
         )
         if location not in self._ignored_by_root and any(_is_within(location, p) for p in pruned):
             return  # a library rooted in a pruned directory would load the copy first
-        super().add_library(
-            library, [*ignored_dirs, *pruned] if root is not None else ignored_dirs
-        )
+        super().add_library(library, [*ignored_dirs, *pruned])
 
 
 def _is_within(path: str, root: str) -> bool:
@@ -341,7 +338,8 @@ def _ignored_dirs_file_option(
             mapping[os.path.realpath(root)] = frozenset(os.path.realpath(p) for p in paths)
     except OSError as exc:
         parser.error(f"cannot read --ignored-dirs-file {path}: {exc.strerror or exc}")
-    except ValueError as exc:  # JSONDecodeError and UnicodeDecodeError are ValueErrors
+    # JSONDecodeError and UnicodeDecodeError are ValueErrors; deep nesting is a RecursionError.
+    except (ValueError, RecursionError) as exc:
         parser.error(f"malformed --ignored-dirs-file {path}: {exc}")
     return mapping
 

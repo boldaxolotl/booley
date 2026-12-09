@@ -48,6 +48,7 @@ from tests.fusesoc_test_support import CORE_TEXT as _CORE_TEXT
 from tests.fusesoc_test_support import symlinked_booley_dir, touch_declared_sources
 from tests.fusesoc_test_support import write_core as _write_core
 from tests.git_support import git
+from tests.time_budget import hang_guard_s
 
 
 def _handle(project: Path | str, name: str = "sim") -> TargetHandle:
@@ -644,7 +645,7 @@ class TestResolveTargetHandleReal:
         handoffs: list[tuple[Path, int]] = []
 
         def runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-            done = subprocess.run(cmd, check=False, **kwargs)
+            done = subprocess.run(cmd, check=False, timeout=hang_guard_s(), **kwargs)
             for argument in cmd:
                 if argument.startswith("--ignored-dirs-file="):
                     path = Path(argument.partition("=")[2])
