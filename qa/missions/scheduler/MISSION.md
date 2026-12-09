@@ -276,7 +276,5 @@ staged Project and its resources in `resources.md`: `booley session down`, then
 - Until booley#4534 is fixed, every `sim_caliptra` Record item reserves the
   whole build estimate (the Project has Pre-Sim Commands), and the first item
   runs under the Flow's claim. Do not file either again.
-- Stealth Mode is on in this Project: a commit message that contains
-  "booley" is refused.
 - Parallel sub-agents share the host Sandbox cap (`[sandbox] max_sessions`,
   default 4); new Sandbox starts are refused at capacity.

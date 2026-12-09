@@ -128,16 +128,6 @@ commit with no `.git` directory (so generators or post-setup hooks that call
 `.gitattributes` uses Git LFS, another Git filter, or `working-tree-encoding`
 are refused before any build runs.
 
-<details markdown>
-<summary>In stealth mode</summary>
-
-Your Booley Directory is a Git repository of its own, so the baseline run also
-uses the Target definitions from where your worktree branched off, and both
-runs build the same design. In stealth mode `--baseline` always runs fresh, and
-the progress output names the commit it chose. See [STEALTH.md](STEALTH.md).
-
-</details>
-
 ### Live progress and logs
 
 When you run a Flow yourself with `booley flow`, Booley keeps a small live

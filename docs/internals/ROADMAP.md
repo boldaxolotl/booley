@@ -137,8 +137,7 @@ trusted one. Hosted CI gets its own design. The direction so far:
   files runs under the commit's tree and rules, so a merge commit whose tree
   and rules were already Measured is not measured again.
 - The Sandbox Image carries the EDA stack, so a hosted workflow needs only a
-  few lines. A Stealth Mode Project keeps Booley out of its RTL repository, so
-  its CI needs a home outside it.
+  few lines.
 - Optionally, after a failure, start an investigator agent with the saved
   evidence. It reports a probable cause, its confidence, and possible fixes. It
   never changes the verdict, edits code, or pushes.

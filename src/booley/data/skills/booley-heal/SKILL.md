@@ -83,8 +83,7 @@ Never describe one of those partial outcomes as healed.
    - Metric-Driven Development: before measuring a commit with `booley measure`, read `booley cheat --metrics`; it gives the measuring rules and each Target's metrics.
    ```
 
-   For a hybrid footprint, apply the same edit to the tracked root copy so the
-   two stay identical. Never add the bullet when the text is present, never
+   Never add the bullet when the text is present, never
    create `AGENTS.md` for it, and list the edit among the changed files in the
    report. This is not a Doctor finding and not a reason to add `metrics.toml`
    tables.

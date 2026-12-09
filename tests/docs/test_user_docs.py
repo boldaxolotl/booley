@@ -13,6 +13,7 @@ import re
 from pathlib import Path, PurePosixPath
 
 import pytest
+from tests.source_checkout_support import source_checkout_files
 
 from booley.runtime.docs_links import SITE_URL
 
@@ -22,7 +23,6 @@ _FENCE = re.compile(r"^ *(```+|~~~+)")
 _NO_VS_CODE_DOCS = (
     "docs/user/SANDBOX.md",
     "docs/user/DOCTOR.md",
-    "docs/user/STEALTH.md",
     "docs/user/CONFIG.md",
     "docs/user/CLI-REFERENCE.md",
     "docs/user/FLOW_REFERENCE.md",
@@ -93,6 +93,38 @@ def test_listed_docs_name_no_vs_code_route(doc: str) -> None:
     assert (
         re.findall(r"VS\s?Code|Dev\s+Containers?|Codespaces?|Reopen\s+in\s+Container", text) == []
     )
+
+
+_RETIRED_LAYOUT = re.compile(
+    r"stealth|versioned booley director|paired checkout|\.booley/cores"
+    r"|ignore_native_cores|booley-worktree/",
+    re.IGNORECASE,
+)
+_RETIRED_LAYOUT_SCOPE = (
+    "docs/user",
+    "website/docs/docs",
+    "src/booley/data",
+    "qa",
+    "docs/GLOSSARY.md",
+    "GLOSSARY-MAP.md",
+)
+
+
+def test_user_facing_text_names_no_stealth_layout() -> None:
+    """User docs, skills, QA text, glossaries and the site index describe one tracked `.booley/`."""
+    hits: list[str] = []
+    for path in source_checkout_files(ROOT, *_RETIRED_LAYOUT_SCOPE):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except UnicodeDecodeError:
+            continue
+        hits += [
+            f"{path.relative_to(ROOT).as_posix()}:{number}"
+            for number, line in enumerate(lines, 1)
+            if _RETIRED_LAYOUT.search(line)
+        ]
+
+    assert hits == []
 
 
 def _hook():
