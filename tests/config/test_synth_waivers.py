@@ -96,9 +96,7 @@ def test_valid_synth_waivers_load_in_order():
             [_entry(module="")], r"entry 1.*module must be a non-empty string", id="empty-module"
         ),
         pytest.param(
-            [_entry(reason="  ")],
-            r"entry 1.*reason must be a non-empty string",
-            id="blank-reason",
+            [_entry(reason="  ")], r"entry 1.*reason must be a non-empty string", id="blank-reason"
         ),
         pytest.param(
             [_entry(module=1)],
