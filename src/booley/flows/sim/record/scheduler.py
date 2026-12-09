@@ -156,8 +156,7 @@ class BoundedSimulationRecordScheduler:
         self._clock = clock
         self._take_turn = take_turn
         self._stop = threading.Event()
-        self._errors: list[BaseException] = []
-        self._errors_gate = threading.Lock()
+        self._errors: queue.SimpleQueue[BaseException] = queue.SimpleQueue()
         # A lost child lease or a lease wait timeout interrupts one lane's item without stopping the record.
         self._interruptions: queue.SimpleQueue[RuntimeError] = queue.SimpleQueue()
         self._lane_gate = threading.Lock()
@@ -206,10 +205,8 @@ class BoundedSimulationRecordScheduler:
                     logger.warning("%s", overrun)
                 raise
             self._stop.set()
-        with self._errors_gate:
-            first_error = self._errors[0] if self._errors else None
-        if first_error is not None:
-            raise first_error
+        if not self._errors.empty():
+            raise self._errors.get()
         if not self._interruptions.empty():
             raise self._interruptions.get()
 
@@ -274,7 +271,7 @@ class BoundedSimulationRecordScheduler:
                     # A failed recovery (for example a file error) must still stop the
                     # pool through the bounded-shutdown path below; leaving the loop
                     # here would free the outer slot under running lanes.
-                    self._record_error(exc)
+                    self._errors.put(exc)
                     self._stop.set()
             if deadline is None and (self._stop.is_set() or self._capacity.shutdown_requested):
                 self._stop.set()
@@ -365,15 +362,8 @@ class BoundedSimulationRecordScheduler:
             return False
         return True
 
-    def _record_error(self, exc: BaseException) -> None:
-        """Keep *exc* as a record error once; the first one recorded is the record's."""
-        with self._errors_gate:
-            if not any(exc is known for known in self._errors):
-                self._errors.append(exc)
-
     def _fail_simulation_record(self, exc: BaseException) -> None:
-        """Fail the record: keep *exc*, withdraw queued claims and stop the lanes."""
-        self._record_error(exc)
+        self._errors.put(exc)
         self._capacity.cancel_waiters(_worker_failure_cause(exc))
         self._stop.set()
 
@@ -544,7 +534,11 @@ class BoundedSimulationRecordScheduler:
 
 
 def _ends_record(exc: BaseException, lease_lost: bool) -> bool:
-    """Whether an item's error fails the record rather than interrupting only its item."""
+    """Whether an item's error fails the record rather than interrupting only its item.
+
+    Mirrors ``_run_lane_item``'s ``except`` clauses and the lease-lost translation in
+    ``SimulationRecordCapacity._held_lane``: change them together.
+    """
     if isinstance(exc, (LeaseLostError, SimulationBuildLeaseTimeoutError)):
         return False
     return not (lease_lost and isinstance(exc, SimulationRecordCapacityError))
