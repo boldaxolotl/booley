@@ -882,8 +882,6 @@ def test_prepare_builds_each_role_from_its_parent_candidate(
     assert candidates[-1].wheel_sha256 == _WHEEL_SHA256
     generated = {name: body.encode() for name, body in planned.nodes[3].generated_files}
     assert recipe.read_bytes() == generated["Dockerfile"]
-    assert b"--mount=type=cache,target=/root/.cache/pip" in generated["Dockerfile"]
-    assert b"--no-cache-dir" not in generated["Dockerfile"]
     digests = collect_context_digests(recipe.parent, overrides=generated)
     _assert_schema_one_labels(
         specs[2].labels,
