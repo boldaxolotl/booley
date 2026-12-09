@@ -3,8 +3,8 @@ name: Release post-merge
 # Default-branch post-merge release workflow: tags the approved merged candidate once,
 # verifies publication read-only outside the release Environment, repins the demo and
 # opens Booley's demo-pins PR, reports failures, and deletes workflow-created branches.
-on: # zizmor: ignore[dangerous-triggers] acts only on the release App's same-repository branches and checks out main
-  pull_request_target:
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers] acts only on the release App's same-repository branches and checks out main
     branches: [main]
     types: [closed]
 

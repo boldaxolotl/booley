@@ -1,7 +1,7 @@
 name: Confidential content
 
-on: # zizmor: ignore[dangerous-triggers] runs only base-branch code; the pull request is read as data, never checked out or executed
-  pull_request_target:
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers] runs only base-branch code; the pull request is read as data, never checked out or executed
     types: [opened, synchronize, reopened, ready_for_review, edited]
   push:
     branches: [main]
