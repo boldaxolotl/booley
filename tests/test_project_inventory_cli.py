@@ -438,7 +438,6 @@ def test_forget_withdraws_a_real_issuance_until_it_is_reissued(
     policy_dir = config_dir() / "t3code-policies"
     policies = sorted(policy_dir.glob("*.json")) if policy_dir.is_dir() else []
     assert len(policies) == 1, "issuance must publish a digest-addressed T3 Code policy"
-    spec = session_issuance.preview_issuance(ask).spec
     docker.containers[_CONTAINER] = _A
 
     assert _cli("projects", "forget", str(project), "--json") == 0
@@ -448,13 +447,13 @@ def test_forget_withdraws_a_real_issuance_until_it_is_reissued(
     assert not session_issuance.stamp_path(project).exists()
     assert list(policy_dir.glob("*.json")) == []
     with pytest.raises(session_issuance.RuntimeSpecError, match="Sandbox issuance was withdrawn"):
-        session_issuance.validate(project, spec)
+        session_issuance.validate_issued(project)
     # The Session takes the withdrawn-stamp path: `booley session refresh` reissues the stamp.
     place(monkeypatch, RuntimeLocation.HOST)
     assert session_runtime.sandbox_remedy(project) == "run `booley session refresh` on the host"
     session_issuance.issue(ask)
     assert sorted(policy_dir.glob("*.json")) == policies
-    assert session_issuance.validate(project, spec).image_id == _A
+    assert session_issuance.validate_issued(project).issuance.image_id == _A
 
 
 @pytest.mark.usefixtures("docker")

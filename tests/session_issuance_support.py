@@ -1,4 +1,4 @@
-"""Test-only helpers that issue Runtime specs through ``issue`` and reseal them.
+"""Test-only helpers that issue Runtime specs through ``issue`` and edit their stamps.
 
 The Docker CLI is the shared fake of ``tests/fake_docker_executable.py``, which
 ``sandbox_image`` describes a Sandbox Image to.
@@ -105,27 +105,6 @@ def store_issued_spec(
     document = {**asdict(issuance), "sandbox_spec": sealed.to_dict()}
     runtime_spec.stamp_store().write(root, json.dumps(document, indent=2) + "\n")
     return issuance
-
-
-def reseal(
-    project: Path, spec: dict[str, Any], mutate: Callable[[dict[str, Any]], None]
-) -> dict[str, Any]:
-    """A copy of *spec* changed by *mutate*, sealed as a Booley that issued it would.
-
-    The digest, the run-argument labels and the stamp follow the changed spec, so
-    ``validate`` reaches the guard under test, not the authentication. This mirrors
-    ``_seal_with_requirements``: change them together.
-    """
-    spec = json.loads(json.dumps(spec))
-    mutate(spec)
-    # private: the seal a forged spec must carry; `issue` seals only what its own builder makes.
-    digest = runtime_spec._spec_digest(spec)
-    stamp = replace(runtime_spec.load_issued_snapshot(project), spec_sha256=digest)
-    spec["runArgs"] = runtime_spec.without_issuance_labels(spec)["runArgs"]
-    for label in runtime_spec.labels(stamp):
-        spec["runArgs"] += ["--label", label]
-    rewrite_stamp(project, lambda document: document.__setitem__("spec_sha256", digest))
-    return spec
 
 
 SANDBOX_IMAGE_ID = "sha256:" + "a" * 64
