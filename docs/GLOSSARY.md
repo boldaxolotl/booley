@@ -289,10 +289,10 @@ survives edits elsewhere.
 _Avoid_: mutation (for one change), variant, fault; mutator, mutation rule (for an operator)
 
 **Synth Waiver**:
-An entry, approved by merging, that accepts one latch, combinational loop, or
-multi-driven net of a module definition or, for an FPGA combinational loop, of
-a Target. See
-[ADR 0106](adr/0106-waive-synth-structural-findings-per-module-approved-by-merging.md).
+An entry, approved by merging, that lets one module definition contain
+latches or combinational loops, with a reason. It covers every instance of
+that module in the synth and FPGA Flows and names no signal. See
+[ADR 0109](adr/0109-waive-latches-and-loops-per-module.md).
 It is not part of a Simulation Coverage [Waiver
 Set](../src/booley/flows/sim/GLOSSARY.md), which waives Coverage Points.
 _Avoid_: expected count, allowance, structural waiver
