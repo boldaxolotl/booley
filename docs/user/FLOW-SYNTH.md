@@ -117,7 +117,7 @@ sanitized file name with a hash suffix.
 |---|---|---:|
 | `PASS` | Synthesis finished, the netlist is clean, timing is met. | `0` |
 | `WARN` | Timing is violated or the EDA tools reported actionable warnings. | `0` |
-| `FAIL` | The design cannot be synthesized, or the final netlist has latches beyond `expected_latches`, combinational loops beyond `expected_comb_loops`, multi-driven nets (including a net driven by a constant and another driver), logic that never became cells, or a tristate driving a port when the liberty has no tristate-buffer cell; or timing is violated while `fail_on_timing_violation = true`. | `1` |
+| `FAIL` | The design cannot be synthesized, or the final netlist has latches beyond `expected_latches`, combinational loops beyond `expected_comb_loops`, multi-driven nets, logic that never became cells, or a tristate port with no tristate buffer in the cell library; or timing is violated while `fail_on_timing_violation = true`. | `1` |
 | `ERROR` | No verdict: missing constraints, bad configuration, timeout, out of memory, or a crash. | `2` |
 
 A timing violation is `WARN` by default, unlike an
@@ -142,22 +142,16 @@ notes and don't cause `WARN`.
 ### Tristate buses
 
 A tristate bus is not a multi-driven net. Write each driver as
-`en ? data : 'z`: a `case` or `if` that assigns `'z` in only one branch is
-optimized into an always-driven signal, with no warning.
+`en ? data : 'z`: a `case` or `if` that assigns `'z` in only one branch can
+silently become an always-driven signal.
 
 - A bus that stays inside the design becomes ordinary logic.
-- A tristate that drives a top-level `inout` or `output` port keeps its high
-  impedance. Synthesis maps it to one tristate-buffer cell of the selected
-  liberty per bit, adds an inverter when the cell's enable is active low, and
-  counts its area. The cell is a non-inverting buffer whose output pin has a
-  `three_state` function; the smallest one is used.
-- If the liberty has no such cell, the run fails and names each port that
-  needs it. Select another liberty, or drive those ports without high
-  impedance.
-- With flatten off (`--no-flatten`), drivers in different submodule
-  instances that share one net are still reported as multi-driven. Keep
-  `flatten` on (the default) for such a bus, or put the drivers in one
-  module.
+- A tristate that drives a top-level `inout` or `output` port maps to the cell
+  library's tristate buffer, and its area is counted.
+- If the cell library has no tristate buffer, the run fails and names the
+  ports. Drive those ports without high impedance.
+- With flatten off (`--no-flatten`), drivers in different submodule instances
+  on one net still fail as multi-driven. Keep flatten on (the default).
 
 ### Finding where the area is
 

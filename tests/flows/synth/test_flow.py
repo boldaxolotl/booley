@@ -4405,17 +4405,17 @@ def test_captured_comb_loop_cases_reach_verdict(
 
 
 @pytest.mark.parametrize(
-    ("fixture", "frontend", "exit_code", "multi_driven"),
+    ("fixture", "frontend", "exit_code", "multi_driven", "area_um2"),
     [
-        ("tristate_sv2v_yosys_0_71.txt", "sv2v", EXIT_SUCCESS, 0),
-        ("tristate_slang_yosys_0_71.txt", "slang", EXIT_SUCCESS, 0),
-        ("tristate_hier_sv2v_yosys_0_71.txt", "sv2v", EXIT_SUCCESS, 0),
-        ("tristate_short_sv2v_yosys_0_71.txt", "sv2v", EXIT_FAILURE, 4),
+        ("tristate_sv2v_yosys_0_71.txt", "sv2v", EXIT_SUCCESS, 0, 28.196),
+        ("tristate_slang_yosys_0_71.txt", "slang", EXIT_SUCCESS, 0, 28.196),
+        ("tristate_hier_sv2v_yosys_0_71.txt", "sv2v", EXIT_SUCCESS, 0, None),
+        ("tristate_short_sv2v_yosys_0_71.txt", "sv2v", EXIT_FAILURE, 4, None),
     ],
     ids=["sv2v", "slang", "hier", "short"],
 )
 def test_captured_tristate_cases_reach_verdict(
-    synth_cli: SynthCli, fixture, frontend, exit_code, multi_driven
+    synth_cli: SynthCli, fixture, frontend, exit_code, multi_driven, area_um2
 ):
     # Real Yosys 0.71 output (#7057). Tristate buses synthesize with no finding,
     # and their mapped buffers count in the area. The short design drives
@@ -4438,7 +4438,10 @@ def test_captured_tristate_cases_reach_verdict(
         assert "4 multi-driven" in result.report_text
     else:
         assert report["passed"] is True
-        assert report["implementation"]["metrics"]["area_kge"] > 0
+        area_kge = report["implementation"]["metrics"]["area_kge"]
+        assert area_kge > 0
+        if area_um2 is not None:
+            assert area_kge == pytest.approx(yosys_parsing.area_to_kge(area_um2), rel=1e-3)
 
 
 @pytest.mark.parametrize("listing", ["dut/pad\ndut/y\n", ""], ids=["ports", "empty-listing"])

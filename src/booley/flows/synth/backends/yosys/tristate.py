@@ -30,6 +30,8 @@ _TOKEN_RE = re.compile(
     r"|(?P<attr>(?P<key>\w+)\s*:\s*(?P<value>\"[^\"]*\"|[^;{}\n]+?)\s*;)"
 )
 _IDENT_RE = re.compile(r"[A-Za-z_]\w*")
+# One ``module/wire`` line of the port listing; anything else is log noise.
+_PORT_LINE_RE = re.compile(r"\S+/\S+")
 _FAILURE_ASSERTION = "Assertion failed: selection is not empty: t:$_TBUF_"
 
 
@@ -224,8 +226,11 @@ def unmapped_tristate_failure(
     ports_text: str | None, log_text: str | None, liberty: Path
 ) -> str | None:
     """The missing-cell failure, or ``None`` when no tristate was left unmapped."""
-    ports = [line.strip().replace("/", ".") for line in (ports_text or "").splitlines()]
-    ports = [port for port in ports if port]
+    ports = [
+        line.strip().replace("/", ".")
+        for line in (ports_text or "").splitlines()
+        if _PORT_LINE_RE.fullmatch(line.strip())
+    ]
     if not ports and _FAILURE_ASSERTION not in (log_text or ""):
         return None
     named = ", ".join(ports) if ports else "the design's tristate outputs"

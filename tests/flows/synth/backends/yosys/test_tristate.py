@@ -243,7 +243,16 @@ def test_unmapped_tristate_failure_falls_back_to_the_assertion(tmp_path: Path):
     assert "the design's tristate outputs" in message
 
 
-@pytest.mark.parametrize("ports", [None, "", "\n"])
+def test_unmapped_tristate_failure_ignores_log_noise_in_the_listing(tmp_path: Path):
+    listing = "Warning: empty selection\ndut/pad\n"
+
+    message = tristate.unmapped_tristate_failure(listing, "", tmp_path / "x.lib")
+
+    assert message is not None
+    assert "driving dut.pad cannot be mapped" in message
+
+
+@pytest.mark.parametrize("ports", [None, "", "\n", "Warning: empty selection\n"])
 def test_no_unmapped_tristate_means_no_failure(tmp_path: Path, ports: str | None):
     assert tristate.unmapped_tristate_failure(ports, "all fine\n", tmp_path / "x.lib") is None
 
