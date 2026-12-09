@@ -450,6 +450,10 @@ class TestBoundaryOutput:
         assert outcome.results.openroad.worst_slack_ns is None
         assert "no timing path slack was reported" in outcome.run_log
 
+        outcome = syn_make.boundary_output(plan, 0, is_stale=_fresh)
+        assert outcome.results.openroad is not None
+        assert outcome.results.openroad.worst_slack_ns == -0.25
+
     @pytest.mark.parametrize(
         ("sdc_text", "overall", "reg2reg", "reg2reg_fmax"),
         [

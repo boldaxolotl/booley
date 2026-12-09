@@ -95,6 +95,7 @@ clk2   -0.100   0.500    3                      200                  0.050    0.
 
 _SYNTH_STAT = "Chip area for top module '\\t': 52480.0\nNumber of cells: 12345\n"
 _OPENROAD_LOG = (
+    "Design area 52480 um^2 50% utilization.\n"
     "STA_REG2REG_SLACK_NS: 0.000000\n"
     "STA_REG2REG_CLOCKS: same_clock=1 capture_period_ns=2.436054\n"
     "STA_PERCLOCK: name=clk_core period_ns=2.000000 wns_ns=0.750000 whs_ns=0.100000 setup_same_clock=1\n"
@@ -111,16 +112,16 @@ def _synth_metrics(stat: str = _SYNTH_STAT, openroad_log: str | None = _OPENROAD
     from booley.flows.synth.backends.yosys import parsing
     from booley.flows.synth.mode import SynthMode
 
-    openroad = None
+    openroad, mode = None, SynthMode.LOGICAL
     if openroad_log is not None:
-        openroad = reporting.parse_openroad_results(openroad_log, None)
+        openroad, mode = reporting.parse_openroad_results(openroad_log, None), SynthMode.PHYSICAL
     results = pipeline.StageResults(
         stat=parsing.parse_stage_stat(stat, None),
         latch_mentions=0,
         abc_delay_ps=None,
         openroad=openroad,
     )
-    return synth_flow._stage_metrics(results, 1.0, SynthMode.LOGICAL)
+    return synth_flow._stage_metrics(results, 1.0, mode)
 
 
 def _synth_detail(metrics: Any) -> Any:

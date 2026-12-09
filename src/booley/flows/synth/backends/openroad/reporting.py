@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import contextlib
-import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
+from booley.core.boundary import as_float
 from booley.evidence.timing import derive_critical_path_and_fmax
 from booley.flows.synth.timing import (
     DEFAULT_TIMING_REPORT_PATHS,
@@ -22,7 +22,7 @@ _STA_SLACK_RE = re.compile(r"STA_WORST_SLACK_NS:\s*([-+]?\d+(?:\.\d+)?)")
 _REG2REG_SLACK_RE = re.compile(r"STA_REG2REG_SLACK_NS:\s*([-+]?\d+(?:\.\d+)?)")
 _INSTANCE_COUNT_RE = re.compile(r"OPENROAD_INSTANCE_COUNT:\s*(\d+)")
 _AREA_RE = re.compile(
-    r"Design\s+area\s+([\d.]+)\s*um?\^2\s+([\d.]+)\s*%\s*utilization", re.IGNORECASE
+    r"Design\s+area\s+([\d.]+)\s*um?\^2\s+[\d.]+\s*%\s*utilization", re.IGNORECASE
 )
 
 
@@ -275,19 +275,14 @@ def parse_overall_csv_worst_slack(text: str) -> float | None:
     return min(values) if values else None
 
 
-def parse_openroad_area(text: str) -> tuple[float | None, float | None]:
-    """Parse ``report_design_area`` output → (area_um2, utilization_pct).
+def parse_openroad_area(text: str) -> float | None:
+    """Parse the placed area in µm² from ``report_design_area`` output.
 
     Accepts both the legacy ``u^2`` unit and 26Q3's ``um^2`` spelling. Returns
-    ``(None, None)`` when the line is absent or unparseable.
+    None when the line is absent or unparseable.
     """
-    m = _AREA_RE.search(text)
-    if not m:
-        return None, None
-    try:
-        return float(m.group(1)), float(m.group(2))
-    except ValueError:
-        return None, None
+    match = _AREA_RE.search(text)
+    return as_float(match.group(1)) if match else None
 
 
 @dataclass(frozen=True)
@@ -322,10 +317,8 @@ def _overall_worst_slack(log: str, overall_csv: str | None) -> float | None:
     markers = [float(slack) for slack in _STA_SLACK_RE.findall(log)]
     if markers:
         return min(markers)
-    slack = parse_overall_csv_worst_slack(overall_csv or "")
-    if slack is None or not math.isfinite(slack):
-        return None
-    return round(slack, 6)
+    slack = as_float(parse_overall_csv_worst_slack(overall_csv or ""))
+    return None if slack is None else round(slack, 6)
 
 
 def _reg2reg_fmax(log: str, slack_ns: float) -> float | None:
@@ -349,7 +342,7 @@ def parse_openroad_results(log: str, overall_csv: str | None) -> OpenRoadResults
     false-paths the overall worst path still leaves the internal Fmax, and the
     reverse. (SETUP-29)
     """
-    area_um2, _utilization_pct = parse_openroad_area(log)
+    area_um2 = parse_openroad_area(log)
     instance_counts = _INSTANCE_COUNT_RE.findall(log)
     reg2reg = [float(slack) for slack in _REG2REG_SLACK_RE.findall(log)]
     return OpenRoadResults(
