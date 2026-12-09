@@ -3297,15 +3297,15 @@ def test_deny_list_refuses_a_generator_bug_the_rebuild_shares(
     stamp_file = runtime_spec.stamp_path(project)
     saved = stamp_file.read_bytes()
     real = sandbox_spec.build_sandbox_spec
-    monkeypatch.setattr(
-        sandbox_spec, "build_sandbox_spec", lambda *a, **k: bug(real(*a, **k), foreign)
-    )
 
-    with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
-        issue_project(project)
+    def buggy(*args: Any, **kwargs: Any) -> sandbox_spec.SandboxSpec:
+        return bug(real(*args, **kwargs), foreign)
+
+    with monkeypatch.context() as generator:
+        generator.setattr(sandbox_spec, "build_sandbox_spec", buggy)  # boundary: simulated bug
+        with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
+            issue_project(project)
     assert stamp_file.read_bytes() == saved
-
-    monkeypatch.setattr(sandbox_spec, "build_sandbox_spec", real)
 
     def store_the_bug(doc: dict[str, Any]) -> None:
         stored = sandbox_spec.SandboxSpec.from_dict(doc["sandbox_spec"])

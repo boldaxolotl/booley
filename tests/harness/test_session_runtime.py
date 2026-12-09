@@ -88,9 +88,10 @@ def _isolate_session_admission(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
     _ISSUED_SPECS.clear()
     # These tests issue no real spec, so there is no configuration to rebuild it from.
+    stub = lambda *_args, **_kwargs: None  # noqa: E731
     monkeypatch.setattr(
-        runtime_spec, "require_current_spec", lambda *_args, **_kwargs: None, raising=False
-    )
+        runtime_spec, "require_current_spec", stub, raising=False
+    )  # boundary: no configuration
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setattr(session_admission, "admit_start", lambda *_args, **_kwargs: None)
     if hasattr(session_admission, "devcontainers_containers"):
@@ -4214,9 +4215,10 @@ def _real_issued_project(
     docker.networks[sandbox_spec.EGRESS_NETWORK] = {}
     monkeypatch.setenv("PATH", str(docker.path.parent))
     # Restores the real configuration comparison and Docker container selection.
+    real = _REAL_REQUIRE_CURRENT_SPEC
     monkeypatch.setattr(
-        runtime_spec, "require_current_spec", _REAL_REQUIRE_CURRENT_SPEC, raising=False
-    )
+        runtime_spec, "require_current_spec", real, raising=False
+    )  # boundary: undo
     monkeypatch.setattr(
         _session_admission_mod, "running_project_sandboxes", real_running_project_sandboxes
     )
