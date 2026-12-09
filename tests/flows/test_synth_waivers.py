@@ -199,13 +199,17 @@ def test_a_signal_less_loop_is_identified_by_its_digest(tmp_path: Path) -> None:
     assert len(_load(tmp_path).waivers) == 2
 
 
-@pytest.mark.parametrize("unsafe", ["symlink", "unreadable", "directory"])
+@pytest.mark.parametrize("unsafe", ["symlink", "subfolder", "unreadable", "directory"])
 def test_unsafe_path_is_an_error_naming_it(tmp_path: Path, unsafe: str) -> None:
     path = _write(tmp_path, _RTL, _HEADER)
     name = f"waivers/{_RTL}"
     if unsafe == "symlink":
         real = path.rename(tmp_path / "elsewhere.toml")
         symlink_or_skip(path, real)
+    elif unsafe == "subfolder":
+        real = path.parent.rename(tmp_path / "elsewhere")
+        symlink_or_skip(path.parent, real, target_is_directory=True)
+        name = "waivers/rtl"
     elif unsafe == "unreadable":
         if sys.platform == "win32" or os.geteuid() == 0:
             pytest.skip("chmod(0) does not make a file unreadable here")
