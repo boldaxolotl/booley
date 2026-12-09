@@ -14,10 +14,15 @@ import tomllib
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
-from typing import Any
 
 from booley.audit.resource_policy import memory_swap_limit, parse_memory_limit
-from booley.config.agent import AGENT_CLIS, SandboxConfig, parse_agent_section
+from booley.config.agent import (
+    AGENT_CLIS,
+    AGENT_CLIS_ENV,
+    SandboxConfig,
+    encode_cli_policies,
+    parse_agent_section,
+)
 from booley.config.eda import toml_error_line
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
 from booley.config.gateway import (
@@ -49,6 +54,7 @@ from booley.core.egress_modes import declared_egress
 from booley.core.private_store import PrivateStore, ProjectStore
 from booley.core.project_identity import project_label_id
 from booley.core.sandbox_layout import (
+    BOOLEY_DIR_TARGET,
     T3_BASE_DIR,
     T3_BASE_DIR_ENV,
     T3_POLICY_TARGET,
@@ -72,9 +78,7 @@ from booley.runtime.incontainer_git_identity import (
 from booley.runtime.mcp_config import DEVELOPER_AGENT_ENV
 from booley.runtime.paths import skills_dir
 from booley.runtime.platform_paths import docker_mount_path, host_path_from_docker_mount
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import legacy_spec_file
-from booley.runtime.session.devcontainer import BOOLEY_DIR_TARGET
 from booley.runtime.session.private_store import session_store_repair
 from booley.runtime.t3code_policy import narrowed_policy_with_status
 
@@ -201,11 +205,10 @@ class IssuedSandboxSpec:
 class _PreparedSessionSpec:
     """Side-effect-free, pinned and sealed prospective Sandbox specification."""
 
-    spec: dict[str, Any]
     digest: str
     inputs: _SessionSpecInputs
     prospective_issuance: Issuance
-    sandbox_spec: sandbox_spec.SandboxSpec
+    sandbox_spec: sandbox_spec.SandboxSpec  # unsealed
     t3_policy: bytes | None = None
     t3_policy_sha256: str | None = None
 
@@ -404,56 +407,47 @@ def load_issued_snapshot(project_root: Path) -> Issuance:
     return issuance
 
 
-def pin_image(spec: dict[str, Any], *, expected_image_id: str | None = None) -> str:
+def pin_image(
+    spec: sandbox_spec.SandboxSpec, *, expected_image_id: str | None = None
+) -> sandbox_spec.SandboxSpec:
     """Replace a generated image reference with its immutable local image ID."""
     if expected_image_id is None:
-        image_id = _resolve_image_id(_require_string(spec, "image"))
+        image_id = _resolve_image_id(spec.image)
     else:
         image_id = _resolve_image_id(expected_image_id)
         if image_id != expected_image_id:
             raise RuntimeSpecError(
                 "reconciled Sandbox Image ID no longer resolves to the same artifact"
             )
-    spec["image"] = image_id
-    spec.setdefault("containerEnv", {})[SANDBOX_IMAGE_ID_ENV] = image_id
-    return image_id
+    return replace(spec, image=image_id, env={**spec.env, SANDBOX_IMAGE_ID_ENV: image_id})
 
 
 def _seal_with_requirements(
     project: Path,
-    spec: dict[str, Any],
+    spec: sandbox_spec.SandboxSpec,
     project_data_path: Path,
     requirements: eda_requirements.SessionEdaRequirements,
     egress: str,
     t3_policy: bytes | None,
     t3_policy_sha256: str | None,
 ) -> sandbox_spec.SandboxSpec:
-    """Add the seal's pins to *spec*, check its typed form, and return that form unsealed."""
-    _pin_git_identity(spec, project_data_path)
-    run_args = spec.get("runArgs")
-    if not isinstance(run_args, list) or any(not isinstance(item, str) for item in run_args):
-        raise RuntimeSpecError("devcontainer.json runArgs must be a string list")
-    if requirements.private_network is not None:
-        run_args += ["--network", requirements.private_network]
-    if t3_policy_sha256 is not None:
-        run_args += ["--label", f"{_T3_POLICY_DIGEST_LABEL}={t3_policy_sha256}"]
-    unsealed = _sandbox_spec_from_spec(
-        project,
+    """Add the seal's pins to *spec*, check its sealed form, and return it unsealed."""
+    spec = _pin_git_identity(spec, project_data_path)
+    network = requirements.private_network
+    t3_label = {_T3_POLICY_DIGEST_LABEL: t3_policy_sha256} if t3_policy_sha256 else {}
+    unsealed = replace(
         spec,
-        egress=egress,
-        private_network=requirements.private_network,
-        t3_policy_sha256=t3_policy_sha256,
+        extra_networks=(network,) if network is not None else (),
+        labels={**spec.labels, **t3_label},
     )
     provisional = _issuance(
         project,
-        spec,
+        unsealed,
         sandbox_spec.spec_digest(unsealed),
         requirements,
         relay_image_id=None,
         project_data_source=str(project_data_path),
     )
-    for label in labels(provisional):
-        run_args += ["--label", label]
     _validate_sealed_spec(
         project,
         _seal_sandbox_spec(unsealed, provisional),
@@ -494,15 +488,16 @@ def _prepare_spec(
 ) -> _PreparedSessionSpec:
     inputs = _session_spec_inputs(project, requirements)
     project_data_path = inputs.project_data_source
-    spec = sources._build(inputs)
-    pin_image(spec, expected_image_id=expected_image_id)
-    _pin_project_data_mount(spec, docker_mount_path(project_data_path), project, project_data_path)
+    spec = pin_image(sources._build(inputs), expected_image_id=expected_image_id)
+    spec = _pin_project_data_mount(
+        spec, docker_mount_path(project_data_path), project, project_data_path
+    )
     t3_policy, t3_policy_sha256 = _issued_t3_policy(spec)
     t3_policy_file_sha256 = (
         hashlib.sha256(t3_policy).hexdigest() if t3_policy is not None else None
     )
     if t3_policy_file_sha256 is not None:
-        _mount_t3_policy(spec, t3_policy_file_sha256)
+        spec = _mount_t3_policy(spec, t3_policy_file_sha256)
     unsealed = _seal_with_requirements(
         project, spec, project_data_path, requirements, inputs.egress, t3_policy, t3_policy_sha256
     )
@@ -513,15 +508,13 @@ def _prepare_spec(
     # preview, while a fresh authority snapshot can never observe a derived layout.
     prospective = _issuance(
         project,
-        spec,
+        unsealed,
         digest,
         requirements,
         relay_image_id=None,
         project_data_source=str(project_data_path),
     )
-    return _PreparedSessionSpec(
-        spec, digest, inputs, prospective, unsealed, t3_policy, t3_policy_sha256
-    )
+    return _PreparedSessionSpec(digest, inputs, prospective, unsealed, t3_policy, t3_policy_sha256)
 
 
 def _session_spec_inputs(
@@ -587,7 +580,7 @@ class SandboxMounts:
 class IssuancePreview:
     """The sealed spec Runtime would issue, and whether the issued one already is it."""
 
-    spec: dict[str, Any]
+    spec: sandbox_spec.SandboxSpec
     digest: str
     prospective_issuance: Issuance
     issued: Issuance | None
@@ -619,8 +612,9 @@ def _mounts(sources: SandboxSpecSources) -> SandboxMounts:
     )
 
 
-def _sealed(prepared: _PreparedSessionSpec) -> tuple[dict[str, Any], str, Issuance]:
-    return prepared.spec, prepared.digest, prepared.prospective_issuance
+def _sealed(prepared: _PreparedSessionSpec) -> tuple[sandbox_spec.SandboxSpec, str, Issuance]:
+    sealed = _seal_sandbox_spec(prepared.sandbox_spec, prepared.prospective_issuance)
+    return sealed, prepared.digest, prepared.prospective_issuance
 
 
 @contextlib.contextmanager
@@ -656,15 +650,8 @@ def rebuild_sandbox_spec(
     It reads ``devcontainer.json`` only while the issued record is version 5,
     and only bytes whose digest that record holds, to keep a legacy state volume.
     """
-    project, sources, requirements, prepared = _prepared_issuance(request)
-    spec = _sandbox_spec_from_spec(
-        project,
-        prepared.spec,
-        egress=prepared.inputs.egress,
-        private_network=requirements.private_network,
-        t3_policy_sha256=prepared.t3_policy_sha256,
-    )
-    return spec, _mounts(sources)
+    _project, sources, _requirements, prepared = _prepared_issuance(request)
+    return prepared.sandbox_spec, _mounts(sources)
 
 
 def preview_issuance(request: IssuanceRequest) -> IssuancePreview:
@@ -672,14 +659,7 @@ def preview_issuance(request: IssuanceRequest) -> IssuancePreview:
     project, sources, requirements, prepared = _prepared_issuance(request)
     with _preview_errors():
         issued, mismatch = _issued_match(project, prepared, requirements)
-    return IssuancePreview(
-        prepared.spec,
-        prepared.digest,
-        prepared.prospective_issuance,
-        issued,
-        mismatch,
-        _mounts(sources),
-    )
+    return IssuancePreview(*_sealed(prepared), issued, mismatch, _mounts(sources))
 
 
 def _issued_match(
@@ -773,7 +753,7 @@ def _persist_prepared(
     project_data = authorized_project_data_source(project)
     snapshots = _issued_record_snapshot(project)
     t3_policy = prepared.t3_policy
-    _create_mask_source(prepared.spec)
+    _create_mask_source(prepared.sandbox_spec)
     published_policy: Path | None = None
     published_created = False
     try:
@@ -781,7 +761,7 @@ def _persist_prepared(
             published_policy, published_created = _publish_t3_policy(t3_policy)
         issuance = _issue_document_with_requirements(
             project,
-            prepared.spec,
+            prepared.sandbox_spec,
             requirements,
             str(project_data),
             t3_policy=t3_policy,
@@ -838,14 +818,9 @@ def _narrowed_t3_policy_for_record(
         ) from exc
 
 
-def _narrowed_t3_policy(spec: dict[str, Any]) -> tuple[bytes | None, bool]:
-    """The policy the spec mounts: the pinned image's, narrowed to its Agent CLIs."""
-    return _narrowed_t3_policy_for_record(spec["image"], _spec_cli_record(spec))
-
-
-def _issued_t3_policy(spec: dict[str, Any]) -> tuple[bytes | None, str | None]:
-    """Return ``(policy_bytes, sha256)`` for *spec* (digest when policy changed)."""
-    t3_policy, policy_changed = _narrowed_t3_policy(spec)
+def _issued_t3_policy(spec: sandbox_spec.SandboxSpec) -> tuple[bytes | None, str | None]:
+    """The pinned image's policy narrowed to *spec*'s Agent CLIs, and its digest when changed."""
+    t3_policy, policy_changed = _narrowed_t3_policy_for_record(spec.image, spec.cli_policies)
     if t3_policy is None or not policy_changed:
         return t3_policy, None
     return t3_policy, hashlib.sha256(t3_policy).hexdigest()
@@ -891,7 +866,7 @@ def _restore_file(path: Path, content: bytes | None, mode: int) -> None:
 
 def _issue_document_with_requirements(
     project: Path,
-    spec: dict[str, Any],
+    unsealed: sandbox_spec.SandboxSpec,
     requirements: eda_requirements.SessionEdaRequirements,
     project_data_source: str,
     *,
@@ -899,16 +874,9 @@ def _issue_document_with_requirements(
     t3_policy_sha256: str | None,
 ) -> Issuance:
     egress = _host_egress_mode()
-    unsealed = _sandbox_spec_from_spec(
-        project,
-        spec,
-        egress=egress,
-        private_network=requirements.private_network,
-        t3_policy_sha256=t3_policy_sha256,
-    )
     issuance = _issuance(
         project,
-        spec,
+        unsealed,
         sandbox_spec.spec_digest(unsealed),
         requirements,
         relay_image_id=requirements.relay_image_id,
@@ -925,7 +893,7 @@ def _issue_document_with_requirements(
         (t3_policy, t3_policy_sha256 is not None),
         published=True,
     )
-    image = _require_string(spec, "image")
+    image = unsealed.image
     if image != _resolve_image_id(image):
         raise RuntimeSpecError(
             "Sandbox spec image is mutable; regenerate it through `booley init`"
@@ -1142,14 +1110,14 @@ def labels_cover(issuance: Issuance, container_labels: Mapping[str, object]) -> 
 
 def _issuance(
     project: Path,
-    spec: dict[str, Any],
+    spec: sandbox_spec.SandboxSpec,
     digest: str,
     requirements: eda_requirements.SessionEdaRequirements,
     *,
     relay_image_id: str | None,
     project_data_source: str | None = None,
 ) -> Issuance:
-    image = _require_string(spec, "image")
+    image = spec.image
     return Issuance(
         version=STAMP_VERSION,
         project_root=str(project),
@@ -1184,18 +1152,6 @@ def _require_t3_policy_mount(mounts: list[str], policy_sha256: str) -> None:
     _require_exact_readonly_mount(mounts, expected_t3_policy_mount(policy_sha256))
 
 
-def _spec_cli_record(spec: dict[str, Any]) -> dict[str, str]:
-    """The spec's allowed Agent CLIs and policies; a malformed record is a refusal."""
-    from booley.runtime.session import devcontainer as dc
-
-    try:
-        return dc.spec_cli_policies(spec)
-    except ValueError as exc:
-        raise RuntimeSpecError(
-            f"Sandbox Agent CLI record is malformed ({exc}); refresh the Sandbox"
-        ) from exc
-
-
 def _writable_bind_sources(mounts: list[str]) -> list[Path]:
     sources: list[Path] = []
     for raw in mounts:
@@ -1221,29 +1177,26 @@ def _project_identity_environment(project_data: Path) -> dict[str, str]:
         ) from exc
 
 
-def _pin_git_identity(spec: dict[str, Any], project_data: Path) -> None:
-    environment = _project_identity_environment(project_data)
-    for section in ("containerEnv", "remoteEnv"):
-        spec[section] = {**require_dict(spec.get(section), field=section), **environment}
+def _pin_git_identity(
+    spec: sandbox_spec.SandboxSpec, project_data: Path
+) -> sandbox_spec.SandboxSpec:
+    return replace(spec, env={**spec.env, **_project_identity_environment(project_data)})
 
 
 def _validate_seed_targets(mounts: list[str], record: dict[str, str]) -> None:
     """Refuse any bind mount under ``AGENT_HOME`` except host skills and Codex's API-key seed."""
-    from booley.runtime import auth_token
-    from booley.runtime.session import devcontainer as dc
-
     codex_token_allowed = auth_token.APP_CODEX in record and auth_token.uses_stored_credential(
         auth_token.APP_CODEX, record[auth_token.APP_CODEX]
     )
-    codex_token_target = dc.APP_TOKEN_SEED_TARGET[auth_token.APP_CODEX]
-    skills_prefix = f"{dc.HOST_SKILLS_SIDECAR}/"
-    home_prefix = f"{dc.AGENT_HOME}/"
+    codex_token_target = sandbox_spec.APP_TOKEN_SEED_TARGET[auth_token.APP_CODEX]
+    skills_prefix = f"{sandbox_spec.HOST_SKILLS_SIDECAR}/"
+    home_prefix = f"{sandbox_spec.AGENT_HOME}/"
     for raw in mounts:
         fields = _mount_fields(raw)
         if fields.get("type") != "bind":
             continue
         target = fields.get("target", "")
-        if target != dc.AGENT_HOME and not target.startswith(home_prefix):
+        if target != sandbox_spec.AGENT_HOME and not target.startswith(home_prefix):
             continue
         if target.startswith(skills_prefix):
             continue
@@ -1409,14 +1362,14 @@ def _project_mask_paths(
     (oracle artifacts, competing lanes, private notes): each becomes a
     read-only bind of an always-empty host dir over the path's container view
     (both views, for a ``.booley/`` subtree — see
-    :func:`booley.runtime.session.devcontainer._mask_mounts`). An invalid knob is
+    :func:`booley.runtime.sandbox_spec.build_sandbox_spec`). An invalid knob is
     reported (as the returned warning) and ignored AS A WHOLE. A partially applied
     mask list would leave the user believing a path is hidden when it is not,
     which is worse than masking nothing loudly.
     """
     toml_path = resolve_toml(project_data_source or authorized_project_data_source(project_root))
     raw = _load_sandbox_config(toml_path).get("mask_paths")
-    error = dc.mask_paths_error(raw)
+    error = sandbox_spec.mask_paths_error(raw)
     if error:
         return [], f"{error} — no paths will be masked from the container"
     return list(raw or []), ""
@@ -1444,7 +1397,7 @@ def _select_agent_app(project_root: Path, project_data_source: Path | None = Non
         provider = parse_agent_section(agent if isinstance(agent, dict) else {}).default
         if provider in AGENT_CLIS:
             return provider
-    return dc.APP_NONE
+    return sandbox_spec.APP_NONE
 
 
 def _resolve_host_skills_sources(
@@ -1521,7 +1474,7 @@ class SandboxSpecSources:
     legacy_subscription_clis: frozenset[str] = frozenset()
     mask_paths_warning: str = ""
 
-    def _build(self, inputs: _SessionSpecInputs) -> dict:
+    def _build(self, inputs: _SessionSpecInputs) -> sandbox_spec.SandboxSpec:
         if inputs.project_data_source != self.project_data_source:
             raise RuntimeError(
                 "authorized Booley Directory changed during specification preparation"
@@ -1531,24 +1484,29 @@ class SandboxSpecSources:
             trusted_eda_mounts.append(
                 (docker_mount_path(self.nangate_pdk_root), NANGATE_PDK_TARGET)
             )
-        return dc.build_devcontainer_spec(
-            self.app,
-            cli_seeds=[_cli_seeds(plan) for plan in self.credential_plans],
-            image=self.runtime_image_id or project_sandbox_image(self.project_root),
-            booley_dir_source=docker_mount_path(inputs.project_data_source),
-            project_id=dc.canonical_project_id(self.project_root),
-            mcp_start_command=dc.mcp_post_start_command(),
-            memory=self.memory,
-            memory_swap=self.memory_swap,
-            host_skills=list(self.host_skills),
-            trusted_eda_mounts=trusted_eda_mounts,
-            fixed_container_env=dict(inputs.fixed_container_environment) or None,
-            mask_paths=list(self.mask_paths),
-            mask_source=docker_mount_path(_mask_source_dir()) if self.mask_paths else "",
-            local_timezone=self.timezone,
-            egress=inputs.egress,
-            legacy_clis=self.legacy_subscription_clis,
-        )
+        root = self.project_root.resolve(strict=True)
+        try:
+            return sandbox_spec.build_sandbox_spec(
+                self.app,
+                cli_seeds=[_cli_seeds(plan) for plan in self.credential_plans],
+                image=self.runtime_image_id or project_sandbox_image(self.project_root),
+                workspace_source=docker_mount_path(root),
+                booley_dir_source=docker_mount_path(inputs.project_data_source),
+                project_id=sandbox_spec.canonical_project_id(root),
+                project_label=project_label_id(str(root)),
+                memory=self.memory,
+                memory_swap=self.memory_swap,
+                host_skills=self.host_skills,
+                trusted_eda_mounts=trusted_eda_mounts,
+                fixed_env=dict(inputs.fixed_container_environment),
+                mask_paths=self.mask_paths,
+                mask_source=docker_mount_path(_mask_source_dir()) if self.mask_paths else "",
+                local_timezone=self.timezone,
+                egress=inputs.egress,
+                legacy_clis=self.legacy_subscription_clis,
+            )
+        except BoundaryError as exc:
+            raise RuntimeSpecError(f"cannot build typed SandboxSpec: {exc}") from exc
 
 
 def _legacy_subscription_clis(project_root: Path) -> frozenset[str]:
@@ -1571,7 +1529,9 @@ def _legacy_subscription_clis(project_root: Path) -> frozenset[str]:
             mounts = _v5_spec_mounts(raw, root)
     except RuntimeSpecError:
         return frozenset()
-    return dc.legacy_subscription_clis(mounts, dc.canonical_project_id(project_root))
+    return sandbox_spec.legacy_subscription_clis(
+        mounts, sandbox_spec.canonical_project_id(project_root)
+    )
 
 
 def _v5_spec_file_digest(record: Mapping[str, object]) -> str | None:
@@ -1624,9 +1584,9 @@ def _v5_spec_mounts(record: Mapping[str, object], project: Path) -> list[str]:
     return as_str_list((as_dict(spec, default={}) or {}).get("mounts"))
 
 
-def _cli_seeds(plan: auth_token.CredentialPlan) -> dc.CliSeeds:
+def _cli_seeds(plan: auth_token.CredentialPlan) -> sandbox_spec.CliSeeds:
     """The docker-path sources behind one Agent CLI's credential plan."""
-    return dc.CliSeeds(
+    return sandbox_spec.CliSeeds(
         plan,
         token_source=docker_mount_path(plan.token_seed) if plan.token_seed else None,
         gateway_env=_gateway_env_keys(plan),
@@ -1786,30 +1746,32 @@ def _validate_project_data_source(project: Path, candidate: Path) -> Path:
 
 
 def _pin_project_data_mount(
-    spec: dict[str, Any], expected_source: str, project: Path, project_data: Path
-) -> None:
-    mounts = spec.get("mounts")
-    if not isinstance(mounts, list) or any(not isinstance(item, str) for item in mounts):
-        raise RuntimeSpecError("devcontainer.json mounts must be a list of strings")
+    spec: sandbox_spec.SandboxSpec, expected_source: str, project: Path, project_data: Path
+) -> sandbox_spec.SandboxSpec:
+    binds = list(spec.bind_mounts)
     # The builder binds the authorized source as its one Booley Directory mount;
     # `index` raises ValueError if that stops holding.
-    index = mounts.index(f"source={expected_source},target={BOOLEY_DIR_TARGET},type=bind")
+    index = binds.index(sandbox_spec.BindMount(expected_source, BOOLEY_DIR_TARGET))
     shadow_target = _project_data_shadow_target(project, project_data)
     assert shadow_target is not None
-    shadow_source = expected_source
-    mounts.insert(index + 1, f"source={shadow_source},target={shadow_target},type=bind")
-    if _project_data_alias_capable(_resolve_image_id(str(spec.get("image", "")))):
-        mounts[:] = [
-            raw
-            for raw in mounts
-            if _mount_target(raw) != BOOLEY_DIR_TARGET
-            and not str(_mount_target(raw)).startswith(f"{BOOLEY_DIR_TARGET}/")
+    binds.insert(index + 1, sandbox_spec.BindMount(expected_source, shadow_target))
+    if _project_data_alias_capable(_resolve_image_id(spec.image)):
+        binds = [
+            bind
+            for bind in binds
+            if bind.target != BOOLEY_DIR_TARGET
+            and not bind.target.startswith(f"{BOOLEY_DIR_TARGET}/")
         ]
+    return replace(spec, bind_mounts=tuple(binds))
 
 
-def _mount_t3_policy(spec: dict[str, Any], policy_sha256: str) -> None:
+def _mount_t3_policy(
+    spec: sandbox_spec.SandboxSpec, policy_sha256: str
+) -> sandbox_spec.SandboxSpec:
     """Mount the digest-addressed T3 Code policy."""
-    spec["mounts"].append(expected_t3_policy_mount(policy_sha256))
+    source = docker_mount_path(t3_policy_file(policy_sha256))
+    policy = sandbox_spec.BindMount(source, T3_POLICY_TARGET, readonly=True)
+    return replace(spec, bind_mounts=(*spec.bind_mounts, policy))
 
 
 def _project_data_shadow_target(project: Path, source: Path) -> str | None:
@@ -1868,17 +1830,19 @@ def _validate_state_volume(mounts: list[str], record: dict[str, str], project: P
 
     No other volume is mounted, and nothing else at or under a state dir.
     """
-    from booley.runtime.session import devcontainer as dc
-
-    project_id = dc.canonical_project_id(project)
-    legacy = dc.legacy_subscription_clis(mounts, project_id)
+    project_id = sandbox_spec.canonical_project_id(project)
+    legacy = sandbox_spec.legacy_subscription_clis(mounts, project_id)
     expected = [
-        str(dc.state_volume_mount(cli, project_id, policy, legacy=cli in legacy))
+        str(sandbox_spec.state_volume_mount(cli, project_id, policy, legacy=cli in legacy))
         for cli, policy in record.items()
     ]
-    targets = {f"{dc.AGENT_HOME}/.claude", f"{dc.AGENT_HOME}/.codex", T3_BASE_DIR}
+    targets = {
+        f"{sandbox_spec.AGENT_HOME}/.claude",
+        f"{sandbox_spec.AGENT_HOME}/.codex",
+        T3_BASE_DIR,
+    }
     if record:
-        expected.append(dc.t3_state_volume_mount(project_id))
+        expected.append(sandbox_spec.t3_state_volume_mount(project_id))
     # A volume other than an expected one may hold a login copied for a dropped CLI or
     # another Project; a bind at or under a state dir would shadow what the volume owns.
     stray = [
@@ -1929,11 +1893,11 @@ def _mount_fields(raw: str) -> dict[str, str]:
     return fields
 
 
-def _create_mask_source(spec: dict[str, Any]) -> None:
+def _create_mask_source(spec: sandbox_spec.SandboxSpec) -> None:
     """Create the empty mask source when *spec* binds it, before the spec is written."""
     empty = _mask_source_dir()
     bound = docker_mount_path(empty)
-    if not any(_mount_fields(raw).get("source") == bound for raw in spec.get("mounts", ())):
+    if not any(mount.source == bound for mount in spec.bind_mounts):
         return
     try:
         stamp_store().private.ensure_directory()  # private config chain first: mkdir would open it up
@@ -2032,13 +1996,6 @@ def _copy_from_image(image_id: str, sources: Mapping[str, Path], *, refusal: str
             )
 
 
-def _require_string(spec: dict[str, Any], key: str) -> str:
-    value = spec.get(key)
-    if not isinstance(value, str) or not value:
-        raise RuntimeSpecError(f"devcontainer.json {key!r} must be a non-empty string")
-    return value
-
-
 def load_issued_record(project_root: Path) -> IssuedSandboxSpec:
     """Load the structurally valid issued record without consulting current authority."""
     project = project_root.resolve(strict=True)
@@ -2075,110 +2032,6 @@ def _write_issued_record(
     payload: dict[str, object] = dict(sorted(asdict(issuance).items()))
     payload["sandbox_spec"] = typed_spec.to_dict()
     stamp_store().write(str(project), json.dumps(payload, indent=2) + "\n")
-
-
-def _extract_memory_limits(run_args: object) -> tuple[str, str]:
-    if not isinstance(run_args, list):
-        return "", ""
-    memory = swap = ""
-    for idx, item in enumerate(run_args[:-1]):
-        if item == "--memory" and isinstance(run_args[idx + 1], str):
-            memory = run_args[idx + 1]
-        elif item == "--memory-swap" and isinstance(run_args[idx + 1], str):
-            swap = run_args[idx + 1]
-    return memory, swap
-
-
-def _spec_env_and_mounts(
-    project: Path, spec: dict[str, Any]
-) -> tuple[
-    dict[str, str],
-    tuple[str, ...],
-    tuple[sandbox_spec.BindMount, ...],
-    tuple[sandbox_spec.VolumeMount, ...],
-]:
-    container_env = require_dict(spec.get("containerEnv", {}), field="containerEnv")
-    remote_env = require_dict(spec.get("remoteEnv", {}), field="remoteEnv")
-    literal_env: dict[str, str] = {}
-    forwarded: list[str] = []
-    for key, value in remote_env.items():
-        if not isinstance(key, str) or not isinstance(value, str):
-            raise RuntimeSpecError("devcontainer.json environment must contain strings only")
-        if value == f"${{localEnv:{key}}}":
-            if key not in forwarded:
-                forwarded.append(key)
-        else:
-            literal_env[key] = value
-    for key, value in container_env.items():
-        if not isinstance(key, str) or not isinstance(value, str):
-            raise RuntimeSpecError("devcontainer.json environment must contain strings only")
-        literal_env[key] = value
-    binds = [sandbox_spec.BindMount(source=docker_mount_path(project), target="/work")]
-    volumes: list[sandbox_spec.VolumeMount] = []
-    raw_mounts = spec.get("mounts", [])
-    if not isinstance(raw_mounts, list) or any(not isinstance(raw, str) for raw in raw_mounts):
-        raise RuntimeSpecError("devcontainer.json mounts must be a list of strings")
-    for raw in raw_mounts:
-        parsed = _mount_fields(raw)
-        kind = parsed.get("type", "volume")
-        if kind == "bind":
-            ro = raw.endswith(",readonly") and "readonly=false" not in raw
-            binds.append(
-                sandbox_spec.BindMount(parsed.get("source", ""), parsed.get("target", ""), ro)
-            )
-        elif kind == "volume":
-            volumes.append(
-                sandbox_spec.VolumeMount(parsed.get("source", ""), parsed.get("target", ""))
-            )
-        else:
-            raise RuntimeSpecError(f"unsupported mount type in Sandbox spec: {kind!r}")
-    return literal_env, tuple(forwarded), tuple(binds), tuple(volumes)
-
-
-def _sandbox_spec_from_spec(
-    project: Path,
-    spec: dict[str, Any],
-    *,
-    egress: str,
-    private_network: str | None,
-    t3_policy_sha256: str | None,
-) -> sandbox_spec.SandboxSpec:
-    memory, memory_swap = _extract_memory_limits(spec.get("runArgs"))
-    spec_labels = {
-        docker_cli.ROLE_LABEL: "interactive",
-        docker_cli.PROJECT_ID_LABEL: project_label_id(str(project)),
-    }
-    if t3_policy_sha256 is not None:
-        spec_labels[_T3_POLICY_DIGEST_LABEL] = t3_policy_sha256
-    try:
-        literal_env, forwarded, binds, volumes = _spec_env_and_mounts(project, spec)
-        return sandbox_spec.SandboxSpec(
-            image=_require_string(spec, "image"),
-            workspace_folder=_require_string(spec, "workspaceFolder"),
-            remote_user=_require_string(spec, "remoteUser"),
-            agent_app=_require_string(literal_env, "BOOLEY_AGENT_APP"),
-            cli_policies=_spec_cli_record(spec),
-            network=host_docker.EGRESS_NETWORK
-            if egress == "proxy"
-            else host_docker.UNPROXIED_NETWORK,
-            extra_networks=(private_network,) if private_network is not None else (),
-            egress=egress,
-            memory=memory,
-            memory_swap=memory_swap,
-            pids_limit=sandbox_spec.SESSION_PIDS_LIMIT,
-            init=True,
-            cap_drop=("ALL",),
-            security_opt=("no-new-privileges:true",),
-            bind_mounts=binds,
-            volume_mounts=volumes,
-            env=literal_env,
-            forwarded_env_keys=forwarded,
-            labels=spec_labels,
-            post_create_command=str(spec.get("postCreateCommand", "")),
-            post_start_command=str(spec.get("postStartCommand", "")),
-        )
-    except BoundaryError as exc:
-        raise RuntimeSpecError(f"cannot build typed SandboxSpec: {exc}") from exc
 
 
 def _seal_sandbox_spec(
@@ -2399,8 +2252,9 @@ def _validate_typed_env_and_labels(
         sandbox_spec.SPEC_DIGEST_ENV: stamp.spec_sha256,
     }
     if spec.cli_policies:
-        expected_env[dc.AGENT_CLIS_ENV] = dc.encode_cli_policies(spec.cli_policies)
-        expected_env[T3_BASE_DIR_ENV] = t3_project_base_dir(dc.canonical_project_id(project))
+        expected_env[AGENT_CLIS_ENV] = encode_cli_policies(spec.cli_policies)
+        project_id = sandbox_spec.canonical_project_id(project)
+        expected_env[T3_BASE_DIR_ENV] = t3_project_base_dir(project_id)
     if requirements.license_environment is not None:
         expected_env["XILINXD_LICENSE_FILE"] = requirements.license_environment
     if "TZ" in spec.env and not is_iana_zone(spec.env["TZ"]):
@@ -2471,12 +2325,11 @@ def validate_issued(project_root: Path) -> IssuedSandboxSpec:
     return record
 
 
-def spec_project_data_layout(spec: dict[str, Any]) -> str:
+def spec_project_data_layout(spec: sandbox_spec.SandboxSpec) -> str:
     """Return the Booley Directory layout the spec mounts: `legacy` or `canonical-alias`."""
-    mounts = spec.get("mounts", [])
     return (
         "legacy"
-        if any(_mount_target(raw) == BOOLEY_DIR_TARGET for raw in mounts)
+        if any(bind.target == BOOLEY_DIR_TARGET for bind in spec.bind_mounts)
         else "canonical-alias"
     )
 

@@ -11,6 +11,7 @@ import pytest
 from booley.harness import session_refresh
 from booley.harness.setup import interactive
 from booley.runtime.git import add_git_excludes
+from booley.runtime.sandbox_spec import SandboxSpec
 from booley.runtime.session import session_issuance, session_runtime
 from tests.fake_docker_executable import install_fake_docker
 from tests.git_support import repository
@@ -18,7 +19,7 @@ from tests.git_support import repository
 
 def _preview(issued: object | None = None, mismatch: str = "") -> session_issuance.IssuancePreview:
     return session_issuance.IssuancePreview(
-        {"image": "sha256:prepared", "runArgs": []},
+        SandboxSpec(image="sha256:prepared"),
         "prepared-digest",
         SimpleNamespace(license_profile=None),
         issued,

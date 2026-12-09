@@ -51,7 +51,12 @@ from tests.git_support import repository
 from tests.runtime import test_session_issuance as issuance_fixtures
 from tests.runtime.test_sandbox_remedy_workflows import EXTERNAL, HEADLESS_RESEED
 from tests.sandbox_venue_fake import place
-from tests.session_issuance_support import issue_project, rewrite_stamp, sandbox_image
+from tests.session_issuance_support import (
+    issue_project,
+    rewrite_stamp,
+    sandbox_image,
+    write_v5_spec_file,
+)
 
 issued = issuance_fixtures.issued
 docker = issuance_fixtures.docker
@@ -482,7 +487,7 @@ def test_start_failure_keeps_reissued_spec_for_session_up(
     project_local_booley_dir, issued, host: _Host, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project, spec, stamp = issued
-    assert {"customizations", "postAttachCommand"}.isdisjoint(spec)
+    assert {"customizations", "postAttachCommand"}.isdisjoint(spec.to_dict())
     host.project = project
     runtime_spec.invalidate_project(str(project))  # the previous stamp is gone
     images = _images(host, _image(stamp.image_id))
@@ -822,9 +827,8 @@ def test_refresh_prepares_spec_in_host_egress_mode(project_local_booley_dir, iss
     images.prepare_spec(project, _image(stamp.image_id))
 
     spec = images._preview.spec
-    networks = [spec["runArgs"][i + 1] for i, a in enumerate(spec["runArgs"]) if a == "--network"]
-    assert networks == [dc.UNPROXIED_NETWORK]
-    assert spec["containerEnv"]["BOOLEY_EGRESS"] == "unproxied"
+    assert spec.networks == (dc.UNPROXIED_NETWORK,)
+    assert spec.env["BOOLEY_EGRESS"] == "unproxied"
     assert not images.spec_is_current(project)
 
 
@@ -883,8 +887,8 @@ def _setup_licensed_v5_project(project: Path, docker: FakeDocker):
     docker.images[flexnet_docker.RELAY_IMAGE] = issuance_fixtures._RELAY_ID
     docker.networks[dc.EGRESS_NETWORK] = {}
     eda_grant_support.add_grant(project, "vivado", license_profile="site")
-    spec, stamp = issue_project(project)
-    v5_digest = hashlib.sha256(dc.write_devcontainer(project, spec).read_bytes()).hexdigest()
+    _spec, stamp = issue_project(project)
+    v5_digest = hashlib.sha256(write_v5_spec_file(project, [])).hexdigest()
     assert v5_digest != stamp.spec_sha256
     rewrite_stamp(project, _to_v5_stamp(v5_digest))
     canonical, relay = sr.session_container_name(project), license_relay.resources(project)
@@ -943,8 +947,8 @@ def test_v5_to_v6_upgrade_recovery_preserves_relay_and_is_idempotent(
         b'[sandbox]\nimage = "own:1"\n'
     )
     docker.images["own:1"] = sandbox_image("sha256:own1")
-    ext_spec = issue_project(project)[0]
-    ext_v5 = dc.write_devcontainer(project, ext_spec).read_bytes()
+    issue_project(project)
+    ext_v5 = write_v5_spec_file(project, [])
     rewrite_stamp(project, _to_v5_stamp(hashlib.sha256(ext_v5).hexdigest()))
     with pytest.raises(sr.SessionError) as caught:
         sr.up(project)

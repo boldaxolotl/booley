@@ -1,11 +1,7 @@
 """Build the Sandbox spec in ``devcontainer.json`` form.
 
-Sandbox Issuance seals the built spec into the host's private store (ADR 0105);
-the Sandbox is entered with ``booley session up``.
-
-This module is the pure spec builder plus a thin writer. It owns no Docker or
-git side effects; network/proxy/reaper creation (WS1/WS2) lives in the
-``booley init`` flow.
+Only tests use it (#7087 removes it): Sandbox Issuance builds the typed spec with
+:func:`booley.runtime.sandbox_spec.build_sandbox_spec`.
 """
 
 from __future__ import annotations
@@ -17,13 +13,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from booley.config.agent import (
-    AGENT_CLIS_ENV,
-    DEFAULT_AUTH,
-    SANDBOX_IMAGE,
-    encode_cli_policies,
-    wire_auth,
-)
+from booley.config.agent import AGENT_CLIS_ENV, SANDBOX_IMAGE, encode_cli_policies, wire_auth
 from booley.core import sandbox_layout
 from booley.core.credential_mask import mask_credentials
 from booley.core.sandbox_layout import (
@@ -69,51 +59,19 @@ state_volume_name = sandbox_spec.state_volume_name
 state_volume_names = sandbox_spec.state_volume_names
 t3_state_volume_mount = sandbox_spec.t3_state_volume_mount
 t3_state_volume_name = sandbox_spec.t3_state_volume_name
+APP_TOKEN_SEED_TARGET = sandbox_spec.APP_TOKEN_SEED_TARGET
+HOST_SKILLS_SIDECAR = sandbox_spec.HOST_SKILLS_SIDECAR
+CliSeeds = sandbox_spec.CliSeeds
+git_identity_command = sandbox_spec.git_identity_command
+mcp_post_start_command = sandbox_spec.mcp_post_start_command
+state_volume_mount = sandbox_spec.state_volume_mount
+legacy_subscription_clis = sandbox_spec.legacy_subscription_clis
 
 # Default mount source for ``.booley``: the co-located common case.
 # Sandbox Issuance passes the resolved absolute host path instead:
 # ``session_argv.docker_run_argv_from_spec`` hands mount sources to
 # ``docker run`` verbatim and resolves no devcontainer variables.
 DEFAULT_BOOLEY_DIR_SOURCE = "${localWorkspaceFolder}/.booley"
-
-# Sidecar for the stored Codex API key written by ``booley auth --cli codex``.
-# Mounted read-only so ``incontainer_register`` applies it container-side on
-# every start (see :func:`booley.runtime.session.incontainer_setup.apply_stored_credential`).
-# Kept outside ``~/.codex`` to dodge state-volume nesting.
-APP_TOKEN_SEED_TARGET = {
-    app: f"{AGENT_HOME}/{name}" for app, name in auth_token.TOKEN_SEED_BASENAME.items()
-}
-
-# Sidecar root for the user's HOST agent skills ([sandbox] mount_host_skills).
-# Each host skill dir rides in as its own read-only bind at
-# ``<sidecar>/<name>``; ``incontainer_register.deploy_host_skills`` then
-# symlinks each into the app's real skills dir (``~/.claude/skills`` /
-# ``~/.agents/skills``) on every container start, AFTER the built-ins so a
-# built-in of the same name always wins. Kept OUTSIDE the app state dir (same
-# state-volume-nesting rationale as the credential sidecars above), and the
-# read-only bind makes the whole tree unwritable, so a mounted host skill can
-# never be mutated from inside the sandbox.
-HOST_SKILLS_SIDECAR = f"{AGENT_HOME}/.booley-host-skills"
-
-
-def git_identity_command() -> str:
-    """Fixed command that cleans recognized legacy Interactive identity overrides."""
-    return "python -m booley.runtime.incontainer_git_identity_cleanup"
-
-
-def mcp_post_start_command() -> str:
-    """Shell command for ``postStartCommand``: start + register the in-container MCP.
-
-    The registrar starts the loopback streamable-HTTP MCP server (unless one is
-    already serving) and writes the URL registration to the agent's
-    container-side config (ADR 0023). Because the hook re-runs on every
-    container start — including a plain stop→start resume — the endpoint is
-    always back before the agent app needs it; the app holds only the URL, so
-    it reconnects instead of being stranded with a dead stdio child. The CLIs
-    to register are the default one (``BOOLEY_AGENT_APP``) plus every CLI in
-    ``BOOLEY_AGENT_CLIS``.
-    """
-    return "python -m booley.harness.incontainer_register"
 
 
 def _bind_mount(source: str, target: str, *, readonly: bool = False) -> str:
@@ -124,41 +82,11 @@ def _bind_mount(source: str, target: str, *, readonly: bool = False) -> str:
     return ",".join(parts)
 
 
-def _volume_mount(source: str, target: str) -> str:
-    """Render a devcontainer ``mounts`` named-volume string."""
-    return f"source={source},target={target},type=volume"
-
-
-def state_volume_mount(
-    app: str, project_id: str, policy: str = DEFAULT_AUTH, *, legacy: bool = False
-) -> str | None:
-    """Return the persistent home-state volume mount for *app*, or ``None``.
-
-    Per-project + per-app naming keeps projects isolated: every interactive
-    container mounts the workspace at the same ``/work``, so a shared volume
-    would collide their session transcripts.
-    """
-    target = APP_STATE_DIR.get(app)
-    volume = state_volume_name(app, project_id, policy, legacy=legacy)
-    if target is None or volume is None:
-        return None
-    return _volume_mount(volume, target)
-
-
-def legacy_subscription_clis(mounts: Sequence[str], project_id: str) -> frozenset[str]:
-    """The CLIs whose state volume in *mounts* is this Project's pre-shared ``-subscription`` one."""
-    return frozenset(
-        app
-        for app in APP_STATE_DIR
-        if state_volume_mount(app, project_id, "subscription", legacy=True) in mounts
-    )
-
-
 def _parse_mount(mount: object) -> dict[str, str]:
     """Parse one devcontainer ``mounts`` entry into a ``{key: value}`` dict.
 
     Booley renders mounts as ``"source=..,target=..,type=.."`` strings (see
-    :func:`_bind_mount` / :func:`_volume_mount`); the ``devcontainer.json``
+    :func:`_bind_mount` and :func:`state_volume_mount`); the ``devcontainer.json``
     schema also permits the object form, which we accept defensively. Anything
     else -> ``{}``.
     """
@@ -259,22 +187,6 @@ def _mask_mounts(mask_paths: Sequence[str], mask_source: str) -> list[str]:
             rest = "/".join(parts[1:])
             mounts.append(_bind_mount(mask_source, f"{BOOLEY_DIR_TARGET}/{rest}", readonly=True))
     return mounts
-
-
-@dataclass(frozen=True, slots=True)
-class CliSeeds:
-    """One Agent CLI's credential plan and the docker-path sources its seeds mount from.
-
-    A token source is mounted only when the plan selected that seed (the plan,
-    not the caller, decides what the CLI's ``[agent.auth]`` policy lets into the Sandbox).
-    """
-
-    plan: auth_token.CredentialPlan
-    token_source: str | None = None
-    # Host variables a Codex-on-the-gateway plan forwards (URL and one token source);
-    # empty for every other plan. Only the issuance builder sets it and the validator
-    # refuses gateway keys unless the record puts Codex on the gateway.
-    gateway_env: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
