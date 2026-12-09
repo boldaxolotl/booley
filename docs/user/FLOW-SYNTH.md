@@ -43,7 +43,7 @@ the baseline build too:
 |---|---|---|
 | `synth_mode` | none | `physical` (default) runs placement and timing; `logical` stops after mapping. See [Fast logical estimates](#fast-logical-estimates). |
 | `ppa_profile` | `--ppa-profile <compact\|balanced\|max_frequency>` | What to optimize for. Default: `balanced`. See [Optimization profiles](#optimization-profiles). |
-| `flatten` | `--flatten` / `--no-flatten` | Flatten the hierarchy before mapping, or keep it. Default: flatten. |
+| `flatten` | `--flatten` / `--no-flatten` | Flatten the hierarchy before mapping, or keep it. Default: flatten. See [Finding where the area is](#finding-where-the-area-is). |
 | `frontend` | `--frontend <sv2v\|slang>` | How SystemVerilog is read. Default: `sv2v`; switch only when it fails. See [RTL frontend](#rtl-frontend-sv2v-vs-slang). |
 | `slang_options` | none | Options passed unchanged to the `slang` frontend. Add `--single-unit` when the RTL relies on macros from a header included only once at the top of the file list. |
 | `advanced_settings_yosys`, `advanced_settings_openroad` | the expert options | Override single settings of the profile. See [Optimization profiles](#optimization-profiles). |
@@ -138,6 +138,12 @@ the warning names and fix it. For a removed loop you accept, declare its
 warnings with
 [`expected_comb_loops`](#configuration-flowssynth): they are then listed as
 notes and don't cause `WARN`.
+
+### Finding where the area is
+
+Ask the agent to synthesize with `--no-flatten`, then check the
+`design hierarchy` section of `run.log` for mapped area by module. Keeping
+hierarchy with `slang` is experimental.
 
 ## Synthesis Target
 
