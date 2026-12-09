@@ -114,6 +114,57 @@ def test_malformed_junit_file_failure_names_the_file(
     assert str(excinfo.value).startswith(f"malformed JUnit file at {junit}")
 
 
+def test_shard_reports_are_summed_against_the_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A sharded leg passes the floor only when its shard reports reach it together."""
+    reports = []
+    for index, body in enumerate(
+        ['<testsuite tests="6" failures="1" skipped="2"/>', '<testsuite tests="5" errors="1"/>']
+    ):
+        report = tmp_path / f"shard-{index}.xml"
+        report.write_text(body, encoding="utf-8")
+        reports.append(str(report))
+    monkeypatch.setattr(sys, "argv", ["assert_junit.py", *reports, "--min-tests", "11"])
+
+    assert assert_junit.main() == 0
+    assert capsys.readouterr().out == "- pytest: 11 collected, 2 skipped, 1 failed, 1 errors\n"
+
+    monkeypatch.setattr(sys, "argv", ["assert_junit.py", reports[0], "--min-tests", "11"])
+    with pytest.raises(ValueError, match="at least 11 tests, collected 6"):
+        assert_junit.main()
+
+
+def test_missing_shard_report_fails_the_leg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    present = tmp_path / "shard-0.xml"
+    present.write_text('<testsuite tests="20000"/>', encoding="utf-8")
+    missing = tmp_path / "shard-1.xml"
+    monkeypatch.setattr(sys, "argv", ["assert_junit.py", str(present), str(missing)])
+
+    with pytest.raises(SystemExit) as excinfo:
+        assert_junit.main()
+
+    assert str(excinfo.value).startswith(f"no JUnit file at {missing}")
+
+
+def test_flaky_copy_rejects_several_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One marker copy cannot stand for several reports, so the call fails instead."""
+    report = tmp_path / "junit.xml"
+    report.write_text('<testsuite tests="1"/>', encoding="utf-8")
+    argv = ["assert_junit.py", str(report), str(report), "--flaky-copy", str(tmp_path / "f")]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(SystemExit) as excinfo:
+        assert_junit.main()
+
+    assert excinfo.value.code == 2
+    assert not (tmp_path / "f").exists()
+
+
 _GITHUB_DIR = Path(__file__).parents[2] / ".github"
 
 # The one evidence floor allowed to exceed 1: a deliberate order-of-magnitude
