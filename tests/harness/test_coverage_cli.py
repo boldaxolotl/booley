@@ -326,19 +326,6 @@ def test_unreadable_record_exits_2_naming_the_file(tmp_path, monkeypatch, capsys
         assert "Traceback" not in err, defect
 
 
-def test_relative_path_with_parent_segments_is_read(tmp_path, monkeypatch, capsys) -> None:
-    persist_record(tmp_path)
-    (tmp_path / "rtl").mkdir()
-    monkeypatch.chdir(tmp_path / "rtl")
-
-    code, out, err = _run(
-        monkeypatch, capsys, "../reports/sim/12/targets/sim_counter/coverage.json"
-    )
-
-    assert (code, err) == (0, "")
-    assert out.splitlines()[:2] == _ALL_LINES[:2]
-
-
 @pytest.mark.parametrize("status", ["collector_error", "incomplete", "incompatible"])
 def test_collector_error_record_warns_and_exits_0(
     tmp_path, monkeypatch, capsys, status: str

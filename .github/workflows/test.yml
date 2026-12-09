@@ -460,9 +460,9 @@ jobs:
         run: >- # zizmor: ignore[template-injection] expands only values this workflow sets (env, matrix, needs outputs), no event data
           python .github/scripts/ci_pytest_rerun.py --junitxml "${{ runner.temp }}/junit.xml"
           --basetemp "${{ runner.temp }}/pytest"
-          pytest tests/architecture/test_compare_report.py tests/config/test_eda.py
+          pytest tests/core/test_atomic_files.py tests/runtime/test_host_install.py
           tests/runtime/test_file_lock.py tests/runtime/test_pid.py
-          tests/runtime/test_process_group.py tests/flows/sim/test_coverage_waivers.py
+          tests/runtime/test_process_group.py tests/flows/sim/test_coverage_waivers_host.py
           -q --tb=short -n 4 --dist=loadscope -m "${{ env.TEST_MARK_EXPRESSION }}"
           --timeout=120 ${{ runner.os == 'Windows' && '--timeout-headroom-warn=0.5' || '' }} --durations=30
 

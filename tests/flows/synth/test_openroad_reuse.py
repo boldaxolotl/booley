@@ -12,7 +12,6 @@ import gzip
 import json
 import os
 import shutil
-import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -41,9 +40,6 @@ from tests.target_test_support import install_lenient_target_catalog, make_targe
 if TYPE_CHECKING:
     from booley.flows.base import ChildIo
 
-pytestmark = pytest.mark.skipif(
-    sys.platform != "linux", reason="OpenROAD reuse runs inside the Linux Sandbox; needs ELF/ldd"
-)
 
 TARGET = "core"
 LOGICAL_TARGET = "core_logical"

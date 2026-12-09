@@ -283,8 +283,16 @@ Tests that touch time, processes, sockets, or the filesystem also:
 - Pass on Windows or skip there with the reason: guard POSIX-only signals
   (`SIGKILL`, `SIGHUP`), file modes, and symlinks, and close handles before
   deleting or renaming files.
-- Register every test module whose subject depends on OS behavior in
-  `tests/os_specific.py`; a guard enforces the platform-branch cases (see
+- **Run a test on Windows only when it must.** Most Booley code runs in the
+  Linux Sandbox, so Linux CI covers it. A test belongs on Windows only when
+  the code it exercises runs on a Windows host and the test drives real OS
+  behavior there: links, locks, file sharing, permissions, processes, console
+  encoding, or a native path reaching an OS API or a Docker mount. A faked
+  platform or a mocked process proves nothing extra on Windows. Register such
+  a test in `tests/os_specific.py`, and only those tests: move them into a
+  small registered module rather than registering a large mixed one. Register
+  tests of Sandbox-only code in `tests/sandbox_only.py`. Guards enforce the
+  platform-branch cases (see
   [OS-specific tests](../../.github/ci/README.md#os-specific-tests)).
 - **Leave nothing running.** A test ends with every thread, subprocess, and
   detached job it started stopped, including work that tools start on their

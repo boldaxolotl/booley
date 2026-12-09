@@ -134,6 +134,12 @@ jobs:
         exclude:
           - os: windows-latest
             python: "3.14"
+        # Collection-collapse floors per leg; see "Prove the full suite executed".
+        include:
+          - os: ubuntu-latest
+            min_tests: 10000
+          - os: windows-latest
+            min_tests: 3000
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -158,15 +164,16 @@ jobs:
 
       - name: Prove the full suite executed
         if: ${{ !cancelled() }}
-        # The 10000 floor is a collection-collapse sanity check, not the suite size:
+        # The `min_tests` floors are collection-collapse sanity checks, not suite sizes:
         # on 2026-12-09 Linux collected about 21.3k tests
-        # (`pytest --collect-only -q tests/ -m "not native_bwave"`) and Windows about
-        # 14.0k (`-m "os_specific and not native_bwave"`). Adding or removing tests
-        # needs no edit unless a leg nears it.
+        # (`pytest --collect-only -q tests/ -m "not native_bwave"`, floor 10000) and
+        # Windows about 4.6k (`-m "os_specific and not native_bwave"`, floor 3000).
+        # Adding or removing tests needs no edit unless a leg nears its floor.
         # pytest writes a report only when it finishes, so a shard killed by its
         # timeout leaves the leg short of reports.
         env:
           LABEL: ${{ matrix.os }} / Python ${{ matrix.python }}
+          MIN_TESTS: ${{ matrix.min_tests }}
         run: |
           shopt -s nullglob
           reports=("${RUNNER_TEMP}"/junit/*/junit.xml)
@@ -175,7 +182,7 @@ jobs:
             exit 1
           fi
           python .github/scripts/assert_junit.py "${reports[@]}" --label "${LABEL}" \
-            --min-tests 10000 --summary "${GITHUB_STEP_SUMMARY}"
+            --min-tests "${MIN_TESTS}" --summary "${GITHUB_STEP_SUMMARY}"
 
   metrics:
     name: full-matrix-metrics

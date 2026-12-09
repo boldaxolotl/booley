@@ -103,9 +103,6 @@ KEY_DIR = "BOOLEY_LEAK_GUARD_KEY_DIR"
 TERM_TEXT = f"contains {SENTINEL}\n"
 _PROMPT_SCAN_S = scaled(3.0)
 _NEW_REF = "0" * 40
-_GH_BY_NAME = pytest.mark.skipif(
-    os.name == "nt", reason="the guard runs gh by name, so Windows finds no .cmd launcher"
-)
 
 
 def _change(repo: Path, message: str, files: dict[str, str], **identity: str) -> str:
@@ -687,7 +684,6 @@ def test_pr_text_uses_sealed_file_over_private_draft_and_stale_ci_env(tmp_path: 
     _blocked(result, "confidential term")
 
 
-@_GH_BY_NAME
 @pytest.mark.parametrize(
     ("arguments", "gh_args", "stdin"),
     [
@@ -734,7 +730,6 @@ def test_publish_pr_sends_exact_drafts(
     ("case", "message"),
     [("confidential", "confidential term"), ("old-ci-env", "could not complete")],
 )
-@_GH_BY_NAME
 def test_publish_pr_stops_before_gh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, message: str
 ) -> None:
@@ -757,7 +752,6 @@ def test_publish_pr_stops_before_gh(
     assert gh.calls() == []
 
 
-@_GH_BY_NAME
 def test_publish_pr_reports_only_the_created_reference(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -781,7 +775,6 @@ def test_publish_pr_reports_only_the_created_reference(
     assert "GitHub reference" not in silent.stdout
 
 
-@_GH_BY_NAME
 def test_sync_ci_key_uses_sealed_vocabulary_and_not_stale_ci_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -812,7 +805,6 @@ def test_sync_ci_key_fails_when_sealed_file_is_missing(tmp_path: Path) -> None:
     _blocked(result, "could not complete")
 
 
-@_GH_BY_NAME
 def test_sync_ci_key_does_not_echo_gh_failure_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1461,8 +1453,7 @@ def test_workflow_pr_scan_trusts_base_tip_only_for_main() -> None:
 
 WORKFLOW = SCANNER.parent.parent / "workflows/confidential-content.yml"
 POSIX_ONLY = pytest.mark.skipif(
-    os.name == "nt" or shutil.which("jq") is None,
-    reason="the fake gh runs the real jq selector, and the scan step needs bash",
+    shutil.which("jq") is None, reason="the fake gh runs the real jq selector"
 )
 MERGIFY_USER = {"id": 37929162, "type": "Bot"}
 _FAKE_GH_SCRIPT = """\

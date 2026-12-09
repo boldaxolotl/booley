@@ -106,7 +106,7 @@ def _container(image: str, root: Path, mounts: dict[str, Path], script: str):
             "--rm",
             "--pull=never",
             "--network=none",
-            f"--user={os.getuid()}:{os.getgid()}" if os.name != "nt" else "--user=0:0",
+            f"--user={os.getuid()}:{os.getgid()}",
             "--name",
             next_ci_container_name() or f"booley-worktree-test-{uuid4().hex}",
             "--entrypoint=python3",

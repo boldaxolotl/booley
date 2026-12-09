@@ -209,6 +209,15 @@ def isolated_git_excludes(
     return empty
 
 
+def running_as_root() -> bool:
+    """Whether the test process is POSIX root, which ignores permission bits.
+
+    Hosts without ``os.geteuid`` have no root user in that sense.
+    """
+    geteuid = getattr(os, "geteuid", None)
+    return geteuid is not None and geteuid() == 0
+
+
 def symlink_or_skip(link: Path, target: Path | str, **kwargs: object) -> None:
     """``link.symlink_to(target)``, skipping the test if the OS forbids it.
 
