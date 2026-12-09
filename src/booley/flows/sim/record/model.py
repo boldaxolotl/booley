@@ -126,11 +126,6 @@ class SimulationRecordDocument:
             raise TypeError("record document must be an object")
         object.__setattr__(self, "document", frozen)
 
-    def canonical_bytes(self) -> bytes:
-        from .codec import encode_simulation_record_document
-
-        return encode_simulation_record_document(self)
-
 
 @dataclass(frozen=True)
 class SimulationRecordManifest(SimulationRecordDocument):

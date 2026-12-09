@@ -615,3 +615,61 @@ def test_consumers_probe_contract_tag_before_main(
     assert refs[0] == c_ref and (m_ref in refs) is fb
     fail = rc != 0 and not any(x.startswith("image=") for x in lines)
     assert fail if bad else (rc == 0 and f"image={repo}@{want}" in lines)
+
+
+def _kv_lines(value: object) -> dict[str, str]:
+    pairs: dict[str, str] = {}
+    for line in _lines(value):
+        if "=" in line:
+            k, v = line.split("=", 1)
+            pairs[k] = v
+    return pairs
+
+
+def _assert_schema_v1_with(
+    step_with: dict[str, Any], *, has_parent: bool, is_wheel: bool = False
+) -> None:
+    args = _kv_lines(step_with.get("build-args"))
+    labels = _kv_lines(step_with.get("labels"))
+    assert args.get("BOOLEY_IMAGE_SCHEMA") == "1" and args.get("BOOLEY_IMAGE_INPUT_HASH")
+    assert ("BOOLEY_IMAGE_PARENT_ID" in args) is has_parent
+    assert labels.get("io.booley.provenance.schema") == "3"
+    assert labels.get("io.booley.image.schema") == "1"
+    assert labels.get("io.booley.image.input-hash") == args["BOOLEY_IMAGE_INPUT_HASH"]
+    assert ("io.booley.image.parent-id" in labels) is has_parent
+    if has_parent:
+        assert labels["io.booley.image.parent-id"] == args["BOOLEY_IMAGE_PARENT_ID"]
+    if is_wheel:
+        assert args.get("BOOLEY_WHEEL_SOURCE_FINGERPRINT")
+
+
+def test_publish_and_candidate_builds_emit_schema_v1_contract() -> None:
+    """Every shipped pushing build emits schema-1 build args/labels and publish verifiers check them."""
+    checked_builds = 0
+    for _name, _, _job, step in _pushing_builds():
+        inputs = step.get("with") or {}
+        if inputs.get("target") == "riscv-tooling":
+            continue
+        recipe = str(inputs.get("file", ""))
+        _assert_schema_v1_with(
+            inputs,
+            has_parent=not recipe.endswith("Dockerfile.base"),
+            is_wheel=recipe.endswith("Dockerfile.wheel"),
+        )
+        checked_builds += 1
+    assert checked_builds >= 6, "expected runtime-base, substrates, and wheel overlays"
+
+    base_runs = "\n".join(
+        str(step.get("run", "")) for _, step in _steps(_workflow("docker-base-publish.yml"))
+    )
+    assert "decode_docker_image_contract" in base_runs
+
+    pub_provenance_runs = [
+        str(step.get("run", ""))
+        for _, step in _steps(_workflow("docker-publish.yml"))
+        if "image_provenance.py" in str(step.get("run", ""))
+    ]
+    assert len(pub_provenance_runs) == 2
+    for run_text in pub_provenance_runs:
+        for flag in ("--expected-input-hash", "--expected-flavor", "--expected-version"):
+            assert flag in run_text, flag

@@ -21,7 +21,7 @@ import pytest
 from booley.flows.sim.coverage_analysis_input import read_coverage_record
 from booley.flows.sim.coverage_reference import CoverageRecordReferenceError
 from booley.flows.sim.flow import SimulateFlow
-from booley.flows.sim.record import authenticate_work_item, collect_pre_sim_firings
+from booley.flows.sim.record import collect_pre_sim_firings
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.resume import validate_resume_manifest
 from booley.flows.sim.request import SimRequest
@@ -195,7 +195,7 @@ def test_the_old_directory_names_are_not_aliases(reports: Path) -> None:
 
     # Readers of a manifest path or a Target's report refuse the old name as an older Booley's.
     for read in (
-        lambda: authenticate_work_item(older_manifest, "item:0:0"),
+        lambda: validate_resume_manifest(older_manifest, project_root=reports),
         lambda: collect_pre_sim_firings(older_manifest),
         lambda: collect_pre_sim_firings(older_manifest.parents[1] / "simulation.json"),
     ):

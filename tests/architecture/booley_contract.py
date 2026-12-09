@@ -40,11 +40,10 @@ a rule blocks an import, put the shared piece in the owner named here, not behin
   and its half of FIFO streaming. The Simulation Flow owns attempt freshness, stall policy,
   manifests, publication, and the decision that a store is a Trace Artifact.
 - Simulation Record storage (D31): callers use the public `booley.flows.sim.record` package
-  (`authenticate_work_item()`, `collect_pre_sim_firings()`), which
-  return immutable results and hide store layout and recovery. Only the coordinator, the
-  inspection module, and the dedicated `bundle_store` touch the store; an AST check keeps
-  `SimulationRecordStore`, `SimulatorBundleStore`, `SimulationRecordRecovery`,
-  `WorkItemRecovery`, and `SharedBuildRecovery` inside them.
+  (`collect_pre_sim_firings()`, `recover_simulation_checkpoint()`), which
+  return immutable results and hide store layout and recovery. Only the coordinator and the
+  dedicated `bundle_store` touch storage; an AST check keeps `SimulatorBundleStore` and
+  `SharedBuildRecovery` inside them.
 - Presentation (D40): terminal colors, tables, and the heartbeat sit below every owner.
 
 Interface widths. A unit is a top-level package of `src/booley`, or a package directly beneath one;
@@ -200,11 +199,7 @@ DIRECTION_RULES = (
     DirectionRule(
         "D31",
         (prefix("booley"),),
-        (
-            exact("booley.flows.sim.record.store"),
-            exact("booley.flows.sim.record.bundle_store"),
-            exact("booley.flows.sim.record.inspection"),
-        ),
+        (exact("booley.flows.sim.record.bundle_store"),),
         "Simulation Record durable storage is private implementation behind the "
         "public Simulation Record interface",
     ),
@@ -454,32 +449,11 @@ DIRECTION_RULES = (
 
 COMPOSITION_PERMISSIONS = (
     CompositionPermission(
-        "C15",
-        "D31",
-        "booley.flows.sim.record.store",
-        "booley.flows.sim.record.bundle_store",
-        "Legacy Simulation Record store delegates bundle and attempt storage to the dedicated bundle store.",
-    ),
-    CompositionPermission(
         "C10",
         "D31",
         "booley.flows.sim.record.coordinator",
-        "booley.flows.sim.record.store",
-        "Simulation Record execution composes durable transaction, recovery, and publication.",
-    ),
-    CompositionPermission(
-        "C12",
-        "D31",
-        "booley.flows.sim.record.inspection",
-        "booley.flows.sim.record.store",
-        "Public read capabilities inspect storage through the private Simulation Record store.",
-    ),
-    CompositionPermission(
-        "C13",
-        "D31",
-        "booley.flows.sim.record",
-        "booley.flows.sim.record.inspection",
-        "The Simulation Record package facade publishes the storage-backed read capabilities.",
+        "booley.flows.sim.record.bundle_store",
+        "Simulation Record execution composes bundle and attempt storage, recovery, and publication.",
     ),
     CompositionPermission(
         "C2",

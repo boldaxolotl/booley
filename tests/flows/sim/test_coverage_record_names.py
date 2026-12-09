@@ -29,12 +29,17 @@ from booley.flows.sim.coverage_reference import (
     resolve_coverage_record_reference,
 )
 from booley.flows.sim.coverage_reference_owner import authenticate_coverage_record_owner
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import canonical_json_bytes
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.specialists.coverage_analysis import CoverageAnalysisError as AnalystError
 from booley.specialists.coverage_analysis import CoverageAnalyzer
 from tests.flows.sim.coverage_record_test_support import decode_document
-from tests.flows.sim.simulation_record_test_support import CoverageInvocation, coverage_invocation
+from tests.flows.sim.simulation_record_test_support import (
+    CoverageInvocation,
+    committed_results,
+    coverage_invocation,
+)
 from tests.flows.sim.test_coverage_record import _valid_document
 from tests.flows.sim.test_coverage_record_store import TARGET, _evaluated_coverage_record
 from tests.flows.sim.test_simulation_record_unsupported_formats import (
@@ -136,7 +141,7 @@ def test_a_coverage_run_writes_coverage_record_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run = coverage_invocation(tmp_path, monkeypatch)
-    simulation_record_id = _json(run.target / "record" / "manifest.json")["simulation_record_id"]
+    simulation_record_id = _json(run.target / "simulation.json")["simulation_record_id"]
 
     reference = _current_reference(run)
     assert reference["simulation_record_id"] == simulation_record_id
@@ -160,8 +165,8 @@ def test_a_coverage_run_writes_coverage_record_names(
     assert record["point_store"]["sha256"] == content_digest(sqlite_path.read_bytes())
 
     # The Simulation result names the nested record under the Coverage Record evidence kind.
-    (result,) = run.target.glob("record/work-items/*/result.json")
-    evidence = _json(result)["evidence"]
+    (result,) = committed_results(SimulatorBundleStore(run.target / "record")).values()
+    evidence = result["evidence"]
     kinds = {item["kind"] for item in evidence}
     assert "coverage_record_manifest" in kinds
     assert "coverage_campaign_manifest" not in kinds

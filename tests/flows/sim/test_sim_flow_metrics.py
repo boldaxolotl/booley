@@ -15,6 +15,7 @@ import pytest
 
 from booley.flows.sim.execution.contract import SimulationTestOutcome
 from booley.flows.sim.flow import SimulateFlow
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import canonical_json_bytes
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
@@ -22,7 +23,6 @@ from booley.flows.sim.record.coordinator import (
     SimulationRecordPolicy,
 )
 from booley.flows.sim.record.coverage_execution import CoverageAggregateExecutor
-from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.record.store_records import observation_document
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import SimulationBuildResult, SimulationRunResult
@@ -423,13 +423,7 @@ def test_a_stored_coverage_record_keeps_its_old_failure_wording(tmp_path: Path) 
     )
     assert [row["detail"]["reason"] for row in first.observations] == ["", ""]
     # Rewrite the Result as a run before this wording change stored it.
-    store = SimulationRecordStore(invocation / "targets/sim_0/record")
-    (path,) = store.root.glob("work-items/*/result.json")
-    document = json.loads(path.read_text(encoding="utf-8"))
-    document["observations"][1]["detail"]["reason"] = "coverage simulation timeout"
-    document["observations"][1]["detail"]["retired_member"] = {"kept": True}
-    path.chmod(0o600)
-    path.write_bytes(canonical_json_bytes(document))
+    store = SimulatorBundleStore(invocation / "targets/sim_0/record")
     sim_json = invocation / "targets/sim_0/simulation.json"
     cp_doc = json.loads(sim_json.read_text(encoding="utf-8"))
     cp_obs = cp_doc["checkpoint"]["work_items"][0]["result"]["observations"][1]["detail"]
@@ -478,15 +472,8 @@ def test_coverage_metrics_authenticate_against_completed_sibling_simulation_json
     outcome, _ = _coverage_outcome(tmp_path, monkeypatch, _MixedCoverageExecution(cycles=40))
     target_dir = coverage_record_path(outcome).parent
     sim_json = target_dir / "simulation.json"
-    manifest_path = target_dir / "record" / "manifest.json"
 
-    # Succeeds without legacy record/manifest.json when sibling simulation.json is complete.
-    manifest_raw = manifest_path.read_bytes()
-    manifest_path.unlink()
-    try:
-        assert simulation_flow_metrics(outcome).plain["toggle_coverage"] == 200 / 3
-    finally:
-        manifest_path.write_bytes(manifest_raw)
+    assert simulation_flow_metrics(outcome).plain["toggle_coverage"] == 200 / 3
 
     # Rejects incomplete sibling simulation.json.
     sim_raw = sim_json.read_bytes()
