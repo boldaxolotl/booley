@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
+from typing import cast
+
+# Direct script execution must find repository-owned QA helpers without installation.
+sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+from qa.shared.campaign_artifacts import attempt_directory, load_simulation_json, work_items
 
 
 def _load(path: Path) -> dict[str, object]:
@@ -18,29 +24,31 @@ def _need(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
-def validate(
-    manifest_path: Path,
-    interrupted_attempt_path: Path,
-    interrupted_result_path: Path,
-    rejection_path: Path,
-) -> None:
-    """Require refusal of an unfinished coverage aggregate resume without mutation."""
-    manifest = _load(manifest_path)
-    interrupted = _load(interrupted_attempt_path)
-    items = manifest.get("work_items")
-    _need(isinstance(items, list) and len(items) == 1, "expected one coverage work item")
+def _validate_interrupted(simulation_path: Path) -> None:
+    _projection, checkpoint, _raw = load_simulation_json(simulation_path)
+    items = work_items(checkpoint)
+    _need(len(items) == 1, "expected one coverage work item")
     work_item = items[0]
-    _need(isinstance(work_item, dict), "coverage work item is invalid")
     _need(work_item.get("kind") == "coverage_aggregate", "work item is not coverage aggregate")
+    _need(work_item.get("result") is None, "interrupted aggregate has a terminal result")
+    attempt = work_item.get("active_attempt")
+    count = work_item.get("attempt_count")
+    if not (
+        work_item.get("state") == "running"
+        and type(count) is int
+        and count >= 1
+        and isinstance(attempt, dict)
+    ):
+        raise ValueError("interrupted attempt does not bind the aggregate work item")
     _need(
-        interrupted.get("$schema") == "booley.simulation-attempt/v2",
-        "interrupted attempt schema differs",
+        attempt_directory(simulation_path, work_item, cast("dict[str, object]", attempt)).is_dir(),
+        "interrupted attempt directory is missing",
     )
-    _need(
-        interrupted.get("work_item_id") == work_item.get("work_item_id"),
-        "interrupted attempt does not bind the aggregate work item",
-    )
-    _need(not interrupted_result_path.exists(), "interrupted aggregate has a terminal result")
+
+
+def validate(simulation_path: Path, rejection_path: Path) -> None:
+    """Require refusal of an unfinished coverage aggregate resume without mutation."""
+    _validate_interrupted(simulation_path)
     rejection = _load(rejection_path)
     _need(rejection.get("exit_code") == 2, "unfinished coverage resume did not exit 2")
     _need(rejection.get("dry_run_exit_code") == 2, "unfinished coverage dry-run did not exit 2")

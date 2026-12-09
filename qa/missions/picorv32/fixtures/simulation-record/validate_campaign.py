@@ -1,27 +1,22 @@
-"""Read-only structural validator for retained Simulation Campaign QA evidence."""
+"""Read-only structural validator for retained PicoRV32 Simulation Record QA evidence."""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
 from pathlib import Path
+from typing import cast
 
 # Direct script execution must find repository-owned QA helpers without installation.
 sys.path.insert(0, str(Path(__file__).resolve().parents[5]))
-from qa.shared.campaign_artifacts import validate_manifest_reference
-
-#: The only manifest schema Booley writes and reads (codec.MANIFEST_SCHEMA).
-MANIFEST_SCHEMA = "booley.simulation-record-manifest/v1"
-
-
-def _load(path: Path) -> tuple[dict[str, object], bytes]:
-    raw = path.read_bytes()
-    value = json.loads(raw)
-    if not isinstance(value, dict):
-        raise ValueError(f"{path}: expected a JSON object")
-    return value, raw
+from qa.shared.campaign_artifacts import (
+    canonical,
+    canonical_sha256,
+    frozen_manifest,
+    load_simulation_json,
+    work_items,
+)
 
 
 def _need(condition: bool, message: str) -> None:
@@ -29,70 +24,70 @@ def _need(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
-def _work_item_names(manifest: dict[str, object]) -> list[str]:
-    items = manifest.get("work_items")
-    _need(isinstance(items, list), "manifest work_items are missing")
-    names: list[str] = []
-    for item in items:
-        _need(isinstance(item, dict), "manifest work item is invalid")
-        selection = item.get("selection")
-        _need(isinstance(selection, dict), "work-item selection is missing")
-        selected = selection.get("names")
+def _selected_test(item: dict[str, object]) -> str:
+    selection = item.get("selection")
+    _need(isinstance(selection, dict), "work-item selection is missing")
+    selected = cast("dict[str, object]", selection).get("names")
+    _need(
+        isinstance(selected, list) and len(cast("list[object]", selected)) == 1,
+        "ordinary work item must select one test",
+    )
+    name = cast("list[object]", selected)[0]
+    _need(isinstance(name, str), "work-item test name is invalid")
+    return cast(str, name)
+
+
+def validate_record(simulation_path: Path) -> dict[str, object]:
+    """Require a consistent checkpoint whose complete record has every result."""
+    projection, checkpoint, _raw = load_simulation_json(simulation_path)
+    if projection.get("complete") is True:
         _need(
-            isinstance(selected, list) and len(selected) == 1,
-            "ordinary work item must select one test",
+            all(
+                item.get("state") == "complete" and isinstance(item.get("result"), dict)
+                for item in work_items(checkpoint)
+            ),
+            "complete Simulation Record has an unfinished work item",
         )
-        name = selected[0]
-        _need(isinstance(name, str), "work-item test name is invalid")
-        names.append(name)
-    return names
+    return {
+        "simulation_record_id": projection.get("simulation_record_id"),
+        "manifest_sha256": checkpoint.get("manifest_sha256"),
+    }
 
 
-def _manifest_digest(raw: bytes) -> str:
-    """Return the canonical digest durable records use (trailing newline excluded)."""
-    return "sha256:" + hashlib.sha256(raw.rstrip(b"\n")).hexdigest()
-
-
-def validate_backlinks(
-    manifest_path: Path, summary_path: Path, projection_path: Path
-) -> dict[str, object]:
-    """Authenticate summary and compatibility backlinks to one manifest."""
-    manifest, manifest_raw = _load(manifest_path)
-    summary, _summary_raw = _load(summary_path)
-    projection, _projection_raw = _load(projection_path)
-    simulation_record_id = manifest.get("simulation_record_id")
-    digest = _manifest_digest(manifest_raw)
-    _need(
-        summary.get("simulation_record_id") == simulation_record_id,
-        "summary identifies a different Simulation Campaign",
-    )
-    _need(summary.get("manifest_sha256") == digest, "summary manifest digest differs")
-    _need(
-        projection.get("simulation_record_id") == simulation_record_id,
-        "projection identifies a different Simulation Campaign",
-    )
-    validate_manifest_reference(
-        projection.get("simulation_record_manifest"),
-        projection_path=projection_path,
-        manifest_path=manifest_path,
-        manifest_raw=manifest_raw,
-        simulation_record_id=simulation_record_id,
-    )
-    return {"campaign_id": simulation_record_id, "manifest_sha256": digest}
+def _item_for(checkpoint: dict[str, object], test: str) -> dict[str, object]:
+    for item in work_items(checkpoint):
+        if _selected_test(item) == test:
+            return item
+    raise ValueError(f"no work item selects {test!r}")
 
 
 def validate_interrupted_resume(
-    completed_result_before: Path,
-    completed_result_after: Path,
+    simulation_before: Path,
+    simulation_after: Path,
     *,
+    completed_test: str,
     completed_attempts_before: int,
     completed_attempts_after: int,
     interrupted_attempts_before: int,
     interrupted_attempts_after: int,
 ) -> None:
     """Prove completed work stayed immutable while interrupted work retried."""
+    _before, checkpoint_before, _raw = load_simulation_json(simulation_before)
+    _after, checkpoint_after, _raw = load_simulation_json(simulation_after)
     _need(
-        completed_result_before.read_bytes() == completed_result_after.read_bytes(),
+        checkpoint_before.get("manifest_sha256") == checkpoint_after.get("manifest_sha256")
+        and canonical(frozen_manifest(checkpoint_before))
+        == canonical(frozen_manifest(checkpoint_after)),
+        "resume changed the frozen manifest",
+    )
+    completed = _item_for(checkpoint_before, completed_test)
+    _need(
+        completed.get("state") == "complete" and isinstance(completed.get("result"), dict),
+        "completed work item had no result before resume",
+    )
+    _need(
+        canonical(completed.get("result"))
+        == canonical(_item_for(checkpoint_after, completed_test).get("result")),
         "completed result changed during resume",
     )
     _need(
@@ -120,22 +115,28 @@ def validate_rejection(
     _need(bool(diagnostic.strip()), "rejection diagnostic is missing")
 
 
-def validate(manifest_path: Path, expected: list[str]) -> dict[str, object]:
+def validate(simulation_path: Path, expected: list[str]) -> dict[str, object]:
     _need(len(expected) == len(set(expected)), "duplicate expected test name")
-    manifest, raw = _load(manifest_path)
-    _need(raw.endswith(b"\n"), "manifest is not newline-terminated")
-    _need(manifest.get("$schema") == MANIFEST_SCHEMA, "unexpected manifest schema")
-    _need(_work_item_names(manifest) == expected, "work-item order differs")
-    required = manifest.get("required_suite")
+    _projection, checkpoint, raw = load_simulation_json(simulation_path)
+    _need(raw.endswith(b"\n"), "simulation.json is not newline-terminated")
+    _need(
+        [_selected_test(item) for item in work_items(checkpoint)] == expected,
+        "work-item order differs",
+    )
+    required = checkpoint.get("required_suite")
     _need(isinstance(required, dict), "Required Simulation Suite is missing")
-    fingerprints = manifest.get("fingerprints")
-    _need(isinstance(fingerprints, dict), "manifest fingerprints are missing")
-    _need(isinstance(fingerprints.get("workload_sha256"), str), "workload fingerprint is missing")
+    fingerprints = checkpoint.get("fingerprints")
+    _need(isinstance(fingerprints, dict), "checkpoint fingerprints are missing")
+    _need(
+        isinstance(cast("dict[str, object]", fingerprints).get("workload_sha256"), str),
+        "workload fingerprint is missing",
+    )
     return {
-        "manifest": str(manifest_path.resolve()),
-        "manifest_sha256": _manifest_digest(raw),
+        "simulation": str(simulation_path.resolve()),
+        "manifest_sha256": checkpoint.get("manifest_sha256"),
+        "frozen_sha256": canonical_sha256(frozen_manifest(checkpoint)),
         "selection": expected,
-        "required_suite": required.get("names"),
+        "required_suite": cast("dict[str, object]", required).get("names"),
         "work_items": len(expected),
     }
 
@@ -148,16 +149,15 @@ def _lines(path: Path) -> list[str]:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    selection = commands.add_parser("selection", help="exact ordered selection and manifest")
-    selection.add_argument("manifest", type=Path)
+    selection = commands.add_parser("selection", help="exact ordered selection and checkpoint")
+    selection.add_argument("simulation", type=Path)
     selection.add_argument("--expected-test", action="append", required=True)
-    backlinks = commands.add_parser("backlinks", help="summary and projection backlinks")
-    backlinks.add_argument("manifest", type=Path)
-    backlinks.add_argument("--summary", type=Path, required=True)
-    backlinks.add_argument("--projection", type=Path, required=True)
+    record = commands.add_parser("record", help="checkpoint identity and complete results")
+    record.add_argument("simulation", type=Path)
     resume = commands.add_parser("resume", help="completed work immutable across resume")
-    resume.add_argument("--result-before", type=Path, required=True)
-    resume.add_argument("--result-after", type=Path, required=True)
+    resume.add_argument("--before", type=Path, required=True)
+    resume.add_argument("--after", type=Path, required=True)
+    resume.add_argument("--completed-test", required=True)
     for name in ("completed", "interrupted"):
         for when in ("before", "after"):
             resume.add_argument(f"--{name}-attempts-{when}", type=int, required=True)
@@ -172,13 +172,14 @@ def _parser() -> argparse.ArgumentParser:
 
 def _run(args: argparse.Namespace) -> dict[str, object]:
     if args.command == "selection":
-        return validate(args.manifest, args.expected_test)
-    if args.command == "backlinks":
-        return validate_backlinks(args.manifest, args.summary, args.projection)
+        return validate(args.simulation, args.expected_test)
+    if args.command == "record":
+        return validate_record(args.simulation)
     if args.command == "resume":
         validate_interrupted_resume(
-            args.result_before,
-            args.result_after,
+            args.before,
+            args.after,
+            completed_test=args.completed_test,
             completed_attempts_before=args.completed_attempts_before,
             completed_attempts_after=args.completed_attempts_after,
             interrupted_attempts_before=args.interrupted_attempts_before,
@@ -201,7 +202,7 @@ def main() -> None:
     try:
         result = _run(args)
     except (OSError, ValueError, json.JSONDecodeError) as error:
-        parser.exit(2, f"Simulation Campaign evidence invalid: {error}\n")
+        parser.exit(2, f"Simulation Record evidence invalid: {error}\n")
     print(json.dumps(result, sort_keys=True))
 
 

@@ -1,0 +1,115 @@
+"""Build Target ``simulation.json`` v5 fixtures for the standalone QA validators."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from booley.flows.sim.record.projection import (
+    SIMULATION_CHECKPOINT_SCHEMA,
+    SIMULATION_PROJECTION_SCHEMA,
+)
+from booley.flows.sim.record_files import canonical_json
+
+RECORD_ID = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+#: Validators check only the digest's form; Booley's resume checks its value.
+MANIFEST_SHA256 = "sha256:" + "a" * 64
+V4_PROJECTION_SCHEMA = "booley.simulation-projection/v4"
+
+
+def attempt(ordinal: int = 1, attempt_id: str = "first") -> dict[str, object]:
+    """Return a checkpoint ``active_attempt`` document."""
+    return {
+        "attempt_id": attempt_id,
+        "attempt_ordinal": ordinal,
+        "producer_invocation_id": 1,
+        "child_execution_id": "child-1",
+        "run_directory": "runs/1",
+        "started_at": "2026-12-01T00:00:00Z",
+    }
+
+
+def result(ordinal: int = 1, attempt_id: str = "first") -> dict[str, object]:
+    """Return a checkpoint work-item ``result`` document."""
+    return {
+        "grade": "pass",
+        "attempt_id": attempt_id,
+        "attempt_ordinal": ordinal,
+        "observations": [],
+    }
+
+
+def work_item(
+    ordinal: int,
+    test: str,
+    *,
+    kind: str = "simulation",
+    state: str = "complete",
+    attempt_count: int = 1,
+    active_attempt: dict[str, object] | None = None,
+    item_result: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Return one checkpoint work item selecting *test*."""
+    return {
+        "work_item_id": f"item:{ordinal:04d}:{ordinal:016x}",
+        "ordinal": ordinal,
+        "kind": kind,
+        "selection": {"kind": "named", "names": [test]},
+        "state": state,
+        "attempt_count": attempt_count,
+        "active_attempt": active_attempt,
+        "result": item_result,
+    }
+
+
+def write_simulation_json(
+    target_dir: Path,
+    work_items: list[dict[str, object]],
+    *,
+    complete: bool,
+    record_id: str = RECORD_ID,
+) -> Path:
+    """Write a v5 ``simulation.json`` holding *work_items* under *target_dir*."""
+    checkpoint = {
+        "$schema": SIMULATION_CHECKPOINT_SCHEMA,
+        "simulation_record_id": record_id,
+        "manifest_sha256": MANIFEST_SHA256,
+        "checkout_root": str(target_dir),
+        "coverage_reference": None,
+        "required_suite": {"names": [names[0] for names in _names(work_items)]},
+        "fingerprints": {"workload_sha256": "sha256:" + "1" * 64},
+        "work_items": work_items,
+    }
+    projection = {
+        "$schema": SIMULATION_PROJECTION_SCHEMA,
+        "flow": "sim",
+        "mode": "simulate",
+        "simulation_record_id": record_id,
+        "complete": complete,
+        "checkpoint": checkpoint,
+    }
+    path = target_dir / "simulation.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(canonical_json(projection))
+    return path
+
+
+def _names(work_items: list[dict[str, object]]) -> list[list[str]]:
+    return [item["selection"]["names"] for item in work_items]  # type: ignore[index]
+
+
+def rewrite(path: Path, mutate) -> None:
+    """Apply *mutate* to the JSON document at *path* and write it back canonically."""
+    document = json.loads(path.read_bytes())
+    mutate(document)
+    path.write_bytes(canonical_json(document))
+
+
+def as_v4(path: Path) -> None:
+    """Rewrite *path* as a Booley 0.5 v4 projection with its retired backlink."""
+
+    def mutate(document: dict[str, object]) -> None:
+        document["$schema"] = V4_PROJECTION_SCHEMA
+        document["simulation_record_manifest"] = {"path": "record/manifest.json"}
+
+    rewrite(path, mutate)

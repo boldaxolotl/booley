@@ -1,4 +1,10 @@
-"""Authenticate Campaign artifact references for standalone QA validators.
+"""Read a Target's ``simulation.json`` v5 Simulation Record for standalone QA validators.
+
+Booley 0.6 keeps a Simulation Record in one file per Target:
+``targets/<Target>/simulation.json`` (``booley.simulation-projection/v5``), whose
+``checkpoint`` (``booley.simulation-checkpoint/v1``) holds the frozen workload and
+each work item's state, active attempt and result. Attempt directories stay under
+``targets/<Target>/record/work-items/``.
 
 Keep this helper standard-library-only so retained evidence can be checked
 without installing the Booley build under test.
@@ -7,7 +13,30 @@ without installing the Booley build under test.
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 from pathlib import Path
+from typing import cast
+
+PROJECTION_SCHEMA = "booley.simulation-projection/v5"
+CHECKPOINT_SCHEMA = "booley.simulation-checkpoint/v1"
+
+#: Older-Booley refusal table: documents Booley 0.6 no longer writes or reads.
+_OLDER_FORMATS = {
+    "booley.simulation-projection/v4": "a Booley 0.5 simulation.json",
+    "booley.simulation-record-manifest/v1": "a retired record/manifest.json",
+    "booley.simulation-record-summary/v1": "a retired record/summary.json",
+    "booley.simulation-result/v5": "a retired work-item result.json",
+    "booley.simulation-attempt/v2": "a retired attempt.json",
+}
+_OLDER_BACKLINK = "simulation_record_manifest"
+
+#: Checkpoint keys that are not part of the frozen workload.
+_CHECKPOINT_STATE_KEYS = ("checkout_root", "coverage_reference")
+_ITEM_STATE_KEYS = ("state", "attempt_count", "active_attempt", "result")
+
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+_WORK_ITEM_ID = re.compile(r"item:(\d+):([0-9a-f]{16})")
 
 
 def _need(condition: bool, message: str) -> None:
@@ -15,34 +44,95 @@ def _need(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
-def _file_digest(raw: bytes) -> str:
-    return "sha256:" + hashlib.sha256(raw).hexdigest()
+def _object(value: object, message: str) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ValueError(message)
+    return cast("dict[str, object]", value)
 
 
-def validate_manifest_reference(
-    reference: object,
-    *,
-    projection_path: Path,
-    manifest_path: Path,
-    manifest_raw: bytes,
-    simulation_record_id: object,
-) -> None:
-    """Authenticate the projection's typed ``simulation_record_manifest`` artifact reference."""
+def _refuse_older(path: Path, document: dict[str, object]) -> None:
+    schema = document.get("$schema")
+    label = _OLDER_FORMATS.get(schema) if isinstance(schema, str) else None
+    if label is None and _OLDER_BACKLINK in document:
+        label = _OLDER_FORMATS["booley.simulation-projection/v4"]
+    if label is not None:
+        raise ValueError(
+            f"{path}: {label} was written by an older Booley; "
+            "pass a Target's simulation.json from Booley 0.6 or later"
+        )
+
+
+def load_simulation_json(path: Path) -> tuple[dict[str, object], dict[str, object], bytes]:
+    """Return the projection, its checkpoint and the raw bytes of a v5 ``simulation.json``."""
+    raw = path.read_bytes()
+    projection = _object(json.loads(raw), f"{path}: expected a JSON object")
+    _refuse_older(path, projection)
     _need(
-        isinstance(reference, dict), "compatibility manifest backlink is not an artifact reference"
+        projection.get("$schema") == PROJECTION_SCHEMA, f"{path}: not a Booley 0.6 simulation.json"
     )
-    _need(reference.get("path_base") == "origin_target", "manifest backlink base differs")
-    _need(reference.get("kind") == "simulation_record_manifest", "manifest backlink kind differs")
-    _need(reference.get("owner") == simulation_record_id, "manifest backlink owner differs")
-    path = reference.get("path")
-    _need(isinstance(path, str) and bool(path), "manifest backlink path is invalid")
-    # ``origin_target`` is the Target directory that holds simulation.json.
-    target = projection_path.parent / path
-    _need(target.resolve() == manifest_path.resolve(), "compatibility manifest backlink differs")
+    missing = f"{path}: simulation.json has no Simulation Record checkpoint"
+    checkpoint = _object(projection.get("checkpoint"), missing)
+    _need(checkpoint.get("$schema") == CHECKPOINT_SCHEMA, missing)
+    items = checkpoint.get("work_items")
     _need(
-        type(reference.get("bytes")) is int and reference["bytes"] == len(manifest_raw),
-        "manifest backlink size differs",
+        isinstance(items, list) and all(isinstance(item, dict) for item in items),
+        f"{path}: checkpoint work items are invalid",
     )
     _need(
-        reference.get("sha256") == _file_digest(manifest_raw), "manifest backlink digest differs"
+        checkpoint.get("simulation_record_id") == projection.get("simulation_record_id"),
+        "simulation.json names a different Simulation Record than its checkpoint",
+    )
+    digest = checkpoint.get("manifest_sha256")
+    _need(
+        isinstance(digest, str) and _DIGEST.fullmatch(digest) is not None,
+        "checkpoint manifest digest is invalid",
+    )
+    return projection, checkpoint, raw
+
+
+def work_items(checkpoint: dict[str, object]) -> list[dict[str, object]]:
+    """Return the checkpoint's work items, as ``load_simulation_json`` validated them."""
+    return cast("list[dict[str, object]]", checkpoint["work_items"])
+
+
+def frozen_manifest(checkpoint: dict[str, object]) -> dict[str, object]:
+    """Return the checkpoint's frozen workload, without run state."""
+    frozen = {k: v for k, v in checkpoint.items() if k not in _CHECKPOINT_STATE_KEYS}
+    frozen["work_items"] = [
+        {k: v for k, v in item.items() if k not in _ITEM_STATE_KEYS}
+        for item in work_items(checkpoint)
+    ]
+    return frozen
+
+
+def canonical(value: object) -> bytes:
+    """Encode *value* as sorted compact JSON, so ``1`` and ``true`` compare unequal."""
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def canonical_sha256(value: object) -> str:
+    """Return the SHA-256 of ``canonical(value)`` as ``sha256:<hex>``."""
+    return "sha256:" + hashlib.sha256(canonical(value)).hexdigest()
+
+
+def attempt_directory(
+    simulation_path: Path, work_item: dict[str, object], attempt: dict[str, object]
+) -> Path:
+    """Return the attempt directory of *attempt* beside *simulation_path*."""
+    match = _WORK_ITEM_ID.fullmatch(str(work_item.get("work_item_id")))
+    if match is None:
+        raise ValueError("work item identity is invalid")
+    ordinal, attempt_id = attempt.get("attempt_ordinal"), attempt.get("attempt_id")
+    _need(
+        type(ordinal) is int and isinstance(attempt_id, str) and bool(attempt_id),
+        "attempt identity is invalid",
+    )
+    item_directory = f"{int(match.group(1)) + 1:04d}-{match.group(2)}"
+    return (
+        simulation_path.parent
+        / "record"
+        / "work-items"
+        / item_directory
+        / "attempts"
+        / f"{ordinal:04d}-{attempt_id}"
     )

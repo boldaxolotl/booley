@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 import yaml
-
-from booley.flows.sim.record.codec import MANIFEST_SCHEMA
+from tests.qa.simulation_checkpoint_support import (
+    MANIFEST_SHA256,
+    RECORD_ID,
+    as_v4,
+    attempt,
+    result,
+    rewrite,
+    work_item,
+    write_simulation_json,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "qa/missions/picorv32/fixtures/simulation-record"
@@ -28,13 +36,10 @@ def _validator():
     return module
 
 
-def _manifest(names: list[str]) -> dict[str, object]:
-    return {
-        "$schema": MANIFEST_SCHEMA,
-        "required_suite": {"names": ["quick", "slow", "tail"]},
-        "fingerprints": {"workload_sha256": "sha256:" + "1" * 64},
-        "work_items": [{"selection": {"kind": "named", "names": [name]}} for name in names],
-    }
+def _simulation(tmp_path: Path, names: list[str], *, complete: bool = True) -> Path:
+    """Write ``targets/sim_campaign/simulation.json`` with one finished item per test."""
+    items = [work_item(ordinal, name, item_result=result()) for ordinal, name in enumerate(names)]
+    return write_simulation_json(tmp_path / "targets/sim_campaign", items, complete=complete)
 
 
 def test_fixture_declares_owned_three_test_icarus_target() -> None:
@@ -59,108 +64,126 @@ def test_fixture_testbench_runs_under_icarus_with_project_sentinel() -> None:
 
 
 def test_validator_preserves_requested_work_item_order(tmp_path: Path) -> None:
-    manifest = tmp_path / "manifest.json"
-    document = _manifest(["tail", "quick"])
-    manifest.write_text(json.dumps(document, sort_keys=True) + "\n")
-    result = _validator().validate(manifest, ["tail", "quick"])
+    simulation = _simulation(tmp_path, ["tail", "quick"])
+    result = _validator().validate(simulation, ["tail", "quick"])
     assert result["selection"] == ["tail", "quick"]
     assert result["work_items"] == 2
-
-
-@pytest.mark.parametrize("version", [1, 2, 3, 4])
-def test_validator_rejects_retired_manifest_schema(tmp_path: Path, version: int) -> None:
-    manifest = tmp_path / "manifest.json"
-    document = _manifest(["quick"])
-    document["$schema"] = f"booley.simulation-campaign-manifest/v{version}"
-    manifest.write_text(json.dumps(document, sort_keys=True) + "\n")
-    with pytest.raises(ValueError, match="unexpected manifest schema"):
-        _validator().validate(manifest, ["quick"])
+    assert result["manifest_sha256"] == MANIFEST_SHA256
+    # The frozen digest ignores run state, so a copy saved before completion matches.
+    rewrite(
+        simulation, lambda document: document["checkpoint"]["work_items"][0].update(result=None)
+    )
+    assert (
+        _validator().validate(simulation, ["tail", "quick"])["frozen_sha256"]
+        == (result["frozen_sha256"])
+    )
 
 
 def test_validator_rejects_catalog_reordering(tmp_path: Path) -> None:
-    manifest = tmp_path / "manifest.json"
-    manifest.write_text(json.dumps(_manifest(["quick", "tail"]), sort_keys=True) + "\n")
+    simulation = _simulation(tmp_path, ["quick", "tail"])
     with pytest.raises(ValueError, match="work-item order differs"):
-        _validator().validate(manifest, ["tail", "quick"])
+        _validator().validate(simulation, ["tail", "quick"])
 
 
 def test_validator_rejects_duplicate_expected_selection(tmp_path: Path) -> None:
-    manifest = tmp_path / "manifest.json"
-    manifest.write_text(json.dumps(_manifest(["quick"]), sort_keys=True) + "\n")
+    simulation = _simulation(tmp_path, ["quick"])
     with pytest.raises(ValueError, match="duplicate expected"):
-        _validator().validate(manifest, ["quick", "quick"])
+        _validator().validate(simulation, ["quick", "quick"])
 
 
-def _simulation_record_tree(tmp_path: Path) -> tuple[Path, Path, Path]:
-    """Write a manifest, summary and v2 projection in the on-disk Target layout."""
-    target = tmp_path / "targets" / "sim_campaign"
-    manifest = target / "record" / "manifest.json"
-    manifest.parent.mkdir(parents=True)
-    manifest_document = _manifest(["tail", "quick"]) | {"simulation_record_id": "campaign-1"}
-    manifest.write_text(json.dumps(manifest_document, sort_keys=True) + "\n")
-    raw = manifest.read_bytes()
-    summary = manifest.parent / "summary.json"
-    canonical = "sha256:" + hashlib.sha256(raw.rstrip(b"\n")).hexdigest()
-    summary.write_text(
-        json.dumps({"simulation_record_id": "campaign-1", "manifest_sha256": canonical}) + "\n"
+def _resume_pair(tmp_path: Path) -> tuple[Path, Path]:
+    """Save ``simulation.json`` before and after resuming an interrupted ``slow``."""
+    quick = work_item(0, "quick", item_result=result())
+    slow = work_item(1, "slow", state="running", active_attempt=attempt())
+    before = write_simulation_json(tmp_path / "before", [quick, slow], complete=False)
+    retried = work_item(1, "slow", attempt_count=2, item_result=result(2, "retry"))
+    after = write_simulation_json(tmp_path / "after", [quick, retried], complete=True)
+    return before, after
+
+
+def _resume(before: Path, after: Path, **counts: int) -> None:
+    _validator().validate_interrupted_resume(
+        before,
+        after,
+        completed_test="quick",
+        **{
+            "completed_attempts_before": 1,
+            "completed_attempts_after": 1,
+            "interrupted_attempts_before": 1,
+            "interrupted_attempts_after": 2,
+            **counts,
+        },
     )
-    projection = target / "simulation.json"
-    reference = {
-        "path_base": "origin_target",
-        "path": "record/manifest.json",
-        "kind": "simulation_record_manifest",
-        "owner": "campaign-1",
-        "bytes": len(raw),
-        "sha256": "sha256:" + hashlib.sha256(raw).hexdigest(),
+
+
+def _v4_resume_check(tmp_path: Path) -> None:
+    before, after = _resume_pair(tmp_path)
+    as_v4(before)
+    _resume(before, after)
+
+
+def _v4_record_check(tmp_path: Path) -> None:
+    simulation = _simulation(tmp_path, ["quick"])
+    as_v4(simulation)
+    _validator().validate_record(simulation)
+
+
+def _v4_selection_check(tmp_path: Path) -> None:
+    simulation = _simulation(tmp_path, ["quick"])
+    as_v4(simulation)
+    _validator().validate(simulation, ["quick"])
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        pytest.param(_v4_selection_check, id="selection"),
+        pytest.param(_v4_record_check, id="record"),
+        pytest.param(_v4_resume_check, id="resume"),
+    ],
+)
+def test_checks_reject_a_v4_projection(tmp_path: Path, check: Callable[[Path], None]) -> None:
+    with pytest.raises(ValueError, match="written by an older Booley"):
+        check(tmp_path)
+
+
+def test_record_check_accepts_a_complete_record(tmp_path: Path) -> None:
+    assert _validator().validate_record(_simulation(tmp_path, ["tail", "quick"])) == {
+        "simulation_record_id": RECORD_ID,
+        "manifest_sha256": MANIFEST_SHA256,
     }
-    projection.write_text(
-        json.dumps({"simulation_record_id": "campaign-1", "simulation_record_manifest": reference})
-        + "\n"
-    )
-    return manifest, summary, projection
 
 
-def test_validator_authenticates_manifest_backlinks(tmp_path: Path) -> None:
-    manifest, summary, projection = _simulation_record_tree(tmp_path)
-    digest = "sha256:" + hashlib.sha256(manifest.read_bytes().rstrip(b"\n")).hexdigest()
-
-    assert _validator().validate_backlinks(manifest, summary, projection) == {
-        "campaign_id": "campaign-1",
-        "manifest_sha256": digest,
-    }
-    summary.write_text(
-        json.dumps({"simulation_record_id": "campaign-1", "manifest_sha256": "sha256:bad"}) + "\n"
-    )
-    with pytest.raises(ValueError, match="summary manifest digest differs"):
-        _validator().validate_backlinks(manifest, summary, projection)
-
-
-def test_validator_rejects_stale_projection_manifest_reference(tmp_path: Path) -> None:
-    manifest, summary, projection = _simulation_record_tree(tmp_path)
-    document = json.loads(projection.read_text())
-    document["simulation_record_manifest"]["sha256"] = "sha256:" + "0" * 64
-    projection.write_text(json.dumps(document) + "\n")
-    with pytest.raises(ValueError, match="manifest backlink digest differs"):
-        _validator().validate_backlinks(manifest, summary, projection)
-    # The pre-v2 string form is no longer a valid backlink.
-    document["simulation_record_manifest"] = str(manifest)
-    projection.write_text(json.dumps(document) + "\n")
-    with pytest.raises(ValueError, match="not an artifact reference"):
-        _validator().validate_backlinks(manifest, summary, projection)
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        pytest.param(
+            lambda document: document.update(simulation_record_id="other"),
+            "different Simulation Record",
+            id="record-id",
+        ),
+        pytest.param(
+            lambda document: document["checkpoint"]["work_items"][1].update(
+                state="running", result=None
+            ),
+            "complete Simulation Record has an unfinished work item",
+            id="unfinished-item",
+        ),
+    ],
+)
+def test_record_check_rejects_faults(
+    tmp_path: Path, mutate: Callable[[dict[str, object]], object], message: str
+) -> None:
+    simulation = _simulation(tmp_path, ["tail", "quick"])
+    rewrite(simulation, mutate)
+    with pytest.raises(ValueError, match=message):
+        _validator().validate_record(simulation)
 
 
 def _cli_arguments(subcommand: str, tmp_path: Path) -> list[str]:
     """Return the validator CLI argv that exercises ``subcommand`` on fresh evidence."""
-    if subcommand == "backlinks":
-        manifest, summary, projection = _simulation_record_tree(tmp_path)
-        return [
-            "backlinks",
-            str(manifest),
-            "--summary",
-            str(summary),
-            "--projection",
-            str(projection),
-        ]
+    if subcommand == "record":
+        return ["record", str(_simulation(tmp_path, ["quick"]))]
     before = tmp_path / "before.txt"
     after = tmp_path / "after.txt"
     diagnostic = tmp_path / "diagnostic.txt"
@@ -182,7 +205,7 @@ def _cli_arguments(subcommand: str, tmp_path: Path) -> list[str]:
 
 @pytest.mark.parametrize(
     ("subcommand", "expected_exit", "expected_output"),
-    [("backlinks", 0, ""), ("rejection", 2, "rejection created an attempt")],
+    [("record", 0, ""), ("rejection", 2, "rejection created an attempt")],
 )
 def test_validator_cli_exposes_every_check(
     tmp_path: Path, subcommand: str, expected_exit: int, expected_output: str
@@ -199,25 +222,99 @@ def test_validator_cli_exposes_every_check(
     )
     assert result.returncode == expected_exit, result.stderr
     if expected_exit == 0:
-        assert json.loads(result.stdout)["campaign_id"] == "campaign-1"
+        assert json.loads(result.stdout)["simulation_record_id"] == RECORD_ID
     else:
         assert expected_output in result.stderr
 
 
-def test_validator_checks_resume_and_rejection(tmp_path: Path) -> None:
-    before = tmp_path / "before-result.json"
-    after = tmp_path / "after-result.json"
-    before.write_bytes(b'{"grade":"pass"}\n')
-    after.write_bytes(before.read_bytes())
+def test_resume_check_keeps_the_completed_result(tmp_path: Path) -> None:
+    _resume(*_resume_pair(tmp_path))
+
+
+def _after_item(index: int, **fields: object) -> Callable[[Path, Path], None]:
+    def mutate(_before: Path, after: Path) -> None:
+        rewrite(after, lambda document: document["checkpoint"]["work_items"][index].update(fields))
+
+    return mutate
+
+
+def _before_quick(**fields: object) -> Callable[[Path, Path], None]:
+    def mutate(before: Path, _after: Path) -> None:
+        rewrite(before, lambda document: document["checkpoint"]["work_items"][0].update(fields))
+
+    return mutate
+
+
+def _unchanged(_before: Path, _after: Path) -> None:
+    return None
+
+
+@pytest.mark.parametrize(
+    ("mutate", "counts", "message"),
+    [
+        pytest.param(
+            _after_item(0, result=result() | {"grade": "fail"}),
+            {},
+            "completed result changed during resume",
+            id="result-changed",
+        ),
+        pytest.param(
+            _after_item(0, result=result() | {"attempt_ordinal": True}),
+            {},
+            "completed result changed during resume",
+            id="result-type-changed",
+        ),
+        pytest.param(
+            _after_item(1, selection={"kind": "named", "names": ["tail"]}),
+            {},
+            "resume changed the frozen manifest",
+            id="manifest-changed",
+        ),
+        pytest.param(
+            _unchanged,
+            {"completed_attempts_after": 2},
+            "completed work received another attempt",
+            id="completed-retried",
+        ),
+        pytest.param(
+            _unchanged,
+            {"interrupted_attempts_after": 1},
+            "did not receive exactly one retry",
+            id="interrupted-not-retried",
+        ),
+        pytest.param(
+            _before_quick(state="running", result=None),
+            {},
+            "completed work item had no result before resume",
+            id="completed-unfinished",
+        ),
+    ],
+)
+def test_resume_check_rejects_faults(
+    tmp_path: Path, mutate: Callable[[Path, Path], None], counts: dict[str, int], message: str
+) -> None:
+    before, after = _resume_pair(tmp_path)
+    mutate(before, after)
+    with pytest.raises(ValueError, match=message):
+        _resume(before, after, **counts)
+
+
+def test_resume_check_requires_the_completed_test(tmp_path: Path) -> None:
+    before, after = _resume_pair(tmp_path)
+    with pytest.raises(ValueError, match="no work item selects 'tail'"):
+        _validator().validate_interrupted_resume(
+            before,
+            after,
+            completed_test="tail",
+            completed_attempts_before=1,
+            completed_attempts_after=1,
+            interrupted_attempts_before=1,
+            interrupted_attempts_after=2,
+        )
+
+
+def test_validator_checks_rejection() -> None:
     validator = _validator()
-    validator.validate_interrupted_resume(
-        before,
-        after,
-        completed_attempts_before=1,
-        completed_attempts_after=1,
-        interrupted_attempts_before=1,
-        interrupted_attempts_after=2,
-    )
     validator.validate_rejection(
         exit_code=2,
         attempts_before=["0001"],
@@ -233,3 +330,43 @@ def test_validator_checks_resume_and_rejection(tmp_path: Path) -> None:
             simulator_started=False,
             diagnostic="workload mismatch",
         )
+
+
+def test_validator_cli_parses_selection_and_resume(tmp_path: Path) -> None:
+    validator = _validator()
+    simulation = _simulation(tmp_path, ["tail", "quick"])
+    selection = [
+        "selection",
+        str(simulation),
+        "--expected-test",
+        "tail",
+        "--expected-test",
+        "quick",
+    ]
+    assert validator._run(validator._parser().parse_args(selection))["work_items"] == 2
+    before, after = _resume_pair(tmp_path)
+    resume = [
+        "resume",
+        "--before",
+        str(before),
+        "--after",
+        str(after),
+        "--completed-test",
+        "quick",
+    ]
+    counts = ["1", "1", "1", "2"]
+    for name, count in zip(
+        (
+            "completed-attempts-before",
+            "completed-attempts-after",
+            "interrupted-attempts-before",
+            "interrupted-attempts-after",
+        ),
+        counts,
+        strict=True,
+    ):
+        resume += [f"--{name}", count]
+    assert validator._run(validator._parser().parse_args(resume)) == {
+        "check": "resume",
+        "valid": True,
+    }
