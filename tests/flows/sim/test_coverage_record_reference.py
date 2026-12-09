@@ -262,3 +262,18 @@ def test_resolver_reads_the_nested_coverage_record_without_rehashing_it(publishe
         resolved.loaded.coverage_record.coverage_record_id
         == _valid_document()["coverage_record_id"]
     )
+
+
+def test_image_alias_public_references(project_alias):
+    alias, target = project_alias
+    origin = target / "sim/12/targets/sim_counter"
+    nested = _nested_coverage_record(origin)
+    reference = _reference(origin, nested)
+    public = origin / "coverage.json"
+    publish_coverage_record_reference(public, reference)
+    resolved = resolve_coverage_record_reference(alias / public.relative_to(target))
+    assert resolved.reference_path == public
+    assert resolved.coverage_record_path == nested
+    (target / "linked").symlink_to(target, target_is_directory=True)
+    with pytest.raises((ValueError, OSError), match=r"link|regular"):
+        resolve_coverage_record_reference(alias / "linked" / public.relative_to(target))

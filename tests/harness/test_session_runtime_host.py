@@ -16,7 +16,7 @@ import pytest
 
 from booley.runtime import health
 from booley.runtime.images import project_image
-from booley.runtime.session import issuance_invalidation, session_argv
+from booley.runtime.session import issuance_invalidation, session_argv, t3_relay
 from booley.runtime.session import session_runtime as sr
 from booley.runtime.session.session_refresh import RefreshImage
 from tests.fake_docker_executable import FakeDocker
@@ -455,7 +455,7 @@ class TestT3CodeRelay:
         relay_ports: range,  # noqa: F811 -- shared fixture keeps its required name
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        t3_relay = _relay_module(monkeypatch, relay_ports)
+        _relay_module(monkeypatch, relay_ports)
         shadow, marker = tmp_path / "shadow", tmp_path / "ran"
         shadow.mkdir()
         (shadow / "booley.py").write_bytes(f"open({str(marker)!r}, 'w').close()\n".encode())
