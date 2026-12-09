@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.harness import doctor
+from booley.harness import doctor, doctor_shared
 from booley.runtime import worktrees
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
 from tests.harness.doctor_run_support import findings, hide_booley_dir, run_doctor, write_project
@@ -164,7 +164,7 @@ def test_common_state_check_skips_when_the_project_is_the_booley_source(tmp_path
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     # private: a whole run resolves the main Booley Directory unguarded in
     # `_run_project_phase` before this check, so this fault never reaches it there.
-    reporter = doctor._Reporter.create()
+    reporter = doctor_shared.Reporter.create()
 
     doctor._check_common_state_in_worktrees(tmp_path, reporter)
 

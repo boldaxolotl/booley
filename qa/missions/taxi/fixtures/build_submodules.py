@@ -142,7 +142,7 @@ endmodule
     )
     template = Path(__file__).with_name("fixture.core").read_text(encoding="utf-8")
     put(root, "fixture.core", template)
-    put(root, ".gitignore", ".booley/\nbuild/\n")
+    put(root, ".gitignore", "build/\n")
 
 
 def outer_sources(root: Path, sources: Path, histories: dict) -> dict:
@@ -152,19 +152,13 @@ def outer_sources(root: Path, sources: Path, histories: dict) -> dict:
     clone(sources / "leaf", root / "deps/data/nested/leaf", histories["leaf"]["A"])
     clone(sources / "unselected", root / "deps/unselected", histories["unselected"]["A"])
     modules(root, ["deps/data", "deps/unselected"])
-    pair = root / ".booley"
-    init(pair)
-    clone(sources / "control", pair / "deps/control", histories["control"]["A"])
-    modules(pair, ["deps/control"])
-    outer, paired = {}, {}
+    outer = {}
     for label in ["A", "B"]:
         for name in ["data", "unselected"]:
             git(root / "deps" / name, "checkout", "--detach", histories[name][label])
         git(root / "deps/data/nested/leaf", "checkout", "--detach", histories["leaf"][label])
-        git(pair / "deps/control", "checkout", "--detach", histories["control"][label])
-        paired[label] = commit(pair, f"project control {label}")
         outer[label] = commit(root, f"companion {label}")
-    return {"outer": outer, "paired": paired}
+    return {"outer": outer}
 
 
 def populate(root: Path) -> dict:
@@ -172,7 +166,6 @@ def populate(root: Path) -> dict:
     sources = root / "sources"
     histories = {"leaf": leaf_sources(sources / "leaf")}
     histories["data"] = data_sources(sources / "data", sources / "leaf", histories["leaf"])
-    histories["control"] = text_sources(sources / "control", "fixture-control.txt", "control")
     histories["unselected"] = text_sources(sources / "unselected", "harmless.txt", "unselected")
     histories.update(outer_sources(root / "companion", sources, histories))
     hashes = {

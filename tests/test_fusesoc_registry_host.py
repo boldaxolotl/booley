@@ -12,7 +12,6 @@ from booley.core.host_shell import quote_arg
 from booley.flows.synth.recipe import synth_target_tools
 from booley.fusesoc import fusesoc_registry, stealth_cores
 from booley.fusesoc.fusesoc_registry import (
-    DEFAULT_FUSESOC_CMD,
     CoreCollisionError,
     FuseSocError,
     MissingSourceError,
@@ -32,6 +31,7 @@ from booley.fusesoc.fusesoc_registry import (
     target_fileset_names,
     target_parameter_specs,
 )
+from booley.fusesoc.launcher import launcher_command
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetRef
 from booley.targets.target_surface import collect_surface
@@ -611,7 +611,7 @@ class TestResolveTargetHandleMocked:
         assert result.configured_eda_tool == "verilator"
         # CLI shape: cores-root at project, build-root isolated, --setup, target, vlnv.
         cmd = calls[0]["cmd"]
-        assert cmd[: len(DEFAULT_FUSESOC_CMD)] == list(DEFAULT_FUSESOC_CMD)
+        assert cmd[: len(launcher_command())] == launcher_command()
         assert "--cores-root" in cmd and str(project) in cmd
         assert "--build-root" in cmd and str(build_root) in cmd
         assert "--setup" in cmd

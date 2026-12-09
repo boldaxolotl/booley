@@ -2,7 +2,7 @@
 
 The script runs as a Renovate post-upgrade command in a checkout of an update branch:
 it refreshes the agent CLI lockfile after a manifest bump and the CI constraints file
-after a Python manifest bump. Nothing here runs npm or uv: ``subprocess.run`` is
+and packaging-tools lock after a Python manifest bump. Nothing here runs npm or uv: ``subprocess.run`` is
 replaced by a recorder that checks the argument list and the directory it was run in,
 and plays the tool's result.
 """
@@ -29,6 +29,7 @@ sys.path.insert(0, str(_ROOT / ".github/scripts"))
 _MANIFEST = "src/booley/data/docker/agent-clis-package.json"
 _LOCK = "src/booley/data/docker/agent-clis-package-lock.json"
 _CONSTRAINTS = ".github/ci/constraints.txt"
+_BUILD_REQUIREMENTS = ".github/ci/requirements-build.txt"
 _DATA_FILE_ENV = "RENOVATE_POST_UPGRADE_COMMAND_DATA_FILE"
 _OLD_LOCK = (
     '{"lockfileVersion": 3, "old": true, "packages": {"": {}, "node_modules/a": '
@@ -65,12 +66,14 @@ class _Tool:
         effect: Callable[[Path], None] | None = None,
         *,
         returncode: int = 0,
+        returncodes: Sequence[int] = (),
         stderr: str = "",
         raises: BaseException | None = None,
     ) -> None:
         self.calls: list[tuple[list[str], dict[str, Any]]] = []
         self._effect = effect
         self._returncode = returncode
+        self._returncodes = list(returncodes)  # one per call, before ``returncode`` applies
         self.stderr_text = stderr
         self._raises = raises
 
@@ -80,13 +83,14 @@ class _Tool:
             self._effect(Path(kwargs["cwd"]))
         if self._raises is not None:
             raise self._raises
-        return subprocess.CompletedProcess(argv, self._returncode, "", self.stderr_text)
+        returncode = self._returncodes.pop(0) if self._returncodes else self._returncode
+        return subprocess.CompletedProcess(argv, returncode, "", self.stderr_text)
 
 
 def _repo(tmp_path: Path) -> Path:
-    """A checkout holding the real constraints file and project, and a small CLI lock pair."""
+    """A checkout holding the real Python manifests and constraints, and a small CLI lock pair."""
     root = tmp_path / "clone"
-    for relative in ("pyproject.toml", _CONSTRAINTS):
+    for relative in ("pyproject.toml", _CONSTRAINTS, _BUILD_REQUIREMENTS):
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes((_ROOT / relative).read_bytes())
@@ -267,7 +271,7 @@ def test_constraints_regenerate_with_the_checked_command_and_no_builds(
 
     assert _run(root, "constraints", ["pyproject.toml"], tool, monkeypatch) == 0
 
-    [(argv, kwargs)] = tool.calls
+    [(argv, kwargs), (lock_argv, _)] = tool.calls
     # The header uv writes stays the checked command although two flags are added.
     assert argv == [
         *shlex.split(command),
@@ -280,6 +284,26 @@ def test_constraints_regenerate_with_the_checked_command_and_no_builds(
     assert Path(kwargs["cwd"]).resolve() == root.resolve()
     assert kwargs["timeout"] > 0
     assert not kwargs.get("shell")
+    # Then the hashed packaging-tools lock, against the new constraints, with the same flags.
+    assert lock_argv == _lock_argv()
+
+
+def _lock_argv(*requests: str) -> list[str]:
+    """The uv command that compiles the packaging-tools lock, with ``requests``."""
+    import ci_constraints
+
+    command = ci_constraints.BUILD_LOCK_COMMAND
+    assert "--generate-hashes" in command
+    assert f"-c {_CONSTRAINTS}" in command
+    return [
+        *shlex.split(command),
+        "--no-build",
+        "--no-config",
+        "--no-sources",
+        *requests,
+        "--custom-compile-command",
+        command,
+    ]
 
 
 def _constraints_argv(*requests: str) -> list[str]:
@@ -320,13 +344,16 @@ def test_constraints_request_each_proposed_exact_version(
 
     assert _run(root, "constraints", upgrades, tool, monkeypatch) == 0
 
-    [(argv, _)] = tool.calls
-    assert argv == _constraints_argv(
+    requests = (
         "--upgrade-package=hypothesis==6.170.15",
         "--upgrade-package=pytest-asyncio==1.4.1.post1",
         "--upgrade-package=pyyaml==6.0.3",
         "--upgrade-package=twine==7.1.0",
     )
+    assert [argv for argv, _ in tool.calls] == [
+        _constraints_argv(*requests),
+        _lock_argv(*requests),
+    ]
 
 
 def test_constraints_run_for_ci_requirements_only_branches(
@@ -335,12 +362,14 @@ def test_constraints_run_for_ci_requirements_only_branches(
     """A ci-tooling branch touches no pyproject.toml but still regenerates the pins (AC2)."""
     root = _repo(tmp_path)
     tool = _Tool()
-    upgrades = [_upgrade(".github/ci/requirements-build.txt", "build", "==1.6.2")]
+    upgrades = [_upgrade(_BUILD_REQUIREMENTS, "build", "==1.6.2")]
 
     assert _run(root, "constraints", upgrades, tool, monkeypatch) == 0
 
-    [(argv, _)] = tool.calls
-    assert argv == _constraints_argv("--upgrade-package=build==1.6.2")
+    assert [argv for argv, _ in tool.calls] == [
+        _constraints_argv("--upgrade-package=build==1.6.2"),
+        _lock_argv("--upgrade-package=build==1.6.2"),
+    ]
 
 
 def test_constraints_skip_branches_without_a_python_manifest_upgrade(
@@ -389,6 +418,50 @@ def test_constraints_refuse_upgrades_uv_must_not_see(
 
     assert tool.calls == []
     assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "--index-url https://example.test/simple",
+        "-r ../../../etc/requirements.txt",
+        "build @ https://example.test/build-1.6.1-py3-none-any.whl",
+        "build==1.6.1 --hash=sha256:00",
+    ],
+    ids=["index", "include", "url", "option"],
+)
+def test_build_requirements_beyond_exact_pins_never_reach_uv(
+    line: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """uv obeys index, include and URL lines that --no-config and --no-sources do not cover."""
+    root = _repo(tmp_path)
+    text = (root / _BUILD_REQUIREMENTS).read_text(encoding="utf-8")
+    (root / _BUILD_REQUIREMENTS).write_text(f"{text}{line}\n", encoding="utf-8")
+    tool = _Tool()
+
+    assert _run(root, "constraints", ["pyproject.toml"], tool, monkeypatch) == 1
+
+    assert tool.calls == []
+    assert "not an exact pin" in capsys.readouterr().err
+
+
+def test_failed_lock_compile_puts_the_constraints_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A lock that cannot follow the new constraints leaves both files as they were."""
+    root = _repo(tmp_path)
+    before = (root / _CONSTRAINTS).read_bytes()
+
+    def compile_constraints(cwd: Path) -> None:
+        (cwd / _CONSTRAINTS).write_text("rewritten by uv\n", encoding="utf-8")
+
+    tool = _Tool(compile_constraints, returncodes=(0, 1), stderr="no solution")
+
+    assert _run(root, "constraints", ["pyproject.toml"], tool, monkeypatch) == 1
+
+    assert len(tool.calls) == 2
+    assert (root / _CONSTRAINTS).read_bytes() == before
+    assert "no solution" in capsys.readouterr().err
 
 
 _BAD_HEADERS = [

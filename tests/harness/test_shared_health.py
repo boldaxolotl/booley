@@ -13,10 +13,12 @@ from mcp.types import TextContent
 
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
 from booley.core.timefmt import rfc3339_from_datetime
-from booley.harness import auto_doctor, doctor
+from booley.harness import auto_doctor, doctor, doctor_shared
 from booley.harness import booley as cli
 from booley.runtime import health, health_presentation
+from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
+from tests.sandbox_venue_fake import place
 
 NOW = datetime(2026, 10, 12, 12, tzinfo=UTC)
 
@@ -31,8 +33,8 @@ def project(tmp_path, monkeypatch):
 
 
 def _result(severity: Severity) -> doctor.DoctorRunResult:
-    # private: `run_doctor_result` would run every real probe; the reporter renders one result.
-    reporter = doctor._Reporter.create()
+    # `run_doctor_result` would run every real probe; the reporter renders one result.
+    reporter = doctor_shared.Reporter.create()
     observation = DiagnosticFinding(
         severity,
         "probe unavailable" if severity is Severity.FAIL else "observed",
@@ -250,8 +252,8 @@ def test_automatic_crash_becomes_shared_machinery_failure(project, monkeypatch):
 
 def test_interpreted_lint_design_findings_remain_healthy(project):
     root, directory = project
-    # private: `run_doctor_result` would run every real probe.
-    reporter = doctor._Reporter.create()
+    # `run_doctor_result` would run every real probe.
+    reporter = doctor_shared.Reporter.create()
     findings = Findings()
     result = subprocess.CompletedProcess(["lint"], 1, "RESULT: WARN (58 warnings)", "")
     # private: the public flow check runs a Sandbox command; grading its result is all this needs.
@@ -274,6 +276,7 @@ def test_interpreted_lint_design_findings_remain_healthy(project):
 
 
 def test_stale_observation_reaches_doctor_and_mcp(project, monkeypatch, capsys):
+    place(monkeypatch, RuntimeLocation.HOST)
     root, directory = project
     result = _result(Severity.FAIL)
     _write(root, directory, result, age=timedelta(days=2))
@@ -289,7 +292,7 @@ def test_stale_observation_reaches_doctor_and_mcp(project, monkeypatch, capsys):
     assert "1 FAIL" in message
     # Stale findings are never presented as current health.
     assert message.startswith(f"Automatic Doctor result is out of date ({expired}); ")
-    assert "run `booley doctor`" in message
+    assert "booley session enter -- booley doctor" in message
 
     # Doctor's session start schedules a recheck rather than announcing stale findings.
     # private: `booley session up`, the public route, starts a Sandbox.

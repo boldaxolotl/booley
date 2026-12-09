@@ -16,6 +16,7 @@ from pathlib import Path
 
 from booley.core.booley_dir import BooleyPaths
 from booley.core.config_paths import resolve_toml
+from booley.core.sandbox_detection import sandbox_doctor
 
 TABLE_HEADER = re.compile(r"^\s*\[\[?\s*([^\[\]]*?)\s*\]\]?\s*(?:#.*)?$")
 _STRING = re.compile(r"\"(?:\\.|[^\"\\])*\"|'[^']*'")
@@ -71,7 +72,7 @@ def retired_stealth_message(path: Path) -> tuple[str, str] | None:
         return None
     return (
         "booley.toml declares [stealth], but Stealth Mode was removed",
-        "run `booley doctor` to list what Stealth Mode left in this Project; move authored "
+        f"run {sandbox_doctor()} to list what Stealth Mode left in this Project; move authored "
         "cores from .booley/cores to the repository root, copy any custom banned_words "
         "or allowed_authors into your own push-time filter if you still need them, then "
         f"delete the [stealth] table from {path}",

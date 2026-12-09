@@ -155,9 +155,9 @@ def subprocesses_run_the_test_interpreter(
 ) -> None:
     """A launched bare ``python3``, ``python`` or ``fusesoc`` must come from the test interpreter.
 
-    Production launches adapters as ``python3 -m booley...`` and FuseSoC as
-    ``fusesoc``; both resolve from ``PATH``, which on a developer host finds the
-    system interpreter and a user-site FuseSoC. Putting the interpreter shims and
+    Production launches adapters as ``python3 -m booley...``, and tests may run a
+    bare ``fusesoc``; both resolve from ``PATH``, which on a developer host finds
+    the system interpreter and a user-site FuseSoC. Putting the interpreter shims and
     its scripts directory first makes children independent of the host. Tests that
     set their own ``PATH`` keep precedence. Like the ``PYTHONPATH`` fixture, this
     covers test bodies and function-scoped fixtures, not module or session

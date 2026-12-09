@@ -30,7 +30,6 @@ from tests.harness.test_session_runtime import (
     _REAL_DEVCONTAINERS_CONTAINERS,
     _attachments,
     _changes,
-    _dict_to_sandbox_spec,
     _isolate_session_admission,  # noqa: F401  autouse fixture
     _linked_project,
     _linked_sandbox,
@@ -273,10 +272,9 @@ def test_spawn_passes_credential_in_child_env_without_secret_argv(
     fake_docker,  # noqa: F811 -- shared fixture keeps its required name
 ):
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_SECRET")
-    spec = _spec(credentials={"CLAUDE_CODE_OAUTH_TOKEN": "PLAN_VALUE_UNUSED"})
-    fake_docker.images[spec["image"]] = spec["image"]
-    typed = _dict_to_sandbox_spec(spec, workspace)
-    command = session_argv.docker_run_argv_from_spec(typed, "test")
+    spec = _spec(workspace, credentials={"CLAUDE_CODE_OAUTH_TOKEN": "PLAN_VALUE_UNUSED"})
+    fake_docker.images[spec.image] = spec.image
+    command = session_argv.docker_run_argv_from_spec(spec, "test")
     # Only `run_argv` handing `DockerRunArgv.environment` to the child can now carry the secret.
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "changed-after-build")
 
@@ -302,7 +300,7 @@ def test_devcontainers_container_is_never_the_sandbox(
         )
     if action in ("up", "enter"):
         image = project_image.project_image_name(workspace)
-        _write_spec(workspace, _spec(egress="unproxied", image=image))
+        _write_spec(workspace, _spec(workspace, egress="unproxied", image=image))
         attached.docker.networks = {}
     attached.docker.containers["editor"] = _record(
         _sandbox_state(workspace, vscode=True, name="editor", running=True)

@@ -42,11 +42,11 @@ coverage==7.17.5
     # via
     #   booley-rtl (pyproject.toml)
     #   pytest-cov
-cryptography==50.0.2
+cryptography==51.0.1
     # via
     #   booley-rtl (pyproject.toml)
     #   pyjwt
-diff-cover==11.0.1
+diff-cover==12.0.0
     # via booley-rtl (pyproject.toml)
 edalize==0.6.8
     # via

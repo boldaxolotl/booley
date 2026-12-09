@@ -33,11 +33,6 @@ def is_git_worktree_root(path: Path) -> bool:
         return False
 
 
-def is_standalone_git_repository(path: Path) -> bool:
-    """Return whether ``path`` owns its healthy Git metadata directory."""
-    return (path / ".git").is_dir() and is_git_worktree_root(path)
-
-
 class GitDirectoryInspectionError(RuntimeError):
     """Git could not name the metadata directories of a path."""
 

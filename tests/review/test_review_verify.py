@@ -68,6 +68,14 @@ def discovered(
     return root, first, runs[0] if runs else {}
 
 
+def with_older_field(root: Path, commit: str, run: dict[str, Any]) -> dict[str, Any]:
+    """Rewrite the stored *run* with the separate Booley Directory commit it once recorded."""
+    older = {**run, "booley_commit": "c" * 40}
+    path = root / ".booley" / "reviews" / commit / f"{run['run_id']}.json"
+    path.write_bytes(json.dumps(older).encode())
+    return older
+
+
 def ids_of(run: dict[str, Any]) -> dict[str, str]:
     """Each introduced finding's ID, by summary."""
     (rtl,) = run["reviews"]
@@ -158,7 +166,7 @@ def test_verify_rechecks_open_findings_and_links_its_discovery_run(
     root, first, run = discovered(
         tmp_path, monkeypatch, feature_flags, agent, {"issues": DISCOVERED}
     )
-    ids = ids_of(run)
+    ids = ids_of(with_older_field(root, first, run))
     write(root / "rtl" / "a.sv", FIX_1)
     first_fix = commit_all(root, "Fix 1")
     write(root / "rtl" / "a.sv", FIX_2)
@@ -191,7 +199,7 @@ def test_verify_rechecks_open_findings_and_links_its_discovery_run(
     assert PRE not in prompt
     assert seen[-1] == FIX_2
     (verify,) = stored_runs(root, second_fix)
-    assert verify["kind"] == "verify"
+    assert (verify["kind"], "booley_commit" in verify) == ("verify", False)
     assert verify["discovery"] == {"commit": first, "run_id": run["run_id"]}
     assert verify["commits"] == [first_fix, second_fix]
     assert verify["outcome"] == {0: "pass", 1: "open", 2: "error"}[exit_code]

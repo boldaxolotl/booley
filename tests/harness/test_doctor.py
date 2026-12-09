@@ -27,6 +27,7 @@ from booley.core import doctor_selftest, sandbox_layout
 from booley.core.booley_dir import BooleyPaths
 from booley.core.host_shell import quote_arg
 from booley.core.models import AgentCallParams, AgentResult
+from booley.core.sandbox_layout import devcontainer_path
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc import target_inspection
@@ -34,12 +35,14 @@ from booley.harness import (
     developer_probe,
     doctor,
     doctor_deep,
+    doctor_shared,
     host_diagnostics,
     host_doctor,
     web_isolation,
     worktree_cmd,
 )
 from booley.harness.setup import readiness
+from booley.harness.setup.docker_image import DOCKER_IMAGE
 from booley.harness.setup.guidance_links import ensure_guidance_links
 from booley.presentation import colors
 from booley.runtime import agents as runtime_agents
@@ -49,7 +52,6 @@ from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.runtime.sandbox_spec import SandboxSpec
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import (
     incontainer_setup,
     issuance_invalidation,
@@ -495,7 +497,7 @@ def test_doctor_checks_the_main_checkouts_sandbox_spec_from_a_linked_worktree(
             f for f in result.findings if "Sandbox checks skipped - the main" in f.message
         ]
         assert skipped.severity is Severity.FAIL
-        assert "run `booley doctor` in" in skipped.fix
+        assert "run `booley host doctor` in" in skipped.fix
         # No Sandbox check falls back to the worktree's own configuration.
         messages = finding_messages(result)
         assert "T3 Code checks skipped - project config invalid" in messages
@@ -504,7 +506,7 @@ def test_doctor_checks_the_main_checkouts_sandbox_spec_from_a_linked_worktree(
     # Interactive Git reads the checkout's own Booley Directory, not the main checkout's.
     assert [o["cwd"] for _, o in git.calls("job_logs")] == [root / ".booley"]
     drift = findings(result, "interactive.devcontainer-drift")
-    assert [Path(f.subject) for f in drift] == [dc.devcontainer_path(main)]
+    assert [Path(f.subject) for f in drift] == [devcontainer_path(main)]
     assert findings(result, "guidance.links-unhealthy") == []
     assert not any("no issued Sandbox spec" in f.message for f in result.findings)
     notes = [f for f in result.findings if "this is a linked worktree of" in f.message]
@@ -2059,7 +2061,7 @@ def _staleness_run(
     """
     booley_dir = write_project(tmp_path, sandbox_image=image)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    names = {"base": doctor.DOCKER_IMAGE, "derived": project_image_name(tmp_path)}
+    names = {"base": DOCKER_IMAGE, "derived": project_image_name(tmp_path)}
     for role, stamp in created.items():
         name = names.get(role, role)
         _answer_command(
@@ -3158,7 +3160,7 @@ def test_doctor_reports_no_target_style_advisories(tmp_path, monkeypatch):
 class TestReporterAcceptsFixHints:
     def test_plain_warning_without_stable_id_is_rejected(self):
         # Private seam: no check passes a plain string, so no whole run reaches this guard.
-        reporter = doctor._Reporter.create()
+        reporter = doctor_shared.Reporter.create()
         with pytest.raises(TypeError, match="stable check ID"):
             reporter.warn_("just a warning")
 
@@ -3816,7 +3818,7 @@ def test_project_checks_run_custom_endpoint_checks_and_no_criteria_check(tmp_pat
         "_check_agent_backend_health",
     ):
         monkeypatch.setattr(doctor, name, lambda *args, **kwargs: None)
-    reporter = doctor._Reporter.create()
+    reporter = doctor_shared.Reporter.create()
     doctor._run_project_checks(doctor.ProjectAudit(tmp_path, project, {}, None), reporter)
     findings = reporter.findings or []
     assert [f for f in findings if f.severity == "fail"] == []
@@ -3844,7 +3846,7 @@ def test_missing_pinned_credential_fails_even_without_cli(tmp_path, monkeypatch)
         first_target="",
     )
     # Private: a Project with no installed Agent CLI is not reachable through a whole run (see the stub above).
-    reporter = doctor._Reporter.create()
+    reporter = doctor_shared.Reporter.create()
     doctor._run_agent_credential_checks(audit, reporter)
     assert any(
         f.severity.value == "fail" and f.check_id == "agent.credential-missing"
@@ -3945,7 +3947,9 @@ def test_seed_mount_policy_no_app_does_not_inspect_invalid_policy(tmp_path, monk
 def test_seed_mount_policy_state_partitions_belong_to_same_project(tmp_path, monkeypatch, policy):
     from booley.runtime.session import inspection
 
-    own = dc.state_volume_name("claude", dc.canonical_project_id(tmp_path), policy)
+    own = sandbox_spec.state_volume_name(
+        "claude", sandbox_spec.canonical_project_id(tmp_path), policy
+    )
     foreign = "booley-claude-state-foreign-project"
     monkeypatch.setattr(inspection.idk, "state_volumes", lambda: [own, foreign])
     report = inspection.inspect_retained_resources(tmp_path, "docker")
@@ -4208,7 +4212,7 @@ class TestDoctorCommonStateFromWorktree:
             "_check_custom_endpoints",
         ):
             monkeypatch.setattr(doctor, name, lambda *_args, **_kwargs: None)
-        reporter = doctor._Reporter.create()
+        reporter = doctor_shared.Reporter.create()
         reporter.agent_check_enabled = lambda _name: False  # type: ignore[method-assign]
 
         doctor._run_project_checks(project, reporter)
@@ -5214,6 +5218,12 @@ def test_doctor_checks_the_preview_browser_version(
     assert argv == BROWSER_RECORDS if inside else argv[1:3] == ["run", "--rm"]
 
 
+_HOST_RERUN = (
+    "rerun `booley doctor` in a T3 Code thread's terminal "
+    "(from a host shell: `booley session enter -- booley doctor`)"
+)
+
+
 @pytest.mark.parametrize(
     ("inside", "reply", "returncode"),
     [
@@ -5275,7 +5285,7 @@ def test_doctor_checks_the_pinned_t3_code_version(
             "fail",
             f"T3 Code {pin} installed check failed: t3 --version exited 127: t3: not found",
         )
-        assert fix.startswith("rerun `booley doctor`; if it fails again, recreate the Sandbox: ")
+        assert fix.startswith(_HOST_RERUN + "; if it fails again, recreate the Sandbox: ")
         assert result.exit_code == 1
     else:
         assert (severity, message) == (
@@ -5284,14 +5294,18 @@ def test_doctor_checks_the_pinned_t3_code_version(
         )
 
 
-def test_a_missing_t3_binary_fails_the_install_check(tmp_path: Path) -> None:
+def test_a_missing_t3_binary_fails_the_install_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from booley.runtime.session import t3_inspection
+
+    place(monkeypatch, RuntimeLocation.HOST)
 
     command = [str(tmp_path / "t3"), "--version"]
     (finding,) = t3_inspection.inspect_install(command, lambda: "steps").findings
 
     assert "installed check failed: t3 --version could not run: " in finding.message
-    assert finding.fix == "rerun `booley doctor`; if it fails again, recreate the Sandbox: steps"
+    assert finding.fix == f"{_HOST_RERUN}; if it fails again, recreate the Sandbox: steps"
 
 
 @pytest.mark.parametrize(

@@ -28,8 +28,8 @@ from tests.subprocess_budget import run_bounded_child
 
 from booley.config.sandbox import project_image_name
 from booley.core.user_paths import config_dir
+from booley.runtime import sandbox_spec
 from booley.runtime.platform_paths import docker_mount_path
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import session_issuance as runtime_spec
 
 
@@ -121,7 +121,7 @@ def test_issuance_paths_reject_any_missing_generated_bind_source(
     message = str(caught.value)
     assert "generated bind source" in message
     assert docker_mount_path(host_skill) in message
-    assert f"{dc.HOST_SKILLS_SIDECAR}/example-skill" in message
+    assert f"{sandbox_spec.HOST_SKILLS_SIDECAR}/example-skill" in message
     assert "missing" in message
 
 
@@ -142,7 +142,7 @@ def test_external_booley_dir_refused_with_variable_value_and_fix(
         (external / "sub").mkdir()
         cases.extend([str(linked), str(linked / "sub" / "..")])
 
-    ask = runtime_spec.IssuanceRequest(project, None, agent_app=dc.APP_NONE)
+    ask = runtime_spec.IssuanceRequest(project, None, agent_app=sandbox_spec.APP_NONE)
     for value in cases:
         monkeypatch.setenv("BOOLEY_DIR", value)
         docker.forget_calls()
@@ -161,7 +161,7 @@ def test_external_booley_dir_refused_with_variable_value_and_fix(
 
     # A previously-issued licensed external stamp is refused before any Docker call.
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    issue_project(project, agent_app=dc.APP_NONE)
+    issue_project(project, agent_app=sandbox_spec.APP_NONE)
     rewrite_stamp(project, lambda document: document.update(project_data_source=str(external)))
     docker.forget_calls()
     with pytest.raises(runtime_spec.RuntimeSpecError, match="outside Project Root"):
@@ -174,8 +174,10 @@ def test_seal_pins_canonical_directory_mounts(issued) -> None:  # noqa: F811 -- 
     expected_source = str((project / ".booley").resolve())
     assert stamp.project_data_source == expected_source
     expected_mount_source = docker_mount_path(Path(expected_source))
-    assert f"source={expected_mount_source},target=/booley,type=bind" in spec["mounts"]
-    assert spec["mounts"][1] == (f"source={expected_mount_source},target=/work/.booley,type=bind")
+    assert spec.bind_mounts[1:3] == (
+        sandbox_spec.BindMount(expected_mount_source, "/booley"),
+        sandbox_spec.BindMount(expected_mount_source, "/work/.booley"),
+    )
 
 
 def test_real_git_issued_environment_preserves_host_identity(issued) -> None:  # noqa: F811 -- shared fixture keeps its required name
@@ -187,7 +189,7 @@ def test_real_git_issued_environment_preserves_host_identity(issued) -> None:  #
         HOME=str(project.parent),
         GIT_CONFIG_GLOBAL=str(project.parent / "global.gitconfig"),
         GIT_CONFIG_NOSYSTEM="1",
-        PYTHONPATH=str(Path(dc.__file__).resolve().parents[3]),
+        PYTHONPATH=str(Path(sandbox_spec.__file__).resolve().parents[2]),
     )
 
     def git(*args, env=environment):
@@ -202,12 +204,14 @@ def test_real_git_issued_environment_preserves_host_identity(issued) -> None:  #
     git("config", "user.email", "human@example.invalid")
     sandbox = {
         **environment,
-        **spec["containerEnv"],
+        **spec.env,
         "BOOLEY_DIR": stamp.project_data_source,
         "BOOLEY_MCP_DEVELOPER_AGENT": "1",
     }
     applied = run_bounded_child(
-        [sys.executable, *dc.git_identity_command().split()[1:]], cwd=project, env=sandbox
+        [sys.executable, *sandbox_spec.git_identity_command().split()[1:]],
+        cwd=project,
+        env=sandbox,
     )
     assert applied.returncode == 0, applied.stderr
     for env, expected in (
@@ -288,7 +292,7 @@ def test_validate_issued_and_reissue_handle_corrupt_records_symlinks_and_alias_l
     stamp_file.write_bytes(b"{not-json")
     alias_probe("canonical-alias")
     reissued_spec, _reissued_stamp = issue_project(project)
-    assert runtime_spec.validate_issued(project).spec.image == reissued_spec["image"]
+    assert runtime_spec.validate_issued(project).spec.image == reissued_spec.image
 
     # Image losing canonical alias capability refuses validate_issued.
     alias_probe("directory")

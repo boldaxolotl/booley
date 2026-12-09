@@ -109,7 +109,7 @@ booley eda installation register vivado_2025_2 \
 booley eda grant add /canonical/project/root \
   --kind vivado --installation vivado_2025_2
 booley init --seed
-booley doctor
+booley host doctor
 ```
 
 If the administrator has approved a fixed floating-license topology, register
@@ -123,7 +123,7 @@ booley eda license register <name> \
 
 Do not invent those values from Project files. When the approved paid-site
 inputs are unavailable, omit the License Profile and record floating licensing
-as an experimental, unverified limitation. After the authority and host Doctor
+as an experimental, unverified limitation. After the authority and `booley host doctor`
 are clean, create the issued Sandbox and move into it as item 3 of the
 [execution phase](../SKILL.md#execution-phase-after-an-approved-plan) says,
 then continue the rest of this step there; in a one-step run, the skill to
@@ -193,19 +193,16 @@ If files exist, propose minimal diffs instead of wholesale rewrites.
 
 ### 2a. The `.core` (design-description)
 
-Use the ownership decision recorded in plan rows 2 and 16:
+Use the ownership decision recorded in plan row 2:
 
-| Git footprint | Native `.core` present? | Required action |
-| --- | --- | --- |
-| open | yes | Modify/modernize the appropriate native core; never create a parallel adapter core. |
-| open | no | Author a tracked project core at the Project Root or beside the RTL. |
-| hidden | either | Leave every tracked native core unchanged and author a distinct-VLNV adapter under `.booley/cores/`. |
+| Native `.core` present? | Required action |
+| --- | --- |
+| yes | Modify/modernize the appropriate native core; never create a parallel adapter core. |
+| no | Author a tracked project core at the Project Root or beside the RTL. |
 
 In a native core, touch only the Targets the plan selects; unrelated historical
 or board Targets are not setup scope. If more than one native core is a credible
-owner, stop and ask which should carry the new/modernized Target. Core placement
-follows the git-footprint decision, not `[stealth]`, which controls only the
-commit-message scrub.
+owner, stop and ask which should carry the new/modernized Target.
 
 **Template:** `../CORE_TEMPLATE.yaml` (annotated shape; copy it into a real
 `*.core` file — the template ships as `.yaml` only so `.core` discovery does
@@ -375,7 +372,7 @@ Authoring rules:
   adds the `booley_vcd_dump` dump module from its `refs/` when it builds
   the traced Target.
   Do **not** add it to the design's fileset: a tracked `booley_vcd_dump.sv`
-  leaks Booley into the repo's git history (Stealth Mode). **Verilator** sim
+  adds a Booley file to the design's tracked sources. **Verilator** sim
   Targets get no dump module; they trace through their own C++ harness. For a
   Target that owns its C++ `main()` (`cppSource`, `--exe`), find the file its
   tracer opens (`->open("…vcd|fst")`) and set `[flows.sim].trace_files` to that
@@ -385,22 +382,9 @@ Authoring rules:
   `FUSESOC_IGNORE` marker file in their directory — Booley's `.core` scanner
   skips any directory carrying one (mirrors FuseSoC's own scanner).
 
-#### Authored cores in a hidden Booley Directory
+#### Editing a native `.core` in place
 
-When stealth mode keeps Booley state hidden, leave native tracked `.core` files
-byte-for-byte unchanged and place the adapter `.core` under
-`.booley/cores/`. Give it a distinct VLNV so it cannot collide with a
-native core. Author its filesets relative to the **repository root**:
-`rtl/top.sv` names upstream RTL directly, while a user-supplied constraints
-file (plan row 10) lives at a path such as
-`.booley/cores/constraints/core.sdc`. Do not create
-resolution symlinks or use escaping `../../` paths. With explicit
-`[stealth] enabled = true`, Booley uses these cores in place. Check them with
-`booley targets <name>` or `booley flow <flow> --dry-run`, never raw `fusesoc`.
-
-#### Editing a native `.core` in place (open footprint only)
-
-Required instead of authoring a parallel one when an open-footprint repo already
+Required instead of authoring a parallel one when the repo already
 ships the appropriate CAPI2 core. Modernize only selected Targets; leave
 unrelated EDA-tool-API Targets intact. This has its own traps, and most only explode under *real* fusesoc while
 Booley's cheap `.core` reader stays green. Re-validate after **every** `.core`
@@ -899,8 +883,7 @@ Before writing:
   for the reason you recorded.
 - Run `booley doctor` (its "FuseSoC .core checks" phase runs exactly these
   audits). For a changed Target, use the focused `fusesoc run --setup` command
-  above during iteration (for a stealth core, `booley targets <name>` instead);
-  Step 4 owns the final deep gate.
+  above during iteration; Step 4 owns the final deep gate.
 - Where practical, run each Booley Flow in the sandbox against a resolved Target
   (`booley flow <name> --quiet …`) and prove the fail path with a deliberate
   mutation — a passing-only check is not evidence the Flow can detect a

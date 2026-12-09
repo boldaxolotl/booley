@@ -140,7 +140,7 @@ _MOUNTED = {
 
 
 _SKIPPED = {
-    "outside": ("outside the issued Sandbox mounts", "from the Project Root"),
+    "outside": ("outside the issued Sandbox mounts", "on the main checkout"),
     "unprepared": ("has no Booley Directory of its own", "`booley worktree prepare`"),
 }
 
@@ -402,7 +402,9 @@ class TestWorktreePortability:
         (note,) = [i for i in findings if "host Git capability is unknown" in i.message]
         assert note.severity is Severity.NOTE
         assert note.message.endswith("in a Sandbox Booley did not create")
-        assert note.fix == "if a host also opens this checkout, run `booley doctor` there"
+        assert (
+            note.fix == "if a host also opens this checkout, run `booley host doctor` on the host"
+        )
 
     @pytest.mark.parametrize("policy", ["false", None, "invalid"])
     def test_runtime_nontrue_policy_remains_unknown(self, tmp_path, git_versions, policy):
@@ -411,6 +413,7 @@ class TestWorktreePortability:
         git_versions((2, 53, 0))
         findings = self._inspect(self._project(tmp_path), None, True)
         assert any("host Git capability is unknown" in item.message for item in findings)
+        assert any(item.fix == "run `booley host doctor` on the host" for item in findings)
         assert any("container-only" in item.message for item in findings)
         assert not any(item.severity is Severity.NOTE for item in findings)
         if policy is None:

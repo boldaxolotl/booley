@@ -655,7 +655,7 @@ def test_default_scaffold_omits_stealth_and_second_init_is_clean(repo, capsys):
 
 
 def test_scaffold_after_plain_init_opens_hidden_layout(repo, monkeypatch, capsys):
-    from booley.harness import doctor
+    from booley.harness import doctor, doctor_shared
 
     assert _run_full_init(repo) == 0
     add_git_excludes(repo, [".booley"])
@@ -692,7 +692,7 @@ def test_scaffold_after_plain_init_opens_hidden_layout(repo, monkeypatch, capsys
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "scaffold")
     project = doctor.ProjectAudit(repo, repo / ".booley", parsed, "sim")
-    reporter = doctor._Reporter.create()
+    reporter = doctor_shared.Reporter.create()
     # private: the reporter is the audit's collector, and the public `doctor.run_doctor_result`
     # also runs host and Docker probes.
     doctor._run_core_audit(

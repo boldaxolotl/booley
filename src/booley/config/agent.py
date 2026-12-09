@@ -397,7 +397,7 @@ def _retired_auth_error(where: str) -> BackendConfigError:
     """The load error for ``auth = "auto"``; *where* names the string or table entry."""
     return RetiredAuthError(
         f'booley.toml {where} = {RETIRED_AUTH!r} is retired; set "subscription" or '
-        '"api_key" (booley doctor names the one your credentials suggest), or re-run booley init'
+        '"api_key", or re-run booley init'
     )
 
 

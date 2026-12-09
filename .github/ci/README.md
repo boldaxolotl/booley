@@ -514,10 +514,23 @@ Use `crates/bwave/fuzz/Cargo.toml` for the fuzz lockfile.
 `.github/ci/constraints.txt` pins every package the project and its extras can
 install; regenerate it with the command in its header, and see
 `.github/scripts/ci_constraints.py` for what the check catches. These installs
-stay unconstrained on purpose: the setuptools build backend in pip's isolated
-build environment, pip, uv, built-wheel installs (`publish.yml`,
+stay unconstrained on purpose: pip, uv, built-wheel installs (`publish.yml`,
 `docker-publish.yml`, `isolated_host_install_smoke.py`), and image Dockerfile
 installs. They verify what users get.
+
+Builds of Booley's distributions take their tools only from hashes:
+`.github/ci/requirements-build.lock` locks build, twine, and the setuptools
+build backend with every dependency and its hashes, so a wrong cache or index
+entry fails the install. The `packaging-tools` action
+(`.github/actions/packaging-tools`) downloads it into a wheelhouse and installs
+build and twine into their own environment; each `python -m build` and sdist
+`pip wheel` runs with `PIP_NO_INDEX=1` and `PIP_FIND_LINKS` set to that
+wheelhouse, so the isolated build environment installs only verified wheels.
+Edit `requirements-build.txt`, then regenerate the lock with the command in its
+header. A security fix in a dependency only the lock pins gets no Renovate PR:
+add `--upgrade-package <name>` to that command. Editable and checkout installs
+and `build.sh` still build with a setuptools fetched by pip; they produce no
+release artifact.
 
 ## pip cache
 

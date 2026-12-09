@@ -16,6 +16,7 @@ import pytest
 import yaml
 
 from booley.audit import target_matrix
+from booley.config.agent import SANDBOX_IMAGE
 from booley.config.sandbox import project_image_name
 from booley.core import doctor_selftest
 from booley.core.booley_dir import init_booley_dir_scope
@@ -33,7 +34,6 @@ from booley.harness.setup.scaffold import (
     scaffold_files,
     step_scaffold,
 )
-from booley.runtime.session import devcontainer as dc
 from booley.targets.catalog import TargetCatalog
 from booley.targets.target_surface import collect_surface
 from tests.docker_cli_guard import route_docker_helper_through_subprocess_run
@@ -634,7 +634,7 @@ def _issue_sandbox(root: Path, monkeypatch) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(host / "config"))
     with monkeypatch.context() as issuing:
         image = sandbox_image(SANDBOX_IMAGE_ID)
-        images = {dc.SANDBOX_IMAGE: image, project_image_name(root): image}
+        images = {SANDBOX_IMAGE: image, project_image_name(root): image}
         layout = {"--entrypoint=python3": (0, "directory\n")}  # the image's Booley Directory
         docker = install_fake_docker(host / "docker-bin", issuing, layout, images=images)
         path = (str(docker.path.parent), os.environ["PATH"])

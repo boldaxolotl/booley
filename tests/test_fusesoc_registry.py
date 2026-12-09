@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import sys
 import textwrap
 from pathlib import Path
@@ -16,7 +15,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from booley.core import doctor_selftest
 from booley.fusesoc import fusesoc_registry
 from booley.fusesoc.fusesoc_registry import (
-    DEFAULT_FUSESOC_CMD,
     ResolvedTarget,
     TargetResolutionError,
     all_referenced_files,
@@ -33,6 +31,7 @@ from booley.fusesoc.fusesoc_registry import (
     target_source_files_for_ref,
     vendored_files,
 )
+from booley.fusesoc.launcher import launcher_command
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import (
     AmbiguousTargetError,
@@ -80,10 +79,8 @@ def target_eda_tools(project_root: Path | str) -> dict[str, str | None]:
 
 
 def _fusesoc_cmd() -> list[str]:
-    """The real FuseSoC: its console script, else the importable module."""
-    if shutil.which("fusesoc"):
-        return list(DEFAULT_FUSESOC_CMD)
-    return [sys.executable, "-c", "from fusesoc.main import main; main()"]
+    """The real FuseSoC, through Booley's launcher."""
+    return launcher_command()
 
 
 def _root_core(name: str, dep_key: str) -> str:
@@ -387,6 +384,14 @@ class TestIncludePartition:
 # ---------------------------------------------------------------------------
 
 
+# FuseSoC's own command line, not the launcher; booley.fusesoc loads simplesat on 3.15 (#7146).
+_PLAIN_FUSESOC = [
+    sys.executable,
+    "-c",
+    "import booley.fusesoc; from fusesoc.main import main; main()",
+]
+
+
 class TestResolveTargetHandleReal:
     def test_isolated_constraint_is_exported_and_file_parameter_remains_authored(
         self, tmp_path: Path
@@ -515,7 +520,7 @@ class TestResolveTargetHandleReal:
             TargetResolutionError, match="unrecognized arguments: --stealth-core-root="
         ):
             resolve_target_handle(
-                _handle(project, "sim"), build_root=tmp_path / "out", fusesoc_cmd=_fusesoc_cmd()
+                _handle(project, "sim"), build_root=tmp_path / "out", fusesoc_cmd=_PLAIN_FUSESOC
             )
 
     def test_real_setup_ignores_invalid_native_core(self, tmp_path: Path):

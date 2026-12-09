@@ -144,9 +144,16 @@ class TestConfigureSynthesis:
         plan = syn_make.configure_synthesis(_spec(tmp_path), _build_dir(tmp_path))
         lines = (plan.build_dir / "synth.ys").read_text(encoding="utf-8").splitlines()
 
-        synth_index = next(i for i, line in enumerate(lines) if line.startswith("synth -top"))
-        assert lines[synth_index + 1] == "tee -q -o ./premap_check_dut.txt check"
-        assert lines[synth_index + 2].startswith("dfflibmap -liberty")
+        # The check sees the generic netlist: after ``synth`` and the tristate
+        # lowering that follows it, before any liberty mapping.
+        resolve_index = lines.index("tribuf -logic")
+        assert (
+            next(i for i, line in enumerate(lines) if line.startswith("synth -top"))
+            < resolve_index
+        )
+        premap_index = lines.index("tee -q -o ./premap_check_dut.txt check")
+        assert premap_index == resolve_index + 2
+        assert lines[premap_index + 1].startswith("dfflibmap -liberty")
 
     def test_final_mapped_netlist_gets_a_dedicated_structural_check(self, tmp_path: Path):
         plan = syn_make.configure_synthesis(_spec(tmp_path), _build_dir(tmp_path))

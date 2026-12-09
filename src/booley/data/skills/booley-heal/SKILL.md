@@ -1,6 +1,6 @@
 ---
 name: booley-heal
-description: Repair a Booley project's environment, configuration, and build-system health by running Doctor, resolving every actionable FAIL and WARN, reviewing packaged release changes after a version update, and verifying the result with plain and deep checks. Use when `booley doctor` is red or warning, an automatic Doctor notice reports problems, Booley reports a pending upgrade review, setup has drifted, a Booley Flow, Specialist, EDA tool, or Target stopped working, or the user asks to heal, repair, or make Doctor green. Hand host-only or otherwise external actions to the user with exact instructions, and route verified Booley or documentation defects through `booley-feedback`.
+description: Repair a Booley project's environment, configuration, and build-system health by running Doctor, resolving every actionable FAIL and WARN, reviewing packaged release changes after a version update, and verifying the result with plain and deep checks. Use when `booley doctor` or `booley host doctor` is red or warning, an automatic Doctor notice reports problems, Booley reports a pending upgrade review, setup has drifted, a Booley Flow, Specialist, EDA tool, or Target stopped working, or the user asks to heal, repair, or make Doctor green. Hand host-only or otherwise external actions to the user with exact instructions, and route verified Booley or documentation defects through `booley-feedback`.
 ---
 
 # Heal a Booley project
@@ -63,9 +63,9 @@ Never describe one of those partial outcomes as healed.
 ## 1. Establish the baseline
 
 1. Before Doctor can refresh any health evidence, record the Sandbox location,
-   `git status --short`, and `booley upgrade status --json`. Doctor is
-   context-aware, so do not assume a host result proves the Sandbox or
-   vice versa.
+   `git status --short`, and `booley upgrade status --json`. `booley doctor`
+   checks the Sandbox and `booley host doctor` the host; neither result proves
+   the other side.
 2. Run plain `booley doctor` and retain its complete output. Doctor changes no
    Project file. Repair `guidance.links-unhealthy` with the command its `→` hint
    names (`booley init`, or `booley worktree prepare` in a linked worktree;
@@ -83,8 +83,7 @@ Never describe one of those partial outcomes as healed.
    - Metric-Driven Development: before measuring a commit with `booley measure`, read `booley cheat --metrics`; it gives the measuring rules and each Target's metrics.
    ```
 
-   For a hybrid footprint, apply the same edit to the tracked root copy so the
-   two stay identical. Never add the bullet when the text is present, never
+   Never add the bullet when the text is present, never
    create `AGENTS.md` for it, and list the edit among the changed files in the
    report. This is not a Doctor finding and not a reason to add `metrics.toml`
    tables.
@@ -189,7 +188,7 @@ copyable guide containing:
 3. **Do:** minimal numbered commands or UI actions, with placeholders clearly
    marked.
 4. **Expect:** the observable successful result.
-5. **Verify:** the exact command to rerun, usually host `booley doctor`, and
+5. **Verify:** the exact command to rerun, usually `booley host doctor`, and
    what must disappear or change.
 6. **Resume:** tell the user to reinvoke `booley-heal` in the Sandbox.
 
@@ -250,7 +249,7 @@ Changes affecting project configuration, Targets, dependencies, or the Sandbox r
 
 - Sandbox: final plain `booley doctor`;
 - Sandbox: final `booley doctor --deep`;
-- host: final plain `booley doctor`.
+- host: final `booley host doctor`.
 
 Run the invocations available in the current context. Hand unavailable external actions
 to the user using the external-action template and wait for its result; do not

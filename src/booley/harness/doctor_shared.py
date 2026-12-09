@@ -1,0 +1,550 @@
+"""What ``booley doctor`` and ``booley host doctor`` share.
+
+The Reporter with its waivers, counts table and exit code, the run's layout and
+Booley Directory link refusals, and the selection of the Project whose Sandbox
+a run inspects. The checks themselves stay with their commands.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
+from booley.audit.doctor_waivers import (
+    WAIVER_FILENAME,
+    DoctorWaiverError,
+    DoctorWaivers,
+    DoctorWarning,
+    load_doctor_waivers,
+    warning,
+)
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
+from booley.harness import terminal_status as ts
+from booley.harness.setup import readiness
+from booley.harness.setup.common import info
+from booley.harness.setup.docker_image import DOCKER_IMAGE
+from booley.harness.setup.readiness import ProjectAudit
+from booley.presentation.colors import bold, bold_green, bold_red, dim, yellow
+from booley.presentation.terminal_table import render_table, width_budget
+from booley.runtime import runtime_context
+
+if TYPE_CHECKING:
+    from booley.config.agent import DeclaredAgent
+    from booley.harness import developer_probe, doctor_deep
+
+
+def layout_refusal(project_root: Path) -> int | None:
+    """Print the FAIL row for an unsupported layout and return 2, else ``None``.
+
+    This checkout's own symlinked ``.booley`` is left to
+    :func:`booley_dir_link_failure`, which reports it inside the run.
+    """
+    from booley.core.booley_dir import require_supported_layout
+    from booley.core.booley_layout import BooleyLayoutError, SymlinkedBooleyDirError
+
+    try:
+        require_supported_layout(project_root)
+    except SymlinkedBooleyDirError as exc:
+        if not (project_root / BOOLEY_DIR_NAME).is_symlink():
+            print(ts.status_line(ts.LineStatus.FAIL, str(exc)))
+            return 2
+    except BooleyLayoutError as exc:
+        print(ts.status_line(ts.LineStatus.FAIL, str(exc)))
+        return 2
+    return None
+
+
+@dataclass(frozen=True)
+class DoctorProfile:
+    """Policy for one Doctor invocation."""
+
+    agent_checks: bool = True
+    deep: bool = False
+    report_unused_waivers: bool = True
+
+    @classmethod
+    def from_args(cls, args: argparse.Namespace) -> DoctorProfile:
+        """Resolve CLI policy once at Doctor's boundary."""
+        return cls(
+            agent_checks=not getattr(args, "skip_agent_checks", False),
+            deep=bool(getattr(args, "deep", False)),
+        )
+
+    @property
+    def records_health_evidence(self) -> bool:
+        """Whether this complete profile may bless normal runtime health."""
+        return self.agent_checks
+
+
+@dataclass(frozen=True)
+class DoctorRunResult:
+    """Machine-readable outcome of one Doctor invocation."""
+
+    counts: dict[str, int]
+    findings: tuple[DiagnosticFinding, ...]
+    exit_code: int
+    health_evidence: bool = True
+    deep_status: doctor_deep.DeepStatus | None = None
+
+    @property
+    def diagnostics(self) -> DiagnosticReport:
+        """Shared typed findings after waiver and deduplication policy."""
+        return DiagnosticReport(self.findings)
+
+    @property
+    def clean(self) -> bool:
+        """True only when no active FAIL or WARN finding remains."""
+        return self.diagnostics.health.clean
+
+
+def section(title: str) -> None:
+    """Start a Doctor section: a blank line, then its header."""
+    print()
+    print(ts.section_header(title))
+
+
+@dataclass(frozen=True)
+class AgentCallRecord:
+    """One Booley-owned agent call made by Doctor; ``usage`` None means unknown."""
+
+    label: str
+    usage: developer_probe.ProbeUsage | None
+    # What made the call fail (the provider's own error when known); None = it succeeded.
+    error: BaseException | None = None
+
+
+def agent_usage_summary(calls: list[AgentCallRecord]) -> str:
+    """One-line token/cost summary of Doctor's agent-backed checks."""
+    if not calls:
+        return "Agent-backed checks: no agent call ran (0 tokens, $0.00)."
+    known = [call.usage for call in calls if call.usage is not None]
+    unknown = len(calls) - len(known)
+    input_tokens = sum(usage.input_tokens for usage in known)
+    cached_tokens = sum(usage.cached_tokens for usage in known)
+    output_tokens = sum(usage.output_tokens for usage in known)
+    cost_usd = sum(usage.cost_usd for usage in known)
+    noun = "agent call" if len(calls) == 1 else "agent calls"
+    cost = (
+        f"cost ${cost_usd:.4f}"
+        if cost_usd > 0 or not (input_tokens or output_tokens)
+        else "cost not reported by the agent backend"
+    )
+    text = (
+        f"Agent-backed checks: {len(calls)} {noun}, {input_tokens:,} input tokens "
+        f"({cached_tokens:,} cached), {output_tokens:,} output tokens, {cost}"
+    )
+    if unknown:
+        text += f"; usage unknown for {unknown} failed call{'s' if unknown != 1 else ''}"
+    return text + "."
+
+
+@dataclass
+class Reporter:
+    """Severity tiers, strongest to weakest.
+
+    FAIL is the only tier that reddens the summary and sets a non-zero exit
+    code. WARN means "working now, but here is a real failure mode you can
+    act on". NOTE is the tier below that: a true observation about a healthy
+    setup with nothing to fix (design scale, for instance). The split exists
+    because a WARN nobody can act on trains people to ignore the WARNs that
+    name a genuine trap -- keep this tier for facts, not for muting a check
+    that still has a remedy.
+    """
+
+    counts: dict[str, int]
+    waivers: DoctorWaivers
+    profile: DoctorProfile
+    verbose: bool = False
+    concise: bool = False
+    _reported_warning_keys: set[tuple[str, str | None, str]] | None = None
+    findings: list[DiagnosticFinding] | None = None
+    agent_calls: list[AgentCallRecord] | None = None
+    display_overrides: dict[str, str] = field(default_factory=dict)
+
+    @classmethod
+    def create(
+        cls,
+        waivers: DoctorWaivers | None = None,
+        *,
+        profile: DoctorProfile | None = None,
+        verbose: bool = False,
+        concise: bool = False,
+    ) -> Reporter:
+        waiver_set = waivers or DoctorWaivers.empty(Path(WAIVER_FILENAME))
+        return cls(
+            counts={"pass": 0, "fail": 0, "warn": 0, "waived": 0, "note": 0, "skip": 0},
+            waivers=waiver_set,
+            profile=profile or DoctorProfile(),
+            verbose=verbose,
+            concise=concise,
+            _reported_warning_keys=set(),
+            findings=[],
+            agent_calls=[],
+        )
+
+    def record_agent_call(self, record: AgentCallRecord) -> None:
+        """Remember an agent call so the deep summary can report its spend."""
+        assert self.agent_calls is not None
+        self.agent_calls.append(record)
+
+    def diagnostics(self, report: DiagnosticReport) -> None:
+        """Render an owner's observations without reimplementing its decisions."""
+        for index, finding in enumerate(report.findings, 1):
+            if finding.severity is Severity.PASS:
+                if finding.check_id is not None:
+                    self.pass_(warning(finding.check_id, finding.message))
+                else:
+                    self.pass_(finding.message)
+            elif finding.severity is Severity.NOTE:
+                self.note_(finding.message, finding.fix)
+            elif finding.severity is Severity.SKIP:
+                self.skip_(finding.message)
+            elif finding.severity is Severity.FAIL:
+                self.fail_(finding.message, finding.fix)
+            elif finding.severity is Severity.WAIVED:
+                self.waived_(finding)
+            else:
+                assert finding.check_id is not None
+                self.warn_(
+                    warning(
+                        finding.check_id,
+                        finding.message,
+                        subject=finding.subject,
+                        dedupe=finding.dedupe,
+                    ),
+                    finding.fix,
+                )
+            for detail in report.details:
+                if detail.after_finding == index and (self.verbose or not detail.verbose_only):
+                    info(detail.message)
+
+    def pass_(self, msg: str) -> None:
+        assert self.findings is not None
+        self.findings.append(
+            DiagnosticFinding(
+                Severity.PASS,
+                str(msg),
+                check_id=msg.check_id if isinstance(msg, DoctorWarning) else None,
+            )
+        )
+        if not self.concise:
+            print(
+                ts.status_line(ts.LineStatus.PASS, self.display_overrides.get(str(msg), str(msg)))
+            )
+        self.counts["pass"] += 1
+
+    def note_(self, msg: str, fix: str = "") -> None:
+        assert self.findings is not None
+        self.findings.append(DiagnosticFinding(Severity.NOTE, str(msg), fix))
+        print(ts.status_line(ts.LineStatus.NOTE, str(msg)))
+        if fix:
+            print(ts.hint_line(fix))
+        self.counts["note"] += 1
+
+    def warn_(self, msg: str, fix: str = "") -> None:
+        if not isinstance(msg, DoctorWarning):
+            raise TypeError("Doctor warnings must carry a stable check ID via warning()")
+        key = (msg.check_id, msg.subject, msg.dedupe or str(msg))
+        assert self._reported_warning_keys is not None
+        if key in self._reported_warning_keys:
+            return
+        self._reported_warning_keys.add(key)
+        suffix = warning_identity(msg)
+        waiver = self.waivers.match(msg)
+        if waiver is not None:
+            self.waived_(
+                DiagnosticFinding(
+                    Severity.WAIVED, str(msg), waiver.reason, msg.check_id, msg.subject
+                )
+            )
+            return
+        assert self.findings is not None
+        self.findings.append(
+            DiagnosticFinding(Severity.WARN, str(msg), fix, msg.check_id, msg.subject)
+        )
+        print(
+            ts.status_line(
+                ts.LineStatus.WARN, self.display_overrides.get(str(msg), str(msg)), check_id=suffix
+            )
+        )
+        if fix:
+            print(ts.hint_line(fix))
+        self.counts["warn"] += 1
+
+    def waived_(self, finding: DiagnosticFinding) -> None:
+        """Render an already-waived observation without making it active again."""
+        assert self.findings is not None
+        self.findings.append(finding)
+        print(
+            ts.status_line(
+                ts.LineStatus.WAIVED,
+                self.display_overrides.get(finding.message, finding.message),
+                check_id=warning_identity(finding),
+            )
+        )
+        print(ts.hint_line(f"reason: {finding.fix}"))
+        self.counts["waived"] += 1
+
+    def skip_(self, msg: str) -> None:
+        assert self.findings is not None
+        self.findings.append(DiagnosticFinding(Severity.SKIP, str(msg)))
+        print(ts.status_line(ts.LineStatus.SKIP, str(msg)))
+        self.counts["skip"] += 1
+
+    def agent_check_enabled(self, description: str) -> bool:
+        """Report a profile-disabled agent check and return whether to run it."""
+        if self.profile.agent_checks:
+            return True
+        self.skip_(f"{description} skipped by --skip-agent-checks")
+        return False
+
+    def fail_(
+        self, msg: str, fix: str = "", *, check_id: str | None = None, subject: str | None = None
+    ) -> None:
+        assert self.findings is not None
+        self.findings.append(DiagnosticFinding(Severity.FAIL, str(msg), fix, check_id, subject))
+        identity = warning_identity(self.findings[-1]) if check_id else ""
+        shown = self.display_overrides.get(str(msg), str(msg))
+        print(ts.status_line(ts.LineStatus.FAIL, shown, check_id=identity))
+        if fix:
+            print(ts.hint_line(fix))
+        self.counts["fail"] += 1
+
+    def finish(self) -> int:
+        report_unused = self.verbose and self.profile.report_unused_waivers
+        unused = self.waivers.unused() if report_unused else ()
+        if self.waivers.expired or unused:
+            # Own header, so these notes do not land under the last check section.
+            section("Waivers")
+        for item in self.waivers.expired:
+            subject = f" subject={item.subject!r}" if item.subject is not None else ""
+            self.note_(
+                f"expired Doctor waiver ignored: {item.check}{subject} (expired {item.expires})"
+            )
+        for item in unused:
+            subject = f" subject={item.subject!r}" if item.subject is not None else ""
+            self.note_(f"Doctor waiver did not match an active warning: {item.check}{subject}")
+        self._print_summary()
+        if self.profile.deep:
+            assert self.agent_calls is not None
+            print(f"  {agent_usage_summary(self.agent_calls)}")
+        self._print_verdict()
+        assert self.findings is not None
+        return DiagnosticReport(tuple(self.findings)).health.exit_code
+
+    def _print_summary(self) -> None:
+        """Print the closing problem table (FAIL then WARN) and the counts table."""
+        assert self.findings is not None
+        section("Summary")
+        # FAIL rows first; the sort is stable, so each tier keeps report order.
+        active = sorted(
+            DiagnosticReport(tuple(self.findings)).active_findings,
+            key=lambda finding: finding.severity is not Severity.FAIL,
+        )
+        budget = width_budget()
+        if active:
+            rows = [
+                [
+                    f"{ts.glyph(LINE_STATUS[finding.severity])} {finding.severity}",
+                    " ".join(self.display_overrides.get(finding.message, finding.message).split()),
+                    dim(warning_identity(finding)) if finding.check_id else "",
+                ]
+                for finding in active
+            ]
+            table = render_table(
+                ("Status", "Check", "ID"), rows, max_widths={1: 72, 2: 48}, width=budget
+            )
+            print("\n".join(table))
+        else:
+            print(ts.status_line(ts.LineStatus.PASS, bold_green("no failures or warnings")))
+        print()
+        count_rows = [
+            [f"{ts.glyph(LINE_STATUS[kind])} {label}", str(self.counts[kind])]
+            for kind, label in COUNT_LABELS
+        ]
+        print("\n".join(render_table(("Status", "Count"), count_rows, width=budget)))
+
+    def _print_verdict(self) -> None:
+        """End the run with one bold line naming the outcome.
+
+        It is the last line on screen, so the result does not blend into the
+        check rows above it.
+        """
+        fails, warns = self.counts["fail"], self.counts["warn"]
+        print()
+        if fails:
+            noun = "failure" if fails == 1 else "failures"
+            print(bold_red(f"  ✗ {fails} {noun}. Fix every failure before using Booley."))
+        elif warns:
+            noun = "warning" if warns == 1 else "warnings"
+            print(
+                bold(
+                    yellow(
+                        f"  ! {warns} {noun}. Resolve or explicitly waive every warning"
+                        " before calling setup clean."
+                    )
+                )
+            )
+        else:
+            print(bold_green("  ✓ All clear. Booley is ready to use."))
+
+    def result(self, exit_code: int) -> DoctorRunResult:
+        """Freeze the accumulated findings after :meth:`finish`."""
+        assert self.findings is not None
+        return DoctorRunResult(
+            dict(self.counts),
+            tuple(self.findings),
+            exit_code,
+            health_evidence=self.profile.records_health_evidence,
+        )
+
+
+#: Severity -> the glyph status that marks it.
+LINE_STATUS = {
+    Severity.PASS: ts.LineStatus.PASS,
+    Severity.WARN: ts.LineStatus.WARN,
+    Severity.FAIL: ts.LineStatus.FAIL,
+    Severity.SKIP: ts.LineStatus.SKIP,
+    Severity.NOTE: ts.LineStatus.NOTE,
+    Severity.WAIVED: ts.LineStatus.WAIVED,
+}
+
+
+#: Counts-table rows in display order: (counter key, label).
+COUNT_LABELS = (
+    (Severity.PASS, "passed"),
+    (Severity.WARN, "warnings"),
+    (Severity.WAIVED, "waived"),
+    (Severity.NOTE, "notes"),
+    (Severity.SKIP, "skipped"),
+    (Severity.FAIL, "failed"),
+)
+
+
+def warning_identity(finding: DoctorWarning | DiagnosticFinding) -> str:
+    subject = f":{finding.subject}" if finding.subject is not None else ""
+    return f"{finding.check_id}{subject}"
+
+
+def _load_waivers(project_root: Path) -> tuple[DoctorWaivers, str | None]:
+    """Resolve and load project waivers without hiding config failures."""
+
+    try:
+        booley_dir = BooleyPaths.for_checkout(project_root).checkout_dir
+    except FileNotFoundError:
+        booley_dir = project_root / BOOLEY_DIR_NAME
+    try:
+        return load_doctor_waivers(booley_dir), None
+    except DoctorWaiverError as exc:
+        return DoctorWaivers.empty(booley_dir / WAIVER_FILENAME), str(exc)
+
+
+def create_reporter(
+    project_root: Path, *, profile: DoctorProfile, verbose: bool, concise: bool
+) -> Reporter:
+    waivers, waiver_error = _load_waivers(project_root)
+    reporter = Reporter.create(waivers, profile=profile, verbose=verbose, concise=concise)
+    if waiver_error:
+        reporter.fail_(
+            f"Doctor waiver file invalid: {waiver_error}", f"fix or remove {waivers.path}"
+        )
+    return reporter
+
+
+def booley_dir_link_failure(
+    project_root: Path, profile: DoctorProfile, *, verbose: bool, concise: bool
+) -> DoctorRunResult | None:
+    """Report a symlinked Booley Directory entry as the only finding.
+
+    Every later check would follow the link, so Doctor stops after this FAIL.
+    """
+    from booley.core.booley_layout import SymlinkedBooleyDirError
+
+    entry = project_root / BOOLEY_DIR_NAME
+    if not entry.is_symlink():
+        return None
+    exc = SymlinkedBooleyDirError(entry)
+    waivers = DoctorWaivers.empty(entry / WAIVER_FILENAME)
+    reporter = Reporter.create(waivers, profile=profile, verbose=verbose, concise=concise)
+    reporter.fail_(exc.detail, exc.remedy, check_id="project.booley-dir-link")
+    return reporter.result(reporter.finish())
+
+
+def note_linked_worktree(project_root: Path, reporter: Reporter) -> None:
+    """Say where the Sandbox checks look and where a `booley init` remedy runs."""
+    main = runtime_context.linked_worktree_owner(project_root)
+    if main is not None:
+        reporter.note_(
+            f"this is a linked worktree of {main}: the Sandbox checks inspect that "
+            "checkout's Sandbox, and a remedy that names booley init runs there"
+        )
+
+
+def sandbox_project(project: ProjectAudit | None, reporter: Reporter) -> ProjectAudit | None:
+    """The Project whose Sandbox this run inspects: the main checkout's (ADR 0082)."""
+    if project is None:
+        return None
+    main = runtime_context.linked_worktree_owner(project.project_root)
+    if main is None:
+        return project
+    sandbox = readiness.load_project(main).project
+    if sandbox is None:
+        command = (
+            "booley doctor" if runtime_context.inside_session_runtime() else "booley host doctor"
+        )
+        reporter.fail_(
+            f"Sandbox checks skipped - the main checkout {main} has no valid project config",
+            f"run `{command}` in {main}",
+        )
+    return sandbox
+
+
+def sandbox_image(project: ProjectAudit | None) -> str:
+    """Return configured sandbox image, falling back to the base image."""
+    if project is None:
+        return DOCKER_IMAGE
+    from booley.config.sandbox import project_sandbox_image
+
+    return project_sandbox_image(project.project_root)
+
+
+def declared_agent(project: ProjectAudit | None) -> DeclaredAgent | None:
+    """The project's ``[agent]`` shape, or ``None`` when absent or invalid.
+
+    Fail-soft (Decision 12): an invalid table degrades to ``None`` here;
+    :func:`_validate_agent_table` already FAILed on it upstream.
+    """
+    from booley.config.agent import BackendConfigError, parse_agent_section
+
+    agent_section = project.booley_toml.get("agent") if project is not None else None
+    if not isinstance(agent_section, dict):
+        return None
+    try:
+        # A retired ``auth = "auto"`` is read, not refused, so Doctor can name its fix.
+        return parse_agent_section(agent_section, keep_retired_auth=True)
+    except BackendConfigError:
+        return None
+
+
+def declared_provider(project: ProjectAudit | None) -> str | None:
+    """The project's *explicitly declared* default Agent CLI, else ``None``.
+
+    Deliberately NOT env-aware: this exists to drift-check the on-disk devcontainer
+    spec, so it must mirror exactly what re-seeding would decide --
+    ``session_issuance._select_agent_app`` consults booley.toml and nothing else.
+    An undeclared default means the seeder falls back to host detection, which no
+    on-disk value can be compared against, so the caller skips the check.
+    """
+    declared = declared_agent(project)
+    return declared.default if declared else None
+
+
+def declared_clis(project: ProjectAudit | None) -> tuple[str, ...] | None:
+    """The Agent CLIs ``[agent]`` explicitly allows (declared ``clis``, else the default)."""
+    declared = declared_agent(project)
+    if declared is None:
+        return None
+    return declared.clis or ((declared.default,) if declared.default else None)

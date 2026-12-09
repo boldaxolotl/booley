@@ -15,10 +15,10 @@ area 1.
 - Booley: the candidate under test (set by the run skill; not pinned here).
 - Upstream RTL (outer repo): https://github.com/chipsalliance/caliptra-rtl @
   `e379800c5467379386f96a9a51a539bd662b608a`, with submodules.
-- Booley Directory: https://github.com/boldaxolotl/booley-prj-caliptra @
-  `ca574a315dbcd5f297a93020f8b33f78db2b0f1f`,
-  cloned as `.booley` inside the upstream checkout, with its `patches/`
-  applied as its README says.
+- Demo project: https://github.com/boldaxolotl/booley-prj-caliptra @
+  `2ecf180925419acd082d8441687049beb5aafc12`. Its README's Quick start
+  commits its `overlay/` (`.booley/` and the `.core` files) on top of the
+  upstream checkout and applies its `patches/`.
 - Mission fixtures: the Custom Flow `fixtures/mem_hog.py` and the helper
   `fixtures/history_edit.py`.
 - Tools/host: Linux x86-64 with cgroup v2, at least 30 GB of RAM, 16 cores
@@ -52,9 +52,10 @@ area 1.
 ### 1. setup — Stage Caliptra, baselines, budget warning (~60 min)
 Intent: a known Project and a Resource History with real numbers.
 Try:
-- Stage per RUNBOOK.md "Staging". Doctor (host, then deep in the Sandbox)
-  passes; with `[sandbox].memory` removed, Doctor warns `sandbox.memory-unset`
-  and the text says what the budget falls back to. Put it back.
+- Stage per RUNBOOK.md "Staging". `booley host doctor`, then
+  `booley doctor --deep` in the Sandbox, passes; with `[sandbox].memory`
+  removed, Doctor warns `sandbox.memory-unset` and the text says what the
+  budget falls back to. Put it back.
 - Baselines, one at a time: `lint_ecc`, `lint_caliptra`, `sim_ecc` (one
   Variant), `sim_caliptra` (one test), `synth_ecc_top`, `fpga_ecc_top`, and
   `mem_hog --mb 300 --hold 5`. Each passes; note its wall time.
@@ -276,7 +277,5 @@ staged Project and its resources in `resources.md`: `booley session down`, then
 - Until booley#4534 is fixed, every `sim_caliptra` Record item reserves the
   whole build estimate (the Project has Pre-Sim Commands), and the first item
   runs under the Flow's claim. Do not file either again.
-- Stealth Mode is on in this Project: a commit message that contains
-  "booley" is refused.
 - Parallel sub-agents share the host Sandbox cap (`[sandbox] max_sessions`,
   default 4); new Sandbox starts are refused at capacity.

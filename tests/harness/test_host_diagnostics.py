@@ -359,6 +359,7 @@ def test_host_doctor_reports_session_store_file_named_for_another_root(
     assert stamp_path.read_bytes() == stamp_before
     assert "docker container rm -f" in journal_failure.message
     assert "run any Docker commands it names" in journal_failure.fix
+    assert "then rerun `booley host doctor`;" in journal_failure.fix
 
 
 def test_host_doctor_passes_healthy_session_stores(tmp_path: Path, offline_host):

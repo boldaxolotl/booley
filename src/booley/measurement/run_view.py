@@ -36,15 +36,11 @@ from booley.measurement.base import (
     config_edits,
     is_config_or_waiver,
     resolve_base,
-    resolve_rules_base,
-    rules_base_tree,
     waiver_prefix_for,
 )
 from booley.measurement.base_run import base_run_view
 from booley.measurement.run_document import RunStatus, Verdict
-from booley.measurement.run_key import KeyedCommit, MeasurementKey
 from booley.measurement.run_store import MeasurementStore, StoredRun
-from booley.runtime.commit_export import versioned_booley_dir
 from booley.runtime.pinned_history import raw_git, validate_pin
 
 _REPORTED_VERDICTS = (Verdict.ERROR, Verdict.UNMET)
@@ -58,20 +54,10 @@ def _git_text(repository: Path, *args: str) -> str:
     return raw_git(repository, *args).decode("utf-8", "replace").strip()
 
 
-def _commit_identity(
-    repository: Path, commit: str, document: Mapping[str, Any]
-) -> tuple[KeyedCommit, str]:
-    """The asked commit as the identity the rules diff reads, and its subject.
-
-    Message and parents come from the commit object itself, so no ``log.*`` user
-    configuration changes the text.
-    """
+def _commit_message(repository: Path, commit: str) -> str:
+    """The message of the commit object itself, so no ``log.*`` user configuration changes it."""
     raw = raw_git(repository, "cat-file", "commit", commit).decode("utf-8", "replace")
-    headers, _, message = raw.partition("\n\n")
-    parents = tuple(line.split()[1] for line in headers.splitlines() if line.startswith("parent "))
-    stored = document["key"]
-    key = MeasurementKey(stored["project_tree"], stored["booley_tree"])
-    return KeyedCommit(key, commit, message, parents, document["booley_commit"]), message
+    return raw.partition("\n\n")[2]
 
 
 def _check_tree(repository: Path, commit: str, run: StoredRun) -> str:
@@ -87,18 +73,18 @@ def _check_tree(repository: Path, commit: str, run: StoredRun) -> str:
 
 
 def _commit_block(
-    keyed: KeyedCommit, tree: str, message: str, document: Mapping[str, Any]
+    commit: str, tree: str, message: str, document: Mapping[str, Any]
 ) -> dict[str, Any]:
     stored_sha = document["commit"]["sha"]
     # Git's subject is the whole first paragraph, its lines joined by a space.
     paragraph, _, body = message.partition("\n\n")
     subject = " ".join(line.strip() for line in paragraph.splitlines())
     return {
-        "sha": keyed.commit,
+        "sha": commit,
         "tree": tree,
         "subject": subject,
         "body": body.strip(),
-        "measured_as": stored_sha if stored_sha != keyed.commit else None,
+        "measured_as": stored_sha if stored_sha != commit else None,
         "booley_commit": document["booley_commit"],
         "booley_tree": document["key"]["booley_tree"],
     }
@@ -115,9 +101,7 @@ def _changed_block(
             {
                 "path": file.path,
                 "status": file.status,
-                "protected": is_config_or_waiver(
-                    file.path, versioned_booley=False, waiver_prefix=waiver_prefix
-                ),
+                "protected": is_config_or_waiver(file.path, waiver_prefix=waiver_prefix),
                 "constraint": file.constraint,
             }
             for file in changed.files
@@ -217,54 +201,21 @@ def _evidence(run: StoredRun) -> list[dict[str, Any]]:
 
 
 def _base_run_block(
-    repository: Path,
-    store: MeasurementStore,
-    document: Mapping[str, Any],
-    base: Base,
-    rules_tree: str | None,
+    repository: Path, store: MeasurementStore, document: Mapping[str, Any], base: Base
 ) -> dict[str, Any]:
-    block = asdict(base_run_view(repository, store, document, base, rules_tree))
+    block = asdict(base_run_view(repository, store, document, base))
     del block["base"]  # the Base is the view's ``base`` block
     return block
-
-
-def _paired_rules_edits(
-    repository: Path, keyed: KeyedCommit
-) -> tuple[Base | None, tuple[str, ...], str | None]:
-    """The paired rules Base, its config/waiver edits, and waiver prefix."""
-    if keyed.booley_commit is None:
-        return None, (), None
-    paired = versioned_booley_dir(repository)
-    if paired is None:
-        raise ValueError(
-            "run was measured with a Versioned Booley Directory that this checkout no longer has"
-        )
-    # A vanished paired commit must not read as "shares no history" below.
-    validate_pin(paired, keyed.booley_commit)
-    rules_base = resolve_rules_base(paired, keyed.booley_commit)
-    waiver_prefix = waiver_prefix_for(paired, keyed.booley_commit, versioned_booley=True)
-    if rules_base.commit is None:
-        return rules_base, (), waiver_prefix
-    booley_changed = changed_files(paired, rules_base.commit, keyed.booley_commit)
-    return (
-        rules_base,
-        config_edits(booley_changed, versioned_booley=True, waiver_prefix=waiver_prefix),
-        waiver_prefix,
-    )
 
 
 def _repo_edits(
     repository: Path, commit: str, resolved: Base
 ) -> tuple[ChangedFiles | None, tuple[str, ...], str | None]:
-    waivers = waiver_prefix_for(repository, commit, versioned_booley=False)
+    waivers = waiver_prefix_for(repository, commit)
     changed = (
         None if resolved.commit is None else changed_files(repository, resolved.commit, commit)
     )
-    edits = (
-        ()
-        if changed is None
-        else config_edits(changed, versioned_booley=False, waiver_prefix=waivers)
-    )
+    edits = () if changed is None else config_edits(changed, waiver_prefix=waivers)
     return changed, edits, waivers
 
 
@@ -278,30 +229,19 @@ def _view(
 ) -> dict[str, Any]:
     document = run.document
     tree = _check_tree(repository, commit, run)
-    keyed, message = _commit_identity(repository, commit, document)
+    message = _commit_message(repository, commit)
     resolved = resolve_base(repository, commit, base)
-    rules_base, booley_edits, booley_waivers = _paired_rules_edits(repository, keyed)
     changed, repo_edits, repo_waivers = _repo_edits(repository, commit, resolved)
     tabled = {rules["identity"] for rules in document["rules"]}
-    rules_tree = rules_base_tree(
-        repository, keyed.booley_commit, keyed.key.booley_tree, rules_base
-    )
     return {
-        "commit": _commit_block(keyed, tree, message, document),
+        "commit": _commit_block(commit, tree, message, document),
         "base": asdict(resolved),
-        "rules_base": None if rules_base is None else asdict(rules_base),
+        # ``rules_base`` and ``booley_directory`` stay empty: stored 0.5.x views fill them.
+        "rules_base": None,
         "changed": _changed_block(changed, waiver_prefix=repo_waivers),
-        "protected_edits": {
-            "repository": list(repo_edits),
-            "booley_directory": list(booley_edits),
-        },
-        "amber": amber_reasons(
-            repo_edits,
-            booley_edits,
-            repo_waiver_prefix=repo_waivers,
-            booley_waiver_prefix=booley_waivers,
-        ),
-        "base_run": _base_run_block(repository, store, document, resolved, rules_tree),
+        "protected_edits": {"repository": list(repo_edits), "booley_directory": []},
+        "amber": amber_reasons(repo_edits, waiver_prefix=repo_waivers),
+        "base_run": _base_run_block(repository, store, document, resolved),
         "excerpts": _excerpts(document),
         "target": target,
         "history": None if target is not None else _history_block(store, run),
@@ -332,10 +272,7 @@ def run_view(
     Raises:
         TreeMismatchError: the tree of *commit* is not the run's.
         BaseError: *base* is not a commit or shares no history with *commit*.
-        FileCommitError: *commit*, or the paired commit the run was measured with,
-            does not exist.
-        ValueError: the run's rules came from a Versioned Booley Directory that this
-            checkout no longer has.
+        FileCommitError: *commit* does not exist.
     """
     view = _view(repository, store, run, commit, base, target)
     result: dict[str, Any] = json.loads(
