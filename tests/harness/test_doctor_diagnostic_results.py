@@ -407,7 +407,6 @@ _OBSERVATIONS = [
     ("config", lambda f: f.message in {"booley.toml parses", "booley.toml missing"}),
     ("upgrade", lambda f: f.message.startswith("Booley release review current")),
     ("guidance", lambda f: f.check_id == "guidance.links-unhealthy"),
-    ("project-data-branch", lambda f: f.message.startswith("Booley Directory branch alignment")),
     ("prune", lambda f: "gc.worktreePruneExpire" in f.message),
     ("line-endings", lambda f: "working tree is container-safe" in f.message),
     ("shadow", lambda f: f.check_id == "fusesoc.worktree-core-shadow"),

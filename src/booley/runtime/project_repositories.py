@@ -7,31 +7,9 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.runtime import platform_paths
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.git_facts import run_remembered
-
-
-@dataclass(frozen=True)
-class RepositoryCheckout:
-    """One repository and its prefix within a composite checkout."""
-
-    worktree: Path
-    path_prefix: str = ""
-
-    def local_path(self, checkout_path: str) -> str:
-        """Translate a composite-root-relative path into this repository."""
-        if not self.path_prefix:
-            return checkout_path
-        prefix = f"{self.path_prefix}/"
-        if not checkout_path.startswith(prefix):
-            raise ValueError(f"path {checkout_path!r} is outside {self.path_prefix!r}")
-        return checkout_path.removeprefix(prefix)
-
-    def prefixed_path(self, local_path: str) -> str:
-        """Translate a repository-relative path into the composite checkout."""
-        return f"{self.path_prefix}/{local_path}" if self.path_prefix else local_path
 
 
 @dataclass(frozen=True)
@@ -40,23 +18,6 @@ class ProjectRepositoryChange:
 
     path: str
     status: str
-
-
-class RepositoryCheckoutError(RuntimeError):
-    """A repository checkout could not preserve its identity."""
-
-
-@dataclass(frozen=True)
-class SymbolicBranchInspection:
-    """The attached branch, or Git's explanation when it cannot be read."""
-
-    branch: str | None
-    result: subprocess.CompletedProcess[str]
-
-    @property
-    def detail(self) -> str:
-        """Return Git's bounded failure output, if any."""
-        return (self.result.stderr or self.result.stdout).strip()
 
 
 def is_git_worktree_root(path: Path) -> bool:
@@ -75,94 +36,6 @@ def is_git_worktree_root(path: Path) -> bool:
 def is_standalone_git_repository(path: Path) -> bool:
     """Return whether ``path`` owns its healthy Git metadata directory."""
     return (path / ".git").is_dir() and is_git_worktree_root(path)
-
-
-@dataclass(frozen=True)
-class ProjectTopology:
-    """Independent checkout-local linked and configured standalone selections."""
-
-    paired: RepositoryCheckout | None = None
-    standalone: Path | None = None
-
-
-def project_topology(
-    checkout_root: Path, *, discover_paired: bool = True, discover_standalone: bool = True
-) -> ProjectTopology:
-    """Inspect requested RTL repositories and Booley Directories without changing selection policy."""
-    paired = _inspect_paired_project_repository(checkout_root) if discover_paired else None
-    standalone = None
-    if discover_standalone:
-        try:
-            booley_dir = BooleyPaths.for_checkout(checkout_root).checkout_dir.resolve()
-        except FileNotFoundError:
-            pass
-        else:
-            if is_standalone_git_repository(booley_dir):
-                standalone = booley_dir
-    return ProjectTopology(paired, standalone)
-
-
-def resolve_inner_project_repo(project_root: Path) -> Path | None:
-    """Return this checkout's configured Versioned Booley Directory."""
-    return project_topology(project_root, discover_paired=False).standalone
-
-
-def paired_project_repository(checkout_root: Path) -> RepositoryCheckout | None:
-    """Return the checkout's own linked Project, read from its root ``booley.toml`` alone."""
-    return project_topology(checkout_root, discover_standalone=False).paired
-
-
-def _paired_checkout_location(checkout_root: Path) -> tuple[Path, str] | None:
-    """Locate the checkout's linked Booley Directory and its prefix in the composite."""
-    nested = Path(os.path.normpath(checkout_root.absolute())) / BOOLEY_DIR_NAME
-    if (nested / ".git").is_file():
-        return nested, BOOLEY_DIR_NAME
-    return None
-
-
-def _inspect_paired_project_repository(checkout_root: Path) -> RepositoryCheckout | None:
-    """Return the checkout's linked inner worktree, when one is installed."""
-    location = _paired_checkout_location(checkout_root)
-    if location is None:
-        return None
-    nested, prefix = location
-    result = run_identity_query(nested, "rev-parse", "--show-toplevel")
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout).strip()
-        raise RepositoryCheckoutError(f"Paired Checkout is unavailable at {nested}: {detail}")
-    try:
-        top = Path(result.stdout.strip()).resolve()
-        expected = nested.resolve()
-        same_root = top.samefile(expected)
-    except OSError as exc:
-        raise RepositoryCheckoutError(
-            f"Paired Checkout cannot be resolved at {nested}: {exc}"
-        ) from exc
-    if not same_root:
-        raise RepositoryCheckoutError(
-            f"Paired Checkout has unexpected root {top}; expected {expected}"
-        )
-    return RepositoryCheckout(nested, prefix)
-
-
-def is_paired_root_change(
-    change: ProjectRepositoryChange, paired: RepositoryCheckout | None
-) -> bool:
-    """Only an untracked authenticated Paired Checkout root belongs to its own repository."""
-    return paired is not None and change.status == "??" and change.path == f"{paired.path_prefix}/"
-
-
-def common_git_dir(worktree: Path) -> Path | None:
-    result = run_identity_query(worktree, "rev-parse", "--git-common-dir")
-    if result.returncode != 0 or not result.stdout.strip():
-        return None
-    path = Path(result.stdout.strip())
-    if not path.is_absolute():
-        path = worktree / path
-    try:
-        return path.resolve()
-    except OSError:
-        return None
 
 
 class GitDirectoryInspectionError(RuntimeError):
@@ -204,15 +77,6 @@ def ref_sha(source: Path, ref: str) -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def inspect_symbolic_branch(worktree: Path) -> SymbolicBranchInspection:
-    """Inspect the worktree's attached branch with bounded Git execution."""
-    result = run_git(worktree, "symbolic-ref", "--quiet", "HEAD")
-    ref = result.stdout.strip()
-    if result.returncode == 0 and ref.startswith("refs/heads/"):
-        return SymbolicBranchInspection(ref.removeprefix("refs/heads/"), result)
-    return SymbolicBranchInspection(None, result)
-
-
 def parse_porcelain_z(stdout: str) -> tuple[ProjectRepositoryChange, ...]:
     """Parse NUL-delimited porcelain output, consuming rename origins."""
     fields = [field for field in stdout.split("\0") if field]
@@ -243,9 +107,8 @@ def run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
 def git_ls_files(source: Path, flags: list[str], paths: list[str]) -> list[str] | None:
     """Return what ``git ls-files`` with *flags* lists of *paths*, run in *source*.
 
-    Git answers from the repository holding *source*: a Versioned Booley
-    Directory's own, or the RTL repository that tracks or ignores it. A nested
-    repository is listed as its directory. ``None`` means Git cannot answer.
+    Git answers from the repository holding *source*. A nested repository is
+    listed as its directory. ``None`` means Git cannot answer.
     """
     argv = ["git", "--literal-pathspecs", "ls-files", "-z", *flags, "--", *paths]
     try:

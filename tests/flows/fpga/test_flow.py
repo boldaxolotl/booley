@@ -1574,16 +1574,15 @@ def test_vivado_run_logs_are_the_commands_kill_logs(tmp_path, state_file):
     assert seen == [logs[1:]]
 
 
-@pytest.mark.parametrize("topology", ["standalone", "linked"])
 def test_fpga_baseline_materializes_project_topologies(
-    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution, monkeypatch, topology
+    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution, monkeypatch
 ) -> None:
     from tests.flows.test_baseline_worktree import (
         _assert_topology_baseline,
         _project_topology_checkout,
     )
 
-    root, revision = _project_topology_checkout(tmp_path, monkeypatch, topology)
+    root, revision = _project_topology_checkout(tmp_path, monkeypatch)
     baselines: list[Path] = []
     edit = resolution.edit
 
@@ -1845,8 +1844,7 @@ def test_fpga_output_matches_golden(
     from tests.golden.conftest import assert_matches_golden
 
     @contextmanager
-    def fake_worktree(project_root, ref, *, paired_project):
-        del paired_project
+    def fake_worktree(project_root, ref):
         wt = Path(project_root) / ".booley" / f".baseline-wt-fake-{ref}"
         wt.mkdir(parents=True, exist_ok=True)
         yield wt
@@ -1998,7 +1996,7 @@ def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
     )
 
 
-@pytest.mark.parametrize("topology", ["plain", "stealth-versioned", "non-versioned"])
+@pytest.mark.parametrize("topology", ["plain", "non-versioned"])
 def test_fpga_baseline_commit_export_topologies_and_delta(
     tmp_path: Path, resolution: _Resolution, monkeypatch: pytest.MonkeyPatch, topology: str
 ) -> None:

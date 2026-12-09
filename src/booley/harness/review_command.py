@@ -216,8 +216,8 @@ def _review(project_root: Path, request: ReviewRequest) -> int:
     key_of(project_root, commit)  # a refusal now saves the export
     main = BooleyPaths.for_checkout(project_root).common_dir
     run_id = new_run_id()
-    with exported_commit(project_root, commit, main, run_id) as (checkout, export):
-        keyed = key_of(project_root, commit, export.paired_commit)
+    with exported_commit(project_root, commit, main, run_id) as checkout:
+        keyed = key_of(project_root, commit)
         declared = load_reviews(checkout, request.target)
         changed, folders = _changed_paths(
             changed_files(project_root, base_commit, commit), checkout, declared

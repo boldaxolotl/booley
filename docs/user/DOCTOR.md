@@ -81,7 +81,7 @@ To fix a problem yourself, follow the `→` hint under it.
 
 | Check ID | Level | Meaning and fix |
 |---|---|---|
-| `project.booley-dir-link` | `✗` | `.booley` at the Project Root is a symlink, so Doctor stops immediately. On the host, remove the link, move its target to `.booley` at the Project Root (or, if the target is its own Git repository, clone it to `.booley`), rerun `booley init`, then recreate a running Sandbox. |
+| `project.booley-dir-link` | `✗` | `.booley` at the Project Root is a symlink, so Doctor stops immediately. On the host, remove the link, move its target to `.booley` at the Project Root, rerun `booley init`, then recreate a running Sandbox. |
 
 ## Automatic checks
 

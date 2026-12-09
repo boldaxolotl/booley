@@ -945,12 +945,17 @@ def test_live_tree_notices(
         assert "untracked" not in err
 
 
-def stealth_project(tmp_path: Path, metrics: str) -> Path:
-    """A project whose ``.booley/`` is its own Git repository, excluded from the RTL one."""
+def nested_repository_project(tmp_path: Path, metrics: str, layout: str) -> Path:
+    """A project whose ``.booley/`` is its own Git repository.
+
+    *layout* ``nested-only`` excludes it from the RTL repository; ``also-in-project``
+    commits the same rules there too.
+    """
     project = write_metrics_project(tmp_path / "proj", metrics)
     git(project, "init", "-q", "-b", "main")
-    exclude = project / ".git" / "info" / "exclude"
-    exclude.write_bytes(exclude.read_bytes() + b"/.booley/\n")
+    if layout == "nested-only":
+        exclude = project / ".git" / "info" / "exclude"
+        exclude.write_bytes(exclude.read_bytes() + b"/.booley/\n")
     git(project, "add", "-A")
     git(project, "commit", "-q", "-m", "rtl")
     data = project / ".booley"
@@ -960,42 +965,20 @@ def stealth_project(tmp_path: Path, metrics: str) -> Path:
     return project
 
 
-@pytest.mark.parametrize("edited", ["tests.toml", "metrics.toml"])
-def test_stealth_notes_uncommitted_booley_directory_changes(
+@pytest.mark.parametrize("layout", ["nested-only", "also-in-project"])
+def test_measure_refuses_a_booley_directory_repository(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    edited: str,
+    layout: str,
 ) -> None:
-    project = stealth_project(tmp_path, ONE_LINT_TABLE)
+    project = nested_repository_project(tmp_path, ONE_LINT_TABLE, layout)
     script_children(monkeypatch, lambda tables, _c: outcome_of(tables, [0]))
-    assert run_command(monkeypatch, project) == 0
-    capsys.readouterr()
-    assert run_command(monkeypatch, project) == 0
-    clean = capsys.readouterr()
-    assert "note:" not in clean.err
-    before = {path: path.read_bytes() for path in stored_runs(project)}
-    with (project / ".booley" / edited).open("ab") as handle:
-        handle.write(b"# edited\n")
-    marker = "uncommitted changes in the Booley Directory's repository"
 
-    for arguments in ((), ("--again",)):
-        assert run_command(monkeypatch, project, *arguments) == 0
-        captured = capsys.readouterr()
-        lines = [text for text in captured.err.splitlines() if marker in text]
-        assert len(lines) == 1, captured.err
-        line = lines[0]
-        assert ("metrics.toml" in line) is (edited == "metrics.toml")
-        assert "working tree" not in captured.err
-        assert "note:" not in captured.out
-        if not arguments:
-            assert captured.out == clean.out
-            assert {path: path.read_bytes() for path in stored_runs(project)} == before
+    assert run_command(monkeypatch, project) != 0
 
-    git(project, "commit", "-q", "--allow-empty", "-m", "same tree")
-    for arguments in (("HEAD~1",), ("--again", "HEAD~1")):
-        assert run_command(monkeypatch, project, *arguments) == 0
-        assert "note:" not in capsys.readouterr().err
+    assert "its own Git repository" in capsys.readouterr().err
+    assert not stored_runs(project)
 
 
 def test_an_unreadable_status_does_not_hide_the_stored_run(

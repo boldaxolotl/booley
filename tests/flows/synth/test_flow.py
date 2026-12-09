@@ -3039,8 +3039,7 @@ def test_timing_markers_rederived_from_openroad_log(synth_cli: SynthCli, scenari
 
 
 @contextmanager
-def _fake_baseline_worktree(project_root: Path, ref: str, *, paired_project):
-    del paired_project
+def _fake_baseline_worktree(project_root: Path, ref: str):
     """Stand-in for ``baseline_worktree``: yields a real dir under the project
     (so path derivations work) without touching git. Records nothing itself;
     tests that need enter/exit tracking define their own."""
@@ -4209,9 +4208,8 @@ def test_1095_aggregate_error_reasons_match_exit(flow_and_state, kind):
     ) in result.report_text
 
 
-@pytest.mark.parametrize("topology", ["standalone", "linked"])
 def test_synth_baseline_materializes_project_topologies(
-    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, topology: str
+    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tests.flows.test_baseline_worktree import (
         _assert_topology_baseline,
@@ -4219,7 +4217,7 @@ def test_synth_baseline_materializes_project_topologies(
         _project_topology_checkout,
     )
 
-    root, revision = _project_topology_checkout(tmp_path, monkeypatch, topology)
+    root, revision = _project_topology_checkout(tmp_path, monkeypatch)
     _git(root, "reset", "--mixed", revision)
     monkeypatch.setattr(TargetCatalog, "build", _REAL_CATALOG_BUILD)
     roots: list[Path] = []
@@ -4732,7 +4730,7 @@ def test_synth_output_matches_golden(
     assert "µm²" not in rows[0] and "None" not in rows[0]
 
 
-@pytest.mark.parametrize("topology", ["plain", "stealth-versioned", "non-versioned"])
+@pytest.mark.parametrize("topology", ["plain", "non-versioned"])
 def test_synth_baseline_commit_export_topologies_and_delta(
     synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, topology: str
 ) -> None:
