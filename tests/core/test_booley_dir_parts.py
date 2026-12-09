@@ -108,10 +108,11 @@ def _seed_legacy_project(root: Path) -> Path:
     from tests.booley_checkouts_support import commit_all, init_repo
 
     init_repo(root)
+    (root / "live.core").write_bytes(b"CAPI=2:\nname: ::live:0\n")
     booley_dir = root / ".booley"
     tracked = {
         "booley.toml": b'[project]\nname = "legacy"\n',
-        "cores/live.core": b"CAPI=2:\nname: ::live:0\n",
+        "cores/retired.core": b"CAPI=2:\nname: ::retired:0\n",
         "goals/history/G1.md": b"# old goal\n",
         "tickets/history/T1.md": b"# old ticket\n",
         "project/legacy.txt": b"old\n",
@@ -161,13 +162,13 @@ def test_project_with_tracked_retired_histories_and_old_nested_checkout_stays_cl
 
     dest = tmp_path / "snapshot"
     skipped = set(copy_snapshot(booley_dir, dest))
-    assert (dest / "booley.toml").is_file() and (dest / "cores" / "live.core").is_file()
+    assert (dest / "booley.toml").is_file() and (dest / "cores" / "retired.core").is_file()
     assert not (dest / "goals").exists() and not (dest / "tickets").exists()
     assert not (dest / ".baseline-wt-old").exists()
     assert skipped.isdisjoint({"goals", "tickets", "project"})
 
     assert untracked_common_paths(root, booley_dir) == ["runtime/jobs"]
-    assert discover_cores(root) == [(booley_dir / "cores" / "live.core").resolve()]
+    assert discover_cores(root) == [(root / "live.core").resolve()]
 
 
 def test_unclassified_path_is_rejected():

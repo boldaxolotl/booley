@@ -497,8 +497,11 @@ def test_untracked_live_core_is_not_an_exported_target(tmp_path: Path) -> None:
 
     live = {h.vlnv for h in TargetCatalog.build(repo).list()}
     exported = {h.vlnv for h in TargetCatalog.build(result.root).list()}
-    assert {"acme:ip:live_rtl:1.0", "acme:ip:live_booley:1.0"} <= live
-    assert exported == {"acme:ip:alpha:1.0", "acme:ip:beta:1.0"}
+    assert live == {"acme:ip:alpha:1.0", "acme:ip:live_rtl:1.0"}
+    assert exported == {"acme:ip:alpha:1.0"}
+    # `.booley/cores/` is retired: its committed files are exported but declare no Target.
+    assert (result.root / ".booley" / "cores" / "beta.core").is_file()
+    assert not (result.root / ".booley" / "cores" / "live_booley.core").exists()
 
 
 def test_versioned_booley_dir_submodules_are_opt_in(tmp_path: Path) -> None:
