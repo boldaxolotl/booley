@@ -143,7 +143,8 @@ Sandbox if the container limit changed and repeat the heaviest synthesis.
   config as reported by doctor. Re-run `booley init` when doctor recommends it.
 - For container/image failures, verify the container runtime is running,
   inspect the active `[sandbox].image`, rebuild the project image if
-  configured, and re-run `booley host doctor` on the host.
+  configured, and re-run `booley host doctor` on the host for a missing or
+  stale image, or `booley doctor` in the Sandbox for a missing tool.
 - Never edit board files directly while fixing setup; use Booley CLIs for
   board operations.
 - A dirty git working tree is a NOTE. Settle the intended setup files before the

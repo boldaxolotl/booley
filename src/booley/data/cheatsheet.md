@@ -249,7 +249,7 @@ it.
 | `booley init` | Set up project; on the host also pull or build the image |
 | `booley init --force` | Refresh Booley-managed resources; keep caches and user files |
 | `booley host doctor` | Check the image and the Sandbox's setup from the host |
-| `booley doctor` | Verify the container's EDA tools (Sandbox only) |
+| `booley doctor` | Check the Project's configuration and EDA tools, in the Sandbox |
 | `booley session up [--no-ui]` | Start the Sandbox; print a link that pairs a browser with Booley UI (the Sandbox's web interface); `--no-ui` starts none |
 | `booley session pair` | Print a new Booley UI pairing link for the running Sandbox |
 | `booley session enter [-- cmd]` | Open a shell in it from the host, or run one command; in Booley UI, use a thread's terminal |

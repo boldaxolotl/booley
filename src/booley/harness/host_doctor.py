@@ -25,7 +25,6 @@ from booley.config.gateway import GATEWAY_AUTH
 from booley.config.sandbox import project_image_name
 from booley.core import docker_cli, sandbox_detection
 from booley.core.boundary import require_list, require_str_value
-from booley.core.sandbox_detection import sandbox_doctor
 from booley.harness import host_diagnostics, image_lifecycle
 from booley.harness.setup import readiness
 from booley.harness.setup.docker_image import DOCKER_IMAGE, FLAVOR_IMAGES
@@ -472,6 +471,6 @@ def inspect_host_subscription_note(cli: str) -> DiagnosticReport:
     label = _AGENT_APP_LABELS[cli]
     findings.note(
         f"{label}: subscription sign-in is checked inside the Sandbox; "
-        f"run {sandbox_doctor()} to check it"
+        f"run {sandbox_detection.sandbox_doctor()} to check it"
     )
     return findings.report()

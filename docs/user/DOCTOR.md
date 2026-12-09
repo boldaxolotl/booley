@@ -12,14 +12,12 @@ reports a failing test is healthy machinery; the Flows judge the design.
 
 Doctor has one command for each side of the Sandbox:
 
-- **`booley host doctor`** in a host terminal: the Booley install, Docker, the
-  Sandbox Image, the Sandbox's setup, and Booley UI's relay. See
+- **`booley host doctor`** in a host terminal; see
   [Check the host only](#check-the-host-only).
 - **`booley doctor`** in a [container terminal](USAGE.md#read-this-first) (a
   Booley UI thread's terminal, or `booley session enter -- booley doctor` on
-  the host): the configuration, the tools, the MCP server (Booley's own server
-  must answer on its port; another process holding the port fails the check),
-  Booley UI, the [Dashboard](USAGE.md#the-dashboard), and agent setup inside
+  the host): the configuration, the tools, the MCP server, Booley UI, the
+  [Dashboard](USAGE.md#the-dashboard), and agent setup inside
   the Sandbox.
 
 Run plain `booley doctor` in the Sandbox for everyday checks. It checks
