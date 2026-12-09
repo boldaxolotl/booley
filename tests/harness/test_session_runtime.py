@@ -53,6 +53,7 @@ from booley.runtime.session.session_admission import (
 )
 from booley.runtime.session.session_refresh import RefreshImage
 from tests.booley_checkouts_support import committed_linked_worktree, isolate_git
+from tests.conftest import running_as_root
 from tests.devcontainer_spec_support import build_spec
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.flexnet_relay_topology import healthy_topology
@@ -1857,7 +1858,7 @@ class TestT3CodeRelay:
 
         assert not any(t3_relay.relay_store().path(str(root.resolve())).exists() for root in roots)
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permissions")
+    @pytest.mark.skipif(running_as_root(), reason="root ignores permissions")
     def test_session_up_keeps_the_relay_record_of_an_unreadable_root(
         self,
         workspace: Path,

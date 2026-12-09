@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import tomllib
 from pathlib import Path
 
@@ -12,6 +11,7 @@ import pytest
 from booley.flows.sim.coverage_waiver_entries import parse_waiver_entries, source_lines_sha256
 from booley.flows.sim.coverage_waivers import CoverageRepositoryRoots
 from booley.runtime.runtime_context import RuntimeLocation
+from tests.conftest import running_as_root
 from tests.flows.sim.test_coverage_policy import _TARGET
 from tests.flows.sim.test_coverage_record import _BRANCH_POINT_ID, _POINT_ID, _TESTBENCH_POINT_ID
 from tests.flows.sim.test_coverage_waiver_entries import (
@@ -171,7 +171,7 @@ def test_without_a_usable_waiver_table(
     assert (out + err).startswith(message)
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="needs POSIX directory permission bits")
+@pytest.mark.skipif(running_as_root(), reason="needs POSIX directory permission bits")
 def test_failed_write_names_the_file_and_exits_2(project, monkeypatch, capsys) -> None:
     first = _write_approvals(project, _approval("x", _POINT_ID), source="a/x.sv")
     second = _write_approvals(project, _approval("line", _POINT_ID))

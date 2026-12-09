@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path
 
 import pytest
 
 from booley.harness.setup import cleanup_cli
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
+from tests.conftest import running_as_root
 
 MARKER = ".booley-setup-run"
 
@@ -72,7 +72,7 @@ def test_apply_refuses_unowned_run_root(tmp_path, capsys):
 
 
 def test_apply_failure_keeps_marker_for_retry(tmp_path, capsys):
-    if os.geteuid() == 0:
+    if running_as_root():
         pytest.skip("directory permissions are not enforced here")
     _, run_root = _prepared(tmp_path, capsys)
     locked = run_root / "locked"

@@ -15,7 +15,7 @@ from typing import Any, NamedTuple
 
 import pytest
 from tests.ci.https_opener_fake import Answer, HttpsOpenerFake
-from tests.conftest import add_git_command_config
+from tests.conftest import add_git_command_config, running_as_root
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.git_support import commit_files, git, repository
 from tests.path_tool_fake import PathToolFake
@@ -211,7 +211,7 @@ def test_a_surface_without_its_version_is_refused(
     assert _contents(repo, files) == _encoded(files)
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="needs a directory that refuses writes")
+@pytest.mark.skipif(running_as_root(), reason="needs a directory that refuses writes")
 def test_set_version_can_be_rerun_after_a_failed_write(tmp_path: Path) -> None:
     repo = _commit(tmp_path, _tree("1.2.2"))
     locked = repo / "crates/bwave/schema"
@@ -740,7 +740,7 @@ def test_qa_upstream_pins_match_the_demo_contract() -> None:
 
 
 _NEEDS_REFUSED_WRITES = pytest.mark.skipif(
-    os.geteuid() == 0, reason="needs a directory that refuses writes"
+    running_as_root(), reason="needs a directory that refuses writes"
 )
 _FRAGMENT = "changelog.d/10.fix.md"
 _PREPARED_NOTES = "\n### Bug fixes\n\n- Prepared.\n\n"

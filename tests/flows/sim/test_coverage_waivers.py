@@ -26,6 +26,7 @@ from booley.flows.sim.coverage_waivers import (
     CoverageWaiverValidationError,
     load_approved_waiver_set,
 )
+from tests.conftest import running_as_root
 from tests.flows.sim.test_coverage_policy import _TARGET
 from tests.flows.sim.test_coverage_policy import _coverage_record as _policy_record
 from tests.flows.sim.test_coverage_policy import _criterion as _policy_criterion
@@ -320,7 +321,7 @@ def test_non_regular_files_and_invalid_roots_are_rejected(tmp_path: Path) -> Non
     assert (dir_read_err.value.relative_path, dir_read_err.value.kind) == ("rtl", "invalid")
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="POSIX non-root chmod(0) enforcement")
+@pytest.mark.skipif(running_as_root(), reason="POSIX non-root chmod(0) enforcement")
 def test_unreadable_rtl_file_is_rejected(tmp_path: Path) -> None:
     roots = _roots(tmp_path)
     locked = roots.rtl_repository / "rtl" / "locked.sv"

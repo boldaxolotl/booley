@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.conftest import symlink_or_skip
+from tests.conftest import running_as_root, symlink_or_skip
 from tests.runtime.test_image_identity import _hex, _img, _metadata
 
 from booley.config.sandbox import project_image_name_for_identity
@@ -73,7 +73,7 @@ def test_schema_v1_canonical_input_hash_determinism_and_sensitivity(tmp_path: Pa
         c.collect_context_digests(tmp_path / "missing")
     with pytest.raises(c.ImageContractError, match="not a directory"):
         c.collect_context_digests(ctx / "Dockerfile")
-    if os.name == "posix" and os.geteuid() != 0:
+    if os.name == "posix" and not running_as_root():
         locked = ctx / "locked"
         locked.mkdir()
         (locked / "secret.txt").write_bytes(b"hidden\n")

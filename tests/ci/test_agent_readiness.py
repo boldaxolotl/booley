@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
 import tomllib
@@ -11,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from tests.bwave.native_binary import require_native_binary
+from tests.conftest import running_as_root
 from tests.git_command_fake import GitCommandFake
 from tests.git_support import git, repository
 from tests.path_tool_fake import PathToolFake
@@ -526,7 +526,7 @@ def _count_unreadable(root, fake, monkeypatch):
 
 
 def _unreadable_gitfile(root, fake, monkeypatch):
-    if os.geteuid() == 0:
+    if running_as_root():
         pytest.skip("needs a mode-000 file that its owner cannot read")
     plain = root.parent / "plain"
     plain.mkdir()

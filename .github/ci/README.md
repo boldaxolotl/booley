@@ -90,8 +90,7 @@ text, argument parsing, and config loaders on Windows.
 
 A test runs on Windows only when the code it exercises runs on a Windows host
 and the test drives real OS behavior there; a faked platform or a mocked process
-does not count (see
-[principle 16](../../docs/internals/CODING_PRINCIPLES.md#16-verification-is-deterministic-and-bounded)).
+does not count (see [principle 16][principle-16]).
 Register only such tests in `tests/os_specific.py`, the only place that applies
 the `os_specific` marker. Keep them in small modules: when a module mixes them
 with other tests, move them into a registered `<module>_host.py` sibling. A test
@@ -99,6 +98,8 @@ module of Sandbox-only code that branches on the platform stays registered and
 is listed in `tests/sandbox_only.py`, so Windows collects and skips it.
 The marker skips nothing; the Windows `test` legs select on it (see
 [Which Python and OS runs which tests](#which-python-and-os-runs-which-tests)).
+
+[principle-16]: ../../docs/internals/CODING_PRINCIPLES.md#16-verification-is-deterministic-and-bounded
 
 `tests/architecture/test_os_specific_tests.py` fails on:
 
