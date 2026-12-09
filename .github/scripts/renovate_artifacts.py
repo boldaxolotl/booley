@@ -6,6 +6,7 @@ checkout, the current directory, and acts only on the upgrades it owns::
 
     python3 renovate_artifacts.py agent-cli-lock   # agent-clis-package.json -> its lock
     python3 renovate_artifacts.py constraints      # pyproject.toml, CI requirements -> constraints
+                                                   # and the packaging-tools lock
 
 ``agent-cli-lock``: Renovate bumps the manifest but cannot find its lock, which
 ``npm install --package-lock-only`` regenerates from copies named as npm expects.
@@ -14,14 +15,19 @@ checkout, the current directory, and acts only on the upgrades it owns::
 each exact version Renovate proposes in ``pyproject.toml`` or a
 ``.github/ci/requirements-*.txt`` file, which is passed as an exact
 ``--upgrade-package`` request (a floor in ``pyproject.toml`` would otherwise keep the
-old pin).
+old pin). It then compiles the hashed packaging-tools lock against the new
+constraints with ``BUILD_LOCK_COMMAND``, passing the same requests; when that fails,
+the constraints file is put back, so the two files never disagree.
 
 The branch is data. npm runs where only the two copies exist (no branch ``.npmrc``)
 with ``--ignore-scripts``, and only after the manifest names exact registry
 versions and the lock registry tarballs (a git or URL dependency would make npm
 clone and prepare foreign code). uv runs with ``--no-build`` (no build backend),
 ``--no-config`` (no ``[tool.uv]``) and ``--no-sources`` (no git, path or URL
-redirect). The script comes from the runner's default-branch checkout; stdlib-only.
+redirect). It reads ``.github/ci/requirements-build.txt`` only when every line is a
+comment or an exact pin: a requirements file can name an index, an include or a URL,
+which those flags do not cover. The script comes from the runner's default-branch
+checkout; stdlib-only.
 
 Exit 0: done, or nothing to do. Exit 1: a tool failed, timed out or is missing, or an
 input is refused; the repository file is left as it was and the message reaches the PR
@@ -48,6 +54,14 @@ AGENT_CLI_MANIFEST = "src/booley/data/docker/agent-clis-package.json"
 AGENT_CLI_LOCK = "src/booley/data/docker/agent-clis-package-lock.json"
 CONSTRAINTS_FILE = ".github/ci/constraints.txt"
 PYPROJECT = "pyproject.toml"
+BUILD_REQUIREMENTS = ".github/ci/requirements-build.txt"
+BUILD_LOCK = ".github/ci/requirements-build.lock"
+# The one command that writes the packaging-tools lock; ci_constraints.py checks its header.
+# Compiled against the constraints, so a package both files pin has one version.
+BUILD_LOCK_COMMAND = (
+    f"uv pip compile {BUILD_REQUIREMENTS} -c {CONSTRAINTS_FILE} --generate-hashes"
+    f" --universal --python-version 3.11 -o {BUILD_LOCK}"
+)
 
 # What ``ci_constraints.regenerate_command`` produces: nothing else is run from a header.
 _COMPILE_COMMAND = re.compile(
@@ -61,6 +75,10 @@ _EXACT_PIN = re.compile(r"==\s*(?P<version>[0-9][0-9A-Za-z.+!_-]*)")
 _RANGE_MARK = re.compile(r"[<>,*]|~=|!=")
 # A PEP 508 project name: it lands in uv's argv, so a URL or extras form is refused.
 _PROJECT_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
+# The only line of the build requirements, besides comments, that uv may read.
+_EXACT_REQUIREMENT = re.compile(
+    r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?==[0-9][0-9A-Za-z.+!_-]*"
+)
 # An exact version, or an alias of one: what the agent CLI manifest holds today.
 _EXACT_SPEC = re.compile(r"(npm:(@[\w.-]+/)?[\w.-]+@)?\d+\.\d+\.\d+([-+][\w.+-]*)?")
 _DEPENDENCY_SECTIONS = (
@@ -176,35 +194,63 @@ def agent_cli_lock(root: Path) -> None:
             raise ArtifactError(f"cannot write {AGENT_CLI_LOCK}: {error}") from error
 
 
+def _read_text(root: Path, relative: str) -> str:
+    try:
+        return (root / relative).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise ArtifactError(f"cannot read {relative}: {error}") from error
+
+
+def _require_exact_pins(root: Path) -> None:
+    """Refuse build requirements holding anything but comments and exact pins."""
+    for number, line in enumerate(_read_text(root, BUILD_REQUIREMENTS).splitlines(), start=1):
+        text = line.strip()
+        if text and not text.startswith("#") and _EXACT_REQUIREMENT.fullmatch(text) is None:
+            raise ArtifactError(
+                f"{BUILD_REQUIREMENTS} line {number} is not an exact pin: {text!r}"
+            )
+
+
+def _compile(command: str, requests: Sequence[str], root: Path) -> None:
+    """Run uv ``command`` with the safety flags; uv writes its header as ``command``.
+
+    uv resolves before it writes, so a failed resolution leaves its output untouched.
+    """
+    _run_tool(
+        [
+            *shlex.split(command),
+            "--no-build",
+            "--no-config",
+            "--no-sources",
+            *requests,
+            "--custom-compile-command",
+            command,
+        ],
+        root,
+    )
+
+
 def constraints(root: Path, upgrades: Sequence[Upgrade]) -> None:
-    """Regenerate the CI constraints file with the command in its own header.
+    """Regenerate the CI constraints file with its header command, then the build lock.
 
     Each exact upgrade of the branch is requested from uv, so a package that
     ``pyproject.toml`` only floors still moves to the version Renovate proposed.
     """
-    try:
-        lines = (root / CONSTRAINTS_FILE).read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError) as error:
-        raise ArtifactError(f"cannot read {CONSTRAINTS_FILE}: {error}") from error
+    original = _read_text(root, CONSTRAINTS_FILE)
+    lines = original.splitlines()
     header = lines[_HEADER_LINE].removeprefix("#").strip() if len(lines) > _HEADER_LINE else ""
     if _COMPILE_COMMAND.fullmatch(header) is None:
         raise ArtifactError(
             f"{CONSTRAINTS_FILE} line {_HEADER_LINE + 1} is not the expected compile command"
         )
     requests = _upgrade_requests(upgrades)  # refused before uv runs
-    # uv resolves before it writes, so a failed resolution leaves the file untouched.
-    _run_tool(
-        [
-            *shlex.split(header),
-            "--no-build",
-            "--no-config",
-            "--no-sources",
-            *requests,
-            "--custom-compile-command",
-            header,
-        ],
-        root,
-    )
+    _require_exact_pins(root)
+    _compile(header, requests, root)
+    try:
+        _compile(BUILD_LOCK_COMMAND, requests, root)
+    except ArtifactError:
+        (root / CONSTRAINTS_FILE).write_text(original, encoding="utf-8", newline="")
+        raise
 
 
 def main(argv: Sequence[str] | None = None) -> int:
