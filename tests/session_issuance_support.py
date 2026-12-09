@@ -28,7 +28,7 @@ SHIPPED_T3_POLICY = (Path(dc.__file__).parents[2] / "data/docker/t3code-policy.j
 
 def issue_project(
     project: Path, *, sandbox_image_id: str | None = None, **options: Any
-) -> tuple[dict[str, Any], runtime_spec.Issuance]:
+) -> tuple[sandbox_spec.SandboxSpec, runtime_spec.Issuance]:
     """Issue *project* as production does; return the issued spec and its stamp.
 
     *options* are the other `IssuanceRequest` fields (``agent_app``, ...).
@@ -37,6 +37,15 @@ def issue_project(
     preview = runtime_spec.preview_issuance(request)
     outcome = runtime_spec.issue(request, expected=preview)
     return preview.spec, outcome.issuance
+
+
+def write_v5_spec_file(project: Path, mounts: list[str]) -> bytes:
+    """Write the version-5 spec file of *project*; its reader takes only *mounts*."""
+    path = dc.devcontainer_path(project)
+    path.parent.mkdir(exist_ok=True)
+    content = (json.dumps({"mounts": mounts}) + "\n").encode("utf-8")
+    path.write_bytes(content)
+    return content
 
 
 _PREVIOUS_HOOK = "python -m booley.runtime.incontainer_live_preview"

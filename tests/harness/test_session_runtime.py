@@ -350,15 +350,33 @@ def _resolve_workspace_variables(value: str, workspace: Path) -> str:
     return value.replace("${localWorkspaceFolder}", docker_mount_path(workspace))
 
 
+def _dict_mounts(
+    spec: dict, workspace: Path
+) -> tuple[tuple[sandbox_spec.BindMount, ...], tuple[sandbox_spec.VolumeMount, ...]]:
+    binds = [sandbox_spec.BindMount(docker_mount_path(workspace), "/work")]
+    volumes: list[sandbox_spec.VolumeMount] = []
+    for raw in spec.get("mounts") or ():
+        words = _resolve_workspace_variables(raw, workspace).split(",")
+        parts = dict(word.split("=", 1) for word in words if "=" in word)
+        if parts["type"] == "bind":
+            readonly = words[-1] == "readonly"
+            binds.append(sandbox_spec.BindMount(parts["source"], parts["target"], readonly))
+        else:
+            volumes.append(sandbox_spec.VolumeMount(parts["source"], parts["target"]))
+    return tuple(binds), tuple(volumes)
+
+
 def _dict_to_sandbox_spec(spec: dict, workspace: Path) -> sandbox_spec.SandboxSpec:
-    """Type a test dict spec for ``validate_issued`` fixtures, parsing it as issuance does."""
-    mounts = [_resolve_workspace_variables(raw, workspace) for raw in spec.get("mounts") or ()]
-    env, forwarded, binds, volumes = runtime_spec._spec_env_and_mounts(
-        workspace, spec | {"mounts": mounts}
-    )
+    """Type a test dict spec for ``validate_issued`` fixtures."""
+    env = {**spec.get("remoteEnv", {}), **spec.get("containerEnv", {})}
+    forwarded = tuple(key for key, value in env.items() if value == f"${{localEnv:{key}}}")
+    env = {key: value for key, value in env.items() if key not in forwarded}
+    binds, volumes = _dict_mounts(spec, workspace)
     args = spec.get("runArgs") or []
     nets = _flag_values(args, "--network") or [dc.EGRESS_NETWORK]
-    memory, memory_swap = runtime_spec._extract_memory_limits(args)
+    memory, memory_swap = (
+        next(iter(_flag_values(args, flag)), "") for flag in ("--memory", "--memory-swap")
+    )
     return sandbox_spec.SandboxSpec(
         image=str(spec["image"]),
         agent_app=env.get("BOOLEY_AGENT_APP", dc.APP_NONE),
@@ -1160,7 +1178,7 @@ def _issued_spec(workspace: Path, **options: object) -> dict:
     spec = build_spec(
         "claude", image="sha256:test", booley_dir_source=str(workspace / ".booley"), **options
     )
-    runtime_spec.pin_image(spec)
+    spec["containerEnv"][runtime_spec.SANDBOX_IMAGE_ID_ENV] = spec["image"]
     return spec
 
 
