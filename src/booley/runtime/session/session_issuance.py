@@ -2279,7 +2279,7 @@ def _validate_typed_mounts(
     spec: sandbox_spec.SandboxSpec,
     requirements: eda_requirements.SessionEdaRequirements,
     stamp: Issuance,
-    t3_policy: tuple[bytes | None, bool],
+    t3_policy: tuple[bytes | None, bool] | None,
     *,
     published: bool,
 ) -> tuple[str, str | None]:
@@ -2301,7 +2301,7 @@ def _validate_typed_mounts(
         _require_exact_readonly_mount(raw_mounts, requirements.installation_mount)
     elif any(_mount_target(m) == CONTAINER_TARGET for m in raw_mounts):
         raise RuntimeSpecError("issued SandboxSpec exposes Vivado without host authorization")
-    policy, changed = t3_policy
+    policy, changed = t3_policy or _narrowed_t3_policy_for_record(spec.image, spec.cli_policies)
     t3_label_sha: str | None = None
     if policy is not None:
         digest = hashlib.sha256(policy).hexdigest()
@@ -2412,14 +2412,14 @@ def _validate_sealed_spec(
     stamp: Issuance,
     requirements: eda_requirements.SessionEdaRequirements,
     egress: str,
-    t3_policy: tuple[bytes | None, bool],
+    t3_policy: tuple[bytes | None, bool] | None,
     *,
     published: bool,
 ) -> None:
     """Admission's typed checks of one sealed spec.
 
     *t3_policy* is the narrowed T3 Code policy and whether it differs from the
-    image's. *published* adds the checks of the host files issuance creates (the
+    image's, or ``None`` to read it from the spec's image. *published* adds the checks of the host files issuance creates (the
     published policy file and the bind sources), which preparation lacks.
     """
     _validate_typed_core(spec, requirements, egress)
@@ -2460,15 +2460,7 @@ def validate_issued(project_root: Path) -> IssuedSandboxSpec:
         requirements = eda_requirements.with_relay_identity(
             leased, runner=host_docker.relay_docker
         )
-        _validate_sealed_spec(
-            project,
-            spec,
-            stamp,
-            requirements,
-            egress,
-            _narrowed_t3_policy_for_record(spec.image, spec.cli_policies),
-            published=True,
-        )
+        _validate_sealed_spec(project, spec, stamp, requirements, egress, None, published=True)
         _validate_grant_identity(stamp, requirements)
     return record
 
