@@ -1,4 +1,4 @@
-"""Public durable resume refusal diagnostics and immutable attempt evidence."""
+"""Public durable resume refusal diagnostics."""
 
 import json
 import os
@@ -12,7 +12,12 @@ import pytest
 from booley.flows.builtin_cli import parse_request
 from booley.flows.sim.execution import SimulationExecution
 from booley.flows.sim.flow import SimulateFlow
-from booley.flows.sim.record.codec import canonical_json_bytes, decode_simulation_record_manifest
+from booley.flows.sim.record import checkpoint_manifest, recover_simulation_checkpoint
+from booley.flows.sim.record.codec import (
+    canonical_json_bytes,
+    decode_simulation_record_manifest,
+    encode_simulation_record_document,
+)
 from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
 from booley.flows.sim.request import SimRequest
 from booley.fusesoc import fusesoc_registry
@@ -82,8 +87,7 @@ def _interrupted_simulation_record(
         )
         pytest.fail(str(result.outcome))
     sim_json = reports / "sim/1/targets/sim_0/simulation.json"
-    record_dir = sim_json.parent / "record"
-    assert list(record_dir.rglob("attempt.json"))
+    assert recover_simulation_checkpoint(sim_json).interrupted_attempts
     assert (
         json.loads(sim_json.read_text(encoding="utf-8"))["checkpoint"]["planning_disclosures"][0][
             "generated_files"
@@ -104,27 +108,6 @@ def _resume_until_execution(monkeypatch):
     monkeypatch.setattr(
         "booley.flows.sim.execution.record_executor.SimulationRecordExecutor.execute", resumed
     )
-
-
-def test_resume_accepts_attempts_recorded_with_the_diagnostic_policy(tmp_path, monkeypatch):
-    reports, manifest, _executions = _interrupted_simulation_record(tmp_path, monkeypatch)
-    old = sorted(manifest.parent.rglob("attempt.json"))
-    for path in old:  # the policy shape every Booley before this change wrote
-        document = json.loads(path.read_bytes())
-        document["policy"]["diagnostic"] = True
-        path.write_bytes(canonical_json_bytes(document))
-    before = {path: path.read_bytes() for path in old}
-
-    _resume_until_execution(monkeypatch)
-    with pytest.raises(KeyboardInterrupt, match="resume reached execution"):
-        SimulateFlow().execute(
-            SimRequest(resume_from=manifest, work_dir=tmp_path, report_dir=reports)
-        )
-
-    assert {path: path.read_bytes() for path in old} == before
-    new = [path for path in manifest.parent.rglob("attempt.json") if path not in before]
-    assert new
-    assert all("diagnostic" not in json.loads(path.read_bytes())["policy"] for path in new)
 
 
 _OWN_SECTION = '[sim_0]\ntests=["reset", "wrap"]\n'
@@ -319,20 +302,25 @@ def test_resume_refuses_a_planning_failure_before_its_dry_run(tmp_path, monkeypa
     assert len(executions) == 1
 
 
+def _planned_manifest(sim_json: Path) -> bytes:
+    manifest = checkpoint_manifest(recover_simulation_checkpoint(sim_json))
+    return encode_simulation_record_document(manifest)
+
+
 def _rewrite_manifest(sim_json: Path, edit):
-    """Rewrite the planned manifest through *edit* and re-bind checkpoint and interrupted attempts."""
-    manifest = sim_json.parent / "record" / "manifest.json"
-    document = json.loads(manifest.read_bytes())
+    """Rewrite the checkpoint's planned manifest through *edit* and re-bind its digest."""
+    document = json.loads(_planned_manifest(sim_json))
     document.pop("fingerprints")
     edit(document)
     rewritten = finalize_manifest(document)
-    manifest.write_bytes(rewritten.canonical_bytes())
     digest = manifest_digest(rewritten)
-    # Keep simulation.json checkpoint in sync with the rewritten manifest.
     envelope = json.loads(sim_json.read_bytes())
     old_cp = envelope["checkpoint"]
     old_by_id = {item["work_item_id"]: item for item in old_cp["work_items"]}
-    new_cp = {**json.loads(rewritten.canonical_bytes()), "$schema": old_cp["$schema"]}
+    new_cp = {
+        **json.loads(encode_simulation_record_document(rewritten)),
+        "$schema": old_cp["$schema"],
+    }
     new_cp["manifest_sha256"] = digest
     new_cp["checkout_root"] = old_cp["checkout_root"]
     new_cp["coverage_reference"] = old_cp["coverage_reference"]
@@ -348,12 +336,6 @@ def _rewrite_manifest(sim_json: Path, edit):
     ]
     envelope["checkpoint"] = new_cp
     sim_json.write_bytes(canonical_json_bytes(envelope))
-    # The interrupted attempt names the manifest it started under; re-bind it to the rewrite.
-    for attempt in manifest.parent.rglob("attempt.json"):
-        record = json.loads(attempt.read_bytes())
-        record["manifest_sha256"] = digest
-        record["workload_sha256"] = rewritten.document["fingerprints"]["workload_sha256"]
-        attempt.write_bytes(canonical_json_bytes(record))
 
 
 def test_legacy_interrupted_simulation_record_new_source_mapping_refuses_before_attempt(
@@ -370,7 +352,7 @@ def test_legacy_interrupted_simulation_record_new_source_mapping_refuses_before_
                 entry.pop("source_path", None)
 
     _rewrite_manifest(manifest, as_older_planner)
-    document = json.loads((manifest.parent / "record" / "manifest.json").read_bytes())
+    document = json.loads(_planned_manifest(manifest))
     assert document["$schema"] == "booley.simulation-record-manifest/v1"
     assert "source_path" not in document["planning_disclosures"][0]["generated_files"][0]
     before = _snapshot(manifest.parent)
@@ -418,11 +400,11 @@ def test_legacy_record_resumes_only_against_an_unchanged_suite(tmp_path, monkeyp
 
 def test_a_manifest_with_prerequisites_is_refused(tmp_path, monkeypatch):
     reports, manifest, executions = _interrupted_simulation_record(tmp_path, monkeypatch)
-    record_manifest = manifest.parent / "record" / "manifest.json"
-    stored = decode_simulation_record_manifest(record_manifest.read_bytes())
+    raw = _planned_manifest(manifest)
+    stored = decode_simulation_record_manifest(raw)
     linked = Path("targets/sim_0@baseline/record/manifest.json")
     (reports / "sim/1" / linked).parent.mkdir(parents=True)
-    (reports / "sim/1" / linked).write_bytes(record_manifest.read_bytes())
+    (reports / "sim/1" / linked).write_bytes(raw)
     entries = prerequisite_documents(SimpleNamespace(manifest=stored), linked)
     _rewrite_manifest(manifest, lambda document: document.update(prerequisites=entries))
     before = _snapshot(manifest.parent)

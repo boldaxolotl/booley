@@ -16,9 +16,8 @@ from booley.flows.sim.record import (
     SimulationRecordManifest,
     SimulationRecordRecoveryStatus,
     decode_simulation_record_manifest,
-    encode_simulation_record_manifest,
 )
-from booley.flows.sim.record.codec import canonical_json_bytes
+from booley.flows.sim.record.codec import canonical_json_bytes, encode_simulation_record_document
 from booley.flows.sim.record.flow_planning import (
     plan_coarse_simulation_record,
     plan_ordinary_hdl_simulation_record,
@@ -32,7 +31,7 @@ _SOAK = build_test_run("count", variant="soak", seed=42, args=("+iters=9",))
 
 
 def _decoded(manifest: SimulationRecordManifest) -> SimulationRecordManifest:
-    return decode_simulation_record_manifest(encode_simulation_record_manifest(manifest))
+    return decode_simulation_record_manifest(encode_simulation_record_document(manifest))
 
 
 def _coverage_plan(tmp_path: Path, *, no_waivers: bool, trace: bool = False):
@@ -136,7 +135,8 @@ def test_a_manifest_without_no_waivers_reads_as_waivers_apply(tmp_path: Path) ->
 
 
 def test_a_field_the_codec_accepts_malformed_is_an_integrity_error(tmp_path: Path) -> None:
-    document = json.loads(_coverage_plan(tmp_path, no_waivers=True).manifest.canonical_bytes())
+    plan = _coverage_plan(tmp_path, no_waivers=True)
+    document = json.loads(encode_simulation_record_document(plan.manifest))
     document["workload"]["no_waivers"] = "yes"
     document["simulation_record_id"] = None
     view = sim_record.SimulationRecordManifestView(

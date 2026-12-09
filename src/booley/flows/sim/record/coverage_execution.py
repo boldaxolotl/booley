@@ -366,19 +366,21 @@ class CoverageAggregateExecutor(SerialWorkExecutor):
 
     def _shared_build(self, request: WorkExecutionRequest) -> _SharedBuild:
         """The record's shared build, built by the first Test Run item that needs it."""
-        shared = self._shared.get(request.store.root)
+        shared = self._shared.get(request.bundle_store.root)
         if shared is None:
             shared = self._build_shared(request)
             # An OOM-killed build is built again when its item runs again (ADR 0087).
             if not work_item_attempt_requeues(passed=shared.failure is None):
-                self._shared[request.store.root] = shared
+                self._shared[request.bundle_store.root] = shared
         return shared
 
     def _build_shared(self, request: WorkExecutionRequest) -> _SharedBuild:
         execution = self._execution(request)
         build_id = str(uuid.uuid4())
         variant = cast(str, request.work_item["build_variant_id"])
-        ordinal, directory = request.store.allocate_build_attempt_directory(variant, build_id)
+        ordinal, directory = request.bundle_store.allocate_build_attempt_directory(
+            variant, build_id
+        )
         attempt = publish_build_attempt(request, directory, BuildScope.shared(build_id, ordinal))
 
         def ready(elapsed: float) -> _Launch:
@@ -420,7 +422,7 @@ class CoverageAggregateExecutor(SerialWorkExecutor):
         """Merge every kept Test Run once, in plan order, as the aggregate merges its runs."""
         self._attempts.take(request)
         started = time.monotonic()
-        shared = self._shared.get(request.store.root)
+        shared = self._shared.get(request.bundle_store.root)
         if shared is None:
             raise SimulationRecordIntegrityError("coverage merge has no shared build to merge")
         kept, grades = _kept_test_runs(request, shared)
@@ -454,7 +456,7 @@ class CoverageAggregateExecutor(SerialWorkExecutor):
     def _collect(
         self, request: WorkExecutionRequest, execution: SimulationExecutionPort
     ) -> CoverageTargetOutcome:
-        origin_invocation = request.store.root.parents[2]
+        origin_invocation = request.bundle_store.root.parents[2]
         nested_plan = replace(
             self._plan(request), invocation_dir=origin_invocation, started_at=utc_now_rfc3339()
         )
@@ -814,7 +816,7 @@ def _kept_test_runs(
 
     They are read from the Target's checkpoint, the resume authority (ADR 0102).
     """
-    recovery = recover_simulation_checkpoint(request.store.root.parent / "simulation.json")
+    recovery = recover_simulation_checkpoint(request.bundle_store.root.parent / "simulation.json")
     items = cast(tuple[Mapping[str, object], ...], request.manifest.document["work_items"])
     test_runs = {item["work_item_id"] for item in items if item["kind"] == "coverage_test_run"}
     bundle_id = None if shared.ready is None else shared.ready.bundle.document["bundle_id"]
@@ -837,7 +839,7 @@ def _kept_test_runs(
             continue  # blocked by the failed build: nothing ran
         if result["bundle_id"] != bundle_id:
             raise SimulationRecordIntegrityError("coverage merge never merges two builds' data")
-        directory = coverage_attempt_directory(request.store, item.work_item_id, result)
+        directory = coverage_attempt_directory(request.bundle_store, item.work_item_id, result)
         raw = (directory / cast(str, reference["path"])).read_bytes()
         if content_digest(raw) != reference["sha256"]:
             raise SimulationRecordIntegrityError(

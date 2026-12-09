@@ -8,10 +8,10 @@ from pathlib import Path
 
 import pytest
 
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.capacity import SimulationRecordCapacityError
 from booley.flows.sim.record.child_protocol import ChildExecutionRegistry
 from booley.flows.sim.record.scheduler import BoundedSimulationRecordScheduler
-from booley.flows.sim.record.store import SimulationRecordStore
 from booley.runtime.execution_records import ExecutionId, execution_paths, read_json
 from booley.runtime.job_slots import ClaimAbortedError, SlotRecovery, SlotStore
 from tests.flows.sim.simulation_record_test_support import (
@@ -22,6 +22,7 @@ from tests.flows.sim.simulation_record_test_support import (
     _named_manifest,
     _outer_claim,
     _scheduled_attempt,
+    publish_record,
 )
 from tests.time_budget import hang_guard_s
 
@@ -31,8 +32,8 @@ class _SimulationRecord:
 
     def __init__(self, tmp_path: Path, names: tuple[str, ...], lanes: int) -> None:
         self.manifest = _named_manifest(names)
-        self.store = SimulationRecordStore(tmp_path / "record")
-        self.store.publish_manifest(self.manifest)
+        self.store = SimulatorBundleStore(tmp_path / "record")
+        publish_record(self.store.root, self.manifest, tmp_path)
         project = tmp_path / "project"
         project.mkdir()
         (project / ".booley").mkdir()

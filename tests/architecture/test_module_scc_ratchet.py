@@ -42,7 +42,6 @@ APPROVED_MODULE_SCCS: tuple[frozenset[str], ...] = (
             "booley.flows.sim.record_invocation",
         )
     ),
-    frozenset(("booley.flows.sim.record.codec", "booley.flows.sim.record.model")),
     frozenset(("booley.flows.synth.backends.pipeline", "booley.flows.synth.backends.yosys.core")),
     frozenset(("booley.flows.synth.flow", "booley.flows.synth.implementation_report")),
     frozenset(("booley.mcp.endpoint_config", "booley.mcp.registry")),

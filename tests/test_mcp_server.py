@@ -1306,7 +1306,6 @@ def test_cycle_card_fits_exact_stream_boundary_until_completion_append(
         outcome_stub,
     )
 
-    manifest = Path("/sim/record/manifest.json")
     pointer_bytes = len(f"  manifest: {Path('/sim/simulation.json').resolve()}\n".encode())
     budget = 4000 + pointer_bytes
     monkeypatch.setenv("BOOLEY_MCP_MAX_STDOUT_BYTES", str(budget))
@@ -1316,11 +1315,7 @@ def test_cycle_card_fits_exact_stream_boundary_until_completion_append(
         smoke, test="smoke", cycle_count=7, detail={"reason": "x" * 3870}
     )
     outcome = outcome_stub(
-        "sim",
-        manifest_path=manifest,
-        target_root=Path("/sim"),
-        aggregate_grade="fail",
-        observations=[observation],
+        "sim", target_root=Path("/sim"), aggregate_grade="fail", observations=[observation]
     )
     card = "\n".join(_simulation_record_report_lines([outcome]))
     assert len(card.encode()) + 2 <= budget
