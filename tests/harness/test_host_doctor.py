@@ -22,11 +22,7 @@ from booley.runtime.sandbox_spec import SandboxSpec
 from tests.architecture.import_graph import analyze_imports
 from tests.docker_cli_guard import docker_cli_answers
 from tests.harness.booley_cli_support import run_booley
-from tests.harness.doctor_environment_support import (
-    answer_image_check,
-    forbid_sandbox_start,
-    patch_doctor_environment,
-)
+from tests.harness.doctor_environment_support import answer_image_check, patch_doctor_environment
 from tests.harness.doctor_run_support import (
     enter_sandbox,
     finding_messages,
@@ -386,6 +382,8 @@ def test_booley_doctor_dispatches_to_host_and_sandbox_producers_preserving_cli(
         assert not finding_messages(result, check_id="sandbox.image-stale")
 
 
+# `container create`/`cp`/`rm` are absent: the issuance rebuild that uses them is faked here and
+# runs for real in test_inspection_spec_drift.py::test_doctor_and_init_check_write_nothing.
 _READ_ONLY_DOCKER = (
     ("image", "inspect"),
     ("image", "ls"),
@@ -439,7 +437,6 @@ def test_host_doctor_checks_the_host_without_changing_it(
     _, commands = _host_project(tmp_path, monkeypatch, image_exists=case != "missing-image")
     place(monkeypatch, RuntimeLocation.HOST, container_host=case == "container-host")
 
-    forbid_sandbox_start(monkeypatch)
     Path.home()  # the fixture creates its home on first use
     before = _tree(tmp_path, config_dir())
 
@@ -462,30 +459,35 @@ def test_host_doctor_checks_the_host_without_changing_it(
     assert "booley bootstrap" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("case", ["concise", "missing-image", "waived-stale"])
+@pytest.mark.parametrize("case", ["concise", "waived-stale"])
 def test_host_doctor_shares_doctors_report_policy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str
 ) -> None:
-    booley_dir, _ = _host_project(tmp_path, monkeypatch, image_exists=case != "missing-image")
+    booley_dir, _ = _host_project(tmp_path, monkeypatch)
     if case == "waived-stale":
         answer_image_check(monkeypatch, images.Status.STALE, diagnostics=("base changed",))
         (booley_dir / "doctor-waivers.toml").write_bytes(
             b'version = 1\n[[waiver]]\ncheck = "sandbox.image-stale"\n'
             b'reason = "pinned"\npermanent = true\n'
         )
-    argv = ["--concise"] if case == "concise" else []
+        # A waiver for a check only `booley doctor` runs is not unmatched here.
+        with (booley_dir / "doctor-waivers.toml").open("ab") as waivers:
+            waivers.write(
+                b'[[waiver]]\ncheck = "sim.trace-unavailable"\n'
+                b'reason = "no trace"\npermanent = true\n'
+            )
+    argv = ["--concise"] if case == "concise" else ["--verbose"]
 
     code = run_booley(monkeypatch, "host", "doctor", *argv)
     out = capsys.readouterr().out
 
-    assert code == (1 if case == "missing-image" else 0), out
+    assert code == 0, out
     checks, summary = out.split("Summary")
     assert "passed" in summary and "failed" in summary
     if case == "concise":
         assert "\u2713" not in checks
-    elif case == "missing-image":
-        assert "image missing" in summary
     else:
+        assert "did not match" not in out
         assert "sandbox.image-stale:unit-image" in checks
         assert "~  " in checks
         assert re.search(r"waived\s+1\b", summary)
@@ -546,6 +548,7 @@ def test_host_doctor_refuses_inside_a_sandbox(
     [
         ("unreadable-config", 1, "Sandbox checks skipped - no valid project config"),
         ("linked-booley-dir", 1, "project.booley-dir-link"),
+        ("corrupt-recovery-journal", 1, "cannot check for pending Sandbox recovery"),
         # Auditing [agent] auth stays with `booley doctor`; this run only drops the note.
         ("retired-auth", 0, "Sandbox setup checks"),
     ],
@@ -560,7 +563,11 @@ def test_host_doctor_stops_where_the_project_cannot_be_read(
 ) -> None:
     booley_dir, _ = _host_project(tmp_path, monkeypatch)
     config = booley_dir / "booley.toml"
-    if case == "unreadable-config":
+    if case == "corrupt-recovery-journal":
+        session.prepare_invalidation(str(tmp_path))
+        for journal in (config_dir() / "runtime" / "issuance-invalidations").glob("*.json"):
+            journal.write_bytes(b"{not-json\n")
+    elif case == "unreadable-config":
         config.write_bytes(b"[project\n")
     elif case == "retired-auth":
         config.write_bytes(config.read_bytes().replace(b'"subscription"', b'"auto"'))
@@ -576,4 +583,5 @@ def test_host_doctor_stops_where_the_project_cannot_be_read(
 
     assert expected in out
     # Without a declared policy that signs in inside the Sandbox, there is no such note.
-    assert "subscription sign-in is checked" not in out
+    if case != "corrupt-recovery-journal":
+        assert "subscription sign-in is checked" not in out

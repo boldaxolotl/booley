@@ -44,23 +44,6 @@ class SessionEdaRequirements:
 
 
 def inspect_build_requirements(
-    project_root: Path, *, vivado_enabled: bool
-) -> SessionEdaRequirements:
-    """Resolve prospective Runtime inputs without creating authority state."""
-    project = project_root.resolve(strict=True)
-    config = _load_vivado_config(project)
-    if config is None or not vivado_enabled:
-        return _requirements(project, None, None)
-    try:
-        installation, profile = authority.resolve_for_inspection(
-            project, config.provisioning == PROVISIONING_HOST
-        )
-    except authority.AuthorityError as exc:
-        raise SessionRequirementsError(str(exc)) from exc
-    return _requirements(project, installation, profile)
-
-
-def observe_requirements(
     project_root: Path, *, vivado_enabled: bool, prior_eda: bool = False
 ) -> SessionEdaRequirements:
     """Read what :func:`lease_requirements` would lease, creating no authority state."""

@@ -63,6 +63,7 @@ class DoctorProfile:
 
     agent_checks: bool = True
     deep: bool = False
+    report_unused_waivers: bool = True
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> DoctorProfile:
@@ -313,7 +314,8 @@ class Reporter:
         self.counts["fail"] += 1
 
     def finish(self) -> int:
-        unused = self.waivers.unused() if self.verbose else ()
+        report_unused = self.verbose and self.profile.report_unused_waivers
+        unused = self.waivers.unused() if report_unused else ()
         if self.waivers.expired or unused:
             # Own header, so these notes do not land under the last check section.
             section("Waivers")

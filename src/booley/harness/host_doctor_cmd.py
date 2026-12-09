@@ -29,7 +29,7 @@ def run_host_doctor(args: argparse.Namespace, project_root: Path) -> int:
     info(f"version: {booley.__version__}")
     verbose = getattr(args, "verbose", False)
     concise = getattr(args, "concise", False)
-    profile = DoctorProfile()
+    profile = DoctorProfile(report_unused_waivers=False)
     link_failure = doctor_shared.booley_dir_link_failure(
         project_root, profile, verbose=verbose, concise=concise
     )
@@ -54,11 +54,19 @@ def _run_checks(project_root: Path, reporter: Reporter) -> None:
     if project is None:
         reporter.skip_("Sandbox checks skipped - no valid project config")
         return
-    reporter.diagnostics(host_doctor.inspect_sandbox_recovery().report)
+    _check_recovery(reporter)
     sandbox = doctor_shared.sandbox_project(project, reporter)
     _check_sandbox_image(project, sandbox, host.docker_exe, reporter)
     if sandbox is not None:
         _check_sandbox_setup(project, sandbox, host.docker_exe, reporter)
+
+
+def _check_recovery(reporter: Reporter) -> None:
+    """Report pending Sandbox recovery, or that it cannot be read."""
+    recovery = host_doctor.inspect_sandbox_recovery()
+    reporter.diagnostics(recovery.report)
+    if recovery.startup_error is not None and not recovery.report.findings:
+        reporter.fail_(f"cannot check for pending Sandbox recovery: {recovery.startup_error}")
 
 
 def _check_sandbox_image(

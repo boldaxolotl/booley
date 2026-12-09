@@ -48,11 +48,11 @@ prints its findings but doesn't update them.
 
 ### Check the host only
 
-Run `booley host doctor` in a host terminal to check the host without changing
-anything: the Booley install, Docker, the Project configuration, the Sandbox
-Image, Sandbox Issuance, and Booley UI's relay. It never starts the Sandbox and
-saves no health record. It also runs before `booley bootstrap` and reports a
-missing or mismatched install.
+Run `booley host doctor` in a host terminal, inside your Project, to check the
+host without changing anything: the Booley install, Docker, the Project
+configuration, the Sandbox Image, the Sandbox's setup, and Booley UI's relay. It
+never starts the Sandbox and saves no health record. It also runs before
+`booley bootstrap` and reports a missing or mismatched install.
 
 Results, [waivers](#doctor-waivers-doctor-waiverstoml), and the exit code work
 as [below](#read-the-result). It takes `--concise`, `--verbose`, and `-C PATH`,

@@ -45,10 +45,9 @@ booley auth --cli codex           # save an OpenAI API key for Codex
 booley auth --cli codex --clear   # remove the saved Codex API key
 booley auth --status              # show auth status (run in Sandbox for subscription)
 booley host doctor                # check the host's readiness; change nothing
-booley host doctor --concise      # hide passed checks
 ```
 
-`booley host doctor` also runs before Host Bootstrap
+Inside a Project, `booley host doctor` also runs before Host Bootstrap
 ([Check the host only](DOCTOR.md#check-the-host-only)).
 
 Host Bootstrap is described in [INSTALL.md](INSTALL.md#host-bootstrap);

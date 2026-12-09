@@ -1,7 +1,7 @@
 """Complete Sandbox observations, independent of Doctor presentation.
 
 Inspection validates current issuance; it never issues or repairs a Runtime.
-Host validation may create/lock the private authority store when EDA is active.
+Host validation reads the private authority store without creating or locking it.
 In-runtime validation probes mounted Vivado (90s), without host authority access.
 A CLI timeout does not itself prove remote container cleanup. Live execution
 must independently validate authority; a diagnostic report grants no authority.

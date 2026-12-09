@@ -2807,7 +2807,7 @@ def _typed_issuance_requirements(
     except BooleyLayoutError as exc:
         raise RuntimeSpecError(str(exc)) from exc
     if read_only:
-        yield eda_requirements.observe_requirements(
+        yield eda_requirements.inspect_build_requirements(
             project_root, vivado_enabled=vivado_enabled, prior_eda=prior_eda
         )
         return

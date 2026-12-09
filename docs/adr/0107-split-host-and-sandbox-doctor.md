@@ -6,9 +6,11 @@ Decided in [#7129](https://github.com/boldaxolotl/booley/issues/7129), part of
 [#6761](https://github.com/boldaxolotl/booley/issues/6761).
 
 `booley doctor` runs on both sides of the container boundary. On the host it
-also starts the Sandbox and records health results, and every other host-only
-command refuses to run from an installation that is not the canonical one. So
-nothing could diagnose an unbootstrapped or broken host without touching it.
+also starts the Sandbox and records health results. Host-only commands other
+than `booley bootstrap` refuse to run from an installation that is not the
+canonical one, and `booley bootstrap --check-only` covers only Host Bootstrap,
+not a Project or its Sandbox setup. Diagnosing those needs a command that
+changes nothing.
 
 ## Decision
 
@@ -16,7 +18,7 @@ nothing could diagnose an unbootstrapped or broken host without touching it.
   container that declares itself a Booley host counts) and refuses in a
   Sandbox.
 - **It reports what other commands refuse on.** It skips the
-  canonical-installation gate and reports the installation as a finding, and it
+  canonical-installation check and reports the installation as a finding, and it
   has Doctor's exemptions for an unsupported layout, retired configuration and
   an invalid `[features]` table. No other host-only command gains these.
 - **It is read-only.** It starts no Sandbox, builds, pulls or removes no
@@ -25,15 +27,16 @@ nothing could diagnose an unbootstrapped or broken host without touching it.
   may query Booley UI inside a Sandbox that is already running.
 - **No deep checks.** They run Booley Flows, which run only in the Sandbox.
 - **One report policy.** Both commands share the reporter, output modes,
-  counts, exit code and waiver IDs. The checks stay separate, so the host
-  command never loads Sandbox checks.
+  counts, exit code and waiver IDs. Each command composes its own check list
+  from shared producers, and the host command does not import `booley doctor`'s
+  module.
 - **`booley doctor` keeps its venue and its host checks** until a later change
   moves them.
 
 ## Considered Options
 
 - **A `--host` flag on `booley doctor`.** Rejected: where the command may run
-  and whether it passes the installation gate would hinge on a flag.
+  and whether it passes the installation check would hinge on a flag.
 - **Keep one command for both sides.** Rejected: it cannot be read-only and
   still start the Sandbox for its Flow dry-runs.
 
