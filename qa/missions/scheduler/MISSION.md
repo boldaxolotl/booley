@@ -52,9 +52,10 @@ area 1.
 ### 1. setup — Stage Caliptra, baselines, budget warning (~60 min)
 Intent: a known Project and a Resource History with real numbers.
 Try:
-- Stage per RUNBOOK.md "Staging". Doctor (host, then deep in the Sandbox)
-  passes; with `[sandbox].memory` removed, Doctor warns `sandbox.memory-unset`
-  and the text says what the budget falls back to. Put it back.
+- Stage per RUNBOOK.md "Staging". `booley host doctor`, then
+  `booley doctor --deep` in the Sandbox, passes; with `[sandbox].memory`
+  removed, Doctor warns `sandbox.memory-unset` and the text says what the
+  budget falls back to. Put it back.
 - Baselines, one at a time: `lint_ecc`, `lint_caliptra`, `sim_ecc` (one
   Variant), `sim_caliptra` (one test), `synth_ecc_top`, `fpga_ecc_top`, and
   `mem_hog --mb 300 --hold 5`. Each passes; note its wall time.

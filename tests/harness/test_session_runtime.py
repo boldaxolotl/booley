@@ -2307,7 +2307,7 @@ _SERVER_OFF = (
 _SERVER_UNKNOWN = (
     "fail",
     "Doctor cannot tell whether T3 Code answers in the Sandbox",
-    "run `booley session up`, then rerun `booley doctor`",
+    "run `booley session up`, then rerun `booley host doctor`",
 )
 _SERVER_TAKEN = (
     "fail",
@@ -2324,7 +2324,7 @@ _RELAY_UNOBSERVABLE = (
     "fail",
     f"cannot tell whether the T3 Code relay (process {os.getpid()}) still runs; "
     "run `booley session up` again",
-    "rerun `booley doctor` after the repair the message names",
+    "rerun `booley host doctor` after the repair the message names",
 )
 _RELAY_UNJUDGED = (
     "skip",
@@ -2347,7 +2347,7 @@ _DASH_OFF = (*_DASH_DOWN, "run `booley session up`, which starts the Dashboard")
 _DASH_UNKNOWN = (
     "fail",
     "Doctor cannot tell whether the Dashboard answers in the Sandbox",
-    "run `booley session up`, then rerun `booley doctor`",
+    "run `booley session up`, then rerun `booley host doctor`",
 )
 
 

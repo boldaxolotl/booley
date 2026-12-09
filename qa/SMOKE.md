@@ -18,7 +18,7 @@ first line of the report.
    the expected version and commit.
 2. `booley bootstrap --check-only` reports ready after `booley bootstrap`.
 3. `booley init` on a fresh clone of the demo Project succeeds.
-4. `booley doctor` reports no FAIL.
+4. `booley host doctor` and, in the Sandbox, `booley doctor` report no FAIL.
 5. The baseline simulation Target passes.
 6. Lint runs and reports its result.
 7. Synthesis runs and reports area and timing.

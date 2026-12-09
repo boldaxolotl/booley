@@ -101,10 +101,8 @@ Spike, not lowRISC's `ibex-cosim` fork that Ibex's UVM co-simulation needs.
 
 </details>
 
-To see what your image actually has, run `booley doctor -v` in a host
-terminal: it prints version lines from the Sandbox image for Verilator, Yosys,
-Icarus, and sv2v. Inside the Sandbox it prints none, so run the tools directly
-in a [container terminal](USAGE.md#read-this-first) (a Booley UI thread's
+To see what your image actually has, run the tools directly in a
+[container terminal](USAGE.md#read-this-first) (a Booley UI thread's
 terminal, or `booley session enter` on the host):
 
 ```bash

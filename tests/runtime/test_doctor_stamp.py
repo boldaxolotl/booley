@@ -154,6 +154,7 @@ def test_edited_input_invalidates_stamp(tmp_path, monkeypatch, edit, key):
 
     assert msg is not None
     assert "changed since the last clean" in msg
+    assert "booley session enter -- booley doctor" in msg
     after = doctor_stamp.compute_fingerprint(booley_dir, tmp_path)
     assert f"{key} {before.get(key) or '<none>'} -> " in msg
     assert str(after[key]) in msg

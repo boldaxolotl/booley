@@ -751,8 +751,8 @@ def refresh_container_id(workspace: Path) -> str:
 
 
 SANDBOX_HOST_INSPECTION_REMEDY = (
-    "on the host run `booley doctor` to inspect Sandbox ownership and issuance, "
-    "then follow its reported repair workflow"
+    "on the host run `booley host doctor` to inspect Sandbox ownership and issuance, "
+    "follow its reported repair workflow, then rerun `booley doctor` here"
 )
 
 

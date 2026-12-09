@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from booley.core.sandbox_detection import sandbox_doctor
 from booley.runtime import health
 
 
@@ -13,7 +14,7 @@ def brief_message(snapshot: health.HealthSnapshot) -> str:
     """
     if snapshot.due is not None:
         return (
-            f"Automatic Doctor result is out of date ({snapshot.due}); run `booley doctor` "
+            f"Automatic Doctor result is out of date ({snapshot.due}); run {sandbox_doctor()} "
             f"for current health. Last result: {_findings_message(snapshot)}"
         )
     return _findings_message(snapshot)

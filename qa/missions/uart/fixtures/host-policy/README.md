@@ -43,7 +43,7 @@ fresh success.
 
 Run `legacy.toml` and `both-tables.toml` as separate case users. From an
 initialized disposable Project, run `booley init --check-only` and
-`booley doctor --concise` on the host with the case's `XDG_CONFIG_HOME`.
+`booley host doctor --concise` with the case's `XDG_CONFIG_HOME`.
 Capture the actual output and exit codes, and compare the host config bytes
 before and after both commands.
 

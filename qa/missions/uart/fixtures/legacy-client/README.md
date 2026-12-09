@@ -2,8 +2,8 @@
 
 Recipes for the Operator running the uart Mission's `runtime-lifecycle`
 Mission Area: verify that a container Dev Containers created for a Project
-makes `booley session up`, `booley session refresh` and `booley doctor` refuse
-or fail without modifying it, and that removing it lets `booley session up`
+makes `booley session up`, `booley session refresh` and `booley host doctor`
+refuse or fail without modifying it, and that removing it lets `booley session up`
 start a Sandbox.
 
 ## Setup
@@ -34,8 +34,8 @@ Record the container name and ID in `resources.md` and save command output and
 
 | Case | Action on the host | Expected result |
 | --- | --- | --- |
-| refusal | With `<run-owned-name>` running for the disposable Project, run `booley session up`, `booley session refresh` and `booley doctor`. | `booley session up` and `booley session refresh` each exit 2 with `` ERROR: Dev Containers created container(s) '<run-owned-name>' for this Project; Booley does not use them as a Sandbox; on the host run `docker stop <run-owned-name>` and `docker rm <run-owned-name>`, then run `booley session up` `` on POSIX (on Windows, PowerShell call syntax `` & 'docker' 'stop' '<run-owned-name>' `` and `` & 'docker' 'rm' '<run-owned-name>' ``). `booley doctor` exits 1 with one FAIL carrying the same message and fix and skips Sandbox-side probes. No Sandbox container or T3 Code relay is created, and `<run-owned-name>` stays running and unchanged. |
-| removal | Run the printed stop and remove commands (`docker stop <run-owned-name>` and `docker rm <run-owned-name>` on POSIX, or the printed PowerShell commands on Windows), then run `booley session up` and `booley doctor`. | `booley session up` exits 0, starts the Project's Sandbox container and T3 Code relay, and prints `Sandbox ready: <sandbox-name>` and the browser pairing link. `booley doctor` passes the host check (`no container that Dev Containers created for this Project`). |
+| refusal | With `<run-owned-name>` running for the disposable Project, run `booley session up`, `booley session refresh` and `booley host doctor`. | `booley session up` and `booley session refresh` each exit 2 with `` ERROR: Dev Containers created container(s) '<run-owned-name>' for this Project; Booley does not use them as a Sandbox; on the host run `docker stop <run-owned-name>` and `docker rm <run-owned-name>`, then run `booley session up` `` on POSIX (on Windows, PowerShell call syntax `` & 'docker' 'stop' '<run-owned-name>' `` and `` & 'docker' 'rm' '<run-owned-name>' ``). `booley host doctor` exits 1 with a FAIL carrying the same message and fix. No Sandbox container or T3 Code relay is created, and `<run-owned-name>` stays running and unchanged. |
+| removal | Run the printed stop and remove commands (`docker stop <run-owned-name>` and `docker rm <run-owned-name>` on POSIX, or the printed PowerShell commands on Windows), then run `booley session up` and `booley host doctor`. | `booley session up` exits 0, starts the Project's Sandbox container and T3 Code relay, and prints `Sandbox ready: <sandbox-name>` and the browser pairing link. `booley host doctor` passes the host check (`no container that Dev Containers created for this Project`). |
 
 ## Cleanup
 

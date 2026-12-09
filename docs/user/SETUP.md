@@ -423,7 +423,7 @@ once no other Project uses it. If you upgraded from a Booley release before
 remove unused ones with `docker image rm <repository>:session`.
 
 A deleted Project that Booley no longer remembers can leave a Sandbox record
-on this machine; `booley doctor` shows it as a note. `booley projects
+on this machine; `booley host doctor` shows it as a note. `booley projects
 prune-stamps` lists them; add the deleted folders, `booley projects
 prune-stamps <root>...`, to remove them. The images and state volumes stay
 (`forget --purge` is the choice that removes them too).

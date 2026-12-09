@@ -110,6 +110,37 @@ def test_user_facing_text_names_no_stealth_layout() -> None:
     assert not hits, hits
 
 
+_DOCTOR_TEXT = sorted(
+    {
+        *(ROOT / "docs/user").glob("*.md"),
+        ROOT / "src/booley/data/cheatsheet.md",
+        *(ROOT / "src/booley/data/skills").rglob("*.md"),
+        *(ROOT / "qa").rglob("*.md"),
+    }
+)
+# Doctor is two commands, one per side (ADR 0107): host diagnosis is `booley host doctor`.
+_ONE_DOCTOR_FOR_BOTH_SIDES = re.compile(
+    r"context-aware|whichever side|\b(?:from|on|works on) (?:each|either|both) sides?\b"
+    r"|\beach side checks|host[- ]side (?:`booley doctor`|doctor)"
+    r"|(?<!booley )\bhost:? (?:final plain )?(?:`booley doctor|doctor\b)"
+    r"|`booley doctor[^`]*`[^.\n]{0,20}\b(?:on|in) (?:the |a )?\**host\b"
+    r"|\bdoctor (?:once )?on the \**host|`booley doctor`[^.\n]*checks the host",
+    re.IGNORECASE,
+)
+
+
+@pytest.mark.parametrize("doc", _DOCTOR_TEXT, ids=lambda p: p.relative_to(ROOT).as_posix())
+def test_doctor_text_names_one_command_per_side(doc: Path) -> None:
+    lines = doc.read_text(encoding="utf-8").splitlines()
+    # A sentence may wrap, so each line is read with the one before it.
+    windows = [f"{before} {line}" for before, line in zip(["", *lines], lines, strict=False)]
+    assert [
+        line
+        for line in windows
+        if "doctor" in line.lower() and _ONE_DOCTOR_FOR_BOTH_SIDES.search(line)
+    ] == []
+
+
 def _hook():
     spec = importlib.util.spec_from_file_location(
         "site_user_docs_hook", ROOT / "website/hooks/user_docs.py"

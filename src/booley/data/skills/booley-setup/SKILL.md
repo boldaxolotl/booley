@@ -249,8 +249,8 @@ plain-English reason it matters.
    [host-authority bootstrap](steps/2-project-config.md#host-authority-bootstrap)
    before creating the licensed/mounted Sandbox. This writes the planned
    `[eda.<kind>]` request, registers the installation, adds the exact Project
-   Grant, reseeds the issued specification, and runs host Doctor. Skip when
-   every selected EDA tool is image-provisioned.
+   Grant, reseeds the issued specification, and runs `booley host doctor`. Skip
+   when every selected EDA tool is image-provisioned.
 3. **Enter the Sandbox** (skip this when already inside it). Tell the user to
    run `booley session up --rebuild` on the host, open the pairing link it
    prints in a browser, start a T3 Code thread on the main checkout, and invoke
