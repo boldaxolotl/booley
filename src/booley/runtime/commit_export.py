@@ -28,7 +28,6 @@ from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import is_str_list, require_dict
 from booley.core.config_paths import resolve_toml
 from booley.runtime.pinned_history import FileCommitError, raw_git, tree_rows, validate_pin
-from booley.runtime.project_repositories import is_standalone_git_repository
 
 CHECKOUT_ATTRIBUTES = ("text", "eol", "filter", "working-tree-encoding", "ident", "crlf")
 
@@ -224,7 +223,7 @@ def export_commit(repository: Path, commit: str, destination: Path) -> CommitExp
 
 def _export_commit(repository: Path, commit: str, destination: Path) -> CommitExport:
     validate_pin(repository, commit)
-    _refuse_booley_dir_repository(repository)
+    refuse_booley_dir_repository(repository)
     _require_new_destination(repository, destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(dir=destination.parent, prefix=f".{destination.name}.export-"))
@@ -238,7 +237,7 @@ def _export_commit(repository: Path, commit: str, destination: Path) -> CommitEx
     return CommitExport(destination, drift)
 
 
-def _refuse_booley_dir_repository(repository: Path) -> None:
+def refuse_booley_dir_repository(repository: Path) -> None:
     """Refuse a checkout whose own ``.booley`` has a ``.git`` entry, without reading it.
 
     Its files could differ from what the commit tracks, so a result keyed to the
@@ -247,20 +246,10 @@ def _refuse_booley_dir_repository(repository: Path) -> None:
     metadata = Path(os.path.normpath(repository.absolute())) / BOOLEY_DIR_NAME / ".git"
     if os.path.lexists(metadata):
         raise CommitExportError(
-            f"{metadata} makes the Booley Directory its own Git repository, which commit "
-            "exports do not read; run booley doctor for the steps to commit .booley/ in "
+            f"{metadata} makes the Booley Directory its own Git repository, which Booley "
+            "does not read; run booley doctor for the steps to commit .booley/ in "
             "the Project repository"
         )
-
-
-def versioned_booley_dir(repository: Path) -> Path | None:
-    """A ``.booley`` that older releases left as its own standalone repository.
-
-    Measurement and review readers use it for stored results; exports refuse it.
-    Never ``BOOLEY_DIR`` or an ancestor search.
-    """
-    own = Path(os.path.normpath(repository.absolute())) / BOOLEY_DIR_NAME
-    return own if is_standalone_git_repository(own) else None
 
 
 def _require_new_destination(repository: Path, destination: Path) -> None:

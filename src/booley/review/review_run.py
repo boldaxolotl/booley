@@ -84,7 +84,6 @@ class RunFacts:
     started_at: str
     finished_at: str
     commit: str
-    booley_commit: str | None
     base: Base
     changed_files: tuple[str, ...]
     reviews: tuple[tuple[PlannedReview, ReviewResult], ...]
@@ -160,7 +159,6 @@ def review_document(facts: RunFacts) -> dict[str, Any]:
         "started_at": facts.started_at,
         "finished_at": facts.finished_at,
         "commit": facts.commit,
-        "booley_commit": facts.booley_commit,
         "message": facts.message,
         "rules_changed": list(facts.rules_changed),
         "base": asdict(facts.base),  # the choice is a StrEnum: JSON writes its wording
@@ -261,7 +259,6 @@ class VerifyFacts:
     started_at: str
     finished_at: str
     commit: str
-    booley_commit: str | None
     base: Base
     discovery: Mapping[str, Any]  # the discovery run being verified
     commits: tuple[str, ...]  # after the discovery commit, up to ``commit``, oldest first
@@ -279,7 +276,6 @@ def verify_document(facts: VerifyFacts) -> dict[str, Any]:
         "started_at": facts.started_at,
         "finished_at": facts.finished_at,
         "commit": facts.commit,
-        "booley_commit": facts.booley_commit,
         "message": facts.message,
         "rules_changed": list(facts.rules_changed),
         "base": asdict(facts.base),

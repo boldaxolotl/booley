@@ -153,7 +153,7 @@ def run_document(
         "schema": SCHEMA,
         "run_id": run.run_id,
         "key": asdict(keyed.key),
-        "booley_commit": keyed.booley_commit,
+        "booley_commit": None,  # older releases require the field to read a run
         "commit": {"sha": keyed.commit, "message": keyed.message, "parents": keyed.parents},
         "status": run.status,
         "started_at": rfc3339_from_datetime(run.started_at, microseconds=True),

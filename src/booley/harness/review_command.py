@@ -226,13 +226,12 @@ def _review(project_root: Path, request: ReviewRequest) -> int:
         plans = plan_reviews(declared, changed, checkout)
         progress = ReviewProgress(sum(planned.needed for planned in plans))
         results = tuple((planned, _run_reviewer(planned, under, progress)) for planned in plans)
-        rules_changed = review_rules_changes(project_root, keyed, base_commit)
+        rules_changed = review_rules_changes(project_root, commit, base_commit)
     facts = RunFacts(
         run_id,
         rfc3339_from_datetime(started_at),
         rfc3339_from_datetime(datetime.now(UTC)),
         commit,
-        keyed.booley_commit,
         base,
         tuple(sorted(changed)),
         results,

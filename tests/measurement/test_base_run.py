@@ -158,7 +158,7 @@ class World:
         return self.view_against(head, self.base)
 
     def view_against(self, head: dict[str, Any], base: Base) -> BaseRunView:
-        return base_run_view(self.repository, self.store, head, base, None)
+        return base_run_view(self.repository, self.store, head, base)
 
 
 @pytest.fixture
