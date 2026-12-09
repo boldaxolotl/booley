@@ -154,19 +154,21 @@ The timing reports list the worst paths one gate at a time. To see how much
 logic feeds each endpoint of the register-to-register report, its fan-in cone
 (every cell with a timing path to it), run OpenROAD on the files a
 physical-mode run leaves in the build directory. Logical mode runs no OpenROAD
-and leaves none of them.
+and leaves none of them. A design with no timed register-to-register path gets
+no such report.
 
 1. **Ask the agent to synthesize the Target with `--no-flatten`.** The script
    also works on a flattened run, but then every name is generated
-   (`_5589_/D`); with the hierarchy kept, each starts with its instance path
-   (`u_mul/_4923_/D`).
-2. **Save the script below as `cone.tcl` in the Project root.** Put your
-   Target in the `cd` line. Replace the lines from `read_lef` to the last
-   `read_sdc` with the same lines of `run_openroad.tcl` in that folder, every
-   `read_sdc` included: they name the cell library, design, and constraints of
-   your run. Then point `read_verilog` at `openroad_<design>.v`, the netlist
-   OpenROAD wrote after optimization.
-3. **Run it inside the Sandbox, from the Project root,** before the Target's
+   (`_5589_/D`); with the hierarchy kept, a name inside a submodule starts with
+   its instance path (`u_mul/_4923_/D`).
+2. **Save the script below as `cone.tcl` in the Project Root.** In the `cd`
+   line, use your Target's folder name under `.booley/.runtime/edalize/synth/`.
+   Replace the lines from `read_lef` to the last `read_sdc` with the same lines
+   of `run_openroad.tcl` in the build directory, every `read_sdc` included: they
+   name the cell library, design, and constraints of your run. Then point
+   `read_verilog` at `openroad_<design>.v`, the netlist OpenROAD wrote after
+   optimization.
+3. **Run it inside the Sandbox, from the Project Root,** before the Target's
    next run deletes the build directory:
 
     ```bash
@@ -200,12 +202,9 @@ foreach {- pin} $ends {- slack} $slacks {
 }
 ```
 
-The script reads the endpoints from the report, not from a new timing run:
-the netlist holds no placement, so timing it again would leave out wire delay
-and pick other endpoints. When a cone reaches a top-level input, `get_fanin`
-also returns the top-level instance, which has no cell; the script skips it.
-The report lists as many endpoints as
-[`timing_report_paths`](#configuration-flowssynth) asks for.
+When a cone reaches a top-level input, `get_fanin` also returns the top-level
+instance, which has no cell; the script skips it. For more endpoints, raise
+[`timing_report_paths`](#configuration-flowssynth) and synthesize again.
 
 Example (OpenROAD), a small multiply-accumulate core:
 
