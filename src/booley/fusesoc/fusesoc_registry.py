@@ -93,9 +93,10 @@ _BUILD_DIR_NAMES = frozenset({"build", "_build", ".runtime"})
 # (silently building the worktree's RTL, not ``/work``'s) and collapses under
 # Booley's own version-dedup (:func:`_enumerate_all`). With one exception
 # (``cores/``, below), nothing authored lives under it (config is ``.toml``,
-# hooks are ``.sh``/``.py``), so no ``.core`` below it is a source. ``booley init``
-# also drops a ``FUSESOC_IGNORE`` marker here so FuseSoC's own scanner (out of
-# Booley's code control) skips it too.
+# hooks are ``.sh``/``.py``), so no ``.core`` below it is a source. Setup hands the
+# core library plan's ignored directories to the launcher, so its walk skips them;
+# ``booley init`` also drops a ``FUSESOC_IGNORE`` marker here to protect FuseSoC runs
+# started by hand.
 _STATE_DIR_NAME = ".booley"
 
 # The one sanctioned home for authored cores INSIDE the Booley Directory
@@ -2464,7 +2465,7 @@ def require_current_target_handle(
 
 
 def _fusesoc_prefix(
-    roots: tuple[Path, Path] | None,
+    library_plan: CoreLibraryPlan,
     fusesoc_cmd: Sequence[str] | None,
     option_patch: OptionPatch | None,
 ) -> list[str]:
@@ -2473,13 +2474,20 @@ def _fusesoc_prefix(
     The launcher even without options, not the ``fusesoc`` console script: only the
     launcher loads simplesat on Python 3.15 (#7146).
     """
-    stealth_root, project_root = roots or (None, None)
+    stealth_root, project_root = library_plan.launcher_roots or (None, None)
+    pruned = dict(zip(library_plan.roots, library_plan.ignored_dirs, strict=True))
     if fusesoc_cmd is None:
         return launcher_command(
-            stealth_core_root=stealth_root, project_root=project_root, option_patch=option_patch
+            stealth_core_root=stealth_root,
+            project_root=project_root,
+            option_patch=option_patch,
+            ignored_dirs=pruned,
         )
     options = launcher_options(
-        stealth_core_root=stealth_root, project_root=project_root, option_patch=option_patch
+        stealth_core_root=stealth_root,
+        project_root=project_root,
+        option_patch=option_patch,
+        ignored_dirs=pruned,
     )
     return [*fusesoc_cmd, *options]
 
@@ -2497,7 +2505,7 @@ def _setup_argv(
     export: bool = True,
     option_patch: OptionPatch | None = None,
 ) -> list[str]:
-    prefix = _fusesoc_prefix(library_plan.launcher_roots, fusesoc_cmd, option_patch)
+    prefix = _fusesoc_prefix(library_plan, fusesoc_cmd, option_patch)
     flag_args = ["--flag", f"tool_{eda_tool}"] if flow and eda_tool else []
     library_args = [
         argument

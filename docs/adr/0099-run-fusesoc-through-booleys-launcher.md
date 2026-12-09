@@ -22,10 +22,19 @@ would be stale and large.
   not put on `sys.path`. A local core found under the Stealth core root gets
   its fileset root at the Project Root and keeps its core root. A `provider:`
   core and a core outside the Stealth core root keep FuseSoC's roots.
-- **The roots and the option patch are leading command-line options**, not
-  environment variables: a recorded command explains itself, and nothing
-  leaks into generators or hooks. The rest of the command line is FuseSoC's
-  own.
+- **The roots, the ignored directories, and the option patch are leading
+  command-line options**, not environment variables: a recorded command
+  explains itself, and nothing leaks into generators or hooks. The rest of the
+  command line is FuseSoC's own.
+- **The ignored directories keep a stale copy from replacing a core.** Booley's
+  core library plan lists, per library, the directories its own discovery
+  skips: the Booley Directory, `build`, `_build`, `.runtime`, and symlink
+  targets inside them. The launcher replaces FuseSoC's `CoreManager` for the
+  process with a subclass that adds the closest containing library's
+  directories to each library walk, beside the `ignored_dirs` of the user's
+  FuseSoC configuration, and registers no library rooted inside one. Booley's
+  setup therefore does not depend on the `FUSESOC_IGNORE` marker; the marker
+  protects FuseSoC runs started by hand.
 - **The launcher also applies an option patch** to one run: tool options to
   add, authored options to remove, and files or include directories to add,
   by absolute path. It replaces FuseSoC's `Edalizer` for the process with a
@@ -52,7 +61,7 @@ would be stale and large.
   the pinned FuseSoC guard it: a FuseSoC update fails the version test first,
   and a test fails if FuseSoC ever resolves a Stealth core without the
   launcher, which then may no longer be needed. The same holds for the
-  `Edalizer` replacement and option patching.
+  `Edalizer` and `CoreManager` replacements and option patching.
 - A temporary second exception loads simplesat on Python 3.15 in the launcher
   and in any process that imports `booley.fusesoc`, until simplesat releases
   its fix (#7146).
@@ -65,6 +74,8 @@ would be stale and large.
   a recorded command no longer says what it ran.
 - **Rewriting each core's file paths** into absolute paths before the run: the
   cores on disk would differ from the ones the engineer wrote.
+- **Relying on the `FUSESOC_IGNORE` marker** for setup: it is a file in the
+  Project, absent until `booley init`, and does not cover `build`.
 - **A fork of FuseSoC**: Booley would carry and release it.
 - **FuseSoC backend arguments** for the patch: FuseSoC splits them at spaces,
   and they cannot remove authored options or add files.

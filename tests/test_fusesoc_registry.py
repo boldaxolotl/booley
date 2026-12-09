@@ -1685,7 +1685,10 @@ class TestResolveTargetHandleReal:
             "provider": any(Path(file.name).name == "dep.v" for file in resolved.files),
         }[kind]
 
-    def test_real_setup_resolves_edam(self, tmp_path: Path):
+    @pytest.mark.parametrize(
+        "copy", [None, ".booley/worktrees/stale", "build", "_build", ".runtime"]
+    )
+    def test_real_setup_resolves_edam(self, tmp_path: Path, copy: str | None):
         pytest.importorskip("fusesoc")
         # Build a runnable project on disk.
         project = tmp_path / "proj"
@@ -1701,11 +1704,19 @@ class TestResolveTargetHandleReal:
             "module tb_counter; counter dut(.clk(1'b0)); endmodule\n", encoding="utf-8"
         )
         _write_core(project)
+        if copy is not None:  # a same-VLNV copy with empty sources, and no FUSESOC_IGNORE marker
+            _write_core(project / copy)
+            for source in ("rtl/counter_pkg.sv", "rtl/counter.sv", "tb/tb_counter.sv"):
+                (project / copy / source).parent.mkdir(parents=True, exist_ok=True)
+                (project / copy / source).write_bytes(b"")
 
         result = resolve_target_handle(
             _handle(project, "sim"), build_root=tmp_path / "build", fusesoc_cmd=_fusesoc_cmd()
         )
         assert result.toplevel == "tb_counter"
+        for rtl_file in result.rtl_files:  # the authored RTL is exported, not the copy's
+            exported = (result.build_root / rtl_file.name).read_text(encoding="utf-8")
+            assert exported.strip(), "the copy replaced the authored core"
         assert result.eda_tool == "verilator"
         assert [f.name.split("/")[-1] for f in result.tb_files] == ["tb_counter.sv"]
         assert len(result.rtl_files) == 2

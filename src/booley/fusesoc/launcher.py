@@ -14,6 +14,10 @@ Commit's environment, a checkout-run preflight).
 
 A third leading option, ``--option-patch=JSON`` (``OptionPatch``), edits the resolved build
 description of this one run: tool options to add or remove, and extra files. It needs no roots.
+
+A fourth, ``--ignored-dirs=JSON``, maps a library root to the real paths its walk must prune
+(the directories Booley's core library plan ignores); ``IgnoringCoreManager`` adds them to the
+user's FuseSoC configuration ``ignored_dirs``. It needs no roots either.
 """
 
 from __future__ import annotations
@@ -24,7 +28,7 @@ import importlib.util
 import json
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -51,11 +55,11 @@ if __name__ == "__main__":  # pragma: no cover - subprocess entry-point
 import fusesoc.coremanager
 import fusesoc.edalizer
 import fusesoc.fusesoc
-from fusesoc.coremanager import CoreDB
+from fusesoc.coremanager import CoreDB, CoreManager
 
 LAUNCHER = Path(__file__).resolve()
 
-_LEADING = ("--stealth-core-root=", "--project-root=", "--option-patch=")
+_LEADING = ("--stealth-core-root=", "--project-root=", "--option-patch=", "--ignored-dirs=")
 
 
 @dataclass(frozen=True)
@@ -180,6 +184,7 @@ def launcher_options(
     stealth_core_root: Path | None = None,
     project_root: Path | None = None,
     option_patch: OptionPatch | None = None,
+    ignored_dirs: Mapping[Path, Collection[str]] | None = None,
 ) -> list[str]:
     """Return the leading options in the ``--option=value`` form the launcher parses."""
     options: list[str] = []
@@ -187,6 +192,12 @@ def launcher_options(
         options += [f"--stealth-core-root={stealth_core_root}", f"--project-root={project_root}"]
     if option_patch is not None:
         options.append(f"--option-patch={option_patch.to_json()}")
+    # Every root is listed, even with nothing to prune: a root is exempt from an enclosing one's set.
+    pruned = {str(root): sorted(dirs) for root, dirs in (ignored_dirs or {}).items()}
+    if any(pruned.values()):
+        options.append(
+            f"--ignored-dirs={json.dumps(pruned, sort_keys=True, separators=(',', ':'))}"
+        )
     return options
 
 
@@ -195,6 +206,7 @@ def launcher_command(
     stealth_core_root: Path | None = None,
     project_root: Path | None = None,
     option_patch: OptionPatch | None = None,
+    ignored_dirs: Mapping[Path, Collection[str]] | None = None,
 ) -> list[str]:
     """Return the command that runs FuseSoC through this launcher; append FuseSoC's arguments."""
     return [
@@ -205,6 +217,7 @@ def launcher_command(
             stealth_core_root=stealth_core_root,
             project_root=project_root,
             option_patch=option_patch,
+            ignored_dirs=ignored_dirs,
         ),
     ]
 
@@ -268,12 +281,62 @@ class StealthCoreDB(CoreDB):
         return False
 
 
+class IgnoringCoreManager(CoreManager):
+    """A core manager that prunes each library's walk by Booley's ignored directories.
+
+    The closest mapped root containing a library's location picks the set, so a Stealth core
+    root is never pruned by the Project root's set. The configuration's ``ignored_dirs`` stay.
+    """
+
+    def __init__(
+        self, *args: Any, ignored_dirs: Mapping[str, frozenset[str]], **kwargs: Any
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._ignored_by_root = ignored_dirs
+
+    def add_library(self, library: Any, ignored_dirs: Collection[str]) -> None:
+        location = os.path.realpath(Path(library.location).expanduser())
+        root = max(
+            (r for r in self._ignored_by_root if _is_within(location, r)), key=len, default=None
+        )
+        if root is None:
+            super().add_library(library, ignored_dirs)
+            return
+        pruned = self._ignored_by_root[root]
+        if location not in self._ignored_by_root and any(_is_within(location, p) for p in pruned):
+            return  # a library rooted in a pruned directory would load the copy first
+        super().add_library(library, [*ignored_dirs, *pruned])
+
+
+def _is_within(path: str, root: str) -> bool:
+    """Whether the real *path* is *root* or below it."""
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _ignored_dirs_option(parser: argparse.ArgumentParser, text: str) -> dict[str, frozenset[str]]:
+    """Parse ``--ignored-dirs``: an object of absolute library roots to absolute path lists."""
+    try:
+        document = json.loads(text)
+        if not isinstance(document, dict):
+            raise ValueError("not an object")
+        mapping: dict[str, frozenset[str]] = {}
+        for root, dirs in document.items():  # pyright: ignore[reportUnknownVariableType]
+            paths = _strings(dirs)
+            if not all(Path(p).is_absolute() for p in (root, *paths)):
+                raise ValueError("paths must be absolute")
+            mapping[os.path.realpath(root)] = frozenset(os.path.realpath(p) for p in paths)
+    except ValueError as exc:
+        parser.error(f"malformed --ignored-dirs: {exc}")
+    return mapping
+
+
 def main(argv: Sequence[str]) -> None:
     """Run FuseSoC's command line, *argv* being the leading options and then FuseSoC's."""
     parser = argparse.ArgumentParser(prog="fusesoc", allow_abbrev=False, add_help=False)
     parser.add_argument("--stealth-core-root", type=Path)
     parser.add_argument("--project-root", type=Path)
     parser.add_argument("--option-patch")
+    parser.add_argument("--ignored-dirs")
     leading = 0
     while leading < len(argv) and argv[leading].startswith(_LEADING):
         leading += 1
@@ -294,6 +357,9 @@ def main(argv: Sequence[str]) -> None:
         except ValueError as exc:
             parser.error(str(exc))
         fusesoc.fusesoc.Edalizer = functools.partial(PatchedEdalizer, option_patch=patch)
+    if options.ignored_dirs is not None:
+        ignored = _ignored_dirs_option(parser, options.ignored_dirs)
+        fusesoc.fusesoc.CoreManager = functools.partial(IgnoringCoreManager, ignored_dirs=ignored)
     sys.argv = ["fusesoc", *argv[leading:]]
     from fusesoc.main import main as run_fusesoc  # late: importing it takes over SIGINT
 
