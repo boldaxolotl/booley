@@ -32,6 +32,19 @@ _PROJECT_TARGET = re.compile(
     r"(?:-e|--editable=)?(?:\.|\./|\$GITHUB_WORKSPACE|\$\{GITHUB_WORKSPACE\}|\$PWD)(?:\[[^\]]*\])?"
 )
 _INSTALLING_ACTION = "./.github/actions/prepare-picorv32-demo"
+_PACKAGING_ACTION = "./.github/actions/packaging-tools"
+# The jobs that build a Booley distribution: the scan below must find each of them.
+_DISTRIBUTION_BUILDS = {
+    "publish.yml:build-package",
+    "publish.yml:test-sdist",
+    "docker-publish.yml:build-and-push",
+    "docker-publish.yml:host-doctor-runtime",
+    "test.yml:build-dist",
+    "test.yml:package-artifacts",
+    "picorv32-demo.yml:demo-contract",
+}
+_PACKAGING_COMMAND = re.compile(r"-m (?:build|twine)\b|\bpip wheel\b|^\s*twine\b")
+_STEP_OUTPUT = re.compile(r"\$\{\{\s*steps\.(?P<id>[\w-]+)\.outputs\.(?P<output>\w+)\s*\}\}")
 _PROJECT_INSTALL_LOCATIONS = {
     "test.yml:docs-check",
     "test.yml:renovate-config",
@@ -74,8 +87,8 @@ def _workflow_texts() -> list[tuple[str, str]]:
     return scripts
 
 
-def _install_commands(script: str) -> list[list[str]]:
-    """Return the token list of each ``pip install`` style command in *script*."""
+def _install_commands(script: str, verb: str = "install") -> list[list[str]]:
+    """Return the token list of each ``pip install`` (or other *verb*) command in *script*."""
     joined = script.replace("\\\n", " ")
     commands: list[list[str]] = []
     for segment in _COMMAND_SEPARATORS.split(joined):
@@ -91,7 +104,7 @@ def _install_commands(script: str) -> list[list[str]]:
                 continue  # inside an installer already counted ("python -m pip" is not also "pip")
             for installer in _INSTALLERS:
                 end = index + len(installer)
-                if tuple(tokens[index:end]) == installer and "install" in tokens[end : end + 1]:
+                if tuple(tokens[index:end]) == installer and verb in tokens[end : end + 1]:
                     commands.append(tokens[end + 1 :])
                     resume_at = end
                     break
@@ -346,3 +359,99 @@ def test_project_target_recognises_checkout_spellings(command: str) -> None:
 def test_constraint_paths_recognise_every_flag_spelling(tokens: list[str]) -> None:
     """``-c`` / ``--constraint`` count in all their argparse spellings."""
     assert _constraint_paths(tokens) == ["k.txt"]
+
+
+def test_packaging_tools_install_only_hash_verified_wheels() -> None:
+    """Supply chain: build, twine, and the build backend come only from the hashed lock."""
+    action = yaml.safe_load(
+        (_ROOT / ".github/actions/packaging-tools/action.yml").read_text(encoding="utf-8")
+    )
+    [step] = [step for step in action["runs"]["steps"] if "run" in step]
+    commands = [*_install_commands(step["run"], "download"), *_install_commands(step["run"])]
+
+    assert step["env"]["LOCK"].endswith("/ci/requirements-build.lock")
+    assert len(commands) == 2
+    for tokens in commands:
+        assert {"--require-hashes", "--only-binary", ":all:", "-r", "${LOCK}"} <= set(tokens)
+    # Every other install of the packaging tools would skip the hash check.
+    assert [loc for loc, script in _workflow_texts() if "requirements-build" in script] == []
+
+
+def _from_packaging_tools(job: dict, step: dict, token: str, output: str) -> bool:
+    """Whether *token* expands a step variable bound to the packaging-tools *output*."""
+    variable = re.fullmatch(r"(?:\w+=)?\$\{?(\w+)\}?", token)
+    bound = _STEP_OUTPUT.fullmatch(str(step.get("env", {}).get(variable[1] if variable else "")))
+    return (
+        bool(bound)
+        and bound["output"] == output
+        and any(
+            other.get("id") == bound["id"]
+            and str(other.get("uses", "")).startswith(_PACKAGING_ACTION)
+            for other in job.get("steps", ())
+        )
+    )
+
+
+def _packaging_commands() -> list[tuple[str, dict, dict, list[str]]]:
+    """Return ``(location, job, step, tokens)`` for each build, sdist rebuild, or twine run."""
+    found = []
+    for path in sorted((_ROOT / ".github/workflows").glob("*.yml")):
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for job_name, job in document["jobs"].items():
+            for step in job.get("steps", ()):
+                script = str(step.get("run", "")).replace("\\\n", " ")
+                found.extend(
+                    (f"{path.name}:{job_name}", job, step, shlex.split(segment, comments=True))
+                    for segment in _COMMAND_SEPARATORS.split(script)
+                    if _PACKAGING_COMMAND.search(segment)
+                )
+    return found
+
+
+def test_distribution_builds_use_only_hash_verified_tools() -> None:
+    """Supply chain: a build's frontend, backend, and twine come from the verified wheelhouse.
+
+    The frontend runs from the packaging-tools environment, not the job's Python, where
+    a Booley install may already have put an unverified build. The isolated backend
+    environment installs from the wheelhouse alone.
+    """
+    commands = _packaging_commands()
+    offenders = []
+    for location, job, step, tokens in commands:
+        module = tokens[tokens.index("-m") + 1] if "-m" in tokens else tokens[0]
+        if module in {"build", "twine"} and not (
+            "-m" in tokens
+            and _from_packaging_tools(job, step, tokens[tokens.index("-m") - 1], "python")
+        ):
+            offenders.append(f"{location}: {module} runs outside the packaging tools")
+        if module != "twine" and not (
+            "PIP_NO_INDEX=1" in tokens
+            and any(
+                token.startswith("PIP_FIND_LINKS=")
+                and _from_packaging_tools(job, step, token, "wheels")
+                for token in tokens
+            )
+        ):
+            offenders.append(f"{location}: {' '.join(tokens)} may fetch its backend from an index")
+
+    assert {location for location, *_ in commands} >= _DISTRIBUTION_BUILDS
+    assert offenders == []
+
+
+def test_path_filtered_workflows_run_when_the_packaging_tools_change() -> None:
+    """A workflow that builds with the packaging tools runs for a change to them."""
+    for path in sorted((_ROOT / ".github/workflows").glob("*.yml")):
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        builds = any(
+            str(step.get("uses", "")).startswith(_PACKAGING_ACTION)
+            for job in document["jobs"].values()
+            for step in job.get("steps", ())
+        )
+        triggers = document.get("on", document.get(True))
+        for event in triggers.values() if builds and isinstance(triggers, dict) else ():
+            paths = set(event.get("paths", ())) if isinstance(event, dict) else set()
+            assert (
+                not paths
+                or {".github/ci/requirements-build.lock", ".github/actions/packaging-tools/**"}
+                <= paths
+            ), path.name
