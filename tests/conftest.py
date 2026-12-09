@@ -74,7 +74,7 @@ def adapter_subprocesses_import_this_checkout(monkeypatch: pytest.MonkeyPatch) -
 #   numbered entries, so one that sets these keys overrides them.
 # - Test helpers build a child environment from scratch instead of inheriting it, for
 #   example ``tests/qa/test_uart_evaluator.py`` and
-#   ``tests/runtime/test_incontainer_git_identity.py``. ``sandbox_git`` in
+#   ``tests/runtime/test_incontainer_git_identity_cleanup.py``. ``sandbox_git`` in
 #   ``tests/harness/test_doctor_sandbox_git_identity.py`` clears command scope because
 #   it needs exact contents.
 _SESSION_GIT_COMMAND_CONFIG: tuple[tuple[str, str], ...] = (

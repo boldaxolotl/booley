@@ -96,8 +96,9 @@ SANDBOX_ONLY_PATHS: tuple[str, ...] = (
     "tests/harness/test_dashboard_run.py",
     "tests/harness/test_dashboard_targets.py",
     "tests/harness/test_mcp_probe.py",
-    # In-Sandbox registrars, heartbeat, and MCP transport tests (root and runtime directories).
+    # In-Sandbox registrars, heartbeat, Git identity cleanup, and MCP transport tests (root and runtime directories).
     "tests/runtime/test_incontainer_gateway_provider.py",
+    "tests/runtime/test_incontainer_git_identity_cleanup.py",
     "tests/test_heartbeat.py",
     "tests/test_incontainer_register.py",
     "tests/test_mcp_server.py",

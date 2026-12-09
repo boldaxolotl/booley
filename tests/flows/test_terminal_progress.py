@@ -971,11 +971,16 @@ def test_agent_console_progress_is_silent_and_writes_no_event_log(tmp_path, monk
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows anonymous pipe compatibility")
-def test_windows_capture_does_not_require_nonblocking_pipe_support(tmp_path, monkeypatch):
+@pytest.mark.parametrize("set_blocking_present", [True, False], ids=["present", "absent"])
+def test_windows_capture_does_not_require_nonblocking_pipe_support(
+    tmp_path, monkeypatch, set_blocking_present
+):
     def unavailable(*_args):
         raise OSError("nonblocking pipes unavailable on Python 3.11")
 
-    monkeypatch.setattr(os, "set_blocking", unavailable)
+    if not set_blocking_present:  # Python 3.11 on Windows has no os.set_blocking
+        monkeypatch.delattr(os, "set_blocking", raising=False)
+    monkeypatch.setattr(os, "set_blocking", unavailable, raising=False)
     sink = observer(tmp_path)
     with sink.installed():
         output, _ = run_observed(sink, "print('Windows capture')")
