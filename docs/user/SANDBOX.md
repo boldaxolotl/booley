@@ -380,9 +380,9 @@ never reads or copies host logins; sign each listed CLI in inside Booley UI
 (**Sign in to Claude** / **Sign in to Codex**), and the login and session
 history stay across restarts and rebuilds. Under `api_key`, keys come from your
 shell environment or, for Codex, from `booley auth --cli codex`. After you
-export a different set of key variables or run `booley auth --cli codex`,
-[apply the change](#after-changing-sandbox-settings) before the Sandbox starts
-again.
+export a different set of credential variables or first run
+`booley auth --cli codex`, [apply the change](#after-changing-sandbox-settings)
+before the Sandbox starts again.
 
 Booley's tools and skills work in every listed CLI, so a plain `claude` or
 `codex` in a container terminal has them. Specialists use the `default` CLI
@@ -526,8 +526,13 @@ running Sandbox keeps working, but `booley session up` and
 `booley session enter` do not start a stopped one; after an image change they
 start it from the old image.
 
-On Windows, the Sandbox records the host's offset from UTC, so after a
-daylight-saving change run `booley session refresh` too.
+<details markdown>
+<summary>On Windows</summary>
+
+Run `booley session refresh` after each daylight-saving change. See
+[Windows support](FEATURES.md#windows-support).
+
+</details>
 
 ### After upgrading Booley
 

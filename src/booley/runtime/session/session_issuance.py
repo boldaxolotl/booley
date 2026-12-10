@@ -2349,7 +2349,7 @@ def require_current_spec(project_root: Path, issued: IssuedSandboxSpec) -> None:
     except RuntimeSpecError:
         raise
     except (RuntimeError, OSError, ValueError) as exc:
-        raise RuntimeSpecError(str(exc)) from exc
+        raise RuntimeSpecError(f"cannot rebuild the Sandbox spec: {exc}") from exc
     if sandbox_spec.spec_digest(rebuilt) != issued.issuance.spec_sha256:
         raise SpecDriftError(
             "Sandbox spec is out of date with the Project configuration (- issued, + current)",
