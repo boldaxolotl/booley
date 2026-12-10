@@ -48,10 +48,11 @@ the checkout resolver returns the active checkout's directory.
 
 Booley 0.6.0 retires `.baseline-wt-*` and pre-0.5 leftover path tables from
 classification, Git ignore, Specialist Source Isolation, trackability, and
-Doctor (see [ADR 0092](0092-measure-commits-against-target-metrics.md) for Goal
-Mode retirement). Tracked files outside the live table stay ignored by
-Snapshots and Doctor without error, and Doctor skips nested Git checkouts
-generically during core scanning.
+`booley doctor` (see
+[ADR 0092](0092-measure-commits-against-target-metrics.md) for Goal Mode
+retirement). Tracked files outside the live table stay ignored by
+Snapshots and `booley doctor` without error, and `booley doctor` skips nested
+Git checkouts generically during core scanning.
 
 ## Rejected alternatives
 
@@ -71,5 +72,5 @@ generically during core scanning.
   Booley Directory and local Flow outputs; committed work survives on its
   branch.
 - Terminal-only engineers create worktrees with Git or T3.
-- Doctor verifies that no live Common Booley State path sits in a Worktree
-  Booley Directory.
+- `booley doctor` verifies that no live Common Booley State path sits in a
+  Worktree Booley Directory.

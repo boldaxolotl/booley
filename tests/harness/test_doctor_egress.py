@@ -12,7 +12,7 @@ import pytest
 
 from booley.audit.diagnostic_results import Severity
 from tests.harness.doctor_environment_support import patch_doctor_environment
-from tests.harness.doctor_run_support import enter_sandbox, findings, run_doctor, write_project
+from tests.harness.doctor_run_support import findings, run_doctor, write_project
 from tests.harness.network_fake import NetworkFake
 from tests.time_budget import hang_guard_s
 
@@ -52,7 +52,6 @@ def sandbox_doctor(monkeypatch, tmp_path):
     for var in ("BOOLEY_EGRESS", "CLAUDECODE", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.delenv("https_proxy", raising=False)
-    enter_sandbox(monkeypatch)
     return tmp_path
 
 

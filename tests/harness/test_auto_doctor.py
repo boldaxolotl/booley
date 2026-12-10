@@ -282,7 +282,7 @@ def test_launch_starts_detached_worker_when_due(tmp_path: Path, monkeypatch):
 @pytest.mark.parametrize("change", [False, True], ids=["quiet", "changed-during-run"])
 def test_run_if_due_records_a_whole_run_and_reruns_after_a_change(tmp_path, monkeypatch, change):
     """A sign-in mid-run cannot start its own run under the lock; this worker reruns."""
-    runtime_setup(tmp_path, monkeypatch, inside=False)
+    runtime_setup(tmp_path, monkeypatch, inside=True)
     changes = ["agent app changed"] if change else []
 
     def sign_in_during_first_command(_argv, _env):

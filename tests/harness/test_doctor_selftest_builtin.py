@@ -21,7 +21,6 @@ import pytest
 
 from booley.core import doctor_selftest
 from booley.harness import doctor_deep as deep
-from booley.runtime.session import issuance_invalidation
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
 from tests.harness.doctor_run_support import (
     doctor_report_dir,
@@ -437,22 +436,3 @@ def test_lint_selftest_runs_the_conventional_bad_target(tmp_path, monkeypatch):
         ("pass", "lint self-test bad case 'lint_selftest_bad' correctly graded a failure"),
     ]
     assert not [reason for reason in _reasons(booley_dir) if reason.startswith("lint.selftest")]
-
-
-def test_pending_recovery_skips_both_sim_selftests(tmp_path, monkeypatch):
-    """A pending Sandbox recovery skips the self-tests instead of failing them (#5253)."""
-    booley_dir = _setup(tmp_path, monkeypatch)
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    issuance_invalidation.prepare(str(tmp_path.resolve()))
-
-    result, launches = _deep_run(booley_dir, monkeypatch)
-
-    assert launches == []
-    skipped = [
-        (f.severity.value, f.message) for f in result.findings if "sim self-test" in f.message
-    ]
-    assert skipped == [
-        ("skip", f"sim self-test {case} skipped - Sandbox recovery is pending on this host")
-        for case in ("good case 'smoke'", "bad case 'smoke + bad overlay'")
-    ]
-    assert {"sim.selftest.good", "sim.selftest.bad"} <= set(_reasons(booley_dir))

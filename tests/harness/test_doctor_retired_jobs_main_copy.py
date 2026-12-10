@@ -59,8 +59,7 @@ def test_doctor_ignores_another_project(tmp_path, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()
     booley_dir = write_project(project)
-    patch_doctor_environment(monkeypatch, project, booley_dir)
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    patch_doctor_environment(monkeypatch, project, booley_dir)  # BOOLEY_DIR names the Project's
     monkeypatch.chdir(other)
 
     rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), project)
