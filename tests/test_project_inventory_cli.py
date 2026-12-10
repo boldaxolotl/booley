@@ -25,7 +25,7 @@ from booley.projects import cli as project_inventory_cli
 from booley.projects import image_keepers as project_image_keepers
 from booley.projects import inventory as project_inventory
 from booley.runtime import host_install, sandbox_spec
-from booley.runtime.images import image_lifecycle, project_image
+from booley.runtime.images import image_lifecycle
 from booley.runtime.lifecycle_lock import LifecycleLockError
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.session import image_keepers as runtime_image_keepers
@@ -366,8 +366,6 @@ def test_forget_withdraws_a_real_issuance_until_it_is_reissued(
         '[agent]\nclis = ["claude"]\n', encoding="utf-8"
     )
     docker.images[project_image_name(project)] = sandbox_image(_A)
-    docker.answer("run", stdout="directory\n")  # the Booley Directory layout probe
-    project_image.project_data_alias_capable.cache_clear()
     ask = session_issuance.IssuanceRequest(project, None, agent_app="claude")
     session_issuance.issue(ask)
     policy_dir = config_dir() / "t3code-policies"

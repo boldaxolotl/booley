@@ -569,20 +569,16 @@ def _check_runtime_booley_version(
 
 
 def _accepted_booley_dir(value: str, project_root: Path) -> bool:
-    """Return whether ``value`` is an accepted in-Sandbox ``BOOLEY_DIR`` spelling (ADR 0073).
+    """Return whether ``value`` is the accepted in-Sandbox ``BOOLEY_DIR`` (ADR 0073).
 
-    Accepted spellings are the image alias ``/booley`` and the ``.booley``
-    directory directly under the inspected Project Root, either one resolving to
-    an existing directory. The ``.booley`` entry must be a real directory, not a
+    The only accepted spelling is the ``.booley`` directory directly under the
+    inspected Project Root. The ``.booley`` entry must be a real directory, not a
     symlink; its parent must be the same location as the Project Root, so
     aliased Project Root spellings are tolerated. Paths alone decide: ambient
     platform variables such as ``CODESPACES`` are spoofable (ADR 0077) and never
     widen the rule.
     """
     selected = Path(value)
-    if value == sandbox_layout.BOOLEY_DIR_TARGET:
-        # Compared as text: a POSIX alias is not "absolute" to a Windows-flavoured Path.
-        return selected.is_dir()
     if not selected.is_absolute() or selected.is_symlink() or not selected.is_dir():
         return False  # relative spellings depend on cwd; symlinks and dangling entries are refused
     if selected.name != BOOLEY_DIR_NAME:
@@ -599,7 +595,7 @@ def _check_booley_dir_identity(project_root: Path, report: Findings) -> None:
     expected = project_root / BOOLEY_DIR_NAME
     report.fail(
         f"Sandbox Booley Directory identity is not accepted: BOOLEY_DIR={value or '<unset>'} "
-        f"is neither {sandbox_layout.BOOLEY_DIR_TARGET} nor {expected}",
+        f"is not {expected}",
         f"set BOOLEY_DIR to {expected} (an existing directory), "
         "or open the Project through an issued Sandbox",
     )

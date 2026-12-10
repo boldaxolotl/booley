@@ -25,7 +25,7 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="a Sandbox is al
 
 CORE_TEXT = "CAPI=2:\nname: example:lib:cpu:1.0\n"
 GIT_IDENTITY = ("-c", "user.name=Publisher", "-c", "user.email=publisher@example.invalid")
-ISSUED_MOUNTINFO = "1 0 0:1 / /booley ro - ext4 /dev/x ro\n"
+ISSUED_MOUNTINFO = "1 0 0:1 / /work/.booley ro - ext4 /dev/x ro\n"
 PLAIN_MOUNTINFO = "1 0 0:1 / / rw - overlay overlay rw\n2 1 0:2 / /work rw - ext4 /dev/x rw\n"
 
 
