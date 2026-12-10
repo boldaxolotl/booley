@@ -68,9 +68,10 @@ polled yet (up to ten, then a count of the rest; input prompts carry none).
 
 ### Resource use
 
-Booley measures every Job's peak memory and time. `booley resources` shows the
-recent range for each Target. Booley sizes each Job's memory reservation from
-it, and the range helps you choose `[sandbox].memory`.
+Booley measures every Flow Job's peak memory and time. `booley resources` shows
+the recent range for each Target. Booley sizes each Flow Job's memory reservation
+from it, and the range helps you choose `[sandbox].memory`. Specialists reserve a
+fixed amount instead.
 See [Job resource history](CONFIG.md#job-resource-history).
 
 ### Choosing Targets
