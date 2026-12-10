@@ -22,9 +22,9 @@ def test_native_crash_marks_the_linux_child_non_dumpable() -> None:
     crashes and the check is the same on every Linux host.
     """
     probe = (
-        "import ctypes, faulthandler; "
-        "faulthandler._read_null = lambda: print("
-        "ctypes.CDLL(None).prctl(3, 0, 0, 0, 0), end='')"
+        "import ctypes, signal, sys; "
+        "signal.raise_signal = lambda signum: sys.exit(print("
+        "ctypes.CDLL(None).prctl(3, 0, 0, 0, 0), end=''))"
     )
     result = run_bounded_child([sys.executable, "-c", probe + "; " + _NATIVE_CRASH])
 
