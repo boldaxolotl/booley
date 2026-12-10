@@ -160,10 +160,21 @@ _Avoid_: repo, workspace
 Where Booley keeps everything for a **Project**: configuration, evidence, logs,
 and worktrees; by default `.booley/` at the **Project Root**. **Common Booley
 State**, what all checkouts share, lives only in the **Main Booley Directory**;
-**Checkout Booley State** belongs to one checkout (its versioned configuration,
-build trees and reports). A linked worktree's **Worktree Booley Directory**
-holds only the latter.
+**Checkout Booley State** belongs to one checkout: its **Booley Config** and
+its **Build Booley State**. A linked worktree's **Worktree Booley Directory**
+holds only Checkout Booley State.
 _Avoid_: Project directory, Project dir, Project data, state dir; global state, worktree state (for Common or Checkout Booley State)
+
+**Booley Config**:
+The versioned part of a checkout's **Booley Directory**: the **Project**'s
+Booley configuration, committed with the RTL.
+_Avoid_: settings, Project config (for the whole Booley Directory)
+
+**Build Booley State**:
+The generated part of a checkout's **Booley Directory**, tied to that
+checkout's sources: build trees, Flow reports, locks and logs, not only build
+output.
+_Avoid_: build dir, build output (for all of it), source-tied state
 
 **Project Root**:
 The top directory of a **Project**'s codebase checkout, and the default home of its **Booley Directory**.
