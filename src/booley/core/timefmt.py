@@ -102,7 +102,9 @@ def _offset_name(value: datetime) -> str:
 def detect_host_timezone() -> str:
     """Return an IANA timezone name, or a current fixed offset as fallback.
 
-    This runs while generating the Sandbox spec. The result is passed
+    Sources in order: ``TZ``, ``/etc/timezone``, the zone the ``/etc/localtime``
+    link names, then the current offset, which changes at a daylight-saving
+    switch. This runs while generating the Sandbox spec. The result is passed
     into the container as :data:`LOCAL_TIMEZONE_ENV`, so "local" continues to
     mean the user's timezone instead of the container image's UTC default.
     """
@@ -127,6 +129,15 @@ def detect_host_timezone() -> str:
             pass
         else:
             return candidate
+
+    # One readlink, not resolve(): resolving further could rename a zone through its alias links.
+    try:
+        link = Path("/etc/localtime").readlink().as_posix()
+    except OSError:
+        link = ""
+    _before, found, zone = link.rpartition("zoneinfo/")
+    if found and is_iana_zone(zone):
+        return zone
 
     current = datetime.now().astimezone()
     key = getattr(current.tzinfo, "key", "")

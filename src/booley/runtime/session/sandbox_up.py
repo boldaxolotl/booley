@@ -290,14 +290,36 @@ class UpRequest:
     ui: bool = True
 
 
+def _startup_refusal(workspace: Path, exc: runtime_spec.RuntimeSpecError) -> SessionError:
+    differences = exc.differences if isinstance(exc, runtime_spec.SpecDriftError) else ()
+    return SessionError(
+        f"refusing Sandbox startup: {exc}; {ops.spec_refusal_remedy(workspace, exc)}"
+        + "".join(f"\n  {line}" for line in differences)
+    )
+
+
 def validate_up_spec(workspace: Path) -> runtime_spec.IssuedSandboxSpec:
     """Validate the host-issued SandboxSpec in PrivateStore and its pinned image."""
     try:
         return runtime_spec.validate_issued(workspace)
     except runtime_spec.RuntimeSpecError as exc:
-        raise SessionError(
-            f"refusing Sandbox startup: {exc}; {ops.spec_refusal_remedy(workspace, exc)}"
-        ) from exc
+        raise _startup_refusal(workspace, exc) from exc
+
+
+def require_current_spec(
+    workspace: Path, spec: sandbox_spec.SandboxSpec, issuance: runtime_spec.Issuance
+) -> None:
+    """Refuse to start a Sandbox from a spec the Project configuration no longer builds.
+
+    Call it before anything is stopped, removed, created or resumed. A running
+    Sandbox keeps the issuance it started with, so attaching never calls it.
+    """
+    try:
+        runtime_spec.require_current_spec(
+            workspace, runtime_spec.IssuedSandboxSpec(spec, issuance)
+        )
+    except runtime_spec.RuntimeSpecError as exc:
+        raise _startup_refusal(workspace, exc) from exc
 
 
 def prepare_up_request(workspace: Path) -> UpRequest:
