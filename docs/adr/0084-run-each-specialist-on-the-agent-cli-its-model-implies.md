@@ -1,7 +1,9 @@
 # Run each Specialist on the Agent CLI its model implies
 
 Status: accepted. The `mutation_tester` model key is superseded by
-[ADR 0088](0088-generate-mutants-deterministically-in-a-mutation-flow.md).
+[ADR 0088](0088-generate-mutants-deterministically-in-a-mutation-flow.md), and
+the allowed set and default by
+[ADR 0110](0110-offer-every-agent-cli-in-every-sandbox.md).
 
 ## Context
 
