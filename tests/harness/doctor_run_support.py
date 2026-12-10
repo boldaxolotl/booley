@@ -1,8 +1,7 @@
 """Whole-run helpers for the Doctor tests: a fixture Project, the run, and its findings.
 
-``enter_sandbox`` places the run at a Sandbox location; ``set_venue`` and ``runtime_setup``
-place the run in the Sandbox or, for a host-placed producer, on the host; ``script_flow`` answers a
-Flow's commands.
+``set_venue`` and ``runtime_setup`` place the run in the Sandbox or, for a host-placed producer,
+on the host; ``script_flow`` answers a Flow's commands.
 """
 
 from __future__ import annotations
@@ -75,13 +74,6 @@ def run_host_doctor(monkeypatch: pytest.MonkeyPatch, root: Path) -> SimpleNamesp
     code = host_doctor_cmd.run_host_doctor(argparse.Namespace(), root)
     [reporter] = reporters
     return SimpleNamespace(findings=tuple(reporter.findings or ()), exit_code=code)
-
-
-def enter_sandbox(
-    monkeypatch: pytest.MonkeyPatch, location: RuntimeLocation = RuntimeLocation.ISSUED_SANDBOX
-) -> None:
-    """Place the fixtures' Doctor run in the Sandbox at *location*."""
-    place(monkeypatch, location)
 
 
 def findings(result: doctor.DoctorRunResult, check_id: str) -> list[DiagnosticFinding]:

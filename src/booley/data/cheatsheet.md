@@ -10,7 +10,7 @@ and nested actions.
 | Command | Purpose |
 |---------|---------|
 | `booley dashboard` | Serve the web Dashboard of each worktree's Jobs, its **Run** button for starting enabled built-in Flows and Specialists as Standalone Jobs, and scoped waveform views; a Sandbox with Booley UI already serves it on port 8090 (the Booley Dashboard button opens it), so start another only with `--port` |
-| `booley doctor` | Check project, Sandbox, and toolchain health |
+| `booley doctor` | Check Project, Sandbox, and toolchain health |
 | `booley flow` | List or directly run deterministic Booley Flows |
 | `booley measure` | Measure a commit against `metrics.toml`; `--validate` checks the file |
 | `booley specialist` | List or directly run visible Specialists |

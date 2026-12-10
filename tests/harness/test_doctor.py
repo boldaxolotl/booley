@@ -40,7 +40,6 @@ from booley.harness import (
     doctor_agent_credentials,
     doctor_deep,
     doctor_shared,
-    host_diagnostics,
     host_doctor,
     web_isolation,
     worktree_cmd,
@@ -60,6 +59,7 @@ from tests.agent_call_fake import install_agent
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git, linked_worktree
 from tests.diagnostic_helpers import _Rec
 from tests.docker_cli_guard import docker_cli_answers, route_docker_helper_through_subprocess_run
+from tests.docker_host_support import fake_sandbox_meminfo
 from tests.git_command_fake import REAL_RUN
 from tests.harness import test_session_runtime as resolution_fixtures
 from tests.harness.doctor_environment_support import (
@@ -68,11 +68,11 @@ from tests.harness.doctor_environment_support import (
     answer_image_check,
     patch_doctor_environment,
     t3_pin,
+    use_real_developer_probes,
 )
 from tests.harness.doctor_host_support import answer_doctor_commands
 from tests.harness.doctor_run_support import (
     doctor_report_dir,
-    enter_sandbox,
     finding_messages,
     forward_to_git,
     git_init,
@@ -1949,8 +1949,7 @@ def _setup_sandbox_memory_row(row, tmp_path, monkeypatch):
     cgroup = tmp_path / "memory.max"
     monkeypatch.setattr(doctor.resource_policy, "CGROUP_MEMORY_LIMIT_PATHS", (cgroup,))
     if not row.endswith("unreadable"):
-        # The host row's 8g proves host Doctor ignores the live limit.
-        cgroup.write_text(f"{(8 if row == 'set' else 16) * _GIB}\n", encoding="utf-8")
+        cgroup.write_text(f"{16 * _GIB}\n", encoding="utf-8")
     return booley_dir
 
 
@@ -1993,28 +1992,20 @@ def test_sandbox_swap(tmp_path, monkeypatch):
         _assert_sandbox_swap_row(row, root, monkeypatch)
 
 
-def _docker_host_meminfo(monkeypatch, path: Path, memory_gib: int, swap_gib: int) -> None:
-    """Make the Sandbox's ``/proc/meminfo`` (the Docker host's) show this memory and swap."""
-    kib = 1024 * 1024
-    path.write_bytes(f"MemTotal: {memory_gib * kib} kB\nSwapTotal: {swap_gib * kib} kB\n".encode())
-    monkeypatch.setattr(doctor, "_PROC_MEMINFO", path)
-
-
 def _assert_sandbox_swap_row(row, tmp_path, monkeypatch):
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     # memory 16g on a Docker host with 32g of memory and 16g of swap.
-    meminfo = tmp_path / "meminfo"
-    _docker_host_meminfo(monkeypatch, meminfo, 32, 16)
+    fake_sandbox_meminfo(monkeypatch, tmp_path)
     if row == "over-host-swap":
         _edit_booley_toml(booley_dir, 'memory = "16g"\n', 'memory = "16g"\nswap = "20g"\n')
     elif row == "over-host-total":
-        _docker_host_meminfo(monkeypatch, meminfo, 8, 4)
+        fake_sandbox_meminfo(monkeypatch, tmp_path, memory_gib=8, swap_gib=4)
         _edit_booley_toml(booley_dir, 'memory = "16g"\n', 'memory = "16g"\nswap = "2g"\n')
     elif row == "unparseable":
         _edit_booley_toml(booley_dir, 'memory = "16g"\n', 'memory = "16g"\nswap = "lots"\n')
     elif row == "host-unknown":
-        meminfo.unlink()
+        (tmp_path / "meminfo").unlink()
 
     result = run_doctor(tmp_path)
 
@@ -2112,20 +2103,6 @@ def _prepare_row(monkeypatch, row):
     if row == "inside-marker":
         # The Sandbox owns these probes; answer them healthy.
         monkeypatch.setattr(web_isolation, "policy_error", lambda: None)
-    elif row in {"host-no-marker", "host-unreadable-env"}:
-        env = '["PATH=/usr/bin"]\n' if row == "host-no-marker" else "null\n"
-        _answer_command(monkeypatch, lambda cmd: "{{json .Config.Env}}" in cmd, stdout=env)
-    elif row == "host-image-absent":
-        _answer_command(monkeypatch, lambda cmd: "{{json .Config.Env}}" in cmd, returncode=1)
-    elif row == "host-no-runtime":
-        report = DiagnosticReport((DiagnosticFinding(Severity.PASS, "Host Bootstrap: ok"),))
-        monkeypatch.setattr(
-            host_diagnostics,
-            "inspect_host",
-            lambda _root, *, sandbox_root=None: host_diagnostics.HostDiagnosticResult(
-                report, None
-            ),
-        )
 
 
 def test_runtime_marker_fix_for_a_hand_written_sandbox(tmp_path, monkeypatch):
@@ -2148,21 +2125,10 @@ def test_runtime_marker_fix_for_a_hand_written_sandbox(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "row",
-    [
-        "inside-marker",
-        "inside-fallback",
-        "inside-unwritable",
-        "inside-no-project",
-        "host-marker",
-        "host-no-marker",
-        "host-unreadable-env",
-        "host-image-absent",
-        "host-no-runtime",
-    ],
+    "row", ["inside-marker", "inside-fallback", "inside-unwritable", "inside-no-project"]
 )
 def test_runtime_location(row, tmp_path, monkeypatch):
-    """ADR 0028: the BOOLEY_CONTAINER marker and the slot store, on both venues."""
+    """ADR 0028: the BOOLEY_CONTAINER marker and the slot store in the Sandbox."""
     options = {
         "inside-marker": {"app": "claude"},
         "inside-fallback": {"marker": False},
@@ -2171,7 +2137,7 @@ def test_runtime_location(row, tmp_path, monkeypatch):
     }.get(row, {})
     if row == "inside-unwritable":
         (tmp_path / "file-not-dir").write_text("", encoding="utf-8")  # mkdir under a file fails
-    calls = runtime_setup(tmp_path, monkeypatch, inside=row.startswith("inside"), **options)
+    runtime_setup(tmp_path, monkeypatch, inside=True, **options)
     _prepare_row(monkeypatch, row)
 
     result = run_doctor(tmp_path)
@@ -2197,29 +2163,8 @@ def test_runtime_location(row, tmp_path, monkeypatch):
             "Memory Reservation store root not writable" in m
             for m in finding_messages(result, Severity.FAIL)
         )
-    elif row == "inside-no-project":
-        assert "Sandbox Git identity checks skipped - project config invalid" in skips
-    elif row == "host-marker":
-        assert any("bakes BOOLEY_CONTAINER=1" in m for m in passes)
-        assert warns == []
-    elif row in {"host-no-marker", "host-unreadable-env"}:
-        (warning,) = warns
-        assert f"recreate the Sandbox: {UNKNOWN_SANDBOX_STEPS}" in warning
-        assert "VS Code" not in warning
-        assert not any("runtime marker" in m for m in finding_messages(result, Severity.FAIL))
-    elif row == "host-image-absent":
-        assert any("runtime marker check skipped" in m for m in skips)
     else:
-        assert any("no Docker/Podman runtime found" in m for m in skips)
-        assert not [call for call in calls if call[0] == "None"]
-
-
-def test_runtime_location_names_the_container_host_override(tmp_path, monkeypatch):
-    runtime_setup(tmp_path, monkeypatch, inside=False)
-    place(monkeypatch, RuntimeLocation.HOST, container_host=True)
-    result = run_doctor(tmp_path)
-    assert any("BOOLEY_CONTAINER=0 set" in m for m in finding_messages(result, Severity.PASS))
-    assert finding_messages(result, Severity.WARN, check_id="sandbox.runtime-marker") == []
+        assert "Sandbox Git identity checks skipped - project config invalid" in skips
 
 
 _SANDBOX_PAYLOAD = (
@@ -2313,29 +2258,6 @@ def test_sandbox_compares_its_uid_with_the_booley_dir_owner(
     )
 
 
-@pytest.mark.parametrize("app", [None, "claude", "codex"])
-def test_host_agent_session(app, tmp_path, monkeypatch):
-    """A host agent gets no Booley Flows and no error: Doctor explains the Sandbox boundary."""
-    runtime_setup(tmp_path, monkeypatch, inside=False, app=app)
-
-    result = run_doctor(tmp_path)
-
-    (finding,) = [f for f in result.findings if f.check_id == "session.agent-on-host"]
-    assert finding.severity is Severity.PASS
-    assert "Sandbox" in finding.message
-    if app is not None:
-        for fragment in (
-            app,
-            "Project Setup",
-            "booley_status",
-            "booley session up",
-            "pairing link",
-            "T3 Code thread",
-        ):
-            assert fragment in finding.message
-        assert "Reopen in Container" not in finding.message
-
-
 _CUSTOM_FLOW = (
     "from booley.flows.base import BooleyFlow\n\n\n"
     "class CustomFlow(BooleyFlow):\n"
@@ -2368,10 +2290,6 @@ def test_disabled_endpoints_note(row, tmp_path, monkeypatch):
     notes = [m for m in finding_messages(result, Severity.NOTE) if "MCP endpoints disabled" in m]
     expected = ["MCP endpoints disabled in booley.toml: custom_flow, reviewer"]
     assert notes == (expected if row == "custom-and-specialist" else [])
-
-
-# The real probe; the whole-run fixture replaces it with a healthy measurement.
-_REAL_MEASURE_DEVELOPER_RSS = developer_probe.measure_developer_rss
 
 
 def _selftest_run(tmp_path, monkeypatch, capsys, exit_by_kind, *, inside=False, stderr=""):
@@ -2670,10 +2588,12 @@ class TestDeveloperProbe:
         runtime_setup(tmp_path, monkeypatch, inside=True)
         _deep_synth_writes_complete_report(monkeypatch, tmp_path / ".booley")
 
+        use_real_developer_probes(monkeypatch)
+        measure = developer_probe.measure_developer_rss
         monkeypatch.setattr(
             developer_probe,
             "measure_developer_rss",
-            lambda root, **_: _REAL_MEASURE_DEVELOPER_RSS(root, getrusage=_rusage(0, 0)),
+            lambda root, **_: measure(root, getrusage=_rusage(0, 0)),
         )
 
         result = run_doctor(tmp_path, deep=True)
@@ -3984,11 +3904,10 @@ def test_invalid_endpoint_config_is_left_to_the_endpoint_check(tmp_path):
 @pytest.mark.parametrize(
     ("location", "where"),
     [
-        ("HOST", "booley init"),
         ("HAND_WRITTEN_SANDBOX", "booley init in this Sandbox"),
         ("ISSUED_SANDBOX", "booley init on the host"),
     ],
-    ids=["host", "hand-written", "issued"],
+    ids=["hand-written", "issued"],
 )
 def test_init_fix_hints_name_where_to_run_init(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str, where: str
@@ -4539,13 +4458,9 @@ def test_authored_lint_doctor_eda_tool_policy(
         assert _probed_binaries(tmp_path, "lint_style", "lint") == [binary]
 
 
-@pytest.mark.parametrize("inside", [False, True], ids=["host", "sandbox"])
-def test_unmarked_verible_lint_target_still_gets_the_container_row(inside, tmp_path, monkeypatch):
+def test_unmarked_verible_lint_target_still_gets_the_container_row(tmp_path, monkeypatch):
     """The Verible gate reads every lint Target, not only the ones marked for Doctor."""
     _lint_style_project(tmp_path, monkeypatch, "verible", "lint", "")
-    if inside:
-        enter_sandbox(monkeypatch)
-        monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")
 
     assert _rows(run_doctor(tmp_path), Severity.PASS, _VERIBLE_CONTAINER_ROW)
 
@@ -4881,29 +4796,19 @@ def test_nonstealth_doctor_reports_selectively_ignored_config(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize(
-    ("inside", "records", "message"),
+    ("records", "message"),
     [
-        (
-            False,
-            (0, "1.2.3.4\n1.2.3.4\n"),
-            "browser is the Sandbox Image's headless Chrome 1.2.3.4",
-        ),
-        (True, (0, "9.9.9.9\n1.2.3.4\n"), "Chrome 9.9.9.9, the Sandbox Image ships 1.2.3.4"),
-        (True, (1, "1.2.3.4\n"), "browser check failed: exited 1: cat: no such file"),
-        (False, (0, "1.2.3.4\n"), "browser check failed: printed 1 lines, not two versions"),
+        ((0, "1.2.3.4\n1.2.3.4\n"), "browser is the Sandbox Image's headless Chrome 1.2.3.4"),
+        ((0, "9.9.9.9\n1.2.3.4\n"), "Chrome 9.9.9.9, the Sandbox Image ships 1.2.3.4"),
+        ((1, "1.2.3.4\n"), "browser check failed: exited 1: cat: no such file"),
+        ((0, "1.2.3.4\n"), "browser check failed: printed 1 lines, not two versions"),
     ],
-    ids=["host-match", "inside-mismatch", "inside-unrecorded", "host-short"],
+    ids=["match", "mismatch", "unrecorded", "short"],
 )
 def test_doctor_checks_the_preview_browser_version(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    inside: bool,
-    records: tuple[int, str],
-    message: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, records: tuple[int, str], message: str
 ) -> None:
-    runtime_setup(tmp_path, monkeypatch, inside=inside)
-    if inside:
-        _prepare_row(monkeypatch, "inside-marker")
+    runtime_setup(tmp_path, monkeypatch, inside=True)
     asked: list[list[str]] = []
 
     def cat_records(cmd: list[str]) -> bool:
@@ -4927,8 +4832,7 @@ def test_doctor_checks_the_preview_browser_version(
     passed = message.startswith("browser is")
     assert str(finding.severity) == ("pass" if passed else "fail")
     assert passed or finding.fix.startswith("recreate the Sandbox: ")
-    (argv,) = asked
-    assert argv == BROWSER_RECORDS if inside else argv[1:3] == ["run", "--rm"]
+    assert asked == [BROWSER_RECORDS]
 
 
 _HOST_RERUN = (
@@ -4938,21 +4842,19 @@ _HOST_RERUN = (
 
 
 @pytest.mark.parametrize(
-    ("inside", "reply", "returncode"),
+    ("reply", "returncode"),
     [
-        pytest.param(False, "t3 v{pin}\n", 0, id="host-pinned"),
-        pytest.param(True, "t3 v0.0.1\n", 0, id="inside-other"),
-        pytest.param(False, "", 127, id="host-missing"),
+        pytest.param("t3 v{pin}\n", 0, id="pinned"),
+        pytest.param("t3 v0.0.1\n", 0, id="other"),
+        pytest.param("", 127, id="missing"),
     ],
 )
 def test_doctor_checks_the_pinned_t3_code_version(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inside: bool, reply: str, returncode: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply: str, returncode: int
 ) -> None:
-    runtime_setup(tmp_path, monkeypatch, inside=inside)
-    if inside:
-        _prepare_row(monkeypatch, "inside-marker")
-        # The probe of the Sandbox's own T3 Code port.
-        monkeypatch.setattr(incontainer_setup, "t3_state", lambda: "running")
+    runtime_setup(tmp_path, monkeypatch, inside=True)
+    # The probe of the Sandbox's own T3 Code port.
+    monkeypatch.setattr(incontainer_setup, "t3_state", lambda: "running")
     pin = t3_pin()
     asked: list[list[str]] = []
 
@@ -4977,29 +4879,23 @@ def test_doctor_checks_the_pinned_t3_code_version(
         for f in result.findings
         if f.message.startswith("T3 Code") and "installed" in f.message
     ]
-    (argv,) = asked
-    if inside:
-        assert argv == ["t3", "--version"]
-        assert (severity, message) == (
-            "fail",
-            f"T3 Code {pin} is not installed: t3 --version reported t3 v0.0.1",
-        )
-        assert fix == f"recreate the Sandbox: {sandbox_apply.in_sandbox_steps()}"
-        assert "T3 Code answers on 127.0.0.1:3773 in the Sandbox" in finding_messages(result)
-        assert "T3 Code relay check skipped - it runs from the host" in finding_messages(result)
-        return
-    assert argv[1:3] == ["run", "--rm"]
-    assert argv[4:] == ["t3", "--version"]
-    assert "T3 Code relay check not applicable - the Sandbox is not running" in finding_messages(
-        result
-    )
+    assert asked == [["t3", "--version"]]
+    assert "T3 Code answers on 127.0.0.1:3773 in the Sandbox" in finding_messages(result)
+    assert "T3 Code relay check skipped - it runs from the host" in finding_messages(result)
+    steps = sandbox_apply.in_sandbox_steps()
     if returncode:
         assert (severity, message) == (
             "fail",
             f"T3 Code {pin} installed check failed: t3 --version exited 127: t3: not found",
         )
-        assert fix.startswith(_HOST_RERUN + "; if it fails again, recreate the Sandbox: ")
+        assert fix == f"rerun `booley doctor`; if it fails again, recreate the Sandbox: {steps}"
         assert result.exit_code == 1
+    elif "v0.0.1" in reply:
+        assert (severity, message) == (
+            "fail",
+            f"T3 Code {pin} is not installed: t3 --version reported t3 v0.0.1",
+        )
+        assert fix == f"recreate the Sandbox: {steps}"
     else:
         assert (severity, message) == (
             "pass",
@@ -5019,25 +4915,6 @@ def test_a_missing_t3_binary_fails_the_install_check(
 
     assert "installed check failed: t3 --version could not run: " in finding.message
     assert finding.fix == f"{_HOST_RERUN}; if it fails again, recreate the Sandbox: steps"
-
-
-@pytest.mark.parametrize(
-    ("row", "skipped"),
-    [
-        ("invalid-config", "checks skipped - project config invalid"),
-        ("host-no-runtime", "checks skipped - no Docker/Podman runtime found on this host"),
-        ("image-missing", "version check skipped - Sandbox Image missing"),
-    ],
-)
-def test_doctor_skips_the_t3_code_checks_it_cannot_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row: str, skipped: str
-) -> None:
-    runtime_setup(tmp_path, monkeypatch, inside=False, valid=row != "invalid-config")
-    _prepare_row(monkeypatch, row)
-    if row == "image-missing":
-        monkeypatch.setattr(doctor.idk, "image_exists", lambda *_a, **_kw: False)
-
-    assert f"T3 Code {skipped}" in finding_messages(run_doctor(tmp_path), Severity.SKIP)
 
 
 def test_doctor_names_a_prepared_worktrees_own_booley_directory(tmp_path, monkeypatch):
@@ -5188,6 +5065,7 @@ def _assert_symlink_cli_and_flow_refusals(
     inner = project / "inner"
     inner.mkdir()
     run_bounded_child(["git", "init", str(inner)], check=True)
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     assert run_cli("doctor", cwd=inner)[0] == 2
 
 
@@ -5203,12 +5081,8 @@ def test_doctor_fails_on_symlinked_booley_dir(tmp_path, monkeypatch, capsys):
     entry.symlink_to(ext, target_is_directory=True)
     args = argparse.Namespace(verbose=False, deep=False)
 
-    for in_sandbox in (False, True):
-        if in_sandbox:
-            monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-        else:
-            monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
-        _assert_symlink_doctor_finding(doctor.run_doctor_result(args, project), entry, ext)
+    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    _assert_symlink_doctor_finding(doctor.run_doctor_result(args, project), entry, ext)
 
     _assert_symlink_cli_and_flow_refusals(project, entry, ext, tmp_path, monkeypatch, capsys)
 

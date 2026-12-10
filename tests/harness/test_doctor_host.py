@@ -687,7 +687,7 @@ def test_unset_local_autocrlf_warning_names_project_checkout(
 def test_doctor_reports_a_t3_version_command_that_times_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    runtime_setup(tmp_path, monkeypatch, inside=False)
+    runtime_setup(tmp_path, monkeypatch, inside=True)
 
     def time_out(cmd: list[str]) -> bool:
         if cmd[-2:] == ["t3", "--version"]:

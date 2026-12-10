@@ -12,15 +12,16 @@ from pathlib import Path
 
 import pytest
 
-from booley.audit.diagnostic_results import Findings, Severity
+from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
 from booley.config.sandbox import project_image_name
 from booley.core.user_paths import config_dir
-from booley.harness import doctor
+from booley.harness import doctor, host_diagnostics
 from booley.harness.setup import readiness
 from booley.harness.setup.docker_image import DOCKER_IMAGE
 from booley.presentation import colors
 from booley.runtime import auth_token, images, session
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.runtime.sandbox_spec import SandboxSpec
 from tests.architecture.import_graph import analyze_imports
 from tests.booley_checkouts_support import isolate_git
@@ -29,13 +30,18 @@ from tests.harness.booley_cli_support import run_booley
 from tests.harness.doctor_environment_support import answer_image_check, patch_doctor_environment
 from tests.harness.doctor_host_support import answer_doctor_commands
 from tests.harness.doctor_run_support import (
-    enter_sandbox,
     finding_messages,
     place_on_host,
+    run_host_doctor,
     runtime_setup,
     write_project,
 )
-from tests.harness.test_doctor import doctor_project, issue_claude_spec, prepared_worktree
+from tests.harness.test_doctor import (
+    _answer_command,
+    doctor_project,
+    issue_claude_spec,
+    prepared_worktree,
+)
 from tests.runtime.test_sandbox_remedy_workflows import HEADLESS_REFRESH
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import SANDBOX_IMAGE_ID, store_issued_spec
@@ -420,19 +426,11 @@ def test_host_doctor_and_doctor_module_boundaries() -> None:
             assert name in referenced, f"unused host_doctor producer: {name}"
 
 
-@pytest.mark.parametrize(
-    "location", [RuntimeLocation.HOST, RuntimeLocation.ISSUED_SANDBOX], ids=["host", "sandbox"]
-)
-def test_booley_doctor_dispatches_to_host_and_sandbox_producers_preserving_cli(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    location: RuntimeLocation,
+def test_booley_doctor_keeps_its_sections_and_leaves_host_checks_to_host_doctor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """booley doctor preserves section order, check IDs, and exit codes across venues."""
-    runtime_setup(
-        tmp_path, monkeypatch, inside=location is RuntimeLocation.ISSUED_SANDBOX, sandbox=location
-    )
+    """In the Sandbox, booley doctor keeps its section order and points host checks elsewhere."""
+    runtime_setup(tmp_path, monkeypatch, inside=True)
     args = argparse.Namespace(verbose=False, deep=False, concise=False)
     result = doctor.run_doctor_result(args, tmp_path, record_clean=False)
     out = capsys.readouterr().out
@@ -447,25 +445,94 @@ def test_booley_doctor_dispatches_to_host_and_sandbox_producers_preserving_cli(
     positions = [out.index(sec) for sec in sections]
     assert positions == sorted(positions)
 
-    if location is RuntimeLocation.HOST:
-        assert finding_messages(result, Severity.PASS, check_id="session.agent-on-host")
-        assert doctor.run_doctor(args, tmp_path) == 0
+    assert any("BOOLEY_CONTAINER=1" in m for m in finding_messages(result, Severity.PASS))
+    assert not finding_messages(result, check_id="session.agent-on-host")
+    assert not finding_messages(result, check_id="sandbox.image-stale")
+    assert "`booley host doctor`" in out
+    assert not re.search(
+        r"booley doctor`? on the host|host `booley doctor`|on the host run `booley doctor`", out
+    )
 
-        answer_image_check(monkeypatch, images.Status.STALE, diagnostics=("base drifted",))
-        stale = doctor.run_doctor_result(args, tmp_path, record_clean=False)
-        assert finding_messages(stale, Severity.WARN, check_id="sandbox.image-stale")
 
-        _patch_host_environment(monkeypatch, tmp_path, tmp_path / ".booley", image_exists=False)
-        assert doctor.run_doctor(args, tmp_path) == 1
-    else:
-        assert any("BOOLEY_CONTAINER=1" in m for m in finding_messages(result, Severity.PASS))
-        assert not finding_messages(result, check_id="session.agent-on-host")
-        assert not finding_messages(result, check_id="sandbox.image-stale")
-        assert "`booley host doctor`" in out
-        assert not re.search(
-            r"booley doctor`? on the host|host `booley doctor`|on the host run `booley doctor`",
-            out,
+def _answer_runtime_marker_row(monkeypatch: pytest.MonkeyPatch, row: str) -> None:
+    """Answer the Sandbox Image inspection the runtime marker check makes for *row*."""
+    baked_env = {"no-marker": '["PATH=/usr/bin"]\n', "unreadable-env": "null\n"}
+    if row in baked_env:
+        _answer_command(
+            monkeypatch, lambda cmd: "{{json .Config.Env}}" in cmd, stdout=baked_env[row]
         )
+    elif row == "image-absent":
+        _answer_command(monkeypatch, lambda cmd: "{{json .Config.Env}}" in cmd, returncode=1)
+    elif row == "no-runtime":
+        report = DiagnosticReport((DiagnosticFinding(Severity.PASS, "Host Bootstrap: ok"),))
+        monkeypatch.setattr(
+            host_diagnostics,
+            "inspect_host",
+            lambda _root, *, sandbox_root=None: host_diagnostics.HostDiagnosticResult(
+                report, None
+            ),
+        )
+
+
+@pytest.mark.parametrize(
+    "row", ["marker", "no-marker", "unreadable-env", "image-absent", "no-runtime"]
+)
+def test_host_doctor_grades_the_runtime_marker_the_image_bakes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row: str
+) -> None:
+    """ADR 0028: the Sandbox Image bakes BOOLEY_CONTAINER=1; host doctor says when it cannot tell."""
+    _patch_host_environment(monkeypatch, tmp_path, write_project(tmp_path))
+    _answer_runtime_marker_row(monkeypatch, row)
+
+    result = run_host_doctor(monkeypatch, tmp_path)
+
+    warns = finding_messages(result, Severity.WARN, check_id="sandbox.runtime-marker")
+    skips = finding_messages(result, Severity.SKIP)
+    if row == "marker":
+        assert any(
+            "bakes BOOLEY_CONTAINER=1" in m for m in finding_messages(result, Severity.PASS)
+        )
+        assert warns == []
+    elif row in {"no-marker", "unreadable-env"}:
+        (warning,) = warns
+        assert f"recreate the Sandbox: {UNKNOWN_SANDBOX_STEPS}" in warning
+        assert "VS Code" not in warning
+        assert not any("runtime marker" in m for m in finding_messages(result, Severity.FAIL))
+    elif row == "image-absent":
+        assert any("runtime marker check skipped" in m for m in skips)
+    else:
+        assert any(
+            "runtime marker check skipped - container runtime unavailable" in m for m in skips
+        )
+
+
+@pytest.mark.parametrize("app", [None, "claude", "codex"])
+def test_host_agent_session_explains_the_sandbox_boundary(
+    monkeypatch: pytest.MonkeyPatch, app: str | None
+) -> None:
+    """A host agent gets no Booley Flows and no error: host doctor explains the Sandbox boundary."""
+    from booley.harness import host_doctor
+
+    place(monkeypatch, RuntimeLocation.HOST)
+    if app is not None:
+        monkeypatch.setenv({"claude": "CLAUDECODE", "codex": "CODEX_SANDBOX"}[app], "1")
+
+    report = host_doctor.inspect_host_runtime_location(None, "booley-sandbox")
+
+    (finding,) = [f for f in report.findings if f.check_id == "session.agent-on-host"]
+    assert finding.severity is Severity.PASS
+    assert "Sandbox" in finding.message
+    if app is not None:
+        for fragment in (
+            app,
+            "Project Setup",
+            "booley_status",
+            "booley session up",
+            "pairing link",
+            "T3 Code thread",
+        ):
+            assert fragment in finding.message
+        assert "Reopen in Container" not in finding.message
 
 
 # `container create`/`cp`/`rm` are absent: the issuance rebuild that uses them is faked here and
@@ -636,7 +703,7 @@ def test_host_doctor_refuses_inside_a_sandbox(
     location: RuntimeLocation,
 ) -> None:
     _host_project(tmp_path, monkeypatch)
-    enter_sandbox(monkeypatch, location)
+    place(monkeypatch, location)
 
     assert run_booley(monkeypatch, "host", "doctor") == 2
     output = capsys.readouterr()

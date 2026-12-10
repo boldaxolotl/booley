@@ -18,7 +18,7 @@ from booley.audit.diagnostic_results import Severity
 from booley.harness import sandbox_git_identity
 from booley.harness.sandbox_git_identity import IdentityCheck
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
-from tests.harness.doctor_run_support import enter_sandbox, findings, run_doctor, write_project
+from tests.harness.doctor_run_support import findings, run_doctor, write_project
 from tests.subprocess_budget import run_bounded_child
 
 OVERRIDE_ID = "sandbox.git-identity-override"
@@ -327,7 +327,6 @@ def test_doctor_reports_each_git_check_and_honours_its_waiver(
 ):
     """Doctor presents the three checks, and a waiver of one (#2122) leaves the others WARN."""
     serve_healthy_doctor_host(monkeypatch, sandbox_git.checkout)
-    enter_sandbox(monkeypatch)
     monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")
     if waived is None:
         sandbox_git.set_full_override()
@@ -367,7 +366,6 @@ _MASKED = "credential.helper=!f() { echo password=*** }; f"
 )
 def test_doctor_helper_waiver_reaches_only_its_subject(sandbox_git, monkeypatch, subject):
     serve_healthy_doctor_host(monkeypatch, sandbox_git.checkout)
-    enter_sandbox(monkeypatch)
     monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")
     sandbox_git.set_full_override()
     sandbox_git.add_credential_helper("system", "store")

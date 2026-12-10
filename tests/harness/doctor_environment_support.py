@@ -252,6 +252,9 @@ def _place_in_issued_sandbox(monkeypatch, root: Path, booley_dir: Path) -> None:
     config = _project_config(booley_dir)
     _answer_sandbox_limits(monkeypatch, root, config)
     _issue_git_identity(monkeypatch, booley_dir)
+    # Booley's own probes, answered whole: they start the Project's Agent CLI and read child
+    # RSS, which a test host cannot. A test about a probe calls use_real_developer_probes and
+    # answers the agent call itself (install_agent, raise_child_peak_rss).
     answer_developer_probes(monkeypatch)
     # Job slots live outside the Project, as in an issued Sandbox.
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(root.parent / f"{root.name}-slots"))
