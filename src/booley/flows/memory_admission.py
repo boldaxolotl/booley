@@ -67,9 +67,7 @@ class MemoryAdmissionPlan:
 
     def alone(self) -> MemoryAdmissionPlan:
         """The same Job claiming the whole budget, never shrinking: a requeued Job's plan."""
-        claim = MemoryClaim(
-            budget_mb=self.claim.budget_mb, run_alone=True, wall_s=self.claim.wall_s
-        )
+        claim = MemoryClaim(budget_mb=self.claim.budget_mb, run_alone=True)
         return MemoryAdmissionPlan(claim, self.warning)
 
 
@@ -110,13 +108,10 @@ def _claim_for_estimate(estimate: JobEstimate, budget_mb: float) -> MemoryAdmiss
     The warning names an over-budget estimate and any size-dependent phase with
     no measurement yet, one per line.
     """
-    wall_s = estimate.own_wall_s
     unmeasured = ", ".join(
         dict.fromkeys(f"{key.phase} on Target {key.target}" for key in estimate.unmeasured)
     )
-    alone = MemoryClaim(
-        budget_mb=budget_mb, run_alone=True, wall_s=wall_s, unmeasured=unmeasured or None
-    )
+    alone = MemoryClaim(budget_mb=budget_mb, run_alone=True, unmeasured=unmeasured or None)
     note = (
         f"No memory measurement yet for {unmeasured}; this Job ran alone, "
         "and later runs are sized from its measurement."
@@ -137,7 +132,7 @@ def _claim_for_estimate(estimate: JobEstimate, budget_mb: float) -> MemoryAdmiss
         return MemoryAdmissionPlan(alone, note, unsized=True)
     if reservation <= 0:
         return MemoryAdmissionPlan(alone, note)
-    claim = MemoryClaim(budget_mb=budget_mb, reservation_mb=reservation, wall_s=wall_s)
+    claim = MemoryClaim(budget_mb=budget_mb, reservation_mb=reservation)
     return MemoryAdmissionPlan(claim)
 
 

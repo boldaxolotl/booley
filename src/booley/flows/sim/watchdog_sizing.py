@@ -12,8 +12,8 @@ from booley.flows.base import DEFAULT_TIMEOUT_S
 from booley.flows.target_test_plan import batch_test_runs
 from booley.flows.target_test_plan_loading import load_target_test_plan
 from booley.flows.test_runs import SeedCount, SeedRequest, parse_seed_request, parse_test_selector
-from booley.fusesoc import fusesoc_registry
 from booley.targets.catalog import PreparedTargetSelection, TargetCatalog
+from booley.targets.domain import FuseSocError
 from booley.targets.selection import TargetSectionConflictError
 
 from .config import resolve_sim_build_timeout_ms, resolve_sim_trace_convert_timeout_ms
@@ -38,7 +38,7 @@ def _sizing_identity(work_dir: Path, target: str) -> str:
     """
     try:
         return TargetCatalog.build(work_dir).select(target, for_flow="sim").identity
-    except (fusesoc_registry.FuseSocError, OSError, ValueError):
+    except (FuseSocError, OSError, ValueError):
         return target.rsplit("#", 1)[-1]
 
 
@@ -159,7 +159,7 @@ def resolve_simulation_record_work_units(
             selection = PreparedTargetSelection.resolve(
                 work_dir, "", for_flow="sim", select_omitted=True
             )
-        except (fusesoc_registry.FuseSocError, OSError, ValueError):
+        except (FuseSocError, OSError, ValueError):
             return 1
         targets = [handle.selector for handle in selection.handles]
     selected_mode = normalize_simulation_mode(mode)

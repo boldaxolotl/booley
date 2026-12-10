@@ -599,10 +599,7 @@ def test_memory_admission_claims_the_estimated_reservation(
     with AdmissionGate(flow, _selection_prepared(flow, runtime)).enter() as context:
         (holder,) = _held(memory_runtime, job_slots.CLASS_MEMORY)
         assert holder.job == job_slots.JobLabel("run-7", "synth", "a")
-        # One phase with its own history: 1.0 s x the estimator's 1.25 headroom.
-        assert holder.memory == job_slots.MemoryClaim(
-            budget_mb=1000.0, reservation_mb=500.0, wall_s=1.25
-        )
+        assert holder.memory == job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=500.0)
         assert context.mode == "managed"
         assert context.memory_warning is None
 
@@ -887,10 +884,7 @@ def test_lint_job_reserves_its_largest_target_estimate(
     with AdmissionGate(flow, prepared).enter() as context:
         (holder,) = _held(memory_runtime, job_slots.CLASS_MEMORY)
         # The 600 MiB peak of Target b, with the estimator's headroom.
-        # The lint covers two Targets: 2 x 1.25 s of own wall-clock.
-        assert holder.memory == job_slots.MemoryClaim(
-            budget_mb=1000.0, reservation_mb=750.0, wall_s=2.5
-        )
+        assert holder.memory == job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=750.0)
         assert context.mode == "managed"
 
     assert _held(memory_runtime, job_slots.CLASS_MEMORY) == []
@@ -906,7 +900,7 @@ def test_custom_flow_job_reserves_its_flow_phase(memory_runtime: Path) -> None:
 
         with AdmissionGate(flow, prepared).enter():
             (holder,) = _held(memory_runtime, job_slots.CLASS_MEMORY)
-            expected = job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=500.0, wall_s=1.25)
+            expected = job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=500.0)
             assert holder.memory == expected, target
 
         assert _held(memory_runtime, job_slots.CLASS_MEMORY) == [], target
@@ -1040,7 +1034,7 @@ def test_fpga_job_runs_beside_another_vivado_job_under_a_cap_of_two(
         holders = _held(memory_runtime, job_slots.CLASS_MEMORY)
         (mine,) = (token for token in holders if token.seq != first.seq)
         assert mine.memory == job_slots.MemoryClaim(
-            budget_mb=1000.0, reservation_mb=500.0, wall_s=1.25, seats=(("vivado", 2),)
+            budget_mb=1000.0, reservation_mb=500.0, seats=(("vivado", 2),)
         )
         assert len(holders) == 2
 
@@ -1077,9 +1071,7 @@ def test_jobs_owing_no_seat_ignore_seat_caps(memory_runtime: Path, runtime: Path
     flow = AsicSynthesizeFlow()
     with AdmissionGate(flow, _selection_prepared(flow, runtime)).enter():
         (holder,) = _held(memory_runtime, job_slots.CLASS_MEMORY)
-        assert holder.memory == job_slots.MemoryClaim(
-            budget_mb=1000.0, reservation_mb=500.0, wall_s=1.25
-        )
+        assert holder.memory == job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=500.0)
 
     # A disabled FPGA Flow reaches its own refusal instead of a seat refusal.
     _write_jobs(memory_runtime, None, fpga_enabled=False)
@@ -1087,9 +1079,7 @@ def test_jobs_owing_no_seat_ignore_seat_caps(memory_runtime: Path, runtime: Path
     fpga, prepared = _fpga_prepared(runtime)
     with AdmissionGate(fpga, prepared).enter():
         (holder,) = _held(memory_runtime, job_slots.CLASS_MEMORY)
-        assert holder.memory == job_slots.MemoryClaim(
-            budget_mb=1000.0, reservation_mb=500.0, wall_s=1.25
-        )
+        assert holder.memory == job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=500.0)
 
 
 def test_memory_admitted_job_shrinks_when_a_phase_ends(
@@ -1185,12 +1175,10 @@ def test_oom_killed_job_is_requeued_once_to_run_alone(
 
     assert len(harness.invocations) == 2
     first, second = claims
-    assert first.memory == job_slots.MemoryClaim(
-        budget_mb=1000.0, reservation_mb=500.0, wall_s=1.25
-    )
+    assert first.memory == job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=500.0)
     assert first.queue_reason is None
     # The requeued attempt claims the whole budget, with the reason in its entry.
-    assert second.memory == job_slots.MemoryClaim(budget_mb=1000.0, run_alone=True, wall_s=1.25)
+    assert second.memory == job_slots.MemoryClaim(budget_mb=1000.0, run_alone=True)
     assert second.queue_reason == REQUEUE_REASON
     # The caller sees the requeue and the final attempt's result.
     assert result.exit_code == 0

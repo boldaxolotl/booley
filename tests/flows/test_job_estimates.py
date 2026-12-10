@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any
 
 import pytest
@@ -172,42 +173,15 @@ def test_missing_key_borrows_from_target_then_project() -> None:
         assert (size_dependent.value, size_dependent.source) == (None, estimates.Source.UNKNOWN)
 
 
-def test_wall_clock_unknown_and_independent_of_memory() -> None:
-    records = [_record("t1", "sim_run", memory=7000, test_run="blank")]
+def test_estimate_carries_memory_but_no_wall_clock() -> None:
+    records = [_record("t1", "sim_run", memory=7000, wall=12.0, test_run="a")]
 
-    job = estimates.ResourceEstimator(records).estimate([_sim("t1", "blank")])
+    job = estimates.ResourceEstimator(records).estimate([_sim("t1", "a")])
 
-    run = _phase(job, "sim_run", "blank")
+    run = _phase(job, "sim_run", "a")
     assert (run.memory_mb.value, run.memory_mb.source) == (8750.0, estimates.Source.OWN)
-    assert (run.wall_s.value, run.wall_s.source) == (None, estimates.Source.UNKNOWN)
-
-
-def test_own_wall_clock_needs_own_history_for_every_phase() -> None:
-    records = [
-        _record("t1", "sim_prepare", memory=100, wall=4.0),
-        _record("t1", "sim_build", memory=100, wall=8.0),
-        _record("t1", "sim_run", memory=100, wall=12.0, test_run="a"),
-        _record("t2", "sim_run", memory=100, wall=2.0, test_run="b"),
-    ]
-    estimator = estimates.ResourceEstimator(records)
-
-    own = estimator.estimate([_sim("t1", "a")])
-    borrowed = estimator.estimate([_sim("t1", "a"), _sim("t1", "new")])
-    unknown = estimator.estimate([_sim("t3", "a")])
-
-    # Every phase has its own history: (4 + 8 + 12) x 1.25.
-    assert own.own_wall_s == 30.0
-    assert borrowed.own_wall_s is None  # the second Test Run borrows its wall-clock
-    assert unknown.own_wall_s is None
-    assert estimator.estimate([]).own_wall_s is None  # no phases
-    # A phase measured for memory only has no wall-clock of its own.
-    blank = estimates.ResourceEstimator([_record("t1", "sim_run", memory=1, test_run="a")])
-    assert blank.estimate([_sim("t1", "a")]).own_wall_s is None
-    # A corrupt (negative) record is no history either.
-    corrupt = estimates.ResourceEstimator(
-        [_record("t1", "sim_run", memory=1, wall=-5.0, test_run="a")]
-    )
-    assert corrupt.estimate([_sim("t1", "a")]).own_wall_s is None
+    assert [f.name for f in dataclasses.fields(run)] == ["key", "memory_mb", "stand_in"]
+    assert not hasattr(job, "own_wall_s")
 
 
 def test_every_sim_request_starts_with_sim_prepare() -> None:

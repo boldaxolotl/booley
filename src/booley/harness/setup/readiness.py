@@ -574,6 +574,7 @@ def _validate_booley_toml(
     valid &= _add_config_audit(project_schema.audit_ignored_settings(data), report)
     valid &= _add_config_audit(project_schema.audit_known_tables(data), report)
     valid &= _add_config_audit(project_schema.audit_features_table(data), report)
+    valid &= _add_config_audit(project_schema.audit_synth_waivers_table(data), report)
     from booley.mcp.registry import discover_mcp_tools
 
     specialists = {

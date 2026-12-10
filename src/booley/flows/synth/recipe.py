@@ -38,7 +38,7 @@ from booley.flows.synth.backends.yosys.discovery import resolve_liberty, resolve
 from booley.flows.synth.mode import SYNTH_MODE_CHOICES, SynthMode
 from booley.flows.synth.request import SynthRequest
 from booley.flows.target_parameters import ParameterValue, vlogdefine_args, vlogparam_specs
-from booley.fusesoc.fusesoc_registry import ResolvedTarget
+from booley.fusesoc.target_setup import ResolvedTarget
 from booley.targets.target_surface import SynthTools
 
 from .ppa_config import PpaRecipe, resolve_ppa_recipe

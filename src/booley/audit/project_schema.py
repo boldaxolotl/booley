@@ -14,7 +14,13 @@ from booley.audit.config_common import (
     failure,
     pass_finding,
 )
-from booley.config.feature_flags import FEATURES_TABLE, FeatureConfigError, parse_enabled_features
+from booley.config import synth_waivers
+from booley.config.feature_flags import (
+    FEATURES_TABLE,
+    FeatureConfigError,
+    feature_enabled,
+    parse_enabled_features,
+)
 from booley.core.boundary import BoundaryError, as_dict, as_str, require_bool
 from booley.targets.flow_names import RETIRED_SPECIALIST_TO_FLOW
 
@@ -64,6 +70,10 @@ def audit_known_tables(data: Mapping[str, Any]) -> ConfigTableAudit:
             continue
         if key == FEATURES_TABLE:  # maintainer-only; audit_features_table reports it
             continue
+        if key == synth_waivers.SYNTH_WAIVERS_KEY and feature_enabled(
+            synth_waivers.SYNTH_WAIVERS_FLAG, _readable_flags(data)
+        ):  # audit_synth_waivers_table reports it
+            continue
         if key == "stealth":  # audit_retired_stealth_table reports it
             continue
         if key == "mcp_tools":
@@ -98,6 +108,27 @@ def audit_features_table(data: Mapping[str, Any]) -> ConfigTableAudit:
     return ConfigTableAudit(
         (pass_finding(f"Feature Flags enabled: {', '.join(sorted(enabled))}"),)
     )
+
+
+def _readable_flags(data: Mapping[str, Any]) -> frozenset[str]:
+    """The enabled flags, or none when ``[features]`` is invalid (``audit_features_table`` FAILs)."""
+    try:
+        return parse_enabled_features(data)
+    except FeatureConfigError:
+        return frozenset()
+
+
+def audit_synth_waivers_table(data: Mapping[str, Any]) -> ConfigTableAudit:
+    """Validate ``[[synth_waivers]]`` while the ``synth-waivers`` flag is on."""
+    try:
+        synth_waivers.parse_synth_waivers(data, _readable_flags(data))
+    except synth_waivers.SynthWaiverConfigError as exc:
+        return failure(
+            f"booley.toml {exc}",
+            "fix the named [[synth_waivers]] entry: exactly module, kind (latch or comb_loop) "
+            "and a non-empty reason, one entry per module and kind",
+        )
+    return ConfigTableAudit()
 
 
 def audit_specialist_table(
