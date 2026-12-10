@@ -1,72 +1,70 @@
 # Offer every Agent CLI in every Sandbox
 
-Status: accepted (2026-12-10). Replaces the "Allowed set and default" bullet
-of [ADR 0084](0084-run-each-specialist-on-the-agent-cli-its-model-implies.md).
+Status: accepted (2026-12-10)
 
 ## Context
 
-`[agent] clis` lists the Agent CLIs a Project may use, and `[agent] default`
-(alias `provider`) picks the one that runs Specialists and Booley's own model
-calls. Every Project had to make that choice in `booley init`, and a second
-CLI meant editing `booley.toml` and recreating the Sandbox.
-
-Since then, Booley UI lets the user pick the Agent CLI and model per thread,
-and [ADR 0100](0100-sign-agent-clis-in-inside-the-sandbox.md) signs each CLI
-in inside the Sandbox, so offering a CLI the user never signs in to copies no
-host credential. The list now only hides choices that the user already makes
-in Booley UI. The visitor registrar already picks "every CLI with a
-credential, Claude first" for the Codespaces demo.
+`[agent] clis` listed the Agent CLIs a Project may use, and `[agent] default`
+(alias `provider`) picked the one for Specialists and Booley's own model
+calls. Booley UI now lets the user pick the Agent CLI per thread, and
+[ADR 0100](0100-sign-agent-clis-in-inside-the-sandbox.md) signs each CLI in
+inside the Sandbox, so offering a CLI never copies a host login file. The
+list mostly hid choices the user already makes in Booley UI.
 
 ## Decision
 
-- **Every issued Sandbox offers both Agent CLIs.** It gets each CLI's state
-  volume for that CLI's billing policy, Booley UI shows both, and a sign-in
-  action is offered for each CLI under `subscription`. Which one a thread
-  uses is the user's choice in Booley UI.
-- **`[agent] clis`, `[agent] default` and `provider` are retired.** A
-  `booley.toml` that still sets them loads; the keys are ignored, and Doctor
-  warns and names each key to delete. `BOOLEY_PRIMARY_PROVIDER` is retired
-  the same way. `booley init` stops asking for a CLI, and `--provider` goes.
-- **Unpinned Specialists run on the first usable CLI, Claude before Codex.**
-  A CLI is usable when it has a credential under its billing policy: a
-  sign-in, an API key, or the gateway. Booley's internal calls use the same
-  rule. A `[models]` pin still picks the CLI by model prefix and never falls
-  back; a pin whose CLI has no credential fails its launch, naming the key.
-- **Billing stays per CLI, and `auth` is optional.** A CLI with no `auth`
-  bills its subscription, as at runtime today, and Doctor no longer fails a
-  missing `auth`. `[agent] auth` (one policy) or `[agent.auth]` (per CLI)
-  still sets `api_key`, or `gateway` for Codex; a table may name either CLI.
+- **Every issued Sandbox offers both Agent CLIs**, each with the state volume
+  of its own billing policy. Booley UI shows both wherever the Sandbox Image
+  allows both drivers, as the shipped image does.
+- **A credential in the Sandbox is the opt-in to bill a CLI**: a sign-in made
+  there, an exported token, an API key, or the gateway settings. A CLI is
+  *usable* when it has one under its policy.
+- **`[agent] clis`, `default`, `provider` and `BOOLEY_PRIMARY_PROVIDER` are
+  retired.** Where honoring them would change which CLI runs Specialists
+  (a default other than Claude, or a set without Claude), the config stops
+  loading and the error gives the `[models]` lines that keep it. Otherwise
+  they are ignored, and Doctor warns and names each key to delete.
+- **Specialists.** A `[models]` string pins the CLI by model prefix and never
+  falls back; a list keeps ADR 0084's launch and grading rules. A Specialist
+  with no entry runs on the first usable CLI, Claude before Codex, chosen
+  once per launch. Booley's internal calls use the same rule.
+- **Billing.** A CLI with no `auth` bills its subscription. A string `auth`
+  applies to every CLI that accepts it: `gateway` to Codex only, and Claude
+  then bills its subscription. `[agent.auth]` may name either CLI.
   `booley init` records `auth` only for `--auth api-key`.
-- **Doctor grades the set, not each CLI.** In the Sandbox, a CLI under
-  `subscription` that is not signed in warns. Doctor fails when no CLI is
-  usable, when an `api_key` CLI has no key, or when a `[models]` pin's CLI is
-  unusable.
-- **Hand-written Sandbox specs keep their environment contract.**
-  `BOOLEY_AGENT_APP` still narrows a hand-written spec to the CLIs it names,
-  so the Codespaces demo still offers only what its visitors can bill.
+- **Doctor grades usability only inside the Sandbox**; on the host it defers
+  sign-in checks as now. It fails when no CLI is usable or a `[models]`
+  string's CLI is unusable, and warns for any other unusable CLI. Codex on
+  the gateway counts as usable from the record, even where a Claude session
+  hides the gateway settings. A missing `auth` fails only in a hand-written
+  Sandbox ([ADR 0094](0094-record-the-visitor-mode-explicitly.md)).
+  `booley auth --status` lists the Sandbox's CLIs; `--cli` filters them.
+- **Existing Sandboxes.** An issued spec whose record lists one CLI is
+  reissued at the next start. Volume names follow CLI and policy, so logins
+  carry over. Issuance still checks the record and mounts exactly. `none`
+  still seeds no credential.
+- **Hand-written specs keep their environment contract.** `BOOLEY_AGENT_APP`,
+  including the choice the `auto` registrar publishes, decides their CLIs,
+  and `visitor` keeps its meaning there.
+- **Release.** This changes defaults and removes `booley init --provider`, so
+  it ships in a minor release: behind a Feature Flag, old behavior by
+  default, if it merges outside minor-release preparation
+  ([ADR 0095](0095-gate-major-features-behind-feature-flags.md)).
 
 ## Rejected alternatives
 
-**Keep `clis` as an optional narrowing.** It would be a second place, next
-to Booley UI, to choose a CLI, and Doctor and Sandbox issuance would keep a
-branch for each answer.
-**Keep `default` for Specialists.** A Codex-only user must then set it, and a
-default whose CLI is not signed in fails every Specialist. A pin in
-`[models]` already covers a deliberate choice.
-**Fail loading on the retired keys.** Every existing Project sets them, and
-ignoring them changes nothing a user relies on, so a refusal would block
-every Project for no gain.
-**Grade each CLI's sign-in as a failure.** A Claude-only user would then see
-Doctor fail on a Codex login they never wanted.
+**Keep `clis` as an optional narrowing.** A second place, next to Booley UI,
+to choose a CLI, with a branch in Doctor and issuance for each answer.
+**Keep `default`.** A string pin in `[models]` already states a deliberate
+choice, and a default whose CLI is not signed in fails every Specialist.
+**Ignore every retired key.** A Codex-default Project would move its
+unattended Specialists, and their billing, to any Claude credential.
+**Fail Doctor for each CLI not signed in.** A Claude-only user would fail
+on a Codex login they never wanted.
 
 ## Consequences
 
-- An unpinned Specialist may run on a different CLI after the user signs in
-  to Claude in a Codex-only Sandbox. Every Specialist result records the
-  model that ran, so the Review Package shows the switch.
-- Sandbox issuance no longer rejects a CLI for being unlisted, and the issued
-  spec always records both CLIs' billing policies.
-- The glossary's **Agent CLI** entry, `CONFIG.md` and the `booley-setup`
-  skill lose the allowed set and the default when this ships.
-- A Feature Flag is not needed: old configs keep loading and nothing a user
-  relies on stops working.
+- After a sign-in, the next Specialist with no `[models]` entry may run on a
+  different CLI. When a model runs, the Specialist result records it.
+- A Project whose CLIs or billing need a deliberate choice states it in
+  `[models]` and `[agent.auth]`.
