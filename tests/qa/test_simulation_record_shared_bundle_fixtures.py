@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-import qa.shared.campaign_artifacts as checkpoint_reader
 import yaml
 from tests.qa.simulation_checkpoint_support import (
     MANIFEST_SHA256,
@@ -384,7 +383,7 @@ UART_TESTS = ("alpha", "beta")
 UART_INPUTS = ("inputs/alpha.hex", "inputs/beta.hex")
 
 
-def _uart_record(tmp_path: Path, access: str, run_kind: str = "templated") -> Path:
+def _uart_record(tmp_path: Path, access: str) -> Path:
     """Write a uart Target whose two finished attempts hold every runtime-input copy."""
     target = tmp_path / "targets/sim_campaign_uart"
     items = [
@@ -400,7 +399,11 @@ def _uart_record(tmp_path: Path, access: str, run_kind: str = "templated") -> Pa
 
     def add_workload(document: dict[str, Any]) -> None:
         document["checkpoint"]["workload"] = {
-            "run_cwd": {"configured": ".booley-qa/campaign", "kind": run_kind, "placeholders": []},
+            "run_cwd": {
+                "configured": ".booley-qa/campaign",
+                "kind": "templated",
+                "placeholders": [],
+            },
             "pre_sim_build_access": access,
             "runtime_inputs": [
                 {"declaration_id": f"input-{index}", "destination": destination}
@@ -409,8 +412,8 @@ def _uart_record(tmp_path: Path, access: str, run_kind: str = "templated") -> Pa
         }
 
     rewrite(simulation, add_workload)
-    for item in items:
-        directory = _uart_attempt(simulation, item)
+    for index, item in enumerate(items):
+        directory = _uart_attempt(simulation, index)
         for destination in UART_INPUTS:
             copy = directory / "runtime-inputs" / destination
             copy.parent.mkdir(parents=True, exist_ok=True)
@@ -419,13 +422,19 @@ def _uart_record(tmp_path: Path, access: str, run_kind: str = "templated") -> Pa
             _write_build(directory / "private-build", _uart_bundle_id(item), "private_work_item")
     if access == "immutable":
         rewrite(simulation, _share_one_bundle)
-        build = target / "record/build-variants" / ("c" * 64) / "attempts/0001-build"
-        _write_build(build, "bundle-shared", "shared_variant")
+        _publish_shared_build(simulation)
     return simulation
 
 
-def _uart_attempt(simulation: Path, item: dict[str, Any]) -> Path:
-    return checkpoint_reader.attempt_directory(simulation, item, item["result"])
+def _uart_attempt(simulation: Path, index: int) -> Path:
+    """Return the attempt directory Booley 0.6 lays out for work item *index*."""
+    item = f"{index + 1:04d}-{index:016x}"
+    return (
+        simulation.parent
+        / "record/work-items"
+        / item
+        / f"attempts/0001-attempt-{UART_TESTS[index]}"
+    )
 
 
 def _uart_bundle_id(item: dict[str, Any]) -> str:
@@ -507,23 +516,35 @@ def _misname_variants(simulation: Path) -> None:
 
 
 def _beta_attempt(simulation: Path) -> Path:
-    document = json.loads(simulation.read_bytes())
-    return _uart_attempt(simulation, _uart_items(document)[1])
+    return _uart_attempt(simulation, 1)
 
 
 def _delete_beta_copy(simulation: Path) -> None:
     (_beta_attempt(simulation) / "runtime-inputs" / UART_INPUTS[0]).unlink()
 
 
-def _borrow_alpha_copies(simulation: Path) -> None:
-    document = json.loads(simulation.read_bytes())
-    alpha = _uart_attempt(simulation, _uart_items(document)[0]) / "runtime-inputs"
-    beta = _beta_attempt(simulation) / "runtime-inputs"
-    shutil.rmtree(beta)
-    try:
-        beta.symlink_to(alpha, target_is_directory=True)
-    except OSError:
-        pytest.skip("symlinks are unavailable on this host")
+def _link_to_alpha(relative: str) -> Callable[[Path], None]:
+    def mutate(simulation: Path) -> None:
+        beta = _beta_attempt(simulation) / relative
+        shutil.rmtree(beta)
+        try:
+            beta.symlink_to(_uart_attempt(simulation, 0) / relative, target_is_directory=True)
+        except OSError:
+            pytest.skip("symlinks are unavailable on this host")
+
+    return mutate
+
+
+def _drop_bundle_identities(simulation: Path) -> None:
+    def change(document: dict[str, Any]) -> None:
+        for item in _uart_items(document):
+            del item["result"]["bundle_id"]
+
+    rewrite(simulation, change)
+
+
+def _delete_shared_build(simulation: Path) -> None:
+    shutil.rmtree(simulation.parent / "record/build-variants")
 
 
 def _escape_declaration(simulation: Path) -> None:
@@ -549,10 +570,11 @@ def _delete_private_build(simulation: Path) -> None:
 
 def _one_private_bundle(simulation: Path) -> None:
     rewrite(simulation, _share_one_bundle)
-    document = json.loads(simulation.read_bytes())
-    for item in _uart_items(document):
+    for index in range(len(UART_TESTS)):
         _write_build(
-            _uart_attempt(simulation, item) / "private-build", "bundle-shared", "private_work_item"
+            _uart_attempt(simulation, index) / "private-build",
+            "bundle-shared",
+            "private_work_item",
         )
 
 
@@ -589,6 +611,18 @@ def _set_alpha(key: str, value: object) -> Callable[[Path], None]:
 
 def _failed_alpha(simulation: Path) -> None:
     rewrite(simulation, _fail_alpha_on_setup)
+
+
+def _drop_alpha_result(simulation: Path) -> None:
+    rewrite(simulation, lambda document: _uart_items(document)[0].update(result=None))
+
+
+def _rename_alpha(simulation: Path) -> None:
+    rewrite(simulation, lambda document: _uart_items(document)[0]["selection"].update(names=["a"]))
+
+
+def _drop_workload(simulation: Path) -> None:
+    rewrite(simulation, lambda document: document["checkpoint"].pop("workload"))
 
 
 @pytest.mark.parametrize(
@@ -647,15 +681,43 @@ def _failed_alpha(simulation: Path) -> None:
             "immutable",
             _delete_beta_copy,
             _runtime,
-            "copy is missing from its attempt",
+            "inputs/alpha.hex of attempt 0001-attempt-beta is missing",
             id="runtime-missing-copy",
         ),
         pytest.param(
             "immutable",
-            _borrow_alpha_copies,
+            _link_to_alpha("runtime-inputs"),
             _runtime,
             "not owned by its attempt",
             id="runtime-borrowed-copy",
+        ),
+        pytest.param(
+            "immutable",
+            _link_to_alpha(""),
+            _runtime,
+            "not owned by its attempt",
+            id="runtime-linked-attempt",
+        ),
+        pytest.param(
+            "immutable",
+            _drop_bundle_identities,
+            _runtime,
+            "Simulator Bundle identity is missing",
+            id="runtime-no-bundle-identity",
+        ),
+        pytest.param(
+            "immutable",
+            _delete_shared_build,
+            _runtime,
+            "was not published once",
+            id="runtime-no-shared-build",
+        ),
+        pytest.param(
+            "immutable",
+            _set_workload("run_cwd", None),
+            _runtime,
+            "run_cwd is missing",
+            id="runtime-no-run-cwd",
         ),
         pytest.param(
             "immutable",
@@ -687,6 +749,27 @@ def _failed_alpha(simulation: Path) -> None:
             _immutable,
             "not setup_error",
             id="immutable-state",
+        ),
+        pytest.param(
+            "immutable",
+            _drop_alpha_result,
+            _immutable,
+            "work item for alpha has no result",
+            id="immutable-no-result",
+        ),
+        pytest.param(
+            "immutable",
+            _rename_alpha,
+            _immutable,
+            "alpha is not selected by exactly one work item",
+            id="immutable-unselected",
+        ),
+        pytest.param(
+            "immutable",
+            _drop_workload,
+            _immutable,
+            "checkpoint workload is missing",
+            id="immutable-no-workload",
         ),
         pytest.param(
             "immutable",
@@ -729,6 +812,13 @@ def _failed_alpha(simulation: Path) -> None:
             _legacy,
             "distinct private builds",
             id="legacy-one-bundle",
+        ),
+        pytest.param(
+            "legacy-per-test",
+            _drop_bundle_identities,
+            _legacy,
+            "Simulator Bundle identity is missing",
+            id="legacy-no-bundle-identity",
         ),
     ],
 )
