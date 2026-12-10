@@ -414,14 +414,16 @@ def run_choice(settings: AgentSettings, name: str) -> tuple[str, str]:
 def agent_note(worktree: Path, name: str) -> str:
     """The form's note: the model and Agent CLI *name* runs on in *worktree*, or why that cannot be read.
 
-    Read in this process from the worktree's settings. It is a preview: the review screen's
-    lines come from the check child, which has the worker's environment.
+    Read in this process from the worktree's settings, with the launch's pick of an unnamed
+    default CLI. It is a preview: the review screen's lines come from the check child,
+    which has the worker's environment.
     """
     from booley.config.agent import worktree_agent_settings
     from booley.harness.dashboard.targets import first_line
+    from booley.runtime.agents import launch_settings
 
     try:
-        return model_line(*run_choice(worktree_agent_settings(worktree), name))
+        return model_line(*run_choice(launch_settings(worktree_agent_settings(worktree)), name))
     except (OSError, ValueError, RuntimeError) as exc:
         return f"Cannot read the agent settings: {type(exc).__name__}: {first_line(exc)}"
 

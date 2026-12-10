@@ -75,6 +75,11 @@ def _with_launch_default(settings: AgentSettings) -> AgentSettings:
     return replace(settings, default_cli=next(usable, settings.default_cli))
 
 
+def launch_settings(settings: AgentSettings) -> AgentSettings:
+    """*settings* as a launch runs them: a launch-picked default is the first usable CLI."""
+    return _with_launch_default(settings) if settings.default_picked_at_launch else settings
+
+
 def configure_backend(settings: AgentSettings) -> BackendConfig:
     """Install a freshly constructed backend for validated settings.
 
@@ -83,7 +88,7 @@ def configure_backend(settings: AgentSettings) -> BackendConfig:
     """
     global _backend_config, _backend_injected
     if settings.default_picked_at_launch:
-        settings = _with_launch_default(settings)
+        settings = launch_settings(settings)
         set_agent_settings(settings)
     _backend_config = BackendConfig(
         settings=settings,
