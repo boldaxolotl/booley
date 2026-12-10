@@ -15,7 +15,12 @@ from booley.audit.config_common import (
     pass_finding,
 )
 from booley.config import synth_waivers
-from booley.config.feature_flags import FEATURES_TABLE, FeatureConfigError, parse_enabled_features
+from booley.config.feature_flags import (
+    FEATURES_TABLE,
+    FeatureConfigError,
+    feature_enabled,
+    parse_enabled_features,
+)
 from booley.core.boundary import BoundaryError, as_dict, as_str, require_bool
 from booley.targets.flow_names import RETIRED_SPECIALIST_TO_FLOW
 
@@ -65,8 +70,8 @@ def audit_known_tables(data: Mapping[str, Any]) -> ConfigTableAudit:
             continue
         if key == FEATURES_TABLE:  # maintainer-only; audit_features_table reports it
             continue
-        if key == synth_waivers.SYNTH_WAIVERS_KEY and (
-            synth_waivers.SYNTH_WAIVERS_FLAG in _readable_flags(data)
+        if key == synth_waivers.SYNTH_WAIVERS_KEY and feature_enabled(
+            synth_waivers.SYNTH_WAIVERS_FLAG, _readable_flags(data)
         ):  # audit_synth_waivers_table reports it
             continue
         if key == "stealth":  # audit_retired_stealth_table reports it

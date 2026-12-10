@@ -19,25 +19,36 @@ def _entry(**overrides: Any) -> dict[str, Any]:
     return entry
 
 
-@pytest.mark.parametrize("flag", ["off", "on"])
-def test_doctor_reads_synth_waivers_only_with_the_flag(tmp_path, monkeypatch, flag):
-    from booley.config.synth_waivers import parse_synth_waivers
+@pytest.mark.parametrize(
+    ("flag", "kind"),
+    [("off", "latchy"), ("on", "latchy"), ("on", "latch")],
+    ids=["off", "on", "on-valid"],
+)
+def test_doctor_reads_synth_waivers_only_with_the_flag(
+    tmp_path, monkeypatch, feature_flags, flag, kind
+):
+    from booley.config.synth_waivers import SynthWaiver, SynthWaiverKind, parse_synth_waivers
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     booley_dir = write_project(tmp_path)
+    if flag == "on":
+        feature_flags.enable(booley_dir, "synth-waivers")
     toml = booley_dir / "booley.toml"
-    features = '\n[features]\nenable = ["synth-waivers"]\n' if flag == "on" else ""
-    waivers = '\n[[synth_waivers]]\nmodule = "icg"\nkind = "latchy"\nreason = "why"\n'
-    toml.write_bytes((toml.read_bytes().decode("utf-8") + features + waivers).encode())
+    waivers = f'\n[[synth_waivers]]\nmodule = "icg"\nkind = "{kind}"\nreason = "why"\n'
+    toml.write_bytes((toml.read_bytes().decode("utf-8") + waivers).encode())
 
     findings = readiness.load_project(tmp_path).report.findings
 
     unknown = [f for f in findings if f.check_id == "config.unknown-table"]
     failed = [f for f in findings if f.severity == "fail" and "synth_waivers" in f.message]
+    data = tomllib.loads(toml.read_text("utf-8"))
     if flag == "off":
-        assert parse_synth_waivers(tomllib.loads(toml.read_text("utf-8")), frozenset()) == ()
+        assert parse_synth_waivers(data, frozenset()) == ()
         assert [(f.subject, f.severity) for f in unknown] == [("synth_waivers", "warn")]
         assert failed == []
+    elif kind == "latch":
+        assert (unknown, failed) == ([], [])
+        assert parse_synth_waivers(data, ON) == (SynthWaiver("icg", SynthWaiverKind.LATCH, "why"),)
     else:
         assert unknown == []
         assert len(failed) == 1
@@ -74,9 +85,11 @@ def test_valid_synth_waivers_load_in_order():
     ("entries", "fragment"),
     [
         pytest.param(
-            {"module": "m"}, r"\[\[synth_waivers\]\] must be an array of tables", id="not-a-list"
+            {"module": "m"}, r"\[\[synth_waivers\]\] must be a list, got dict", id="not-a-list"
         ),
-        pytest.param(["m"], r"\[\[synth_waivers\]\] entry 1 must be a table", id="not-a-table"),
+        pytest.param(
+            ["m"], r"\[\[synth_waivers\]\] entry 1 must be a mapping, got str", id="not-a-table"
+        ),
         pytest.param(
             [_entry(), _entry(module="x", scope="s")],
             r"entry 2 \(module 'x', kind 'latch'\).*unknown.*scope",
@@ -86,6 +99,11 @@ def test_valid_synth_waivers_load_in_order():
             [{"module": "m", "kind": "latch"}],
             r"entry 1 \(module 'm', kind 'latch'\).*missing.*reason",
             id="missing-field",
+        ),
+        pytest.param(
+            [{"kind": "latch", "reason": "r"}],
+            r"entry 1: fields are exactly module, kind and reason \(missing 'module'\)",
+            id="missing-module",
         ),
         pytest.param(
             [_entry(kind="multi_driven")],

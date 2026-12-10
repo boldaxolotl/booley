@@ -14,6 +14,7 @@ from enum import StrEnum
 from typing import Any
 
 from booley.config.feature_flags import feature_enabled
+from booley.core.boundary import BoundaryError, require_dict, require_list
 
 SYNTH_WAIVERS_FLAG = "synth-waivers"
 SYNTH_WAIVERS_KEY = "synth_waivers"
@@ -47,13 +48,14 @@ def parse_synth_waivers(
     """The Synth Waivers in file order; none, unread, while the flag is off."""
     if not feature_enabled(SYNTH_WAIVERS_FLAG, enabled) or SYNTH_WAIVERS_KEY not in data:
         return ()
-    raw = data[SYNTH_WAIVERS_KEY]
-    if not isinstance(raw, list):
-        raise SynthWaiverConfigError("[[synth_waivers]] must be an array of tables")
+    try:
+        raw = require_list(data[SYNTH_WAIVERS_KEY], field="[[synth_waivers]]")
+    except BoundaryError as exc:
+        raise SynthWaiverConfigError(str(exc)) from exc
     waivers: list[SynthWaiver] = []
     first_seen: dict[tuple[str, SynthWaiverKind], int] = {}
-    for number, entry in enumerate(raw, start=1):  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
-        waiver = _parse_entry(number, entry)  # pyright: ignore[reportUnknownArgumentType]
+    for number, entry in enumerate(raw, start=1):
+        waiver = _parse_entry(number, entry)
         identity = (waiver.module, waiver.kind)
         if identity in first_seen:
             raise SynthWaiverConfigError(
@@ -74,9 +76,10 @@ def _entry_name(number: int, entry: Mapping[str, Any]) -> str:
 
 
 def _parse_entry(number: int, entry: object) -> SynthWaiver:
-    if not isinstance(entry, dict):
-        raise SynthWaiverConfigError(f"[[synth_waivers]] entry {number} must be a table")
-    fields: dict[str, Any] = dict(entry)  # pyright: ignore[reportUnknownArgumentType]
+    try:
+        fields: dict[str, Any] = require_dict(entry, field=f"[[synth_waivers]] entry {number}")
+    except BoundaryError as exc:
+        raise SynthWaiverConfigError(str(exc)) from exc
     name = _entry_name(number, fields)
     unknown = sorted(set(fields) - _FIELDS)
     missing = sorted(_FIELDS - set(fields))
