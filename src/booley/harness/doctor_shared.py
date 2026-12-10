@@ -1,13 +1,16 @@
 """What ``booley doctor`` and ``booley host doctor`` share.
 
-The Reporter with its waivers, counts table and exit code, the run's layout and
-Booley Directory link refusals, and the selection of the Project whose Sandbox
-a run inspects. The checks themselves stay with their commands.
+The Reporter with its waivers, counts table and exit code, the check callback
+types and ``warning_sink``, the run's layout and Booley Directory link
+refusals, and the selection of the Project whose Sandbox a run inspects. The
+checks stay with their commands, except a section both commands run, which has
+its own module (``doctor_agent_credentials``).
 """
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -34,6 +37,26 @@ from booley.runtime import runtime_context
 if TYPE_CHECKING:
     from booley.config.agent import DeclaredAgent
     from booley.harness import developer_probe, doctor_deep
+
+
+Check = Callable[[str], None]
+Fail = Callable[[str, str], None]
+Warn = Callable[..., None]
+
+
+def warning_sink(
+    sink: Warn, check_id: str, *, subject: str | None = None, dedupe: str | None = None
+) -> Warn:
+    """Bind warning metadata while preserving simple callbacks used by checks."""
+
+    def emit(message: str, fix: str = "") -> None:
+        finding = warning(check_id, str(message), subject=subject, dedupe=dedupe)
+        if fix:
+            sink(finding, fix)
+        else:
+            sink(finding)
+
+    return emit
 
 
 def layout_refusal(project_root: Path) -> int | None:

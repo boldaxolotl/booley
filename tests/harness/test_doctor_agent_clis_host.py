@@ -43,7 +43,7 @@ def test_doctor_audits_what_the_runtime_resolves(
     tmp_path, monkeypatch, agent, inside, handoff, codex_policy
 ):
     from booley.config.agent import settings_from_data
-    from booley.harness import doctor
+    from booley.harness import doctor, doctor_agent_credentials
 
     for name in ("BOOLEY_PRIMARY_PROVIDER", "BOOLEY_AGENT_APP", "BOOLEY_AGENT_CLIS"):
         monkeypatch.delenv(name, raising=False)
@@ -54,7 +54,7 @@ def test_doctor_audits_what_the_runtime_resolves(
     project = doctor.ProjectAudit(tmp_path, tmp_path / ".booley", {"agent": agent}, "")
 
     # private: a whole run shows the audit only through each CLI's rows.
-    audit = doctor._agent_audit(project, None)
+    audit = doctor_agent_credentials._agent_audit(project, None)
 
     runtime = settings_from_data({"agent": agent}, lazy=False, keep_retired_auth=True)
     assert (
