@@ -610,6 +610,11 @@ def test_job_threads_leave_zero_mib_coordinator_holders_out(slots: tuple[FakeWor
     assert store.refresh(spec_token).state == HOLDING
     assert admission.job_threads_at_start(store, 9) == 3
 
+    # A Flow claim that shrinks to 0 MiB keeps the share it was admitted with.
+    assert store.shrink_reservation(tokens[0], 0)
+    assert not tokens[0].memory.reserves
+    assert admission.job_threads_at_start(store, 9) == 3
+
 
 def test_an_unsized_item_is_planned_again_only_when_the_history_file_changed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

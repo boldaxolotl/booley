@@ -95,6 +95,7 @@ _CLAIMS_SCHEMA_STATEMENTS = (
         queue_reason TEXT,
         job_json TEXT,
         admitted INTEGER,
+        admitted_reserving INTEGER CHECK (admitted_reserving IN (0, 1)),
         CHECK (
             (run_alone = 1 AND reservation_mb IS NULL)
             OR (

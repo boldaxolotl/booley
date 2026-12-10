@@ -367,20 +367,21 @@ def job_threads_at_start(
     the Job itself; the result is fixed for the Job's run and later Jobs never
     shrink it. It is never above *cores* and never below one.
 
-    Zero-MiB holders (such as Mutation Flow coordinators and shrunk Simulation
-    Record parents) are left out because ``claim.reserves`` is false. Every
-    reserving holder — including Specialists with ordinary fixed reservations —
-    divides cores uniformly (ADR 0087).
+    A holder counts when its claim reserved memory at admission, so a holder
+    that later shrank to zero (a Simulation Record Flow whose item took over
+    its reservation) keeps its share. A claim admitted at 0 MiB (a Mutation
+    Flow coordinator) is left out. Specialists, admitted with their fixed
+    reservation, count like any other holder (ADR 0087).
 
     A Simulation Record work item that took its own claim passes its Flow's token as
     *own_flow*: the Flow's reservation is zero by then (the item's claim takes
     over the Flow's reservation and drops it to zero), so it holds no share of
-    the cores and is left out. Every other caller passes nothing and counts every reserving holder.
+    the cores and is left out. Every other caller passes nothing.
     """
     holders, _waiters = store.snapshot(CLASS_MEMORY)
     if own_flow is not None:
         holders = [token for token in holders if token.lease_id != own_flow.lease_id]
-    holders = [token for token in holders if token.memory is None or token.memory.reserves]
+    holders = [token for token in holders if token.admitted_reserving is not False]
     return max(1, cores // max(1, len(holders)))
 
 

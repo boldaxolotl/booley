@@ -107,7 +107,7 @@ _CLAIM_COLUMNS = (
     "created_at, promoted_at, timeout_s, schema_version, execution_id, owner_kind, "
     "lease_state, lease_generation, owner_pid, owner_identity_kind, "
     "owner_identity_scope, owner_start_token, budget_mb, reservation_mb, run_alone, "
-    "seats_json, wall_s, unmeasured, queue_reason, job_json, admitted"
+    "seats_json, wall_s, unmeasured, queue_reason, job_json, admitted, admitted_reserving"
 )
 _CLASS_ORDER_SQL = (
     "ORDER BY CASE state WHEN 'holding' THEN 0 ELSE 1 END, "
@@ -660,6 +660,9 @@ class SlotToken:
     # overlapping Jobs by admission (entry names order by priority and
     # submission, which an interactive claim can disagree with).
     admitted: int | None = None
+    # Memory-class holders only: whether the claim reserved memory when it was
+    # promoted. A holder that later shrinks to zero keeps its share of the cores.
+    admitted_reserving: bool | None = None
 
     @property
     def is_holder(self) -> bool:
@@ -876,6 +879,7 @@ def _row_to_token(root: Path, row: tuple[Any, ...]) -> SlotToken:
         queue_reason=_optional_text(row[27]),
         job=_decode_job_label(row[28]),
         admitted=as_int(row[29]),
+        admitted_reserving=None if row[30] is None else bool(row[30]),
     )
 
 
@@ -890,7 +894,7 @@ def _insert_claim_row(conn: Any, token: SlotToken) -> None:
     assert token.memory is not None
     ident = token.owner_identity
     conn.execute(
-        f"INSERT INTO claims ({_CLAIM_COLUMNS}) VALUES ({', '.join('?' for _ in range(30))})",
+        f"INSERT INTO claims ({_CLAIM_COLUMNS}) VALUES ({', '.join('?' for _ in range(31))})",
         (
             token.lease_id,
             token.job_class,
@@ -922,6 +926,7 @@ def _insert_claim_row(conn: Any, token: SlotToken) -> None:
             token.queue_reason,
             json.dumps(token.job.to_payload()) if token.job is not None else None,
             token.admitted,
+            token.admitted_reserving,
         ),
     )
 
@@ -937,6 +942,7 @@ def _sync_token_from_row(token: SlotToken, current: SlotToken) -> None:
     token.path = current.path
     token.promoted_at = current.promoted_at
     token.admitted = current.admitted
+    token.admitted_reserving = current.admitted_reserving
     token.lease_state = current.lease_state
     token.lease_generation = current.lease_generation
     token.memory = current.memory
@@ -1177,11 +1183,13 @@ class SlotStore:
         if not starts_now:
             return TokenState(QUEUED, position=position)
         admitted = 1 + max((held.admitted or 0 for held in holders), default=0)
+        reserving = current.memory.reserves
         promoted_at = _utc_stamp(self._now())
         cur = conn.execute(
-            "UPDATE claims SET state = 'holding', promoted_at = ?, admitted = ? "
+            "UPDATE claims SET state = 'holding', promoted_at = ?, admitted = ?, "
+            "admitted_reserving = ? "
             "WHERE lease_id = ? AND state = 'waiting' AND lease_state = 'active'",
-            (promoted_at, admitted, token.lease_id),
+            (promoted_at, admitted, int(reserving), token.lease_id),
         )
         if cur.rowcount != 1:
             return TokenState(QUEUED, position=0)
@@ -1189,6 +1197,7 @@ class SlotStore:
         token.path = self.root / current.job_class / holder_name
         token.promoted_at = promoted_at
         token.admitted = admitted
+        token.admitted_reserving = reserving
         token.memory = current.memory
         return TokenState(HOLDING)
 
