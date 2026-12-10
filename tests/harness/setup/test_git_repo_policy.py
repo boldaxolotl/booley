@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from booley.core.booley_dir import init_booley_dir_scope
+from booley.core.booley_dir import BooleyPaths, init_booley_dir_scope
 from booley.harness import init_cmd
 from booley.harness.setup import git_repo_policy, line_endings
 from booley.harness.setup import project_git_hook_reconcile as reconcile
@@ -113,19 +113,18 @@ def _initialize(
 @pytest.mark.parametrize(
     ("before", "status"), [(None, "ok"), ("3.months.ago", "ok"), (WORKTREE_PRUNE_VALUE, "current")]
 )
-def test_prune_guard_disables_pruning_in_both_repositories(
+def test_prune_guard_disables_pruning_only_in_the_project_repository(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before: str | None, status: str
 ):
     data = _policy_project(tmp_path)
-    for repository in (tmp_path, data):
-        if before is not None:
-            _run_git(repository, "config", WORKTREE_PRUNE_KEY, before)
+    if before is not None:
+        _run_git(tmp_path, "config", WORKTREE_PRUNE_KEY, before)
 
     results = _initialize(tmp_path, monkeypatch)
 
     assert results["worktree_prune_guard"].status == status
     assert read_worktree_prune_expire(tmp_path) == WORKTREE_PRUNE_VALUE
-    assert read_worktree_prune_expire(data) == WORKTREE_PRUNE_VALUE
+    assert read_worktree_prune_expire(data) is None
 
 
 def test_check_only_reports_worktree_policies_without_writing(
@@ -176,8 +175,8 @@ def test_link_policy_follows_the_older_git(
 
     link = results["worktree_link_policy"]
     assert (link.status, link.detail) == (status, detail)
-    for repository in (tmp_path, data):
-        assert git_repo_policy.read_local_config(repository, WORKTREE_RELATIVE_KEY) == relative
+    assert git_repo_policy.read_local_config(tmp_path, WORKTREE_RELATIVE_KEY) == relative
+    assert git_repo_policy.read_local_config(data, WORKTREE_RELATIVE_KEY) is None
 
 
 def test_link_policy_keeps_relative_worktrees_after_a_git_downgrade(
@@ -195,12 +194,10 @@ def test_link_policy_keeps_relative_worktrees_after_a_git_downgrade(
     assert git_repo_policy.read_local_config(tmp_path, WORKTREE_RELATIVE_KEY) == "true"
 
 
-def test_config_write_failure_rolls_back_the_link_policy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    data = _policy_project(tmp_path)
-    # Git refuses to write a locked config, so the second repository's write fails.
-    (data / ".git" / "config.lock").write_bytes(b"")
+def test_config_write_failure_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _policy_project(tmp_path, data_repository=False)
+    # Git refuses to write a locked config.
+    (tmp_path / ".git" / "config.lock").write_bytes(b"")
 
     results = _initialize(tmp_path, monkeypatch)
 
@@ -209,7 +206,7 @@ def test_config_write_failure_rolls_back_the_link_policy(
     assert git_repo_policy.read_local_config(tmp_path, WORKTREE_RELATIVE_KEY) is None
 
 
-@pytest.mark.parametrize("project_data", ["custom", "missing"])
+@pytest.mark.parametrize("project_data", ["custom", "missing", "leftover"])
 def test_policy_repositories_follow_the_resolved_booley_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, project_data: str
 ):
@@ -217,6 +214,8 @@ def test_policy_repositories_follow_the_resolved_booley_directory(
     custom = tmp_path / "state"
     custom.mkdir()
     _git_init(custom)
+    if project_data == "leftover":
+        _git_init(tmp_path / ".booley")
 
     if project_data == "custom":
         monkeypatch.setenv("BOOLEY_DIR", str(custom))
@@ -248,7 +247,9 @@ def test_git_probe_errors_are_bounded(tmp_path: Path, monkeypatch: pytest.Monkey
 def test_rollback_failure_is_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
-    data = _policy_project(tmp_path)
+    root, data = tmp_path / "root", tmp_path / "data"
+    _policy_project(root, data_repository=False)
+    _git_init(data)
     original = git_repo_policy._set_local_config
     calls: list[tuple[Path, str | None]] = []
 
@@ -256,18 +257,20 @@ def test_rollback_failure_is_reported(
         calls.append((repository.resolve(), value))
         if repository.resolve() == data.resolve():
             return "write failed"
-        if repository.resolve() == tmp_path.resolve() and value is None:
+        if repository.resolve() == root.resolve() and value is None:
             return "rollback failed"
         return original(repository, value)
 
     monkeypatch.setattr(git_repo_policy, "_set_local_config", fail_second_and_rollback)
+    ctx = _ctx(root)
 
-    results = _initialize(tmp_path, monkeypatch)
+    git_repo_policy._step_worktree_link_policy(
+        ctx, host_git_version=(2, 53, 0), sandbox_git_version=(2, 53, 0), booley_dir=data
+    )
 
-    assert results["worktree_link_policy"].detail == "git config failed"
-    root, booley_dir = tmp_path.resolve(), data.resolve()
-    assert calls == [(root, "true"), (booley_dir, "true"), (root, None)]
-    assert f"rollback {tmp_path}: rollback failed" in capsys.readouterr().out
+    assert ctx.results[-1].detail == "git config failed"
+    assert calls == [(root.resolve(), "true"), (data.resolve(), "true"), (root.resolve(), None)]
+    assert f"rollback {root}: rollback failed" in capsys.readouterr().out
 
 
 # The exact checkout_role.py that v0.2.15 copied into the Booley Directory's `hooks/`.
@@ -630,8 +633,8 @@ def _init(root: Path, monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> dict[st
 
 def _guidance_project(root: Path) -> Path:
     """Project whose CRLF canonical guidance carries Booley's root hardlinks."""
-    _repo(root, None)
-    data = _repo(root / ".booley", "true", {"AGENTS.md": GUIDANCE}, crlf=("AGENTS.md",))
+    _repo(root, "true", {".booley/AGENTS.md": GUIDANCE}, crlf=(".booley/AGENTS.md",))
+    data = root / ".booley"
     for name in ("AGENTS.md", "CLAUDE.md"):
         os.link(data / "AGENTS.md", root / name)
     return data
@@ -730,15 +733,15 @@ def test_failed_autocrlf_update_blocks_readiness(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("value", ["true", "yes", "on", "1", None])
-def test_repair_pins_autocrlf_false_in_both_repositories(tmp_path, value):
+def test_repair_pins_autocrlf_false_only_in_the_project_repository(tmp_path, value):
     data = _repo(tmp_path / ".booley", value)
     _repo(tmp_path, value)
 
     report = reconcile_project_line_endings(tmp_path, data, mode=LineEndingMode.REPAIR)
 
     assert report.status is LineEndingStatus.SAFE
-    for repository in (tmp_path, data):
-        assert git_repo_policy.read_local_config(repository, "core.autocrlf") == "false"
+    assert git_repo_policy.read_local_config(tmp_path, "core.autocrlf") == "false"
+    assert git_repo_policy.read_local_config(data, "core.autocrlf") == value
 
 
 def test_not_a_git_repository_skips_the_step(tmp_path, monkeypatch):
@@ -750,14 +753,14 @@ def test_not_a_git_repository_skips_the_step(tmp_path, monkeypatch):
     )
 
 
-def test_separate_project_data_repository_is_normalized(tmp_path, monkeypatch):
+def test_external_booley_dir_repository_is_normalized(tmp_path, monkeypatch):
     global_config = tmp_path / "global.gitconfig"
     global_config.write_bytes(b"[core]\n\tautocrlf = true\n")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_config))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    _repo(tmp_path, None)
+    project = _repo(tmp_path / "project", None)
     data = _repo(
-        tmp_path / ".booley",
+        tmp_path / "data",
         None,
         {"hooks/post-setup.sh": b"#!/bin/sh\nset -u\n"},
         crlf=("hooks/post-setup.sh",),
@@ -765,13 +768,59 @@ def test_separate_project_data_repository_is_normalized(tmp_path, monkeypatch):
     hook = data / "hooks" / "post-setup.sh"
     assert b"\r\n" in hook.read_bytes()
 
-    report = reconcile_project_line_endings(tmp_path, data, mode=LineEndingMode.REPAIR)
+    report = reconcile_project_line_endings(project, data, mode=LineEndingMode.REPAIR)
 
     assert report.status is LineEndingStatus.SAFE
     assert hook.read_bytes() == b"#!/bin/sh\nset -u\n"
-    for repository in (tmp_path, data):
+    for repository in (project, data):
         assert git_repo_policy.read_local_config(repository, "core.autocrlf") == "false"
         assert _tracked_clean(repository)
+
+
+def _repository_snapshot(root: Path) -> dict[str, bytes]:
+    """Config, index and every tracked file of the repository at *root*, by name."""
+    tracked = _run_git(root, "ls-files", "-z").stdout.split("\0")
+    snapshot = {name: (root / name).read_bytes() for name in tracked if name}
+    for name in ("config", "index"):
+        snapshot[f".git/{name}"] = (root / ".git" / name).read_bytes()
+    return snapshot
+
+
+def test_init_leaves_a_leftover_booley_dir_repository_untouched(tmp_path, monkeypatch):
+    _repo(tmp_path, "true", {"a.v": LF}, crlf=("a.v",))
+    leftover = {"notes.md": b"notes\n", "hooks/post-setup.sh": b"#!/bin/sh\n"}
+    data = _repo(tmp_path / ".booley", "true", leftover, crlf=tuple(leftover))
+    before = _repository_snapshot(data)
+
+    _initialize(tmp_path, monkeypatch)
+
+    assert _repository_snapshot(data) == before
+    assert (tmp_path / "a.v").read_bytes() == LF
+    assert read_worktree_prune_expire(tmp_path) == WORKTREE_PRUNE_VALUE
+
+
+@pytest.mark.parametrize("layout", ["leftover", "tracked"])
+def test_inherited_main_booley_dir_with_leftover_metadata_is_not_a_repository(
+    tmp_path, monkeypatch, layout
+):
+    main = _repo(tmp_path / "main", None, {"seed.txt": b"seed\n"})
+    (main / ".booley").mkdir()
+    if layout == "leftover":
+        _git_init(main / ".booley")
+    linked = main / ".booley" / "t3-worktrees" / "t1"
+    _run_git(main, "worktree", "add", "-q", "--detach", str(linked))
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.chdir(linked)
+    booley_dir = BooleyPaths.for_checkout(linked).checkout_dir
+    assert booley_dir.resolve() == (main / ".booley").resolve()
+
+    discovery = discover_line_ending_repositories(linked, booley_dir)
+
+    expected = [("project-checkout", linked.resolve())]
+    if layout == "tracked":
+        expected.append(("project-data", main.resolve()))
+    assert [(repo.role, repo.root) for repo in discovery.repositories] == expected
+    assert git_repo_policy.worktree_policy_repositories(linked) == (linked,)
 
 
 @pytest.mark.parametrize(
@@ -806,20 +855,26 @@ def test_invalid_autocrlf_boolean_is_unreadable(tmp_path, monkeypatch):
     assert read_autocrlf_setting(tmp_path) is None
 
 
-@pytest.mark.parametrize("separate", [False, True])
-def test_line_ending_repositories_are_discovered_once(tmp_path, separate):
+@pytest.mark.parametrize("layout", ["plain", "leftover", "leftover-alias", "external"])
+def test_line_ending_repositories_are_discovered_once(tmp_path, layout):
     _repo(tmp_path, None)
     data = tmp_path / ".booley"
-    if separate:
-        _repo(data, None)
-    else:
+    if layout == "plain":
         data.mkdir()
+    elif layout == "external":
+        data = _repo(tmp_path / "data", None)
+    else:
+        _repo(data, None)
+    if layout == "leftover-alias":
+        # The same Booley Directory reached through a second spelling.
+        symlink_or_skip(tmp_path / "alias", data, target_is_directory=True)
+        data = tmp_path / "alias"
 
     discovery = discover_line_ending_repositories(tmp_path, data)
 
     assert discovery.failures == ()
     expected = [("project-checkout", tmp_path.resolve())]
-    if separate:
+    if layout == "external":
         expected.append(("project-data", data.resolve()))
     assert [(repo.role, repo.root) for repo in discovery.repositories] == expected
 
@@ -849,26 +904,6 @@ def test_check_only_previews_without_touching_either_repository(tmp_path, monkey
     for repository in (tmp_path, data):
         assert git_repo_policy.read_local_config(repository, "core.autocrlf") == "true"
         assert _tracked_clean(repository)
-
-
-def test_user_dirty_project_data_is_refused_while_outer_is_repaired(tmp_path, monkeypatch):
-    """#611: user work present before init keeps the repair refused."""
-    _repo(tmp_path, "true")
-    data = _repo(tmp_path / ".booley", "true", {"notes.md": b"notes\n"}, crlf=("notes.md",))
-    with (data / "notes.md").open("ab") as notes:
-        notes.write(b"user work\r\n")
-    baseline = sample_worktree_cleanliness(tmp_path, data)
-    assert baseline[data] is False
-
-    results = _init(tmp_path, monkeypatch, line_ending_baseline=baseline)
-
-    assert (results["line_endings"].status, results["line_endings"].detail) == (
-        "err",
-        "project-data: dirty tree",
-    )
-    assert (data / "notes.md").read_bytes() == b"notes\r\nuser work\r\n"
-    assert git_repo_policy.read_local_config(tmp_path, "core.autocrlf") == "false"
-    assert _tracked_clean(tmp_path)
 
 
 def test_clean_crlf_checkout_is_auto_fixed_in_one_run(tmp_path, monkeypatch, capsys):
@@ -1253,8 +1288,9 @@ def test_link_policy_ignores_ambient_git_repository_selectors(
 ):
     # Private seam: a whole Project Initialization also runs the prune guard, which
     # follows ambient GIT_DIR, so only the link-policy step shows this isolation.
-    root, foreign = tmp_path / "root", tmp_path / "foreign"
-    data = _policy_project(root)
+    root, foreign, data = tmp_path / "root", tmp_path / "foreign", tmp_path / "data"
+    _policy_project(root, data_repository=False)
+    _git_init(data)
     _git_init(foreign)
     _run_git(root, "config", WORKTREE_RELATIVE_KEY, "false")
     _run_git(foreign, "config", WORKTREE_RELATIVE_KEY, "true")
@@ -1298,7 +1334,7 @@ def test_link_policy_set_by_init_is_read_from_a_linked_checkout(
 @pytest.mark.parametrize("failure", ["empty", "resolve"])
 def test_policy_discovery_rejects_missing_repository_identity(tmp_path, monkeypatch, failure):
     root = tmp_path / "root"
-    data = root / ".booley"
+    data = tmp_path / "data"
     _git_init(root)
     _git_init(data)
     if failure == "empty":

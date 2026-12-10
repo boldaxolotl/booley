@@ -21,7 +21,6 @@ from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.eda import EdaConfig, parse_eda_config
 from booley.core.booley_dir import BooleyPaths, linked_worktree_main, resolve_main_checkout_root
 from booley.core.booley_dir_parts import in_linked_worktree
-from booley.core.booley_layout import BooleyLayoutError
 from booley.core.config_paths import resolve_toml
 from booley.core.host_shell import quote_arg
 from booley.fusesoc import fusesoc_registry
@@ -448,26 +447,15 @@ def _worktree_metadata_problems(worktree: Path) -> tuple[str, ...]:
 
 
 def _live_worktree_paths(project: ProjectAudit) -> tuple[Path, ...]:
-    # Git's registry is shared by every checkout of the repository, so any of them lists
-    # the linked worktrees: T3 Code's anywhere on disk and old ones under .booley/worktrees/.
+    # Git's registry is shared by every checkout of the Project repository, so any of
+    # them lists its linked worktrees: T3 Code's anywhere on disk and old ones under
+    # .booley/worktrees/. A `.git` left inside a Booley Directory is not inspected.
     main = resolve_main_checkout_root(project.project_root)
     try:
         entries = list_worktrees(main)
     except (subprocess.TimeoutExpired, OSError):
         return ()
-    worktrees: list[Path] = []
-    for entry in entries[1:]:
-        outer = entry.path
-        if not (outer / ".git").is_file():
-            continue
-        worktrees.append(outer)
-        try:
-            paired = BooleyPaths.for_checkout(outer).checkout_dir
-        except (FileNotFoundError, ValueError, BooleyLayoutError):
-            continue  # No Booley Directory, or a retired layout: only the outer is checked.
-        if paired.is_relative_to(outer) and (paired / ".git").is_file():
-            worktrees.append(paired)
-    return tuple(worktrees)
+    return tuple(entry.path for entry in entries[1:] if (entry.path / ".git").is_file())
 
 
 def _inspect_live_worktrees(project: ProjectAudit, report: Findings) -> None:

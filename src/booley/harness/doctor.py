@@ -548,7 +548,8 @@ def _check_common_state_in_worktrees(project_root: Path, reporter: Reporter) -> 
 
     Common Booley State lives once per Project, in the Main Booley Directory;
     a copy in a worktree is never read and goes stale. Older Snapshots copied
-    it. Paths Git tracks there arrive by checkout and are not reported.
+    it. Paths the Project repository tracks there arrive by checkout and are
+    not reported.
     """
     from booley.core.booley_layout import BooleyLayoutError
     from booley.runtime.worktrees import list_worktrees, primary_checkout
