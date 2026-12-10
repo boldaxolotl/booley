@@ -1520,7 +1520,7 @@ def _check_sandbox_uid(
     bind mount every mismatch FAILs, as the host probe's does. The fix names the
     owner's uid: here ``os.getuid()`` is the container user, not the host user.
     """
-    _warn = _warning_sink(_warn, "sandbox.uid-probe", subject=image)
+    _warn = warning_sink(_warn, "sandbox.uid-probe", subject=image)
     if project is None or not hasattr(os, "getuid"):
         return
     uid = os.getuid()
