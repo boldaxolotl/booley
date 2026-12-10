@@ -18,11 +18,9 @@ from tests.time_budget import scaled
 
 _TESTS_DIR = Path(__file__).resolve().parent
 
-# Raise SIGSEGV in the child itself: faulthandler writes the fatal stack, then
-# the signal's default action ends the process. On Windows faulthandler's SIGSEGV
-# handler returns instead of re-raising, so the second raise reaches the C
-# runtime's default action, which exits with status 3 without Windows Error
-# Reporting. A child that survives both raises exits 0 and fails the exit check.
+# On Windows, faulthandler writes the SIGSEGV stack and returns. A second
+# raise invokes the C runtime default action (exit 3, without Windows Error
+# Reporting). The test fails if the child survives both raises.
 _RAISE_SIGSEGV = """\
 import signal
 for _ in range(2):
