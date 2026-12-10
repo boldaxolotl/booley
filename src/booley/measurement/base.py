@@ -18,7 +18,7 @@ from pathlib import Path
 from booley.config.coverage_waiver_inputs import parse_coverage_waiver_config
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.runtime.commit_export import has_commit
-from booley.runtime.pinned_history import FileCommitError, commit_file, raw_git
+from booley.runtime.pinned_history import FileCommitError, commit_config_dir, commit_file, raw_git
 
 _GITLINK_MODE = "160000"
 _CONSTRAINT_SUFFIXES = (".sdc", ".xdc")
@@ -225,10 +225,28 @@ def changed_files(repository: Path, base: str, commit: str) -> ChangedFiles:
     return ChangedFiles(tuple(files), tuple(submodules))
 
 
-def waiver_prefix_for(repository: Path, commit: str) -> str | None:
+@dataclass(frozen=True)
+class ProtectedPaths:
+    """What a diff protects as Booley config: the waiver prefix and each config folder.
+
+    ``config_dirs`` holds where the measured commit and its Base keep their Booley
+    Config, so a diff across the move to ``.booley/config`` protects both layouts.
+    """
+
+    waiver_prefix: str | None = None
+    config_dirs: tuple[str, ...] = (BOOLEY_DIR_NAME,)
+
+
+_OLD_LAYOUT = ProtectedPaths()
+
+
+def _waiver_prefix(repository: Path, commit: str, config_dir: str | None) -> str | None:
     """Configured waiver directory prefix for *commit*, or None if unset or unreadable."""
+    names = (
+        ("booley.toml",) if config_dir is None else (f"{config_dir}/booley.toml", "booley.toml")
+    )
     raw: bytes | None = None
-    for name in (f"{BOOLEY_DIR_NAME}/booley.toml", "booley.toml"):
+    for name in names:
         try:
             raw = commit_file(repository, commit, name)
         except FileCommitError:
@@ -246,36 +264,49 @@ def waiver_prefix_for(repository: Path, commit: str) -> str | None:
     return f"{config.directory.rstrip('/')}/"
 
 
-def _is_waiver_path(path: str, waiver_prefix: str | None) -> bool:
-    if waiver_prefix is not None and path.startswith(waiver_prefix):
+def protected_paths(repository: Path, commit: str, base: str | None) -> ProtectedPaths:
+    """The protected paths of a diff from *base* (None: no Base) to *commit*, read from Git.
+
+    The waiver prefix is the commit's; the config folders are the commit's and the Base's,
+    ``.booley`` for a side that holds no Booley Config.
+    """
+    commit_dir = commit_config_dir(repository, commit)
+    sides = {commit_dir or BOOLEY_DIR_NAME}
+    if base is not None:
+        sides.add(commit_config_dir(repository, base) or BOOLEY_DIR_NAME)
+    return ProtectedPaths(_waiver_prefix(repository, commit, commit_dir), tuple(sorted(sides)))
+
+
+def _is_waiver_path(path: str, protected: ProtectedPaths) -> bool:
+    if protected.waiver_prefix is not None and path.startswith(protected.waiver_prefix):
         return True
-    return path.startswith((_WAIVER_DIR, f"{BOOLEY_DIR_NAME}/{_WAIVER_DIR}"))
-
-
-def is_config_or_waiver(path: str, *, waiver_prefix: str | None = None) -> bool:
-    """Whether *path* is a Booley config file or coverage waiver path."""
-    if _is_waiver_path(path, waiver_prefix) or path == "booley.toml":
-        return True
-    prefix = f"{BOOLEY_DIR_NAME}/"
-    return path.startswith(prefix) and path.removeprefix(prefix) in _CONFIG_FILES
-
-
-def config_edits(changed: ChangedFiles, *, waiver_prefix: str | None = None) -> tuple[str, ...]:
-    """Changed Booley config or waiver paths, in diff order."""
-    return tuple(
-        file.path
-        for file in changed.files
-        if is_config_or_waiver(file.path, waiver_prefix=waiver_prefix)
+    return path.startswith(
+        (_WAIVER_DIR, *(f"{directory}/{_WAIVER_DIR}" for directory in protected.config_dirs))
     )
 
 
-def amber_reasons(edits: tuple[str, ...], *, waiver_prefix: str | None = None) -> list[str]:
+def is_config_or_waiver(path: str, protected: ProtectedPaths = _OLD_LAYOUT) -> bool:
+    """Whether *path* is a Booley config file or coverage waiver path."""
+    if _is_waiver_path(path, protected) or path == "booley.toml":
+        return True
+    return any(
+        path.startswith(f"{directory}/") and path.removeprefix(f"{directory}/") in _CONFIG_FILES
+        for directory in protected.config_dirs
+    )
+
+
+def config_edits(changed: ChangedFiles, protected: ProtectedPaths) -> tuple[str, ...]:
+    """Changed Booley config or waiver paths, in diff order."""
+    return tuple(file.path for file in changed.files if is_config_or_waiver(file.path, protected))
+
+
+def amber_reasons(edits: tuple[str, ...], protected: ProtectedPaths) -> list[str]:
     """Concise amber reasons when rules, tests, or waivers changed since Base."""
     reasons: list[str] = []
     if any(path == "metrics.toml" or path.endswith("/metrics.toml") for path in edits):
         reasons.append("metrics.toml changed")
     if any(path == "tests.toml" or path.endswith("/tests.toml") for path in edits):
         reasons.append("tests.toml changed")
-    if any(_is_waiver_path(path, waiver_prefix) for path in edits):
+    if any(_is_waiver_path(path, protected) for path in edits):
         reasons.append("coverage waivers changed")
     return reasons

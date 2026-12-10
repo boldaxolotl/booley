@@ -19,7 +19,6 @@ from booley.measurement.base import (
     config_edits,
     is_config_or_waiver,
     resolve_base,
-    waiver_prefix_for,
 )
 from booley.runtime.pinned_history import FileCommitError, commit_file
 from tests.runtime.test_commit_export import (
@@ -250,42 +249,54 @@ def test_submodule_without_objects_has_an_unknown_count(tmp_path: Path) -> None:
 
 
 def test_config_edits_match_booley_config_and_waiver_files() -> None:
+    from booley.measurement.base import ProtectedPaths
+
     changed = ChangedFiles(
         tuple(
             ChangedFile(name, "M", constraint=False)
             for name in (
                 "booley.toml",
                 ".booley/metrics.toml",
+                ".booley/config/metrics.toml",
+                ".booley/config/waivers/sim.toml",
                 "coverage-waivers/top.toml",
                 "rtl.v",
             )
         ),
         (),
     )
+    protected = ProtectedPaths("coverage-waivers/", (".booley", ".booley/config"))
 
     assert is_config_or_waiver("booley.toml")
     assert is_config_or_waiver(".booley/metrics.toml")
     assert is_config_or_waiver(".booley/waivers/sim.toml")
+    assert not is_config_or_waiver(".booley/config/metrics.toml")
     assert not is_config_or_waiver("metrics.toml")
-    edits = config_edits(changed, waiver_prefix="coverage-waivers/")
-    assert edits == ("booley.toml", ".booley/metrics.toml", "coverage-waivers/top.toml")
-    assert amber_reasons(edits, waiver_prefix="coverage-waivers/") == [
-        "metrics.toml changed",
-        "coverage waivers changed",
-    ]
+    edits = config_edits(changed, protected)
+    assert edits == (
+        "booley.toml",
+        ".booley/metrics.toml",
+        ".booley/config/metrics.toml",
+        ".booley/config/waivers/sim.toml",
+        "coverage-waivers/top.toml",
+    )
+    assert amber_reasons(edits, protected) == ["metrics.toml changed", "coverage waivers changed"]
 
 
-def test_waiver_prefix_for_reads_custom_directory_and_commit_file_rejects_tree(
-    tmp_path: Path,
+@pytest.mark.parametrize("config_dir", [".booley", ".booley/config"])
+def test_protected_paths_read_the_waiver_directory_of_either_layout(
+    tmp_path: Path, config_dir: str
 ) -> None:
+    from booley.measurement.base import ProtectedPaths, protected_paths
+
     repo = new_repository(tmp_path / "repo")
     write(
-        repo / ".booley" / "booley.toml",
+        repo / config_dir / "booley.toml",
         '[project]\n[coverage.waivers]\nanchor = "rtl_repository"\ndirectory = "coverage-waivers"\n',
     )
     write(repo / "coverage-waivers" / "top.toml", "# waiver\n")
     head = commit_all(repo, "custom waivers")
 
-    assert waiver_prefix_for(repo, head) == "coverage-waivers/"
+    assert protected_paths(repo, head, None) == ProtectedPaths("coverage-waivers/", (config_dir,))
     with pytest.raises(FileCommitError, match="not a file"):
         commit_file(repo, head, "coverage-waivers")

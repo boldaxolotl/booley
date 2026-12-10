@@ -346,22 +346,27 @@ def test_load_error_names_table_and_key(tmp_path: Path, name: str) -> None:
     assert str(raised.value).startswith("reviews.toml has ")
 
 
-def commit_reviews(tmp_path: Path, committed: str, live: str) -> tuple[Path, str]:
+def commit_reviews(
+    tmp_path: Path, committed: str, live: str, config_dir: str = ".booley"
+) -> tuple[Path, str]:
     """A repository whose HEAD holds *committed* ``reviews.toml`` and whose files hold *live*."""
     repo = new_repository(tmp_path / "repo")
-    write(repo / ".booley" / "booley.toml", "[project]\n")
+    write(repo / config_dir / "booley.toml", "[project]\n")
     write(repo / "rtl.v", "rtl\n")
-    write(repo / ".booley" / "reviews.toml", committed)
+    write(repo / config_dir / "reviews.toml", committed)
     head = commit_all(repo, "head")
-    write(repo / ".booley" / "reviews.toml", live)
+    write(repo / config_dir / "reviews.toml", live)
     return repo, head
 
 
-def test_effective_reviews_of_a_commit_read_from_git(tmp_path: Path) -> None:
+@pytest.mark.parametrize("config_dir", [".booley", ".booley/config"])
+def test_effective_reviews_of_a_commit_read_from_git(tmp_path: Path, config_dir: str) -> None:
     from booley.review.declared_reviews import TargetReviews, declared_reviews_at
 
     committed = '[defaults.review]\nresolve = "minor"\n[sim_core.review]\nrtl = ["bugs"]\n'
-    repo, head = commit_reviews(tmp_path, committed, '[sim_core.review]\ntb = ["quality"]\n')
+    repo, head = commit_reviews(
+        tmp_path, committed, '[sim_core.review]\ntb = ["quality"]\n', config_dir
+    )
 
     declared = declared_reviews_at(repo, head)
 
@@ -405,6 +410,7 @@ IN_TREE_CASES = {
     "spec-edited": ({"docs/spec.md": "two\n"}, (), ("docs/spec.md",)),
     "spec-target-edited": ({"docs/real.md": "two\n"}, ("docs/real.md",), ("docs/spec.md",)),
     "unreadable-at-base": ({}, ("broken",), ("reviews.toml",)),
+    "config-moved": ({}, ("moved",), ()),
 }
 
 
@@ -431,6 +437,10 @@ def test_review_rules_changes_since_the_base(tmp_path: Path, case: str) -> None:
     write(repo / REVIEWS_PATH, IN_TREE_REVIEWS)
     for path, text in edits.items():
         write(repo / path, text)
+    if "moved" in flags:
+        (repo / ".booley" / "config").mkdir()
+        for name in ("booley.toml", "reviews.toml"):
+            git(repo, "mv", f".booley/{name}", f".booley/config/{name}")
     head = commit_all(repo, "head")
 
     changed = review_rules_changes(repo, head, base)

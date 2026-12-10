@@ -125,3 +125,28 @@ def test_tree_rows_keep_every_path_byte(repo):
     rows = tree_rows(repo, "HEAD")
     assert set(rows) == {b"README", odd}
     assert rows[odd].startswith(b"100644 blob ")
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        ((".booley/booley.toml",), ".booley"),
+        ((".booley/pipeline.toml",), ".booley"),
+        ((".booley/config/booley.toml",), ".booley/config"),
+        ((".booley/config/pipeline.toml",), ".booley/config"),
+        ((".booley/booley.toml", ".booley/config/booley.toml"), ".booley"),
+        ((".booley/reviews.toml",), None),
+    ],
+    ids=["old-booley", "old-pipeline", "config-booley", "config-pipeline", "both", "neither"],
+)
+def test_commit_config_dir_finds_either_layout(repo, files, expected):
+    from booley.runtime.pinned_history import commit_config_dir
+
+    for name in files:
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"[project]\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "config")
+
+    assert commit_config_dir(repo, git(repo, "rev-parse", "HEAD")) == expected
