@@ -822,7 +822,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         fingerprint: str,
         *,
         require_bitstream: bool,
-        structural: bool = False,
+        structural: bool,
     ) -> FpgaMetrics | None:
         """Re-parse a byte-validated hit so current verdict logic still applies."""
         hit = fpga_cache.load(

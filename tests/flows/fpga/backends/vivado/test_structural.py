@@ -11,12 +11,10 @@ from pathlib import Path
 import pytest
 
 # Recorded with Vivado 2025.2 from design.sv; its README names each case.
-_RECORDED = (
-    Path(__file__).resolve().parents[4]
-    / "fixtures"
-    / "vivado_structural"
-    / "booley_structural_findings.txt"
-)
+_FIXTURES = Path(__file__).resolve().parents[4] / "fixtures" / "vivado_structural"
+_RECORDED = _FIXTURES / "booley_structural_findings.txt"
+# The Synth Waivers the recording kept; "absent" names no module of design.sv.
+_RECORDING_WAIVERS = ("absent", "al", "al_attr", "icg", "inc_a", "prim_lat", "ro_wrap")
 
 
 @pytest.mark.parametrize(
@@ -25,6 +23,7 @@ _RECORDED = (
         pytest.param("comb_loop", "ro_wrap", "u_ro0", 1, id="ro-plain"),
         pytest.param("comb_loop", "ro_wrap", "u_ro1", 1, id="ro-parameterized"),
         pytest.param("comb_loop", "ro_wrap", "u_mid/u_ro", 1, id="ro-nested"),
+        pytest.param("comb_loop", "ro_wrap", "u_ro2", 1, id="ro-in-outer-loop"),
         pytest.param("comb_loop", "top", "", 1, id="top-loop"),
         # The loop runs through u_ro2 and the top module, so it carries no module.
         pytest.param("comb_loop", None, None, 1, id="cross-instance-loop"),
@@ -48,6 +47,18 @@ def test_recorded_trace_maps_each_case(
 
     finding = StructuralFinding(StructuralFindingKind(kind), module, instance)
     assert recorded.count(finding) == count
+
+
+@pytest.mark.parametrize("name", ["booley_structural_trace.tcl", "booley_synth_waivers.xdc"])
+def test_recording_used_the_current_hook_and_constraint(tmp_path: Path, name: str) -> None:
+    """A changed hook or constraint fails here until the fixture is re-recorded."""
+    from booley.flows.fpga.backends.vivado.structural import enable_structural_trace
+
+    (tmp_path / "rec.tcl").write_bytes(b"")
+
+    enable_structural_trace(tmp_path, "rec", _RECORDING_WAIVERS)
+
+    assert (tmp_path / name).read_bytes() == (_FIXTURES / name).read_bytes()
 
 
 def test_violation_without_a_named_owner_carries_no_module() -> None:
@@ -75,16 +86,12 @@ def test_violation_without_a_named_owner_carries_no_module() -> None:
 def test_unreadable_trace_line_is_refused(line: str) -> None:
     from booley.flows.fpga.backends.vivado.structural import parse_structural_findings
 
-    with pytest.raises(ValueError, match="unreadable structural trace line"):
+    with pytest.raises(ValueError, match="unreadable Synth Waiver netlist query line"):
         parse_structural_findings(line)
 
 
 def test_trace_without_waivers_keeps_no_hierarchy(tmp_path: Path) -> None:
-    from booley.flows.fpga.backends.vivado.structural import (
-        TRACE_HOOK,
-        WAIVER_XDC,
-        enable_structural_trace,
-    )
+    from booley.flows.fpga.backends.vivado.structural import WAIVER_XDC, enable_structural_trace
 
     (tmp_path / "p.tcl").write_bytes(b"create_project p\n")
     (tmp_path / WAIVER_XDC).write_bytes(b"left by an earlier run\n")
@@ -94,8 +101,8 @@ def test_trace_without_waivers_keeps_no_hierarchy(tmp_path: Path) -> None:
     tcl = (tmp_path / "p.tcl").read_text(encoding="utf-8")
     assert not (tmp_path / WAIVER_XDC).exists()
     assert "constrs_1" not in tcl
-    assert f"{TRACE_HOOK}]] [get_runs synth_1]" in tcl.splitlines()[-1]
-    assert (tmp_path / TRACE_HOOK).is_file()
+    assert "booley_structural_trace.tcl]] [get_runs synth_1]" in tcl.splitlines()[-1]
+    assert (tmp_path / "booley_structural_trace.tcl").is_file()
 
 
 def test_trace_refuses_a_module_name_vivado_cannot_filter(tmp_path: Path) -> None:

@@ -8,6 +8,7 @@ set_property file_type SystemVerilog [get_files design.sv]
 set_property include_dirs $here [current_fileset]
 set_property top top [current_fileset]
 add_files -fileset constrs_1 -norecurse [file join $here allow.xdc]
+add_files -fileset constrs_1 -norecurse [file join $here checks.xdc]
 source [file join $here rec.tcl]
 launch_runs synth_1
 wait_on_run synth_1

@@ -3,7 +3,10 @@
 `booley_structural_findings.txt` is the file the FPGA Flow's post-synthesis
 hook wrote for `design.sv`, copied unchanged. The tests in
 `tests/flows/fpga/backends/vivado/test_structural.py` parse it, so the parser
-is covered without a Vivado licence.
+is covered without a Vivado license. `booley_structural_trace.tcl` and
+`booley_synth_waivers.xdc` are the hook and the constraint that Booley wrote
+for the recording. A test fails when Booley would now write either one
+differently.
 
 Recorded with Vivado v2025.2 (64-bit), SW Build 6299465, part
 `xc7a35tcpg236-1`, on 11 DEC 2026.
@@ -14,8 +17,9 @@ Recorded with Vivado v2025.2 (64-bit), SW Build 6299465, part
 | --- | --- | --- |
 | Plain, parameterized and nested ring oscillator wrapper | `u_ro0`, `u_ro1`, `u_mid/u_ro` | loop in `ro_wrap` |
 | Accidental loop in the top module | none | loop in `top` |
-| Loop through `u_ro2` and the top module | `u_ro2` and top | loop, no module |
-| Loop allowed by `allow.xdc` | `u_al` | loop in `al` |
+| Ring oscillator wrapper inside an outer loop through the top module | `u_ro2` | loop in `ro_wrap` |
+| Outer loop through `u_ro2` and the top module | `u_ro2` and top | loop, no module |
+| Loop allowed by `allow.xdc`, still an alert after synthesis | `u_al` | loop in `al` |
 | Loop allowed by an RTL attribute | `u_aa` | loop in `al_attr` |
 | Clock gate built from `always_latch` | `u_icg` | latch in `icg` |
 | Instantiated `LDCE` | `u_pl` | latch in `prim_lat` |
@@ -24,23 +28,28 @@ Recorded with Vivado v2025.2 (64-bit), SW Build 6299465, part
 | Two nets with two drivers each | none | two `multi_driven` findings in `top` |
 
 The waived modules are `al`, `al_attr`, `icg`, `inc_a`, `prim_lat` and
-`ro_wrap`; `inc_b` and `mid` are not waived.
+`ro_wrap`, plus `absent`, which no module of `design.sv` defines; Vivado
+reports no constraint warning for it. `inc_b` and `mid` are not waived.
+`checks.xdc` disables the loop and multiple-driver checks, which the hook
+still runs.
 
 ## Re-recording
 
 Re-record whenever the hook in
 `src/booley/flows/fpga/backends/vivado/structural.py` changes:
 
-1. Copy `design.sv`, `lat_body.svh`, `allow.xdc` and `record.tcl` into an
-   empty folder and create an empty `rec.tcl` there.
-2. From the repository root, write the hook and the waiver XDC beside it:
+1. Copy `design.sv`, `lat_body.svh`, `allow.xdc`, `checks.xdc` and
+   `record.tcl` into an empty folder and create an empty `rec.tcl` there.
+2. From the repository root, write the hook and the waiver XDC into that
+   folder, beside `rec.tcl`:
 
    ```bash
    PYTHONPATH=src python -c 'import sys; from pathlib import Path
    from booley.flows.fpga.backends.vivado.structural import enable_structural_trace
    enable_structural_trace(Path(sys.argv[1]), "rec",
-       ("al", "al_attr", "icg", "inc_a", "prim_lat", "ro_wrap"))' <folder>
+       ("absent", "al", "al_attr", "icg", "inc_a", "prim_lat", "ro_wrap"))' <folder>
    ```
 
 3. In that folder run `vivado -mode batch -nojournal -source record.tcl`.
-4. Copy `rec/rec.runs/synth_1/booley_structural_findings.txt` here.
+4. Copy `rec/rec.runs/synth_1/booley_structural_findings.txt`,
+   `booley_structural_trace.tcl` and `booley_synth_waivers.xdc` here.

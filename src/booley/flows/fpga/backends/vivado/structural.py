@@ -58,7 +58,18 @@ foreach booley_cell [get_cells -quiet -hierarchical -filter {PRIMITIVE_SUBGROUP 
     set booley_row [list BOOLEY_STRUCTURAL latch [get_property NAME $booley_cell]]
     puts $booley_out [join [concat $booley_row [booley_owner $booley_cell]] "\\t"]
 }
+# A check a user constraint disabled still runs here, then is disabled again.
+set booley_disabled {}
+foreach booley_check [get_drc_checks {LUTLP-1 LUTLP-2 MDRV-1}] {
+    if {![get_property IS_ENABLED $booley_check]} {
+        lappend booley_disabled $booley_check
+        set_property IS_ENABLED true $booley_check
+    }
+}
 report_drc -quiet -checks {LUTLP-1 LUTLP-2 MDRV-1} -name booley_structural
+foreach booley_check $booley_disabled {
+    set_property IS_ENABLED false $booley_check
+}
 set booley_number 0
 foreach booley_violation [get_drc_violations -quiet -name booley_structural] {
     incr booley_number
@@ -86,11 +97,15 @@ def _beside_script(file_name: str) -> str:
 
 
 def _keep_hierarchy_xdc(modules: Sequence[str]) -> str:
-    """One ``KEEP_HIERARCHY`` line per module, matching every instance of its definition."""
+    """One ``KEEP_HIERARCHY`` line per module, matching every instance of its definition.
+
+    ``-quiet`` keeps a waiver whose module this Target lacks from raising a
+    critical warning: such a waiver is unused, not wrong (ADR 0109).
+    """
     lines = [
         "# Booley: keep the hierarchy of each module named in [[synth_waivers]].",
         *(
-            "set_property KEEP_HIERARCHY TRUE [get_cells -hierarchical -quiet -filter "
+            "set_property -quiet KEEP_HIERARCHY TRUE [get_cells -hierarchical -quiet -filter "
             f"{{ORIG_REF_NAME == {module} || REF_NAME == {module}}}]"
             for module in modules
         ),
@@ -116,7 +131,7 @@ def enable_structural_trace(work_root: Path, name: str, modules: Sequence[str]) 
     project_tcl = work_root / f"{name}.tcl"
     if not project_tcl.is_file():
         raise FileNotFoundError(
-            "fpga: cannot add the Synth Waiver structural trace — "
+            "fpga: cannot add the Synth Waiver netlist query — "
             f"generated project tcl not found: {project_tcl}"
         )
     content = project_tcl.read_text(encoding="utf-8")
@@ -172,7 +187,7 @@ def parse_structural_findings(text: str) -> tuple[synth_waivers.StructuralFindin
             if cell:
                 owners.append((instance, module))
         else:
-            raise ValueError(f"fpga: unreadable structural trace line: {line!r}")
+            raise ValueError(f"fpga: unreadable Synth Waiver netlist query line: {line!r}")
     findings = list(latches)
     for (kind, _number), cells in violations.items():
         module, instance = _owner(cells)
