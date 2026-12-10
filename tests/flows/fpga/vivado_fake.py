@@ -32,8 +32,8 @@ answer = json.loads(Path(answer_file).read_text(encoding="utf-8"))
 with (Path(answer_file).parent / "vivado_calls.jsonl").open("a", encoding="utf-8") as log:
     log.write(json.dumps(args) + "\\n")
 synth = Path(work_root) / "top.runs" / "synth_1"
-synth.mkdir(parents=True, exist_ok=True)
 for name, text in answer["synth"].items():
+    synth.mkdir(parents=True, exist_ok=True)
     (synth / name).write_bytes(text.encode())
 impl = Path(work_root) / "top.runs" / "impl_1"
 impl.mkdir(parents=True, exist_ok=True)

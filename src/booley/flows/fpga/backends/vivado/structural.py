@@ -18,7 +18,7 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 
-from booley.flows.synth_waivers import StructuralFinding, StructuralFindingKind
+from booley.flows import synth_waivers
 
 TRACE_HOOK = "booley_structural_trace.tcl"
 WAIVER_XDC = "booley_synth_waivers.xdc"
@@ -147,13 +147,13 @@ def _owner(cells: Sequence[tuple[str, str]]) -> tuple[str | None, str | None]:
     return module or None, instance
 
 
-def parse_structural_findings(text: str) -> tuple[StructuralFinding, ...]:
+def parse_structural_findings(text: str) -> tuple[synth_waivers.StructuralFinding, ...]:
     """Read the hook's lines: one finding per latch cell and per DRC violation.
 
     A violation whose cells sit in several instances, or in none the hook could
     name, carries no module and no instance. Lines without the tag are ignored.
     """
-    latches: list[StructuralFinding] = []
+    latches: list[synth_waivers.StructuralFinding] = []
     violations: dict[tuple[str, str], list[tuple[str, str]]] = {}
     for line in text.splitlines():
         fields = line.split("\t")
@@ -162,7 +162,9 @@ def parse_structural_findings(text: str) -> tuple[StructuralFinding, ...]:
         if fields[1:2] == ["latch"] and len(fields) == 5:
             _, _, _cell, instance, module = fields
             latches.append(
-                StructuralFinding(StructuralFindingKind.LATCH, module or None, instance)
+                synth_waivers.StructuralFinding(
+                    synth_waivers.StructuralFindingKind.LATCH, module or None, instance
+                )
             )
         elif fields[1:2] in (["loop"], ["multi_driven"]) and len(fields) == 6:
             _, kind, number, cell, instance, module = fields
@@ -175,9 +177,9 @@ def parse_structural_findings(text: str) -> tuple[StructuralFinding, ...]:
     for (kind, _number), cells in violations.items():
         module, instance = _owner(cells)
         finding_kind = (
-            StructuralFindingKind.COMB_LOOP
+            synth_waivers.StructuralFindingKind.COMB_LOOP
             if kind == "loop"
-            else StructuralFindingKind.MULTI_DRIVEN
+            else synth_waivers.StructuralFindingKind.MULTI_DRIVEN
         )
-        findings.append(StructuralFinding(finding_kind, module, instance))
+        findings.append(synth_waivers.StructuralFinding(finding_kind, module, instance))
     return tuple(findings)

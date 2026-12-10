@@ -33,6 +33,7 @@ from booley.core.boundary import as_float, as_int, as_str, require_bool
 from booley.core.build_paths import work_root_for
 from booley.core.timefmt import format_duration, utc_now_rfc3339
 from booley.evidence.timing import per_clock_from_json, worst_clock
+from booley.flows import synth_waivers
 from booley.flows.cli_help import CliHelp
 from booley.flows.eda_failures import (
     EdaFailure,
@@ -62,7 +63,6 @@ from booley.flows.reservation_phases import report_phase_end
 from booley.flows.result_table import MISSING, TARGET_WIDTH, note_line, status_cell
 from booley.flows.run_log import RUN_LOG_NAME, persist_run_log
 from booley.flows.source_paths import ProjectSourcePaths
-from booley.flows.synth_waivers import StructuralFinding, project_synth_waivers
 from booley.flows.target_parameters import vlogdefine_args, vlogparam_specs
 from booley.flows.terminal_progress import ProgressText, observe_source_names
 from booley.flows.tool_runs import setup_runner
@@ -448,7 +448,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         work_dir = Path(self.args.work_dir)
         recipe = self._resolve_fpga_recipe(target)
         work_root = work_root_for(work_dir, "fpga", target)
-        waivers = project_synth_waivers(work_dir)
+        waivers = synth_waivers.project_synth_waivers(work_dir)
         waiver_modules = None if waivers is None else tuple(w.module for w in waivers)
         edam = self._materialize_fpga_project(recipe, work_root, waiver_modules)
         fingerprint = fpga_cache.input_fingerprint(
@@ -695,7 +695,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
 
     def _structural_findings(
         self, work_root: Path, *, min_mtime: float | None
-    ) -> tuple[StructuralFinding, ...]:
+    ) -> tuple[synth_waivers.StructuralFinding, ...]:
         """Parse the synthesis run's fresh structural trace; none when synthesis wrote none.
 
         The trace stays out of the run log and the report text, so counts and

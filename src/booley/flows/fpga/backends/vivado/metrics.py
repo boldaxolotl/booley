@@ -14,6 +14,7 @@ from typing import Any
 
 from booley.core.boundary import as_dict, as_float, as_int, as_str
 from booley.evidence.timing import ClockTiming, per_clock_from_json, per_clock_to_json
+from booley.flows import synth_waivers
 from booley.flows.edam import EdamFile
 from booley.flows.metric_declarations import (
     Better,
@@ -24,7 +25,6 @@ from booley.flows.metric_declarations import (
     MetricsUnavailable,
     metric_values,
 )
-from booley.flows.synth_waivers import StructuralFinding
 
 # Metrics the FPGA implementation Flow declares; names are the ones ``metrics.toml`` bounds use.
 # Per-clock wns_ns/whs_ns cover intra-clock paths only, unlike the design-wide fields.
@@ -153,7 +153,7 @@ class FpgaMetrics:
     #: Latch cells and loop or multiple-driver alerts traced to modules while the
     #: ``synth-waivers`` Feature Flag is on (ADR 0109). No count, verdict or
     #: report reads them yet.
-    structural_findings: tuple[StructuralFinding, ...] = ()
+    structural_findings: tuple[synth_waivers.StructuralFinding, ...] = ()
 
     def flow_metrics(self) -> FlowMetricValues:
         """Return this run's typed values for :data:`FPGA_METRIC_DECLARATIONS`.
