@@ -14,7 +14,6 @@ from typing import Any
 
 import pytest
 
-from booley.fusesoc import core_discovery
 from booley.fusesoc.core_discovery import read_core
 from booley.targets.domain import FuseSocError
 from tests.conftest import symlink_or_skip
@@ -241,15 +240,14 @@ def write_comparison_project(root: Path, case: str) -> Path:
 
 
 def count_core_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Record the file name of every ``.core`` YAML read while *monkeypatch* is active."""
+    """Record the file name of every ``.core`` text read while *monkeypatch* is active."""
     reads: list[str] = []
-    real_read_core = core_discovery.read_core
+    read_text = Path.read_text
 
-    def counting_read_core(core_file: Path | str) -> dict[str, Any]:
-        reads.append(Path(core_file).name)
-        return real_read_core(core_file)
+    def counting_read_text(path: Path, *args: Any, **kwargs: Any) -> str:
+        if path.suffix == ".core":
+            reads.append(path.name)
+        return read_text(path, *args, **kwargs)
 
-    # A spy, not a stand-in: it delegates to the real read. How often a .core is read
-    # is visible through no public entry point.
-    monkeypatch.setattr(core_discovery, "read_core", counting_read_core)
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
     return reads
