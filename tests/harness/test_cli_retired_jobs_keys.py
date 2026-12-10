@@ -66,9 +66,14 @@ def test_project_commands_refuse_retired_config(
 
 def test_the_heal_route_is_not_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = _project(tmp_path / "proj", JOBS)
-    place(monkeypatch, RuntimeLocation.HOST)
     calls = record_dispatch(monkeypatch, "doctor", "upgrade", "session")
-    for argv in (("doctor",), ("upgrade", "status", "--json"), ("session", "enter", "--", "true")):
+    # `booley doctor` runs in the Sandbox; the others on the host.
+    for venue, argv in (
+        (RuntimeLocation.ISSUED_SANDBOX, ("doctor",)),
+        (RuntimeLocation.HOST, ("upgrade", "status", "--json")),
+        (RuntimeLocation.HOST, ("session", "enter", "--", "true")),
+    ):
+        place(monkeypatch, venue)
         assert _run(root, monkeypatch, *argv) == 0, argv
     assert [args.command for args, _ in calls] == ["doctor", "upgrade", "session"]
 

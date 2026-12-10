@@ -19,13 +19,13 @@ from tests.sandbox_venue_fake import place
 
 PUBLIC_COMMANDS: list[str] = [
     "dashboard",
+    "doctor",
     "flow",
     "measure",
     "specialist",
     "worktree",
     "cheat",
     "coverage",
-    "doctor",
     "help",
     "init",
     "resources",
@@ -39,8 +39,8 @@ PUBLIC_COMMANDS: list[str] = [
 
 
 GROUPS = {
-    "Sandbox": PUBLIC_COMMANDS[:5],
-    "Host or Sandbox": PUBLIC_COMMANDS[5:12],
+    "Sandbox": PUBLIC_COMMANDS[:6],
+    "Host or Sandbox": PUBLIC_COMMANDS[6:12],
     "Host": PUBLIC_COMMANDS[12:],
 }
 
@@ -142,16 +142,16 @@ def test_cli_reference_has_the_same_public_inventory() -> None:
         r"^\| (Sandbox|Either|Host-only) \| ([^|]+) \|$", reference.read_text(), re.M
     )
     assert [(location, re.findall(r"`(\w+)`", commands)) for location, commands in rows] == [
-        ("Sandbox", PUBLIC_COMMANDS[:5]),
-        ("Either", PUBLIC_COMMANDS[5:12]),
+        ("Sandbox", PUBLIC_COMMANDS[:6]),
+        ("Either", PUBLIC_COMMANDS[6:12]),
         ("Host-only", PUBLIC_COMMANDS[12:]),
     ]
 
 
 # The boundary audited by ADR 0028.
 COMMAND_LOCATION_TABLE = {
-    "Sandbox": "dashboard flow specialist measure review worktree",
-    "either": "cheat coverage doctor help cleanup upgrade resources targets init",
+    "Sandbox": "dashboard doctor flow specialist measure review worktree",
+    "either": "cheat coverage help cleanup upgrade resources targets init",
     "host": "auth bootstrap eda host projects session",
 }
 

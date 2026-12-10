@@ -39,13 +39,13 @@ Project Root with the directory holding Booley inputs and local state (#1361).
   Sandbox (including `booley init --seed`) refuses any host `BOOLEY_DIR`
   outside the Project Root before any Docker or image work, naming the fix to
   move the Booley Directory to `.booley` and unset `BOOLEY_DIR`. Host commands
-  that do not issue or refresh a Sandbox (such as `booley auth --status`,
-  `booley doctor`, and CI runs) continue to honor an external `BOOLEY_DIR`
-  pointing to a real directory.
+  that do not issue or refresh a Sandbox (such as `booley auth --status` and
+  CI runs) continue to honor an external `BOOLEY_DIR` pointing to a real
+  directory.
 - **One in-Sandbox spelling.** Inside every issued Sandbox the Booley Directory
   is `/work/.booley`, mounted once there, and `BOOLEY_DIR` names it. Booley has
   no other in-Sandbox spelling, inspects no image for one, and rewrites no path
-  a user passes. In-Sandbox Doctor accepts `BOOLEY_DIR` only as
+  a user passes. `booley doctor` accepts `BOOLEY_DIR` only as
   `<Project Root>/.booley` (a real directory, not a symlink). Paths decide;
   ambient platform variables such as `CODESPACES` are ignored (ADR 0077). The
   identity check does not gate isolation checks.
