@@ -15,14 +15,15 @@ def read_source_dirs_from_toml(work_dir: Path) -> tuple[list[str], list[str]] | 
 
     Historically this read ``[sources.*].source_dirs`` from ``booley.toml``; the
     ``.core`` ``tags:[tb]`` partition is now the single source of truth, so this
-    delegates to :func:`fusesoc_registry.source_dirs_from_core`. Returns
+    delegates to :func:`target_sources.source_dirs_from_core`. Returns
     ``(rtl_dirs, tb_dirs)`` — a file-vs-dir mix exactly as ``[sources.*]`` used to
     yield (a file directly at the Project Root appears verbatim) — or
     ``None`` when no ``.core`` is authored under *work_dir* (callers then fall
     back to their own defaults).
     """
     try:
-        from booley.fusesoc.fusesoc_registry import discover_cores, source_dirs_from_core
+        from booley.fusesoc.core_discovery import discover_cores
+        from booley.fusesoc.target_sources import source_dirs_from_core
     except Exception:  # noqa: BLE001 — registry unavailable; let callers use defaults
         return None
     if not discover_cores(work_dir):

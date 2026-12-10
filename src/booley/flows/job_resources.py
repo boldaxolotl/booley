@@ -43,7 +43,7 @@ from booley.runtime.resource_history import DOCTOR_RUN_ENV, append_records
 if TYPE_CHECKING:
     import resource
 
-    from booley.fusesoc.fusesoc_registry import ResolvedTarget
+    from booley.fusesoc.target_setup import ResolvedTarget
 
 logger = logging.getLogger(__name__)
 

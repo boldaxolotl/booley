@@ -21,8 +21,9 @@ from booley.config.sandbox import project_image_name
 from booley.core import doctor_selftest
 from booley.core.booley_dir import init_booley_dir_scope
 from booley.flows.sim import selftest_overlay
-from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.fusesoc_registry import core_schema_errors, read_core
+from booley.fusesoc import target_setup
+from booley.fusesoc.core_discovery import read_core
+from booley.fusesoc.core_schema import core_schema_errors
 from booley.harness import doctor, init_cmd
 from booley.harness.init_cmd import BOOLEY_TOML_SKELETON, TESTS_TOML_SKELETON
 from booley.harness.setup.common import InitContext
@@ -49,7 +50,7 @@ def _resolve(root, selector, build_root, *, doctor_private=False):
         if doctor_private:
             patch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
         handle = TargetCatalog.build(root).select(selector)
-    return fusesoc_registry.resolve_target_handle(handle, build_root=build_root)
+    return target_setup.resolve_target_handle(handle, build_root=build_root)
 
 
 @pytest.fixture(autouse=True)

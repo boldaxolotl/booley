@@ -13,7 +13,7 @@ from booley.flows.implementation_comparison import (
     target_pair_plans_for_handles,
     target_plan_for_handle,
 )
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_setup
 from booley.targets.catalog import TargetCatalog
 
 
@@ -69,7 +69,7 @@ def test_resolution_uses_the_planned_selector(
     (plan,) = target_pair_plans_for_handles((candidate,), flow="synth")
     resolve = Mock()
     resolve.return_value = object()
-    monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", resolve)
+    monkeypatch.setattr(target_setup, "resolve_target_handle", resolve)
 
     resolve_target_execution_ref(candidate, plan.candidate, build_root=tmp_path / "build")
 

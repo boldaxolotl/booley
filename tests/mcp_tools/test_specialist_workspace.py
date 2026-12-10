@@ -340,7 +340,7 @@ targets:
 
 
 def test_category_refuses_no_core_but_diagnostic_snapshot_remains_usable(tmp_path):
-    from booley.fusesoc.fusesoc_registry import FuseSocError
+    from booley.targets.domain import FuseSocError
 
     repo = _repo(tmp_path)
     params = AgentCallParams(prompt="review", model="test", cwd=repo)

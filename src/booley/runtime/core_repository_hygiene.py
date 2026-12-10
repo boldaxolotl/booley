@@ -22,7 +22,7 @@ from pathlib import Path, PurePosixPath
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.core.booley_dir import BOOLEY_DIR_NAME
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_sources
 from booley.runtime import platform_paths
 
 __all__ = ["CoreRepositoryHygieneRequest", "inspect_core_repository_hygiene"]
@@ -97,8 +97,8 @@ def _check_committed_build_artifacts(root: Path, findings: Findings) -> None:
     (``tags`` is the CAPI2-valid marker; a bare ``vendored: true`` key breaks
     real fusesoc and is rejected by the shallow ``.core`` check — see QA-3.)
     """
-    referenced = fusesoc_registry.all_referenced_files(root)
-    vendored = fusesoc_registry.vendored_files(root)
+    referenced = target_sources.all_referenced_files(root)
+    vendored = target_sources.vendored_files(root)
     suspects = [
         rel
         for rel in referenced
@@ -149,7 +149,7 @@ def _check_core_files_tracked(root: Path, findings: Findings) -> None:
     counts as tracked. It is submodule-aware for the same reason — see
     ``_tracked_set``.
     """
-    referenced = fusesoc_registry.all_referenced_files(root)
+    referenced = target_sources.all_referenced_files(root)
     on_disk = [rel for rel in referenced if (root / rel).is_file()]
     if not on_disk:
         return
@@ -233,7 +233,7 @@ def _readmem_literal_targets(root: Path) -> list[str]:
     """
     targets: set[str] = set()
     root_res = root.resolve()
-    for rel in fusesoc_registry.all_referenced_files(root):
+    for rel in target_sources.all_referenced_files(root):
         if Path(rel).suffix.lower() not in _HDL_SUFFIXES:
             continue
         src = root / rel

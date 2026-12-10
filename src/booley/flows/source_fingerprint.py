@@ -20,14 +20,11 @@ from typing import Any
 
 from booley.core import boundary
 from booley.core.booley_dir import BooleyPaths
-from booley.fusesoc.fusesoc_registry import (
-    FuseSocError,
-    classified_sources,
-    discover_cores,
-    source_dirs_from_core,
-)
+from booley.fusesoc.core_discovery import discover_cores
+from booley.fusesoc.target_sources import classified_sources, source_dirs_from_core
 from booley.targets.catalog import TargetCatalog
 from booley.targets.declared_inputs import project_config_program_paths
+from booley.targets.domain import FuseSocError
 
 logger = logging.getLogger(__name__)
 

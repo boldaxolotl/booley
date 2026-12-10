@@ -1839,9 +1839,9 @@ def _cmd_targets(args: argparse.Namespace, project_root: Path) -> int:
     import json as _json
 
     from booley.flows.synth.recipe import synth_target_tools
-    from booley.fusesoc import fusesoc_registry
     from booley.harness import targets_view
     from booley.targets import target_surface
+    from booley.targets.domain import FuseSocError
 
     selector: str | None = getattr(args, "selector", None)
     for_flow: str | None = getattr(args, "for_flow", None)
@@ -1863,7 +1863,7 @@ def _cmd_targets(args: argparse.Namespace, project_root: Path) -> int:
             return 2
         try:
             payload = _target_detail_payload(project_root, selector, as_json=as_json)
-        except fusesoc_registry.FuseSocError as exc:
+        except FuseSocError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
         print(_json.dumps(payload, indent=2) if as_json else targets_view.render_detail(payload))
@@ -1873,7 +1873,7 @@ def _cmd_targets(args: argparse.Namespace, project_root: Path) -> int:
         surface = target_surface.collect_surface(project_root)
         nothing_authored = not surface.groups
         surface = target_surface.filter_surface(surface, for_flow=for_flow, glob=selector)
-    except fusesoc_registry.FuseSocError as exc:
+    except FuseSocError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     except ValueError as exc:  # --for names a non-Target-aware endpoint

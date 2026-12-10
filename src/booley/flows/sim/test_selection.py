@@ -16,9 +16,9 @@ from booley.flows.target_test_suite import (
     resolve_target_test_suite,
 )
 from booley.flows.test_runs import TestRun, parse_test_selector
-from booley.fusesoc import fusesoc_registry
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 from booley.targets.catalog import TargetCatalog
+from booley.targets.domain import FuseSocError
 
 from .execution import DefaultSelection, NamedTests, SelectedTestRuns
 from .execution.engine import target_test_plan
@@ -189,7 +189,7 @@ class SimulationTestSelectionMixin:
         for target in targets:
             try:
                 self._resolve_test_runs(target, test_names_map)
-            except fusesoc_registry.FuseSocError:
+            except FuseSocError:
                 # Target resolution reports its own error on the run path.
                 continue
             except ValueError as exc:
@@ -238,7 +238,7 @@ class SimulationTestSelectionMixin:
         """
         try:
             runs = self._resolve_test_runs(target, test_names_map)
-        except fusesoc_registry.FuseSocError:
+        except FuseSocError:
             # The Target does not resolve; the run path reports that. Name the
             # registered Tests so plans and labels still describe the request.
             return self._registered_tests_to_run(target, test_names_map)
