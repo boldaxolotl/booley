@@ -170,7 +170,7 @@ def _make_invalidation_store_unsafe(tmp_path: Path) -> tuple[Path, Path]:
     return project, booley_config
 
 
-@pytest.mark.parametrize("operation", ["up", "up_without_recovery", "status", "validate"])
+@pytest.mark.parametrize("operation", ["up", "status", "validate"])
 def test_public_session_runtime_translates_unsafe_invalidation_store(
     tmp_path: Path, operation: str
 ) -> None:

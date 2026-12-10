@@ -7,24 +7,17 @@ Implementation Flow's Vivado startup probe is owned by
 ``booley.flows.fpga.vivado_startup``; the caller routes that Flow there.
 
 Permitted effects: builds a :class:`TargetCatalog` (reads the Project's
-``.core`` files) and runs one ``sh -c "command -v <binary>"`` per distinct
-binary through the request's Sandbox command builder (30-second timeout; the
-builder may start the Project's Sandbox). Inside the Sandbox it only calls
-``shutil.which``. Writes nothing. Sandbox start, subprocess and missing-executable
-errors become FAIL rows.
+``.core`` files) and calls ``shutil.which`` once per distinct binary, in place
+in the current Sandbox. Runs no process and writes nothing.
 """
 
 from __future__ import annotations
 
 import shutil
-import subprocess
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
-from booley.runtime import session
-from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.sandbox_apply import in_sandbox_steps
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import LINT_EDA_TOOL_FAMILIES, FuseSocError
@@ -43,22 +36,11 @@ _EDA_TOOL_BINARIES = {
 
 @dataclass(frozen=True, slots=True)
 class FlowRuntimeInspectionRequest:
-    """Inputs of one Flow's runtime probes, shared with the FPGA Vivado owner.
-
-    ``inside_sandbox`` implies ``runtime_available``: the caller derives both
-    from one runtime, whose availability is "inside, or a container CLI
-    exists". ``sandbox_command`` maps an inner argv to the argv that runs it
-    in the Project's Sandbox, and ``sandbox_root`` is the Project Root that
-    owns that Sandbox (a linked worktree's main checkout).
-    """
+    """Inputs of one Flow's runtime probes, shared with the FPGA Vivado owner."""
 
     flow_name: str
     targets: tuple[str, ...]
     project_root: Path
-    sandbox_root: Path
-    runtime_available: bool
-    inside_sandbox: bool
-    sandbox_command: Callable[[list[str]], list[str]]
 
 
 def inspect_flow_runtime_reality(request: FlowRuntimeInspectionRequest) -> DiagnosticReport:
@@ -94,49 +76,18 @@ def _check_session_binary(
 ) -> None:
     """PASS/FAIL on *binary* being on the Sandbox PATH."""
     flow_name = request.flow_name
-    label = f"{flow_name}: '{binary}' on the Sandbox PATH"
-    if request.inside_sandbox:
-        if shutil.which(binary):
-            findings.pass_(label)
-        else:
-            findings.fail(
-                f"{flow_name}: '{binary}' is not on this container's PATH",
-                _bake_fix(request, binary),
-            )
-        return
-    if not request.runtime_available:
-        findings.skip(f"{label} - container runtime unavailable")
-        return
-    try:
-        command = request.sandbox_command(["sh", "-c", f"command -v {binary}"])
-        result = run_captured_bounded(command, timeout=30)
-    except session.SandboxEntrySkippedError as exc:
-        findings.skip(f"{label} skipped - {exc}")
-        return
-    except (session.SessionError, subprocess.SubprocessError, FileNotFoundError) as exc:
-        findings.fail(
-            f"{label} (runtime/probe error: {exc})",
-            session.sandbox_entry_remedy(request.sandbox_root, exc, checkout=request.project_root),
-        )
-        return
-    if result.returncode == 0:
-        findings.pass_(label)
+    if shutil.which(binary):
+        findings.pass_(f"{flow_name}: '{binary}' on the Sandbox PATH")
     else:
         findings.fail(
-            f"{flow_name}: '{binary}' is not on the issued Sandbox PATH",
-            _bake_fix(request, binary),
+            f"{flow_name}: '{binary}' is not on this container's PATH", _bake_fix(binary)
         )
 
 
-def _bake_fix(request: FlowRuntimeInspectionRequest, binary: str) -> str:
+def _bake_fix(binary: str) -> str:
     """Name how to bake *binary* into the Sandbox Image and recreate the Sandbox.
 
     Plain ``booley init`` rebuilds an image whose build inputs changed, which
     baking a binary does, so no ``--force`` is needed.
     """
-    steps = (
-        in_sandbox_steps()
-        if request.inside_sandbox
-        else session.sandbox_remedy(request.sandbox_root, checkout=request.project_root)
-    )
-    return f"bake {binary} into the Sandbox Image, then recreate the Sandbox: {steps}"
+    return f"bake {binary} into the Sandbox Image, then recreate the Sandbox: {in_sandbox_steps()}"

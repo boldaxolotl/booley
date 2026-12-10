@@ -666,26 +666,18 @@ class TestUp:
         assert _changes(started) == []
 
     @pytest.mark.parametrize("own", [True, False], ids=["own", "other"])
-    def test_doctor_start_refuses_pending_recovery_that_up_completes(
+    def test_up_completes_pending_recovery(
         self, workspace: Path, started: FakeDocker, own: bool
     ) -> None:
         identity = str(workspace.resolve() if own else workspace / "other")
         _place(started, sr.session_container_name(workspace), _sandbox_state(workspace))
         issuance_invalidation.prepare(identity)
-        stamps = runtime_spec.stamp_store()
-        stamps.write(identity, "{}")
+        runtime_spec.stamp_store().write(identity, "{}")
 
-        with pytest.raises(sr.RecoveryPendingError):
-            sr.up_without_recovery(workspace)
-
-        assert issuance_invalidation.pending_invalidations() == (identity,)
-        assert stamps.path(identity).read_bytes() == b"{}"
-        assert _changes(started) == []
         with pytest.raises(sr.SessionError, match="recovered interrupted Sandbox host state"):
             sr.up(workspace)
         assert issuance_invalidation.pending_invalidations() == ()
 
-    @pytest.mark.parametrize("entry", ["up", "up_without_recovery"])
     @pytest.mark.parametrize(
         ("state", "verbs", "hooks"),
         [
@@ -707,7 +699,6 @@ class TestUp:
         state: bool | None,
         verbs: list[str],
         hooks: list[str],
-        entry: str,
         hooked: bool,
     ) -> None:
         name = sr.session_container_name(workspace)
@@ -719,7 +710,7 @@ class TestUp:
         started.answer("exec -lc", hook, stdout="hook output\n")
         spec = _ISSUED_SPECS[workspace.resolve()]
 
-        assert getattr(sr, entry)(workspace) == name
+        assert sr.up(workspace) == name
 
         assert [call[0] for call in started.calls if call[0] in {"run", "start"}] == verbs
         # Before the lifecycle commands, whose registrar launches the Automatic Doctor.

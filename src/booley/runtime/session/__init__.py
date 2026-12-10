@@ -82,7 +82,6 @@ from booley.runtime.session.session_runtime import (
     enter,
     pairing_link,
     recovery_pending,
-    sandbox_entry_remedy,
     stale_image_advice,
     status,
     ui_status,
@@ -189,11 +188,6 @@ def down(
 def sessions_on_stale_image(workspace: Path, image: str) -> list[str]:
     """Running Sandbox containers for *workspace* not on *image*'s current ID."""
     return session_runtime.sessions_on_stale_image(workspace, image)
-
-
-def up_without_recovery(workspace: Path) -> str:
-    """Start the Project's Sandbox, refusing instead of completing pending recovery."""
-    return session_runtime.up_without_recovery(workspace)
 
 
 def resolve_running_sandbox(workspace: Path) -> Sandbox | None:
@@ -357,7 +351,6 @@ __all__ = [
     "remove_license_relay",
     "resolve_running_sandbox",
     "running_sandboxes",
-    "sandbox_entry_remedy",
     "sandbox_remedy",
     "session_container_name",
     "sessions_on_stale_image",
@@ -369,7 +362,6 @@ __all__ = [
     "t3_ui_state",
     "trust_keys",
     "ui_status",
-    "up_without_recovery",
     "validate",
     "validate_auth_reseed_storage",
     "validate_issued",

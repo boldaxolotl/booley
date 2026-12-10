@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import ntpath
 import os
 from datetime import UTC, datetime
@@ -181,29 +180,3 @@ def test_stale_image_advice_for_headless_containers(tmp_path: Path) -> None:
     assert (
         session_runtime.stale_image_advice(tmp_path) == "run `booley session refresh` on the host"
     )
-
-
-_THEN_RETRY = HEADLESS_REFRESH + ", then retry"
-
-
-@pytest.mark.parametrize(
-    ("error", "docker_cli", "expected"),
-    [
-        pytest.param(
-            session_runtime.SessionError("Sandbox start refused: host is at capacity"),
-            True,
-            "free Sandbox capacity using the command in the refusal, then retry",
-            id="capacity",
-        ),
-        pytest.param(
-            session_runtime.SessionError("bad issuance"), True, _THEN_RETRY, id="session-error"
-        ),
-        pytest.param(OSError("boom"), True, _THEN_RETRY, id="os-error"),
-        pytest.param(session_runtime.SessionError("x"), False, _THEN_RETRY, id="no-docker-cli"),
-    ],
-)
-def test_sandbox_entry_remedy(
-    host: SimpleNamespace, error: Exception, docker_cli: bool, expected: str
-) -> None:
-    with contextlib.nullcontext() if docker_cli else host.docker.absent():
-        assert session_runtime.sandbox_entry_remedy(host.root, error) == expected
