@@ -22,6 +22,7 @@ from booley.fusesoc.fusesoc_registry import (
     core_target_eda_tool,
     core_target_flow,
     core_target_flow_option,
+    discover_cores,
     parse_edam,
     possible_target_parameter_names,
     read_core,
@@ -138,6 +139,30 @@ def _parsed(tmp_path: Path, text: str, target: str, vlnv: str) -> ResolvedTarget
 # ---------------------------------------------------------------------------
 # discover_cores / read_core / core_target_names
 # ---------------------------------------------------------------------------
+
+
+class TestDiscovery:
+    @pytest.mark.parametrize(
+        "config",
+        [None, "[stealth]\nenabled = true\nignore_native_cores = true\n"],
+        ids=["plain", "former-isolated"],
+    )
+    def test_booley_directory_cores_are_not_a_core_root(self, tmp_path: Path, config: str | None):
+        core = _write_core(tmp_path / "ip")
+        _write_core(
+            tmp_path / ".booley" / "cores", _CORE_TEXT.replace("::demo_core:0", "::stealth:0")
+        )
+        if config is not None:
+            (tmp_path / ".booley" / "booley.toml").write_text(config, encoding="utf-8")
+
+        assert discover_cores(tmp_path) == [core]
+        plan = fusesoc_registry.prepare_core_library_plan(tmp_path)
+        assert plan.roots == (tmp_path.resolve(),)
+        cmd = _setup_cmd(tmp_path)
+        assert [cmd[i + 1] for i, a in enumerate(cmd) if a == "--cores-root"] == [
+            str(tmp_path.resolve())
+        ]
+        assert not [a for a in cmd if a.startswith(("--stealth-core-root", "--project-root"))]
 
 
 # ---------------------------------------------------------------------------

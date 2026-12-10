@@ -40,15 +40,7 @@ from tests.fusesoc_test_support import (
     symlinked_booley_dir,
 )
 from tests.fusesoc_test_support import write_core as _write_core
-from tests.test_fusesoc_registry import (
-    _handle,
-    _leaf_core,
-    _parsed,
-    _ref,
-    _root_core,
-    _setup_cmd,
-    _sources,
-)
+from tests.test_fusesoc_registry import _handle, _leaf_core, _parsed, _ref, _root_core, _sources
 
 
 def _missing_sources(project: Path, name: str = "sim") -> list[str]:
@@ -133,28 +125,6 @@ class TestDiscovery:
         if marker is not None:
             (tmp_path / marker / "FUSESOC_IGNORE").write_text("", encoding="utf-8")
         assert [p.parent.name for p in discover_cores(tmp_path)] == ["ip"]
-
-    @pytest.mark.parametrize(
-        "config",
-        [None, "[stealth]\nenabled = true\nignore_native_cores = true\n"],
-        ids=["plain", "former-isolated"],
-    )
-    def test_booley_directory_cores_are_not_a_core_root(self, tmp_path: Path, config: str | None):
-        core = _write_core(tmp_path / "ip")
-        _write_core(
-            tmp_path / ".booley" / "cores", _CORE_TEXT.replace("::demo_core:0", "::stealth:0")
-        )
-        if config is not None:
-            (tmp_path / ".booley" / "booley.toml").write_text(config, encoding="utf-8")
-
-        assert discover_cores(tmp_path) == [core]
-        plan = fusesoc_registry.prepare_core_library_plan(tmp_path)
-        assert plan.roots == (tmp_path.resolve(),)
-        cmd = _setup_cmd(tmp_path)
-        assert [cmd[i + 1] for i, a in enumerate(cmd) if a == "--cores-root"] == [
-            str(tmp_path.resolve())
-        ]
-        assert not [a for a in cmd if a.startswith(("--stealth-core-root", "--project-root"))]
 
     def test_read_core_parses_capi2_header(self, tmp_path: Path):
         doc = read_core(_write_core(tmp_path))
