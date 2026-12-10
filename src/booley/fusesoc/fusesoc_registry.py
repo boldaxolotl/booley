@@ -41,7 +41,7 @@ import subprocess
 import tempfile
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from pathlib import Path, PurePath, PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
@@ -62,14 +62,7 @@ from booley.fusesoc.launcher import (
     launcher_options,
 )
 from booley.fusesoc.projected_core_cleanup import PROJECTED_CORE_PREFIX
-from booley.fusesoc.stealth_cores import (
-    native_cores_ignored,
-    stealth_core_relative,
-    stealth_core_root,
-    stealth_cores_enabled,
-)
 from booley.targets.domain import (
-    CoreCollisionError,
     CoreSources,
     ForeignTargetHandleError,
     FuseSocError,
@@ -97,24 +90,11 @@ _BUILD_DIR_NAMES = frozenset({"build", "_build", ".runtime"})
 # carrying a COPY of the project's ``.core`` files with the same VLNV. A stale copy left
 # there shadows the core at the Project Root in FuseSoC's recursive ``--cores-root`` scan
 # (silently building the worktree's RTL, not ``/work``'s) and collapses under
-# Booley's own version-dedup (:func:`_enumerate_all`). With one exception
-# (``cores/``, below), nothing authored lives under it (config is ``.toml``,
-# hooks are ``.sh``/``.py``), so no ``.core`` below it is a source. Setup hands the
-# core library plan's ignored directories to the launcher, so its walk skips them;
-# ``booley init`` also drops a ``FUSESOC_IGNORE`` marker here to protect FuseSoC runs
-# started by hand.
+# Booley's own version-dedup (:func:`_enumerate_all`). No ``.core`` below it is a
+# source. Setup hands the core library plan's ignored directories to the launcher, so its
+# walk skips them; ``booley init`` also drops a ``FUSESOC_IGNORE`` marker here to protect
+# FuseSoC runs started by hand.
 _STATE_DIR_NAME = ".booley"
-
-# The one sanctioned home for authored cores INSIDE the Booley Directory
-# (ADR 0036). Stealth projects — where Booley usage must stay invisible to the
-# host repo — cannot commit ``.core`` files to the main tree; they author them
-# under ``.booley/cores/`` instead, versioned by the Booley Directory's own
-# git repo. :func:`discover_cores` scans it as a *second root* (never as an
-# exception carved into the Booley Directory skip), and :func:`setup_command_for_handle` hands it
-# to FuseSoC as a second ``--cores-root``. FuseSoC's scanner checks
-# ``FUSESOC_IGNORE`` only on directories it walks *into*, never on ancestors of
-# a scan root, so the ``.booley/FUSESOC_IGNORE`` marker does not veto
-# this subtree (verified against the pinned fusesoc 2.4.6 ``find_cores``).
 
 
 @dataclass(frozen=True)
@@ -196,22 +176,13 @@ def core_target_toplevel(core_doc: Mapping[str, Any], name: str) -> str:
     return str(toplevel) if toplevel else ""
 
 
-def is_stealth_core(project_root: Path | str, path: Path) -> bool:
-    """True when *path* lies under the stealth core root, in either spelling."""
-    return stealth_core_relative(project_root, path) is not None
-
-
 def discover_cores(project_root: Path | str) -> list[Path]:
     """Return every authored ``.core`` under *project_root*, sorted.
-
-    Two roots are scanned: *project_root* itself, and — when it exists — the
-    stealth authored-cores dir ``<Booley Directory>/cores/`` (ADR 0036), the one
-    subtree of the Booley Directory that holds sources rather than transient state.
 
     Git metadata and generated build/cache trees (``build/``, ``.runtime/``)
     are skipped — a ``.core`` copied there by a prior resolution is an
     artifact, not a source.
-    The rest of the Booley Directory (:data:`_STATE_DIR_NAME`) is skipped:
+    The Booley Directory (:data:`_STATE_DIR_NAME`) is skipped:
     linked git worktrees carry stale VLNV-colliding copies of the project's
     cores that must never shadow the authored source. Directories
     carrying a ``FUSESOC_IGNORE`` marker file are skipped as well, mirroring
@@ -220,26 +191,14 @@ def discover_cores(project_root: Path | str) -> list[Path]:
     project's selectable Targets.
     """
     root = Path(project_root)
-    cores = [] if native_cores_ignored(root) else _scan_core_root(root, root / BOOLEY_DIR_NAME)
-    stealth_root = stealth_core_root(root)
-    if stealth_root.is_dir():
-        # Second root, not an exception to the Booley Directory skip: the skip above
-        # stays fail-closed for everything else under the Booley Directory, and the
-        # scan below judges exclusions relative to the stealth root (so a
-        # FUSESOC_IGNORE *at or under* it is honored, matching FuseSoC).
-        cores += _scan_core_root(stealth_root)
-    return sorted(cores)
+    return sorted(_scan_core_root(root, root / BOOLEY_DIR_NAME))
 
 
 def target_snapshot_id(project_root: Path | str) -> str:
-    """Content identity for one Project's authored Target and Stealth configuration inputs."""
+    """Content identity for one Project's authored Target inputs."""
     root = Path(project_root).resolve()
     digest = hashlib.sha256(str(root).encode())
-    paths = list(discover_cores(root))
-    config = root / BOOLEY_DIR_NAME / "booley.toml"
-    if config.is_file():
-        paths.append(config)
-    for path in sorted(set(paths)):
+    for path in discover_cores(root):
         try:
             relative = path.relative_to(root).as_posix()
         except ValueError:
@@ -258,9 +217,6 @@ class CoreLibraryPlan:
 
     roots: tuple[Path, ...]
     ignored_dirs: tuple[frozenset[str], ...]
-    # (resolved Stealth core root, resolved Project Root) when FuseSoC runs through the
-    # launcher that roots Stealth cores' filesets at the Project Root; else None.
-    launcher_roots: tuple[Path, Path] | None = None
 
 
 def _core_library_ignored_dirs(root: Path) -> frozenset[str]:
@@ -289,68 +245,10 @@ def _core_library_ignored_dirs(root: Path) -> frozenset[str]:
     return frozenset(str(path) for path in ignored)
 
 
-class StealthCoreLinkError(RuntimeError):
-    """A ``.core`` file under the Stealth core root really lives outside it."""
-
-
-def _refuse_outward_core_links(stealth_root: Path) -> None:
-    """Refuse a ``.core`` file under *stealth_root* whose real path leaves it.
-
-    A link to a ``.core`` file, or a directory link to a folder holding a core,
-    ends here; a directory link to a folder with no core stays accepted. The
-    library scan follows a directory link and loads the cores behind it, and the
-    launcher treats a core whose real path is outside the Stealth core root as an
-    ordinary core, so ``ignore_native_cores`` would load a core of the
-    repository. The walk repeats the scan: it follows links and prunes ``.git``,
-    a directory holding ``FUSESOC_IGNORE`` and a directory it already visited, so
-    a link inside the root to a pruned folder is walked too.
-    """
-    real_root = Path(os.path.realpath(stealth_root))
-    visited: set[tuple[int, int]] = set()
-    for current, dirnames, filenames in os.walk(stealth_root, followlinks=True):
-        directory = Path(current)
-        if "FUSESOC_IGNORE" in filenames:
-            dirnames.clear()
-            continue
-        kept: list[str] = []
-        for name in dirnames:
-            if name == ".git":
-                continue
-            stat = (directory / name).stat()
-            if (stat.st_dev, stat.st_ino) not in visited:
-                visited.add((stat.st_dev, stat.st_ino))
-                kept.append(name)
-        dirnames[:] = kept
-        for name in filenames:
-            if not name.endswith(".core"):
-                continue
-            entry = directory / name
-            target = Path(os.path.realpath(entry))
-            if not target.is_relative_to(real_root):
-                raise StealthCoreLinkError(
-                    f"{entry} points outside the stealth core root to {target}; "
-                    "ignore_native_cores loads only cores inside it"
-                )
-
-
 def prepare_core_library_plan(project_root: Path | str) -> CoreLibraryPlan:
     """Describe the FuseSoC library view for one Project."""
     root = Path(project_root).resolve()
-    stealth_root = stealth_core_root(root).resolve()
-    if native_cores_ignored(root):
-        if stealth_root.is_dir():
-            _refuse_outward_core_links(stealth_root)
-        library_roots = (stealth_root,) if stealth_root.is_dir() else ()
-    else:
-        library_roots = (root, stealth_root) if stealth_root.is_dir() else (root,)
-    ignored = tuple(
-        _core_library_ignored_dirs(root) if library_root == root else frozenset()
-        for library_root in library_roots
-    )
-    launcher_roots = (
-        (stealth_root, root) if stealth_cores_enabled(root) and stealth_root.is_dir() else None
-    )
-    return CoreLibraryPlan(library_roots, ignored, launcher_roots)
+    return CoreLibraryPlan((root,), (_core_library_ignored_dirs(root),))
 
 
 def core_setup_hazards(project_root: Path | str) -> list[CoreSetupHazard]:
@@ -364,14 +262,7 @@ def core_setup_hazards(project_root: Path | str) -> list[CoreSetupHazard]:
     when the checkout already contains them.
     """
     root = Path(project_root)
-    hazards = (
-        []
-        if native_cores_ignored(root)
-        else _recursive_symlink_hazards(root, root / BOOLEY_DIR_NAME)
-    )
-    stealth_root = stealth_core_root(root)
-    if stealth_root.is_dir():
-        hazards.extend(_recursive_symlink_hazards(stealth_root, None))
+    hazards = _recursive_symlink_hazards(root, root / BOOLEY_DIR_NAME)
     for core_file in discover_cores(root):
         try:
             provider = read_core(core_file).get("provider")
@@ -388,17 +279,14 @@ def core_setup_hazards(project_root: Path | str) -> list[CoreSetupHazard]:
     return sorted(hazards, key=lambda h: (h.kind, str(h.path)))
 
 
-def _recursive_symlink_hazards(scan_root: Path, skip: Path | None) -> list[CoreSetupHazard]:
+def _recursive_symlink_hazards(scan_root: Path, skip: Path) -> list[CoreSetupHazard]:
     """Find directory links that resolve to their own ancestor.
 
-    *skip* is the Booley Directory pruned from a Project-root walk (``None`` for
-    the stealth core root, which is scanned in full); the default ``.booley``
+    *skip* is the Booley Directory pruned from the walk; the default ``.booley``
     name is pruned with it.
     """
     hazards: list[CoreSetupHazard] = []
-    excluded = {".git", *_BUILD_DIR_NAMES}
-    if skip is not None:
-        excluded.add(_STATE_DIR_NAME)
+    excluded = {".git", _STATE_DIR_NAME, *_BUILD_DIR_NAMES}
     for current, dirnames, filenames in os.walk(scan_root, followlinks=False):
         directory = Path(current)
         if (directory / "FUSESOC_IGNORE").is_file():
@@ -441,8 +329,8 @@ def _recursive_symlink_hazards(scan_root: Path, skip: Path | None) -> list[CoreS
     return hazards
 
 
-def _scan_core_root(root: Path, skip: Path | None = None) -> list[Path]:
-    """Collect authored ``.core`` files under one scan root (unsorted).
+def _scan_core_root(root: Path, skip: Path) -> list[Path]:
+    """Collect authored ``.core`` files under *root* (unsorted).
 
     *skip* is an extra directory to prune, the relocated Booley Directory of a
     Project-root walk; the default ``.booley`` name is always pruned.
@@ -936,15 +824,9 @@ def _enumerate_all(project_root: Path | str) -> dict[str, list[TargetRef]]:
     vendor:library:name collapse to the first discovered for runtime resolution.
     Exclude the implicit default. Name clashes are legal: selection resolves
     them, replacing retired global uniqueness (ADR 0022 decision 10).
-    The same logical VLNV across repo/state roots raises CoreCollisionError:
-    cross-root shadowing never resolves silently (ADR 0036).
     """
     root = Path(project_root)
     refs: dict[str, list[TargetRef]] = {}
-    # vlnv key -> zone ('repo'|'state') -> first declaring core file. Same-zone
-    # duplicates stay legal (two *versions* of one core); cross-zone is fatal.
-    zones: dict[str, dict[str, Path]] = {}
-    stealth_root = stealth_core_root(root)
     for core_file in discover_cores(root):
         try:
             doc = read_core(core_file)
@@ -958,17 +840,6 @@ def _enumerate_all(project_root: Path | str) -> dict[str, list[TargetRef]]:
         if not isinstance(vlnv, str) or not vlnv:
             logger.debug("skipping core without a name: %s", core_file)
             continue
-        zone = "state" if core_file.is_relative_to(stealth_root) else "repo"
-        seen = zones.setdefault(_vlnv_key(vlnv), {})
-        other = seen.get("repo" if zone == "state" else "state")
-        if other is not None:
-            repo_file, state_file = (other, core_file) if zone == "state" else (core_file, other)
-            raise CoreCollisionError(
-                f"core VLNV {_vlnv_key(vlnv)!r} is authored in both core roots: "
-                f"{repo_file} (repo tree) and {state_file} ({stealth_root.relative_to(root).as_posix()}/); "
-                "rename or delete one — cross-root precedence is never silent"
-            )
-        seen.setdefault(zone, core_file)
         for name in core_target_names(doc):
             bucket = refs.setdefault(name, [])
             if any(_vlnv_key(r.vlnv) == _vlnv_key(vlnv) for r in bucket):
@@ -983,9 +854,7 @@ def _target_declarations(project_root: Path | str) -> dict[str, list[TargetRef]]
     The multi-core companion of :func:`enumerate_targets`: instead of the
     first-wins direct-lookup view, every declaring core's ref is kept, in
     :func:`discover_cores` order — the view a per-core listing (``booley
-    targets``) needs to show *why* a bare name is ambiguous. Same failure mode
-    as enumeration: a cross-root VLNV collision raises
-    :class:`CoreCollisionError`.
+    targets``) needs to show *why* a bare name is ambiguous.
     """
     return {name: list(bucket) for name, bucket in _enumerate_all(project_root).items()}
 
@@ -1216,18 +1085,16 @@ def core_relative_to_project(core_file: Path | str, project_root: Path | str, pa
 
     For a ``.core`` at the Project Root this is the identity — which is why consumers that
     joined fileset paths straight onto the Project Root used to get away with
-    it — but a nested or state-zone core (ADR 0036 stealth cores) declares its
-    files relative to the ``.core``'s own directory. Purely lexical (normpath,
-    never ``resolve()``): a stealth core's reach-through symlinks must keep
-    their project-relative spelling, not collapse to their targets.
+    it — but a nested core declares its files relative to the ``.core``'s own
+    directory. Purely lexical (normpath, never ``resolve()``): reach-through
+    symlinks must keep their project-relative spelling, not collapse to their
+    targets.
     """
     # FuseSoC values can cross a Windows/POSIX process boundary (for example,
     # a provider-generated prospective checkout inspected in Linux). Treat both
     # separators as lexical path separators regardless of this process's host.
     portable_path = path.replace("\\", "/")
-    joined = os.path.normpath(
-        str(_core_files_root(Path(core_file), Path(project_root)) / portable_path)
-    )
+    joined = os.path.normpath(str(Path(core_file).parent / portable_path))
     # Forward slashes always — .core files are authored that way, and consumers
     # compare against git ls-files output (also forward-slash on every OS).
     return os.path.relpath(joined, str(project_root)).replace("\\", "/")
@@ -1236,8 +1103,7 @@ def core_relative_to_project(core_file: Path | str, project_root: Path | str, pa
 def canonical_project_path(project_root: Path | str, path: Path | str) -> str:
     """Resolve *path* and express an in-project target project-relative.
 
-    Target files exposed beside a stealth ``.core`` are commonly symlinks into
-    the repository. Consumers that edit files or compare them with Git output
+    Target files exposed beside a ``.core`` can be symlinks into the repository. Consumers that edit files or compare them with Git output
     need the tracked target path, not the resolution-link spelling. Paths that
     resolve outside the project stay absolute so they cannot masquerade as
     project-owned files.
@@ -1709,7 +1575,7 @@ def _worktree_root_of(path: str) -> str | None:
     return None
 
 
-def missing_target_sources_for_ref(project_root: Path | str, ref: TargetRef) -> list[str]:
+def missing_target_sources_for_ref(ref: TargetRef) -> list[str]:
     """Return missing literal paths for an already-selected Target declaration."""
     try:
         doc = read_core(ref.core_file)
@@ -1717,7 +1583,7 @@ def missing_target_sources_for_ref(project_root: Path | str, ref: TargetRef) -> 
         return []
     if doc is None:
         return []
-    core_root = _core_files_root(ref.core_file, Path(project_root))
+    core_root = ref.core_file.parent
     missing: list[str] = []
     for declared in _literal_target_source_paths(doc, ref.name):
         pure = PurePosixPath(declared)
@@ -1727,7 +1593,7 @@ def missing_target_sources_for_ref(project_root: Path | str, ref: TargetRef) -> 
     return missing
 
 
-def preflight_target_sources_for_ref(project_root: Path | str, ref: TargetRef) -> None:
+def preflight_target_sources_for_ref(ref: TargetRef) -> None:
     """Fail fast when *ref*'s Target references source paths that don't exist on disk.
 
     The shared seam every built-in resolves through (:func:`resolve_target_handle` —
@@ -1736,99 +1602,14 @@ def preflight_target_sources_for_ref(project_root: Path | str, ref: TargetRef) -
     with an actionable message instead of FuseSoC's first-file-only
     ``Cannot find <file> in .`` — or worse, a confusing downstream EDA-tool error.
 
-    In a Stealth Project it also raises :class:`TargetResolutionError` when a fileset
-    path of a Stealth core in the Target's closure names different files beside the
-    core and at the Project Root (:func:`shadowed_core_sources`).
-
     Raises :class:`MissingSourceError` listing **all** missing literal paths;
     paths under a ``worktrees/`` directory get a ``git worktree add`` fix-hint
     (the motivating incident: a baseline Target pointing at a worktree checkout
     the user was expected to create). The selected token is not resolved again.
     """
-    missing = missing_target_sources_for_ref(project_root, ref)
+    missing = missing_target_sources_for_ref(ref)
     if missing:
         _raise_missing_target_sources(ref.name, ref, missing)
-    root = Path(project_root)
-    if _stealth_cores_rooted_at_project(root):
-        closure, unprovided = _walk_core_closure(root, [ref])
-        # An unprovided ``depend:`` is met by a ``virtual:`` provider the name-keyed
-        # walk cannot see (or FuseSoC fails anyway), so check every Project core.
-        cores = discover_cores(root) if unprovided else sorted(closure)
-        pairs = [pair for core in cores for pair in shadowed_core_sources(root, core)]
-        if pairs:
-            _raise_shadowed_target_sources(ref.name, pairs)
-
-
-def _stealth_cores_rooted_at_project(root: Path) -> bool:
-    """Whether the shadowed-source refusal applies to this Project's Stealth cores.
-
-    ``ignore_native_cores`` is exempt although the launcher roots its Stealth cores
-    at the Project Root too: the refusal has not been extended to it.
-    """
-    return stealth_cores_enabled(root) and not native_cores_ignored(root)
-
-
-def shadowed_core_sources(project_root: Path, core_file: Path) -> list[tuple[Path, Path]]:
-    """Pairs ``(beside the core, at the Project Root)`` of one Stealth core's fileset paths.
-
-    FuseSoC exports a local core's file from beside the ``.core`` first, but a
-    run without export reads the files root, which is the Project Root. A
-    relative path that is a different file in both places reads different bytes
-    in different runs. A core that is not Stealth, or unreadable, has none.
-    """
-    if not _stealth_cores_rooted_at_project(project_root) or not is_stealth_core(
-        project_root, core_file
-    ):
-        return []
-    try:
-        doc = read_core(core_file)
-    except FuseSocError:
-        return []  # the core audit reports it
-    filesets = doc.get("filesets") if doc else None
-    pairs: list[tuple[Path, Path]] = []
-    for fileset in filesets.values() if isinstance(filesets, Mapping) else ():
-        if not isinstance(fileset, Mapping):
-            continue
-        for key in ("files", "files_append"):
-            entries = fileset.get(key)  # a malformed shape is left to the core audit
-            for declared, _attrs in _fileset_file_attrs(
-                {"files": entries if isinstance(entries, list) else []}
-            ):
-                for path in _possible_expression_values(declared):
-                    pair = _shadowed_pair(project_root, core_file, path)
-                    if pair is not None and pair not in pairs:
-                        pairs.append(pair)
-    return pairs
-
-
-def _shadowed_pair(project_root: Path, core_file: Path, path: str) -> tuple[Path, Path] | None:
-    if "$" in path:
-        return None
-    if PurePosixPath(path).is_absolute() or PurePath(path).is_absolute():
-        return None
-    beside, rooted = core_file.parent / path, project_root / path
-    try:
-        if beside.is_file() and rooted.is_file() and not beside.samefile(rooted):
-            return beside, rooted
-    except OSError:
-        return None  # an unreadable path cannot be compared; FuseSoC reports it itself
-    return None
-
-
-def shadowed_source_problem(beside: Path, rooted: Path) -> str:
-    """One sentence naming both files, shared by the refusal and Doctor."""
-    return (
-        f"{beside} beside its .core and {rooted} at the Project Root share one fileset path; "
-        "FuseSoC exports the first but resolves the second without export"
-    )
-
-
-def _raise_shadowed_target_sources(target: str, pairs: list[tuple[Path, Path]]) -> None:
-    lines = [f"cannot resolve Target '{target}':"]
-    for beside, rooted in pairs:
-        lines.append(f"  - {shadowed_source_problem(beside, rooted)}")
-        lines.append(f"    fix: remove or rename {beside}")
-    raise TargetResolutionError("\n".join(lines))
 
 
 def _raise_missing_target_sources(target: str, ref: TargetRef, missing: list[str]) -> None:
@@ -1862,26 +1643,8 @@ def _core_relative_path(core_file: Path, root: Path, declared: str) -> str:
     silently mis-attributed to an in-tree file.
     """
     pure = PurePosixPath(declared)
-    candidate = Path(declared) if pure.is_absolute() else _core_files_root(core_file, root) / pure
+    candidate = Path(declared) if pure.is_absolute() else core_file.parent / pure
     return canonical_project_path(root, candidate)
-
-
-def core_files_root(core_file: Path, project_root: Path) -> Path:
-    """Public form of :func:`_core_files_root` for cheap readers outside FuseSoC."""
-    return _core_files_root(core_file, project_root)
-
-
-def _core_files_root(core_file: Path, project_root: Path) -> Path:
-    """Effective fileset root for an authoritative core.
-
-    Explicit stealth mode roots a core's filesets in ``.booley/cores`` at the
-    repository root: the FuseSoC launcher does it.  Cheap YAML readers keep
-    reading the authoritative file, so they must apply the same root semantics.
-    Legacy hidden cores retain core-directory-relative behavior.
-    """
-    if stealth_cores_enabled(project_root) and is_stealth_core(project_root, core_file):
-        return project_root
-    return core_file.parent
 
 
 def _validate_source_attributes(attrs: Mapping[str, Any], core_file: Path, location: str) -> None:
@@ -2439,12 +2202,8 @@ def setup_command_for_handle(
     them.
     """
     root = require_current_target_handle(handle)
-    try:
-        library_plan = prepare_core_library_plan(root)
-    except (StealthCoreLinkError, OSError) as exc:
-        raise TargetResolutionError(f"could not read the stealth core library: {exc}") from exc
     return _setup_argv(
-        library_plan,
+        prepare_core_library_plan(root),
         target_name=handle.name,
         vlnv=handle.vlnv,
         flow=handle.flow,
@@ -2486,7 +2245,6 @@ def _fusesoc_prefix(
     The launcher even without options, not the ``fusesoc`` console script: only the
     launcher loads simplesat on Python 3.15 (#7146).
     """
-    stealth_root, project_root = library_plan.launcher_roots or (None, None)
     document = ignored_dirs_document(
         dict(zip(library_plan.roots, library_plan.ignored_dirs, strict=True))
     )
@@ -2495,18 +2253,8 @@ def _fusesoc_prefix(
     else:
         ignored_dirs_file = None
     if fusesoc_cmd is None:
-        return launcher_command(
-            stealth_core_root=stealth_root,
-            project_root=project_root,
-            option_patch=option_patch,
-            ignored_dirs_file=ignored_dirs_file,
-        )
-    options = launcher_options(
-        stealth_core_root=stealth_root,
-        project_root=project_root,
-        option_patch=option_patch,
-        ignored_dirs_file=ignored_dirs_file,
-    )
+        return launcher_command(option_patch=option_patch, ignored_dirs_file=ignored_dirs_file)
+    options = launcher_options(option_patch=option_patch, ignored_dirs_file=ignored_dirs_file)
     return [*fusesoc_cmd, *options]
 
 
@@ -2631,7 +2379,7 @@ def resolve_target_handle(
             option_patch=option_patch,
             ignored_dirs_file=ignored_dirs_file,
         )
-        preflight_target_sources_for_ref(root, source_ref)
+        preflight_target_sources_for_ref(source_ref)
         return _run_setup_command(
             cmd,
             project_root=root,

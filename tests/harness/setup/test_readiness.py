@@ -97,9 +97,9 @@ def _core(name: str) -> str:
         ),
         pytest.param(
             {"repo.core": "dup", ".booley/cores/s.core": "dup"},
-            "both core roots",
+            None,
             True,
-            id="cross-root-collision",
+            id="same-vlnv-left-in-booley-cores",
         ),
         pytest.param({".booley/cores/s.core": "old"}, None, True, id="left-in-booley-cores"),
         # The core scan reads cores/tmp too, so the transient-folder filter must not hide it.
@@ -109,7 +109,7 @@ def _core(name: str) -> str:
 def test_booley_dir_cores_are_graded(
     tmp_path: Path, cores: dict[str, str], failure: str | None, left: bool
 ):
-    """Cores left in .booley/cores warn; other cores in the Booley Directory fail; no VLNV twice."""
+    """Cores left in .booley/cores warn; other cores in the Booley Directory fail."""
     root = tmp_path / "repo"
     (root / ".booley" / "cores").mkdir(parents=True)
     for rel, name in cores.items():

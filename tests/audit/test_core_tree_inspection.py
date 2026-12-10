@@ -192,14 +192,6 @@ def test_vendored_core_schema_violation_is_a_note(tmp_path):
     )
 
 
-def test_state_zone_core_schema_violation_fails_unconfigured(tmp_path):
-    """State-zone cores (ADR 0036) are always Booley-authored, so a violation is ours."""
-    state_cores = tmp_path / ".booley" / "cores"
-    state_cores.mkdir(parents=True)
-    _write_core(state_cores, _BAD_DEPEND_CORE)
-    assert any("depend must be array" in m for m in _rows(_tree_report(tmp_path), Severity.FAIL))
-
-
 def test_clean_core_passes_both_rows(tmp_path):
     _write_core(tmp_path, _GOOD_CORE)
     report = _tree_report(tmp_path)
