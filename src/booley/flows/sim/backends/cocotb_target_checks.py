@@ -21,7 +21,7 @@ from typing import Any
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.project_config import lookup_target_section
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import core_discovery, target_sources
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle
 from booley.targets.selection import TargetSectionConflictError
@@ -126,7 +126,7 @@ def _module_file(target: TargetHandle, module: str) -> tuple[Path, bool] | None:
     ``<module>.py``. Returns ``(source path, fileset tb-tagged)`` or ``None``.
     """
     try:
-        doc = fusesoc_registry.read_core(target.core_file)
+        doc = core_discovery.read_core(target.core_file)
     except FuseSocError:
         return None
     targets = doc.get("targets") or {}
@@ -135,7 +135,7 @@ def _module_file(target: TargetHandle, module: str) -> tuple[Path, bool] | None:
         return None
     filesets = doc.get("filesets") or {}
     want = f"{module}.py"
-    for fs_name in fusesoc_registry.target_fileset_names(target_def):
+    for fs_name in target_sources.target_fileset_names(target_def):
         fileset = filesets.get(fs_name)
         if not isinstance(fileset, dict):
             continue

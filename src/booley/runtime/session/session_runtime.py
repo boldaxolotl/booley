@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -178,6 +179,7 @@ def _ensure_unlocked(
     """Reuse the selected Sandbox, or run the headless startup transaction."""
     sandbox_up.validate_up_spec(workspace)
     refuse_devcontainers_containers(workspace)
+    _reissue_for_both_clis(workspace, rebuild=rebuild, before_stop=before_stop)
     request = replace(sandbox_up.prepare_up_request(workspace), ui=ui)
     _warn_on_unforwarded_credentials(request.spec)
     selected = resolve_running_sandbox(workspace)
@@ -209,6 +211,55 @@ def _ensure_unlocked(
         before_stop=before_stop,
     )
     return EnsureResult(request.name, True)
+
+
+def _reissue_for_both_clis(
+    workspace: Path, *, rebuild: bool, before_stop: Callable[[Sandbox], None] | None = None
+) -> None:
+    """Reissue, once, a spec issued before every Sandbox offered both Agent CLIs.
+
+    The caller has validated the old spec, which stays valid while its Sandbox runs.
+    A running Sandbox keeps its spec until it next starts, unless *rebuild* replaces it;
+    one under another name is left for the caller to refuse. Any change but the CLIs
+    is refused as for any start, so the reissue reseals no other drift. The old
+    container goes first, since its mounts cannot match the new spec; state volumes
+    stay, so each CLI keeps its login. An interruption leaves the old record and no
+    container, and the next start reissues again.
+    """
+    from booley.runtime.session import session_issuance
+
+    found = session_issuance.issued_before_both_clis(workspace)
+    if found is None:
+        return
+    selected = resolve_running_sandbox(workspace)
+    canonical = sandbox_spec.session_container_name(workspace)
+    if selected is not None and (not rebuild or selected.name != canonical):
+        return
+    old, request = found
+
+    def require_current_for_old_clis() -> None:
+        clis = tuple(old.spec.cli_policies)
+        sandbox_up.require_current_spec(workspace, old.spec, old.issuance, agent_clis=clis)
+
+    require_current_for_old_clis()
+    try:
+        preview = session_issuance.preview_issuance(request)
+        sandbox_up.remove_headless_container(workspace, before_stop=before_stop)
+        license_relay.remove(license_relay.resources(workspace))
+        # Its agent could edit booley.toml until the old Sandbox stopped: check again,
+        # and `issue` refuses any later change that the preview does not hold.
+        require_current_for_old_clis()
+        session_issuance.issue(request, expected=preview)
+    except session_issuance.RuntimeSpecError as exc:
+        raise SessionError(
+            f"cannot reissue the Sandbox spec for both Agent CLIs: {exc}; "
+            f"{_session_ops.spec_refusal_remedy(workspace, exc)}"
+        ) from exc
+    print(
+        "Reissued the Sandbox spec so it offers both Agent CLIs; the Sandbox is "
+        "recreated from it and keeps its Agent CLI logins.",
+        file=sys.stderr,
+    )
 
 
 def _recover_before_lifecycle(retry_command: str | None) -> None:
@@ -502,6 +553,7 @@ def _select_or_start_project_runtime(workspace: Path) -> tuple[Sandbox, dict[str
     selected = resolve_running_sandbox(workspace)
     if selected is None:
         refuse_devcontainers_containers(workspace)
+        _reissue_for_both_clis(workspace, rebuild=False)
     request = sandbox_up.prepare_up_request(workspace)
     command_env = dict(request.spec.env)
     if selected is not None:

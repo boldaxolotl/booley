@@ -24,9 +24,9 @@ from typing import NotRequired, TypedDict, cast
 
 from booley.core.boundary import as_str_list
 from booley.core.build_paths import work_root_for
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_setup, target_sources
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TARGET_AWARE_FLOWS, TargetHandle
+from booley.targets.domain import TARGET_AWARE_FLOWS, FuseSocError, TargetHandle
 
 # Glob metacharacters: a `booley targets` positional containing any of these is
 # a filter pattern; anything else is a selection token for the detail view.
@@ -291,22 +291,20 @@ def surface_payload(
     return {"cores": cores, "warnings": warnings}
 
 
-def _resolved_error(
-    catalog: TargetCatalog, handle: TargetHandle, exc: fusesoc_registry.FuseSocError
-) -> str:
+def _resolved_error(catalog: TargetCatalog, handle: TargetHandle, exc: FuseSocError) -> str:
     """First line of a resolution failure, plus the hint the first line would drop."""
     message = str(exc).strip()
     first_line = message.splitlines()[0] if message else type(exc).__name__
     try:
         missing = catalog.unprovided_dependencies(handle)
-    except fusesoc_registry.FuseSocError:  # catalog drifted mid-failure: keep the original line
+    except FuseSocError:  # catalog drifted mid-failure: keep the original line
         return first_line
     if missing:
-        return f"{first_line} {fusesoc_registry.unprovided_dependency_hint(missing)}"
+        return f"{first_line} {target_sources.unprovided_dependency_hint(missing)}"
     return first_line
 
 
-def _resolved_detail(resolved: fusesoc_registry.ResolvedTarget, root: Path) -> ResolvedDetail:
+def _resolved_detail(resolved: target_setup.ResolvedTarget, root: Path) -> ResolvedDetail:
     return {
         "toplevel": resolved.toplevel,
         "eda_tool": resolved.configured_eda_tool,
@@ -339,7 +337,7 @@ def detail_payload(
     ambiguous *token*\\ s DO raise (:class:`booley.targets.domain.UnknownTargetError`
     / :class:`booley.targets.domain.AmbiguousTargetError`) — their messages already
     name the candidates. The remaining keyword arguments mirror
-    :func:`fusesoc_registry.resolve_target_handle`.
+    :func:`target_setup.resolve_target_handle`.
     """
     root = Path(project_root)
     catalog = TargetCatalog.build(root)
@@ -371,10 +369,10 @@ def detail_payload(
 
     build_root = work_root_for(root, "targets", handle.selector)
     try:
-        resolved = fusesoc_registry.resolve_target_handle(
+        resolved = target_setup.resolve_target_handle(
             handle, build_root=build_root, fusesoc_cmd=fusesoc_cmd, env=env, runner=runner
         )
-    except fusesoc_registry.FuseSocError as exc:
+    except FuseSocError as exc:
         payload["resolved_error"] = _resolved_error(catalog, handle, exc)
     else:
         payload["resolved"] = _resolved_detail(resolved, root)

@@ -79,7 +79,7 @@ from booley.flows.sim.config import (
 )
 from booley.flows.target_test_plan_inspection import TargetTestPlanInspectionRequest
 from booley.flows.test_runs import parse_test_selector
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import core_discovery, core_schema, target_sources
 from booley.harness import (
     doctor_agent_credentials,
     doctor_deep,
@@ -136,6 +136,7 @@ from booley.runtime.worktrees import unclassified_paths, untracked_common_paths
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import (
     LINT_EDA_TOOL_FAMILIES,
+    CoreSources,
     FuseSocError,
     TargetHandle,
     TargetInspection,
@@ -337,7 +338,7 @@ class _CoreAuditInputs:
             self._inspections[name] = self.catalog.inspect(self.refs[name])
         return self._inspections[name]
 
-    def sources_for(self, name: str) -> fusesoc_registry.CoreSources:
+    def sources_for(self, name: str) -> CoreSources:
         """Return one Target partition, reading it once per audit."""
         return self.inspection_for(name).sources
 
@@ -2584,15 +2585,15 @@ def _check_sim_target_setup(
             continue
         try:
             sources = inputs.sources_for(name)
-        except fusesoc_registry.FuseSocError:
+        except FuseSocError:
             continue  # malformed CAPI2 is already reported by the schema audit
-        explicit = fusesoc_registry.explicit_target_sources(project.project_root, ref)
+        explicit = target_sources.explicit_target_sources(project.project_root, ref)
         inferred = sorted(
             item.path
             for item in inputs.inspection_for(name).inputs
             if item.file_type.lower() in {"cppsource", "csource"}
             and "tb" in item.tags
-            and fusesoc_registry.canonical_project_path(project.project_root, item.path)
+            and target_sources.canonical_project_path(project.project_root, item.path)
             not in explicit.tb_files
         )
         if inferred:
@@ -2687,8 +2688,8 @@ def _check_target_flow_option_defines(root: Path, _fail: Fail) -> None:
         if not handle.doctor_flows:
             continue
         try:
-            document = fusesoc_registry.read_core(handle.core_file)
-        except fusesoc_registry.FuseSocError:
+            document = core_discovery.read_core(handle.core_file)
+        except FuseSocError:
             continue  # The owning core audit reports unreadable declarations.
         targets = as_dict(document.get("targets"), default={}) or {}
         target = as_dict(targets.get(handle.name), default={}) or {}
@@ -2714,8 +2715,8 @@ def _check_synth_recipe_migrations(refs: dict[str, TargetHandle], warn: Check) -
         if not flow_can_drive("synth", ref):
             continue
         try:
-            document = fusesoc_registry.read_core(ref.core_file)
-        except fusesoc_registry.FuseSocError:
+            document = core_discovery.read_core(ref.core_file)
+        except FuseSocError:
             continue  # The owning core audit reports unreadable declarations.
         targets = as_dict(document.get("targets"), default={}) or {}
         target = as_dict(targets.get(name), default={}) or {}
@@ -2755,7 +2756,7 @@ def _sim_target_inputs(
             continue
         try:
             yield inputs.inspection_for(name).inputs
-        except (fusesoc_registry.FuseSocError, OSError):
+        except (FuseSocError, OSError):
             continue  # Source diagnostics own unavailable inspections.
 
 
@@ -2766,7 +2767,7 @@ def _main_dump_names(
     for name, _ref in _owned_main_verilator_sims(refs):
         try:
             yield from sim_dump.owned_main_dump_literals(root, inputs.inspection_for(name))
-        except (fusesoc_registry.FuseSocError, OSError):
+        except (FuseSocError, OSError):
             continue  # Source diagnostics own unavailable inspections.
 
 
@@ -2848,7 +2849,7 @@ def _run_core_audit(
 
 
 def _check_sim_target_tb_staging(
-    name: str, sources: fusesoc_registry.CoreSources, _pass: Check, _fail: Fail
+    name: str, sources: CoreSources, _pass: Check, _fail: Fail
 ) -> None:
     """Fail a sim Target whose staged fileset carries no usable testbench.
 
@@ -2929,7 +2930,7 @@ def _check_sim_verdict_setup(
     _pass: Check,
     _warn: Check,
     *,
-    sources: fusesoc_registry.CoreSources,
+    sources: CoreSources,
     _note: Check | None = None,
 ) -> None:
     """Check that a non-cocotb simulation TB can emit a pass verdict."""
@@ -2972,10 +2973,10 @@ def _check_yosys_targets_have_arch(refs: dict, _pass: Check, _warn: Check) -> No
         return
     for name, ref in yosys_targets:
         try:
-            doc = fusesoc_registry.read_core(ref.core_file)
-        except fusesoc_registry.FuseSocError:
+            doc = core_discovery.read_core(ref.core_file)
+        except FuseSocError:
             continue
-        arch = fusesoc_registry.core_target_flow_option(doc, name, "arch")
+        arch = core_discovery.core_target_flow_option(doc, name, "arch")
         if arch:
             _pass(f"synth Target '{name}' (yosys) declares flow_options.arch")
         else:
@@ -2998,7 +2999,7 @@ _ICARUS_SV_FLAGS = frozenset({"-g2005-sv", "-g2009", "-g2012"})
 
 
 def _icarus_sv_flag_state(
-    name: str, ref: TargetRef | TargetHandle, sources: fusesoc_registry.CoreSources
+    name: str, ref: TargetRef | TargetHandle, sources: CoreSources
 ) -> bool | None:
     """Return SV-flag presence, or ``None`` when the check does not apply."""
     has_sv = any(
@@ -3008,10 +3009,10 @@ def _icarus_sv_flag_state(
     if not has_sv:
         return None
     try:
-        doc = fusesoc_registry.read_core(ref.core_file)
-    except fusesoc_registry.FuseSocError:
+        doc = core_discovery.read_core(ref.core_file)
+    except FuseSocError:
         return None
-    options = fusesoc_registry.core_target_flow_option(doc, name, "iverilog_options")
+    options = core_discovery.core_target_flow_option(doc, name, "iverilog_options")
     flags = {str(option) for option in options} if isinstance(options, list) else set()
     return bool(flags & _ICARUS_SV_FLAGS)
 
@@ -3066,7 +3067,7 @@ def _check_icarus_sv_language_mode(
     for name, ref in icarus_targets:
         try:
             sources = inputs.sources_for(name)
-        except fusesoc_registry.FuseSocError:
+        except FuseSocError:
             continue  # an unresolvable Target is enumeration's to report
         flag_state = _icarus_sv_flag_state(name, ref, sources)
         if flag_state is None:
@@ -3121,10 +3122,10 @@ def _check_sim_traceable(refs: dict, _pass: Check, _warn: Check) -> None:
     traceable = 0
     for name, ref in verilator_sims:
         try:
-            doc = fusesoc_registry.read_core(ref.core_file)
-        except fusesoc_registry.FuseSocError:
+            doc = core_discovery.read_core(ref.core_file)
+        except FuseSocError:
             continue  # a malformed .core is the .core-schema check's to report
-        opts = fusesoc_registry.core_target_flow_option(doc, name, "verilator_options") or []
+        opts = core_discovery.core_target_flow_option(doc, name, "verilator_options") or []
         if {str(o) for o in opts} & _VERILATOR_AUTO_MAIN_FLAGS:
             non_traceable.append(name)
         else:
@@ -3154,10 +3155,10 @@ def _owned_main_verilator_sims(refs: dict) -> list[tuple[str, TargetHandle]]:
         if ref.flow != "sim" or (ref.eda_tool or "").lower() != "verilator":
             continue
         try:
-            doc = fusesoc_registry.read_core(ref.core_file)
-        except fusesoc_registry.FuseSocError:
+            doc = core_discovery.read_core(ref.core_file)
+        except FuseSocError:
             continue  # a malformed .core is the .core-schema check's to report
-        opts = fusesoc_registry.core_target_flow_option(doc, name, "verilator_options") or []
+        opts = core_discovery.core_target_flow_option(doc, name, "verilator_options") or []
         if not {str(o) for o in opts} & _VERILATOR_AUTO_MAIN_FLAGS:
             owned.append((name, ref))
     return owned
@@ -3201,7 +3202,7 @@ def _check_sim_dump_declared(
     for name, _ref in candidates:
         try:
             literals = sim_dump.owned_main_dump_literals(root, inputs.inspection_for(name))
-        except (fusesoc_registry.FuseSocError, OSError):
+        except (FuseSocError, OSError):
             continue
         if not literals:
             continue
@@ -3283,9 +3284,7 @@ def _module_header(text: str, module: str) -> str:
     return stripped[m.start() : end if end != -1 else len(stripped)]
 
 
-def _interface_ports(
-    root: Path, sources: fusesoc_registry.CoreSources, toplevel: str
-) -> list[str] | None:
+def _interface_ports(root: Path, sources: CoreSources, toplevel: str) -> list[str] | None:
     """Interface ports on *toplevel*, or ``None`` if its source can't be read.
 
     ``None`` (source not found / unreadable) and ``[]`` (found, no interface
@@ -3313,15 +3312,15 @@ def _target_interface_ports(
 ) -> tuple[str, list[str]] | None:
     """Return an auditable Target's toplevel and interface ports."""
     try:
-        doc = fusesoc_registry.read_core(ref.core_file)
-    except fusesoc_registry.FuseSocError:
+        doc = core_discovery.read_core(ref.core_file)
+    except FuseSocError:
         return None
-    toplevel = fusesoc_registry.core_target_toplevel(doc, name)
+    toplevel = core_discovery.core_target_toplevel(doc, name)
     if not toplevel:
         return None
     try:
         sources = inputs.sources_for(name)
-    except (fusesoc_registry.FuseSocError, OSError):
+    except (FuseSocError, OSError):
         return None
     ports = _interface_ports(root, sources, toplevel)
     return None if ports is None else (toplevel, ports)
@@ -4281,7 +4280,7 @@ def _check_doctor_targets(
     _fail: Fail,
     *,
     _skip: Check | None = None,
-    rejected_cores: Mapping[Path, fusesoc_registry.FuseSocCoreRejection] | None = None,
+    rejected_cores: Mapping[Path, core_schema.FuseSocCoreRejection] | None = None,
 ) -> list[str]:
     """Validate and return the Target matrix selected for *flow_name*.
 

@@ -35,10 +35,10 @@ from booley.core.boundary import (
     require_list,
     require_str,
 )
-from booley.fusesoc.fusesoc_registry import FuseSocError, unprovided_dependency_hint
+from booley.fusesoc.target_sources import unprovided_dependency_hint
 from booley.runtime.session_errors import SandboxEntrySkippedError, SessionError
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle
+from booley.targets.domain import FuseSocError, TargetHandle
 
 __all__ = ["CoreResolutionRequest", "CoreResolutionResult", "inspect_core_resolution"]
 
@@ -188,8 +188,9 @@ _CORE_RESOLVE_SNIPPET = (
     "import json, os, sys\n"
     "from pathlib import Path\n"
     "from booley.core.booley_dir import BooleyPaths\n"
-    "from booley.fusesoc import fusesoc_registry as fr\n"
+    "from booley.fusesoc import target_setup\n"
     "from booley.targets.catalog import TargetCatalog\n"
+    "from booley.targets.domain import FuseSocError\n"
     "root = os.getcwd()\n"
     "catalog = TargetCatalog.build(root)\n"
     "targets = json.loads(sys.argv[1])\n"
@@ -198,9 +199,9 @@ _CORE_RESOLVE_SNIPPET = (
     "    selector = target['selector']\n"
     "    br = BooleyPaths.for_checkout(Path(root)).checkout_dir / 'runtime/doctor/core-resolve' / target['build_key']\n"
     "    try:\n"
-    "        fr.resolve_target_handle(catalog.select(selector), build_root=br)\n"
+    "        target_setup.resolve_target_handle(catalog.select(selector), build_root=br)\n"
     "        out.append({'selector': selector, 'ok': True})\n"
-    "    except fr.FuseSocError as exc:\n"
+    "    except FuseSocError as exc:\n"
     "        out.append({'selector': selector, 'ok': False, 'err': str(exc)})\n"
     "print('[[CORE_RESOLVE_JSON]]' + json.dumps(out))\n"
 )

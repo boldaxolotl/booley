@@ -19,6 +19,7 @@ from tests.git_support import commit_files, git, repository
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 
 from booley.runtime.images.docker_base_contract import stable_base_inputs
+from booley.targets.domain import FuseSocError
 
 sys.path.insert(0, str(Path(__file__).parents[2] / ".github/scripts"))
 
@@ -646,7 +647,7 @@ def test_target_validation_handles_invalid_and_broken_targets(
 
     def resolve(target: str, **_kwargs: object) -> SimpleNamespace:
         if target == "broken":
-            raise demo_contract_module.fusesoc_registry.FuseSocError("cannot resolve")
+            raise FuseSocError("cannot resolve")
         return SimpleNamespace(toplevel="" if target == "empty" else "top")
 
     monkeypatch.setattr(
@@ -687,7 +688,7 @@ def test_generated_input_reports_every_policy_failure(
 
     def referenced(_root: Path, target: str) -> tuple[str, ...]:
         if target == "broken":
-            raise demo_contract_module.fusesoc_registry.FuseSocError("bad Target")
+            raise FuseSocError("bad Target")
         return ("other.hex",)
 
     monkeypatch.setattr(demo_contract_module, "_git", git_result)

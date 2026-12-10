@@ -37,10 +37,10 @@ from booley.core.file_lock import (
 from booley.flows import edam as edam_layer
 from booley.flows.run_log import RUN_LOG_NAME
 from booley.flows.terminal_progress import announce_unit
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_setup
 from booley.runtime.supervised_execution import current_supervised_execution
 from booley.targets.catalog import TargetCatalog, TargetCompileSurface
-from booley.targets.domain import TargetHandle
+from booley.targets.domain import FuseSocError, TargetHandle
 
 from . import build_reuse
 from .build import PreparedSimulationBuild
@@ -203,7 +203,7 @@ def resolve_target_compile_surface(handle: TargetHandle) -> TargetCompileSurface
     """Resolve explicit compile inputs once through the handle's catalog snapshot."""
     try:
         return TargetCatalog.build(handle.project_root).compile_inputs(handle)
-    except (fusesoc_registry.FuseSocError, OSError, RuntimeError, ValueError) as exc:
+    except (FuseSocError, OSError, RuntimeError, ValueError) as exc:
         raise SimulationBuildSlotError(
             f"cannot resolve compile inputs for Target {handle.identity!r}: {exc}"
         ) from exc
@@ -610,7 +610,7 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
         self, root: Path, candidate: PreparedSimulationBuild
     ) -> PreparedSimulationBuild:
         edam_rel = candidate.resolved.edam_path.relative_to(candidate.work_root)
-        resolved = fusesoc_registry.parse_edam(
+        resolved = target_setup.parse_edam(
             root / edam_rel, target=candidate.resolved.name, vlnv=candidate.resolved.vlnv
         )
         make_rel = edam_layer.relpath_for_make(resolved.build_root, self.handle.project_root)

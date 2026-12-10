@@ -21,10 +21,10 @@ from booley.flows.lint.flow import (
     parse_verible_warnings,
     parse_warnings,
 )
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_setup
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import MissingTargetToplevelError, TargetHandle
+from booley.targets.domain import MissingTargetToplevelError, TargetHandle, TargetResolutionError
 from tests.canned_process_support import canned_command
 from tests.flows.lint import linter_run_fake
 from tests.flows.lint.linter_run_fake import (
@@ -37,8 +37,8 @@ from tests.flows.lint.linter_run_fake import (
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
 
 _REAL_CATALOG_BUILD = TargetCatalog.build
-_REAL_RESOLVE_TARGET_HANDLE = fusesoc_registry.resolve_target_handle
-_REAL_SETUP_COMMAND_FOR_HANDLE = fusesoc_registry.setup_command_for_handle
+_REAL_RESOLVE_TARGET_HANDLE = target_setup.resolve_target_handle
+_REAL_SETUP_COMMAND_FOR_HANDLE = target_setup.setup_command_for_handle
 
 
 def _target_handle(
@@ -192,7 +192,7 @@ def _lenient_catalog_declaring(monkeypatch: pytest.MonkeyPatch, eda_tool: str | 
         pytest.param(
             "verilator",
             "verilator",
-            fusesoc_registry.TargetResolutionError("boom"),
+            TargetResolutionError("boom"),
             "lint planning failed: lite: lint setup failed: boom",
             id="resolution-fails",
         ),
@@ -307,15 +307,13 @@ def test_failed_fusesoc_setup_is_recorded_as_lint_prepare(
     (work_dir / "rtl").mkdir(parents=True)
     (work_dir / "rtl/top.sv").write_text("module top; endmodule\n", encoding="utf-8")
     (work_dir / "lint_demo.core").write_bytes(_LINT_CORE_TEXT.encode())
-    monkeypatch.setattr(
-        fusesoc_registry, "setup_command_for_handle", _REAL_SETUP_COMMAND_FOR_HANDLE
-    )
+    monkeypatch.setattr(target_setup, "setup_command_for_handle", _REAL_SETUP_COMMAND_FOR_HANDLE)
     failing_setup = canned_command(SubprocessResult(returncode=1, stderr="setup broke"))
 
     def resolve(*args: object, **kwargs: object) -> object:
         return _REAL_RESOLVE_TARGET_HANDLE(*args, **{**kwargs, "fusesoc_cmd": failing_setup})
 
-    monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", resolve)
+    monkeypatch.setattr(target_setup, "resolve_target_handle", resolve)
 
     result, commands = run_lint(_process(), work_dir=work_dir, resolved=None)
 
@@ -399,9 +397,7 @@ def test_selected_doctor_target_keeps_its_core_and_parser(
             monkeypatch.delenv(doctor_selftest.INTERNAL_KIND_ENV)
 
     monkeypatch.setattr(TargetCatalog, "build", classmethod(build_for_doctor))
-    monkeypatch.setattr(
-        fusesoc_registry, "setup_command_for_handle", _REAL_SETUP_COMMAND_FOR_HANDLE
-    )
+    monkeypatch.setattr(target_setup, "setup_command_for_handle", _REAL_SETUP_COMMAND_FOR_HANDLE)
 
     preview, _ = run_lint(target="doctor#lint", args=("--dry-run",))
     setup_script = _dry_run_plan(capsys)["work_units"][0]["commands"][0]["argv"][2]
@@ -628,9 +624,9 @@ def test_dry_run_reports_planning_errors(
     if core is None:
 
         def unknown_target(_handle: TargetHandle, **_kwargs: object) -> list[str]:
-            raise fusesoc_registry.TargetResolutionError("Unknown target 'lite'")
+            raise TargetResolutionError("Unknown target 'lite'")
 
-        monkeypatch.setattr(fusesoc_registry, "setup_command_for_handle", unknown_target)
+        monkeypatch.setattr(target_setup, "setup_command_for_handle", unknown_target)
     else:
         tmp_path.joinpath("bad.core").write_bytes(core)
 

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
+from booley.fusesoc.target_setup import ResolvedFile, ResolvedTarget
 from booley.targets.parameter_integrity import (
     ParameterIntegrityError,
     enabled_vlogdefine_names,

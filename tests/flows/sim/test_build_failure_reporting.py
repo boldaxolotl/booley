@@ -38,7 +38,7 @@ from booley.flows.sim.record.model import create_simulation_record_plan
 from booley.flows.sim.verilator_coverage import SimulationBuildResult
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.terminal_progress import TerminalProgress
-from booley.fusesoc.fusesoc_registry import ResolvedFile
+from booley.fusesoc.target_setup import ResolvedFile
 from booley.mcp.base import EXIT_ERROR
 from booley.targets.catalog import TargetCatalog
 from tests.booley_checkouts_support import assert_booley_dir_classified

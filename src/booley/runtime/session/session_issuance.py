@@ -534,6 +534,9 @@ class IssuanceRequest:
     sandbox_image_id: str | None
     nangate_pdk_root: Path | None = None
     agent_app: str | None = None
+    # Set only to compare a spec issued before every Sandbox offered both Agent CLIs:
+    # the CLIs it planned, in order. ``None`` plans what the app issues.
+    agent_clis: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -565,12 +568,18 @@ class IssuedSandbox:
 
 
 def _request_sources(request: IssuanceRequest) -> SandboxSpecSources:
-    return current_sandbox_spec_sources(
+    sources = current_sandbox_spec_sources(
         request.project_root,
         request.sandbox_image_id,
         agent_app=request.agent_app,
         nangate_pdk_root=request.nangate_pdk_root,
     )
+    if request.agent_clis is None:
+        return sources
+    plans = _credential_plans(
+        sources.app, sources.project_root, sources.project_data_source, request.agent_clis
+    )
+    return replace(sources, credential_plans=plans)
 
 
 def _mounts(sources: SandboxSpecSources) -> SandboxMounts:
@@ -1575,10 +1584,12 @@ def _gateway_env_keys(plan: auth_token.CredentialPlan) -> tuple[str, ...]:
 
 
 def _credential_plans(
-    app: str, project_root: Path, source: Path
+    app: str, project_root: Path, source: Path, clis: tuple[str, ...] | None = None
 ) -> tuple[auth_token.CredentialPlan, ...]:
-    """One plan per Agent CLI the Project allows, each under its own ``[agent.auth]`` policy.
+    """One plan per Agent CLI, Claude first, each under its own ``[agent.auth]`` policy.
 
+    Every issued Sandbox offers both Agent CLIs, whatever ``[agent] clis`` lists;
+    *clis* plans only those, in that order, to rebuild a spec issued before then.
     ``none`` gets its single plan under the default policy, which only carries that
     policy into the spec. A CLI whose host credentials conflict with its policy
     fails the whole issuance, naming it.
@@ -1586,15 +1597,10 @@ def _credential_plans(
     from booley.config.agent import project_credential_policies
 
     found = project_credential_policies(project_root, booley_dir=source, selected=app)
-    if app in auth_token.CREDENTIALS and app not in found.clis:
-        raise RuntimeSpecError(
-            f"{app} is not in [agent] clis {list(found.clis)}; add it there or choose a listed CLI"
-        )
-    # ``none`` seeds nothing, so its single plan only carries the default policy.
-    clis = found.clis if app in found.clis else (app,)
+    default_policy = found.policies[found.default]
     plans = []
-    for cli in clis:
-        policy = found.policies.get(cli, found.policies[found.default])
+    for cli in clis or found.issued_clis(app):
+        policy = found.policies.get(cli, default_policy)
         try:
             plans.append(auth_token.credential_plan(cli, policy, include_login_file=False))
         except ValueError as exc:
@@ -2174,7 +2180,7 @@ def _validate_forwarded_credentials(spec: sandbox_spec.SandboxSpec) -> None:
 def _validate_allowed_cli_policies(
     project: Path, project_data: Path, spec: sandbox_spec.SandboxSpec
 ) -> None:
-    """Refuse an Agent CLI policy the current ``[agent]`` section does not list."""
+    """Refuse an Agent CLI record that names a policy ``[agent]`` does not declare."""
     from booley.config.agent import BackendConfigError, project_credential_policies
 
     try:
@@ -2187,8 +2193,21 @@ def _validate_allowed_cli_policies(
         raise ProjectConfigError(
             f"booley.toml [agent] is invalid: {exc}", resolve_toml(project_data), line
         ) from exc
-    if any(found.policies.get(cli) != policy for cli, policy in spec.cli_policies.items()):
-        raise RuntimeSpecError("issued Sandbox Agent CLI policies exceed [agent] clis")
+    expected = found.policies if spec.agent_app in auth_token.CREDENTIALS else {}
+    recorded = spec.cli_policies
+    # A record names only policies issuing now would, and its own Agent CLI. One issued
+    # before every Sandbox offered both CLIs lists fewer, or Codex first; its next start
+    # reissues it, and the rebuild comparison refuses any other difference.
+    if expected and spec.agent_app not in recorded:
+        raise RuntimeSpecError(
+            f"issued Sandbox Agent CLI record does not list its Agent CLI {spec.agent_app!r}"
+        )
+    differing = [f"{cli}={p}" for cli, p in recorded.items() if expected.get(cli) != p]
+    if differing:
+        raise RuntimeSpecError(
+            "Sandbox Agent CLI policies differ from booley.toml [agent] auth: "
+            + ", ".join(differing)
+        )
 
 
 def _validate_sealed_spec(
@@ -2221,6 +2240,37 @@ def _require_host_egress(spec: sandbox_spec.SandboxSpec, egress: str) -> None:
         raise EgressDriftError(
             f"Sandbox spec egress mode '{actual}' differs from host [sandbox] egress = '{egress}'"
         )
+
+
+def issued_before_both_clis(
+    project_root: Path,
+) -> tuple[IssuedSandboxSpec, IssuanceRequest] | None:
+    """The record issued before every Sandbox offered both CLIs, and the request reissuing it.
+
+    Such a spec runs an Agent CLI and records its CLIs other than Claude then Codex.
+    The request keeps the record's image, Agent CLI and Nangate cache, so the new spec
+    differs only in its CLIs once :func:`require_current_spec` passes for the old ones.
+    ``None`` when the record is current, runs no Agent CLI, or cannot be read (the
+    start then refuses it as before).
+    """
+    try:
+        record = load_issued_record(project_root)
+    except RuntimeSpecError:
+        return None
+    spec = record.spec
+    if spec.agent_app not in AGENT_CLIS or tuple(spec.cli_policies) == AGENT_CLIS:
+        return None
+    nangate = next(
+        (
+            host_path_from_docker_mount(bind.source)
+            for bind in spec.bind_mounts
+            if bind.target == NANGATE_PDK_TARGET
+        ),
+        None,
+    )
+    return record, IssuanceRequest(
+        project_root, spec.image, nangate_pdk_root=nangate, agent_app=spec.agent_app
+    )
 
 
 def validate_issued(project_root: Path, *, read_only: bool = False) -> IssuedSandboxSpec:
@@ -2259,11 +2309,14 @@ def validate_issued(project_root: Path, *, read_only: bool = False) -> IssuedSan
     return record
 
 
-def require_current_spec(project_root: Path, issued: IssuedSandboxSpec) -> None:
+def require_current_spec(
+    project_root: Path, issued: IssuedSandboxSpec, *, agent_clis: tuple[str, ...] | None = None
+) -> None:
     """Refuse an issued spec that issuing now would not reproduce; never re-issues.
 
     The rebuild reads the Nangate cache from the issued bind, because the Runtime
-    layer cannot ask the Harness which cache is ready.
+    layer cannot ask the Harness which cache is ready. *agent_clis* rebuilds for
+    only those Agent CLIs, to compare a spec issued before every Sandbox offered both.
     """
     spec = issued.spec
     nangate = next((b.source for b in spec.bind_mounts if b.target == NANGATE_PDK_TARGET), None)
@@ -2271,6 +2324,7 @@ def require_current_spec(project_root: Path, issued: IssuedSandboxSpec) -> None:
         project_root,
         spec.image if spec.image.startswith("sha256:") else None,
         nangate_pdk_root=host_path_from_docker_mount(nangate) if nangate else None,
+        agent_clis=agent_clis,
     )
     try:
         rebuilt, _mounts = rebuild_sandbox_spec(request)

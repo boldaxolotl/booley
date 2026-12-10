@@ -164,7 +164,7 @@ def test_project_with_tracked_retired_histories_and_old_nested_checkout_stays_cl
 
     from booley.core.booley_dir import BooleyPaths
     from booley.core.booley_dir_parts import BooleyDirClass, iter_booley_dir
-    from booley.fusesoc.fusesoc_registry import discover_cores
+    from booley.fusesoc.core_discovery import discover_cores
     from booley.runtime.worktrees import copy_snapshot, unclassified_paths, untracked_common_paths
 
     isolate_git(tmp_path, monkeypatch)

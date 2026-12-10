@@ -428,16 +428,7 @@ def _report_project_use(app: str, project_root: Path) -> bool:
         project_root, booley_dir=authorized_project_data_source(project_root), selected=app
     )
     using = _STORED_CREDENTIAL_POLICY[app]
-    if app not in found.clis:
-        warn(
-            f"This Project does not list {app} in [agent] clis, "
-            "so its agents will not use the stored credential."
-        )
-        hint(
-            f"to use it here: add {app} to [agent] clis, set [agent.auth] {app} = "
-            f'"{using}", then run booley session refresh'
-        )
-        return False
+    # Every issued Sandbox offers both Agent CLIs, so only the CLI's policy decides.
     policy = found.policies[app]
     if auth_token.uses_stored_credential(app, policy):
         info(f"This Project's {app} auth policy '{policy}' uses the stored credential.")

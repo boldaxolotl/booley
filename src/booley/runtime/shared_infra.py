@@ -146,12 +146,12 @@ def _core_source_dirs(project_root: Path | None = None) -> tuple[list[str], list
     project — these accessors feed module-level path constants that must
     stay importable anywhere; the Source-Isolation-critical consumers
     (the Mutation Flow, diff classification) call
-    ``fusesoc_registry.source_dirs_from_core`` directly and get the hard
+    ``target_sources.source_dirs_from_core`` directly and get the hard
     ADR 0039 no-``.core`` error instead of a guessed partition.
     """
     root = project_root or resolve_project_root()
     try:
-        from booley.fusesoc.fusesoc_registry import source_dirs_from_core
+        from booley.fusesoc.target_sources import source_dirs_from_core
 
         return source_dirs_from_core(root)
     except Exception:  # noqa: BLE001 — no project context; legacy defaults

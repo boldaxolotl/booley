@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.fusesoc.fusesoc_registry import read_core
+from booley.fusesoc.core_discovery import read_core
 from booley.targets.domain import FuseSocError
 from tests.conftest import symlink_or_skip
 
