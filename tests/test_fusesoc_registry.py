@@ -1,4 +1,4 @@
-"""Tests for fusesoc_registry: .core enumeration + EDAM resolution (ADR 0022)."""
+"""Tests for the FuseSoC adapter modules: .core enumeration + EDAM resolution (ADR 0022)."""
 
 from __future__ import annotations
 
@@ -15,24 +15,28 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from booley.core import doctor_selftest
-from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.fusesoc_registry import (
-    ResolvedTarget,
-    all_referenced_files,
+from booley.fusesoc import core_discovery, core_schema, target_sources
+from booley.fusesoc.core_discovery import (
     core_target_eda_tool,
     core_target_flow,
     core_target_flow_option,
     discover_cores,
-    parse_edam,
-    possible_target_parameter_names,
     read_core,
+)
+from booley.fusesoc.launcher import launcher_command
+from booley.fusesoc.target_setup import (
+    ResolvedTarget,
+    parse_edam,
     resolve_target_handle,
     setup_command_for_handle,
+)
+from booley.fusesoc.target_sources import (
+    all_referenced_files,
+    possible_target_parameter_names,
     target_parameter_definitions,
     target_source_files_for_ref,
     vendored_files,
 )
-from booley.fusesoc.launcher import launcher_command
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import (
     AmbiguousTargetError,
@@ -156,7 +160,7 @@ class TestDiscovery:
             (tmp_path / ".booley" / "booley.toml").write_text(config, encoding="utf-8")
 
         assert discover_cores(tmp_path) == [core]
-        plan = fusesoc_registry.prepare_core_library_plan(tmp_path)
+        plan = core_discovery.prepare_core_library_plan(tmp_path)
         assert plan.roots == (tmp_path.resolve(),)
         cmd = _setup_cmd(tmp_path)
         assert [cmd[i + 1] for i, a in enumerate(cmd) if a == "--cores-root"] == [
@@ -727,7 +731,7 @@ def test_explicit_target_sources_report_only_authored_tb_tags(tmp_path: Path):
     )
     _write_core(tmp_path / "dep", _leaf_core("dep"))
 
-    sources = fusesoc_registry.explicit_target_sources(tmp_path, _handle(tmp_path))
+    sources = target_sources.explicit_target_sources(tmp_path, _handle(tmp_path))
 
     assert sources.rtl_source_files == ("dep/rtl/dep.sv", "rtl/dut.sv", "tb/tb_dut.sv")
     assert sources.tb_files == ("tb/tb_tagged.sv",)
@@ -957,7 +961,7 @@ class TestSelectableCoreClosure:
         )
 
     def test_unprovided_dependency_hint_names_each_of_several(self):
-        hint = fusesoc_registry.unprovided_dependency_hint(["::a:0", "::b:0"])
+        hint = target_sources.unprovided_dependency_hint(["::a:0", "::b:0"])
         assert hint.startswith("no Project .core provides '::a:0', '::b:0': ")
         assert "copy each into the repository as a .core, or drop its depend:" in hint
 
@@ -1135,13 +1139,13 @@ def test_fusesoc_core_rejection_matches_fusesoc_on_valid_and_invalid_cores(tmp_p
     """Valid cores (incl. Windows separators inspection normalizes) pass; unknown keys fail."""
     valid = tmp_path / "valid.core"
     valid.write_text(_VERDICT_CORE.format(path="rtl\\top.sv", extra=""), encoding="utf-8")
-    assert fusesoc_registry.fusesoc_core_rejection(valid) is None
+    assert core_schema.fusesoc_core_rejection(valid) is None
 
     invalid = tmp_path / "invalid.core"
     invalid.write_text(
         _VERDICT_CORE.format(path="rtl/top.sv", extra=", bogus: 1"), encoding="utf-8"
     )
-    rejection = fusesoc_registry.fusesoc_core_rejection(invalid)
+    rejection = core_schema.fusesoc_core_rejection(invalid)
     assert rejection is not None
     assert rejection.target == "lint"
     assert "bogus" in rejection.message
@@ -1152,4 +1156,4 @@ def test_fusesoc_core_rejection_ignores_files_fusesoc_skips_silently(tmp_path: P
     """FuseSoC's scan skips a core without the ``CAPI=2:`` first line: no verdict."""
     headerless = tmp_path / "headerless.core"
     headerless.write_text("name: acme:ip:x:0\ntargets: {a: {bogus: 1}}\n", encoding="utf-8")
-    assert fusesoc_registry.fusesoc_core_rejection(headerless) is None
+    assert core_schema.fusesoc_core_rejection(headerless) is None

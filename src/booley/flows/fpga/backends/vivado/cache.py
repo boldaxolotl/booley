@@ -16,6 +16,7 @@ from booley.core.boundary import as_dict, as_positive_int, as_str
 from booley.core.directories import make_directories
 from booley.core.file_hash import file_sha256_and_size
 from booley.eda.provisioning.policies.vivado import POLICY_REVISION, SUPPORTED_VERSION
+from booley.flows.fpga.backends.vivado.structural import FINDINGS_FILE
 from booley.flows.fpga.recipe import normalized_fpga_flow_options
 
 CACHE_SCHEMA = 3
@@ -31,6 +32,8 @@ class CacheHit:
     fingerprint: str
     report_text: str
     producer_evidence: dict[str, Any]
+    # The synthesis run's structural trace; "" when the run had none.
+    structural_text: str = ""
 
 
 def _package_version(name: str) -> str:
@@ -122,12 +125,15 @@ def input_fingerprint(
     out_of_context: bool,
     recipe_sha256: str = "",
     reachable_dirs: Sequence[Path] = (),
+    synth_waiver_modules: Sequence[str] | None = None,
 ) -> str:
     """Hash the resolved design intent, every input byte, and tool identity.
 
     *reachable_dirs* are folders Vivado resolves a relative ``include`` in; their
     files join the key so an edit to any header Vivado can read changes it. Empty
-    leaves them out of the payload.
+    leaves them out of the payload. *synth_waiver_modules* are the modules whose
+    hierarchy the structural trace keeps; ``None`` (the flag is off) leaves the
+    trace out of the payload.
     """
     # The normalized recipe digest carries the resolved profile and mapping.
     # Avoid treating an explicit ``balanced`` spelling as different from its
@@ -158,6 +164,8 @@ def input_fingerprint(
     }
     if reachable_dirs:
         payload["reachable_files"] = _reachable_file_evidence(resolved, reachable_dirs)
+    if synth_waiver_modules is not None:
+        payload["synth_waivers"] = sorted(set(synth_waiver_modules))
     encoded = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
     ).encode()
@@ -174,9 +182,22 @@ def _fresh(path: Path, min_mtime: float | None) -> bool:
 
 
 def _artifact_paths(
-    work_root: Path, *, require_bitstream: bool, min_mtime: float | None = None
+    work_root: Path,
+    *,
+    require_bitstream: bool,
+    min_mtime: float | None = None,
+    structural: bool = False,
 ) -> list[Path] | None:
     artifacts: list[Path] = []
+    if structural:
+        traces = sorted(
+            path
+            for path in work_root.glob(f"*.runs/synth_1/{FINDINGS_FILE}")
+            if path.is_file() and _fresh(path, min_mtime)
+        )
+        if not traces:
+            return None
+        artifacts.extend(traces)
     impl_dirs = sorted(path for path in work_root.glob("*.runs/impl_1") if path.is_dir())
     if not impl_dirs:
         return None
@@ -211,11 +232,17 @@ def store(
     require_bitstream: bool,
     producer_evidence: dict[str, Any],
     min_mtime: float | None = None,
+    structural: bool = False,
 ) -> bool:
-    """Atomically record validated artifact digests after a successful route."""
+    """Atomically record validated artifact digests after a successful route.
+
+    *structural* also requires the synthesis run's fresh structural trace.
+    """
     if not _valid_producer_evidence(producer_evidence):
         return False
-    paths = _artifact_paths(work_root, require_bitstream=require_bitstream, min_mtime=min_mtime)
+    paths = _artifact_paths(
+        work_root, require_bitstream=require_bitstream, min_mtime=min_mtime, structural=structural
+    )
     if paths is None:
         return False
     artifacts: list[dict[str, Any]] = []
@@ -252,22 +279,31 @@ def store(
     return True
 
 
-def load(work_root: Path, fingerprint: str, *, require_bitstream: bool) -> CacheHit | None:
-    """Return a hit only when metadata and every artifact byte still match."""
+def load(
+    work_root: Path, fingerprint: str, *, require_bitstream: bool, structural: bool = False
+) -> CacheHit | None:
+    """Return a hit only when metadata and every artifact byte still match.
+
+    *structural* also requires the stored structural trace, returned apart from
+    the report text.
+    """
     raw = _read_metadata(work_root)
     if not _metadata_matches(raw, fingerprint, require_bitstream):
         return None
     assert raw is not None
-    expected_paths = _artifact_paths(work_root, require_bitstream=require_bitstream)
+    expected_paths = _artifact_paths(
+        work_root, require_bitstream=require_bitstream, structural=structural
+    )
     if expected_paths is None or not _artifacts_match(work_root, raw["artifacts"], expected_paths):
         return None
-    parts = _read_report_text(expected_paths)
-    if parts is None:
+    texts = _read_report_text(expected_paths)
+    if texts is None:
         return None
     return CacheHit(
         fingerprint=fingerprint,
-        report_text="\n".join(parts),
+        report_text="\n".join(text for path, text in texts if path.name != FINDINGS_FILE),
         producer_evidence=dict(raw["producer_evidence"]),
+        structural_text="\n".join(text for path, text in texts if path.name == FINDINGS_FILE),
     )
 
 
@@ -322,12 +358,12 @@ def _artifacts_match(work_root: Path, records: list[Any], expected_paths: list[P
     return recorded_rel == expected_rel
 
 
-def _read_report_text(paths: list[Path]) -> list[str] | None:
-    parts: list[str] = []
+def _read_report_text(paths: list[Path]) -> list[tuple[Path, str]] | None:
+    parts: list[tuple[Path, str]] = []
     try:
         for path in paths:
             if path.suffix != ".bit":
-                parts.append(path.read_text(encoding="utf-8", errors="replace"))
+                parts.append((path, path.read_text(encoding="utf-8", errors="replace")))
     except OSError:
         return None
     return parts

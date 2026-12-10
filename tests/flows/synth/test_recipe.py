@@ -17,7 +17,7 @@ from booley.flows.synth.recipe import (
     synthesis_recipe_snapshot_fingerprint,
 )
 from booley.flows.target_parameters import ParameterValue
-from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
+from booley.fusesoc.target_setup import ResolvedFile, ResolvedTarget
 
 
 @pytest.mark.parametrize("datatype,value", [("int", 12), ("str", "MAC"), ("file", "a.mem")])

@@ -20,6 +20,7 @@ from booley.runtime.agents import (
     UsageLimitError,
 )
 from booley.specialists.specialist import Specialist
+from tests.booley_checkouts_support import assert_booley_dir_classified, enter_worktree
 from tests.runtime.test_execution_ports import FAR_RESET_MESSAGE
 
 
@@ -542,7 +543,8 @@ def test_transcript_path_exists_only_when_a_directory_is_given(tmp_path: Path, w
 
 
 @pytest.mark.parametrize(
-    "where", ["logs_dir", "project_runtime", "no_project", "no_session", "env_project"]
+    "where",
+    ["logs_dir", "project_runtime", "no_project", "no_session", "env_project", "linked_worktree"],
 )
 def test_session_id_persists_where_resume_can_find_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
@@ -555,6 +557,17 @@ def test_session_id_persists_where_resume_can_find_it(
         monkeypatch.setenv("BOOLEY_LOGS_DIR", str(logs))
     else:
         monkeypatch.delenv("BOOLEY_LOGS_DIR", raising=False)
+    if where == "linked_worktree":
+        # Session records are Common Booley State: every checkout resumes from main's.
+        main, worktree = enter_worktree(tmp_path, monkeypatch)
+        endpoint = ReviewSpecialist()
+        endpoint._last_session_id = "sess-abc-123"
+        endpoint._persist_session_id("k")
+        expected = main / ".runtime" / "sessions" / "k.session_id"
+        assert expected.is_file() and expected.read_text(encoding="utf-8") == "sess-abc-123"
+        assert_booley_dir_classified(worktree / ".booley", checkout_only=True)
+        assert_booley_dir_classified(main)
+        return
     if where == "env_project":
         active = tmp_path / "active" / ".booley"
         active.mkdir(parents=True)

@@ -215,8 +215,9 @@ imports succeed but simulation hangs. See
 ## Custom sandbox image
 
 To add tools that must exist in every container before anything runs, such
-as an extra EDA tool, write a Dockerfile at `.booley/docker/Dockerfile` and
-[apply the change](#after-changing-sandbox-settings):
+as an extra EDA tool, write a Dockerfile at `.booley/docker/Dockerfile` in the
+main checkout and [apply the change](#after-changing-sandbox-settings). Every
+worktree uses that one copy, and it is not committed:
 
 ```dockerfile
 FROM booley-sandbox

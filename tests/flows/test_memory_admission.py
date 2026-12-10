@@ -57,10 +57,10 @@ def slots(tmp_path: Path) -> tuple[FakeWorld, Any]:
     return world, make_store(tmp_path / "slots", world)
 
 
-def _join(store, world: FakeWorld, pid: int, plan):
-    """Start simulated process *pid* and submit the claim of *plan*."""
+def _join(store, world: FakeWorld, pid: int, plan, *, role: str = job_slots.ROLE_INTERACTIVE):
+    """Start simulated process *pid* and submit the claim of *plan* under *role*."""
     spawn(world, pid)
-    return store.submit(job_slots.CLASS_MEMORY, pid=pid, memory=plan.claim)
+    return store.submit(job_slots.CLASS_MEMORY, pid=pid, memory=plan.claim, role=role)
 
 
 def test_job_threads_at_start_skips_only_the_items_own_flow_token(
@@ -105,27 +105,55 @@ def test_unknown_job_waits_for_an_empty_budget_runs_alone_and_blocks(
     assert store.refresh(small).state == HOLDING
 
 
-def test_only_a_job_with_its_own_wall_clock_history_jumps_ahead(tmp_path: Path) -> None:
-    # (wall-clock in the jumper's history record, claim wall_s, state)
-    cases = {"own": (48.0, 60.0, HOLDING), "borrowed": (None, None, QUEUED)}
-    for name, (jumper_wall_s, expected_wall_s, state) in cases.items():
+def test_a_job_with_wall_clock_history_never_jumps_ahead(tmp_path: Path) -> None:
+    # Wall-clock in the later Job's history: its own, or none (borrowed).
+    for name, later_wall_s in {"own": 48.0, "borrowed": None}.items():
         world = FakeWorld()
         store = make_store(tmp_path / name, world)
-        # Estimates: holder 1,000 MiB for 600 s, front 500 MiB (blocked), jumper 100 MiB.
+        # Estimates: holder 1,000 MiB, front 500 MiB (blocked), later 100 MiB (fits now).
         records = [
             _record("holder", "synth", 800, wall_s=480.0),
             _record("front", "synth", 400, wall_s=480.0),
-            _record("jumper", "synth", 80, wall_s=jumper_wall_s),
+            _record("later", "synth", 80, wall_s=later_wall_s),
         ]
-        plans = [_plan(_synth(target), records) for target in ("holder", "front", "jumper")]
-        assert plans[2].claim.wall_s == expected_wall_s, name
-        holder, front, jumper = (
+        plans = [_plan(_synth(target), records) for target in ("holder", "front", "later")]
+        holder, front, later = (
             _join(store, world, 101 + index, plan) for index, plan in enumerate(plans)
         )
 
         assert store.refresh(holder).state == HOLDING, name
         assert store.refresh(front).state == QUEUED, name
-        assert store.refresh(jumper).state == state, name
+        assert store.refresh(later) == TokenState(QUEUED, position=1), name
+        store.release(holder)
+        assert store.refresh(later) == TokenState(QUEUED, position=0), name
+        assert store.refresh(front).state == HOLDING, name
+        assert store.refresh(later).state == HOLDING, name
+        assert "wall_s" not in plans[2].claim.to_payload(), name
+
+
+def test_queued_interactive_job_starts_before_an_earlier_background_job(
+    slots: tuple[FakeWorld, Any],
+) -> None:
+    world, store = slots
+    records = [
+        _record("holder", "synth", 800, wall_s=480.0),
+        _record("big", "synth", 400, wall_s=480.0),
+        _record("small", "synth", 80, wall_s=48.0),
+    ]
+    holder = _join(store, world, 101, _plan(_synth("holder"), records))
+    assert store.refresh(holder).state == HOLDING
+    background = _join(
+        store, world, 102, _plan(_synth("small"), records), role=job_slots.ROLE_BACKGROUND
+    )
+    interactive = _join(store, world, 103, _plan(_synth("big"), records))
+
+    assert store.refresh(background) == TokenState(QUEUED, position=1)
+    assert store.refresh(interactive) == TokenState(QUEUED, position=0)
+    assert store.refresh(holder).state == HOLDING  # never displaced
+    store.release(holder)
+    assert store.refresh(background) == TokenState(QUEUED, position=0)
+    assert store.refresh(interactive).state == HOLDING
+    assert store.refresh(background).state == HOLDING
 
 
 _OVER = "Memory estimate 2500 MiB exceeds the Memory Budget of 1000 MiB; this Job ran alone."

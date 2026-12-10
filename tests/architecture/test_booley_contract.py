@@ -191,8 +191,8 @@ def test_target_separation_allows_downward_mechanisms() -> None:
         _dependency("booley.fusesoc.core_security", "booley.core.scope_matching"),
         _dependency("booley.flows.sim.flow", "booley.core.build_paths"),
         _dependency("booley.runtime.git", "booley.core.scope_matching"),
-        _dependency("booley.targets.catalog", "booley.fusesoc.fusesoc_registry"),
-        _dependency("booley.fusesoc.fusesoc_registry", "booley.targets.domain"),
+        _dependency("booley.targets.catalog", "booley.fusesoc.target_enumeration"),
+        _dependency("booley.fusesoc.target_enumeration", "booley.targets.domain"),
     )
     for dependency in dependencies:
         assert evaluate_contract((dependency,), _directions_only()) == ()
@@ -201,8 +201,8 @@ def test_target_separation_allows_downward_mechanisms() -> None:
 def test_approved_target_group_cannot_recombine_with_execution() -> None:
     contract = ArchitectureContract(approved_sccs=BOOLEY_SOURCE_DEPENDENCY_CONTRACT.approved_sccs)
     separate = (
-        _dependency("booley.targets.catalog", "booley.fusesoc.fusesoc_registry"),
-        _dependency("booley.fusesoc.fusesoc_registry", "booley.targets.domain"),
+        _dependency("booley.targets.catalog", "booley.fusesoc.target_enumeration"),
+        _dependency("booley.fusesoc.target_enumeration", "booley.targets.domain"),
     )
     assert evaluate_contract(separate, contract) == ()
     recombined = (

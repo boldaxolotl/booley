@@ -42,11 +42,11 @@ from booley.flows.synth.recipe import (
 )
 from booley.flows.synth.request import SynthRequest
 from booley.flows.synth.timing import StaTimingConfig
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_setup
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle
+from booley.targets.domain import TargetHandle, TargetResolutionError
 from tests.canned_process_support import canned_command
 from tests.conftest import symlink_or_skip
 from tests.flows.synth.captured_yosys import load_capture
@@ -190,7 +190,7 @@ targets:
 
 def _fake_synth_resolved(
     work_dir: Path, *, config: str = "lite", toplevel: str = "dut"
-) -> fusesoc_registry.ResolvedTarget:
+) -> target_setup.ResolvedTarget:
     """A ResolvedTarget shaped like a real synth EDAM, under asic_synthesize's work root."""
     build_root = (
         Path(work_dir)
@@ -212,22 +212,22 @@ def _fake_synth_resolved(
         staged.parent.mkdir(parents=True, exist_ok=True)
         staged.write_bytes(body)
     files = (
-        fusesoc_registry.ResolvedFile(
+        target_setup.ResolvedFile(
             name="src/syn_demo_0/rtl/include/defs.svh",
             file_type="systemVerilogSource",
             is_include=True,
         ),
-        fusesoc_registry.ResolvedFile(
+        target_setup.ResolvedFile(
             name="src/syn_demo_0/rtl/pkg.sv", file_type="systemVerilogSource"
         ),
-        fusesoc_registry.ResolvedFile(
+        target_setup.ResolvedFile(
             name="src/syn_demo_0/rtl/dut.sv", file_type="systemVerilogSource"
         ),
         # A file_type:SDC fileset is the post-ADR-0029 norm for a synth Target
         # and (ADR 0031) the thing whose absence is now a hard error — so the
         # default fake carries one, exercising the timing SDC path.
-        fusesoc_registry.ResolvedFile(name="src/syn_demo_0/constraints/dut.sdc", file_type="SDC"),
-        fusesoc_registry.ResolvedFile(
+        target_setup.ResolvedFile(name="src/syn_demo_0/constraints/dut.sdc", file_type="SDC"),
+        target_setup.ResolvedFile(
             name="src/syn_demo_0/tb/tb_dut.sv", file_type="systemVerilogSource", tags=("tb",)
         ),
     )
@@ -260,7 +260,7 @@ def _fake_synth_resolved(
         ):
             if key in flow_cfg:
                 recipe[key] = flow_cfg[key]
-    return fusesoc_registry.ResolvedTarget(
+    return target_setup.ResolvedTarget(
         name=config,
         vlnv="::syn_demo:0",
         toplevel=toplevel,
@@ -274,8 +274,8 @@ def _fake_synth_resolved(
 
 
 def _with_synth_mode(
-    resolved: fusesoc_registry.ResolvedTarget, mode: str
-) -> fusesoc_registry.ResolvedTarget:
+    resolved: target_setup.ResolvedTarget, mode: str
+) -> target_setup.ResolvedTarget:
     """Return a fake Target with an explicit synthesis mode."""
     return dataclasses.replace(
         resolved, flow_options={**resolved.flow_options, "synth_mode": mode}
@@ -303,8 +303,8 @@ def _write_syn_demo_project(work_dir: Path) -> None:
 
 # The Target-handle entry points that fixtures here replace per test; the AC4
 # test needs the genuine ones.
-_REAL_RESOLVE_HANDLE = fusesoc_registry.resolve_target_handle
-_REAL_SETUP_HANDLE = fusesoc_registry.setup_command_for_handle
+_REAL_RESOLVE_HANDLE = target_setup.resolve_target_handle
+_REAL_SETUP_HANDLE = target_setup.setup_command_for_handle
 
 
 def _real_resolve_handle(handle, **kwargs):
@@ -316,7 +316,7 @@ def _real_resolve_handle(handle, **kwargs):
 class _Resolution:
     """The FuseSoC resolver the autouse fake delegates to; a test swaps ``resolve``."""
 
-    resolve: Callable[..., fusesoc_registry.ResolvedTarget]
+    resolve: Callable[..., target_setup.ResolvedTarget]
 
 
 @pytest.fixture(autouse=True)
@@ -337,7 +337,7 @@ def _stub_fusesoc_resolution(tmp_path: Path):
         return resolution.resolve(*args, **kwargs)  # a test may have replaced it
 
     # Same seam as `_REAL_RESOLVE_HANDLE`: no FuseSoC run or `.core` exists on a test host.
-    with patch.object(fusesoc_registry, "resolve_target_handle", side_effect=resolve):
+    with patch.object(target_setup, "resolve_target_handle", side_effect=resolve):
         yield resolution
 
 
@@ -625,8 +625,8 @@ def _has_tokens(argv: list[str], *tokens: str) -> bool:
 
 
 def _staged(
-    resolved: fusesoc_registry.ResolvedTarget, data: bytes | None = None
-) -> fusesoc_registry.ResolvedTarget:
+    resolved: target_setup.ResolvedTarget, data: bytes | None = None
+) -> target_setup.ResolvedTarget:
     """Write the resolved files under the build root, as a FuseSoC setup does.
 
     Files that already exist keep their content unless *data* is given.
@@ -639,7 +639,7 @@ def _staged(
     return resolved
 
 
-def _resolving(make: Callable[[Path], fusesoc_registry.ResolvedTarget]):
+def _resolving(make: Callable[[Path], target_setup.ResolvedTarget]):
     """A resolver that builds and stages its Target for the checkout it is asked about."""
 
     def resolve(handle, **_kwargs):
@@ -765,10 +765,8 @@ def test_synth_plan_identity_matches_in_booley_worktree(
     def plans(checkout: Path):
         synth_cli.project = checkout
         with (
-            patch.object(
-                fusesoc_registry, "resolve_target_handle", side_effect=_real_resolve_handle
-            ),
-            patch.object(fusesoc_registry, "setup_command_for_handle", _REAL_SETUP_HANDLE),
+            patch.object(target_setup, "resolve_target_handle", side_effect=_real_resolve_handle),
+            patch.object(target_setup, "setup_command_for_handle", _REAL_SETUP_HANDLE),
         ):
             dry = synth_cli.plan(target="syn")
             synth_cli.run(target="syn")
@@ -993,7 +991,7 @@ def _physical_target_without_usable_sdc(case: str, project: Path):
         outside = project.parent / "outside.sdc"
         outside.write_text("create_clock -period 4 [get_ports clk]\n", encoding="utf-8")
         return dataclasses.replace(
-            resolved, files=(fusesoc_registry.ResolvedFile(name=str(outside), file_type="SDC"),)
+            resolved, files=(target_setup.ResolvedFile(name=str(outside), file_type="SDC"),)
         )
     if case == "missing":
         resolved.sdc_files[0].absolute(resolved.build_root).unlink()
@@ -1266,7 +1264,7 @@ def test_execution_stale_catalog_error_surfaces_as_infra_error(
 
 def test_resolution_failure_is_an_infrastructure_error(synth_cli: SynthCli) -> None:
     def fail(*_args, **_kwargs):
-        raise fusesoc_registry.TargetResolutionError("no such target")
+        raise TargetResolutionError("no such target")
 
     synth_cli.resolution.resolve = fail
 
@@ -1485,7 +1483,7 @@ def test_failed_fusesoc_setup_is_recorded_as_synth_prepare(
     work_dir = tmp_path / "proj"
     _write_syn_demo_project(work_dir)
     monkeypatch.setattr(TargetCatalog, "build", _REAL_CATALOG_BUILD)
-    monkeypatch.setattr(fusesoc_registry, "setup_command_for_handle", _REAL_SETUP_HANDLE)
+    monkeypatch.setattr(target_setup, "setup_command_for_handle", _REAL_SETUP_HANDLE)
     failing_setup = canned_command(SubprocessResult(returncode=1, stderr="setup broke"))
     synth_cli.project = work_dir
     synth_cli.resolution.resolve = lambda handle, **kwargs: _REAL_RESOLVE_HANDLE(
@@ -1523,7 +1521,7 @@ def test_recipe_identity_ignores_isolated_checkout_path(tmp_path: Path) -> None:
     left = dataclasses.replace(
         left,
         files=(
-            fusesoc_registry.ResolvedFile(
+            target_setup.ResolvedFile(
                 name=str(left_root / constraint), file_type="SDC", core="::syn_demo:0"
             ),
         ),
@@ -1531,7 +1529,7 @@ def test_recipe_identity_ignores_isolated_checkout_path(tmp_path: Path) -> None:
     right = dataclasses.replace(
         right,
         files=(
-            fusesoc_registry.ResolvedFile(
+            target_setup.ResolvedFile(
                 name=str(right_root / constraint), file_type="SDC", core="::syn_demo:0"
             ),
         ),
@@ -3186,7 +3184,7 @@ class TestBaselineFlow:
             ):
                 baseline_calls[handle.selector] = baseline_calls.get(handle.selector, 0) + 1
                 if baseline_calls[handle.selector] > 1:
-                    raise fusesoc_registry.TargetResolutionError(message)
+                    raise TargetResolutionError(message)
             return resolve(handle, **kwargs)
 
         synth_cli.resolution.resolve = failing_baseline_execution

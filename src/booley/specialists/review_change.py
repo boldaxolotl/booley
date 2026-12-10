@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from booley.core.hdl import declared_module_names, strip_comments
-from booley.fusesoc.fusesoc_registry import canonical_project_path
+from booley.fusesoc.target_sources import canonical_project_path
 from booley.runtime.platform_paths import run_captured_bounded
 
 from .review_contract import normalize_scope_path

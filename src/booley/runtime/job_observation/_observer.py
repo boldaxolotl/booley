@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import time
 from collections.abc import Callable, Sequence
 from itertools import islice
 from pathlib import Path
@@ -333,7 +332,7 @@ def _project_job(
         report or {}, (reports_parent or root.parent, Path(rec.work_dir) if rec.work_dir else root)
     )
     holders, waiters = memory
-    wait = None if claim is None else job_slots.memory_wait(claim, holders, waiters, time.time())
+    wait = None if claim is None else job_slots.memory_wait(claim, holders, waiters)
     return JobObservation(
         root,
         rec,

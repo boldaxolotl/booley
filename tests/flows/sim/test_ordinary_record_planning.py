@@ -15,7 +15,7 @@ import pytest
 from booley.flows.sim.execution import SimulationExecution
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.request import SimRequest
-from booley.fusesoc import fusesoc_registry
+from booley.targets.domain import FuseSocError
 from tests.flows.sim.test_endpoint_record_lifecycle import _ordinary_public_hook_fixture
 
 _EXIT_ERROR = 2
@@ -71,7 +71,7 @@ def test_planning_refusal_leaves_no_simulation_record_state(
     reports = tmp_path / "reports"
 
     def unresolvable(self: SimulationExecution, handle: Any, selection: Any) -> Any:
-        raise fusesoc_registry.FuseSocError("core is not resolvable")
+        raise FuseSocError("core is not resolvable")
 
     if refusal == "unresolvable-target":
         monkeypatch.setattr(SimulationExecution, "preview", unresolvable)

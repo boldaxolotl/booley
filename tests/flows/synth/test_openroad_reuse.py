@@ -29,7 +29,7 @@ from booley.flows.reservation_phases import ReservationShrinker
 from booley.flows.synth import openroad_reuse
 from booley.flows.synth.backends import pipeline
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_setup
 from booley.mcp.base import EXIT_SUCCESS
 from booley.mcp.flow_adapter import flow_schema
 from booley.targets.catalog import TargetCatalog
@@ -107,7 +107,7 @@ class Bench:
     def _build_root(self, target: str) -> Path:
         return work_root_for(self.root, "synth", target) / "dut_0" / "syn"
 
-    def resolve(self, handle: TargetHandle, **_kwargs) -> fusesoc_registry.ResolvedTarget:
+    def resolve(self, handle: TargetHandle, **_kwargs) -> target_setup.ResolvedTarget:
         """Stage sources and SDC under the Target work root, as FuseSoC export does."""
         target = handle.selector
         build_root = self._build_root(target)
@@ -120,15 +120,15 @@ class Bench:
             Path(sdc).parent.mkdir(exist_ok=True)
             Path(sdc).write_text(self.sdc)
         mode = "logical" if target == LOGICAL_TARGET else "physical"
-        return fusesoc_registry.ResolvedTarget(
+        return target_setup.ResolvedTarget(
             name=target,
             vlnv="::dut:0",
             toplevel="dut",
             eda_tool="yosys",
             flow_options={"tool": "yosys", "synth_mode": mode, "frontend": self.frontend},
             files=(
-                fusesoc_registry.ResolvedFile(name="src/dut.sv", file_type="systemVerilogSource"),
-                fusesoc_registry.ResolvedFile(name=sdc, file_type="SDC"),
+                target_setup.ResolvedFile(name="src/dut.sv", file_type="systemVerilogSource"),
+                target_setup.ResolvedFile(name=sdc, file_type="SDC"),
             ),
             parameters={},
             build_root=build_root,
@@ -273,7 +273,7 @@ def bench(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Bench:
         ),
     )
     # The public handle resolver is the seam where Target resolution is faked.
-    monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", bench.resolve)
+    monkeypatch.setattr(target_setup, "resolve_target_handle", bench.resolve)
     return bench
 
 

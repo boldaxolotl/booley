@@ -35,7 +35,7 @@ from booley.flows.sim.record.flow_planning import plan_ordinary_hdl_simulation_r
 from booley.flows.sim.record.model import SimulationResult
 from booley.flows.sim.trace_recipe import TraceMode
 from booley.flows.test_runs import build_test_run
-from booley.fusesoc.fusesoc_registry import ResolvedTarget
+from booley.fusesoc.target_setup import ResolvedTarget
 from booley.mcp.base import EXIT_FAILURE
 from booley.targets.domain import TargetHandle
 from tests.flows.report_headline import final_report_omits_headline

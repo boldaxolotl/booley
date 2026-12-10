@@ -44,7 +44,7 @@ from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.result import count_sva_errors
 from booley.flows.sim.trace_recipe import TraceMode
-from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
+from booley.fusesoc.target_setup import ResolvedFile, ResolvedTarget
 from booley.runtime.endpoint_execution import ExecutionResult
 from booley.targets.catalog import TargetCatalog
 from tests.flows.sim.launched_work import launched_work

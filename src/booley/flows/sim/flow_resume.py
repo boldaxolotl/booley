@@ -15,8 +15,8 @@ from typing import TYPE_CHECKING, Any
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.endpoint_session import default_report_root
 from booley.flows.test_runs import TestRun
-from booley.fusesoc import fusesoc_registry
 from booley.runtime.endpoint_execution import EXIT_ERROR, EXIT_SUCCESS, EndpointOutcome
+from booley.targets.domain import FuseSocError
 
 from .record import (
     NewSimulationRecordPreviewRequest,
@@ -222,7 +222,7 @@ class SimulationRecordResumeMixin:
             return [run.test for run in runs] == [None] and bool(
                 self._target_test_plan(selector).tests
             )
-        except (fusesoc_registry.FuseSocError, ValueError):
+        except (FuseSocError, ValueError):
             return False
 
     def _frozen_test_run_options(
@@ -251,7 +251,7 @@ class SimulationRecordResumeMixin:
                 )
             else:
                 whole_suite = tuple(runs) == defaults
-        except (fusesoc_registry.FuseSocError, ValueError):
+        except (FuseSocError, ValueError):
             # Nothing shows the frozen runs are the default suite, so the command
             # names each of them (test_test_run_resolution_errors).
             whole_suite = False

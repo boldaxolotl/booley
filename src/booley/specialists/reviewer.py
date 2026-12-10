@@ -209,7 +209,8 @@ def _warn_unregistered_sources(scope_paths: list[str], work_dir: Path | None) ->
     if not work_dir:
         return
     try:
-        from booley.fusesoc.fusesoc_registry import classified_sources, discover_cores
+        from booley.fusesoc.core_discovery import discover_cores
+        from booley.fusesoc.target_sources import classified_sources
 
         root = Path(work_dir)
         if not discover_cores(root):
@@ -839,11 +840,8 @@ def validate_scope_category(
     Returns list of error messages (empty = valid).
     """
     if work_dir is not None:
-        from booley.fusesoc.fusesoc_registry import (
-            canonical_project_path,
-            classified_sources,
-            discover_cores,
-        )
+        from booley.fusesoc.core_discovery import discover_cores
+        from booley.fusesoc.target_sources import canonical_project_path, classified_sources
 
         if discover_cores(work_dir):
             sources = classified_sources(work_dir, strict=True)

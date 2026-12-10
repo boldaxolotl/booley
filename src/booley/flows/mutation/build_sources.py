@@ -7,14 +7,14 @@ import yaml
 from fusesoc.vlnv import Vlnv
 
 from booley.flows.mutation.variants import MutationVariantError, MutationVariantPlan
-from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.fusesoc_registry import ResolvedTarget
+from booley.fusesoc import core_discovery
+from booley.fusesoc.target_setup import ResolvedTarget
 
 
 def validate_mutation_closure(core_files: frozenset[Path]) -> None:
     """Reject imperative source consumers before setup."""
     for core_file in core_files:
-        data = fusesoc_registry.read_core(core_file)
+        data = core_discovery.read_core(core_file)
         targets = data.get("targets", {})
         if (
             any(
@@ -36,7 +36,7 @@ def _copies(edam, root):
         # so fold its ``..`` lexically before following any link (a symlinked
         # Booley Directory would otherwise send the walk to the wrong parent).
         core_file = Path(os.path.normpath(root / metadata["core_file"])).resolve()
-        for fileset in fusesoc_registry.read_core(core_file).get("filesets", {}).values():
+        for fileset in core_discovery.read_core(core_file).get("filesets", {}).values():
             for entry in fileset.get("files", []):
                 for name, attrs in entry.items() if isinstance(entry, dict) else [(entry, {})]:
                     exported = Path("src") / Vlnv(core).sanitized_name / name

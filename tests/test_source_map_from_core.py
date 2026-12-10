@@ -1,6 +1,6 @@
 """Tests for the .core -> RTL/TB source-map primitives (ADR 0026 follow-through).
 
-Covers ``fusesoc_registry.classified_sources`` and ``source_dirs_from_core`` -
+Covers ``target_sources.classified_sources`` and ``source_dirs_from_core`` -
 the subprocess-free partition of design sources by the ``tags:[tb]`` marker that
 replaced the retired ``[sources.*]`` config as the single source of truth.
 """
@@ -12,7 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from booley.fusesoc.fusesoc_registry import FuseSocError, classified_sources, source_dirs_from_core
+from booley.fusesoc.target_sources import classified_sources, source_dirs_from_core
+from booley.targets.domain import FuseSocError
 from tests.conftest import symlink_or_skip
 
 

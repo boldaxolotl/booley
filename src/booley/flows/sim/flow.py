@@ -63,7 +63,6 @@ from booley.flows.sim.verilator_coverage import AuthenticatedSimulationExecution
 from booley.flows.target_test_plan import TargetTestPlan
 from booley.flows.target_test_suite import resolve_target_test_suite
 from booley.flows.test_runs import TestRun
-from booley.fusesoc import fusesoc_registry
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import (
     EXIT_CANCELLED,
@@ -74,7 +73,7 @@ from booley.runtime.endpoint_execution import (
     normalize_completion_error,
 )
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle
+from booley.targets.domain import FuseSocError, TargetHandle
 
 from ..base import BuiltinFlow
 from ..baseline_worktree import git_full_sha
@@ -465,7 +464,7 @@ class SimulateFlow(
                 )
                 for target in prepared.selected_targets
             )
-        except (fusesoc_registry.FuseSocError, OSError, ValueError):
+        except (FuseSocError, OSError, ValueError):
             return None
 
     def work_item_job_request(
@@ -480,7 +479,7 @@ class SimulateFlow(
             if selector not in self._work_item_plans:
                 self._work_item_plans[selector] = self._target_test_plan(selector)
             return sim_job_request(self._work_item_plans[selector], runs, flags=flags)
-        except (fusesoc_registry.FuseSocError, OSError, ValueError):
+        except (FuseSocError, OSError, ValueError):
             return None
 
     def manifest_names_targets(self) -> bool:
@@ -498,7 +497,7 @@ class SimulateFlow(
                 return handles
             selected = tuple(handle.selector for handle in handles)
             return PreparedSimulationEndpoint(handles, None, selected, self._test_names_map)
-        except (fusesoc_registry.FuseSocError, OSError, ValueError) as exc:
+        except (FuseSocError, OSError, ValueError) as exc:
             return EndpointOutcome(
                 exit_code=EXIT_ERROR, report_text=f"sim Simulation Record preflight failed: {exc}"
             )
@@ -724,12 +723,7 @@ class SimulateFlow(
             try:
                 handle = self._target_handle(target)
                 preview = execution.preview(handle, selection(target))
-            except (
-                fusesoc_registry.FuseSocError,
-                SimulationBuildPreparationError,
-                OSError,
-                ValueError,
-            ) as exc:
+            except (FuseSocError, SimulationBuildPreparationError, OSError, ValueError) as exc:
                 errors.append(f"{target}: {exc}")
                 continue
             planned.append(PlannedTarget(target, handle, preview))
@@ -764,7 +758,7 @@ class SimulateFlow(
                 context,
                 selection=selection,
             )
-        except (ValueError, OSError, fusesoc_registry.FuseSocError) as exc:
+        except (ValueError, OSError, FuseSocError) as exc:
             return EndpointOutcome(exit_code=2, report_text=f"Coverage Preflight: {exc}")
         if prepared.plan is None:
             return _coverage_preflight_findings_outcome(prepared.findings)

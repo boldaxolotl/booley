@@ -13,10 +13,10 @@ from pathlib import Path
 import pytest
 
 from booley.flows import endpoint_reporting
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_setup
 from tests.flows.lint.linter_run_fake import launched_fusesoc
 
-_REAL_RESOLVE_TARGET_HANDLE = fusesoc_registry.resolve_target_handle
+_REAL_RESOLVE_TARGET_HANDLE = target_setup.resolve_target_handle
 
 
 @pytest.fixture(autouse=True)
@@ -69,4 +69,4 @@ def real_fusesoc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
             handle, **{**kwargs, "fusesoc_cmd": command, "env": env}
         )
 
-    monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", resolve)
+    monkeypatch.setattr(target_setup, "resolve_target_handle", resolve)

@@ -10,8 +10,10 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 
 from booley.config import synth_waivers
+from booley.config.feature_flags import FeatureConfigError, feature_enabled, parse_enabled_features
 
 
 class StructuralFindingKind(StrEnum):
@@ -62,3 +64,22 @@ def match_synth_waivers(
             used.add((waiver.module, waiver.kind.value))
     unused = tuple(w for w in waivers if (w.module, w.kind.value) not in used)
     return SynthWaiverMatch(tuple(waived), tuple(unwaived), unused)
+
+
+def project_synth_waivers(work_dir: Path) -> tuple[synth_waivers.SynthWaiver, ...] | None:
+    """The Project's Synth Waivers; ``None`` while the ``synth-waivers`` flag is off.
+
+    An invalid ``[features]`` table counts as off, so a Project without the flag
+    never fails here. An invalid ``[[synth_waivers]]`` list raises
+    :class:`~booley.config.synth_waivers.SynthWaiverConfigError`.
+    """
+    from booley.runtime.shared_infra import load_rtl_config
+
+    data = load_rtl_config(work_dir) or {}
+    try:
+        enabled = parse_enabled_features(data)
+    except FeatureConfigError:
+        return None
+    if not feature_enabled(synth_waivers.SYNTH_WAIVERS_FLAG, enabled):
+        return None
+    return synth_waivers.parse_synth_waivers(data, enabled)
