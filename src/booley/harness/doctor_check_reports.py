@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import stat
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,7 +23,7 @@ from typing import TextIO
 from booley.core.booley_layout import DOCTOR_CHECKS_DIR, DOCTOR_TMP_DIR
 from booley.core.directories import safe_rmtree
 from booley.core.file_lock import acquire_file_lock, nonblocking_file_lock, release_file_lock
-from booley.flows.sim.record.run_directory_sweep import remove_dead_invocation
+from booley.flows.sim.record import remove_dead_invocation
 
 # Where Doctor versions before #7247 wrote every check's reports.
 RETIRED_REPORTS_DIR = DOCTOR_TMP_DIR / "flow-reports"
@@ -76,6 +77,8 @@ class DoctorReportFolders:
             self._failed.add(reports.key)
             return
         endpoint = reports.root / reports.flow_name
+        if _linked_below(self.booley_dir, endpoint):
+            return
         present = _invocations(endpoint)
         if present is None:
             return
@@ -149,22 +152,24 @@ def _hold_lock(key_dir: Path, path: Path) -> TextIO | None:
 def _remove_ended_run(key_dir: Path, name: str, project_root: Path) -> None:
     """Delete run *name*'s folder when its lock shows that Doctor run has ended."""
     lock = key_dir / f"{name}.lock"
+    run = key_dir / name
     if _is_link(lock):
         return
+    # A run creates its lock before it locks it: a lock without a folder may be that run's.
+    existed = os.path.lexists(run)
     try:
         with lock.open("a+", encoding="utf-8") as handle, nonblocking_file_lock(handle):
-            run = key_dir / name
             removed = _remove_tree(run, run / "flow-reports" / "sim", project_root)
     except OSError:  # a live run's lock, or one that cannot be opened: keep its folder
         return
-    if removed:
+    if removed and existed:
         with contextlib.suppress(OSError):
             lock.unlink(missing_ok=True)
 
 
 def _remove_tree(tree: Path, sim_dir: Path, project_root: Path) -> bool:
     """Delete *tree*, first its Simulation invocations under their own locks."""
-    if _is_link(tree):
+    if _is_link(tree) or _linked_below(tree, sim_dir):
         return False
     names = _invocations(sim_dir)
     if names is None or not _remove_invocations(sim_dir, "sim", names, project_root):
@@ -211,10 +216,10 @@ def _run_names(key_dir: Path) -> set[str]:
     return {name for name in names if _RUN_NAME.fullmatch(name)}
 
 
-def _linked_below(booley_dir: Path, path: Path) -> bool:
-    """Whether *path* or a parent of it inside *booley_dir* is a link."""
+def _linked_below(top: Path, path: Path) -> bool:
+    """Whether *path* or a parent of it below *top* is a link; ``True`` when not below *top*."""
     for candidate in (path, *path.parents):
-        if candidate == booley_dir:
+        if candidate == top:
             return False
         if _is_link(candidate):
             return True
@@ -222,5 +227,12 @@ def _linked_below(booley_dir: Path, path: Path) -> bool:
 
 
 def _is_link(path: Path) -> bool:
-    """Whether *path* is a symlink or a Windows junction, never following it."""
-    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+    """Whether *path* is a symlink or a Windows junction or other reparse point, never following it."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:  # cannot tell: treat it as a link, so nothing below it is deleted
+        return True
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & reparse)

@@ -4326,7 +4326,6 @@ def _run_one_selftest(
     kind = "good" if expect_pass else "bad"
     label = f"{flow_name} self-test {kind} case '{case.display}'"
     key = check_key(flow_name, case.target, kind)
-    report_rel = flow_runtime.folders(project).report_rel(key)
     prepared = _prepare_selftest_invocation(
         project,
         flow_name,
@@ -4334,18 +4333,18 @@ def _run_one_selftest(
         label,
         kind,
         flow_runtime=flow_runtime,
-        report_rel=report_rel,
+        report_rel=flow_runtime.folders(project).report_rel(key),
         _skip=_skip,
         _fail=_fail,
     )
     if prepared is None:
         return False
-    reports = flow_runtime.folders(project).begin(key, flow_name)
+    check = flow_runtime.folders(project).begin(key, flow_name)
     failures: list[str] = []
 
     def fail(message: str, fix: str) -> None:
         failures.append(message)
-        _fail(message, f"{fix}; see {_display_report_dir(project, reports.root)}")
+        _fail(message, f"{fix}; see {_display_report_dir(project, check.root)}")
 
     cmd, env, timeout_s = prepared
     _announce_long_check(label, f"real EDA run; timeout {format_duration(timeout_s)}")
@@ -4353,14 +4352,12 @@ def _run_one_selftest(
     if result is None:
         completed = False
     elif flow_name == "sim" and not expect_pass and result.returncode == _TOOL_EXIT_DESIGN_FAIL:
-        completed = _grade_sim_bad_selftest(
-            project, reports.root, case, result, label, _pass, _warn
-        )
+        completed = _grade_sim_bad_selftest(project, check.root, case, result, label, _pass, _warn)
     else:
         _grade_selftest_result(result, label, expect_pass=expect_pass, _pass=_pass, _fail=fail)
         completed = True
     # Graded: the Simulation Record was read above, so the reports may go now.
-    reports.finish(failed=bool(failures))
+    check.finish(failed=bool(failures))
     return completed
 
 

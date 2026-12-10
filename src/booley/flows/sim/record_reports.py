@@ -124,11 +124,16 @@ def report_link_ancestor(path: Path) -> Path | None:
 @contextmanager
 def simulation_record_invocation_lock(invocation: Path) -> Iterator[None]:
     """Exclude a second producer or resume of this invocation; OS ownership ends automatically on interruption."""
-    lock = invocation.with_name(f".invocation-{invocation.name}.lock")
+    lock = invocation_lock_path(invocation)
     if report_link_ancestor(lock) is not None:
         raise ValueError("Invocation lock paths must not contain symlinks")
     with lock.open("a+", encoding="utf-8") as handle, nonblocking_file_lock(handle):
         yield
+
+
+def invocation_lock_path(invocation: Path) -> Path:
+    """The producer lock file beside invocation folder ``<reports_root>/sim/<N>``."""
+    return invocation.with_name(f".invocation-{invocation.name}.lock")
 
 
 def is_report_link(path: Path) -> bool:
