@@ -58,7 +58,7 @@ def _crlf_project_data(booley_dir: Path) -> list[str]:
 _IDENTITY = ("-c", "user.name=t", "-c", "user.email=t@t")
 
 
-def _crlf_checkout_project_data(booley_dir: Path, files: dict[str, bytes]) -> None:
+def _crlf_checkout_booley_dir(booley_dir: Path, files: dict[str, bytes]) -> None:
     """Commit Booley configuration with LF line endings, then re-check it out as Git for Windows would.
 
     The Project repository tracks the files. Git for Windows defaults to
@@ -99,7 +99,7 @@ def test_agent_selection_write_does_not_block_line_ending_repair(
 ) -> None:
     """Init's own [agent] write to Booley configuration with CRLF line endings must not look like user work."""
     booley_dir = repo / ".booley"
-    _crlf_checkout_project_data(
+    _crlf_checkout_booley_dir(
         booley_dir, {"AGENTS.md": _GUIDANCE, "booley.toml": _CONFIG_WITHOUT_AGENT}
     )
 
@@ -196,7 +196,7 @@ class TestWindowsProjectDataLineEndings:
         booley_dir = repo / ".booley"
         # 1. A Windows checkout with Git for Windows' default autocrlf=true:
         #    every tracked file in the Booley Directory lands with CRLF, index clean.
-        _crlf_checkout_project_data(
+        _crlf_checkout_booley_dir(
             booley_dir,
             {"AGENTS.md": _GUIDANCE, "booley.toml": _AGENT_TABLE, "notes.md": b"# Notes\n"},
         )
@@ -236,7 +236,7 @@ class TestWindowsProjectDataLineEndings:
     ) -> None:
         """A tracked booley.toml without [agent]: init edits it, then repairs."""
         booley_dir = repo / ".booley"
-        _crlf_checkout_project_data(
+        _crlf_checkout_booley_dir(
             booley_dir, {"AGENTS.md": _GUIDANCE, "booley.toml": _CONFIG_WITHOUT_AGENT}
         )
 

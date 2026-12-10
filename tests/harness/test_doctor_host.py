@@ -761,7 +761,7 @@ def test_autocrlf_true_warns_before_a_checkout_breaks(tmp_path: Path, true_value
     assert [finding.severity for finding in report.findings] == [Severity.WARN]
 
 
-def test_external_crlf_failure_names_project_data_repository(tmp_path: Path):
+def test_external_crlf_failure_names_the_booley_directory(tmp_path: Path):
     project = tmp_path / "project"
     _line_endings_repo(project, "false", _LF_FILE)
     booley_dir = tmp_path / "data"

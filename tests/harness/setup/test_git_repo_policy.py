@@ -250,15 +250,15 @@ def test_rollback_failure_is_reported(
     project = tmp_path / "root"
     project.mkdir()
     _policy_project(project, data_repository=False)
-    data = tmp_path / "external"  # An external Booley Directory with its own repository.
-    data.mkdir()
-    _git_init(data)
+    external_booley_dir = tmp_path / "external"
+    external_booley_dir.mkdir()
+    _git_init(external_booley_dir)
     original = git_repo_policy._set_local_config
     calls: list[tuple[Path, str | None]] = []
 
     def fail_second_and_rollback(repository: Path, value: str | None) -> str | None:
         calls.append((repository.resolve(), value))
-        if repository.resolve() == data.resolve():
+        if repository.resolve() == external_booley_dir.resolve():
             return "write failed"
         if repository.resolve() == project.resolve() and value is None:
             return "rollback failed"
@@ -268,12 +268,15 @@ def test_rollback_failure_is_reported(
     ctx = _ctx(project)
 
     git_repo_policy._step_worktree_link_policy(
-        ctx, host_git_version=(2, 53, 0), sandbox_git_version=(2, 53, 0), booley_dir=data
+        ctx,
+        host_git_version=(2, 53, 0),
+        sandbox_git_version=(2, 53, 0),
+        booley_dir=external_booley_dir,
     )
 
     results = {result.name: result for result in ctx.results}
     assert results["worktree_link_policy"].detail == "git config failed"
-    root, booley_dir = project.resolve(), data.resolve()
+    root, booley_dir = project.resolve(), external_booley_dir.resolve()
     assert calls == [(root, "true"), (booley_dir, "true"), (root, None)]
     assert f"rollback {project}: rollback failed" in capsys.readouterr().out
 
@@ -883,7 +886,7 @@ def test_line_ending_repositories_are_discovered_once(tmp_path, layout):
     else:
         _repo(data, None)
     if layout == "leftover-alias":
-        # The Sandbox mounts the same Booley Directory at a second path.
+        # The same Booley Directory reached through a second spelling.
         symlink_or_skip(tmp_path / "alias", data, target_is_directory=True)
         data = tmp_path / "alias"
 
@@ -1307,13 +1310,13 @@ def test_link_policy_ignores_ambient_git_repository_selectors(
     # follows ambient GIT_DIR, so only the link-policy step shows this isolation.
     root, foreign = tmp_path / "root", tmp_path / "foreign"
     _policy_project(root, data_repository=False)
-    data = tmp_path / "data"  # An external Booley Directory with its own repository.
-    _git_init(data)
+    external_booley_dir = tmp_path / "data"
+    _git_init(external_booley_dir)
     _git_init(foreign)
     _run_git(root, "config", WORKTREE_RELATIVE_KEY, "false")
     _run_git(foreign, "config", WORKTREE_RELATIVE_KEY, "true")
     if locked:
-        (data / ".git" / "config.lock").write_bytes(b"")
+        (external_booley_dir / ".git" / "config.lock").write_bytes(b"")
     foreign_before = (foreign / ".git" / "config").read_bytes()
     ctx = _ctx(root)
 
@@ -1322,14 +1325,17 @@ def test_link_policy_ignores_ambient_git_repository_selectors(
         ambient.setenv("GIT_COMMON_DIR", str(foreign / ".git"))
         ambient.setenv("GIT_WORK_TREE", str(foreign))
         git_repo_policy._step_worktree_link_policy(
-            ctx, host_git_version=(2, 53, 0), sandbox_git_version=(2, 53, 0), booley_dir=data
+            ctx,
+            host_git_version=(2, 53, 0),
+            sandbox_git_version=(2, 53, 0),
+            booley_dir=external_booley_dir,
         )
 
     assert ctx.results[-1].status == ("warn" if locked else "ok")
     assert git_repo_policy.read_local_config(root, WORKTREE_RELATIVE_KEY) == (
         "false" if locked else "true"
     )
-    assert git_repo_policy.read_local_config(data, WORKTREE_RELATIVE_KEY) == (
+    assert git_repo_policy.read_local_config(external_booley_dir, WORKTREE_RELATIVE_KEY) == (
         None if locked else "true"
     )
     assert (foreign / ".git" / "config").read_bytes() == foreign_before
@@ -1352,11 +1358,11 @@ def test_link_policy_set_by_init_is_read_from_a_linked_checkout(
 @pytest.mark.parametrize("failure", ["empty", "resolve"])
 def test_policy_discovery_rejects_missing_repository_identity(tmp_path, monkeypatch, failure):
     root = tmp_path / "root"
-    data = tmp_path / "data"  # An external Booley Directory with its own repository.
+    external_booley_dir = tmp_path / "data"
     _git_init(root)
-    _git_init(data)
+    _git_init(external_booley_dir)
     if failure == "empty":
-        monkeypatch.chdir(data)
+        monkeypatch.chdir(external_booley_dir)
         monkeypatch.setattr(
             git_repo_policy.subprocess,
             "run",
@@ -1366,12 +1372,14 @@ def test_policy_discovery_rejects_missing_repository_identity(tmp_path, monkeypa
         real_resolve = Path.resolve
 
         def resolve(path, *args, **kwargs):
-            if path == data:
+            if path == external_booley_dir:
                 raise OSError("repository identity unreadable")
             return real_resolve(path, *args, **kwargs)
 
         monkeypatch.setattr(Path, "resolve", resolve)
-    assert git_repo_policy.worktree_policy_repositories(root, booley_dir=data) == (root,)
+    assert git_repo_policy.worktree_policy_repositories(root, booley_dir=external_booley_dir) == (
+        root,
+    )
 
 
 @pytest.mark.parametrize("stealth", [False, True])

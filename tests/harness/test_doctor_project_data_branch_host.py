@@ -145,6 +145,18 @@ def test_common_state_in_worktree_reports_state_only_a_leftover_tracks(tmp_path,
     assert "plans" in warnings[0].message and "docker" in warnings[0].message
 
 
+def test_common_state_the_project_repository_tracks_is_not_reported(tmp_path, monkeypatch):
+    worktree = _linked_worktree(tmp_path, versioned=False, paired=False)
+    _plant(worktree / ".booley" / "plans" / "p.md")
+    _git(worktree, "add", "-f", ".booley/plans/p.md")
+    _git(worktree, "commit", "-m", "tracked plan")
+    _git(worktree / ".booley", "init")  # Leftover metadata made after the Project tracked it.
+
+    result = _doctor(monkeypatch, tmp_path / "project")
+
+    assert _warnings(result, "project-data.common-state-in-worktree") == []
+
+
 @pytest.mark.parametrize(
     "stray",
     ["runtime/stray.json", None, "coverage-waivers/w.toml"],

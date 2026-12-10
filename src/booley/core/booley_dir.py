@@ -232,7 +232,7 @@ def is_leftover_booley_dir_repository(project_root: Path, booley_dir: Path) -> b
     """Whether *booley_dir* is this Project's Booley Directory and still holds its own ``.git``.
 
     The Project's Booley Directory is the one at *project_root* or at its main
-    checkout, matched by file identity: the Sandbox mounts it at more than one path.
+    checkout, matched by file identity so that two spellings of one directory match.
     """
     if not os.path.lexists(booley_dir / ".git"):
         return False
