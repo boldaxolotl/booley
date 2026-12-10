@@ -106,24 +106,20 @@ Look for: a waiter with no reason, "free" that does not match budget minus
 holders, a Job that starts while it does not fit, a stale claim file, a
 budget change ignored by later Jobs.
 
-### 4. sched-jump — A shorter Job goes first (~45 min)
-Intent: a later Job jumps the queue only when it surely finishes before the
-front Job could start.
+### 4. sched-fifo — A later Job waits its turn (~45 min)
+Intent: queue order is strict priority FIFO. The first Job that cannot start
+holds back every later Job, however small or short; no Job jumps ahead.
 Try:
-- Holder `synth_ecc_fau` (about 16 min); front waiter `synth_caliptra`, too
-  big to fit beside it; then `lint_ecc` (seconds, own history). A
-  `synth_caliptra` with no `synth` record of its own borrows a smaller
-  Target's estimate and starts at once (booley#4536): then make the front
-  waiter a `mem_hog` whose recorded estimate, set with `history_edit.py`, is
-  above the free budget, and say so in the log. `lint_ecc`
-  starts at once and `synth_caliptra` starts when `synth_ecc_fau` ends. Stop
-  `synth_caliptra` once it has started unless area 12 runs next.
-- The same with a `mem_hog --hold` longer than the holder's remaining time,
-  its `wall_s` set to match with `history_edit.py`: it waits its turn.
-- A small Job whose phase estimate is borrowed (a new `sim_ecc` Variant)
-  never jumps; nor does anything while a holder's finish time is unknown.
-Look for: a jump that delays the front Job, a jump on a borrowed estimate, no
-jump when every condition holds.
+- Holder `synth_ecc_fau` (about 16 min); front waiter a `mem_hog` whose
+  recorded estimate, set with `history_edit.py`, is above the free budget;
+  then `lint_ecc` (seconds, own history), which fits now. `lint_ecc` stays
+  queued behind the `mem_hog` and starts only after it starts, when
+  `synth_ecc_fau` ends.
+- Behind the same front and `lint_ecc`, a new `sim_ecc` Variant (borrowed
+  estimate) that also fits now: it starts only after both, in submission
+  order.
+Look for: any later Job starting while an earlier one waits, a holder
+displaced or stopped to make room.
 
 ### 5. sched-shrink — Reservations shrink as phases end (~40 min)
 Intent: a running Job gives memory back as its phases finish, and never takes

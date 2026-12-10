@@ -1,13 +1,12 @@
-"""Estimate a Job's phase memory and wall-clock time from the Resource History (ADR 0087).
+"""Estimate a Job's phase memory from the Resource History (ADR 0087).
 
 Read-only and in memory: the caller reads the records with
 ``resource_history.load_records`` and hands them over. A Flow request becomes
 its phase keys (the keys the Flow's recorder writes), and each phase is
 estimated from the retained records:
 
-* **own**: the largest value over all records of the phase's key, times the
-  margin (:func:`memory_margin` for memory, :data:`ESTIMATE_MARGIN` for
-  wall-clock time);
+* **own**: the largest memory value over all records of the phase's key, times
+  the margin (:func:`memory_margin`);
 * **borrowed**: with no own record, the largest estimate for the same Target
   and phase (any Test Run or flags), else for that phase anywhere in the
   Project (ASIC synthesis and FPGA implementation never borrow from another
@@ -20,15 +19,12 @@ Pre-Sim Commands (``sim_pre_run``) are the exception to the Project borrowing:
 they run per Target, so with no record of their own and none for the Target they
 take the Target's ``sim_build`` estimate instead.
 
-Memory and wall-clock time follow the same rules, each on its own values; a
-record's memory value counts what the Job swapped out. Every
-outcome counts: an OOM-killed or timed-out run is a lower bound, so it can
+A record's memory value counts what the Job swapped out. Every outcome counts: an OOM-killed or timed-out run is a lower bound, so it can
 raise an estimate but never lower it.
 """
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -130,8 +126,7 @@ def phase_keys(request: JobRequest) -> tuple[HistoryKey, ...]:
     A phase is listed once per key, however many commands the Job runs under it
     (synthesis runs one ``synth`` command per tool, plus the ``read_slang``
     probe; baseline reruns repeat keys). A Job's memory reservation is a
-    maximum, so it stays right; a phase's wall-clock estimate is per command, so
-    a wall-clock summed over phases under-counts such Jobs.
+    maximum, so it stays right.
 
     Synthesis lists its whole-command ``synth`` key, or the split ``sv2v``,
     ``yosys`` and ``openroad`` keys when the request plans them from the
@@ -194,7 +189,6 @@ class PhaseEstimate:
 
     key: HistoryKey
     memory_mb: Estimate
-    wall_s: Estimate
     #: The whole-command key a split phase borrows from, when it has no record.
     stand_in: HistoryKey | None = None
 
@@ -211,13 +205,7 @@ class Fit(StrEnum):
 
 @dataclass(frozen=True)
 class JobEstimate:
-    """A Job's phase estimates, in run order.
-
-    A borrowed or unknown wall-clock is not history: a caller that jumps a Job
-    ahead of the queue because it is short must require
-    ``Source.OWN`` on the wall-clock of every phase. See :func:`phase_keys` for
-    why a summed wall-clock can under-count a Job.
-    """
+    """A Job's phase estimates, in run order."""
 
     phases: tuple[PhaseEstimate, ...]
 
@@ -226,25 +214,6 @@ class JobEstimate:
         """The starting reservation: the largest known phase memory (``None`` if none is known)."""
         known = [p.memory_mb.value for p in self.phases if p.memory_mb.value is not None]
         return max(known, default=None)
-
-    @property
-    def own_wall_s(self) -> float | None:
-        """The Job's wall-clock: the sum over its phases, only when each has its own history.
-
-        ``None`` for no phases, or when any phase's wall-clock is borrowed or
-        unknown: such a Job must not jump ahead of the queue.
-        """
-        if not self.phases:
-            return None
-        total = 0.0
-        for phase in self.phases:
-            wall_s = phase.wall_s.value
-            if phase.wall_s.source is not Source.OWN or wall_s is None:
-                return None
-            if not math.isfinite(wall_s) or wall_s < 0:  # a corrupt record is no history
-                return None
-            total += wall_s
-        return total
 
     @property
     def unmeasured(self) -> tuple[HistoryKey, ...]:
@@ -272,10 +241,6 @@ def _memory_mb(record: dict[str, Any]) -> Any:
     """A record's memory value: resident plus swap, else the resident peak older records hold."""
     with_swap = record.get("peak_memory_with_swap_mb")
     return record["peak_memory_mb"] if with_swap is None else with_swap
-
-
-def _wall_s(record: dict[str, Any]) -> Any:
-    return record["wall_s"]
 
 
 class _Maxima:
@@ -340,7 +305,6 @@ class ResourceEstimator:
         self, records: Sequence[dict[str, Any]], *, memory_margin: float = ESTIMATE_MARGIN
     ) -> None:
         self._memory = _Maxima(records, _memory_mb, memory_margin)
-        self._wall = _Maxima(records, _wall_s, ESTIMATE_MARGIN)
 
     def estimate(self, requests: Sequence[JobRequest]) -> JobEstimate:
         """Estimate a Job: one request per Target, phases concatenated in order."""
@@ -357,6 +321,4 @@ class ResourceEstimator:
         return JobEstimate(tuple(self._phase(key) for key in keys))
 
     def _phase(self, key: HistoryKey, stand_in: HistoryKey | None = None) -> PhaseEstimate:
-        return PhaseEstimate(
-            key, self._memory.estimate(key, stand_in), self._wall.estimate(key, stand_in), stand_in
-        )
+        return PhaseEstimate(key, self._memory.estimate(key, stand_in), stand_in=stand_in)

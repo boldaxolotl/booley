@@ -78,8 +78,8 @@ read-only, and delegating it would loosen the hardening.
   (resident memory plus what the Job swapped out, as a Job that swapped records
   a resident peak below what it needed), times the swap-dependent margin. The
   maximum covers cold and warm compiler-cache builds without tracking cache
-  state; too high an estimate costs only parallelism. Wall-clock estimates,
-  used only for jump-ahead, use their own values and the no-swap margin.
+  state; too high an estimate costs only parallelism. Estimates are memory
+  only: admission keeps no wall-clock estimate.
 - RTL changes are ignored: keys carry no input fingerprint. The agent edits
   RTL before nearly every run, so treating a changed input as unknown would
   serialize it. A large jump is caught by the OOM guard and requeue.
@@ -131,14 +131,16 @@ read-only, and delegating it would loosen the hardening.
   implementation stays one phase: one Vivado batch run does both synthesis and
   implementation, so Booley sees no boundary between them. A Custom Flow is
   one opaque command and stays one phase.
-- Order is by priority, but a later Job may jump ahead of a front Job that
-  does not fit when it fits now and is estimated to finish before the front
-  Job can start. A Job without wall-clock history never jumps. Strict order
-  would leave memory idle; "anything that fits starts" could hold a big synth
-  back forever.
+- Order is strict priority FIFO: `interactive` before `background`, and
+  submission order within a priority. The first Job that cannot start blocks
+  every Job behind it; none jumps ahead, whatever its size or expected
+  duration. A running Job is never displaced. Some memory idles while the
+  front waits; in exchange the front Job is never starved ("anything that
+  fits starts" could hold a big synth back forever), and admission keeps no
+  wall-clock estimate, which can be off by large factors.
 - A queued Job tells its caller the memory it needs, the memory free, its
   queue position and the running Jobs holding the most memory. It promises no
-  start time, because wall-clock estimates can be off by large factors.
+  start time.
 - Specialists hold ordinary Memory Reservations equal to a fixed per-call
   constant (`512 MiB`) times their concurrent Agent CLI call count, derived
   before admission by the same guide-grouping logic that bounds Reviewer's
