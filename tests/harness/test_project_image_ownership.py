@@ -24,9 +24,6 @@ RELEASE_ID = "sha256:" + "e" * 64
 
 def _bootstrap_base(monkeypatch, docker):
     _wire(monkeypatch, docker)
-    monkeypatch.setattr(
-        lifecycle.project_image, "project_data_alias_capable", lambda _image: False
-    )
 
 
 def test_same_slug_projects_have_disjoint_writable_images(tmp_path: Path):
@@ -213,7 +210,6 @@ def test_never_initialized_project_check_does_not_create_files(tmp_path, monkeyp
 def test_complete_release_adopts_two_private_outputs_without_runtime_base(
     tmp_path, monkeypatch, logical
 ):
-    monkeypatch.setattr(lifecycle.project_image, "project_data_alias_capable", lambda _id: False)
     docker = FakeDocker({})
     pin_image_inputs(monkeypatch)
     policy = lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY
@@ -537,9 +533,6 @@ def test_release_overlay_preserves_lone_user_requirements(tmp_path, monkeypatch)
     root = _project(tmp_path)
     docker = FakeDocker({})
     _wire(monkeypatch, docker)
-    monkeypatch.setattr(
-        lifecycle.project_image, "project_data_alias_capable", lambda _image: False
-    )
     directory = root / ".booley/docker"
     directory.mkdir()
     requirements = directory / "requirements.txt"

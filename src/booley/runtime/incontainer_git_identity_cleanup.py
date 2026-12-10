@@ -8,7 +8,7 @@ import stat
 import subprocess
 from pathlib import Path
 
-from booley.core.sandbox_layout import BOOLEY_DIR_TARGET
+from booley.core.sandbox_layout import PROJECT_DATA_MOUNT_PATH
 from booley.runtime.incontainer_git_identity import (
     GitIdentity,
     GitIdentityError,
@@ -98,7 +98,7 @@ def cleanup_git_identity(checkout: Path, identity: GitIdentity) -> None:
 
 def main() -> None:
     """Clean the designated Interactive Project Root, never a Ticket apply path."""
-    booley_dir = Path(os.environ.get("BOOLEY_DIR", BOOLEY_DIR_TARGET))
+    booley_dir = Path(os.environ.get("BOOLEY_DIR", PROJECT_DATA_MOUNT_PATH))
     checkout = Path(os.environ.get("BOOLEY_GIT_CHECKOUT", Path.cwd()))
     cleanup_git_identity(checkout, load_git_identity(booley_dir))
 

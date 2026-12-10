@@ -403,8 +403,6 @@ def test_project_after_bootstrap_builds_only_its_own_recipe(
     source_checkout, tmp_path, monkeypatch, docker, recipe
 ) -> None:
     _host_build(monkeypatch, source_checkout)
-    # private: the data-alias probe asks the daemon; no public entry point swaps its answer.
-    monkeypatch.setattr(project_image, "project_data_alias_capable", lambda _image: False)
     project = tmp_path / "project"
     (project / ".booley" / "docker").mkdir(parents=True)
     (project / ".booley" / "booley.toml").write_bytes(b"[sandbox]\n")

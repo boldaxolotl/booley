@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, ClassVar, Protocol
 
 from booley.core.booley_dir import BooleyPaths
 from booley.core.directories import run_roots
-from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.endpoint_reporting import (
     ElapsedClockEndpoint,
@@ -103,25 +102,16 @@ def _apply_default_endpoint_report_root(endpoint: SessionEndpoint) -> EndpointOu
     return None
 
 
-def _canonicalize_flow_report_root(endpoint: SessionEndpoint) -> EndpointOutcome | None:
-    """Normalize the image's authenticated Project alias before side effects."""
-    if endpoint.endpoint_kind != "flow":
-        return None
-    try:
-        endpoint.args.report_dir = canonical_project_alias_path(
-            Path(endpoint.args.report_dir).absolute()
-        )
-    except ValueError as exc:
-        result = EndpointOutcome(exit_code=EXIT_ERROR, report_text=str(exc))
-        endpoint._publish_console_report(result)
-        return result
-    return None
-
-
 def _prepare_endpoint_report_root(endpoint: SessionEndpoint) -> EndpointOutcome | None:
-    """Select the default root and canonicalize Flow report inputs."""
+    """Select the default root, then anchor a Flow's report directory at the current directory.
+
+    Simulation Record storage is absolute, so a relative report directory would no longer
+    contain the run's own Record.
+    """
     result = _apply_default_endpoint_report_root(endpoint)
-    return result if result is not None else _canonicalize_flow_report_root(endpoint)
+    if result is None and endpoint.endpoint_kind == "flow":
+        endpoint.args.report_dir = Path(endpoint.args.report_dir).absolute()
+    return result
 
 
 def _record_run_roots(endpoint: SessionEndpoint) -> None:
