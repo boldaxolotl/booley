@@ -35,6 +35,8 @@ CLAUDE_CALLER_HEADERS: dict[str, str] = {
     T3_THREAD_HEADER: "${T3CODE_THREAD_ID:-}",
 }
 HTTP_IDENTITY_PATH = "/.well-known/booley/mcp"
+# The running server's catalog, discovery errors and log directory, read by Doctor.
+HTTP_CATALOG_PATH = "/.well-known/booley/mcp/catalog"
 HTTP_IDENTITY_SERVER = "booley-mcp"  # the marker a Booley MCP server answers with
 
 

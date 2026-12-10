@@ -336,7 +336,7 @@ def _stub_http_server(monkeypatch, build=None, *, real_app=False):
     monkeypatch.setattr(mcp_server, "_build_server", build or (lambda *_a, **_k: (object(), [])))
     monkeypatch.setattr(mcp_server.handle_pruning, "prune_at_start", lambda: None)
     if not real_app:
-        monkeypatch.setattr(mcp_server, "_streamable_http_app", lambda _server: object())
+        monkeypatch.setattr(mcp_server, "_streamable_http_app", lambda _server, _catalog: object())
     return capture_serving(monkeypatch)
 
 

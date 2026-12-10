@@ -253,26 +253,7 @@ def test_host_doctor_prerequisites_recovery_runtime_and_issuance(
     )
 
 
-def test_host_doctor_merge_reports_and_check_id_validation() -> None:
-    """_merge_reports shifts positive detail offsets without misattaching zero-offset details."""
-    from booley.harness import host_doctor
-
-    first = Findings()
-    first.pass_("first pass", check_id="sandbox.runtime-marker")
-    first.detail("after first")
-    second = Findings()
-    second.detail("leading detail")
-    second.pass_("second pass")
-    second.detail("after second")
-
-    merged = host_doctor._merge_reports(first.report(), second.report())
-    assert [f.message for f in merged.findings] == ["first pass", "second pass"]
-    assert [(d.after_finding, d.message) for d in merged.details] == [
-        (1, "after first"),
-        (0, "leading detail"),
-        (2, "after second"),
-    ]
-
+def test_host_doctor_check_id_validation() -> None:
     with pytest.raises(ValueError, match="stable check ID"):
         Findings().pass_("bad id", check_id="INVALID ID")
 
