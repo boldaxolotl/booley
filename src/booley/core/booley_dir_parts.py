@@ -171,7 +171,7 @@ HUMAN_LOGS = BooleyDirPath("human-logs/", _COMMON)  # Markdown copies of .runtim
 # Job roots of retired per-session directories, still read for their Jobs.
 LEGACY_SESSION_JOBS = BooleyDirPath("runtime/sessions/", _COMMON)
 
-# Every row, once. The constants above are the only place a pattern is spelled.
+# Every row, once. The constants above are the only place a pattern is classified.
 NAMED_BOOLEY_DIR_PATHS: tuple[BooleyDirPath, ...] = (
     BOOLEY_TOML,
     TESTS_TOML,

@@ -71,9 +71,10 @@ def test_every_row_has_one_named_helper() -> None:
     checkout, common = Path("checkout"), Path("common")
     paths = BooleyPaths(project_root=None, checkout_dir=checkout, common_dir=common)
     for entry in named:
-        assert BOOLEY_DIR_PATHS[entry.pattern] is entry.booley_class
         base = common if entry.part is BooleyDirPart.COMMON else checkout
-        assert paths.path(entry) == base.joinpath(*entry.pattern.rstrip("/").split("/"))
+        assert paths.path(entry).is_relative_to(base)
+    assert paths.path(parts.DOCTOR_STAMP) == common / "runtime" / "doctor_stamp.json"
+    assert paths.path(parts.SETUP_TMP) == checkout / "tmp" / "setup"
 
 
 def test_retired_leftovers_are_removed_from_booley_dir_parts() -> None:

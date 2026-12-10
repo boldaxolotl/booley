@@ -525,6 +525,7 @@ def test_linked_worktree_builds_from_main_docker_recipe(tmp_path, monkeypatch):
     builder = _PreservingDependencyBuilder(worktree, docker, recipe_dir=directory)
     lifecycle.commit(lifecycle.prepare(planned, docker=docker, builder=builder), docker=docker)
 
+    assert (directory / "Dockerfile").is_file()
     assert lifecycle.project_image.is_managed_generated_file(directory / "Dockerfile")
     assert not (worktree / ".booley/docker").exists()
 

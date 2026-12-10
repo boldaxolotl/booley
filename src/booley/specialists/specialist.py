@@ -393,9 +393,8 @@ class Specialist(McpTool):
         """Return the path for a session_id persistence file, or ``None``.
 
         ``BOOLEY_LOGS_DIR`` is the first choice when it names an existing
-        directory. Otherwise, use the Project's session records in Common Booley
-        State, so every checkout of the Project resumes the same session. Return
-        ``None`` when no Project is discoverable.
+        directory. Otherwise, keep the record once per Project, in Common Booley
+        State. Return ``None`` when no Project is discoverable.
         """
         logs_dir = os.environ.get("BOOLEY_LOGS_DIR")
         if logs_dir and Path(logs_dir).is_dir():
