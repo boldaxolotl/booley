@@ -15,6 +15,8 @@ from booley.core.user_paths import config_dir
 BOOLEY_DIR_NAME = ".booley"
 # Doctor's scratch root inside the Booley Directory; deep checks write Flow reports below it.
 DOCTOR_TMP_DIR = Path("tmp") / "doctor"
+# Doctor's per-check report folders: ``checks/<key>/<run>/flow-reports``, one per Doctor run.
+DOCTOR_CHECKS_DIR = DOCTOR_TMP_DIR / "checks"
 # Job logs inside the Booley Directory: one subdirectory per MCP session, whose Flow
 # reports live at ``<session>/.runtime/flow-reports``, plus ``standalone/`` for
 # Standalone Job logs.

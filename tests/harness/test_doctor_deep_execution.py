@@ -124,9 +124,10 @@ def test_plain_doctor_sim_dry_run_checks_literal_run_cwd(
         (flow_project / "run").mkdir()
     _real_simulation_transport(monkeypatch, flow_project, flow_project / ".booley")
     reporter = doctor_shared.Reporter.create()
+    flow_runtime = doctor._DoctorFlowRuntime(flow_project, "docker")
     doctor._run_flow_audit(
         audit,
-        doctor._DoctorFlowRuntime(flow_project, "docker"),
+        flow_runtime,
         reporter.pass_,
         reporter.note_,
         reporter.warn_,
@@ -134,6 +135,7 @@ def test_plain_doctor_sim_dry_run_checks_literal_run_cwd(
         reporter.fail_,
         _diagnostics=reporter.diagnostics,
     )
+    flow_runtime.close()
     output = colors.strip_ansi(capsys.readouterr().out)
     if run_cwd == "missing":
         assert "✗  sim dry-run [sim] failed with exit 2" in output

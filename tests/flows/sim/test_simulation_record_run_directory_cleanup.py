@@ -22,6 +22,7 @@ from booley.flows.sim.record.run_directory import (
     expand_run_directory,
     restore_run_directory_from_project_data,
 )
+from booley.flows.sim.record.run_directory_sweep import remove_dead_invocation
 from booley.flows.sim.record_reports import simulation_record_invocation_lock
 from booley.flows.sim.request import SimRequest
 from tests.conftest import require_symlinks, symlink_or_skip
@@ -486,6 +487,60 @@ def test_next_run_removes_a_killed_records_owned_directory_and_resume_still_runs
         SimulateFlow().execute(
             SimRequest(resume_from=manifest, work_dir=tmp_path, report_dir=reports)
         )
+
+
+@pytest.mark.parametrize("live", [False, True], ids=["killed", "live"])
+def test_doctor_removes_a_killed_invocation_with_its_run_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live: bool
+) -> None:
+    run = tmp_path / ".booley/tmp/doctor/checks/sim.sim_0/0123456789ab/flow-reports"
+    reports, _manifest, _executions, leftover = _killed_with_leftover(tmp_path, monkeypatch, run)
+    [invocation] = [path for path in (reports / "sim").iterdir() if path.name.isdigit()]
+
+    if live:
+        with simulation_record_invocation_lock(invocation):
+            removed = remove_dead_invocation(invocation, tmp_path)
+    else:
+        removed = remove_dead_invocation(invocation, tmp_path)
+
+    assert removed is not live
+    assert invocation.exists() is live
+    assert leftover.exists() is live
+
+
+def test_doctor_keeps_an_invocation_whose_run_view_it_cannot_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_root = tmp_path / ".booley/tmp/doctor/checks/sim.sim_0/0123456789ab/flow-reports"
+    _reports, manifest, _executions, leftover = _killed_with_leftover(
+        tmp_path, monkeypatch, run_root
+    )
+    invocation = manifest.parents[2]
+    document = _interrupted_attempt(manifest)
+    data = BooleyPaths.for_checkout(tmp_path).checkout_dir
+    run = restore_run_directory_from_project_data(document["run_directory"], project_data=data)
+    run.lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with run.lock_path.open("a+", encoding="utf-8") as holder:
+        acquire_file_lock(holder)
+        assert remove_dead_invocation(invocation, tmp_path) is False
+
+    assert manifest.is_file()
+    assert (leftover / "out.log").read_bytes() == b"partial"
+    assert remove_dead_invocation(invocation, tmp_path) is True
+    assert not leftover.exists()
+
+
+def test_doctor_leaves_an_invocation_outside_the_booley_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _reports, manifest, _executions, leftover = _killed_with_leftover(
+        tmp_path, monkeypatch, tmp_path / "reports"
+    )
+
+    assert remove_dead_invocation(manifest.parents[2], tmp_path) is False
+    assert manifest.is_file()
+    assert leftover.exists()
 
 
 @pytest.mark.parametrize("where", ["inside", "replaced"])
