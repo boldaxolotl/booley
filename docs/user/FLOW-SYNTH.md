@@ -106,8 +106,8 @@ Everything else is in the run's numbered directory (`synth/3/` above; see
 
 For the rest of the EDA tools' output, such as the netlist and OpenROAD's
 intermediate files, go to the build directory in your checkout,
-`.booley/.runtime/edalize/synth/<target>/`. The next run of the same Target
-overwrites it.
+`.booley/.runtime/edalize/synth/<target>/synth/`. The next run of the same
+Target overwrites it.
 
 `flow-reports/synth_<target>.json`, next to `synth/`, is a copy of the latest
 run's `targets/<target>.json`. A VLNV-qualified Target selector becomes a
@@ -158,6 +158,13 @@ silently become an always-driven signal.
 Ask the agent to synthesize with `--no-flatten`, then check the
 `design hierarchy` section of `run.log` for mapped area by module. Keeping
 hierarchy with `slang` is experimental.
+
+### Measuring the logic that feeds critical endpoints
+
+After a physical synthesis run, ask the Developer Agent to use OpenROAD and the
+run's register-to-register timing report to trace the logic feeding the most
+timing-critical endpoints. Ask for the cell count and area of each fan-in cone,
+and keep hierarchy if you want to identify the modules involved.
 
 ## Synthesis Target
 
