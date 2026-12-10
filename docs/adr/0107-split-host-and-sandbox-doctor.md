@@ -5,8 +5,8 @@ Status: accepted (2026-12-09)
 Decided in [#7129](https://github.com/boldaxolotl/booley/issues/7129), part of
 [#6761](https://github.com/boldaxolotl/booley/issues/6761).
 
-`booley doctor` runs on both sides of the container boundary. On the host it
-also starts the Sandbox and records health results. Host-only commands other
+`booley doctor` ran on both sides of the container boundary. On the host it
+also started the Sandbox and recorded health results. Host-only commands other
 than `booley bootstrap` refuse to run from an installation that is not the
 canonical one, and `booley bootstrap --check-only` covers only Host Bootstrap,
 not a Project or its Sandbox setup. Diagnosing those needs a command that
@@ -30,8 +30,9 @@ changes nothing.
   counts, exit code and waiver IDs. Each command composes its own check list
   from shared producers, and the host command does not import `booley doctor`'s
   module.
-- **`booley doctor` keeps its venue and its host checks** until a later change
-  moves them.
+- **`booley doctor` runs only in the Sandbox.** On the host, including a
+  container that declares itself a Booley host, it refuses before any check
+  runs and names `booley session enter -- booley doctor`.
 
 ## Considered Options
 

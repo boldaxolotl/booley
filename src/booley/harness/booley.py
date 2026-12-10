@@ -86,7 +86,7 @@ COMMAND_LOCATIONS = {
     "worktree": CommandLocation.SESSION_RUNTIME,
     "cheat": CommandLocation.EITHER,
     "coverage": CommandLocation.EITHER,
-    "doctor": CommandLocation.EITHER,
+    "doctor": CommandLocation.SESSION_RUNTIME,
     "bootstrap": CommandLocation.HOST,
     "init": CommandLocation.EITHER,
     "eda": CommandLocation.HOST,
@@ -2085,8 +2085,8 @@ def _reject_source_project_command(command: str, project_root: Path) -> int | No
 # Runtime-location table (ADR 0028 Decision 2): where each command may run.
 # Container-only commands ARE the Booley workflow — they act on the Session
 # Runtime. Host-only commands create/serve the container boundary itself.
-# `doctor` is dual (context-aware checks inside); `host doctor` diagnoses the host
-# from the host; `cheat` runs anywhere.
+# `doctor` checks the Project from inside the Sandbox; `host doctor` diagnoses the
+# host from the host; `cheat` runs anywhere.
 # `shell` needs host Docker too, but keeps its own tailored refusal in
 # _cmd_shell ("you are already inside a sandbox — just use this shell").
 _CONTAINER_ONLY_COMMANDS = frozenset(

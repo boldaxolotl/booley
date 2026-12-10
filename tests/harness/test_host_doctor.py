@@ -6,6 +6,7 @@ import argparse
 import ast
 import os
 import re
+import subprocess
 from collections import deque
 from pathlib import Path
 
@@ -16,19 +17,26 @@ from booley.config.sandbox import project_image_name
 from booley.core.user_paths import config_dir
 from booley.harness import doctor
 from booley.harness.setup import readiness
+from booley.harness.setup.docker_image import DOCKER_IMAGE
+from booley.presentation import colors
 from booley.runtime import auth_token, images, session
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_spec import SandboxSpec
 from tests.architecture.import_graph import analyze_imports
+from tests.booley_checkouts_support import isolate_git
 from tests.docker_cli_guard import docker_cli_answers
 from tests.harness.booley_cli_support import run_booley
 from tests.harness.doctor_environment_support import answer_image_check, patch_doctor_environment
+from tests.harness.doctor_host_support import answer_doctor_commands
 from tests.harness.doctor_run_support import (
     enter_sandbox,
     finding_messages,
+    place_on_host,
     runtime_setup,
     write_project,
 )
+from tests.harness.test_doctor import doctor_project, issue_claude_spec, prepared_worktree
+from tests.runtime.test_sandbox_remedy_workflows import HEADLESS_REFRESH
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import SANDBOX_IMAGE_ID, store_issued_spec
 
@@ -51,12 +59,21 @@ _EXTRACTED_DOCTOR_NAMES = (
 )
 
 
+def _patch_host_environment(
+    monkeypatch: pytest.MonkeyPatch, root: Path, booley_dir: Path, **kwargs
+) -> list[list[str]]:
+    """The healthy whole-run fixture, placed on the host where `booley host doctor` runs."""
+    commands = patch_doctor_environment(monkeypatch, root, booley_dir, **kwargs)
+    place_on_host(monkeypatch)
+    return commands
+
+
 def _freshness_case_setup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> tuple[readiness.ProjectAudit, str | None, str, list[images.Intent]]:
     image = "custom-img" if case == "custom-dockerfile-stale" else "booley-sandbox"
     booley_dir = write_project(tmp_path, sandbox_image=image if image == "custom-img" else None)
-    patch_doctor_environment(
+    _patch_host_environment(
         monkeypatch,
         tmp_path,
         booley_dir,
@@ -74,6 +91,8 @@ def _freshness_case_setup(
         )
     elif case == "lifecycle-error":
         intents = answer_image_check(monkeypatch, raises=images.ImageLifecycleError("boom"))
+    elif case == "unreadable-input":
+        intents = answer_image_check(monkeypatch, raises=OSError("unreadable input"))
     elif case == "custom-dockerfile-stale":
         dockerfile = booley_dir / "docker" / "Dockerfile"
         dockerfile.parent.mkdir(parents=True, exist_ok=True)
@@ -95,6 +114,7 @@ def _freshness_case_setup(
         "stale",
         "unadopted",
         "lifecycle-error",
+        "unreadable-input",
         "missing-image",
         "no-docker",
         "custom-dockerfile-stale",
@@ -129,8 +149,9 @@ def test_host_doctor_image_freshness_uses_readonly_lifecycle_check(
     warns = [f for f in findings if f.severity is Severity.WARN]
     if case == "current":
         assert warns == []
-    elif case == "lifecycle-error":
-        assert any(f.severity is Severity.SKIP and "boom" in f.message for f in findings)
+    elif case in {"lifecycle-error", "unreadable-input"}:
+        reason = "boom" if case == "lifecycle-error" else "unreadable input"
+        assert any(f.severity is Severity.SKIP and reason in f.message for f in findings)
     else:
         assert len(warns) == 1
         assert warns[0].check_id == "sandbox.image-stale"
@@ -139,6 +160,84 @@ def test_host_doctor_image_freshness_uses_readonly_lifecycle_check(
     if case == "baked-booley-mismatch":
         # The issued record's image, not the one devcontainer.json names.
         assert f"issued Sandbox Image '{SANDBOX_IMAGE_ID}'" in warns[0].message
+
+
+_OLD = "2000-01-01T00:00:00Z"
+_NEW = "2099-01-01T00:00:00Z"
+_CUSTOM_IMAGE = "openc910-booley-sandbox"
+# row: (image build times, run options, pass | silent, text the check's rows have or lack)
+_STALENESS_ROWS = {
+    "custom-fresh": (
+        {_CUSTOM_IMAGE: _NEW},
+        {"image": _CUSTOM_IMAGE, "dockerfile_mtime": 1000.0},
+        "pass",
+        "newer than its Dockerfile",
+    ),
+    "custom-no-dockerfile": (
+        {_CUSTOM_IMAGE: _OLD},
+        {"image": _CUSTOM_IMAGE},
+        "silent",
+        "custom sandbox image",
+    ),
+    "user-managed": (
+        {"base": _NEW, "derived": _OLD, "custom/user-image:latest": _OLD},
+        {"image": "custom/user-image:latest"},
+        "silent",
+        "bakes current Booley|custom sandbox image|project image",
+    ),
+    # A generated image is never judged against the project Dockerfile, even when that file is newer.
+    "derived-skips-dockerfile": (
+        {"base": _NEW, "derived": _NEW},
+        {"dockerfile_mtime": 2e9},
+        "silent",
+        "custom sandbox image",
+    ),
+    "bakes-unknown": ({}, {"bakes_unknown": True}, "silent", "bakes current Booley|stale code"),
+}
+
+
+@pytest.mark.parametrize("row", _STALENESS_ROWS)
+def test_host_doctor_image_freshness_judges_image_build_times(
+    row: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Build times and baked sources judge a Sandbox Image only where they apply."""
+    from booley.harness import doctor_shared, host_doctor
+
+    created, options, kind, text = _STALENESS_ROWS[row]
+    booley_dir = write_project(tmp_path, sandbox_image=options.get("image"))
+    _patch_host_environment(
+        monkeypatch, tmp_path, booley_dir, bakes_unknown=bool(options.get("bakes_unknown"))
+    )
+    names = {"base": DOCKER_IMAGE, "derived": project_image_name(tmp_path)}
+    stamps = {names.get(role, role): stamp for role, stamp in created.items()}
+
+    def answer(argv: list[str], _env: dict[str, str]) -> subprocess.CompletedProcess[str] | None:
+        stamp = next((t for name, t in stamps.items() if name in argv), None)
+        if "{{json .Created}}" in argv and stamp:
+            return subprocess.CompletedProcess(argv, 0, stdout=f'"{stamp}"\n', stderr="")
+        return None
+
+    answer_doctor_commands(monkeypatch, answer)
+    if "dockerfile_mtime" in options:
+        dockerfile = booley_dir / "docker" / "Dockerfile"
+        dockerfile.parent.mkdir(parents=True, exist_ok=True)
+        dockerfile.write_bytes(b"FROM booley-sandbox\n")
+        os.utime(dockerfile, (options["dockerfile_mtime"],) * 2)
+    project = readiness.load_project(tmp_path).project
+    assert project is not None
+
+    image = doctor_shared.sandbox_image(project)
+    result = host_doctor.inspect_sandbox_image_freshness(
+        project, "docker", image, checkout=tmp_path
+    )
+
+    warns = [f.message for f in result.report.findings if f.severity is Severity.WARN]
+    passes = [f.message for f in result.report.findings if f.severity is Severity.PASS]
+    if kind == "silent":
+        assert not [m for m in warns + passes if re.search(text, m)]
+    else:
+        assert warns == []
+        assert any(text in message for message in passes)
 
 
 def _assert_recovery_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -204,7 +303,7 @@ def test_host_doctor_prerequisites_recovery_runtime_and_issuance(
     from booley.harness import host_doctor
 
     booley_dir = write_project(tmp_path)
-    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    _patch_host_environment(monkeypatch, tmp_path, booley_dir)
     project = readiness.load_project(tmp_path).project
     assert project is not None
 
@@ -356,7 +455,7 @@ def test_booley_doctor_dispatches_to_host_and_sandbox_producers_preserving_cli(
         stale = doctor.run_doctor_result(args, tmp_path, record_clean=False)
         assert finding_messages(stale, Severity.WARN, check_id="sandbox.image-stale")
 
-        patch_doctor_environment(monkeypatch, tmp_path, tmp_path / ".booley", image_exists=False)
+        _patch_host_environment(monkeypatch, tmp_path, tmp_path / ".booley", image_exists=False)
         assert doctor.run_doctor(args, tmp_path) == 1
     else:
         assert any("BOOLEY_CONTAINER=1" in m for m in finding_messages(result, Severity.PASS))
@@ -393,7 +492,7 @@ def _host_project(
     """A Project on a healthy fake host, entered; returns its Booley Directory and commands."""
     # A short image name keeps the Summary table from wrapping its rows.
     booley_dir = write_project(tmp_path, sandbox_image="unit-image")
-    commands = patch_doctor_environment(
+    commands = _patch_host_environment(
         monkeypatch, tmp_path, booley_dir, image_exists=image_exists
     )
     monkeypatch.chdir(tmp_path)
@@ -714,3 +813,66 @@ def test_host_doctor_grades_host_agent_credentials(
     assert _tree(tmp_path, config_dir()) == before
     if case == "stored-key-readable":  # the WARN's chmod fix is the user's to run
         assert auth_token.token_path("codex").stat().st_mode & 0o777 == 0o644
+
+
+@pytest.mark.parametrize("checkout", ["main", "worktree", "invalid-main"])
+def test_host_doctor_checks_the_main_checkouts_sandbox_spec_from_a_linked_worktree(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    checkout: str,
+) -> None:
+    isolate_git(tmp_path, monkeypatch)  # also unsets BOOLEY_DIR, which prepare refuses
+    main = tmp_path / "main"
+    toml = doctor_project(main)
+    root = main if checkout == "main" else prepared_worktree(main, tmp_path / "thread")
+    if checkout == "invalid-main":
+        toml.write_text("sandbox = 1\n", encoding="utf-8")
+    _patch_host_environment(monkeypatch, root, root / ".booley", rebuilt_memory="1g")
+    git = subprocess.run.__self__  # the Git fake that environment installed
+    monkeypatch.chdir(root)
+
+    run_booley(monkeypatch, "host", "doctor")
+    out = colors.strip_ansi(capsys.readouterr().out)
+
+    if checkout == "invalid-main":
+        assert re.search(r"✗  Sandbox checks skipped - the main checkout .* config", out)
+        assert "run `booley host doctor` in" in out
+        assert "provenance matches" not in out
+        return
+    # Interactive Git reads the checkout's own Booley Directory, not the main checkout's.
+    assert [o["cwd"] for _, o in git.calls("job_logs")] == [root / ".booley"]
+    assert "!  issued Sandbox spec differs from the spec `booley init` would issue" in out
+    assert "no issued Sandbox spec" not in out
+    assert ("this is a linked worktree of" in out) is (checkout == "worktree")
+    # The drift remedy recreates the main checkout's Sandbox via `booley session refresh`.
+    assert HEADLESS_REFRESH in " ".join(out.split())
+    assert "VS Code" not in out
+
+
+def test_host_doctor_fails_on_agent_app_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    booley_dir = write_project(tmp_path)
+    toml_path = booley_dir / "booley.toml"
+    toml_path.write_text(
+        toml_path.read_text(encoding="utf-8")
+        .replace("[agent]\n", '[agent]\nprovider = "codex"\n')
+        .replace('"subscription"', '"api_key"'),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-fixture")
+    issue_claude_spec(tmp_path)
+    _patch_host_environment(monkeypatch, tmp_path, booley_dir)
+    monkeypatch.chdir(tmp_path)
+
+    rc = run_booley(monkeypatch, "host", "doctor")
+
+    output = colors.strip_ansi(capsys.readouterr().out)
+    assert rc == 1
+    assert (
+        "  ✗  issued Sandbox spec Agent CLIs ['claude', 'codex'] (BOOLEY_AGENT_APP 'claude')"
+        in output
+    )
+    assert re.search(r"^  ✗ failed +1$", output, re.M)
+    assert "[agent] clis ['codex']" in output

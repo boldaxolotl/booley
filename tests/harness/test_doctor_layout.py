@@ -202,7 +202,9 @@ def _setup_doctor_layout_error(monkeypatch, repo, outside, case):
 )
 @pytest.mark.parametrize("command", [["doctor"], ["host", "doctor"]], ids=["doctor", "host"])
 def test_run_doctor_layout_error_uses_fail_glyph(capsys, monkeypatch, tmp_path, case, command):
-    place(monkeypatch, RuntimeLocation.HOST)
+    # Each Doctor command in its own venue: `booley doctor` runs only in the Sandbox.
+    venue = RuntimeLocation.HOST if command[0] == "host" else RuntimeLocation.ISSUED_SANDBOX
+    place(monkeypatch, venue)
     repo, outside = tmp_path / "repo", tmp_path / "outside"
     init_repo(repo)
     outside.mkdir()

@@ -22,11 +22,12 @@ from booley.harness import doctor_deep as deep
 from booley.runtime import auth_token, health
 from booley.runtime.agents import UsageLimitError, model_unavailable_error
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.session import issuance_invalidation, session_runtime
+from booley.runtime.session import SANDBOX_IMAGE_ID_ENV, session_runtime
 from tests.agent_call_fake import install_agent
 from tests.booley_checkouts_support import LAYOUTS, linked_worktree
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
 from tests.flows.sim.test_verilator_build_reuse_record import flow_project
+from tests.harness.doctor_environment_support import use_real_developer_probes
 from tests.harness.doctor_host_support import (
     answer_doctor_commands,
     raise_child_peak_rss,
@@ -156,8 +157,8 @@ def _project(root):
     )
 
 
-def _host_project(root, monkeypatch, build=None):
-    """A Project (from *build*) in a real Git repository, on a host that answers as healthy."""
+def _sandbox_project(root, monkeypatch, build=None):
+    """A Project (from *build*) in a real Git repository, in a Sandbox that answers as healthy."""
     git_init(root)
     project = (build or _project)(root)
     seed_sandbox_files(root)
@@ -174,7 +175,7 @@ def _deep_run(project, *, skip_agents=False):
 
 
 def test_missing_targets_are_incomplete_even_without_health_warning(tmp_path, monkeypatch):
-    project = _host_project(tmp_path, monkeypatch)
+    project = _sandbox_project(tmp_path, monkeypatch)
     # No Target carries a `doctor:` marker, and the optional FPGA Flow is configured.
     core = tmp_path / "unit.core"
     core.write_bytes(re.sub(rb", booley: \{[^}]*\}", b"", core.read_bytes()))
@@ -199,29 +200,26 @@ def test_missing_targets_are_incomplete_even_without_health_warning(tmp_path, mo
 
 
 @pytest.mark.parametrize(
-    ("identity", "skip_agents", "reasons"),
+    ("image", "skip_agents", "reasons"),
     [
-        (f"{IMAGE}\nother\n", False, {"booley-version-mismatch"}),
-        (f"\n{booley.__version__}\n", False, {"image-identity-unavailable"}),
-        (f"{IMAGE}\nnot a version!\n", False, {"sandbox-version-unavailable"}),
-        (f"{IMAGE}\n{booley.__version__}\n", False, set()),
-        (f"{IMAGE}\n{booley.__version__}\n", True, {"agent-checks"}),
+        ("", False, {"image-identity-unavailable"}),
+        ("not-an-image-id", False, {"image-identity-unavailable"}),
+        (IMAGE, False, set()),
+        (IMAGE, True, {"agent-checks"}),
     ],
-    ids=["version-mismatch", "no-image", "bad-version", "clean", "agents-skipped"],
+    ids=["no-image", "bad-image", "clean", "agents-skipped"],
 )
 def test_deep_attempt_names_what_it_could_not_qualify(
-    tmp_path, monkeypatch, identity, skip_agents, reasons
+    tmp_path, monkeypatch, image, skip_agents, reasons
 ):
-    """The Sandbox identity probe and the omitted agent checks decide what a run qualifies."""
-    project = _host_project(tmp_path, monkeypatch)
+    """The Sandbox's own image identity and the omitted agent checks decide what a run qualifies.
 
-    def answer(argv, _env):
-        # Only the probe that enters the Sandbox container reports its identity.
-        if "booley-session-test" in argv and argv[-4:-1] == ["python3", "-I", "-c"]:
-            return subprocess.CompletedProcess(argv, 0, identity, "")
-        return None
+    Inside the Sandbox the image ID comes from its environment and the Booley version is
+    this interpreter's, so a version mismatch cannot arise.
+    """
+    project = _sandbox_project(tmp_path, monkeypatch)
+    monkeypatch.setenv(SANDBOX_IMAGE_ID_ENV, image)
 
-    answer_doctor_commands(monkeypatch, answer)
     _result, record = _deep_run(project, skip_agents=skip_agents)
 
     named = {
@@ -231,9 +229,9 @@ def test_deep_attempt_names_what_it_could_not_qualify(
         "agent-checks",
     }
     assert named & set(record.reasons) == reasons
-    # A host run makes no developer probe, so it can never qualify.
-    assert "developer-probe" in record.reasons
-    assert record.image_id == (IMAGE if identity.startswith(IMAGE) else None)
+    assert ("developer-probe" in record.reasons) is skip_agents
+    assert record.image_id == (IMAGE if image == IMAGE else None)
+    assert record.booley_version == booley.__version__
 
 
 # sha256(selector)[:16], the stable completeness identifier Doctor requires per Target.
@@ -261,15 +259,11 @@ def _core_resolution_project(root):
     return project
 
 
-@pytest.mark.parametrize("runtime", ["available", "recovery-pending"])
 def test_core_resolution_requires_and_completes_one_identifier_per_selected_target(
-    tmp_path, monkeypatch, runtime
+    tmp_path, monkeypatch
 ):
     """Deep completeness names exactly the selected Targets and completes each verdict."""
-    project = _host_project(tmp_path, monkeypatch, _core_resolution_project)
-    if runtime == "recovery-pending":
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-        issuance_invalidation.prepare(str(tmp_path.resolve()))
+    project = _sandbox_project(tmp_path, monkeypatch, _core_resolution_project)
     payloads = []
 
     def answer(argv, _env):
@@ -288,19 +282,12 @@ def test_core_resolution_requires_and_completes_one_identifier_per_selected_targ
     result, record = _deep_run(project)
 
     rows = {(f.severity.value, f.message) for f in result.findings if ".core" in f.message}
-    identifiers = {_SIM_OK_ID, _SIM_BAD_ID}
-    if runtime == "available":
-        assert payloads == [["sim_bad", "sim_ok"]], "the unselected Target is never resolved"
-        assert {
-            ("pass", ".core Target 'sim_ok' resolves"),
-            ("fail", ".core Target 'sim_bad' fails to resolve"),
-        } <= rows
-        assert identifiers.isdisjoint(record.reasons)
-    else:
-        assert payloads == [], "an unavailable runtime dispatches nothing"
-        skip = ("skip", ".core resolvability skipped - Sandbox recovery is pending on this host")
-        assert skip in rows
-        assert identifiers <= set(record.reasons)
+    assert payloads == [["sim_bad", "sim_ok"]], "the unselected Target is never resolved"
+    assert {
+        ("pass", ".core Target 'sim_ok' resolves"),
+        ("fail", ".core Target 'sim_bad' fails to resolve"),
+    } <= rows
+    assert {_SIM_OK_ID, _SIM_BAD_ID}.isdisjoint(record.reasons)
 
 
 _MODEL_CONFIG = """
@@ -370,6 +357,7 @@ def _model_probe_run(
             raise RuntimeError("boom")
         return _ACCEPTED
 
+    use_real_developer_probes(monkeypatch)
     calls = install_agent(monkeypatch, answer).calls
     raise_child_peak_rss(monkeypatch)
     result, record = _deep_run(SimpleNamespace(project_root=tmp_path, booley_dir=booley_dir))

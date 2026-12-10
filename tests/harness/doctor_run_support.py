@@ -1,21 +1,23 @@
 """Whole-run helpers for the Doctor tests: a fixture Project, the run, and its findings.
 
-``enter_sandbox`` fakes the Sandbox venue check and the Sandbox image contents; ``set_venue``
-and ``runtime_setup`` place the run on the host or in the Sandbox; ``script_flow`` answers a
+``enter_sandbox`` places the run at a Sandbox location; ``set_venue`` and ``runtime_setup``
+place the run in the Sandbox or, for a host-placed producer, on the host; ``script_flow`` answers a
 Flow's commands.
 """
 
 from __future__ import annotations
 
 import argparse
+import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from booley.audit.diagnostic_results import DiagnosticFinding, Severity
+from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
 from booley.config.sandbox import project_image_name
 from booley.core.booley_layout import DOCTOR_TMP_DIR
-from booley.harness import doctor, web_isolation
+from booley.harness import doctor, host_diagnostics
 from booley.runtime import project_gitignore, runtime_context
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_spec import SandboxSpec
@@ -25,6 +27,20 @@ from tests.sandbox_spec_support import write_hand_written_devcontainer
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import store_issued_spec
 from tests.subprocess_budget import run_bounded_child
+
+
+def place_on_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Move a whole-run fixture to the host, where `booley host doctor` and Doctor's
+    host-placed producers run, with Docker installed."""
+    place(monkeypatch, RuntimeLocation.HOST)
+    runtime = "doc" + "ker"
+    monkeypatch.setattr(shutil, "which", lambda name: runtime if name == runtime else None)
+    report = DiagnosticReport((DiagnosticFinding(Severity.PASS, "Host Bootstrap docker: ok"),))
+    monkeypatch.setattr(
+        host_diagnostics,
+        "inspect_host",
+        lambda _root, *, sandbox_root=None: host_diagnostics.HostDiagnosticResult(report, runtime),
+    )
 
 
 def run_doctor(
@@ -43,13 +59,29 @@ def run_doctor(
     return doctor.run_doctor_result(args, root, record_clean=record_clean)
 
 
+def run_host_doctor(monkeypatch: pytest.MonkeyPatch, root: Path) -> SimpleNamespace:
+    """Run `booley host doctor` on *root*; return its ``findings`` and ``exit_code``."""
+    from booley.harness import doctor_shared, host_doctor_cmd
+
+    reporters: list[doctor_shared.Reporter] = []
+    create = doctor_shared.create_reporter
+
+    def created(*args, **kwargs) -> doctor_shared.Reporter:
+        reporters.append(create(*args, **kwargs))
+        return reporters[-1]
+
+    # The command returns only its exit code; its reporter holds the findings.
+    monkeypatch.setattr(doctor_shared, "create_reporter", created)
+    code = host_doctor_cmd.run_host_doctor(argparse.Namespace(), root)
+    [reporter] = reporters
+    return SimpleNamespace(findings=tuple(reporter.findings or ()), exit_code=code)
+
+
 def enter_sandbox(
     monkeypatch: pytest.MonkeyPatch, location: RuntimeLocation = RuntimeLocation.ISSUED_SANDBOX
 ) -> None:
-    """Make the host fixtures' Doctor run inside the Sandbox, healthy apart from the test."""
+    """Place the fixtures' Doctor run in the Sandbox at *location*."""
     place(monkeypatch, location)
-    # The next line stands in for a file the Sandbox Image installs, which a test host lacks.
-    monkeypatch.setattr(web_isolation, "policy_error", lambda: None)
 
 
 def findings(result: doctor.DoctorRunResult, check_id: str) -> list[DiagnosticFinding]:
@@ -202,7 +234,10 @@ def git_init(root: Path) -> None:
 def set_venue(
     monkeypatch: pytest.MonkeyPatch, inside: bool, sandbox=RuntimeLocation.ISSUED_SANDBOX
 ) -> None:
-    place(monkeypatch, sandbox if inside else RuntimeLocation.HOST)
+    if inside:
+        place(monkeypatch, sandbox)
+    else:
+        place_on_host(monkeypatch)
     # The suite inherits the shell it runs in, and an agent CLI exports the
     # markers _check_host_agent_session keys off — a run started from Claude
     # Code would otherwise record different events than one from a plain

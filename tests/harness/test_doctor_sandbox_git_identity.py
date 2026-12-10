@@ -64,6 +64,10 @@ class _SandboxGit:
             self.monkeypatch.setenv(f"GIT_CONFIG_KEY_{index}", key)
             self.monkeypatch.setenv(f"GIT_CONFIG_VALUE_{index}", value)
 
+    def clear_override(self) -> None:
+        """Remove the ``GIT_CONFIG_COUNT`` override, as a hand-written spec may."""
+        self.monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+
     def set_full_override(self) -> None:
         """Set the override exactly as Booley issues it for ``[agent.git]``."""
         self.set_override(("user.name", AGENT_NAME), ("user.email", AGENT_EMAIL))
@@ -328,6 +332,7 @@ def test_doctor_reports_each_git_check_and_honours_its_waiver(
     if waived is None:
         sandbox_git.set_full_override()
     else:
+        sandbox_git.clear_override()
         sandbox_git.write_identity("global", *_VISITOR)
         sandbox_git.add_credential_helper("global", "store")
         waiver = (
