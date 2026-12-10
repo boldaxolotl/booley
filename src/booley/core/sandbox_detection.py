@@ -7,6 +7,7 @@ same question.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path, PurePosixPath
 
 from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, PROJECT_DATA_MOUNT_PATH
@@ -48,6 +49,16 @@ def sandbox_doctor(options: str = "") -> str:
 _MOUNTINFO = Path("/proc/self/mountinfo")
 #: Mount points only Session Issuance creates; a process cannot unmount them unprivileged.
 _ISSUED_MOUNT_TARGETS = (BOOLEY_DIR_TARGET, PROJECT_DATA_MOUNT_PATH)
+_OCTAL_ESCAPE = re.compile(r"\\([0-7]{3})")
+
+
+def _mount_point(field: str) -> PurePosixPath:
+    """Decode a mountinfo mount point field.
+
+    The kernel writes space, tab, newline and backslash in it as three-digit octal
+    escapes (``\\040``, ``\\011``, ``\\012``, ``\\134``).
+    """
+    return PurePosixPath(_OCTAL_ESCAPE.sub(lambda match: chr(int(match[1], 8)), field))
 
 
 def issued_mount_points(*, unreadable: bool) -> bool:
@@ -65,8 +76,7 @@ def issued_mount_points(*, unreadable: bool) -> bool:
         fields = line.split()
         if len(fields) < 5:
             continue
-        # Field 5 is the mount point; spaces in it are escaped as ``\040``.
-        mount_point = PurePosixPath(fields[4].replace("\\040", " "))
+        mount_point = _mount_point(fields[4])
         if any(mount_point.is_relative_to(target) for target in _ISSUED_MOUNT_TARGETS):
             return True
     return False
@@ -91,7 +101,7 @@ def mount_filesystem_type(path: Path) -> str | None:
         fields, rest = head.split(), tail.split()
         if len(fields) < 5 or not rest:
             continue
-        mount_point = PurePosixPath(fields[4].replace("\\040", " "))
+        mount_point = _mount_point(fields[4])
         depth = len(mount_point.parts)
         if target.is_relative_to(mount_point) and (best is None or depth >= best[0]):
             best = (depth, rest[0])

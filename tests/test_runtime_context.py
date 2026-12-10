@@ -249,6 +249,36 @@ ISSUED = runtime_context.RuntimeLocation.ISSUED_SANDBOX
 HAND_WRITTEN = runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX
 
 
+def _mount_line(mount_point: str, filesystem: str) -> str:
+    return f"36 35 98:0 /src {mount_point} rw shared:1 - {filesystem} /dev/x rw\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a POSIX mount table names POSIX paths")
+@pytest.mark.parametrize(
+    ("mounts", "path", "remapped"),
+    [
+        ([("/", "overlay"), ("/w/.booley", "fakeowner")], "/w/.booley", True),
+        ([("/w/.booley", "fakeowner"), ("/", "overlay")], "/w/.booley/slots", True),
+        ([("/", "overlay"), ("/w", "virtiofs"), ("/w", "ext4")], "/w/.booley", False),
+        ([("/", "overlay"), ("/w/a\\134b\\040c", "9p")], "/w/a\\b c/.booley", True),
+        ([("/w", "fakeowner")], "/other/.booley", None),
+        (None, "/w/.booley", None),
+    ],
+    ids=["deepest", "deepest-first", "overmounted", "escaped", "no-mount", "unreadable"],
+)
+def test_remaps_ownership_reads_the_mount_holding_the_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mounts: list[tuple[str, str]] | None,
+    path: str,
+    remapped: bool | None,
+) -> None:
+    text = None if mounts is None else "".join(_mount_line(*mount) for mount in mounts)
+    _use_mountinfo(monkeypatch, tmp_path, text)
+    # The paths need not exist: realpath of an absent POSIX path is the path itself.
+    assert runtime_context.remaps_ownership(Path(path)) is remapped
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [

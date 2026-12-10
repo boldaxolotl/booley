@@ -75,6 +75,7 @@ from tests.harness.doctor_environment_support import (
     patch_doctor_environment,
     t3_pin,
 )
+from tests.harness.doctor_host_support import answer_doctor_commands
 from tests.harness.doctor_run_support import (
     enter_sandbox,
     finding_messages,
@@ -143,20 +144,14 @@ def _answer_command(
     returncode: int = 0,
     stdout: str = "",
     stderr: str = "",
-    raises: OSError | None = None,
 ) -> None:
-    """Answer the commands *matches* selects, or with *raises* fail to launch them.
-
-    Every other command goes to the current fake.
-    """
+    """Answer the commands *matches* selects; pass every other one to the current fake."""
     other_commands = doctor.subprocess.run
 
     def run(cmd, **kwargs):
-        if not matches([str(part) for part in cmd]):
-            return other_commands(cmd, **kwargs)
-        if raises is not None:
-            raise raises
-        return subprocess.CompletedProcess(cmd, returncode, stdout=stdout, stderr=stderr)
+        if matches([str(part) for part in cmd]):
+            return subprocess.CompletedProcess(cmd, returncode, stdout=stdout, stderr=stderr)
+        return other_commands(cmd, **kwargs)
 
     monkeypatch.setattr(doctor.subprocess, "run", run)
 
@@ -2647,6 +2642,11 @@ _SANDBOX_PAYLOAD = (
 )
 
 
+def _yosys_fails_to_launch(argv: list[str], _env: dict[str, str]) -> None:
+    if argv == ["yosys", "-V"]:
+        raise PermissionError(13, "x")
+
+
 @pytest.mark.parametrize(
     "sandbox", [RuntimeLocation.ISSUED_SANDBOX, RuntimeLocation.HAND_WRITTEN_SANDBOX]
 )
@@ -2655,9 +2655,7 @@ def test_sandbox_checks_its_own_payload_in_place(sandbox, tmp_path, monkeypatch)
     _prepare_row(monkeypatch, "inside-marker")
     monkeypatch.delenv("BOOLEY_SANDBOX_FLAVOR", raising=False)
     _answer_command(monkeypatch, lambda cmd: cmd == ["bwave", "gui", "--help"], returncode=1)
-    _answer_command(
-        monkeypatch, lambda cmd: cmd == ["yosys", "-V"], raises=PermissionError(13, "x")
-    )
+    answer_doctor_commands(monkeypatch, _yosys_fails_to_launch)
 
     result = run_doctor(tmp_path)
 
