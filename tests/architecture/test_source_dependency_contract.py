@@ -1411,7 +1411,6 @@ _AGENTS_TEST_INTERNAL_ALLOWLIST = frozenset(
         "harness/test_web_isolation.py",
         "mcp_tools/test_coverage_analyst.py",
         "mcp_tools/test_specialist.py",
-        "mcp_tools/test_specialist_resources.py",
         "runtime/test_codex_gateway_per_cli.py",
         "runtime/test_codex_gateway_spawn.py",
         "runtime/test_execution_ports.py",

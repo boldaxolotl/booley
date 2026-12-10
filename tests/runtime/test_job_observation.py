@@ -98,11 +98,11 @@ def _seed_claims_db(db_path: Path, me: ProcessIdentity, entries) -> None:
                     schema_version, execution_id, owner_kind, lease_state,
                     lease_generation, owner_pid, owner_identity_kind,
                     owner_identity_scope, owner_start_token, budget_mb,
-                    reservation_mb, run_alone, seats_json, wall_s, companion,
+                    reservation_mb, run_alone, seats_json, wall_s,
                     unmeasured, queue_reason, job_json, admitted
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -132,7 +132,6 @@ def _seed_claims_db(db_path: Path, me: ProcessIdentity, entries) -> None:
                     1 if memory.get("run_alone") else 0,
                     json.dumps(memory.get("seats", {})),
                     memory.get("wall_s"),
-                    1 if memory.get("companion") else 0,
                     memory.get("unmeasured"),
                     payload.get("queue_reason"),
                     json.dumps(payload["job"]) if "job" in payload else None,
@@ -386,8 +385,8 @@ def test_queued_job_reports_its_wait(tmp_path, me, entries, position, queue):
 
 # A work item's claim carries its Job's run ID and says it is a work item (or no label).
 _ITEM_LABEL = {"run_id": "one", "flow": "sim", "target": "a", "test": "alpha", "work_item": True}
-# A mutation coordinator: a memory-class companion claim reserving nothing.
-_COORDINATOR = ("h", None, own(memory={"budget_mb": 1000, "reservation_mb": 0, "companion": True}))
+# A mutation coordinator: a memory-class 0 MiB ordinary claim.
+_COORDINATOR = ("h", None, own(memory={"budget_mb": 1000, "reservation_mb": 0}))
 # `booley session enter` exports the execution ID, so a CLI Job's own claim is execution-owned.
 _EXECUTION = {"owner_kind": "execution", "execution_id": "a1" * 16}
 # The item's claim is unlabelled: it inherits the session's execution ID too.
@@ -411,6 +410,11 @@ def _beside_other_holder(kind):
         ([_COORDINATOR, ("h", None, {})], "running", None),
         ([_COORDINATOR, ("w", None, {})], "queued", 1),
         ([_COORDINATOR, ("h", None, {"job": _ITEM_LABEL})], "running", None),
+        (
+            [_COORDINATOR, ("h", None, {"job": _ITEM_LABEL}), ("w", None, {"job": _ITEM_LABEL})],
+            "running",
+            None,
+        ),
         ([_COORDINATOR, ("w", None, {"job": _ITEM_LABEL})], "queued", 1),
         (_beside_other_holder("w"), "queued", 1),
         (_beside_other_holder("h"), "running", None),
@@ -421,6 +425,7 @@ def _beside_other_holder(kind):
         "item-holds",
         "item-waits",
         "labelled-item-holds",
+        "labelled-item-holds-and-waits",
         "labelled-item-waits",
         "own-execution-waits",
         "own-execution-holds",
