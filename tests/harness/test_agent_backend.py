@@ -810,8 +810,9 @@ def sandbox(monkeypatch):
 
     for name in ("BOOLEY_PRIMARY_PROVIDER", "BOOLEY_PRIMARY_AUTH", "BOOLEY_AGENT_APP"):
         monkeypatch.delenv(name, raising=False)
-    # boundary: the host's Agent CLI sign-ins
-    monkeypatch.setattr(auth_token, "cli_logged_in", lambda *_a, **_kw: False)
+    monkeypatch.setattr(  # boundary: the host's Agent CLI sign-ins
+        auth_token, "cli_logged_in", lambda *_a, **_kw: False
+    )
     set_backend_config(None)
 
     def choose(*, inside: bool) -> None:
@@ -1020,8 +1021,9 @@ def test_unnamed_default_cli_is_the_first_usable(
     """With no CLI named, Booley's internal calls run on the first signed-in CLI, Claude first."""
     from booley.runtime import auth_token
 
-    # boundary: the host's Agent CLI sign-ins
-    monkeypatch.setattr(auth_token, "cli_logged_in", lambda app, *_a, **_kw: app in logged_in)
+    monkeypatch.setattr(  # boundary: the host's Agent CLI sign-ins
+        auth_token, "cli_logged_in", lambda app, *_a, **_kw: app in logged_in
+    )
     _write_toml(tmp_path / ".booley", "booley.toml", "")
 
     load_backend_config(tmp_path)
@@ -1076,8 +1078,9 @@ def test_launch_picks_from_the_offered_clis_claude_first(
     """The pick walks the CLIs the venue offers, Claude first even when the app is Codex."""
     from booley.runtime import auth_token
 
-    # boundary: the host's Agent CLI sign-ins
-    monkeypatch.setattr(auth_token, "cli_logged_in", lambda *_a, **_kw: True)
+    monkeypatch.setattr(  # boundary: the host's Agent CLI sign-ins
+        auth_token, "cli_logged_in", lambda *_a, **_kw: True
+    )
     place(monkeypatch, venue)
     monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
     monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)

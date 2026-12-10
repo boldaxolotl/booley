@@ -42,8 +42,9 @@ def test_form_note_names_the_cli_the_launch_picks(empty_home, tmp_path, monkeypa
     """With no default named, the form's note shows the first usable CLI, as the run will."""
     monkeypatch.delenv("BOOLEY_PRIMARY_PROVIDER")
     place(monkeypatch, RuntimeLocation.HOST)
-    # boundary: the host's Agent CLI sign-ins
-    monkeypatch.setattr(auth_token, "cli_logged_in", lambda cli, *_a, **_kw: cli == usable)
+    monkeypatch.setattr(  # boundary: the host's Agent CLI sign-ins
+        auth_token, "cli_logged_in", lambda cli, *_a, **_kw: cli == usable
+    )
     worktree = tmp_path / "wt"
     worktree.mkdir()
     write_config(worktree, '[agent]\nauth = "subscription"\n')

@@ -28,7 +28,9 @@ def _agent_clis_signed_in(monkeypatch):
     from booley.runtime import auth_token
     from booley.runtime.agents import set_backend_config
 
-    monkeypatch.setattr(auth_token, "cli_logged_in", lambda *_a, **_kw: True)
+    monkeypatch.setattr(  # boundary: the host's Agent CLI sign-ins
+        auth_token, "cli_logged_in", lambda *_a, **_kw: True
+    )
     set_backend_config(None)
     yield
     set_backend_config(None)
