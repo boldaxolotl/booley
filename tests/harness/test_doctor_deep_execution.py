@@ -757,7 +757,7 @@ def test_real_qualification_applies_warning_waiver_without_inventing_execution(
 
 
 def _run_core_resolve_snippet(worktree, monkeypatch) -> list:
-    from booley.fusesoc import fusesoc_registry
+    from booley.fusesoc import target_setup
     from booley.runtime import core_resolution
     from booley.targets.catalog import TargetCatalog
 
@@ -767,7 +767,7 @@ def _run_core_resolve_snippet(worktree, monkeypatch) -> list:
         TargetCatalog, "build", staticmethod(lambda _root: SimpleNamespace(select=lambda s: s))
     )
     monkeypatch.setattr(
-        fusesoc_registry,
+        target_setup,
         "resolve_target_handle",
         lambda _handle, *, build_root: build_roots.append(build_root),
     )

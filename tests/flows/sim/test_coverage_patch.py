@@ -11,8 +11,8 @@ from booley.flows.sim.verilator_coverage import (
     VERILATOR_COVERAGE_INSTRUMENTATION,
     SimulationBuildVariant,
 )
-from booley.fusesoc.fusesoc_registry import FuseSocError
 from booley.targets.catalog import TargetCatalog
+from booley.targets.domain import FuseSocError
 from tests.flows.sim import test_verilator_build_reuse_engine as engine
 from tests.flows.sim.test_verilator_coverage_build_reuse import (
     _build,

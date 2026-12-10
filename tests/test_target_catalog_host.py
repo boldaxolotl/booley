@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import core_discovery
 from booley.harness import doctor
 from booley.targets.catalog import TargetCatalog
 from tests.conftest import require_symlinks, symlink_or_skip
@@ -51,7 +51,7 @@ def test_catalog_restores_tb_tags_across_symlinks(
     root = tmp_path
     prefix, tb_decl = _author_alias_core(root, layout)
     if layout == "recursive":
-        original_plan = fusesoc_registry.prepare_core_library_plan
+        original_plan = core_discovery.prepare_core_library_plan
 
         def with_alias_library(project_root):
             plan = original_plan(project_root)
@@ -62,7 +62,7 @@ def test_catalog_restores_tb_tags_across_symlinks(
             )
 
         # Real duplicate-core discovery, independent of platform traversal order.
-        monkeypatch.setattr(fusesoc_registry, "prepare_core_library_plan", with_alias_library)
+        monkeypatch.setattr(core_discovery, "prepare_core_library_plan", with_alias_library)
     stripped_calls = []
     if strip_tags:
         from fusesoc.capi2.core import CoreInterface as Core

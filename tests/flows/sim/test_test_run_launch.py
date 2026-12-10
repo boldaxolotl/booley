@@ -77,7 +77,7 @@ def _preview(root: Path, inspection: SimpleNamespace, selection):
     with (
         patch("booley.flows.sim.execution.engine.TargetCatalog.build", return_value=inspection),
         patch(
-            "booley.flows.sim.execution.engine.fusesoc_registry.setup_command_for_handle",
+            "booley.flows.sim.execution.engine.target_setup.setup_command_for_handle",
             return_value=["setup"],
         ),
     ):

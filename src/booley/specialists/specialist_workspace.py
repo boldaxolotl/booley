@@ -164,7 +164,7 @@ def _project_category_paths(
     project_root: Path, repository_root: Path, scope: tuple[str, ...]
 ) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...]]:
     """Resolve Project-owned roles, then express them in the copied Git tree."""
-    from booley.fusesoc.fusesoc_registry import canonical_project_path, classified_sources
+    from booley.fusesoc.target_sources import canonical_project_path, classified_sources
 
     sources = classified_sources(project_root, strict=True)
     prefix = project_root.relative_to(repository_root)

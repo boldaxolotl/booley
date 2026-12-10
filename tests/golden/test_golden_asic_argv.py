@@ -20,7 +20,7 @@ import pytest
 from booley.flows.implementation_comparison import selected_target_handle
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
+from booley.fusesoc.target_setup import ResolvedFile, ResolvedTarget
 from booley.targets.catalog import TargetCatalog
 from tests.golden.conftest import assert_matches_golden, normalize_work_dir
 from tests.path_tool_fake import PathToolFake

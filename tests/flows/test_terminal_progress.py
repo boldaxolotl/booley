@@ -165,7 +165,7 @@ def test_progress_footer_preserves_each_log_owner(tmp_path):
 @pytest.fixture
 def lint_pair(tmp_path, monkeypatch):
     """Two lint Targets resolved without Verilator; returns ``build(boundary) -> LintFlow``."""
-    from booley.fusesoc import fusesoc_registry
+    from booley.fusesoc import target_setup
 
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
     monkeypatch.delenv(INVOCATION_ORIGIN_ENV, raising=False)
@@ -185,7 +185,7 @@ def lint_pair(tmp_path, monkeypatch):
     )
 
     def resolve(target, *, build_root, **_kwargs):
-        return fusesoc_registry.ResolvedTarget(
+        return target_setup.ResolvedTarget(
             name=target.selector,
             vlnv=target.vlnv,
             toplevel="top",
@@ -194,10 +194,10 @@ def lint_pair(tmp_path, monkeypatch):
             parameters={},
             build_root=build_root,
             edam_path=build_root / "demo.eda.yml",
-            files=(fusesoc_registry.ResolvedFile(str(source), "systemVerilogSource"),),
+            files=(target_setup.ResolvedFile(str(source), "systemVerilogSource"),),
         )
 
-    monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", resolve)
+    monkeypatch.setattr(target_setup, "resolve_target_handle", resolve)
 
     def build(boundary):
         flow = LintFlow()

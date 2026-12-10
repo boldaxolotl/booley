@@ -13,7 +13,8 @@ from booley.agent_workspace.isolation import (
     hide_opposite_sources,
     remove_shadow_package,
 )
-from booley.fusesoc.fusesoc_registry import FuseSocError, classified_sources
+from booley.fusesoc.target_sources import classified_sources
+from booley.targets.domain import FuseSocError
 
 
 def _write_core(

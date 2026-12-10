@@ -31,7 +31,7 @@ from booley.flows.sim.mode import SimulationMode
 from booley.flows.sim.request import SimRequest
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.terminal_progress import current_progress
-from booley.fusesoc.fusesoc_registry import ResolvedFile
+from booley.fusesoc.target_setup import ResolvedFile
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.mcp.flow_adapter import flow_schema
 from booley.targets.catalog import TargetCatalog

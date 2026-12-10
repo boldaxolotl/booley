@@ -11,12 +11,13 @@ import pytest
 from booley.core import doctor_selftest
 from booley.core.booley_dir import BooleyPaths
 from booley.flows.baseline_worktree import baseline_worktree
-from booley.fusesoc import fusesoc_registry, target_inspection
+from booley.fusesoc import target_inspection, target_setup, target_sources
 from booley.targets.catalog import PreparedTargetSelection, TargetCatalog
 from booley.targets.domain import (
     AmbiguousTargetError,
     DuplicateTargetError,
     ForeignTargetHandleError,
+    FuseSocError,
     IncompatibleTargetError,
     StaleTargetCatalogError,
     TargetRef,
@@ -180,7 +181,7 @@ def test_catalog_rejects_same_root_drift(project: Path) -> None:
     with pytest.raises(StaleTargetCatalogError):
         catalog.core_closure([handle])
     with pytest.raises(StaleTargetCatalogError):
-        fusesoc_registry.setup_command_for_handle(handle, build_root=project / "build")
+        target_setup.setup_command_for_handle(handle, build_root=project / "build")
 
 
 def test_catalog_rejects_handle_from_another_snapshot(project: Path) -> None:
@@ -360,9 +361,7 @@ def test_real_baseline_worktree_receives_an_independent_catalog(tmp_path: Path) 
         with pytest.raises(ForeignTargetHandleError):
             active_catalog.inspect(baseline)
         with pytest.raises(ForeignTargetHandleError):
-            fusesoc_registry.require_current_target_handle(
-                active, project_root=baseline.project_root
-            )
+            target_setup.require_current_target_handle(active, project_root=baseline.project_root)
 
 
 def test_external_booley_directory_does_not_retarget_catalog_root(
@@ -455,7 +454,7 @@ def test_inspection_rejects_invalid_parameter_before_missing_source_deferral(
 
     catalog = TargetCatalog.build(tmp_path)
 
-    with pytest.raises(fusesoc_registry.FuseSocError, match="invalid literal"):
+    with pytest.raises(FuseSocError, match="invalid literal"):
         catalog.inspect(catalog.select("lint_new"))
 
 
@@ -501,7 +500,7 @@ def test_handle_setup_does_not_resolve_selector_again(
     # Selecting the token again without Doctor authority would hide the Target.
     monkeypatch.delenv(doctor_selftest.INTERNAL_KIND_ENV)
 
-    command = fusesoc_registry.setup_command_for_handle(handle, build_root=project / "build")
+    command = target_setup.setup_command_for_handle(handle, build_root=project / "build")
 
     assert handle.doctor_private is True
     assert command[-3:] == ["--target", "lint_private", "acme:ip:alpha:1.0"]
@@ -580,7 +579,7 @@ def test_authored_flag_selects_parameter_and_dependency(tmp_path):
     assert inspection.parameters["W"]["default"] == 4
     assert {item.path for item in inspection.inputs} == {"top.sv", "dependency.sv"}
     ref = TargetRef("sim", "proof:param:conditional:1", tmp_path / "top.core")
-    sources = fusesoc_registry.target_source_files_for_ref(tmp_path, ref)
+    sources = target_sources.target_source_files_for_ref(tmp_path, ref)
     assert "conditional_tb.sv" in sources.tb_files
     assert "top.sv" in sources.rtl_source_files
 
@@ -635,7 +634,7 @@ def test_typed_sim_harness_roles_preserve_selected_compile_inputs(tmp_path):
             next(item for item in inspection.inputs if item.path == "shared/driver.c").file_type
             == "cSource"
         )
-    sources = fusesoc_registry.classified_sources(tmp_path, strict=True)
+    sources = target_sources.classified_sources(tmp_path, strict=True)
     assert sources.rtl_source_files == ("shared/dut.sv",)
     assert set(sources.tb_files) == {
         "shared/tb.sv",
@@ -652,7 +651,7 @@ def test_explicit_role_wins_over_sim_inference_and_conflicts_refuse(tmp_path):
     core.write_text(
         core.read_text().replace("- shared/main.cpp", "- shared/main.cpp: {tags: [rtl]}")
     )
-    sources = fusesoc_registry.classified_sources(tmp_path, strict=True)
+    sources = target_sources.classified_sources(tmp_path, strict=True)
     assert "shared/main.cpp" in sources.rtl_source_files
     catalog = TargetCatalog.build(tmp_path)
     inspection = catalog.inspect(catalog.select("sim"))
@@ -660,8 +659,8 @@ def test_explicit_role_wins_over_sim_inference_and_conflicts_refuse(tmp_path):
     core.write_text(
         core.read_text().replace("files: [shared/tb.sv]", "files: [shared/tb.sv, shared/main.cpp]")
     )
-    with pytest.raises(fusesoc_registry.FuseSocError, match=r"conflicting source roles.*main.cpp"):
-        fusesoc_registry.classified_sources(tmp_path, strict=True)
+    with pytest.raises(FuseSocError, match=r"conflicting source roles.*main.cpp"):
+        target_sources.classified_sources(tmp_path, strict=True)
 
 
 def test_prepared_omitted_selection_is_opt_in(project):
@@ -698,7 +697,7 @@ def test_inspection_failure_names_unprovided_dependency(tmp_path: Path) -> None:
     )
     catalog = TargetCatalog.build(tmp_path)
 
-    with pytest.raises(fusesoc_registry.FuseSocError) as excinfo:
+    with pytest.raises(FuseSocError) as excinfo:
         catalog.inspect(catalog.select("sim"))
 
     assert str(excinfo.value).endswith(

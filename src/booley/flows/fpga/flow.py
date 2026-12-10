@@ -65,10 +65,11 @@ from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.target_parameters import vlogdefine_args, vlogparam_specs
 from booley.flows.terminal_progress import ProgressText, observe_source_names
 from booley.flows.tool_runs import setup_runner
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_setup
 from booley.presentation import colors
 from booley.presentation.terminal_table import render_table
 from booley.runtime.platform_paths import posix_relpath
+from booley.targets.domain import FuseSocError
 from booley.targets.parameter_integrity import validate_top_parameter_intent
 
 from .. import artifacts, run_evidence
@@ -286,7 +287,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
                             target, recipe, role="candidate", revision=candidate_revision
                         )
                     )
-            except (fusesoc_registry.FuseSocError, OSError, ValueError) as exc:
+            except (FuseSocError, OSError, ValueError) as exc:
                 errors.append(f"candidate {target}: {exc}")
 
         baseline_ref = self.args.baseline
@@ -339,7 +340,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
                                 target, recipe, role="baseline", revision=revision
                             )
                         )
-                    except (fusesoc_registry.FuseSocError, OSError, ValueError) as exc:
+                    except (FuseSocError, OSError, ValueError) as exc:
                         errors.append(f"baseline {target}: {exc}")
         except (BaselineWorktreeError, ImplementationComparisonError) as exc:
             errors.append(f"baseline: {exc}")
@@ -432,7 +433,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
                 return resolve_target_execution_ref(
                     handle, ref, build_root=selected_root, runner=runner
                 )
-            return fusesoc_registry.resolve_target_handle(
+            return target_setup.resolve_target_handle(
                 handle, build_root=selected_root, runner=runner
             )
 
