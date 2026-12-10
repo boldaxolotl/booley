@@ -207,8 +207,7 @@ Flow's page says which files in it to open.
 **Dry runs.** `--dry-run` prints a JSON plan of each unit of work: Target,
 sources, constraints, parameters, and the exact commands. It exits `0` when
 everything can be planned and `2` otherwise, still showing the parts that
-could be planned. A `mutation` dry run plans one unit for the whole run and
-lists no commands. An ordinary or coverage `sim` dry run instead prints how
+could be planned. An ordinary or coverage `sim` dry run instead prints how
 many work items each Target has pending.
 
 When a Flow fails for a reason you can't explain, run `booley doctor` (see

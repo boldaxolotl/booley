@@ -68,7 +68,7 @@ test = [
     "cryptography==51.0.1",
     "hypothesis>=6.170.14",
     "pytest==9.2.0",
-    "pytest-asyncio==1.4.0",
+    "pytest-asyncio==1.4.1.post1",
     # official_build (tests/harness/test_image_build_contracts.py) builds with
     # --no-isolation, so the test environment carries the build backend; keep
     # the floor equal to [build-system] requires.
@@ -104,7 +104,7 @@ quality = [
     # Exact pin: a floor let three different ruff versions coexist locally, so
     # `ruff format --check` disagreed with CI. Before bumping, re-run
     # `ruff check .` + `ruff format --check .`.
-    "ruff==0.17.2",
+    "ruff==0.17.4",
 ]
 # Every development tool: the union of the extras above.
 dev = [

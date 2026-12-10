@@ -689,10 +689,7 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
             return None
         try:
             selection = PreparedTargetSelection.resolve(
-                self.args.work_dir,
-                self.args.target,
-                for_flow=self._target_flow,
-                select_omitted=not self.target_required,
+                self.args.work_dir, self.args.target, for_flow=self.name, select_omitted=True
             )
         except (FuseSocError, OSError, ValueError) as exc:
             return EndpointOutcome(
@@ -707,17 +704,10 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
             )
         return None
 
-    # The Flow whose Targets this Flow runs on; None runs on its own.
-    target_selection_flow: ClassVar[str | None] = None
-
-    @property
-    def _target_flow(self) -> str:
-        return self.target_selection_flow or self.name
-
     @property
     def _selects_targets(self) -> bool:
         """Whether this built-in Flow resolves a Target selection before admission."""
-        return self.accepts_target and self._target_flow in TARGET_AWARE_FLOWS
+        return self.accepts_target and self.name in TARGET_AWARE_FLOWS
 
     def prepare_endpoint_invocation(self) -> PreparedInvocation | EndpointOutcome:
         """Carry the resolved Target selection, or just the ordinary run when none is selected."""
@@ -731,7 +721,7 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
         if prepared is not None and prepared.matches(self.args.work_dir, self.args.target):
             return prepared
         return PreparedTargetSelection.resolve(
-            self.args.work_dir, self.args.target, for_flow=self._target_flow
+            self.args.work_dir, self.args.target, for_flow=self.name
         )
 
     def _selected_target_handles(self) -> tuple[TargetHandle, ...]:

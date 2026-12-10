@@ -61,14 +61,12 @@ def _main(
     capsys: pytest.CaptureFixture[str],
     *args: str,
     target: str = "sim",
-    reserved: list[bool] | None = None,
 ) -> tuple[int, str, dict[str, Any]]:
     """Run ``booley flow mutation`` on the project at ``tmp_path/project``.
 
     Returns the exit code, everything the run printed and the flat ``mutation.json``
     report (``{}`` when none was written).  Generation is stubbed, so a scope that gets past
-    validation ends the run there instead of building anything.  *reserved* records
-    whether an invocation directory still without its report existed by then.
+    validation ends the run there instead of building anything.
     """
     root = tmp_path / "project"
     reports = tmp_path / "reports"
@@ -77,16 +75,9 @@ def _main(
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     reached = EndpointOutcome(exit_code=EXIT_SUCCESS, report_text="reached generation")
     (reports / "mutation.json").unlink(missing_ok=True)  # never read a previous run's report
-
-    def _reach(*_args: object) -> EndpointOutcome:
-        if reserved is not None:
-            runs = (reports / "mutation").glob("[0-9]*")
-            reserved.append(any(not (run / "report.json").exists() for run in runs))
-        return reached
-
     # Private seam: the fake build stages only `rtl/*.sv`, so a faked campaign cannot
     # materialize the vendored and generated scope entries the passing cases name.
-    with patch.object(MutationFlow, "_generate", side_effect=_reach):
+    with patch.object(MutationFlow, "_generate", return_value=reached):
         code = MutationFlow().main(
             ["--work-dir", str(root), "--report-dir", str(reports), "--target", target, *args]
         )
@@ -134,18 +125,12 @@ def test_unusable_scope_entries_end_as_error_in_dry_and_real_runs(
         assert reason in dry_out, label
         _assert_real_report(code, report, label)
         assert reason in out, label
-        last_line = dry_out.rstrip().splitlines()[-1]
-        first_line = report["report_text"].splitlines()[0]
-        if reason == "--scope is empty":  # an option refusal, before planning
-            assert last_line.startswith(f"RESULT: ERROR (scope: {reason}"), label
-        else:
-            assert last_line.startswith("Dry-run planning failed: --scope entry"), label
-            assert first_line.startswith("mutation planning failed: --scope entry"), label
-            assert reason in report["detail"]["plan"]["aggregate_errors"][0], label
+        for printed in (dry_out, out):
+            last_line = printed.rstrip().splitlines()[-1]
+            assert last_line.startswith("RESULT: ERROR (scope: --scope "), label
 
     # Vendored and generated files may be named explicitly: both runs get past validation.
-    for extra in (("--dry-run",), ()):
-        reserved: list[bool] = []
+    for extra in ((), ("--dry-run",)):
         code, _, _ = _main(
             tmp_path,
             monkeypatch,
@@ -155,10 +140,8 @@ def test_unusable_scope_entries_end_as_error_in_dry_and_real_runs(
             "--count",
             "3",
             *extra,
-            reserved=reserved,
         )
         assert code == EXIT_SUCCESS, extra
-        assert reserved == ([] if extra else [True]), extra
 
     # A file the Target still lists but that is gone from disk is refused by both runs alike.
     (root / "rtl/a.sv").unlink()
@@ -172,29 +155,28 @@ def test_unusable_scope_entries_end_as_error_in_dry_and_real_runs(
             _assert_real_report(code, report, "deleted Target file")
 
 
-_NO_RTL = (
-    "Target 'sim' has no mutable RTL "
-    "(only testbench, vendored, generated or non-Verilog inputs); pass --scope."
-)
-
-
 @pytest.mark.parametrize(
-    ("target", "dry_result", "result"),
+    ("target", "result"),
     [
         pytest.param(
             "sim",
-            f"Dry-run planning failed: {_NO_RTL}",
-            f"mutation planning failed: {_NO_RTL}",
+            "RESULT: ERROR (scope: Target 'sim' has no mutable RTL "
+            "(only testbench, vendored, generated or non-Verilog inputs); pass --scope.)",
             id="no-mutable-rtl",
         ),
         pytest.param(
             "nosuch",
-            *["mutation Target selection failed: Unknown target 'nosuch'"] * 2,
+            "RESULT: ERROR (target: Unknown target 'nosuch'; selectable Targets: lint, sim)",
             id="unknown",
         ),
         pytest.param(
+            "sim,lint",
+            "RESULT: ERROR (options: --target must select exactly one Target)",
+            id="list",
+        ),
+        pytest.param(
             "lint",
-            *["mutation Target selection failed: Target 'lint' cannot be driven by the 'sim'"] * 2,
+            "RESULT: ERROR (target: Target 'lint' cannot be driven by the 'sim' Flow",
             id="not-a-sim-target",
         ),
     ],
@@ -204,7 +186,6 @@ def test_target_refusals_without_scope_name_their_own_cause(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     target: str,
-    dry_result: str,
     result: str,
 ) -> None:
     """AC1-AC3: with no ``--scope``, each Target refusal names its own cause, dry and real."""
@@ -230,8 +211,8 @@ def test_target_refusals_without_scope_name_their_own_cause(
 
     assert dry_code == EXIT_ERROR
     _assert_real_report(code, report, target)
-    assert dry_result in dry_out
-    assert report["report_text"].startswith(result), out
+    for printed in (dry_out, out):
+        assert printed.rstrip().splitlines()[-1].startswith(result), printed
 
 
 def test_repeated_scope_path_is_scoped_once_and_scope_flags_accumulate(
@@ -257,42 +238,9 @@ def test_repeated_scope_path_is_scoped_once_and_scope_flags_accumulate(
         endpoint = _make_endpoint(
             tmp_path, monkeypatch, scope=scope, extra_args=[*extra, "--dry-run"]
         )
-        result, unit = _run_count_preview(endpoint, monkeypatch)
+        result, _ = _run_count_preview(endpoint, monkeypatch)
         assert result.exit_code == EXIT_SUCCESS, scope
-        assert unit["sources"] == expected, scope
-
-
-@pytest.mark.parametrize("section", ["mutation", "sim"])
-@pytest.mark.parametrize("extra", [("--dry-run",), ()], ids=["dry", "real"])
-def test_only_mutation_enablement_turns_mutation_off(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    extra: tuple[str, ...],
-    section: str,
-) -> None:
-    """``[flows.mutation].enabled`` turns Mutation off; the sim Flow's switch does not."""
-    root = tmp_path / "project"
-    root.mkdir()
-    _author_project(root)
-    toml = root / ".booley" / "booley.toml"
-    toml.write_text(
-        toml.read_text("utf-8") + f"[flows.{section}]\nenabled = false\n", encoding="utf-8"
-    )
-    args = ("--scope", "vendor/v.sv", "--count", "3", *extra)
-    if section == "sim":  # `_main` stops a real run at generation
-        code, out, _ = _main(tmp_path, monkeypatch, capsys, *args)
-        assert code == EXIT_SUCCESS, out
-        return
-    for key, value in _flow_env(tmp_path / "logs").items():
-        monkeypatch.setenv(key, value)
-    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
-    argv = ["--work-dir", str(root), "--report-dir", str(tmp_path / "reports")]
-
-    outcome = MutationFlow().execute_cli([*argv, "--target", "sim", *args]).outcome
-
-    assert outcome.report_text == "mutation is disabled ([flows.mutation].enabled = false)."
-    assert (outcome.exit_code, outcome.refused) == (EXIT_ERROR, True)
+        assert result.detail["scope"] == expected, scope
 
 
 def test_mutation_errors_carry_hints_that_fit_their_cause(
