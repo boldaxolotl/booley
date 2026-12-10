@@ -326,7 +326,12 @@ Try:
   attributed setup failure, no pass, and unchanged source and bundle hashes.
 - `legacy-presim.toml`: `legacy-per-test` is disclosed, each test gets its own private build,
   and nothing claims a shared bundle.
-- Optionally cross-check with `fixtures/simulation-record/validate_campaign.py`.
+- Optionally cross-check two Simulation Records with the functions in
+  `fixtures/simulation-record/validate_campaign.py`: pass the record's
+  `.booley/flow-reports/sim/<N>/targets/<Target>/simulation.json` to
+  `validate_runtime_isolation` for `runtime-inputs` and to
+  `validate_legacy_builds` for `legacy-presim`. Each raises `ValueError` on a
+  fault.
 Look for: global serialization, a leaked build root, a failed hook reported as a pass.
 
 ### 16. external-image — Externally supplied image (~15 min, optional follow-up)

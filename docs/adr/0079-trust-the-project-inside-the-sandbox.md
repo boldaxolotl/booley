@@ -18,12 +18,11 @@ merges first-run state into the per-Sandbox agent home, set-if-absent:
   directory) and the Booley Directory are trusted in both apps: Claude
   `projects[<path>].hasTrustDialogAccepted`, Codex
   `[projects."<path>"] trust_level = "trusted"`. Each path is written resolved
-  and as spelled, so a symlinked workspace or a linked Booley Directory entry
-  matches whichever form the app checks. The Booley Directory is a separate
-  bind outside the Project Root, so it needs its own entry. A Booley Directory
-  spelling that resolves to the Project Root or one of its parents (a
-  `.booley` link to `/` or the home directory) is never trusted: Claude trusts
-  everything below a trusted directory.
+  and as spelled, so a symlinked workspace matches whichever form the app
+  checks. A symlinked `.booley` is refused (ADR 0073), and a Booley Directory
+  spelling that resolves to the Project Root or one of its parents (such as a
+  `BOOLEY_DIR` naming `/` or the home directory) is never trusted: Claude
+  trusts everything below a trusted directory.
 - **Onboarding, only with a credential.** Claude `hasCompletedOnboarding` and
   a default `theme` (`dark`, in the Claude settings file, only when neither
   Claude file sets one) are written only when the registrar's own credential
@@ -80,14 +79,3 @@ the only gate the user could not pre-answer in a Codespace.
   instead of silently losing the file.
 - The Codex edit uses the existing in-place TOML editor; its rewrite is
   tracked in [#1666](https://github.com/boldaxolotl/booley/issues/1666).
-
-## Amendments (2026-12-04)
-
-Recorded while implementing
-[#6373](https://github.com/boldaxolotl/booley/issues/6373).
-
-- **No symlinked `.booley` trust root.** A symlinked `.booley` entry is
-  refused on both the host and inside the Sandbox (see ADR 0073). Recording
-  both resolved and spelled trust roots remains only for a symlinked workspace
-  and the `/booley` bind spelling; trusting a Booley Directory that resolves
-  to the Project Root or any of its ancestors remains refused.

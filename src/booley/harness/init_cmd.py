@@ -67,7 +67,6 @@ from booley.config.agent import (
 )
 from booley.config.feature_flags import directory_features, feature_enabled
 from booley.config.host_config import retired_project_policy_message
-from booley.core import sandbox_layout
 from booley.core.booley_dir import (
     BOOLEY_DIR_NAME,
     BooleyPaths,
@@ -339,11 +338,6 @@ FUSESOC_IGNORE_BODY = (
     "# worktrees whose .core copies share the project's VLNV — without this\n"
     "# marker FuseSoC's recursive --cores-root scan would let a stale worktree\n"
     "# core shadow the source at the Project Root and silently build the wrong RTL.\n"
-    "#\n"
-    "# One subtree is exempt BY DESIGN: cores/ (stealth authored cores).\n"
-    "# Booley scans it as a second root, so this marker never applies\n"
-    "# to it — do not drop a FUSESOC_IGNORE inside cores/ unless you mean to\n"
-    "# hide those cores from Booley too.\n"
 )
 
 
@@ -1007,8 +1001,7 @@ def _report_seeded_mounts(mounts: session.SandboxMounts) -> None:
     if mounts.mask_paths:
         ok(
             f"masking {len(mounts.mask_paths)} path(s) from the container: "
-            f"{', '.join(mounts.mask_paths)} (read-only empty binds over /work — and "
-            f"over {sandbox_layout.BOOLEY_DIR_TARGET} for .booley subtrees)"
+            f"{', '.join(mounts.mask_paths)} (read-only empty binds over /work)"
         )
 
 
@@ -1334,7 +1327,7 @@ def _print_configured_advisory(ctx: InitContext) -> None:
 _PUBLISHED_PROJECT_ORIGIN_PREFIX = "github.com/boldaxolotl/booley-prj-"
 
 #: Paths (relative to the Booley Directory) where a new untracked file changes
-#: the published setup — an added core is a new Target. Untracked files
+#: the published setup. Untracked files
 #: elsewhere are ignored on purpose: init writes its own (``.managed/``)
 #: and ordinary use leaves reports and notes behind, so counting
 #: them would flip the send-off on the first re-run.
@@ -1734,8 +1727,8 @@ BOOLEY_MASCOT = r"""
 def _step_guidance_links(ctx: InitContext, planned: InitPlan | None = None) -> None:
     """Create/repair the root AGENTS.md & CLAUDE.md links, host-side (F-13).
 
-    The Booley Directory lives at ``/booley`` inside the Sandbox, so
-    a link written relative to that mount dangles on the host. A host-side
+    The Booley Directory is ``/work/.booley`` inside the Sandbox, so
+    a link written to that absolute path dangles on the host. A host-side
     editor or agent then reads no guidance at all. ``ensure_guidance_links``
     targets a repo-local path valid on both host and runtime and falls back to a
     hardlink/copy where Windows forbids symlinks.

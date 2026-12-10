@@ -1056,7 +1056,6 @@ _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
         "ci/test_sandbox_image_contract.py",
         "docker/test_export_project_dependencies.py",
         "docker/test_validate_installed_artifact.py",
-        "docker/test_worktree_mount_paths_e2e.py",
         "docker_cli_guard.py",
         "docker_host_support.py",
         "docs/test_sandbox_doc_citations.py",
@@ -1101,7 +1100,6 @@ _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
         "runtime/test_project_image_native_dependencies.py",
         "runtime/test_project_resources.py",
         "runtime/test_project_resources_host.py",
-        "runtime/test_session_issuance.py",
         "shipped_docs_support.py",
         "test_project_inventory_cli.py",
     }
@@ -1413,7 +1411,6 @@ _AGENTS_TEST_INTERNAL_ALLOWLIST = frozenset(
         "harness/test_web_isolation.py",
         "mcp_tools/test_coverage_analyst.py",
         "mcp_tools/test_specialist.py",
-        "mcp_tools/test_specialist_resources.py",
         "runtime/test_codex_gateway_per_cli.py",
         "runtime/test_codex_gateway_spawn.py",
         "runtime/test_execution_ports.py",

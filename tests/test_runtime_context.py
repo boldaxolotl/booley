@@ -249,13 +249,42 @@ ISSUED = runtime_context.RuntimeLocation.ISSUED_SANDBOX
 HAND_WRITTEN = runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX
 
 
+def _mount_line(mount_point: str, filesystem: str) -> str:
+    return f"36 35 98:0 /src {mount_point} rw shared:1 - {filesystem} /dev/x rw\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a POSIX mount table names POSIX paths")
+@pytest.mark.parametrize(
+    ("mounts", "path", "remapped"),
+    [
+        ([("/", "overlay"), ("/w/.booley", "fakeowner")], "/w/.booley", True),
+        ([("/w/.booley", "fakeowner"), ("/", "overlay")], "/w/.booley/slots", True),
+        ([("/", "overlay"), ("/w", "virtiofs"), ("/w", "ext4")], "/w/.booley", False),
+        ([("/", "overlay"), ("/w/a\\134b\\040c", "9p")], "/w/a\\b c/.booley", True),
+        ([("/w", "fakeowner")], "/other/.booley", None),
+        (None, "/w/.booley", None),
+    ],
+    ids=["deepest", "deepest-first", "overmounted", "escaped", "no-mount", "unreadable"],
+)
+def test_remaps_ownership_reads_the_mount_holding_the_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mounts: list[tuple[str, str]] | None,
+    path: str,
+    remapped: bool | None,
+) -> None:
+    text = None if mounts is None else "".join(_mount_line(*mount) for mount in mounts)
+    _use_mountinfo(monkeypatch, tmp_path, text)
+    # The paths need not exist: realpath of an absent POSIX path is the path itself.
+    assert runtime_context.remaps_ownership(Path(path)) is remapped
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
         (_mountinfo("/", "/work", "/work/.devcontainer"), HAND_WRITTEN),
-        (_mountinfo("/", "/booley"), ISSUED),
         (_mountinfo("/", "/work/.booley"), ISSUED),
-        (_mountinfo("/", "/booley/masked"), ISSUED),
+        (_mountinfo("/", "/work/.booley/masked"), ISSUED),
         (_mountinfo("/", "/work", "/workspaces/repo", "/work/.booleyx"), HAND_WRITTEN),
         ("", HAND_WRITTEN),
         # Short records are skipped.
@@ -265,7 +294,6 @@ HAND_WRITTEN = runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX
     ],
     ids=[
         "devcontainer",
-        "booley",
         "work-booley",
         "under-booley",
         "lookalike",
@@ -289,16 +317,16 @@ def test_runtime_location_on_host_never_reads_mountinfo(
     host: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     # A host whose mountinfo happens to list an issued target is still the host.
-    _use_mountinfo(monkeypatch, tmp_path, _mountinfo("/booley"))
+    _use_mountinfo(monkeypatch, tmp_path, _mountinfo("/work/.booley"))
     assert runtime_context.runtime_location() is runtime_context.RuntimeLocation.HOST
 
 
 @pytest.mark.parametrize(
     ("env", "mounts", "plain", "code"),
     [
-        (None, ("/booley",), "booley init", "`booley init`"),
+        (None, ("/work/.booley",), "booley init", "`booley init`"),
         ("1", ("/",), "booley init in this Sandbox", "`booley init` in this Sandbox"),
-        ("1", ("/", "/booley"), "booley init on the host", "`booley init` on the host"),
+        ("1", ("/", "/work/.booley"), "booley init on the host", "`booley init` on the host"),
     ],
     ids=["host", "hand-written-sandbox", "issued-sandbox"],
 )
@@ -323,9 +351,8 @@ def test_booley_init_hint_names_the_location(
         ("0", "/.dockerenv", None, runtime_context.RuntimeLocation.HOST),
         ("0", None, ("/",), runtime_context.RuntimeLocation.HOST),
         (None, "/.dockerenv", ("/",), HAND_WRITTEN),
-        ("0", "/.dockerenv", ("/", "/booley"), ISSUED),
+        ("0", "/.dockerenv", ("/", "/work/.booley"), ISSUED),
         ("0", None, "issued", ISSUED),
-        ("0", None, "issued-alias", ISSUED),
         ("0", "/.dockerenv", "devcontainer-only", runtime_context.RuntimeLocation.HOST),
     ],
     ids=[
@@ -335,7 +362,6 @@ def test_booley_init_hint_names_the_location(
         "no-override",
         "override-in-issued-sandbox",
         "override-in-issued-sandbox-no-marker",
-        "override-in-alias-sandbox-no-marker",
         "override-devcontainer-mount-only",
     ],
 )

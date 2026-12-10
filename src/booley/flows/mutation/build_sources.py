@@ -29,14 +29,13 @@ def validate_mutation_closure(core_files: frozenset[Path]) -> None:
             raise MutationVariantError(f"unsupported generated/imperative core: {core_file}")
 
 
-def _copies(edam, root, project):
+def _copies(edam, root):
     copies = {}
     for core, metadata in edam["cores"].items():
         # FuseSoC wrote ``core_file`` relative to the build root's own spelling,
         # so fold its ``..`` lexically before following any link (a symlinked
         # Booley Directory would otherwise send the walk to the wrong parent).
         core_file = Path(os.path.normpath(root / metadata["core_file"])).resolve()
-        files_root = fusesoc_registry.core_files_root(core_file, project)
         for fileset in fusesoc_registry.read_core(core_file).get("filesets", {}).values():
             for entry in fileset.get("files", []):
                 for name, attrs in entry.items() if isinstance(entry, dict) else [(entry, {})]:
@@ -44,7 +43,7 @@ def _copies(edam, root, project):
                     destination = Path(attrs.get("copyto", exported))
                     if (root / destination).is_dir():
                         destination /= Path(name).name
-                    original = (files_root / name).resolve()
+                    original = (core_file.parent / name).resolve()
                     copies.setdefault(destination, set()).add((core, original, exported))
     return copies
 
@@ -57,7 +56,7 @@ def materialize_build_mutation(
     edam = yaml.safe_load(Path(resolved.edam_path).read_text(encoding="utf-8"))
     mutation = next(m for m in variants.mutations if m.index == index)
     source = (work_dir / mutation.file).resolve()
-    copies = _copies(edam, root, work_dir)
+    copies = _copies(edam, root)
     destinations = []
     for entry in edam["files"]:
         name = Path(entry["name"])

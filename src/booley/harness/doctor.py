@@ -42,7 +42,6 @@ from booley.config.flow_enablement import flow_enabled_from_config
 from booley.config.gateway import GATEWAY_AUTH
 from booley.config.jobs import SeatCapError, parse_seat_caps, seat_cap_fix
 from booley.config.project_config import lookup_target_section, normalize_tests_toml
-from booley.core import sandbox_layout
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, contains, is_main_checkout
 from booley.core.booley_layout import DOCTOR_TMP_DIR
 from booley.core.boundary import (
@@ -236,7 +235,7 @@ def _sandbox_venue(checkout: Path) -> _SandboxVenue:
     """Place *checkout* in the Sandbox that serves it, or say why its checks skip."""
     main = runtime_context.linked_worktree_owner(checkout)
     if main is None:
-        return _SandboxVenue(checkout, WORK_DIR, sandbox_layout.BOOLEY_DIR_TARGET, None)
+        return _SandboxVenue(checkout, WORK_DIR, PROJECT_DATA_MOUNT_PATH, None)
     local = BooleyPaths.for_checkout(checkout).checkout_dir.resolve()
     if not local.is_relative_to(checkout.resolve()):
         reason = (
@@ -244,9 +243,8 @@ def _sandbox_venue(checkout: Path) -> _SandboxVenue:
             "run `booley worktree prepare` in it"
         )
         return _SandboxVenue(main, None, None, reason)
-    data = BooleyPaths.for_authoritative_root(main).checkout_dir
-    work_dir = sandbox_mount_path(main.resolve(), data, checkout.resolve())
-    booley_dir = sandbox_mount_path(main.resolve(), data, local)
+    work_dir = sandbox_mount_path(main.resolve(), checkout.resolve())
+    booley_dir = sandbox_mount_path(main.resolve(), local)
     if work_dir is None or booley_dir is None:
         reason = (
             f"linked worktree {checkout} is outside the issued Sandbox mounts; "
@@ -1511,6 +1509,45 @@ def _check_container_uid(  # noqa: PLR0911 — ordered precondition ladder; each
     )
 
 
+def _check_sandbox_uid(
+    project: ProjectAudit | None, image: str, _pass: Check, _warn: Check, _fail: Fail
+) -> None:
+    """Compare this Sandbox user's uid with the .booley owner, in place.
+
+    A VM-backed host (Docker Desktop, Podman machine) shares the Booley Directory
+    through a filesystem that remaps ownership, so a mismatch there means nothing
+    and prints no line, as the host probe prints none on such a host. On a native
+    bind mount every mismatch FAILs, as the host probe's does. The fix names the
+    owner's uid: here ``os.getuid()`` is the container user, not the host user.
+    """
+    _warn = _warning_sink(_warn, "sandbox.uid-probe", subject=image)
+    if project is None or not hasattr(os, "getuid"):
+        return
+    uid = os.getuid()
+    try:
+        owner_uid = project.booley_dir.stat().st_uid
+    except OSError as exc:
+        _warn(f"could not stat {project.booley_dir}: {exc}")
+        return
+    if uid == owner_uid:
+        _pass(f"container agent uid {uid} matches .booley owner")
+        return
+    remapped = runtime_context.remaps_ownership(project.booley_dir)
+    if remapped is None:
+        _warn(
+            "could not read this Sandbox's mount table to tell whether the host remaps "
+            "bind-mount ownership"
+        )
+        return
+    if remapped:
+        return
+    _fail(
+        f"container agent uid {uid} != .booley owner uid "
+        f"{owner_uid}; bind-mounted files are unwritable in the sandbox",
+        f"rebuild the sandbox image with the agent user pinned to host uid {owner_uid}",
+    )
+
+
 def _project_declares_verible_lint(project: ProjectAudit | None) -> bool:
     """True when some ``.core`` lint Target selects the Verible EDA tool (ADR 0033).
 
@@ -1530,23 +1567,6 @@ def _project_declares_verible_lint(project: ProjectAudit | None) -> bool:
         and LINT_EDA_TOOL_FAMILIES.get(handle.eda_tool or "") == "verible"
         for handle in handles
     )
-
-
-def _no_docker_skip_reason() -> str:
-    """Why the container checks are being skipped inside the Sandbox.
-
-    Reading "runtime or sandbox image not available" from *inside* the Session
-    Runtime sounds like a fault (fpu F-19). It isn't: the sandbox deliberately
-    has no nested Docker, and these checks probe the *host's* images — so say
-    that, instead of a message written for the host case.
-    """
-    inside = (
-        "container checks not applicable in here - you are already inside the "
-        "Sandbox, which has no nested Docker"
-    )
-    if runtime_context.in_hand_written_sandbox():
-        return inside
-    return f"{inside}. Run `booley host doctor` on the host to check the Sandbox Image"
 
 
 def _check_current_runtime_web_isolation(_pass: Check, _fail: Fail) -> None:
@@ -1692,8 +1712,10 @@ def _check_egress_probes(proxy_url: str, _pass: Check, _fail: FailWithId) -> Non
         _pass(f"egress proxy {target} accepts connections; direct connects blocked ({tried})")
 
 
-def _check_container_runtime_payload(check: Callable[[str, list[str], str], None]) -> None:
-    """Check Booley, bwave, and provider-web policy baked into the image."""
+def _check_container_runtime_payload(
+    check: Callable[[str, list[str], str], None], web_policy: Callable[[], None]
+) -> None:
+    """Check Booley, bwave, and (through *web_policy*) provider-web policy baked into the image."""
     check(
         "bwave binary (native)",
         [
@@ -1711,11 +1733,7 @@ def _check_container_runtime_payload(check: Callable[[str, list[str], str], None
     check(
         "booley package in container", ["python3", "-c", "import booley"], "rebuild sandbox image"
     )
-    check(
-        "agent provider-side web access disabled",
-        ["python3", "-m", "booley.harness.web_isolation"],
-        "rebuild the sandbox image, then rebuild/reopen the Sandbox",
-    )
+    web_policy()
 
 
 def _run_container_checks(
@@ -1733,7 +1751,6 @@ def _run_container_checks(
     """
     doctor_shared.section("Container checks")
     if runtime_context.inside_session_runtime():
-        _check_current_runtime_web_isolation(reporter.pass_, reporter.fail_)
         _check_current_runtime_git_identity(
             project, checkout, reporter.pass_, reporter.warn_, reporter.skip_
         )
@@ -1742,7 +1759,7 @@ def _run_container_checks(
         _check_current_runtime_egress(
             reporter.pass_, reporter.warn_, reporter.fail_, probes=probes
         )
-        reporter.skip_(_no_docker_skip_reason())
+        _run_sandbox_payload_checks(project, checkout, image, verbose, reporter)
         return
 
     checkout_root = None if checkout is None else checkout.project_root
@@ -1759,8 +1776,33 @@ def _run_container_checks(
     container_check = _container_command_check(
         docker_exe, image, verbose, reporter.pass_, reporter.fail_
     )
-    _run_container_tool_checks(checkout, container_check)
+    _run_container_tool_checks(
+        checkout, container_check, lambda: _check_image_web_policy(container_check)
+    )
     _check_riscv_toolchain(docker_exe, image, reporter.pass_, reporter.skip_, reporter.fail_)
+
+
+def _run_sandbox_payload_checks(
+    project: ProjectAudit | None,
+    checkout: ProjectAudit | None,
+    image: str,
+    verbose: bool,
+    reporter: Reporter,
+) -> None:
+    """Check this Sandbox's own uid, EDA tools, runtime payload and RISC-V promises in place.
+
+    The commands run as an agent shell here runs them, with the host probe's argv.
+    """
+    _check_sandbox_uid(project, image, reporter.pass_, reporter.warn_, reporter.fail_)
+    _run_container_tool_checks(
+        checkout,
+        _command_check([], verbose, reporter.pass_, reporter.fail_),
+        lambda: _check_current_runtime_web_isolation(reporter.pass_, reporter.fail_),
+    )
+    # The RISC-V flavor bakes its marker into the image's environment, so it is ours too.
+    flavor = os.environ.get("BOOLEY_SANDBOX_FLAVOR")
+    findings = eda_environment.audit_riscv_toolchain_in_place(flavor, run=run_captured_bounded)
+    _report_eda_findings(findings, reporter.pass_, reporter.fail_)
 
 
 ContainerCheck = Callable[..., None]
@@ -1770,26 +1812,34 @@ def _container_command_check(
     docker_exe: str, image: str, verbose: bool, _pass: Check, _fail: Fail
 ) -> ContainerCheck:
     """Return a check that passes when *cmd* exits zero in a fresh *image* container."""
+    return _command_check([docker_exe, "run", "--rm", image], verbose, _pass, _fail)
+
+
+def _command_check(prefix: list[str], verbose: bool, _pass: Check, _fail: Fail) -> ContainerCheck:
+    """Return a check that passes when *prefix* + *cmd* exits zero."""
 
     def _container_check(description: str, cmd: list[str], fix: str = "") -> None:
         try:
-            result = run_captured_bounded([docker_exe, "run", "--rm", image, *cmd], timeout=30)
+            result = run_captured_bounded([*prefix, *cmd], timeout=30)
             if result.returncode == 0:
                 _pass(description)
                 if verbose and result.stdout.strip():
                     info(f"    {result.stdout.strip().splitlines()[0]}")
             else:
                 _fail(description, fix)
-        except (subprocess.SubprocessError, FileNotFoundError):
+        except (subprocess.SubprocessError, OSError):
             _fail(f"{description} (timeout/error)", fix)
 
     return _container_check
 
 
 def _run_container_tool_checks(
-    project: ProjectAudit | None, _container_check: ContainerCheck
+    project: ProjectAudit | None, _container_check: ContainerCheck, web_policy: Callable[[], None]
 ) -> None:
-    """Check the EDA tools and Booley runtime payload baked into the sandbox image."""
+    """Check the EDA tools and Booley runtime payload baked into the sandbox image.
+
+    *web_policy* reports the provider-side web policy row, after the Booley package row.
+    """
     _container_check("verilator", ["verilator", "--version"], "rebuild sandbox image")
     _container_check("yosys", ["yosys", "-V"], "rebuild sandbox image")
     _container_check("iverilog", ["iverilog", "-V"], "rebuild sandbox image")
@@ -1812,7 +1862,7 @@ def _run_container_tool_checks(
     #     it shadowing the wrapper on PATH, so `bwave gui` fails for a human
     #     at a shell while the MCP tool (which calls the wrapper directly)
     #     keeps working — exactly the asymmetry this check makes visible.
-    _check_container_runtime_payload(_container_check)
+    _check_container_runtime_payload(_container_check, web_policy)
 
     # Conditional (ADR 0034 / F1): only a project with a Cocotb Target needs
     # cocotb in the image — the vanilla SV project is never faulted for it.
@@ -1826,6 +1876,15 @@ def _run_container_tool_checks(
         )
 
 
+def _check_image_web_policy(_container_check: ContainerCheck) -> None:
+    """Check the provider-side web policy baked into the image, in a fresh container."""
+    _container_check(
+        "agent provider-side web access disabled",
+        ["python3", "-m", "booley.harness.web_isolation"],
+        "rebuild the sandbox image, then rebuild/reopen the Sandbox",
+    )
+
+
 def _check_riscv_toolchain(
     docker_exe: str, image: str, _pass: Check, _skip: Check, _fail: Fail
 ) -> None:
@@ -1834,6 +1893,13 @@ def _check_riscv_toolchain(
     findings = eda_environment.audit_riscv_toolchain(
         docker_exe, image, flavor, run=run_captured_bounded
     )
+    _report_eda_findings(findings, _pass, _fail)
+
+
+def _report_eda_findings(
+    findings: tuple[eda_environment.EdaEnvironmentFinding, ...], _pass: Check, _fail: Fail
+) -> None:
+    """Render EDA environment findings as PASS or FAIL lines."""
     for finding in findings:
         if finding.severity is eda_environment.EdaFindingSeverity.PASS:
             _pass(finding.message)
@@ -1879,7 +1945,7 @@ def _run_mcp_checks(
     doctor_shared.section("Sandbox setup checks")
     inside = runtime_context.inside_session_runtime()
     if inside:
-        _check_sandbox_mcp_server(reporter)
+        _check_sandbox_mcp_server(reporter, sandbox)
     if project is None or sandbox is None:
         reporter.skip_("Sandbox setup checks skipped - project config invalid")
         return
@@ -1917,8 +1983,12 @@ def _run_mcp_checks(
     )
 
 
-def _check_sandbox_mcp_server(reporter: Reporter) -> None:
-    """Check the running HTTP MCP server from inside the Sandbox, where Docker is absent."""
+def _check_sandbox_mcp_server(reporter: Reporter, sandbox: ProjectAudit | None) -> None:
+    """Check the running HTTP MCP server from inside the Sandbox, where Docker is absent.
+
+    With a valid configuration, the running server's tool list, discovery errors and
+    log directory are graded too; Doctor starts no server and creates nothing.
+    """
     from booley.config import agent, agent_app
 
     try:
@@ -1927,8 +1997,18 @@ def _check_sandbox_mcp_server(reporter: Reporter) -> None:
         # The start hook exits before starting the server; the agent checks FAIL this choice.
         reporter.skip_(f"Sandbox MCP server check skipped - {exc}")
         return
+    grade_catalog = None
+    if sandbox is not None:
+        grading = server_inspection.RunningMcpServerGradingRequest(
+            booley_toml=sandbox.booley_toml,
+            fpga_covered=_fpga_doctor_applicable(sandbox),
+            main_booley_dir=sandbox.common_booley_dir,
+        )
+        grade_catalog = functools.partial(server_inspection.grade_running_mcp_server, grading)
     reporter.diagnostics(
-        session.inspect_http_server(session.HttpServerInspectionRequest(agent_clis=clis))
+        session.inspect_http_server(
+            session.HttpServerInspectionRequest(agent_clis=clis, grade_catalog=grade_catalog)
+        )
     )
 
 
@@ -3852,16 +3932,13 @@ def _display_report_dir(project: ProjectAudit, report_dir: Path) -> str:
     """Render *report_dir* so the hint is valid where it is READ, not where run.
 
     Doctor may run inside the Sandbox, where the Booley Directory is the
-    ``/booley`` bind mount — a path that exists in no other runtime, while
-    the FAIL hint is often read from the host (where the same files sit under
-    ``<repo>/.booley/``). For that well-known mount, print the
-    repo-relative rendering that resolves on both host and runtime; any other Booley Directory
-    (host default, or an explicit ``BOOLEY_DIR`` override) is printed as-is.
+    ``/work/.booley`` bind mount, while the FAIL hint is often read from the host
+    (where the same files sit under ``<Project Root>/.booley/``). For that well-known mount,
+    print the Project-Root-relative rendering that resolves on both host and runtime; any
+    other Booley Directory (host default, or an explicit ``BOOLEY_DIR`` override) is printed
+    as-is.
     """
-    if project.booley_dir.as_posix() not in {
-        sandbox_layout.BOOLEY_DIR_TARGET,
-        PROJECT_DATA_MOUNT_PATH,
-    }:
+    if project.booley_dir.as_posix() != PROJECT_DATA_MOUNT_PATH:
         return str(report_dir)
     canonical = contains(report_dir, booley_dir=project.booley_dir)
     if canonical is None:

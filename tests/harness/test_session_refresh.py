@@ -783,6 +783,7 @@ def test_refresh_prepares_spec_in_host_egress_mode(project_local_booley_dir, iss
 def _to_v5_stamp(v5_digest: str) -> Callable[[dict[str, object]], None]:
     def mutate(doc: dict[str, object]) -> None:
         doc["version"] = 5
+        doc["project_data_layout"] = "legacy"  # a released v5 stamp carries the layout field
         doc["spec_sha256"] = v5_digest
         doc.pop("sandbox_spec", None)
         doc.pop("keeper_image", None)
@@ -877,6 +878,7 @@ def test_v5_to_v6_upgrade_recovery_preserves_relay_and_is_idempotent(
     assert replaced.outcome == "replaced" and raw_v6["version"] == runtime_spec.STAMP_VERSION
     assert v6.spec_sha256 != v5_digest and isinstance(raw_v6.get("sandbox_spec"), dict)
     assert "keeper_image" not in raw_v6
+    assert "project_data_layout" not in raw_v6
     assert f"BOOLEY_SPEC_DIGEST={v6.spec_sha256}" in docker.containers[canonical]["Env"]
     assert docker.containers[canonical]["Labels"]["booley.spec-digest"] == v6.spec_sha256
     _assert_live_relay(docker, relay, v6)

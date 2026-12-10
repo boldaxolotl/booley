@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.flows.artifact_durability import discard_published_staging
 from booley.flows.baseline_worktree import git_full_sha
 from booley.flows.sim.record_files import read_json_object
@@ -113,10 +112,7 @@ def validate_resume_manifest(
     manifest_path: Path, *, project_root: Path
 ) -> ValidatedResumeManifest:
     """Decode one simulation.json checkpoint and bind its Target at the recorded revision."""
-    try:
-        canonical = canonical_project_alias_path(manifest_path.absolute())
-    except ValueError as exc:
-        raise SimulationRecordIntegrityError(str(exc)) from exc
+    canonical = manifest_path.absolute()
     refuse_older_manifest_path(canonical)
     _refuse_legacy_record_manifest(canonical)
     if canonical.name != "simulation.json":

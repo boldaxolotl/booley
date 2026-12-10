@@ -139,15 +139,6 @@ def _sites() -> list[_Site]:
             "Foo==1.0\n",
             {"ok": "returned:{'foo': '1.0'}"} | _same("returned:{}"),
         ),
-        _Site(
-            "project_image project_data_alias_capable",
-            project_image,
-            ["docker", "run", "--rm", "--pull=never", "--network=none", "--user=0:0"],
-            30,
-            lambda _root: project_image.project_data_alias_capable(_IMAGE_ID),
-            "canonical-alias",
-            {"ok": "returned:True"} | _same("DockerImageError"),
-        ),
     ]
 
 
@@ -190,7 +181,6 @@ def _check_site(
         patch.setattr(subprocess, "run", unbounded)
         patch.setattr(shutil, "which", lambda name: name)
         patch.setattr(session_issuance, "labels", lambda _issuance: ("booley.project-id=x",))
-        project_image.project_data_alias_capable.cache_clear()
         shown = _observe(lambda: site.drive(tmp_path))
     if shown != site.expected[outcome]:
         problems.append(

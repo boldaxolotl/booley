@@ -63,11 +63,6 @@ def probe_docker_host_memory(image: str) -> HostMemory:
     return project_image.probe_docker_host_memory(image)
 
 
-def project_data_alias_capable(image_id: str) -> bool:
-    """Return whether *image_id* supports the project data alias."""
-    return project_image.project_data_alias_capable(image_id)
-
-
 def compare_issued_build(image: str, *, executable: str = "docker") -> Comparison:
     """Compare one exact issued image with the canonical host installation."""
     return image_inspection.compare_issued_build(image, executable=executable)
@@ -119,7 +114,6 @@ __all__ = [
     "is_local_image_id",
     "plan_project",
     "probe_docker_host_memory",
-    "project_data_alias_capable",
     "reconcile_host",
     "reconcile_project",
     "remote_tag",

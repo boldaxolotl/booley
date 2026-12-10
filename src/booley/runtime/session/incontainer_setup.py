@@ -32,7 +32,7 @@ rewritten. Stale stdio-form registrations from older Booley versions are
 migrated to the URL form.
 
 Doctor's Sandbox-side check (``inspect_http_server``) reads the same port and
-server log.
+server log, and from a running server its catalog route, which Doctor's grader judges.
 
 Note: exact client config locations/schemas vary by app version; the writers
 below target the common formats and are intentionally easy to adjust.
@@ -78,6 +78,7 @@ from booley.runtime.mcp_config import (
     CLAUDE_CALLER_HEADERS,
     DEVELOPER_AGENT_ENV,
     GATEWAY_PROVIDER_ID,
+    HTTP_CATALOG_PATH,
     HTTP_ENDPOINT_PATH,
     HTTP_IDENTITY_PATH,
     HTTP_IDENTITY_SERVER,
@@ -161,12 +162,27 @@ def _http_server_state(port: int) -> str:
     return "port-taken"
 
 
+def _server_catalog(port: int) -> object | None:
+    """The running server's catalog payload from its catalog route, or ``None``."""
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=_IDENTITY_TIMEOUT_SECONDS)
+    except OSError:
+        return None
+    with sock:
+        return _loopback_json(sock, port, HTTP_CATALOG_PATH)
+
+
 @dataclass(frozen=True, slots=True)
 class HttpServerInspectionRequest:
-    """What Doctor's Sandbox-side check needs: the allowed Agent CLIs and the log."""
+    """What Doctor's Sandbox-side check needs: the allowed Agent CLIs, the log and a grader.
+
+    ``grade_catalog`` judges a running server's catalog payload (``None`` when the
+    server did not report one); without it the catalog is not read.
+    """
 
     agent_clis: tuple[str, ...]
     log_path: Path = Path(_SERVER_LOG_PATH)
+    grade_catalog: Callable[[object], DiagnosticReport] | None = None
 
 
 def _not_serving_fix() -> str:
@@ -183,8 +199,10 @@ def inspect_http_server(request: HttpServerInspectionRequest) -> DiagnosticRepor
     """Report whether Booley's HTTP MCP server answers on this Sandbox's port.
 
     Proves that Booley's identity route answers on the loopback port the start
-    hook probes, not MCP protocol health. Skips when no Agent CLI is allowed:
-    the start hook then never starts the server.
+    hook probes, not MCP protocol health. A running server's catalog payload is
+    then graded by ``request.grade_catalog``; a server that is not serving gets no
+    catalog finding. Skips when no Agent CLI is allowed: the start hook then never
+    starts the server.
     """
     findings = Findings()
     if not request.agent_clis:
@@ -201,7 +219,11 @@ def inspect_http_server(request: HttpServerInspectionRequest) -> DiagnosticRepor
             "does not list `booley`, exit the CLI and start it again so it rereads its "
             "MCP configuration"
         )
-        return findings.report()
+        if request.grade_catalog is None:
+            return findings.report()
+        return DiagnosticReport.merge(
+            findings.report(), request.grade_catalog(_server_catalog(port))
+        )
     if state == "port-taken":
         findings.fail(
             f"Sandbox MCP server cannot serve: {_mcp_port_taken(port)}", _MCP_PORT_TAKEN_FIX
@@ -1365,7 +1387,7 @@ def trust_keys(paths: Sequence[Path]) -> tuple[str, ...]:
     """Config keys under which the agent apps may look up each existing *path*.
 
     Both CLIs check the resolved path; the absolute as-spelled path is kept as
-    well (a symlinked workspace or a ``/booley`` bind spelling).
+    well (a symlinked workspace).
     Ordered, de-duplicated, pure path work.
     """
     keys: dict[str, None] = {}

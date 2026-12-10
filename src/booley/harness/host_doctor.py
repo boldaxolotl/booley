@@ -13,7 +13,7 @@ import re
 import shutil
 import subprocess
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -82,24 +82,6 @@ class HostSandboxIssuanceRequest:
     declared_provider: str | None
     declared_clis: tuple[str, ...] | None
     fpga_enabled: bool
-
-
-def _merge_reports(*reports: DiagnosticReport) -> DiagnosticReport:
-    """Combine ordered diagnostic reports while preserving detail finding offsets."""
-    findings = tuple(finding for report in reports for finding in report.findings)
-    offsets: list[tuple[int, DiagnosticReport]] = []
-    offset = 0
-    for report in reports:
-        offsets.append((offset, report))
-        offset += len(report.findings)
-    details = tuple(
-        replace(
-            detail, after_finding=detail.after_finding + base if detail.after_finding > 0 else 0
-        )
-        for base, report in offsets
-        for detail in report.details
-    )
-    return DiagnosticReport(findings, details)
 
 
 def inspect_host_prerequisites(project_root: Path) -> host_diagnostics.HostDiagnosticResult:
@@ -230,7 +212,7 @@ def inspect_host_runtime_location(docker_exe: str | None, sandbox_image: str) ->
             check_id="sandbox.runtime-marker",
         )
     _check_host_agent_session(findings)
-    return _merge_reports(
+    return DiagnosticReport.merge(
         findings.report(), inspect_image_runtime_marker(docker_exe, sandbox_image)
     )
 
@@ -434,7 +416,7 @@ def inspect_host_sandbox_issuance(request: HostSandboxIssuanceRequest) -> Diagno
         checkout=request.project.project_root,
     )
     git_request = session.InteractiveGitRequest(request.project.booley_dir)
-    return _merge_reports(
+    return DiagnosticReport.merge(
         session.inspect_runtime(runtime_request).report,
         session.inspect_interactive_git(git_request),
     )

@@ -1,4 +1,4 @@
-"""FuseSoC integration and Stealth core helpers."""
+"""FuseSoC integration."""
 
 from booley.fusesoc import simplesat_compat
 

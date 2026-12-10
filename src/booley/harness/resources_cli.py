@@ -13,8 +13,7 @@ from booley.runtime import resource_history
 
 def add_subparser(sub: argparse._SubParsersAction) -> None:
     parser = sub.add_parser(
-        "resources",
-        help="Show measured peak memory and run time per Target and Job phase, and per Specialist",
+        "resources", help="Show measured peak memory and run time per Target and Job phase"
     )
     parser.add_argument("--json", action="store_true", help="Machine-readable statistics")
 

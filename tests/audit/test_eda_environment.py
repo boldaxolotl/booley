@@ -3,6 +3,7 @@
 import ast
 from pathlib import Path
 
+import pytest
 from tests.command_runner_fake import CannedRunner, refusing_runner
 
 from booley.audit import eda_environment
@@ -31,9 +32,14 @@ def test_riscv_image_probes_every_advertised_tool_and_document() -> None:
     assert set(eda_environment.RISCV_DOC_FILES) <= set(document_call)
 
 
-def test_failed_riscv_probe_has_one_stable_rebuild_fix() -> None:
+@pytest.mark.parametrize(
+    "runner",
+    [CannedRunner(1), CannedRunner(raises=PermissionError(13, "x"))],
+    ids=["exit", "launch"],
+)
+def test_failed_riscv_probe_has_one_stable_rebuild_fix(runner: CannedRunner) -> None:
     findings = eda_environment.audit_riscv_toolchain(
-        "docker", "booley-sandbox-riscv", "riscv", run=CannedRunner(1)
+        "docker", "booley-sandbox-riscv", "riscv", run=runner
     )
 
     assert findings

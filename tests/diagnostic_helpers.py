@@ -166,9 +166,10 @@ def _issued_runtime_state(tmp_path: Path):
     return issuance, spec, labels, state
 
 
-def _isolate_runtime_files(monkeypatch):
-    monkeypatch.setenv("BOOLEY_DIR", "/booley")
-    is_dir = Path.is_dir
+def _isolate_runtime_files(monkeypatch, project_root: Path):
+    """Hide host-authority surfaces and give *project_root* the Sandbox's Booley Directory."""
+    (project_root / ".booley").mkdir(exist_ok=True)
+    monkeypatch.setenv("BOOLEY_DIR", str(project_root / ".booley"))
     exists = Path.exists
     lstat = Path.lstat
     hidden = {
@@ -182,7 +183,6 @@ def _isolate_runtime_files(monkeypatch):
             "/home/agent/.config/booley/eda",
         )
     }
-    monkeypatch.setattr(Path, "is_dir", lambda p: True if p == Path("/booley") else is_dir(p))
     monkeypatch.setattr(Path, "exists", lambda p: False if p in hidden else exists(p))
 
     ssh_dirs = {Path("/root/.ssh"), Path("/home/agent/.ssh")}
