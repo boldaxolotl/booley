@@ -1,4 +1,4 @@
-"""Doctor chooses how inspection rebuilds the spec `booley init` would write."""
+"""Host Doctor chooses how inspection rebuilds the spec `booley init` would write."""
 
 from __future__ import annotations
 
@@ -12,20 +12,16 @@ from booley.runtime.runtime_context import RuntimeLocation
 from tests.sandbox_venue_fake import place
 
 
-@pytest.mark.parametrize("inside", [False, True], ids=["host", "sandbox"])
-def test_expected_sandbox_spec_depends_on_the_venue(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inside: bool
+def test_expected_sandbox_spec_rebuilds_through_init(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """On the host the drift check rebuilds through init's own builder; inside, it cannot."""
-    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX if inside else RuntimeLocation.HOST)
+    """On the host the drift check rebuilds through init's own builder."""
+    place(monkeypatch, RuntimeLocation.HOST)
 
     from booley.harness import host_doctor
 
     rebuild = host_doctor.expected_sandbox_spec(tmp_path)
 
-    if inside:
-        assert rebuild is None
-        return
     assert isinstance(rebuild, functools.partial)
     assert rebuild.func is init_cmd.current_interactive_spec
     assert rebuild.args == (tmp_path,)

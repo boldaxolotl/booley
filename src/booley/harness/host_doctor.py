@@ -1,8 +1,7 @@
 """Host-side Doctor diagnostic producers.
 
 Returns frozen ``DiagnosticReport`` and typed result dataclasses without
-presentation coupling so ``booley doctor`` (and future host-only entry points)
-can share host diagnostic logic cleanly.
+presentation coupling, for ``booley host doctor`` to compose.
 """
 
 from __future__ import annotations
@@ -18,7 +17,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from booley.audit import resource_policy
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.agent import env_auth_handoff, gateway_handoff_active
 from booley.config.gateway import GATEWAY_AUTH
@@ -32,13 +30,11 @@ from booley.harness.setup.readiness import ProjectAudit
 from booley.runtime import auth_token, runtime_context, sandbox_spec, session
 from booley.runtime import host_docker as idk
 from booley.runtime.images import (
-    DockerImageError,
     IdentityStatus,
     ImageLifecycleError,
     ImageProvenanceError,
     ProjectImageScope,
     compare_issued_build,
-    probe_docker_host_memory,
 )
 from booley.runtime.images import Intent as ImageLifecycleIntent
 from booley.runtime.images import Status as ImageLifecycleStatus
@@ -92,8 +88,6 @@ def inspect_host_prerequisites(project_root: Path) -> host_diagnostics.HostDiagn
 
 def inspect_sandbox_recovery() -> SandboxRecoveryResult:
     """Warn, before any Sandbox entry, when a lifecycle command must complete recovery."""
-    if runtime_context.inside_session_runtime():
-        return SandboxRecoveryResult(DiagnosticReport())
     try:
         pending = session.recovery_pending()
     except session.SessionError as exc:
@@ -120,16 +114,8 @@ def inspect_host_worktree_portability(
     return readiness.inspect_worktree_portability(request)
 
 
-def expected_sandbox_spec(
-    project_root: Path,
-) -> Callable[[str | None], sandbox_spec.SandboxSpec] | None:
-    """How inspection rebuilds the spec ``booley init`` would issue; ``None`` in a Sandbox.
-
-    Inside a Sandbox the host inputs init reads are invisible, so inspection
-    leaves spec drift to host Doctor.
-    """
-    if runtime_context.inside_session_runtime():
-        return None
+def expected_sandbox_spec(project_root: Path) -> Callable[[str | None], sandbox_spec.SandboxSpec]:
+    """How inspection rebuilds the spec ``booley init`` would issue."""
     from booley.harness import init_cmd
 
     return functools.partial(init_cmd.current_interactive_spec, project_root)
@@ -145,19 +131,6 @@ def image_env(docker_exe: str, image: str) -> list[Any]:
         template="{{json .Config.Env}}",
         require=require_list,
     )
-
-
-def image_env_value(docker_exe: str, image: str, key: str) -> str | None:
-    """Return the baked value of env var *key* in *image*, or None if unset."""
-    try:
-        env_list = image_env(docker_exe, image)
-    except (docker_cli.InspectError, subprocess.SubprocessError, FileNotFoundError):
-        return None
-    prefix = f"{key}="
-    for entry in env_list:
-        if isinstance(entry, str) and entry.startswith(prefix):
-            return entry[len(prefix) :]
-    return None
 
 
 def inspect_image_runtime_marker(docker_exe: str | None, sandbox_image: str) -> DiagnosticReport:
@@ -215,18 +188,6 @@ def inspect_host_runtime_location(docker_exe: str | None, sandbox_image: str) ->
     return DiagnosticReport.merge(
         findings.report(), inspect_image_runtime_marker(docker_exe, sandbox_image)
     )
-
-
-def read_docker_host_memory(
-    docker_exe: str | None, sandbox_image: str
-) -> tuple[resource_policy.HostMemory | None, str]:
-    """Probe the Docker host's memory and swap, or return ``None`` with the error detail."""
-    if docker_exe is None:
-        return None, "Docker is not available"
-    try:
-        return probe_docker_host_memory(sandbox_image), ""
-    except DockerImageError as exc:
-        return None, str(exc)
 
 
 def docker_image_exists(image: str, *, docker_exe: str | None = None) -> bool:

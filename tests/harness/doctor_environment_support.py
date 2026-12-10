@@ -19,10 +19,9 @@ import pytest
 
 from booley import __version__
 from booley.audit import resource_policy
-from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
 from booley.config.agent import SANDBOX_IMAGE
 from booley.core.resources import package_data_dir
-from booley.harness import developer_probe, doctor, host_diagnostics, web_isolation
+from booley.harness import developer_probe, doctor, web_isolation
 from booley.harness import image_lifecycle as harness_lifecycle
 from booley.runtime import incontainer_git_identity, runtime_context, sandbox_spec
 from booley.runtime.images import image_identity, image_inspection
@@ -38,8 +37,6 @@ from tests.docker_host_support import fake_docker_host
 from tests.git_command_fake import GitCommandFake
 from tests.harness.network_fake import NetworkFake
 from tests.sandbox_venue_fake import place
-
-_MCP_TOOLS = ["synth", "bwave", "coverage_analyst", "lint", "mutation", "reviewer", "sim"]
 
 
 def t3_pin() -> str:
@@ -61,8 +58,6 @@ def patch_doctor_environment(
     root: Path,
     booley_dir: Path,
     *,
-    mcp_tools: list[str] | None = None,
-    mcp_payload: dict | None = None,
     runtime_booley_version: str = __version__,
     image_exists: bool = True,
     bakes_mismatch_detail: str | None = None,
@@ -128,16 +123,8 @@ def patch_doctor_environment(
     monkeypatch.setattr(
         image_inspection, "compare_issued_build", lambda *_args, **_kwargs: comparison
     )
-    payload = mcp_payload or {
-        "tools": mcp_tools or _MCP_TOOLS,
-        "errors": [],
-        "logs_dir": "/work/.booley/job_logs/session",
-        "logs_dir_ok": True,
-    }
-    # The stdlib ``subprocess.run`` also carries the MCP server inspection owner's probe
-    # (``booley.mcp.server_inspection``).
     fake = GitCommandFake.install(monkeypatch)
-    fake.others = lambda cmd, **_kw: _other_command(cmd, payload, runtime_booley_version)
+    fake.others = lambda cmd, **_kw: _other_command(cmd, runtime_booley_version)
     _answer_git(fake, root, _issued_git_identity(booley_dir))
     return fake.commands
 
@@ -172,15 +159,13 @@ def _answer_git(
     answer("check-ignore", returncode=1)
 
 
-def _other_command(cmd, payload: dict, runtime_booley_version: str):  # noqa: PLR0911 - command table
+def _other_command(cmd, runtime_booley_version: str):  # noqa: PLR0911 - command table
     """Answer what no Git rule did: Docker, the Sandbox's probes, or "ok"."""
     if cmd[:3] == [sys.executable, "-c", "import booley.runtime"]:
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
     if cmd[1] == "ps":
         # Live Sandbox inventory must see an empty container list.
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-    if cmd[1:3] == ["run", "--rm"] and cmd[-2:] == ["id", "-u"]:
-        return subprocess.CompletedProcess(cmd, 0, stdout=f"{os.getuid()}\n", stderr="")
     if cmd[1:3] == ["run", "--rm"] and cmd[-2:] == ["git", "--version"]:
         return subprocess.CompletedProcess(cmd, 0, stdout="git version 2.53.0\n", stderr="")
     if cmd[-2:] == ["t3", "--version"]:
@@ -198,8 +183,6 @@ def _other_command(cmd, payload: dict, runtime_booley_version: str):  # noqa: PL
         return subprocess.CompletedProcess(cmd, 0, stdout='"2099-01-01T00:00:00Z"\n', stderr="")
     if "import booley; print(booley.__version__)" in cmd:
         return subprocess.CompletedProcess(cmd, 0, stdout=f"{runtime_booley_version}\n", stderr="")
-    if cmd[-3:] == ["python", "-m", "booley.mcp.probe"]:
-        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
     if "CORE_RESOLVE_JSON" in " ".join(str(part) for part in cmd):
         # The deep .core-resolvability snippet (Sandbox command): report the
         # selected Targets as resolvable via the marker line it scrapes.
@@ -247,14 +230,6 @@ def _place_in_issued_sandbox(monkeypatch, root: Path, booley_dir: Path) -> None:
     monkeypatch.setattr(Path, "home", lambda: _write_skills_home(root))
     # Every Sandbox Image tool is on PATH; a test hides the ones it is about.
     monkeypatch.setattr(shutil, "which", lambda name: f"/usr/local/bin/{name}")
-    # A Sandbox inspects its host with no container CLI, so whole runs use the
-    # running-server MCP check rather than a fresh-container probe.
-    report = DiagnosticReport((DiagnosticFinding(Severity.PASS, "Host Bootstrap: ok"),))
-    monkeypatch.setattr(
-        host_diagnostics,
-        "inspect_host",
-        lambda _root, *, sandbox_root=None: host_diagnostics.HostDiagnosticResult(report, None),
-    )
     config = _project_config(booley_dir)
     _answer_sandbox_limits(monkeypatch, root, config)
     _issue_git_identity(monkeypatch, booley_dir)

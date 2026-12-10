@@ -99,7 +99,7 @@ def _check_sandbox_setup(
     )
     reporter.diagnostics(host_doctor.inspect_host_sandbox_issuance(request))
     doctor_agent_credentials.run_agent_credential_checks(
-        sandbox, reporter, checkout=project.project_root
+        sandbox, reporter, checkout=project.project_root, host=True
     )
     reporter.diagnostics(
         host_doctor.inspect_host_retained_resources(sandbox.project_root, docker_exe)

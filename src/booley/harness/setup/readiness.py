@@ -10,13 +10,15 @@ from __future__ import annotations
 
 import re
 import subprocess
+import sys
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from booley.audit import agent_schema, config_common, flow_schema, project_schema
+import booley
+from booley.audit import agent_schema, config_common, flow_schema, host_environment, project_schema
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.eda import EdaConfig, parse_eda_config
 from booley.core.booley_dir import BooleyPaths, linked_worktree_main, resolve_main_checkout_root
@@ -49,6 +51,7 @@ _REQUIRED_FLOW_TABLES = ("sim", "lint", "synth")
 _GUIDANCE_BTOOL_MARKER = "booley_status"
 _GUIDANCE_SANDBOX_MARKERS = ("inside the sandbox", "session runtime")
 _STATE_TRANSIENT_DIR_NAMES = frozenset({"build", "_build", ".runtime", ".git", "tmp"})
+MIN_PY = (3, 11)
 
 
 @dataclass(frozen=True)
@@ -123,6 +126,34 @@ def check_booley_dir_cores(project: ProjectAudit) -> DiagnosticReport:
 def inspect_stealth_leftovers(project_root: Path) -> DiagnosticReport:
     """Report what Stealth Mode left on disk; never repairs."""
     return stealth_retirement.inspect_stealth_leftovers(project_root)
+
+
+def inspect_installation() -> DiagnosticReport:
+    """Check the running Python version and the installed Booley package."""
+    report = Findings()
+    version = sys.version_info
+    add_environment_finding(
+        host_environment.audit_python_version((version.major, version.minor), MIN_PY), report
+    )
+    report.pass_(f"booley package v{booley.__version__}")
+    add_environment_finding(host_environment.audit_legacy_distribution(), report)
+    return report.report()
+
+
+def add_environment_finding(
+    finding: host_environment.EnvironmentFinding, report: Findings
+) -> None:
+    """Add one environment audit finding to *report* at its own severity."""
+    severity = finding.severity
+    if severity is host_environment.EnvironmentSeverity.PASS:
+        report.pass_(finding.message)
+    elif severity is host_environment.EnvironmentSeverity.SKIP:
+        report.skip(finding.message)
+    elif severity is host_environment.EnvironmentSeverity.FAIL:
+        report.fail(finding.message, finding.fix)
+    else:
+        assert finding.check_id is not None
+        report.warn(finding.message, finding.fix, check_id=finding.check_id)
 
 
 def inspect_line_endings(request: LineEndingInspectionRequest) -> DiagnosticReport:
