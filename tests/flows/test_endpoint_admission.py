@@ -1791,6 +1791,11 @@ def test_admission_and_history_resolve_linked_worktree_common_state(
             context.slot_store.root.resolve()
             == job_slots.slots_dir(project_b / ".booley").resolve()
         )
-    job_resources.record_specialist("reviewer", [], 0)
+    measurement = job_resources.JobMeasurement(0.25, job_resources.Usage(), {}, None, None, None)
+    process = SimpleNamespace(
+        returncode=0, timed_out=False, oom_killed=False, host_oom_kill=False, duration_s=1.0
+    )
+    label = job_resources.ResourceLabel("top", "synth")
+    job_resources.record_command("synth", label, (), measurement, process)
     assert len(resource_history.load_records(project_b / ".booley")) == 1
     assert resource_history.load_records(wt / ".booley") == []

@@ -198,7 +198,6 @@ SANDBOX_ONLY_PATHS: tuple[str, ...] = (
     "tests/mcp_tools/test_handle_pruning.py",
     "tests/mcp_tools/test_review_change.py",
     "tests/mcp_tools/test_review_tool.py",
-    "tests/mcp_tools/test_specialist_resources.py",
     "tests/mcp_tools/test_specialist_watchdog.py",
     "tests/mcp_tools/test_specialist_workspace.py",
     "tests/mcp_tools/test_target_campaign_aggregation.py",
