@@ -1,4 +1,4 @@
-"""Contract tests for Phase 5 Simulation Record Public QA assets."""
+"""The Taxi batch-resume and MCP validators read a Target's ``simulation.json`` v5."""
 
 from __future__ import annotations
 
@@ -7,15 +7,28 @@ import importlib.util
 import json
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
+from tests.qa.simulation_checkpoint_support import (
+    MANIFEST_SHA256,
+    RECORD_ID,
+    as_v4,
+    attempt,
+    result,
+    rewrite,
+    work_item,
+    write_simulation_json,
+)
 
-from booley.flows.sim.record.codec import MANIFEST_SCHEMA
+from booley.flows.sim.record.checkpoint import checkpoint_manifest, decode_simulation_checkpoint
+from booley.flows.sim.record.projection import decode_simulation_projection
 
 ROOT = Path(__file__).resolve().parents[2]
 TAXI_VALIDATOR = ROOT / "qa/missions/taxi/fixtures/simulation-record/validate_phase5.py"
-# Documents captured unchanged from one Taxi QA run.
+# Documents of one Taxi QA run, converted to the files Booley 0.6 writes.
 CAPTURED = ROOT / "tests/qa/fixtures/taxi_simulation_record"
+OLDER_BOOLEY = "older Booley"
 
 
 def _module(path: Path, name: str):
@@ -27,7 +40,7 @@ def _module(path: Path, name: str):
 
 
 def _write(path: Path, value: object) -> Path:
-    path.write_text(json.dumps(value, sort_keys=True) + "\n")
+    path.write_text(json.dumps(value, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     return path
 
 
@@ -35,10 +48,11 @@ def _digest(raw: bytes) -> str:
     return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
-def _rewrite(path: Path, mutate: Callable[[dict], object]) -> None:
-    document = json.loads(path.read_text())
-    mutate(document)
-    _write(path, document)
+def _assert_booley_reads(simulation_path: Path) -> None:
+    """Booley 0.6 itself resumes from and reports on the converted ``simulation.json``."""
+    document = json.loads(simulation_path.read_bytes())
+    checkpoint_manifest(decode_simulation_checkpoint(document))
+    decode_simulation_projection(document, coverage_expected=False)
 
 
 @pytest.fixture(scope="module")
@@ -46,72 +60,35 @@ def taxi():
     return _module(TAXI_VALIDATOR, "taxi_phase5")
 
 
-SIMULATION_RECORD_ID = "c37cba48-7128-4aa8-a2a2-1a4220793161"
-WORKLOAD = "sha256:" + "9" * 64
-BATCH_ITEM = "item:0000:3a7c5369a7156296"
 BATCH_TESTS = ["alpha", "beta"]
 ATTEMPT_IDS = ("7852faf4-7c93-4f9f-8e21-8bb0952b34f8", "0142c525-7188-45a2-9aee-d60f83c18664")
 
 
-def _manifest(names_per_item: list[list[str]], kind: str) -> dict[str, object]:
-    return {
-        "$schema": MANIFEST_SCHEMA,
-        "simulation_record_id": SIMULATION_RECORD_ID,
-        "fingerprints": {"workload_sha256": WORKLOAD},
-        "work_items": [
-            {
-                "kind": kind,
-                "ordinal": ordinal,
-                "selection": {"kind": "named", "names": names},
-                "work_item_id": f"item:{ordinal:04d}:3a7c5369a7156296",
-            }
-            for ordinal, names in enumerate(names_per_item)
-        ],
-    }
+def _batch_item(**state: Any) -> dict[str, object]:
+    item = work_item(0, BATCH_TESTS[0], kind="cocotb_batch", **state)
+    item["selection"] = {"kind": "named", "names": list(BATCH_TESTS)}
+    return item
 
 
-def _batch_directory(simulation_record: Path) -> Path:
-    return simulation_record / "work-items/0001-3a7c5369a7156296"
-
-
-def _batch_attempt(simulation_record: Path, ordinal: int) -> Path:
-    name = f"{ordinal:04d}-{ATTEMPT_IDS[ordinal - 1]}"
-    return _batch_directory(simulation_record) / "attempts" / name / "attempt.json"
+def _attempt_directory(resumed: Path, ordinal: int) -> Path:
+    item_directory = resumed.parent / "record/work-items/0001-0000000000000000"
+    return item_directory / "attempts" / f"{ordinal:04d}-{ATTEMPT_IDS[ordinal - 1]}"
 
 
 def _taxi_batch_files(tmp_path: Path) -> tuple[Path, Path]:
-    """Write one resumed Cocotb-batch Simulation Record and the pre-resume attempt copy."""
-    simulation_record = tmp_path / "record"
-    simulation_record.mkdir()
-    manifest = _write(
-        simulation_record / "manifest.json", _manifest([BATCH_TESTS], "cocotb_batch")
-    )
-    identity = {
-        "simulation_record_id": SIMULATION_RECORD_ID,
-        "manifest_sha256": _digest(manifest.read_bytes().rstrip(b"\n")),
-        "workload_sha256": WORKLOAD,
-        "work_item_id": BATCH_ITEM,
-    }
-    for ordinal, attempt_id in enumerate(ATTEMPT_IDS, start=1):
-        record = _batch_attempt(simulation_record, ordinal)
-        record.parent.mkdir(parents=True)
-        attempt = {"$schema": "booley.simulation-attempt/v2", **identity}
-        _write(record, {**attempt, "attempt_id": attempt_id, "attempt_ordinal": ordinal})
-    _write(
-        _batch_directory(simulation_record) / "result.json",
-        {
-            "$schema": "booley.simulation-result/v5",
-            **identity,
-            "attempt_id": ATTEMPT_IDS[1],
-            "attempt_ordinal": 2,
-            "state": "completed",
-            "grade": "pass",
-            "observations": [{"test": name} for name in BATCH_TESTS],
-        },
-    )
-    interrupted = tmp_path / "interrupted-attempt.json"
-    interrupted.write_bytes(_batch_attempt(simulation_record, 1).read_bytes())
-    return simulation_record, interrupted
+    """Write a resumed Cocotb-batch ``simulation.json`` and its pre-resume copy."""
+    target = tmp_path / "targets/taxi"
+    first = attempt(1, ATTEMPT_IDS[0])
+    running = _batch_item(state="running", active_attempt=first)
+    interrupted = write_simulation_json(target, [running], complete=False)
+    copy = interrupted.rename(tmp_path / "interrupted-simulation.json")
+    final = result(2, ATTEMPT_IDS[1])
+    final.update(state="completed", observations=[{"test": name} for name in BATCH_TESTS])
+    resumed = _batch_item(attempt_count=2, item_result=final)
+    simulation = write_simulation_json(target, [resumed], complete=True)
+    for ordinal in (1, 2):
+        _attempt_directory(simulation, ordinal).mkdir(parents=True)
+    return simulation, copy
 
 
 def test_taxi_batch_validator_accepts_interrupted_then_resumed_batch(taxi, tmp_path: Path) -> None:
@@ -119,115 +96,141 @@ def test_taxi_batch_validator_accepts_interrupted_then_resumed_batch(taxi, tmp_p
 
 
 def test_taxi_batch_validator_accepts_captured_run(taxi) -> None:
-    taxi.validate_cocotb_batch(
-        CAPTURED / "batch/record", CAPTURED / "batch/interrupted-attempt.json"
-    )
+    simulation = CAPTURED / "batch/targets/sim_mac_10g/simulation.json"
+    _assert_booley_reads(simulation)
+    taxi.validate_cocotb_batch(simulation, CAPTURED / "batch/interrupted-simulation.json")
 
 
-def _result_mutation(mutate: Callable[[dict], object]) -> Callable[[Path], None]:
-    return lambda simulation_record: _rewrite(
-        _batch_directory(simulation_record) / "result.json", mutate
-    )
+BatchMutation = Callable[[Path, Path], object]
 
 
-def _attempt_mutation(ordinal: int, mutate: Callable[[dict], object]) -> Callable[[Path], None]:
-    return lambda simulation_record: _rewrite(_batch_attempt(simulation_record, ordinal), mutate)
+def _item(mutate: Callable[[dict], object], *, copy: bool = False) -> BatchMutation:
+    """Mutate the one work item of the resumed file, or of the interrupted copy."""
+
+    def apply(resumed: Path, interrupted: Path) -> None:
+        rewrite(
+            interrupted if copy else resumed,
+            lambda document: mutate(document["checkpoint"]["work_items"][0]),
+        )
+
+    return apply
 
 
-def _reuse_attempt(simulation_record: Path) -> None:
-    record = _batch_attempt(simulation_record, 2)
-    _rewrite(record, lambda attempt: attempt.update(attempt_id=ATTEMPT_IDS[0]))
-    record.parent.rename(record.parent.with_name(f"0002-{ATTEMPT_IDS[0]}"))
+def _final(mutate: Callable[[dict], object]) -> BatchMutation:
+    return _item(lambda item: mutate(item["result"]))
 
 
-def _drop_resumed_attempt(simulation_record: Path) -> None:
-    record = _batch_attempt(simulation_record, 2)
-    record.unlink()
-    record.parent.rmdir()
+def _checkpoint(mutate: Callable[[dict], object]) -> BatchMutation:
+    return lambda resumed, _: rewrite(resumed, lambda document: mutate(document["checkpoint"]))
 
 
-def _bind_result_to_interrupted_attempt(result: dict) -> None:
-    result.update(attempt_id=ATTEMPT_IDS[0], attempt_ordinal=1)
+def _foreign_copy(_: Path, interrupted: Path) -> None:
+    def mutate(document: dict) -> None:
+        document["simulation_record_id"] = "other"
+        document["checkpoint"]["simulation_record_id"] = "other"
+
+    rewrite(interrupted, mutate)
 
 
-def _foreign_interrupted_copy(simulation_record: Path) -> None:
-    """Corrupt the pre-resume attempt copy that sits beside the Simulation Record."""
-    _rewrite(
-        simulation_record.parent / "interrupted-attempt.json",
-        lambda attempt: attempt.update(simulation_record_id="other"),
-    )
+def _retired_attempt_copy(_: Path, interrupted: Path) -> None:
+    """The Operator copies the first attempt's retired ``attempt.json`` by habit."""
+    _write(interrupted, {"$schema": "booley.simulation-attempt/v2", "attempt_ordinal": 1})
 
 
 @pytest.mark.parametrize(
     ("mutation", "message"),
     [
-        (
-            _attempt_mutation(1, lambda value: value.update(simulation_record_id="other")),
+        pytest.param(_foreign_copy, "do not bind", id="foreign-interrupted-copy"),
+        pytest.param(
+            _checkpoint(lambda value: value.update(manifest_sha256="sha256:" + "b" * 64)),
             "do not bind",
+            id="manifest-digest-differs",
         ),
-        (
-            _attempt_mutation(2, lambda value: value.update(manifest_sha256="sha256:" + "a" * 64)),
+        pytest.param(
+            _item(lambda value: value.update(work_item_id="item:0001:0000000000000001")),
             "do not bind",
+            id="work-item-differs",
         ),
-        (
-            _attempt_mutation(2, lambda value: value.update(work_item_id="item:0001:x")),
-            "do not bind",
+        pytest.param(
+            _checkpoint(lambda value: value.update(x=1)), "do not bind", id="manifest-edited"
         ),
-        (_attempt_mutation(2, lambda value: value.update(attempt_ordinal=1)), "ordinals do not"),
-        (_attempt_mutation(2, lambda value: value.update(**{"$schema": "v0"})), "attempt schema"),
-        (_reuse_attempt, "reused an attempt"),
-        (_drop_resumed_attempt, "one interrupted and one resumed attempt"),
-        (_result_mutation(_bind_result_to_interrupted_attempt), "bind the resumed attempt"),
-        (
-            _result_mutation(lambda value: value.update(simulation_record_id="other")),
-            "resumed result does",
+        pytest.param(
+            _item(lambda value: value.update(state="complete"), copy=True),
+            "no interrupted first attempt",
+            id="interrupted-not-running",
         ),
-        (_result_mutation(lambda value: value.update(state="aborted")), "did not complete"),
-        (_result_mutation(lambda value: value["observations"].pop()), "no per-test observations"),
-        (_result_mutation(lambda value: value["observations"].reverse()), "differ from exact"),
-        (
-            lambda simulation_record: _rewrite(
-                simulation_record / "manifest.json", lambda value: value.update(x=1)
-            ),
-            "do not bind",
+        pytest.param(
+            _final(lambda value: value.update(state="aborted")),
+            "did not complete",
+            id="resumed-aborted",
         ),
-        (_foreign_interrupted_copy, "copy differs from the Simulation Record's first attempt"),
+        pytest.param(
+            _item(lambda value: value.update(attempt_count=3)),
+            "bind the resumed second attempt",
+            id="attempt-count-differs",
+        ),
+        pytest.param(
+            _final(lambda value: value.update(attempt_id=ATTEMPT_IDS[0], attempt_ordinal=1)),
+            "bind the resumed second attempt",
+            id="result-binds-interrupted-attempt",
+        ),
+        pytest.param(
+            _final(lambda value: value.update(attempt_id=ATTEMPT_IDS[0])),
+            "reused an attempt",
+            id="reused-attempt",
+        ),
+        pytest.param(
+            lambda resumed, _: _attempt_directory(resumed, 2).rmdir(),
+            "one interrupted and one resumed attempt",
+            id="resumed-attempt-directory-missing",
+        ),
+        pytest.param(
+            _final(lambda value: value["observations"].pop()),
+            "no per-test observations",
+            id="observation-missing",
+        ),
+        pytest.param(
+            _final(lambda value: value["observations"].reverse()),
+            "differ from exact",
+            id="observations-reordered",
+        ),
+        pytest.param(lambda resumed, _: as_v4(resumed), OLDER_BOOLEY, id="after-v4-projection"),
+        pytest.param(
+            lambda _, interrupted: as_v4(interrupted), OLDER_BOOLEY, id="interrupted-v4-projection"
+        ),
+        pytest.param(_retired_attempt_copy, OLDER_BOOLEY, id="interrupted-attempt-json"),
     ],
 )
 def test_taxi_batch_validator_rejects_unbound_or_partial_retry(
-    taxi, tmp_path: Path, mutation: Callable[[Path], None], message: str
+    taxi, tmp_path: Path, mutation: BatchMutation, message: str
 ) -> None:
-    simulation_record, interrupted = _taxi_batch_files(tmp_path)
-    mutation(simulation_record)
+    resumed, interrupted = _taxi_batch_files(tmp_path)
+    mutation(resumed, interrupted)
     with pytest.raises(ValueError, match=message):
-        taxi.validate_cocotb_batch(simulation_record, interrupted)
+        taxi.validate_cocotb_batch(resumed, interrupted)
 
 
-MCP_KINDS = {
-    "manifest": "simulation_record_manifest",
-    "simulation": "simulation_projection",
-    "coverage": "coverage_record_reference",
-}
+MCP_KINDS = {"simulation": "simulation_projection", "coverage": "coverage_record_reference"}
 
 
-def _retain(invocation: Path, key: str, raw: bytes) -> dict[str, object]:
-    """Retain one Simulation Record artifact below the invocation and return its typed reference."""
-    relative = {
-        "manifest": "targets/taxi/record/manifest.json",
-        "simulation": "targets/taxi/simulation.json",
-        "coverage": "targets/taxi/coverage.json",
-    }[key]
-    retained = invocation / relative
-    retained.parent.mkdir(parents=True, exist_ok=True)
-    retained.write_bytes(raw)
+def _reference(key: str, relative: str, raw: bytes) -> dict[str, object]:
     return {
         "bytes": len(raw),
         "kind": MCP_KINDS[key],
-        "owner": SIMULATION_RECORD_ID,
+        "owner": RECORD_ID,
         "path": relative,
         "path_base": "report_invocation",
         "sha256": _digest(raw),
     }
+
+
+def _retain(invocation: Path, key: str, raw: bytes) -> dict[str, object]:
+    """Retain one Simulation Record artifact below the invocation and return its typed reference."""
+    relative = f"targets/taxi/{key}.json"
+    retained = invocation / relative
+    retained.parent.mkdir(parents=True, exist_ok=True)
+    retained.write_bytes(raw)
+    return _reference(key, relative, raw)
 
 
 def _mcp_observations(names: list[str]) -> dict[str, object]:
@@ -261,16 +264,15 @@ def _mcp_observations(names: list[str]) -> dict[str, object]:
 
 
 def _mcp_simulation_record(invocation: Path, names: list[str]) -> dict[str, object]:
-    manifest = (json.dumps(_manifest([[name] for name in names], "ordinary_hdl")) + "\n").encode()
-    projection = json.dumps(
-        {"simulation_record_id": SIMULATION_RECORD_ID, "passed": True}
-    ).encode()
+    items = [work_item(ordinal, name, item_result=result()) for ordinal, name in enumerate(names)]
+    simulation = write_simulation_json(invocation / "targets/taxi", items, complete=True)
     return {
-        "simulation_record_id": SIMULATION_RECORD_ID,
-        "manifest_sha256": _digest(manifest.rstrip(b"\n")),
+        "simulation_record_id": RECORD_ID,
+        "manifest_sha256": MANIFEST_SHA256,
         "artifacts": {
-            "manifest": _retain(invocation, "manifest", manifest),
-            "simulation": _retain(invocation, "simulation", projection),
+            "simulation": _reference(
+                "simulation", "targets/taxi/simulation.json", simulation.read_bytes()
+            )
         },
         "grade": "pass",
         "complete": True,
@@ -288,9 +290,13 @@ def _mcp_envelope(simulation_record: dict[str, object], structured_key: str) -> 
     }
 
 
+#: Mutates one MCP Simulation Record detail; gets the invocation that retains its artifacts.
+McpMutation = Callable[[dict, Path], object]
+
+
 def _mcp_response(
     tmp_path: Path,
-    mutate: Callable[[dict], object] = lambda simulation_record: None,
+    mutate: McpMutation = lambda simulation_record, invocation: None,
     *,
     names: tuple[str, ...] = ("alpha", "beta"),
     structured_key: str = "structured_content",
@@ -298,7 +304,7 @@ def _mcp_response(
     """Write one MCP response and the artifacts it references; return it and its invocation."""
     invocation = tmp_path / "flow-reports/sim/3"
     simulation_record = _mcp_simulation_record(invocation, list(names))
-    mutate(simulation_record)
+    mutate(simulation_record, invocation)
     return _write(
         tmp_path / "mcp.json", _mcp_envelope(simulation_record, structured_key)
     ), invocation
@@ -320,7 +326,7 @@ def _validate_mcp(taxi, response: Path, invocation: Path, **locations: Path) -> 
             id="truncated-preview-of-full-selection",
         ),
         pytest.param(
-            lambda simulation_record: simulation_record.update(grade="inconclusive"),
+            lambda simulation_record, _: simulation_record.update(grade="inconclusive"),
             ("alpha", "beta"),
             "structured_content",
             id="inconclusive-grade",
@@ -328,15 +334,11 @@ def _validate_mcp(taxi, response: Path, invocation: Path, **locations: Path) -> 
     ],
 )
 def test_taxi_mcp_validator_accepts_authenticated_response(
-    taxi,
-    tmp_path: Path,
-    mutate: Callable[[dict], object] | None,
-    names: tuple[str, ...],
-    structured_key: str,
+    taxi, tmp_path: Path, mutate: McpMutation | None, names: tuple[str, ...], structured_key: str
 ) -> None:
     response, invocation = _mcp_response(
         tmp_path,
-        mutate or (lambda simulation_record: None),
+        mutate or (lambda simulation_record, invocation: None),
         names=names,
         structured_key=structured_key,
     )
@@ -346,9 +348,13 @@ def test_taxi_mcp_validator_accepts_authenticated_response(
 
 
 def test_taxi_mcp_validator_accepts_captured_response(taxi) -> None:
-    _validate_mcp(
-        taxi, CAPTURED / "mcp/mcp-sim-response.json", CAPTURED / "mcp/flow-reports/sim/1"
-    )
+    response = CAPTURED / "mcp/mcp-sim-response.json"
+    invocation = CAPTURED / "mcp/flow-reports/sim/1"
+    _assert_booley_reads(invocation / "targets/sim_mac_10g/simulation.json")
+    structured = json.loads(response.read_bytes())["result"]["structuredContent"]
+    for simulation_record in structured["reports"][0]["detail"]["records"].values():
+        assert set(simulation_record["artifacts"]) == {"simulation"}
+    _validate_mcp(taxi, response, invocation)
 
 
 def test_taxi_mcp_validator_authenticates_optional_coverage_artifact(taxi, tmp_path: Path) -> None:
@@ -356,7 +362,7 @@ def test_taxi_mcp_validator_authenticates_optional_coverage_artifact(taxi, tmp_p
     coverage = _retain(invocation, "coverage", b'{"coverage": 1}\n')
     response, _ = _mcp_response(
         tmp_path,
-        lambda simulation_record: simulation_record["artifacts"].update(coverage=coverage),
+        lambda simulation_record, _: simulation_record["artifacts"].update(coverage=coverage),
     )
     _validate_mcp(taxi, response, invocation)
     (invocation / "targets/taxi/coverage.json").write_bytes(b'{"coverage": 2}\n')
@@ -364,8 +370,8 @@ def test_taxi_mcp_validator_authenticates_optional_coverage_artifact(taxi, tmp_p
         _validate_mcp(taxi, response, invocation)
 
 
-def _rebase(base: str, path: str) -> Callable[[dict], None]:
-    def mutate(simulation_record: dict) -> None:
+def _rebase(base: str, path: str) -> McpMutation:
+    def mutate(simulation_record: dict, _: Path) -> None:
         for reference in simulation_record["artifacts"].values():
             reference.update(path_base=base, path=reference["path"].replace("targets/taxi", path))
 
@@ -385,154 +391,184 @@ def test_taxi_mcp_validator_resolves_every_reference_base(taxi, tmp_path: Path) 
         _validate_mcp(taxi, response, invocation, external_origin_target=invocation)
 
 
-def _retype_manifest(simulation_record) -> None:
-    simulation_record["artifacts"]["manifest"]["kind"] = "simulation_projection"
+def _simulation(mutate: Callable[[dict], object]) -> McpMutation:
+    """Mutate the ``simulation`` artifact reference."""
+    return lambda simulation_record, _: mutate(simulation_record["artifacts"]["simulation"])
 
 
-def _escape_projection(simulation_record) -> None:
-    simulation_record["artifacts"]["simulation"]["path"] = "../simulation.json"
+def _detail(mutate: Callable[[dict], object]) -> McpMutation:
+    return lambda simulation_record, _: mutate(simulation_record)
 
 
-def _omit_selected_test(simulation_record) -> None:
-    simulation_record.update(_mcp_observations(["alpha"]))
+def _first_observation(mutate: Callable[[dict], object]) -> McpMutation:
+    return _detail(lambda simulation_record: mutate(simulation_record["observations"][0]))
 
 
-def _reorder_selected_tests(simulation_record) -> None:
-    simulation_record["observations"].reverse()
-
-
-def _rename_simulation_record(simulation_record) -> None:
+def _rename_simulation_record(simulation_record: dict) -> None:
     simulation_record["simulation_record_id"] = "foreign"
     for reference in simulation_record["artifacts"].values():
         reference["owner"] = "foreign"
 
 
+def _older_manifest_reference(simulation_record: dict) -> None:
+    """Booley 0.5 also referenced the record manifest under this key."""
+    simulation_record["artifacts"]["manifest"] = dict(simulation_record["artifacts"]["simulation"])
+
+
+def _v4_simulation_artifact(simulation_record: dict, invocation: Path) -> None:
+    """Retain a Booley 0.5 projection whose reference still authenticates."""
+    retained = invocation / "targets/taxi/simulation.json"
+    as_v4(retained)
+    reference = _reference("simulation", "targets/taxi/simulation.json", retained.read_bytes())
+    simulation_record["artifacts"]["simulation"] = reference
+
+
 @pytest.mark.parametrize(
     ("mutation", "message"),
     [
-        (
-            lambda simulation_record: simulation_record["artifacts"].pop("manifest"),
-            "manifest artifact reference is missing",
+        pytest.param(
+            _detail(lambda value: value["artifacts"].pop("simulation")),
+            "simulation artifact reference is missing",
+            id="simulation-reference-missing",
         ),
-        (
-            lambda simulation_record: simulation_record["artifacts"].update(
-                manifest="record/manifest.json"
-            ),
+        pytest.param(
+            _detail(lambda value: value["artifacts"].update(simulation="simulation.json")),
             "not a typed artifact reference",
+            id="untyped-reference",
         ),
-        (_retype_manifest, "manifest artifact reference kind differs"),
-        (
-            lambda simulation_record: simulation_record["artifacts"]["simulation"].update(
-                owner="other"
-            ),
+        pytest.param(
+            _simulation(lambda value: value.update(kind="coverage_record_reference")),
+            "simulation artifact reference kind differs",
+            id="retyped-reference",
+        ),
+        pytest.param(
+            _simulation(lambda value: value.update(owner="other")),
             "simulation artifact reference owner differs",
+            id="foreign-owner",
         ),
-        (
-            lambda simulation_record: simulation_record["artifacts"]["simulation"].update(
-                path_base="origin_target"
-            ),
+        pytest.param(
+            _simulation(lambda value: value.update(path_base="origin_target")),
             "simulation artifact reference base is invalid",
+            id="unknown-base",
         ),
-        (_escape_projection, "simulation artifact reference path escapes"),
-        (
-            lambda simulation_record: simulation_record["artifacts"]["simulation"].update(
-                sha256="sha256:0"
-            ),
+        pytest.param(
+            _simulation(lambda value: value.update(path="../simulation.json")),
+            "simulation artifact reference path escapes",
+            id="escaping-path",
+        ),
+        pytest.param(
+            _simulation(lambda value: value.update(sha256="sha256:0")),
             "simulation artifact reference digest is invalid",
+            id="malformed-digest",
         ),
-        (
-            lambda simulation_record: simulation_record["artifacts"]["manifest"].update(bytes=0),
-            "manifest artifact reference size is invalid",
+        pytest.param(
+            _simulation(lambda value: value.update(bytes=0)),
+            "simulation artifact reference size is invalid",
+            id="zero-size",
         ),
-        (
-            lambda simulation_record: simulation_record["artifacts"]["manifest"].update(
-                bytes=True
-            ),
-            "manifest artifact reference size is invalid",
+        pytest.param(
+            _simulation(lambda value: value.update(bytes=True)),
+            "simulation artifact reference size is invalid",
+            id="boolean-size",
         ),
-        (
-            lambda simulation_record: simulation_record["artifacts"].update(
-                summary=dict(simulation_record["artifacts"])
-            ),
+        pytest.param(
+            _detail(lambda value: value["artifacts"].update(summary=dict(value["artifacts"]))),
             "artifacts are unexpected",
+            id="unexpected-artifact",
         ),
-        (
-            lambda simulation_record: simulation_record["artifacts"]["manifest"].update(
-                path="targets/absent.json"
-            ),
-            "manifest artifact reference file is not retained",
+        pytest.param(
+            _simulation(lambda value: value.update(path="targets/absent.json")),
+            "simulation artifact reference file is not retained",
+            id="file-not-retained",
         ),
-        (
-            lambda simulation_record: simulation_record["artifacts"]["simulation"].update(
-                sha256="sha256:" + "0" * 64
-            ),
+        pytest.param(
+            _simulation(lambda value: value.update(sha256="sha256:" + "0" * 64)),
             "simulation artifact reference retained digest differs",
+            id="retained-digest-differs",
         ),
-        (
-            lambda simulation_record: simulation_record["artifacts"]["simulation"].update(bytes=7),
+        pytest.param(
+            _simulation(lambda value: value.update(bytes=7)),
             "simulation artifact reference retained size differs",
+            id="retained-size-differs",
         ),
-        (_omit_selected_test, "total differs from the manifest selection"),
-        (_reorder_selected_tests, "observations differ from the manifest selection"),
-        (_rename_simulation_record, "names a foreign Simulation Record"),
-        (
-            lambda simulation_record: simulation_record.update(
-                manifest_sha256="sha256:" + "b" * 64
-            ),
-            "digest differs from the retained manifest",
+        pytest.param(
+            _detail(lambda value: value.update(_mcp_observations(["alpha"]))),
+            "total differs from the checkpoint selection",
+            id="selected-test-omitted",
         ),
-        (
-            lambda simulation_record: simulation_record["observations"][0].pop("cycle_count"),
+        pytest.param(
+            _detail(lambda value: value["observations"].reverse()),
+            "observations differ from the checkpoint selection",
+            id="selected-tests-reordered",
+        ),
+        pytest.param(
+            _detail(_rename_simulation_record),
+            "names a foreign Simulation Record",
+            id="foreign-simulation-record",
+        ),
+        pytest.param(
+            _detail(lambda value: value.update(manifest_sha256="sha256:" + "b" * 64)),
+            "digest differs from the retained checkpoint",
+            id="manifest-digest-differs",
+        ),
+        pytest.param(
+            _detail(_older_manifest_reference), OLDER_BOOLEY, id="older-manifest-reference"
+        ),
+        pytest.param(_v4_simulation_artifact, OLDER_BOOLEY, id="v4-simulation-artifact"),
+        pytest.param(
+            _first_observation(lambda value: value.pop("cycle_count")),
             "fields differ",
+            id="observation-field-missing",
         ),
-        (
-            lambda simulation_record: simulation_record["observations"][0].update(
-                failure_class="flaky"
-            ),
+        pytest.param(
+            _first_observation(lambda value: value.update(failure_class="flaky")),
             "failure class is invalid",
+            id="failure-class-invalid",
         ),
-        (
-            lambda simulation_record: simulation_record["observations"][0].update(cycle_count=-1),
+        pytest.param(
+            _first_observation(lambda value: value.update(cycle_count=-1)),
             "cycle count is invalid",
+            id="cycle-count-invalid",
         ),
-        (
-            lambda simulation_record: simulation_record.update(grade="unknown"),
+        pytest.param(
+            _detail(lambda value: value.update(grade="unknown")),
             "Simulation Record grade is invalid",
+            id="grade-invalid",
         ),
-        (
-            lambda simulation_record: simulation_record.update(observation_total=3),
+        pytest.param(
+            _detail(lambda value: value.update(observation_total=3)),
             "preview length",
+            id="preview-length-disagrees",
         ),
-        (
-            lambda simulation_record: simulation_record.update(observations_truncated=True),
+        pytest.param(
+            _detail(lambda value: value.update(observations_truncated=True)),
             "truncation flag",
+            id="truncation-flag-disagrees",
         ),
-        (
-            lambda simulation_record: simulation_record["observations"][0].pop("detail"),
+        pytest.param(
+            _first_observation(lambda value: value.pop("detail")),
             "fields differ",
+            id="observation-detail-missing",
         ),
-        (
-            lambda simulation_record: simulation_record["observations"][0].update(
-                log="/work/run.log"
-            ),
+        pytest.param(
+            _first_observation(lambda value: value.update(log="/work/run.log")),
             "log path is invalid",
+            id="absolute-log-path",
         ),
-        (
-            lambda simulation_record: simulation_record["observations"][0].update(
-                trace="../trace.fst"
-            ),
+        pytest.param(
+            _first_observation(lambda value: value.update(trace="../trace.fst")),
             "trace path is invalid",
+            id="escaping-trace-path",
         ),
-        (
-            lambda simulation_record: simulation_record["observation_counts"]["functional"].update(
-                fail=1
-            ),
+        pytest.param(
+            _detail(lambda value: value["observation_counts"]["functional"].update(fail=1)),
             "counts differ from preview",
+            id="counts-differ",
         ),
     ],
 )
 def test_taxi_mcp_validator_rejects_unauthenticated_or_inconsistent_response(
-    taxi, tmp_path: Path, mutation: Callable[[dict[str, object]], object], message: str
+    taxi, tmp_path: Path, mutation: McpMutation, message: str
 ) -> None:
     response, invocation = _mcp_response(tmp_path, mutation)
     with pytest.raises(ValueError, match=message):

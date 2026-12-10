@@ -342,10 +342,11 @@ Try:
   count; each `qa-shared-name.txt` is in its own attempt, pass/fail/pass in manifest order with strict `fail`.
   Cross-check with `validate_parallel.py`; record the timeline in the format its module docstring
   defines.
-- Kill the owned producer mid Taxi Cocotb multi-test batch and copy the interrupted attempt's
-  `attempt.json`; resume from the manifest → one new attempt rerunning the whole batch
-  (cross-check `validate_phase5.py` with the Simulation Record directory and
-  that copy). The same ordered
+- Kill the owned producer mid Taxi Cocotb multi-test batch and copy the Target's
+  `simulation.json`; resume with `booley flow sim --resume-from
+  <...>/targets/<Target>/simulation.json` → one new attempt rerunning the
+  whole batch (cross-check `validate_phase5.py` with the resumed
+  `simulation.json` and that copy). The same ordered
   `test` array over MCP → authenticated artifact references, ≤32 observations, exact truncation
   metadata, same exit code; keep the MCP run's report invocation directory and pass it to
   `validate_phase5.py`.
