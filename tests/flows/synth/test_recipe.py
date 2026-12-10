@@ -263,9 +263,13 @@ def _spec(project, resolved, args=None):
     )
 
 
+@pytest.mark.parametrize("flag", ["off", "on"])
 @pytest.mark.parametrize("mode", ["logical", "physical"])
-def test_synthesis_spec_maps_the_resolved_target(project, mode):
+def test_synthesis_spec_maps_the_resolved_target(project, feature_flags, mode, flag):
     options = {"synth_mode": mode, "frontend": "slang", "slang_options": ["--single-unit"]}
+    (project / ".booley").mkdir()
+    if flag == "on":
+        feature_flags.enable(project / ".booley", "synth-waivers")
 
     spec = _spec(project, _target(project, options, parameters=_PARAMETERS))
 
@@ -288,6 +292,8 @@ def test_synthesis_spec_maps_the_resolved_target(project, mode):
     assert (spec.timing.mode, spec.timing.report_paths) == (mode, 3)
     expected_sdc = (build / "constraints" / "dut.sdc",) if mode == "physical" else ()
     assert tuple(Path(path) for path in spec.timing.sdc) == expected_sdc
+    # The synth-waivers Feature Flag turns on the structure check.
+    assert spec.structural_inventory is (flag == "on")
 
 
 @pytest.mark.parametrize(

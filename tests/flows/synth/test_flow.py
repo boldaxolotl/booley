@@ -19,7 +19,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Event
-from typing import TYPE_CHECKING, Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import patch
 
 import pytest
@@ -493,6 +494,10 @@ class SynthCli:
     flow: AsicSynthesizeFlow | None = None
     #: Cleared by a test whose sv2v stage ``tool_output`` answers.
     silent_sv2v: bool = True
+    #: Each command's timeout.
+    timeouts: list[int | None] = dataclasses.field(default_factory=list)
+    #: The Flow class to run; a subclass may observe a Target's metrics.
+    flow_type: type[AsicSynthesizeFlow] = AsicSynthesizeFlow
 
     @property
     def child(self) -> ChildIo:
@@ -531,11 +536,12 @@ class SynthCli:
 
     def _drive(self, invoke: Callable[[AsicSynthesizeFlow], ExecutionResult]) -> EndpointOutcome:
         def execute(
-            _flow: AsicSynthesizeFlow, cmd: list[str], *, child: ChildIo, **_kwargs
+            _flow: AsicSynthesizeFlow, cmd: list[str], *, child: ChildIo, **kwargs: Any
         ) -> SubprocessResult:
             """Answer sv2v with a silent success (unless cleared) and the rest from the test."""
             self.commands.append(list(cmd))
             self.children.append(child)
+            self.timeouts.append(kwargs.get("timeout"))
             if cmd[0] == "sv2v" and self.silent_sv2v:
                 result = SubprocessResult(returncode=0)
             else:
@@ -546,7 +552,7 @@ class SynthCli:
                 self._leave_outputs(cmd[0], child.directory)
             return result
 
-        self.flow = AsicSynthesizeFlow()
+        self.flow = self.flow_type()
         # No EDA tool runs on test hosts, so the Sandbox subprocess boundary is
         # the one faked seam.
         with patch.object(AsicSynthesizeFlow, "_execute", execute):
@@ -1652,13 +1658,15 @@ def _synthesize(
     stale: Collection[str] = (),
     plan: dict[str, Any] | None = None,
     at: str = "",
+    structure: _Run | Callable[[], _Run] | None = None,
     **process: Any,
 ) -> tuple[EndpointOutcome, dict[str, Any]]:
     """Run the Flow once; the fake command leaves *files* under the build dir.
 
     Names in *stale* get an mtime older than the dispatch. *process* shapes the fake
     result for the stage *at* (the last one by default); the other stages succeed.
-    A *plan* dict replaces those fields of the configured plan's spec.
+    A *plan* dict replaces those fields of the configured plan's spec. *structure*
+    answers the structure check.
     """
     synth_cli.config(f'synth_mode = "{mode}"\n{toml}')
     build = synth_cli.project / _SYNTH_ROOT / "synth"
@@ -1677,6 +1685,8 @@ def _synthesize(
             path.write_bytes(text.encode("utf-8"))
             stamp = 0 if name in stale else fresh
             os.utime(path, (stamp, stamp))
+        if structure is not None and argv[-1] == "structure.ys":
+            return structure() if callable(structure) else structure
         return SubprocessResult(**process) if argv[0] == at else SubprocessResult(returncode=0)
 
     synth_cli.tool_output = tool_output
@@ -3686,7 +3696,8 @@ def _run_latch_case(
         mode=case.get("mode", "logical"),
         toml=f"expected_latches = {case.get('expected', 0)}\n" + case.get("extra_toml", ""),
         stale=stale,
-        plan={"frontend": case.get("frontend", "sv2v")},
+        plan={"frontend": case.get("frontend", "sv2v"), **case.get("plan", {})},
+        structure=case.get("structure"),
         **case.get("process", {}),
     )
 
@@ -4403,6 +4414,120 @@ def test_captured_tristate_cases_reach_verdict(
         assert area_kge > 0
         if area_um2 is not None:
             assert area_kge == pytest.approx(yosys_parsing.area_to_kge(area_um2), rel=1e-3)
+
+
+class _RecordingSynthFlow(AsicSynthesizeFlow):
+    """The ASIC Synthesis Flow, keeping each Target's metrics for the test to read."""
+
+    recorded: ClassVar[list[SynthMetrics]] = []
+
+    def _execute_target(self, target: str, /) -> tuple[SynthMetrics, str]:
+        metrics, output = super()._execute_target(target)
+        self.recorded.append(metrics)
+        return metrics, output
+
+
+_SYNTH_WAIVERS_ON = '\n[features]\nenable = ["synth-waivers"]\n'
+
+
+def _structure_case(synth_cli: SynthCli, case: str) -> tuple[EndpointOutcome, dict[str, Any]]:
+    """The captured multi-driven design, with the structure check *case* (off, on, on-failed)."""
+    report = load_capture("structure_sv2v_yosys_0_71.txt")["structure_dut.txt"]
+    answer = (_ok(), {"structure_dut.txt": report})
+    synth_cli.flow_type = _RecordingSynthFlow
+    _RecordingSynthFlow.recorded = []
+    return _run_latch_case(
+        synth_cli,
+        {
+            "cell": "NAND2",
+            "artifacts": load_capture("tristate_short_sv2v_yosys_0_71.txt"),
+            "extra_toml": "" if case == "off" else _SYNTH_WAIVERS_ON,
+            "plan": {"structural_inventory": case != "off"},
+            "structure": SubprocessResult(returncode=1) if case == "on-failed" else answer,
+        },
+    )
+
+
+def _stable_report(report: Any) -> Any:
+    """*report* without what differs between any two runs: times and run identity."""
+    if isinstance(report, dict):
+        varying = {"elapsed_s", "run_id", "timestamp"}
+        return {k: _stable_report(v) for k, v in report.items() if k not in varying}
+    if isinstance(report, list):
+        return [_stable_report(v) for v in report]
+    return report
+
+
+def _stable_text(outcome: EndpointOutcome, project: Path) -> str:
+    """The report text with the Project path and run times masked."""
+    text = outcome.report_text.replace(str(project), "<P>")
+    return re.sub(r"\b\d+\.\ds\b", "<T>", text)
+
+
+@pytest.mark.parametrize("case", ["off", "on", "on-failed"])
+def test_structure_check_leaves_counts_verdicts_and_report_unchanged(
+    synth_cli: SynthCli, tmp_path_factory: pytest.TempPathFactory, case: str
+) -> None:
+    # Real Yosys 0.71 output: a design failing with 4 multi-driven nets, then
+    # the structure check of the captured structure RTL.
+    from booley.flows.synth.backends.yosys.structure import parse_structure_report
+
+    reference = SynthCli(tmp_path_factory.mktemp("off"), synth_cli.resolution, synth_cli.configure)
+    expected, expected_report = _structure_case(reference, "off")
+
+    result, report = _structure_case(synth_cli, case)
+
+    assert result.exit_code == expected.exit_code == EXIT_FAILURE
+    assert _stable_text(result, synth_cli.project) == _stable_text(expected, reference.project)
+    assert _stable_report(report) == _stable_report(expected_report)
+    assert report["implementation"]["conditions"]["multi_driven"] == 4
+    structure_runs = [argv for argv in synth_cli.commands if argv[-1] == "structure.ys"]
+    assert structure_runs == ([] if case == "off" else [["yosys", "-s", "structure.ys"]])
+    (metrics,) = _RecordingSynthFlow.recorded
+    if case == "on":
+        text = load_capture("structure_sv2v_yosys_0_71.txt")["structure_dut.txt"]
+        parsed = parse_structure_report(text, frontend="sv2v", top="dut", flatten=True)
+        assert parsed is not None and len(parsed) == 11
+        assert metrics.structural_findings == parsed
+    else:
+        assert metrics.structural_findings is None
+
+
+def test_structure_check_leaves_later_stages_their_time(
+    synth_cli: SynthCli, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The check's time is not charged to OpenROAD: a check that took most of
+    # the budget leaves OpenROAD the timeout it gets without the check.
+    from booley.flows.synth import flow as synth_flow
+    from booley.flows.synth.backends.yosys.structure import STRUCTURE_ARGV
+
+    skew = [0.0]
+    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + skew[0], time=time.time)
+    monkeypatch.setattr(synth_flow, "time", clock)
+    timeouts: dict[str, int | None] = {}
+    for case in ("off", "on"):
+        cli = SynthCli(tmp_path_factory.mktemp(case), synth_cli.resolution, synth_cli.configure)
+
+        def structure_takes_long(cli: SynthCli = cli) -> _Run:
+            budget = cli.timeouts[0]  # sv2v's: the whole budget
+            assert budget is not None
+            skew[0] += 0.9 * budget
+            return _ok()
+
+        _synthesize(
+            cli,
+            _physical_files(""),
+            mode="physical",
+            plan={"structural_inventory": case == "on"},
+            structure=structure_takes_long,
+        )
+        (index,) = [i for i, argv in enumerate(cli.commands) if argv[0] == "openroad"]
+        timeouts[case] = cli.timeouts[index]
+        checks = [argv for argv in cli.commands if tuple(argv) == STRUCTURE_ARGV]
+        assert len(checks) == (case == "on")
+
+    assert timeouts["off"] is not None and timeouts["on"] is not None
+    assert abs(timeouts["on"] - timeouts["off"]) <= 1
 
 
 @pytest.mark.parametrize("listing", ["dut/pad\ndut/y\n", ""], ids=["ports", "empty-listing"])
