@@ -5,16 +5,24 @@ from __future__ import annotations
 import re
 import textwrap
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from booley.core import doctor_selftest
 from booley.core.booley_dir import BooleyPaths
 from booley.flows.baseline_worktree import baseline_worktree
-from booley.fusesoc import target_inspection, target_setup, target_sources
+from booley.fusesoc import (
+    core_discovery,
+    core_schema,
+    target_inspection,
+    target_setup,
+    target_sources,
+)
 from booley.targets.catalog import PreparedTargetSelection, TargetCatalog
 from booley.targets.domain import (
     AmbiguousTargetError,
+    CoreSources,
     DuplicateTargetError,
     ForeignTargetHandleError,
     FuseSocError,
@@ -159,10 +167,14 @@ def test_catalog_select_many_preserves_authored_order(project: Path) -> None:
 
 def test_unrelated_malformed_core_does_not_hide_valid_targets(project: Path) -> None:
     (project / "broken.core").write_text("CAPI=2:\n- not\n- a\n- mapping\n", encoding="utf-8")
+    (project / "unreadable.core").write_bytes(b"CAPI=2:\nname: \xff\n")
 
     catalog = TargetCatalog.build(project)
 
     assert catalog.select("lint_a").identity == "acme:ip:alpha:1.0#lint_a"
+    # Inspection still refuses a Project with an unreadable core, as its own read did.
+    with pytest.raises(FuseSocError, match=r"could not read \.core .*unreadable\.core"):
+        catalog.inspect(catalog.select("lint_a"))
 
 
 def test_catalog_rejects_same_root_drift(project: Path) -> None:
@@ -707,3 +719,116 @@ def test_inspection_failure_names_unprovided_dependency(tmp_path: Path) -> None:
         "(check first whether the testbench guards its use with an `ifdef` or defines the module "
         "itself)"
     )
+
+
+_SIM_TARGET = "targets:\n  sim:\n    flow: sim\n    flow_options: {tool: verilator}\n"
+_DEP_RTL = (
+    "CAPI=2:\nname: acme:ip:dep:1.0\nfilesets:\n"
+    "  rtl: {files: [rtl/dep.sv], file_type: systemVerilogSource%s}\n"
+    "targets:\n  default: {filesets: [rtl]}\n"
+)
+_TOP_DEPENDING = (
+    "CAPI=2:\nname: acme:ip:top:1.0\nfilesets:\n"
+    "  rtl: {files: [rtl/top.sv], file_type: systemVerilogSource, depend: ['%s']}\n"
+    + _SIM_TARGET
+    + "    filesets: [rtl]\n    toplevel: top\n"
+)
+# Projects on which conservative static inventory and active Target inspection
+# answer differently (#6983).
+_COMPARISON_PROJECTS: dict[str, dict[str, str]] = {
+    "conditional": {
+        "rtl/dut.sv": "module dut; endmodule\n",
+        "tb/vl.sv": "",
+        "tb/ic.sv": "",
+        "top.core": "CAPI=2:\nname: acme:ip:top:1.0\nfilesets:\n"
+        "  rtl: {files: [rtl/dut.sv], file_type: systemVerilogSource}\n"
+        "  vl: {files: [tb/vl.sv], file_type: systemVerilogSource, tags: [tb]}\n"
+        "  ic: {files: [tb/ic.sv], file_type: systemVerilogSource, tags: [tb]}\n"
+        + _SIM_TARGET
+        + "    filesets: [rtl, 'tool_verilator ? (vl)', 'tool_icarus ? (ic)']\n"
+        "    toplevel: vl\n",
+    },
+    "version": {
+        "rtl/top.sv": "",
+        "dep/rtl/dep.sv": "",
+        "top.core": _TOP_DEPENDING % ">=acme:ip:dep:2.0",
+        "dep/dep.core": _DEP_RTL % "",
+    },
+    "rejected": {
+        "rtl/top.sv": "",
+        "dep/rtl/dep.sv": "",
+        "top.core": _TOP_DEPENDING % "acme:ip:dep",
+        "dep/dep.core": _DEP_RTL % ", bogus: 1",
+    },
+    "inherited": {
+        "rtl/top.sv": "",
+        "dep/tb/harness.cpp": "",
+        "top.core": _TOP_DEPENDING % "acme:ip:dep",
+        "dep/dep.core": "CAPI=2:\nname: acme:ip:dep:1.0\nfilesets:\n"
+        "  harness: {files: [tb/harness.cpp], file_type: cppSource}\n"
+        "targets:\n  default: {filesets: [harness]}\n",
+    },
+}
+
+
+def _write_comparison_project(root: Path, case: str) -> Path:
+    """Write one ``_COMPARISON_PROJECTS`` case under *root* and return its resolved root."""
+    for relative, text in _COMPARISON_PROJECTS[case].items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+    return root.resolve()
+
+
+def _count_core_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record the file name of every ``.core`` YAML read while *monkeypatch* is active."""
+    reads: list[str] = []
+    real_read_core = core_discovery.read_core
+
+    def counting_read_core(core_file: Path | str) -> dict[str, Any]:
+        reads.append(Path(core_file).name)
+        return real_read_core(core_file)
+
+    monkeypatch.setattr(core_discovery, "read_core", counting_read_core)
+    return reads
+
+
+@pytest.mark.parametrize("case", ["conditional", "version", "rejected", "inherited"])
+def test_static_inventory_and_active_inspection_answer_apart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    root = _write_comparison_project(tmp_path, case)
+    catalog = TargetCatalog.build(root)
+    handle = catalog.select("sim")
+
+    with monkeypatch.context() as patch:
+        reads = _count_core_reads(patch)
+        if case in {"version", "rejected"}:
+            with pytest.raises(FuseSocError, match="could not inspect Target"):
+                catalog.inspect(handle)
+            active = None
+        else:
+            active = [(item.path, item.tags) for item in catalog.inspect(handle).inputs]
+        assert reads == [], f"catalog.inspect re-read .core files: {reads}"
+
+    if case == "conditional":
+        assert active == [("rtl/dut.sv", ()), ("tb/vl.sv", ("tb",))]
+        assert target_sources.classified_sources(root).tb_files == ("tb/ic.sv", "tb/vl.sv")
+        assert target_sources.explicit_target_sources(root, handle) == CoreSources(
+            rtl_source_files=("rtl/dut.sv",), tb_files=("tb/vl.sv", "tb/ic.sv")
+        )
+    elif case == "inherited":
+        assert active == [("dep/tb/harness.cpp", ("tb",)), ("rtl/top.sv", ())]
+        assert target_sources.classified_sources(root).tb_files == ("dep/tb/harness.cpp",)
+        assert target_sources.explicit_target_sources(root, handle) == CoreSources(
+            rtl_source_files=("dep/tb/harness.cpp", "rtl/top.sv"), tb_files=()
+        )
+    else:
+        closure = catalog.core_closure([handle])
+        assert closure is not None
+        assert root / "dep" / "dep.core" in closure
+        assert catalog.unprovided_dependencies(handle) == ()
+    if case == "rejected":
+        rejection = core_schema.fusesoc_core_rejection(root / "dep" / "dep.core")
+        assert rejection is not None
+        assert "bogus" in rejection.message

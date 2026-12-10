@@ -24,7 +24,6 @@ from booley.targets.domain import (
     TARGET_AWARE_FLOWS,
     DuplicateTargetError,
     ForeignTargetHandleError,
-    FuseSocError,
     IncompatibleTargetError,
     StaleTargetCatalogError,
     TargetHandle,
@@ -59,6 +58,9 @@ def _doctor_private_authority() -> bool:
 @dataclass
 class _OperationalState:
     inspector: _TargetSourceInspector | None = None
+    authored_cores: core_discovery.CoreDocuments = field(
+        default_factory=lambda: core_discovery.CoreDocuments({}, ())
+    )
     documents: dict[Path, dict[str, Any]] = field(default_factory=lambda: {})
 
 
@@ -137,19 +139,19 @@ class TargetCatalog:
         declarations = target_enumeration._target_declarations(  # pyright: ignore[reportPrivateUsage]
             root
         )
-        documents: dict[Path, dict[str, Any]] = {}
-        for core_file in core_discovery.discover_cores(root):
-            try:
-                documents[core_file.resolve()] = core_discovery.read_core(core_file.resolve())
-            except FuseSocError:
-                continue
+        authored_cores = core_discovery.read_core_documents(root)
+        documents = {path.resolve(): doc for path, doc in authored_cores.documents.items()}
         if core_discovery.target_snapshot_id(root) != snapshot_id:
             raise StaleTargetCatalogError(
                 f"Target inputs for {root} changed while the catalog was being built"
             )
         frozen = tuple((name, tuple(refs)) for name, refs in sorted(declarations.items()))
         catalog = cls(
-            root, snapshot_id, frozen, doctor_private, _OperationalState(documents=documents)
+            root,
+            snapshot_id,
+            frozen,
+            doctor_private,
+            _OperationalState(authored_cores=authored_cores, documents=documents),
         )
         with cls._cache_lock:
             existing = cls._cache.get(cache_key)
@@ -242,7 +244,9 @@ class TargetCatalog:
         self._require_handle(handle)
         self._require_fresh()
         if self._state.inspector is None:
-            self._state.inspector = _TargetSourceInspector(self.project_root)
+            self._state.inspector = _TargetSourceInspector(
+                self.project_root, self._state.authored_cores
+            )
         return self._state.inspector.inspect_catalog_handle(handle)
 
     def core_closure(self, handles: Collection[TargetHandle]) -> frozenset[Path] | None:
