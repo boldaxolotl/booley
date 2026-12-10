@@ -6,8 +6,7 @@ time and the container's cgroup memory. TMPDIR counts toward peak memory only
 when it is on tmpfs (its pages are charged to the container's memory limit);
 the temporary-file peak is always recorded on its own. A child that starts and
 exits between two samples is never seen alive, so the sampled peak is raised to
-the peak the kernel reports for the reaped command (``MeasuredPopen``), or for a
-Specialist window, for the children this process reaped alone in it. Per-phase
+the peak the kernel reports for the reaped command (``MeasuredPopen``). Per-phase
 records stay sampled. Measurement only observes:
 it never changes a Job's verdict, scheduling or exit code, and a value that
 could not be measured is recorded as absent (``None``), never as zero. A Flow may
@@ -326,15 +325,6 @@ def _beyond(peak: int | None, spawner_peak: int | None) -> int | None:
     return peak
 
 
-def _risen_peak_bytes(
-    before: resource.struct_rusage | None, after: resource.struct_rusage | None
-) -> int | None:
-    """The children's peak when a child reaped between the two readings set a new high-water mark."""
-    if before is None or after is None or after.ru_maxrss <= before.ru_maxrss:
-        return None
-    return _beyond(_kernel_peak_bytes(after.ru_maxrss), _own_peak_bytes())
-
-
 class MeasuredPopen(subprocess.Popen[str]):
     """A ``Popen`` that keeps the kernel's peak memory of the child it reaps.
 
@@ -435,11 +425,8 @@ def _read_proc(pid: int) -> _Proc | None:
         return None
 
 
-def process_tree(root_pid: int, *, include_root: bool = True) -> dict[int, _Proc] | None:
+def process_tree(root_pid: int) -> dict[int, _Proc] | None:
     """Sample *root_pid* and its descendants; ``None`` when ``/proc`` is absent.
-
-    With ``include_root=False`` the root's own process is walked for its
-    children but left out of the result.
 
     The direct child is often ``make`` or ``sh`` while the memory lives in
     tool grandchildren, so the whole tree is summed. Linux exposes the
@@ -463,7 +450,7 @@ def process_tree(root_pid: int, *, include_root: bool = True) -> dict[int, _Proc
                     children = (task / "children").read_text(encoding="utf-8")
                     pending.extend(int(token) for token in children.split())
         proc = _read_proc(pid)
-        if proc is not None and (include_root or pid != root_pid):
+        if proc is not None:
             found[pid] = proc
     return found
 
@@ -679,23 +666,13 @@ class JobMeasurement:
 
 
 class JobResourceMonitor:
-    """Sample one local command, with its private ``TMPDIR``, from start to reap.
-
-    With ``private_tmp=False`` the monitor makes no temporary directory
-    (``tmp_dir`` is ``None``) and records no temporary-file peak.
-    """
+    """Sample one local command, with its private ``TMPDIR``, from start to reap."""
 
     def __init__(
-        self,
-        split: Mapping[str, str] | None = None,
-        *,
-        interval_s: float = _SAMPLE_INTERVAL_S,
-        private_tmp: bool = True,
+        self, split: Mapping[str, str] | None = None, *, interval_s: float = _SAMPLE_INTERVAL_S
     ):
-        self.tmp_dir: Path | None = (
-            Path(tempfile.mkdtemp(prefix="booley-job-")) if private_tmp else None
-        )
-        self._tmp_in_memory = self.tmp_dir is not None and tmpdir_in_memory(self.tmp_dir)
+        self.tmp_dir: Path = Path(tempfile.mkdtemp(prefix="booley-job-"))
+        self._tmp_in_memory = tmpdir_in_memory(self.tmp_dir)
         self._split = split or {}
         self._interval_s = interval_s
         self._overall = Usage()
@@ -705,19 +682,16 @@ class JobResourceMonitor:
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._measurement: JobMeasurement | None = None
         self._pid: int | None = None
-        self._include_root = True
 
     def temp_env(self) -> dict[str, str]:
         """Point the command's temporary files into its private directory."""
-        assert self.tmp_dir is not None, "a monitor without a private TMPDIR has no environment"
         env: dict[str, str] = dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(self.tmp_dir))
         env[KILL_REPORT_ENV] = str(self.tmp_dir / _KILL_REPORT_NAME)
         return env
 
-    def start(self, pid: int, *, descendants_only: bool = False) -> None:
-        """Sample *pid* and its tree; with *descendants_only*, not *pid* itself."""
+    def start(self, pid: int) -> None:
+        """Sample *pid* and its process tree."""
         self._pid = pid
-        self._include_root = not descendants_only
         self._ticket = _IN_PROCESS.enter()
         try:
             self._events_before = cgroup_memory_events()
@@ -735,9 +709,7 @@ class JobResourceMonitor:
         """Stop sampling once the command is reaped; later calls return the same result.
 
         *reaped_peak_bytes* is the kernel's peak for the command this monitor
-        sampled (``MeasuredPopen.reaped_peak_bytes``); without it a window that
-        sampled this process's descendants alone uses the rise of the process's
-        children's high-water mark.
+        sampled (``MeasuredPopen.reaped_peak_bytes``).
         """
         if self._pid is None:  # the command never started
             return JobMeasurement(self._interval_s, Usage(), {}, None, None, None)
@@ -760,8 +732,6 @@ class JobResourceMonitor:
         cpu = self._overall.sampled_cpu_s()
         if alone and before is not None and after is not None:
             cpu = (after.ru_utime - before.ru_utime, after.ru_stime - before.ru_stime)
-        if reaped_peak_bytes is None and alone and not self._include_root:
-            reaped_peak_bytes = _risen_peak_bytes(before, after)
         self._overall.fold_kernel_peak(reaped_peak_bytes)
         oom = _delta(self._events_before.oom_kill, events_after.oom_kill)
         limit_oom = _delta(self._events_before.oom, events_after.oom)
@@ -778,8 +748,6 @@ class JobResourceMonitor:
 
     def _count_descendant_kills(self) -> int:
         """Count the kill reports a launcher wrote; none when unreadable."""
-        if self.tmp_dir is None:
-            return 0
         try:
             text = (self.tmp_dir / _KILL_REPORT_NAME).read_text(encoding="utf-8")
         except OSError:
@@ -789,8 +757,8 @@ class JobResourceMonitor:
     def _sample(self) -> None:
         assert self._pid is not None, "sampling starts in start()"
         now = time.monotonic()
-        procs = process_tree(self._pid, include_root=self._include_root)
-        tmp = None if self.tmp_dir is None else directory_bytes(self.tmp_dir)
+        procs = process_tree(self._pid)
+        tmp = directory_bytes(self.tmp_dir)
         container = _container_memory_bytes()
         growth = None
         if container is not None and self._container_start is not None:
@@ -969,100 +937,6 @@ def _measured_columns(
     }
 
 
-@dataclass(frozen=True)
-class AgentCallUsage:
-    """One agent CLI call's window: what was measured (``None`` when nothing) and its duration."""
-
-    measurement: JobMeasurement | None
-    wall_s: float
-
-
-@contextlib.contextmanager
-def measure_agent_call(calls: list[AgentCallUsage]) -> Iterator[None]:
-    """Measure the agent CLI this process starts inside the block; never raise for it.
-
-    Samples the descendants of this process, not the process itself. Appends the
-    window to *calls* when the block ends, also when the block raises; a monitor
-    that cannot start or finish leaves the window with no measured values.
-    """
-    monitor = JobResourceMonitor(private_tmp=False)
-    started = time.monotonic()
-    running = False
-    try:
-        monitor.start(os.getpid(), descendants_only=True)
-        running = True
-    except (OSError, RuntimeError):
-        logger.warning("Specialist resource measurement could not start", exc_info=True)
-    try:
-        yield
-    finally:
-        wall_s = time.monotonic() - started
-        measurement = None
-        if running:
-            try:
-                measurement = monitor.finish()
-            except (OSError, RuntimeError, ValueError):
-                logger.warning("Specialist resource measurement could not finish", exc_info=True)
-        calls.append(AgentCallUsage(measurement, wall_s))
-
-
-def _sum_or_none(values: list[float | None]) -> float | None:
-    """The sum, or ``None`` when any value is missing (a partial sum understates)."""
-    return None if None in values else sum(v for v in values if v is not None)
-
-
-def _merged_solo(solos: list[bool | None]) -> bool | None:
-    if False in solos:
-        return False
-    return True if all(solo is True for solo in solos) else None
-
-
-def specialist_record(
-    name: str, calls: list[AgentCallUsage], returncode: int | None
-) -> dict[str, Any]:
-    """One record for a Specialist run, merging its agent call windows.
-
-    Peaks are the largest over the windows; CPU, wall-clock time and the OOM-kill
-    delta are sums, absent when any window lacks the value. *returncode* is
-    ``None`` when the run raised.
-    """
-    measured = [call.measurement for call in calls]
-    merged = Usage()
-    for measurement in measured:
-        if measurement is not None:
-            usage = measurement.overall
-            merged.peak_rss = _peak(merged.peak_rss, usage.peak_rss)
-            merged.peak_memory = _peak(merged.peak_memory, usage.peak_memory)
-            merged.peak_swap = _peak(merged.peak_swap, usage.peak_swap)
-            merged.peak_with_swap = _peak(merged.peak_with_swap, usage.peak_with_swap)
-            merged.peak_tmp = _peak(merged.peak_tmp, usage.peak_tmp)
-            merged.container_peak = _peak(merged.container_peak, usage.container_peak)
-    cpus = [m.cpu_s if m is not None else None for m in measured]
-    cpu = None
-    if all(c is not None for c in cpus):
-        cpu = (sum(c[0] for c in cpus if c), sum(c[1] for c in cpus if c))
-    oom = _sum_or_none([m.oom_kill_delta if m is not None else None for m in measured])
-    solo = _merged_solo([m.solo if m is not None else None for m in measured])
-    outcome = "error" if returncode is None else "exit_zero" if returncode == 0 else "exit_nonzero"
-    return {
-        "outcome": outcome,
-        "returncode": returncode,
-        **_run_fields(
-            next((m.interval_s for m in measured if m is not None), _SAMPLE_INTERVAL_S),
-            None if oom is None else int(oom),
-            solo,
-        ),
-        "key": {
-            "target": "",
-            "phase": f"specialist:{name}",
-            "flags": [],
-            "test_run": "",
-            "specialist": name,
-        },
-        **_measured_columns(merged, cpu, sum(call.wall_s for call in calls), solo),
-    }
-
-
 # Set while a block repeats commands this Job already recorded.
 _repeating: ContextVar[bool] = ContextVar("booley_repeating_commands", default=False)
 
@@ -1109,11 +983,6 @@ def record_command(
         if unchanged_repeat:
             held._unchanged_repeats.add(len(held._builders))
         held._builders.append(build)
-
-
-def record_specialist(name: str, calls: list[AgentCallUsage], returncode: int | None) -> None:
-    """Append one Specialist run's record to the Project history; never raise."""
-    _append_to_history(lambda: [specialist_record(name, calls, returncode)])
 
 
 def _append_to_history(make_records: Callable[[], list[dict[str, Any]]]) -> None:

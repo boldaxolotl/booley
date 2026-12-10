@@ -273,8 +273,8 @@ class EndpointState(ABC):
         """Whether an own OOM kill of this admitted Job's first attempt requeues it (ADR 0087).
 
         Only a Flow Job holding its own Memory Reservation: not a dry run, not a
-        child under its parent's claim, not a Specialist or a tool. A companion
-        claim is never requeued.
+        child under its parent's claim, not a Specialist or a tool. A 0 MiB
+        coordinator claim is never requeued.
         """
         if self.endpoint_kind != "flow" or not isinstance(
             admission, endpoint_admission.AdmissionContext
@@ -283,8 +283,8 @@ class EndpointState(ABC):
         token = admission.outer_token
         if not isinstance(token, job_slots.SlotToken) or token.job_class != job_slots.CLASS_MEMORY:
             return False
-        # a companion coordinator that came back run-alone would never run beside Specialists
-        return token.memory is None or not token.memory.companion
+        # A 0 MiB coordinator that came back run-alone would block every other Job.
+        return token.memory is None or token.memory.reserves
 
     def begin_requeued_attempt(self) -> None:
         """Mark the stdout the killed attempt wrote and start the next attempt's report afresh.
@@ -322,6 +322,8 @@ class EndpointState(ABC):
 
     # Admission class for this endpoint. None = quick endpoint, no admission.
     JOB_CLASS: ClassVar[str | None] = None
+    # Whether memory admission reads Resource History (False for Specialists and 0 MiB coordinators).
+    uses_resource_history: ClassVar[bool] = True
 
     def _resolve_job_class(self) -> str | None:
         """The Job Class this call belongs to, or None for unclassed endpoints."""
@@ -347,7 +349,8 @@ class EndpointState(ABC):
     ) -> MemoryAdmissionPlan:
         """The claim this memory-admitted Job makes: sized from its requests by default.
 
-        Specialists and the Mutation Flow override it with a companion claim.
+        Specialists override it with a fixed per-call ordinary claim and the
+        Mutation Flow overrides it with a 0 MiB ordinary claim.
         """
         return measure_memory_claim(project, requests)
 

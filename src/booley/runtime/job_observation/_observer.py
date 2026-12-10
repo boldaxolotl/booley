@@ -144,9 +144,9 @@ def _job_claims(
     (a Simulation Record lane, a campaign tool run) carries its Job's label marked
     as a work item. The label, not the owner kind, tells them apart: a CLI Job's
     own claim is execution-owned because ``booley session enter`` exports the
-    execution ID. A Job holding a
-    companion claim (a mutation coordinator) is ``queued`` while a work item's claim
-    in its process waits, so that item's claim is returned instead.
+    execution ID. A Job holding a 0 MiB coordinator claim (a mutation
+    coordinator) with no holding work item is ``queued`` while a work item's
+    claim in its process waits, so that item's claim is returned instead.
     """
     mine = [token for token in slots if token.owner_identity == identity]
     own = [
@@ -158,7 +158,8 @@ def _job_claims(
         len(own) == 1
         and own[0].is_holder
         and own[0].memory is not None
-        and own[0].memory.companion
+        and not own[0].memory.reserves
+        and not any(token is not own[0] and token.is_holder for token in mine)
     ):
         waiting = [token for token in mine if token is not own[0] and not token.is_holder]
         if waiting:

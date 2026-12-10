@@ -234,7 +234,10 @@ CPU, but they fail by running out of memory.
   peak recorded for the same Target and phase, plus headroom. A Job with no
   history borrows the largest estimate for that phase elsewhere in the
   Project, except ASIC synthesis and FPGA implementation, which borrow only
-  from the same Target; with nothing to borrow, it runs alone.
+  from the same Target; with nothing to borrow, it runs alone. A Specialist
+  instead reserves a fixed amount for each Agent CLI call it runs at once and
+  records no history, because its memory depends on the Agent CLI, not on the
+  Target.
 - **Admission.** A Job starts when its reservation fits in the memory that is
   free; otherwise it waits, QUEUED, and holds no memory while it waits.
   Interactive work goes ahead of background work. A later Job may jump ahead
