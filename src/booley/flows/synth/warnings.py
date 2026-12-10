@@ -302,7 +302,10 @@ def _category(message: str, code: str | None) -> str:
     lowered = message.lower()
     if "found logic loop in module" in lowered:
         return "combinational_loop"
-    if "multiple conflicting drivers for" in lowered:
+    if (
+        "multiple conflicting drivers for" in lowered
+        or "drivers conflicting with a constant" in lowered
+    ):
         return "multi_driver"
     if code in {"STA-0349", "STA-0441"}:
         return "constraint"

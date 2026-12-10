@@ -54,3 +54,22 @@ def test_detail_is_verbose_only_unless_marked() -> None:
         DiagnosticDetail(1, "hidden unless verbose", True),
         DiagnosticDetail(2, "always shown", False),
     )
+
+
+def test_merge_reports_shifts_detail_offsets():
+    """DiagnosticReport.merge shifts positive detail offsets without misattaching zero-offset details."""
+    first = Findings()
+    first.pass_("first pass", check_id="sandbox.runtime-marker")
+    first.detail("after first")
+    second = Findings()
+    second.detail("leading detail")
+    second.pass_("second pass")
+    second.detail("after second")
+
+    merged = DiagnosticReport.merge(first.report(), second.report())
+    assert [f.message for f in merged.findings] == ["first pass", "second pass"]
+    assert [(d.after_finding, d.message) for d in merged.details] == [
+        (1, "after first"),
+        (0, "leading detail"),
+        (2, "after second"),
+    ]

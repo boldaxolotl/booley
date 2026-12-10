@@ -26,10 +26,6 @@ class FuseSocError(Exception):
     """Base for Target discovery, inspection, and FuseSoC resolution failures."""
 
 
-class CoreCollisionError(FuseSocError):
-    """The same logical VLNV is authored in both supported core roots."""
-
-
 class TargetResolutionError(FuseSocError):
     """FuseSoC setup failed, or its resolved EDAM could not be read."""
 
@@ -234,7 +230,6 @@ __all__ = [
     "LINT_EDA_TOOL_FAMILIES",
     "TARGET_AWARE_FLOWS",
     "AmbiguousTargetError",
-    "CoreCollisionError",
     "CoreSources",
     "ForeignTargetHandleError",
     "FuseSocError",

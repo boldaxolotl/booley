@@ -39,6 +39,23 @@ def point_mounts(monkeypatch: pytest.MonkeyPatch, location: RuntimeLocation) -> 
     monkeypatch.setattr(sandbox_detection, "_MOUNTINFO", table)  # boundary: host/Sandbox mounts
 
 
+def mount_booley_dir(
+    monkeypatch: pytest.MonkeyPatch, booley_dir: Path, filesystem: str | None
+) -> None:
+    """Add a mount of *filesystem* at *booley_dir* to the issued mount table; None: unreadable."""
+    table = booley_dir.parent / "mountinfo"
+    if filesystem is not None:
+        lines = _mount_table(RuntimeLocation.ISSUED_SANDBOX).read_text(encoding="utf-8")
+        # mountinfo names the real path and escapes a space as \040.
+        mount_point = os.path.realpath(booley_dir).replace(" ", "\\040")
+        table.write_text(
+            f"{lines}3 0 0:1 / {mount_point} rw - {filesystem} /dev/x rw\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+    monkeypatch.setattr(sandbox_detection, "_MOUNTINFO", table)  # boundary: host/Sandbox mounts
+
+
 def place(
     monkeypatch: pytest.MonkeyPatch, location: RuntimeLocation, *, container_host: bool = False
 ) -> None:

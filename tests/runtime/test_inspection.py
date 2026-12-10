@@ -201,7 +201,7 @@ def test_in_runtime_doctor_does_not_require_vivado_for_disabled_fpga(
     tmp_path, monkeypatch
 ) -> None:
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
-    _isolate_runtime_files(monkeypatch)
+    _isolate_runtime_files(monkeypatch, tmp_path)
     request = inspection.RuntimeInspectionRequest(
         tmp_path, "image", None, eda={"vivado": EdaConfig("vivado", "host")}, fpga_enabled=False
     )
@@ -392,7 +392,7 @@ def test_immutable_image_pin_is_not_stale_when_resolution_unavailable(tmp_path, 
     assert rec.fails() == []
     assert not any(level == "warn" for level, _ in rec.events)
     assert any(
-        level == "note" and "host `booley doctor` is authoritative" in message
+        level == "note" and "`booley host doctor` is authoritative" in message
         for level, message in rec.events
     )
 

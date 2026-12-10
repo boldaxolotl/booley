@@ -48,7 +48,7 @@ and keeps the Developer Agent away from the rest of your computer.
 
 | Place | What goes there | Example |
 | --- | --- | --- |
-| **Host terminal** | Commands on your own computer, outside Docker | `booley doctor`, `booley session up` |
+| **Host terminal** | Commands on your own computer, outside Docker | `booley host doctor`, `booley session up` |
 | **Container terminal** | Commands inside the Sandbox: a Booley UI thread's terminal, or `booley session enter` on the host | `booley measure`, `git diff` |
 | **Developer Agent chat** | Plain-language requests and skills that start with `/` | *"Run lint and explain every finding"* |
 
@@ -65,12 +65,12 @@ Run these in a **host terminal**. They check that Booley works and show what it
 can see:
 
 ```bash
-booley doctor          # health check: configuration, Sandbox Image, EDA tools
+booley host doctor     # host check: install, Docker, Sandbox Image, Sandbox setup
 booley targets         # every Target Booley can see, grouped by core
 booley cheat           # available quick-reference sections
 ```
 
-Don't continue until `booley doctor` shows no failures or warnings.
+Don't continue until `booley host doctor` shows no failures or warnings.
 
 - If `booley` is not found, go back to the
   [installation instructions](INSTALL.md).
@@ -83,9 +83,10 @@ Don't continue until `booley doctor` shows no failures or warnings.
   available sections; print the ones you need, for example `booley cheat --metrics`
   or `booley cheat --commands --project-files`. Use `booley cheat --all` for the
   whole cheatsheet; `booley cheat --list` also shows the section list.
-- `booley doctor --deep` goes further and runs short real simulations, lints,
-  and syntheses. Run it in a container terminal on the main checkout
-  (your Project folder).
+- In a container terminal, `booley doctor` checks the configuration, Targets,
+  EDA tools and agent setup. `booley doctor --deep` goes further and runs
+  short real simulations, lints, and syntheses. Run it in a container terminal
+  on the main checkout (your Project folder).
 - Booley also runs plain Doctor by itself: when the container starts, about once
   a week, and after configuration changes. It never blocks work; new problems
   show up in the next Flow result. When it says a deep check is **due** (after a

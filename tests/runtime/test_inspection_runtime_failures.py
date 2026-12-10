@@ -79,7 +79,7 @@ def mounted_runtime(tmp_path, monkeypatch):
     calls = []
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.delenv("XILINXD_LICENSE_FILE", raising=False)
-    _isolate_runtime_files(monkeypatch)
+    _isolate_runtime_files(monkeypatch, tmp_path)
     _runtime_files(monkeypatch, state)
 
     def run(argv, **kwargs):
@@ -186,6 +186,9 @@ def test_runtime_rejects_broken_isolation_before_vivado_probe(
     assert len(failures) == 1 and "forbidden host-authority surface" in failures[0].message
     if failure == "hand-written":
         assert failures[0].fix == sandbox_apply.HAND_WRITTEN_SANDBOX_STEPS
+    else:
+        assert "`booley host doctor`" in failures[0].fix
+        assert failures[0].fix.endswith("then rerun `booley doctor` here")
     assert not calls
 
 
@@ -348,10 +351,10 @@ def _fail_findings(report):
     return [f for f in report.findings if f.severity is Severity.FAIL]
 
 
-def _hide_image_alias(monkeypatch):
-    """Make the image's ``/booley`` alias dangle, as in a Codespace."""
+def _existing_directory(monkeypatch, path: str) -> None:
+    """Make *path* report as an existing directory, as an image entry there would."""
     original = Path.is_dir
-    monkeypatch.setattr(Path, "is_dir", lambda p: False if p == Path("/booley") else original(p))
+    monkeypatch.setattr(Path, "is_dir", lambda p: True if p == Path(path) else original(p))
 
 
 def _booley_dir_spelling(project_root: Path, spelling: str) -> str:
@@ -394,24 +397,18 @@ def test_runtime_accepts_booley_dir_under_symlinked_project_root(
     alias_root = tmp_path / "alias"
     alias_root.symlink_to(real_root, target_is_directory=True)
     monkeypatch.setenv("BOOLEY_DIR", str(real_root / ".booley"))
-    _hide_image_alias(monkeypatch)
     monkeypatch.delenv("CODESPACES", raising=False)
     report = inspection.inspect_runtime(replace(request, project_root=alias_root)).issuance
     assert any("Booley Directory identity verified" in f.message for f in report.findings)
 
 
-@pytest.mark.parametrize("spelling", ["fixed-alias", "project-directory"])
-def test_runtime_accepts_supported_booley_dir_spellings(
-    mounted_runtime, monkeypatch, tmp_path, spelling
-):
-    """The fixed alias and the Project Root's ``.booley`` entry both pass identity."""
+def test_runtime_accepts_the_project_root_booley_dir(mounted_runtime, monkeypatch, tmp_path):
+    """The Project Root's ``.booley`` entry passes identity."""
     request, _, calls = mounted_runtime
     project_root = tmp_path / "workspace"
     project_root.mkdir()
     request = replace(request, project_root=project_root)
-    monkeypatch.setenv("BOOLEY_DIR", _booley_dir_spelling(project_root, spelling))
-    if spelling != "fixed-alias":
-        _hide_image_alias(monkeypatch)
+    monkeypatch.setenv("BOOLEY_DIR", _booley_dir_spelling(project_root, "project-directory"))
     monkeypatch.delenv("CODESPACES", raising=False)
     report = inspection.inspect_runtime(request).issuance
     assert _fail_findings(report) == []
@@ -442,11 +439,13 @@ def test_runtime_rejects_other_booley_dir_spellings_and_keeps_surface_checks(
     request = replace(request, project_root=project_root)
     monkeypatch.chdir(project_root)
     monkeypatch.setenv("BOOLEY_DIR", _booley_dir_spelling(project_root, spelling))
-    _hide_image_alias(monkeypatch)  # a missing alias must not rescue the fixed spelling
+    if spelling == "fixed-alias":
+        _existing_directory(monkeypatch, "/booley")  # an image entry there must not rescue it
     report = inspection.inspect_runtime(request).issuance
     failures = _fail_findings(report)
     assert len(failures) == 1
     assert "Booley Directory identity" in failures[0].message
+    assert failures[0].message.endswith(f" is not {project_root / '.booley'}")
     fix = failures[0].fix
     assert f"BOOLEY_DIR to {project_root / '.booley'}" in fix
     assert "issued Sandbox" in fix
@@ -480,6 +479,5 @@ def test_codespaces_variable_never_widens_booley_dir_identity(
     request = replace(request, project_root=project_root)
     monkeypatch.setenv("BOOLEY_DIR", _booley_dir_spelling(project_root, "outside-project-root"))
     monkeypatch.setenv("CODESPACES", "true")
-    _hide_image_alias(monkeypatch)
     failures = _fail_findings(inspection.inspect_runtime(request).issuance)
     assert len(failures) == 1 and "Booley Directory identity" in failures[0].message

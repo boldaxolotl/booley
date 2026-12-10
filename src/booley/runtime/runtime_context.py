@@ -15,7 +15,12 @@ from pathlib import Path
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, linked_worktree_main
 from booley.core.egress_modes import EGRESS_MODES
 from booley.core.host_shell import quote_arg
-from booley.core.sandbox_detection import inside_session_runtime, issued_mount_points
+from booley.core.sandbox_detection import (
+    inside_session_runtime,
+    issued_mount_points,
+    mount_filesystem_type,
+)
+from booley.core.sandbox_detection import sandbox_doctor as _sandbox_doctor
 
 
 class RuntimeLocation(Enum):
@@ -24,6 +29,21 @@ class RuntimeLocation(Enum):
     HOST = "host"
     HAND_WRITTEN_SANDBOX = "hand-written Sandbox"
     ISSUED_SANDBOX = "Booley-issued Sandbox"
+
+
+#: Bind-mount filesystems of VM-backed hosts (Docker Desktop, Podman machine) that remap ownership.
+_REMAPPING_FILESYSTEMS = frozenset(
+    {"fakeowner", "fuse.grpcfuse", "osxfs", "fuse.osxfs", "virtiofs", "9p"}
+)
+
+
+def remaps_ownership(path: Path) -> bool | None:
+    """Return whether the mount holding *path* shows ownership other than the host's.
+
+    ``None`` when the mount table is unreadable or names no mount for *path*.
+    """
+    filesystem = mount_filesystem_type(path)
+    return None if filesystem is None else filesystem in _REMAPPING_FILESYSTEMS
 
 
 def runtime_location() -> RuntimeLocation:
@@ -103,6 +123,11 @@ def booley_dir_init_checkout(directory: Path, checkout: Path) -> Path | None:
     ):
         return None
     return checkout
+
+
+def sandbox_doctor(options: str = "") -> str:
+    """Name `booley doctor` as reached from this side, for Doctor's own remedies."""
+    return _sandbox_doctor(options)
 
 
 def booley_init_hint(*, code: bool = False, checkout: Path | None = None) -> str:
@@ -200,7 +225,7 @@ def host_only_error(what: str) -> str | None:
     return (
         f"ERROR: `{what}` is a host-side command and cannot run inside the "
         f"Booley container.\n\n"
-        f"  Run it from a HOST terminal (outside the devcontainer).\n"
+        f"  Run it from a HOST terminal (outside the Sandbox).\n"
         f"  A container that is itself a Booley host sets BOOLEY_CONTAINER=0.\n"
         f"  See `booley --help` for public commands and "
         f"`booley cheat --skills` for guided agent workflows."

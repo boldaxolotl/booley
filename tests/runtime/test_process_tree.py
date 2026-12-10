@@ -15,7 +15,6 @@ from tests.time_budget import hang_guard_s
 from booley.runtime import process_tree
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Unix-only /proc walk")
 @pytest.mark.parametrize(
     ("stat", "ppid"),
     [
@@ -58,7 +57,6 @@ def _child_with_grandchild(*, own_session: bool) -> Iterator[tuple[int, int]]:
             proc.stdout.close()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Unix-only /proc walk")
 class TestDescendantPids:
     def test_exclude_skips_a_subtree_with_its_descendants(self):
         with _child_with_grandchild(own_session=False) as (child, grandchild):

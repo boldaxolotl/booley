@@ -12,9 +12,13 @@ from tests.mcp_server_launch_fake import McpServerLaunchFake
 from tests.sandbox_venue_fake import place
 from tests.time_budget import scaled
 
-from booley.audit.diagnostic_results import Severity
+from booley.audit.diagnostic_results import DiagnosticReport, Findings, Severity
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.session import incontainer_setup as reg
+
+
+def _must_not_grade(catalog: object) -> DiagnosticReport:
+    raise AssertionError(f"a server that is not serving must not be graded: {catalog!r}")
 
 
 @pytest.fixture
@@ -43,6 +47,31 @@ def test_serving_port_passes_with_restart_hint(
     assert report.details == ()
 
 
+@pytest.mark.parametrize("served", [{"tools": ["bwave"], "errors": []}, None])
+def test_serving_server_appends_its_graded_catalog(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, served: dict[str, object] | None
+) -> None:
+    graded: list[object] = []
+
+    def grade(catalog: object) -> DiagnosticReport:
+        graded.append(catalog)
+        findings = Findings()
+        findings.warn("graded catalog", check_id="interactive.mcp-tool-advisory-missing")
+        findings.detail("    graded detail")
+        return findings.report()
+
+    with McpServerLaunchFake.installed(monkeypatch) as server:
+        server.serve(catalog=served)
+        report = reg.inspect_http_server(
+            reg.HttpServerInspectionRequest(("claude",), tmp_path / "absent.log", grade)
+        )
+
+    assert graded == [served]
+    assert [f.severity for f in report.findings] == [Severity.PASS, Severity.WARN]
+    assert report.findings[1].message == "graded catalog"
+    assert [(d.after_finding, d.message) for d in report.details] == [(2, "    graded detail")]
+
+
 @pytest.mark.parametrize("kind", ["http", "silent"])
 def test_a_foreign_listener_fails_as_held_by_another_process(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str
@@ -52,7 +81,9 @@ def test_a_foreign_listener_fails_as_held_by_another_process(
         port = server.port.getsockname()[1]
         start = time.monotonic()
         report = reg.inspect_http_server(
-            reg.HttpServerInspectionRequest(("claude",), tmp_path / "absent.log")
+            reg.HttpServerInspectionRequest(
+                ("claude",), tmp_path / "absent.log", grade_catalog=_must_not_grade
+            )
         )
 
     assert time.monotonic() - start < scaled(5)
@@ -83,7 +114,9 @@ def test_not_serving_fails_with_log_tail_and_remedy(
     lines = [f"line {number}" for number in range(1, 13)]
     log.write_text("\n\n".join(lines) + "\n\n", encoding="utf-8", newline="\n")
 
-    report = reg.inspect_http_server(reg.HttpServerInspectionRequest(("claude",), log))
+    report = reg.inspect_http_server(
+        reg.HttpServerInspectionRequest(("claude",), log, grade_catalog=_must_not_grade)
+    )
 
     assert [finding.severity for finding in report.findings] == [Severity.FAIL]
     finding = report.findings[0]
@@ -118,7 +151,9 @@ def test_not_serving_reports_unusable_log(closed_port: int, tmp_path: Path, kind
 
 
 def test_no_agent_cli_skips(tmp_path: Path) -> None:
-    report = reg.inspect_http_server(reg.HttpServerInspectionRequest((), tmp_path / "x.log"))
+    report = reg.inspect_http_server(
+        reg.HttpServerInspectionRequest((), tmp_path / "x.log", grade_catalog=_must_not_grade)
+    )
 
     assert [finding.severity for finding in report.findings] == [Severity.SKIP]
     assert "allows no Agent CLI" in report.findings[0].message

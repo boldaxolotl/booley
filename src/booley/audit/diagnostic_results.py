@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 
 
@@ -78,6 +78,25 @@ class DiagnosticReport:
             sum(f.severity is Severity.FAIL for f in active),
             sum(f.severity is Severity.WARN for f in active),
         )
+
+    @classmethod
+    def merge(cls, *reports: DiagnosticReport) -> DiagnosticReport:
+        """Combine ordered diagnostic reports while preserving detail finding offsets."""
+        findings = tuple(finding for report in reports for finding in report.findings)
+        offsets: list[tuple[int, DiagnosticReport]] = []
+        offset = 0
+        for report in reports:
+            offsets.append((offset, report))
+            offset += len(report.findings)
+        details = tuple(
+            replace(
+                detail,
+                after_finding=detail.after_finding + base if detail.after_finding > 0 else 0,
+            )
+            for base, report in offsets
+            for detail in report.details
+        )
+        return cls(findings, details)
 
 
 @dataclass(frozen=True, slots=True)

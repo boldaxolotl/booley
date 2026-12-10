@@ -10,15 +10,9 @@ from __future__ import annotations
 import os
 import shutil
 import sys
-from importlib.resources import files
 from pathlib import Path
 
 from booley.core.resources import package_data_dir
-
-
-def dev_support_dir() -> Path:
-    """Return the installed package's developer-support directory."""
-    return Path(str(files("booley").joinpath("dev_support")))
 
 
 def refs_dir() -> Path:

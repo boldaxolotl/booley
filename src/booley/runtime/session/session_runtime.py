@@ -198,6 +198,7 @@ def _ensure_unlocked(
         return EnsureResult(selected.name, False)
     if resolve_running_sandbox(workspace) != selected:
         raise SessionError("Sandbox identity changed before startup; retry")
+    sandbox_up.require_current_spec(workspace, request.spec, request.issuance)
     sandbox_up.run_up_transaction(
         workspace,
         request,
@@ -298,7 +299,9 @@ def validate(workspace: Path) -> str:
     except runtime_spec.RuntimeSpecError as exc:
         raise SessionError(f"{exc}; {_session_ops.spec_refusal_remedy(workspace, exc)}") from exc
     selected = resolve_running_sandbox(workspace)
-    if selected is not None and not container_matches_issuance(
+    if selected is None:  # what `session up` would start; a running Sandbox keeps its issuance
+        sandbox_up.require_current_spec(workspace, issued.spec, issued.issuance)
+    elif not container_matches_issuance(
         selected.container_id, issued.issuance, spec=issued.spec, expected_id=selected.container_id
     ):
         raise SessionError("running Sandbox does not match the current host issuance")
@@ -506,6 +509,7 @@ def _select_or_start_project_runtime(workspace: Path) -> tuple[Sandbox, dict[str
         return selected, command_env
     if resolve_running_sandbox(workspace) is not None:
         raise SessionError("Sandbox appeared before startup; retry")
+    sandbox_up.require_current_spec(workspace, request.spec, request.issuance)
     sandbox_up.run_up_transaction(workspace, request, rebuild=False, expected_image_id=None)
     selected = resolve_running_sandbox(workspace)
     if selected is None:
@@ -751,8 +755,8 @@ def refresh_container_id(workspace: Path) -> str:
 
 
 SANDBOX_HOST_INSPECTION_REMEDY = (
-    "on the host run `booley doctor` to inspect Sandbox ownership and issuance, "
-    "then follow its reported repair workflow"
+    "on the host run `booley host doctor` to inspect Sandbox ownership and issuance, "
+    "follow its reported repair workflow, then rerun `booley doctor` here"
 )
 
 

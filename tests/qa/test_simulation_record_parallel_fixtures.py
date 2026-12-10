@@ -5,36 +5,37 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import shutil
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
+from tests.qa.simulation_checkpoint_support import as_v4, rewrite, work_item, write_simulation_json
 
-from booley.flows.sim.record.codec import MANIFEST_SCHEMA
+from booley.flows.sim.record.checkpoint import checkpoint_manifest, recover_simulation_checkpoint
+from booley.flows.sim.record.projection import decode_simulation_projection
 
 ROOT = Path(__file__).resolve().parents[2]
 TAXI = ROOT / "qa/missions/taxi/fixtures/simulation-record"
-# Documents captured unchanged from one Taxi QA run; ``timeline.json`` is the operator's
-# measurement of that run, its retained output copies stored under ``outputs/<attempt id>``.
+# One Taxi QA run, hand-converted to the Target layout Booley 0.6 writes: ``simulation.json``
+# beside ``record/``, which keeps each attempt's ``execution-evidence/run.log``.
+# ``timeline.json`` is the operator's measurement of that run, its retained output copies
+# stored under ``outputs/<attempt id>``.
 CAPTURED = ROOT / "tests/qa/fixtures/taxi_simulation_record/parallel"
 UART = ROOT / "qa/missions/uart/fixtures/simulation-record"
-SIMULATION_RECORD_ID = "9904b376-4087-4d49-a9be-55c4b8e27da8"
-OUTER = "539e1228e49a48de8b6f967edbe31ce1"
-WORKLOAD = "sha256:" + "9" * 64
 TESTS = ("slow-first", "slow-fail", "slow-last")
-GRADES = ("pass", "fail", "pass")
 ATTEMPTS = (
-    "f4f0095d-af6c-4076-893e-6eb48a93df1f",
-    "1c607269-6641-4ec2-9b60-13691c3c63dd",
-    "046164a5-a8a8-46c9-8f96-cd6d10052e3b",
+    "9759425d-2e5c-4a0f-bbdc-038ab16d9c4f",
+    "f2b6c30d-285c-4aaa-90a6-767fe6ced66d",
+    "428cb293-ec15-4993-9655-5c1a1d82433b",
 )
-# The first lane runs on the outer Job's own claim, so it has no child claim.
-CHILDREN = (None, "8571ca69e04c4c1cbe47e53ef1f541c9", "201201777b614ea6a45854b41e047143")
 WORK_ITEMS = (
-    "item:0000:1e5af83dabf589f3",
-    "item:0001:3ac778310874645b",
-    "item:0002:43571b2fd86b6262",
+    "item:0000:52cc0254ee4988ca",
+    "item:0001:ce488bfcd9e30971",
+    "item:0002:072cc0d8b14b9bcb",
 )
-BOUNDS = ((4, 8), (5, 9), (6, 10))
+LOG = "execution-evidence/run.log"
 
 
 def _module(name: str, path: Path):
@@ -54,167 +55,21 @@ def _write_json(path: Path, value: object) -> None:
     path.write_text(json.dumps(value, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def _rewrite(path: Path, mutate) -> None:
-    document = json.loads(path.read_text())
-    mutate(document)
-    _write_json(path, document)
+def _attempt_directory(simulation: Path, index: int) -> Path:
+    (directory,) = simulation.parent.glob(f"record/work-items/*/attempts/*-{ATTEMPTS[index]}")
+    return directory
 
 
-def _work_item_directory(simulation_record: Path, index: int) -> Path:
-    return (
-        simulation_record / "work-items" / f"{index + 1:04d}-{WORK_ITEMS[index].rsplit(':', 1)[1]}"
-    )
-
-
-def _attempt_directory(simulation_record: Path, index: int) -> Path:
-    return _work_item_directory(simulation_record, index) / "attempts" / f"0001-{ATTEMPTS[index]}"
-
-
-def _run_directory(index: int) -> str:
-    work_item = _work_item_directory(Path(), index).name
-    return f"/work/.booley-qa/campaign/{SIMULATION_RECORD_ID}/{work_item}/0001-{ATTEMPTS[index]}"
-
-
-def _write_simulation_record(simulation_record: Path) -> None:
-    """Write one completed three-attempt Simulation Record in the layout Booley publishes."""
-    _write_json(
-        simulation_record / "manifest.json",
-        {
-            "$schema": MANIFEST_SCHEMA,
-            "simulation_record_id": SIMULATION_RECORD_ID,
-            "fingerprints": {"workload_sha256": WORKLOAD},
-            "origin": {"execution_id": OUTER, "invocation_id": 12},
-            "work_items": [
-                {
-                    "kind": "ordinary_hdl",
-                    "ordinal": index,
-                    "selection": {"kind": "named", "names": [name]},
-                    "work_item_id": WORK_ITEMS[index],
-                }
-                for index, name in enumerate(TESTS)
-            ],
-        },
-    )
-    manifest_sha256 = _digest((simulation_record / "manifest.json").read_bytes().rstrip(b"\n"))
-    common = {
-        "simulation_record_id": SIMULATION_RECORD_ID,
-        "manifest_sha256": manifest_sha256,
-        "workload_sha256": WORKLOAD,
-    }
-    for index in range(len(TESTS)):
-        _write_attempt(simulation_record, index, common)
-    _write_json(
-        simulation_record / "summary.json",
-        {
-            "$schema": "booley.simulation-record-summary/v1",
-            **common,
-            "aggregate_grade": "fail",
-            "complete": True,
-            "completed": list(WORK_ITEMS),
-            "interrupted": [],
-            "pending": [],
-        },
-    )
-
-
-def _write_attempt(simulation_record: Path, index: int, common: dict[str, str]) -> None:
-    directory = _attempt_directory(simulation_record, index)
-    identity = {**common, "attempt_id": ATTEMPTS[index], "work_item_id": WORK_ITEMS[index]}
-    log = f"CMD: snapshot/Vcampaign_tb +test={TESTS[index]}\n[SIM_RESULT] done\n".encode()
-    (directory / "evidence").mkdir(parents=True)
-    (directory / "evidence/0001-run.log").write_bytes(log)
-    _write_json(
-        directory / "attempt.json",
-        {
-            "$schema": "booley.simulation-attempt/v2",
-            **identity,
-            "attempt_ordinal": 1,
-            "child_execution_id": CHILDREN[index],
-            "run_directory": {
-                "configured": ".booley-qa/campaign/{record}/{test}/{attempt}",
-                "kind": "templated",
-                "owned": True,
-                "resolved": _run_directory(index),
-            },
-        },
-    )
-    _write_json(
-        _work_item_directory(simulation_record, index) / "result.json",
-        _result(index, identity, log),
-    )
-
-
-def _result(index: int, identity: dict[str, str], log: bytes) -> dict[str, object]:
-    return {
-        "$schema": "booley.simulation-result/v5",
-        **identity,
-        "attempt_ordinal": 1,
-        "evidence": [
-            {
-                "bytes": len(log),
-                "kind": "live_run_log",
-                "owner": ATTEMPTS[index],
-                "path": "evidence/0001-run.log",
-                "sha256": _digest(log),
-            }
-        ],
-        "grade": GRADES[index],
-        "observations": [
-            {
-                "assertion_count": 0,
-                "assertions": "clean",
-                "cycle_count": None,
-                "detail": {"reason": ""},
-                "execution": "completed",
-                "failure_class": None if GRADES[index] == "pass" else "design",
-                "functional": GRADES[index],
-                "test": TESTS[index],
-            }
-        ],
-        "runtime_inputs": [],
-        "state": "completed",
-    }
-
-
-def _write_timeline(timeline: Path) -> None:
-    """Write the operator's measurement of the Simulation Record written by ``_write_simulation_record``."""
-    _write_json(
-        timeline,
-        {
-            "outer_execution_id": OUTER,
-            "intervals": [_interval(timeline.parent, index) for index in range(len(TESTS))],
-        },
-    )
-
-
-def _interval(root: Path, index: int) -> dict[str, object]:
-    relative = Path("outputs") / ATTEMPTS[index] / "qa-shared-name.txt"
-    raw = (TESTS[index] + "\n").encode()
-    (root / relative).parent.mkdir(parents=True, exist_ok=True)
-    (root / relative).write_bytes(raw)
-    start, end = BOUNDS[index]
-    return {
-        "test": TESTS[index],
-        "start_ns": start,
-        "end_ns": end,
-        "run_directory": _run_directory(index),
-        "relative_output": "qa-shared-name.txt",
-        "token": TESTS[index],
-        "output_text": TESTS[index],
-        "output": {"path": relative.as_posix(), "sha256": _digest(raw)},
-        "attempt_id": ATTEMPTS[index],
-        "child_execution_id": CHILDREN[index],
-        "work_item_id": WORK_ITEMS[index],
-    }
+def _result(document: dict[str, Any], index: int) -> dict[str, Any]:
+    return document["checkpoint"]["work_items"][index]["result"]
 
 
 @pytest.fixture
 def evidence(tmp_path: Path) -> tuple[Path, Path]:
-    simulation_record = tmp_path / "record"
-    timeline = tmp_path / "timeline.json"
-    _write_simulation_record(simulation_record)
-    _write_timeline(timeline)
-    return timeline, simulation_record
+    """Return the timeline and ``simulation.json`` of a private copy of the captured run."""
+    copy = tmp_path / "parallel"
+    shutil.copytree(CAPTURED, copy)
+    return copy / "timeline.json", copy / "simulation.json"
 
 
 @pytest.fixture(scope="module")
@@ -223,151 +78,249 @@ def validator():
 
 
 def test_taxi_attempt_isolation_accepts_captured_run(validator) -> None:
-    validator.validate_attempt_isolation(CAPTURED / "timeline.json", CAPTURED / "record")
+    validator.validate_attempt_isolation(CAPTURED / "timeline.json", CAPTURED / "simulation.json")
 
 
 def test_taxi_continuation_accepts_captured_run(validator) -> None:
-    simulation_record = CAPTURED / "record"
-    validator.validate_continue_after_failure(
-        simulation_record / "manifest.json",
-        simulation_record / "summary.json",
-        sorted(simulation_record.glob("work-items/*/result.json")),
+    validator.validate_continue_after_failure(CAPTURED / "simulation.json")
+
+
+def test_taxi_parallel_fixture_is_a_checkpoint_booley_reads() -> None:
+    simulation = CAPTURED / "simulation.json"
+    projection = decode_simulation_projection(
+        json.loads(simulation.read_bytes()), coverage_expected=False
     )
+    assert projection.trust == "authenticated"
+    manifest = checkpoint_manifest(recover_simulation_checkpoint(simulation)).document
+    assert [item["work_item_id"] for item in manifest["work_items"]] == list(WORK_ITEMS)
 
 
 def test_taxi_attempt_isolation_rejects_tampered_evidence(validator, evidence) -> None:
-    timeline, simulation_record = evidence
+    timeline, simulation = evidence
     retained = timeline.parent / "outputs" / ATTEMPTS[0] / "qa-shared-name.txt"
     original = retained.read_bytes()
     retained.write_text("forged\n", encoding="utf-8")
     with pytest.raises(ValueError, match="output retained digest differs"):
-        validator.validate_attempt_isolation(timeline, simulation_record)
+        validator.validate_attempt_isolation(timeline, simulation)
     retained.write_bytes(original)
 
-    log = _attempt_directory(simulation_record, 1) / "evidence/0001-run.log"
+    log = _attempt_directory(simulation, 1) / LOG
     original = log.read_bytes()
-    log.write_bytes(original.replace(b"done", b"gone"))
+    log.write_bytes(original.replace(b"CPU_SECONDS", b"CPU_SECONDZ"))
+    assert log.read_bytes() != original and log.stat().st_size == len(original)
     with pytest.raises(ValueError, match="evidence retained digest differs"):
-        validator.validate_attempt_isolation(timeline, simulation_record)
+        validator.validate_attempt_isolation(timeline, simulation)
     log.write_bytes(original)
-    validator.validate_attempt_isolation(timeline, simulation_record)
+    validator.validate_attempt_isolation(timeline, simulation)
 
 
-def _contaminate_log(simulation_record: Path) -> None:
-    log = _attempt_directory(simulation_record, 1) / "evidence/0001-run.log"
+def _contaminate_log(_timeline: Path, simulation: Path) -> None:
+    log = _attempt_directory(simulation, 1) / LOG
     raw = log.read_bytes() + b"CMD: snapshot/Vcampaign_tb +test=slow-last\n"
     log.write_bytes(raw)
-    _rewrite(
-        _work_item_directory(simulation_record, 1) / "result.json",
-        lambda document: document["evidence"][0].update(bytes=len(raw), sha256=_digest(raw)),
-    )
+
+    def mutate(document: dict[str, Any]) -> None:
+        (reference,) = [
+            entry for entry in _result(document, 1)["evidence"] if entry["kind"] == "live_run_log"
+        ]
+        reference.update(bytes=len(raw), sha256=_digest(raw))
+
+    rewrite(simulation, mutate)
 
 
-def _disown_run_directory(simulation_record: Path) -> None:
-    _rewrite(
-        _attempt_directory(simulation_record, 2) / "attempt.json",
-        lambda document: document["run_directory"].update(owned=False),
-    )
+def _swap_work_items(timeline: Path, _simulation: Path) -> None:
+    def mutate(document: dict[str, Any]) -> None:
+        first, second = document["intervals"][:2]
+        first["work_item_id"], second["work_item_id"] = (
+            second["work_item_id"],
+            first["work_item_id"],
+        )
+
+    rewrite(timeline, mutate)
 
 
-def _share_run_directory(simulation_record: Path) -> None:
-    _rewrite(
-        _attempt_directory(simulation_record, 2) / "attempt.json",
-        lambda document: document["run_directory"].update(resolved=_run_directory(1)),
-    )
+def _drop_result(_timeline: Path, simulation: Path) -> None:
+    def mutate(document: dict[str, Any]) -> None:
+        document["checkpoint"]["work_items"][1].update(
+            state="pending", attempt_count=0, result=None
+        )
+
+    rewrite(simulation, mutate)
 
 
-def _swap_child(simulation_record: Path) -> None:
-    _rewrite(
-        _attempt_directory(simulation_record, 0) / "attempt.json",
-        lambda document: document.update(child_execution_id=CHILDREN[1]),
-    )
-
-
-def _misname_attempt_directory(simulation_record: Path) -> None:
-    directory = _attempt_directory(simulation_record, 0)
+def _misname_attempt_directory(_timeline: Path, simulation: Path) -> None:
+    directory = _attempt_directory(simulation, 0)
     directory.rename(directory.with_name("0001-someone-else"))
 
 
-def _duplicate_attempt(simulation_record: Path) -> None:
-    source = _attempt_directory(simulation_record, 0)
-    target = _work_item_directory(simulation_record, 1) / "attempts" / f"0002-{ATTEMPTS[0]}"
-    target.mkdir()
-    (target / "attempt.json").write_bytes((source / "attempt.json").read_bytes())
+def _duplicate_attempt(_timeline: Path, simulation: Path) -> None:
+    item_directory = _attempt_directory(simulation, 1).parents[1]
+    (item_directory / "attempts" / f"0002-{ATTEMPTS[0]}").mkdir()
 
 
-def _remove_attempt_records(simulation_record: Path) -> None:
-    for record in simulation_record.glob("work-items/*/attempts/*/attempt.json"):
-        record.unlink()
+def _remove_attempt_directories(_timeline: Path, simulation: Path) -> None:
+    shutil.rmtree(simulation.parent / "record" / "work-items")
 
 
 @pytest.mark.parametrize(
     ("mutation", "message"),
     [
-        (_contaminate_log, "log evidence is contaminated"),
-        (_disown_run_directory, "not attempt-owned"),
-        (_share_run_directory, "differs from the attempt"),
-        (_swap_child, "attempt child identity differs"),
-        (_misname_attempt_directory, "does not name its Simulation Attempt"),
-        (_duplicate_attempt, "Simulation Attempt identity repeats"),
-        (_remove_attempt_records, "Simulation Record has no Simulation Attempts"),
+        pytest.param(_contaminate_log, "log evidence is contaminated", id="contaminated-log"),
+        pytest.param(
+            _swap_work_items, "Simulation Result names another attempt", id="swapped-work-items"
+        ),
+        pytest.param(_drop_result, "has no Simulation Result", id="no-result"),
+        pytest.param(
+            _misname_attempt_directory,
+            "Simulation Attempt identity is missing",
+            id="misnamed-attempt",
+        ),
+        pytest.param(
+            _duplicate_attempt, "Simulation Attempt identity repeats", id="repeated-attempt"
+        ),
+        pytest.param(
+            _remove_attempt_directories,
+            "Simulation Record has no Simulation Attempts",
+            id="no-attempts",
+        ),
     ],
 )
 def test_taxi_attempt_isolation_rejects_broken_simulation_record(
-    validator, evidence, mutation, message
+    validator, evidence, mutation: Callable[[Path, Path], None], message: str
 ) -> None:
-    timeline, simulation_record = evidence
-    mutation(simulation_record)
+    timeline, simulation = evidence
+    mutation(timeline, simulation)
     with pytest.raises(ValueError, match=message):
-        validator.validate_attempt_isolation(timeline, simulation_record)
+        validator.validate_attempt_isolation(timeline, simulation)
 
 
-def _retarget_result(document) -> None:
-    document["manifest_sha256"] = "sha256:" + "a" * 64
+def _start_again(document: dict[str, Any]) -> None:
+    item = document["checkpoint"]["work_items"][1]
+    item.update(state="running", active_attempt={"attempt_id": "again", "attempt_ordinal": 2})
+
+
+def _share_attempt(document: dict[str, Any]) -> None:
+    result = _result(document, 2)
+    result["attempt_id"] = ATTEMPTS[1]
+    for reference in result["evidence"]:
+        reference["owner"] = ATTEMPTS[1]
+
+
+def _swap_test_run_grades(document: dict[str, Any]) -> None:
+    first, second = document["test_runs"][:2]
+    first["grade"], second["grade"] = second["grade"], first["grade"]
 
 
 @pytest.mark.parametrize(
-    ("document", "mutation", "message"),
+    ("mutation", "message"),
     [
-        (
-            "result",
-            lambda value: value["observations"][0].update(test="slow-last"),
+        pytest.param(
+            lambda doc: _result(doc, 1)["observations"][0].update(test="slow-last"),
             "result order",
+            id="result-order",
         ),
-        ("result", lambda value: value.update(grade="pass"), "terminal grades differ"),
-        ("result", _retarget_result, "do not authenticate"),
-        ("result", lambda value: value["evidence"][0].update(owner=ATTEMPTS[0]), "evidence owner"),
-        ("result", lambda value: value["observations"].append({}), "one observation"),
-        ("summary", lambda value: value.update(aggregate_grade="pass"), "strict failure"),
-        ("summary", lambda value: value["completed"].reverse(), "completion identities"),
-        ("summary", lambda value: value.update(complete=False), "unfinished work"),
-        ("manifest", lambda value: value.update(created_at="later"), "do not authenticate"),
+        pytest.param(
+            lambda doc: _result(doc, 1).update(grade="pass"), "terminal grades differ", id="grade"
+        ),
+        pytest.param(
+            lambda doc: _result(doc, 1).pop("attempt_id"),
+            "do not authenticate",
+            id="no-attempt-id",
+        ),
+        pytest.param(
+            lambda doc: _result(doc, 1).update(state="setup_error"),
+            "not a completed terminal",
+            id="not-completed",
+        ),
+        pytest.param(
+            lambda doc: _result(doc, 1)["evidence"][0].update(owner=ATTEMPTS[0]),
+            "evidence owner",
+            id="evidence-owner",
+        ),
+        pytest.param(
+            lambda doc: _result(doc, 1)["observations"].append({}),
+            "one observation",
+            id="two-observations",
+        ),
+        pytest.param(_share_attempt, "share an attempt", id="shared-attempt"),
+        pytest.param(
+            lambda doc: doc["checkpoint"]["work_items"].reverse(),
+            "checkpoint order differs",
+            id="checkpoint-order",
+        ),
+        pytest.param(
+            lambda doc: doc["checkpoint"].pop("fingerprints"),
+            "workload fingerprint is missing",
+            id="no-workload",
+        ),
+        pytest.param(lambda doc: doc.update(passed=True), "strict failure", id="passed"),
+        pytest.param(_start_again, "unfinished work", id="running-item"),
+        pytest.param(lambda doc: doc.update(complete=False), "unfinished work", id="incomplete"),
+        pytest.param(_swap_test_run_grades, "Test Run rows differ", id="test-run-rows"),
+        pytest.param(
+            lambda doc: doc["checkpoint"].update(simulation_record_id="x"),
+            "different Simulation",
+            id="record-id",
+        ),
     ],
 )
-def test_taxi_continuation_rejects_tampered_simulation_record_records(
-    validator, evidence, document, mutation, message
+def test_taxi_continuation_rejects_tampered_simulation_record(
+    validator, evidence, mutation: Callable[[dict[str, Any]], object], message: str
 ) -> None:
-    _timeline, simulation_record = evidence
-    results = [
-        _work_item_directory(simulation_record, index) / "result.json" for index in range(3)
-    ]
-    paths = {
-        "result": results[1],
-        "summary": simulation_record / "summary.json",
-        "manifest": simulation_record / "manifest.json",
-    }
-    _rewrite(paths[document], mutation)
+    _timeline, simulation = evidence
+    rewrite(simulation, mutation)
     with pytest.raises(ValueError, match=message):
-        validator.validate_continue_after_failure(
-            simulation_record / "manifest.json", simulation_record / "summary.json", results
-        )
+        validator.validate_continue_after_failure(simulation)
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        pytest.param(
+            lambda timeline, simulation: _module(
+                "taxi_parallel_validator_v4", TAXI / "validate_parallel.py"
+            ).validate_attempt_isolation(timeline, simulation),
+            id="attempt-isolation",
+        ),
+        pytest.param(
+            lambda _timeline, simulation: _module(
+                "taxi_parallel_validator_v4", TAXI / "validate_parallel.py"
+            ).validate_continue_after_failure(simulation),
+            id="continuation",
+        ),
+        pytest.param(
+            lambda _timeline, simulation: _module(
+                "taxi_bundle_validator_v4", TAXI / "validate_bundle.py"
+            ).validate(simulation, list(TESTS)),
+            id="shared-bundle",
+        ),
+    ],
+)
+def test_taxi_validators_refuse_a_v4_projection(
+    evidence, check: Callable[[Path, Path], object]
+) -> None:
+    timeline, simulation = evidence
+    as_v4(simulation)
+    with pytest.raises(ValueError, match="written by an older Booley"):
+        check(timeline, simulation)
+
+
+def _uart_literal_record(tmp_path: Path, kind: str) -> Path:
+    simulation = write_simulation_json(
+        tmp_path / "targets/sim_campaign_uart", [work_item(0, "alpha")], complete=False
+    )
+
+    def add_workload(document: dict[str, Any]) -> None:
+        document["checkpoint"]["workload"] = {"run_cwd": {"kind": kind}}
+
+    rewrite(simulation, add_workload)
+    return simulation
 
 
 def test_uart_literal_cwd_validator_proves_scoped_serialization(tmp_path: Path) -> None:
     validator = _module("uart_phase4_validator", UART / "validate_campaign.py")
-    manifest = tmp_path / "manifest.json"
+    simulation = _uart_literal_record(tmp_path, "literal")
     timeline = tmp_path / "timeline.json"
-    _write_json(manifest, {"workload": {"run_cwd": {"kind": "literal"}}})
     _write_json(
         timeline,
         {
@@ -378,12 +331,15 @@ def test_uart_literal_cwd_validator_proves_scoped_serialization(tmp_path: Path) 
             "unrelated_intervals": [{"run_directory": "isolated", "start_ns": 2, "end_ns": 6}],
         },
     )
-    validator.validate_literal_cwd_serialization(manifest, timeline)
+    validator.validate_literal_cwd_serialization(simulation, timeline)
+    templated = _uart_literal_record(tmp_path / "templated", "templated")
+    with pytest.raises(ValueError, match="run_cwd is not literal"):
+        validator.validate_literal_cwd_serialization(templated, timeline)
     document = json.loads(timeline.read_text())
     document["shared_intervals"][1]["start_ns"] = 3
     _write_json(timeline, document)
     with pytest.raises(ValueError, match="attempts overlap"):
-        validator.validate_literal_cwd_serialization(manifest, timeline)
+        validator.validate_literal_cwd_serialization(simulation, timeline)
 
 
 def test_phase4_fixture_policy_is_explicit() -> None:

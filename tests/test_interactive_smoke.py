@@ -22,6 +22,7 @@ from booley.config.sandbox import project_image_name
 from booley.core.booley_dir import BooleyPaths
 from booley.core.project_identity import project_label_id
 from booley.core.sandbox_layout import devcontainer_path
+from booley.core.user_paths import config_dir
 from booley.eda.provisioning.licensing import flexnet_docker
 from booley.flows.implementation_comparison import target_pair_plans_for_handles
 from booley.flows.sim.flow import SimulateFlow
@@ -34,7 +35,6 @@ from booley.runtime.platform_paths import docker_mount_path
 from booley.runtime.sandbox_spec import SandboxSpec
 from booley.runtime.session import session_issuance, session_runtime
 from booley.targets.catalog import TargetCatalog
-from tests.conftest import symlink_or_skip
 from tests.docker_cli_guard import docker_cli_absent
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.git_support import git, repository
@@ -167,9 +167,8 @@ def test_baseline_uses_worktree_and_leaves_tree_untouched(tmp_path: Path) -> Non
     repo = repository(tmp_path / "repo")
     marker = repo / "rtl.v"
     marker.write_text("// baseline version\n", encoding="utf-8", newline="\n")
-    cores_dir = repo / ".booley" / "cores"
-    cores_dir.mkdir(parents=True)
-    (cores_dir / "interactive.core").write_text(
+    (repo / ".booley").mkdir()
+    (repo / "interactive.core").write_text(
         "CAPI=2:\nname: ::interactive:0\ntargets:\n  synth_default:\n"
         "    flow: generic\n    flow_options: {tool: yosys}\n    toplevel: dut\n",
         encoding="utf-8",
@@ -225,7 +224,7 @@ def host(
     auth_token.config_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
     auth_token.config_dir().chmod(0o700)
     auth_token.config_dir().parent.chmod(0o700)
-    launcher = home / ".local" / "bin" / ("booley.exe" if os.name == "nt" else "booley")
+    launcher = home / ".local" / "bin" / ("booley")
     launcher.parent.mkdir(parents=True, exist_ok=True)
     launcher.write_bytes(b"#!/bin/sh\nexit 0\n")
     launcher.chmod(0o755)
@@ -300,8 +299,9 @@ def test_sandbox_writes_no_spec_file_and_excludes_claude(project: Path, monkeypa
     assert not (project / ".mcp.json").exists()
 
 
-def test_spec_mounts_the_setup_pdk_cache_read_only(project: Path, tmp_path: Path) -> None:
-    pdk = tmp_path / "host-cache" / "pdk"
+def test_spec_mounts_the_setup_pdk_cache_read_only(project: Path) -> None:
+    session_issuance.stamp_store().private.ensure_directory()  # the private config chain comes first
+    pdk = config_dir() / "pdk" / "nangate45-test"  # where the real cache lives
     pdk.mkdir(parents=True)
 
     _sandbox(project, nangate_pdk_root=pdk)
@@ -325,8 +325,8 @@ def test_spec_applies_the_host_egress_mode(project: Path) -> None:
 
 
 def test_mask_paths_become_read_only_empty_binds(project: Path) -> None:
-    # Each entry hides its /work view, and the /booley view of a .booley subtree; issuance
-    # creates the empty source dir (docker --mount refuses a missing bind source).
+    # Each entry hides its /work view, so a .booley subtree has exactly one mask mount;
+    # issuance creates the empty source dir (docker --mount refuses a missing bind source).
     (project / ".booley" / "booley.toml").write_text(
         '[sandbox]\nmask_paths = ["secret/oracle", ".booley/lanes/b"]\n',
         encoding="utf-8",
@@ -338,8 +338,11 @@ def test_mask_paths_become_read_only_empty_binds(project: Path) -> None:
     empty = auth_token.config_dir() / "empty-mask"
     assert empty.is_dir() and not any(empty.iterdir())
     source = docker_mount_path(empty)
-    for target in ("/work/secret/oracle", "/work/.booley/lanes/b", "/booley/lanes/b"):
-        assert f"source={source},target={target},type=bind,readonly" in _binds(project)
+    masks = {bind for bind in _binds(project) if bind.startswith(f"source={source},")}
+    assert masks == {
+        f"source={source},target={target},type=bind,readonly"
+        for target in ("/work/secret/oracle", "/work/.booley/lanes/b")
+    }
 
 
 def test_invalid_mask_paths_reported_and_ignored(project: Path, capsys) -> None:
@@ -438,62 +441,6 @@ def test_rerun_reports_pending_work_and_check_only_does_none_of_it(
     assert result.status == status and detail in result.detail
     assert _tree(tmp_path) == before
     assert _mutations(host.calls) == []
-
-
-@pytest.mark.parametrize(
-    ("entry", "override", "creates", "owned"),
-    [
-        (None, None, True, True),
-        (None, "<own>", True, True),
-        (None, "", True, True),
-        (None, None, False, False),
-        (None, "relative/project-data", True, False),
-        (None, "/external/project-data", True, False),
-        ("file", "<own>", True, False),
-        ("symlink", "<own>", True, False),
-        ("unreadable", "<own>", True, False),
-        ("dir", "<own>", True, False),
-    ],
-)
-def test_missing_project_data_is_pending_only_when_full_init_creates_it(
-    host, tmp_path, monkeypatch, entry, override, creates, owned
-):
-    project = repository(tmp_path / "project")
-    target = BooleyPaths.for_init(project).checkout_dir
-    if override is not None:
-        monkeypatch.setenv("BOOLEY_DIR", str(target) if override == "<own>" else override)
-    if entry == "file":
-        target.write_text("not a directory", encoding="utf-8")
-    elif entry == "symlink":
-        (tmp_path / "project-data").mkdir()
-        symlink_or_skip(target, tmp_path / "project-data", target_is_directory=True)
-    elif entry == "dir":
-        target.mkdir()
-        host.images = {}  # the preview fails: no Sandbox Image to pin
-    elif entry == "unreadable":
-        real_lstat, real_is_symlink = Path.lstat, Path.is_symlink
-        monkeypatch.setattr(
-            Path, "lstat", lambda path: _deny(path) if path == target else real_lstat(path)
-        )
-        # Python before 3.13 lets the denial out of is_symlink; 3.13 and later swallow it.
-        monkeypatch.setattr(
-            Path, "is_symlink", lambda path: path != target and real_is_symlink(path)
-        )
-
-    result = _sandbox(
-        project,
-        check_only=True,
-        nangate_pdk_root=tmp_path / "pdk",
-        init_will_create_booley_dir=creates,
-    )
-
-    pending = (result.status, result.detail) == ("warn", "Booley Directory would be created first")
-    assert pending is owned
-    assert entry != "dir" or result.status == "err"
-
-
-def _deny(_path: Path) -> os.stat_result:
-    raise PermissionError("denied")
 
 
 def _current_image(project: Path) -> init_cmd.LifecycleResult:

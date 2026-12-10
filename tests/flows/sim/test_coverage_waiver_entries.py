@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -19,6 +18,7 @@ from booley.flows.sim.coverage_waivers import (
     CoverageWaiverValidationError,
     load_approved_waiver_set,
 )
+from tests.conftest import running_as_root
 from tests.flows.sim.test_coverage_flow import _coverage, _coverage_project, _SplitMetricsExecution
 from tests.flows.sim.test_coverage_policy import _TARGET
 from tests.flows.sim.test_coverage_record import _BRANCH_POINT_ID, _POINT_ID, _TESTBENCH_POINT_ID
@@ -272,9 +272,7 @@ def test_non_toml_file_changes_nothing(tmp_path: Path) -> None:
     assert _load(roots).digest != before.digest
 
 
-@pytest.mark.skipif(
-    os.name == "nt" or os.geteuid() == 0, reason="needs a directory mode that denies reading"
-)
+@pytest.mark.skipif(running_as_root(), reason="needs a directory mode that denies reading")
 def test_unreadable_waiver_subdirectory_blocks(tmp_path: Path) -> None:
     roots = _roots(tmp_path)
     locked = _write_waivers(roots, _line_entry()).parent / "locked"
@@ -436,7 +434,7 @@ _FILE_ERRORS: dict[str, tuple[bytes, str]] = {
 def test_file_level_error_blocks_with_exit_2(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    if case == "unreadable" and (os.name == "nt" or os.geteuid() == 0):
+    if case == "unreadable" and running_as_root():
         pytest.skip("needs a file mode that denies reading")
     content, code = _FILE_ERRORS[case]
     waiver_file = _waiver_project(tmp_path, monkeypatch)

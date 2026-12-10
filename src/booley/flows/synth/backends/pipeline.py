@@ -40,6 +40,7 @@ from booley.flows.synth.backends.openroad import sdc_grammar
 from booley.flows.synth.backends.openroad import timing as openroad_timing
 from booley.flows.synth.backends.yosys import core as syn_core
 from booley.flows.synth.backends.yosys import parsing as yosys_parsing
+from booley.flows.synth.backends.yosys import tristate
 from booley.flows.synth.mode import SynthMode, runs_openroad
 from booley.flows.synth.timing import StaTimingConfig
 from booley.flows.synth.warnings import SynthDiagnostics, parse_synth_diagnostics
@@ -229,6 +230,8 @@ def _clear_stage_artifacts(build_dir: Path, design: str) -> None:
         f"premap_check_{design}.txt",
         f"check_{design}.txt",
         f"log_abc_{design}.txt",
+        tristate.TRISTATE_MAP_NAME,
+        tristate.tristate_ports_filename(design),
         # No longer emitted (the pre-mapping write_verilog is gone), but still
         # swept so a leftover from an older build dir can't be mistaken for
         # this run's output.
@@ -291,6 +294,7 @@ def _write_yosys_script(spec: SynthSpec, build_dir: Path) -> None:
         sources=yosys_sources,
         inc_dirs=inc_dirs,
         work_dir=Path(),  # "." — netlist/stat paths come out build-dir-relative
+        tristate_buffer=tristate.write_tristate_map(spec.liberty, build_dir),
     )
     # One command per line: the "; " separators join top-level commands only
     # (ABC's "+strash;balance;..." recipe token has no space after ';', and
@@ -497,24 +501,32 @@ def _collect_yosys_sections(
         text = fresh_text(name)
         if text is not None:
             parts.append(f"--- {name} ---\n{text}")
-    parameter_parts, parameter_failure = _effective_parameter_sections(spec, fresh_text)
+    parameter_parts, design_failure = _effective_parameter_sections(spec, fresh_text)
     parts.extend(parameter_parts)
+    tristate_failure = tristate.unmapped_tristate_failure(
+        fresh_text(tristate.tristate_ports_filename(spec.design_name)),
+        fresh_text("yosys.log"),
+        spec.liberty,
+    )
+    if tristate_failure is not None:
+        parts.append(tristate_failure)
+        design_failure = design_failure or tristate_failure
     stat_name = f"stat_{spec.design_name}.txt"
     stat_text = fresh_text(stat_name)
     if stat_text is not None:
         parts.append(f"--- {stat_name} ---\n{stat_text}")
-    return parts, parameter_failure
+    return parts, design_failure
 
 
 def _false_pass_failure(
     plan: SynthPlan,
     fresh_text: Callable[[str], str | None],
     returncode: int,
-    parameter_failure: str | None,
+    design_failure: str | None,
 ) -> tuple[str | None, str | None]:
     """Select failure and owner together from fresh configured frontend logs."""
-    if parameter_failure:
-        return parameter_failure, "yosys"
+    if design_failure:
+        return design_failure, "yosys"
     if returncode != 0:
         return None, None
     names = ("sv2v.log", "yosys.log") if plan.spec.frontend == "sv2v" else ("yosys.log",)
@@ -613,7 +625,7 @@ def _boundary_sections(
 ) -> tuple[list[str], str | None, dict[str, str]]:
     """Collect the run log sections and the diagnostic sources."""
     spec = plan.spec
-    parts, parameter_failure = _collect_yosys_sections(plan, fresh_text)
+    parts, design_failure = _collect_yosys_sections(plan, fresh_text)
     if openroad is not None:
         parts.append(f"--- openroad.log ---\n{fresh_text('openroad.log')}")
         if not openroad.timing_reported:
@@ -625,7 +637,7 @@ def _boundary_sections(
     final_check = diagnostic_sources.get("final_check")
     if final_check is not None:
         parts.append(f"--- check_{spec.design_name}.txt ---\n{final_check}")
-    return parts, parameter_failure, diagnostic_sources
+    return parts, design_failure, diagnostic_sources
 
 
 def _yosys_complete(plan: SynthPlan, fresh_text: Callable[[str], str | None]) -> bool:
@@ -660,13 +672,13 @@ def boundary_output(
     paths = project_paths or ProjectSourcePaths()
     fresh_text = _fresh_text_reader(plan.build_dir, is_stale)
     results = _stage_results(plan, fresh_text)
-    parts, parameter_failure, diagnostic_sources = _boundary_sections(
+    parts, design_failure, diagnostic_sources = _boundary_sections(
         plan, fresh_text, results.openroad
     )
     forced_failure, failure_stage = _false_pass_failure(
-        plan, fresh_text, returncode, parameter_failure
+        plan, fresh_text, returncode, design_failure
     )
-    if forced_failure and forced_failure != parameter_failure:
+    if forced_failure and forced_failure != design_failure:
         parts.append("ERROR: synthesis log reports an error despite exit 0:\n  " + forced_failure)
     if returncode != 0 or forced_failure:
         parts.append(_source_provenance_text(plan.build_dir, list(spec.sources), paths))
@@ -689,7 +701,7 @@ def boundary_output(
         stage_log=stage_log,
         stage_marker=stage_marker,
         stage_failure=_stale_output_failure(plan, fresh_text) if returncode == 0 else None,
-        design_diagnostic=(parameter_failure if stage == "yosys" else None)
+        design_diagnostic=(design_failure if stage == "yosys" else None)
         or _design_diagnostic(stage, stage_log),
         openroad_diagnostic=(
             _generic_master_diagnostic(diagnostic_sources.get("openroad", ""))

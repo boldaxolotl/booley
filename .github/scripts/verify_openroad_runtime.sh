@@ -34,7 +34,7 @@ retain_evidence() {
         files+=("$work/$single")
       fi
     done
-    for directory in abc-control collision-preserve collision-attribute comb-loop repair-off repair-on; do
+    for directory in abc-control collision-preserve collision-attribute comb-loop tristate repair-off repair-on; do
       if (( status == 0 )) || test -d "$work/$directory"; then
         files+=("$work/$directory")
       fi
@@ -95,6 +95,7 @@ from pathlib import Path
 from booley.flows.synth.backends.openroad.timing import OpenRoadPdk, write_openroad_script
 from booley.flows.synth.backends.pipeline import SynthSpec
 from booley.flows.synth.backends.yosys.core import build_yosys_script
+from booley.flows.synth.backends.yosys.tristate import write_tristate_map
 from booley.flows.synth.mode import SynthMode
 from booley.flows.synth.timing import StaTimingConfig
 
@@ -127,6 +128,7 @@ yosys_script = build_yosys_script(
     sources=[work / "dut.v"],
     inc_dirs=[],
     work_dir=work,
+    tristate_buffer=write_tristate_map(liberty, work),
 )
 write_yosys_script(work / "synth.ys", yosys_script)
 undriven_script = yosys_script.replace(
@@ -143,6 +145,7 @@ abc_control_script = build_yosys_script(
     sources=[work / "dut.v"],
     inc_dirs=[],
     work_dir=abc_control_dir,
+    tristate_buffer=write_tristate_map(liberty, abc_control_dir),
 )
 abc_control_script = abc_control_script.replace(
     " -dont_use FA_X1 -dont_use HA_X1", ""
@@ -173,6 +176,7 @@ def write_collision_case(label: str, design_name: str, rtl: str) -> None:
         sources=[source],
         inc_dirs=[],
         work_dir=run_dir,
+        tristate_buffer=write_tristate_map(collision_liberty, run_dir),
     )
     write_yosys_script(run_dir / "synth.ys", script)
 
@@ -213,6 +217,36 @@ write_yosys_script(
         sources=[comb_loop_dir / "dut.v"],
         inc_dirs=[],
         work_dir=comb_loop_dir,
+        tristate_buffer=write_tristate_map(liberty, comb_loop_dir),
+    ),
+)
+
+# Tristate drivers: a two-driver inout pad and an internal bus. The pad must
+# map to the liberty's tristate-buffer cell and the bus must become logic.
+# Both driver pairs sit in one module: with flatten off (this probe's spec),
+# drivers in different instances on one net stay a multi-driven finding.
+tristate_dir = work / "tristate"
+tristate_dir.mkdir()
+(tristate_dir / "dut.v").write_text(
+    "module dut(input wire clk, input wire en, input wire [1:0] x, "
+    "input wire [1:0] z, inout wire [1:0] pad, output reg [1:0] q);\n"
+    "  wire [1:0] bus;\n"
+    "  assign pad = en ? x : 2'bz;\n"
+    "  assign pad = en ? 2'bz : z;\n"
+    "  assign bus = en ? x : 2'bz;\n"
+    "  assign bus = en ? 2'bz : z;\n"
+    "  always @(posedge clk) q <= bus;\n"
+    "endmodule\n",
+    encoding="utf-8",
+)
+write_yosys_script(
+    tristate_dir / "synth.ys",
+    build_yosys_script(
+        probe_spec("dut", liberty, "balanced"),
+        sources=[tristate_dir / "dut.v"],
+        inc_dirs=[],
+        work_dir=tristate_dir,
+        tristate_buffer=write_tristate_map(liberty, tristate_dir),
     ),
 )
 
@@ -326,6 +360,17 @@ require(
     "loop warnings are not all structural",
 )
 PY
+
+yosys -q -s "$work/tristate/synth.ys" > "$work/tristate/yosys.log" 2>&1
+if grep -E '^(Warning:|ERROR:)' "$work/tristate/yosys.log"; then
+  exit 1
+fi
+grep -Fq "Found and reported 0 problems." "$work/tristate/check_dut.txt"
+grep -Fq "Found and reported 0 problems." "$work/tristate/premap_check_dut.txt"
+grep -Fq "TBUF_X1" "$work/tristate/stat_dut.txt"
+if grep -F '$_TBUF_' "$work/tristate/synth_dut.v"; then
+  exit 1
+fi
 
 run_openroad() {
   local label="$1"

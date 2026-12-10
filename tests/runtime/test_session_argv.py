@@ -106,13 +106,18 @@ def _typed_spec(workspace: Path, **overrides: Any) -> SandboxSpec:
         "bind_mounts": (
             BindMount(source=docker_mount_path(workspace), target="/work"),
             BindMount(
-                source=docker_mount_path(workspace / ".booley"), target="/booley", readonly=True
+                source=docker_mount_path(workspace / ".booley"),
+                target="/work/.booley",
+                readonly=True,
             ),
         ),
         "volume_mounts": (
             VolumeMount(source="booley-claude-state-i2c", target="/home/agent/.claude"),
         ),
-        "env": {"BOOLEY_DIR": "/booley", "LITERAL": "${localWorkspaceFolder}/${localEnv:HOME}"},
+        "env": {
+            "BOOLEY_DIR": "/work/.booley",
+            "LITERAL": "${localWorkspaceFolder}/${localEnv:HOME}",
+        },
         "labels": {docker_cli.ROLE_LABEL: "interactive", "booley.spec-digest": "abc123"},
     }
     return SandboxSpec(**{**defaults, **overrides})
@@ -217,11 +222,11 @@ class TestDockerRunArgvFromSpec:
         ]
         assert _flag_values(argv, "--mount") == [
             f"source={docker_mount_path(workspace)},target=/work,type=bind",
-            f"source={docker_mount_path(workspace / '.booley')},target=/booley,type=bind,readonly",
+            f"source={docker_mount_path(workspace / '.booley')},target=/work/.booley,type=bind,readonly",
             "source=booley-claude-state-i2c,target=/home/agent/.claude,type=volume",
         ]
         assert _flag_values(argv, "-e") == [
-            "BOOLEY_DIR=/booley",
+            "BOOLEY_DIR=/work/.booley",
             "LITERAL=${localWorkspaceFolder}/${localEnv:HOME}",
         ]
         unlimited = session_argv.docker_run_argv_from_spec(

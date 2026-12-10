@@ -322,8 +322,6 @@ def test_prepare_refuses_the_main_checkout_and_invalid_targets(
     if case not in ("main", "missing"):
         target = _git_worktree(root, "t3-refused")
     if case == "linked":
-        if os.name == "nt":
-            pytest.skip("needs symlinks")
         (target / ".booley").symlink_to(root / ".booley", target_is_directory=True)
     if case == "dirty-crlf":
         _write(target / "README.md", "edited\n")
@@ -436,25 +434,6 @@ def test_prepare_runs_the_hook_and_rolls_back_its_failure(
     assert worktree.as_posix() in _listed(root)
 
 
-@pytest.mark.parametrize("layout", ["snapshot", "stealth-off"])
-def test_prepared_worktree_resolves_an_added_core(layout: str, project: Path) -> None:
-    from booley.fusesoc.fusesoc_registry import setup_command_for_handle
-    from booley.targets.catalog import TargetCatalog
-
-    if layout == "snapshot":
-        _write(project / ".booley/booley.toml", "[stealth]\nenabled=true\n")
-    worktree = _git_worktree(project, "t3-cores")
-
-    assert _prepare(worktree) == 0
-
-    _write(
-        worktree / ".booley/cores/added.core",
-        "CAPI=2:\nname: ::added:0\ntargets:\n  added: {toplevel: added, default_tool: verilator}\n",
-    )
-    handle = TargetCatalog.build(worktree).select("added")
-    setup_command_for_handle(handle, build_root=worktree / "build")
-
-
 def test_prepared_worktree_runs_every_flow_dry_run(
     project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -560,8 +539,6 @@ def test_prepare_turns_line_ending_conversion_off_in_a_clean_worktree(project: P
 
 
 def test_prepare_refuses_before_it_writes_any_setting(project: Path, capsys) -> None:
-    if os.name == "nt":
-        pytest.skip("needs symlinks")
     worktree = _git_worktree(project, "t3-early")
     (worktree / ".booley").symlink_to(project / ".booley", target_is_directory=True)
 

@@ -36,12 +36,7 @@ from booley.core.credential_mask import mask_credentials
 from booley.core.egress_modes import EGRESS_MODES
 from booley.core.private_store import PrivateStore, ProjectStore
 from booley.core.project_identity import project_name_id
-from booley.core.sandbox_layout import (
-    BOOLEY_DIR_TARGET,
-    T3_BASE_DIR,
-    T3_BASE_DIR_ENV,
-    t3_project_base_dir,
-)
+from booley.core.sandbox_layout import T3_BASE_DIR, T3_BASE_DIR_ENV, t3_project_base_dir
 from booley.core.timefmt import LOCAL_TIMEZONE_ENV, is_iana_zone
 from booley.core.user_paths import config_dir
 from booley.runtime import auth_token
@@ -70,8 +65,8 @@ INTERACTIVE_ROLE_LABEL = f"{docker_cli.ROLE_LABEL}=interactive"
 # Fork-bomb ceiling (ADR 0028), not a tuning knob; hosts editor, agent, and EDA tools.
 SESSION_PIDS_LIMIT = 4096
 AGENT_HOME = "/home/agent"  # non-root ``agent`` user (see data/docker/Dockerfile.base)
-# Workspace-relative basename of the Booley Directory; needed by mask_paths because
-# ``.booley`` is visible through both ``/work/.booley`` and ``BOOLEY_DIR_TARGET``.
+# Workspace-relative basename of the Booley Directory; the mask_paths validator refuses
+# masking it whole.
 BOOLEY_DIR_BASENAME = ".booley"
 
 # Per-app home-state dir persisted across container rebuilds via named Docker volume
@@ -696,6 +691,18 @@ def spec_differences(expected: SandboxSpec, actual: SandboxSpec) -> list[str]:
     ]
 
 
+_MAX_DIFF_LINES = 20
+
+
+def bounded_spec_differences(expected: SandboxSpec, actual: SandboxSpec) -> list[str]:
+    """`spec_differences` cut to `_MAX_DIFF_LINES` lines, the rest summarized as a count."""
+    lines = spec_differences(expected, actual)
+    shown = lines[:_MAX_DIFF_LINES]
+    if len(lines) > len(shown):
+        shown.append(f"... {len(lines) - len(shown)} more")
+    return shown
+
+
 @dataclass(frozen=True, slots=True)
 class _Seed:
     """What one CLI's seeds and state volume contribute to a spec, after policy filtering."""
@@ -755,8 +762,8 @@ def _seed_mounts(
 def _mask_mounts(mask_paths: Sequence[str], mask_source: str) -> list[BindMount]:
     """Read-only binds of the empty *mask_source* over each ``[sandbox] mask_paths`` entry.
 
-    A ``.booley/`` entry is masked in both views: ``/work/.booley/<rest>`` and
-    ``/booley/<rest>``. The caller places these after the binds they shadow.
+    The caller places these after the binds they shadow, so a ``.booley/`` entry is masked
+    under the Booley Directory's own bind.
     """
     if mask_paths and not mask_source:
         raise ValueError("mask_paths given without mask_source (the empty host dir to bind)")
@@ -766,8 +773,6 @@ def _mask_mounts(mask_paths: Sequence[str], mask_source: str) -> list[BindMount]
         if not parts:
             continue  # validation already rejects "" and "."
         targets.append(f"{sandbox_layout.WORK_DIR}/{'/'.join(parts)}")
-        if parts[0] == BOOLEY_DIR_BASENAME and len(parts) > 1:
-            targets.append(f"{BOOLEY_DIR_TARGET}/{'/'.join(parts[1:])}")
     return [BindMount(mask_source, target, readonly=True) for target in targets]
 
 
@@ -788,7 +793,7 @@ def _spec_env(
     policy = next(seed.policy for seed in seeds if seed.app == app)
     env |= {
         DEVELOPER_AGENT_ENV: "1",
-        "BOOLEY_DIR": BOOLEY_DIR_TARGET,
+        "BOOLEY_DIR": sandbox_layout.PROJECT_DATA_MOUNT_PATH,
         # The in-container registrar (post_start_command) configures this app.
         "BOOLEY_AGENT_APP": app,
         "BOOLEY_PRIMARY_AUTH": wire_auth(policy),
@@ -842,7 +847,7 @@ def build_sandbox_spec(
     seed_binds, volumes = _seed_mounts(seeds, project_id, legacy_clis)
     binds = (
         BindMount(workspace_source, sandbox_layout.WORK_DIR),
-        BindMount(booley_dir_source, BOOLEY_DIR_TARGET),
+        BindMount(booley_dir_source, sandbox_layout.PROJECT_DATA_MOUNT_PATH),
         *seed_binds,
         *(BindMount(src, f"{HOST_SKILLS_SIDECAR}/{name}", True) for name, src in host_skills),
         *(BindMount(src, target, True) for src, target in trusted_eda_mounts),

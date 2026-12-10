@@ -11,11 +11,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from test_profiles import native_test_binary
 
 import booley
 from booley.bwave import cli, sessions
 from booley.core.host_shell import quote_arg
-from booley.dev_support.test_profiles import native_test_binary
 from tests.bwave.native_binary import fake_native_binary
 from tests.bwave.native_binary import require_native_binary as _native_bwave_binary
 from tests.bwave.session_store_support import (

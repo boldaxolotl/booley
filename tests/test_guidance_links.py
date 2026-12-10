@@ -1,8 +1,7 @@
 """Root AGENTS.md/CLAUDE.md links to the canonical guidance file.
 
-The Booley Directory is bind-mounted at ``/booley`` inside the Session Runtime,
-outside the workspace, so a link must name the repo-local path to read on the
-host too (F-13). Tests not marked POSIX-only run on Windows, where the links
+The Booley Directory is bind-mounted at ``/work/.booley`` inside the Session
+Runtime, so a link must name the repo-local path to read on the host too (F-13). Tests not marked POSIX-only run on Windows, where the links
 fall back to hardlinks or copies.
 """
 

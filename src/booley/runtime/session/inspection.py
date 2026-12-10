@@ -149,7 +149,7 @@ def _check_sandbox_spec(request: RuntimeInspectionRequest, report: Findings) -> 
     """
     location = runtime_context.runtime_location()
     if location is runtime_context.RuntimeLocation.ISSUED_SANDBOX:
-        report.note("Sandbox spec drift is checked by host `booley doctor`")
+        report.note("Sandbox spec drift is checked by `booley host doctor`")
     elif location is runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX:
         _check_hand_written_spec(request, report)
     else:
@@ -291,7 +291,7 @@ def _image_current(
         authority = (
             ""
             if runtime_context.in_hand_written_sandbox()
-            else " and host `booley doctor` is authoritative"
+            else " and `booley host doctor` is authoritative"
         )
         report.note(
             f"{spec.source} has an immutable image pin, but [sandbox].image "
@@ -349,10 +349,6 @@ def _credential_policy_inspectable(
     return True
 
 
-# Longest diff shown in one finding; the rest is summarized as a count.
-_MAX_DIFF_LINES = 20
-
-
 def _compare_with_expected_spec(
     request: RuntimeInspectionRequest, spec: sandbox_spec.SandboxSpec, report: Findings
 ) -> None:
@@ -373,12 +369,12 @@ def _compare_with_expected_spec(
         report.warn(
             "Sandbox spec drift cannot be checked: the spec `booley init` would issue "
             f"cannot be built: {exc}",
-            "fix the error, then rerun `booley doctor`",
+            "fix the error, then rerun `booley host doctor`",
             check_id="interactive.devcontainer-unverified",
             subject=str(devcontainer_path(request.project_root)),
         )
         return
-    differences = sandbox_spec.spec_differences(expected, sandbox_spec.comparable(spec))
+    differences = sandbox_spec.bounded_spec_differences(expected, sandbox_spec.comparable(spec))
     if not differences:
         report.pass_("issued Sandbox spec matches the spec `booley init` would issue")
         return
@@ -408,10 +404,7 @@ def _report_drift(
             "; no persistent volume for T3 Code's state - its threads and browser "
             "pairings are lost on every rebuild"
         )
-    shown = differences[:_MAX_DIFF_LINES]
-    if len(differences) > len(shown):
-        shown.append(f"... {len(differences) - len(shown)} more")
-    _spec_warning(request, report, header, shown)
+    _spec_warning(request, report, header, differences)
 
 
 def _spec_warning(
@@ -436,9 +429,9 @@ def _check_issued_session_runtime(request: RuntimeInspectionRequest, report: Fin
         issued = runtime_spec.validate_issued(request.project_root, read_only=True)
     except (OSError, ValueError, runtime_spec.RuntimeSpecError) as exc:
         if isinstance(exc, runtime_spec.ProjectConfigError):
-            remedy = f"fix {exc.location}, then rerun `booley doctor`"
+            remedy = f"fix {exc.location}, then rerun `booley host doctor`"
         elif isinstance(exc, runtime_spec.DockerUnavailableError):
-            remedy = "check that Docker is running and responsive, then rerun `booley doctor`"
+            remedy = "check that Docker is running and responsive, then rerun `booley host doctor`"
         else:
             remedy = request.remedy
         report.fail(f"Sandbox host issuance is invalid: {exc}", remedy)
@@ -576,20 +569,16 @@ def _check_runtime_booley_version(
 
 
 def _accepted_booley_dir(value: str, project_root: Path) -> bool:
-    """Return whether ``value`` is an accepted in-Sandbox ``BOOLEY_DIR`` spelling (ADR 0073).
+    """Return whether ``value`` is the accepted in-Sandbox ``BOOLEY_DIR`` (ADR 0073).
 
-    Accepted spellings are the image alias ``/booley`` and the ``.booley``
-    directory directly under the inspected Project Root, either one resolving to
-    an existing directory. The ``.booley`` entry must be a real directory, not a
+    The only accepted spelling is the ``.booley`` directory directly under the
+    inspected Project Root. The ``.booley`` entry must be a real directory, not a
     symlink; its parent must be the same location as the Project Root, so
     aliased Project Root spellings are tolerated. Paths alone decide: ambient
     platform variables such as ``CODESPACES`` are spoofable (ADR 0077) and never
     widen the rule.
     """
     selected = Path(value)
-    if value == sandbox_layout.BOOLEY_DIR_TARGET:
-        # Compared as text: a POSIX alias is not "absolute" to a Windows-flavoured Path.
-        return selected.is_dir()
     if not selected.is_absolute() or selected.is_symlink() or not selected.is_dir():
         return False  # relative spellings depend on cwd; symlinks and dangling entries are refused
     if selected.name != BOOLEY_DIR_NAME:
@@ -606,7 +595,7 @@ def _check_booley_dir_identity(project_root: Path, report: Findings) -> None:
     expected = project_root / BOOLEY_DIR_NAME
     report.fail(
         f"Sandbox Booley Directory identity is not accepted: BOOLEY_DIR={value or '<unset>'} "
-        f"is neither {sandbox_layout.BOOLEY_DIR_TARGET} nor {expected}",
+        f"is not {expected}",
         f"set BOOLEY_DIR to {expected} (an existing directory), "
         "or open the Project through an issued Sandbox",
     )

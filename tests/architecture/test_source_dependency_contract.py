@@ -1056,21 +1056,24 @@ _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
         "ci/test_sandbox_image_contract.py",
         "docker/test_export_project_dependencies.py",
         "docker/test_validate_installed_artifact.py",
-        "docker/test_worktree_mount_paths_e2e.py",
         "docker_cli_guard.py",
         "docker_host_support.py",
         "docs/test_sandbox_doc_citations.py",
         "docs/test_shipped_doc_link_forms.py",
         "harness/doctor_environment_support.py",
         "harness/setup/test_docker_image.py",
+        "harness/setup/test_docker_image_host.py",
         "harness/test_bootstrap.py",
+        "harness/test_bootstrap_host.py",
         "harness/test_bounded_docker_host_calls.py",
         "harness/test_build_stamp.py",
         "harness/test_doctor.py",
         "harness/test_host_docker.py",
         "harness/test_host_sidecars.py",
         "harness/test_image_build_contracts.py",
+        "harness/test_image_build_contracts_host.py",
         "harness/test_image_lifecycle.py",
+        "harness/test_image_lifecycle_host.py",
         "harness/test_init_agent_selection.py",
         "harness/test_init_flavor_image.py",
         "harness/test_init_rerun.py",
@@ -1081,12 +1084,14 @@ _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
         "harness/test_session_refresh.py",
         "harness/test_session_refresh_docker.py",
         "harness/test_session_runtime.py",
+        "harness/test_session_runtime_host.py",
         "installed_wheel_support.py",
         "runtime/test_bounded_docker_calls.py",
         "runtime/test_docker_build.py",
         "runtime/test_docs_links.py",
         "runtime/test_host_base_acquisition.py",
         "runtime/test_image_identity.py",
+        "runtime/test_image_identity_host.py",
         "runtime/test_image_provenance.py",
         "runtime/test_inspection.py",
         "runtime/test_inspection_authority.py",
@@ -1094,7 +1099,7 @@ _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
         "runtime/test_packaged_docs.py",
         "runtime/test_project_image_native_dependencies.py",
         "runtime/test_project_resources.py",
-        "runtime/test_session_issuance.py",
+        "runtime/test_project_resources_host.py",
         "shipped_docs_support.py",
         "test_project_inventory_cli.py",
     }
@@ -1324,23 +1329,44 @@ def test_retired_simulation_record_store_and_readers_are_deleted() -> None:
     assert not hits, "References to the retired record store remain:\n" + "\n".join(hits)
 
 
-_STALE_DOCKERFILE_SYNTAX_PATTERN = re.compile(
-    r"booley\.runtime\.images(?:\.dockerfile_syntax\b|[^\n]*\bimport\b[^\n]*\bdockerfile_syntax\b)"
+_STALE_DEV_SUPPORT_PATTERN = re.compile(
+    r"booley\.dev_support\b"
+    r"|src/booley/dev_support/"
+    r"|booley\.runtime\.images(?:\.dockerfile_syntax\b|[^\n]*\bimport\b[^\n]*\bdockerfile_syntax\b)"
     r"|src/booley/runtime/images/dockerfile_syntax\.py"
 )
 
+_RELOCATED_CI_SCRIPTS = (
+    "agent_readiness.py",
+    "changed_line_coverage.py",
+    "check_function_length.py",
+    "demo_contract_codec.py",
+    "dockerfile_syntax.py",
+    "flow_specialist_reference.py",
+    "markdown_line_length.py",
+    "picorv32_demo_contract.py",
+    "pytest_basetemp.py",
+    "test_profiles.py",
+    "toolchain_provenance.py",
+)
 
 _GITHUB_TEXT_SUFFIXES = frozenset({".py", ".sh", ".yml", ".yaml", ".json", ".toml", ".md"})
 
 
-def test_dockerfile_syntax_relocated_to_dev_support() -> None:
-    """``dockerfile_syntax`` lives in ``booley.dev_support`` with zero stale runtime references."""
-    assert importlib.util.find_spec("booley.dev_support.dockerfile_syntax") is not None
+def test_dev_support_removed_and_ci_scripts_relocated() -> None:
+    """``booley.dev_support`` is deleted and all CI scripts live directly under ``.github/scripts/``."""
+    assert importlib.util.find_spec("booley.dev_support") is None
+    assert not (_SOURCE_ROOT / "dev_support").exists()
     assert importlib.util.find_spec("booley.runtime.images.dockerfile_syntax") is None
     assert not (_SOURCE_ROOT / "runtime" / "images" / "dockerfile_syntax.py").exists()
+    assert not hasattr(importlib.import_module("booley.runtime.paths"), "dev_support_dir")
+
+    repo_root = _SOURCE_ROOT.parents[1]
+    scripts_dir = repo_root / ".github" / "scripts"
+    missing = [name for name in _RELOCATED_CI_SCRIPTS if not (scripts_dir / name).is_file()]
+    assert not missing, f"Missing relocated CI scripts under .github/scripts/: {missing}"
 
     this_file = Path(__file__).resolve()
-    repo_root = _SOURCE_ROOT.parents[1]
     candidates = [
         *(path for root in (_SOURCE_ROOT, _TESTS_ROOT) for path in sorted(root.rglob("*.py"))),
         *(
@@ -1351,14 +1377,16 @@ def test_dockerfile_syntax_relocated_to_dev_support() -> None:
             and path.is_file()
         ),
     ]
-    hits: list[str] = []
-    for path in candidates:
-        if path.resolve() == this_file:
-            continue
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if _STALE_DOCKERFILE_SYNTAX_PATTERN.search(line):
-                hits.append(f"{path.relative_to(repo_root).as_posix()}:{lineno}: {line.strip()}")
-    assert not hits, "Stale dockerfile_syntax runtime references remain:\n" + "\n".join(hits)
+    hits = [
+        f"{path.relative_to(repo_root).as_posix()}:{lineno}: {line.strip()}"
+        for path in candidates
+        if path.resolve() != this_file
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if _STALE_DEV_SUPPORT_PATTERN.search(line)
+    ]
+    assert not hits, (
+        "Stale booley.dev_support or dockerfile_syntax references remain:\n" + "\n".join(hits)
+    )
 
 
 _RETIRED_AGENT_RUNTIME_MODULES = (
@@ -1406,7 +1434,6 @@ _AGENTS_TEST_INTERNAL_ALLOWLIST = frozenset(
         "harness/test_web_isolation.py",
         "mcp_tools/test_coverage_analyst.py",
         "mcp_tools/test_specialist.py",
-        "mcp_tools/test_specialist_resources.py",
         "runtime/test_codex_gateway_per_cli.py",
         "runtime/test_codex_gateway_spawn.py",
         "runtime/test_execution_ports.py",
@@ -1549,10 +1576,12 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "harness/test_doctor_deep_execution.py",
         "harness/test_doctor_diagnostic_results.py",
         "harness/test_doctor_handle_maps.py",
+        "harness/test_doctor_host.py",
         "harness/test_doctor_pending_recovery.py",
         "harness/test_doctor_selftest_builtin.py",
         "harness/test_eda_grants.py",
         "harness/test_host_diagnostics.py",
+        "harness/test_host_diagnostics_host.py",
         "harness/test_init_agent_selection.py",
         "harness/test_init_auth.py",
         "harness/test_init_bootstrap.py",
@@ -1562,11 +1591,13 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "harness/test_project_image_ownership.py",
         "harness/test_refresh_project_initialization.py",
         "harness/test_runtime_attachment.py",
-        "harness/test_sandbox_stop_warning.py",
+        "harness/test_sandbox_stop_warning_host.py",
         "harness/test_session_down_deleted_project.py",
         "harness/test_session_refresh.py",
         "harness/test_session_refresh_docker.py",
+        "harness/test_session_refresh_host.py",
         "harness/test_session_runtime.py",
+        "harness/test_session_runtime_host.py",
         "runtime/test_agent_app_auto.py",
         "runtime/test_bounded_docker_calls.py",
         "runtime/test_codex_gateway_per_cli.py",
@@ -1581,12 +1612,16 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "runtime/test_inspection_runtime_failures.py",
         "runtime/test_inspection_spec_drift.py",
         "runtime/test_issuance_invalidation.py",
+        "runtime/test_issuance_invalidation_host.py",
         "runtime/test_license_relay.py",
         "runtime/test_project_resources.py",
+        "runtime/test_project_resources_host.py",
         "runtime/test_sandbox_remedy_workflows.py",
         "runtime/test_session_admission.py",
+        "runtime/test_session_admission_host.py",
         "runtime/test_session_argv.py",
         "runtime/test_session_issuance.py",
+        "runtime/test_session_issuance_host.py",
         "runtime/test_session_stores.py",
         "session_issuance_support.py",
         "t3code_fake.py",

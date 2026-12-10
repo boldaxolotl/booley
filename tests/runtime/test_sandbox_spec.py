@@ -314,7 +314,7 @@ def test_shared_constants_and_helpers() -> None:
     )
 
 
-_BASE_BINDS = (("/repo", "/work", False), ("/repo/.booley", "/booley", False))
+_BASE_BINDS = (("/repo", "/work", False), ("/repo/.booley", "/work/.booley", False))
 _CLAUDE_VOLUMES = (
     ("booley-claude-state-proj", "/home/agent/.claude"),
     ("booley-t3-state-proj", "/home/agent/.t3"),
@@ -333,7 +333,6 @@ _CLAUDE_VOLUMES = (
             (
                 ("/skills/custom", "/home/agent/.booley-host-skills/custom", True),
                 ("/empty", "/work/.booley/private", True),
-                ("/empty", "/booley/private", True),
                 ("/empty", "/work/notes", True),
                 ("/empty", "/work/a/b", True),
                 ("/empty", "/work/c/d", True),
@@ -533,7 +532,7 @@ def test_spec_agent_app_of_a_hand_written_spec(spec) -> None:
     assert sandbox_spec.spec_agent_app({"remoteEnv": {"BOOLEY_AGENT_APP": "codex"}}) == "codex"
 
 
-_CACHE_ROOT = "/booley/.runtime/compiler-cache/ccache"
+_CACHE_ROOT = "/work/.booley/.runtime/compiler-cache/ccache"
 _HAS_TBILISI = "Asia/Tbilisi" in zoneinfo.available_timezones()
 
 
@@ -542,7 +541,11 @@ _HAS_TBILISI = "Asia/Tbilisi" in zoneinfo.available_timezones()
     [
         pytest.param(
             {},
-            {"BOOLEY_COMPILER_CACHE_ROOT": _CACHE_ROOT, "GIT_CONFIG_KEY_0": "user.name"},
+            {
+                "BOOLEY_DIR": "/work/.booley",
+                "BOOLEY_COMPILER_CACHE_ROOT": _CACHE_ROOT,
+                "GIT_CONFIG_KEY_0": "user.name",
+            },
             (),
             id="cache-identity-and-defaults",
         ),

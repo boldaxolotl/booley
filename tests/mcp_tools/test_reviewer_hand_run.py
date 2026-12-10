@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -677,3 +678,140 @@ def test_tb_hunt_guide_defers_to_the_project_simulation_contract(
     # What the hunt reports about the contract stays a model judgment: nothing is filtered.
     assert [row["summary"] for row in result.detail["issue_list"]] == [demand["summary"]]
     assert result.detail["filtered"] == []
+
+
+def _setup_admitted_reviewer(
+    project: Path, monkeypatch: pytest.MonkeyPatch, budget_mb: int
+) -> Any:
+    from booley.runtime import job_slots
+    from booley.runtime.runtime_context import RuntimeLocation
+    from tests.memory_budget_support import pin_budget
+    from tests.sandbox_venue_fake import place
+
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "claude")
+    for env_name in ("BOOLEY_SLOTS_DIR", "BOOLEY_RUNTIME_DIR", job_slots.INHERITED_SLOT_ENV):
+        monkeypatch.delenv(env_name, raising=False)
+    monkeypatch.chdir(project)
+    booley_dir = project / ".booley"
+    booley_dir.mkdir(exist_ok=True)
+    monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
+    pin_budget(monkeypatch, budget_mb)
+    return job_slots.SlotStore(booley_dir / "runtime" / "jobs" / "slots")
+
+
+def test_reviewer_executor_concurrency_matches_admitted_guide_fanout(
+    project: Path, agent: ScriptedAgent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reviewer admission reservation and executor concurrency both match guide fan-out (AC1)."""
+    from booley.runtime import job_slots
+    from booley.specialists.reviewer import ReviewerSpecialist
+
+    store = _setup_admitted_reviewer(project, monkeypatch, 2048)
+    reviewer = ReviewerSpecialist()
+
+    barrier = threading.Barrier(2, timeout=hang_guard_s())
+    lock = threading.Lock()
+    active, peak_active = 0, 0
+    observed: list[float | None] = []
+
+    def track_multi(_params: AgentCallParams) -> None:
+        nonlocal active, peak_active
+        holders, _ = store.snapshot(job_slots.CLASS_MEMORY)
+        with lock:
+            active += 1
+            peak_active = max(peak_active, active)
+            observed.append(
+                holders[0].memory.reservation_mb if holders and holders[0].memory else None
+            )
+        try:
+            barrier.wait()
+        finally:
+            with lock:
+                active -= 1
+
+    agent.on_call = track_multi
+    reviewer.parse_args(["--work-dir", str(project), *BASE_ARGS])
+    multi_result = reviewer.execute_prepared()
+    assert multi_result.exit_code == 0, multi_result.outcome.report_text
+    assert (peak_active, observed) == (2, [1024.0, 1024.0])
+
+    # Reuse the same instance for a single-guide run (rtl/spec -> 1 guide): 512 MiB and 1 call.
+    agent.calls.clear()
+    observed.clear()
+    agent.on_call = lambda _p: observed.append(
+        h[0].memory.reservation_mb
+        if (h := store.snapshot(job_slots.CLASS_MEMORY)[0]) and h[0].memory
+        else None
+    )
+    reviewer.parse_args(
+        ["--work-dir", str(project), *SPEC_ARGS, "--spec-text", "Reset drives q low."]
+    )
+    single_result = reviewer.execute_prepared()
+    assert single_result.exit_code == 0, single_result.outcome.report_text
+    assert (len(agent.calls), observed) == (1, [512.0])
+
+
+def test_reviewer_executor_caps_workers_below_group_count_and_preserves_multifocus_parity(
+    project: Path, agent: ScriptedAgent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Executor respects _admitted_concurrency < len(runs) (including retries) and multi-focus parity."""
+    from booley.runtime import job_slots
+    from booley.specialists.reviewer import ReviewerSpecialist
+
+    store = _setup_admitted_reviewer(project, monkeypatch, 2048)
+    reviewer = ReviewerSpecialist()
+
+    # Multi-focus input: _primary_focus picks "bugs" deterministically at both admission and execution.
+    observed: list[float | None] = []
+    agent.on_call = lambda _p: observed.append(
+        h[0].memory.reservation_mb
+        if (h := store.snapshot(job_slots.CLASS_MEMORY)[0]) and h[0].memory
+        else None
+    )
+    reviewer.parse_args(
+        [
+            "--work-dir",
+            str(project),
+            "--category",
+            "rtl",
+            "--focus",
+            "spec,bugs",
+            "--scope",
+            "rtl/dut.sv",
+            "--spec-text",
+            "Reset drives q low.",
+        ]
+    )
+    mf_result = reviewer.execute_prepared()
+    assert mf_result.exit_code == 0, mf_result.outcome.report_text
+    assert observed == [1024.0, 1024.0]
+
+    # When admitted concurrency is capped below len(runs), initial and retry calls stay sequential.
+    agent.calls.clear()
+    lock = threading.Lock()
+    active, peak_active = 0, 0
+    calls_seen = 0
+
+    def track_capped(_params: AgentCallParams) -> None:
+        nonlocal active, peak_active, calls_seen
+        with lock:
+            active += 1
+            peak_active = max(peak_active, active)
+            calls_seen += 1
+            attempt = calls_seen
+        try:
+            time.sleep(0.05)
+            if attempt in (1, 2):
+                raise RuntimeError("transient guide failure")
+        finally:
+            with lock:
+                active -= 1
+
+    agent.on_call = track_capped
+    reviewer.parse_args(["--work-dir", str(project), *BASE_ARGS])
+    reviewer._admitted_concurrency = 1
+    capped_result = reviewer._run()
+    assert capped_result.exit_code == 0, capped_result.report_text
+    assert peak_active == 1
+    assert calls_seen == 4

@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
-import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -30,7 +29,7 @@ from tests.docker_cli_guard import (
 )
 from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.harness.doctor_host_support import answer_doctor_commands, hide_container_cli
-from tests.harness.doctor_run_support import run_doctor, write_project
+from tests.harness.doctor_run_support import enter_sandbox, run_doctor, write_project
 from tests.subprocess_budget import run_bounded_child
 
 
@@ -202,8 +201,8 @@ def test_host_doctor_fails_once_for_a_devcontainers_container(tmp_path, monkeypa
         devcontainers=devcontainers,
         setup_project=setup_project,
     )
-    stop_cmd = "& 'docker' 'stop' 'editor'" if os.name == "nt" else "docker stop editor"
-    rm_cmd = "& 'docker' 'rm' 'editor'" if os.name == "nt" else "docker rm editor"
+    stop_cmd = "docker stop editor"
+    rm_cmd = "docker rm editor"
     expected_fix = f"on the host run `{stop_cmd}` and `{rm_cmd}`, then run `booley session up`"
     if case == "other-folder":
         assert not [f for f in result.findings if "editor" in f.message]
@@ -509,8 +508,12 @@ targets:
 """
 
 
-@pytest.mark.parametrize("cocotb", [False, True])
-def test_doctor_reports_cocotb_targets(tmp_path, monkeypatch, cocotb):
+@pytest.mark.parametrize(
+    ("cocotb", "inside"),
+    [(False, False), (True, False), (False, True), (True, True)],
+    ids=["host", "host-cocotb", "sandbox", "sandbox-cocotb"],
+)
+def test_doctor_reports_cocotb_targets(tmp_path, monkeypatch, cocotb, inside):
     """The cocotb rows keep their text, severity, IDs, subjects, order, waiver and exit code.
 
     ``sim_a`` has a tagged module that defines only ``test_reset`` yet a qualified
@@ -535,6 +538,9 @@ def test_doctor_reports_cocotb_targets(tmp_path, monkeypatch, cocotb):
             newline="\n",
         )
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    if inside:
+        enter_sandbox(monkeypatch)
+        monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")
 
     result = run_doctor(tmp_path, record_clean=True)
 

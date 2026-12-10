@@ -28,7 +28,7 @@ from booley.config.agent import (
     load_agent_settings,
 )
 from booley.config.settings import set_agent_settings
-from booley.harness import auth_cmd, doctor, doctor_shared
+from booley.harness import auth_cmd, doctor_agent_credentials, doctor_shared
 from booley.harness import booley as booley_cli
 from booley.harness import incontainer_register as entry
 from booley.runtime.runtime_context import RuntimeLocation
@@ -154,10 +154,8 @@ _VISITOR_PROJECT = SimpleNamespace(
 
 
 def _doctor_findings(project) -> list:
-    # private: run_doctor_result runs every host, Docker and Flow probe first; this
-    # is its agent credential section alone.
     reporter = doctor_shared.Reporter.create()
-    doctor._run_agent_credential_checks(project, reporter)
+    doctor_agent_credentials.run_agent_credential_checks(project, reporter)
     return reporter.findings
 
 
