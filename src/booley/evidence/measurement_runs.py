@@ -17,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import require_dict
 from booley.core.timefmt import parse_timestamp
@@ -185,7 +186,7 @@ def latest_completed_measurement_run(
     main_booley_dir: Path, key: MeasurementKey
 ) -> StoredMeasurementRun | None:
     """Return the latest ``completed`` full Measurement Run for *key*, failing closed on errors."""
-    directory = main_booley_dir / "measurements" / key.project_tree
+    directory = booley_dir_parts.MEASUREMENTS.under(main_booley_dir) / key.project_tree
     if not directory.is_dir():
         return None
     runs = sorted(

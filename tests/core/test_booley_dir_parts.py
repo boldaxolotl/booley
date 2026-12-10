@@ -77,6 +77,28 @@ def test_every_row_has_one_named_helper() -> None:
     assert paths.path(parts.SETUP_TMP) == checkout / "tmp" / "setup"
 
 
+def test_an_entry_resolves_under_any_booley_directory() -> None:
+    """`under` places a row below the given directory; `BooleyPaths.path` picks the part."""
+    from pathlib import PurePosixPath
+
+    from booley.core import booley_dir_parts as parts
+    from booley.core.booley_dir import BooleyPaths
+    from booley.core.booley_dir_parts import BooleyDirPart
+
+    main, checkout = Path("main"), Path("checkout")
+    assert parts.JOB_SLOTS.under(main) == main / "runtime" / "jobs"
+    assert parts.BOOLEY_TOML.under(main) == main / "booley.toml"
+    # A pure path keeps its flavor, so a container mount path stays POSIX.
+    mount = PurePosixPath("/work/.booley")
+    resolved = parts.COMPILER_CACHE.under(mount)
+    assert type(resolved) is PurePosixPath
+    assert resolved == mount / ".runtime" / "compiler-cache"
+    paths = BooleyPaths(project_root=None, checkout_dir=checkout, common_dir=main)
+    for entry in parts.NAMED_BOOLEY_DIR_PATHS:
+        base = main if entry.part is BooleyDirPart.COMMON else checkout
+        assert paths.path(entry) == entry.under(base)
+
+
 def test_retired_leftovers_are_removed_from_booley_dir_parts() -> None:
     from booley.core import booley_dir_parts
     from booley.core.booley_dir_parts import (

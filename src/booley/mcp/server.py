@@ -52,6 +52,7 @@ from mcp.types import Tool as McpSdkTool
 
 from booley import __version__
 from booley.config.feature_flags import FeatureConfigError
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_layout import BOOLEY_DIR_NAME, JOB_LOGS_DIR_NAME
 from booley.core.checkout_role import SourceCheckoutProjectError
@@ -490,7 +491,7 @@ def _job_logs_dir() -> Path | None:
         # Host servers of different checkouts share a hostname: keep their Job
         # records, reports and Specialist sessions apart in the shared directory.
         session_id += "-" + hashlib.sha256(str(selected.resolve()).encode()).hexdigest()[:8]
-    return booley_dir / JOB_LOGS_DIR_NAME / session_id
+    return booley_dir_parts.JOB_LOGS.under(booley_dir) / session_id
 
 
 def _maybe_configure_job_logs_dir() -> None:

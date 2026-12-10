@@ -31,12 +31,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
-from booley.core.booley_dir_parts import (
-    BooleyDirClass,
-    UnclassifiedBooleyPathError,
-    booley_dir_class,
-)
 from booley.core.directories import make_directories, safe_rmtree
 from booley.flows import job_resources
 from booley.runtime.commit_export import CommitExportError, export_commit, require_real_placement
@@ -94,9 +90,9 @@ def baseline_worktree(project_root: Path, ref: str) -> Iterator[Path]:
         except CommitExportError as exc:
             raise BaselineWorktreeError(str(exc)) from exc
         dangling = _prepare_baseline_booley_dir(project_root, checkout, scratch)
-        runtime = BooleyPaths.for_checkout(checkout).checkout_runtime_dir
-        make_directories(runtime)
-        (runtime / "commit-export").touch(exist_ok=True)
+        marker = BooleyPaths.for_checkout(checkout).path(booley_dir_parts.COMMIT_EXPORT_MARKER)
+        make_directories(marker.parent)
+        marker.touch(exist_ok=True)
         copy_root_fusesoc_ignore(project_root, checkout)
         with job_resources.common_booley_dir_scope(_main_booley_dir(project_root)):
             _run_post_setup(checkout, ref)
@@ -246,8 +242,11 @@ def _is_transient_booley_target(relative: Path) -> bool:
     if relative == Path():
         return False
     try:
-        return booley_dir_class(relative) is not BooleyDirClass.VERSIONED
-    except UnclassifiedBooleyPathError:
+        return (
+            booley_dir_parts.booley_dir_class(relative)
+            is not booley_dir_parts.BooleyDirClass.VERSIONED
+        )
+    except booley_dir_parts.UnclassifiedBooleyPathError:
         posix = relative.as_posix()
         return is_project_transient_path(posix) or is_project_transient_path(f"{posix}/_")
 

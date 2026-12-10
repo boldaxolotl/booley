@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
+from booley.core import booley_dir_parts
 from booley.core.atomic_files import Durability, atomic_replace_bytes
 from booley.core.booley_dir import BooleyPaths
 from booley.core.directories import make_directories
@@ -136,11 +137,10 @@ def expand_run_directory(
         path=resolved,
         collision_key=collision_key,
         owned=rendered != configured,
-        lock_path=(
-            BooleyPaths.for_checkout(project_root).checkout_runtime_dir
-            / "simulation-run-locks"
-            / lock_name
-        ),
+        lock_path=BooleyPaths.for_checkout(project_root).path(
+            booley_dir_parts.SIMULATION_RUN_LOCKS
+        )
+        / lock_name,
         template_root=_template_root(configured, resolved) if rendered != configured else None,
     )
 
@@ -399,7 +399,9 @@ def restore_run_directory_from_project_data(
     document: Mapping[str, object], *, project_data: Path
 ) -> RunDirectory:
     """Reconstruct a persisted run directory from resolved Booley Directory."""
-    return _restore_run_directory(document, project_data / ".runtime")
+    return _restore_run_directory(
+        document, booley_dir_parts.SIMULATION_RUN_LOCKS.under(project_data)
+    )
 
 
 def stored_run_path(document: Mapping[str, object]) -> Path:
@@ -407,7 +409,7 @@ def stored_run_path(document: Mapping[str, object]) -> Path:
     return Path(str(document["resolved"]))
 
 
-def _restore_run_directory(document: Mapping[str, object], runtime: Path) -> RunDirectory:
+def _restore_run_directory(document: Mapping[str, object], locks_dir: Path) -> RunDirectory:
     path = stored_run_path(document)
     collision_key = os.path.normcase(str(path.resolve(strict=False)))
     if collision_key != str(document["collision_key"]):
@@ -419,7 +421,7 @@ def _restore_run_directory(document: Mapping[str, object], runtime: Path) -> Run
         path=path,
         collision_key=collision_key,
         owned=bool(document["owned"]),
-        lock_path=runtime / "simulation-run-locks" / lock_name,
+        lock_path=locks_dir / lock_name,
         template_root=(
             _template_root(str(document["configured"]), path) if bool(document["owned"]) else None
         ),

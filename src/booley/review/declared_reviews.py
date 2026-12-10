@@ -27,13 +27,14 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, Literal, cast, get_args
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import is_str_list
 from booley.measurement.metrics_file import table_header
 from booley.runtime.pinned_history import FileCommitError, commit_file, raw_git
 from booley.specialists.reviewer import RTL_FOCUSES, TB_FOCUS_CATEGORIES
 
-REVIEWS_FILE = "reviews.toml"
+REVIEWS_FILE = booley_dir_parts.REVIEWS_TOML.pattern
 
 Role = Literal["rtl", "tb"]
 Resolve = Literal["critical", "major", "minor"]

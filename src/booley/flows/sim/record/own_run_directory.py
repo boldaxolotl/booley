@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import cast
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.checkout_role import SourceCheckoutProjectError
@@ -24,7 +25,8 @@ from booley.runtime.project_repositories import git_ls_files
 
 from .model import SimulationRecordManifest
 
-_COMMIT_EXPORT_MARKER = "commit-export"
+# The marker's name, also looked up directly in a Job's runtime root.
+_COMMIT_EXPORT_MARKER = PurePosixPath(booley_dir_parts.COMMIT_EXPORT_MARKER.pattern).name
 _PROBE_ATTEMPTS = 3
 
 
@@ -33,10 +35,10 @@ def _is_commit_export(project_root: Path) -> bool:
     if runtime_override and (Path(runtime_override) / _COMMIT_EXPORT_MARKER).is_file():
         return True
     try:
-        runtime = BooleyPaths.for_checkout(project_root).checkout_runtime_dir
+        marker = BooleyPaths.for_checkout(project_root).path(booley_dir_parts.COMMIT_EXPORT_MARKER)
     except (BooleyLayoutError, FileNotFoundError, SourceCheckoutProjectError):
         return False
-    return (runtime / _COMMIT_EXPORT_MARKER).is_file()
+    return marker.is_file()
 
 
 def _ensure_probe_directory(directory: Path, created: list[Path]) -> None:

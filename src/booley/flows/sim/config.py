@@ -11,6 +11,7 @@ from string import Formatter
 from typing import Any, Final
 
 from booley.config import flow_knobs
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.boundary import (
@@ -66,7 +67,7 @@ def _view_cwd(configured: str) -> PurePosixPath | None:
 
 def sim_runs_root(work_dir: Path | str) -> Path:
     """Return the Booley Directory's simulation runs root without creating it."""
-    return BooleyPaths.for_checkout(Path(work_dir)).checkout_runtime_dir / "sim-runs"
+    return BooleyPaths.for_checkout(Path(work_dir)).path(booley_dir_parts.SIMULATION_RUNS)
 
 
 def own_run_cwd(work_dir: Path | str | None = None) -> str | None:

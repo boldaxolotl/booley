@@ -9,6 +9,7 @@ from typing import cast
 
 from booley.config.project_config import load_test_configuration, lookup_target_section
 from booley.config.tests_toml_rules import parse_test_variants
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim.config import (
@@ -435,7 +436,7 @@ def _required_suite(
         relative = ""
     else:
         try:
-            raw = (root / BOOLEY_DIR_NAME / "tests.toml").read_bytes()
+            raw = booley_dir_parts.TESTS_TOML.under(root / BOOLEY_DIR_NAME).read_bytes()
         except OSError as exc:
             raise SimulationRecordIntegrityError(
                 "registered Required Simulation Suite has no readable tests.toml"
