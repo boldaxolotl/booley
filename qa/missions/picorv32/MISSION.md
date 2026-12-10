@@ -100,14 +100,15 @@ pick, and a handle that drifts.
 Intent: the Simulation Record names and contracts hold on a small Icarus
 Target.
 Try:
-- Follow `fixtures/simulation-record/RUNBOOK.md`: exact selection, manifest
-  authority under `targets/<t>/record/`, interruption and
-  `--resume-from <...>/record/manifest.json`, and measurement scope. Output,
-  JSON fields and schema names use Record names throughout.
+- Follow `fixtures/simulation-record/RUNBOOK.md`: exact selection, checkpoint
+  authority in `targets/<t>/simulation.json`, interruption and
+  `--resume-from <...>/targets/<t>/simulation.json`, and measurement scope.
+  Output, JSON fields and schema names use Record names throughout.
 - Old records: in a run-owned venv, install the published 0.4.0 wheel and
   write one Simulation Campaign run with it. The candidate reports that run
   directory as written by an older Booley, never as corrupt, and names the
-  directory to delete, for `--resume-from`.
+  directory to delete, for `--resume-from` on that run's Target
+  `simulation.json`.
 Look for: leftover Campaign names, a resume that redoes finished work, and a
 refusal that doesn't say what to delete.
 
