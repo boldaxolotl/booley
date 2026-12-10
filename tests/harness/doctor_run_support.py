@@ -182,7 +182,7 @@ def script_flow(monkeypatch, flow, answer):
 
 def doctor_report_dir(booley_dir: Path, argv: list[str]) -> Path:
     """Host folder of a launched Flow command's ``--report-dir`` (host or Sandbox spelling)."""
-    value = argv[argv.index("--report-dir") + 1]
+    value = argv[argv.index("--report-dir") + 1].replace("\\", "/")
     _head, marker, rel = value.partition(f"{DOCTOR_TMP_DIR.as_posix()}/")
     assert marker, value
     return booley_dir / DOCTOR_TMP_DIR / rel
