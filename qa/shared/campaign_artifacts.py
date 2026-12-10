@@ -21,10 +21,13 @@ from typing import cast
 PROJECTION_SCHEMA = "booley.simulation-projection/v5"
 CHECKPOINT_SCHEMA = "booley.simulation-checkpoint/v1"
 
+#: Booley digests the frozen workload as a document of this schema.
+_MANIFEST_SCHEMA = "booley.simulation-record-manifest/v1"
+
 #: Older-Booley refusal table: documents Booley 0.6 no longer writes or reads.
 _OLDER_FORMATS = {
     "booley.simulation-projection/v4": "a Booley 0.5 simulation.json",
-    "booley.simulation-record-manifest/v1": "a retired record/manifest.json",
+    _MANIFEST_SCHEMA: "a retired record/manifest.json",
     "booley.simulation-record-summary/v1": "a retired record/summary.json",
     "booley.simulation-result/v5": "a retired work-item result.json",
     "booley.simulation-attempt/v2": "a retired attempt.json",
@@ -116,6 +119,13 @@ def frozen_manifest(checkpoint: dict[str, object]) -> dict[str, object]:
         for item in work_items(checkpoint)
     ]
     return frozen
+
+
+def manifest_digest(checkpoint: dict[str, object]) -> str:
+    """Return the digest Booley records as ``manifest_sha256`` for this checkpoint's frozen workload."""
+    document = {k: v for k, v in frozen_manifest(checkpoint).items() if k != "manifest_sha256"}
+    document["$schema"] = _MANIFEST_SCHEMA
+    return canonical_sha256(document)
 
 
 def canonical(value: object) -> bytes:
