@@ -887,13 +887,14 @@ def _check_worktree_prune_guard(
 def _check_worktree_core_shadow_guard(
     booley_dir: Path, _pass: Check, _warn: Check, *, project_root: Path
 ) -> None:
-    """Ensure ``.booley/FUSESOC_IGNORE`` keeps worktree cores out of scan.
+    """Ensure ``.booley/FUSESOC_IGNORE`` keeps worktree cores out of FuseSoC runs started by hand.
 
     Linked git worktrees under ``.booley/`` (``t3-worktrees/`` and
     ``worktrees/``) are full checkouts carrying COPIES of the project's ``.core`` files (same VLNV). A
-    stale copy shadows the source at the Project Root in FuseSoC's recursive
-    ``--cores-root`` scan — silently building the worktree's RTL, not ``/work``'s.
-    ``booley init`` and ``booley worktree prepare`` drop the marker that suppresses
+    stale copy shadows the source at the Project Root in a FuseSoC run started by hand
+    (its recursive ``--cores-root`` scan) — silently building the worktree's RTL, not ``/work``'s.
+    Booley's own setup passes its ignored directories to the launcher and does not need the
+    marker. ``booley init`` and ``booley worktree prepare`` drop the marker that suppresses
     this; catch a project that predates the fix (or whose marker was removed),
     escalating the message when a live shadowing ``.core`` is already present.
     """
@@ -903,7 +904,8 @@ def _check_worktree_core_shadow_guard(
     marker = booley_dir / "FUSESOC_IGNORE"
     if marker.is_file():
         _pass(
-            "FUSESOC_IGNORE present (worktree .core copies can't shadow source at the Project Root)"
+            "FUSESOC_IGNORE present (worktree .core copies can't shadow source at the "
+            "Project Root in FuseSoC runs started by hand)"
         )
         return
     # Marker absent — is there a .core under .booley/ to shadow with right now?
@@ -918,12 +920,13 @@ def _check_worktree_core_shadow_guard(
         _warn(
             f".booley/FUSESOC_IGNORE missing and {len(shadow_cores)} "
             ".core file(s) under .booley/ can shadow the source at the Project Root in "
-            f"FuseSoC's --cores-root scan; run {init} to add the marker"
+            f"FuseSoC runs started by hand; Booley's own setup skips them; run {init} to add the marker"
         )
     else:
         _warn(
             ".booley/FUSESOC_IGNORE missing; a future worktree's "
-            f".core could shadow the source at the Project Root — run {init}"
+            ".core could shadow the source at the Project Root in FuseSoC runs "
+            f"started by hand — run {init}"
         )
 
 

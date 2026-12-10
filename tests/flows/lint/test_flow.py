@@ -22,7 +22,6 @@ from booley.flows.lint.flow import (
     parse_warnings,
 )
 from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.launcher import launcher_command
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import MissingTargetToplevelError, TargetHandle
@@ -31,6 +30,7 @@ from tests.flows.lint import linter_run_fake
 from tests.flows.lint.linter_run_fake import (
     LintRun,
     isolated_verible_fusesoc,
+    launched_fusesoc,
     real_fusesoc_setup,
     stub_resolved,
 )
@@ -284,7 +284,7 @@ def test_real_fusesoc_lint_setup(
     (work_dir / "rtl").mkdir(parents=True)
     (work_dir / "rtl/top.sv").write_text("module top; endmodule\n", encoding="utf-8")
     (work_dir / "lint_demo.core").write_bytes(core_text.encode())
-    real_fusesoc_setup(monkeypatch, launcher_command(), tmp_path)
+    real_fusesoc_setup(monkeypatch, launched_fusesoc(), tmp_path)
 
     result, commands = run_lint(_process(), work_dir=work_dir, resolved=None)
 
