@@ -33,6 +33,7 @@ from booley.core.boundary import as_float, as_int, as_str, require_bool
 from booley.core.build_paths import work_root_for
 from booley.core.timefmt import format_duration, utc_now_rfc3339
 from booley.evidence.timing import per_clock_from_json, worst_clock
+from booley.flows import synth_waivers
 from booley.flows.cli_help import CliHelp
 from booley.flows.eda_failures import (
     EdaFailure,
@@ -92,6 +93,7 @@ from ..implementation_report import (
 from ..invocation import resolve_timeout_ms
 from .backends.vivado import cache as fpga_cache
 from .backends.vivado import edam as fpga_edam
+from .backends.vivado import structural as fpga_structural
 from .backends.vivado.edam import validate_vivado_parameter_types
 from .backends.vivado.metrics import (
     FpgaMetrics,
@@ -127,6 +129,8 @@ class _PreparedFpgaCommand:
     ppa_profile: VivadoProfile = VIVADO_PROFILES["balanced"]
     console_logs: tuple[Path, ...] = ()
     project_paths: ProjectSourcePaths = field(default_factory=ProjectSourcePaths)
+    # Modules the structural trace keeps; None while the synth-waivers flag is off.
+    synth_waiver_modules: tuple[str, ...] | None = None
 
     @property
     def kill_logs(self) -> tuple[Path, ...]:
@@ -445,13 +449,16 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         work_dir = Path(self.args.work_dir)
         recipe = self._resolve_fpga_recipe(target)
         work_root = work_root_for(work_dir, "fpga", target)
-        edam = self._materialize_fpga_project(recipe, work_root)
+        waivers = synth_waivers.project_synth_waivers(work_dir)
+        waiver_modules = None if waivers is None else tuple(w.module for w in waivers)
+        edam = self._materialize_fpga_project(recipe, work_root, waiver_modules)
         fingerprint = fpga_cache.input_fingerprint(
             recipe.resolved,
             edam,
             out_of_context=recipe.out_of_context,
             recipe_sha256=recipe.recipe_fingerprint,
             reachable_dirs=recipe.reachable_dirs,
+            synth_waiver_modules=waiver_modules,
         )
         dispatch_evidence = run_evidence.build_flow_run_evidence(
             flow=self.name,
@@ -478,10 +485,14 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             project_paths=ProjectSourcePaths.for_target(
                 self._target_handle(target), recipe.resolved
             ).spelled_from(recipe.resolved.build_root, work_root),
+            synth_waiver_modules=waiver_modules,
         )
 
     def _materialize_fpga_project(
-        self, recipe: ResolvedFpgaRecipe, work_root: Path
+        self,
+        recipe: ResolvedFpgaRecipe,
+        work_root: Path,
+        synth_waiver_modules: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         """Generate Vivado Tcl, then apply profile and out-of-context patches in order."""
         edam = fpga_edam.build_fpga_edam(
@@ -496,6 +507,8 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         # Vivado resets synthesis step properties when a strategy is assigned.
         # Apply the profile first so the OOC patch below remains authoritative.
         fpga_edam.apply_ppa_profile(work_root, project_name, recipe.ppa_profile)
+        if synth_waiver_modules is not None:
+            fpga_structural.enable_structural_trace(work_root, project_name, synth_waiver_modules)
         # QoR-gate targets whose bare toplevel out-ports the package (e.g. an
         # engine block never meant for pin mapping) opt into OOC synthesis so
         # placement does not fail on IO-buffer overutilization. Strictly typed:
@@ -589,7 +602,11 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         require_bitstream = getattr(prepared, "require_bitstream", False)
         if fingerprint and not getattr(self.args, "no_cache", False):
             cached = self._load_cached_metrics(
-                target, work_root, fingerprint, require_bitstream=require_bitstream
+                target,
+                work_root,
+                fingerprint,
+                require_bitstream=require_bitstream,
+                structural=prepared.synth_waiver_modules is not None,
             )
             if cached is not None:
                 return self._attach_recipe_evidence(cached, prepared), ""
@@ -655,15 +672,42 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         if Path(self.args.work_dir) == getattr(self, "_project_root", None):
             persist_run_log(work_root / RUN_LOG_NAME, combined, root=self.args.work_dir)
             metrics.log_path = self._publish_numbered_fpga_log(target, combined)
-        if metrics.passed and fingerprint:
-            fpga_cache.store(
-                work_root,
-                fingerprint,
-                require_bitstream=require_bitstream,
-                min_mtime=result.dispatched_unix,
-                producer_evidence=getattr(prepared, "run_evidence", {}),
-            )
+        self._finish_fresh_run(metrics, prepared, result.dispatched_unix)
         return self._attach_recipe_evidence(metrics, prepared), combined
+
+    def _finish_fresh_run(
+        self, metrics: FpgaMetrics, prepared: _PreparedFpgaCommand, dispatched_unix: float | None
+    ) -> None:
+        """Attach this run's structural trace, then cache a passing run's artifacts."""
+        structural = prepared.synth_waiver_modules is not None
+        if structural:
+            metrics.structural_findings = self._structural_findings(
+                prepared.work_root, min_mtime=dispatched_unix
+            )
+        if metrics.passed and prepared.fingerprint:
+            fpga_cache.store(
+                prepared.work_root,
+                prepared.fingerprint,
+                require_bitstream=prepared.require_bitstream,
+                min_mtime=dispatched_unix,
+                producer_evidence=prepared.run_evidence,
+                structural=structural,
+            )
+
+    def _structural_findings(
+        self, work_root: Path, *, min_mtime: float | None
+    ) -> tuple[synth_waivers.StructuralFinding, ...]:
+        """Parse the synthesis run's fresh structural trace; none when synthesis wrote none.
+
+        The trace stays out of the run log and the report text, so counts and
+        failure tails are the same as without it.
+        """
+        parts: list[str] = []
+        for trace in sorted(work_root.glob(f"*.runs/synth_1/{fpga_structural.FINDINGS_FILE}")):
+            if not self._is_stale_artifact(trace, min_mtime):
+                with suppress(OSError):
+                    parts.append(trace.read_text(encoding="utf-8", errors="replace"))
+        return fpga_structural.parse_structural_findings("\n".join(parts))
 
     @staticmethod
     def _attach_recipe_evidence(metrics: FpgaMetrics, prepared: Any) -> FpgaMetrics:
@@ -773,10 +817,18 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         return False, ""
 
     def _load_cached_metrics(
-        self, target: str, work_root: Path, fingerprint: str, *, require_bitstream: bool
+        self,
+        target: str,
+        work_root: Path,
+        fingerprint: str,
+        *,
+        require_bitstream: bool,
+        structural: bool,
     ) -> FpgaMetrics | None:
         """Re-parse a byte-validated hit so current verdict logic still applies."""
-        hit = fpga_cache.load(work_root, fingerprint, require_bitstream=require_bitstream)
+        hit = fpga_cache.load(
+            work_root, fingerprint, require_bitstream=require_bitstream, structural=structural
+        )
         if hit is None:
             return None
         route_completed, report_error = self._route_evidence(work_root)
@@ -792,6 +844,10 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         metrics.cache_fingerprint = hit.fingerprint
         metrics.run_evidence = hit.producer_evidence
         metrics.dirs = self._artifact_dirs(work_root)
+        if structural:
+            metrics.structural_findings = fpga_structural.parse_structural_findings(
+                hit.structural_text
+            )
         from booley.flows.terminal_progress import announce_unit
 
         announce_unit("verified build reuse", target=target)
