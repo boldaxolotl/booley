@@ -7,7 +7,7 @@ boundary and need not scrape the brittle human-formatted ``fusesoc
 list-cores`` text (decision 6). A name may be declared by several cores
 (ADR 0030, retiring decision 10's global uniqueness);
 :class:`~booley.targets.catalog.TargetCatalog` disambiguates selection. These
-names power ``--target`` validation and per-config criteria expansion.
+names power ``--target`` validation and per-Target criteria expansion.
 """
 
 from __future__ import annotations

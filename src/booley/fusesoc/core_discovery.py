@@ -2,7 +2,7 @@
 
 Finds every authored ``.core`` under the Project Root (skipping build trees,
 the Booley Directory, and projected cores), reads one into a YAML document,
-detects static setup hazards, fingerprints the set for Target snapshots, plans
+detects static setup hazards, fingerprints the set into the Target catalog's snapshot id, plans
 the core library FuseSoC setup scans, and reads per-Target fields from a core
 document. Data-only: no FuseSoC CLI runs here.
 """
