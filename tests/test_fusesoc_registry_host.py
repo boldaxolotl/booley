@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import json
 import textwrap
 from pathlib import Path
 
@@ -28,6 +29,7 @@ from booley.fusesoc.fusesoc_registry import (
     preflight_target_sources_for_ref,
     read_core,
     resolve_target_handle,
+    setup_command_for_handle,
     target_fileset_names,
     target_parameter_specs,
 )
@@ -798,6 +800,39 @@ class TestResolveTargetHandleMocked:
         )
         # Provided-but-other-failure: FuseSoC's text stays, no hint is added.
         assert fail_message("provided", "acme:lib:dep").endswith("(exit 1):\nboom")
+
+    @pytest.mark.parametrize("case", ["preview", "exit-1", "oserror"])
+    def test_ignored_dirs_file_handoff(self, tmp_path: Path, case: str):
+        project = tmp_path / "proj"
+        _write_core(project / "ip")
+        (project / "build").mkdir()
+        handle = _handle(project)
+        if case == "preview":
+            command = setup_command_for_handle(handle, build_root=tmp_path / "build")
+            assert not [argument for argument in command if argument.startswith("--ignored-dirs")]
+            return
+        seen: list[tuple[Path, str]] = []
+        failing = fusesoc_setup_runner(
+            **(
+                {"returncode": 1, "stderr": "boom"}
+                if case == "exit-1"
+                else {"error": OSError("x")}
+            )
+        )
+
+        def runner(cmd: list[str], **kwargs: object):
+            (argument,) = [a for a in cmd if a.startswith("--ignored-dirs-file=")]
+            path = Path(argument.partition("=")[2])
+            seen.append((path, path.read_text(encoding="utf-8")))
+            return failing(cmd, **kwargs)
+
+        with pytest.raises(TargetResolutionError):
+            resolve_target_handle(handle, build_root=tmp_path / "out", runner=runner)
+
+        (path, text) = seen[0]
+        assert json.loads(text) == {str(project.resolve()): [str((project / "build").resolve())]}
+        assert not path.resolve().is_relative_to(project.resolve())
+        assert not path.exists()
 
     def test_missing_fusesoc_binary_raises(self, tmp_path: Path):
         project = tmp_path / "proj"
