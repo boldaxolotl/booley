@@ -7,16 +7,20 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from booley.flows.sim.record.codec import MANIFEST_SCHEMA
 from booley.flows.sim.record.projection import (
     SIMULATION_CHECKPOINT_SCHEMA,
     SIMULATION_PROJECTION_SCHEMA,
 )
-from booley.flows.sim.record_files import canonical_json
+from booley.flows.sim.record_files import canonical_json, document_digest
 
 RECORD_ID = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
-#: Validators check only the digest's form; Booley's resume checks its value.
+#: A digest of the right form only; ``seal`` records the value Booley computes.
 MANIFEST_SHA256 = "sha256:" + "a" * 64
 V4_PROJECTION_SCHEMA = "booley.simulation-projection/v4"
+#: Checkpoint keys outside the frozen workload.
+_ENVELOPE_KEYS = ("manifest_sha256", "checkout_root", "coverage_reference")
+_ITEM_STATE_KEYS = ("state", "attempt_count", "active_attempt", "result")
 
 
 def attempt(ordinal: int = 1, attempt_id: str = "first") -> dict[str, object]:
@@ -105,6 +109,23 @@ def rewrite(path: Path, mutate: Callable[[dict[str, Any]], object]) -> None:
     document = json.loads(path.read_bytes())
     mutate(document)
     path.write_bytes(canonical_json(document))
+
+
+def seal(path: Path) -> Path:
+    """Record the manifest digest Booley computes for the frozen workload at *path*."""
+
+    def mutate(document: dict[str, Any]) -> None:
+        checkpoint = document["checkpoint"]
+        manifest = {k: v for k, v in checkpoint.items() if k not in _ENVELOPE_KEYS}
+        manifest["$schema"] = MANIFEST_SCHEMA
+        manifest["work_items"] = [
+            {k: v for k, v in item.items() if k not in _ITEM_STATE_KEYS}
+            for item in checkpoint["work_items"]
+        ]
+        checkpoint["manifest_sha256"] = document_digest(manifest)
+
+    rewrite(path, mutate)
+    return path
 
 
 def as_v4(path: Path) -> None:
