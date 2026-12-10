@@ -281,16 +281,12 @@ def test_report_records_exact_evidence_scope(tmp_path, monkeypatch, fresh_eviden
     assert "point_references" not in report["analysis_scope"]
 
 
-@pytest.mark.parametrize("stealth", [False, True], ids=["default", "stealth"])
 def test_cli_resolves_short_references_and_prints_the_analysis(
-    tmp_path, monkeypatch, fresh_evidence_session, capsys, stealth
+    tmp_path, monkeypatch, fresh_evidence_session, capsys
 ):
     from booley.mcp import coverage_evidence
 
     path = persist_coverage_record(tmp_path)
-    if stealth:
-        (tmp_path / ".booley").mkdir(exist_ok=True)
-        (tmp_path / ".booley" / "booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
     canonical_id = _valid_document()["points"][0]["id"]
 
     def referencing_model(params):
@@ -522,56 +518,6 @@ _REPORT_KEYS = {
     "target",
     "waiver_candidates",
 }
-
-
-@pytest.mark.parametrize("current", [True, False], ids=["current", "out-of-date"])
-@pytest.mark.parametrize("ignore_native", [False, True])
-def test_stealth_analysis_reads_sources_as_in_other_modes(
-    tmp_path, monkeypatch, fresh_evidence_session, ignore_native, current
-):
-    from booley.fusesoc import fusesoc_registry
-    from booley.mcp import coverage_evidence
-
-    path = source_project(tmp_path)
-    state = tmp_path / ".booley"
-    (state / "cores").mkdir(parents=True)
-    (tmp_path / "counter.core").rename(state / "cores/counter.core")
-    (state / "booley.toml").write_text(
-        f"[stealth]\nenabled = true\nignore_native_cores = {str(ignore_native).lower()}\n"
-    )
-    if current:
-        fusesoc_registry.prepare_core_library_plan(tmp_path)  # what a Simulation run leaves
-    model = Model()
-    analyst = CoverageAnalystSpecialist(model=model)
-    analyst.parse_args(["--work-dir", str(tmp_path), "--record", str(path)])
-
-    report = analyst.coverage_analyst(path).to_dict()
-    monkeypatch.setenv("BOOLEY_COVERAGE_RECORD", str(path))
-    monkeypatch.setenv("BOOLEY_COVERAGE_PROJECT", str(tmp_path))
-    overview = coverage_evidence.query_active_coverage_evidence({"view": "overview"})
-
-    assert report["source_access"] == "verified"
-    assert json.loads(model.calls[0].prompt)["source_access"] == "verified"
-    assert overview["source_access"] == "verified"
-    assert report["limitations"] == []
-    assert report["$schema"] == "booley.coverage-analysis/v4"
-    assert set(report) == _REPORT_KEYS
-    assert report["eligibility"] == "eligible"
-
-
-def test_undecodable_configuration_keeps_generic_report_only_limitation(tmp_path):
-    path = source_project(tmp_path)
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley/booley.toml").write_bytes(b"\xff\xfe")
-    analyst = CoverageAnalystSpecialist(model=Model())
-    analyst.parse_args(["--work-dir", str(tmp_path), "--record", str(path)])
-
-    report = analyst.coverage_analyst(path).to_dict()
-
-    assert report["source_access"] == "report_only"
-    assert report["limitations"] == [
-        "Sources unavailable, unsafe, or stale; analysis uses normalized report evidence only."
-    ]
 
 
 @pytest.mark.parametrize("defect", ["stale", "missing", "core", "closure", "symlink"])

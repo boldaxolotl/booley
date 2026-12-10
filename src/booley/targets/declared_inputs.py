@@ -46,20 +46,18 @@ def core_program_paths(
     project_root: Path,
     strict: bool = False,
     include_missing: bool = False,
-    files_root: Path | None = None,
 ) -> tuple[Path, ...]:
     """Return programs from FuseSoC ``scripts.cmd`` and generator commands.
 
     Script commands are already argv; generator commands are single paths. Only
     explicitly executable Target options are parsed; other options and symbolic
     hook/generator references are deliberately ignored. Relative programs resolve
-    against *files_root* — the core's effective fileset root, which differs from
-    its directory for Stealth cores — defaulting to the core directory.
+    against the core directory.
     """
     candidates = _core_program_candidates(doc, strict=strict or include_missing)
     return _resolve_program_paths(
         candidates,
-        search_root=core_file.parent if files_root is None else files_root,
+        search_root=core_file.parent,
         project_root=project_root,
         strict=strict,
         include_missing=include_missing,
