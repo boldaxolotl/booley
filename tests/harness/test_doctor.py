@@ -76,6 +76,7 @@ from tests.harness.doctor_environment_support import (
     t3_pin,
 )
 from tests.harness.doctor_run_support import (
+    enter_sandbox,
     finding_messages,
     findings,
     forward_to_git,
@@ -91,7 +92,7 @@ from tests.harness.doctor_run_support import (
 from tests.harness.setup.hook_shim_support import install_old_hooks, write_hook
 from tests.host_platform_fake import use_python_311_windows_paths
 from tests.runtime.test_sandbox_remedy_workflows import EXTERNAL, HEADLESS_REFRESH, HEADLESS_RESEED
-from tests.sandbox_venue_fake import place
+from tests.sandbox_venue_fake import mount_booley_dir, place
 from tests.session_issuance_support import store_issued_spec
 from tests.subprocess_budget import run_bounded_child
 
@@ -142,14 +143,20 @@ def _answer_command(
     returncode: int = 0,
     stdout: str = "",
     stderr: str = "",
+    raises: OSError | None = None,
 ) -> None:
-    """Answer the commands *matches* selects; pass every other one to the current fake."""
+    """Answer the commands *matches* selects, or with *raises* fail to launch them.
+
+    Every other command goes to the current fake.
+    """
     other_commands = doctor.subprocess.run
 
     def run(cmd, **kwargs):
-        if matches([str(part) for part in cmd]):
-            return subprocess.CompletedProcess(cmd, returncode, stdout=stdout, stderr=stderr)
-        return other_commands(cmd, **kwargs)
+        if not matches([str(part) for part in cmd]):
+            return other_commands(cmd, **kwargs)
+        if raises is not None:
+            raise raises
+        return subprocess.CompletedProcess(cmd, returncode, stdout=stdout, stderr=stderr)
 
     monkeypatch.setattr(doctor.subprocess, "run", run)
 
@@ -1388,15 +1395,23 @@ def test_doctor_uses_configured_sandbox_image(tmp_path, monkeypatch):
     assert any("ibex-booley-sandbox:latest" in call for call in docker_runs)
 
 
-def test_riscv_image_with_a_missing_document_fails_with_the_rebuild_fix(tmp_path, monkeypatch):
+@pytest.mark.parametrize("inside", [False, True], ids=["host", "sandbox"])
+def test_riscv_image_with_a_missing_document_fails_with_the_rebuild_fix(
+    inside, tmp_path, monkeypatch
+):
     """A RISC-V image missing an offline document FAILs; the other probes still pass."""
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    _answer_command(
-        monkeypatch,
-        lambda cmd: "{{json .Config.Env}}" in cmd,
-        stdout='["BOOLEY_CONTAINER=1", "BOOLEY_SANDBOX_FLAVOR=riscv"]\n',
-    )
+    if inside:
+        enter_sandbox(monkeypatch)
+        monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")
+        monkeypatch.setenv("BOOLEY_SANDBOX_FLAVOR", "riscv")
+    else:
+        _answer_command(
+            monkeypatch,
+            lambda cmd: "{{json .Config.Env}}" in cmd,
+            stdout='["BOOLEY_CONTAINER=1", "BOOLEY_SANDBOX_FLAVOR=riscv"]\n',
+        )
     _answer_command(monkeypatch, lambda cmd: "riscv-debug-specification.pdf" in cmd, returncode=1)
 
     result = run_doctor(tmp_path)
@@ -2582,7 +2597,7 @@ def test_runtime_location(row, tmp_path, monkeypatch):
         assert any("BOOLEY_CONTAINER=1 set" in m for m in passes)
         assert "agent provider-side web access disabled" in passes
         assert any("Memory Reservation store root writable" in m for m in passes)
-        assert any("already inside the Sandbox" in m and "nested Docker" in m for m in skips)
+        assert not any("nested Docker" in m for m in skips)
         assert not any("HOST" in m for m in finding_messages(result))
     elif row == "inside-fallback":
         (warning,) = warns
@@ -2619,6 +2634,94 @@ def test_runtime_location_names_the_container_host_override(tmp_path, monkeypatc
     result = run_doctor(tmp_path)
     assert any("BOOLEY_CONTAINER=0 set" in m for m in finding_messages(result, Severity.PASS))
     assert finding_messages(result, Severity.WARN, check_id="sandbox.runtime-marker") == []
+
+
+_SANDBOX_PAYLOAD = (
+    "verilator",
+    "iverilog",
+    "sv2v",
+    "ripgrep",
+    "bwave binary (native)",
+    "booley package in container",
+    "agent provider-side web access disabled",
+)
+
+
+@pytest.mark.parametrize(
+    "sandbox", [RuntimeLocation.ISSUED_SANDBOX, RuntimeLocation.HAND_WRITTEN_SANDBOX]
+)
+def test_sandbox_checks_its_own_payload_in_place(sandbox, tmp_path, monkeypatch):
+    calls = runtime_setup(tmp_path, monkeypatch, inside=True, sandbox=sandbox)
+    _prepare_row(monkeypatch, "inside-marker")
+    monkeypatch.delenv("BOOLEY_SANDBOX_FLAVOR", raising=False)
+    _answer_command(monkeypatch, lambda cmd: cmd == ["bwave", "gui", "--help"], returncode=1)
+    _answer_command(
+        monkeypatch, lambda cmd: cmd == ["yosys", "-V"], raises=PermissionError(13, "x")
+    )
+
+    result = run_doctor(tmp_path)
+
+    passes = finding_messages(result, Severity.PASS)
+    assert [passes.count(name) for name in _SANDBOX_PAYLOAD] == [1] * len(_SANDBOX_PAYLOAD)
+    assert _fixes(result, "bwave CLI on PATH is the wrapper") == [
+        "rebuild the sandbox image — its ~/.cargo/bin/bwave shadows the wrapper on PATH"
+    ]
+    assert _fixes(result, "yosys (timeout/error)") == ["rebuild sandbox image"]
+    assert ["verilator", "--version"] in calls
+    assert not any("risc" in m.lower() for m in finding_messages(result))
+    assert not any("nested Docker" in m for m in finding_messages(result, Severity.SKIP))
+
+
+@pytest.mark.skipif(not hasattr(os, "getuid"), reason="the uid check is POSIX-only")
+@pytest.mark.parametrize(
+    ("row", "filesystem"),
+    [("match", "ext4"), ("native", "ext4"), ("remapped", "fakeowner"), ("unknown", None)],
+)
+def test_sandbox_compares_its_uid_with_the_booley_dir_owner(
+    row, filesystem, tmp_path, monkeypatch
+):
+    runtime_setup(tmp_path, monkeypatch, inside=True)
+    _prepare_row(monkeypatch, "inside-marker")
+    booley_dir = tmp_path / ".booley"
+    mount_booley_dir(monkeypatch, booley_dir, filesystem)
+    owner = booley_dir.stat().st_uid
+    if row != "match":
+        monkeypatch.setattr(doctor.os, "getuid", lambda: owner + 1)  # boundary: Sandbox user uid
+
+    result = run_doctor(tmp_path)
+
+    rows = [
+        (f.severity, f.message, f.fix, f.check_id)
+        for f in result.findings
+        if "agent uid" in f.message or f.check_id == "sandbox.uid-probe"
+    ]
+    assert (
+        rows
+        == {
+            "match": [
+                (Severity.PASS, f"container agent uid {owner} matches .booley owner", "", None)
+            ],
+            "native": [
+                (
+                    Severity.FAIL,
+                    f"container agent uid {owner + 1} != .booley owner uid {owner}; "
+                    "bind-mounted files are unwritable in the sandbox",
+                    f"rebuild the sandbox image with the agent user pinned to host uid {owner}",
+                    None,
+                )
+            ],
+            "remapped": [],
+            "unknown": [
+                (
+                    Severity.WARN,
+                    "could not read this Sandbox's mount table to tell whether the host remaps "
+                    "bind-mount ownership",
+                    "",
+                    "sandbox.uid-probe",
+                )
+            ],
+        }[row]
+    )
 
 
 @pytest.mark.parametrize("app", [None, "claude", "codex"])
@@ -4845,9 +4948,13 @@ def test_authored_lint_doctor_eda_tool_policy(
         assert _probed_binaries(tmp_path, "lint_style", "lint") == [binary]
 
 
-def test_unmarked_verible_lint_target_still_gets_the_container_row(tmp_path, monkeypatch):
+@pytest.mark.parametrize("inside", [False, True], ids=["host", "sandbox"])
+def test_unmarked_verible_lint_target_still_gets_the_container_row(inside, tmp_path, monkeypatch):
     """The Verible gate reads every lint Target, not only the ones marked for Doctor."""
     _lint_style_project(tmp_path, monkeypatch, "verible", "lint", "")
+    if inside:
+        enter_sandbox(monkeypatch)
+        monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")
 
     assert _rows(run_doctor(tmp_path), Severity.PASS, _VERIBLE_CONTAINER_ROW)
 

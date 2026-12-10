@@ -68,17 +68,30 @@ def audit_riscv_toolchain(
     docker_exe: str, image: str, flavor: str | None, *, run: CommandRunner
 ) -> tuple[EdaEnvironmentFinding, ...]:
     """Probe RISC-V image promises when its baked flavor marker opts in."""
+    return _audit_riscv([docker_exe, "run", "--rm", image], flavor, run)
+
+
+def audit_riscv_toolchain_in_place(
+    flavor: str | None, *, run: CommandRunner
+) -> tuple[EdaEnvironmentFinding, ...]:
+    """Probe this Sandbox's own RISC-V promises when its flavor marker opts in."""
+    return _audit_riscv([], flavor, run)
+
+
+def _audit_riscv(
+    prefix: list[str], flavor: str | None, run: CommandRunner
+) -> tuple[EdaEnvironmentFinding, ...]:
     if flavor != "riscv":
         return ()
-    return tuple(_run_probe(docker_exe, image, probe, run) for probe in riscv_probe_specs())
+    return tuple(_run_probe(prefix, probe, run) for probe in riscv_probe_specs())
 
 
 def _run_probe(
-    docker_exe: str, image: str, probe: ContainerProbe, run: CommandRunner
+    prefix: list[str], probe: ContainerProbe, run: CommandRunner
 ) -> EdaEnvironmentFinding:
     try:
-        result = run([docker_exe, "run", "--rm", image, *probe.command], timeout=30)
-    except (subprocess.SubprocessError, FileNotFoundError):
+        result = run([*prefix, *probe.command], timeout=30)
+    except (subprocess.SubprocessError, OSError):
         return EdaEnvironmentFinding(
             EdaFindingSeverity.FAIL, f"{probe.description} (timeout/error)", RISCV_IMAGE_FIX
         )

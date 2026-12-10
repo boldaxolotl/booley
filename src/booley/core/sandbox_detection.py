@@ -70,3 +70,29 @@ def issued_mount_points(*, unreadable: bool) -> bool:
         if any(mount_point.is_relative_to(target) for target in _ISSUED_MOUNT_TARGETS):
             return True
     return False
+
+
+def mount_filesystem_type(path: Path) -> str | None:
+    """Return the filesystem type of the mount that holds *path*.
+
+    The deepest mount point containing the real path wins; at one mount point the
+    last line wins, as the later mount covers the earlier. ``None`` when mountinfo
+    is unreadable or no mount holds *path*.
+    """
+    try:
+        lines = _MOUNTINFO.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    target = PurePosixPath(os.path.realpath(path))
+    best: tuple[int, str] | None = None
+    for line in lines:
+        # The optional fields end at " - "; the filesystem type comes right after it.
+        head, _, tail = line.partition(" - ")
+        fields, rest = head.split(), tail.split()
+        if len(fields) < 5 or not rest:
+            continue
+        mount_point = PurePosixPath(fields[4].replace("\\040", " "))
+        depth = len(mount_point.parts)
+        if target.is_relative_to(mount_point) and (best is None or depth >= best[0]):
+            best = (depth, rest[0])
+    return None if best is None else best[1]
