@@ -625,200 +625,121 @@ def _drop_workload(simulation: Path) -> None:
     rewrite(simulation, lambda document: document["checkpoint"].pop("workload"))
 
 
+def _cases(
+    access: str, check: Callable[..., None], *rows: tuple[str, Callable[[Path], None], str]
+) -> list[Any]:
+    """Build one parametrize case per ``(id, mutate, message)`` row of *access* and *check*."""
+    return [pytest.param(access, row[1], check, row[2], id=row[0]) for row in rows]
+
+
 @pytest.mark.parametrize(
     ("access", "mutate", "check", "message"),
     [
-        pytest.param(
+        *_cases(
             "immutable",
-            _set_workload("run_cwd", {"kind": "literal"}),
             _runtime,
-            "not templated",
-            id="runtime-literal-cwd",
+            (
+                "runtime-literal-cwd",
+                _set_workload("run_cwd", {"kind": "literal"}),
+                "not templated",
+            ),
+            (
+                "runtime-unfinished",
+                _set_beta("state", "pending", in_result=False),
+                "requires two finished attempts",
+            ),
+            (
+                "runtime-two-variants",
+                _set_beta("build_variant_id", "variant:" + "d" * 64, in_result=False),
+                "do not bind one shared build",
+            ),
+            ("runtime-bad-variant", _misname_variants, "do not bind one shared build"),
+            (
+                "runtime-private-bundle",
+                _set_shared_sharing,
+                "does not use a shared Simulator Bundle",
+            ),
+            (
+                "runtime-foreign-bundle",
+                _set_beta("bundle_id", "bundle-foreign"),
+                "do not bind one shared build",
+            ),
+            (
+                "runtime-no-inputs",
+                _set_workload("runtime_inputs", []),
+                "runtime inputs are missing",
+            ),
+            (
+                "runtime-missing-copy",
+                _delete_beta_copy,
+                "inputs/alpha.hex of attempt 0001-attempt-beta is missing",
+            ),
+            (
+                "runtime-borrowed-copy",
+                _link_to_alpha("runtime-inputs"),
+                "not owned by its attempt",
+            ),
+            ("runtime-linked-attempt", _link_to_alpha(""), "not owned by its attempt"),
+            (
+                "runtime-no-bundle-identity",
+                _drop_bundle_identities,
+                "Simulator Bundle identity is missing",
+            ),
+            ("runtime-no-shared-build", _delete_shared_build, "was not published once"),
+            ("runtime-no-run-cwd", _set_workload("run_cwd", None), "run_cwd is missing"),
+            (
+                "runtime-escaping-declaration",
+                _escape_declaration,
+                "runtime-input binding is invalid",
+            ),
         ),
-        pytest.param(
+        *_cases(
+            "legacy-per-test", _immutable, ("immutable-access", _failed_alpha, "not immutable")
+        ),
+        *_cases(
             "immutable",
-            _set_beta("state", "pending", in_result=False),
-            _runtime,
-            "requires two finished attempts",
-            id="runtime-unfinished",
-        ),
-        pytest.param(
-            "immutable",
-            _set_beta("build_variant_id", "variant:" + "d" * 64, in_result=False),
-            _runtime,
-            "do not bind one shared build",
-            id="runtime-two-variants",
-        ),
-        pytest.param(
-            "immutable",
-            _misname_variants,
-            _runtime,
-            "do not bind one shared build",
-            id="runtime-bad-variant",
-        ),
-        pytest.param(
-            "immutable",
-            _set_shared_sharing,
-            _runtime,
-            "does not use a shared Simulator Bundle",
-            id="runtime-private-bundle",
-        ),
-        pytest.param(
-            "immutable",
-            _set_beta("bundle_id", "bundle-foreign"),
-            _runtime,
-            "do not bind one shared build",
-            id="runtime-foreign-bundle",
-        ),
-        pytest.param(
-            "immutable",
-            _set_workload("runtime_inputs", []),
-            _runtime,
-            "runtime inputs are missing",
-            id="runtime-no-inputs",
-        ),
-        pytest.param(
-            "immutable",
-            _delete_beta_copy,
-            _runtime,
-            "inputs/alpha.hex of attempt 0001-attempt-beta is missing",
-            id="runtime-missing-copy",
-        ),
-        pytest.param(
-            "immutable",
-            _link_to_alpha("runtime-inputs"),
-            _runtime,
-            "not owned by its attempt",
-            id="runtime-borrowed-copy",
-        ),
-        pytest.param(
-            "immutable",
-            _link_to_alpha(""),
-            _runtime,
-            "not owned by its attempt",
-            id="runtime-linked-attempt",
-        ),
-        pytest.param(
-            "immutable",
-            _drop_bundle_identities,
-            _runtime,
-            "Simulator Bundle identity is missing",
-            id="runtime-no-bundle-identity",
-        ),
-        pytest.param(
-            "immutable",
-            _delete_shared_build,
-            _runtime,
-            "was not published once",
-            id="runtime-no-shared-build",
-        ),
-        pytest.param(
-            "immutable",
-            _set_workload("run_cwd", None),
-            _runtime,
-            "run_cwd is missing",
-            id="runtime-no-run-cwd",
-        ),
-        pytest.param(
-            "immutable",
-            _escape_declaration,
-            _runtime,
-            "runtime-input binding is invalid",
-            id="runtime-escaping-declaration",
-        ),
-        pytest.param(
-            "legacy-per-test", _failed_alpha, _immutable, "not immutable", id="immutable-access"
-        ),
-        pytest.param(
-            "immutable",
-            _failed_alpha,
             _leaky_immutable,
-            "disclosed build root",
-            id="immutable-root",
+            ("immutable-root", _failed_alpha, "disclosed build root"),
         ),
-        pytest.param(
+        *_cases(
             "immutable",
-            _set_alpha("grade", "pass"),
             _immutable,
-            "did not fail",
-            id="immutable-pass",
+            ("immutable-pass", _set_alpha("grade", "pass"), "did not fail"),
+            ("immutable-state", _set_alpha("state", "fail"), "not setup_error"),
+            ("immutable-no-result", _drop_alpha_result, "work item for alpha has no result"),
+            (
+                "immutable-unselected",
+                _rename_alpha,
+                "alpha is not selected by exactly one work item",
+            ),
+            ("immutable-no-workload", _drop_workload, "checkpoint workload is missing"),
         ),
-        pytest.param(
+        *_cases(
             "immutable",
-            _set_alpha("state", "fail"),
-            _immutable,
-            "not setup_error",
-            id="immutable-state",
-        ),
-        pytest.param(
-            "immutable",
-            _drop_alpha_result,
-            _immutable,
-            "work item for alpha has no result",
-            id="immutable-no-result",
-        ),
-        pytest.param(
-            "immutable",
-            _rename_alpha,
-            _immutable,
-            "alpha is not selected by exactly one work item",
-            id="immutable-unselected",
-        ),
-        pytest.param(
-            "immutable",
-            _drop_workload,
-            _immutable,
-            "checkpoint workload is missing",
-            id="immutable-no-workload",
-        ),
-        pytest.param(
-            "immutable",
-            lambda _simulation: None,
             _legacy,
-            "does not disclose legacy-per-test",
-            id="legacy-access",
+            ("legacy-access", lambda _simulation: None, "does not disclose legacy-per-test"),
         ),
-        pytest.param(
+        *_cases(
             "legacy-per-test",
-            _publish_shared_build,
             _legacy,
-            "shared Simulator Bundle claim",
-            id="legacy-shared-build",
-        ),
-        pytest.param(
-            "legacy-per-test",
-            _share_private_sharing,
-            _legacy,
-            "shared Simulator Bundle claim",
-            id="legacy-private-claims-shared",
-        ),
-        pytest.param(
-            "legacy-per-test",
-            _delete_private_build,
-            _legacy,
-            "private build is missing",
-            id="legacy-missing-build",
-        ),
-        pytest.param(
-            "legacy-per-test",
-            _set_beta("bundle_id", "bundle-other"),
-            _legacy,
-            "does not use its private build",
-            id="legacy-foreign-bundle",
-        ),
-        pytest.param(
-            "legacy-per-test",
-            _one_private_bundle,
-            _legacy,
-            "distinct private builds",
-            id="legacy-one-bundle",
-        ),
-        pytest.param(
-            "legacy-per-test",
-            _drop_bundle_identities,
-            _legacy,
-            "Simulator Bundle identity is missing",
-            id="legacy-no-bundle-identity",
+            ("legacy-shared-build", _publish_shared_build, "shared Simulator Bundle claim"),
+            (
+                "legacy-private-claims-shared",
+                _share_private_sharing,
+                "shared Simulator Bundle claim",
+            ),
+            ("legacy-missing-build", _delete_private_build, "private build is missing"),
+            (
+                "legacy-foreign-bundle",
+                _set_beta("bundle_id", "bundle-other"),
+                "does not use its private build",
+            ),
+            ("legacy-one-bundle", _one_private_bundle, "distinct private builds"),
+            (
+                "legacy-no-bundle-identity",
+                _drop_bundle_identities,
+                "Simulator Bundle identity is missing",
+            ),
         ),
     ],
 )
