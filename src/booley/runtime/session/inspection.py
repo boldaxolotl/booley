@@ -256,6 +256,8 @@ def _cli_set_current(
 
     A Booley-issued record lists every Agent CLI, whatever ``[agent] clis`` lists; a
     hand-written one lists ``[agent] clis``. Either way ``BOOLEY_AGENT_APP`` is listed.
+    A record issued before every Sandbox offered both CLIs lists ``[agent] clis`` too,
+    and passes until its next start reissues it.
     """
     declared = request.declared_clis or (
         (pinned,) if (pinned := request.declared_provider) else None
@@ -270,7 +272,8 @@ def _cli_set_current(
     expected = f"[agent] clis {list(declared)}"
     if spec.issued:
         expected = f"both Agent CLIs {list(AGENT_CLIS)} with BOOLEY_AGENT_APP in {expected}"
-    if set(recorded) != set(AGENT_CLIS if spec.issued else declared) or (
+    allowed = (set(declared), set(AGENT_CLIS)) if spec.issued else (set(declared),)
+    if set(recorded) not in allowed or (
         spec.app in auth_token.CREDENTIALS and spec.app not in declared
     ):
         report.fail(

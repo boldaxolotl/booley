@@ -303,9 +303,9 @@ class AgentSettings:
 _agent_settings: AgentSettings | None = None
 
 
-def _gateway_pin(auth: Mapping[str, str]) -> GatewayModelPin:
-    """The env model/effort pin; empty unless Codex's policy is the gateway."""
-    if auth.get("codex") == GATEWAY_AUTH:
+def _gateway_pin(clis: tuple[str, ...], auth: Mapping[str, str]) -> GatewayModelPin:
+    """The env model/effort pin; empty unless Specialists may run Codex on the gateway."""
+    if "codex" in clis and auth.get("codex") == GATEWAY_AUTH:
         return gateway_model_pin_from_env()
     return GatewayModelPin()
 
@@ -677,7 +677,7 @@ def settings_from_data(
     if not isinstance(models, dict):
         logger.warning("booley.toml [models] is not a table; ignoring")
         models = {}
-    pin = _gateway_pin(policies)
+    pin = _gateway_pin(clis, policies)
     return AgentSettings(
         default_cli=default_cli,
         clis=clis,

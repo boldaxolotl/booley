@@ -535,6 +535,23 @@ def test_spec_for_allowed_cli_set_raises_no_cli_set_failure(tmp_path, monkeypatc
     assert rec.fails() == []
 
 
+@pytest.mark.parametrize(
+    ("declared", "fails"),
+    [(("claude",), False), (("claude", "codex"), True)],
+    ids=["as-issued-then", "clis-changed-since"],
+)
+def test_pre_change_one_cli_record_passes_only_while_it_matches_clis(
+    tmp_path, monkeypatch, declared, fails
+):
+    # A record issued before every Sandbox offered both CLIs listed [agent] clis;
+    # its next start reissues it, so Doctor accepts it only while clis still match.
+    spec = _typed(sandbox_spec.APP_CLAUDE, clis=("claude",))
+    rec = _configuration(
+        tmp_path, monkeypatch, spec, declared_provider="claude", declared_clis=declared
+    )
+    assert any("Agent CLIs ['claude']" in m for m in rec.fails()) is fails
+
+
 def test_missing_spec_warns_run_init(tmp_path, monkeypatch):
     rec = _configuration(tmp_path, monkeypatch, None)
     assert any("no issued Sandbox spec" in m for _, m in rec.events)
