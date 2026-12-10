@@ -90,7 +90,7 @@ step ends.
 | What | Where |
 |---|---|
 | Resource History | `booley resources` and `booley resources --json`; the file `.booley/runtime/resources/history.json` |
-| Memory claims, holders and waiters | `.booley/runtime/jobs/slots/admission.db` (`claims` table: `state` `'holding'`/`'waiting'`, `budget_mb`, `reservation_mb`, `run_alone`, `seats_json`, `wall_s`; only a claim requeued after an out-of-memory kill also has `queue_reason`). An ordinary waiter's reason is on the CLI `[admission]` line and in `booley_poll`. Query or snapshot the `claims` table while a Job waits or runs to catch shrinks |
+| Memory claims, holders and waiters | `.booley/runtime/jobs/slots/admission.db` (`claims` table: `state` `'holding'`/`'waiting'`, `budget_mb`, `reservation_mb`, `run_alone`, `seats_json`; only a claim requeued after an out-of-memory kill also has `queue_reason`). An ordinary waiter's reason is on the CLI `[admission]` line and in `booley_poll`. Query or snapshot the `claims` table while a Job waits or runs to catch shrinks |
 | Queue text on the CLI | stderr of the waiting `booley flow` run: a `[admission]` line about every 30 seconds |
 | OOM score | `cat /proc/<pid>/oom_score_adj` in the Sandbox: static `500` on EDA subprocesses and `0` on coordinators, Developer Agents, the MCP server, and `t3 serve` |
 | OOM kills | `/sys/fs/cgroup/memory.events` in the Sandbox (`oom_kill` counter); the Flow's `[requeue]` line and its result |
@@ -105,7 +105,5 @@ directory's `evidence/`.
 
 - **No history, so a Job runs alone:** two `mem_hog` runs on an empty
   `mem_hog` history never overlap; the second waits to run alone.
-- **Wall-clock for jump-ahead:** `history_edit.py set ... --phase mem_hog
-  --wall-s <s>` gives `mem_hog` the wall time a step needs.
 - **Double OOM:** under `sandbox-oom`, `mem_hog --mb 14000` exceeds the
   container limit alone, so both attempts are killed.
