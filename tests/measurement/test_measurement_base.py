@@ -267,11 +267,12 @@ def test_config_edits_match_booley_config_and_waiver_files() -> None:
     )
     protected = ProtectedPaths("coverage-waivers/", (".booley", ".booley/config"))
 
-    assert is_config_or_waiver("booley.toml")
-    assert is_config_or_waiver(".booley/metrics.toml")
-    assert is_config_or_waiver(".booley/waivers/sim.toml")
-    assert not is_config_or_waiver(".booley/config/metrics.toml")
-    assert not is_config_or_waiver("metrics.toml")
+    old_layout = ProtectedPaths()
+    assert is_config_or_waiver("booley.toml", old_layout)
+    assert is_config_or_waiver(".booley/metrics.toml", old_layout)
+    assert is_config_or_waiver(".booley/waivers/sim.toml", old_layout)
+    assert not is_config_or_waiver(".booley/config/metrics.toml", old_layout)
+    assert not is_config_or_waiver("metrics.toml", old_layout)
     edits = config_edits(changed, protected)
     assert edits == (
         "booley.toml",
@@ -300,3 +301,29 @@ def test_protected_paths_read_the_waiver_directory_of_either_layout(
     assert protected_paths(repo, head, None) == ProtectedPaths("coverage-waivers/", (config_dir,))
     with pytest.raises(FileCommitError, match="not a file"):
         commit_file(repo, head, "coverage-waivers")
+
+
+@pytest.mark.parametrize(
+    ("base_dir", "commit_dir", "expected"),
+    [
+        (None, ".booley", (".booley",)),
+        (None, ".booley/config", (".booley", ".booley/config")),
+        (".booley/config", ".booley", (".booley", ".booley/config")),
+    ],
+    ids=["pre-booley-base", "pre-booley-base-moved", "moved-back"],
+)
+def test_protected_paths_hold_the_config_folder_of_both_sides(
+    tmp_path: Path, base_dir: str | None, commit_dir: str, expected: tuple[str, ...]
+) -> None:
+    from booley.measurement.base import protected_paths
+
+    repo = new_repository(tmp_path / "repo")
+    write(repo / "top.v", "top\n")
+    if base_dir is not None:
+        write(repo / base_dir / "booley.toml", "[project]\n")
+    base = commit_all(repo, "base")
+    git(repo, "rm", "-rq", "--ignore-unmatch", ".booley")
+    write(repo / commit_dir / "booley.toml", "[project]\n")
+    head = commit_all(repo, "head")
+
+    assert protected_paths(repo, head, base).config_dirs == expected

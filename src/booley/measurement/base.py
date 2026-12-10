@@ -227,7 +227,7 @@ def changed_files(repository: Path, base: str, commit: str) -> ChangedFiles:
 
 @dataclass(frozen=True)
 class ProtectedPaths:
-    """What a diff protects as Booley config: the waiver prefix and each config folder.
+    """Which paths of a diff are Protected Inputs: the waiver prefix and each config folder.
 
     ``config_dirs`` holds where the measured commit and its Base keep their Booley
     Config, so a diff across the move to ``.booley/config`` protects both layouts.
@@ -235,9 +235,6 @@ class ProtectedPaths:
 
     waiver_prefix: str | None = None
     config_dirs: tuple[str, ...] = (BOOLEY_DIR_NAME,)
-
-
-_OLD_LAYOUT = ProtectedPaths()
 
 
 def _waiver_prefix(repository: Path, commit: str, config_dir: str | None) -> str | None:
@@ -285,7 +282,7 @@ def _is_waiver_path(path: str, protected: ProtectedPaths) -> bool:
     )
 
 
-def is_config_or_waiver(path: str, protected: ProtectedPaths = _OLD_LAYOUT) -> bool:
+def is_config_or_waiver(path: str, protected: ProtectedPaths) -> bool:
     """Whether *path* is a Booley config file or coverage waiver path."""
     if _is_waiver_path(path, protected) or path == "booley.toml":
         return True

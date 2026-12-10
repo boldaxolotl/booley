@@ -7,7 +7,6 @@ import signal
 import subprocess
 from pathlib import Path
 
-from booley.core.booley_dir_parts import BOOLEY_TOML, PIPELINE_TOML
 from booley.core.booley_layout import BOOLEY_DIR_NAME
 from booley.runtime import platform_paths
 from booley.runtime.git_environment import inherited_git_environment
@@ -107,9 +106,10 @@ def commit_file(repository: Path, commit: str, path: str) -> bytes | None:
     return raw_git(repository, "cat-file", "blob", f"{commit}:{path}")
 
 
-# Where a commit may keep its Booley Config, in lookup order (ADR 0111).
+# Where a commit may keep its Booley Config, in lookup order (ADR 0111). The markers are
+# bare file names, not the live layout's paths, so a pre-move commit resolves as it always did.
 _COMMIT_CONFIG_DIRS = (BOOLEY_DIR_NAME, f"{BOOLEY_DIR_NAME}/config")
-_CONFIG_MARKERS = (BOOLEY_TOML.pattern, PIPELINE_TOML.pattern)
+_CONFIG_MARKERS = ("booley.toml", "pipeline.toml")
 
 
 def _in_tree(repository: Path, commit: str, path: str) -> bool:
