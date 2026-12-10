@@ -27,6 +27,7 @@ def test_nested_gitignore_patterns_treat_leading_slash_as_equivalent() -> None:
 
 
 def test_managed_patterns_classify_through_the_booley_directory_table() -> None:
+    from booley.core.booley_dir_parts import BOOLEY_DIR_PATHS, BooleyDirClass
     from booley.runtime.project_gitignore import is_common_state_pattern, is_project_transient_path
 
     # Raises, so fails, for an anchored managed pattern the table does not classify.
@@ -37,6 +38,14 @@ def test_managed_patterns_classify_through_the_booley_directory_table() -> None:
     for name in ("board", "state", "waiver-candidates", "logs", "locks"):
         assert not is_project_transient_path(f"tickets/{name}/entry")
     assert "tickets/" not in PROJECT_GITIGNORE
+    # Every Common row is ignored, so Git never tracks Common Booley State.
+    uncovered = [
+        row
+        for row, owner in BOOLEY_DIR_PATHS.items()
+        if owner is BooleyDirClass.COMMON
+        and not is_project_transient_path(row + "probe" if row.endswith("/") else row)
+    ]
+    assert uncovered == []
 
 
 @pytest.fixture

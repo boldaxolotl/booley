@@ -20,6 +20,7 @@ from typing import Any
 
 from booley.agent_workspace.isolation import remove_shadow_package
 from booley.core.booley_dir import BooleyPaths
+from booley.core.booley_dir_parts import SPECIALIST_SESSIONS
 from booley.core.boundary import parse_positive_int_arg
 from booley.core.directories import make_directories
 from booley.core.models import AgentCallParams
@@ -392,17 +393,14 @@ class Specialist(McpTool):
         """Return the path for a session_id persistence file, or ``None``.
 
         ``BOOLEY_LOGS_DIR`` is the first choice when it names an existing
-        directory. Otherwise, use the Project's persistent runtime sessions
-        directory, shared with mutation-lock session tracking. Return ``None``
-        when no Project is discoverable.
+        directory. Otherwise, keep the record once per Project, in Common Booley
+        State. Return ``None`` when no Project is discoverable.
         """
         logs_dir = os.environ.get("BOOLEY_LOGS_DIR")
         if logs_dir and Path(logs_dir).is_dir():
             return Path(logs_dir) / f"{key}.session_id"
         try:
-            return (
-                BooleyPaths.from_ambient().checkout_runtime_dir / "sessions" / f"{key}.session_id"
-            )
+            return BooleyPaths.from_ambient().path(SPECIALIST_SESSIONS) / f"{key}.session_id"
         except (FileNotFoundError, OSError):
             logger.debug("No project runtime dir for session persistence (key=%s)", key)
             return None

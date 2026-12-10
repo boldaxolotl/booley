@@ -41,6 +41,7 @@ from booley.flows.terminal_progress import TerminalProgress
 from booley.fusesoc.target_setup import ResolvedFile
 from booley.mcp.base import EXIT_ERROR
 from booley.targets.catalog import TargetCatalog
+from tests.booley_checkouts_support import assert_booley_dir_classified
 from tests.flows.failing_compiler import put_failing_iverilog_on_path
 from tests.flows.sim.prepared_group import run_prepared_group
 from tests.flows.sim.simulation_record_boundary import PASS_PROCESS, run_simulation_record_sim
@@ -244,6 +245,7 @@ def test_runtime_failure_names_project_paths(tmp_path: Path, monkeypatch: pytest
     assert "Unable to open tb.sv for reading" in sink.stream.getvalue()
     assert raw not in sink.stream.getvalue()
     assert raw in sink.log_path.read_text(encoding="utf-8")
+    assert_booley_dir_classified(project / ".booley")
 
 
 def test_project_text_leaves_longer_unmapped_filenames_alone() -> None:
