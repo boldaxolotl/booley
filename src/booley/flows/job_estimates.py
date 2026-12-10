@@ -19,13 +19,14 @@ Pre-Sim Commands (``sim_pre_run``) are the exception to the Project borrowing:
 they run per Target, so with no record of their own and none for the Target they
 take the Target's ``sim_build`` estimate instead.
 
-A record's memory value counts what the Job swapped out. Every outcome counts: an OOM-killed or timed-out run is a lower bound, so it can
-raise an estimate but never lower it.
+A record's memory value counts what the Job swapped out. Every outcome counts:
+an OOM-killed or timed-out run is a lower bound, so it can raise an estimate
+but never lower it.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any, TypeVar
@@ -244,20 +245,15 @@ def _memory_mb(record: dict[str, Any]) -> Any:
 
 
 class _Maxima:
-    """The largest value of one record measure, by key, by Target and phase, and by phase."""
+    """The largest memory value of the records, by key, by Target and phase, and by phase."""
 
-    def __init__(
-        self,
-        records: Iterable[dict[str, Any]],
-        value_of: Callable[[dict[str, Any]], Any],
-        margin: float,
-    ) -> None:
+    def __init__(self, records: Iterable[dict[str, Any]], margin: float) -> None:
         self._margin = margin
         self._own: dict[HistoryKey, float] = {}
         self._target: dict[tuple[str, str], float] = {}
         self._project: dict[str, float] = {}
         for record in records:
-            raw = value_of(record)
+            raw = _memory_mb(record)
             # Unmeasured says nothing.
             if raw is None:
                 continue
@@ -304,7 +300,7 @@ class ResourceEstimator:
     def __init__(
         self, records: Sequence[dict[str, Any]], *, memory_margin: float = ESTIMATE_MARGIN
     ) -> None:
-        self._memory = _Maxima(records, _memory_mb, memory_margin)
+        self._memory = _Maxima(records, memory_margin)
 
     def estimate(self, requests: Sequence[JobRequest]) -> JobEstimate:
         """Estimate a Job: one request per Target, phases concatenated in order."""

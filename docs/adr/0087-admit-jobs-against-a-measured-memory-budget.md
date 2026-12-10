@@ -79,7 +79,7 @@ read-only, and delegating it would loosen the hardening.
   a resident peak below what it needed), times the swap-dependent margin. The
   maximum covers cold and warm compiler-cache builds without tracking cache
   state; too high an estimate costs only parallelism. Estimates are memory
-  only: admission keeps no wall-clock estimate.
+  only.
 - RTL changes are ignored: keys carry no input fingerprint. The agent edits
   RTL before nearly every run, so treating a changed input as unknown would
   serialize it. A large jump is caught by the OOM guard and requeue.

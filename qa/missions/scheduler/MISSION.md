@@ -108,18 +108,20 @@ budget change ignored by later Jobs.
 
 ### 4. sched-fifo — A later Job waits its turn (~45 min)
 Intent: queue order is strict priority FIFO. The first Job that cannot start
-holds back every later Job, however small or short; no Job jumps ahead.
+holds back every Job behind it in that order, however small or short; no Job
+jumps ahead.
 Try:
 - Holder `synth_ecc_fau` (about 16 min); front waiter a `mem_hog` whose
-  recorded estimate, set with `history_edit.py`, is above the free budget;
-  then `lint_ecc` (seconds, own history), which fits now. `lint_ecc` stays
-  queued behind the `mem_hog` and starts only after it starts, when
-  `synth_ecc_fau` ends.
+  recorded estimate, set with `history_edit.py`, is above the free budget yet
+  leaves room beside it for `lint_ecc` and the `sim_ecc` below; then
+  `lint_ecc` (seconds, own history), which fits now. `lint_ecc` stays queued
+  behind the `mem_hog` and starts only after it starts, when `synth_ecc_fau`
+  ends.
 - Behind the same front and `lint_ecc`, a new `sim_ecc` Variant (borrowed
   estimate) that also fits now: it starts only after both, in submission
   order.
-Look for: any later Job starting while an earlier one waits, a holder
-displaced or stopped to make room.
+Look for: any later Job starting while an earlier one of the same priority
+waits, a holder displaced or stopped to make room.
 
 ### 5. sched-shrink — Reservations shrink as phases end (~40 min)
 Intent: a running Job gives memory back as its phases finish, and never takes

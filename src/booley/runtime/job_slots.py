@@ -489,9 +489,10 @@ def _memory_queue(
     wait applies to new claims only). The first claim that does not start (the
     front) blocks every claim behind it until it starts, however small or short
     a later claim is. ``None`` (an unreadable claim) never fits and blocks the
-    claims behind it, so an unknown reservation cannot overcommit. ``starts_now`` is the promotion rule (no waiter ahead starts
-    first, and the claim starts); ``position`` counts the blocked claims ahead
-    of it, and is 0 for a claim that fits.
+    claims behind it, so an unknown reservation cannot overcommit.
+    ``starts_now`` is the promotion rule (no waiter ahead starts first, and the
+    claim starts); ``position`` counts the blocked claims ahead of it, and is 0
+    for a claim that fits.
     """
     load, started_ahead, _front = _project_ahead(holders, ahead, claim)
     fits = load.admit(claim)
@@ -506,8 +507,7 @@ def _project_ahead(
 
     Returns the load, which waiters ahead start, and the index of the front
     (the waiter ahead that first blocked the queue; ``None`` when none did,
-    e.g. an unreadable holder stopped the walk). The first claim that does not
-    start blocks every claim behind it.
+    e.g. an unreadable holder stopped the walk).
     """
     load = _MemoryLoad(claim.budget_mb)
     for held in holders:

@@ -241,13 +241,11 @@ CPU, but they fail by running out of memory.
 - **Admission.** A Job starts when its reservation fits in the memory that is
   free; otherwise it waits, QUEUED, and holds no memory while it waits.
   Queue order is strict: interactive work before background work, oldest
-  first within each. A Job that doesn't fit yet holds back every later Job of
-  its priority and every background Job, so a big synthesis is not starved by
-  later, smaller runs of its own priority. Queued interactive work still goes
-  ahead of queued background work. A Job estimated above
-  the whole budget waits until nothing else runs, then runs alone. A Job
-  that needs a licensed EDA tool also needs a free seat under the Project's
-  Seat Cap.
+  first within each. A Job that doesn't fit yet holds back every Job behind it
+  in that order, so a big synthesis is not starved by later, smaller runs. A
+  Job estimated above the whole budget waits until nothing else runs, then
+  runs alone. A Job that needs a licensed EDA tool also needs a free seat
+  under the Project's Seat Cap.
 - **Running.** A running Job is never preempted. Its reservation shrinks as
   its phases finish and never grows, so it never waits partway through.
 - **Out of memory.** On Linux, Booley launches EDA subprocesses with static
