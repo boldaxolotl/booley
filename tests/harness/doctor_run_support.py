@@ -14,6 +14,7 @@ import pytest
 
 from booley.audit.diagnostic_results import DiagnosticFinding, Severity
 from booley.config.sandbox import project_image_name
+from booley.core.booley_layout import DOCTOR_TMP_DIR
 from booley.harness import doctor, web_isolation
 from booley.runtime import project_gitignore, runtime_context
 from booley.runtime.runtime_context import RuntimeLocation
@@ -177,6 +178,14 @@ def script_flow(monkeypatch, flow, answer):
 
     monkeypatch.setattr(doctor.subprocess, "run", run)
     return launches
+
+
+def doctor_report_dir(booley_dir: Path, argv: list[str]) -> Path:
+    """Host folder of a launched Flow command's ``--report-dir`` (host or Sandbox spelling)."""
+    value = argv[argv.index("--report-dir") + 1].replace("\\", "/")
+    _head, marker, rel = value.partition(f"{DOCTOR_TMP_DIR.as_posix()}/")
+    assert marker, value
+    return booley_dir / DOCTOR_TMP_DIR / rel
 
 
 def write_bad_overlay(booley_dir: Path) -> None:

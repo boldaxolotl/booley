@@ -14,7 +14,12 @@ from urllib.parse import quote, unquote
 from booley.bwave import view_url, waveform_store
 from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.booley_dir import BooleyPaths
-from booley.core.booley_layout import DOCTOR_TMP_DIR, JOB_LOGS_DIR_NAME, BooleyLayoutError
+from booley.core.booley_layout import (
+    DOCTOR_CHECKS_DIR,
+    DOCTOR_TMP_DIR,
+    JOB_LOGS_DIR_NAME,
+    BooleyLayoutError,
+)
 from booley.core.boundary import as_str, require_dict, require_list
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.file_lock import nonblocking_file_lock
@@ -72,20 +77,26 @@ _RUNTIME_OWNER_DIRS = frozenset({JOB_LOGS_DIR_NAME})
 
 
 def invocation_booley_dir(root: Path) -> Path | None:
-    """Return the Booley Directory an invocation root lives under, if it is one.
+    """Return the Booley Directory an invocation root ``<reports_root>/sim/<N>`` lives under."""
+    return reports_root_booley_dir(root.parent.parent)
 
-    *root* is ``<reports_root>/sim/<N>``. The reports root is
-    ``<entry>/flow-reports``, ``<entry>/.runtime/flow-reports``, deep Doctor's
-    ``<entry>/tmp/doctor/flow-reports``, or a per-session runtime root
+
+def reports_root_booley_dir(reports_root: Path) -> Path | None:
+    """Return the Booley Directory a reports root lives under, if it is one.
+
+    The reports root is ``<entry>/flow-reports``, ``<entry>/.runtime/flow-reports``,
+    a Doctor check's ``<entry>/tmp/doctor/checks/<key>/<run>/flow-reports``, earlier
+    Doctor versions' ``<entry>/tmp/doctor/flow-reports``, or a per-session runtime root
     ``<entry>/<owner>/<id>/.runtime/flow-reports`` (see :data:`_RUNTIME_OWNER_DIRS`);
     the candidate counts only when it is the configured Booley Directory of the
     checkout containing it. Custom report roots return ``None``.
     """
-    reports_root = root.parent.parent
     if reports_root.name != "flow-reports":
         return None
     candidate = reports_root.parent
-    if _ends_with(candidate, DOCTOR_TMP_DIR):
+    if _ends_with(candidate.parent.parent, DOCTOR_CHECKS_DIR):
+        candidate = candidate.parents[len(DOCTOR_CHECKS_DIR.parts) + 1]
+    elif _ends_with(candidate, DOCTOR_TMP_DIR):
         candidate = candidate.parents[len(DOCTOR_TMP_DIR.parts) - 1]
     elif candidate.name == RUNTIME_DIR:
         candidate = candidate.parent
@@ -113,11 +124,16 @@ def report_link_ancestor(path: Path) -> Path | None:
 @contextmanager
 def simulation_record_invocation_lock(invocation: Path) -> Iterator[None]:
     """Exclude a second producer or resume of this invocation; OS ownership ends automatically on interruption."""
-    lock = invocation.with_name(f".invocation-{invocation.name}.lock")
+    lock = invocation_lock_path(invocation)
     if report_link_ancestor(lock) is not None:
         raise ValueError("Invocation lock paths must not contain symlinks")
     with lock.open("a+", encoding="utf-8") as handle, nonblocking_file_lock(handle):
         yield
+
+
+def invocation_lock_path(invocation: Path) -> Path:
+    """The producer lock file beside invocation folder ``<reports_root>/sim/<N>``."""
+    return invocation.with_name(f".invocation-{invocation.name}.lock")
 
 
 def is_report_link(path: Path) -> bool:
