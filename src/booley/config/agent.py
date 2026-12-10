@@ -681,9 +681,10 @@ def resolve_agent_clis(
     """The default Agent CLI, the allowed Agent CLIs and each one's auth policy.
 
     The ``[agent]`` half of :func:`settings_from_data` (same arguments, same
-    ``BackendConfigError``), without ``[models]`` or the gateway pin, so Doctor
-    audits what the runtime resolves. When no source names the default CLI, it is the
-    placeholder (the first offered CLI, else Claude) and the only allowed one.
+    ``BackendConfigError``), without ``[models]`` or the gateway pin, for Doctor's audits.
+    When no source names the default CLI, it is the placeholder (the first offered CLI,
+    else Claude) and the only allowed one; the runtime instead allows every CLI and picks
+    the default at launch (Doctor's per-CLI grading is #7236).
     """
     found = _resolve_agent(data, lazy=lazy, keep_retired_auth=keep_retired_auth)
     return found.default_cli, found.clis, found.policies

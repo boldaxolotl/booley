@@ -216,11 +216,11 @@ def test_model_call_timeout_is_raised_to_the_minimum(
     assert [params.timeout_seconds for _cli, params in calls] == [expected_s]
 
 
-def _picked_at_launch(monkeypatch, **fields: Any):
-    """Settings that name no default CLI, on the host, which offers every Agent CLI."""
+def _picked_at_launch(monkeypatch, venue=RuntimeLocation.HOST, **fields: Any):
+    """Settings that name no default CLI, at *venue* (the host offers every Agent CLI)."""
     from booley.config.agent import AGENT_CLIS, AgentSettings
 
-    place(monkeypatch, RuntimeLocation.HOST)
+    place(monkeypatch, venue)
     return AgentSettings(default_picked_at_launch=True, clis=AGENT_CLIS, **fields)
 
 
@@ -296,10 +296,9 @@ def test_unusable_cli_fails_the_launch_before_any_call(
 
     logins.update(logged_in)
     models = {"reviewer": pin} if pin else {}
-    settings = _picked_at_launch(monkeypatch, specialist_models=models)
     for name in ("BOOLEY_AGENT_APP", "BOOLEY_AGENT_CLIS", "BOOLEY_PRIMARY_AUTH"):
         monkeypatch.delenv(name, raising=False)
-    place(monkeypatch, venue)
+    settings = _picked_at_launch(monkeypatch, venue, specialist_models=models)
     _built, calls = per_cli_backends(settings)
 
     result = _launch(_named("reviewer"), tmp_path)
@@ -316,6 +315,50 @@ def test_unusable_cli_fails_the_launch_before_any_call(
         assert codex_fix in report
     else:
         assert "this Sandbox offers no Agent CLI" in report
+
+
+@pytest.mark.parametrize(
+    ("policy", "pin", "runs"),
+    [
+        pytest.param("visitor", None, True, id="visitor-unpinned"),
+        pytest.param("visitor", "claude-opus-5-5", True, id="visitor-pinned"),
+        pytest.param("subscription", None, False, id="subscription-ignores-it"),
+    ],
+)
+def test_visitor_bearer_token_makes_claude_usable(
+    tmp_path: Path, monkeypatch, per_cli_backends, logins, policy, pin, runs
+) -> None:
+    """``visitor`` leaves Claude its own precedence, an inherited bearer token included."""
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "bearer")
+    models = {"reviewer": pin} if pin else {}
+    settings = _picked_at_launch(monkeypatch, auth={"claude": policy}, specialist_models=models)
+    _built, calls = per_cli_backends(settings)
+
+    result = _launch(_named("reviewer"), tmp_path)
+
+    assert result.exit_code == (EXIT_SUCCESS if runs else 2)
+    assert [cli for cli, _params in calls] == (["claude"] if runs else [])
+
+
+def test_gateway_pin_without_gateway_settings_names_the_missing_setting(
+    tmp_path: Path, monkeypatch, per_cli_backends, logins
+) -> None:
+    """No sign-in serves the gateway, so the failure names the gateway setting instead."""
+    from booley.config.gateway import GATEWAY_FORWARDED_ENV
+
+    for name in GATEWAY_FORWARDED_ENV:
+        monkeypatch.delenv(name, raising=False)
+    settings = _picked_at_launch(
+        monkeypatch, auth={"codex": "gateway"}, specialist_models={"reviewer": "gpt-6.1-sol"}
+    )
+    _built, calls = per_cli_backends(settings)
+
+    result = _launch(_named("reviewer"), tmp_path)
+
+    assert (calls, result.exit_code) == ([], 2)
+    assert "`[models] reviewer`" in result.report_text
+    assert "BOOLEY_GATEWAY_URL" in result.report_text
+    assert "codex login" not in result.report_text
 
 
 @pytest.mark.parametrize("pinned", [True, False], ids=["pinned", "built_in"])

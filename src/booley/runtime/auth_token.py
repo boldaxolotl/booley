@@ -631,7 +631,15 @@ def link_codex_auth(source: Path, destination: Path, policy: str = "subscription
 
 
 def missing_credential_fix(cli: str, policy: str) -> str:
-    """The sign-in that *policy* accepts for *cli* (see ``allowed_credential_keys``)."""
+    """The sign-in that *policy* accepts for *cli* (see ``allowed_credential_keys``).
+
+    Under ``gateway`` it is the incomplete gateway setting, since no sign-in serves it.
+    """
+    if policy == GATEWAY_AUTH:
+        try:
+            gateway_settings_from_env()
+        except GatewayConfigError as exc:
+            return str(exc)
     if policy == "subscription":
         from booley.runtime.t3code_policy import signin_action_name
 

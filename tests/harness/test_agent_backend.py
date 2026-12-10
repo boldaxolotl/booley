@@ -801,9 +801,17 @@ async def test_subscription_codex_pins_relative_cli_home_before_changing_cwd(
 
 @pytest.fixture
 def sandbox(monkeypatch):
-    """Choose the host or Sandbox side of the config, with no hand-off variables set."""
+    """Choose the host or Sandbox side of the config, with no hand-off variables set.
+
+    No Agent CLI counts as signed in, so host sign-ins never decide a launch-picked
+    default; a test that needs a sign-in patches again.
+    """
+    from booley.runtime import auth_token
+
     for name in ("BOOLEY_PRIMARY_PROVIDER", "BOOLEY_PRIMARY_AUTH", "BOOLEY_AGENT_APP"):
         monkeypatch.delenv(name, raising=False)
+    # boundary: the host's Agent CLI sign-ins
+    monkeypatch.setattr(auth_token, "cli_logged_in", lambda *_a, **_kw: False)
     set_backend_config(None)
 
     def choose(*, inside: bool) -> None:
@@ -951,10 +959,7 @@ _NO_TOML = ("claude", ("claude", "codex"), "subscription")
         ),
     ],
 )
-def test_project_toml_selects_cli_and_auth(sandbox, monkeypatch, tmp_path, files, expected):
-    from booley.runtime import auth_token
-
-    monkeypatch.setattr(auth_token, "cli_logged_in", lambda *_a, **_kw: False)
+def test_project_toml_selects_cli_and_auth(sandbox, tmp_path, files, expected):
     for name, text in files.items():
         _write_toml(tmp_path / ".booley", name, text)
 
@@ -1015,6 +1020,7 @@ def test_unnamed_default_cli_is_the_first_usable(
     """With no CLI named, Booley's internal calls run on the first signed-in CLI, Claude first."""
     from booley.runtime import auth_token
 
+    # boundary: the host's Agent CLI sign-ins
     monkeypatch.setattr(auth_token, "cli_logged_in", lambda app, *_a, **_kw: app in logged_in)
     _write_toml(tmp_path / ".booley", "booley.toml", "")
 
@@ -1026,6 +1032,61 @@ def test_unnamed_default_cli_is_the_first_usable(
     assert isinstance(cfg.active_backend, backend)
     # Chosen once: the installed settings are the ones the backend was built for.
     assert config_agent.get_agent_settings() is cfg.settings
+
+
+@pytest.mark.parametrize(
+    ("agent", "expected"),
+    [
+        pytest.param({}, ("api_key", "api_key"), id="unnamed"),
+        pytest.param({"default": "codex"}, ("subscription", "api_key"), id="named"),
+    ],
+)
+def test_hand_written_auth_handoff_bills_whichever_cli_the_launch_picks(
+    sandbox, monkeypatch, agent, expected
+):
+    """With no CLI named, a hand-written spec's hand-off covers every CLI; else the named one."""
+    sandbox(inside=True)
+    monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
+    monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "api_key")
+
+    settings = config_agent.settings_from_data({"agent": agent}, lazy=True)
+
+    assert (settings.auth_for("claude"), settings.auth_for("codex")) == expected
+
+
+_BOTH_RECORDED = config_agent.encode_cli_policies(
+    {"claude": "subscription", "codex": "subscription"}
+)
+
+
+@pytest.mark.parametrize(
+    ("venue", "record", "offered"),
+    [
+        pytest.param(RuntimeLocation.HOST, None, ("claude", "codex"), id="host"),
+        pytest.param(
+            RuntimeLocation.ISSUED_SANDBOX, _BOTH_RECORDED, ("claude", "codex"), id="issued"
+        ),
+        pytest.param(RuntimeLocation.HAND_WRITTEN_SANDBOX, None, ("codex",), id="hand-written"),
+    ],
+)
+def test_launch_picks_from_the_offered_clis_claude_first(
+    sandbox, monkeypatch, venue, record, offered
+):
+    """The pick walks the CLIs the venue offers, Claude first even when the app is Codex."""
+    from booley.runtime import auth_token
+
+    # boundary: the host's Agent CLI sign-ins
+    monkeypatch.setattr(auth_token, "cli_logged_in", lambda *_a, **_kw: True)
+    place(monkeypatch, venue)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
+    monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
+    if record is not None:
+        monkeypatch.setenv("BOOLEY_AGENT_CLIS", record)
+
+    assert config_agent.offered_agent_clis() == offered
+    set_agent_settings(config_agent.settings_from_data({}, lazy=True))
+    assert get_backend_config().settings.default_cli == offered[0]
 
 
 def test_direct_settings_reload_refreshes_runtime_backend(sandbox, tmp_path):
@@ -1077,11 +1138,7 @@ _CLAUDE = ("claude", None)
     ],
 )
 def test_lazy_backend_resolution(sandbox, monkeypatch, tmp_path, inside, env, toml, expected):
-    from booley.runtime import auth_token
-
     sandbox(inside=inside)
-    # No CLI is signed in, so host logins never decide the launch-picked default.
-    monkeypatch.setattr(auth_token, "cli_logged_in", lambda *_a, **_kw: False)
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))
     for name, value in env.items():
         monkeypatch.setenv(name, value)
