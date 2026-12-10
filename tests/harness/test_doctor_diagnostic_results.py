@@ -29,7 +29,7 @@ from tests.docker_cli_guard import (
 from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.harness.doctor_host_support import answer_doctor_commands
 from tests.harness.doctor_run_support import (
-    place_on_host,
+    patch_host_doctor_environment,
     run_doctor,
     run_host_doctor,
     write_project,
@@ -71,8 +71,7 @@ def _use_real_host_checks(monkeypatch, root, booley_dir, bootstrap_result):
     # keep the stub for every later test in the process.
     importlib.import_module("booley.harness.init_cmd")
     inspect_host = host_diagnostics.inspect_host
-    calls = patch_doctor_environment(monkeypatch, root, booley_dir)
-    place_on_host(monkeypatch)
+    calls = patch_host_doctor_environment(monkeypatch, root, booley_dir)
     monkeypatch.setattr(host_diagnostics, "inspect_host", inspect_host)
     monkeypatch.setattr(host_diagnostics, "load_host_installation", _canonical_host_installation)
     monkeypatch.setattr(

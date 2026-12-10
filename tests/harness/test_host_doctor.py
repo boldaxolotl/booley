@@ -27,11 +27,11 @@ from tests.architecture.import_graph import analyze_imports
 from tests.booley_checkouts_support import isolate_git
 from tests.docker_cli_guard import docker_cli_answers
 from tests.harness.booley_cli_support import run_booley
-from tests.harness.doctor_environment_support import answer_image_check, patch_doctor_environment
+from tests.harness.doctor_environment_support import answer_image_check
 from tests.harness.doctor_host_support import answer_doctor_commands
 from tests.harness.doctor_run_support import (
     finding_messages,
-    place_on_host,
+    patch_host_doctor_environment,
     run_host_doctor,
     runtime_setup,
     write_project,
@@ -69,9 +69,7 @@ def _patch_host_environment(
     monkeypatch: pytest.MonkeyPatch, root: Path, booley_dir: Path, **kwargs
 ) -> list[list[str]]:
     """The healthy whole-run fixture, placed on the host where `booley host doctor` runs."""
-    commands = patch_doctor_environment(monkeypatch, root, booley_dir, **kwargs)
-    place_on_host(monkeypatch)
-    return commands
+    return patch_host_doctor_environment(monkeypatch, root, booley_dir, **kwargs)
 
 
 def _freshness_case_setup(

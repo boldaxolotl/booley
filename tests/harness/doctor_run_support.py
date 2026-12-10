@@ -28,6 +28,15 @@ from tests.session_issuance_support import store_issued_spec
 from tests.subprocess_budget import run_bounded_child
 
 
+def patch_host_doctor_environment(
+    monkeypatch: pytest.MonkeyPatch, root: Path, booley_dir: Path, **kwargs
+) -> list[list[str]]:
+    """The healthy whole-run fixture on the host, where `booley host doctor` runs."""
+    commands = patch_doctor_environment(monkeypatch, root, booley_dir, in_sandbox=False, **kwargs)
+    place_on_host(monkeypatch)
+    return commands
+
+
 def place_on_host(monkeypatch: pytest.MonkeyPatch) -> None:
     """Move a whole-run fixture to the host, where `booley host doctor` and Doctor's
     host-placed producers run, with Docker installed."""

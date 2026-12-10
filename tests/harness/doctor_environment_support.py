@@ -68,8 +68,13 @@ def patch_doctor_environment(
     bakes_mismatch_detail: str | None = None,
     bakes_unknown: bool = False,
     rebuilt_memory: str = "",
+    in_sandbox: bool = True,
 ) -> list[list[str]]:
-    """Answer a whole Doctor run's host and Sandbox as healthy; return every command it ran."""
+    """Answer a whole Doctor run's host and Sandbox as healthy; return every command it ran.
+
+    With ``in_sandbox=False`` the caller places the run (``place_on_host``) and the Sandbox's
+    own answers are left out.
+    """
     route_bounded_captures_through_subprocess_run(monkeypatch)
     # Modules that import this helper lack test_doctor's autouse routing; without
     # it Doctor's container checks start real `docker run`s that can each wait 30 s.
@@ -80,7 +85,8 @@ def patch_doctor_environment(
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
     # Doctor runs only in the Sandbox; place every run in a healthy issued one,
     # whatever machine the suite itself runs on.
-    _place_in_issued_sandbox(monkeypatch, root, booley_dir)
+    if in_sandbox:
+        _place_in_issued_sandbox(monkeypatch, root, booley_dir)
     monkeypatch.setattr(doctor.idk, "image_exists", lambda *_a, **_kw: image_exists)
     monkeypatch.setattr(doctor.idk, "image_id", lambda image: image)
     # A whole run cannot supply a host Sandbox Image graph; the provenance tests override the CHECK.
