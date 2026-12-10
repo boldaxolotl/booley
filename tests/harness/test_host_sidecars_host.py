@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from booley.harness import host_sidecars as sidecars
-from booley.runtime.images.image_lifecycle import Intent
+from booley.runtime.images import Intent
 from tests.fake_docker_executable import FakeDocker
 from tests.harness.session_support import isolate_session_cli, run_cli
 from tests.harness.test_host_sidecars import (
