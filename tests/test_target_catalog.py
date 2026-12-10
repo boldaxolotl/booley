@@ -8,17 +8,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fusesoc.coremanager import CoreManager
 
 from booley.core import doctor_selftest
 from booley.core.booley_dir import BooleyPaths
 from booley.flows.baseline_worktree import baseline_worktree
-from booley.fusesoc import (
-    core_discovery,
-    core_schema,
-    target_inspection,
-    target_setup,
-    target_sources,
-)
+from booley.fusesoc import core_schema, target_inspection, target_setup, target_sources
 from booley.targets.catalog import PreparedTargetSelection, TargetCatalog
 from booley.targets.domain import (
     AmbiguousTargetError,
@@ -32,6 +27,7 @@ from booley.targets.domain import (
     TargetResolutionError,
     UnknownTargetError,
 )
+from tests.fusesoc_test_support import count_core_reads, write_comparison_project
 from tests.subprocess_budget import run_bounded_child
 
 
@@ -721,88 +717,16 @@ def test_inspection_failure_names_unprovided_dependency(tmp_path: Path) -> None:
     )
 
 
-_SIM_TARGET = "targets:\n  sim:\n    flow: sim\n    flow_options: {tool: verilator}\n"
-_DEP_RTL = (
-    "CAPI=2:\nname: acme:ip:dep:1.0\nfilesets:\n"
-    "  rtl: {files: [rtl/dep.sv], file_type: systemVerilogSource%s}\n"
-    "targets:\n  default: {filesets: [rtl]}\n"
-)
-_TOP_DEPENDING = (
-    "CAPI=2:\nname: acme:ip:top:1.0\nfilesets:\n"
-    "  rtl: {files: [rtl/top.sv], file_type: systemVerilogSource, depend: ['%s']}\n"
-    + _SIM_TARGET
-    + "    filesets: [rtl]\n    toplevel: top\n"
-)
-# Projects on which conservative static inventory and active Target inspection
-# answer differently (#6983).
-_COMPARISON_PROJECTS: dict[str, dict[str, str]] = {
-    "conditional": {
-        "rtl/dut.sv": "module dut; endmodule\n",
-        "tb/vl.sv": "",
-        "tb/ic.sv": "",
-        "top.core": "CAPI=2:\nname: acme:ip:top:1.0\nfilesets:\n"
-        "  rtl: {files: [rtl/dut.sv], file_type: systemVerilogSource}\n"
-        "  vl: {files: [tb/vl.sv], file_type: systemVerilogSource, tags: [tb]}\n"
-        "  ic: {files: [tb/ic.sv], file_type: systemVerilogSource, tags: [tb]}\n"
-        + _SIM_TARGET
-        + "    filesets: [rtl, 'tool_verilator ? (vl)', 'tool_icarus ? (ic)']\n"
-        "    toplevel: vl\n",
-    },
-    "version": {
-        "rtl/top.sv": "",
-        "dep/rtl/dep.sv": "",
-        "top.core": _TOP_DEPENDING % ">=acme:ip:dep:2.0",
-        "dep/dep.core": _DEP_RTL % "",
-    },
-    "rejected": {
-        "rtl/top.sv": "",
-        "dep/rtl/dep.sv": "",
-        "top.core": _TOP_DEPENDING % "acme:ip:dep",
-        "dep/dep.core": _DEP_RTL % ", bogus: 1",
-    },
-    "inherited": {
-        "rtl/top.sv": "",
-        "dep/tb/harness.cpp": "",
-        "top.core": _TOP_DEPENDING % "acme:ip:dep",
-        "dep/dep.core": "CAPI=2:\nname: acme:ip:dep:1.0\nfilesets:\n"
-        "  harness: {files: [tb/harness.cpp], file_type: cppSource}\n"
-        "targets:\n  default: {filesets: [harness]}\n",
-    },
-}
-
-
-def _write_comparison_project(root: Path, case: str) -> Path:
-    """Write one ``_COMPARISON_PROJECTS`` case under *root* and return its resolved root."""
-    for relative, text in _COMPARISON_PROJECTS[case].items():
-        path = root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(text.encode("utf-8"))
-    return root.resolve()
-
-
-def _count_core_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Record the file name of every ``.core`` YAML read while *monkeypatch* is active."""
-    reads: list[str] = []
-    real_read_core = core_discovery.read_core
-
-    def counting_read_core(core_file: Path | str) -> dict[str, Any]:
-        reads.append(Path(core_file).name)
-        return real_read_core(core_file)
-
-    monkeypatch.setattr(core_discovery, "read_core", counting_read_core)
-    return reads
-
-
 @pytest.mark.parametrize("case", ["conditional", "version", "rejected", "inherited"])
 def test_static_inventory_and_active_inspection_answer_apart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    root = _write_comparison_project(tmp_path, case)
+    root = write_comparison_project(tmp_path, case)
     catalog = TargetCatalog.build(root)
     handle = catalog.select("sim")
 
     with monkeypatch.context() as patch:
-        reads = _count_core_reads(patch)
+        reads = count_core_reads(patch)
         if case in {"version", "rejected"}:
             with pytest.raises(FuseSocError, match="could not inspect Target"):
                 catalog.inspect(handle)
@@ -832,3 +756,24 @@ def test_static_inventory_and_active_inspection_answer_apart(
         rejection = core_schema.fusesoc_core_rejection(root / "dep" / "dep.core")
         assert rejection is not None
         assert "bogus" in rejection.message
+
+
+def test_first_inspection_refuses_a_core_edited_while_fusesoc_scans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # FuseSoC scans the live cores while this catalog's documents classify them, so a
+    # core edited in between would mix two generations of the Project (#6983).
+    root = write_comparison_project(tmp_path, "inherited")
+    catalog = TargetCatalog.build(root)
+    handle = catalog.select("sim")
+    add_library = CoreManager.add_library
+
+    def edit_then_scan(manager: CoreManager, *args: Any, **kwargs: Any) -> None:
+        with (root / "dep" / "dep.core").open("a", encoding="utf-8", newline="\n") as core:
+            core.write("# edited\n")
+        add_library(manager, *args, **kwargs)
+
+    monkeypatch.setattr(CoreManager, "add_library", edit_then_scan)  # FuseSoC, outside Booley
+
+    with pytest.raises(StaleTargetCatalogError, match="is stale"):
+        catalog.inspect(handle)

@@ -33,12 +33,13 @@ from tests.conftest import require_symlinks, symlink_or_skip
 from tests.fusesoc_test_support import CORE_TEXT as _CORE_TEXT
 from tests.fusesoc_test_support import (
     INHERITED_CORE_TEXT,
+    count_core_reads,
     fusesoc_setup_runner,
     symlinked_booley_dir,
+    write_comparison_project,
 )
 from tests.fusesoc_test_support import write_core as _write_core
 from tests.test_fusesoc_registry import _handle, _leaf_core, _parsed, _ref, _root_core, _sources
-from tests.test_target_catalog import _count_core_reads, _write_comparison_project
 
 
 def _missing_sources(project: Path, name: str = "sim") -> list[str]:
@@ -751,7 +752,7 @@ class TestResolveTargetHandleMocked:
     ):
         # A dependency's untagged harness is a TB by inference; the restore reads each
         # core once to recover that role FuseSoC's EDAM writer dropped (#6983).
-        root = _write_comparison_project(tmp_path / "proj", "inherited")
+        root = write_comparison_project(tmp_path / "proj", "inherited")
         handle = TargetCatalog.build(root).select("sim")
         build_root = tmp_path / "build"
         edam = (
@@ -760,7 +761,7 @@ class TestResolveTargetHandleMocked:
             "- {name: ../../dep/tb/harness.cpp, file_type: cppSource}\n"
             "- {name: ../../rtl/top.sv, file_type: systemVerilogSource}\n",
         )
-        reads = _count_core_reads(monkeypatch)
+        reads = count_core_reads(monkeypatch)
 
         resolved = resolve_target_handle(
             handle, build_root=build_root, runner=fusesoc_setup_runner(edam=edam)

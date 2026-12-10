@@ -57,11 +57,9 @@ def _doctor_private_authority() -> bool:
 
 @dataclass
 class _OperationalState:
+    authored_cores: core_discovery.CoreDocuments
+    documents: dict[Path, dict[str, Any]]
     inspector: _TargetSourceInspector | None = None
-    authored_cores: core_discovery.CoreDocuments = field(
-        default_factory=lambda: core_discovery.CoreDocuments({}, ())
-    )
-    documents: dict[Path, dict[str, Any]] = field(default_factory=lambda: {})
 
 
 @dataclass(frozen=True)
@@ -120,7 +118,7 @@ class TargetCatalog:
     snapshot_id: str
     _declarations: tuple[tuple[str, tuple[TargetRef, ...]], ...] = field(repr=False)
     _doctor_private: bool = field(repr=False)
-    _state: _OperationalState = field(default_factory=_OperationalState, repr=False, compare=False)
+    _state: _OperationalState = field(repr=False, compare=False)
     _cache: ClassVar[dict[tuple[Path, bool], TargetCatalog]] = {}
     _cache_lock: ClassVar[threading.Lock] = threading.Lock()
 
@@ -243,11 +241,16 @@ class TargetCatalog:
         """Inspect a handle through this snapshot's shared FuseSoC library view."""
         self._require_handle(handle)
         self._require_fresh()
-        if self._state.inspector is None:
-            self._state.inspector = _TargetSourceInspector(
-                self.project_root, self._state.authored_cores
-            )
-        return self._state.inspector.inspect_catalog_handle(handle)
+        if self._state.inspector is not None:
+            return self._state.inspector.inspect_catalog_handle(handle)
+        self._state.inspector = _TargetSourceInspector(
+            self.project_root, self._state.authored_cores
+        )
+        try:
+            return self._state.inspector.inspect_catalog_handle(handle)
+        finally:
+            # FuseSoC scanned the live cores; this snapshot's documents classify them.
+            self._require_fresh()
 
     def core_closure(self, handles: Collection[TargetHandle]) -> frozenset[Path] | None:
         """Return dependency cores reachable from selected handles."""
