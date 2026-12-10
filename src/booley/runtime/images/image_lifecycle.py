@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from booley.core import docker_cli
 from booley.core.booley_dir import BooleyPaths
+from booley.core.booley_dir_parts import PROJECT_DOCKER
 from booley.core.boundary import (
     BoundaryError,
     is_str_list,
@@ -493,6 +494,11 @@ def _direct_booley_dir(project_root: Path) -> Path:
     return BooleyPaths.for_checkout(project_root).checkout_dir
 
 
+def _project_docker_dir(project_root: Path) -> Path:
+    """Return the Project's Docker recipe directory: Common, so every checkout shares main's."""
+    return BooleyPaths.for_checkout(project_root).path(PROJECT_DOCKER)
+
+
 def _sandbox_config(project_root: Path) -> dict[str, object]:
     try:
         config = _direct_booley_dir(project_root) / "booley.toml"
@@ -571,7 +577,7 @@ def baked_project_requirements(
     if is_externally_managed(project_root):
         return None
     try:
-        dockerfile = _direct_booley_dir(project_root) / "docker" / "Dockerfile"
+        dockerfile = _project_docker_dir(project_root) / "Dockerfile"
     except FileNotFoundError:
         return None
     if dockerfile.is_file() and not project_image.is_managed_generated_file(dockerfile):
@@ -583,7 +589,7 @@ def baked_project_requirements(
 
 def _user_project_requirements(project_root: Path) -> str | None:
     try:
-        requirements = _direct_booley_dir(project_root) / "docker" / "requirements.txt"
+        requirements = _project_docker_dir(project_root) / "requirements.txt"
     except FileNotFoundError:
         return None
     if not requirements.is_file() or project_image.is_managed_generated_file(requirements):
@@ -601,7 +607,7 @@ def uses_managed_project_overlay(project_root: Path) -> bool:
     selected = _selected_reference(project_root)
     if selected != project_image.project_image_name(project_root):
         return False
-    dockerfile = _direct_booley_dir(project_root) / "docker" / "Dockerfile"
+    dockerfile = _project_docker_dir(project_root) / "Dockerfile"
     if _manual_parent(project_root) is not None:
         return True
     return _project_requirements_body(project_root) is not None and (
@@ -631,7 +637,7 @@ def is_externally_managed(project_root: Path) -> bool:
 
 def _manual_parent(project_root: Path) -> str | None:
     try:
-        recipe = _direct_booley_dir(project_root) / "docker" / "Dockerfile"
+        recipe = _project_docker_dir(project_root) / "Dockerfile"
     except FileNotFoundError:
         return None
     if not recipe.is_file():
@@ -659,7 +665,7 @@ def _manual_parent(project_root: Path) -> str | None:
 def _project_recipe_fingerprint(
     project_root: Path, requirements_body: str | None, *, parent_image: str = BASE_IMAGE
 ) -> str:
-    docker_dir = _direct_booley_dir(project_root) / "docker"
+    docker_dir = _project_docker_dir(project_root)
     dockerfile = docker_dir / "Dockerfile"
     requirements = docker_dir / "requirements.txt"
     overrides = None
@@ -805,7 +811,7 @@ def _wheel_overlay_node(
 
 
 def _manual_overlay(project_root, selected, parent, observed):
-    recipe = _direct_booley_dir(project_root) / "docker" / "Dockerfile"
+    recipe = _project_docker_dir(project_root) / "Dockerfile"
     fingerprint = _project_recipe_fingerprint(project_root, None)
     node = _graph_node(
         reference=selected,
@@ -882,7 +888,7 @@ def _source_graph_riscv(standard: ImageNode, docker_dir: Path) -> ImageNode:
 
 def _source_graph_project(project_root: Path, selected: str, substrate: ImageNode) -> ImageNode:
     requirements_body = _project_requirements_body(project_root)
-    dockerfile = _direct_booley_dir(project_root) / "docker" / "Dockerfile"
+    dockerfile = _project_docker_dir(project_root) / "Dockerfile"
     generated_recipe, requirements_content = project_image.managed_project_image_files(
         requirements_body or "", parent_image=project_image.MANAGED_PROJECT_PARENT
     )

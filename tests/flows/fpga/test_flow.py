@@ -45,6 +45,7 @@ from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.runtime import resource_history
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle, TargetResolutionError
+from tests.booley_checkouts_support import assert_booley_dir_classified
 from tests.canned_process_support import canned_command
 from tests.flows.fpga.vivado_fake import FakeVivado, write_fpga_project
 from tests.subprocess_budget import run_bounded_child
@@ -326,6 +327,7 @@ def test_fpga_label_carries_target_source_bytes(tmp_path: Path, vivado: FakeViva
     assert record["key"]["target"] == "default"
     assert record["key"]["phase"] == "fpga_impl"
     assert record["source_bytes"] == 128  # the six fixture files resolved for the Target
+    assert_booley_dir_classified(tmp_path / ".booley")
 
 
 @pytest.mark.parametrize(
