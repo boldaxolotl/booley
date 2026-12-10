@@ -77,7 +77,8 @@ PYTHONPATH=<asset>/simulation-record python3 -c \
    <...>/targets/sim_toggle/simulation.json`. It must exit 2 with an unchanged
    attempt inventory and no EDA process launch. Save the diagnostic and the
    rejected corrupt bytes; do not judge its wording until the 0.6.0 release QA
-   Run confirms which refusal Booley prints.
+   Run ([milestone](https://github.com/boldaxolotl/booley/milestone/2))
+   confirms which refusal Booley prints.
 3. Restore only the archived `simulation.json` bytes, check their digest, and
    resume again from the same `simulation.json`. It must exit 2 with the
    coverage refusal that names a new `booley flow sim --coverage` run, with no

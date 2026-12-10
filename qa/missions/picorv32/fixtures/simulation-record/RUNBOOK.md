@@ -48,8 +48,9 @@ decides a finding.
 ## Exact selection and tests-file normalization
 
 1. Run `booley flow sim --target sim_campaign --test tail --test quick`. The
-   checkpoint selection, work-item order and terminal results must stay
-   `tail, quick`, not catalog order.
+   checkpoint selection, work-item order, terminal results and the Test Run
+   rows in `simulation.json`'s top-level `test_runs` must stay `tail, quick`,
+   not catalog order.
 2. Run a new Simulation Record with `--tests-file reverse-tests.txt`.
    Comments and blank lines must drop out, leaving the same selection.
 3. Snapshot the report root and process table, then invoke
@@ -77,7 +78,11 @@ the final copy.
    `booley flow sim --resume-from <...>/targets/sim_campaign/simulation.json`
    only. The `quick` result and its attempt count must not change; `slow` is
    retried and `tail` runs afterward. Run `validate_campaign.py resume
-   --completed-test quick` on the saved and final `simulation.json`.
+   --before <saved simulation.json> --after <final simulation.json>
+   --completed-test quick` with `--completed-attempts-before`,
+   `--completed-attempts-after`, `--interrupted-attempts-before` and
+   `--interrupted-attempts-after` counted from the saved and final
+   attempt-directory listings of `quick` and `slow`.
 3. Keep a copy of an interrupted Simulation Record for mismatch checks.
    Change one byte of the copied `campaign_tb.sv` and attempt the exact resume:
    it must exit 2 with a named source mismatch and no new attempt. Restore the

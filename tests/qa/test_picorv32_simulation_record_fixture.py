@@ -265,6 +265,18 @@ def _unchanged(_before: Path, _after: Path) -> None:
             id="result-type-changed",
         ),
         pytest.param(
+            _after_item(0, state="running", active_attempt=attempt(2, "second")),
+            {},
+            "completed work item was reopened during resume",
+            id="completed-reopened",
+        ),
+        pytest.param(
+            _after_item(0, attempt_count=2),
+            {},
+            "completed work item was reopened during resume",
+            id="completed-attempt-count-changed",
+        ),
+        pytest.param(
             _after_item(1, selection={"kind": "named", "names": ["tail"]}),
             {},
             "resume changed the frozen manifest",

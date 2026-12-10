@@ -70,6 +70,11 @@ def test_accepts_any_refusal_diagnostic(tmp_path: Path) -> None:
     recovery.validate_corrupt_terminal(*_evidence(tmp_path, "start a new run instead"))
 
 
+def test_rejects_a_blank_refusal_diagnostic(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="corrupt resume diagnostic is missing"):
+        recovery.validate_corrupt_terminal(*_evidence(tmp_path, " \n"))
+
+
 def test_rejects_an_archived_record_without_a_terminal_result(tmp_path: Path) -> None:
     archived, restored, rejection = _evidence(tmp_path, "refused")
     rewrite(archived, lambda document: document["checkpoint"]["work_items"][0].update(result=None))
@@ -155,8 +160,13 @@ def _rejection(mutate: Callable[[dict[str, object]], object]) -> Callable[[Path,
         pytest.param(_item(kind="simulation"), "not coverage aggregate", id="not-aggregate"),
         pytest.param(_second_item, "expected one coverage work item", id="two-items"),
         pytest.param(_item(result=result()), "has a terminal result", id="terminal-result"),
+        pytest.param(_item(state="pending"), "is not running", id="not-running"),
+        pytest.param(_item(attempt_count=0), "has no attempt", id="no-attempt"),
+        pytest.param(_item(active_attempt=None), "has no active attempt", id="no-active-attempt"),
         pytest.param(
-            _item(active_attempt=None), "does not bind the aggregate", id="no-active-attempt"
+            _item(active_attempt=attempt(1, "first/..")),
+            "attempt identity is invalid",
+            id="attempt-id-traversal",
         ),
         pytest.param(
             _remove_attempt_directory,
@@ -203,6 +213,20 @@ def test_aggregate_rejects_faults(
     mutate(simulation, rejection)
 
     with pytest.raises(ValueError, match=message):
+        aggregate.validate(simulation, rejection)
+
+
+def test_aggregate_rejects_a_linked_attempt_directory(tmp_path: Path) -> None:
+    simulation, rejection = _interrupted(tmp_path)
+    attempts = simulation.parent / "record/work-items/0001-0000000000000000/attempts"
+    (attempts / "0001-first").rmdir()
+    (tmp_path / "elsewhere").mkdir()
+    try:
+        (attempts / "0001-first").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    except OSError:
+        pytest.skip("this host cannot create directory symlinks")
+
+    with pytest.raises(ValueError, match="interrupted attempt directory is a link"):
         aggregate.validate(simulation, rejection)
 
 

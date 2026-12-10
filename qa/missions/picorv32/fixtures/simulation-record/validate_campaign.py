@@ -85,9 +85,15 @@ def validate_interrupted_resume(
         completed.get("state") == "complete" and isinstance(completed.get("result"), dict),
         "completed work item had no result before resume",
     )
+    after = _item_for(checkpoint_after, completed_test)
     _need(
-        canonical(completed.get("result"))
-        == canonical(_item_for(checkpoint_after, completed_test).get("result")),
+        after.get("state") == "complete"
+        and after.get("active_attempt") is None
+        and after.get("attempt_count") == completed.get("attempt_count"),
+        "completed work item was reopened during resume",
+    )
+    _need(
+        canonical(completed.get("result")) == canonical(after.get("result")),
         "completed result changed during resume",
     )
     _need(

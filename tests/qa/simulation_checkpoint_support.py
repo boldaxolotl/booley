@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from booley.flows.sim.record.projection import (
     SIMULATION_CHECKPOINT_SCHEMA,
@@ -98,7 +100,7 @@ def _names(work_items: list[dict[str, object]]) -> list[list[str]]:
     return [item["selection"]["names"] for item in work_items]  # type: ignore[index]
 
 
-def rewrite(path: Path, mutate) -> None:
+def rewrite(path: Path, mutate: Callable[[dict[str, Any]], object]) -> None:
     """Apply *mutate* to the JSON document at *path* and write it back canonically."""
     document = json.loads(path.read_bytes())
     mutate(document)

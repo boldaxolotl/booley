@@ -31,19 +31,17 @@ def _validate_interrupted(simulation_path: Path) -> None:
     work_item = items[0]
     _need(work_item.get("kind") == "coverage_aggregate", "work item is not coverage aggregate")
     _need(work_item.get("result") is None, "interrupted aggregate has a terminal result")
-    attempt = work_item.get("active_attempt")
+    _need(work_item.get("state") == "running", "interrupted aggregate is not running")
     count = work_item.get("attempt_count")
-    if not (
-        work_item.get("state") == "running"
-        and type(count) is int
-        and count >= 1
-        and isinstance(attempt, dict)
-    ):
-        raise ValueError("interrupted attempt does not bind the aggregate work item")
-    _need(
-        attempt_directory(simulation_path, work_item, cast("dict[str, object]", attempt)).is_dir(),
-        "interrupted attempt directory is missing",
-    )
+    _need(type(count) is int and count >= 1, "interrupted aggregate has no attempt")
+    attempt = work_item.get("active_attempt")
+    _need(isinstance(attempt, dict), "interrupted aggregate has no active attempt")
+    directory = attempt_directory(simulation_path, work_item, cast("dict[str, object]", attempt))
+    path = simulation_path.parent
+    for part in directory.relative_to(path).parts:
+        path = path / part
+        _need(not path.is_symlink(), f"{path}: interrupted attempt directory is a link")
+    _need(directory.is_dir(), "interrupted attempt directory is missing")
 
 
 def validate(simulation_path: Path, rejection_path: Path) -> None:

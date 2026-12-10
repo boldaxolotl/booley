@@ -17,6 +17,8 @@ from tests.qa.simulation_checkpoint_support import (
     write_simulation_json,
 )
 
+from booley.flows.sim.record.record_paths import attempt_directory_name, work_item_directory_name
+
 
 def test_reads_the_checkpoint_booley_writes(tmp_path: Path) -> None:
     target = tmp_path / "targets" / "sim"
@@ -37,11 +39,42 @@ def test_attempt_directory_follows_the_record_layout(tmp_path: Path) -> None:
 
     path = artifacts.attempt_directory(simulation, item, attempt(3, "retry"))
 
-    assert (
-        path == simulation.parent / "record/work-items/0003-0000000000000002/attempts/0003-retry"
+    assert path == (
+        simulation.parent
+        / "record/work-items"
+        / work_item_directory_name(str(item["work_item_id"]))
+        / "attempts"
+        / attempt_directory_name(3, "retry")
     )
+
+
+@pytest.mark.parametrize(
+    ("ordinal", "attempt_id"),
+    [
+        pytest.param(True, "retry", id="ordinal-bool"),
+        pytest.param(0, "retry", id="ordinal-zero"),
+        pytest.param(10_000, "retry", id="ordinal-too-large"),
+        pytest.param(1, "", id="empty"),
+        pytest.param(1, "first/..", id="slash"),
+        pytest.param(1, "first\\..", id="backslash"),
+        pytest.param(1, " first", id="padded"),
+        pytest.param(1, None, id="not-a-string"),
+    ],
+)
+def test_attempt_directory_refuses_an_invalid_attempt(
+    tmp_path: Path, ordinal: object, attempt_id: object
+) -> None:
+    simulation = tmp_path / "targets" / "sim" / "simulation.json"
     with pytest.raises(ValueError, match="attempt identity is invalid"):
-        artifacts.attempt_directory(simulation, item, attempt(True, "retry"))  # type: ignore[arg-type]
+        artifacts.attempt_directory(
+            simulation,
+            work_item(2, "quick"),
+            {"attempt_ordinal": ordinal, "attempt_id": attempt_id},
+        )
+
+
+def test_attempt_directory_refuses_an_invalid_work_item(tmp_path: Path) -> None:
+    simulation = tmp_path / "targets" / "sim" / "simulation.json"
     with pytest.raises(ValueError, match="work item identity is invalid"):
         artifacts.attempt_directory(simulation, {"work_item_id": "item:x"}, attempt())
 
@@ -98,6 +131,37 @@ def _set_checkpoint(**fields: object) -> Callable[[dict[str, object]], object]:
             _set_checkpoint(simulation_record_id="other"),
             "names a different Simulation Record than its checkpoint",
             id="record-id",
+        ),
+        pytest.param(
+            lambda document: (
+                document.pop("simulation_record_id"),
+                document["checkpoint"].pop("simulation_record_id"),
+            ),
+            "Simulation Record identity is invalid",
+            id="record-id-missing",
+        ),
+        pytest.param(
+            lambda document: (
+                document.update(simulation_record_id=[]),
+                document["checkpoint"].update(simulation_record_id=[]),
+            ),
+            "Simulation Record identity is invalid",
+            id="record-id-not-a-string",
+        ),
+        pytest.param(
+            lambda document: document.update(complete="true"),
+            "complete flag is invalid",
+            id="complete-not-boolean",
+        ),
+        pytest.param(
+            lambda document: document.pop("complete"),
+            "complete flag is invalid",
+            id="complete-missing",
+        ),
+        pytest.param(
+            _set_checkpoint(**{"$schema": "booley.simulation-checkpoint/v9"}),
+            "checkpoint schema is not supported",
+            id="checkpoint-schema",
         ),
         pytest.param(
             lambda document: document.pop("checkpoint"),

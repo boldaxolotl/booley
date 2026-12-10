@@ -45,7 +45,11 @@ def validate_corrupt_terminal(
     rejection = _load(rejection_path)
     _need(rejection.get("exit_code") == 2, "corrupt resume did not exit 2")
     # The 0.6.0 release QA Run confirms the wording; until then any refusal passes.
-    _need(isinstance(rejection.get("diagnostic"), str), "corrupt resume diagnostic is missing")
+    diagnostic = rejection.get("diagnostic")
+    _need(
+        isinstance(diagnostic, str) and bool(diagnostic.strip()),
+        "corrupt resume diagnostic is missing",
+    )
     attempts = rejection.get("attempts_before")
     _need(attempts == rejection.get("attempts_after"), "corrupt resume created an attempt")
     control = rejection.get("control_diagnostic")

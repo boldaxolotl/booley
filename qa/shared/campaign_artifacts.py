@@ -37,6 +37,8 @@ _ITEM_STATE_KEYS = ("state", "attempt_count", "active_attempt", "result")
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _WORK_ITEM_ID = re.compile(r"item:(\d+):([0-9a-f]{16})")
+#: One path component, as Booley names attempt directories.
+_ATTEMPT_ID = re.compile(r"[^\s/\\\x00](?:[^/\\\x00]*[^\s/\\\x00])?")
 
 
 def _need(condition: bool, message: str) -> None:
@@ -70,28 +72,39 @@ def load_simulation_json(path: Path) -> tuple[dict[str, object], dict[str, objec
     _need(
         projection.get("$schema") == PROJECTION_SCHEMA, f"{path}: not a Booley 0.6 simulation.json"
     )
-    missing = f"{path}: simulation.json has no Simulation Record checkpoint"
-    checkpoint = _object(projection.get("checkpoint"), missing)
-    _need(checkpoint.get("$schema") == CHECKPOINT_SCHEMA, missing)
+    _need(isinstance(projection.get("complete"), bool), f"{path}: complete flag is invalid")
+    checkpoint = _object(
+        projection.get("checkpoint"),
+        f"{path}: simulation.json has no Simulation Record checkpoint",
+    )
+    _need(
+        checkpoint.get("$schema") == CHECKPOINT_SCHEMA,
+        f"{path}: checkpoint schema is not supported",
+    )
     items = checkpoint.get("work_items")
     _need(
         isinstance(items, list) and all(isinstance(item, dict) for item in items),
         f"{path}: checkpoint work items are invalid",
     )
+    record_id = projection.get("simulation_record_id")
     _need(
-        checkpoint.get("simulation_record_id") == projection.get("simulation_record_id"),
-        "simulation.json names a different Simulation Record than its checkpoint",
+        isinstance(record_id, str) and bool(record_id),
+        f"{path}: Simulation Record identity is invalid",
+    )
+    _need(
+        checkpoint.get("simulation_record_id") == record_id,
+        f"{path}: simulation.json names a different Simulation Record than its checkpoint",
     )
     digest = checkpoint.get("manifest_sha256")
     _need(
         isinstance(digest, str) and _DIGEST.fullmatch(digest) is not None,
-        "checkpoint manifest digest is invalid",
+        f"{path}: checkpoint manifest digest is invalid",
     )
     return projection, checkpoint, raw
 
 
 def work_items(checkpoint: dict[str, object]) -> list[dict[str, object]]:
-    """Return the checkpoint's work items, as ``load_simulation_json`` validated them."""
+    """Return the work items of a checkpoint that ``load_simulation_json`` returned."""
     return cast("list[dict[str, object]]", checkpoint["work_items"])
 
 
@@ -124,7 +137,10 @@ def attempt_directory(
         raise ValueError("work item identity is invalid")
     ordinal, attempt_id = attempt.get("attempt_ordinal"), attempt.get("attempt_id")
     _need(
-        type(ordinal) is int and isinstance(attempt_id, str) and bool(attempt_id),
+        type(ordinal) is int
+        and 1 <= ordinal <= 9_999
+        and isinstance(attempt_id, str)
+        and _ATTEMPT_ID.fullmatch(attempt_id) is not None,
         "attempt identity is invalid",
     )
     item_directory = f"{int(match.group(1)) + 1:04d}-{match.group(2)}"
