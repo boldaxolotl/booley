@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -16,14 +17,20 @@ from booley.mcp import _bootstrap
 from booley.mcp import server as mcp_server
 
 
-def _server(tmp_path, monkeypatch):
-    """Build the SDK server over the real catalog; its endpoint child process is faked."""
+def _built(tmp_path, monkeypatch, logs_dir=None):
+    """Build the SDK server and its catalog reader over the real catalog; its endpoint child
+    process is faked."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "runtime"))
-    monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "logs"))
+    monkeypatch.setenv("BOOLEY_LOGS_DIR", logs_dir or str(tmp_path / "logs"))
     fake.install(monkeypatch)
     # Private seam: only `main()` builds the SDK server, and it serves until stopped.
-    return mcp_server._build_server()[0]
+    return mcp_server._build_server()
+
+
+def _server(tmp_path, monkeypatch):
+    """Build the SDK server over the real catalog; its endpoint child process is faked."""
+    return _built(tmp_path, monkeypatch)[0]
 
 
 @pytest.fixture
@@ -63,7 +70,7 @@ def project_sdk(tmp_path, monkeypatch, catalog_dir):
 
 def _http_app(sdk):
     # Private seam: `main()` serves the HTTP app on a fixed loopback port until stopped.
-    return mcp_server._streamable_http_app(sdk)
+    return mcp_server._streamable_http_app(sdk, lambda: {})
 
 
 def test_modern_inprocess_client_lists_and_calls_without_initialize(source_sdk) -> None:
@@ -140,6 +147,50 @@ def test_identity_route_answers_without_an_mcp_session_on_loopback_hosts_only(so
     assert sdk._session_manager._server_instances == {}
     assert foreign_host.status_code == 421
     assert foreign_origin.status_code == 403
+
+
+@pytest.mark.parametrize("case", ["live", "discovery-error", "relative-logs"])
+def test_catalog_route_reports_the_live_catalog_without_an_mcp_session(
+    tmp_path, monkeypatch, catalog_dir, case
+) -> None:
+    from starlette.testclient import TestClient
+
+    if case == "discovery-error":
+        # A Project endpoint that fails to import: the live discovery reports it.
+        (catalog_dir / "mcp_tools").mkdir()
+        (catalog_dir / "mcp_tools" / "broken.py").write_text(
+            "raise RuntimeError('broken endpoint boom')\n"
+            "class Broken(McpTool):\n"
+            "    name = 'broken_check'\n"
+            "    description = 'Check the design'\n",
+            encoding="utf-8",
+        )
+    sdk, catalog = _built(tmp_path, monkeypatch, "logs" if case == "relative-logs" else None)
+    # Private seam: `main()` serves the HTTP app on a fixed loopback port until stopped.
+    client = TestClient(
+        mcp_server._streamable_http_app(sdk, catalog), base_url="http://127.0.0.1:8814"
+    )
+
+    answer = client.get("/.well-known/booley/mcp/catalog")
+    foreign_host = client.get(
+        "/.well-known/booley/mcp/catalog", headers={"Host": "attacker.invalid"}
+    )
+
+    assert answer.status_code == 200
+    reply = answer.json()
+    assert "mcp-session-id" not in answer.headers
+    # Private state: the session manager exposes no session count.
+    assert sdk._session_manager._server_instances == {}
+    assert foreign_host.status_code == 421
+    if case == "discovery-error":
+        (error,) = reply["errors"]
+        assert error.startswith("IMPORT FAILED: custom MCP tool ")
+        assert "broken endpoint boom" in error
+        return
+    assert "bwave" in reply["tools"]
+    assert reply["errors"] == []
+    assert Path(reply["logs_dir"]).is_absolute()
+    assert Path(reply["logs_dir"]).resolve() == (tmp_path / "logs").resolve()
 
 
 @pytest.mark.parametrize(
