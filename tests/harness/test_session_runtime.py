@@ -3926,6 +3926,128 @@ def test_runtime_creation_and_resume_admission_parity(
         _check_wrong_container_id_case(project, stamp.image_id, docker, name)
 
 
+def _start_as_before_both_clis(
+    project: Path, clis: tuple[str, ...], **options: str
+) -> tuple[sandbox_spec.SandboxSpec, str]:
+    """Issue and start *project* as Booley did before every Sandbox offered both CLIs.
+
+    The record lists *clis* only. Returns the issued spec and the running Sandbox's name.
+    """
+    from booley.runtime import auth_token
+
+    plans = tuple(
+        auth_token.credential_plan(cli, "subscription", include_login_file=False) for cli in clis
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        # No entry point issues a record narrower than both CLIs any more.
+        mp.setattr(runtime_spec, "_credential_plans", lambda *_args: plans)
+        spec, _stamp = issue_project(project, **options)
+        return spec, sr.up(project)
+
+
+def _stop(docker: FakeDocker, name: str) -> None:
+    docker.containers[name] = docker.containers[name] | {"Running": False}
+
+
+def _runs(docker: FakeDocker) -> int:
+    return sum(1 for call in docker.calls if call[:1] == ["run"])
+
+
+_BOTH_SUBSCRIPTION = {"claude": "subscription", "codex": "subscription"}
+
+
+@pytest.mark.parametrize(
+    ("toml", "old_clis", "options", "start"),
+    [
+        pytest.param(
+            '[agent]\ndefault = "claude"\n',
+            ("claude",),
+            {},
+            lambda project: sr.ensure(project, ui=False),
+            id="one-cli-up",
+        ),
+        # The record's CLI stays the default though no booley.toml names one.
+        pytest.param(
+            None,
+            ("claude",),
+            {"agent_app": "claude"},
+            lambda project: sr.ensure(project, ui=False, rebuild=True),
+            id="one-cli-no-default-rebuild",
+        ),
+        pytest.param(
+            '[agent]\nclis = ["codex", "claude"]\n',
+            ("codex", "claude"),
+            {},
+            lambda project: sr.enter(project, ["true"], tty=False),
+            id="codex-first-enter",
+        ),
+    ],
+)
+def test_an_old_sandbox_is_reissued_for_both_clis_when_it_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toml, old_clis, options, start
+) -> None:
+    project, docker = _real_issued_project(tmp_path, monkeypatch, toml=toml)
+    old, name = _start_as_before_both_clis(project, old_clis, **options)
+    stamp = runtime_spec.stamp_path(project)
+    sr.validate(project)  # a running old Sandbox stays usable
+    assert not sr.ensure(project, ui=False).started
+    assert list(runtime_spec.load_issued_record(project).spec.cli_policies) == list(old_clis)
+
+    _stop(docker, name)
+    runs = _runs(docker)
+    start(project)
+
+    new = runtime_spec.load_issued_record(project).spec
+    assert list(new.cli_policies.items()) == list(_BOTH_SUBSCRIPTION.items())
+    assert new.agent_app == old.agent_app
+    assert set(old.volume_mounts) <= set(new.volume_mounts)  # each login volume is kept
+    assert _runs(docker) == runs + 1
+    reissued = stamp.read_bytes()
+    _stop(docker, name)
+    start(project)
+    assert stamp.read_bytes() == reissued
+
+
+def test_an_interrupted_reissue_completes_at_the_next_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    toml = '[agent]\ndefault = "claude"\n'
+    project, docker = _real_issued_project(tmp_path, monkeypatch, toml=toml)
+    _old, name = _start_as_before_both_clis(project, ("claude",))
+    _stop(docker, name)
+    old = runtime_spec.stamp_path(project).read_bytes()
+    errors: list[BaseException] = []
+
+    def start() -> None:
+        try:
+            sr.ensure(project, ui=False)
+        except sr.SessionError as exc:
+            errors.append(exc)
+
+    # Hold the start once the old container is gone, and change what issuance reads.
+    docker.pause_after("rm", "-f", docker.containers[name].get("Id", name))
+    worker = threading.Thread(target=start)
+    worker.start()
+    try:
+        docker.wait_until_paused()
+        (project / ".booley" / "booley.toml").write_bytes(
+            (toml + '[agent.auth]\ncodex = "api_key"\n').encode()
+        )
+    finally:
+        docker.resume()
+        worker.join(hang_guard_s())
+
+    [error] = errors
+    assert "cannot reissue the Sandbox spec for both Agent CLIs" in str(error)
+    assert "booley session refresh" in str(error)
+    assert runtime_spec.stamp_path(project).read_bytes() == old
+    assert name not in docker.containers
+    (project / ".booley" / "booley.toml").write_bytes(toml.encode())
+    assert sr.ensure(project, ui=False).started
+    spec = runtime_spec.load_issued_record(project).spec
+    assert list(spec.cli_policies.items()) == list(_BOTH_SUBSCRIPTION.items())
+
+
 @pytest.fixture
 def cli_project(
     workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_docker: FakeDocker

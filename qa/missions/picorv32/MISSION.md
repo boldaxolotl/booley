@@ -85,8 +85,8 @@ Try:
 - Allow both: `[agent] clis = ["claude", "codex"]`, with `auth` set per CLI.
   `booley auth --status`, then `booley auth --cli codex` and
   `booley auth --cli claude`.
-- `codex` and `claude` each get Booley's MCP tools; a CLI not in `clis` gets
-  none.
+- `codex` and `claude` each get Booley's MCP tools, also with
+  `clis = ["claude"]`: every Sandbox offers both CLIs.
 - A `[models]` entry that runs one Specialist on the non-default CLI; the
   Specialist runs there, and a model that account can't run fails naming the
   entry.

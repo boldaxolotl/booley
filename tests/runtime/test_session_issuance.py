@@ -280,7 +280,7 @@ def _skill_mounts_enabled(project: Path, tmp_path: Path, monkeypatch: pytest.Mon
 @pytest.mark.parametrize(
     ("operation", "change", "match"),
     [
-        pytest.param("preview", "agent-config", r"not allowed by \[agent\] clis", id="seal-time"),
+        pytest.param("preview", "agent-config", "policies differ", id="seal-time"),
         pytest.param("issue", "egress", "egress mode", id="persist-egress"),
         pytest.param("issue", "skill", "generated bind source", id="persist-bind"),
     ],
@@ -312,7 +312,7 @@ def test_issuance_revalidates_what_changed_while_it_ran(
     try:
         docker.wait_until_paused()
         if change == "agent-config":
-            (project / ".booley" / "booley.toml").write_text('[agent]\nprovider="codex"\n')
+            (project / ".booley" / "booley.toml").write_text('[agent.auth]\ncodex = "api_key"\n')
         elif change == "egress":
             _set_host_egress("unproxied")
         else:
@@ -1062,7 +1062,11 @@ def test_licensed_seal_gives_vscode_and_headless_the_same_networks_and_labels(
     headless = session_argv.docker_run_argv_from_spec(typed, "session")
 
     assert flag_values(headless, "--network") == {shared, private}
-    assert set(headless) & auth_token.CREDENTIAL_ENV_KEYS == {"ANTHROPIC_API_KEY"}
+    # A string ``api_key`` bills Codex too, though ``clis`` lists Claude only.
+    assert set(headless) & auth_token.CREDENTIAL_ENV_KEYS == {
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+    }
     assert headless.environment["ANTHROPIC_API_KEY"] == "SYNTHETIC_ANTHROPIC"
     assert "SYNTHETIC" not in " ".join(headless)
     assert set(runtime_spec.labels(stamp)) <= {f"{k}={v}" for k, v in spec.labels.items()}
@@ -1649,7 +1653,11 @@ def _issued_t3_policy_file(spec: sandbox_spec.SandboxSpec) -> Path:
     return resolved
 
 
-def test_reissue_after_a_clis_change_rewrites_the_t3_code_policy(
+def _signin_ids(policy: Mapping[str, Any]) -> list[str]:
+    return [script["id"] for script in policy["settings"]["defaultProjectScripts"]["value"]]
+
+
+def test_t3_code_policy_offers_both_clis_and_follows_auth_changes(
     issued, docker: FakeDocker, monkeypatch
 ):
     image_policy = (
@@ -1673,8 +1681,10 @@ def test_reissue_after_a_clis_change_rewrites_the_t3_code_policy(
     )
     assert mount in issued_spec.bind_mounts
     limits = json.loads(narrowed)["limits"]
-    assert limits["providers"]["allowedDrivers"] == ["claudeAgent"]
+    # `clis = ["claude"]` still offers Codex, each with its own sign-in action.
+    assert limits["providers"]["allowedDrivers"] == ["claudeAgent", "codex"]
     assert limits["maxRuntimeMode"] == "approval"
+    assert _signin_ids(json.loads(narrowed)) == ["booley-signin-claude", "booley-signin-codex"]
 
     def make_policy_writable(doc: dict[str, Any]) -> None:
         for bind in doc["sandbox_spec"]["bind_mounts"]:
@@ -1687,7 +1697,7 @@ def test_reissue_after_a_clis_change_rewrites_the_t3_code_policy(
         runtime_spec.validate_issued(project)
     runtime_spec.stamp_path(project).write_bytes(saved)
 
-    _multi_cli_host(issued, monkeypatch, _CLAUDE_AND_CODEX)
+    _multi_cli_host(issued, monkeypatch, _CLAUDE_API_KEY)
     reissued, _ = issue_project(project, agent_app="claude")
     assert reissued.image == issued_spec.image
     reissued_file = _issued_t3_policy_file(reissued)
@@ -1698,6 +1708,7 @@ def test_reissue_after_a_clis_change_rewrites_the_t3_code_policy(
         "allowedDrivers": ["claudeAgent", "codex"],
         "instances": {"codex": {"locked": True}},
     }
+    assert _signin_ids(reissued_policy) == ["booley-signin-codex"]  # Claude bills its key
 
 
 def test_interrupted_policy_copy_leaves_the_issued_spec_alone(issued, monkeypatch):
@@ -1808,14 +1819,39 @@ def _mixed_toml(claude: str, codex: str) -> str:
             "subscription",
             id="gateway",
         ),
-        # The legacy ``provider`` key allows its single app under the primary policy.
+        # Every issued Sandbox offers both CLIs, whatever ``clis`` or ``provider`` lists.
         pytest.param(
             '[agent]\nprovider = "claude"\n',
             "claude",
             {},
-            {"claude": "subscription"},
+            {"claude": "subscription", "codex": "subscription"},
             "subscription",
             id="legacy-provider-key",
+        ),
+        pytest.param(
+            _CLAUDE_ONLY,
+            "claude",
+            {},
+            {"claude": "subscription", "codex": "subscription"},
+            "subscription",
+            id="claude-only",
+        ),
+        # A string ``gateway`` routes Codex only; Claude bills its subscription.
+        pytest.param(
+            '[agent]\nauth = "gateway"\n',
+            "claude",
+            _GATEWAY_ENV,
+            {"claude": "subscription", "codex": "gateway"},
+            "subscription",
+            id="gateway-string",
+        ),
+        pytest.param(
+            _CLAUDE_ONLY + '\n[agent.auth]\ncodex = "api_key"\n',
+            "claude",
+            {},
+            {"claude": "subscription", "codex": "api_key"},
+            "subscription",
+            id="unlisted-auth-entry",
         ),
         # No CLI is seeded for ``none``.
         pytest.param(
@@ -1863,20 +1899,14 @@ _CODEX_TOKEN_SEED = f"{sandbox_spec.AGENT_HOME}/{auth_token.TOKEN_SEED_BASENAME[
     ("toml", "changed", "refusal"),
     [
         pytest.param(
-            '[agent]\ndefault = "claude"\n',
-            '[agent]\ndefault = "codex"\n',
-            r"not allowed by \[agent\] clis$",
-            id="default-without-clis",
+            _CLAUDE_ONLY,
+            _CLAUDE_ONLY + '[agent.auth]\ncodex = "api_key"\n',
+            r"policies differ",
+            id="auth-change",
         ),
         pytest.param(
             _CLAUDE_ONLY,
-            _CLAUDE_AND_CODEX,
-            r"Agent CLIs.*differ from \[agent\] clis.*",
-            id="clis-change",
-        ),
-        pytest.param(
-            _CLAUDE_ONLY,
-            _CLAUDE_ONLY + '[agent.auth]\ncodex = "subscription"\n',
+            _CLAUDE_ONLY + 'auth = "bogus"\n',
             r"\[agent\] is invalid",
             id="invalid-agent-config",
         ),
@@ -1933,12 +1963,12 @@ def test_init_path_seeds_each_listed_cli_under_its_own_policy(issued, monkeypatc
 
 
 @pytest.mark.parametrize("auth", ["", 'auth = "visitor"\n'], ids=["missing", "recorded-visitor"])
-def test_single_cli_spec_seeds_only_claude_as_before(issued, monkeypatch, auth):
+def test_a_claude_only_project_is_issued_both_clis(issued, monkeypatch, auth):
     project, spec, _ = _multi_cli_project(
         issued, monkeypatch, _CLAUDE_ONLY + auth, env={"OPENAI_API_KEY": "SYNTHETIC_OPENAI"}
     )
 
-    assert spec.env["BOOLEY_AGENT_CLIS"] == "claude=subscription"
+    assert spec.env["BOOLEY_AGENT_CLIS"] == "claude=subscription,codex=subscription"
     assert spec.env["BOOLEY_PRIMARY_AUTH"] == "subscription"
     assert spec.forwarded_env_keys == ()
     assert _CODEX_LOGIN_SEED not in _targets(spec)
@@ -1946,20 +1976,22 @@ def test_single_cli_spec_seeds_only_claude_as_before(issued, monkeypatch, auth):
     project_id = sandbox_spec.canonical_project_id(project)
     assert _volumes(spec) == [
         sandbox_spec.state_volume_mount("claude", project_id),
+        sandbox_spec.state_volume_mount("codex", project_id),
         sandbox_spec.t3_state_volume_mount(project_id),
     ]
-    assert ".codex" not in _hooks(spec)
     assert (
         spec.post_start_command
         == f"{sandbox_spec.git_identity_command()} && {sandbox_spec.mcp_post_start_command()}"
     )
 
 
-def test_init_path_refuses_a_forbidden_cli(issued, monkeypatch):
+def test_init_path_issues_codex_for_a_claude_only_project(issued, monkeypatch):
     project, _spec, _home = _multi_cli_project(issued, monkeypatch, _CLAUDE_ONLY)
 
-    with pytest.raises(runtime_spec.RuntimeSpecError, match=r"codex is not in .*clis"):
-        _init_path_spec(project, "codex")
+    spec = _init_path_spec(project, "codex")
+
+    assert spec.env["BOOLEY_AGENT_APP"] == "codex"
+    assert spec.cli_policies == {"claude": "subscription", "codex": "subscription"}
 
 
 _CLAUDE_SUBSCRIPTION = _CLAUDE_ONLY + '\n[agent.auth]\nclaude = "subscription"\n'
@@ -1978,7 +2010,7 @@ def test_unset_to_explicit_subscription_reissue_keeps_the_login_volume(issued, m
     _multi_cli_host(issued, monkeypatch, _CLAUDE_SUBSCRIPTION)
     subscription_spec, _ = issue_project(project, agent_app="claude")
 
-    assert subscription_spec.cli_policies == {"claude": "subscription"}
+    assert subscription_spec.cli_policies == {"claude": "subscription", "codex": "subscription"}
     assert _claude_volume(subscription_spec) == auto_volume
     runtime_spec.validate_issued(project)
 
@@ -2438,7 +2470,7 @@ def test_t3_policy_publish_order_retry_withdrawal_and_orphan_pruning(
 
     orphan = policy1.parent / ("f" * 64 + ".json")
     orphan.write_bytes(b"{}\n")
-    _set_toml(project1, _CLAUDE_AND_CODEX)
+    _set_toml(project1, _CLAUDE_API_KEY)
     policy2 = _issued_t3_policy_file(issue_project(project1, agent_app="claude")[0])
     assert policy2 != policy1 and policy2.is_file() and policy1.is_file() and not orphan.exists()
 
@@ -2480,14 +2512,15 @@ def test_validate_issued_returns_typed_spec_with_digest_env(
     assert f"{sandbox_spec.SPEC_DIGEST_ENV}={stamp.spec_sha256}" in argv
 
 
-def test_validate_issued_preserves_cli_order_and_rejects_drift(
+def test_validate_issued_records_claude_first_and_rejects_drift(
     issued, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    non_alpha = '[agent]\nclis = ["codex", "claude"]\n'
-    project, _home = _multi_cli_host(issued, monkeypatch, non_alpha)
+    codex_first = '[agent]\nclis = ["codex", "claude"]\n'
+    project, _home = _multi_cli_host(issued, monkeypatch, codex_first)
     spec, _stamp = issue_project(project, agent_app="codex")
     record = runtime_spec.validate_issued(project)
-    assert list(record.spec.cli_policies) == ["codex", "claude"]
+    assert list(record.spec.cli_policies) == ["claude", "codex"]
+    assert record.spec.agent_app == "codex"
 
     stamp_file = runtime_spec.stamp_path(project)
     saved = stamp_file.read_bytes()
@@ -2496,7 +2529,7 @@ def test_validate_issued_preserves_cli_order_and_rejects_drift(
     with pytest.raises(runtime_spec.RuntimeSpecError, match="digest"):
         runtime_spec.validate_issued(project)
 
-    # Unauthorized agent_app with empty cli_policies (resealed) is refused.
+    # An Agent CLI with an empty record (resealed) is refused.
     stamp_file.write_bytes(saved)
     _set_toml(project, _CLAUDE_ONLY)
     doc = json.loads(saved.decode("utf-8"))
@@ -2508,7 +2541,7 @@ def test_validate_issued_preserves_cli_order_and_rejects_drift(
     raw_spec["env"][sandbox_spec.SPEC_DIGEST_ENV] = new_digest
     raw_spec["labels"][sandbox_spec.SPEC_DIGEST_LABEL] = new_digest
     stamp_file.write_text(json.dumps(doc), encoding="utf-8")
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="not allowed by \\[agent\\] clis"):
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="policies differ"):
         runtime_spec.validate_issued(project)
 
     # Invalid booley.toml [agent] raises ProjectConfigError before reading T3 policy file.
@@ -2753,7 +2786,7 @@ def test_validate_issued_rejects_gateway_cli_and_policy_mount_drift(
 
     stamp_file.write_bytes(saved)
     _set_toml(project, _CLAUDE_ONLY)
-    with pytest.raises(runtime_spec.RuntimeSpecError, match=r"differ from \[agent\] clis"):
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="policies differ"):
         runtime_spec.validate_issued(project)
 
     issue_project(project, agent_app=sandbox_spec.APP_NONE)

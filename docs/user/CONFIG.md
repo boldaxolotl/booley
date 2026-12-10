@@ -194,10 +194,9 @@ default = "claude"           # the one used unless you pick another
   [`[models]`](#model-selection-models) entry needs the other CLI. Without it,
   the first entry of `clis` is the default.
 - **`clis`**: listing a second CLI lets a `[models]` entry run a Specialist on
-  it and makes it available inside the Sandbox (see
+  it. Without `clis`, Specialists use only `default`. Booley UI offers both
+  CLIs in every Sandbox, whatever `clis` lists (see
   [Agent CLI logins in the Sandbox](SANDBOX.md#agent-cli-logins-in-the-sandbox)).
-  It also decides which agents Booley UI offers in the Sandbox. Without `clis`,
-  the Project uses only `default`.
 
 `booley init` asks for the default CLI (Enter picks `claude`) and keeps your
 answer on re-runs. `booley init --provider codex` skips the prompt.
@@ -220,9 +219,9 @@ auth = "subscription"   # "subscription" or "api_key"
 Leave `auth` out and the subscription pays, whatever API key is exported.
 `booley doctor` still fails on a missing `auth`, so the choice is on record.
 
-A single value applies to every CLI in `clis`. To bill each CLI differently,
-use a table with one entry per CLI; `booley doctor` fails for a CLI you leave
-out:
+A single value applies to both CLIs. To bill each CLI differently, use a
+table with one entry per CLI; `booley doctor` fails for a CLI in `clis` you
+leave out:
 
 ```toml
 [agent]
@@ -233,7 +232,8 @@ claude = "subscription"
 codex = "api_key"
 ```
 
-A table may name only CLIs listed in `clis`.
+A table may also name a CLI that `clis` does not list, since every Sandbox
+offers both.
 
 `booley doctor` checks that the credential you picked exists, so Booley never
 quietly bills the other one:

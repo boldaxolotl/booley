@@ -24,7 +24,7 @@ from pathlib import Path
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config import agent_app
-from booley.config.agent import RetiredAuthError
+from booley.config.agent import AGENT_CLIS, RetiredAuthError
 from booley.config.eda import EdaConfig
 from booley.core import docker_cli, sandbox_layout
 from booley.core.booley_dir import BOOLEY_DIR_NAME
@@ -138,6 +138,7 @@ class _InspectedSpec:
     app: str | None
     cli_policies: Callable[[], Mapping[str, str]]
     image: object
+    issued: bool = False
 
 
 def _check_sandbox_spec(request: RuntimeInspectionRequest, report: Findings) -> None:
@@ -197,7 +198,7 @@ def _check_issued_spec(request: RuntimeInspectionRequest, report: Findings) -> N
         )
         return
     inspected = _InspectedSpec(
-        "issued Sandbox spec", spec.agent_app, lambda: spec.cli_policies, spec.image
+        "issued Sandbox spec", spec.agent_app, lambda: spec.cli_policies, spec.image, issued=True
     )
     if _preconditions_current(request, inspected, report):
         _compare_with_expected_spec(request, spec, report)
@@ -251,7 +252,11 @@ def _provider_current(
 def _cli_set_current(
     request: RuntimeInspectionRequest, spec: _InspectedSpec, report: Findings
 ) -> bool:
-    """Whether the spec's recorded Agent CLI set is the one ``[agent]`` allows."""
+    """Whether the spec's recorded Agent CLI set and its app agree with ``[agent]``.
+
+    A Booley-issued record lists every Agent CLI, whatever ``[agent] clis`` lists; a
+    hand-written one lists ``[agent] clis``. Either way ``BOOLEY_AGENT_APP`` is listed.
+    """
     declared = request.declared_clis or (
         (pinned,) if (pinned := request.declared_provider) else None
     )
@@ -262,12 +267,15 @@ def _cli_set_current(
     except ValueError as exc:
         report.fail(f"{spec.source} Agent CLI record is malformed: {exc}", request.remedy)
         return False
-    if set(recorded) != set(declared) or (
-        spec.app in auth_token.CREDENTIALS and spec.app not in recorded
+    expected = f"[agent] clis {list(declared)}"
+    if spec.issued:
+        expected = f"both Agent CLIs {list(AGENT_CLIS)} with BOOLEY_AGENT_APP in {expected}"
+    if set(recorded) != set(AGENT_CLIS if spec.issued else declared) or (
+        spec.app in auth_token.CREDENTIALS and spec.app not in declared
     ):
         report.fail(
             f"{spec.source} Agent CLIs {list(recorded)} (BOOLEY_AGENT_APP '{spec.app}') != "
-            f"[agent] clis {list(declared)}: the Sandbox seeds credentials and state for a "
+            f"{expected}: the Sandbox seeds credentials and state for a "
             "different set, and the Booley MCP entry may be registered for the wrong CLI",
             request.remedy,
         )
@@ -327,8 +335,8 @@ def _credential_policy_inspectable(
             request.project_root, booley_dir=request.booley_dir, selected=app
         )
         # Called only for its errors: a policy that cannot be planned cannot be seeded.
-        # Every listed CLI is planned, as init plans them.
-        for cli in found.clis if app in found.clis else (app,):
+        # Every Agent CLI is planned, as issuance plans them.
+        for cli in tuple(found.policies) if app in auth_token.CREDENTIALS else (app,):
             auth_token.credential_plan(
                 cli,
                 found.policies.get(cli, found.policies[found.default]),

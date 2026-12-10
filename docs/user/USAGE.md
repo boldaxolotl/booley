@@ -109,9 +109,8 @@ Don't continue until `booley host doctor` shows no failures or warnings.
    [Sign-in and billing](SETUP.md#sign-in-and-billing)). Then start a thread on
    the main checkout (your Project folder) and choose Claude or Codex.
 
-    Every Agent CLI listed in `[agent] clis` in `.booley/booley.toml` gets
-    Booley's tools and skills and the sign-in its `[agent.auth]` policy allows;
-    an unlisted one gets none. See
+    Both Agent CLIs get Booley's tools and skills and the sign-in their
+    `[agent] auth` policy in `.booley/booley.toml` allows. See
     [Agent CLI logins in the Sandbox](SANDBOX.md#agent-cli-logins-in-the-sandbox).
 
     If the agent still can't sign in, run `booley auth --status` in a container

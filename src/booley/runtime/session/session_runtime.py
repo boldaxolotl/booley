@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -176,6 +177,7 @@ def _ensure_unlocked(
     before_stop: Callable[[Sandbox], None] | None = None,
 ) -> EnsureResult:
     """Reuse the selected Sandbox, or run the headless startup transaction."""
+    _reissue_for_both_clis(workspace, rebuild=rebuild, before_stop=before_stop)
     sandbox_up.validate_up_spec(workspace)
     refuse_devcontainers_containers(workspace)
     request = replace(sandbox_up.prepare_up_request(workspace), ui=ui)
@@ -208,6 +210,38 @@ def _ensure_unlocked(
         before_stop=before_stop,
     )
     return EnsureResult(request.name, True)
+
+
+def _reissue_for_both_clis(
+    workspace: Path, *, rebuild: bool, before_stop: Callable[[Sandbox], None] | None = None
+) -> None:
+    """Reissue, once, a spec issued before every Sandbox offered both Agent CLIs.
+
+    A running Sandbox keeps its spec until it next starts, unless *rebuild* replaces it.
+    The old container goes first, since its mounts cannot match the new spec; state
+    volumes stay, so each CLI keeps its login. An interruption leaves the old record
+    and no container, and the next start reissues again.
+    """
+    from booley.runtime.session import session_issuance
+
+    request = session_issuance.issued_before_both_clis(workspace)
+    if request is None or (not rebuild and resolve_running_sandbox(workspace) is not None):
+        return
+    try:
+        preview = session_issuance.preview_issuance(request)
+        sandbox_up.remove_headless_container(workspace, before_stop=before_stop)
+        license_relay.remove(license_relay.resources(workspace))
+        session_issuance.issue(request, expected=preview)
+    except session_issuance.RuntimeSpecError as exc:
+        raise SessionError(
+            f"cannot reissue the Sandbox spec for both Agent CLIs: {exc}; "
+            f"{sandbox_remedy(workspace)}"
+        ) from exc
+    print(
+        "Reissued the Sandbox spec so it offers both Agent CLIs; the Sandbox is "
+        "recreated from it and keeps its Agent CLI logins.",
+        file=sys.stderr,
+    )
 
 
 def _recover_before_lifecycle(retry_command: str | None) -> None:
@@ -495,6 +529,7 @@ def _validate_selected_runtime(request: sandbox_up.UpRequest, selected: Sandbox)
 
 def _select_or_start_project_runtime(workspace: Path) -> tuple[Sandbox, dict[str, str]]:
     """Select the one current runtime, or create/resume the headless Sandbox."""
+    _reissue_for_both_clis(workspace, rebuild=False)
     sandbox_up.validate_up_spec(workspace)
     selected = resolve_running_sandbox(workspace)
     if selected is None:

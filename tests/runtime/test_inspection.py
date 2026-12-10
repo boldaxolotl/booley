@@ -20,7 +20,7 @@ from tests.sharing_error_support import hold_opens
 from tests.subprocess_budget import run_bounded_child
 
 from booley.config import gateway
-from booley.config.agent import SANDBOX_IMAGE
+from booley.config.agent import AGENT_CLIS, SANDBOX_IMAGE
 from booley.config.eda import EdaConfig
 from booley.core.host_shell import quote_arg
 from booley.eda.provisioning.licensing.flexnet_docker import (
@@ -65,7 +65,8 @@ def _messages(report, severity: str) -> list[str]:
 
 
 def _typed(app: str, *, image: str = SANDBOX_IMAGE, clis: tuple[str, ...] = ()) -> SandboxSpec:
-    clis = clis or (() if app == sandbox_spec.APP_NONE else (app,))
+    """An issued spec for *app*, recording *clis* (default: both CLIs, as Booley issues)."""
+    clis = clis or (() if app == sandbox_spec.APP_NONE else AGENT_CLIS)
     return SandboxSpec(
         image=image, agent_app=app, cli_policies=dict.fromkeys(clis, "subscription")
     )
@@ -443,19 +444,22 @@ def test_agent_app_drift_fails(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("app", "fragments"),
+    ("app", "fragments", "clis"),
     [
         pytest.param(
-            sandbox_spec.APP_CLAUDE, ["['claude']", "['claude', 'codex']"], id="other-cli-set"
+            sandbox_spec.APP_CLAUDE,
+            ["['claude']", "['claude', 'codex']"],
+            ("claude",),
+            id="other-cli-set",
         ),
-        pytest.param(sandbox_spec.APP_NONE, ["BOOLEY_AGENT_APP 'none'"], id="none-spec"),
+        pytest.param(sandbox_spec.APP_NONE, ["BOOLEY_AGENT_APP 'none'"], (), id="none-spec"),
     ],
 )
-def test_cli_record_failures_name_the_problem(tmp_path, monkeypatch, app, fragments):
+def test_cli_record_failures_name_the_problem(tmp_path, monkeypatch, app, fragments, clis):
     rec = _configuration(
         tmp_path,
         monkeypatch,
-        _typed(app),
+        _typed(app, clis=clis),
         declared_provider="claude",
         declared_clis=("claude", "codex"),
     )
@@ -664,3 +668,31 @@ def test_inspection_ignores_ambiguous_host_claude_config_under_subscription(
     monkeypatch.setattr(idk, "image_id", lambda image: image)  # boundary: Docker image lookup
     failures = _messages(inspection.inspect_runtime(request).configuration, "fail")
     assert not any("credential policy or seed could not be inspected" in msg for msg in failures)
+
+
+def test_inspection_plans_every_agent_cli_as_issuance_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-isolated"))
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    project = tmp_path / "proj"
+    (project / ".booley").mkdir(parents=True)
+    toml = b'[agent]\nclis = ["claude"]\nauth = "api_key"\n'
+    (project / ".booley" / "booley.toml").write_bytes(toml)
+    store_issued_spec(project, _typed("claude", image="booley-sandbox"))
+    monkeypatch.setattr(idk, "image_id", lambda image: image)  # boundary: Docker image lookup
+    request = inspection.RuntimeInspectionRequest(
+        project, "booley-sandbox", None, booley_dir=project / ".booley"
+    )
+
+    def unusable() -> bool:
+        failures = _messages(inspection.inspect_runtime(request).configuration, "fail")
+        return any("credential policy or seed could not be inspected" in m for m in failures)
+
+    # Codex bills the string ``api_key`` too, though ``clis`` lists Claude only.
+    monkeypatch.setenv("OPENAI_API_KEY", "SYNTHETIC OPENAI")
+    assert unusable()
+    monkeypatch.setenv("OPENAI_API_KEY", "SYNTHETIC_OPENAI")
+    assert not unusable()

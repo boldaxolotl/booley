@@ -1165,7 +1165,8 @@ def test_auth_selects_only_the_owning_project(
 
 @pytest.mark.parametrize(
     ("in_project", "app", "expected_apps", "expected_rc"),
-    [(False, None, (), 0), (True, None, ("codex",), 0), (True, "claude", ("claude",), 0)],
+    # A string ``api_key`` bills Claude too, and no Anthropic key is exported: rc 1.
+    [(False, None, (), 0), (True, None, ("codex",), 0), (True, "claude", ("claude",), 1)],
 )
 def test_auth_status_reports_the_selected_clis(
     auth_main, tmp_path, monkeypatch, capsys, in_project, app, expected_apps, expected_rc

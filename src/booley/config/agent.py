@@ -65,8 +65,8 @@ VALID_AUTH_MODES = ("subscription", "api_key")
 _ENV_AUTH_MODES = (*VALID_AUTH_MODES, GATEWAY_AUTH, VISITOR_AUTH)
 DEFAULT_AUTH = "subscription"
 
-# remoteEnv key of a Booley-issued Sandbox spec recording its allowed Agent CLIs and
-# each CLI's policy, as ``claude=subscription,codex=api_key`` in ``[agent] clis`` order.
+# remoteEnv key of a Booley-issued Sandbox spec recording its Agent CLIs and each CLI's
+# policy, as ``claude=subscription,codex=api_key``, Claude first.
 AGENT_CLIS_ENV = "BOOLEY_AGENT_CLIS"
 
 
@@ -203,7 +203,7 @@ class AgentSettings:
     default_cli: str = _DEFAULT_PROVIDER
     # The Agent CLIs this Project may run; empty means just the default CLI.
     clis: tuple[str, ...] = ()
-    # One auth policy per listed CLI; an unlisted CLI reads as ``subscription``.
+    # One auth policy per Agent CLI, listed or not (an issued Sandbox offers both).
     auth: Mapping[str, str] = field(default_factory=dict)
     # [models]: Specialist name -> pinned model ID. Absent = the default CLI's built-in model.
     # A ``tuple`` value is the hidden fallback list (ADR 0084 amendment, #2836): models tried
@@ -504,32 +504,29 @@ def unrecorded_cli_policy(cli: str, project_root: Path) -> str:
     return VISITOR_AUTH if policy == GATEWAY_AUTH else policy
 
 
-def _declared_policies(declared: DeclaredAgent, clis: tuple[str, ...]) -> dict[str, str]:
-    """One declared policy per listed CLI: ``[agent] auth``, else ``subscription``."""
+def _declared_policies(declared: DeclaredAgent) -> dict[str, str]:
+    """One declared policy per Agent CLI, Claude first, whatever ``[agent] clis`` lists.
+
+    The ``[agent.auth]`` entry, else a string ``[agent] auth`` the CLI accepts, else
+    ``subscription``. A string ``gateway`` routes Codex only, so Claude then bills its
+    subscription.
+    """
     auth = declared.auth
     if isinstance(auth, str):
-        if auth == GATEWAY_AUTH and "claude" in clis:
-            raise BackendConfigError(
-                "booley.toml [agent] auth='gateway' routes Codex only but claude is listed; "
-                "use an [agent.auth] table: codex = 'gateway'"
-            )
-        return dict.fromkeys(clis, policy_in_force(auth))
-    unlisted = [cli for cli in auth or {} if cli not in clis]
-    if unlisted:
-        raise BackendConfigError(f"booley.toml [agent.auth] {unlisted[0]} is not in [agent] clis")
-    return {cli: policy_in_force((auth or {}).get(cli)) for cli in clis}
+        return {
+            cli: policy_in_force(None if auth == GATEWAY_AUTH and cli == "claude" else auth)
+            for cli in AGENT_CLIS
+        }
+    return {cli: policy_in_force((auth or {}).get(cli)) for cli in AGENT_CLIS}
 
 
-def _auth_policies(
-    declared: DeclaredAgent, clis: tuple[str, ...], default_cli: str, *, lazy: bool
-) -> dict[str, str]:
-    """One policy per listed CLI: the declared one, then the environment hand-off."""
-    policies = _declared_policies(declared, clis)
+def _auth_policies(declared: DeclaredAgent, default_cli: str, *, lazy: bool) -> dict[str, str]:
+    """One policy per Agent CLI: the declared one, then the environment hand-off."""
+    policies = _declared_policies(declared)
     if lazy and (recorded := _recorded_cli_policies()):  # an issued spec: the record rules
-        policies.update({cli: p for cli, p in recorded.items() if cli in policies})
+        policies.update(recorded)
     elif gateway_handoff_active():
-        if "codex" in policies:
-            policies["codex"] = GATEWAY_AUTH
+        policies["codex"] = GATEWAY_AUTH
     elif lazy and env_auth_handoff() is not None:
         policies[default_cli] = _env_auth()  # a hand-written spec without the CLI record
     if not inside_session_runtime():  # the gateway is honored in a Sandbox only
@@ -661,7 +658,7 @@ def resolve_agent_clis(
         raise BackendConfigError(
             f"{source} names {default_cli!r}, which is not in booley.toml [agent] clis."
         )
-    return default_cli, clis, _auth_policies(declared, clis, default_cli, lazy=lazy)
+    return default_cli, clis, _auth_policies(declared, default_cli, lazy=lazy)
 
 
 def settings_from_data(
@@ -935,7 +932,7 @@ def _env_auth() -> str:
 
 @dataclass(frozen=True, slots=True)
 class ProjectCredentialPolicies:
-    """The Agent CLIs a Project allows, its default and each CLI's declared policy."""
+    """The Agent CLIs a Project lists, its default and every Agent CLI's declared policy."""
 
     clis: tuple[str, ...]
     default: str
@@ -945,7 +942,7 @@ class ProjectCredentialPolicies:
 def project_credential_policies(
     project_root: Path, *, booley_dir: Path | None = None, selected: str | None = None
 ) -> ProjectCredentialPolicies:
-    """The allowed CLI set with each CLI's declared policy at an already-selected root.
+    """The listed CLI set and every Agent CLI's declared policy at an already-selected root.
 
     Reads booley.toml, and the environment only to tell where ``visitor`` runs
     (:func:`policy_in_force`), and fails closed on invalid input. With no
@@ -974,7 +971,7 @@ def project_credential_policies(
     clis = declared.clis or (default,)
     if default not in clis:
         raise BackendConfigError(f"booley.toml [agent] default {default!r} is not in [agent] clis")
-    return ProjectCredentialPolicies(clis, default, _declared_policies(declared, clis))
+    return ProjectCredentialPolicies(clis, default, _declared_policies(declared))
 
 
 def project_cli_policies(

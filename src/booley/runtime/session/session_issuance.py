@@ -1597,8 +1597,9 @@ def _gateway_env_keys(plan: auth_token.CredentialPlan) -> tuple[str, ...]:
 def _credential_plans(
     app: str, project_root: Path, source: Path
 ) -> tuple[auth_token.CredentialPlan, ...]:
-    """One plan per Agent CLI the Project allows, each under its own ``[agent.auth]`` policy.
+    """One plan per Agent CLI, Claude first, each under its own ``[agent.auth]`` policy.
 
+    Every issued Sandbox offers both Agent CLIs, whatever ``[agent] clis`` lists.
     ``none`` gets its single plan under the default policy, which only carries that
     policy into the spec. A CLI whose host credentials conflict with its policy
     fails the whole issuance, naming it.
@@ -1606,15 +1607,11 @@ def _credential_plans(
     from booley.config.agent import project_credential_policies
 
     found = project_credential_policies(project_root, booley_dir=source, selected=app)
-    if app in auth_token.CREDENTIALS and app not in found.clis:
-        raise RuntimeSpecError(
-            f"{app} is not in [agent] clis {list(found.clis)}; add it there or choose a listed CLI"
-        )
-    # ``none`` seeds nothing, so its single plan only carries the default policy.
-    clis = found.clis if app in found.clis else (app,)
+    default_policy = found.policies[found.default]
+    clis = tuple(found.policies) if app in auth_token.CREDENTIALS else (app,)
     plans = []
     for cli in clis:
-        policy = found.policies.get(cli, found.policies[found.default])
+        policy = found.policies.get(cli, default_policy)
         try:
             plans.append(auth_token.credential_plan(cli, policy, include_login_file=False))
         except ValueError as exc:
@@ -2152,13 +2149,13 @@ def _validate_typed_agent_config(
         raise ProjectConfigError(
             f"booley.toml [agent] is invalid: {exc}", resolve_toml(project_data), line
         ) from exc
-    if spec.agent_app in auth_token.CREDENTIALS and spec.agent_app not in found.clis:
-        raise RuntimeSpecError(
-            f"Sandbox Agent CLI {spec.agent_app!r} is not allowed by [agent] clis"
-        )
-    expected_clis = dict(found.policies) if spec.agent_app in found.clis else {}
-    if list(spec.cli_policies.items()) != list(expected_clis.items()):
-        raise RuntimeSpecError("Sandbox Agent CLIs differ from [agent] clis")
+    expected = dict(found.policies) if spec.agent_app in auth_token.CREDENTIALS else {}
+    recorded = list(spec.cli_policies.items())
+    # A record issued before every Sandbox offered both CLIs (one CLI, or both
+    # Codex-first) stays valid while that Sandbox runs; its next start reissues it.
+    earlier = bool(recorded) and all(expected.get(cli) == policy for cli, policy in recorded)
+    if recorded != list(expected.items()) and not earlier:
+        raise RuntimeSpecError("Sandbox Agent CLI policies differ from booley.toml [agent] auth")
     return spec.cli_policies.get(spec.agent_app, found.policies[found.default])
 
 
@@ -2233,6 +2230,33 @@ def _require_host_egress(spec: sandbox_spec.SandboxSpec, egress: str) -> None:
         raise EgressDriftError(
             f"Sandbox spec egress mode '{actual}' differs from host [sandbox] egress = '{egress}'"
         )
+
+
+def issued_before_both_clis(project_root: Path) -> IssuanceRequest | None:
+    """The request that reissues a spec issued before every Sandbox offered both CLIs.
+
+    Such a spec runs an Agent CLI and records its CLIs other than Claude then Codex.
+    The request keeps the record's image, Agent CLI and Nangate cache, so the new spec
+    differs only in its CLIs. ``None`` when the record is current, runs no Agent CLI,
+    or cannot be read (the start then refuses it as before).
+    """
+    try:
+        spec = load_issued_record(project_root).spec
+    except RuntimeSpecError:
+        return None
+    if spec.agent_app not in AGENT_CLIS or tuple(spec.cli_policies) == AGENT_CLIS:
+        return None
+    nangate = next(
+        (
+            host_path_from_docker_mount(bind.source)
+            for bind in spec.bind_mounts
+            if bind.target == NANGATE_PDK_TARGET
+        ),
+        None,
+    )
+    return IssuanceRequest(
+        project_root, spec.image, nangate_pdk_root=nangate, agent_app=spec.agent_app
+    )
 
 
 def validate_issued(project_root: Path, *, read_only: bool = False) -> IssuedSandboxSpec:
