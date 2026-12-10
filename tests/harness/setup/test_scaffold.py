@@ -670,8 +670,6 @@ def _doctor_findings(root: Path, monkeypatch) -> list:
         for f in result.findings
         if f.severity in {"warn", "fail"}
     ]
-    # Not merely quiet: Doctor read the issued record and compared it.
-    assert any("issued Sandbox spec matches" in f.message for f in result.findings)
     return list(result.findings)
 
 

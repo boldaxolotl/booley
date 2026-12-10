@@ -18,7 +18,8 @@ Doctor has one command for each side of the Sandbox:
   Booley UI thread's terminal, or `booley session enter -- booley doctor` on
   the host): the configuration, the tools, the MCP server, Booley UI, the
   [Dashboard](USAGE.md#the-dashboard), and agent setup inside
-  the Sandbox.
+  the Sandbox. Typed in a host terminal, `booley doctor` stops and prints the
+  `booley session enter -- booley doctor` form instead.
 
 Run plain `booley doctor` in the Sandbox for everyday checks. It checks
 configuration and prepares each Flow without running a simulation, lint, or
