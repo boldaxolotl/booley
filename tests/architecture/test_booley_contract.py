@@ -118,7 +118,6 @@ def test_flow_rule_selectors_preserve_same_flow_and_adapter_set_edges() -> None:
         ("D23", "booley.config.seed", "booley.eda.provisioning.authority", "seed.py"),
         ("D24", "booley.eda.seed", "booley.runtime.agents", "seed.py"),
         ("D31", "booley.flows.sim.rogue", "booley.flows.sim.record.bundle_store", "seed.py"),
-        ("D32", "booley.runtime.consumer", "booley.dev_support.provider", "seed.py"),
         ("D37", "booley.runtime.job_observation.reader", "booley.targets.catalog", "seed.py"),
         ("D39", "booley.flows.rogue", "booley.harness.cli_goal_notice", "seed.py"),
         ("D39", "booley.flows.runtime_reality", "booley.harness.doctor", "seed.py"),

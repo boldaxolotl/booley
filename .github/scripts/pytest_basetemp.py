@@ -27,8 +27,15 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+_CHECKOUT = _SCRIPTS_DIR.parents[1]
+for _entry in (str(_SCRIPTS_DIR), str(_CHECKOUT / "src")):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
+
+import agent_readiness
+
 from booley.core.file_lock import LockContentionError, acquire_file_lock
-from booley.dev_support import agent_readiness
 
 _PREFIX = "pytest-basetemp-"
 _MARKER_SUFFIX = ".checkout"

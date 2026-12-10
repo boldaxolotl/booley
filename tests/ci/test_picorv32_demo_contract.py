@@ -18,21 +18,12 @@ import yaml
 from tests.git_support import commit_files, git, repository
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 
-from booley.dev_support import dockerfile_syntax
 from booley.runtime.images.docker_base_contract import stable_base_inputs
 
 sys.path.insert(0, str(Path(__file__).parents[2] / ".github/scripts"))
 
-from picorv32_ci_inputs import PICORV32_INPUT_FILES
-
-from booley.dev_support import demo_contract as demo_contract_module
-from booley.dev_support.demo_contract import (
-    DemoContract,
-    DemoContractError,
-    GeneratedInput,
-    _validate_generated_input,
-    load_contract,
-)
+import picorv32_demo_contract as demo_contract_module
+from picorv32_ci_inputs import PICORV32_INPUT_FILES, RISCV_IMAGE_FILES
 
 CONTRACT = Path(".github/contracts/picorv32-demo.toml")
 PREPARE_ACTION = Path(".github/actions/prepare-picorv32-demo/action.yml")
@@ -81,7 +72,11 @@ def test_pull_requests_run_demo_for_its_real_inputs() -> None:
     events = _workflow_events()
     paths = set(events["pull_request"]["paths"])
 
-    assert paths >= PICORV32_INPUT_FILES
+    dockerfile_inputs = {p for p in RISCV_IMAGE_FILES if p.endswith("dockerfile_syntax.py")}
+    assert dockerfile_inputs
+    assert paths >= PICORV32_INPUT_FILES | dockerfile_inputs
+    retired_prefix = "src/booley/" + "dev_support/"
+    assert not any(path.startswith(retired_prefix) for path in paths)
 
 
 def _demo_job(name: str = "demo-contract") -> dict[str, Any]:
@@ -180,7 +175,7 @@ def test_stable_base_changes_run_demo_on_a_source_built_base() -> None:
 
 def test_repository_demo_contract_is_pinned_to_public_project_main() -> None:
     raw_contract = tomllib.loads(CONTRACT.read_text(encoding="utf-8"))
-    contract = load_contract(CONTRACT)
+    contract = demo_contract_module.load_contract(CONTRACT)
 
     assert "project_contract_ref" not in raw_contract
     assert len(contract.upstream_ref) == 40
@@ -205,9 +200,11 @@ def test_repository_demo_contract_is_pinned_to_public_project_main() -> None:
 
 
 def test_demo_toolchain_matches_the_riscv_image_pin() -> None:
+    import dockerfile_syntax
+
     dockerfile = Path("src/booley/data/docker/Dockerfile.riscv").read_text(encoding="utf-8")
     release = dockerfile_syntax.argument_default(dockerfile, "XPACK_GCC_VERSION")
-    contract = load_contract(CONTRACT)
+    contract = demo_contract_module.load_contract(CONTRACT)
 
     assert contract.toolchain_url == (
         "https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/"
@@ -313,8 +310,8 @@ required_targets = "sim"
         encoding="utf-8",
     )
 
-    with pytest.raises(DemoContractError, match="required_targets"):
-        load_contract(path)
+    with pytest.raises(demo_contract_module.DemoContractError, match="required_targets"):
+        demo_contract_module.load_contract(path)
 
 
 def test_shared_action_reads_repository_and_revision_pins_from_contract() -> None:
@@ -594,16 +591,16 @@ _INVALID_CONTRACT_CASES = [
 def test_contract_rejects_invalid_boundary_values(
     tmp_path: Path, replacement: tuple[str, str], message: str
 ) -> None:
-    with pytest.raises(DemoContractError, match=re.escape(message)):
-        load_contract(_write_contract(tmp_path, replacement))
+    with pytest.raises(demo_contract_module.DemoContractError, match=re.escape(message)):
+        demo_contract_module.load_contract(_write_contract(tmp_path, replacement))
 
 
 def test_codec_rejects_malformed_target_metrics(tmp_path: Path) -> None:
     for index, (replacement, message) in enumerate(_MALFORMED_METRICS_CASES):
         directory = tmp_path / str(index)
         directory.mkdir()
-        with pytest.raises(DemoContractError, match=re.escape(message)):
-            load_contract(_write_contract(directory, replacement))
+        with pytest.raises(demo_contract_module.DemoContractError, match=re.escape(message)):
+            demo_contract_module.load_contract(_write_contract(directory, replacement))
 
 
 def test_contract_target_metrics_parse_as_metrics_toml() -> None:
@@ -611,7 +608,7 @@ def test_contract_target_metrics_parse_as_metrics_toml() -> None:
 
     from booley.measurement.metrics_file import parse_metrics_as_written
 
-    contract = load_contract(CONTRACT)
+    contract = demo_contract_module.load_contract(CONTRACT)
     rules = parse_metrics_as_written(render_metrics(contract.target_metrics).encode())
     assert {table.target for table in rules.tables} == set(contract.target_metrics)
     assert {table.flow for table in rules.tables} == {"lint"}
@@ -637,8 +634,8 @@ def test_contract_reports_unreadable_or_malformed_input(
     if contents is not None:
         path.write_text(contents, encoding="utf-8")
 
-    with pytest.raises(DemoContractError, match="cannot read demo contract"):
-        load_contract(path)
+    with pytest.raises(demo_contract_module.DemoContractError, match="cannot read demo contract"):
+        demo_contract_module.load_contract(path)
 
 
 def test_target_validation_handles_invalid_and_broken_targets(
@@ -678,7 +675,9 @@ def test_target_validation_handles_invalid_and_broken_targets(
 def test_generated_input_reports_every_policy_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    generated = GeneratedInput("build/image.hex", "Makefile", ("broken", "missing-ref"))
+    generated = demo_contract_module.GeneratedInput(
+        "build/image.hex", "Makefile", ("broken", "missing-ref")
+    )
 
     def git_result(
         _repository: Path, *args: str, check: bool = True
@@ -700,7 +699,7 @@ def test_generated_input_reports_every_policy_failure(
         ),
     )
 
-    errors, path, digest = _validate_generated_input(tmp_path, generated)
+    errors, path, digest = demo_contract_module._validate_generated_input(tmp_path, generated)
 
     assert path == generated.path
     assert digest == ""
@@ -718,8 +717,8 @@ def test_generated_input_collection_keeps_only_available_digests(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     items = (
-        GeneratedInput("one.hex", "Makefile", ("sim",)),
-        GeneratedInput("two.hex", "Makefile", ("sim",)),
+        demo_contract_module.GeneratedInput("one.hex", "Makefile", ("sim",)),
+        demo_contract_module.GeneratedInput("two.hex", "Makefile", ("sim",)),
     )
     outcomes = iter([(["bad one"], "one.hex", "abc"), ([], "two.hex", "")])
     monkeypatch.setattr(
@@ -732,8 +731,8 @@ def test_generated_input_collection_keeps_only_available_digests(
     assert digests == {"one.hex": "abc"}
 
 
-def _demo_contract() -> DemoContract:
-    return DemoContract(
+def _demo_contract() -> Any:
+    return demo_contract_module.DemoContract(
         schema=3,
         upstream_repository="owner/upstream",
         upstream_ref="a" * 40,
@@ -743,7 +742,7 @@ def _demo_contract() -> DemoContract:
         toolchain_sha256="c" * 64,
         required_targets=("sim",),
         target_metrics={"sim": {"sim": {"failures_max": 0}}},
-        generated_inputs=(GeneratedInput("image.hex", "Makefile", ("sim",)),),
+        generated_inputs=(demo_contract_module.GeneratedInput("image.hex", "Makefile", ("sim",)),),
     )
 
 
@@ -774,23 +773,23 @@ def test_validate_demo_aggregates_readiness_and_idempotence_failures(
 
 
 @pytest.mark.parametrize(
-    ("error", "expected"),
+    ("error_factory", "expected"),
     [
-        (DemoContractError("wrong checkout"), "wrong checkout"),
+        (lambda: demo_contract_module.DemoContractError("wrong checkout"), "wrong checkout"),
         (
-            subprocess.CalledProcessError(3, ["git"], stderr="bad revision\n"),
+            lambda: subprocess.CalledProcessError(3, ["git"], stderr="bad revision\n"),
             "Git inspection failed (rc=3): bad revision",
         ),
-        (OSError("gone"), "demo checkout is unreadable: gone"),
+        (lambda: OSError("gone"), "demo checkout is unreadable: gone"),
     ],
 )
 def test_validate_demo_reports_checkout_inspection_failures(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception, expected: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_factory: Any, expected: str
 ) -> None:
     monkeypatch.setattr(demo_contract_module, "load_contract", lambda _path: _demo_contract())
 
     def fail(*_args: object) -> None:
-        raise error
+        raise error_factory()
 
     monkeypatch.setattr(demo_contract_module, "_require_reviewed_checkouts", fail)
 
@@ -815,7 +814,9 @@ def test_demo_contract_cli_reports_success_and_errors(
     monkeypatch.setattr(
         demo_contract_module,
         "validate_demo",
-        lambda *_args: (_ for _ in ()).throw(DemoContractError("bad contract")),
+        lambda *_args: (_ for _ in ()).throw(
+            demo_contract_module.DemoContractError("bad contract")
+        ),
     )
     assert demo_contract_module.main(args) == 2
     assert "ERROR: bad contract" in capsys.readouterr().err
@@ -876,7 +877,7 @@ def test_reviewed_checkouts_require_the_pinned_project_and_its_overlay(tmp_path:
     )
 
     demo_contract_module._require_reviewed_checkouts(demo, project, pinned)
-    with pytest.raises(DemoContractError, match="project checkout is"):
+    with pytest.raises(demo_contract_module.DemoContractError, match="project checkout is"):
         demo_contract_module._require_reviewed_checkouts(
             demo, project, dataclasses.replace(pinned, project_ref="e" * 40)
         )
@@ -911,5 +912,5 @@ def test_overlay_commit_refuses_a_demo_that_is_not_the_reviewed_overlay(
         git(project, "rm", "-q", "-r", "overlay")
         git(project, "commit", "-q", "-m", "drop overlay")
 
-    with pytest.raises(DemoContractError, match=message):
+    with pytest.raises(demo_contract_module.DemoContractError, match=message):
         demo_contract_module._require_overlay_commit(demo, project, upstream)
