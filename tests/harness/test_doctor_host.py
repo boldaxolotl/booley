@@ -244,7 +244,8 @@ def test_worktree_core_shadow_guard(row, tmp_path, monkeypatch):
 
     if row == "marker":
         assert any(
-            m.startswith("FUSESOC_IGNORE present") for m in finding_messages(result, Severity.PASS)
+            m.startswith("FUSESOC_IGNORE present") and "FuseSoC runs started by hand" in m
+            for m in finding_messages(result, Severity.PASS)
         )
         assert (
             finding_messages(result, Severity.WARN, check_id="fusesoc.worktree-core-shadow") == []
@@ -255,6 +256,7 @@ def test_worktree_core_shadow_guard(row, tmp_path, monkeypatch):
         )
         assert ("can shadow the source at the Project Root" in warning) is (row in core_dirs)
         assert ("future worktree" in warning) is (row not in core_dirs)
+        assert "FuseSoC runs started by hand" in warning
 
 
 @pytest.fixture

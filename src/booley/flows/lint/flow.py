@@ -811,7 +811,8 @@ class LintFlow(BuiltinFlow[LintRequest]):
         :func:`fusesoc_registry.setup_command_for_handle`, a cheap ``.core`` YAML read — no
         subprocess, works on the host with no ``fusesoc`` on PATH) chained to the
         deterministic lint ``make``. The previewed ``make -C`` names the outer
-        build root; resolution nests the Makefile one level deeper, so the
+        build root; resolution nests the Makefile one level deeper and adds the
+        temporary ignored-directories file, so the
         preview shows *what would run*, not a byte-exact runnable command. An
         an unauthored Target yields a clean ``ERROR`` entry, while invalid EDA
         metadata raises for the plan collector to record.
