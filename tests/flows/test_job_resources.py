@@ -586,8 +586,8 @@ def test_oom_blame_follows_the_commands_own_evidence(
     [
         (None, {"returncode": 3}, "exit_nonzero", None),
         (True, {"returncode": 3, "timed_out": True}, "timeout", None),
-        # Peak unknown: the held 2048 MiB alone sizes the bound.
-        (True, {"returncode": 3, "oom_killed": True}, "oom_kill", 3072.0),
+        # ADR 0087: 1.5 x the peak with swap (3000 MiB), above the held 2048 MiB.
+        (True, {"returncode": 3, "oom_killed": True}, "oom_kill", 4500.0),
         (True, {"returncode": 3}, "exit_zero", None),
         (False, {"returncode": 0}, "exit_nonzero", None),
     ],
@@ -606,8 +606,12 @@ def test_judged_commands_follow_the_judgment_except_for_stops(
             **result,
         }
     )
+    mib = 1 << 20
+    usage = job_resources.Usage(
+        peak_rss=1024 * mib, peak_memory=1024 * mib, peak_with_swap=3000 * mib
+    )
     measurement = job_resources.JobMeasurement(
-        0.25, job_resources.Usage(), {}, None, None, None, held_reservation_mb=2048.0
+        0.25, usage, {}, None, None, None, held_reservation_mb=2048.0
     )
 
     with job_resources.judged_commands() as commands:
@@ -657,10 +661,25 @@ def test_own_kill_with_a_sandbox_limit_oom_is_not_a_host_kill(flow, tmp_path, mo
     # The bound sits apart: the measured peaks stay what was measured, below it.
     peak = record["peak_memory_with_swap_mb"]
     assert peak is not None and record["peak_memory_mb"] is not None
-    assert record["oom_lower_bound_mb"] == round(max(peak, held or 0.0) * 1.5, 1)
     assert record["peak_memory_mb"] <= peak < record["oom_lower_bound_mb"]
     if held is not None:
+        # ADR 0087: 1.5 x the held 4096 MiB, above the self-killed peak.
         assert record["oom_lower_bound_mb"] == 6144.0
+
+
+@posix_only
+def test_oom_lower_bound_uses_the_reservation_held_at_reap(flow, tmp_path, monkeypatch):
+    _oom_counter(monkeypatch, iter([0, 1]), iter([0, 1]))
+    token = _held_token(4096.0)
+
+    with memory_admission.held_claim(token), job_resources.judged_commands() as commands:
+        _execute(flow, _python(SELF_SIGKILL))
+        # A phase end after the reap shrinks the claim before the record is written.
+        token.memory = MemoryClaim(budget_mb=8192.0, reservation_mb=1024.0)
+        commands.judge(False)
+
+    (record,) = _history(tmp_path)
+    assert record["oom_lower_bound_mb"] == 6144.0
 
 
 def test_unreadable_limit_count_is_not_a_host_kill():
@@ -745,7 +764,7 @@ def test_a_stale_run_log_does_not_blame_the_next_command(flow, tmp_path, monkeyp
 
 
 @posix_only
-def test_unreadable_counter_or_timeout_is_never_oom_killed(flow, monkeypatch):
+def test_unreadable_counter_or_timeout_is_never_oom_killed(flow, tmp_path, monkeypatch):
     # An unreadable counter proves nothing, even for a command that killed itself.
     _oom_counter(monkeypatch, iter([None, None]))
     assert not _execute(flow, _python(SELF_SIGKILL)).oom_killed
@@ -756,6 +775,7 @@ def test_unreadable_counter_or_timeout_is_never_oom_killed(flow, monkeypatch):
         flow, _python("import time; time.sleep(30)"), timeout=math.ceil(scaled(1))
     )
     assert timed_out.timed_out and not timed_out.oom_killed
+    assert [record["oom_lower_bound_mb"] for record in _history(tmp_path)] == [None, None]
 
 
 def _measurement(

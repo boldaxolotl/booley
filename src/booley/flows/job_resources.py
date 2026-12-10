@@ -38,7 +38,7 @@ from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import current_job
 from booley.runtime.oom_launcher import oom_launch_command
 from booley.runtime.pid import is_pid_alive
-from booley.runtime.resource_history import DOCTOR_RUN_ENV, append_records
+from booley.runtime.resource_history import DOCTOR_RUN_ENV, append_records, memory_peak_mb
 
 if TYPE_CHECKING:
     import resource
@@ -929,14 +929,12 @@ def _with_oom_lower_bounds(
 ) -> list[dict[str, Any]]:
     """*records*, each with its OOM lower bound: ``None`` unless a Sandbox-limit OOM kill.
 
-    Each record's bound comes from its own peak: resident plus swap, else the
-    resident peak (the estimator's memory value).
+    Each record's bound comes from its own memory peak.
     """
     killed = outcome == "oom_kill"
     for record in records:
-        peak = record["peak_memory_with_swap_mb"]
-        peak = record["peak_memory_mb"] if peak is None else peak
-        record["oom_lower_bound_mb"] = _oom_lower_bound(peak, held_mb) if killed else None
+        bound = _oom_lower_bound(memory_peak_mb(record), held_mb) if killed else None
+        record["oom_lower_bound_mb"] = bound
     return records
 
 

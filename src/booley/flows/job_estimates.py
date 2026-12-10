@@ -39,7 +39,7 @@ from typing import Any, TypeVar
 
 from booley.flows.target_test_plan import TargetTestPlan, batch_test_runs
 from booley.flows.test_runs import TestRun
-from booley.runtime.resource_history import HistoryKey, history_key
+from booley.runtime.resource_history import HistoryKey, history_key, memory_peak_mb
 
 #: Headroom over the largest value seen (ADR 0087); also the memory margin
 #: without a swap allowance.
@@ -272,13 +272,11 @@ class JobEstimate:
 
 
 def _memory_mb(record: dict[str, Any], margin: float) -> float | None:
-    """A record's memory value with *margin*, raised to its OOM lower bound (``None``: unknown).
+    """A record's memory peak with *margin*, raised to its OOM lower bound (``None``: unknown).
 
-    The peak is resident plus swap, else the resident peak older records hold.
     The bound takes no margin.
     """
-    with_swap = record.get("peak_memory_with_swap_mb")
-    peak = record["peak_memory_mb"] if with_swap is None else with_swap
+    peak = memory_peak_mb(record)
     margined = None if peak is None else float(peak) * margin
     known = [value for value in (margined, record.get("oom_lower_bound_mb")) if value is not None]
     return float(max(known)) if known else None
