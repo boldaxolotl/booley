@@ -661,10 +661,13 @@ def test_own_kill_with_a_sandbox_limit_oom_is_not_a_host_kill(flow, tmp_path, mo
     # The bound sits apart: the measured peaks stay what was measured, below it.
     peak = record["peak_memory_with_swap_mb"]
     assert peak is not None and record["peak_memory_mb"] is not None
-    assert record["peak_memory_mb"] <= peak < record["oom_lower_bound_mb"]
+    assert record["peak_memory_mb"] <= peak
+    # ADR 0087: 1.5 x the larger of the peak and the held reservation. A
+    # self-kill can exit before a sample sees its memory, so the peak may be 0.
+    assert record["oom_lower_bound_mb"] == round(1.5 * max(peak, held or 0.0), 1)
     if held is not None:
-        # ADR 0087: 1.5 x the held 4096 MiB, above the self-killed peak.
-        assert record["oom_lower_bound_mb"] == 6144.0
+        # 1.5 x the held 4096 MiB, above the self-killed peak.
+        assert record["oom_lower_bound_mb"] == 6144.0 > peak
 
 
 @posix_only
