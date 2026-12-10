@@ -332,14 +332,14 @@ def _project(tmp_path, agent):
 
 def test_auto_narrowing_keeps_a_listed_codex_from_gatewaying_claude(tmp_path, monkeypatch):
     from booley.config.agent_app import AgentAppChoice
-    from booley.harness import doctor
+    from booley.harness import doctor_agent_credentials
 
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "gateway")
     pin_venue(monkeypatch, inside=True)
     agent = {"clis": _BOTH, "auth": {"claude": "subscription", "codex": "gateway"}}
     choice = AgentAppChoice("claude", None, "only Claude is logged in", ("claude",))
 
-    audit = doctor._agent_audit(_project(tmp_path, agent), choice)
+    audit = doctor_agent_credentials._agent_audit(_project(tmp_path, agent), choice)
 
     assert audit.allowed == ("claude",)
     assert audit.policy("claude") == "subscription"
@@ -347,14 +347,14 @@ def test_auto_narrowing_keeps_a_listed_codex_from_gatewaying_claude(tmp_path, mo
 
 def test_auto_choice_does_not_undo_a_refused_agent_table(tmp_path, monkeypatch):
     from booley.config.agent_app import AgentAppChoice
-    from booley.harness import doctor
+    from booley.harness import doctor_agent_credentials
 
     monkeypatch.delenv("BOOLEY_PRIMARY_AUTH", raising=False)
     pin_venue(monkeypatch, inside=False)
     agent = {"default": "claude", "clis": ["codex"], "auth": "api_key"}
     choice = AgentAppChoice("claude", None, "both logged in", tuple(_BOTH))
 
-    audit = doctor._agent_audit(_project(tmp_path, agent), choice)
+    audit = doctor_agent_credentials._agent_audit(_project(tmp_path, agent), choice)
 
     assert audit.policy("claude") == "subscription"
 

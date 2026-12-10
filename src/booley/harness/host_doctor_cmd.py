@@ -1,8 +1,9 @@
 """``booley host doctor`` - read-only host readiness checks for the Sandbox.
 
-Composes the host diagnostic producers with the report policy ``booley doctor``
-uses. It starts no Sandbox, builds, pulls or removes no image, and records no
-Doctor stamp or deep result (ADR 0107).
+Composes the host diagnostic producers, plus the Agent CLI credential section
+it shares with ``booley doctor`` (``doctor_agent_credentials``), with the
+report policy ``booley doctor`` uses. It starts no Sandbox, builds, pulls or
+removes no image, and records no Doctor stamp or deep result (ADR 0107).
 """
 
 from __future__ import annotations
@@ -11,9 +12,8 @@ import argparse
 from pathlib import Path
 
 import booley
-from booley.config.agent import BackendConfigError, project_credential_policies
 from booley.config.flow_enablement import flow_enabled_from_config
-from booley.harness import doctor_shared, host_doctor
+from booley.harness import doctor_agent_credentials, doctor_shared, host_doctor
 from booley.harness.doctor_shared import DoctorProfile, Reporter
 from booley.harness.setup import readiness
 from booley.harness.setup.common import info
@@ -86,7 +86,7 @@ def _check_sandbox_image(
 def _check_sandbox_setup(
     project: ProjectAudit, sandbox: ProjectAudit, docker_exe: str | None, reporter: Reporter
 ) -> None:
-    """Sandbox Issuance and Project Grants, agent notes, retained resources and T3 Code."""
+    """Sandbox Issuance and Project Grants, agent credentials, retained resources and T3 Code."""
     doctor_shared.section("Sandbox setup checks")
     request = host_doctor.HostSandboxIssuanceRequest(
         project,
@@ -98,20 +98,11 @@ def _check_sandbox_setup(
         flow_enabled_from_config("fpga", sandbox.booley_toml),
     )
     reporter.diagnostics(host_doctor.inspect_host_sandbox_issuance(request))
-    reporter.diagnostics(host_doctor.inspect_host_gateway_handoff())
-    for cli in _subscription_clis(sandbox):
-        reporter.diagnostics(host_doctor.inspect_host_subscription_note(cli))
+    doctor_agent_credentials.run_agent_credential_checks(
+        sandbox, reporter, checkout=project.project_root
+    )
     reporter.diagnostics(
         host_doctor.inspect_host_retained_resources(sandbox.project_root, docker_exe)
     )
     doctor_shared.section("T3 Code checks")
     reporter.diagnostics(host_doctor.inspect_host_t3_relay(sandbox.project_root))
-
-
-def _subscription_clis(sandbox: ProjectAudit) -> tuple[str, ...]:
-    """The Agent CLIs whose declared policy signs in inside the Sandbox."""
-    try:
-        declared = project_credential_policies(sandbox.project_root, booley_dir=sandbox.booley_dir)
-    except BackendConfigError:
-        return ()  # `load_project` already reported the invalid [agent] table
-    return tuple(cli for cli in declared.clis if declared.policies.get(cli) == "subscription")
