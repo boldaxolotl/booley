@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_sources
 from booley.targets import domain
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetInspection, UnknownTargetError
@@ -95,7 +95,7 @@ class _LenientCatalog:
     def core_closure(self, handles):
         # private: fallback handles carry no catalog snapshot, so
         # TargetCatalog.core_closure refuses them; the walker is the one it uses.
-        return fusesoc_registry._selectable_core_closure_for_refs(  # pyright: ignore[reportPrivateUsage]
+        return target_sources._selectable_core_closure_for_refs(  # pyright: ignore[reportPrivateUsage]
             self.project_root, handles
         )
 

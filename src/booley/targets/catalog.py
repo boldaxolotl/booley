@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from booley.core.doctor_selftest import bad_selftest_requested
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import core_discovery, target_enumeration, target_sources
 from booley.fusesoc.target_inspection import (
     # Intentional private adapter seam: TargetCatalog is the only production
     # owner allowed to drive source inspection.
@@ -24,6 +24,7 @@ from booley.targets.domain import (
     TARGET_AWARE_FLOWS,
     DuplicateTargetError,
     ForeignTargetHandleError,
+    FuseSocError,
     IncompatibleTargetError,
     StaleTargetCatalogError,
     TargetHandle,
@@ -127,22 +128,22 @@ class TargetCatalog:
         root = Path(project_root).resolve()
         doctor_private = _doctor_private_authority()
         cache_key = (root, doctor_private)
-        snapshot_id = fusesoc_registry.target_snapshot_id(root)
+        snapshot_id = core_discovery.target_snapshot_id(root)
         with cls._cache_lock:
             cached = cls._cache.get(cache_key)
             if cached is not None and cached.snapshot_id == snapshot_id:
                 return cached
         # Intentional private adapter seam: discovery stays behind this catalog.
-        declarations = fusesoc_registry._target_declarations(  # pyright: ignore[reportPrivateUsage]
+        declarations = target_enumeration._target_declarations(  # pyright: ignore[reportPrivateUsage]
             root
         )
         documents: dict[Path, dict[str, Any]] = {}
-        for core_file in fusesoc_registry.discover_cores(root):
+        for core_file in core_discovery.discover_cores(root):
             try:
-                documents[core_file.resolve()] = fusesoc_registry.read_core(core_file.resolve())
-            except fusesoc_registry.FuseSocError:
+                documents[core_file.resolve()] = core_discovery.read_core(core_file.resolve())
+            except FuseSocError:
                 continue
-        if fusesoc_registry.target_snapshot_id(root) != snapshot_id:
+        if core_discovery.target_snapshot_id(root) != snapshot_id:
             raise StaleTargetCatalogError(
                 f"Target inputs for {root} changed while the catalog was being built"
             )
@@ -253,7 +254,7 @@ class TargetCatalog:
             self._require_handle(handle)
         # Intentional private adapter seam: handles are authorized above and the
         # walker receives only this catalog's frozen declaration documents.
-        closure = fusesoc_registry._selectable_core_closure_for_refs(  # pyright: ignore[reportPrivateUsage]
+        closure = target_sources._selectable_core_closure_for_refs(  # pyright: ignore[reportPrivateUsage]
             self.project_root, handles, documents=self._state.documents
         )
         self._require_fresh()
@@ -267,14 +268,14 @@ class TargetCatalog:
             raise RuntimeError(
                 f"Target catalog snapshot omitted declaration document {handle.core_file}"
             )
-        return immutable_mapping(fusesoc_registry.core_target_flow_options(document, handle.name))
+        return immutable_mapping(core_discovery.core_target_flow_options(document, handle.name))
 
     def unprovided_dependencies(self, handle: TargetHandle) -> tuple[str, ...]:
         """Return ``depend:`` entries in the handle's closure that no Project core provides."""
         self._require_handle(handle)
         self._require_fresh()
         # Intentional private adapter seam, as in :meth:`core_closure`.
-        missing = fusesoc_registry._unprovided_dependencies(  # pyright: ignore[reportPrivateUsage]
+        missing = target_sources._unprovided_dependencies(  # pyright: ignore[reportPrivateUsage]
             self.project_root, (handle,), documents=self._state.documents
         )
         self._require_fresh()
@@ -329,7 +330,7 @@ class TargetCatalog:
             doctor_private=ref.doctor_selftest,
             cocotb_module=ref.cocotb_module,
             doctor_flows=ref.doctor_flows,
-            declared_toplevel=fusesoc_registry.core_target_toplevel(document, ref.name),
+            declared_toplevel=core_discovery.core_target_toplevel(document, ref.name),
             snapshot_id=self.snapshot_id,
             _factory_key=_HANDLE_FACTORY_KEY,
         )
@@ -346,7 +347,7 @@ class TargetCatalog:
             )
 
     def _require_fresh(self) -> None:
-        current = fusesoc_registry.target_snapshot_id(self.project_root)
+        current = core_discovery.target_snapshot_id(self.project_root)
         if current != self.snapshot_id:
             raise StaleTargetCatalogError(
                 f"Target catalog for {self.project_root} is stale; build a new catalog"

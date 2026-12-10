@@ -36,7 +36,7 @@ from booley.flows.sim.verilator_coverage_execution import (
     VerilatorCoverageExecution,
     prepare_coverage_collection,
 )
-from booley.fusesoc.fusesoc_registry import parse_edam, setup_command_for_handle
+from booley.fusesoc.target_setup import parse_edam, setup_command_for_handle
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.flows.sim.test_verilator_coverage_build_reuse import _Invoker

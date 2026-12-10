@@ -123,12 +123,12 @@ from booley.flows.terminal_progress import (
     observe_source_names,
 )
 from booley.flows.tool_runs import setup_runner
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_setup
 from booley.presentation.terminal_table import render_table
 from booley.runtime.endpoint_execution import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.runtime.platform_paths import posix_relpath
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle
+from booley.targets.domain import FuseSocError, TargetHandle
 from booley.targets.flow_names import config_section
 
 from .. import artifacts
@@ -1248,7 +1248,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
 
     def _check_sta_constraints(
         self,
-        resolved: fusesoc_registry.ResolvedTarget,
+        resolved: target_setup.ResolvedTarget,
         target: str,
         work_dir: Path,
         synth_mode: SynthMode,
@@ -1282,7 +1282,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             )
 
     def _warn_if_simulation_target(
-        self, resolved: fusesoc_registry.ResolvedTarget, target: str
+        self, resolved: target_setup.ResolvedTarget, target: str
     ) -> None:
         """Warn early when the Target looks aimed at simulation.
 
@@ -1294,7 +1294,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
 
     def _resolve_synth_target(
         self, target: str, *, build_root: Path | None = None
-    ) -> fusesoc_registry.ResolvedTarget:
+    ) -> target_setup.ResolvedTarget:
         """Clean and resolve one FuseSoC Target into its isolated build root."""
         selected_root = build_root or self._target_work_root(target)
         shutil.rmtree(selected_root, ignore_errors=True)
@@ -1305,9 +1305,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             return resolve_target_execution_ref(
                 handle, ref, build_root=selected_root, runner=runner
             )
-        return fusesoc_registry.resolve_target_handle(
-            handle, build_root=selected_root, runner=runner
-        )
+        return target_setup.resolve_target_handle(handle, build_root=selected_root, runner=runner)
 
     def _record_recipe_evidence(self, target: str, resolved: Any) -> None:
         """Freeze the normalized recipe and run evidence for one Target."""
@@ -1446,7 +1444,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             frontend = (
                 resolve_frontend(dict(options), override=self.args.frontend) or DEFAULT_FRONTEND
             )
-        except (BoundaryError, fusesoc_registry.FuseSocError, OSError, ValueError):
+        except (BoundaryError, FuseSocError, OSError, ValueError):
             return ()  # the run reports the same error
         return tool_phases(mode, frontend)
 
@@ -1474,7 +1472,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         # whole _run.
         try:
             planned = self._resolve_synth_recipe(target)
-        except fusesoc_registry.FuseSocError as exc:
+        except FuseSocError as exc:
             logger.warning("Synth %s: FuseSoC resolution failed: %s", target, exc)
             return _infra_metrics(str(exc)), str(exc)
         except (BoundaryError, OSError, ValueError) as exc:
@@ -2258,7 +2256,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         for target in targets:
             try:
                 candidate_units.append(self._plan_candidate_unit(target, candidate_revision))
-            except (BoundaryError, fusesoc_registry.FuseSocError, OSError, ValueError) as exc:
+            except (BoundaryError, FuseSocError, OSError, ValueError) as exc:
                 errors.append(f"candidate {target}: {exc}")
 
         baseline_ref = self.args.baseline
@@ -2324,12 +2322,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                                 target, planned, role="baseline", revision=revision
                             )
                         )
-                    except (
-                        BoundaryError,
-                        fusesoc_registry.FuseSocError,
-                        OSError,
-                        ValueError,
-                    ) as exc:
+                    except (BoundaryError, FuseSocError, OSError, ValueError) as exc:
                         errors.append(f"baseline {target}: {exc}")
         except (BaselineWorktreeError, ImplementationComparisonError) as exc:
             errors.append(f"baseline: {exc}")

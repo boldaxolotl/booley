@@ -15,7 +15,7 @@ from booley.core.file_hash import file_sha256_and_size
 from booley.flows.artifact_durability import durable_copy, durable_directory
 
 if TYPE_CHECKING:
-    from booley.fusesoc.fusesoc_registry import ResolvedTarget
+    from booley.fusesoc.target_setup import ResolvedTarget
     from booley.targets.domain import TargetInput
 
 

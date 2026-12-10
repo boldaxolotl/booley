@@ -9,7 +9,7 @@ Enforces two deterministic structural rules on authored ``.core`` files:
   ``-G`` vlogparam, and Booley ships no expression evaluator.
 
 The validator builds on the cheap, subprocess-free ``.core`` reader in
-:mod:`booley.fusesoc.fusesoc_registry` (``discover_cores`` / ``read_core``): it
+:mod:`booley.fusesoc.core_discovery` (``discover_cores`` / ``read_core``): it
 parses the YAML to *validate* (reject implementation hooks and expr-params),
 never to silently strip.
 """
@@ -22,13 +22,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from booley.fusesoc.fusesoc_registry import (
-    FuseSocError,
-    core_target_eda_tool,
-    discover_cores,
-    read_core,
-)
+from booley.fusesoc.core_discovery import core_target_eda_tool, discover_cores, read_core
 from booley.targets import target_naming
+from booley.targets.domain import FuseSocError
 
 logger = logging.getLogger(__name__)
 
@@ -199,7 +195,7 @@ def validate_project_cores(
 ) -> list[CoreViolation]:
     """Validate the authored ``.core`` files under *project_root* (decision 21).
 
-    Discovers cores via :func:`fusesoc_registry.discover_cores` (generated build
+    Discovers cores via :func:`core_discovery.discover_cores` (generated build
     trees skipped) and aggregates structural violations (``fpga_hook`` and
     ``expr_param``) across them.
 

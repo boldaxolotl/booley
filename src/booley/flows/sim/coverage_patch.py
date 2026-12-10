@@ -12,7 +12,9 @@ from typing import Any
 
 from booley.core.boundary import as_dict
 from booley.flows.sim.trace_patch import TracePatch, verilator_trace_recipe
-from booley.fusesoc.fusesoc_registry import OptionPatch, read_core, require_current_target_handle
+from booley.fusesoc.core_discovery import read_core
+from booley.fusesoc.launcher import OptionPatch
+from booley.fusesoc.target_setup import require_current_target_handle
 from booley.runtime.paths import refs_dir
 from booley.targets.domain import FuseSocError, TargetHandle
 

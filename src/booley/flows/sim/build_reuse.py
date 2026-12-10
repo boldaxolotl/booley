@@ -38,7 +38,8 @@ import yaml
 
 from booley.core.boundary import as_dict, as_str
 from booley.core.file_hash import file_sha256
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import core_discovery
+from booley.targets.domain import FuseSocError
 
 from .compiler_cache import RESERVED as COMPILER_CACHE_MANAGED
 
@@ -211,7 +212,7 @@ def capture_core_closure(
             core_file = Path(os.path.normpath(edam_path.parent / core["core_file"])).resolve()
             if not core_file.is_relative_to(root) or not core_file.is_file():
                 return None
-            if has_generated_core_behavior(fusesoc_registry.read_core(core_file)):
+            if has_generated_core_behavior(core_discovery.read_core(core_file)):
                 return None
             relative = (
                 generation_neutral_core_path(core_file, generation)
@@ -219,7 +220,7 @@ def capture_core_closure(
             )
             closure[str(name)] = f"{relative}:{file_sha256(core_file)}"
         return closure
-    except (OSError, UnicodeError, yaml.YAMLError, fusesoc_registry.FuseSocError):
+    except (OSError, UnicodeError, yaml.YAMLError, FuseSocError):
         return None
 
 

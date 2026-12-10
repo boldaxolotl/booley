@@ -65,13 +65,13 @@ from booley.flows.sim.live_progress import LiveProgressSink, install_progress
 from booley.flows.sim.trace_recipe import TraceMode
 from booley.flows.sim.trace_session import TraceSession
 from booley.flows.terminal_progress import TerminalProgress, current_progress
-from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
+from booley.fusesoc import target_setup
 from booley.fusesoc.launcher import launcher_command
+from booley.fusesoc.target_setup import ResolvedFile, ResolvedTarget
 from booley.runtime import cpu_budget, resource_history
 from booley.runtime import paths as runtime_paths
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle
+from booley.targets.domain import FuseSocError, TargetHandle
 from tests.bwave.native_binary import fake_native_binary
 from tests.canned_process_support import canned_command, measured_flow
 from tests.flows.sim.launched_work import launched_work
@@ -1081,10 +1081,10 @@ def test_declared_staged_runtime_input_is_available_at_run_cwd(
 @contextmanager
 def _real_fusesoc() -> Iterator[None]:
     """Resolve targets through the real FuseSoC command, not the PATH shim."""
-    real_resolve = fusesoc_registry.resolve_target_handle
+    real_resolve = target_setup.resolve_target_handle
     fusesoc_cmd = launcher_command()
     with patch.object(
-        fusesoc_registry,
+        target_setup,
         "resolve_target_handle",
         # A build with an option patch needs Booley's launcher, which applies it.
         side_effect=lambda *args, **kwargs: real_resolve(
@@ -1173,7 +1173,7 @@ def test_copyto_runtime_input_resolves_through_real_fusesoc_flow(
 
     def read_edam(build_root: Path) -> None:
         # The generation is deleted when its lease ends, so read it while leased.
-        resolved = fusesoc_registry.parse_edam(
+        resolved = target_setup.parse_edam(
             next(build_root.rglob("*.eda.yml")), target="sim", vlnv=handle.vlnv
         )
         user_files.extend(
@@ -1241,7 +1241,7 @@ def test_preparation_rejects_declared_and_configured_simulator_disagreement(
     resolved = replace(_prepared(handle, cocotb=False).resolved, configured_eda_tool="verilator")
 
     with (
-        patch.object(fusesoc_registry, "resolve_target_handle", return_value=resolved),
+        patch.object(target_setup, "resolve_target_handle", return_value=resolved),
         patch(
             "booley.flows.sim.build.TargetCatalog.build", return_value=_inspection(cocotb=False)
         ),
@@ -1386,7 +1386,7 @@ def test_preparation_rejects_missing_or_unknown_configured_simulator(
     )
 
     with (
-        patch.object(fusesoc_registry, "resolve_target_handle", return_value=resolved),
+        patch.object(target_setup, "resolve_target_handle", return_value=resolved),
         patch(
             "booley.flows.sim.build.TargetCatalog.build", return_value=_inspection(cocotb=False)
         ),
@@ -1982,7 +1982,7 @@ def _assert_live_and_preview_build_variant(tmp_path: Path, *, trace: bool, expec
             "booley.flows.sim.execution.engine.prepare_simulation_build", return_value=prepared
         ) as prepare,
         patch(
-            "booley.flows.sim.execution.engine.fusesoc_registry.setup_command_for_handle",
+            "booley.flows.sim.execution.engine.target_setup.setup_command_for_handle",
             return_value=["setup"],
         ) as setup,
         patch(
@@ -2057,7 +2057,7 @@ def _preview(handle: TargetHandle, selection: Any, inspection: Any = None) -> An
             return_value=inspection or _inspection(cocotb=False),
         ),
         patch(
-            "booley.flows.sim.execution.engine.fusesoc_registry.setup_command_for_handle",
+            "booley.flows.sim.execution.engine.target_setup.setup_command_for_handle",
             return_value=["setup"],
         ),
     ):
@@ -3177,9 +3177,7 @@ def test_execution_engine_honors_adapter_seam_capabilities(tmp_path: Path) -> No
     cocotb_root = tmp_path / "cocotb-trace"
     cocotb_root.mkdir()
     cocotb_handle = _handle(cocotb_root, eda_tool="verilator")
-    with pytest.raises(
-        fusesoc_registry.FuseSocError, match="Cocotb Target 'sim' requests native FST"
-    ):
+    with pytest.raises(FuseSocError, match="Cocotb Target 'sim' requests native FST"):
         _run_execution(
             cocotb_handle,
             _prepared(cocotb_handle, cocotb=True, eda_tool="verilator"),
