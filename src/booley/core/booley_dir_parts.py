@@ -6,6 +6,10 @@ tied to one checkout's sources. Everything else is Common. A Snapshot copies
 only the versioned rows; :func:`iter_booley_dir` walks a real directory in
 these terms.
 
+Each row is one named :class:`BooleyDirPath` constant; callers resolve it with
+``BooleyPaths.path`` (Common from the Main Booley Directory, Checkout from the
+active checkout) instead of spelling the pattern again.
+
 Patterns in :data:`BOOLEY_DIR_PATHS` are ``/``-separated and relative to the
 Booley Directory. A trailing ``/`` covers the directory and everything below it;
 otherwise a pattern names exactly that path. ``*`` matches within one segment.
@@ -22,6 +26,7 @@ from __future__ import annotations
 import glob
 import os
 from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 from enum import StrEnum
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePath
@@ -56,104 +61,205 @@ _COMMON = BooleyDirClass.COMMON
 _VERSIONED = BooleyDirClass.VERSIONED
 _SOURCE_TIED = BooleyDirClass.SOURCE_TIED
 
-# Booley Directory subtrees that are or hold linked worktrees. A checkout's files in
-# them are not the Main Booley Directory's own.
-LINKED_WORKTREE_DIRECTORIES: tuple[str, ...] = ("worktrees/", "t3-worktrees/")
+
+@dataclass(frozen=True, slots=True)
+class BooleyDirPath:
+    """One classified Booley Directory path: resolve it with ``BooleyPaths.path``."""
+
+    pattern: str
+    booley_class: BooleyDirClass
+
+    @property
+    def part(self) -> BooleyDirPart:
+        """Return the part of Booley state this path belongs to."""
+        return self.booley_class.part
+
 
 # Every Checkout row says whether it is versioned with the RTL (copied into a
-# Snapshot) or tied to one checkout's sources (never copied). ADR 0082 appendix rows first, then paths other Booley modules write (see the
-# runtime/, mcp/, doctor and setup writers).
-LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
-    {
-        # Checkout: versioned with the RTL.
-        "booley.toml": _VERSIONED,
-        "tests.toml": _VERSIONED,
-        "metrics.toml": _VERSIONED,
-        "doctor-waivers.toml": _VERSIONED,
-        "configs.toml": _VERSIONED,
-        "cores/": _VERSIONED,
-        "hooks/": _VERSIONED,
-        "generators/": _VERSIONED,
-        "mcp_tools/": _VERSIONED,
-        "selftest/": _VERSIONED,
-        "AGENTS.md": _VERSIONED,
-        "FUSESOC_IGNORE": _VERSIONED,
-        # Checkout: tied to one checkout's sources.
-        "tmp/doctor/": _SOURCE_TIED,
-        "runtime/doctor/core-resolve/": _SOURCE_TIED,
-        ".runtime/edalize/": _SOURCE_TIED,
-        ".runtime/python-artifacts/": _SOURCE_TIED,
-        "flow-reports/": _SOURCE_TIED,
-        "mcp-tool-reports/": _SOURCE_TIED,
-        "tmp/setup/": _SOURCE_TIED,
-        # Checkout, written by other Booley modules: versioned.
-        "pipeline.toml": _VERSIONED,
-        "tools/": _VERSIONED,
-        "rtl_style_guide.md": _VERSIONED,
-        "tb_style_guide.md": _VERSIONED,
-        ".gitignore": _VERSIONED,
-        ".gitattributes": _VERSIONED,
-        "reviews.toml": _VERSIONED,  # Declared Reviews
-        # Git hook bundle (gitignored) that older versions left behind; a kept hook
-        # prefers the checkout's own copy, so a Snapshot keeps it.
-        ".managed/": _VERSIONED,
-        # Checkout, written by other Booley modules: tied to one checkout's sources.
-        # A ``.git`` that older releases left in a Booley Directory stays with its
-        # checkout, so a Snapshot never copies it.
-        ".git/": _SOURCE_TIED,
-        ".runtime/syn/": _SOURCE_TIED,
-        ".runtime/simulation-run-locks/": _SOURCE_TIED,
-        ".runtime/sim-runs/": _SOURCE_TIED,
-        ".runtime/pre-sim/": _SOURCE_TIED,
-        ".runtime/commit-export": _SOURCE_TIED,
-        ".runtime/flow-console/": _SOURCE_TIED,
-        ".runtime/mutation/": _SOURCE_TIED,
-        ".runtime/flow-reports/": _SOURCE_TIED,
-        ".runtime/mcp-tool-reports/": _SOURCE_TIED,
-        ".runtime/prompts/": _SOURCE_TIED,
-        # bwave's session store: its sessions name this checkout's traces (#3483).
-        ".runtime/bwave/": _SOURCE_TIED,
-        # Sandbox server logs, written in whichever Booley Directory the Sandbox start
-        # resolves: kept per checkout and never copied.
-        ".runtime/dashboard.log": _SOURCE_TIED,
-        ".runtime/t3-serve.log": _SOURCE_TIED,
-        # Common: ADR rows.
-        "runtime/jobs/": _COMMON,
-        "runtime/job-handles/": _COMMON,
-        "job_logs/": _COMMON,
-        "runtime/doctor_stamp.json": _COMMON,
-        "runtime/doctor_deep_stamp.json": _COMMON,
-        "runtime/upgrade_review.json": _COMMON,
-        ".runtime/compiler-cache/": _COMMON,
-        "result-cache/": _COMMON,
-        "measurements/": _COMMON,
-        **dict.fromkeys(LINKED_WORKTREE_DIRECTORIES, _COMMON),
-        ".directory-relocation.json": _COMMON,
-        "setup-evidence/": _COMMON,
-        "reviewer-evidence/": _COMMON,
-        "reviewer-state/": _COMMON,
-        "handoffs/": _COMMON,
-        "docker/": _COMMON,
-        # Common, written by other Booley modules.
-        "runtime/upgrade_review.lock": _COMMON,
-        "reviews/": _COMMON,  # Review Runs, stored in the Main Booley Directory
-        "runtime/doctor/": _COMMON,
-        "runtime/developer_probe.json": _COMMON,
-        "runtime/synth_probe.json": _COMMON,
-        "runtime/resources/": _COMMON,
-        ".runtime/executions/": _COMMON,
-        ".runtime/jobs/": _COMMON,
-        ".runtime/sessions/": _COMMON,
-        ".runtime/transcripts/": _COMMON,
-        "SETUP-REPORT.md": _COMMON,
-        "SETUP-PLAN.md": _COMMON,
-        "PARITY-REPORT.md": _COMMON,
-        "parity/": _COMMON,
-        "plans/": _COMMON,
-        "logs/": _COMMON,
-        "human-logs/": _COMMON,  # Markdown copies of .runtime/transcripts/
-    }
+# Snapshot) or tied to one checkout's sources (never copied). ADR 0082 appendix rows
+# first, then paths other Booley modules write (see the runtime/, mcp/, doctor and
+# setup writers).
+
+# Checkout: versioned with the RTL.
+BOOLEY_TOML = BooleyDirPath("booley.toml", _VERSIONED)
+TESTS_TOML = BooleyDirPath("tests.toml", _VERSIONED)
+METRICS_TOML = BooleyDirPath("metrics.toml", _VERSIONED)
+DOCTOR_WAIVERS_TOML = BooleyDirPath("doctor-waivers.toml", _VERSIONED)
+CONFIGS_TOML = BooleyDirPath("configs.toml", _VERSIONED)
+CORES = BooleyDirPath("cores/", _VERSIONED)
+HOOKS = BooleyDirPath("hooks/", _VERSIONED)
+GENERATORS = BooleyDirPath("generators/", _VERSIONED)
+MCP_TOOLS = BooleyDirPath("mcp_tools/", _VERSIONED)
+SELFTEST = BooleyDirPath("selftest/", _VERSIONED)
+AGENTS_MD = BooleyDirPath("AGENTS.md", _VERSIONED)
+FUSESOC_IGNORE = BooleyDirPath("FUSESOC_IGNORE", _VERSIONED)
+# Checkout: tied to one checkout's sources.
+DOCTOR_TMP = BooleyDirPath("tmp/doctor/", _SOURCE_TIED)
+DOCTOR_CORE_RESOLVE = BooleyDirPath("runtime/doctor/core-resolve/", _SOURCE_TIED)
+EDALIZE_BUILDS = BooleyDirPath(".runtime/edalize/", _SOURCE_TIED)
+PYTHON_ARTIFACTS = BooleyDirPath(".runtime/python-artifacts/", _SOURCE_TIED)
+FLOW_REPORTS = BooleyDirPath("flow-reports/", _SOURCE_TIED)
+MCP_TOOL_REPORTS = BooleyDirPath("mcp-tool-reports/", _SOURCE_TIED)
+SETUP_TMP = BooleyDirPath("tmp/setup/", _SOURCE_TIED)
+# Checkout, written by other Booley modules: versioned.
+PIPELINE_TOML = BooleyDirPath("pipeline.toml", _VERSIONED)
+RETIRED_TOOLS = BooleyDirPath("tools/", _VERSIONED)
+RTL_STYLE_GUIDE = BooleyDirPath("rtl_style_guide.md", _VERSIONED)
+TB_STYLE_GUIDE = BooleyDirPath("tb_style_guide.md", _VERSIONED)
+GITIGNORE = BooleyDirPath(".gitignore", _VERSIONED)
+GITATTRIBUTES = BooleyDirPath(".gitattributes", _VERSIONED)
+REVIEWS_TOML = BooleyDirPath("reviews.toml", _VERSIONED)  # Declared Reviews
+# Git hook bundle (gitignored) that older versions left behind; a kept hook
+# prefers the checkout's own copy, so a Snapshot keeps it.
+MANAGED_HOOK_BUNDLE = BooleyDirPath(".managed/", _VERSIONED)
+# Checkout, written by other Booley modules: tied to one checkout's sources.
+# A ``.git`` that older releases left in a Booley Directory stays with its
+# checkout, so a Snapshot never copies it.
+LEFTOVER_GIT = BooleyDirPath(".git/", _SOURCE_TIED)
+SYNTH_RUNTIME = BooleyDirPath(".runtime/syn/", _SOURCE_TIED)
+SIMULATION_RUN_LOCKS = BooleyDirPath(".runtime/simulation-run-locks/", _SOURCE_TIED)
+SIMULATION_RUNS = BooleyDirPath(".runtime/sim-runs/", _SOURCE_TIED)
+PRE_SIM = BooleyDirPath(".runtime/pre-sim/", _SOURCE_TIED)
+COMMIT_EXPORT_MARKER = BooleyDirPath(".runtime/commit-export", _SOURCE_TIED)
+FLOW_CONSOLE = BooleyDirPath(".runtime/flow-console/", _SOURCE_TIED)
+MUTATION_RUNTIME = BooleyDirPath(".runtime/mutation/", _SOURCE_TIED)
+RUNTIME_FLOW_REPORTS = BooleyDirPath(".runtime/flow-reports/", _SOURCE_TIED)
+RUNTIME_MCP_TOOL_REPORTS = BooleyDirPath(".runtime/mcp-tool-reports/", _SOURCE_TIED)
+PROMPTS = BooleyDirPath(".runtime/prompts/", _SOURCE_TIED)
+# bwave's session store: its sessions name this checkout's traces (#3483).
+BWAVE_SESSIONS = BooleyDirPath(".runtime/bwave/", _SOURCE_TIED)
+# Sandbox server logs, written in whichever Booley Directory the Sandbox start
+# resolves: kept per checkout and never copied.
+DASHBOARD_LOG = BooleyDirPath(".runtime/dashboard.log", _SOURCE_TIED)
+T3_SERVE_LOG = BooleyDirPath(".runtime/t3-serve.log", _SOURCE_TIED)
+# Common: ADR rows.
+JOB_SLOTS = BooleyDirPath("runtime/jobs/", _COMMON)
+JOB_HANDLES = BooleyDirPath("runtime/job-handles/", _COMMON)
+JOB_LOGS = BooleyDirPath("job_logs/", _COMMON)
+DOCTOR_STAMP = BooleyDirPath("runtime/doctor_stamp.json", _COMMON)
+DOCTOR_DEEP_STAMP = BooleyDirPath("runtime/doctor_deep_stamp.json", _COMMON)
+UPGRADE_REVIEW = BooleyDirPath("runtime/upgrade_review.json", _COMMON)
+COMPILER_CACHE = BooleyDirPath(".runtime/compiler-cache/", _COMMON)
+RESULT_CACHE = BooleyDirPath("result-cache/", _COMMON)
+MEASUREMENTS = BooleyDirPath("measurements/", _COMMON)
+WORKTREES = BooleyDirPath("worktrees/", _COMMON)
+T3_WORKTREES = BooleyDirPath("t3-worktrees/", _COMMON)
+DIRECTORY_RELOCATION = BooleyDirPath(".directory-relocation.json", _COMMON)
+SETUP_EVIDENCE = BooleyDirPath("setup-evidence/", _COMMON)
+REVIEWER_EVIDENCE = BooleyDirPath("reviewer-evidence/", _COMMON)
+REVIEWER_STATE = BooleyDirPath("reviewer-state/", _COMMON)
+HANDOFFS = BooleyDirPath("handoffs/", _COMMON)
+PROJECT_DOCKER = BooleyDirPath("docker/", _COMMON)
+# Common, written by other Booley modules.
+UPGRADE_REVIEW_LOCK = BooleyDirPath("runtime/upgrade_review.lock", _COMMON)
+REVIEW_RUNS = BooleyDirPath("reviews/", _COMMON)  # Review Runs
+DOCTOR_STATE = BooleyDirPath("runtime/doctor/", _COMMON)
+DEVELOPER_PROBE = BooleyDirPath("runtime/developer_probe.json", _COMMON)
+SYNTH_PROBE = BooleyDirPath("runtime/synth_probe.json", _COMMON)
+RESOURCE_HISTORY = BooleyDirPath("runtime/resources/", _COMMON)
+EXECUTIONS = BooleyDirPath(".runtime/executions/", _COMMON)
+RUNTIME_JOBS = BooleyDirPath(".runtime/jobs/", _COMMON)
+SPECIALIST_SESSIONS = BooleyDirPath(".runtime/sessions/", _COMMON)
+TRANSCRIPTS = BooleyDirPath(".runtime/transcripts/", _COMMON)
+SETUP_REPORT = BooleyDirPath("SETUP-REPORT.md", _COMMON)
+SETUP_PLAN = BooleyDirPath("SETUP-PLAN.md", _COMMON)
+PARITY_REPORT = BooleyDirPath("PARITY-REPORT.md", _COMMON)
+PARITY = BooleyDirPath("parity/", _COMMON)
+PLANS = BooleyDirPath("plans/", _COMMON)
+LOGS = BooleyDirPath("logs/", _COMMON)
+HUMAN_LOGS = BooleyDirPath("human-logs/", _COMMON)  # Markdown copies of .runtime/transcripts/
+# Job roots of retired per-session directories, still read for their Jobs.
+LEGACY_SESSION_JOBS = BooleyDirPath("runtime/sessions/", _COMMON)
+
+# Every row, once. The constants above are the only place a pattern is spelled.
+NAMED_BOOLEY_DIR_PATHS: tuple[BooleyDirPath, ...] = (
+    BOOLEY_TOML,
+    TESTS_TOML,
+    METRICS_TOML,
+    DOCTOR_WAIVERS_TOML,
+    CONFIGS_TOML,
+    CORES,
+    HOOKS,
+    GENERATORS,
+    MCP_TOOLS,
+    SELFTEST,
+    AGENTS_MD,
+    FUSESOC_IGNORE,
+    DOCTOR_TMP,
+    DOCTOR_CORE_RESOLVE,
+    EDALIZE_BUILDS,
+    PYTHON_ARTIFACTS,
+    FLOW_REPORTS,
+    MCP_TOOL_REPORTS,
+    SETUP_TMP,
+    PIPELINE_TOML,
+    RETIRED_TOOLS,
+    RTL_STYLE_GUIDE,
+    TB_STYLE_GUIDE,
+    GITIGNORE,
+    GITATTRIBUTES,
+    REVIEWS_TOML,
+    MANAGED_HOOK_BUNDLE,
+    LEFTOVER_GIT,
+    SYNTH_RUNTIME,
+    SIMULATION_RUN_LOCKS,
+    SIMULATION_RUNS,
+    PRE_SIM,
+    COMMIT_EXPORT_MARKER,
+    FLOW_CONSOLE,
+    MUTATION_RUNTIME,
+    RUNTIME_FLOW_REPORTS,
+    RUNTIME_MCP_TOOL_REPORTS,
+    PROMPTS,
+    BWAVE_SESSIONS,
+    DASHBOARD_LOG,
+    T3_SERVE_LOG,
+    JOB_SLOTS,
+    JOB_HANDLES,
+    JOB_LOGS,
+    DOCTOR_STAMP,
+    DOCTOR_DEEP_STAMP,
+    UPGRADE_REVIEW,
+    COMPILER_CACHE,
+    RESULT_CACHE,
+    MEASUREMENTS,
+    WORKTREES,
+    T3_WORKTREES,
+    DIRECTORY_RELOCATION,
+    SETUP_EVIDENCE,
+    REVIEWER_EVIDENCE,
+    REVIEWER_STATE,
+    HANDOFFS,
+    PROJECT_DOCKER,
+    UPGRADE_REVIEW_LOCK,
+    REVIEW_RUNS,
+    DOCTOR_STATE,
+    DEVELOPER_PROBE,
+    SYNTH_PROBE,
+    RESOURCE_HISTORY,
+    EXECUTIONS,
+    RUNTIME_JOBS,
+    SPECIALIST_SESSIONS,
+    TRANSCRIPTS,
+    SETUP_REPORT,
+    SETUP_PLAN,
+    PARITY_REPORT,
+    PARITY,
+    PLANS,
+    LOGS,
+    HUMAN_LOGS,
+    LEGACY_SESSION_JOBS,
 )
+
+# Booley Directory subtrees that are or hold linked worktrees. A checkout's files in
+# them are not the Main Booley Directory's own.
+LINKED_WORKTREE_DIRECTORIES: tuple[str, ...] = (WORKTREES.pattern, T3_WORKTREES.pattern)
+
+LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
+    {entry.pattern: entry.booley_class for entry in NAMED_BOOLEY_DIR_PATHS}
+)
+if len(LIVE_BOOLEY_DIR_PATHS) != len(NAMED_BOOLEY_DIR_PATHS):
+    raise ValueError("a Booley Directory pattern has more than one named row")
 
 # The rows every lookup reads.
 BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = LIVE_BOOLEY_DIR_PATHS

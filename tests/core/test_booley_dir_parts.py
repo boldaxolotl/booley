@@ -38,6 +38,12 @@ import pytest
         (".runtime/commit-export", "source-tied"),
         ("reviews/0123abc/run-1.json", "common"),
         ("reviews.toml", "versioned"),
+        # Legacy Session Job roots that session_paths.project_job_roots still reads.
+        pytest.param(
+            "runtime/sessions/s1/.runtime/jobs/j.json",
+            "common",
+            id="runtime/sessions/s1/.runtime/jobs/j.json",
+        ),
     ],
 )
 def test_paths_are_classified(path: str | PurePath, expected: str) -> None:
@@ -52,6 +58,22 @@ def test_paths_are_classified(path: str | PurePath, expected: str) -> None:
     assert booley_dir_class(path) is BooleyDirClass(expected)
     part = BooleyDirPart.COMMON if expected == "common" else BooleyDirPart.CHECKOUT
     assert booley_dir_part(path) is part
+
+
+def test_every_row_has_one_named_helper() -> None:
+    """Each row has one named constant, resolved from its own part (ADR 0111)."""
+    from booley.core import booley_dir_parts as parts
+    from booley.core.booley_dir import BooleyPaths
+    from booley.core.booley_dir_parts import BOOLEY_DIR_PATHS, BooleyDirPart
+
+    named = parts.NAMED_BOOLEY_DIR_PATHS
+    assert sorted(entry.pattern for entry in named) == sorted(BOOLEY_DIR_PATHS)
+    checkout, common = Path("checkout"), Path("common")
+    paths = BooleyPaths(project_root=None, checkout_dir=checkout, common_dir=common)
+    for entry in named:
+        assert BOOLEY_DIR_PATHS[entry.pattern] is entry.booley_class
+        base = common if entry.part is BooleyDirPart.COMMON else checkout
+        assert paths.path(entry) == base.joinpath(*entry.pattern.rstrip("/").split("/"))
 
 
 def test_retired_leftovers_are_removed_from_booley_dir_parts() -> None:

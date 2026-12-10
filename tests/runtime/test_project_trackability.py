@@ -110,13 +110,15 @@ def test_audited_inputs_and_transient_pruning(project, monkeypatch):
         "cores/__pycache__/cache.pyc",
         "cores/tmp/scratch",
         ".git/objects/a",
+        # Common Booley State: ignored, never a durable input.
+        "docker/requirements.txt",
+        "SETUP-PLAN.md",
     ):
         path = selected / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("local")
     for name in (
         "cores/a.core",
-        "docker/requirements.txt",
         "hooks/check.py",
         "generators/gen.py",
         "mcp_tools/check.py",
@@ -125,7 +127,6 @@ def test_audited_inputs_and_transient_pruning(project, monkeypatch):
         "criteria.toml",
         "doctor-waivers.toml",
         "AGENTS.md",
-        "SETUP-PLAN.md",
         "tickets/history/t.md",
     ):
         path = selected / name
@@ -142,8 +143,9 @@ def test_audited_inputs_and_transient_pruning(project, monkeypatch):
     result = pt.inspect_project_trackability(root, selected)
     paths = [p for g in result.ignored for p in g.paths]
     assert not result.errors
-    assert ".booley/docker/requirements.txt" in paths
     assert ".booley/cores/a.core" in paths
+    assert ".booley/docker/requirements.txt" not in paths
+    assert ".booley/SETUP-PLAN.md" not in paths
     assert ".booley/tickets/history/t.md" not in paths
     assert not any(
         part in p for p in paths for part in ("plans/", "handoffs/", "output/", "huge/")

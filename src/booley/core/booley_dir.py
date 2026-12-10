@@ -9,7 +9,9 @@ boundary, resolving afresh on every call:
 
 Each instance separates Checkout Booley State (``checkout_dir``) from Common
 Booley State (``common_dir``, the Main Booley Directory shared by every
-checkout of the Project per ADR 0082) and exposes pure ``.runtime`` paths.
+checkout of the Project per ADR 0082). :meth:`BooleyPaths.path` resolves one
+named Booley Directory path from the part that owns it; ``.runtime`` paths stay
+available as pure properties.
 
 :func:`init_booley_dir_scope` pins ``$BOOLEY_DIR`` for the duration of full
 initialization.
@@ -25,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISDIR
 
+from booley.core.booley_dir_parts import BooleyDirPart, BooleyDirPath
 from booley.core.booley_layout import (
     BOOLEY_DIR_NAME,
     BooleyLayoutError,
@@ -191,6 +194,15 @@ class BooleyPaths:
         reject_project_dir_config(root)
         checkout_dir = root / BOOLEY_DIR_NAME
         return _paths_from_selected(checkout_dir, project_root=root, validate_checkout=False)
+
+    def path(self, entry: BooleyDirPath) -> Path:
+        """Return *entry* in the part that owns it, without creating directories.
+
+        A Common entry resolves under ``common_dir``, a Checkout entry under
+        ``checkout_dir``.
+        """
+        base = self.common_dir if entry.part is BooleyDirPart.COMMON else self.checkout_dir
+        return base.joinpath(*entry.pattern.rstrip("/").split("/"))
 
     @property
     def checkout_runtime_dir(self) -> Path:

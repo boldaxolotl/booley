@@ -215,8 +215,10 @@ imports succeed but simulation hangs. See
 ## Custom sandbox image
 
 To add tools that must exist in every container before anything runs, such
-as an extra EDA tool, write a Dockerfile at `.booley/docker/Dockerfile` and
-[apply the change](#after-changing-sandbox-settings):
+as an extra EDA tool, write a Dockerfile at `.booley/docker/Dockerfile` in the
+main checkout and [apply the change](#after-changing-sandbox-settings). Every
+worktree builds from that one copy, and Git ignores `.booley/docker/`, so the
+recipe stays out of commits:
 
 ```dockerfile
 FROM booley-sandbox
@@ -240,9 +242,9 @@ Booley names and selects the built image itself, never edits your Dockerfile,
 and rebuilds the image when the Booley base image underneath it changes.
 
 To add tools on top of `pip_requirements`, edit the `.booley/docker/Dockerfile`
-that Booley generates for it. Booley stops regenerating a file once you edit
-it; to take over a generated file without editing it, add a `# booley:keep`
-line.
+that Booley generates for it in the main checkout. Booley stops regenerating a
+file once you edit it; to take over a generated file without editing it, add a
+`# booley:keep` line.
 
 **An image you manage yourself.** If `[sandbox].image` names an image Booley
 doesn't know, Booley neither builds nor updates it; applying changes to it

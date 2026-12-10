@@ -1,5 +1,6 @@
 """Project image transactions may only mutate their own descendants."""
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,6 +9,7 @@ import pytest
 from booley.config.sandbox import project_image_name
 from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.images.image_identity import ImageMetadata
+from tests.booley_checkouts_support import committed_linked_worktree, isolate_git
 from tests.harness.test_image_lifecycle import (
     RISCV_ENVIRONMENT,
     FakeDocker,
@@ -434,14 +436,15 @@ def test_external_node_preserves_layout_parent_provenance(tmp_path):
 
 # Private seam: the real adapter's context and ancestry checks run only inside a real `docker build`.
 class _PreservingDependencyBuilder(TransactionBuilder):
-    def __init__(self, root, docker):
+    def __init__(self, root, docker, *, recipe_dir=None):
         super().__init__(docker)
         self.root = root
+        self.directory = recipe_dir or root / ".booley/docker"
 
     def prepare(self, node, **kwargs):
         from booley.runtime.images.build_execution import _IncrementalBuildAdapter
 
-        directory = self.root / ".booley/docker"
+        directory = self.directory
         before = (directory / "requirements.txt").read_bytes()
         adapter = _IncrementalBuildAdapter(self.root, self.docker, verbose=False)
         adapter._materialize_managed_project_recipe(node)
@@ -502,6 +505,28 @@ def test_lone_user_requirements_build_and_remain_current(
     repeated = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
     assert lifecycle.planned_result(repeated, docker).status is lifecycle.Status.CURRENT
     assert all(step.action is lifecycle.PlanAction.REUSE for step in repeated.steps)
+
+
+def test_linked_worktree_builds_from_main_docker_recipe(tmp_path, monkeypatch):
+    """``docker/`` is Common Booley State: a linked worktree builds from main's recipe."""
+    root = _project(tmp_path)
+    docker = FakeDocker({})
+    _bootstrap_base(monkeypatch, docker)
+    isolate_git(tmp_path, monkeypatch)
+    worktree = committed_linked_worktree(
+        root, tmp_path / "linked", monkeypatch, os.environ.get("PATH", "")
+    )
+    directory = root / ".booley/docker"
+    directory.mkdir()
+    (directory / "requirements.txt").write_bytes(b"requests==2.32.0\n")
+
+    planned = lifecycle.plan(lifecycle.ProjectImageScope(worktree), docker=docker)
+    assert planned.nodes[-2].role is lifecycle.ImageRole.PROJECT_SUBSTRATE
+    builder = _PreservingDependencyBuilder(worktree, docker, recipe_dir=directory)
+    lifecycle.commit(lifecycle.prepare(planned, docker=docker, builder=builder), docker=docker)
+
+    assert lifecycle.project_image.is_managed_generated_file(directory / "Dockerfile")
+    assert not (worktree / ".booley/docker").exists()
 
 
 def test_kept_manual_recipe_and_sibling_survive_convergence(tmp_path, monkeypatch):
