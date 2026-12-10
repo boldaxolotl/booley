@@ -53,7 +53,8 @@ from booley.runtime.session.session_admission import (
 )
 from booley.runtime.session.session_refresh import RefreshImage
 from tests.booley_checkouts_support import committed_linked_worktree, isolate_git
-from tests.conftest import running_as_root
+from tests.conftest import running_as_root, symlink_or_skip
+from tests.docker_host_support import fake_docker_host
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.flexnet_relay_topology import healthy_topology
 from tests.harness.booley_dir_support import select_booley_dir
@@ -79,6 +80,13 @@ def _isolate_session_admission(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     from booley.runtime.session import session_admission
 
     _ISSUED_SPECS.clear()
+
+    def stub(*_args: object, **_kwargs: object) -> None:
+        """Skip the comparison: these tests issue no spec to rebuild from configuration."""
+
+    # No public entry point starts a Sandbox without the comparison, and these tests issue
+    # no spec it could rebuild; `_real_issued_project` restores it.
+    monkeypatch.setattr(runtime_spec, "require_current_spec", stub, raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setattr(session_admission, "admit_start", lambda *_args, **_kwargs: None)
     if hasattr(session_admission, "devcontainers_containers"):
@@ -280,6 +288,8 @@ class TestIssuedRuntimeDriftFix:
 
 
 _ISSUED_SPECS: dict[Path, sandbox_spec.SandboxSpec] = {}
+# `getattr` keeps this file importable when the red-phase check applies it to the base commit.
+_REAL_REQUIRE_CURRENT_SPEC = getattr(runtime_spec, "require_current_spec", None)
 
 
 def _validate_written_spec(project: Path) -> runtime_spec.IssuedSandboxSpec:
@@ -3742,7 +3752,10 @@ def _real_issued_project(
     docker = install_fake_docker(tmp_path / "docker-bin", monkeypatch, {}, images=images)
     docker.networks[sandbox_spec.EGRESS_NETWORK] = {}
     monkeypatch.setenv("PATH", str(docker.path.parent))
-    # Restores real Docker container selection over the autouse stub.
+    # These tests issue a real spec, so the comparison the autouse fixture stubs can run;
+    # Docker container selection is real too.
+    real = _REAL_REQUIRE_CURRENT_SPEC
+    monkeypatch.setattr(runtime_spec, "require_current_spec", real, raising=False)
     monkeypatch.setattr(
         _session_admission_mod, "running_project_sandboxes", real_running_project_sandboxes
     )
@@ -3782,6 +3795,101 @@ def test_runtime_and_refresh_execute_from_private_store_sandbox_spec(
     assert f"BOOLEY_SPEC_DIGEST={digest}" in docker.containers[name]["Env"]
 
 
+def _skill_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A disposable home with one host skill, which `mount_host_skills` would mount."""
+    skill = tmp_path / "home" / ".agents" / "skills" / "example-skill"
+    skill.mkdir(parents=True)
+    skill.joinpath("SKILL.md").write_bytes(b"# Example skill\n")
+    for variable in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(variable, str(tmp_path / "home"))
+
+
+def _linked_skill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str) -> None:
+    """Point the host skill entry at *target*, a skill directory beside the home."""
+    real = tmp_path / target
+    real.mkdir(exist_ok=True)
+    real.joinpath("SKILL.md").write_bytes(b"# Example skill\n")
+    entry = tmp_path / "home" / ".agents" / "skills" / "example-skill"
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    if entry.is_symlink():
+        entry.unlink()
+    symlink_or_skip(entry, real, target_is_directory=True)
+    for variable in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(variable, str(tmp_path / "home"))
+
+
+_SKILLS_TOML = '[agent]\nprovider = "claude"\n[sandbox]\nmount_host_skills = true\n'
+
+
+def _change_config(case: str, project: Path, tmp_path: Path, mp: pytest.MonkeyPatch) -> str:
+    """Change one setting the issued spec was built from; return what a refusal names."""
+    config = project / ".booley" / "booley.toml"
+    if case == "skill-relink":
+        _linked_skill(tmp_path, mp, "skill-b")
+        return "booley-host-skills"
+    if case == "exported-credential":
+        mp.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC")
+        return "forwarded_env_keys"
+    if case == "host-skills":
+        _skill_host(tmp_path, mp)
+    sandbox = {
+        "mask-path": '[sandbox]\nmask_paths = ["private"]\n',
+        "host-skills": "[sandbox]\nmount_host_skills = true\n",
+        "memory": '[sandbox]\nmemory = "4g"\n',
+    }
+    config.write_bytes(('[agent]\nprovider = "claude"\n' + sandbox.get(case, "")).encode())
+    return {"mask-path": "mask", "host-skills": "booley-host-skills", "memory": "memory"}[case]
+
+
+@pytest.mark.parametrize(
+    "case", ["mask-path", "host-skills", "skill-relink", "memory", "exported-credential"]
+)
+def test_config_change_since_issuance_refuses_start_until_reissued(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """A start refuses a spec the configuration no longer builds; a running Sandbox is left alone."""
+    fake_docker_host(monkeypatch)
+    toml = '[agent]\nprovider = "claude"\n'
+    if case == "skill-relink":
+        _linked_skill(tmp_path, monkeypatch, "skill-a")
+        toml = _SKILLS_TOML
+    project, docker = _real_issued_project(tmp_path, monkeypatch, toml=toml)
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    _spec, stamp = issue_project(project)
+    name = sr.up(project)
+    field = _change_config(case, project, tmp_path, monkeypatch)
+    out_of_date = f"(?s)out of date.*booley session refresh.*{field}"
+
+    # A running Sandbox keeps its issuance: attach, validate and a refused rebuild leave it be.
+    assert sr.ensure(project, ui=False) == sr.EnsureResult(name, False)
+    assert sr.validate(project) == stamp.spec_sha256
+    with pytest.raises(sr.SessionError, match="out of date"):
+        sr.up(project, rebuild=True)
+    assert docker.containers[name].get("Running", True)
+
+    # A stopped one is not resumed; an absent one is not created.
+    docker.containers[name] = docker.containers[name] | {"Running": False}
+    stopped = copy.deepcopy(docker.containers[name])
+    with pytest.raises(sr.SessionError, match=out_of_date):
+        sr.up(project)
+    assert docker.containers[name] == stopped
+    del docker.containers[name]
+    runs = sum(1 for call in docker.calls if call[:1] == ["run"])
+    for refuse in (
+        lambda: sr.up(project),
+        lambda: sr.enter(project, ["true"], tty=False),
+        lambda: sr.validate(project),
+    ):
+        with pytest.raises(sr.SessionError, match=out_of_date):
+            refuse()
+    assert sum(1 for call in docker.calls if call[:1] == ["run"]) == runs
+
+    session_refresh.refresh(project, _keep_guard_images(stamp.image_id, allow_reissue=True))
+    docker.containers[name] = docker.containers[name] | {"Running": False}
+    assert sr.up(project) == name
+    assert docker.containers[name].get("Running", True)
+
+
 _MISMATCH = "does not match the current host issuance"
 
 
@@ -3818,7 +3926,7 @@ def _check_env_or_gateway_case(
         docker.containers.pop(name, None)
         mp.delenv("ANTHROPIC_API_KEY")
         before = sum(1 for c in docker.calls if c[:1] == ["run"])
-        _refuse("API-key policy requires the launching process credential", lambda: sr.up(project))
+        _refuse("forwarded_env_keys", lambda: sr.up(project))
         assert sum(1 for c in docker.calls if c[:1] == ["run"]) == before
         return
     mp.delenv("BOOLEY_GATEWAY_URL")
@@ -3836,7 +3944,7 @@ def _check_env_or_gateway_case(
     )
     assert name in docker.containers and docker.containers[name].get("Running", True)
     docker.containers[name] = docker.containers[name] | {"Running": False}
-    _refuse("BOOLEY_GATEWAY_URL is not set", *entries)
+    _refuse("BOOLEY_GATEWAY_URL", *entries)
 
 
 def _check_wrong_container_id_case(
@@ -3890,6 +3998,8 @@ def test_runtime_creation_and_resume_admission_parity(
     )
     if case == "unexpected-writable-mount":
         toml = '[sandbox]\nmask_paths = ["private"]\n'  # a read-only bind to remount
+    if case == "mismatched-exported-env":
+        toml = '[agent]\nprovider = "claude"\n'  # `init` writes the default it issues with
     project, docker = _real_issued_project(tmp_path, monkeypatch, toml=toml)
     if case == "mismatched-exported-env":
         monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_OLD")

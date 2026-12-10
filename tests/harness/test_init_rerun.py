@@ -31,9 +31,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-import sys
-from pathlib import Path
-
+from booley.core.user_paths import config_dir
 from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
 from booley.runtime.git import add_git_excludes
@@ -135,8 +133,9 @@ def repo(tmp_path: Path, monkeypatch) -> Path:
         lambda *_args: type("Plan", (), {"pending": False})(),
     )
     monkeypatch.setattr(sr, "reconcile_stopped_headless_runtime", lambda *_args: False)
-    pdk_root = tmp_path / "pdk"
-    pdk_root.mkdir()
+    runtime_spec.stamp_store().private.ensure_directory()  # the private config chain comes first
+    pdk_root = config_dir() / "pdk" / "nangate45-test"  # where the real cache lives
+    pdk_root.mkdir(parents=True)
     monkeypatch.setattr(init_cmd.nangate_pdk, "cache_root", lambda: pdk_root)
     _unknown_sandbox_git_version(monkeypatch)
     return root

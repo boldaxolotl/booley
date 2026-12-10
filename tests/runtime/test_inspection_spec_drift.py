@@ -454,8 +454,8 @@ def test_missing_nangate_cache_mount_is_drift(
     _seed(
         project, sandbox_spec.APP_CLAUDE
     )  # seeded while the verified Nangate45 cache did not exist
-    cache = tmp_path / "nangate-cache"
-    cache.mkdir()
+    cache = config_dir() / "pdk" / "nangate45-test"  # where the real cache lives
+    cache.mkdir(parents=True)
     monkeypatch.setattr(init_cmd.nangate_pdk, "is_ready", lambda: True)
     monkeypatch.setattr(init_cmd.nangate_pdk, "cache_root", lambda: cache)
 
