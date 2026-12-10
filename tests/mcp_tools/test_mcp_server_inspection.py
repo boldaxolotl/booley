@@ -279,7 +279,10 @@ def _running_catalog(main: Path, case: str) -> object:
         "logs-unwritable": {"logs_dir_writable": False},
         "job-logs-symlink-escapes": {},
         "linked-worktree-logs": {"logs_dir": str(main / "job_logs" / "s1-abcd1234")},
+        "logs-dir-invalid": {"logs_dir": "\x00"},
     }
+    if case == "logs-writable-unreported":
+        return {key: value for key, value in healthy.items() if key != "logs_dir_writable"}
     if case in overrides:
         return {**healthy, **overrides[case]}
     return {"no-catalog-none": None, "no-catalog-list": []}[case]
@@ -312,6 +315,8 @@ _LOG_FAIL = [(Severity.FAIL, "MCP interactive log setup failed")]
             "no-catalog-list",
             [(Severity.FAIL, "Sandbox MCP server did not report its MCP tool list")],
         ),
+        ("logs-writable-unreported", _LOG_FAIL),
+        ("logs-dir-invalid", _LOG_FAIL),
     ],
 )
 def test_running_server_catalog_is_graded_by_the_probe_rules(tmp_path, case, expected):

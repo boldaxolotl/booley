@@ -38,7 +38,7 @@ from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.audit.output_excerpt import output_excerpt_lines
 from booley.config.flow_enablement import flow_enabled_from_config
 from booley.core.booley_layout import JOB_LOGS_DIR_NAME
-from booley.core.boundary import is_str_list
+from booley.core.boundary import as_dict, as_str, is_str_list
 from booley.core.sandbox_layout import PROJECT_DATA_MOUNT_PATH
 from booley.runtime.mcp_config import DEVELOPER_AGENT_ENV
 from booley.runtime.platform_paths import docker_mount_path, run_captured_bounded
@@ -95,17 +95,19 @@ def grade_running_mcp_server(
     """Grade the payload a running server reported on its catalog route, or its absence.
 
     The server's own log-location flag is replaced by Doctor's rule: the reported
-    directory must lie under ``<Main Booley Directory>/job_logs``.
+    directory must lie under ``<Main Booley Directory>/job_logs``. The log directory
+    passes only when the server reported it writable.
     """
     findings = Findings()
-    if not isinstance(catalog, dict):
+    payload = as_dict(catalog)
+    if payload is None:
         findings.fail(_NO_CATALOG, _NO_CATALOG_FIX)
         return findings.report()
-    payload = cast("dict[str, Any]", catalog)
-    logs_ok = _under_job_logs(payload.get("logs_dir"), request.main_booley_dir)
-    _grade_payload(
-        request.booley_toml, request.fpga_covered, {**payload, "logs_dir_ok": logs_ok}, findings
-    )
+    log_checks = {
+        "logs_dir_ok": _under_job_logs(payload.get("logs_dir"), request.main_booley_dir),
+        "logs_dir_writable": payload.get("logs_dir_writable") is True,
+    }
+    _grade_payload(request.booley_toml, request.fpga_covered, payload | log_checks, findings)
     return findings.report()
 
 
@@ -115,10 +117,14 @@ def _under_job_logs(logs_dir: object, main_booley_dir: Path) -> bool:
     Only the Main Booley Directory is resolved before ``job_logs`` is joined, so a
     ``job_logs`` link that leads elsewhere fails.
     """
-    if not isinstance(logs_dir, str) or not logs_dir:
+    path = as_str(logs_dir)
+    if not path:
         return False
     root = main_booley_dir.resolve() / JOB_LOGS_DIR_NAME
-    resolved = Path(logs_dir).resolve()
+    try:
+        resolved = Path(path).resolve()
+    except ValueError:  # an embedded NUL in a malformed reply
+        return False
     return resolved != root and resolved.is_relative_to(root)
 
 
