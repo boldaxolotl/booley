@@ -1,4 +1,4 @@
-"""Validate retained Taxi shared Simulator Bundle Simulation Campaign evidence.
+"""Validate retained Taxi shared Simulator Bundle Simulation Record evidence.
 
 The input is the Target's ``simulation.json``, read in place or from a copy,
 with the build attempts under ``record/build-variants/`` beside it.
@@ -70,6 +70,11 @@ def _shared_build(
     )
     bundle = _object(build.get("bundle"), "shared build has no Simulator Bundle")
     _need(bundle.get("sharing") == "shared_variant", "build is not shared_variant")
+    bundle_id = bundle.get("bundle_id")
+    _need(
+        isinstance(bundle_id, str) and bool(bundle_id),
+        "shared build has no Simulator Bundle identity",
+    )
     return bundle, raw
 
 

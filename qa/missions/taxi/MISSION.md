@@ -331,8 +331,10 @@ Try:
   `tests.toml` into the
   test catalog. `first` + `second` in one Simulation Record → exactly one ready
   `shared_variant` bundle for
-  both attempts, bytes unchanged (cross-check `validate_bundle.py` on the
-  Target's `simulation.json`).
+  both attempts, bytes unchanged (cross-check `validate_bundle.validate` on the
+  Target's `simulation.json`). The validators are Python functions with no
+  command line: import them from the Booley checkout, not from the copy in
+  Taxi, because they import `qa/shared/`.
 - Run each slow item once first: an item with no Resource History runs alone. Apply
   `parallel.toml`, and set a `[sandbox].memory` whose Memory Budget fits several of the items but
   not all three at once (restart the Session as `docs/user/SANDBOX.md` says; read `budget_mb` and
@@ -341,10 +343,11 @@ Try:
   simulator processes: more than one item runs at once, at least one item waits in the queue (copy
   its `w-*.json` claim or queue line) and starts when memory is freed, with no exact admitted
   count; each `qa-shared-name.txt` is in its own attempt, pass/fail/pass in
-  work-item order with strict `fail`. Cross-check `validate_parallel.py` on
-  the timeline and the Target's `simulation.json`; record the timeline in the
-  format its module docstring defines. Run both validators from the Booley
-  checkout: they import `qa/shared/`.
+  work-item order with strict `fail`. Cross-check
+  `validate_parallel.validate_attempt_isolation` on the timeline and the
+  Target's `simulation.json`, and `validate_continue_after_failure` on that
+  `simulation.json`; record the timeline in the format its module docstring
+  defines.
 - Kill the owned producer mid Taxi Cocotb multi-test batch and copy the interrupted attempt's
   `attempt.json`; resume from the manifest → one new attempt rerunning the whole batch
   (cross-check `validate_phase5.py` with the Simulation Record directory and

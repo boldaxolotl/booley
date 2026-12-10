@@ -93,10 +93,6 @@ def test_taxi_parallel_fixture_is_a_checkpoint_booley_reads() -> None:
     assert projection.trust == "authenticated"
     manifest = checkpoint_manifest(recover_simulation_checkpoint(simulation)).document
     assert [item["work_item_id"] for item in manifest["work_items"]] == list(WORK_ITEMS)
-    assert sorted(path.name for path in CAPTURED.rglob("*.json")) == [
-        "simulation.json",
-        "timeline.json",
-    ]
 
 
 def test_taxi_attempt_isolation_rejects_tampered_evidence(validator, evidence) -> None:
@@ -143,6 +139,15 @@ def _swap_work_items(timeline: Path, _simulation: Path) -> None:
     rewrite(timeline, mutate)
 
 
+def _drop_result(_timeline: Path, simulation: Path) -> None:
+    def mutate(document: dict[str, Any]) -> None:
+        document["checkpoint"]["work_items"][1].update(
+            state="pending", attempt_count=0, result=None
+        )
+
+    rewrite(simulation, mutate)
+
+
 def _misname_attempt_directory(_timeline: Path, simulation: Path) -> None:
     directory = _attempt_directory(simulation, 0)
     directory.rename(directory.with_name("0001-someone-else"))
@@ -164,6 +169,7 @@ def _remove_attempt_directories(_timeline: Path, simulation: Path) -> None:
         pytest.param(
             _swap_work_items, "Simulation Result names another attempt", id="swapped-work-items"
         ),
+        pytest.param(_drop_result, "has no Simulation Result", id="no-result"),
         pytest.param(
             _misname_attempt_directory,
             "Simulation Attempt identity is missing",

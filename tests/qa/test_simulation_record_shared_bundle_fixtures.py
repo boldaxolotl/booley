@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import json
 import os
@@ -24,6 +23,7 @@ from tests.qa.simulation_checkpoint_support import (
 from tests.qa.simulation_checkpoint_support import result as checkpoint_result
 from tests.time_budget import hang_guard_s
 
+from booley.core.file_hash import file_sha256
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record.checkpoint import checkpoint_manifest, recover_simulation_checkpoint
 from booley.flows.sim.request import SimRequest
@@ -263,6 +263,16 @@ def _swap_observations(simulation: Path) -> None:
     rewrite(simulation, mutate)
 
 
+def _drop_bundle_identity(simulation: Path, build: Path) -> None:
+    rewrite(build, lambda document: document["bundle"].pop("bundle_id"))
+
+    def mutate(document: dict[str, Any]) -> None:
+        for item in document["checkpoint"]["work_items"]:
+            item["result"].pop("bundle_id")
+
+    rewrite(simulation, mutate)
+
+
 def _item(index: int) -> Callable[[dict[str, Any]], dict[str, Any]]:
     return lambda document: document["checkpoint"]["work_items"][index]
 
@@ -315,6 +325,28 @@ def _item(index: int) -> Callable[[dict[str, Any]], dict[str, Any]]:
             id="second-variant",
         ),
         pytest.param(
+            _drop_bundle_identity,
+            ["first", "second"],
+            "no Simulator Bundle identity",
+            id="no-bundle-identity",
+        ),
+        pytest.param(
+            lambda _sim, build: rewrite(
+                build, lambda d: d.update({"$schema": "booley.bundle-build-result/v1"})
+            ),
+            ["first", "second"],
+            "unexpected build-result schema",
+            id="build-schema",
+        ),
+        pytest.param(
+            lambda sim, _build: rewrite(
+                sim, lambda d: _item(1)(d).update(state="pending", attempt_count=0, result=None)
+            ),
+            ["first", "second"],
+            "has no Simulation Result",
+            id="no-result",
+        ),
+        pytest.param(
             lambda _sim, _build: None,
             ["second", "first"],
             "checkpoint test order differs",
@@ -335,7 +367,7 @@ def test_taxi_validator_requires_one_shared_build(
     simulation, build = _taxi_bundle_target(tmp_path / "targets/sim_campaign_verilator")
     summary = validator.validate(simulation, ["first", "second"])
     assert summary == {
-        "build_result_sha256": "sha256:" + hashlib.sha256(build.read_bytes()).hexdigest(),
+        "build_result_sha256": "sha256:" + file_sha256(build),
         "bundle_id": BUNDLE,
         "compile_count": 1,
         "tests": ["first", "second"],
