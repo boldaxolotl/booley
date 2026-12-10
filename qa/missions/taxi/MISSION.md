@@ -345,8 +345,8 @@ Try:
 - Kill the owned producer mid Taxi Cocotb multi-test batch and copy the Target's
   `simulation.json`; resume with `booley flow sim --resume-from
   <...>/targets/<Target>/simulation.json` → one new attempt rerunning the
-  whole batch (cross-check `validate_phase5.py` with the resumed
-  `simulation.json` and that copy). The same ordered
+  whole batch (cross-check `validate_phase5.py` with that `simulation.json`
+  after the resume and the copy). The same ordered
   `test` array over MCP → authenticated artifact references, ≤32 observations, exact truncation
   metadata, same exit code; keep the MCP run's report invocation directory and pass it to
   `validate_phase5.py`.

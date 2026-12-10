@@ -20,6 +20,7 @@ from qa.shared.campaign_artifacts import (
     canonical,
     frozen_manifest,
     load_simulation_json,
+    manifest_digest,
     work_items,
 )
 
@@ -102,14 +103,19 @@ def validate_cocotb_batch(simulation_path: Path, interrupted_copy_path: Path) ->
         canonical(frozen_manifest(copy_checkpoint)) == canonical(frozen),
         "interrupted copy and resumed simulation.json do not bind the same frozen workload",
     )
+    _need_sealed_workload(checkpoint)
     work_item = _batch_work_item(frozen)
-    _workload_digest(frozen)
+    _need_workload_fingerprint(frozen)
     interrupted = _interrupted_attempt(work_items(copy_checkpoint)[0])
     result = _resumed_result(work_items(checkpoint)[0], interrupted)
     expected = {
         attempt_directory(simulation_path, work_item, attempt) for attempt in (interrupted, result)
     }
     attempts = next(iter(expected)).parent
+    _need(
+        attempts.parent.is_dir() and not attempts.parent.is_symlink(),
+        "work-item directory is missing",
+    )
     present = set(attempts.iterdir()) if attempts.is_dir() else set()
     _need(
         present == expected and all(path.is_dir() and not path.is_symlink() for path in present),
@@ -127,12 +133,20 @@ def _batch_work_item(manifest: dict[str, object]) -> dict[str, object]:
     return work_item
 
 
-def _workload_digest(manifest: dict[str, object]) -> object:
+def _need_sealed_workload(checkpoint: dict[str, object]) -> None:
+    _need(
+        manifest_digest(checkpoint) == checkpoint["manifest_sha256"],
+        "checkpoint manifest digest differs from its frozen workload",
+    )
+
+
+def _need_workload_fingerprint(manifest: dict[str, object]) -> None:
     fingerprints = manifest.get("fingerprints")
     _need(isinstance(fingerprints, dict), "manifest fingerprints are missing")
-    digest = fingerprints.get("workload_sha256")
-    _need(_is_digest(digest), "manifest workload fingerprint is missing")
-    return digest
+    _need(
+        _is_digest(cast("dict[str, object]", fingerprints).get("workload_sha256")),
+        "manifest workload fingerprint is missing",
+    )
 
 
 def _interrupted_attempt(item: dict[str, object]) -> dict[str, object]:
@@ -312,6 +326,7 @@ def _validate_mcp_checkpoint_binding(
         projection["simulation_record_id"] == simulation_record["simulation_record_id"],
         "MCP response names a foreign Simulation Record",
     )
+    _need_sealed_workload(checkpoint)
     _need(
         simulation_record.get("manifest_sha256") == checkpoint["manifest_sha256"],
         "MCP manifest digest differs from the retained checkpoint",

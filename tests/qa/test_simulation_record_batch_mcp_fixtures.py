@@ -11,12 +11,12 @@ from typing import Any
 
 import pytest
 from tests.qa.simulation_checkpoint_support import (
-    MANIFEST_SHA256,
     RECORD_ID,
     as_v4,
     attempt,
     result,
     rewrite,
+    seal,
     work_item,
     write_simulation_json,
 )
@@ -80,12 +80,12 @@ def _taxi_batch_files(tmp_path: Path) -> tuple[Path, Path]:
     target = tmp_path / "targets/taxi"
     first = attempt(1, ATTEMPT_IDS[0])
     running = _batch_item(state="running", active_attempt=first)
-    interrupted = write_simulation_json(target, [running], complete=False)
+    interrupted = seal(write_simulation_json(target, [running], complete=False))
     copy = interrupted.rename(tmp_path / "interrupted-simulation.json")
     final = result(2, ATTEMPT_IDS[1])
     final.update(state="completed", observations=[{"test": name} for name in BATCH_TESTS])
     resumed = _batch_item(attempt_count=2, item_result=final)
-    simulation = write_simulation_json(target, [resumed], complete=True)
+    simulation = seal(write_simulation_json(target, [resumed], complete=True))
     for ordinal in (1, 2):
         _attempt_directory(simulation, ordinal).mkdir(parents=True)
     return simulation, copy
@@ -132,6 +132,17 @@ def _foreign_copy(_: Path, interrupted: Path) -> None:
     rewrite(interrupted, mutate)
 
 
+def _stale_workload_digest(resumed: Path, interrupted: Path) -> None:
+    for path in (resumed, interrupted):
+        rewrite(path, lambda document: document["checkpoint"].update(x=1))
+
+
+def _symlinked_work_item(resumed: Path, _: Path) -> None:
+    item_directory = _attempt_directory(resumed, 1).parent.parent
+    moved = item_directory.rename(resumed.parent / "moved-work-item")
+    item_directory.symlink_to(moved, target_is_directory=True)
+
+
 def _retired_attempt_copy(_: Path, interrupted: Path) -> None:
     """The Operator copies the first attempt's retired ``attempt.json`` by habit."""
     _write(interrupted, {"$schema": "booley.simulation-attempt/v2", "attempt_ordinal": 1})
@@ -153,6 +164,11 @@ def _retired_attempt_copy(_: Path, interrupted: Path) -> None:
         ),
         pytest.param(
             _checkpoint(lambda value: value.update(x=1)), "do not bind", id="manifest-edited"
+        ),
+        pytest.param(
+            _stale_workload_digest,
+            "digest differs from its frozen workload",
+            id="workload-digest-stale",
         ),
         pytest.param(
             _item(lambda value: value.update(state="complete"), copy=True),
@@ -184,6 +200,7 @@ def _retired_attempt_copy(_: Path, interrupted: Path) -> None:
             "one interrupted and one resumed attempt",
             id="resumed-attempt-directory-missing",
         ),
+        pytest.param(_symlinked_work_item, "work-item directory", id="symlinked-work-item"),
         pytest.param(
             _final(lambda value: value["observations"].pop()),
             "no per-test observations",
@@ -265,10 +282,10 @@ def _mcp_observations(names: list[str]) -> dict[str, object]:
 
 def _mcp_simulation_record(invocation: Path, names: list[str]) -> dict[str, object]:
     items = [work_item(ordinal, name, item_result=result()) for ordinal, name in enumerate(names)]
-    simulation = write_simulation_json(invocation / "targets/taxi", items, complete=True)
+    simulation = seal(write_simulation_json(invocation / "targets/taxi", items, complete=True))
     return {
         "simulation_record_id": RECORD_ID,
-        "manifest_sha256": MANIFEST_SHA256,
+        "manifest_sha256": json.loads(simulation.read_bytes())["checkpoint"]["manifest_sha256"],
         "artifacts": {
             "simulation": _reference(
                 "simulation", "targets/taxi/simulation.json", simulation.read_bytes()
@@ -392,7 +409,6 @@ def test_taxi_mcp_validator_resolves_every_reference_base(taxi, tmp_path: Path) 
 
 
 def _simulation(mutate: Callable[[dict], object]) -> McpMutation:
-    """Mutate the ``simulation`` artifact reference."""
     return lambda simulation_record, _: mutate(simulation_record["artifacts"]["simulation"])
 
 
@@ -413,6 +429,14 @@ def _rename_simulation_record(simulation_record: dict) -> None:
 def _older_manifest_reference(simulation_record: dict) -> None:
     """Booley 0.5 also referenced the record manifest under this key."""
     simulation_record["artifacts"]["manifest"] = dict(simulation_record["artifacts"]["simulation"])
+
+
+def _stale_checkpoint_digest(simulation_record: dict, invocation: Path) -> None:
+    """Edit the retained frozen workload and re-authenticate it, keeping both digests."""
+    retained = invocation / "targets/taxi/simulation.json"
+    rewrite(retained, lambda document: document["checkpoint"].update(x=1))
+    reference = _reference("simulation", "targets/taxi/simulation.json", retained.read_bytes())
+    simulation_record["artifacts"]["simulation"] = reference
 
 
 def _v4_simulation_artifact(simulation_record: dict, invocation: Path) -> None:
@@ -510,6 +534,11 @@ def _v4_simulation_artifact(simulation_record: dict, invocation: Path) -> None:
             _detail(lambda value: value.update(manifest_sha256="sha256:" + "b" * 64)),
             "digest differs from the retained checkpoint",
             id="manifest-digest-differs",
+        ),
+        pytest.param(
+            _stale_checkpoint_digest,
+            "digest differs from its frozen workload",
+            id="workload-digest-stale",
         ),
         pytest.param(
             _detail(_older_manifest_reference), OLDER_BOOLEY, id="older-manifest-reference"
