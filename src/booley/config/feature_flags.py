@@ -63,6 +63,11 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         "Waveform Viewer: add or remove signals from the trace's hierarchy and build an updated link",
         4373,
     ),
+    FeatureFlag(
+        "synth-waivers",
+        "synth and FPGA Flows: per-module Synth Waivers in booley.toml [[synth_waivers]]",
+        5251,
+    ),
 )
 
 
