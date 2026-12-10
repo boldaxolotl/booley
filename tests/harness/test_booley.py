@@ -1050,10 +1050,10 @@ def test_project_independent_commands_run_in_a_source_checkout(
 @pytest.mark.parametrize(
     "layout", ["project", "source", "uninitialized", "unreadable", "ambiguous"]
 )
-def test_cheat_lists_custom_endpoints_only_from_a_project(
+def test_cheat_renders_committed_cheatsheet_without_runtime_splicing(
     host_main, tmp_path, monkeypatch, capsys, layout
 ):
-    """`cheat --all` never imports or lists a source checkout's stale custom endpoints (#1107)."""
+    """`cheat --all` renders the committed cheatsheet without importing or splicing project endpoints."""
     checkout = tmp_path / "checkout"
     tools = checkout / ".booley" / "mcp_tools"
     tools.mkdir(parents=True)
@@ -1094,8 +1094,10 @@ def test_cheat_lists_custom_endpoints_only_from_a_project(
         monkeypatch.setattr(tlr, "find_project_root", discover)
     assert host_main("cheat", "--all") == 0
     output = capsys.readouterr().out
+    assert "sim" in output
+    assert "reviewer" in output
     for endpoint in ("custom_sentinel", "custom_helper"):
-        assert (endpoint in output) is (layout == "project")
+        assert endpoint not in output
     assert not sentinel.exists()
 
 

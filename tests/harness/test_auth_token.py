@@ -214,7 +214,7 @@ def test_doctor_provider_answers(
     """The configured provider follows the runtime's order: BOOLEY_PRIMARY_PROVIDER, booley.toml,
     BOOLEY_AGENT_APP. The declared one backs the spec drift check, so it is booley.toml only:
     env vars steer which backend runs, never what `booley init --seed` writes."""
-    from booley.harness import doctor, doctor_shared
+    from booley.harness import doctor, doctor_agent_credentials, doctor_shared
 
     for name, value in (("BOOLEY_PRIMARY_PROVIDER", primary), ("BOOLEY_AGENT_APP", app_env)):
         if value:
@@ -224,7 +224,7 @@ def test_doctor_provider_answers(
     audit = doctor.ProjectAudit(tmp_path, tmp_path / ".booley", {"agent": section}, "")
 
     # run_doctor_result reaches these only through its Docker and image phases.
-    resolved = doctor._agent_audit(audit, None)
+    resolved = doctor_agent_credentials._agent_audit(audit, None)
     assert (resolved.default_cli, doctor_shared.declared_provider(audit)) == (configured, declared)
     assert resolved.allowed == (configured,)  # a refused [agent] audits the default alone
 

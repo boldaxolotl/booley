@@ -200,6 +200,7 @@ def _ensure_unlocked(
         return EnsureResult(selected.name, False)
     if resolve_running_sandbox(workspace) != selected:
         raise SessionError("Sandbox identity changed before startup; retry")
+    sandbox_up.require_current_spec(workspace, request.spec, request.issuance)
     sandbox_up.run_up_transaction(
         workspace,
         request,
@@ -219,15 +220,20 @@ def _reissue_for_both_clis(
 
     The caller has validated the old spec, which stays valid while its Sandbox runs.
     A running Sandbox keeps its spec until it next starts, unless *rebuild* replaces it.
-    The old container goes first, since its mounts cannot match the new spec; state
-    volumes stay, so each CLI keeps its login. An interruption leaves the old record
-    and no container, and the next start reissues again.
+    Any change but the CLIs is refused as for any start, so the reissue reseals no
+    other drift. The old container goes first, since its mounts cannot match the new
+    spec; state volumes stay, so each CLI keeps its login. An interruption leaves the
+    old record and no container, and the next start reissues again.
     """
     from booley.runtime.session import session_issuance
 
-    request = session_issuance.issued_before_both_clis(workspace)
-    if request is None or (not rebuild and resolve_running_sandbox(workspace) is not None):
+    found = session_issuance.issued_before_both_clis(workspace)
+    if found is None or (not rebuild and resolve_running_sandbox(workspace) is not None):
         return
+    old, request = found
+    sandbox_up.require_current_spec(
+        workspace, old.spec, old.issuance, agent_clis=tuple(old.spec.cli_policies)
+    )
     try:
         preview = session_issuance.preview_issuance(request)
         sandbox_up.remove_headless_container(workspace, before_stop=before_stop)
@@ -333,7 +339,9 @@ def validate(workspace: Path) -> str:
     except runtime_spec.RuntimeSpecError as exc:
         raise SessionError(f"{exc}; {_session_ops.spec_refusal_remedy(workspace, exc)}") from exc
     selected = resolve_running_sandbox(workspace)
-    if selected is not None and not container_matches_issuance(
+    if selected is None:  # what `session up` would start; a running Sandbox keeps its issuance
+        sandbox_up.require_current_spec(workspace, issued.spec, issued.issuance)
+    elif not container_matches_issuance(
         selected.container_id, issued.issuance, spec=issued.spec, expected_id=selected.container_id
     ):
         raise SessionError("running Sandbox does not match the current host issuance")
@@ -542,6 +550,7 @@ def _select_or_start_project_runtime(workspace: Path) -> tuple[Sandbox, dict[str
         return selected, command_env
     if resolve_running_sandbox(workspace) is not None:
         raise SessionError("Sandbox appeared before startup; retry")
+    sandbox_up.require_current_spec(workspace, request.spec, request.issuance)
     sandbox_up.run_up_transaction(workspace, request, rebuild=False, expected_image_id=None)
     selected = resolve_running_sandbox(workspace)
     if selected is None:

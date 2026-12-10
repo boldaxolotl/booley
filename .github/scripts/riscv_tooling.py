@@ -36,11 +36,15 @@ import sys
 import tomllib
 from pathlib import Path
 
-_ROOT = Path(__file__).parents[2]
-sys.path.insert(0, str(_ROOT / "src"))
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+_ROOT = _SCRIPTS_DIR.parents[1]
+for _entry in (str(_SCRIPTS_DIR), str(_ROOT / "src")):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
+
+from dockerfile_syntax import Instruction, logical_instructions
 
 from booley.core.boundary import as_dict
-from booley.dev_support.dockerfile_syntax import Instruction, logical_instructions
 from booley.runtime.images.docker_base_contract import RemoteImage, resolve_labeled_image_remote
 from booley.runtime.images.image_provenance import ImageProvenanceError, resolve_recipe_fingerprint
 

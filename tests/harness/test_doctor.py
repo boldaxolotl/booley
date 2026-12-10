@@ -36,6 +36,7 @@ from booley.fusesoc import target_inspection
 from booley.harness import (
     developer_probe,
     doctor,
+    doctor_agent_credentials,
     doctor_deep,
     doctor_shared,
     host_diagnostics,
@@ -77,6 +78,7 @@ from tests.harness.doctor_environment_support import (
 )
 from tests.harness.doctor_host_support import answer_doctor_commands
 from tests.harness.doctor_run_support import (
+    doctor_report_dir,
     enter_sandbox,
     finding_messages,
     findings,
@@ -687,15 +689,13 @@ def _write_synth_report(report_dir: Path, report: dict, target: str = "fast") ->
     path.write_text(json.dumps(report), encoding="utf-8")
 
 
-def _write_complete_synth_report(booley_dir: Path, target: str = "synth_fast") -> None:
+def _write_complete_synth_report(report_dir: Path, target: str = "synth_fast") -> None:
     """Write the terminal logical-synthesis report a real deep synth run leaves.
 
     It carries no ``peak_rss_mb``, so Doctor's memory calibration reports the
     measurement as unavailable instead of depending on host memory.
     """
-    _write_synth_report(
-        booley_dir / doctor.DOCTOR_TMP_DIR / "flow-reports", _COMPLETE_LOGICAL_SYNTH_REPORT, target
-    )
+    _write_synth_report(report_dir, _COMPLETE_LOGICAL_SYNTH_REPORT, target)
 
 
 def _deep_synth_writes_complete_report(monkeypatch, booley_dir: Path) -> None:
@@ -705,7 +705,7 @@ def _deep_synth_writes_complete_report(monkeypatch, booley_dir: Path) -> None:
     def run(cmd, **kwargs):
         result = base_run(cmd, **kwargs)
         if "booley.flows.synth" in cmd and "--dry-run" not in cmd:
-            _write_complete_synth_report(booley_dir)
+            _write_complete_synth_report(doctor_report_dir(booley_dir, [str(c) for c in cmd]))
         return result
 
     monkeypatch.setattr(doctor.subprocess, "run", run)
@@ -768,7 +768,7 @@ def test_doctor_deep_surfaces_synthesis_warning_verdict(tmp_path, monkeypatch, c
         )
 
     def warn_verdict(argv, _env):
-        _write_complete_synth_report(booley_dir)
+        _write_complete_synth_report(doctor_report_dir(booley_dir, argv))
         return subprocess.CompletedProcess(
             argv, 0, stdout="RESULT: WARN -- timing VIOLATED (hold slack -0.182 ns)\n", stderr=""
         )
@@ -994,35 +994,119 @@ def test_deep_check_outcomes_are_graded_per_target(tmp_path, monkeypatch, capsys
             return subprocess.CompletedProcess(argv, 3, stdout="", stderr=stderr)
         return None
 
-    script_flow(monkeypatch, "sim", answer)
+    launches = script_flow(monkeypatch, "sim", answer)
 
     result = run_doctor(tmp_path, deep=True, record_clean=True)
 
     output = colors.strip_ansi(capsys.readouterr().out)
-    report_dir = (
-        ".booley/tmp/doctor/flow-reports (under the Project Root)"
-        if mounted
-        else str(booley_dir / "tmp" / "doctor" / "flow-reports")
-    )
+    folders = {
+        _flow_argv_target(argv): doctor_report_dir(booley_dir, argv) for argv, _ in launches
+    }
+
+    def report_dir(target: str) -> str:
+        folder = folders[target]
+        assert folder.parent.parent.name == f"sim.{target}"
+        rel = folder.relative_to(booley_dir).as_posix()
+        return f".booley/{rel} (under the Project Root)" if mounted else str(folder)
+
     deep_rows = [
         (f.severity, f.message, f.fix) for f in result.findings if "sim deep check" in f.message
     ]
     assert deep_rows == [
-        (Severity.FAIL, "sim deep check [sim_exit] failed with exit 3", f"see {report_dir}"),
-        (Severity.FAIL, "sim deep check [sim_hang] timed out after 4830s", f"see {report_dir}"),
+        (
+            Severity.FAIL,
+            "sim deep check [sim_exit] failed with exit 3",
+            f"see {report_dir('sim_exit')}",
+        ),
+        (
+            Severity.FAIL,
+            "sim deep check [sim_hang] timed out after 4830s",
+            f"see {report_dir('sim_hang')}",
+        ),
         (
             Severity.FAIL,
             "sim deep check [sim_noexec] failed to start: no exec",
-            f"see {report_dir}",
+            f"see {report_dir('sim_noexec')}",
         ),
         (Severity.PASS, "sim deep check [sim_fast] passed", ""),
     ]
     # A failing run's excerpt always shows, right after its fix line.
-    assert f"     → see {report_dir}\n      line 0\n      line 1\n" in output
+    assert f"     → see {report_dir('sim_exit')}\n      line 0\n      line 1\n" in output
     # A timeout and a launch failure leave their checks due; a graded exit does not.
     record = doctor_deep.load_deep_record(booley_dir)
     assert record is not None
     assert len([reason for reason in record.reasons if reason.startswith("sim.smoke.")]) == 2
+
+
+# Doctor's per-check report folders in the Booley Directory.
+_CHECKS_DIR = Path("tmp", "doctor", "checks")
+
+
+def _run_folders(booley_dir: Path, key: str) -> dict[str, list[str]]:
+    """Each Doctor run folder under check *key*, with its Simulation invocation folders."""
+    key_dir = booley_dir / _CHECKS_DIR / key
+    if not key_dir.exists():
+        return {}
+    return {
+        run.name: sorted(path.name for path in (run / "flow-reports" / "sim").iterdir())
+        for run in key_dir.iterdir()
+        if run.is_dir()
+    }
+
+
+@pytest.mark.parametrize("undeletable", [False, True], ids=["deletable", "undeletable"])
+def test_deep_checks_keep_only_the_latest_failed_report_folder(tmp_path, monkeypatch, undeletable):
+    targets = "".join(_target(name, doctor=True) for name in ("sim_bad", "sim_good"))
+    booley_dir = _core_project(tmp_path, monkeypatch, {"two.core": _core("two", targets)})
+    _deep_synth_writes_complete_report(monkeypatch, booley_dir)
+    # Folders this run must not touch, and the shared root earlier Doctor versions wrote.
+    other = booley_dir / _CHECKS_DIR / "lint.other" / "0123456789ab" / "flow-reports"
+    (other / "lint" / "1").mkdir(parents=True)
+    retired = booley_dir / "tmp" / "doctor" / "flow-reports"
+    for endpoint in ("sim", "lint"):
+        (retired / endpoint / "1").mkdir(parents=True)
+
+    def answer(argv, _env):
+        target = _flow_argv_target(argv)
+        if target not in ("sim_bad", "sim_good"):
+            return None
+        endpoint = doctor_report_dir(booley_dir, argv) / "sim"
+        endpoint.mkdir(parents=True, exist_ok=True)
+        (endpoint / str(len(list(endpoint.iterdir())) + 1)).mkdir()
+        return subprocess.CompletedProcess(argv, 3 if target == "sim_bad" else 0, "", "")
+
+    launches = script_flow(monkeypatch, "sim", answer)
+    if undeletable:
+
+        def refuse(path, *_args, **_kwargs):
+            raise PermissionError(f"cannot delete {path}")
+
+        monkeypatch.setattr(shutil, "rmtree", refuse)  # boundary: the filesystem refuses
+
+    for run in (1, 2):
+        started = len(launches)
+        result = run_doctor(tmp_path, deep=True)
+
+        [bad_argv] = [argv for argv, _env in launches[started:] if "sim_bad" in argv]
+        bad_folder = doctor_report_dir(booley_dir, bad_argv)
+        assert bad_folder.parent.parent == booley_dir / _CHECKS_DIR / "sim.sim_bad"
+        rows = [
+            (f.severity, f.message, f.fix)
+            for f in result.findings
+            if "sim deep check" in f.message
+        ]
+        assert rows == [
+            (Severity.FAIL, "sim deep check [sim_bad] failed with exit 3", f"see {bad_folder}"),
+            (Severity.PASS, "sim deep check [sim_good] passed", ""),
+            (Severity.PASS, "sim deep check [sim_fast] passed", ""),
+        ]
+        bad_runs = _run_folders(booley_dir, "sim.sim_bad")
+        good_runs = _run_folders(booley_dir, "sim.sim_good")
+        assert bad_runs[bad_folder.parent.name] == ["1"]
+        assert len(bad_runs) == (run if undeletable else 1)
+        assert len(good_runs) == (run if undeletable else 0)
+        assert retired.exists() is undeletable
+    assert (other / "lint" / "1").is_dir()
 
 
 @pytest.mark.parametrize(
@@ -2901,6 +2985,16 @@ def test_deep_selftest_grades_each_fail_path(
     rows = [(f.severity, f.message) for f in result.findings if "sim self-test" in f.message]
     assert rows == expected
     assert all(text in output for text in shown)
+    # Each FAIL names its case's own report folder.
+    folders = {
+        kind: doctor_report_dir(tmp_path / ".booley", argv)
+        for (argv, _env, _text), kind in zip(launches, ("good", "bad"), strict=True)
+    }
+    for f in result.findings:
+        if "sim self-test" in f.message and f.severity is Severity.FAIL:
+            kind = "good" if f.message.startswith(_GOOD_CASE) else "bad"
+            assert folders[kind].parent.parent.name == f"sim.sim_fast+selftest-{kind}"
+            assert f.fix.endswith(f"; see {folders[kind]}")
     # The kind reaches the Flow inside the Sandbox as a `docker exec -e` pair.
     for (argv, _env, _text), kind in zip(launches, ("good", "bad"), strict=True):
         assert argv[:3] == [_CONTAINER_CLI, "exec", "-e"]
@@ -3352,7 +3446,7 @@ def test_flow_check_doctor_output_is_stable(tmp_path, monkeypatch, capsys, verbo
     result = run_doctor(tmp_path, verbose=verbose)
 
     text = colors.strip_ansi(capsys.readouterr().out).replace(str(tmp_path), "<root>")
-    lines = text.splitlines()
+    lines = re.sub(r"[0-9a-f]{12}(?=[\\/]flow-reports)", "<run>", text).splitlines()
     start = lines.index(_FLOW_FAIL_ROWS[0])
     end = lines.index("  ✓  synth executes in the Sandbox")
     assert lines[start:end] == [
@@ -3433,10 +3527,10 @@ def test_deep_synthesis_evidence_is_graded_per_target(tmp_path, monkeypatch, cap
         tmp_path, monkeypatch, {"evidence.core": _core("evidence", targets)}
     )
     _deep_synth_writes_complete_report(monkeypatch, booley_dir)
-    report_dir = booley_dir / doctor.DOCTOR_TMP_DIR / "flow-reports"
 
     def write_report(argv, _env):
         target = _flow_argv_target(argv)
+        report_dir = doctor_report_dir(booley_dir, argv)
         report = _SYNTH_EVIDENCE_REPORTS.get(target)
         if isinstance(report, dict):
             _write_synth_report(report_dir, report, target)
@@ -3956,7 +4050,7 @@ def test_missing_pinned_credential_fails_even_without_cli(tmp_path, monkeypatch)
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     # Private: a host with no Agent CLI installed is host state the whole-run fixture does not set (not yet moved onto the public run).
-    monkeypatch.setattr(doctor, "_agent_app_installed", lambda _: False)
+    monkeypatch.setattr(doctor_agent_credentials, "_agent_app_installed", lambda _: False)
     for key in auth_token.CREDENTIAL_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
     audit = doctor.ProjectAudit(
@@ -3965,9 +4059,8 @@ def test_missing_pinned_credential_fails_even_without_cli(tmp_path, monkeypatch)
         booley_toml={"agent": {"provider": "claude", "auth": "api_key"}},
         first_target="",
     )
-    # Private: a Project with no installed Agent CLI is not reachable through a whole run (see the stub above).
     reporter = doctor_shared.Reporter.create()
-    doctor._run_agent_credential_checks(audit, reporter)
+    doctor_agent_credentials.run_agent_credential_checks(audit, reporter)
     assert any(
         f.severity.value == "fail" and f.check_id == "agent.credential-missing"
         for f in reporter.findings
@@ -3983,7 +4076,7 @@ def test_seed_mount_policy_uses_same_project_policy_as_credential_report(tmp_pat
         first_target="",
     )
     # Private: pins the audited policy name the credential report renders; not yet moved onto the public run.
-    assert doctor._agent_audit(audit, None).policy("claude") == "api_key"
+    assert doctor_agent_credentials._agent_audit(audit, None).policy("claude") == "api_key"
 
 
 def _seed_mount_policy_project(tmp_path, monkeypatch, app, policy):
@@ -4376,7 +4469,7 @@ def test_doctor_refuses_project_dir_key(tmp_path: Path, capsys, spelling: str) -
 
 _FLOW_FAIL_ROWS = [
     "  ✗  sim dry-run [sim_fast] failed with exit 3",
-    f"     → see {Path('<root>') / '.booley' / doctor.DOCTOR_TMP_DIR / 'flow-reports'}",
+    f"     → see {Path('<root>', '.booley', _CHECKS_DIR, 'sim.sim_fast', '<run>', 'flow-reports')}",
     "      %Error: undefined signal foo",
     "      sim: reason follows",
     "      … (11 more line(s); see the report dir)",

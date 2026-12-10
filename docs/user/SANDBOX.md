@@ -146,8 +146,8 @@ The Sandbox carries Booley's own `booley-*` skills. Set
 personal skills from `~/.claude/skills` (Claude Code) and `~/.agents/skills`
 (Codex). Each is mounted read-only; symlinked skills work. Booley's built-in
 skills win a name clash, and so does `~/.claude/skills` over
-`~/.agents/skills`. Adding or removing a skill is a change to apply, like any
-setting.
+`~/.agents/skills`. Adding, removing or re-linking a skill is a change to
+apply, like any setting.
 
 ### Python dependencies (`[sandbox].pip_requirements`)
 
@@ -381,17 +381,20 @@ the Sandbox never reads or copies host logins; sign each CLI in once per
 Sandbox inside Booley UI (**Sign in to Claude** / **Sign in to Codex**), and
 the login and session history stay across restarts and rebuilds. Under
 `api_key`, keys come from your shell environment or, for Codex, from
-`booley auth --cli codex`.
+`booley auth --cli codex`. After you export a different set of credential
+variables or first run `booley auth --cli codex`,
+[apply the change](#after-changing-sandbox-settings) before the Sandbox starts
+again.
 
 Booley's tools and skills work in both CLIs, so a plain `claude` or `codex` in
 a container terminal has them. Specialists use the `default` CLI unless their
 model needs another CLI in `[agent] clis`.
 
 After changing `clis`, `auth`, or `default`,
-[apply the change](#after-changing-sandbox-settings). Until you do, a changed
-`auth` stops the Sandbox from starting. Changing `auth` changes which API keys
-the Sandbox receives and which sign-in actions Booley UI offers, and the agent
-inside can edit `booley.toml`, so review `[agent]` edits before you apply them.
+[apply the change](#after-changing-sandbox-settings). Changing `auth` changes
+which API keys the Sandbox receives and which sign-in actions Booley UI offers,
+and the agent inside can edit `booley.toml`, so review `[agent]` edits before
+you apply them.
 
 ## Git credential helpers in the Sandbox
 
@@ -520,7 +523,18 @@ only `booley bootstrap`.
 
 Run `booley session refresh` on the host.
 
-Until you do, Doctor reports that the Sandbox differs from the settings.
+Until you do, Doctor reports that the Sandbox differs from the settings. A
+running Sandbox keeps working, but `booley session up` and
+`booley session enter` do not start a stopped one; after an image change they
+start it from the old image.
+
+<details markdown>
+<summary>On Windows</summary>
+
+Run `booley session refresh` after each daylight-saving change. See
+[Windows support](FEATURES.md#windows-support).
+
+</details>
 
 ### After upgrading Booley
 

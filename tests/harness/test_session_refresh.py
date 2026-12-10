@@ -86,6 +86,8 @@ def _sandbox(name: str, container_id: str) -> session_admission.Sandbox:
 
 
 _REAL_PREPARE = sandbox_up.prepare_up_request
+# `getattr` keeps this file importable when the red-phase check applies it to the base commit.
+_REAL_REQUIRE_CURRENT_SPEC = getattr(sandbox_up, "require_current_spec", None)
 _REAL_TRANSACTION = sandbox_up.run_up_transaction
 _REAL_VALIDATE_ISSUED = runtime_spec.validate_issued
 _REAL_MATCHES = sr.container_matches_issuance
@@ -195,7 +197,14 @@ class _Host:
         self.events.append("check")
         if self.check_error is not None:
             raise self.check_error
-        return SimpleNamespace(name=self.canonical, spec=sandbox_spec.SandboxSpec(image=NEW_IMAGE))
+        return SimpleNamespace(
+            name=self.canonical, spec=sandbox_spec.SandboxSpec(image=NEW_IMAGE), issuance=None
+        )
+
+    def require_current_spec(self, *args: object) -> None:
+        # The spec above is fabricated, so there is no configuration to rebuild it from.
+        if self.real_runtime:
+            _REAL_REQUIRE_CURRENT_SPEC(*args)
 
     def remove_relay(self, _relay: object) -> bool:
         self.events.append("remove_relay")
@@ -239,6 +248,10 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) ->
     monkeypatch.setattr(sr, "container_matches_issuance", fake.container_matches_issuance)
     monkeypatch.setattr(sr, "verify_refreshed_session", fake.verify_refreshed_session)
     monkeypatch.setattr(sandbox_up, "prepare_up_request", fake.prepare_up_request)
+    # The fake issues no spec, so the comparison has no configuration to rebuild it from.
+    monkeypatch.setattr(
+        sandbox_up, "require_current_spec", fake.require_current_spec, raising=False
+    )
     monkeypatch.setattr(sandbox_up, "run_up_transaction", fake.run_up_transaction)
     monkeypatch.setattr(license_relay, "remove", fake.remove_relay)
     return fake

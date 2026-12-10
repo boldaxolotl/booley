@@ -30,7 +30,6 @@ from booley.audit import (
     core_tree_inspection,
     design_size,
     eda_environment,
-    host_environment,
     resource_policy,
     target_matrix,
 )
@@ -40,19 +39,10 @@ from booley.audit.output_excerpt import output_excerpt_lines
 from booley.config import flow_knobs
 from booley.config.feature_flags import feature_enabled, readable_features
 from booley.config.flow_enablement import flow_enabled_from_config
-from booley.config.gateway import (
-    GATEWAY_AUTH,
-    GATEWAY_EFFORT_ENV,
-    GATEWAY_MODEL_ENV,
-    HIDDEN_GATEWAY_ENV,
-    GatewayConfigError,
-    gateway_model_pin_from_env,
-    gateway_settings_from_env,
-)
+from booley.config.gateway import GATEWAY_AUTH
 from booley.config.jobs import SeatCapError, parse_seat_caps, seat_cap_fix
 from booley.config.project_config import lookup_target_section, normalize_tests_toml
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, contains, is_main_checkout
-from booley.core.booley_layout import DOCTOR_TMP_DIR
 from booley.core.boundary import (
     BoundaryError,
     as_dict,
@@ -91,6 +81,7 @@ from booley.flows.target_test_plan_inspection import TargetTestPlanInspectionReq
 from booley.flows.test_runs import parse_test_selector
 from booley.fusesoc import fusesoc_registry
 from booley.harness import (
+    doctor_agent_credentials,
     doctor_deep,
     doctor_shared,
     egress_probes,
@@ -101,7 +92,23 @@ from booley.harness import (
 )
 from booley.harness import doctor_sim_dump as sim_dump
 from booley.harness import terminal_status as ts
-from booley.harness.doctor_shared import AgentCallRecord, DoctorProfile, DoctorRunResult, Reporter
+from booley.harness.doctor_agent_credentials import HIDDEN_GATEWAY_NOTE
+from booley.harness.doctor_check_reports import (
+    CheckReports,
+    DoctorReportFolders,
+    check_key,
+    remove_retired_reports,
+)
+from booley.harness.doctor_shared import (
+    AgentCallRecord,
+    Check,
+    DoctorProfile,
+    DoctorRunResult,
+    Fail,
+    Reporter,
+    Warn,
+    warning_sink,
+)
 from booley.harness.setup import readiness
 from booley.harness.setup.common import info
 from booley.harness.setup.readiness import ProjectAudit
@@ -118,7 +125,6 @@ from booley.runtime import (
 from booley.runtime import handles as handle_maps
 from booley.runtime import host_docker as idk
 from booley.runtime.agents import ModelUnavailableError
-from booley.runtime.gateway_token import GatewayTokenCommandError, run_token_command
 from booley.runtime.images import NativeDependencyRequest, inspect_native_dependencies
 from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.project_discovery import sandbox_mount_path
@@ -140,8 +146,7 @@ from booley.targets.flow_names import config_section
 from booley.targets.selection import TargetSectionConflictError
 
 if TYPE_CHECKING:
-    from booley.config.agent import AgentSettings, DeclaredAgent
-    from booley.config.agent_app import AgentAppChoice
+    from booley.config.agent import AgentSettings
     from booley.targets.domain import TargetInput
 
 _DRY_RUN_TIMEOUT_S = 60
@@ -209,7 +214,7 @@ _SELFTEST_FOOTPRINT_NOTE = {
         "fail path by hand and record the decision; this stays a WARN, never a FAIL."
     ),
 }
-# Flow exit-code contract (mirror booley.dev_support.base EXIT_SUCCESS/EXIT_FAILURE):
+# Flow exit-code contract:
 # 0 = pass, 1 = graded design failure (fail/elab_error), 2 = infra/contract error.
 _TOOL_EXIT_PASS = 0
 _TOOL_EXIT_DESIGN_FAIL = 1
@@ -217,9 +222,6 @@ _TOOL_EXIT_DESIGN_FAIL = 1
 # source classification in :mod:`booley.audit.design_size`.
 _HDL_SUFFIXES = frozenset({".v", ".sv", ".vh", ".svh"})
 _CONTAINER_CLI = "doc" + "ker"
-Check = Callable[[str], None]
-Fail = Callable[[str, str], None]
-Warn = Callable[..., None]
 FailWithId = Callable[..., None]
 Diagnostics = Callable[[DiagnosticReport], None]
 
@@ -265,6 +267,18 @@ class _DoctorFlowRuntime:
     docker_exe: str | None
     container_name: str | None = None
     startup_error: session.SessionError | None = None
+    report_folders: DoctorReportFolders | None = None
+
+    def folders(self, project: ProjectAudit) -> DoctorReportFolders:
+        """This Doctor run's Flow report folders, created on first use."""
+        if self.report_folders is None:
+            self.report_folders = DoctorReportFolders(project.booley_dir, project.project_root)
+        return self.report_folders
+
+    def close(self) -> None:
+        """Release what this Doctor run holds on its report folders."""
+        if self.report_folders is not None:
+            self.report_folders.close()
 
     @property
     def inside(self) -> bool:
@@ -326,21 +340,6 @@ class _CoreAuditInputs:
     def sources_for(self, name: str) -> fusesoc_registry.CoreSources:
         """Return one Target partition, reading it once per audit."""
         return self.inspection_for(name).sources
-
-
-def _warning_sink(
-    sink: Warn, check_id: str, *, subject: str | None = None, dedupe: str | None = None
-) -> Warn:
-    """Bind warning metadata while preserving simple callbacks used by checks."""
-
-    def emit(message: str, fix: str = "") -> None:
-        finding = warning(check_id, str(message), subject=subject, dedupe=dedupe)
-        if fix:
-            sink(finding, fix)
-        else:
-            sink(finding)
-
-    return emit
 
 
 def _announce_long_check(label: str, expectation: str) -> None:
@@ -434,14 +433,14 @@ def run_doctor_result(
         if recovery.startup_error is not None:
             flow_runtime.startup_error = recovery.startup_error
         reporter.diagnostics(recovery.report)
-    _run_runtime_phase(project, docker_exe, verbose, reporter, report_progress)
-    _run_flow_and_core_phase(project, flow_runtime, reporter, report_progress)
-
-    summary = None
-    if deep:
-        summary = _run_deep_phase(project, flow_runtime, reporter)
-
-    result = reporter.result(reporter.finish())
+    try:
+        _run_runtime_phase(project, docker_exe, verbose, reporter, report_progress)
+        _run_flow_and_core_phase(project, flow_runtime, reporter, report_progress)
+        summary = _run_deep_phase(project, flow_runtime, reporter) if deep else None
+        result = reporter.result(reporter.finish())
+    finally:
+        if flow_runtime is not None:
+            flow_runtime.close()
     if project is not None and result.clean and result.health_evidence and record_clean:
         doctor_stamp.record_clean_run(project.common_booley_dir, project_root, deep=deep)
     sandbox_root = project_root if flow_runtime is None else flow_runtime.sandbox_root
@@ -602,7 +601,7 @@ def _warn_common_state_in_worktree(
     hidden = len(untracked) - _COMMON_STATE_PATHS_SHOWN
     if hidden > 0:
         shown += f", and {hidden} more"
-    _warning_sink(reporter.warn_, _COMMON_STATE_CHECK_ID, subject=str(booley_dir))(
+    warning_sink(reporter.warn_, _COMMON_STATE_CHECK_ID, subject=str(booley_dir))(
         f"{booley_dir} holds Common Booley State ({shown}); Booley reads it from the Main "
         "Booley Directory, so these copies are stale",
         f"save anything you still need from these paths, then delete them from {booley_dir}; "
@@ -621,7 +620,7 @@ def _check_upgrade_review(booley_dir: Path | None, reporter: Reporter) -> None:
         reporter.pass_(presentation.summary)
         return
     assert presentation.action is not None
-    _warning_sink(reporter.warn_, presentation.doctor_check_id)(
+    warning_sink(reporter.warn_, presentation.doctor_check_id)(
         presentation.summary, presentation.action
     )
 
@@ -709,6 +708,7 @@ def _run_flow_and_core_phase(
         reporter.skip_("Flow dry-runs skipped - project config invalid")
     else:
         assert flow_runtime is not None
+        remove_retired_reports(project.booley_dir, project.project_root)
         _run_flow_audit(
             project,
             flow_runtime,
@@ -899,7 +899,7 @@ def _check_worktree_core_shadow_guard(
     """
     from booley.runtime.worktrees import worktree_state_dir
 
-    _warn = _warning_sink(_warn, "fusesoc.worktree-core-shadow")
+    _warn = warning_sink(_warn, "fusesoc.worktree-core-shadow")
     marker = booley_dir / "FUSESOC_IGNORE"
     if marker.is_file():
         _pass(
@@ -985,7 +985,7 @@ def _check_sandbox_memory(
     Jobs then share, so Doctor WARNs. Outside the Sandbox it reads configuration
     only; inside, it also compares it with the live limit the Memory Budget reads.
     """
-    unset_warn = _warning_sink(_warn, "sandbox.memory-unset")
+    unset_warn = warning_sink(_warn, "sandbox.memory-unset")
     if project is None:
         _skip("sandbox memory skipped - no valid project config")
         return
@@ -1006,7 +1006,7 @@ def _check_sandbox_memory(
         return
     if runtime_context.inside_session_runtime():
         _check_live_sandbox_memory(
-            mem_str, limit, _pass, _warning_sink(_warn, "sandbox.memory-drift"), _note
+            mem_str, limit, _pass, warning_sink(_warn, "sandbox.memory-drift"), _note
         )
         return
     _pass(f"[sandbox].memory = {resource_policy.format_memory(limit)}: the Memory Budget limit")
@@ -1105,7 +1105,7 @@ def _check_sandbox_swap(
     Checks the allowance issuance writes (``memory_swap_limit``), so a current
     Sandbox specification and this check agree; a stale one is the drift WARN.
     """
-    _warn = _warning_sink(_warn, "sandbox.swap-unbacked")
+    _warn = warning_sink(_warn, "sandbox.swap-unbacked")
     if project is None:
         _skip("sandbox swap skipped - no valid project config")
         return
@@ -1201,24 +1201,11 @@ def _check_slot_store_writable(_pass: Check, _fail: Fail) -> None:
     _pass(f"Memory Reservation store root writable: {root}")
 
 
-# Shown wherever a Claude session cannot grade the gateway it was deliberately kept from.
-_HIDDEN_GATEWAY_NOTE = (
-    "Codex gateway settings are hidden from Claude sessions; "
-    "run `booley doctor` in a T3 Code thread's terminal to check them "
-    "(from a host shell: `booley session enter -- booley doctor`)"
-)
-
-
-def _gateway_hidden_here() -> bool:
-    """Whether this process is a Claude session with the gateway settings scrubbed."""
-    return os.environ.get(HIDDEN_GATEWAY_ENV) == "1"
-
-
 def _probe_runs_on_hidden_gateway(project: ProjectAudit) -> bool:
     """Whether the internal model's Agent CLI is Codex on the gateway, hidden from this session."""
     from booley.config.agent import BackendConfigError, load_agent_settings
 
-    if not _gateway_hidden_here():
+    if not doctor_agent_credentials.gateway_hidden_here():
         return False
     try:
         settings = load_agent_settings(project.project_root, booley_dir=project.booley_dir)
@@ -1279,7 +1266,7 @@ def _run_developer_probe(
             return record
         if getattr(exc, "agent_failure", False):
             if _probe_runs_on_hidden_gateway(project):
-                _skip(_HIDDEN_GATEWAY_NOTE)  # this session cannot reach the gateway by design
+                _skip(HIDDEN_GATEWAY_NOTE)  # this session cannot reach the gateway by design
             else:
                 _fail(
                     f"Specialist provider probe could not complete a trivial call — every "
@@ -1506,7 +1493,7 @@ def _check_container_uid(  # noqa: PLR0911 — ordered precondition ladder; each
     the MCP server fails opaquely. Docker Desktop (macOS/Windows) remaps mount
     ownership, so this check only applies on Linux hosts.
     """
-    _warn = _warning_sink(_warn, "sandbox.uid-probe", subject=image)
+    _warn = warning_sink(_warn, "sandbox.uid-probe", subject=image)
     if project is None or not docker_exe:
         return
     if not sys.platform.startswith("linux") or not hasattr(os, "getuid"):
@@ -1551,7 +1538,7 @@ def _check_sandbox_uid(
     bind mount every mismatch FAILs, as the host probe's does. The fix names the
     owner's uid: here ``os.getuid()`` is the container user, not the host user.
     """
-    _warn = _warning_sink(_warn, "sandbox.uid-probe", subject=image)
+    _warn = warning_sink(_warn, "sandbox.uid-probe", subject=image)
     if project is None or not hasattr(os, "getuid"):
         return
     uid = os.getuid()
@@ -1670,7 +1657,7 @@ def _check_current_runtime_egress(
         )
         return
     if mode == "unproxied":
-        _warning_sink(_warn, "sandbox.unproxied")(
+        warning_sink(_warn, "sandbox.unproxied")(
             "Unproxied Sandbox (BOOLEY_EGRESS=unproxied): Booley does not force its "
             "egress proxy, so egress is not mediated by Booley"
         )
@@ -1994,7 +1981,9 @@ def _run_mcp_checks(
             fpga_enabled=_flow_enabled(sandbox, "fpga"),
         )
         reporter.diagnostics(host_doctor.inspect_host_sandbox_issuance(issuance_request))
-    _run_agent_credential_checks(sandbox, reporter, checkout=project.project_root)
+    doctor_agent_credentials.run_agent_credential_checks(
+        sandbox, reporter, checkout=project.project_root
+    )
     reporter.diagnostics(
         host_doctor.inspect_host_retained_resources(sandbox.project_root, docker_exe)
     )
@@ -2055,428 +2044,6 @@ def _mcp_server_inspection_request(
     )
 
 
-def _is_sandbox_subscription(project: ProjectAudit | None, cli: str, auth_policy: str) -> bool:
-    """Whether *cli* runs under ``subscription`` rather than host/gateway."""
-    return (
-        auth_policy == "subscription"
-        and _recorded_auth(doctor_shared.declared_agent(project), cli) != GATEWAY_AUTH
-    )
-
-
-def _run_agent_credential_checks(
-    project: ProjectAudit, reporter: Reporter, *, checkout: Path | None = None
-) -> None:
-    """Run credential checks when the invocation profile includes agents."""
-    if not reporter.agent_check_enabled("agent credential checks"):
-        return
-    reported, auto_choice = _report_agent_app_choice(reporter)
-    if not reported:
-        return
-    audit = _agent_audit(project, auto_choice)
-    default_cli, allowed = audit.default_cli, audit.allowed
-    _check_auth_recorded(project, audit.listed, reporter, checkout=checkout)
-    reporter.diagnostics(host_doctor.inspect_host_gateway_handoff())
-    # Pins apply to gateway-routed Codex only, so judge them under Codex's policy when it is listed.
-    pin_cli = auth_token.APP_CODEX if auth_token.APP_CODEX in allowed else default_cli
-    _check_gateway_model_pin(audit.policy(pin_cli), pin_cli, reporter)
-    from booley.config.agent import required_agent_clis
-
-    required = required_agent_clis(default_cli, project.booley_toml.get("models"))
-    for cli in allowed:
-        _check_cli_credentials(
-            project,
-            cli,
-            reporter,
-            is_default=cli == default_cli,
-            required=cli in required,
-            auto_choice=auto_choice,
-            auth_policy=audit.policy(cli),
-        )
-
-
-def _recorded_auth_fix(
-    declared: DeclaredAgent | None, clis: tuple[str, ...], cli: str, value: str, init: str
-) -> str:
-    """How to record *value* for *cli*, in the form ``[agent] auth`` already has."""
-    auth = declared.auth if declared else None
-    if isinstance(auth, dict):
-        where = f'set {cli} = "{value}" under [agent.auth]'
-    elif len(clis) == 1:
-        where = f'set auth = "{value}" under [agent]'
-    elif auth is None:
-        where = f'set {cli} = "{value}" under [agent.auth]'
-    else:
-        where = (
-            f'replace auth = "{auth}" under [agent] with an [agent.auth] table that sets '
-            f'{cli} = "{value}"'
-        )
-    return f"{where} in booley.toml, or re-run {init}"
-
-
-def _check_auth_recorded(
-    project: ProjectAudit,
-    clis: tuple[str, ...],
-    reporter: Reporter,
-    *,
-    checkout: Path | None = None,
-) -> None:
-    """FAIL each Project CLI whose ``[agent] auth`` is missing, ``auto``, or a stray ``visitor``.
-
-    ``visitor`` is stray outside a Sandbox set up by hand.
-
-    A Project records its billing choice. The finding names the value ``booley init``
-    would record. ``visitor`` runs only where ``visitor_mode_honoured`` holds.
-    """
-    from booley.config.agent import RETIRED_AUTH, visitor_mode_honoured
-    from booley.harness import init_cmd
-
-    declared = doctor_shared.declared_agent(project)
-    for cli in clis:
-        recorded = _recorded_auth(declared, cli)
-        if recorded not in (None, RETIRED_AUTH, auth_token.VISITOR_AUTH):
-            continue
-        if recorded == auth_token.VISITOR_AUTH and visitor_mode_honoured():
-            continue
-        value = init_cmd.detected_auth_policy(cli)
-        state = {None: "is not set", RETIRED_AUTH: f"{RETIRED_AUTH!r} is retired"}.get(
-            recorded, f"{recorded!r} applies only in a Sandbox set up by hand"
-        )
-        reporter.fail_(
-            f"{cli}: booley.toml [agent] auth {state}; detected: {value}",
-            _recorded_auth_fix(
-                declared, clis, cli, value, runtime_context.booley_init_command(checkout)
-            ),
-            check_id="agent.credential-policy",
-            subject=cli,
-        )
-
-
-def _check_gateway_cli(
-    cli: str, reporter: Reporter, *, auto_choice: AgentAppChoice | None, required: bool
-) -> None:
-    if _gateway_hidden_here():
-        reporter.note_(_HIDDEN_GATEWAY_NOTE)
-        return
-    _check_gateway_auth(cli, reporter, chosen_by_auto=auto_choice is not None or not required)
-
-
-def _check_cli_credentials(
-    project: ProjectAudit | None,
-    cli: str,
-    reporter: Reporter,
-    *,
-    is_default: bool,
-    required: bool,
-    auto_choice: AgentAppChoice | None,
-    auth_policy: str,
-) -> None:
-    """Audit one allowed Agent CLI's credential and policy."""
-    if auth_policy == GATEWAY_AUTH:
-        _check_gateway_cli(cli, reporter, auto_choice=auto_choice, required=required)
-        return
-    sandbox_sub = _is_sandbox_subscription(project, cli, auth_policy)
-    if sandbox_sub and not runtime_context.inside_session_runtime():
-        reporter.diagnostics(host_doctor.inspect_host_subscription_note(cli))
-        return
-    try:
-        plan = auth_token.credential_plan(cli, auth_policy)
-    except ValueError as exc:
-        reporter.fail_(str(exc), check_id="agent.credential-policy", subject=cli)
-        return
-    _check_agent_auth_token(
-        cli,
-        reporter.pass_,
-        reporter.warn_,
-        reporter.skip_,
-        policy=auth_policy,
-        plan=plan,
-        _fail=(
-            (
-                lambda message, fix="": reporter.fail_(
-                    message, fix, check_id="agent.credential-missing", subject=cli
-                )
-            )
-            if (required or sandbox_sub)
-            else None
-        ),
-        missing_fix=auth_token.missing_credential_fix(cli, auth_policy),
-        is_default=is_default,
-        missing_fails=required and not is_default,
-    )
-    _check_stored_credential_permissions(cli, auth_policy, reporter)
-
-
-def _check_stored_credential_permissions(cli: str, auth_policy: str, reporter: Reporter) -> None:
-    if (
-        not auth_token.uses_stored_credential(cli, auth_policy)
-        or auth_token.stored_token_mode(cli) is None
-        or auth_token.stored_token_is_private(cli)
-    ):
-        return
-    path = auth_token.token_path(cli)
-    warn = _warning_sink(reporter.warn_, "agent.stored-credential-permissions", subject=cli)
-    warn(
-        f"{_AGENT_APP_LABELS[cli]}: stored credential is readable by others: {path}",
-        f"run `chmod 600 {quote_arg(str(path))}`",
-    )
-
-
-def _report_agent_app_choice(reporter: Reporter) -> tuple[bool, AgentAppChoice | None]:
-    """PASS the app ``BOOLEY_AGENT_APP=auto`` chose; FAIL when it cannot be honored.
-
-    Prints nothing for explicit values. Returns whether the remaining agent
-    checks should run (``False`` after a FAIL, which they would only repeat)
-    and the ``auto`` choice, ``None`` for an explicit app.
-    """
-    from booley.config import agent_app
-
-    try:
-        choice = agent_app.auto_choice()
-    except agent_app.AgentAppError as exc:
-        reporter.fail_(str(exc), check_id="agent.credential-policy", subject="BOOLEY_AGENT_APP")
-        return False, None
-    if choice is not None:
-        labels = [_AGENT_APP_LABELS[cli] for cli in choice.clis]
-        if len(labels) > 1:
-            labels[0] += " (default)"
-            subject = "Agent CLIs: " + ", ".join(labels)
-        else:
-            subject = f"Agent app: {labels[0]}"
-        reporter.pass_(f"{subject} chosen by BOOLEY_AGENT_APP=auto ({choice.reason})")
-    return True, choice
-
-
-def _check_gateway_model_pin(auth_policy: str, provider: str, reporter: Reporter) -> None:
-    """FAIL an invalid gateway model/effort pin; NOTE pin variables set where they are ignored.
-
-    The pin applies only under the gateway policy with the Codex provider, as in
-    ``config.agent._gateway_pin``. A valid pin prints nothing (the gateway check
-    stays one PASS). Values are never printed.
-    """
-    if auth_policy == GATEWAY_AUTH and provider == auth_token.APP_CODEX:
-        try:
-            gateway_model_pin_from_env()
-        except GatewayConfigError as exc:
-            reporter.fail_(str(exc), check_id="agent.credential-policy", subject=provider)
-        return
-    ignored = [
-        name
-        for name in (GATEWAY_MODEL_ENV, GATEWAY_EFFORT_ENV)
-        if (os.environ.get(name) or "").strip()
-    ]
-    if ignored:
-        reporter.note_(
-            f"{' and '.join(ignored)} ignored: only BOOLEY_PRIMARY_AUTH=gateway "
-            "with the Codex provider inside a Sandbox applies them"
-        )
-
-
-def _check_gateway_auth(provider: str, reporter: Reporter, *, chosen_by_auto: bool) -> None:
-    """Grade the env-selected gateway policy: it routes Codex only and needs URL + token.
-
-    *chosen_by_auto* means ``BOOLEY_AGENT_APP=auto`` picked the gateway because it
-    found no Claude or Codex login, or because the CLI is not the Project's default
-    (it cannot run yet), so a token command that cannot print a token yet is a
-    warning. With an explicit default app it stays a FAIL.
-    """
-    if provider != auth_token.APP_CODEX:
-        reporter.fail_(
-            f"auth '{GATEWAY_AUTH}' routes Codex only; set [agent] default = 'codex'",
-            check_id="agent.credential-missing",
-            subject=provider,
-        )
-        return
-    try:
-        settings = gateway_settings_from_env()
-    except GatewayConfigError as exc:
-        reporter.fail_(str(exc), check_id="agent.credential-missing", subject=provider)
-        return
-    if settings.token_command:
-        # A fresh check, not the cache: Doctor reports whether the command works now.
-        try:
-            run_token_command(settings.token_command)
-        except GatewayTokenCommandError as exc:
-            if chosen_by_auto:
-                # Like a missing login in the visitor mode: the user has not signed in
-                # yet, which is a warning, not a broken setup.
-                reporter.warn_(
-                    warning("agent.credential-missing", str(exc), subject=provider),
-                    "get the gateway token its command reads, or sign in to Claude Code or "
-                    "Codex and run `python -m booley.harness.incontainer_register`",
-                )
-            else:
-                reporter.fail_(
-                    str(exc),
-                    "get the gateway token its command reads",
-                    check_id="agent.credential-missing",
-                    subject=provider,
-                )
-            return
-    reporter.pass_(f"Codex auth: the gateway at {settings.url} ({settings.token_source})")
-
-
-def _recorded_auth(declared: DeclaredAgent | None, cli: str) -> str | None:
-    """The auth policy booley.toml records for *cli*, ``None`` when it records none."""
-    auth = declared.auth if declared else None
-    return auth if isinstance(auth, str) else (auth or {}).get(cli)
-
-
-@dataclass(frozen=True)
-class _AgentAudit:
-    """The Agent CLIs a Project run resolves and the policy each one runs under."""
-
-    default_cli: str
-    listed: tuple[str, ...]  # the Project's Agent CLIs, default first
-    allowed: tuple[str, ...]  # the CLIs to audit, default first
-    policies: dict[str, str]  # CLI -> the resolver's policy
-    fallback: str  # the policy of a CLI the resolver gave none
-
-    def policy(self, cli: str) -> str:
-        """*cli*'s policy; the hand-off audits a sole listed Claude as gateway (it routes Codex only)."""
-        from booley.config.agent import RETIRED_AUTH, gateway_handoff_active
-
-        if gateway_handoff_active() and self.listed == (cli,):
-            return GATEWAY_AUTH
-        policy = self.policies.get(cli, self.fallback)
-        return self.fallback if policy == RETIRED_AUTH else policy
-
-
-def _resolved_agent(
-    project: ProjectAudit | None, clis: tuple[str, ...] = ()
-) -> tuple[str, tuple[str, ...], dict[str, str]] | None:
-    """What the runtime resolves from the Project's ``[agent]``; ``None`` when it refuses it.
-
-    *clis*, when given, replaces ``[agent] clis``. The config audit FAILs a refused table.
-    """
-    from booley.config.agent import BackendConfigError, resolve_agent_clis
-
-    if project is None:
-        return None
-    agent: dict[str, Any] = as_dict(project.booley_toml.get("agent"), default={}) or {}
-    if clis:
-        agent["clis"] = list(clis)
-    try:
-        return resolve_agent_clis({"agent": agent}, lazy=False, keep_retired_auth=True)
-    except BackendConfigError:
-        return None
-
-
-def _agent_audit(project: ProjectAudit | None, auto_choice: AgentAppChoice | None) -> _AgentAudit:
-    """The default CLI, allowed CLIs and policies Doctor audits, from the runtime resolver.
-
-    A table the resolver refuses audits the default CLI alone. Without a Project the
-    ambient ``BOOLEY_PRIMARY_AUTH`` hand-off is the policy.
-    """
-    from booley.config.agent import (
-        _DEFAULT_PROVIDER,
-        DEFAULT_AUTH,
-        VALID_AUTH_MODES,
-        env_auth_handoff,
-        resolve_default_cli,
-    )
-
-    resolved = _resolved_agent(project)
-    if resolved is None:
-        found = resolve_default_cli(doctor_shared.declared_agent(project))
-        default_cli, others, policies = (found[0] if found else _DEFAULT_PROVIDER), (), {}
-    else:
-        default_cli, clis, policies = resolved
-        others = tuple(cli for cli in clis if cli != default_cli)
-    listed = (default_cli, *others)
-    allowed = listed
-    if auto_choice is not None:  # the auto set can name a CLI that [agent] clis does not list
-        allowed = (default_cli, *(cli for cli in auto_choice.clis if cli != default_cli))
-        widened = _resolved_agent(project, allowed) if resolved else None
-        policies = widened[2] if widened else policies
-    fallback = DEFAULT_AUTH
-    if project is None:
-        env_auth = env_auth_handoff() or ""
-        if env_auth in (*VALID_AUTH_MODES, auth_token.VISITOR_AUTH):
-            fallback = env_auth
-    return _AgentAudit(default_cli, listed, allowed, policies, fallback)
-
-
-_AGENT_APP_LABELS = {auth_token.APP_CLAUDE: "Claude Code", auth_token.APP_CODEX: "Codex"}
-
-
-def _agent_app_installed(provider: str) -> bool:
-    """Whether *provider*'s CLI is on this host (indirection keeps both
-    detectors monkeypatchable as module globals)."""
-    if provider == auth_token.APP_CLAUDE:
-        return host_environment.inspect_agent_installation("claude").installed
-    return host_environment.inspect_agent_installation("codex").installed
-
-
-def _provider_not_installed_reason(provider: str, *, is_default: bool = True) -> str:
-    """Explain an unchecked auth audit: the selected provider is absent here."""
-    if is_default:
-        return f"the configured [agent] default ({provider}) is not installed on this host"
-    return f"the allowed Agent CLI ({provider}) is not installed on this host"
-
-
-def _missing_pinned_credential_message(provider: str, policy: str, missing_fix: str) -> str:
-    if policy == "subscription":
-        return f"{provider}: not signed in inside the Sandbox; {missing_fix}"
-    return (
-        f"{provider}: no usable credential under auth = '{policy}'; provide the pinned credential"
-    )
-
-
-def _missing_cli_credential_message(provider: str, label: str, policy: str) -> str:
-    hint = (
-        f"[agent] auth = '{policy}' pins the billing mode — provide that credential "
-        "or change the knob"
-        if not auth_token.defers_to_cli(policy)
-        else "run its login or export an API key"
-    )
-    return (
-        f"{label} detected but no usable credential under auth = '{policy}' "
-        f"(login file: {auth_token.subscription_creds_path(provider)}) — {hint}"
-    )
-
-
-def _check_agent_auth_token(
-    provider: str,
-    _pass: Check,
-    _warn: Warn,
-    _skip: Check,
-    policy: str = "subscription",
-    *,
-    _fail: Fail | None = None,
-    plan: auth_token.CredentialPlan | None = None,
-    missing_fix: str = "",
-    is_default: bool = True,
-    missing_fails: bool = False,
-) -> None:
-    """ADR 0018: verify the agent's credential where it actually lives (not assumed)."""
-    _warn = _warning_sink(_warn, "agent.credential-missing", subject=provider)
-    plan = plan or auth_token.credential_plan(provider, policy)
-    if not auth_token.defers_to_cli(policy) and plan.selected is None:
-        message = _missing_pinned_credential_message(provider, policy, missing_fix)
-        if _fail:
-            _fail(message, missing_fix)
-        else:
-            _warn(message, missing_fix)
-        return
-    if not _agent_app_installed(provider):
-        reason = _provider_not_installed_reason(provider, is_default=is_default)
-        _skip(f"agent auth token check skipped - {reason}")
-        return
-    label = _AGENT_APP_LABELS[provider]
-    effective = plan.selected
-    if effective is None:
-        message = _missing_cli_credential_message(provider, label, policy)
-        if missing_fails and _fail:
-            _fail(message, missing_fix)
-        else:
-            _warn(message, missing_fix)
-        return
-    line = f"{label} auth: {effective.source}"
-    if effective.overridden:
-        line += " — outranks " + ", ".join(effective.overridden)
-    _pass(line)
-
-
 def _run_project_checks(
     project: ProjectAudit | None, reporter: Reporter, *, sandbox: ProjectAudit | None = None
 ) -> None:
@@ -2528,7 +2095,7 @@ def _check_unclassified_paths(booley_dir: Path, reporter: Reporter) -> None:
     for path in unclassified:
         # A warning subject must not be blank, and a file name can be.
         subject = _printable(path) if path.strip() else repr(path)
-        _warning_sink(reporter.warn_, "project-data.unclassified-path", subject=subject)(
+        warning_sink(reporter.warn_, "project-data.unclassified-path", subject=subject)(
             f"{_printable(str(booley_dir / path))} has no Booley Directory classification: "
             "a Snapshot does not copy it, and it is not protected as Common Booley State",
             "move it out of the Booley Directory if you put it there, or commit it if Git "
@@ -2563,7 +2130,7 @@ def _check_handle_map_size(booley_dir: Path, project_root: Path, _warn: Check) -
     except OSError:
         return
     if size > handle_maps.MAP_WARN_BYTES:
-        _warning_sink(_warn, "handles.map-size", subject="job")(
+        warning_sink(_warn, "handles.map-size", subject="job")(
             f"job handle map {path} is {size / 2**20:.1f} MiB of its "
             f"{handle_maps.MAX_MAP_BYTES // 2**20} MiB cap",
             "restart the Sandbox so its MCP server prunes expired handles at start: "
@@ -2579,7 +2146,7 @@ def _check_project_gitignore(
     A linked worktree holds no Common Booley State, so patterns for that state
     are skipped there, and the fix goes through a commit in the main checkout.
     """
-    _warn = _warning_sink(_warn, "project.gitignore")
+    _warn = warning_sink(_warn, "project.gitignore")
     main_dir = main_booley_dir.resolve()
     linked = booley_dir.resolve() != main_dir
     fix = (
@@ -2616,11 +2183,11 @@ def _check_project_trackability(root: Path, booley_dir: Path, _warn: Warn) -> No
 
     inspection = inspect_project_trackability(root, booley_dir)
     for group in inspection.ignored:
-        _warning_sink(_warn, "project.inputs-ignored", subject=group.subject)(
+        warning_sink(_warn, "project.inputs-ignored", subject=group.subject)(
             group.message, fix(root)
         )
     for error in inspection.errors:
-        _warning_sink(_warn, "project.trackability-inspection", subject="inspection-incomplete")(
+        warning_sink(_warn, "project.trackability-inspection", subject="inspection-incomplete")(
             error, f"repair repository access and rerun {runtime_context.sandbox_doctor()}"
         )
 
@@ -2714,7 +2281,7 @@ def _check_repo_footprint(project_root: Path, _pass: Check, _warn: Check) -> Non
     with Booley scaffolding. Warn (the repo still builds) with a `git rm
     --cached` remedy; notes belong under `.booley/`.
     """
-    _warn = _warning_sink(_warn, "project.scaffolding-tracked")
+    _warn = warning_sink(_warn, "project.scaffolding-tracked")
     try:
         result = subprocess.run(
             ["git", "ls-files", "--", *_BOOLEY_FOOTPRINT_PATHSPECS],
@@ -2759,7 +2326,7 @@ def _check_custom_endpoints(project_root: Path, _pass: Check, _warn: Warn, _fail
         )
         return
     for item in skipped:
-        _warning_sink(_warn, "project.custom-endpoint-skipped", subject=item.file)(
+        warning_sink(_warn, "project.custom-endpoint-skipped", subject=item.file)(
             f"custom endpoint {item.file} skipped: {item.reason}", item.fix
         )
     if not skipped:
@@ -2803,7 +2370,7 @@ def _check_agent_backend_health(
     deep: bool = False,
     authority: ProjectAudit | None = None,
 ) -> None:
-    _warn = _warning_sink(_warn, "agent.backend-health")
+    _warn = warning_sink(_warn, "agent.backend-health")
     try:
         from booley.config.agent import RetiredAuthError
         from booley.runtime.agents import get_backend_config, load_backend_config
@@ -2817,7 +2384,7 @@ def _check_agent_backend_health(
         cfg = get_backend_config()
         if authority is not None and not runtime_context.inside_session_runtime():
             default_cli = cfg.settings.default_cli
-            if _is_sandbox_subscription(
+            if doctor_agent_credentials.is_sandbox_subscription(
                 authority, default_cli, cfg.settings.auth_for(default_cli)
             ):
                 if not deep:
@@ -3029,7 +2596,7 @@ def _check_sim_target_setup(
             not in explicit.tb_files
         )
         if inferred:
-            _warning_sink(_warn, "sim.harness-untagged", subject=name)(
+            warning_sink(_warn, "sim.harness-untagged", subject=name)(
                 f"sim Target '{name}' untagged C/C++ harness files: {', '.join(inferred)}; add tags:[tb] to their fileset"
             )
         if ref.flow != "sim":
@@ -3155,7 +2722,7 @@ def _check_synth_recipe_migrations(refs: dict[str, TargetHandle], warn: Check) -
         options = as_dict(target.get("flow_options"), default={}) or {}
         for key in ("timing_engine", "yosys", "openroad"):
             if key in options:
-                _warning_sink(warn, "core.synth-recipe-migration", subject=f"{name}:{key}")(
+                warning_sink(warn, "core.synth-recipe-migration", subject=f"{name}:{key}")(
                     retired_option_message(key, f"Target {name!r} flow_options")
                 )
 
@@ -3228,7 +2795,7 @@ def _check_stale_sim_outputs(
     listed = ", ".join(
         os.fsencode(name).decode("utf-8", "backslashreplace") for name in sorted(stale)
     )
-    _warning_sink(audit.warn, "sim.stale-output")(
+    warning_sink(audit.warn, "sim.stale-output")(
         "the Project Root holds simulation outputs that no run writes or reads since "
         f"each attempt runs in its own Run View: {listed}",
         "delete them: they can be deleted since Git does not track them",
@@ -3338,7 +2905,7 @@ def _warn_missing_sim_sentinel(
     name: str, tb_files: tuple[str, ...], shown: str, _warn: Check
 ) -> None:
     """Explain the correct sentinel remedy for HDL and Python testbenches."""
-    emit = _warning_sink(_warn, "sim.pass-sentinel-missing", subject=name)
+    emit = warning_sink(_warn, "sim.pass-sentinel-missing", subject=name)
     if any(Path(rel).suffix == ".py" for rel in tb_files):
         emit(
             f"sim Target '{name}' TB emits no configured pass sentinel ({shown}) "
@@ -3412,7 +2979,7 @@ def _check_yosys_targets_have_arch(refs: dict, _pass: Check, _warn: Check) -> No
         if arch:
             _pass(f"synth Target '{name}' (yosys) declares flow_options.arch")
         else:
-            _warning_sink(_warn, "core.yosys-arch-missing", subject=name)(
+            warning_sink(_warn, "core.yosys-arch-missing", subject=name)(
                 f"synth Target '{name}' (yosys) has no flow_options.arch — "
                 "edalize's yosys backend requires it and --deep resolution will "
                 "fail with \"yosys requires tool option 'arch'\"; add e.g. "
@@ -3475,7 +3042,7 @@ def _report_missing_icarus_sv_flag(
     elif ref.flow == "sim":
         _fail(message, fix)
     else:
-        _warning_sink(_warn, "core.icarus-sv-mode-missing", subject=name)(f"{message}; fix: {fix}")
+        warning_sink(_warn, "core.icarus-sv-mode-missing", subject=name)(f"{message}; fix: {fix}")
 
 
 def _check_icarus_sv_language_mode(
@@ -3566,7 +3133,7 @@ def _check_sim_traceable(refs: dict, _pass: Check, _warn: Check) -> None:
         _pass(f"{traceable} Verilator sim Target(s) trace-capable (own a --exe main)")
     if non_traceable:
         offending = ", ".join(sorted(non_traceable))
-        _warning_sink(_warn, "sim.trace-unavailable", subject=offending)(
+        warning_sink(_warn, "sim.trace-unavailable", subject=offending)(
             f"Verilator sim Target(s) cannot trace: {offending} — they build with "
             "Verilator's auto --main/--binary, which has no tracer for "
             "`sim --trace` to hook, so a traced run produces no usable waveform: "
@@ -3677,7 +3244,7 @@ def _warn_undeclared_dumps(
         f"{name} opens {', '.join(lits)}" for name, lits in sorted(undeclared.items())
     )
     literals = sorted({lit for lits in undeclared.values() for lit in lits})
-    _warning_sink(warn_sink, "sim.trace-dump-undeclared", subject=", ".join(sorted(undeclared)))(
+    warning_sink(warn_sink, "sim.trace-dump-undeclared", subject=", ".join(sorted(undeclared)))(
         f"Verilator sim Target(s) write a waveform that [flows.sim].trace_files does "
         f"not declare ({detail}) — `sim --trace` cannot adopt it, so traced runs "
         "come back inconclusive",
@@ -3775,7 +3342,7 @@ def _check_toplevel_interface_ports(
             _pass(f"{ref.flow} Target '{name}' toplevel '{toplevel}' elaborates standalone")
             continue
         shown = ", ".join(ports[:3]) + (f", +{len(ports) - 3} more" if len(ports) > 3 else "")
-        _warning_sink(_warn, "core.interface-toplevel", subject=name)(
+        warning_sink(_warn, "core.interface-toplevel", subject=name)(
             f"{ref.flow} Target '{name}' toplevel '{toplevel}' has SystemVerilog "
             f"interface ports ({shown}) — it cannot be elaborated standalone, so "
             f"{ref.flow} will fail on an interface parameter mismatch, not on a "
@@ -3827,7 +3394,7 @@ def _check_sim_run_cwd(project: ProjectAudit, _pass: Check, _warn: Check) -> Non
     path = (project.project_root / configured).absolute()
     problem = literal_run_cwd_problem(project.project_root)
     if problem is not None:
-        _warning_sink(_warn, "sim.run-cwd-missing", subject=configured)(
+        warning_sink(_warn, "sim.run-cwd-missing", subject=configured)(
             problem, LITERAL_RUN_CWD_REMEDY
         )
         return
@@ -3841,7 +3408,7 @@ def _check_sim_run_cwd(project: ProjectAudit, _pass: Check, _warn: Check) -> Non
     # git resolves the innermost repository that owns the directory.
     tree = _git_output(["ls-tree", "-r", "--name-only", "HEAD", "--", "."], path)
     if tree is None or tree.returncode != 0 or not tree.stdout.strip():
-        _warning_sink(_warn, "sim.run-cwd-untracked", subject=configured)(
+        warning_sink(_warn, "sim.run-cwd-untracked", subject=configured)(
             f"sim run_cwd {configured} exists but contains no committed file "
             "(gitignored, untracked, or only staged), so it will be missing in a "
             "fresh checkout or worktree",
@@ -3969,7 +3536,7 @@ def _warn_unvalidated_selftest(flow_name: str, _warn: Check) -> None:
             f"add a known-bad Target named {_LINT_SELFTEST_BAD_TARGET!r} in a dedicated "
             ".core with booley.doctor_selftest metadata"
         )
-    _warning_sink(_warn, "flow.fail-path-unvalidated", subject=flow_name)(
+    warning_sink(_warn, "flow.fail-path-unvalidated", subject=flow_name)(
         f"{flow_name} fail-path unvalidated - {requirement} so --deep proves a "
         "known-bad grades as a failure (not a false pass). The setup agent authors "
         f"the known-bad fixture. {_SELFTEST_FOOTPRINT_NOTE[flow_name]} "
@@ -4078,6 +3645,7 @@ def _prepare_selftest_invocation(
     kind: str,
     *,
     flow_runtime: _DoctorFlowRuntime,
+    report_rel: Path,
     _skip: Check,
     _fail: Fail,
 ) -> tuple[list[str], dict[str, str], int] | None:
@@ -4095,6 +3663,7 @@ def _prepare_selftest_invocation(
             case.target,
             dry_run=False,
             flow_runtime=flow_runtime,
+            report_rel=report_rel,
             test_override=case.test,
             doctor_selftest_kind=kind,
         )
@@ -4160,12 +3729,8 @@ def _execute_selftest(
     return result
 
 
-def _selftest_report_path(project: ProjectAudit) -> Path:
-    return project.booley_dir / DOCTOR_TMP_DIR / "flow-reports" / "sim.json"
-
-
-def _read_selftest_simulation_record(project: ProjectAudit, case: _SelftestCase, rc: int) -> dict:
-    report = require_dict(json.loads(_selftest_report_path(project).read_text(encoding="utf-8")))
+def _read_selftest_simulation_record(report_dir: Path, case: _SelftestCase, rc: int) -> dict:
+    report = require_dict(json.loads((report_dir / "sim.json").read_text(encoding="utf-8")))
     if report.get("$schema") != "booley.simulation-report/v3" or report.get("flow") != "sim":
         raise ValueError("report is not a Simulation Flow v3 report")
     if require_int(report.get("exit_code"), field="exit_code") != rc:
@@ -4234,18 +3799,18 @@ def _sim_selftest_evidence(
     raise ValueError("no selected completed behavioral Test failure was observed")
 
 
-def _grade_sim_bad_selftest(project, case, result, label, _pass, _warn) -> bool:
+def _grade_sim_bad_selftest(project, report_dir, case, result, label, _pass, _warn) -> bool:
     try:
-        simulation_record = _read_selftest_simulation_record(project, case, result.returncode)
+        simulation_record = _read_selftest_simulation_record(report_dir, case, result.returncode)
         accepted, compiler_reason = _sim_selftest_evidence(simulation_record, case)
     except (OSError, ValueError, BoundaryError) as exc:
-        _warning_sink(_warn, "flow.selftest-evidence-unvalidated", subject="sim")(
+        warning_sink(_warn, "flow.selftest-evidence-unvalidated", subject="sim")(
             f"{label} fail-path unvalidated - {exc}"
         )
         return False
     if not accepted:
         overlay = selftest_overlay.bad_overlay_dir(project.booley_dir, "sim").resolve()
-        _warning_sink(_warn, "flow.selftest-overlay-build-failed", subject="sim")(
+        warning_sink(_warn, "flow.selftest-overlay-build-failed", subject="sim")(
             f"{label}: bad overlay no longer builds against the current design — update {overlay}"
         )
         for line in (compiler_reason or "").splitlines()[-8:]:
@@ -4309,29 +3874,40 @@ def _run_one_selftest(
 ) -> bool:
     kind = "good" if expect_pass else "bad"
     label = f"{flow_name} self-test {kind} case '{case.display}'"
+    key = check_key(flow_name, case.target, kind)
     prepared = _prepare_selftest_invocation(
-        project, flow_name, case, label, kind, flow_runtime=flow_runtime, _skip=_skip, _fail=_fail
+        project,
+        flow_name,
+        case,
+        label,
+        kind,
+        flow_runtime=flow_runtime,
+        report_rel=flow_runtime.folders(project).report_rel(key),
+        _skip=_skip,
+        _fail=_fail,
     )
     if prepared is None:
         return False
-    cmd, env, timeout_s = prepared
-    if flow_name == "sim" and not expect_pass:
-        try:
-            _selftest_report_path(project).unlink(missing_ok=True)
-        except OSError as exc:
-            _fail(
-                f"{label} cannot clear prior report: {exc}", "remove the Doctor-owned sim report"
-            )
-            return False
-    _announce_long_check(label, f"real EDA run; timeout {format_duration(timeout_s)}")
-    result = _execute_selftest(project, cmd, env, timeout_s, label, flow_name, _fail=_fail)
-    if result is None:
-        return False
-    if flow_name == "sim" and not expect_pass and result.returncode == _TOOL_EXIT_DESIGN_FAIL:
-        return _grade_sim_bad_selftest(project, case, result, label, _pass, _warn)
-    _grade_selftest_result(result, label, expect_pass=expect_pass, _pass=_pass, _fail=_fail)
+    check = flow_runtime.folders(project).begin(key, flow_name)
+    failures: list[str] = []
 
-    return True
+    def fail(message: str, fix: str) -> None:
+        failures.append(message)
+        _fail(message, f"{fix}; see {_display_report_dir(project, check.root)}")
+
+    cmd, env, timeout_s = prepared
+    _announce_long_check(label, f"real EDA run; timeout {format_duration(timeout_s)}")
+    result = _execute_selftest(project, cmd, env, timeout_s, label, flow_name, _fail=fail)
+    if result is None:
+        completed = False
+    elif flow_name == "sim" and not expect_pass and result.returncode == _TOOL_EXIT_DESIGN_FAIL:
+        completed = _grade_sim_bad_selftest(project, check.root, case, result, label, _pass, _warn)
+    else:
+        _grade_selftest_result(result, label, expect_pass=expect_pass, _pass=_pass, _fail=fail)
+        completed = True
+    # Graded: the Simulation Record was read above, so the reports may go now.
+    check.finish(failed=bool(failures))
+    return completed
 
 
 def _flow_enabled(project: ProjectAudit, flow_name: str) -> bool:
@@ -4458,7 +4034,7 @@ def _grade_flow_check_result(
     elif result.returncode == 0:
         findings.pass_(f"{label} passed")
         _record_output_excerpt(findings, result, max_lines=1)
-    elif _is_simulate_tb_top_skip(project, flow_name, dry_run, result):
+    elif _is_simulate_tb_top_skip(report_dir, flow_name, dry_run, result):
         findings.skip(
             f"{label} skipped - tb_top is resolved at runtime "
             "(no static tb_top in the first config)"
@@ -4550,24 +4126,22 @@ def _is_lint_findings_exit(flow_name: str, result: subprocess.CompletedProcess[s
     )
 
 
-def _flow_report_dir(project: ProjectAudit) -> Path:
-    """Directory holding the reports of Doctor's Flow checks."""
-    return project.booley_dir / DOCTOR_TMP_DIR / "flow-reports"
-
-
 def _prepare_flow_report_dir(
-    project: ProjectAudit, flow_name: str, target: str, dry_run: bool
-) -> Path:
-    """Create the Doctor report directory and remove stale synth evidence."""
-    report_dir = _flow_report_dir(project)
-    report_dir.mkdir(parents=True, exist_ok=True)
+    project: ProjectAudit,
+    flow_runtime: _DoctorFlowRuntime,
+    flow_name: str,
+    target: str,
+    dry_run: bool,
+) -> CheckReports:
+    """Begin this check's report folder and remove stale synth evidence."""
+    reports = flow_runtime.folders(project).begin(check_key(flow_name, target), flow_name)
     if flow_name != "synth" or dry_run:
-        return report_dir
+        return reports
     from booley.flows.implementation_publication import target_report_path
 
     with contextlib.suppress(OSError):
-        target_report_path("synth", target, report_dir).unlink(missing_ok=True)
-    return report_dir
+        target_report_path("synth", target, reports.root).unlink(missing_ok=True)
+    return reports
 
 
 def _doctor_flow_command(
@@ -4583,9 +4157,15 @@ def _doctor_flow_command(
     if not flow_runtime.available:
         findings.skip(f"{label} skipped - '{_CONTAINER_CLI}' runtime not available")
         return None
+    report_rel = flow_runtime.folders(project).report_rel(check_key(flow_name, target))
     try:
         return _flow_command(
-            project, flow_name, target, dry_run=dry_run, flow_runtime=flow_runtime
+            project,
+            flow_name,
+            target,
+            dry_run=dry_run,
+            flow_runtime=flow_runtime,
+            report_rel=report_rel,
         )
     except session.SandboxEntrySkippedError as exc:
         findings.skip(f"{label} skipped - {exc}")
@@ -4639,11 +4219,12 @@ def _run_flow_check(
     cmd = _doctor_flow_command(project, flow_runtime, flow_name, target, dry_run, label, findings)
     if cmd is None:
         return _FlowCheckOutcome(findings.report(), None, completed=False)
-    report_dir = _prepare_flow_report_dir(project, flow_name, target, dry_run)
+    reports = _prepare_flow_report_dir(project, flow_runtime, flow_name, target, dry_run)
     result = _run_flow_check_subprocess(
-        project, cmd, timeout_s=timeout_s, label=label, report_dir=report_dir, findings=findings
+        project, cmd, timeout_s=timeout_s, label=label, report_dir=reports.root, findings=findings
     )
     if result is None:
+        reports.finish(failed=True)
         return _FlowCheckOutcome(findings.report(), None, completed=False)
     _grade_flow_check_result(
         project,
@@ -4652,18 +4233,17 @@ def _run_flow_check(
         target=target,
         dry_run=dry_run,
         label=label,
-        report_dir=report_dir,
+        report_dir=reports.root,
         findings=findings,
     )
-    return _FlowCheckOutcome(
-        findings.report(),
-        result,
-        completed=not _is_simulate_tb_top_skip(project, flow_name, dry_run, result),
-    )
+    completed = not _is_simulate_tb_top_skip(reports.root, flow_name, dry_run, result)
+    report = findings.report()
+    reports.finish(failed=report.health.fail_count > 0)
+    return _FlowCheckOutcome(report, result, completed=completed)
 
 
 def _is_simulate_tb_top_skip(
-    project: ProjectAudit, flow_name: str, dry_run: bool, result: subprocess.CompletedProcess[str]
+    report_dir: Path, flow_name: str, dry_run: bool, result: subprocess.CompletedProcess[str]
 ) -> bool:
     """Recognize the stateless dry-run tb_top limitation as a skip, not a fail.
 
@@ -4677,7 +4257,7 @@ def _is_simulate_tb_top_skip(
     needle = "--tb-top is required"
     if needle in f"{result.stderr or ''}\n{result.stdout or ''}":
         return True
-    report = _flow_report_dir(project) / f"{flow_name}.json"
+    report = report_dir / f"{flow_name}.json"
     try:
         payload = json.loads(report.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -4796,14 +4376,15 @@ def _flow_argv(
     *,
     dry_run: bool,
     flow_runtime: _DoctorFlowRuntime,
+    report_rel: Path,
     test_override: str | None = None,
 ) -> list[str]:
     if flow_runtime.inside:
         work_dir = str(project.project_root)
-        report_dir = str(project.booley_dir / DOCTOR_TMP_DIR / "flow-reports")
+        report_dir = str(project.booley_dir / report_rel)
     else:
         work_dir, booley_dir = flow_runtime.host_paths()
-        report_dir = f"{booley_dir}/{DOCTOR_TMP_DIR.as_posix()}/flow-reports"
+        report_dir = f"{booley_dir}/{report_rel.as_posix()}"
     argv = ["--work-dir", work_dir, "--report-dir", report_dir, "--target", target]
     if dry_run:
         argv.extend(["--dry-run", "--timeout-ms", "30000"])
@@ -4828,6 +4409,7 @@ def _flow_command(
     *,
     dry_run: bool,
     flow_runtime: _DoctorFlowRuntime,
+    report_rel: Path,
     test_override: str | None = None,
     doctor_selftest_kind: str | None = None,
 ) -> list[str]:
@@ -4838,6 +4420,7 @@ def _flow_command(
         target,
         dry_run=dry_run,
         flow_runtime=flow_runtime,
+        report_rel=report_rel,
         test_override=test_override,
     )
 

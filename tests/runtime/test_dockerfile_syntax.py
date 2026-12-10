@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
+import dockerfile_syntax
 import pytest
-
-from booley.dev_support import dockerfile_syntax
-from booley.dev_support.dockerfile_syntax import build_context_imports, logical_instructions
+from dockerfile_syntax import build_context_imports, logical_instructions
 
 
 def test_continuations_skip_interior_comments_and_blank_lines() -> None:

@@ -54,4 +54,4 @@ def test_expected_resources_and_package_data_stay_under_data(validator) -> None:
     pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     package_data = pyproject["tool"]["setuptools"]["package-data"]["booley"]
     assert all(pattern.startswith("data/") for pattern in package_data)
-    assert not (repo_root / "src/booley/dev_support/pre-commit-ruff.sh").exists()
+    assert not (repo_root / "src" / "booley" / "dev_support").exists()

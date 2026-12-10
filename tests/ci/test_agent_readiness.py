@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -14,10 +16,16 @@ from tests.conftest import running_as_root
 from tests.git_command_fake import GitCommandFake
 from tests.git_support import git, repository
 from tests.path_tool_fake import PathToolFake
+from tests.source_checkout_support import copy_source_checkout
+from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 
 from booley.core.host_probes import ProbeState, probe_docker
-from booley.dev_support import agent_readiness as readiness
-from booley.dev_support.test_profiles import BWAVE_BUILD, native_test_binary
+
+_SCRIPTS_DIR = str(Path(__file__).parents[2] / ".github/scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import agent_readiness as readiness
 
 # The serialized shape of one readiness check, with no per-check probe flag.
 CHECK_KEYS = {"id", "status", "required", "summary", "commands"}
@@ -46,34 +54,20 @@ PINS = dict.fromkeys((*_RUNNER_NAMES, "ruff", "pyright"), "1")
 
 
 @pytest.mark.parametrize(
-    ("facts", "status"),
+    ("facts_args", "status_name"),
     [
-        (
-            readiness.TopologyFacts(False, "codex/x", "h", "m", "b", 1, False),
-            readiness.Status.BLOCKED,
-        ),
-        (readiness.TopologyFacts(True, "main", "h", "m", "b", 1, False), readiness.Status.BLOCKED),
-        (
-            readiness.TopologyFacts(True, "codex/x", "h", None, None, None, False),
-            readiness.Status.BLOCKED,
-        ),
-        (
-            readiness.TopologyFacts(True, "codex/x", "h", "h", "h", 0, False),
-            readiness.Status.READY,
-        ),
-        (
-            readiness.TopologyFacts(True, "codex/x", "h", "h", "h", 0, True),
-            readiness.Status.DEGRADED,
-        ),
-        (readiness.TopologyFacts(True, "codex/x", "h", "m", "b", 2, True), readiness.Status.READY),
-        (
-            readiness.TopologyFacts(True, "codex/x", "h", "m", "b", 0, False),
-            readiness.Status.DEGRADED,
-        ),
+        ((False, "codex/x", "h", "m", "b", 1, False), "BLOCKED"),
+        ((True, "main", "h", "m", "b", 1, False), "BLOCKED"),
+        ((True, "codex/x", "h", None, None, None, False), "BLOCKED"),
+        ((True, "codex/x", "h", "h", "h", 0, False), "READY"),
+        ((True, "codex/x", "h", "h", "h", 0, True), "DEGRADED"),
+        ((True, "codex/x", "h", "m", "b", 2, True), "READY"),
+        ((True, "codex/x", "h", "m", "b", 0, False), "DEGRADED"),
     ],
 )
-def test_topology_classifier_is_ordered_and_total(facts, status):
-    assert readiness.classify_topology(facts)[0] is status
+def test_topology_classifier_is_ordered_and_total(facts_args, status_name):
+    facts = readiness.TopologyFacts(*facts_args)
+    assert readiness.classify_topology(facts)[0] is getattr(readiness.Status, status_name)
 
 
 def test_status_precedence_and_exit_contract():
@@ -298,6 +292,94 @@ def test_bootstrap_dependencies_never_install_booley():
     )
 
 
+def test_launcher_resolves_checkout_root_without_bytecode_and_validates_default_pins(
+    tmp_path: Path,
+) -> None:
+    """Moved launcher resolves checkout root via parents[2], validates default pins, and emits no .pyc."""
+    repo_root = Path(__file__).resolve().parents[2]
+    expected_pins = readiness.runner_pins(repo_root)
+    assert expected_pins == readiness.PINNED_RUNNERS
+
+    env_root = tmp_path / "env"
+    env_root.mkdir()
+    fake_python = env_root / "python"
+    fake_python.write_text("", encoding="utf-8")
+    receipt = {
+        "schema_version": readiness.RECEIPT_SCHEMA_VERSION,
+        "fingerprint": "fp-1",
+        "installed": expected_pins,
+    }
+    (env_root / "receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+    assert readiness.validate_environment(env_root, "fp-1", fake_python)[0] is True
+
+    mismatched = {**receipt, "installed": {**expected_pins, "ruff": "0.0.0"}}
+    (env_root / "receipt.json").write_text(json.dumps(mismatched), encoding="utf-8")
+    assert readiness.validate_environment(env_root, "fp-1", fake_python)[0] is False
+
+    clean = tmp_path / "clean-checkout"
+    copy_source_checkout(
+        repo_root, clean, "VERSION", "pyproject.toml", "src/booley", ".github/scripts"
+    )
+    child_env = os.environ.copy()
+    child_env.pop("PYTHONPATH", None)
+    child_env.pop("PYTHONDONTWRITEBYTECODE", None)
+    child_env.pop("BOOLEY_AGENT_GIT_WRITE_POLICY", None)
+    for extra_flags in ([], ["-P"]):
+        result = run_bounded_child(
+            [
+                sys.executable,
+                *extra_flags,
+                str(clean / ".github/scripts/agent_readiness.py"),
+                "--phase",
+                "prepare",
+                "--branch",
+                "codex/clean-check",
+                "--json",
+            ],
+            cwd=clean,
+            env=child_env,
+            timeout=SUBPROCESS_TIMEOUT_S,
+        )
+        assert result.returncode in {0, 1}, result.stderr
+        assert not result.stderr
+        assert json.loads(result.stdout)["phase"] == "prepare"
+    assert list(clean.rglob("*.pyc")) == []
+    assert list(clean.rglob("__pycache__")) == []
+
+
+@pytest.mark.parametrize(
+    "script_name",
+    [
+        "changed_line_coverage.py",
+        "check_function_length.py",
+        "markdown_line_length.py",
+        "picorv32_demo_contract.py",
+    ],
+)
+def test_relocated_cli_launchers_bootstrap_without_bytecode(
+    tmp_path: Path, script_name: str
+) -> None:
+    """Relocated CI launchers self-bootstrap under -P with scrubbed env and emit no bytecode."""
+    repo_root = Path(__file__).resolve().parents[2]
+    clean = tmp_path / "clean-checkout"
+    copy_source_checkout(
+        repo_root, clean, "VERSION", "pyproject.toml", "src/booley", ".github/scripts"
+    )
+    child_env = os.environ.copy()
+    child_env.pop("PYTHONPATH", None)
+    child_env.pop("PYTHONDONTWRITEBYTECODE", None)
+    result = run_bounded_child(
+        [sys.executable, "-P", str(clean / ".github/scripts" / script_name), "--help"],
+        cwd=clean,
+        env=child_env,
+        timeout=SUBPROCESS_TIMEOUT_S,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not result.stderr
+    assert list(clean.rglob("*.pyc")) == []
+    assert list(clean.rglob("__pycache__")) == []
+
+
 @pytest.mark.parametrize("case", ["missing", "oserror", "timeout"])
 def test_probe_docker_maps_runner_failures(case):
     calls = []
@@ -343,6 +425,8 @@ def test_docker_check_reports_the_probe(checkout, bare_path, monkeypatch, capsys
     "case", ["build", "no-cargo", "ready", pytest.param("binary", marks=pytest.mark.native_bwave)]
 )
 def test_full_profile_reports_native_prerequisites(checkout, bare_path, monkeypatch, capsys, case):
+    from test_profiles import BWAVE_BUILD, native_test_binary
+
     if case == "build":
         PathToolFake.install(bare_path, "cargo", monkeypatch)
     if case == "ready":
