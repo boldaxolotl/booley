@@ -790,8 +790,8 @@ def _add_init_subparser(sub) -> None:
     init_p.add_argument(
         "--seed",
         action="store_true",
-        help="Seed only the Sandbox devcontainer for this folder/worktree "
-        "(no project scaffolding); run once per worktree",
+        help="Issue or re-issue the Sandbox spec for the Project in this folder "
+        "or worktree, without scaffolding; run once per worktree",
     )
     init_p.add_argument(
         "--provider",

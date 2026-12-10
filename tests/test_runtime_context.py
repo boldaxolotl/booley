@@ -188,7 +188,12 @@ class TestAgentSessionApp:
                 "`booley session --help`",
             ),
         ),
-        (runtime_context.host_only_error, None, "1", ("HOST terminal", "BOOLEY_CONTAINER=0")),
+        (
+            runtime_context.host_only_error,
+            None,
+            "1",
+            ("HOST terminal", "outside the Sandbox", "BOOLEY_CONTAINER=0"),
+        ),
     ],
     ids=["container-only", "host-only"],
 )
