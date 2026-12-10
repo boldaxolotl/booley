@@ -90,7 +90,6 @@ _CLAIMS_SCHEMA_STATEMENTS = (
         reservation_mb REAL,
         run_alone INTEGER NOT NULL CHECK (run_alone IN (0, 1)),
         seats_json TEXT NOT NULL,
-        wall_s REAL CHECK (wall_s IS NULL OR wall_s >= 0),
         unmeasured TEXT,
         queue_reason TEXT,
         job_json TEXT,

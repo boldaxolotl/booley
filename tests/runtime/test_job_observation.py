@@ -98,11 +98,11 @@ def _seed_claims_db(db_path: Path, me: ProcessIdentity, entries) -> None:
                     schema_version, execution_id, owner_kind, lease_state,
                     lease_generation, owner_pid, owner_identity_kind,
                     owner_identity_scope, owner_start_token, budget_mb,
-                    reservation_mb, run_alone, seats_json, wall_s,
+                    reservation_mb, run_alone, seats_json,
                     unmeasured, queue_reason, job_json, admitted
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -131,7 +131,6 @@ def _seed_claims_db(db_path: Path, me: ProcessIdentity, entries) -> None:
                     None if memory.get("run_alone") else float(memory.get("reservation_mb", 0.0)),
                     1 if memory.get("run_alone") else 0,
                     json.dumps(memory.get("seats", {})),
-                    memory.get("wall_s"),
                     memory.get("unmeasured"),
                     payload.get("queue_reason"),
                     json.dumps(payload["job"]) if "job" in payload else None,

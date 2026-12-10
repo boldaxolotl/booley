@@ -1,6 +1,6 @@
 """QA helper: show or rewrite Job Resource History records by hand.
 
-The scheduler mission forces queueing, jump-ahead and expiry by editing
+The scheduler mission forces queueing and expiry by editing
 `runtime/resources/history.json` in the Booley Directory. This script does the
 edit the same way every run, keeps a backup, and restores it. Run it only
 while no Job is running: it does not take Booley's history lock.
