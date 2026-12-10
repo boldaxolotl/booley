@@ -247,38 +247,30 @@ def test_git_probe_errors_are_bounded(tmp_path: Path, monkeypatch: pytest.Monkey
 def test_rollback_failure_is_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
-    project = tmp_path / "root"
-    project.mkdir()
-    _policy_project(project, data_repository=False)
-    external_booley_dir = tmp_path / "external"
-    external_booley_dir.mkdir()
-    _git_init(external_booley_dir)
+    root, data = tmp_path / "root", tmp_path / "data"
+    _policy_project(root, data_repository=False)
+    _git_init(data)
     original = git_repo_policy._set_local_config
     calls: list[tuple[Path, str | None]] = []
 
     def fail_second_and_rollback(repository: Path, value: str | None) -> str | None:
         calls.append((repository.resolve(), value))
-        if repository.resolve() == external_booley_dir.resolve():
+        if repository.resolve() == data.resolve():
             return "write failed"
-        if repository.resolve() == project.resolve() and value is None:
+        if repository.resolve() == root.resolve() and value is None:
             return "rollback failed"
         return original(repository, value)
 
     monkeypatch.setattr(git_repo_policy, "_set_local_config", fail_second_and_rollback)
-    ctx = _ctx(project)
+    ctx = _ctx(root)
 
     git_repo_policy._step_worktree_link_policy(
-        ctx,
-        host_git_version=(2, 53, 0),
-        sandbox_git_version=(2, 53, 0),
-        booley_dir=external_booley_dir,
+        ctx, host_git_version=(2, 53, 0), sandbox_git_version=(2, 53, 0), booley_dir=data
     )
 
-    results = {result.name: result for result in ctx.results}
-    assert results["worktree_link_policy"].detail == "git config failed"
-    root, booley_dir = project.resolve(), external_booley_dir.resolve()
-    assert calls == [(root, "true"), (booley_dir, "true"), (root, None)]
-    assert f"rollback {project}: rollback failed" in capsys.readouterr().out
+    assert ctx.results[-1].detail == "git config failed"
+    assert calls == [(root.resolve(), "true"), (data.resolve(), "true"), (root.resolve(), None)]
+    assert f"rollback {root}: rollback failed" in capsys.readouterr().out
 
 
 # The exact checkout_role.py that v0.2.15 copied into the Booley Directory's `hooks/`.
@@ -811,19 +803,7 @@ def test_init_leaves_a_leftover_booley_dir_repository_untouched(tmp_path, monkey
 def test_inherited_main_booley_dir_with_leftover_metadata_is_not_a_repository(
     tmp_path, monkeypatch, layout
 ):
-    main = _repo(tmp_path / "main", None)
-    _run_git(
-        main,
-        "-c",
-        "user.name=t",
-        "-c",
-        "user.email=t@t",
-        "commit",
-        "-q",
-        "--allow-empty",
-        "-m",
-        "seed",
-    )
+    main = _repo(tmp_path / "main", None, {"seed.txt": b"seed\n"})
     (main / ".booley").mkdir()
     if layout == "leftover":
         _git_init(main / ".booley")
@@ -1308,15 +1288,14 @@ def test_link_policy_ignores_ambient_git_repository_selectors(
 ):
     # Private seam: a whole Project Initialization also runs the prune guard, which
     # follows ambient GIT_DIR, so only the link-policy step shows this isolation.
-    root, foreign = tmp_path / "root", tmp_path / "foreign"
+    root, foreign, data = tmp_path / "root", tmp_path / "foreign", tmp_path / "data"
     _policy_project(root, data_repository=False)
-    external_booley_dir = tmp_path / "data"
-    _git_init(external_booley_dir)
+    _git_init(data)
     _git_init(foreign)
     _run_git(root, "config", WORKTREE_RELATIVE_KEY, "false")
     _run_git(foreign, "config", WORKTREE_RELATIVE_KEY, "true")
     if locked:
-        (external_booley_dir / ".git" / "config.lock").write_bytes(b"")
+        (data / ".git" / "config.lock").write_bytes(b"")
     foreign_before = (foreign / ".git" / "config").read_bytes()
     ctx = _ctx(root)
 
@@ -1325,17 +1304,14 @@ def test_link_policy_ignores_ambient_git_repository_selectors(
         ambient.setenv("GIT_COMMON_DIR", str(foreign / ".git"))
         ambient.setenv("GIT_WORK_TREE", str(foreign))
         git_repo_policy._step_worktree_link_policy(
-            ctx,
-            host_git_version=(2, 53, 0),
-            sandbox_git_version=(2, 53, 0),
-            booley_dir=external_booley_dir,
+            ctx, host_git_version=(2, 53, 0), sandbox_git_version=(2, 53, 0), booley_dir=data
         )
 
     assert ctx.results[-1].status == ("warn" if locked else "ok")
     assert git_repo_policy.read_local_config(root, WORKTREE_RELATIVE_KEY) == (
         "false" if locked else "true"
     )
-    assert git_repo_policy.read_local_config(external_booley_dir, WORKTREE_RELATIVE_KEY) == (
+    assert git_repo_policy.read_local_config(data, WORKTREE_RELATIVE_KEY) == (
         None if locked else "true"
     )
     assert (foreign / ".git" / "config").read_bytes() == foreign_before
@@ -1358,11 +1334,11 @@ def test_link_policy_set_by_init_is_read_from_a_linked_checkout(
 @pytest.mark.parametrize("failure", ["empty", "resolve"])
 def test_policy_discovery_rejects_missing_repository_identity(tmp_path, monkeypatch, failure):
     root = tmp_path / "root"
-    external_booley_dir = tmp_path / "data"
+    data = tmp_path / "data"
     _git_init(root)
-    _git_init(external_booley_dir)
+    _git_init(data)
     if failure == "empty":
-        monkeypatch.chdir(external_booley_dir)
+        monkeypatch.chdir(data)
         monkeypatch.setattr(
             git_repo_policy.subprocess,
             "run",
@@ -1372,14 +1348,12 @@ def test_policy_discovery_rejects_missing_repository_identity(tmp_path, monkeypa
         real_resolve = Path.resolve
 
         def resolve(path, *args, **kwargs):
-            if path == external_booley_dir:
+            if path == data:
                 raise OSError("repository identity unreadable")
             return real_resolve(path, *args, **kwargs)
 
         monkeypatch.setattr(Path, "resolve", resolve)
-    assert git_repo_policy.worktree_policy_repositories(root, booley_dir=external_booley_dir) == (
-        root,
-    )
+    assert git_repo_policy.worktree_policy_repositories(root, booley_dir=data) == (root,)
 
 
 @pytest.mark.parametrize("stealth", [False, True])

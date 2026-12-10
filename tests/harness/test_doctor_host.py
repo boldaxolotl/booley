@@ -762,11 +762,11 @@ def test_autocrlf_true_warns_before_a_checkout_breaks(tmp_path: Path, true_value
 
 
 def test_external_crlf_failure_names_the_booley_directory(tmp_path: Path):
-    project = tmp_path / "project"
+    project, booley_dir = tmp_path / "project", tmp_path / "data"
     _line_endings_repo(project, "false", _LF_FILE)
-    booley_dir = tmp_path / "data"
+    booley_dir.mkdir()
     hook = ("hooks/post-setup.sh", b"#!/bin/sh\nset -euo pipefail\n")
-    (booley_dir / "hooks").mkdir(parents=True)
+    (booley_dir / "hooks").mkdir()
     _line_endings_repo(booley_dir, "true", (hook,))
     _recheckout(booley_dir, hook[0])
 
@@ -779,9 +779,8 @@ def test_external_crlf_failure_names_the_booley_directory(tmp_path: Path):
 
 
 def test_external_autocrlf_warning_has_project_data_subject(tmp_path: Path):
-    project = tmp_path / "project"
+    project, booley_dir = tmp_path / "project", tmp_path / "data"
     _line_endings_repo(project, "false")
-    booley_dir = tmp_path / "data"
     _line_endings_repo(booley_dir, "true")
 
     (warning,) = _findings(_inspect_line_endings(project, booley_dir), Severity.WARN)

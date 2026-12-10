@@ -802,15 +802,9 @@ def test_runtime_policy_full_doctor_qualification(
             item.severity == "note" and "host version not rechecked" in item.message
             for item in result.findings
         )
-        assert (
-            bool(
-                [
-                    item
-                    for item in result.findings
-                    if item.check_id == "git.worktree-portability" and item.severity == "warn"
-                ]
-            )
-            is False
+        assert not any(
+            item.check_id == "git.worktree-portability" and item.severity == "warn"
+            for item in result.findings
         )
     record = deep.load_deep_record(audit.booley_dir)
     assert record.outcome is expected
