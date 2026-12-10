@@ -136,7 +136,6 @@ def test_published_builds_push_no_shared_tag() -> None:
             )
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
 def test_computed_candidate_tags_are_run_scoped(tmp_path: Path) -> None:
     """A tag computed by an earlier step names this run, so it cannot be a shared tag."""
     shim = tmp_path / "bin"
@@ -316,7 +315,6 @@ esac
 """
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="CI inventory steps run under Linux bash")
 @pytest.mark.parametrize(
     ("step", "env"),
     [
@@ -374,7 +372,6 @@ def test_parent_inventory_mismatch_fails_the_step(
     assert " differ: " in result.stdout, result.stdout + result.stderr
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
 @pytest.mark.parametrize(
     ("env", "expected"),
     [
@@ -478,7 +475,6 @@ def _release_step() -> tuple[dict[str, Any], dict[str, str]]:
     return _step_by_id(workflow, "runtime-base", "published"), {"BASE_REF": _PUBLISHED}
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
 def test_stable_base_selection(tmp_path: Path) -> None:
     """A CI image job reuses a matching published base and builds one locally otherwise.
 
@@ -537,7 +533,6 @@ def _run_step(
     return res.returncode, out.read_text(encoding="utf-8").splitlines(), refs
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
 def test_stable_base_promotion_tags_main_and_contract_from_verified_digest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -564,7 +559,6 @@ def test_stable_base_promotion_tags_main_and_contract_from_verified_digest(
     assert docker.calls == [[*head, "--tag", f"{repo}:contract-{chash}", f"{repo}@{dig}"]]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
 @pytest.mark.parametrize("case", ["contract-hit", "fallback-main", "contract-mismatch"])
 def test_consumers_probe_contract_tag_before_main(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str

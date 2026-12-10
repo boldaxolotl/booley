@@ -16,12 +16,6 @@ sys.path.insert(0, str(ROOT / ".github/scripts"))
 
 from release_validation import host_doctor
 
-pytestmark = pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="host release validation requires POSIX identity and executables",
-)
-
-
 # What ``booley bootstrap`` checks of the isolated environment: no editor stub is provided.
 _BOOTSTRAP = """
 import os

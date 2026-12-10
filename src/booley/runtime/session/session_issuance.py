@@ -1205,7 +1205,9 @@ def _validate_mount_surfaces(mounts: list[str], project_data_workspace_target: s
         target = fields.get("target", "")
         kind = fields.get("type")
         if target in forbidden or target.startswith("/root/"):
-            raise RuntimeSpecError(f"devcontainer.json exposes forbidden host authority: {target}")
+            raise RuntimeSpecError(
+                f"issued Sandbox spec exposes forbidden host authority: {target}"
+            )
         if kind == "bind" and target not in writable_targets and not raw.endswith(",readonly"):
             raise RuntimeSpecError(f"host bind must be read-only: {target}")
         if "readonly=false" in raw:

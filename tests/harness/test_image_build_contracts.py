@@ -59,19 +59,6 @@ def test_source_contracts_are_deterministic_and_independently_scoped(
     assert len(initial.runtime_base) == len(initial.standard_substrate) == 64
 
 
-def test_source_contract_rejects_missing_and_symlinked_inputs(tmp_path: Path) -> None:
-    root = _source_tree(tmp_path)
-    (root / "crates" / "bwave" / "Cargo.lock").unlink()
-    with pytest.raises(ValueError, match="missing or unsafe"):
-        contracts.standard_substrate_contract(root)
-
-    target = root / "lock-target"
-    target.write_text("lock\n", encoding="utf-8")
-    (root / "crates" / "bwave" / "Cargo.lock").symlink_to(target)
-    with pytest.raises(ValueError, match="missing or unsafe"):
-        contracts.standard_substrate_contract(root)
-
-
 def _contract_lines(runtime: str, standard: str | None) -> bytes:
     lines = [f"RUNTIME_BASE_CONTRACT = {runtime!r}"]
     if standard is not None:

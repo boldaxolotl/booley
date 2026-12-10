@@ -178,9 +178,8 @@ reason = "The upstream C++ harness has no trace switch; functional simulation is
 expires = 2026-12-01
 
 [[waiver]]
-check = "project.git-excludes-missing"
-subject = ".devcontainer"
-reason = "This project deliberately tracks .devcontainer in its repository."
+check = "sandbox.unproxied"
+reason = "This Sandbox runs on a network that has no Booley egress proxy."
 permanent = true
 ```
 

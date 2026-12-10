@@ -4,16 +4,17 @@ The timeline document is the operator's own measurement of one parallel run:
 
 - ``intervals``: one measured simulator process per Simulation Attempt with
   ``test``, ``start_ns``, ``end_ns``, ``work_item_id``, ``attempt_id``,
-  ``child_execution_id`` (``null`` for an attempt that ran on the outer Job's
-  own claim), ``run_directory``, ``relative_output``, ``token``,
-  ``output_text``, and ``output`` (``path`` and ``sha256`` of the retained
-  copy of the attempt's output file, relative to the timeline document).
+  ``run_directory``, ``relative_output``, ``token``, ``output_text``, and
+  ``output`` (``path`` and ``sha256`` of the retained copy of the attempt's
+  output file, relative to the timeline document).
 
 ``token`` must equal the interval's test name: the fixture writes the test
 name into its output file, and the attempt's run log is searched for
 ``+test=<token>``.
 
-Every other input is a document Booley wrote, read in place or from a copy.
+The Booley input is the Target's ``simulation.json``, read in place or from a
+copy, with the Simulation Attempt directories under ``record/work-items/``
+beside it.
 """
 
 from __future__ import annotations
@@ -21,24 +22,26 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sys
 from pathlib import Path, PurePosixPath
+from typing import cast
+
+# Direct script execution must find repository-owned QA helpers without installation.
+sys.path.insert(0, str(Path(__file__).resolve().parents[5]))
+from qa.shared.campaign_artifacts import attempt_directory, load_simulation_json, work_items
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _EVIDENCE_FIELDS = {"path", "bytes", "sha256", "kind", "owner"}
 _SHARED_OUTPUT = "qa-shared-name.txt"
 _EXPECTED_TESTS = ["slow-first", "slow-fail", "slow-last"]
 _EXPECTED_GRADES = ["pass", "fail", "pass"]
-# Schemas of the durable documents the Simulation Record writes (record/codec.py, store.py).
-_ATTEMPT_SCHEMA = "booley.simulation-attempt/v2"
-_RESULT_SCHEMA = "booley.simulation-result/v5"
-_SUMMARY_SCHEMA = "booley.simulation-record-summary/v1"
 
 
 def _load(path: Path) -> dict[str, object]:
     value = json.loads(path.read_bytes())
     if not isinstance(value, dict):
         raise ValueError(f"{path}: expected a JSON object")
-    return value
+    return cast("dict[str, object]", value)
 
 
 def _need(condition: bool, message: str) -> None:
@@ -65,7 +68,7 @@ def _is_name(value: object) -> bool:
 def _relative(path: object, label: str) -> PurePosixPath:
     """Return a contained relative path, rejecting absolute and parent-escaping ones."""
     _need(_is_name(path), f"{label} path is missing")
-    relative = PurePosixPath(path)
+    relative = PurePosixPath(cast(str, path))
     _need(not relative.is_absolute() and ".." not in relative.parts, f"{label} path escapes")
     return relative
 
@@ -79,27 +82,25 @@ def _read_retained(root: Path, path: object, label: str) -> bytes:
 
 def _intervals(document: dict[str, object]) -> list[dict[str, object]]:
     value = document.get("intervals")
-    _need(isinstance(value, list) and value, "process intervals are missing")
+    _need(isinstance(value, list) and bool(value), "process intervals are missing")
     intervals: list[dict[str, object]] = []
-    for item in value:
+    for item in cast("list[object]", value):
         _need(isinstance(item, dict), "process interval is invalid")
+        interval = cast("dict[str, object]", item)
+        start, end = interval.get("start_ns"), interval.get("end_ns")
         _need(
-            _is_timestamp(item.get("start_ns"))
-            and _is_timestamp(item.get("end_ns"))
-            and item["start_ns"] < item["end_ns"],
+            _is_timestamp(start) and _is_timestamp(end) and cast(int, start) < cast(int, end),
             "process interval bounds are invalid",
         )
-        child = item.get("child_execution_id")
-        _need(child is None or _is_name(child), "child identity is invalid")
-        intervals.append(item)
+        intervals.append(interval)
     return intervals
 
 
-def validate_attempt_isolation(timeline_path: Path, simulation_record_path: Path) -> None:
+def validate_attempt_isolation(timeline_path: Path, simulation_path: Path) -> None:
     """Require one common relative output name with distinct attempt-owned content.
 
-    ``simulation_record_path`` is the Simulation Record directory holding
-    ``manifest.json`` and ``work-items/``.
+    ``simulation_path`` is the Target's ``simulation.json``; its Simulation
+    Attempt directories sit under ``record/work-items/`` beside it.
     """
     intervals = _intervals(_load(timeline_path))
     _need(len(intervals) >= 3, "attempt-isolation case requires at least three attempts")
@@ -107,93 +108,85 @@ def validate_attempt_isolation(timeline_path: Path, simulation_record_path: Path
     _need(relative_paths == {_SHARED_OUTPUT}, "relative output names differ")
     directories = [item.get("run_directory") for item in intervals]
     tokens = [item.get("token") for item in intervals]
-    work_items = [item.get("work_item_id") for item in intervals]
+    measured_items = [item.get("work_item_id") for item in intervals]
     _need(all(_is_name(value) for value in directories), "run directory is missing")
     _need(all(_is_name(value) for value in tokens), "attempt token is missing")
-    _need(all(_is_name(value) for value in work_items), "work-item identity is missing")
+    _need(all(_is_name(value) for value in measured_items), "work-item identity is missing")
     _need(len(set(directories)) == len(directories), "parallel run directories collide")
     _need(len(set(tokens)) == len(tokens), "parallel attempt tokens collide")
-    _need(len(set(work_items)) == len(intervals), "process intervals reuse a work item")
-    attempts = _attempt_directories(simulation_record_path)
+    _need(len(set(measured_items)) == len(intervals), "process intervals reuse a work item")
+    _projection, checkpoint, _raw = load_simulation_json(simulation_path)
+    finished = {
+        item.get("work_item_id"): item
+        for item in work_items(checkpoint)
+        if isinstance(item.get("work_item_id"), str) and isinstance(item.get("result"), dict)
+    }
+    attempts = _attempt_directories(simulation_path)
     for item in intervals:
         _need(item.get("token") == item.get("test"), "attempt token is not the test name")
         _need(item.get("token") == item.get("output_text"), "attempt output is contaminated")
+        work_item = finished.get(item["work_item_id"])
+        _need(work_item is not None, "measured work item has no Simulation Result")
+        result = cast("dict[str, object]", cast("dict[str, object]", work_item)["result"])
         attempt_id = item.get("attempt_id")
+        _need(result.get("attempt_id") == attempt_id, "Simulation Result names another attempt")
+        directory = attempt_directory(
+            simulation_path, cast("dict[str, object]", work_item), result
+        )
         _need(
-            isinstance(attempt_id, str) and attempt_id in attempts,
+            attempts.get(cast(str, attempt_id)) == directory,
             "Simulation Attempt identity is missing",
         )
-        _validate_owned_run_directory(item, attempts[attempt_id])
-        _validate_retained_output(item, timeline_path.parent)
-        _validate_attempt_log(item, attempts[attempt_id], tokens)
-
-
-def _attempt_directories(simulation_record_path: Path) -> dict[str, Path]:
-    """Index the Simulation Record's Simulation Attempt directories by attempt id."""
-    attempts: dict[str, Path] = {}
-    for path in sorted(simulation_record_path.glob("work-items/*/attempts/*/attempt.json")):
-        attempt_id = _load(path).get("attempt_id")
         _need(
-            isinstance(attempt_id, str) and path.parent.name.endswith(f"-{attempt_id}"),
-            "attempt directory does not name its Simulation Attempt",
+            str(attempt_id) in PurePosixPath(str(item["run_directory"])).name,
+            "run directory is not attempt-scoped",
         )
+        _validate_retained_output(item, timeline_path.parent)
+        _validate_attempt_log(item, result, directory, tokens)
+
+
+def _attempt_directories(simulation_path: Path) -> dict[str, Path]:
+    """Index the Target's Simulation Attempt directories by the attempt id they name."""
+    attempts: dict[str, Path] = {}
+    record = simulation_path.parent / "record"
+    for path in sorted(record.glob("work-items/*/attempts/*")):
+        _ordinal, _separator, attempt_id = path.name.partition("-")
         _need(attempt_id not in attempts, "Simulation Attempt identity repeats")
-        attempts[attempt_id] = path.parent
+        attempts[attempt_id] = path
     _need(bool(attempts), "Simulation Record has no Simulation Attempts")
     return attempts
-
-
-def _validate_owned_run_directory(item: dict[str, object], attempt_directory: Path) -> None:
-    attempt = _load(attempt_directory / "attempt.json")
-    _need(attempt.get("$schema") == _ATTEMPT_SCHEMA, "Simulation Attempt schema differs")
-    _need(attempt.get("work_item_id") == item["work_item_id"], "attempt work item differs")
-    _need(
-        attempt.get("child_execution_id") == item["child_execution_id"],
-        "attempt child identity differs",
-    )
-    run = attempt.get("run_directory")
-    _need(isinstance(run, dict), "attempt run directory is missing")
-    _need(run.get("owned") is True, "run directory is not attempt-owned")
-    resolved = run.get("resolved")
-    _need(resolved == item["run_directory"], "measured run directory differs from the attempt")
-    _need(
-        str(item["attempt_id"]) in PurePosixPath(str(resolved)).name,
-        "run directory is not attempt-scoped",
-    )
 
 
 def _validate_retained_output(item: dict[str, object], evidence_root: Path) -> None:
     token = item["token"]
     artifact = item.get("output")
     _need(isinstance(artifact, dict), "output evidence is missing")
-    path = artifact.get("path")
+    output = cast("dict[str, object]", artifact)
+    path = output.get("path")
     _need(
         isinstance(path, str) and str(item["attempt_id"]) in path,
         "output path is not attempt-scoped",
     )
-    _need(_is_digest(artifact.get("sha256")), "output digest is invalid")
+    _need(_is_digest(output.get("sha256")), "output digest is invalid")
     raw = _read_retained(evidence_root, path, "output")
-    _need(_file_digest(raw) == artifact["sha256"], "output retained digest differs")
+    _need(_file_digest(raw) == output["sha256"], "output retained digest differs")
     _need(raw.rstrip(b"\n") == str(token).encode(), "output retained token differs")
 
 
 def _validate_attempt_log(
-    item: dict[str, object], attempt_directory: Path, tokens: list[object]
+    item: dict[str, object], result: dict[str, object], attempt_path: Path, tokens: list[object]
 ) -> None:
     """Authenticate the attempt's own run log and require only its own token in it."""
-    result = _load(attempt_directory.parents[1] / "result.json")
-    attempt_id = item["attempt_id"]
-    _need(result.get("attempt_id") == attempt_id, "Simulation Result names another attempt")
-    _need(result.get("work_item_id") == item["work_item_id"], "result work item differs")
     evidence = result.get("evidence")
     _need(isinstance(evidence, list), "Simulation Result evidence is missing")
     logs = [
         entry
-        for entry in evidence
-        if isinstance(entry, dict) and entry.get("kind") == "live_run_log"
+        for entry in cast("list[object]", evidence)
+        if isinstance(entry, dict)
+        and cast("dict[str, object]", entry).get("kind") == "live_run_log"
     ]
     _need(len(logs) == 1, "Simulation Result does not reference one run log")
-    raw = _read_attempt_evidence(logs[0], attempt_id, attempt_directory)
+    raw = _read_attempt_evidence(logs[0], item["attempt_id"], attempt_path)
     text = raw.decode(errors="replace")
     _need(f"+test={item['token']}" in text, "log evidence omits the attempt token")
     _need(
@@ -202,131 +195,115 @@ def _validate_attempt_log(
     )
 
 
-def _need_attempt_evidence(reference: object, attempt_id: object) -> None:
+def _need_attempt_evidence(reference: object, attempt_id: object) -> dict[str, object]:
     """Check one attempt-relative typed artifact reference without reading its file."""
     _need(
-        isinstance(reference, dict) and set(reference) == _EVIDENCE_FIELDS,
+        isinstance(reference, dict)
+        and set(cast("dict[str, object]", reference)) == _EVIDENCE_FIELDS,
         "evidence is not a typed artifact reference",
     )
-    _need(reference["owner"] == attempt_id, "evidence owner differs from the attempt")
-    _need(_is_name(reference["kind"]), "evidence kind is missing")
-    _relative(reference["path"], "evidence")
-    _need(type(reference["bytes"]) is int and reference["bytes"] > 0, "evidence size is invalid")
-    _need(_is_digest(reference["sha256"]), "evidence digest is invalid")
+    typed = cast("dict[str, object]", reference)
+    _need(typed["owner"] == attempt_id, "evidence owner differs from the attempt")
+    _need(_is_name(typed["kind"]), "evidence kind is missing")
+    _relative(typed["path"], "evidence")
+    size = typed["bytes"]
+    _need(type(size) is int and cast(int, size) > 0, "evidence size is invalid")
+    _need(_is_digest(typed["sha256"]), "evidence digest is invalid")
+    return typed
 
 
-def _read_attempt_evidence(
-    reference: object, attempt_id: object, attempt_directory: Path
-) -> bytes:
+def _read_attempt_evidence(reference: object, attempt_id: object, attempt_path: Path) -> bytes:
     """Authenticate one attempt-relative artifact reference against its retained file."""
-    _need_attempt_evidence(reference, attempt_id)
-    raw = _read_retained(attempt_directory, reference["path"], "evidence")
-    _need(len(raw) == reference["bytes"], "evidence retained size differs")
-    _need(_file_digest(raw) == reference["sha256"], "evidence retained digest differs")
+    typed = _need_attempt_evidence(reference, attempt_id)
+    raw = _read_retained(attempt_path, typed["path"], "evidence")
+    _need(len(raw) == typed["bytes"], "evidence retained size differs")
+    _need(_file_digest(raw) == typed["sha256"], "evidence retained digest differs")
     return raw
 
 
-def validate_continue_after_failure(
-    manifest_path: Path, summary_path: Path, result_paths: list[Path]
-) -> None:
-    """Require pass/fail/pass terminals rendered in immutable manifest order."""
-    manifest_raw = manifest_path.read_bytes()
-    manifest = _load(manifest_path)
-    expected_ids = _manifest_work_item_ids(manifest)
-    results = [_load(path) for path in result_paths]
-    _need(len(results) == len(_EXPECTED_TESTS), "not every work item published a terminal result")
-    result_order = [_single_observation(item).get("test") for item in results]
-    grades = [item.get("grade") for item in results]
-    _need(result_order == _EXPECTED_TESTS, "result order differs from the manifest")
-    _need(grades == _EXPECTED_GRADES, "terminal grades differ")
-    # Durable records bind the manifest by its bytes without the trailing newline.
-    manifest_digest = _file_digest(manifest_raw.rstrip(b"\n"))
-    identity = {
-        "simulation_record_id": manifest.get("simulation_record_id"),
-        "manifest_sha256": manifest_digest,
-        "workload_sha256": _workload_digest(manifest),
-    }
+def validate_continue_after_failure(simulation_path: Path) -> None:
+    """Require pass/fail/pass terminals of a strict failure, in checkpoint work-item order."""
+    projection, checkpoint, _raw = load_simulation_json(simulation_path)
+    items = work_items(checkpoint)
     _need(
-        _is_name(identity["simulation_record_id"]),
-        "manifest Simulation Record identity is missing",
+        [_selected_test(item) for item in items] == _EXPECTED_TESTS,
+        "checkpoint order differs from pass/fail/pass",
     )
-    for result, work_item_id in zip(results, expected_ids, strict=True):
-        _validate_result_identity(result, work_item_id, identity)
+    fingerprints = checkpoint.get("fingerprints")
+    _need(
+        isinstance(fingerprints, dict)
+        and _is_digest(cast("dict[str, object]", fingerprints).get("workload_sha256")),
+        "checkpoint workload fingerprint is missing",
+    )
+    _need(
+        projection.get("complete") is True and all(_finished(item) for item in items),
+        "Simulation Record reports unfinished work",
+    )
+    results = [cast("dict[str, object]", item["result"]) for item in items]
+    result_order = [_single_observation(result).get("test") for result in results]
+    grades = [result.get("grade") for result in results]
+    _need(result_order == _EXPECTED_TESTS, "result order differs from the checkpoint")
+    _need(grades == _EXPECTED_GRADES, "terminal grades differ")
+    for result in results:
+        _validate_result_identity(result)
     attempt_ids = [result["attempt_id"] for result in results]
     _need(len(set(attempt_ids)) == len(attempt_ids), "Simulation Results share an attempt")
-    _validate_summary(_load(summary_path), expected_ids, identity)
+    _need(
+        projection.get("passed") is False and projection.get("inconclusive") is False,
+        "Simulation Record is not a strict failure",
+    )
+    _need(
+        _test_run_grades(projection.get("test_runs"))
+        == list(zip(_EXPECTED_TESTS, _EXPECTED_GRADES, strict=True)),
+        "Test Run rows differ from pass/fail/pass",
+    )
 
 
-def _manifest_work_item_ids(manifest: dict[str, object]) -> list[object]:
-    work_items = manifest.get("work_items")
-    _need(isinstance(work_items, list), "manifest work items are missing")
-    manifest_order = []
-    for item in work_items:
-        _need(isinstance(item, dict), "manifest work item is invalid")
-        selection = item.get("selection")
-        _need(isinstance(selection, dict), "manifest selection is missing")
-        manifest_order.extend(selection.get("names", []))
-    _need(manifest_order == _EXPECTED_TESTS, "manifest order differs from pass/fail/pass")
-    return [item.get("work_item_id") for item in work_items]
+def _selected_test(item: dict[str, object]) -> object:
+    """Return the one test a work item selects, or ``None``."""
+    selection = item.get("selection")
+    names = (
+        cast("dict[str, object]", selection).get("names") if isinstance(selection, dict) else None
+    )
+    return cast("list[object]", names)[0] if isinstance(names, list) and len(names) == 1 else None
 
 
-def _workload_digest(manifest: dict[str, object]) -> object:
-    fingerprints = manifest.get("fingerprints")
-    _need(isinstance(fingerprints, dict), "manifest fingerprints are missing")
-    digest = fingerprints.get("workload_sha256")
-    _need(_is_digest(digest), "manifest workload fingerprint is missing")
-    return digest
+def _finished(item: dict[str, object]) -> bool:
+    count = item.get("attempt_count")
+    return (
+        item.get("state") == "complete"
+        and item.get("active_attempt") is None
+        and type(count) is int
+        and cast(int, count) >= 1
+        and isinstance(item.get("result"), dict)
+    )
+
+
+def _test_run_grades(rows: object) -> list[tuple[object, object]]:
+    """Return each Test Run row's ``(test, grade)``; none when the rows are not a list."""
+    listed = cast("list[object]", rows) if isinstance(rows, list) else []
+    typed = [cast("dict[str, object]", row) for row in listed if isinstance(row, dict)]
+    return [(row.get("test"), row.get("grade")) for row in typed]
 
 
 def _single_observation(result: dict[str, object]) -> dict[str, object]:
     observations = result.get("observations")
     _need(
         isinstance(observations, list)
-        and len(observations) == 1
-        and isinstance(observations[0], dict),
+        and len(cast("list[object]", observations)) == 1
+        and isinstance(cast("list[object]", observations)[0], dict),
         "Simulation Result does not carry one observation",
     )
-    return observations[0]
+    return cast("list[dict[str, object]]", observations)[0]
 
 
-def _validate_result_identity(
-    result: dict[str, object], work_item_id: object, identity: dict[str, object]
-) -> None:
-    _need(result.get("$schema") == _RESULT_SCHEMA, "Simulation Result schema differs")
+def _validate_result_identity(result: dict[str, object]) -> None:
     _need(result.get("state") == "completed", "Simulation Result is not a completed terminal")
     attempt_id = result.get("attempt_id")
     evidence = result.get("evidence")
     _need(
-        all(result.get(key) == value for key, value in identity.items())
-        and result.get("work_item_id") == work_item_id
-        and _is_name(attempt_id)
-        and isinstance(evidence, list)
-        and bool(evidence),
-        "Simulation Results do not authenticate manifest/work-item/attempt identity",
+        _is_name(attempt_id) and isinstance(evidence, list) and bool(evidence),
+        "Simulation Results do not authenticate work-item/attempt identity",
     )
-    for reference in evidence:
+    for reference in cast("list[object]", evidence):
         _need_attempt_evidence(reference, attempt_id)
-
-
-def _validate_summary(
-    summary: dict[str, object], expected_ids: list[object], identity: dict[str, object]
-) -> None:
-    _need(summary.get("$schema") == _SUMMARY_SCHEMA, "summary schema differs")
-    _need(summary.get("aggregate_grade") == "fail", "summary is not a strict failure")
-    _need(
-        summary.get("manifest_sha256") == identity["manifest_sha256"],
-        "summary manifest digest differs",
-    )
-    _need(
-        summary.get("simulation_record_id") == identity["simulation_record_id"]
-        and summary.get("workload_sha256") == identity["workload_sha256"],
-        "summary identifies a different Simulation Record",
-    )
-    # ``completed`` lists work items in manifest order; it is the summary's ordering.
-    _need(summary.get("completed") == expected_ids, "summary completion identities differ")
-    _need(
-        summary.get("complete") is True
-        and summary.get("pending") == []
-        and summary.get("interrupted") == [],
-        "summary reports unfinished work",
-    )

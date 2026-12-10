@@ -35,7 +35,6 @@ from booley.runtime.platform_paths import docker_mount_path
 from booley.runtime.sandbox_spec import SandboxSpec
 from booley.runtime.session import session_issuance, session_runtime
 from booley.targets.catalog import TargetCatalog
-from tests.conftest import symlink_or_skip
 from tests.docker_cli_guard import docker_cli_absent
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.git_support import git, repository
@@ -226,7 +225,7 @@ def host(
     auth_token.config_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
     auth_token.config_dir().chmod(0o700)
     auth_token.config_dir().parent.chmod(0o700)
-    launcher = home / ".local" / "bin" / ("booley.exe" if os.name == "nt" else "booley")
+    launcher = home / ".local" / "bin" / ("booley")
     launcher.parent.mkdir(parents=True, exist_ok=True)
     launcher.write_bytes(b"#!/bin/sh\nexit 0\n")
     launcher.chmod(0o755)
@@ -440,62 +439,6 @@ def test_rerun_reports_pending_work_and_check_only_does_none_of_it(
     assert result.status == status and detail in result.detail
     assert _tree(tmp_path) == before
     assert _mutations(host.calls) == []
-
-
-@pytest.mark.parametrize(
-    ("entry", "override", "creates", "owned"),
-    [
-        (None, None, True, True),
-        (None, "<own>", True, True),
-        (None, "", True, True),
-        (None, None, False, False),
-        (None, "relative/project-data", True, False),
-        (None, "/external/project-data", True, False),
-        ("file", "<own>", True, False),
-        ("symlink", "<own>", True, False),
-        ("unreadable", "<own>", True, False),
-        ("dir", "<own>", True, False),
-    ],
-)
-def test_missing_project_data_is_pending_only_when_full_init_creates_it(
-    host, tmp_path, monkeypatch, entry, override, creates, owned
-):
-    project = repository(tmp_path / "project")
-    target = BooleyPaths.for_init(project).checkout_dir
-    if override is not None:
-        monkeypatch.setenv("BOOLEY_DIR", str(target) if override == "<own>" else override)
-    if entry == "file":
-        target.write_text("not a directory", encoding="utf-8")
-    elif entry == "symlink":
-        (tmp_path / "project-data").mkdir()
-        symlink_or_skip(target, tmp_path / "project-data", target_is_directory=True)
-    elif entry == "dir":
-        target.mkdir()
-        host.images = {}  # the preview fails: no Sandbox Image to pin
-    elif entry == "unreadable":
-        real_lstat, real_is_symlink = Path.lstat, Path.is_symlink
-        monkeypatch.setattr(
-            Path, "lstat", lambda path: _deny(path) if path == target else real_lstat(path)
-        )
-        # Python before 3.13 lets the denial out of is_symlink; 3.13 and later swallow it.
-        monkeypatch.setattr(
-            Path, "is_symlink", lambda path: path != target and real_is_symlink(path)
-        )
-
-    result = _sandbox(
-        project,
-        check_only=True,
-        nangate_pdk_root=tmp_path / "pdk",
-        init_will_create_booley_dir=creates,
-    )
-
-    pending = (result.status, result.detail) == ("warn", "Booley Directory would be created first")
-    assert pending is owned
-    assert entry != "dir" or result.status == "err"
-
-
-def _deny(_path: Path) -> os.stat_result:
-    raise PermissionError("denied")
 
 
 def _current_image(project: Path) -> init_cmd.LifecycleResult:

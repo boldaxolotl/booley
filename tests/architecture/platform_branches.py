@@ -60,6 +60,10 @@ PLATFORM_EXEMPTIONS: Mapping[str, str] = {
         "Runs only in Linux images (the Dockerfile.base build and the image contract probe); "
         "platform reads the Python version, not the OS."
     ),
+    "booley.flows.baseline_worktree": (
+        "Only Flows in the Sandbox (Linux) build baseline checkouts; the host imports this "
+        "module only for endpoint help."
+    ),
     "booley.flows.synth.pdk": (
         "Picks the default PDK directory, which only synthesis reads; synthesis runs in the "
         "Sandbox (Linux); the host imports this only for endpoint help and cheat --metrics, "
@@ -68,6 +72,14 @@ PLATFORM_EXEMPTIONS: Mapping[str, str] = {
     "booley.runtime.loopback_http": (
         "Not host reachable: only the MCP server and the Dashboard web server, which run in "
         "the Sandbox (Linux), use it."
+    ),
+    "booley.runtime.oom_launcher": (
+        "Only Flow runtimes in the Sandbox (Linux) wrap tool launches with it; elsewhere it "
+        "returns the command unchanged."
+    ),
+    "booley.runtime.pipe": (
+        "Windows pipe readiness for flows.observed_process, which only Flow runtimes in the "
+        "Sandbox (Linux) run; the host reaches it only through Flow endpoint help."
     ),
 }
 

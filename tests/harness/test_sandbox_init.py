@@ -367,13 +367,13 @@ def test_sandbox_init_refuses_host_policy_in_project_config(
 def test_sandbox_init_applies_the_line_ending_policy(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Line-ending normalization runs as on a first host init, in both checkouts."""
+    """Line-ending normalization runs as on a first host init, in the Project repository only."""
     for repository in (project, project / ".booley"):
         _git(repository, "config", "--local", "core.autocrlf", "true")
 
     assert _booley_init(project, monkeypatch) == 0
 
-    for repository in (project, project / ".booley"):
-        assert _local_config(repository, "core.autocrlf") == "false"
+    assert _local_config(project, "core.autocrlf") == "false"
+    assert _local_config(project / ".booley", "core.autocrlf") == "true"
     assert not (project / ".git" / "info" / "attributes").exists()
     assert not (project / ".gitattributes").exists()

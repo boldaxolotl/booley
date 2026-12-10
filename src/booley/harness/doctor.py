@@ -548,7 +548,8 @@ def _check_common_state_in_worktrees(project_root: Path, reporter: Reporter) -> 
 
     Common Booley State lives once per Project, in the Main Booley Directory;
     a copy in a worktree is never read and goes stale. Older Snapshots copied
-    it. Paths Git tracks there arrive by checkout and are not reported.
+    it. Paths the Project repository tracks there arrive by checkout and are
+    not reported.
     """
     from booley.core.booley_layout import BooleyLayoutError
     from booley.runtime.worktrees import list_worktrees, primary_checkout
@@ -887,13 +888,14 @@ def _check_worktree_prune_guard(
 def _check_worktree_core_shadow_guard(
     booley_dir: Path, _pass: Check, _warn: Check, *, project_root: Path
 ) -> None:
-    """Ensure ``.booley/FUSESOC_IGNORE`` keeps worktree cores out of scan.
+    """Ensure ``.booley/FUSESOC_IGNORE`` keeps worktree cores out of FuseSoC runs started by hand.
 
     Linked git worktrees under ``.booley/`` (``t3-worktrees/`` and
     ``worktrees/``) are full checkouts carrying COPIES of the project's ``.core`` files (same VLNV). A
-    stale copy shadows the source at the Project Root in FuseSoC's recursive
-    ``--cores-root`` scan — silently building the worktree's RTL, not ``/work``'s.
-    ``booley init`` and ``booley worktree prepare`` drop the marker that suppresses
+    stale copy shadows the source at the Project Root in a FuseSoC run started by hand
+    (its recursive ``--cores-root`` scan) — silently building the worktree's RTL, not ``/work``'s.
+    Booley's own setup passes its ignored directories to the launcher and does not need the
+    marker. ``booley init`` and ``booley worktree prepare`` drop the marker that suppresses
     this; catch a project that predates the fix (or whose marker was removed),
     escalating the message when a live shadowing ``.core`` is already present.
     """
@@ -903,7 +905,8 @@ def _check_worktree_core_shadow_guard(
     marker = booley_dir / "FUSESOC_IGNORE"
     if marker.is_file():
         _pass(
-            "FUSESOC_IGNORE present (worktree .core copies can't shadow source at the Project Root)"
+            "FUSESOC_IGNORE present (worktree .core copies can't shadow source at the "
+            "Project Root in FuseSoC runs started by hand)"
         )
         return
     # Marker absent — is there a .core under .booley/ to shadow with right now?
@@ -918,12 +921,13 @@ def _check_worktree_core_shadow_guard(
         _warn(
             f".booley/FUSESOC_IGNORE missing and {len(shadow_cores)} "
             ".core file(s) under .booley/ can shadow the source at the Project Root in "
-            f"FuseSoC's --cores-root scan; run {init} to add the marker"
+            f"FuseSoC runs started by hand; Booley's own setup skips them; run {init} to add the marker"
         )
     else:
         _warn(
             ".booley/FUSESOC_IGNORE missing; a future worktree's "
-            f".core could shadow the source at the Project Root — run {init}"
+            ".core could shadow the source at the Project Root in FuseSoC runs "
+            f"started by hand — run {init}"
         )
 
 
@@ -1665,7 +1669,7 @@ def _check_current_runtime_egress(
     except OSError:
         _fail(
             f"egress proxy {host} does not resolve; agent and model-service calls cannot leave this Sandbox",
-            "start the Sandbox from a Booley-issued devcontainer spec, or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied in the spec's containerEnv",
+            "on the host, run `booley bootstrap` to restore the egress proxy, or `booley session up` to work in a Booley-issued Sandbox; a hand-written spec can instead declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied in its containerEnv",
         )
         return
     _pass(f"egress proxy {host} resolves")
@@ -1703,7 +1707,7 @@ def _check_egress_probes(proxy_url: str, _pass: Check, _fail: FailWithId) -> Non
         failed = True
         _fail(
             f"egress proxy {target} {result.proxy_error}; agent and model-service calls cannot leave this Sandbox",
-            "start the proxy that HTTPS_PROXY or HTTP_PROXY names in the Sandbox spec's containerEnv (or start the Sandbox from a Booley-issued devcontainer spec), or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied",
+            "start the proxy that HTTPS_PROXY or HTTP_PROXY names in the Sandbox spec's containerEnv (for a Booley-issued Sandbox, run `booley bootstrap` on the host), or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied in a hand-written spec's containerEnv",
             check_id="sandbox.egress-proxy",
         )
     seen = ", ".join(f"{probe.label}: {probe.observed}" for probe in result.direct if probe.open)

@@ -1,9 +1,13 @@
 # Hand-written devcontainer specs
 
-Booley normally writes a Project's devcontainer spec with `booley init`. For one
-written by hand, such as the Codespace of the
-[picorv32 demo](https://github.com/boldaxolotl/booley-prj-picorv32), the spec
-must contain the following or the Sandbox will not start.
+`booley init` issues a Project's Sandbox spec and keeps it in the host's
+private store, not in the Project ([ADR
+0105](../adr/0105-keep-the-issued-sandbox-spec-only-in-the-private-store.md)).
+A Sandbox started from a `devcontainer.json` written by hand, such as the
+Codespace of the
+[picorv32 demo](https://github.com/boldaxolotl/booley-prj-picorv32), is not
+issued by Booley: its spec must contain the following or the Sandbox will not
+start.
 
 ## Sandbox egress mode (`BOOLEY_EGRESS`)
 

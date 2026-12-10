@@ -14,10 +14,6 @@ sys.path.insert(0, str(ROOT / ".github/scripts"))
 
 from release_validation import simulation_selftest
 
-pytestmark = pytest.mark.skipif(
-    sys.platform == "win32", reason="release container validation requires POSIX executables"
-)
-
 _GOOD = "[OK] sim self-test good case 'smoke' passes"
 _BAD = "[OK] sim self-test bad case 'smoke + bad overlay' correctly graded a failure"
 _FALSE_PASS = "[XX] sim self-test bad case 'smoke + bad overlay' FALSE-PASSED"
@@ -72,10 +68,10 @@ def _fake_python(
     return fake
 
 
-def test_main_guards_every_worktree_repository_and_records_evidence(
+def test_main_guards_the_project_repository_and_records_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Doctor's prune guard also checks a standalone nested Booley Directory's repository (#915)."""
+    """Only the Project repository is guarded; a leftover `.booley/.git` is left alone (#7106)."""
     project = repository(tmp_path / "project")
     booley_dir = repository(project / ".booley")
     _write_project_config(project, synth_enabled=False)
@@ -123,9 +119,9 @@ def test_main_guards_every_worktree_repository_and_records_evidence(
     assert {"bwave", "lint", "sim", "booley_status", "booley_poll"} <= set(document["mcp_tools"])
     assert document["eda_tools"] == list(_EDA_TOOLS)
     assert [call.args for call in fake.calls()] == [["doctor", "--deep", "--skip-agent-checks"]]
-    for guarded in (project, booley_dir):
-        value = git(guarded, "config", "--local", "--get", "gc.worktreePruneExpire")
-        assert value == "never", guarded
+    assert git(project, "config", "--local", "--get", "gc.worktreePruneExpire") == "never"
+    leftover_config = (booley_dir / ".git" / "config").read_text(encoding="utf-8")
+    assert "worktreePruneExpire" not in leftover_config
 
 
 @pytest.mark.parametrize(

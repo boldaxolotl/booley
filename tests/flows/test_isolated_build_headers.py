@@ -28,9 +28,9 @@ from booley.flows.lint.flow import LintFlow
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.flows.synth.recipe import synthesis_spec
 from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.launcher import launcher_command
 from booley.fusesoc.stealth_cores import stealth_core_root, stealth_cores_enabled
 from booley.targets.catalog import TargetCatalog
+from tests.flows.lint.linter_run_fake import launched_fusesoc
 
 pytest.importorskip("fusesoc")
 pytest.importorskip("edalize")
@@ -134,7 +134,7 @@ def _real_fusesoc(monkeypatch: pytest.MonkeyPatch, scratch: Path) -> None:
     """Route resolution through the installed FuseSoC with private user config."""
     config = scratch / "isolated-fusesoc.conf"
     config.write_text("[main]\n", encoding="utf-8")
-    command = [*launcher_command(), "--config", str(config)]
+    command = [*launched_fusesoc(), "--config", str(config)]
     env = dict(os.environ)
     env.pop("FUSESOC_CORES", None)
     for kind in ("CONFIG", "CACHE", "DATA"):
