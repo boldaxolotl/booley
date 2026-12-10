@@ -179,7 +179,7 @@ def test_server_start_logs_pruning_failure_and_still_serves(tmp_path, monkeypatc
         server._McpLifetime, "from_env", classmethod(lambda cls, **_: SimpleNamespace())
     )
     monkeypatch.setattr(server, "_build_server", lambda lifetime, **_: (object(), []))
-    monkeypatch.setattr(server, "_streamable_http_app", lambda srv: object())
+    monkeypatch.setattr(server, "_streamable_http_app", lambda srv, catalog: object())
     with caplog.at_level("WARNING"):
         server._run_http(0)
         assert started[0] is not None
