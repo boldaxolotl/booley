@@ -21,7 +21,10 @@ take the Target's ``sim_build`` estimate instead.
 
 A record's memory value counts what the Job swapped out. Every outcome counts:
 an OOM-killed or timed-out run is a lower bound, so it can raise an estimate
-but never lower it.
+but never lower it. A run the OOM killer took at the Sandbox's limit also
+stores an OOM lower bound (``oom_lower_bound_mb``); its record counts the
+larger of its margined peak and that bound, which takes no margin: it already
+carries its factor.
 """
 
 from __future__ import annotations
@@ -33,7 +36,7 @@ from typing import Any, TypeVar
 
 from booley.flows.target_test_plan import TargetTestPlan, batch_test_runs
 from booley.flows.test_runs import TestRun
-from booley.runtime.resource_history import HistoryKey, history_key
+from booley.runtime.resource_history import HistoryKey, history_key, memory_peak_mb
 
 #: Headroom over the largest value seen (ADR 0087); also the memory margin
 #: without a swap allowance.
@@ -238,33 +241,36 @@ class JobEstimate:
         return Fit.FITS
 
 
-def _memory_mb(record: dict[str, Any]) -> Any:
-    """A record's memory value: resident plus swap, else the resident peak older records hold."""
-    with_swap = record.get("peak_memory_with_swap_mb")
-    return record["peak_memory_mb"] if with_swap is None else with_swap
+def _memory_mb(record: dict[str, Any], margin: float) -> float | None:
+    """A record's memory peak with *margin*, raised to its OOM lower bound (``None``: unknown).
+
+    The bound takes no margin.
+    """
+    peak = memory_peak_mb(record)
+    margined = None if peak is None else float(peak) * margin
+    known = [value for value in (margined, record.get("oom_lower_bound_mb")) if value is not None]
+    return float(max(known)) if known else None
 
 
 class _Maxima:
-    """The largest memory value of the records, by key, by Target and phase, and by phase."""
+    """The largest margined memory value of the records, by key, by Target and phase, by phase."""
 
     def __init__(self, records: Iterable[dict[str, Any]], margin: float) -> None:
-        self._margin = margin
         self._own: dict[HistoryKey, float] = {}
         self._target: dict[tuple[str, str], float] = {}
         self._project: dict[str, float] = {}
         for record in records:
-            raw = _memory_mb(record)
+            value = _memory_mb(record, margin)
             # Unmeasured says nothing.
-            if raw is None:
+            if value is None:
                 continue
-            value = float(raw)
             key = history_key(record)
             _raise_to(self._own, key, value)
             _raise_to(self._target, (key.target, key.phase), value)
             _raise_to(self._project, key.phase, value)
 
     def estimate(self, key: HistoryKey, stand_in: HistoryKey | None = None) -> Estimate:
-        """Own, else the Target's, else the Project's largest for *key*'s phase, with margin.
+        """Own, else the Target's, else the Project's largest for *key*'s phase.
 
         A phase in :data:`_TARGET_ONLY_PHASES` skips the Project step. A key
         with a *stand_in* skips it too: with no record of its own or the
@@ -282,7 +288,7 @@ class _Maxima:
             (Source.PROJECT, project),
         ):
             if found is not None:
-                return Estimate(found * self._margin, source)
+                return Estimate(found, source)
         if stand_in is not None:
             return self.estimate(stand_in)
         return Estimate(None, Source.UNKNOWN)
