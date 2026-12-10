@@ -2574,7 +2574,7 @@ def test_validate_issued_records_claude_first_and_rejects_drift(
     raw_spec["env"][sandbox_spec.SPEC_DIGEST_ENV] = new_digest
     raw_spec["labels"][sandbox_spec.SPEC_DIGEST_LABEL] = new_digest
     stamp_file.write_text(json.dumps(doc), encoding="utf-8")
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="policies differ"):
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="does not list its Agent CLI 'codex'"):
         runtime_spec.validate_issued(project)
 
     # Invalid booley.toml [agent] raises ProjectConfigError before reading T3 policy file.

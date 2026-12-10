@@ -4200,6 +4200,39 @@ def test_an_interrupted_reissue_completes_at_the_next_start(
     assert list(spec.cli_policies.items()) == list(_BOTH_SUBSCRIPTION.items())
 
 
+def test_drift_made_before_an_old_sandbox_stops_is_refused_not_reissued(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    toml = '[agent]\ndefault = "claude"\n'
+    project, _docker = _real_issued_project(tmp_path, monkeypatch, toml=toml)
+    _start_as_before_both_clis(project, ("claude",))
+    old = runtime_spec.stamp_path(project).read_bytes()
+
+    def edit(_sandbox: object) -> None:  # its agent edits booley.toml until it stops
+        changed = toml + '[agent.git]\nname = "Changed Agent"\n'
+        (project / ".booley" / "booley.toml").write_bytes(changed.encode())
+
+    with pytest.raises(sr.SessionError, match=r"refusing Sandbox startup.*out of date"):
+        sr.ensure(project, ui=False, rebuild=True, before_stop=edit)
+    assert runtime_spec.stamp_path(project).read_bytes() == old
+
+
+def test_a_rebuild_of_an_old_sandbox_under_another_name_is_refused_before_it_reissues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, docker = _real_issued_project(
+        tmp_path, monkeypatch, toml='[agent]\ndefault = "claude"\n'
+    )
+    _old, name = _start_as_before_both_clis(project, ("claude",))
+    docker.containers["renamed"] = docker.containers.pop(name)
+    old = runtime_spec.stamp_path(project).read_bytes()
+
+    with pytest.raises(sr.SessionError, match="unexpected name"):
+        sr.ensure(project, ui=False, rebuild=True)
+    assert runtime_spec.stamp_path(project).read_bytes() == old
+    assert "renamed" in docker.containers
+
+
 @pytest.fixture
 def cli_project(
     workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_docker: FakeDocker

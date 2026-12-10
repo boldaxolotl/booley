@@ -534,7 +534,8 @@ class IssuanceRequest:
     sandbox_image_id: str | None
     nangate_pdk_root: Path | None = None
     agent_app: str | None = None
-    # The Agent CLIs to plan, in order; ``None`` plans both.
+    # Set only to compare a spec issued before every Sandbox offered both Agent CLIs:
+    # the CLIs it planned, in order. ``None`` plans what the app issues.
     agent_clis: tuple[str, ...] | None = None
 
 
@@ -567,13 +568,18 @@ class IssuedSandbox:
 
 
 def _request_sources(request: IssuanceRequest) -> SandboxSpecSources:
-    return current_sandbox_spec_sources(
+    sources = current_sandbox_spec_sources(
         request.project_root,
         request.sandbox_image_id,
         agent_app=request.agent_app,
         nangate_pdk_root=request.nangate_pdk_root,
-        agent_clis=request.agent_clis,
     )
+    if request.agent_clis is None:
+        return sources
+    plans = _credential_plans(
+        sources.app, sources.project_root, sources.project_data_source, request.agent_clis
+    )
+    return replace(sources, credential_plans=plans)
 
 
 def _mounts(sources: SandboxSpecSources) -> SandboxMounts:
@@ -1610,13 +1616,11 @@ def current_sandbox_spec_sources(
     *,
     agent_app: str | None = None,
     nangate_pdk_root: Path | None = None,
-    agent_clis: tuple[str, ...] | None = None,
 ) -> SandboxSpecSources:
     """The sources a Sandbox spec is built from today, for one Project Root and image.
 
     ``agent_app=None`` selects the ``[agent]`` default. ``nangate_pdk_root`` is the
-    Nangate cache to mount; ``None`` mounts none. ``agent_clis`` plans only those
-    Agent CLIs (:func:`_credential_plans`).
+    Nangate cache to mount; ``None`` mounts none.
     """
     source = authorized_project_data_source(project_root)
     app = agent_app or _select_agent_app(project_root, source)
@@ -1630,7 +1634,7 @@ def current_sandbox_spec_sources(
             raise RuntimeSpecError(str(exc)) from exc
         memory_swap = memory_swap_limit(sandbox.memory, sandbox.swap, host.swap_bytes)
     return SandboxSpecSources(
-        credential_plans=_credential_plans(app, project_root, source, agent_clis),
+        credential_plans=_credential_plans(app, project_root, source),
         project_root=project_root,
         app=app,
         nangate_pdk_root=nangate_pdk_root,
@@ -2194,10 +2198,16 @@ def _validate_allowed_cli_policies(
     # A record names only policies issuing now would, and its own Agent CLI. One issued
     # before every Sandbox offered both CLIs lists fewer, or Codex first; its next start
     # reissues it, and the rebuild comparison refuses any other difference.
-    if (expected and spec.agent_app not in recorded) or any(
-        expected.get(cli) != policy for cli, policy in recorded.items()
-    ):
-        raise RuntimeSpecError("Sandbox Agent CLI policies differ from booley.toml [agent] auth")
+    if expected and spec.agent_app not in recorded:
+        raise RuntimeSpecError(
+            f"issued Sandbox Agent CLI record does not list its Agent CLI {spec.agent_app!r}"
+        )
+    differing = [f"{cli}={p}" for cli, p in recorded.items() if expected.get(cli) != p]
+    if differing:
+        raise RuntimeSpecError(
+            "Sandbox Agent CLI policies differ from booley.toml [agent] auth: "
+            + ", ".join(differing)
+        )
 
 
 def _validate_sealed_spec(

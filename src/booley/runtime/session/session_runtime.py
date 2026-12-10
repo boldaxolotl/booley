@@ -219,25 +219,36 @@ def _reissue_for_both_clis(
     """Reissue, once, a spec issued before every Sandbox offered both Agent CLIs.
 
     The caller has validated the old spec, which stays valid while its Sandbox runs.
-    A running Sandbox keeps its spec until it next starts, unless *rebuild* replaces it.
-    Any change but the CLIs is refused as for any start, so the reissue reseals no
-    other drift. The old container goes first, since its mounts cannot match the new
-    spec; state volumes stay, so each CLI keeps its login. An interruption leaves the
-    old record and no container, and the next start reissues again.
+    A running Sandbox keeps its spec until it next starts, unless *rebuild* replaces it;
+    one under another name is left for the caller to refuse. Any change but the CLIs
+    is refused as for any start, so the reissue reseals no other drift. The old
+    container goes first, since its mounts cannot match the new spec; state volumes
+    stay, so each CLI keeps its login. An interruption leaves the old record and no
+    container, and the next start reissues again.
     """
     from booley.runtime.session import session_issuance
 
     found = session_issuance.issued_before_both_clis(workspace)
-    if found is None or (not rebuild and resolve_running_sandbox(workspace) is not None):
+    if found is None:
+        return
+    selected = resolve_running_sandbox(workspace)
+    canonical = sandbox_spec.session_container_name(workspace)
+    if selected is not None and (not rebuild or selected.name != canonical):
         return
     old, request = found
-    sandbox_up.require_current_spec(
-        workspace, old.spec, old.issuance, agent_clis=tuple(old.spec.cli_policies)
-    )
+
+    def require_current_for_old_clis() -> None:
+        clis = tuple(old.spec.cli_policies)
+        sandbox_up.require_current_spec(workspace, old.spec, old.issuance, agent_clis=clis)
+
+    require_current_for_old_clis()
     try:
         preview = session_issuance.preview_issuance(request)
         sandbox_up.remove_headless_container(workspace, before_stop=before_stop)
         license_relay.remove(license_relay.resources(workspace))
+        # Its agent could edit booley.toml until the old Sandbox stopped: check again,
+        # and `issue` refuses any later change that the preview does not hold.
+        require_current_for_old_clis()
         session_issuance.issue(request, expected=preview)
     except session_issuance.RuntimeSpecError as exc:
         raise SessionError(

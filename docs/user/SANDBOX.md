@@ -390,7 +390,7 @@ Booley's tools and skills work in both CLIs, so a plain `claude` or `codex` in
 a container terminal has them. Specialists use the `default` CLI unless their
 model needs another CLI in `[agent] clis`.
 
-After changing `clis`, `auth`, or `default`,
+After changing `auth` or `default`,
 [apply the change](#after-changing-sandbox-settings). Changing `auth` changes
 which API keys the Sandbox receives and which sign-in actions Booley UI offers,
 and the agent inside can edit `booley.toml`, so review `[agent]` edits before
