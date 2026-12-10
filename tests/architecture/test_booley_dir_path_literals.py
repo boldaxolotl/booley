@@ -74,10 +74,11 @@ def _literal_joins(tree: ast.AST) -> list[int]:
 
 
 def test_harness_joins_no_path_literal_onto_a_booley_directory() -> None:
+    modules = sorted(module for entry in AUDITED for module in (SOURCE / entry).rglob("*.py"))
+    assert modules, f"no module found under {SOURCE}"
     found: list[str] = []
-    for entry in AUDITED:
-        for module in sorted((SOURCE / entry).rglob("*.py")):
-            rel = module.relative_to(SOURCE).as_posix()
-            tree = ast.parse(module.read_text(encoding="utf-8"))
-            found += [f"{rel}:{line}" for line in _literal_joins(tree)]
+    for module in modules:
+        rel = module.relative_to(SOURCE).as_posix()
+        tree = ast.parse(module.read_text(encoding="utf-8"))
+        found += [f"{rel}:{line}" for line in _literal_joins(tree)]
     assert found == [], "Resolve a named BooleyDirPath row instead:\n" + "\n".join(found)
