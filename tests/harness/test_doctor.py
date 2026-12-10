@@ -14,8 +14,9 @@ import shutil
 import subprocess
 import sys
 import tomllib
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -29,6 +30,7 @@ from booley.core.host_shell import quote_arg
 from booley.core.models import AgentCallParams, AgentResult
 from booley.core.sandbox_layout import devcontainer_path
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
+from booley.flows.sim.execution import stale_outputs
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc import target_inspection
 from booley.harness import (
@@ -87,6 +89,7 @@ from tests.harness.doctor_run_support import (
     write_project,
 )
 from tests.harness.setup.hook_shim_support import install_old_hooks, write_hook
+from tests.host_platform_fake import use_python_311_windows_paths
 from tests.runtime.test_sandbox_remedy_workflows import EXTERNAL, HEADLESS_REFRESH, HEADLESS_RESEED
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import store_issued_spec
@@ -4161,6 +4164,18 @@ def test_stale_sim_output_name_that_is_not_utf8_is_printed_escaped(tmp_path, mon
     [finding] = _stale_findings(run_doctor(tmp_path))
 
     assert finding.message.endswith(", wave.ghw, z\\xe9.vcd")
+
+
+def test_fixed_location_glob_keeps_a_drive_absolute_path_whole_under_python_311_joins(monkeypatch):
+    # run_doctor cannot reach this join with a Windows Path on a POSIX host, so the test calls the
+    # helper that does it; the Windows host tests run the same case through run_doctor.
+    use_python_311_windows_paths(monkeypatch, stale_outputs)
+
+    glob_pattern = stale_outputs._fixed_location_glob(
+        cast("Path", PureWindowsPath("C:/checkout")), "C:/checkout/top.vcd"
+    )
+
+    assert glob_pattern == "C:/checkout/top.vcd"
 
 
 class TestDoctorCommonStateFromWorktree:
