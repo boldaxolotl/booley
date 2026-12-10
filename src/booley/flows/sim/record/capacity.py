@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Protocol, cast
 
 from booley.flows.endpoint_admission import AdmissionContext
-from booley.flows.memory_admission import fixed_job_threads, job_threads_at_start
+from booley.flows.memory_admission import fixed_job_threads, held_claim, job_threads_at_start
 from booley.runtime.cpu_budget import available_cpu_count
 from booley.runtime.execution_records import ExecutionId
 from booley.runtime.job_slots import (
@@ -285,6 +285,7 @@ class SimulationRecordCapacity:
         with (
             self._held_lane(store, work_item_id, prepared, token) as permit,
             fixed_job_threads(threads),
+            held_claim(token),
         ):
             yield permit
         if not store.token_absent(token):

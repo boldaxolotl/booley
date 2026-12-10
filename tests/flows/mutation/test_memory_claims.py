@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from booley.core.timefmt import utc_now_rfc3339
+from booley.flows import memory_admission
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.job_estimates import JobRequest
 from booley.flows.memory_admission import MemorySizing
@@ -125,6 +126,8 @@ class _Observed:
 
     holders: list[tuple[int, job_slots.MemoryClaim | None]]
     waiters: int
+    # The Memory Reservation the tool's own commands saw held (``None``: none, or alone).
+    held_mb: float | None = None
 
 
 def _answered(cmd: list[str], proc: Any) -> Any:
@@ -138,7 +141,13 @@ def _watch(monkeypatch: pytest.MonkeyPatch, managed: _Managed) -> list[_Observed
 
     def run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         holders, waiters = managed.store.snapshot(job_slots.CLASS_MEMORY)
-        seen.append(_Observed([(holder.pid, holder.memory) for holder in holders], len(waiters)))
+        seen.append(
+            _Observed(
+                [(holder.pid, holder.memory) for holder in holders],
+                len(waiters),
+                memory_admission.held_reservation_mb(),
+            )
+        )
         return _answered(cmd, _fake_proc(rc=0, stdout="ok"))
 
     monkeypatch.setattr("booley.flows.mutation.flow.run_tool", run)
@@ -189,6 +198,8 @@ def test_builds_and_simulations_hold_a_reservation_sized_from_the_target_history
         assert [pid for pid, _claim in _items(observed)] == [os.getpid()]
     # A build reserves its phases' largest estimate; a simulation not the shared build's.
     assert [_reserved(observed) for observed in seen] == [[500.0], [250.0], [500.0], [250.0]]
+    # Each tool sees its own claim, not the coordinator's 0 MiB one.
+    assert [observed.held_mb for observed in seen] == [500.0, 250.0, 500.0, 250.0]
     # Each claim is released when its tool ends.
     assert _only_the_coordinator_holds(managed)
 
@@ -205,6 +216,8 @@ def test_unsized_build_and_simulation_run_alone(
         assert [pid for pid, _claim in _items(observed)] == [os.getpid()]
         claim = _items(observed)[0][1]
         assert claim is not None and claim.run_alone and claim.reservation_mb is None
+    # Run alone: an OOM lower bound would come from the observed peak alone.
+    assert [observed.held_mb for observed in seen] == [None] * 4
     assert _only_the_coordinator_holds(managed)
 
 

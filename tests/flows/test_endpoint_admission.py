@@ -1085,6 +1085,7 @@ def test_jobs_owing_no_seat_ignore_seat_caps(memory_runtime: Path, runtime: Path
 def test_memory_admitted_job_shrinks_when_a_phase_ends(
     memory_runtime: Path, runtime: Path
 ) -> None:
+    from booley.flows.memory_admission import held_reservation_mb
     from booley.flows.reservation_phases import report_phase_end
 
     _seed_history(memory_runtime, ("a", 400), ("b", 200))
@@ -1093,15 +1094,19 @@ def test_memory_admitted_job_shrinks_when_a_phase_ends(
     with AdmissionGate(flow, _target_selection(flow, runtime, "a", "b")).enter():
         (holder,) = _held(memory_runtime, job_slots.CLASS_MEMORY)
         assert holder.memory is not None and holder.memory.reservation_mb == 500.0
+        # The Job's commands see the reservation it holds now, shrinks included.
+        assert held_reservation_mb() == 500.0
         report_phase_end("a", "synth")
         (holder,) = _held(memory_runtime, job_slots.CLASS_MEMORY)
         assert holder.memory is not None and holder.memory.reservation_mb == 250.0
+        assert held_reservation_mb() == 250.0
         # The last planned phase's end changes nothing: the claim is held to the end.
         report_phase_end("b", "synth")
         (holder,) = _held(memory_runtime, job_slots.CLASS_MEMORY)
         assert holder.memory is not None and holder.memory.reservation_mb == 250.0
 
     assert _held(memory_runtime, job_slots.CLASS_MEMORY) == []
+    assert held_reservation_mb() is None
     # The shrinker is gone with the claim: a late report touches nothing.
     from booley.flows import reservation_phases
 
