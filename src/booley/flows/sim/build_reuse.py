@@ -195,8 +195,7 @@ def capture_core_closure(
     A core inside *generation* is recorded without
     the generation id, so an unchanged rebuild keeps the same record.
 
-    Every Booley FuseSoC library root (Project, stealth cores) lives under the
-    Project Root, so a core outside it declines.
+    Booley's FuseSoC library root is the Project Root, so a core outside it declines.
     """
     try:
         edam = yaml.safe_load(edam_path.read_text(encoding="utf-8"))

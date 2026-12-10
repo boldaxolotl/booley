@@ -13,7 +13,6 @@ from tests.conftest import symlink_or_skip
 from tests.harness.test_image_lifecycle import (
     _requirements_project,
     docker_builds,  # noqa: F401  (fixture)
-    fake_images_have_ordinary_layout,  # noqa: F401  autouse fixture
 )
 
 

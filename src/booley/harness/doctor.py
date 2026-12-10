@@ -51,7 +51,6 @@ from booley.config.gateway import (
 )
 from booley.config.jobs import SeatCapError, parse_seat_caps, seat_cap_fix
 from booley.config.project_config import lookup_target_section, normalize_tests_toml
-from booley.core import sandbox_layout
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, contains, is_main_checkout
 from booley.core.booley_layout import DOCTOR_TMP_DIR
 from booley.core.boundary import (
@@ -239,7 +238,7 @@ def _sandbox_venue(checkout: Path) -> _SandboxVenue:
     """Place *checkout* in the Sandbox that serves it, or say why its checks skip."""
     main = runtime_context.linked_worktree_owner(checkout)
     if main is None:
-        return _SandboxVenue(checkout, WORK_DIR, sandbox_layout.BOOLEY_DIR_TARGET, None)
+        return _SandboxVenue(checkout, WORK_DIR, PROJECT_DATA_MOUNT_PATH, None)
     local = BooleyPaths.for_checkout(checkout).checkout_dir.resolve()
     if not local.is_relative_to(checkout.resolve()):
         reason = (
@@ -247,9 +246,8 @@ def _sandbox_venue(checkout: Path) -> _SandboxVenue:
             "run `booley worktree prepare` in it"
         )
         return _SandboxVenue(main, None, None, reason)
-    data = BooleyPaths.for_authoritative_root(main).checkout_dir
-    work_dir = sandbox_mount_path(main.resolve(), data, checkout.resolve())
-    booley_dir = sandbox_mount_path(main.resolve(), data, local)
+    work_dir = sandbox_mount_path(main.resolve(), checkout.resolve())
+    booley_dir = sandbox_mount_path(main.resolve(), local)
     if work_dir is None or booley_dir is None:
         reason = (
             f"linked worktree {checkout} is outside the issued Sandbox mounts; "
@@ -548,7 +546,8 @@ def _check_common_state_in_worktrees(project_root: Path, reporter: Reporter) -> 
 
     Common Booley State lives once per Project, in the Main Booley Directory;
     a copy in a worktree is never read and goes stale. Older Snapshots copied
-    it. Paths Git tracks there arrive by checkout and are not reported.
+    it. Paths the Project repository tracks there arrive by checkout and are
+    not reported.
     """
     from booley.core.booley_layout import BooleyLayoutError
     from booley.runtime.worktrees import list_worktrees, primary_checkout
@@ -887,13 +886,14 @@ def _check_worktree_prune_guard(
 def _check_worktree_core_shadow_guard(
     booley_dir: Path, _pass: Check, _warn: Check, *, project_root: Path
 ) -> None:
-    """Ensure ``.booley/FUSESOC_IGNORE`` keeps worktree cores out of scan.
+    """Ensure ``.booley/FUSESOC_IGNORE`` keeps worktree cores out of FuseSoC runs started by hand.
 
     Linked git worktrees under ``.booley/`` (``t3-worktrees/`` and
     ``worktrees/``) are full checkouts carrying COPIES of the project's ``.core`` files (same VLNV). A
-    stale copy shadows the source at the Project Root in FuseSoC's recursive
-    ``--cores-root`` scan — silently building the worktree's RTL, not ``/work``'s.
-    ``booley init`` and ``booley worktree prepare`` drop the marker that suppresses
+    stale copy shadows the source at the Project Root in a FuseSoC run started by hand
+    (its recursive ``--cores-root`` scan) — silently building the worktree's RTL, not ``/work``'s.
+    Booley's own setup passes its ignored directories to the launcher and does not need the
+    marker. ``booley init`` and ``booley worktree prepare`` drop the marker that suppresses
     this; catch a project that predates the fix (or whose marker was removed),
     escalating the message when a live shadowing ``.core`` is already present.
     """
@@ -903,7 +903,8 @@ def _check_worktree_core_shadow_guard(
     marker = booley_dir / "FUSESOC_IGNORE"
     if marker.is_file():
         _pass(
-            "FUSESOC_IGNORE present (worktree .core copies can't shadow source at the Project Root)"
+            "FUSESOC_IGNORE present (worktree .core copies can't shadow source at the "
+            "Project Root in FuseSoC runs started by hand)"
         )
         return
     # Marker absent — is there a .core under .booley/ to shadow with right now?
@@ -918,12 +919,13 @@ def _check_worktree_core_shadow_guard(
         _warn(
             f".booley/FUSESOC_IGNORE missing and {len(shadow_cores)} "
             ".core file(s) under .booley/ can shadow the source at the Project Root in "
-            f"FuseSoC's --cores-root scan; run {init} to add the marker"
+            f"FuseSoC runs started by hand; Booley's own setup skips them; run {init} to add the marker"
         )
     else:
         _warn(
             ".booley/FUSESOC_IGNORE missing; a future worktree's "
-            f".core could shadow the source at the Project Root — run {init}"
+            ".core could shadow the source at the Project Root in FuseSoC runs "
+            f"started by hand — run {init}"
         )
 
 
@@ -1665,7 +1667,7 @@ def _check_current_runtime_egress(
     except OSError:
         _fail(
             f"egress proxy {host} does not resolve; agent and model-service calls cannot leave this Sandbox",
-            "start the Sandbox from a Booley-issued devcontainer spec, or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied in the spec's containerEnv",
+            "on the host, run `booley bootstrap` to restore the egress proxy, or `booley session up` to work in a Booley-issued Sandbox; a hand-written spec can instead declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied in its containerEnv",
         )
         return
     _pass(f"egress proxy {host} resolves")
@@ -1703,7 +1705,7 @@ def _check_egress_probes(proxy_url: str, _pass: Check, _fail: FailWithId) -> Non
         failed = True
         _fail(
             f"egress proxy {target} {result.proxy_error}; agent and model-service calls cannot leave this Sandbox",
-            "start the proxy that HTTPS_PROXY or HTTP_PROXY names in the Sandbox spec's containerEnv (or start the Sandbox from a Booley-issued devcontainer spec), or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied",
+            "start the proxy that HTTPS_PROXY or HTTP_PROXY names in the Sandbox spec's containerEnv (for a Booley-issued Sandbox, run `booley bootstrap` on the host), or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied in a hand-written spec's containerEnv",
             check_id="sandbox.egress-proxy",
         )
     seen = ", ".join(f"{probe.label}: {probe.observed}" for probe in result.direct if probe.open)
@@ -4299,16 +4301,13 @@ def _display_report_dir(project: ProjectAudit, report_dir: Path) -> str:
     """Render *report_dir* so the hint is valid where it is READ, not where run.
 
     Doctor may run inside the Sandbox, where the Booley Directory is the
-    ``/booley`` bind mount — a path that exists in no other runtime, while
-    the FAIL hint is often read from the host (where the same files sit under
-    ``<repo>/.booley/``). For that well-known mount, print the
-    repo-relative rendering that resolves on both host and runtime; any other Booley Directory
-    (host default, or an explicit ``BOOLEY_DIR`` override) is printed as-is.
+    ``/work/.booley`` bind mount, while the FAIL hint is often read from the host
+    (where the same files sit under ``<Project Root>/.booley/``). For that well-known mount,
+    print the Project-Root-relative rendering that resolves on both host and runtime; any
+    other Booley Directory (host default, or an explicit ``BOOLEY_DIR`` override) is printed
+    as-is.
     """
-    if project.booley_dir.as_posix() not in {
-        sandbox_layout.BOOLEY_DIR_TARGET,
-        PROJECT_DATA_MOUNT_PATH,
-    }:
+    if project.booley_dir.as_posix() != PROJECT_DATA_MOUNT_PATH:
         return str(report_dir)
     canonical = contains(report_dir, booley_dir=project.booley_dir)
     if canonical is None:

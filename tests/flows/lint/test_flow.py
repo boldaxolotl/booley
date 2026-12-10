@@ -22,7 +22,6 @@ from booley.flows.lint.flow import (
     parse_warnings,
 )
 from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.launcher import launcher_command
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import MissingTargetToplevelError, TargetHandle
@@ -31,6 +30,7 @@ from tests.flows.lint import linter_run_fake
 from tests.flows.lint.linter_run_fake import (
     LintRun,
     isolated_verible_fusesoc,
+    launched_fusesoc,
     real_fusesoc_setup,
     stub_resolved,
 )
@@ -284,7 +284,7 @@ def test_real_fusesoc_lint_setup(
     (work_dir / "rtl").mkdir(parents=True)
     (work_dir / "rtl/top.sv").write_text("module top; endmodule\n", encoding="utf-8")
     (work_dir / "lint_demo.core").write_bytes(core_text.encode())
-    real_fusesoc_setup(monkeypatch, launcher_command(), tmp_path)
+    real_fusesoc_setup(monkeypatch, launched_fusesoc(), tmp_path)
 
     result, commands = run_lint(_process(), work_dir=work_dir, resolved=None)
 
@@ -1950,23 +1950,6 @@ def _author_alias_project(root: Path) -> None:
     )
 
 
-def _author_demo_project(root: Path) -> None:
-    """The stealth demo layout: its core lives in ``.booley/cores`` and lists ``picorv32.v``."""
-    (root / ".booley/cores").mkdir(parents=True)
-    (root / "picorv32.v").write_bytes(b"module picorv32; endmodule\n")
-    # A native core FuseSoC rejects: the demo never loads it.
-    (root / "broken.core").write_bytes(b"CAPI=2:\nname: [broken\n")
-    (root / ".booley/booley.toml").write_bytes(
-        b"[stealth]\nenabled = true\nignore_native_cores = true\n"
-    )
-    (root / ".booley/cores/picorv32_impl.core").write_bytes(
-        b"CAPI=2:\nname: booley::picorv32-impl:0\nfilesets:\n  rtl:\n"
-        b"    files: [picorv32.v]\n    file_type: systemVerilogSource\n"
-        b"targets:\n  lint_core:\n    flow: lint\n    flow_options: {tool: verilator}\n"
-        b"    filesets: [rtl]\n    toplevel: picorv32\n"
-    )
-
-
 _UNUSED_B = "%Warning-UNUSEDSIGNAL: src/b_0/rtl/top.sv:1:8: Signal is not used: 'x'\n"
 _UNUSED_A = "%Warning-UNUSEDSIGNAL: src/a_0/ip/b/rtl/top.sv:1:8: Signal is not used: 'x'\n"
 _GENERATED = "%Warning-WIDTH: gen/generated.sv:2:3: Operator ASSIGN expects 8 bits\n"
@@ -2016,21 +1999,6 @@ _GENERATED = "%Warning-WIDTH: gen/generated.sv:2:3: Operator ASSIGN expects 8 bi
             [],
             ["RESULT: PASS"],
             id="scope",
-        ),
-        pytest.param(
-            "demo",
-            "lint_core",
-            (),
-            (
-                _process(
-                    stdout="%Warning-UNUSEDSIGNAL: src/booley__picorv32-impl_0/picorv32.v:10:3: "
-                    "Signal is not used: 'y'\n"
-                ),
-            ),
-            EXIT_FAILURE,
-            [("UNUSEDSIGNAL", "picorv32.v", ["lint_core"])],
-            [],
-            id="demo",
         ),
         pytest.param(
             "cross",
@@ -2125,11 +2093,7 @@ def test_lint_reports_project_paths(
     pytest.importorskip("edalize")
     work_dir = tmp_path / "proj"
     work_dir.mkdir()
-    {
-        "demo": _author_demo_project,
-        "alias": _author_alias_project,
-        "cross": _author_cross_core_project,
-    }[project](work_dir)
+    {"alias": _author_alias_project, "cross": _author_cross_core_project}[project](work_dir)
     real_fusesoc_setup(monkeypatch, isolated_verible_fusesoc(tmp_path, "verible"), tmp_path)
 
     result, _ = run_lint(

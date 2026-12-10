@@ -14,8 +14,9 @@ import shutil
 import subprocess
 import sys
 import tomllib
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -23,12 +24,13 @@ from booley.audit import design_size, eda_environment, project_schema
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
 from booley.config.agent import AgentSettings
 from booley.config.sandbox import project_image_name
-from booley.core import doctor_selftest, sandbox_layout
+from booley.core import doctor_selftest
 from booley.core.booley_dir import BooleyPaths
 from booley.core.host_shell import quote_arg
 from booley.core.models import AgentCallParams, AgentResult
 from booley.core.sandbox_layout import devcontainer_path
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
+from booley.flows.sim.execution import stale_outputs
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc import target_inspection
 from booley.harness import (
@@ -87,6 +89,7 @@ from tests.harness.doctor_run_support import (
     write_project,
 )
 from tests.harness.setup.hook_shim_support import install_old_hooks, write_hook
+from tests.host_platform_fake import use_python_311_windows_paths
 from tests.runtime.test_sandbox_remedy_workflows import EXTERNAL, HEADLESS_REFRESH, HEADLESS_RESEED
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import store_issued_spec
@@ -960,7 +963,8 @@ def test_deep_check_outcomes_are_graded_per_target(tmp_path, monkeypatch, capsys
     )
     _deep_synth_writes_complete_report(monkeypatch, booley_dir)
     if mounted:
-        monkeypatch.setattr(sandbox_layout, "BOOLEY_DIR_TARGET", booley_dir.as_posix())
+        # No test runs inside a Sandbox's /work/.booley mount: give the in-Sandbox spelling tmp_path.
+        monkeypatch.setattr(doctor, "PROJECT_DATA_MOUNT_PATH", booley_dir.as_posix())
 
     def answer(argv, _env):
         target = _flow_argv_target(argv)
@@ -3462,7 +3466,7 @@ def test_doctor_reuses_one_target_source_inspector(
         resolutions += 1
         return real_get_depends(self, *args, **kwargs)
 
-    monkeypatch.setattr(target_inspection, "CoreManager", counting_manager)
+    monkeypatch.setattr(target_inspection, "CoreManager", counting_manager)  # boundary: FuseSoC
     monkeypatch.setattr(real_manager, "get_depends", counting_get_depends)
 
     # Private: it counts CoreManager instances and dependency resolutions per
@@ -4163,6 +4167,18 @@ def test_stale_sim_output_name_that_is_not_utf8_is_printed_escaped(tmp_path, mon
     assert finding.message.endswith(", wave.ghw, z\\xe9.vcd")
 
 
+def test_fixed_location_glob_keeps_a_drive_absolute_path_whole_under_python_311_joins(monkeypatch):
+    # run_doctor cannot reach this join with a Windows Path on a POSIX host, so the test calls the
+    # helper that does it; the Windows host tests run the same case through run_doctor.
+    use_python_311_windows_paths(monkeypatch, stale_outputs)
+
+    glob_pattern = stale_outputs._fixed_location_glob(
+        cast("Path", PureWindowsPath("C:/checkout")), "C:/checkout/top.vcd"
+    )
+
+    assert glob_pattern == "C:/checkout/top.vcd"
+
+
 class TestDoctorCommonStateFromWorktree:
     """Doctor's Common Booley State (probes, Dockerfile, handle maps) lives in main."""
 
@@ -4319,7 +4335,7 @@ def test_doctor_ignores_files_older_versions_left(
         leftover = tmp_path / ".booley-projected-b.core"
         leftover.write_bytes(b"CAPI=2:\nname: ::b:0\n")
     if case == "non-utf8":
-        (booley_dir / "cores" / "a.core").write_bytes(b"CAPI=2:\nname: ::a:\xff\n")
+        (tmp_path / "a.core").write_bytes(b"CAPI=2:\nname: ::a:\xff\n")
     before = leftover.read_bytes()
 
     result = run_doctor(tmp_path)

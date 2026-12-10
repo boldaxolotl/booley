@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from booley.core.boundary import BoundaryError, as_str, require_dict
-from booley.core.sandbox_layout import BOOLEY_DIR_TARGET
+from booley.core.sandbox_layout import PROJECT_DATA_MOUNT_PATH
 
 _DEFAULT_NAME = "Dev"
 _DEFAULT_EMAIL = "dev@localhost"
@@ -186,7 +186,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ticket", action="store_true", required=True)
     parser.parse_args()
-    booley_dir = Path(os.environ.get("BOOLEY_DIR", BOOLEY_DIR_TARGET))
+    booley_dir = Path(os.environ.get("BOOLEY_DIR", PROJECT_DATA_MOUNT_PATH))
     identity = load_git_identity(booley_dir)
     checkout = Path(os.environ.get("BOOLEY_GIT_CHECKOUT", Path.cwd()))
     apply_git_identity(checkout, identity)

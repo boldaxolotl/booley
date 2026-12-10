@@ -17,6 +17,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Literal, NamedTuple
 
+from booley.core.booley_dir import is_leftover_booley_dir_repository
 from booley.runtime import runtime_context
 from booley.runtime.git_environment import inherited_git_environment
 
@@ -309,9 +310,14 @@ def _parse_git_worktree_probe(
 def discover_line_ending_repositories(
     project_root: Path, booley_dir: Path | None = None
 ) -> RepositoryDiscovery:
-    """Resolve the distinct Git worktrees that supply one Project's files."""
+    """Resolve the distinct Git worktrees that supply one Project's files.
+
+    The Project's own Booley Directory belongs to the Project repository: a
+    ``.git`` left inside it is not inspected (ADR 0108). The ``project-data``
+    role is an external Booley Directory's own repository.
+    """
     candidates: list[tuple[LineEndingRole, Path]] = [("project-checkout", project_root)]
-    if booley_dir is not None:
+    if booley_dir is not None and not is_leftover_booley_dir_repository(project_root, booley_dir):
         candidates.append(("project-data", booley_dir))
     repositories: list[LineEndingRepository] = []
     failures: list[RepositoryDiscoveryFailure] = []

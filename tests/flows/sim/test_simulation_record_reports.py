@@ -36,44 +36,9 @@ from tests.flows.sim.simulation_record_test_support import (
 )
 from tests.flows.sim.test_verilator_build_reuse_record import flow_project
 from tests.fusesoc_test_support import symlinked_booley_dir
-from tests.runtime.test_sandbox_layout import project_alias
 from tests.time_budget import hang_guard_s
 
-__all__ = ["flow_project", "project_alias"]
-
-
-@pytest.mark.parametrize("relative", [False, True])
-def test_project_alias_simulation_executes_simulation_record(
-    flow_project, tmp_path, monkeypatch, relative
-):
-    from tests.conftest import require_symlinks
-
-    require_symlinks(tmp_path)
-    data = tmp_path / "external-project-data"
-    data.mkdir()
-    alias = tmp_path / "booley"
-    symlink_or_skip(alias, data, target_is_directory=True)
-    from booley.core import sandbox_layout
-
-    monkeypatch.setattr(sandbox_layout, "BOOLEY_DIR_TARGET", str(alias))
-    from tests.runtime.test_sandbox_layout import configure_project_alias
-
-    configure_project_alias(monkeypatch, alias, data)
-    if relative:
-        monkeypatch.chdir(tmp_path)
-    result = SimulateFlow().execute(
-        SimRequest(
-            target="sim",
-            work_dir=flow_project,
-            report_dir=Path("booley/reports") if relative else alias / "reports",
-            test=("first",),
-            timeout_ms=hang_guard_s() * 1000,
-        )
-    )
-    if result.exit_code:
-        assert "Invocation lock paths must not contain symlinks" in result.outcome.report_text
-    assert result.exit_code == 0, result.outcome.report_text
-    assert list((data / "reports").glob("sim/*/targets/sim/simulation.json"))
+__all__ = ["flow_project"]
 
 
 def test_compatibility_projection_stays_incomplete_until_acceptance_commits(
@@ -821,65 +786,6 @@ def test_resume_count_budget_uses_only_actual_current_hook_keys(
     assert keys == frozenset(flow._current_published_pre_sim_keys)
     assert len(keys) == len(lines) == int(interrupted)
     assert result.report_text.count("pre_run_commands") == int(interrupted)
-
-
-@pytest.mark.parametrize("defect", ["root", "descendant", "lock", "target_link"])
-def test_alias_keeps_user_report_links_strict(flow_project, project_alias, defect):
-
-    alias, data = project_alias
-    reports = data / "reports"
-    reports.mkdir()
-    if defect == "root":
-        user = data / "user"
-        user.symlink_to(reports, target_is_directory=True)
-        report_dir = user
-    elif defect == "target_link":
-        (data / "linked").symlink_to(data, target_is_directory=True)
-        report_dir = alias / "linked/reports"
-    else:
-        (reports / "sim").mkdir()
-        if defect == "descendant":
-            (reports / "sim").rmdir()
-            (reports / "sim").symlink_to(data, target_is_directory=True)
-        else:
-            (reports / "sim/.invocation-1.lock").symlink_to(data / "outside")
-        report_dir = alias / "reports"
-    result = SimulateFlow().execute(
-        SimRequest(
-            target="sim",
-            work_dir=flow_project,
-            report_dir=report_dir,
-            test=("first",),
-            timeout_ms=hang_guard_s() * 1000,
-        )
-    )
-    assert result.exit_code == 2
-    assert "Invocation lock paths must not contain symlinks" in result.outcome.report_text
-    assert not list(reports.rglob("simulation.json"))
-
-
-@pytest.mark.parametrize("selection", ["default", "dry_run", "elab"])
-def test_alias_normalization_precedes_simulation_preparation(
-    flow_project, project_alias, monkeypatch, selection
-):
-    from booley.flows.sim.mode import SimulationMode
-
-    alias, data = project_alias
-    monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(alias))
-    flow = SimulateFlow()
-    result = flow.execute(
-        SimRequest(
-            target="sim",
-            work_dir=flow_project,
-            report_dir=None if selection == "default" else alias / "reports",
-            dry_run=selection == "dry_run",
-            mode=SimulationMode.ELAB_ONLY if selection == "elab" else None,
-            test=None if selection == "elab" else ("first",),
-            timeout_ms=hang_guard_s() * 1000,
-        )
-    )
-    assert result.exit_code == 0, result.outcome.report_text
-    assert flow.args.report_dir == data / ("flow-reports" if selection == "default" else "reports")
 
 
 @pytest.mark.parametrize("error", ["schema", "missing"])

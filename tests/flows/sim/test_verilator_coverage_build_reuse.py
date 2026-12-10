@@ -425,9 +425,8 @@ def test_killed_compiler_with_a_passing_record_authorizes_no_image(coverage_env:
     assert build.output == "successful build has no authenticated image"
 
 
-def test_pre_sim_change_to_an_isolated_stealth_core_is_refused(coverage_env: Path) -> None:
-    engine._isolate_native_cores(coverage_env)
-    core = coverage_env / ".booley" / "cores" / "demo.core"
+def test_pre_sim_change_to_the_core_is_refused(coverage_env: Path) -> None:
+    core = coverage_env / "demo.core"
     invoker = _Invoker(coverage_env)
     command = f"echo '# changed' >> {shlex.quote(str(core))}"
     execution = _execution(coverage_env, invoker, pre_sim_commands=(command,))
@@ -492,11 +491,10 @@ def test_tampered_retained_read_closure_file_rebuilds(coverage_env: Path, tamper
 
 
 @pytest.mark.parametrize("variant", [_PLAIN, _TRACED], ids=["plain", "traced"])
-def test_isolated_coverage_source_edit_rebuilds_and_never_launches_old_image(
+def test_reused_coverage_image_is_rebuilt_after_a_source_edit(
     coverage_env: Path, variant: SimulationBuildVariant
 ) -> None:
-    """AC2: an isolated coverage build is reused, and a source edit rebuilds it."""
-    engine._isolate_native_cores(coverage_env)
+    """AC2: a coverage build is reused, and a source edit rebuilds it."""
     invoker = _Invoker(coverage_env)
     execution = _execution(coverage_env, invoker)
     _build(execution, coverage_env, variant)
@@ -569,12 +567,7 @@ def _resolved_edam(project: Path, variant: SimulationBuildVariant) -> dict:
 
 
 @pytest.mark.parametrize("trace", [False, True], ids=["coverage", "trace-coverage"])
-@pytest.mark.parametrize("stealth", [False, True], ids=["plain", "stealth"])
-def test_coverage_build_writes_nothing_into_the_project(
-    coverage_env: Path, stealth: bool, trace: bool
-) -> None:
-    if stealth:
-        engine._isolate_native_cores(coverage_env)
+def test_coverage_build_writes_nothing_into_the_project(coverage_env: Path, trace: bool) -> None:
     before = _project_bytes(coverage_env)
     invoker = _Invoker(coverage_env)
     during_setup: list[dict[str, bytes]] = []

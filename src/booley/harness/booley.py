@@ -790,8 +790,8 @@ def _add_init_subparser(sub) -> None:
     init_p.add_argument(
         "--seed",
         action="store_true",
-        help="Seed only the Sandbox devcontainer for this folder/worktree "
-        "(no project scaffolding); run once per worktree",
+        help="Issue or re-issue the Sandbox spec for the Project in this folder "
+        "or worktree, without scaffolding; run once per worktree",
     )
     init_p.add_argument(
         "--provider",
@@ -1873,7 +1873,7 @@ def _cmd_targets(args: argparse.Namespace, project_root: Path) -> int:
         surface = target_surface.collect_surface(project_root)
         nothing_authored = not surface.groups
         surface = target_surface.filter_surface(surface, for_flow=for_flow, glob=selector)
-    except fusesoc_registry.FuseSocError as exc:  # e.g. cross-root VLNV collision
+    except fusesoc_registry.FuseSocError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     except ValueError as exc:  # --for names a non-Target-aware endpoint

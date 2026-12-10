@@ -1736,7 +1736,7 @@ def _observations(node) -> list[dict]:
     return []
 
 
-def _write_exported_header_project(root: Path, mode: str, *, version: int = 1) -> None:
+def _write_exported_header_project(root: Path, *, version: int = 1) -> None:
     rels = (
         "rtl/counter.sv",
         "tb/counter_tb.sv",
@@ -1750,30 +1750,25 @@ def _write_exported_header_project(root: Path, mode: str, *, version: int = 1) -
     for rel in rels:
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text("// stub\n", encoding="utf-8", newline="\n")
-    dep_file = "inc/dep.vh" if mode == "native" else "sub/inc/dep.vh"
-    dep_shared = (
-        "      - ../shared/defs.svh: {file_type: systemVerilogSource, is_include_file: true}\n"
-        if mode == "native"
-        else ""
+    ext = root.parent / "outside" / "ext.svh"
+    ext.parent.mkdir(parents=True, exist_ok=True)
+    ext.write_text("// ext\n", encoding="utf-8", newline="\n")
+    outside = (
+        "      - ../outside/ext.svh: {file_type: systemVerilogSource, is_include_file: true}\n"
     )
-    outside = ""
-    if mode == "native":
-        ext = root.parent / "outside" / "ext.svh"
-        ext.parent.mkdir(parents=True, exist_ok=True)
-        ext.write_text("// ext\n", encoding="utf-8", newline="\n")
-        outside = (
-            "      - ../outside/ext.svh: {file_type: systemVerilogSource, is_include_file: true}\n"
+    esc = root / "rtl" / "inc" / "escape.svh"
+    try:
+        esc.symlink_to(ext)
+    except OSError:
+        pass
+    else:
+        outside += (
+            "      - rtl/inc/escape.svh: {file_type: systemVerilogSource, is_include_file: true}\n"
         )
-        esc = root / "rtl" / "inc" / "escape.svh"
-        try:
-            esc.symlink_to(ext)
-        except OSError:
-            pass
-        else:
-            outside += "      - rtl/inc/escape.svh: {file_type: systemVerilogSource, is_include_file: true}\n"
     dep_core = (
-        f"CAPI=2:\nname: acme:demo:dep:1\nfilesets:\n  rtl:\n    files:\n"
-        f"      - {dep_file}: {{file_type: verilogSource, is_include_file: true}}\n{dep_shared}"
+        "CAPI=2:\nname: acme:demo:dep:1\nfilesets:\n  rtl:\n    files:\n"
+        "      - inc/dep.vh: {file_type: verilogSource, is_include_file: true}\n"
+        "      - ../shared/defs.svh: {file_type: systemVerilogSource, is_include_file: true}\n"
         "targets:\n  default:\n    filesets: [rtl]\n"
     )
     main_core = (
@@ -1789,26 +1784,16 @@ def _write_exported_header_project(root: Path, mode: str, *, version: int = 1) -
         "targets:\n  sim:\n    flow: sim\n    default_tool: verilator\n    flow_options:\n"
         "      tool: verilator\n    filesets: [rtl, dup_inc, tb]\n    toplevel: counter_tb\n"
     )
-    if mode == "native":
-        (root / "counter.core").write_text(main_core, encoding="utf-8", newline="\n")
-        (root / "sub" / "dep.core").write_text(dep_core, encoding="utf-8", newline="\n")
-        return
-    ignore = "ignore_native_cores = true\n" if mode == "ignore-native-cores" else ""
-    _pre_sim_config(root, f"[stealth]\nenabled = true\n{ignore}")
-    cores_dir = root / ".booley" / "cores"
-    cores_dir.mkdir(parents=True, exist_ok=True)
-    (cores_dir / "counter.core").write_text(main_core, encoding="utf-8", newline="\n")
-    (cores_dir / "dep.core").write_text(dep_core, encoding="utf-8", newline="\n")
+    (root / "counter.core").write_text(main_core, encoding="utf-8", newline="\n")
+    (root / "sub" / "dep.core").write_text(dep_core, encoding="utf-8", newline="\n")
 
 
-@pytest.mark.parametrize("mode", ["native", "plain-stealth", "ignore-native-cores"])
 def test_prepare_and_collect_normalizes_exported_headers_in_every_project_mode(
-    tmp_path: Path, mode: str
+    tmp_path: Path,
 ) -> None:
     proj, proj_v2 = tmp_path / "proj", tmp_path / "proj_v2"
-    _write_exported_header_project(proj, mode, version=1)
-    _write_exported_header_project(proj_v2, mode, version=2)
-    dep_rel = "inc/dep.vh" if mode == "native" else "sub/inc/dep.vh"
+    _write_exported_header_project(proj, version=1)
+    _write_exported_header_project(proj_v2, version=2)
     c1 = "src/acme_demo_counter_1"
     own = (
         "rtl/counter.sv",
@@ -1821,13 +1806,12 @@ def test_prepare_and_collect_normalizes_exported_headers_in_every_project_mode(
     raw_files = [
         *(f"{c1}/{p}" for p in own),
         "include/copied.svh",
-        f"src/acme_demo_dep_1/{dep_rel}",
+        "src/acme_demo_dep_1/inc/dep.vh",
         *ext,
     ]
     expected = {*own, "rtl/inc/copied.svh", "sub/inc/dep.vh", *ext}
-    if mode == "native":
-        raw_files.extend(["src/shared/defs.svh", f"{c1}/../outside/ext.svh"])
-        expected.update({"shared/defs.svh", f"{c1}/../outside/ext.svh"})
+    raw_files.extend(["src/shared/defs.svh", f"{c1}/../outside/ext.svh"])
+    expected.update({"shared/defs.svh", f"{c1}/../outside/ext.svh"})
     payload = _COV_HEADER + "".join(
         _native_entry("line", "block", line=idx).replace("rtl/counter.sv", path)
         for idx, path in enumerate(raw_files, start=1)
@@ -1886,10 +1870,7 @@ def test_exported_header_collisions_and_provider_cores(tmp_path: Path) -> None:
         encoding="utf-8",
         newline="\n",
     )
-    _pre_sim_config(proj, "[stealth]\nenabled = true\n")
-    cores = proj / ".booley" / "cores"
-    cores.mkdir(parents=True, exist_ok=True)
-    (cores / "prov.core").write_text(
+    (proj / "prov.core").write_text(
         "CAPI=2:\nname: acme:demo:prov:1\n"
         "provider: {name: github, user: acme, repo: prov, version: v1}\n"
         "filesets:\n  rtl:\n    files:\n"
@@ -1898,7 +1879,7 @@ def test_exported_header_collisions_and_provider_cores(tmp_path: Path) -> None:
         encoding="utf-8",
         newline="\n",
     )
-    (cores / "top.core").write_text(
+    (proj / "top.core").write_text(
         "CAPI=2:\nname: acme:demo:top:1\nfilesets:\n  rtl:\n    files:\n"
         "      - rtl/top.sv: {file_type: systemVerilogSource}\n"
         "      - rtl/inc/dir_hdr.svh: {file_type: systemVerilogSource, is_include_file: true, copyto: incdir/}\n"

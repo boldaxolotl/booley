@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from booley.audit.diagnostic_results import DiagnosticFinding, Severity
-from booley.core import doctor_selftest, sandbox_layout
+from booley.core import doctor_selftest
 from booley.core.booley_dir import BooleyPaths
 from booley.core.host_shell import quote_arg
 from booley.harness import doctor
@@ -210,7 +210,7 @@ def _assert_flow_checks_skipped(result, reason: str, remedy: str) -> None:
 
 def _assert_commands_run_in(commands, flows, venue: str) -> None:
     mapped = _MOUNTED[venue]
-    data = "/booley" if venue == "main" else f"{mapped}/.booley"
+    data = "/work/.booley" if venue == "main" else f"{mapped}/.booley"
     resolve = [c for c in commands if "CORE_RESOLVE_JSON" in " ".join(c)]
     bad_kind = f"{doctor_selftest.INTERNAL_KIND_ENV}=bad"
     assert resolve and any(bad_kind in c for c in flows)
@@ -244,7 +244,8 @@ def test_worktree_core_shadow_guard(row, tmp_path, monkeypatch):
 
     if row == "marker":
         assert any(
-            m.startswith("FUSESOC_IGNORE present") for m in finding_messages(result, Severity.PASS)
+            m.startswith("FUSESOC_IGNORE present") and "FuseSoC runs started by hand" in m
+            for m in finding_messages(result, Severity.PASS)
         )
         assert (
             finding_messages(result, Severity.WARN, check_id="fusesoc.worktree-core-shadow") == []
@@ -255,6 +256,7 @@ def test_worktree_core_shadow_guard(row, tmp_path, monkeypatch):
         )
         assert ("can shadow the source at the Project Root" in warning) is (row in core_dirs)
         assert ("future worktree" in warning) is (row not in core_dirs)
+        assert "FuseSoC runs started by hand" in warning
 
 
 @pytest.fixture
@@ -423,7 +425,7 @@ class TestWorktreePortability:
         "root_policy,data_policy",
         [("true", "true"), ("true", "false"), ("true", None), ("false", "true"), (None, "true")],
     )
-    def test_runtime_paired_repository_policy(
+    def test_runtime_policy_ignores_a_leftover_booley_dir_repository(
         self, tmp_path, git_versions, root_policy, data_policy
     ):
         git_init(tmp_path)
@@ -434,12 +436,8 @@ class TestWorktreePortability:
         git_versions((2, 53, 0))
         findings = self._inspect(project, None, True)
         warnings = [item for item in findings if item.severity is Severity.WARN]
-        assert bool(warnings) is (root_policy != "true" or data_policy != "true")
-        if root_policy == "true" and data_policy != "true":
-            scoped = [item for item in warnings if item.subject == str(project.booley_dir)]
-            assert len(scoped) == 1
-            assert "container-only" in scoped[0].message
-            assert "do not run host `git worktree prune`" in scoped[0].message
+        assert bool(warnings) is (root_policy != "true")
+        assert not [item for item in warnings if item.subject == str(project.booley_dir)]
 
     @pytest.mark.parametrize("version", [(2, 47, 9), None])
     @pytest.mark.parametrize("extension", [False, True])
@@ -683,7 +681,6 @@ class TestWorktreePortability:
         problem = {
             "absolute": "absolute .git pointer",
             "unreadable": "unreadable worktree registration",
-            "paired": "absolute core.hooksPath",
         }.get(row)
         if problem is None:
             assert warnings == []
@@ -693,14 +690,16 @@ class TestWorktreePortability:
         if row == "absolute":
             assert any(f"{outer}" in m and "absolute reverse gitdir" in m for m in warnings)
         if row == "paired":
-            assert any(str(paired) in message for message in warnings)
+            # A linked worktree of a leftover `.booley/.git` is not the Project's.
+            assert not any(str(paired) in message for message in warnings)
 
 
 def test_containment_report_alias_and_symlinks(tmp_path, monkeypatch):
     root, alias = tmp_path / "selected", tmp_path / "alias"
     for directory in (root, alias):
         (directory / "reports").mkdir(parents=True)
-    monkeypatch.setattr(sandbox_layout, "BOOLEY_DIR_TARGET", root.as_posix())
+    # No test runs inside a Sandbox's /work/.booley mount: give the in-Sandbox spelling tmp_path.
+    monkeypatch.setattr(doctor, "PROJECT_DATA_MOUNT_PATH", root.as_posix())
     original = Path.samefile
     calls = []
 
@@ -740,7 +739,8 @@ def test_containment_report_rebased_alias_child_symlink(tmp_path, monkeypatch):
     monkeypatch.setattr(
         Path, "samefile", lambda p, q: {p, Path(q)} == {root, alias} or original(p, q)
     )
-    monkeypatch.setattr(sandbox_layout, "BOOLEY_DIR_TARGET", root.as_posix())
+    # No test runs inside a Sandbox's /work/.booley mount: give the in-Sandbox spelling tmp_path.
+    monkeypatch.setattr(doctor, "PROJECT_DATA_MOUNT_PATH", root.as_posix())
     project = SimpleNamespace(booley_dir=root, project_root=tmp_path)
 
     def hint(path):
@@ -765,16 +765,16 @@ def test_autocrlf_true_warns_before_a_checkout_breaks(tmp_path: Path, true_value
     assert [finding.severity for finding in report.findings] == [Severity.WARN]
 
 
-def test_nested_crlf_failure_names_project_data_repository(tmp_path: Path):
-    _line_endings_repo(tmp_path, "false", _LF_FILE)
-    booley_dir = tmp_path / ".booley"
+def test_external_crlf_failure_names_the_booley_directory(tmp_path: Path):
+    project, booley_dir = tmp_path / "project", tmp_path / "data"
+    _line_endings_repo(project, "false", _LF_FILE)
     booley_dir.mkdir()
     hook = ("hooks/post-setup.sh", b"#!/bin/sh\nset -euo pipefail\n")
     (booley_dir / "hooks").mkdir()
     _line_endings_repo(booley_dir, "true", (hook,))
     _recheckout(booley_dir, hook[0])
 
-    report = _inspect_line_endings(tmp_path, booley_dir)
+    report = _inspect_line_endings(project, booley_dir)
 
     (failed,) = _findings(report, Severity.FAIL)
     assert "Booley Directory" in failed.message
@@ -782,13 +782,12 @@ def test_nested_crlf_failure_names_project_data_repository(tmp_path: Path):
     assert any("Project Root" in f.message for f in _findings(report, Severity.PASS))
 
 
-def test_nested_autocrlf_warning_has_project_data_subject(tmp_path: Path):
-    _line_endings_repo(tmp_path, "false")
-    booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
+def test_external_autocrlf_warning_has_project_data_subject(tmp_path: Path):
+    project, booley_dir = tmp_path / "project", tmp_path / "data"
+    _line_endings_repo(project, "false")
     _line_endings_repo(booley_dir, "true")
 
-    (warning,) = _findings(_inspect_line_endings(tmp_path, booley_dir), Severity.WARN)
+    (warning,) = _findings(_inspect_line_endings(project, booley_dir), Severity.WARN)
 
     assert warning.check_id == "git.autocrlf-risk"
     assert warning.subject == "project-data"

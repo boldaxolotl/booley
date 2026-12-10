@@ -61,11 +61,23 @@ def test_a_booley_directory_repository_gets_only_the_leftover_warning(tmp_path, 
     _commit(booley_dir, "baseline.txt")
     _git(booley_dir, "branch", "booley-worktree/gone")
     refs = _git(booley_dir, "for-each-ref")
+    # The Project repository is current, so a prune guard or link policy finding
+    # could only come from the leftover.
+    _git(root, "config", "gc.worktreePruneExpire", "never")
+    _git(root, "config", "worktree.useRelativePaths", "true")
 
     result = _doctor(monkeypatch, root)
 
     [warning] = _warnings(result, "stealth.booley-dir-repository")
     assert warning.subject == ".booley/.git"
+    naming_the_leftover = [
+        (f.check_id, f.subject, f.message)
+        for f in result.findings
+        if f.severity != "pass"
+        and f.check_id != "stealth.booley-dir-repository"
+        and (str(booley_dir) in f.message or f.subject in {str(booley_dir), "project-data"})
+    ]
+    assert naming_the_leftover == []
     removed = (
         "destination-branch-missing",
         "destination-branch-unreadable",

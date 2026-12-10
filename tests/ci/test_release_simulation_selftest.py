@@ -68,10 +68,10 @@ def _fake_python(
     return fake
 
 
-def test_main_guards_every_worktree_repository_and_records_evidence(
+def test_main_guards_the_project_repository_and_records_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Doctor's prune guard also checks a standalone nested Booley Directory's repository (#915)."""
+    """Only the Project repository is guarded; a leftover `.booley/.git` is left alone (#7106)."""
     project = repository(tmp_path / "project")
     booley_dir = repository(project / ".booley")
     _write_project_config(project, synth_enabled=False)
@@ -83,10 +83,10 @@ def test_main_guards_every_worktree_repository_and_records_evidence(
     monkeypatch.setenv(
         "PYTHONPATH", f"{src_path}{os.pathsep}{existing_py}" if existing_py else src_path
     )
-    # Reproduce docker-publish.yml's Sandbox env, /booley mount, and inherited exposure-narrowing.
+    # Reproduce docker-publish.yml's Sandbox env, /work/.booley mount, and inherited exposure-narrowing.
     monkeypatch.setenv("BOOLEY_IN_SANDBOX", "1")
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    monkeypatch.setenv("BOOLEY_DIR", "/booley")
+    monkeypatch.setenv("BOOLEY_DIR", "/work/.booley")
     monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "external-logs"))
     monkeypatch.setenv("BOOLEY_MCP_TOOLS", "booley_status")
     monkeypatch.setenv("BOOLEY_NESTED_AGENT", "1")
@@ -119,9 +119,9 @@ def test_main_guards_every_worktree_repository_and_records_evidence(
     assert {"bwave", "lint", "sim", "booley_status", "booley_poll"} <= set(document["mcp_tools"])
     assert document["eda_tools"] == list(_EDA_TOOLS)
     assert [call.args for call in fake.calls()] == [["doctor", "--deep", "--skip-agent-checks"]]
-    for guarded in (project, booley_dir):
-        value = git(guarded, "config", "--local", "--get", "gc.worktreePruneExpire")
-        assert value == "never", guarded
+    assert git(project, "config", "--local", "--get", "gc.worktreePruneExpire") == "never"
+    leftover_config = (booley_dir / ".git" / "config").read_text(encoding="utf-8")
+    assert "worktreePruneExpire" not in leftover_config
 
 
 @pytest.mark.parametrize(

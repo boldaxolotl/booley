@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 from tests.audit.test_core_tree_inspection import (
-    _BAD_DEPEND_CORE,
     _NO_HAZARDS,
     _PROVIDER_CORE,
     _rows,
@@ -15,7 +14,6 @@ from tests.audit.test_core_tree_inspection import (
 )
 from tests.conftest import symlink_or_skip
 
-from booley.audit import core_tree_inspection
 from booley.audit.diagnostic_results import DiagnosticDetail, Severity
 
 
@@ -106,15 +104,3 @@ def test_real_links_to_different_ancestors_group_by_resolved_target(tmp_path):
     assert any(
         f"1 link resolves to ancestor {(tmp_path / 'nested').resolve()} (" in m for m in failures
     )
-
-
-def test_selected_core_behind_a_linked_folder_stays_owned(tmp_path):
-    real = tmp_path / ".booley" / "real-cores"
-    real.mkdir(parents=True)
-    symlink_or_skip(tmp_path / ".booley" / "cores", "real-cores", target_is_directory=True)
-    _write_core(real, _BAD_DEPEND_CORE)
-    core = tmp_path / ".booley" / "cores" / "design.core"
-    rejected = core_tree_inspection.fusesoc_rejected_cores(tmp_path)
-
-    assert core_tree_inspection.owned_core_files(tmp_path, ("sim",)) == {core}
-    assert core_tree_inspection.rejected_target_core(tmp_path, "sim", rejected) == core

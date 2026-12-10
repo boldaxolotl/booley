@@ -128,26 +128,33 @@ def test_common_state_in_worktree_passes_without_stale_copies(
     ]
 
 
-def test_common_state_in_worktree_ignores_tracked_paths_in_paired_checkout(tmp_path, monkeypatch):
+def test_common_state_in_worktree_reports_state_only_a_leftover_tracks(tmp_path, monkeypatch):
     worktree = _linked_worktree(tmp_path, versioned=True, paired=True)
     paired = worktree / ".booley"
-    # Committed in the Versioned Booley Directory, so present in every Paired Checkout.
+    # Committed only in the leftover `.booley/.git`; the Project repository does not track them.
     _plant(paired / "plans" / "p.md")
     _plant(paired / "docker" / "Dockerfile")
     _identify(paired)
     _git(paired, "add", "-f", "plans", "docker")
     _git(paired, "commit", "-m", "common files")
 
-    clean = _doctor(monkeypatch, tmp_path / "project")
-    assert _messages(clean, "pass", "Common Booley State")
-    assert _warnings(clean, "project-data.common-state-in-worktree") == []
+    result = _doctor(monkeypatch, tmp_path / "project")
 
-    _plant(paired / "runtime" / "job-handles" / "a")
-    [warning] = _warnings(
-        _doctor(monkeypatch, tmp_path / "project"), "project-data.common-state-in-worktree"
-    )
-    assert "job-handles" in warning.message
-    assert "plans" not in warning.message and "docker" not in warning.message
+    warnings = _warnings(result, "project-data.common-state-in-worktree")
+    assert len(warnings) == 1, _messages(result, "pass", "Common Booley State")
+    assert "plans" in warnings[0].message and "docker" in warnings[0].message
+
+
+def test_common_state_the_project_repository_tracks_is_not_reported(tmp_path, monkeypatch):
+    worktree = _linked_worktree(tmp_path, versioned=False, paired=False)
+    _plant(worktree / ".booley" / "plans" / "p.md")
+    _git(worktree, "add", "-f", ".booley/plans/p.md")
+    _git(worktree, "commit", "-m", "tracked plan")
+    _git(worktree / ".booley", "init")  # Leftover metadata made after the Project tracked it.
+
+    result = _doctor(monkeypatch, tmp_path / "project")
+
+    assert _warnings(result, "project-data.common-state-in-worktree") == []
 
 
 @pytest.mark.parametrize(

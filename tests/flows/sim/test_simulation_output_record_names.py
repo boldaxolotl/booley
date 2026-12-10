@@ -88,6 +88,26 @@ def test_record_detail_names_the_simulation_record_and_its_dependency(
         assert row["dependency"] not in {"local_campaign", "external_origin_campaign"}
 
 
+def test_relative_report_dir_keeps_the_run_record_local(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relative ``--report-dir`` is taken from the current directory, so the Record stays local."""
+    monkeypatch.chdir(tmp_path)
+    run = run_simulation_record_sim(
+        tmp_path,
+        monkeypatch,
+        {"lite": ["smoke"]},
+        PASS_PROCESS,
+        target="lite",
+        report_dir=Path("reports"),
+    )
+    assert run.result.exit_code == 0, run.result.outcome.report_text
+
+    row = _json(tmp_path / "reports/sim/1/report.json")["detail"]["records"]["lite"]
+    assert row["dependency"] == "local_record"
+    assert row["artifacts"]["simulation"]["path_base"] == "report_invocation"
+
+
 def test_coverage_reports_name_the_coverage_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

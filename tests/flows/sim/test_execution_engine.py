@@ -78,10 +78,7 @@ from tests.flows.sim.launched_work import launched_work
 from tests.flows.sim.leased_session import canned_build_session, split_invoker
 from tests.flows.sim.prepared_group import run_prepared_group
 from tests.flows.sim.simulation_record_test_support import publish_record, recorded_manifest
-from tests.flows.sim.test_verilator_build_reuse_engine import (
-    _edit_keeping_mtime,
-    _isolate_native_cores,
-)
+from tests.flows.sim.test_verilator_build_reuse_engine import _edit_keeping_mtime
 from tests.fusesoc_test_support import is_fusesoc_command
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
@@ -1846,19 +1843,12 @@ def _assert_execution_trace(
     [False, pytest.param(True, marks=pytest.mark.native_bwave)],
     ids=["execution", "queryable"],
 )
-@pytest.mark.parametrize("stealth", [False, True], ids=["plain", "stealth"])
 def test_icarus_trace_reaches_execution_on_first_and_repeat_run(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    stale_icarus: _StaleIcarus,
-    queryable: bool,
-    stealth: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale_icarus: _StaleIcarus, queryable: bool
 ) -> None:
     native_bwave = runtime_paths.native_bwave_binary()
     if queryable and native_bwave is None:
         pytest.skip("native B-Wave binary is required to verify a queryable Trace Artifact")
-    if stealth:
-        _isolate_native_cores(stale_icarus.project, core="multi.core")
     _write_fake_trace_tools(tmp_path)
     if not queryable:
         fake_native_binary(tmp_path / "bwave", monkeypatch).answer(
@@ -1892,10 +1882,9 @@ def _project_bytes(project: Path) -> dict[str, bytes]:
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
-@pytest.mark.parametrize("stealth", [False, True], ids=["plain", "stealth"])
 @pytest.mark.parametrize("tool", ["icarus", "verilator"])
 def test_traced_run_killed_in_setup_leaves_the_project_unchanged(
-    tmp_path: Path, tool: str, stealth: bool
+    tmp_path: Path, tool: str
 ) -> None:
     from tests.flows.sim.test_simulation_record_crash_matrix import _KILLED, _run_killed
 
@@ -1905,8 +1894,6 @@ def test_traced_run_killed_in_setup_leaves_the_project_unchanged(
     _write_runtime_input_project(
         project, tool_declaration=f"    flow: sim\n    flow_options: {{tool: {tool}}}\n"
     )
-    if stealth:
-        _isolate_native_cores(project, core="runtime_input.core")
     handle = TargetCatalog.build(project).select("sim", for_flow="sim")
     before = _project_bytes(project)
 

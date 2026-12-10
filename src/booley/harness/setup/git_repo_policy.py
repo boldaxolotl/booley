@@ -18,7 +18,7 @@ import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 
-from booley.core.booley_dir import BooleyPaths
+from booley.core.booley_dir import BooleyPaths, is_leftover_booley_dir_repository
 from booley.harness.bootstrap import RELATIVE_WORKTREE_MIN_GIT_VERSION, parse_git_version
 from booley.harness.setup.common import InitContext, current, info, note, ok, skip, warn
 from booley.harness.setup.line_endings import (
@@ -289,14 +289,22 @@ WORKTREE_RELATIVE_KEY = "worktree.useRelativePaths"
 def worktree_policy_repositories(
     project_root: Path, *, booley_dir: Path | None = None
 ) -> tuple[Path, ...]:
-    """Return durable repositories that create worktrees."""
+    """Return durable repositories that create worktrees.
+
+    An external Booley Directory with its own repository is one; a ``.git`` left
+    inside the Project's own Booley Directory is not (ADR 0108).
+    """
     repositories = [project_root]
     if booley_dir is None:
         try:
             booley_dir = BooleyPaths.for_checkout(project_root).checkout_dir
         except FileNotFoundError:
             return tuple(repositories)
-    if booley_dir != project_root and _policy_standalone_repository(booley_dir):
+    if (
+        booley_dir != project_root
+        and not is_leftover_booley_dir_repository(project_root, booley_dir)
+        and _policy_standalone_repository(booley_dir)
+    ):
         repositories.append(booley_dir)
     return tuple(repositories)
 

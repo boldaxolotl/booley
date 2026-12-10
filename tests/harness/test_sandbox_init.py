@@ -25,7 +25,7 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="a Sandbox is al
 
 CORE_TEXT = "CAPI=2:\nname: example:lib:cpu:1.0\n"
 GIT_IDENTITY = ("-c", "user.name=Publisher", "-c", "user.email=publisher@example.invalid")
-ISSUED_MOUNTINFO = "1 0 0:1 / /booley ro - ext4 /dev/x ro\n"
+ISSUED_MOUNTINFO = "1 0 0:1 / /work/.booley ro - ext4 /dev/x ro\n"
 PLAIN_MOUNTINFO = "1 0 0:1 / / rw - overlay overlay rw\n2 1 0:2 / /work rw - ext4 /dev/x rw\n"
 
 
@@ -367,13 +367,13 @@ def test_sandbox_init_refuses_host_policy_in_project_config(
 def test_sandbox_init_applies_the_line_ending_policy(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Line-ending normalization runs as on a first host init, in both checkouts."""
+    """Line-ending normalization runs as on a first host init, in the Project repository only."""
     for repository in (project, project / ".booley"):
         _git(repository, "config", "--local", "core.autocrlf", "true")
 
     assert _booley_init(project, monkeypatch) == 0
 
-    for repository in (project, project / ".booley"):
-        assert _local_config(repository, "core.autocrlf") == "false"
+    assert _local_config(project, "core.autocrlf") == "false"
+    assert _local_config(project / ".booley", "core.autocrlf") == "true"
     assert not (project / ".git" / "info" / "attributes").exists()
     assert not (project / ".gitattributes").exists()

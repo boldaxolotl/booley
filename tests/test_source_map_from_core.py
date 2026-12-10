@@ -175,11 +175,11 @@ def test_source_dirs_from_core(tmp_path: Path, body: str, expected: tuple[list[s
 
 
 def test_core_source_symlink_normalizes_to_tracked_repo_path(tmp_path: Path):
-    """A core in the Booley Directory may expose repository sources through a symlink."""
+    """A nested core may expose repository sources through a symlink."""
     (tmp_path / "src" / "rtl").mkdir(parents=True)
     (tmp_path / "src" / "rtl" / "dut.sv").write_text("module dut; endmodule\n")
-    core_dir = tmp_path / ".booley" / "cores"
-    core_dir.mkdir(parents=True)
+    core_dir = tmp_path / "hw"
+    core_dir.mkdir()
     symlink_or_skip(core_dir / "src", tmp_path / "src", target_is_directory=True)
     _write_core(
         core_dir / "dut.core",

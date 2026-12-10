@@ -33,19 +33,19 @@ def untracked_common_paths(worktree: Path, booley_dir: Path) -> list[str]:
 
 
 def tracked_booley_paths(worktree: Path, booley_dir: Path) -> set[str]:
-    """Return Git-tracked paths under *booley_dir*, relative to it and ``/``-separated.
+    """Return paths the Project repository tracks under *booley_dir*, relative to it and ``/``-separated.
+
+    A ``.git`` left inside the Booley Directory is ignored.
 
     Raises:
         subprocess.CalledProcessError: ``git ls-files`` failed, so tracked paths cannot be told apart.
     """
-    own_repository = (booley_dir / ".git").exists()
-    cwd = booley_dir if own_repository else worktree
     relative = booley_dir.relative_to(worktree).as_posix()
-    args = ["ls-files", "-z"] if own_repository else ["ls-files", "-z", "--", relative]
-    result = project_repositories.run_git(cwd, *args)
+    args = ["ls-files", "-z", "--", relative]
+    result = project_repositories.run_git(worktree, *args)
     if result.returncode != 0:
         raise subprocess.CalledProcessError(result.returncode, args, stderr=result.stderr)
-    prefix = "" if own_repository else f"{relative}/"
+    prefix = f"{relative}/"
     return {name.removeprefix(prefix) for name in result.stdout.split("\0") if name}
 
 

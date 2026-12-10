@@ -425,5 +425,6 @@ def test_untracked_live_core_is_not_an_exported_target(tmp_path: Path) -> None:
 
     live = {h.vlnv for h in TargetCatalog.build(repo).list()}
     exported = {h.vlnv for h in TargetCatalog.build(result.root).list()}
-    assert {"acme:ip:live_rtl:1.0", "acme:ip:live_booley:1.0"} <= live
+    # `.booley/cores/` is retired: its files declare no Target, live or exported.
+    assert live == {"acme:ip:alpha:1.0", "acme:ip:live_rtl:1.0"}
     assert exported == {"acme:ip:alpha:1.0"}

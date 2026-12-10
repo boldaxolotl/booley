@@ -21,10 +21,8 @@ from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.eda import EdaConfig, parse_eda_config
 from booley.core.booley_dir import BooleyPaths, linked_worktree_main, resolve_main_checkout_root
 from booley.core.booley_dir_parts import in_linked_worktree
-from booley.core.booley_layout import BooleyLayoutError
 from booley.core.config_paths import resolve_toml
 from booley.core.host_shell import quote_arg
-from booley.fusesoc import fusesoc_registry
 from booley.harness.bootstrap import RELATIVE_WORKTREE_MIN_GIT_VERSION, parse_git_version
 from booley.harness.setup import stealth_retirement
 from booley.harness.setup.git_repo_policy import (
@@ -118,7 +116,7 @@ def check_guidance(project: ProjectAudit) -> DiagnosticReport:
 def check_booley_dir_cores(project: ProjectAudit) -> DiagnosticReport:
     """Grade authored cores; never repairs."""
     report = Findings()
-    _check_booley_dir_cores(project.project_root, project.booley_dir, report)
+    _check_booley_dir_cores(project.booley_dir, report)
     return report.report()
 
 
@@ -448,26 +446,15 @@ def _worktree_metadata_problems(worktree: Path) -> tuple[str, ...]:
 
 
 def _live_worktree_paths(project: ProjectAudit) -> tuple[Path, ...]:
-    # Git's registry is shared by every checkout of the repository, so any of them lists
-    # the linked worktrees: T3 Code's anywhere on disk and old ones under .booley/worktrees/.
+    # Git's registry is shared by every checkout of the Project repository, so any of
+    # them lists its linked worktrees: T3 Code's anywhere on disk and old ones under
+    # .booley/worktrees/. A `.git` left inside a Booley Directory is not inspected.
     main = resolve_main_checkout_root(project.project_root)
     try:
         entries = list_worktrees(main)
     except (subprocess.TimeoutExpired, OSError):
         return ()
-    worktrees: list[Path] = []
-    for entry in entries[1:]:
-        outer = entry.path
-        if not (outer / ".git").is_file():
-            continue
-        worktrees.append(outer)
-        try:
-            paired = BooleyPaths.for_checkout(outer).checkout_dir
-        except (FileNotFoundError, ValueError, BooleyLayoutError):
-            continue  # No Booley Directory, or a retired layout: only the outer is checked.
-        if paired.is_relative_to(outer) and (paired / ".git").is_file():
-            worktrees.append(paired)
-    return tuple(worktrees)
+    return tuple(entry.path for entry in entries[1:] if (entry.path / ".git").is_file())
 
 
 def _inspect_live_worktrees(project: ProjectAudit, report: Findings) -> None:
@@ -682,10 +669,10 @@ def _in_nested_git_checkout(relative: Path, booley_dir: Path) -> bool:
     )
 
 
-def _check_booley_dir_cores(project_root: Path, booley_dir: Path, report: Findings) -> None:
-    """Diagnose leftover, stranded and colliding authored cores."""
+def _check_booley_dir_cores(booley_dir: Path, report: Findings) -> None:
+    """Diagnose leftover and stranded authored cores."""
     cores_root = booley_dir / "cores"
-    # Unfiltered: Booley's core scan still reads every subfolder, ``cores/tmp`` included.
+    # Unfiltered: Booley reads no core here, so report every one, ``cores/tmp`` included.
     leftover = sorted(cores_root.rglob("*.core"))
     if leftover:
         names = ", ".join(p.relative_to(cores_root).as_posix() for p in leftover)
@@ -717,13 +704,3 @@ def _check_booley_dir_cores(project_root: Path, booley_dir: Path, report: Findin
         )
     else:
         report.pass_("no authored .core stranded in the Booley Directory")
-
-    try:
-        TargetCatalog.build(project_root).list()
-    except fusesoc_registry.CoreCollisionError as exc:
-        report.fail(str(exc), "rename or delete one of the colliding cores")
-    except fusesoc_registry.FuseSocError:
-        # Unreadable/misnamed cores are the core-audit checks' beat, not ours.
-        return
-    else:
-        report.pass_("no VLNV collision between authored cores")
