@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from booley.flows.sim import coverage_sqlite
 from tests.harness.test_coverage_cli import (
     _ALL_LINES,
     _run,
@@ -40,17 +41,20 @@ def test_coverage_record_swapped_for_a_junction_is_refused(tmp_path, monkeypatch
     record = persist_record(tmp_path)
     target = record.parent
     moved = target.with_name(f"{target.name}-real")
-    lexical_check = coverage_sqlite.report_link_ancestor
+    real_open = os.open
 
-    def check_then_swap(path: Path) -> Path | None:
-        """Run the real check, then race a junction into the checked path before the open."""
-        found = lexical_check(path)
-        if not moved.exists() and path == record.absolute():
+    def open_after_swap(
+        file: str | os.PathLike[str], flags: int, *args: Any, **kwargs: Any
+    ) -> int:
+        """Race a junction into the record's path just before the OS opens it."""
+        if not moved.exists() and Path(file) == record.absolute():
             target.rename(moved)
             _winapi.CreateJunction(str(moved), str(target))
-        return found
+        return real_open(file, flags, *args, **kwargs)
 
-    monkeypatch.setattr(coverage_sqlite, "report_link_ancestor", check_then_swap)
+    # Every lexical link check has passed when the record is opened, so only the open's
+    # own final-path comparison can see a junction that appears in between.
+    monkeypatch.setattr(os, "open", open_after_swap)
     try:
         code, out, err = _run(monkeypatch, capsys, str(record))
     finally:

@@ -42,8 +42,6 @@ class _FakeKernel32:
 def test_import_enables_virtual_terminal_on_a_windows_console(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Reloading re-runs the import-time decision; teardown restores the original flag.
-    monkeypatch.setattr(colors, "COLORS_ENABLED", colors.COLORS_ENABLED)
     monkeypatch.delenv("NO_COLOR", raising=False)
     monkeypatch.delenv("FORCE_COLOR", raising=False)
     monkeypatch.setenv("TERM", "xterm")
@@ -51,7 +49,13 @@ def test_import_enables_virtual_terminal_on_a_windows_console(
     kernel32 = _FakeKernel32()
     monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=kernel32), raising=False)
 
-    assert importlib.reload(colors).COLORS_ENABLED is True
+    original = colors.COLORS_ENABLED
+    try:
+        enabled = importlib.reload(colors).COLORS_ENABLED
+    finally:
+        colors.COLORS_ENABLED = original  # the reload re-ran the import-time decision
+
+    assert enabled is True
     assert kernel32.handles == [_STD_OUTPUT_HANDLE]
     assert kernel32.modes_set == [
         (kernel32.handle, _STARTING_MODE | _ENABLE_VIRTUAL_TERMINAL_PROCESSING)

@@ -490,7 +490,9 @@ class TestT3CodeRelay:
                 relay_flags.append(kwargs.get("creationflags", 0))
             return real_popen(argv, **kwargs)
 
-        monkeypatch.setattr(subprocess, "Popen", spy)
+        monkeypatch.setattr(  # boundary: process creation; the spy forwards to the real Popen
+            subprocess, "Popen", spy
+        )
         try:
             started_relay = t3_relay.start(workspace, "one")
         finally:
@@ -536,7 +538,9 @@ def test_host_attachment_supervises_a_transport_child_on_windows(
         version = str(execution_records.PROTOCOL_VERSION)
         return [sys.executable, "-c", _TRANSPORT_CHILD, execution_id, str(booley_dir), version]
 
-    monkeypatch.setattr(runtime_attachment, "exec_argv", transport)
+    monkeypatch.setattr(  # boundary: the `docker exec` argv; Windows runners have no Docker
+        runtime_attachment, "exec_argv", transport
+    )
     # Host signals are captured only on the main thread, where the SIGHUP probe runs.
     assert threading.current_thread() is threading.main_thread()
     handlers = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}
