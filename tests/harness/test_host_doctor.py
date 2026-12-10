@@ -16,7 +16,7 @@ from booley.config.sandbox import project_image_name
 from booley.core.user_paths import config_dir
 from booley.harness import doctor
 from booley.harness.setup import readiness
-from booley.runtime import images, session
+from booley.runtime import auth_token, images, session
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_spec import SandboxSpec
 from tests.architecture.import_graph import analyze_imports
@@ -326,10 +326,11 @@ def test_host_doctor_and_doctor_module_boundaries() -> None:
     for name in _EXTRACTED_DOCTOR_NAMES:
         assert not hasattr(doctor, name), f"extracted host helper still on doctor: {name}"
 
-    tree = ast.parse((src_root / "harness" / "doctor.py").read_text(encoding="utf-8"))
+    # The agent credential section, which both Doctor commands run, calls its own producers.
     referenced = {
         node.attr
-        for node in ast.walk(tree)
+        for module in ("doctor.py", "doctor_agent_credentials.py")
+        for node in ast.walk(ast.parse((src_root / "harness" / module).read_bytes()))
         if isinstance(node, ast.Attribute)
         and isinstance(node.value, ast.Name)
         and node.value.id == "host_doctor"
@@ -570,8 +571,6 @@ def test_host_doctor_refuses_inside_a_sandbox(
         ("unreadable-config", 1, "Sandbox checks skipped - no valid project config"),
         ("linked-booley-dir", 1, "project.booley-dir-link"),
         ("corrupt-recovery-journal", 1, "cannot check for pending Sandbox recovery"),
-        # Auditing [agent] auth stays with `booley doctor`; this run only drops the note.
-        ("retired-auth", 0, "Sandbox setup checks"),
     ],
 )
 def test_host_doctor_stops_where_the_project_cannot_be_read(
@@ -590,8 +589,6 @@ def test_host_doctor_stops_where_the_project_cannot_be_read(
             journal.write_bytes(b"{not-json\n")
     elif case == "unreadable-config":
         config.write_bytes(b"[project\n")
-    elif case == "retired-auth":
-        config.write_bytes(config.read_bytes().replace(b'"subscription"', b'"auto"'))
     else:
         moved = booley_dir.rename(tmp_path / "elsewhere")
         try:
@@ -606,3 +603,129 @@ def test_host_doctor_stops_where_the_project_cannot_be_read(
     # Without a declared policy that signs in inside the Sandbox, there is no such note.
     if case != "corrupt-recovery-journal":
         assert "subscription sign-in is checked" not in out
+
+
+_FIXTURE_AGENT = b'[agent]\nauth = "subscription"\n'
+_CODEX_API_KEY = b'[agent]\nclis = ["codex"]\ndefault = "codex"\nauth = "api_key"\n'
+_CODEX_KEY_MISSING = "codex: no usable credential under auth = 'api_key'"
+_AUTH_ROW = "claude: booley.toml [agent] auth {}; detected: subscription"
+_PIN_ENV = {"BOOLEY_GATEWAY_MODEL": "synthetic-model", "BOOLEY_GATEWAY_EFFORT": "turbo"}
+
+# case -> ([agent] table, glyph, message fragment, identity, hint fragment, exit code)
+_HOST_CREDENTIAL_CASES = {
+    "stored-key-readable": (
+        _CODEX_API_KEY,
+        "!",
+        "stored credential is readable by others",
+        "agent.stored-credential-permissions:codex",
+        "chmod 600",
+        0,
+    ),
+    "required-key-missing": (
+        _CODEX_API_KEY,
+        "\u2717",
+        _CODEX_KEY_MISSING,
+        "agent.credential-missing:codex",
+        "",
+        1,
+    ),
+    "optional-key-missing": (
+        b'[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\n'
+        b'[agent.auth]\nclaude = "subscription"\ncodex = "api_key"\n',
+        "!",
+        _CODEX_KEY_MISSING,
+        "agent.credential-missing:codex",
+        "",
+        0,
+    ),
+    "auth-unset": (
+        b"[agent]\n",
+        "\u2717",
+        _AUTH_ROW.format("is not set"),
+        "agent.credential-policy:claude",
+        "",
+        1,
+    ),
+    "auth-retired": (
+        b'[agent]\nauth = "auto"\n',
+        "\u2717",
+        _AUTH_ROW.format("'auto' is retired"),
+        "agent.credential-policy:claude",
+        "",
+        1,
+    ),
+    "auth-visitor": (
+        b'[agent]\nauth = "visitor"\n',
+        "\u2717",
+        _AUTH_ROW.format("'visitor' applies only in a Sandbox set up by hand"),
+        "agent.credential-policy:claude",
+        "",
+        1,
+    ),
+    "pin-ignored": (
+        _FIXTURE_AGENT,
+        "\u00b7",
+        "BOOLEY_GATEWAY_MODEL and BOOLEY_GATEWAY_EFFORT ignored",
+        "",
+        "",
+        0,
+    ),
+}
+
+
+def _host_credentials_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_table: bytes
+) -> None:
+    """A host Project whose ``[agent]`` is *agent_table*, with no host credential anywhere."""
+    booley_dir, _ = _host_project(tmp_path, monkeypatch)
+    place(monkeypatch, RuntimeLocation.HOST)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    ambient = (
+        "BOOLEY_AGENT_APP BOOLEY_AGENT_CLIS BOOLEY_PRIMARY_PROVIDER BOOLEY_PRIMARY_AUTH "
+        "BOOLEY_GATEWAY_MODEL BOOLEY_GATEWAY_EFFORT"
+    )
+    for name in (*auth_token.CREDENTIAL_ENV_KEYS, *ambient.split()):
+        monkeypatch.delenv(name, raising=False)
+    config = booley_dir / "booley.toml"
+    config.write_bytes(config.read_bytes().replace(_FIXTURE_AGENT, agent_table))
+    # The issued record seeds the CLIs the table lists, so issuance itself stays current.
+    if b"codex" in agent_table:
+        policies = {"codex": "api_key"}
+        if b"claude" in agent_table:
+            policies = {"claude": "subscription", **policies}
+        app = next(iter(policies))
+        store_issued_spec(
+            tmp_path, SandboxSpec(image="unit-image", agent_app=app, cli_policies=policies)
+        )
+
+
+@pytest.mark.parametrize("case", list(_HOST_CREDENTIAL_CASES))
+def test_host_doctor_grades_host_agent_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    """`booley host doctor` grades each allowed Agent CLI's host credential, as `booley doctor` does."""
+    agent_table, glyph, fragment, identity, hint, code = _HOST_CREDENTIAL_CASES[case]
+    _host_credentials_project(tmp_path, monkeypatch, agent_table)
+    if case == "stored-key-readable":
+        auth_token.store_token("sk-synthetic-codex-key", "codex").chmod(0o644)
+    if case == "pin-ignored":
+        for name, value in _PIN_ENV.items():
+            monkeypatch.setenv(name, value)
+    Path.home()  # the fixture creates its home on first use
+    before = _tree(tmp_path, config_dir())
+
+    exit_code = run_booley(monkeypatch, "host", "doctor")
+    checks = capsys.readouterr().out.split("Summary")[0]
+
+    lines = checks.splitlines()
+    rows = [i for i, line in enumerate(lines) if fragment in line]
+    assert rows, f"no row reports {fragment!r}:\n{checks}"
+    row = lines[rows[0]]
+    assert row.lstrip().startswith(glyph), row
+    assert row.rstrip().endswith(identity), row
+    assert hint in lines[rows[0] + 1], checks
+    assert exit_code == code, checks
+    # The exit code is this row's alone: no other check FAILs.
+    assert [line for line in lines if line.lstrip().startswith("\u2717")] == [row][:code], checks
+    assert not any(value in checks for value in _PIN_ENV.values())
+    assert _tree(tmp_path, config_dir()) == before

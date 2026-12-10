@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from booley.audit.diagnostic_results import DiagnosticFinding
-from booley.harness import doctor, doctor_shared
+from booley.harness import doctor, doctor_agent_credentials, doctor_shared
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.sandbox_venue_fake import place
 
@@ -33,8 +33,6 @@ def credential_findings(root: Path, booley_toml: dict[str, Any]) -> list[Diagnos
     audit = doctor.ProjectAudit(
         project_root=root, booley_dir=root / ".booley", booley_toml=booley_toml, first_target=""
     )
-    # private: run_doctor_result runs every host, Docker and Flow probe first; this is its
-    # agent credential section alone.
     reporter = doctor_shared.Reporter.create()
-    doctor._run_agent_credential_checks(audit, reporter)
+    doctor_agent_credentials.run_agent_credential_checks(audit, reporter)
     return reporter.findings or []

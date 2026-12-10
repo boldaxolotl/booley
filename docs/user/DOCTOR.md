@@ -46,7 +46,10 @@ prints its findings but doesn't update them.
 
 Run `booley host doctor` in a host terminal, inside your Project, to check the
 host without changing anything: the Booley install, Docker, the Project
-configuration, the Sandbox Image, the Sandbox's setup, and Booley UI's relay. It
+configuration, the Sandbox Image, the Sandbox's setup, each Agent CLI's
+credentials on the host, and Booley UI's relay. The credential checks flag a
+stored credential others can read, a missing API key, an unset or stray
+`[agent] auth`, and gateway model or effort variables the host sets. It
 never starts the Sandbox and saves no health record. It also runs before
 `booley bootstrap` and reports a missing or mismatched install.
 
