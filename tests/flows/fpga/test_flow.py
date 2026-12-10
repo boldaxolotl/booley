@@ -38,13 +38,13 @@ from booley.flows.fpga.profiles import VIVADO_PROFILES
 from booley.flows.job_estimates import JobRequest
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.target_parameters import ParameterValue
-from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
+from booley.fusesoc import target_setup
 from booley.fusesoc.launcher import launcher_command
+from booley.fusesoc.target_setup import ResolvedFile, ResolvedTarget
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.runtime import resource_history
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle
+from booley.targets.domain import FuseSocError, TargetHandle, TargetResolutionError
 from tests.canned_process_support import canned_command
 from tests.flows.fpga.vivado_fake import FakeVivado, write_fpga_project
 from tests.subprocess_budget import run_bounded_child
@@ -54,8 +54,8 @@ from tests.time_budget import hang_guard_s, scaled
 _REAL_CATALOG_BUILD = TargetCatalog.build
 # Captured before the autouse fixtures patch them, so the real-fusesoc run can
 # restore the genuine resolver and setup command.
-_REAL_RESOLVE_HANDLE = fusesoc_registry.resolve_target_handle
-_REAL_SETUP_HANDLE = fusesoc_registry.setup_command_for_handle
+_REAL_RESOLVE_HANDLE = target_setup.resolve_target_handle
+_REAL_SETUP_HANDLE = target_setup.setup_command_for_handle
 
 
 def _layer_target_handle(project_root: Path | str, selector: str) -> TargetHandle:
@@ -214,7 +214,7 @@ def resolution(_adr0039_lenient_selection):
             return resolution.resolve(handle, build_root=build_root, **kwargs)
         return resolution.edit(_fake_fpga_resolved(root, config=handle.selector))
 
-    with patch.object(fusesoc_registry, "resolve_target_handle", side_effect=resolve):
+    with patch.object(target_setup, "resolve_target_handle", side_effect=resolve):
         yield resolution
 
 
@@ -476,7 +476,7 @@ def test_baseline_setup_records_keep_their_outcome_when_vivado_fails(
     """Judging a Target's failed Vivado run must not rewrite its successful setups."""
     _commit_project(tmp_path)
     vivado.answer(returncode=1)
-    real_resolve = fusesoc_registry.resolve_target_handle  # the autouse fake
+    real_resolve = target_setup.resolve_target_handle  # the autouse fake
 
     def resolve(handle, **kwargs):
         # The real resolver runs this command as the setup, through the Flow's runner.
@@ -487,7 +487,7 @@ def test_baseline_setup_records_keep_their_outcome_when_vivado_fails(
         )
         return real_resolve(handle, **kwargs)
 
-    with patch.object(fusesoc_registry, "resolve_target_handle", side_effect=resolve):
+    with patch.object(target_setup, "resolve_target_handle", side_effect=resolve):
         outcome = _fpga_flow(tmp_path, "--baseline", "HEAD").execute_prepared().outcome
 
     assert outcome.exit_code == EXIT_ERROR
@@ -600,7 +600,7 @@ def test_source_inspection_fault_stops_dry_and_real_runs(
 ) -> None:
     """Dry-run and dispatch must cross the same source-inspection boundary."""
     _write_project_config(tmp_path)
-    fault = fusesoc_registry.FuseSocError("source inspection rejected")
+    fault = FuseSocError("source inspection rejected")
 
     with patch.object(run_evidence, "capture_flow_source_evidence", side_effect=fault):
         outcome, _ = _run_fpga(tmp_path, *args)
@@ -621,7 +621,7 @@ def test_dry_run_reports_no_target_metadata_when_later_target_setup_fails(
     tmp_path: Path, vivado: FakeVivado, resolution: _Resolution
 ) -> None:
     _write_project_config(tmp_path)
-    resolution.errors["bad"] = fusesoc_registry.FuseSocError("setup rejected bad")
+    resolution.errors["bad"] = FuseSocError("setup rejected bad")
 
     outcome, _ = _run_fpga(tmp_path, "--dry-run", targets="good,bad")
 
@@ -840,7 +840,7 @@ def _refuse_configure(*_args, **_kwargs):
         pytest.param(_without_xdc, None, None, "no FPGA constraints", id="missing-xdc"),
         pytest.param(
             None,
-            fusesoc_registry.TargetResolutionError("no such target"),
+            TargetResolutionError("no such target"),
             None,
             "fpga planning failed",
             id="resolution-error",
@@ -948,7 +948,7 @@ def _real_fusesoc_fpga_outcome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     pytest.importorskip("fusesoc")
 
     monkeypatch.setattr(TargetCatalog, "build", _REAL_CATALOG_BUILD)
-    monkeypatch.setattr(fusesoc_registry, "setup_command_for_handle", _REAL_SETUP_HANDLE)
+    monkeypatch.setattr(target_setup, "setup_command_for_handle", _REAL_SETUP_HANDLE)
     project = tmp_path / "proj"
     monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
     sources = {
@@ -969,7 +969,7 @@ def _real_fusesoc_fpga_outcome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     def resolve(handle, **kwargs):
         return _REAL_RESOLVE_HANDLE(handle, **kwargs, fusesoc_cmd=fusesoc_cmd)
 
-    with patch.object(fusesoc_registry, "resolve_target_handle", side_effect=resolve):
+    with patch.object(target_setup, "resolve_target_handle", side_effect=resolve):
         outcome = _fpga_flow(project, targets="fpga").execute_prepared().outcome
     return project, outcome
 
@@ -1046,7 +1046,7 @@ def test_failed_fusesoc_setup_is_recorded_as_fpga_prepare(
 ) -> None:
     """The FPGA Flow's own setup runner measures the setup, whatever its outcome."""
     monkeypatch.setattr(TargetCatalog, "build", _REAL_CATALOG_BUILD)
-    monkeypatch.setattr(fusesoc_registry, "setup_command_for_handle", _REAL_SETUP_HANDLE)
+    monkeypatch.setattr(target_setup, "setup_command_for_handle", _REAL_SETUP_HANDLE)
     project = tmp_path / "proj"
     monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
     for name, text in {
@@ -1066,7 +1066,7 @@ def test_failed_fusesoc_setup_is_recorded_as_fpga_prepare(
     def resolve(handle, **kwargs):
         return _REAL_RESOLVE_HANDLE(handle, **kwargs, fusesoc_cmd=failing_setup)
 
-    with patch.object(fusesoc_registry, "resolve_target_handle", side_effect=resolve):
+    with patch.object(target_setup, "resolve_target_handle", side_effect=resolve):
         outcome = _fpga_flow(project, targets="fpga").execute_prepared().outcome
 
     assert outcome.exit_code == EXIT_ERROR
@@ -1500,9 +1500,7 @@ def test_planning_error_lists_each_target_error(
     tmp_path: Path, vivado: FakeVivado, resolution: _Resolution
 ) -> None:
     _write_project_config(tmp_path)
-    resolution.errors["default"] = fusesoc_registry.FuseSocError(
-        "projected core identity mismatch"
-    )
+    resolution.errors["default"] = FuseSocError("projected core identity mismatch")
 
     outcome, _ = _run_fpga(tmp_path)
 

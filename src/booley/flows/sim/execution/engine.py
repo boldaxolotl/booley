@@ -112,9 +112,10 @@ from booley.flows.target_test_plan import TargetTestPlan, TestRunLaunch, batch_t
 from booley.flows.target_test_plan_loading import load_target_test_plan, plusarg_parameter_names
 from booley.flows.terminal_progress import announce_unit, observe_source_names
 from booley.flows.test_runs import TestRun
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_setup
+from booley.fusesoc.launcher import OptionPatch
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle
+from booley.targets.domain import FuseSocError, TargetHandle
 
 from .artifacts import CompatibilityArtifactPolicy, TraceArtifactPolicy
 from .attempt import (
@@ -220,7 +221,7 @@ def _source_declarations(handle: TargetHandle) -> tuple[_SourceDeclaration, ...]
 
 
 def _declared_source_path(
-    item: fusesoc_registry.ResolvedFile, declarations: tuple[_SourceDeclaration, ...]
+    item: target_setup.ResolvedFile, declarations: tuple[_SourceDeclaration, ...]
 ) -> str | None:
     name = os.path.normpath(item.name).replace("\\", "/")
     matches = [
@@ -961,7 +962,7 @@ class SimulationExecution:
                     handle, build_root=build_root, lane_kind="unreserved"
                 )
                 adapter = _select_adapter(prepared)
-            except (SimulationBuildPreparationError, fusesoc_registry.FuseSocError) as exc:
+            except (SimulationBuildPreparationError, FuseSocError) as exc:
                 failed = BuildOutcome(
                     ran=False, verdict=None, failure_kind="infrastructure", reason=str(exc)
                 )
@@ -1520,7 +1521,7 @@ def _build_variant(trace: bool) -> str:
 
 def _build_patch(
     handle: TargetHandle, coverage: CoverageBuildVariant | None, *, trace: bool
-) -> tuple[fusesoc_registry.OptionPatch | None, TraceMode]:
+) -> tuple[OptionPatch | None, TraceMode]:
     """The launcher patch the build applies to the authored Target, and the trace mode."""
     if coverage is not None:
         patch = coverage_option_patch(

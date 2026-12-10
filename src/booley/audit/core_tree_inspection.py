@@ -17,7 +17,7 @@ from pathlib import Path
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.core.sandbox_detection import sandbox_doctor
-from booley.fusesoc import core_security, fusesoc_registry
+from booley.fusesoc import core_discovery, core_schema, core_security
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle
 
@@ -103,18 +103,16 @@ def owned_core_files(project_root: Path, seed_targets: Iterable[str]) -> set[Pat
 
 def _discovered_spelling(project_root: Path, core_file: Path) -> Path:
     """*core_file* as Core discovery spells it; Target handles carry resolved paths."""
-    cores = fusesoc_registry.discover_cores(project_root)
+    cores = core_discovery.discover_cores(project_root)
     if core_file in cores:
         return core_file
     return next((core for core in cores if core.resolve() == core_file), core_file)
 
 
-def fusesoc_rejected_cores(
-    project_root: Path,
-) -> dict[Path, fusesoc_registry.FuseSocCoreRejection]:
+def fusesoc_rejected_cores(project_root: Path) -> dict[Path, core_schema.FuseSocCoreRejection]:
     """Map every discovered ``.core`` FuseSoC ignores to its rejection."""
-    rejected: dict[Path, fusesoc_registry.FuseSocCoreRejection] = {}
-    for core_file in fusesoc_registry.discover_cores(project_root):
+    rejected: dict[Path, core_schema.FuseSocCoreRejection] = {}
+    for core_file in core_discovery.discover_cores(project_root):
         rejection = _fusesoc_core_rejection(core_file)
         if rejection is not None:
             rejected[core_file] = rejection
@@ -124,7 +122,7 @@ def fusesoc_rejected_cores(
 def rejected_target_core(
     project_root: Path,
     target: str,
-    rejected_cores: Mapping[Path, fusesoc_registry.FuseSocCoreRejection],
+    rejected_cores: Mapping[Path, core_schema.FuseSocCoreRejection],
 ) -> Path | None:
     """Return the FuseSoC-rejected core hosting Doctor Target *target*, if any."""
     if not rejected_cores:
@@ -162,7 +160,7 @@ def _check_setup_hazards(
             continue
     selected_closure = catalog.core_closure(selected_handles)
     required_cores = owned_cores | set(selected_closure or ())
-    hazards = fusesoc_registry.core_setup_hazards(root)
+    hazards = core_discovery.core_setup_hazards(root)
     if not hazards:
         findings.pass_(".core tree has no provider or recursive-symlink setup hazards")
         return
@@ -183,7 +181,7 @@ def _check_setup_hazards(
 
 
 def _report_recursive_symlink_hazards(
-    root: Path, hazards: list[fusesoc_registry.CoreSetupHazard], findings: Findings
+    root: Path, hazards: list[core_discovery.CoreSetupHazard], findings: Findings
 ) -> None:
     """Group resolved ancestors without conflating unresolved chain cycles."""
     groups: dict[Path, list[Path]] = {}
@@ -254,7 +252,7 @@ def _check_schema(
     unfollowable advice for a repo that must stay byte-identical to upstream.
     """
     schema_clean = True
-    for core_file in fusesoc_registry.discover_cores(request.project_root):
+    for core_file in core_discovery.discover_cores(request.project_root):
         core_findings, rejection = _core_schema_findings(core_file)
         if not core_findings:
             continue
@@ -277,7 +275,7 @@ def _check_schema(
 
 def _core_schema_findings(
     core_file: Path,
-) -> tuple[list[tuple[str, str]], fusesoc_registry.FuseSocCoreRejection | None]:
+) -> tuple[list[tuple[str, str]], core_schema.FuseSocCoreRejection | None]:
     """Return ``([(message, fix), ...], FuseSoC's rejection)`` for one ``.core``.
 
     Booley's host-side subset runs first; FuseSoC's own verdict follows as one
@@ -285,7 +283,7 @@ def _core_schema_findings(
     already describes the same CAPI2 entry. Booley-only metadata rows never
     suppress it: they do not say why FuseSoC ignores the file.
     """
-    findings = [(msg, _CORE_SCHEMA_FIX) for msg in fusesoc_registry.core_schema_errors(core_file)]
+    findings = [(msg, _CORE_SCHEMA_FIX) for msg in core_schema.core_schema_errors(core_file)]
     rejection = _fusesoc_core_rejection(core_file)
     if rejection is None:
         return findings, None
@@ -309,10 +307,10 @@ def _core_schema_findings(
     return findings, rejection
 
 
-def _fusesoc_core_rejection(core_file: Path) -> fusesoc_registry.FuseSocCoreRejection | None:
+def _fusesoc_core_rejection(core_file: Path) -> core_schema.FuseSocCoreRejection | None:
     """FuseSoC's verdict on a readable ``.core``; unreadable files have their own row."""
     try:
-        fusesoc_registry.read_core(core_file)
+        core_discovery.read_core(core_file)
     except FuseSocError:
         return None
-    return fusesoc_registry.fusesoc_core_rejection(core_file)
+    return core_schema.fusesoc_core_rejection(core_file)

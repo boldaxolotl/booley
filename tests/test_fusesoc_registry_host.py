@@ -9,29 +9,26 @@ from pathlib import Path
 import pytest
 
 from booley.core.host_shell import quote_arg
-from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.fusesoc_registry import (
-    FuseSocError,
-    MissingSourceError,
-    TargetResolutionError,
-    core_schema_errors,
+from booley.fusesoc import core_schema, target_sources
+from booley.fusesoc.core_discovery import (
     core_setup_hazards,
-    core_target_coverage_errors,
     core_target_doctor_flows,
     core_target_is_doctor_selftest,
     core_target_names,
     discover_cores,
-    missing_target_sources_for_ref,
-    parse_edam,
-    preflight_target_sources_for_ref,
     read_core,
-    resolve_target_handle,
-    setup_command_for_handle,
+)
+from booley.fusesoc.core_schema import core_schema_errors, core_target_coverage_errors
+from booley.fusesoc.launcher import launcher_command
+from booley.fusesoc.target_setup import parse_edam, resolve_target_handle, setup_command_for_handle
+from booley.fusesoc.target_sources import (
+    missing_target_sources_for_ref,
+    preflight_target_sources_for_ref,
     target_fileset_names,
     target_parameter_specs,
 )
-from booley.fusesoc.launcher import launcher_command
 from booley.targets.catalog import TargetCatalog
+from booley.targets.domain import FuseSocError, MissingSourceError, TargetResolutionError
 from tests.conftest import require_symlinks, symlink_or_skip
 from tests.fusesoc_test_support import CORE_TEXT as _CORE_TEXT
 from tests.fusesoc_test_support import (
@@ -134,7 +131,7 @@ class TestDiscovery:
 
     def test_read_core_resolves_inheritance_like_fusesoc(self, tmp_path: Path):
         core = _write_core(tmp_path, INHERITED_CORE_TEXT)  # #5077
-        fusesoc_doc = fusesoc_registry.fusesoc_core_parser().read(str(core))
+        fusesoc_doc = core_schema.fusesoc_core_parser().read(str(core))
         assert read_core(core)["targets"]["synth_child"] == fusesoc_doc["targets"]["synth_child"]
 
     @pytest.mark.parametrize(
@@ -746,7 +743,7 @@ class TestResolveTargetHandleMocked:
 
         assert resolved.files[0].is_tb
         with pytest.raises(FuseSocError, match=r"design\.core"):
-            fusesoc_registry.classified_sources(tmp_path, strict=True)
+            target_sources.classified_sources(tmp_path, strict=True)
 
     def test_resolving_target_runs_no_extra_core_graph_inspection(self, tmp_path, monkeypatch):
         from booley.fusesoc import target_inspection
@@ -1060,7 +1057,7 @@ def test_canonical_path_does_not_special_case_booley_dir_link(tmp_path: Path):
     (real_project / ".booley" / "sim").mkdir(parents=True)
     (real_project / ".booley" / "sim" / "a.cc").write_text("", encoding="utf-8")
     assert (
-        fusesoc_registry.canonical_project_path(real_project, ".booley/sim/a.cc")
+        target_sources.canonical_project_path(real_project, ".booley/sim/a.cc")
         == ".booley/sim/a.cc"
     )
 
@@ -1072,14 +1069,14 @@ def test_canonical_path_does_not_special_case_booley_dir_link(tmp_path: Path):
     symlink_or_skip(linked_project / "rtl" / "sneaky.cc", external / "sim" / "a.cc")
     physical = (external / "sim" / "a.cc").resolve().as_posix()
 
-    assert fusesoc_registry.canonical_project_path(linked_project, ".booley/sim/a.cc") == physical
-    assert fusesoc_registry.canonical_project_path(linked_project, "rtl/sneaky.cc") == physical
+    assert target_sources.canonical_project_path(linked_project, ".booley/sim/a.cc") == physical
+    assert target_sources.canonical_project_path(linked_project, "rtl/sneaky.cc") == physical
     assert (
-        fusesoc_registry.canonical_project_path(linked_project, "../external-booley/sim/a.cc")
+        target_sources.canonical_project_path(linked_project, "../external-booley/sim/a.cc")
         == physical
     )
     assert (
-        fusesoc_registry.canonical_project_path(linked_project, external / "sim" / "a.cc")
+        target_sources.canonical_project_path(linked_project, external / "sim" / "a.cc")
         == physical
     )
 

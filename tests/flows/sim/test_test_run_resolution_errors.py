@@ -12,13 +12,13 @@ from types import SimpleNamespace
 import pytest
 
 from booley.flows.test_runs import UnseededTargetError, build_test_run
-from booley.fusesoc import fusesoc_registry
+from booley.targets.domain import FuseSocError
 from tests.flows.sim.test_flow_test_run_resolution import _MAP, _flow
 
 
 def _unresolvable(flow, monkeypatch) -> None:
     def raise_error(_target):
-        raise fusesoc_registry.FuseSocError("no core declares Target 'sim'")
+        raise FuseSocError("no core declares Target 'sim'")
 
     # Private seam: no public request reaches the Target-plan error once the endpoint resolved the Target (ADR 0072).
     monkeypatch.setattr(flow, "_target_test_plan", raise_error)
@@ -28,7 +28,7 @@ def test_execution_selection_raises_instead_of_selecting_defaults(tmp_path, monk
     flow = _flow(tmp_path, monkeypatch, "--test", "stress+soak")
     _unresolvable(flow, monkeypatch)
     # Private seam: no public request reaches the Target-plan error once the endpoint resolved the Target (ADR 0072).
-    with pytest.raises(fusesoc_registry.FuseSocError, match="no core declares Target 'sim'"):
+    with pytest.raises(FuseSocError, match="no core declares Target 'sim'"):
         flow._test_run_selection("sim", _MAP)
 
 

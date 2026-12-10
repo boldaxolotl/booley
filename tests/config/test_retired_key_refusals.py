@@ -40,7 +40,7 @@ from booley.flows.synth.backends.yosys import core as yosys_core
 from booley.flows.synth.ppa_config import resolve_ppa_recipe
 from booley.flows.synth.recipe import resolve_synth_mode
 from booley.flows.synth.timing import SynthMode
-from booley.fusesoc.fusesoc_registry import core_schema_errors
+from booley.fusesoc.core_schema import core_schema_errors
 from booley.mcp.endpoint_config import parse_endpoint_config
 from booley.mcp.endpoint_validation import validate_custom_endpoints
 from booley.mcp.registry import custom_directory
@@ -585,7 +585,7 @@ CASES: list[Refusal] = [
     ),
     Refusal(
         "core-doctor-elab",
-        ("src/booley/fusesoc/fusesoc_registry.py::_check_booley_target_metadata",),
+        ("src/booley/fusesoc/core_schema.py::_check_booley_target_metadata",),
         "elab",
         "doctor: [sim]",
         _core_doctor_elab,

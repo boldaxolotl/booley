@@ -11,7 +11,7 @@ import pytest
 from booley.core.build_paths import work_root_for
 from booley.flows.fpga.backends.vivado import cache as fpga_cache
 from booley.flows.fpga.flow import FpgaImplFlow
-from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
+from booley.fusesoc.target_setup import ResolvedFile, ResolvedTarget
 from booley.mcp.base import EXIT_ERROR, EXIT_SUCCESS
 from tests.flows.fpga.vivado_fake import (
     EDALIZE_LEAKS_HANDLE,
