@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import logging
 import os
@@ -81,6 +82,7 @@ from booley.runtime.heartbeat import REAPER_HEARTBEAT_PATH, touch_reaper_heartbe
 from booley.runtime.mcp_config import (
     DEFAULT_HTTP_PORT,
     DEVELOPER_AGENT_ENV,
+    HTTP_CATALOG_PATH,
     HTTP_ENDPOINT_PATH,
     HTTP_IDENTITY_PATH,
     HTTP_PORT_ENV,
@@ -216,7 +218,21 @@ def build_mcp_probe_payload() -> dict[str, Any]:
     application, _mcp_tools, discovery_errors = _bootstrap.build_mcp_catalog(
         _McpLifetime(None, None)
     )
-    logs_dir = os.environ.get("BOOLEY_LOGS_DIR") or str(_job_logs_dir() or "")
+    return _catalog_payload(application, discovery_errors, _configured_logs_dir())
+
+
+def _configured_logs_dir() -> str:
+    """The interactive log directory: ``BOOLEY_LOGS_DIR``, else the Sandbox default, else ``""``."""
+    return os.environ.get("BOOLEY_LOGS_DIR") or str(_job_logs_dir() or "")
+
+
+def _catalog_payload(
+    application: McpApplication, discovery_errors: list[str], logs_dir: str
+) -> dict[str, Any]:
+    """Doctor's payload for a built catalog: tools, discovery errors and the log checks.
+
+    The log checks run on each call and create nothing.
+    """
     return {
         "tools": [tool.name for tool in application.list_tools()],
         "errors": discovery_errors,
@@ -418,8 +434,13 @@ def _build_sdk_server(
 
 def _build_server(
     lifetime: _McpLifetime | None = None, *, server_identity: str | None = None
-) -> tuple[Server, list[dict[str, Any]]]:
-    """Build the MCP v2 adapter around the Booley MCP application."""
+) -> tuple[Server, Callable[[], dict[str, Any]]]:
+    """Build the MCP v2 adapter around the Booley MCP application.
+
+    Also returns a reader of the catalog payload for the catalog just built, its log
+    directory made absolute here, so a relative ``BOOLEY_LOGS_DIR`` is reported against
+    this server's working directory.
+    """
     _job_dispatch.reconcile_orphaned_jobs()
     lifetime = lifetime or _McpLifetime(None, None)
     application, mcp_tools, discovery_errors = _bootstrap.build_mcp_catalog(
@@ -431,7 +452,10 @@ def _build_server(
     with contextlib.suppress(SourceCheckoutProjectError):
         project_dir = selected_directory()
     server = _build_sdk_server(application, lifetime, validate_project=project_dir is not None)
-    return server, mcp_tools
+    logs_dir = _configured_logs_dir()
+    if logs_dir:
+        logs_dir = str(Path(logs_dir).absolute())
+    return server, functools.partial(_catalog_payload, application, discovery_errors, logs_dir)
 
 
 def _sdk_tool(tool: McpToolDefinition) -> McpSdkTool:
@@ -558,14 +582,14 @@ def _run_http(port: int) -> None:
     _maybe_configure_job_logs_dir()
     _load_agent_settings_from_toml()
     lifetime = _McpLifetime.from_env(self_exit=False)
-    server, _ = _build_server(
+    server, catalog = _build_server(
         lifetime,
         server_identity=job_ownership.http_server_identity(
             _protocol_handlers.interactive_session_id(), port
         ),
     )
     handle_pruning.prune_at_start()
-    app = _streamable_http_app(server)
+    app = _streamable_http_app(server, catalog)
     try:
         sock = loopback_http.listen(_HTTP_HOST, port)
     except loopback_http.PortUnavailableError as exc:
@@ -594,7 +618,26 @@ def _identity_route(security: Any) -> Any:
     return Route(HTTP_IDENTITY_PATH, identity, methods=["GET"])
 
 
-def _streamable_http_app(server: Server):
+def _catalog_route(security: Any, catalog: Callable[[], dict[str, Any]]) -> Any:
+    """A read-only route giving Doctor this server's catalog payload, under ``/mcp``'s checks.
+
+    Like the identity route it opens no MCP session, and the payload's log checks create nothing.
+    """
+    from mcp.server.transport_security import TransportSecurityMiddleware
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse, Response
+    from starlette.routing import Route
+
+    middleware = TransportSecurityMiddleware(security)
+
+    async def catalog_reply(request: Request) -> Response:
+        refusal = await middleware.validate_request(request, False)
+        return refusal or JSONResponse(catalog())
+
+    return Route(HTTP_CATALOG_PATH, catalog_reply, methods=["GET"])
+
+
+def _streamable_http_app(server: Server, catalog: Callable[[], dict[str, Any]]):
     """Build Booley's JSON-response HTTP adapter with loopback-only headers."""
     from mcp.server.transport_security import TransportSecuritySettings
 
@@ -608,7 +651,7 @@ def _streamable_http_app(server: Server):
         max_request_body_size=4 * 1024 * 1024,
         transport_security=security,
         host=_HTTP_HOST,
-        custom_starlette_routes=[_identity_route(security)],
+        custom_starlette_routes=[_identity_route(security), _catalog_route(security, catalog)],
     )
 
 

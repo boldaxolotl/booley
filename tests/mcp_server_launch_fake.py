@@ -4,7 +4,7 @@
 a probe is refused), points ``BOOLEY_MCP_HTTP_PORT`` at it, and replaces
 ``subprocess.Popen`` for that one command. A launch whose ``outcome`` is ``serves``
 starts answering on the port, identity route included, as the real server does once it
-is ready; ``accepts`` occupies the port with a listener that never replies; ``exits``
+is ready (``serve(catalog=...)`` also answers the catalog route); ``accepts`` occupies the port with a listener that never replies; ``exits``
 returns a process that already exited with 3; ``unlaunchable`` raises ``OSError``.
 ``occupy`` makes the port a foreign listener instead. Every other ``Popen`` call runs
 for real. ``launches`` records each launch's argv and
@@ -28,6 +28,7 @@ from tests.harness.process_fake import FakeProcess
 
 # The wire contract an identity probe relies on, spelled out so the tests pin it.
 _IDENTITY_PATH = "/.well-known/booley/mcp"
+_CATALOG_PATH = "/.well-known/booley/mcp/catalog"
 _BOOLEY_REPLY = {"server": "booley-mcp", "version": "0"}
 
 
@@ -72,9 +73,15 @@ class McpServerLaunchFake:
         self.thread = threading.Thread(target=self.responder.serve_forever, daemon=True)
         self.thread.start()
 
-    def serve(self) -> None:
-        """Answer on the port, the identity route included, like a running server."""
-        self._respond({_IDENTITY_PATH: _BOOLEY_REPLY})
+    def serve(self, catalog: dict[str, Any] | None = None) -> None:
+        """Answer on the port, the identity route included, like a running server.
+
+        With *catalog*, the catalog route answers it too; without, that route is a 404.
+        """
+        replies: dict[str, Any] = {_IDENTITY_PATH: _BOOLEY_REPLY}
+        if catalog is not None:
+            replies[_CATALOG_PATH] = catalog
+        self._respond(replies)
 
     def occupy(self, kind: str) -> None:
         """Make the port a foreign listener: ``http`` answers every path, ``silent`` never replies."""

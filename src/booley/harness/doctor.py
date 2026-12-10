@@ -1910,7 +1910,7 @@ def _run_mcp_checks(
     doctor_shared.section("Sandbox setup checks")
     inside = runtime_context.inside_session_runtime()
     if inside:
-        _check_sandbox_mcp_server(reporter)
+        _check_sandbox_mcp_server(reporter, sandbox)
     if project is None or sandbox is None:
         reporter.skip_("Sandbox setup checks skipped - project config invalid")
         return
@@ -1946,8 +1946,12 @@ def _run_mcp_checks(
     )
 
 
-def _check_sandbox_mcp_server(reporter: Reporter) -> None:
-    """Check the running HTTP MCP server from inside the Sandbox, where Docker is absent."""
+def _check_sandbox_mcp_server(reporter: Reporter, sandbox: ProjectAudit | None) -> None:
+    """Check the running HTTP MCP server from inside the Sandbox, where Docker is absent.
+
+    With a valid configuration, the running server's tool list, discovery errors and
+    log directory are graded too; Doctor starts no server and creates nothing.
+    """
     from booley.config import agent, agent_app
 
     try:
@@ -1956,8 +1960,18 @@ def _check_sandbox_mcp_server(reporter: Reporter) -> None:
         # The start hook exits before starting the server; the agent checks FAIL this choice.
         reporter.skip_(f"Sandbox MCP server check skipped - {exc}")
         return
+    grade_catalog = None
+    if sandbox is not None:
+        grading = server_inspection.RunningMcpServerGradingRequest(
+            booley_toml=sandbox.booley_toml,
+            fpga_covered=_fpga_doctor_applicable(sandbox),
+            main_booley_dir=sandbox.common_booley_dir,
+        )
+        grade_catalog = functools.partial(server_inspection.grade_running_mcp_server, grading)
     reporter.diagnostics(
-        session.inspect_http_server(session.HttpServerInspectionRequest(agent_clis=clis))
+        session.inspect_http_server(
+            session.HttpServerInspectionRequest(agent_clis=clis, grade_catalog=grade_catalog)
+        )
     )
 
 

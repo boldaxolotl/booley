@@ -15,6 +15,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
 
@@ -247,3 +249,95 @@ def test_probe_command_mounts_project_and_booley_dir(monkeypatch, tmp_path):
     assert kwargs["timeout"] == 60
     assert kwargs["env"]["BOOLEY_DIR"] == str(host_booley_dir)
     assert kwargs["env"]["BOOLEY_MCP_DEVELOPER_AGENT"] == "1"
+
+
+def _running_catalog(main: Path, case: str) -> object:
+    """The catalog route's reply for *case*, against the Main Booley Directory *main*."""
+    logs = str(main / "job_logs" / "s1")
+    healthy: dict[str, object] = {
+        "tools": _ALL_TOOLS,
+        "errors": [],
+        "logs_dir": logs,
+        "logs_dir_ok": True,
+        "logs_dir_writable": True,
+    }
+    if case == "job-logs-symlink-escapes":
+        outside = main.parent / "elsewhere"
+        outside.mkdir()
+        try:
+            (main / "job_logs").symlink_to(outside, target_is_directory=True)
+        except OSError:
+            pytest.skip("symlinks are unavailable on this host")
+    overrides: dict[str, dict[str, object]] = {
+        "missing-required": {"tools": [t for t in _ALL_TOOLS if t != "sim"]},
+        "missing-advisory": {"tools": [t for t in _ALL_TOOLS if t != "reviewer"]},
+        "discovery-errors": {"errors": ["boom"]},
+        # The server's own substring flag would accept another checkout's `.booley`.
+        "logs-outside-main": {
+            "logs_dir": str(main.parent / "other" / ".booley" / "job_logs" / "s1")
+        },
+        "logs-unwritable": {"logs_dir_writable": False},
+        "job-logs-symlink-escapes": {},
+        "linked-worktree-logs": {"logs_dir": str(main / "job_logs" / "s1-abcd1234")},
+    }
+    if case in overrides:
+        return {**healthy, **overrides[case]}
+    return {"no-catalog-none": None, "no-catalog-list": []}[case]
+
+
+_LOG_FAIL = [(Severity.FAIL, "MCP interactive log setup failed")]
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("missing-required", [(Severity.FAIL, "MCP missing required endpoint(s): sim")]),
+        (
+            "missing-advisory",
+            [
+                (Severity.PASS, "MCP server exposes 5 MCP tool(s)"),
+                (Severity.WARN, "MCP missing documented interactive endpoint(s): reviewer"),
+            ],
+        ),
+        ("discovery-errors", [(Severity.FAIL, "MCP tool discovery reported 1 error(s)")]),
+        ("logs-outside-main", _LOG_FAIL),
+        ("logs-unwritable", _LOG_FAIL),
+        ("job-logs-symlink-escapes", _LOG_FAIL),
+        ("linked-worktree-logs", [(Severity.PASS, "MCP server exposes 6 MCP tool(s)")]),
+        (
+            "no-catalog-none",
+            [(Severity.FAIL, "Sandbox MCP server did not report its MCP tool list")],
+        ),
+        (
+            "no-catalog-list",
+            [(Severity.FAIL, "Sandbox MCP server did not report its MCP tool list")],
+        ),
+    ],
+)
+def test_running_server_catalog_is_graded_by_the_probe_rules(tmp_path, case, expected):
+    owner = _owner()
+    main = tmp_path / "rtl" / ".booley"
+    main.mkdir(parents=True)
+    catalog = _running_catalog(main, case)
+
+    report = owner.grade_running_mcp_server(
+        owner.RunningMcpServerGradingRequest(
+            booley_toml={}, fpga_covered=False, main_booley_dir=main
+        ),
+        catalog,
+    )
+
+    assert _summary(report) == expected
+    fixes = {
+        "discovery-errors": "boom",
+        "logs-outside-main": "check .booley mount and permissions",
+        "no-catalog-none": "reopen the Sandbox so its MCP server restarts on this Booley version",
+    }
+    if case in fixes:
+        assert report.findings[0].fix == fixes[case]
+    if case == "missing-advisory":
+        assert report.findings[1].check_id == _ADVISORY_ID
+    if case == "linked-worktree-logs":
+        assert [(d.message, d.verbose_only) for d in report.details] == [
+            ("    bwave, lint, mutation, reviewer, sim, synth", True)
+        ]

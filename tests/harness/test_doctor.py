@@ -875,6 +875,16 @@ def test_sandbox_mcp_server_check_runs_only_inside_sandbox(row, tmp_path, monkey
         assert [request.agent_clis for request in requests] == [("codex",)]
         assert [(f.severity, f.fix) for f in served] == [(Severity.FAIL, "rebuild the Sandbox")]
         assert result.exit_code == 1
+        (request,) = requests
+        assert request.grade_catalog is not None
+        tools = ["bwave", "fpga", "lint", "mutation", "reviewer", "sim", "synth"]
+        catalog = {"tools": tools, "errors": [], "logs_dir_writable": True}
+        inside_main = {**catalog, "logs_dir": str(tmp_path / ".booley" / "job_logs" / "x")}
+        elsewhere = {**catalog, "logs_dir": str(tmp_path / "elsewhere" / "job_logs" / "x")}
+        assert [f.severity for f in request.grade_catalog(inside_main).findings] == [Severity.PASS]
+        assert [(f.severity, f.message) for f in request.grade_catalog(elsewhere).findings] == [
+            (Severity.FAIL, "MCP interactive log setup failed")
+        ]
     else:
         assert requests == [] and served == []
         assert not any(
