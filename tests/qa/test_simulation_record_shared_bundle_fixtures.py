@@ -8,10 +8,15 @@ import json
 import os
 import shlex
 import shutil
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
+import qa.shared.campaign_artifacts as checkpoint_reader
 import yaml
+from tests.qa.simulation_checkpoint_support import as_v4, rewrite, work_item, write_simulation_json
+from tests.qa.simulation_checkpoint_support import result as checkpoint_result
 from tests.time_budget import hang_guard_s
 
 from booley.flows.sim.flow import SimulateFlow
@@ -245,77 +250,379 @@ def test_taxi_validator_requires_one_shared_build(tmp_path: Path) -> None:
         validator.validate(manifest, build, results, ["first", "second"])
 
 
-def test_uart_validator_covers_isolation_immutable_and_legacy(tmp_path: Path) -> None:
-    validator = _module("uart_campaign_validator", UART / "validate_campaign.py")
-    manifest = tmp_path / "manifest.json"
-    attempts = [tmp_path / "attempt-alpha.json", tmp_path / "attempt-beta.json"]
-    results = [tmp_path / "result-alpha.json", tmp_path / "result-beta.json"]
-    _write_isolated_attempts(manifest, attempts, results)
-    validator.validate_runtime_isolation(manifest, attempts, results)
-    _assert_immutable_validation(tmp_path, validator, attempts[0])
-    _write_legacy_attempts(manifest, attempts, results)
-    validator.validate_legacy_builds(manifest, attempts, results)
+UART_VARIANT = "variant:" + "c" * 64
+UART_TESTS = ("alpha", "beta")
+UART_INPUTS = ("inputs/alpha.hex", "inputs/beta.hex")
 
 
-def _write_isolated_attempts(manifest, attempts, results) -> None:
+def _uart_record(tmp_path: Path, access: str, run_kind: str = "templated") -> Path:
+    """Write a uart Target whose two finished attempts hold every runtime-input copy."""
+    target = tmp_path / "targets/sim_campaign_uart"
+    items = [
+        work_item(
+            ordinal,
+            test,
+            item_result=checkpoint_result(1, f"attempt-{test}") | {"bundle_id": f"bundle-{test}"},
+        )
+        | {"build_variant_id": UART_VARIANT}
+        for ordinal, test in enumerate(UART_TESTS)
+    ]
+    simulation = write_simulation_json(target, items, complete=True)
+
+    def add_workload(document: dict[str, Any]) -> None:
+        document["checkpoint"]["workload"] = {
+            "run_cwd": {"configured": ".booley-qa/campaign", "kind": run_kind, "placeholders": []},
+            "pre_sim_build_access": access,
+            "runtime_inputs": [
+                {"declaration_id": f"input-{index}", "destination": destination}
+                for index, destination in enumerate(UART_INPUTS)
+            ],
+        }
+
+    rewrite(simulation, add_workload)
+    for item in items:
+        directory = _uart_attempt(simulation, item)
+        for destination in UART_INPUTS:
+            copy = directory / "runtime-inputs" / destination
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            copy.write_bytes(b"00\n")
+        if access == "legacy-per-test":
+            _write_build(directory / "private-build", _uart_bundle_id(item), "private_work_item")
+    if access == "immutable":
+        rewrite(simulation, _share_one_bundle)
+        build = target / "record/build-variants" / ("c" * 64) / "attempts/0001-build"
+        _write_build(build, "bundle-shared", "shared_variant")
+    return simulation
+
+
+def _uart_attempt(simulation: Path, item: dict[str, Any]) -> Path:
+    return checkpoint_reader.attempt_directory(simulation, item, item["result"])
+
+
+def _uart_bundle_id(item: dict[str, Any]) -> str:
+    return item["result"]["bundle_id"]
+
+
+def _write_build(directory: Path, bundle_id: str, sharing: str) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
     _write_json(
-        manifest,
-        {"workload": {"run_cwd": {"kind": "templated"}, "pre_sim_build_access": "immutable"}},
+        directory / "build-result.json",
+        {"state": "ready", "bundle": {"bundle_id": bundle_id, "sharing": sharing}},
     )
-    for index, (attempt, result) in enumerate(zip(attempts, results, strict=True)):
-        attempt_id = f"attempt-{index}"
-        _write_json(
-            attempt,
-            {
-                "attempt_id": attempt_id,
-                "pre_sim_build_access": "immutable",
-                "run_directory": {"owned": True, "resolved": f"run-{index}"},
-            },
+
+
+def _uart_items(document: dict[str, Any]) -> list[dict[str, Any]]:
+    return document["checkpoint"]["work_items"]
+
+
+def _share_one_bundle(document: dict[str, Any]) -> None:
+    for item in _uart_items(document):
+        item["result"]["bundle_id"] = "bundle-shared"
+
+
+def _uart_validator():
+    return _module("uart_campaign_validator", UART / "validate_campaign.py")
+
+
+def _uart_environment(tmp_path: Path, environment: dict[str, str]) -> Path:
+    path = tmp_path / "environment.json"
+    _write_json(path, environment)
+    return path
+
+
+def _fail_alpha_on_setup(document: dict[str, Any]) -> None:
+    _uart_items(document)[0]["result"] |= {"grade": "fail", "state": "setup_error"}
+
+
+def test_uart_validator_accepts_v5_records(tmp_path: Path) -> None:
+    validator = _uart_validator()
+    immutable = _uart_record(tmp_path / "immutable", "immutable")
+    validator.validate_runtime_isolation(immutable)
+    rewrite(immutable, _fail_alpha_on_setup)
+    environment = _uart_environment(tmp_path, {"BOOLEY_RUN_CWD": "run-0"})
+    validator.validate_immutable_failure(immutable, "alpha", environment)
+    validator.validate_legacy_builds(_uart_record(tmp_path / "legacy", "legacy-per-test"))
+
+
+def _set_workload(key: str, value: object) -> Callable[[Path], None]:
+    def mutate(simulation: Path) -> None:
+        rewrite(
+            simulation, lambda document: document["checkpoint"]["workload"].update({key: value})
         )
-        _write_json(
-            result,
-            {
-                "attempt_id": attempt_id,
-                "build_result": {"sharing": "shared_variant", "sha256": "sha256:shared"},
-                "runtime_inputs": [
-                    {"authoritative_copy": {"owner": attempt_id}, "destination": "input.hex"}
-                ],
-            },
+
+    return mutate
+
+
+def _set_beta(key: str, value: object, *, in_result: bool = True) -> Callable[[Path], None]:
+    def mutate(simulation: Path) -> None:
+        def change(document: dict[str, Any]) -> None:
+            beta = _uart_items(document)[1]
+            (beta["result"] if in_result else beta)[key] = value
+
+        rewrite(simulation, change)
+
+    return mutate
+
+
+def _set_shared_sharing(simulation: Path) -> None:
+    build = next((simulation.parent / "record/build-variants").glob("*/attempts/*"))
+    _write_build(build, "bundle-shared", "private_work_item")
+
+
+def _misname_variants(simulation: Path) -> None:
+    def change(document: dict[str, Any]) -> None:
+        for item in _uart_items(document):
+            item["build_variant_id"] = "variant:*"
+
+    rewrite(simulation, change)
+
+
+def _beta_attempt(simulation: Path) -> Path:
+    document = json.loads(simulation.read_bytes())
+    return _uart_attempt(simulation, _uart_items(document)[1])
+
+
+def _delete_beta_copy(simulation: Path) -> None:
+    (_beta_attempt(simulation) / "runtime-inputs" / UART_INPUTS[0]).unlink()
+
+
+def _borrow_alpha_copies(simulation: Path) -> None:
+    document = json.loads(simulation.read_bytes())
+    alpha = _uart_attempt(simulation, _uart_items(document)[0]) / "runtime-inputs"
+    beta = _beta_attempt(simulation) / "runtime-inputs"
+    shutil.rmtree(beta)
+    try:
+        beta.symlink_to(alpha, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks are unavailable on this host")
+
+
+def _escape_declaration(simulation: Path) -> None:
+    _set_workload("runtime_inputs", [{"destination": "../alpha.hex"}])(simulation)
+
+
+def _publish_shared_build(simulation: Path) -> None:
+    build = simulation.parent / "record/build-variants" / ("c" * 64) / "attempts/0001-build"
+    _write_build(build, "bundle-shared", "shared_variant")
+
+
+def _beta_private_build(simulation: Path) -> Path:
+    return _beta_attempt(simulation) / "private-build"
+
+
+def _share_private_sharing(simulation: Path) -> None:
+    _write_build(_beta_private_build(simulation), "bundle-beta", "shared_variant")
+
+
+def _delete_private_build(simulation: Path) -> None:
+    (_beta_private_build(simulation) / "build-result.json").unlink()
+
+
+def _one_private_bundle(simulation: Path) -> None:
+    rewrite(simulation, _share_one_bundle)
+    document = json.loads(simulation.read_bytes())
+    for item in _uart_items(document):
+        _write_build(
+            _uart_attempt(simulation, item) / "private-build", "bundle-shared", "private_work_item"
         )
 
 
-def _assert_immutable_validation(tmp_path, validator, attempt) -> None:
-    environment = tmp_path / "environment.json"
-    immutable_result = tmp_path / "immutable-result.json"
-    _write_json(environment, {"BOOLEY_RUN_CWD": "run-0"})
-    _write_json(immutable_result, {"grade": "fail", "state": "setup_error"})
-    validator.validate_immutable_failure(attempt, immutable_result, environment)
-    _write_json(environment, {"BOOLEY_BUILD_ROOT": "secret-build"})
-    with pytest.raises(ValueError, match="disclosed build root"):
-        validator.validate_immutable_failure(attempt, immutable_result, environment)
+def _runtime(validator, simulation: Path, _tmp_path: Path) -> None:
+    validator.validate_runtime_isolation(simulation)
 
 
-def _write_legacy_attempts(manifest, attempts, results) -> None:
-    _write_json(
-        manifest,
-        {
-            "workload": {
-                "run_cwd": {"kind": "templated"},
-                "pre_sim_build_access": "legacy-per-test",
-            }
-        },
+def _immutable(validator, simulation: Path, tmp_path: Path) -> None:
+    validator.validate_immutable_failure(
+        simulation, "alpha", _uart_environment(tmp_path, {"BOOLEY_RUN_CWD": "run-0"})
     )
-    for index, (attempt, result) in enumerate(zip(attempts, results, strict=True)):
-        document = json.loads(attempt.read_text())
-        document["pre_sim_build_access"] = "legacy-per-test"
-        _write_json(attempt, document)
-        _write_json(
-            result,
-            {
-                "build_result": {
-                    "sharing": "private_work_item",
-                    "build_attempt_id": f"build-{index}",
-                    "sha256": f"sha256:private-{index}",
-                }
-            },
-        )
+
+
+def _leaky_immutable(validator, simulation: Path, tmp_path: Path) -> None:
+    validator.validate_immutable_failure(
+        simulation, "alpha", _uart_environment(tmp_path, {"BOOLEY_BUILD_ROOT": "secret-build"})
+    )
+
+
+def _legacy(validator, simulation: Path, _tmp_path: Path) -> None:
+    validator.validate_legacy_builds(simulation)
+
+
+def _set_alpha(key: str, value: object) -> Callable[[Path], None]:
+    def mutate(simulation: Path) -> None:
+        def change(document: dict[str, Any]) -> None:
+            _fail_alpha_on_setup(document)
+            _uart_items(document)[0]["result"][key] = value
+
+        rewrite(simulation, change)
+
+    return mutate
+
+
+def _failed_alpha(simulation: Path) -> None:
+    rewrite(simulation, _fail_alpha_on_setup)
+
+
+@pytest.mark.parametrize(
+    ("access", "mutate", "check", "message"),
+    [
+        pytest.param(
+            "immutable",
+            _set_workload("run_cwd", {"kind": "literal"}),
+            _runtime,
+            "not templated",
+            id="runtime-literal-cwd",
+        ),
+        pytest.param(
+            "immutable",
+            _set_beta("state", "pending", in_result=False),
+            _runtime,
+            "requires two finished attempts",
+            id="runtime-unfinished",
+        ),
+        pytest.param(
+            "immutable",
+            _set_beta("build_variant_id", "variant:" + "d" * 64, in_result=False),
+            _runtime,
+            "do not bind one shared build",
+            id="runtime-two-variants",
+        ),
+        pytest.param(
+            "immutable",
+            _misname_variants,
+            _runtime,
+            "do not bind one shared build",
+            id="runtime-bad-variant",
+        ),
+        pytest.param(
+            "immutable",
+            _set_shared_sharing,
+            _runtime,
+            "does not use a shared Simulator Bundle",
+            id="runtime-private-bundle",
+        ),
+        pytest.param(
+            "immutable",
+            _set_beta("bundle_id", "bundle-foreign"),
+            _runtime,
+            "do not bind one shared build",
+            id="runtime-foreign-bundle",
+        ),
+        pytest.param(
+            "immutable",
+            _set_workload("runtime_inputs", []),
+            _runtime,
+            "runtime inputs are missing",
+            id="runtime-no-inputs",
+        ),
+        pytest.param(
+            "immutable",
+            _delete_beta_copy,
+            _runtime,
+            "copy is missing from its attempt",
+            id="runtime-missing-copy",
+        ),
+        pytest.param(
+            "immutable",
+            _borrow_alpha_copies,
+            _runtime,
+            "not owned by its attempt",
+            id="runtime-borrowed-copy",
+        ),
+        pytest.param(
+            "immutable",
+            _escape_declaration,
+            _runtime,
+            "runtime-input binding is invalid",
+            id="runtime-escaping-declaration",
+        ),
+        pytest.param(
+            "legacy-per-test", _failed_alpha, _immutable, "not immutable", id="immutable-access"
+        ),
+        pytest.param(
+            "immutable",
+            _failed_alpha,
+            _leaky_immutable,
+            "disclosed build root",
+            id="immutable-root",
+        ),
+        pytest.param(
+            "immutable",
+            _set_alpha("grade", "pass"),
+            _immutable,
+            "did not fail",
+            id="immutable-pass",
+        ),
+        pytest.param(
+            "immutable",
+            _set_alpha("state", "fail"),
+            _immutable,
+            "not setup_error",
+            id="immutable-state",
+        ),
+        pytest.param(
+            "immutable",
+            lambda _simulation: None,
+            _legacy,
+            "does not disclose legacy-per-test",
+            id="legacy-access",
+        ),
+        pytest.param(
+            "legacy-per-test",
+            _publish_shared_build,
+            _legacy,
+            "shared Simulator Bundle claim",
+            id="legacy-shared-build",
+        ),
+        pytest.param(
+            "legacy-per-test",
+            _share_private_sharing,
+            _legacy,
+            "shared Simulator Bundle claim",
+            id="legacy-private-claims-shared",
+        ),
+        pytest.param(
+            "legacy-per-test",
+            _delete_private_build,
+            _legacy,
+            "private build is missing",
+            id="legacy-missing-build",
+        ),
+        pytest.param(
+            "legacy-per-test",
+            _set_beta("bundle_id", "bundle-other"),
+            _legacy,
+            "does not use its private build",
+            id="legacy-foreign-bundle",
+        ),
+        pytest.param(
+            "legacy-per-test",
+            _one_private_bundle,
+            _legacy,
+            "distinct private builds",
+            id="legacy-one-bundle",
+        ),
+    ],
+)
+def test_uart_validator_rejects_broken_records(
+    tmp_path: Path,
+    access: str,
+    mutate: Callable[[Path], None],
+    check: Callable[..., None],
+    message: str,
+) -> None:
+    simulation = _uart_record(tmp_path, access)
+    mutate(simulation)
+    with pytest.raises(ValueError, match=message):
+        check(_uart_validator(), simulation, tmp_path)
+
+
+@pytest.mark.parametrize("check", [_runtime, _immutable, _legacy, "literal"])
+def test_uart_validators_refuse_a_v4_projection(tmp_path: Path, check: object) -> None:
+    validator = _uart_validator()
+    simulation = _uart_record(tmp_path, "immutable")
+    as_v4(simulation)
+    with pytest.raises(ValueError, match="older Booley"):
+        if check == "literal":
+            validator.validate_literal_cwd_serialization(simulation, tmp_path / "timeline.json")
+        else:
+            cast(Callable[..., None], check)(validator, simulation, tmp_path)

@@ -326,7 +326,8 @@ Try:
   attributed setup failure, no pass, and unchanged source and bundle hashes.
 - `legacy-presim.toml`: `legacy-per-test` is disclosed, each test gets its own private build,
   and nothing claims a shared bundle.
-- Optionally cross-check with `fixtures/simulation-record/validate_campaign.py`.
+- Optionally cross-check each area's `targets/<Target>/simulation.json` with
+  `fixtures/simulation-record/validate_campaign.py`.
 Look for: global serialization, a leaked build root, a failed hook reported as a pass.
 
 ### 16. external-image — Externally supplied image (~15 min, optional follow-up)

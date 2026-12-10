@@ -6,8 +6,10 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
+from tests.qa.simulation_checkpoint_support import rewrite, work_item, write_simulation_json
 
 from booley.flows.sim.record.codec import MANIFEST_SCHEMA
 
@@ -363,11 +365,22 @@ def test_taxi_continuation_rejects_tampered_simulation_record_records(
         )
 
 
+def _uart_literal_record(tmp_path: Path, kind: str) -> Path:
+    simulation = write_simulation_json(
+        tmp_path / "targets/sim_campaign_uart", [work_item(0, "alpha")], complete=False
+    )
+
+    def add_workload(document: dict[str, Any]) -> None:
+        document["checkpoint"]["workload"] = {"run_cwd": {"kind": kind}}
+
+    rewrite(simulation, add_workload)
+    return simulation
+
+
 def test_uart_literal_cwd_validator_proves_scoped_serialization(tmp_path: Path) -> None:
     validator = _module("uart_phase4_validator", UART / "validate_campaign.py")
-    manifest = tmp_path / "manifest.json"
+    simulation = _uart_literal_record(tmp_path, "literal")
     timeline = tmp_path / "timeline.json"
-    _write_json(manifest, {"workload": {"run_cwd": {"kind": "literal"}}})
     _write_json(
         timeline,
         {
@@ -378,12 +391,15 @@ def test_uart_literal_cwd_validator_proves_scoped_serialization(tmp_path: Path) 
             "unrelated_intervals": [{"run_directory": "isolated", "start_ns": 2, "end_ns": 6}],
         },
     )
-    validator.validate_literal_cwd_serialization(manifest, timeline)
+    validator.validate_literal_cwd_serialization(simulation, timeline)
+    templated = _uart_literal_record(tmp_path / "templated", "templated")
+    with pytest.raises(ValueError, match="run_cwd is not literal"):
+        validator.validate_literal_cwd_serialization(templated, timeline)
     document = json.loads(timeline.read_text())
     document["shared_intervals"][1]["start_ns"] = 3
     _write_json(timeline, document)
     with pytest.raises(ValueError, match="attempts overlap"):
-        validator.validate_literal_cwd_serialization(manifest, timeline)
+        validator.validate_literal_cwd_serialization(simulation, timeline)
 
 
 def test_phase4_fixture_policy_is_explicit() -> None:
