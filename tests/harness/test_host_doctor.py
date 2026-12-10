@@ -410,10 +410,10 @@ def test_host_doctor_and_doctor_module_boundaries() -> None:
     for name in _EXTRACTED_DOCTOR_NAMES:
         assert not hasattr(doctor, name), f"extracted host helper still on doctor: {name}"
 
-    # The agent credential section, which both Doctor commands run, calls its own producers.
+    # Every producer has a caller: a Doctor command, or the agent credential section both run.
     referenced = {
         node.attr
-        for module in ("doctor.py", "doctor_agent_credentials.py")
+        for module in ("doctor.py", "doctor_agent_credentials.py", "host_doctor_cmd.py")
         for node in ast.walk(ast.parse((src_root / "harness" / module).read_bytes()))
         if isinstance(node, ast.Attribute)
         and isinstance(node.value, ast.Name)
