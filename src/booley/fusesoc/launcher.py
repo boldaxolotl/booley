@@ -1,24 +1,20 @@
-"""Run FuseSoC with Stealth core filesets rooted at the Project Root (ADR 0099).
+"""Run FuseSoC for Booley: one run's option patch and ignored directories (ADR 0099).
 
-FuseSoC resolves a local core's fileset paths against the directory of its ``.core``
-file. A Stealth core lives in the Booley Directory but names files of the Project, so
-this launcher gives every local core under the Stealth core root the Project Root as
-its fileset root and leaves its core root alone. Booley runs it by path as
-``python -P launcher.py --stealth-core-root=R --project-root=P <fusesoc arguments>``;
-see ``launcher_command``. The ``=`` form makes a plain FuseSoC reject the options as
-unrecognized arguments instead of reading their values as a subcommand.
+``--option-patch=JSON`` (``OptionPatch``) edits the resolved build description of this one
+run: tool options to add or remove, and extra files. Booley runs this launcher by path as
+``python -P launcher.py --option-patch=JSON <fusesoc arguments>``; see ``launcher_command``.
+The ``=`` form makes a plain FuseSoC reject the option as an unrecognized argument instead
+of reading its value as a subcommand.
 
 The launcher imports only FuseSoC, the standard library, and its sibling
 ``simplesat_compat.py`` by path: it runs where ``booley`` cannot be imported (a Measured
-Commit's environment, a checkout-run preflight).
+Commit's environment, a checkout-run preflight). Booley runs every FuseSoC command through it,
+even without options: only the launcher loads simplesat on Python 3.15 (#7146).
 
-A third leading option, ``--option-patch=JSON`` (``OptionPatch``), edits the resolved build
-description of this one run: tool options to add or remove, and extra files. It needs no roots.
-
-A fourth, ``--ignored-dirs-file=PATH``, names a JSON file mapping a library root to the real
-paths its walk must prune (the directories Booley's core library plan ignores);
-``IgnoringCoreManager`` adds them to the user's FuseSoC configuration ``ignored_dirs``. It needs
-no roots either. It is a file because the list can outgrow one command-line argument.
+A second leading option, ``--ignored-dirs-file=PATH``, names a JSON file mapping a library root
+to the real paths its walk must prune (the directories Booley's core library plan ignores);
+``IgnoringCoreManager`` adds them to the user's FuseSoC configuration ``ignored_dirs``. It is a
+file because the list can outgrow one command-line argument.
 """
 
 from __future__ import annotations
@@ -53,14 +49,13 @@ if __name__ == "__main__":  # pragma: no cover - subprocess entry-point
     _install_simplesat_compat()
 
 # Below the install: fusesoc.coremanager imports simplesat (#7146).
-import fusesoc.coremanager
 import fusesoc.edalizer
 import fusesoc.fusesoc
-from fusesoc.coremanager import CoreDB, CoreManager
+from fusesoc.coremanager import CoreManager
 
 LAUNCHER = Path(__file__).resolve()
 
-_LEADING = ("--stealth-core-root=", "--project-root=", "--option-patch=", "--ignored-dirs-file=")
+_LEADING = ("--option-patch=", "--ignored-dirs-file=")
 
 
 @dataclass(frozen=True)
@@ -190,16 +185,10 @@ def ignored_dirs_document(ignored_dirs: Mapping[Path, Collection[str]]) -> str |
 
 
 def launcher_options(
-    *,
-    stealth_core_root: Path | None = None,
-    project_root: Path | None = None,
-    option_patch: OptionPatch | None = None,
-    ignored_dirs_file: Path | None = None,
+    *, option_patch: OptionPatch | None = None, ignored_dirs_file: Path | None = None
 ) -> list[str]:
     """Return the leading options in the ``--option=value`` form the launcher parses."""
     options: list[str] = []
-    if stealth_core_root is not None and project_root is not None:
-        options += [f"--stealth-core-root={stealth_core_root}", f"--project-root={project_root}"]
     if option_patch is not None:
         options.append(f"--option-patch={option_patch.to_json()}")
     if ignored_dirs_file is not None:
@@ -208,23 +197,14 @@ def launcher_options(
 
 
 def launcher_command(
-    *,
-    stealth_core_root: Path | None = None,
-    project_root: Path | None = None,
-    option_patch: OptionPatch | None = None,
-    ignored_dirs_file: Path | None = None,
+    *, option_patch: OptionPatch | None = None, ignored_dirs_file: Path | None = None
 ) -> list[str]:
     """Return the command that runs FuseSoC through this launcher; append FuseSoC's arguments."""
     return [
         sys.executable,
         "-P",
         str(LAUNCHER),
-        *launcher_options(
-            stealth_core_root=stealth_core_root,
-            project_root=project_root,
-            option_patch=option_patch,
-            ignored_dirs_file=ignored_dirs_file,
-        ),
+        *launcher_options(option_patch=option_patch, ignored_dirs_file=ignored_dirs_file),
     ]
 
 
@@ -240,59 +220,12 @@ class PatchedEdalizer(fusesoc.edalizer.Edalizer):
         self._option_patch.apply(self.edam)
 
 
-# Mirror booley.fusesoc.projected_core_cleanup's constants: this file imports no Booley.
-_PROJECTED_CORE_PREFIX = ".booley-projected-"
-_PROJECTION_MARKER = b"# Booley stealth core projection: "
-
-
-def _is_owned_projection(path: Path) -> bool:
-    """Whether *path* is a copy older Booley versions wrote: that name, then the marker line."""
-    if not path.name.startswith(_PROJECTED_CORE_PREFIX):
-        return False
-    try:
-        with path.open("rb") as stream:
-            stream.readline()
-            return stream.readline().startswith(_PROJECTION_MARKER)
-    except OSError:
-        return False
-
-
-class StealthCoreDB(CoreDB):
-    """A core database that roots local Stealth cores' filesets at the Project Root."""
-
-    def __init__(self, *, stealth_core_root: Path, project_root: Path) -> None:
-        super().__init__()
-        self._stealth_stat = Path(stealth_core_root).stat()
-        self._project_root = os.path.realpath(project_root)
-        self._stealth_names: set[str] = set()
-
-    def add(self, core: Any, library: Any) -> None:
-        if _is_owned_projection(Path(str(core.core_file))):
-            return  # a copy older Booley versions left in the Project Root; never a core
-        stealth = core.provider is None and self._under_stealth_core_root(core.core_file)
-        if stealth:
-            core.files_root = self._project_root
-            self._stealth_names.add(str(core.name))
-        elif str(core.name) in self._stealth_names:
-            return  # a Stealth core is never replaced by a core of the same name elsewhere
-        super().add(core, library)
-
-    def _under_stealth_core_root(self, core_file: str | Path) -> bool:
-        # Directory identity, not spelling: a case-insensitive file system names one
-        # directory several ways, and a symlink names another.
-        # The core file's real path: a symlink under the root that leaves it is outside.
-        for parent in Path(os.path.realpath(core_file)).parents:
-            if os.path.samestat(parent.stat(), self._stealth_stat):
-                return True
-        return False
-
-
 class IgnoringCoreManager(CoreManager):
     """A core manager that prunes each library's walk by Booley's ignored directories.
 
-    The closest mapped root containing a library's location picks the set, so a Stealth core
-    root is never pruned by the Project root's set; a library outside every mapped root, such as
-    one above the Project Root, gets every root's set. The configuration's ``ignored_dirs`` stay.
+    The closest mapped root containing a library's location picks the set; a library outside
+    every mapped root, such as one above the Project Root, gets every root's set. The
+    configuration's ``ignored_dirs`` stay.
     """
 
     def __init__(
@@ -347,24 +280,12 @@ def _ignored_dirs_file_option(
 def main(argv: Sequence[str]) -> None:
     """Run FuseSoC's command line, *argv* being the leading options and then FuseSoC's."""
     parser = argparse.ArgumentParser(prog="fusesoc", allow_abbrev=False, add_help=False)
-    parser.add_argument("--stealth-core-root", type=Path)
-    parser.add_argument("--project-root", type=Path)
     parser.add_argument("--option-patch")
     parser.add_argument("--ignored-dirs-file", type=Path)
     leading = 0
     while leading < len(argv) and argv[leading].startswith(_LEADING):
         leading += 1
     options = parser.parse_args(list(argv[:leading]))
-    roots = (options.stealth_core_root, options.project_root)
-    if (roots[0] is None) != (roots[1] is None):
-        parser.error("--stealth-core-root and --project-root go together")
-    for flag, root in zip(("--stealth-core-root", "--project-root"), roots, strict=True):
-        if root is not None and not root.is_dir():
-            parser.error(f"{flag} is not a directory: {root}")
-    if roots[0] is not None:
-        fusesoc.coremanager.CoreDB = functools.partial(
-            StealthCoreDB, stealth_core_root=roots[0], project_root=roots[1]
-        )
     if options.option_patch is not None:
         try:
             patch = OptionPatch.from_json(options.option_patch)

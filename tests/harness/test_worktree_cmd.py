@@ -434,25 +434,6 @@ def test_prepare_runs_the_hook_and_rolls_back_its_failure(
     assert worktree.as_posix() in _listed(root)
 
 
-@pytest.mark.parametrize("layout", ["snapshot", "stealth-off"])
-def test_prepared_worktree_resolves_an_added_core(layout: str, project: Path) -> None:
-    from booley.fusesoc.fusesoc_registry import setup_command_for_handle
-    from booley.targets.catalog import TargetCatalog
-
-    if layout == "snapshot":
-        _write(project / ".booley/booley.toml", "[stealth]\nenabled=true\n")
-    worktree = _git_worktree(project, "t3-cores")
-
-    assert _prepare(worktree) == 0
-
-    _write(
-        worktree / ".booley/cores/added.core",
-        "CAPI=2:\nname: ::added:0\ntargets:\n  added: {toplevel: added, default_tool: verilator}\n",
-    )
-    handle = TargetCatalog.build(worktree).select("added")
-    setup_command_for_handle(handle, build_root=worktree / "build")
-
-
 def test_prepared_worktree_runs_every_flow_dry_run(
     project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

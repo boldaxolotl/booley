@@ -30,7 +30,6 @@ from tests.flows.sim.simulation_record_test_support import recorded_manifest
 from tests.flows.sim.test_verilator_build_reuse_engine import (
     _clear_ambient_toolchain_env,
     _edit_keeping_mtime,
-    _isolate_native_cores,
     _select,
     _write_core,
     _write_fake_verilator,
@@ -138,27 +137,14 @@ def _edit_flag(project: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("isolated", "edit"),
-    [
-        (False, _edit_rtl),
-        (False, _edit_include),
-        (False, _edit_flag),
-        (True, _edit_rtl),
-        (True, _edit_include),
-    ],
-    ids=["rtl", "include", "flag", "isolated-rtl", "isolated-include"],
+    "edit", [_edit_rtl, _edit_include, _edit_flag], ids=["rtl", "include", "flag"]
 )
 def test_flow_sim_input_edit_misses_then_hits(
-    flow_project: Path, tmp_path: Path, isolated: bool, edit: Callable[[Path], None]
+    flow_project: Path, tmp_path: Path, edit: Callable[[Path], None]
 ) -> None:
-    """An edit to a source, listed header or flag prevents reuse; an isolated build is reused."""
+    """An edit to a source, listed header or flag prevents reuse."""
     reports = tmp_path / "reports"
-    if isolated:
-        _isolate_native_cores(flow_project)
-        _assert_built(_flow_sim(flow_project, reports, "first"), "missing provenance")
-        _assert_hit(_flow_sim(flow_project, reports, "first"))
-    else:
-        _flow_sim(flow_project, reports, "first")
+    _flow_sim(flow_project, reports, "first")
     edit(flow_project)
     _assert_built(_flow_sim(flow_project, reports, "first"), "changed source, recipe, or tool")
     _assert_hit(_flow_sim(flow_project, reports, "first"))
@@ -168,11 +154,8 @@ def test_flow_sim_input_edit_misses_then_hits(
     ]
 
 
-def test_isolated_flow_sim_unlisted_header_edit_is_not_an_input(
-    flow_project: Path, tmp_path: Path
-) -> None:
+def test_flow_sim_unlisted_header_edit_is_not_an_input(flow_project: Path, tmp_path: Path) -> None:
     """A header no fileset lists is neither exported nor read, so editing it keeps reuse."""
-    _isolate_native_cores(flow_project)
     unlisted = flow_project / "inc" / "other.svh"
     unlisted.write_text("// OTHER v1\n", encoding="utf-8")
     reports = tmp_path / "reports"
@@ -236,30 +219,18 @@ def test_flow_sim_legacy_pre_sim_change_to_generation_forces_build(
     assert [path.name for path in _generations(flow_project)] == [retained]
 
 
-def test_stealth_booley_directory_accepts_declared_source_below_entry(
+def test_declared_source_under_booley_directory_stays_in_the_project(
     flow_project: Path, tmp_path: Path
 ) -> None:
-    """A Simulation source a core declares under ``.booley`` stays in the Project.
-
-    With ``ignore_native_cores`` the Stealth core is read in place and its
-    declared source under ``.booley/sim/`` is kept in the Project closure.
-    """
+    """A Simulation source a core declares under ``.booley`` is in the Project closure."""
     entry = flow_project / ".booley"
     (entry / "sim").mkdir()
     (flow_project / "dpi" / "helper.cpp").rename(entry / "sim" / "helper.cpp")
-    # Stealth layout as in the demo: the core lives in ``.booley/cores/`` and
-    # its file paths are relative to the Project Root (ADR 0036).
-    (entry / "booley.toml").write_text(
-        "[stealth]\nenabled = true\nignore_native_cores = true\n", encoding="utf-8"
-    )
-    (entry / "FUSESOC_IGNORE").write_text("", encoding="utf-8")
-    (entry / "cores").mkdir()
     core = flow_project / "demo.core"
-    (entry / "cores" / "demo.core").write_text(
+    core.write_text(
         core.read_text(encoding="utf-8").replace("dpi/helper.cpp", ".booley/sim/helper.cpp"),
         encoding="utf-8",
     )
-    core.unlink()
 
     reports = tmp_path / "reports"
     _assert_built(_flow_sim(flow_project, reports, "first"), "missing provenance")
@@ -268,8 +239,7 @@ def test_stealth_booley_directory_accepts_declared_source_below_entry(
     document = json.loads(encode_simulation_record_document(manifest))
     closure = [item["path"] for item in document["build_variants"][0]["source_closure"]]
     assert ".booley/sim/helper.cpp" in closure
-    # The planned sources are named as in any Stealth Project: the export name,
-    # with the Project path beside it (so a resumed Simulation Record authenticates).
+    # The planned sources are named by their export name, with the Project path beside it (so a resumed Simulation Record authenticates).
     generated = document["planning_disclosures"][0]["generated_files"]
     assert {item["path"] for item in generated} == {
         "src/acme_lib_demo_1/rtl/tb.sv",
@@ -281,5 +251,5 @@ def test_stealth_booley_directory_accepts_declared_source_below_entry(
         "inc/defs.svh",
         ".booley/sim/helper.cpp",
     }
-    # The second identical run reuses the image: the core is read in place.
+    # The second identical run reuses the image.
     _assert_hit(_flow_sim(flow_project, reports, "first"))

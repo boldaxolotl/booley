@@ -139,7 +139,6 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/review/test_review_verify.py",
     "tests/runtime/test_bounded_capture_polling.py",
     "tests/runtime/test_commit_export.py",
-    "tests/runtime/test_core_repository_hygiene_host.py",
     "tests/runtime/test_docker_build.py",
     "tests/runtime/test_endpoint_execution.py",
     "tests/runtime/test_execution_identity.py",

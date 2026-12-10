@@ -164,21 +164,6 @@ def _lint_core(toplevel: str) -> str:
     )
 
 
-def _stealth_core(
-    root: Path, core_text: str, stealth: str = "enabled = true", *, ignore: bool = True
-) -> Path:
-    """Author ``.booley/cores/demo.core`` under *stealth* settings; create its RTL."""
-    booley_dir = root / ".booley"
-    (booley_dir / "cores").mkdir(parents=True)
-    (booley_dir / "booley.toml").write_text(f"[stealth]\n{stealth}\n", encoding="utf-8")
-    if ignore:
-        (booley_dir / "FUSESOC_IGNORE").write_text("", encoding="utf-8")
-    _rtl(root, *re.findall(r"rtl/(\w+)\.sv", core_text))
-    authored = booley_dir / "cores" / "demo.core"
-    authored.write_text(core_text, encoding="utf-8")
-    return authored
-
-
 def _touch(root: Path, *relative: str) -> None:
     for rel in relative:
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -245,26 +230,6 @@ class TestTargetInterface:
         assert "targets.bad_target" in message
         assert "booley" in message
 
-    def test_inspection_uses_projected_view_of_stealth_authored_core(self, tmp_path: Path):
-        authored = _stealth_core(tmp_path, _synth_core("demo"))
-
-        inspection = inspect_target(tmp_path, select_target(tmp_path, "synth"))
-
-        assert inspection.handle.core_file == authored
-        assert [item.path for item in inspection.inputs] == ["rtl/demo.sv"]
-        assert inspection.rtl_files == ("rtl/demo.sv",)
-
-    def test_inspection_uses_state_core_as_second_library_when_projection_is_disabled(
-        self, tmp_path: Path
-    ):
-        authored = _stealth_core(tmp_path, _lint_core("demo"), "enabled = false")
-
-        inspection = inspect_target(tmp_path, select_target(tmp_path, "lint"))
-
-        assert inspection.handle.core_file == authored
-        assert inspection.toplevel == "demo"
-        assert inspection.inputs == ()
-
     def test_inspection_ignores_generated_build_core_copy(self, tmp_path: Path):
         (tmp_path / ".booley").mkdir()
         (tmp_path / ".booley" / "booley.toml").write_text(
@@ -274,20 +239,6 @@ class TestTargetInterface:
         authored.write_text(_lint_core("authored"), encoding="utf-8")
         (tmp_path / "build").mkdir()
         (tmp_path / "build" / "stale.core").write_text(_lint_core("stale"), encoding="utf-8")
-
-        inspection = inspect_target(tmp_path, select_target(tmp_path, "lint"))
-
-        assert inspection.handle.core_file == authored
-        assert inspection.toplevel == "authored"
-
-    def test_inspection_ignores_state_worktree_core_copies(self, tmp_path: Path):
-        authored = _stealth_core(tmp_path, _lint_core("authored"), ignore=False)
-        for state_copy in (
-            tmp_path / ".booley" / "worktrees" / "ticket" / "stale.core",
-            tmp_path / ".booley" / ".baseline-wt-old" / "stale.core",
-        ):
-            state_copy.parent.mkdir(parents=True)
-            state_copy.write_text(_lint_core("stale"), encoding="utf-8")
 
         inspection = inspect_target(tmp_path, select_target(tmp_path, "lint"))
 
@@ -331,7 +282,8 @@ class TestTargetInterface:
             inspect_target(tmp_path, select_target(tmp_path, "lint"))
 
     def test_inspection_keeps_a_foreign_root_file(self, tmp_path: Path):
-        authored = _stealth_core(tmp_path, _lint_core("demo"), ignore=False)
+        authored = tmp_path / "demo.core"
+        authored.write_text(_lint_core("demo"), encoding="utf-8")
         foreign = tmp_path / ".booley-projected-demo.core"
         foreign_content = "CAPI=2:\nname: foreign::core:0\n"
         foreign.write_text(foreign_content, encoding="utf-8")
@@ -341,17 +293,6 @@ class TestTargetInterface:
         assert inspection.handle.core_file == authored
         assert inspection.toplevel == "demo"
         assert foreign.read_text(encoding="utf-8") == foreign_content
-
-    def test_inspection_ignores_native_cores_in_place(self, tmp_path: Path):
-        authored = _stealth_core(
-            tmp_path, _synth_core("demo"), "enabled = true\nignore_native_cores = true"
-        )
-        (tmp_path / "native.core").write_text("not valid CAPI2\n", encoding="utf-8")
-
-        inspection = inspect_target(tmp_path, select_target(tmp_path, "synth"))
-
-        assert inspection.handle.core_file == authored
-        assert [item.path for item in inspection.inputs] == ["rtl/demo.sv"]
 
     def test_inspection_resolves_conditional_files_with_fusesoc_semantics(self, tmp_path: Path):
         (tmp_path / "conditional.core").write_text(

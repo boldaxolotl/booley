@@ -19,6 +19,7 @@ from booley.harness.dashboard.specialist_form import NO_COVERAGE_RECORDS
 from booley.harness.dashboard.targets import TargetsReader
 from booley.harness.standalone_job import standalone_jobs_dir
 from booley.runtime import job_records
+from tests.fusesoc_test_support import edit_while_read
 from tests.harness import test_dashboard_run as run_tests
 from tests.harness import test_dashboard_run_specialist as specialist_tests
 from tests.harness import test_dashboard_web as web_tests
@@ -257,10 +258,9 @@ def test_run_routes_refuse_unknown_entries_and_missing_parameters(world, route, 
 def test_a_read_that_fails_is_the_problem_not_a_server_error(world, monkeypatch):
     with _client(world) as client:
         none_fit = _get(client, "targets", world.wt, flow="sim")
-        # Cross-root VLNV collision: both readers raise CoreCollisionError.
-        (world.wt / ".booley" / "cores").mkdir(parents=True, exist_ok=True)
-        for path in (world.wt / "a.core", world.wt / ".booley" / "cores" / "b.core"):
-            path.write_bytes(b"CAPI=2:\nname: acme:ip:dup:1.0\n")
+        # Both readers raise StaleTargetCatalogError.
+        (world.wt / "a.core").write_bytes(b"CAPI=2:\nname: acme:ip:edited:1.0\n")
+        edit_while_read(monkeypatch, world.wt / "a.core")
         listing = _get(client, "targets", world.wt, flow="sim")
         tests = _get(client, "tests", world.wt, target="sim_fifo")
         monkeypatch.setattr(launch.Launcher, "form", _crash)

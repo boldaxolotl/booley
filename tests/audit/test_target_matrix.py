@@ -3,6 +3,9 @@
 import ast
 from pathlib import Path
 
+import pytest
+from tests.fusesoc_test_support import edit_while_read
+
 from booley.audit import target_matrix
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -30,11 +33,11 @@ def test_matrix_selects_doctor_targets(tmp_path: Path) -> None:
     assert target_matrix.doctor_targets(tmp_path, "sim") == ("soc",)
 
 
-def test_matrix_fails_soft_when_the_catalog_cannot_be_built(tmp_path: Path) -> None:
-    """The same VLNV authored in the Project and in the state zone is a core collision."""
+def test_matrix_fails_soft_when_the_catalog_cannot_be_built(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     (tmp_path / "soc.core").write_bytes(_CORE.encode())
-    (tmp_path / ".booley" / "cores").mkdir(parents=True)
-    (tmp_path / ".booley" / "cores" / "soc.core").write_bytes(_CORE.encode())
+    edit_while_read(monkeypatch, tmp_path / "soc.core")
 
     matrix = target_matrix.build_doctor_target_matrix(tmp_path)
 
