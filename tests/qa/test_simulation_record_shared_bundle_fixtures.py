@@ -8,10 +8,20 @@ import json
 import os
 import shlex
 import shutil
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
+from tests.qa.simulation_checkpoint_support import (
+    MANIFEST_SHA256,
+    RECORD_ID,
+    rewrite,
+    work_item,
+    write_simulation_json,
+)
+from tests.qa.simulation_checkpoint_support import result as checkpoint_result
 from tests.time_budget import hang_guard_s
 
 from booley.flows.sim.flow import SimulateFlow
@@ -205,44 +215,134 @@ def test_owned_targets_and_policy_fragments_are_explicit() -> None:
     assert 'pre_sim_build_access = "legacy-per-test"' in (UART / "legacy-presim.toml").read_text()
 
 
-def test_taxi_validator_requires_one_shared_build(tmp_path: Path) -> None:
-    manifest = tmp_path / "manifest.json"
-    build = tmp_path / "build-result.json"
-    results = [tmp_path / "first.json", tmp_path / "second.json"]
-    _write_json(
-        manifest,
-        {
-            "work_items": [
-                {"selection": {"names": ["first"]}},
-                {"selection": {"names": ["second"]}},
-            ]
-        },
-    )
+VARIANT = "variant:" + "b" * 64
+BUNDLE = "bundle-1"
+
+
+def _taxi_bundle_target(target: Path) -> tuple[Path, Path]:
+    """Write a two-test Target whose results bind one ready shared build."""
+    items = []
+    for ordinal, test in enumerate(("first", "second")):
+        item_result = checkpoint_result(1, f"attempt-{ordinal}") | {
+            "bundle_id": BUNDLE,
+            "observations": [{"test": test}],
+        }
+        item = work_item(ordinal, test, item_result=item_result)
+        items.append(item | {"build_variant_id": VARIANT})
+    simulation = write_simulation_json(target, items, complete=True)
+    build = target / "record/build-variants" / ("b" * 64) / "attempts/0001-build/build-result.json"
+    build.parent.mkdir(parents=True)
     _write_json(
         build,
         {
             "$schema": "booley.bundle-build-result/v2",
+            "simulation_record_id": RECORD_ID,
+            "manifest_sha256": MANIFEST_SHA256,
+            "build_variant_id": VARIANT,
             "state": "ready",
-            "bundle": {"bundle_id": "bundle-1", "sharing": "shared_variant"},
+            "bundle": {"bundle_id": BUNDLE, "sharing": "shared_variant"},
         },
     )
-    digest = "sha256:" + hashlib.sha256(build.read_bytes()).hexdigest()
-    for index, (path, test) in enumerate(zip(results, ("first", "second"), strict=True)):
-        _write_json(
-            path,
-            {
-                "attempt_id": f"attempt-{index}",
-                "build_result": {"sharing": "shared_variant", "sha256": digest},
-                "observations": [{"test": test}],
-            },
+    return simulation, build
+
+
+def _second_build(build: Path) -> None:
+    other = build.parents[1] / "0002-again" / build.name
+    other.parent.mkdir()
+    other.write_bytes(build.read_bytes())
+
+
+def _swap_observations(simulation: Path) -> None:
+    def mutate(document: dict[str, Any]) -> None:
+        first, second = (item["result"] for item in document["checkpoint"]["work_items"])
+        first["observations"], second["observations"] = (
+            second["observations"],
+            first["observations"],
         )
+
+    rewrite(simulation, mutate)
+
+
+def _item(index: int) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    return lambda document: document["checkpoint"]["work_items"][index]
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected", "message"),
+    [
+        pytest.param(
+            lambda sim, _build: rewrite(
+                sim, lambda d: _item(1)(d)["result"].update(bundle_id="x")
+            ),
+            ["first", "second"],
+            "private build",
+            id="private-result",
+        ),
+        pytest.param(
+            lambda _sim, build: rewrite(build, lambda d: d.update(state="failed")),
+            ["first", "second"],
+            "not ready",
+            id="failed-build",
+        ),
+        pytest.param(
+            lambda _sim, build: rewrite(
+                build, lambda d: d["bundle"].update(sharing="private_work_item")
+            ),
+            ["first", "second"],
+            "not shared_variant",
+            id="private-build",
+        ),
+        pytest.param(
+            lambda _sim, build: _second_build(build),
+            ["first", "second"],
+            "not published once",
+            id="second-build",
+        ),
+        pytest.param(
+            lambda _sim, build: rewrite(
+                build, lambda d: d.update(manifest_sha256="sha256:" + "c" * 64)
+            ),
+            ["first", "second"],
+            "another Simulation Record",
+            id="foreign-build",
+        ),
+        pytest.param(
+            lambda sim, _build: rewrite(
+                sim, lambda d: _item(1)(d).update(build_variant_id="variant:" + "d" * 64)
+            ),
+            ["first", "second"],
+            "one build variant",
+            id="second-variant",
+        ),
+        pytest.param(
+            lambda _sim, _build: None,
+            ["second", "first"],
+            "checkpoint test order differs",
+            id="test-order",
+        ),
+        pytest.param(
+            lambda sim, _build: _swap_observations(sim),
+            ["first", "second"],
+            "result test order differs",
+            id="result-order",
+        ),
+    ],
+)
+def test_taxi_validator_requires_one_shared_build(
+    tmp_path: Path, mutate: Callable[[Path, Path], None], expected: list[str], message: str
+) -> None:
     validator = _module("taxi_campaign_validator", TAXI / "validate_bundle.py")
-    assert validator.validate(manifest, build, results, ["first", "second"])["compile_count"] == 1
-    document = json.loads(results[1].read_text())
-    document["build_result"]["sharing"] = "private_work_item"
-    _write_json(results[1], document)
-    with pytest.raises(ValueError, match="private build"):
-        validator.validate(manifest, build, results, ["first", "second"])
+    simulation, build = _taxi_bundle_target(tmp_path / "targets/sim_campaign_verilator")
+    summary = validator.validate(simulation, ["first", "second"])
+    assert summary == {
+        "build_result_sha256": "sha256:" + hashlib.sha256(build.read_bytes()).hexdigest(),
+        "bundle_id": BUNDLE,
+        "compile_count": 1,
+        "tests": ["first", "second"],
+    }
+    mutate(simulation, build)
+    with pytest.raises(ValueError, match=message):
+        validator.validate(simulation, expected)
 
 
 def test_uart_validator_covers_isolation_immutable_and_legacy(tmp_path: Path) -> None:
