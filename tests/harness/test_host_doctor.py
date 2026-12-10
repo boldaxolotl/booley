@@ -609,9 +609,11 @@ _FIXTURE_AGENT = b'[agent]\nauth = "subscription"\n'
 _CODEX_API_KEY = b'[agent]\nclis = ["codex"]\ndefault = "codex"\nauth = "api_key"\n'
 _CODEX_KEY_MISSING = "codex: no usable credential under auth = 'api_key'"
 _AUTH_ROW = "claude: booley.toml [agent] auth {}; detected: subscription"
+_CODEX_KEY_FIX = "export OPENAI_API_KEY, or on the host: booley auth --cli codex"
+_AUTH_FIX = 'set auth = "subscription" under [agent] in booley.toml'
 _PIN_ENV = {"BOOLEY_GATEWAY_MODEL": "synthetic-model", "BOOLEY_GATEWAY_EFFORT": "turbo"}
 
-# case -> ([agent] table, glyph, message fragment, identity, hint fragment, exit code)
+# case -> ([agent] table, glyph, message fragment, row ending, hint fragment, exit code)
 _HOST_CREDENTIAL_CASES = {
     "stored-key-readable": (
         _CODEX_API_KEY,
@@ -626,7 +628,7 @@ _HOST_CREDENTIAL_CASES = {
         "\u2717",
         _CODEX_KEY_MISSING,
         "agent.credential-missing:codex",
-        "",
+        _CODEX_KEY_FIX,
         1,
     ),
     "optional-key-missing": (
@@ -635,7 +637,7 @@ _HOST_CREDENTIAL_CASES = {
         "!",
         _CODEX_KEY_MISSING,
         "agent.credential-missing:codex",
-        "",
+        _CODEX_KEY_FIX,
         0,
     ),
     "auth-unset": (
@@ -643,7 +645,7 @@ _HOST_CREDENTIAL_CASES = {
         "\u2717",
         _AUTH_ROW.format("is not set"),
         "agent.credential-policy:claude",
-        "",
+        _AUTH_FIX,
         1,
     ),
     "auth-retired": (
@@ -651,7 +653,7 @@ _HOST_CREDENTIAL_CASES = {
         "\u2717",
         _AUTH_ROW.format("'auto' is retired"),
         "agent.credential-policy:claude",
-        "",
+        _AUTH_FIX,
         1,
     ),
     "auth-visitor": (
@@ -659,14 +661,14 @@ _HOST_CREDENTIAL_CASES = {
         "\u2717",
         _AUTH_ROW.format("'visitor' applies only in a Sandbox set up by hand"),
         "agent.credential-policy:claude",
-        "",
+        _AUTH_FIX,
         1,
     ),
     "pin-ignored": (
         _FIXTURE_AGENT,
         "\u00b7",
         "BOOLEY_GATEWAY_MODEL and BOOLEY_GATEWAY_EFFORT ignored",
-        "",
+        "inside a Sandbox applies them",  # a NOTE carries no check ID
         "",
         0,
     ),
@@ -729,3 +731,5 @@ def test_host_doctor_grades_host_agent_credentials(
     assert [line for line in lines if line.lstrip().startswith("\u2717")] == [row][:code], checks
     assert not any(value in checks for value in _PIN_ENV.values())
     assert _tree(tmp_path, config_dir()) == before
+    if case == "stored-key-readable":  # the WARN's chmod fix is the user's to run
+        assert auth_token.token_path("codex").stat().st_mode & 0o777 == 0o644

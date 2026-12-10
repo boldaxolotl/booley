@@ -1,8 +1,9 @@
 """``booley host doctor`` - read-only host readiness checks for the Sandbox.
 
-Composes the host diagnostic producers with the report policy ``booley doctor``
-uses. It starts no Sandbox, builds, pulls or removes no image, and records no
-Doctor stamp or deep result (ADR 0107).
+Composes the host diagnostic producers, plus the Agent CLI credential section
+it shares with ``booley doctor`` (``doctor_agent_credentials``), with the
+report policy ``booley doctor`` uses. It starts no Sandbox, builds, pulls or
+removes no image, and records no Doctor stamp or deep result (ADR 0107).
 """
 
 from __future__ import annotations
