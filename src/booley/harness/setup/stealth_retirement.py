@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.core.sandbox_detection import sandbox_doctor
 from booley.harness.setup.project_git_hook_reconcile import inspect_hook_retirement
@@ -17,7 +18,7 @@ _HOOKS_CHECK = "stealth.project-git-hooks"
 
 
 def _check_inner_repository(booley_dir: Path, report: Findings) -> None:
-    inner = booley_dir / ".git"
+    inner = booley_dir_parts.LEFTOVER_GIT.under(booley_dir)
     if not os.path.lexists(inner):
         return
     report.warn(

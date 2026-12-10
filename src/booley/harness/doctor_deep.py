@@ -18,6 +18,7 @@ from enum import StrEnum
 from pathlib import Path
 
 import booley
+from booley.core import booley_dir_parts
 from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import require_dict, require_list
@@ -27,7 +28,6 @@ from booley.runtime.images import is_local_image_id
 from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.session import SANDBOX_IMAGE_ID_ENV, exec_argv
 
-DEEP_STAMP_FILENAME = "doctor_deep_stamp.json"
 _SCHEMA_VERSION = 2
 _SHOWN_CHECKS = 8
 # Prints the issued image variable and the package version from inside a Sandbox.
@@ -143,7 +143,7 @@ class DeepCheckTracker:
 
 def deep_stamp_path(booley_dir: Path) -> Path:
     """Deep evidence lives in the shared Project runtime, separate from plain stamps."""
-    return booley_dir / "runtime" / DEEP_STAMP_FILENAME
+    return booley_dir_parts.DOCTOR_DEEP_STAMP.under(booley_dir)
 
 
 def load_deep_record(booley_dir: Path) -> DeepRecord | None:

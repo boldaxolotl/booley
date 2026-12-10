@@ -72,7 +72,8 @@ def test_every_row_has_one_named_helper() -> None:
     paths = BooleyPaths(project_root=None, checkout_dir=checkout, common_dir=common)
     for entry in named:
         base = common if entry.part is BooleyDirPart.COMMON else checkout
-        assert paths.path(entry).is_relative_to(base)
+        assert paths.path(entry) == entry.under(base)
+    assert parts.DOCTOR_STAMP.under(checkout) == checkout / "runtime" / "doctor_stamp.json"
     assert paths.path(parts.DOCTOR_STAMP) == common / "runtime" / "doctor_stamp.json"
     assert paths.path(parts.SETUP_TMP) == checkout / "tmp" / "setup"
 

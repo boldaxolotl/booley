@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 
 MARKER = ".booley-setup-run"
@@ -47,7 +48,7 @@ def _locate(project_root: Path, run_id: str) -> tuple[Path, Path]:
         raise CleanupRefusedError(f"cannot resolve the Booley Directory: {exc}") from exc
     if selected.resolve() != booley_dir.resolve() or not booley_dir.is_dir():
         raise CleanupRefusedError("no Booley Directory was found")
-    run_root = booley_dir / "tmp" / "setup" / run_id
+    run_root = booley_dir_parts.SETUP_TMP.under(booley_dir) / run_id
     for path in (*reversed(run_root.parents[:3]), run_root):
         if path.is_symlink():
             raise CleanupRefusedError(f"refusing symlinked path: {path}")

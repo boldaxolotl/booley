@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.timefmt import rfc3339_from_datetime
 from booley.evidence.review_vocabulary import OPEN_STATUSES, STATUS_WAIVED
@@ -85,7 +86,7 @@ def _runs_of(main: Path, commit: str) -> list[tuple[Path, dict[str, Any]]]:
 
 def _history(project_root: Path, main: Path, sha: str) -> list[dict[str, Any]]:
     """Every stored run of *sha* or an ancestor, by commit folder."""
-    folder = main / "reviews"
+    folder = booley_dir_parts.REVIEW_RUNS.under(main)
     names = sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
     return [
         document
@@ -268,7 +269,11 @@ def verify_review(project_root: Path, request: ReviewRequest) -> int:
         planned = plan_reviews(declared, frozenset(), checkout)
         _refuse_changed_declarations(discovery, planned, sha)
         rules_changed = review_rules_changes(project_root, sha, base_commit)
-        path = str(main / "reviews" / discovery["commit"] / f"{discovery['run_id']}.json")
+        path = str(
+            booley_dir_parts.REVIEW_RUNS.under(main)
+            / discovery["commit"]
+            / f"{discovery['run_id']}.json"
+        )
         reviews = _verify_all(discovery, path, checkout, proposals)
     between = raw_git(project_root, "rev-list", "--reverse", f"{discovery['commit']}..{sha}")
     facts = VerifyFacts(

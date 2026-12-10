@@ -202,7 +202,7 @@ class BooleyPaths:
         ``checkout_dir``.
         """
         base = self.common_dir if entry.part is BooleyDirPart.COMMON else self.checkout_dir
-        return base.joinpath(*entry.pattern.rstrip("/").split("/"))
+        return entry.under(base)
 
     @property
     def checkout_runtime_dir(self) -> Path:
