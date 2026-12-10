@@ -20,12 +20,12 @@ _TESTS_DIR = Path(__file__).resolve().parent
 
 # Raise SIGSEGV in the child itself: faulthandler writes the fatal stack, then
 # the signal's default action ends the process. On Windows faulthandler's SIGSEGV
-# handler returns instead of re-raising, so the loop's second raise reaches the C
+# handler returns instead of re-raising, so the second raise reaches the C
 # runtime's default action, which exits with status 3 without Windows Error
-# Reporting.
+# Reporting. A child that survives both raises exits 0 and fails the exit check.
 _RAISE_SIGSEGV = """\
 import signal
-while True:
+for _ in range(2):
     signal.raise_signal(signal.SIGSEGV)
 """
 # A raised SIGSEGV still dumps core on Linux, and a piped core_pattern (Ubuntu
