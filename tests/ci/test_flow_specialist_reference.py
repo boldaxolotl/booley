@@ -1,6 +1,6 @@
 """Guard the single-source-of-truth Flow and Specialist reference.
 
-The canonical list is rendered by :mod:`booley.dev_support.flow_specialist_reference` from the
+The canonical list is rendered by ``.github/scripts/flow_specialist_reference.py`` from the
 MCP endpoint registry. These tests fail the moment a committed cheatsheet block drifts from the
 registry, or a newly added tool is silently dropped from the reference — so the
 list can only be updated from one place.
@@ -8,59 +8,79 @@ list can only be updated from one place.
 
 from __future__ import annotations
 
+import importlib
+import os
 import sys
 from pathlib import Path
+from types import ModuleType
 
 from tests.shipped_docs_support import rendered_docs_outside_user_docs
-from tests.source_checkout_support import source_checkout_files
+from tests.source_checkout_support import copy_source_checkout, source_checkout_files
 from tests.subprocess_budget import run_bounded_child
 
-from booley.dev_support.flow_specialist_reference import (
-    EXCLUDED_MCP_TOOLS,
-    extract_generated,
-    render_flow_reference,
-    render_specialists_reference,
-    splice_generated,
-)
 from booley.mcp.registry import discover_mcp_tools
 from booley.runtime.paths import cheatsheet_path
 from booley.specialists.reviewer import RTL_FOCUSES, TB_FOCUS_CATEGORIES
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_SCRIPTS_DIR = REPO_ROOT / ".github" / "scripts"
 
 REGEN_HINT = (
-    "Regenerate with: python -m booley.dev_support.flow_specialist_reference "
+    "Regenerate with: python3 .github/scripts/flow_specialist_reference.py "
     "src/booley/data/cheatsheet.md"
 )
 
 
-def test_cheatsheet_blocks_match_registry() -> None:
-    """The committed cheatsheet blocks are byte-identical to the registry render.
+def _reference_module() -> ModuleType:
+    scripts = str(_SCRIPTS_DIR)
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    return importlib.import_module("flow_specialist_reference")
 
-    `booley cheat` splices them live, but the raw file must be correct too.
-    """
+
+def test_cheatsheet_blocks_match_registry() -> None:
+    """The committed cheatsheet blocks are byte-identical to the registry render."""
+    ref = _reference_module()
     text = cheatsheet_path().read_text(encoding="utf-8")
     assert "--diagnostic" not in text
-    assert extract_generated(text) == render_flow_reference(), REGEN_HINT
-    assert extract_generated(text, name="specialists") == render_specialists_reference(), (
+    assert ref.extract_generated(text) == ref.render_flow_reference(), REGEN_HINT
+    assert ref.extract_generated(text, name="specialists") == ref.render_specialists_reference(), (
         REGEN_HINT
     )
 
 
 def test_regenerating_a_stale_cheatsheet_restores_both_blocks(tmp_path: Path) -> None:
-    """The documented regeneration command rewrites both blocks in place."""
+    """The documented regeneration command rewrites both blocks in place without bytecode."""
+    ref = _reference_module()
     committed = cheatsheet_path().read_text(encoding="utf-8")
     stale = tmp_path / "cheatsheet.md"
     stale.write_text(
-        splice_generated(splice_generated(committed, "stale"), "stale", name="specialists"),
+        ref.splice_generated(
+            ref.splice_generated(committed, "stale"), "stale", name="specialists"
+        ),
         encoding="utf-8",
     )
+    clean = tmp_path / "clean-checkout"
+    copy_source_checkout(
+        REPO_ROOT, clean, "VERSION", "pyproject.toml", "src/booley", ".github/scripts"
+    )
+    child_env = os.environ.copy()
+    child_env.pop("PYTHONPATH", None)
+    child_env.pop("PYTHONDONTWRITEBYTECODE", None)
     run_bounded_child(
-        [sys.executable, "-m", "booley.dev_support.flow_specialist_reference", str(stale)],
-        cwd=REPO_ROOT,
+        [
+            sys.executable,
+            "-P",
+            str(clean / ".github/scripts/flow_specialist_reference.py"),
+            str(stale),
+        ],
+        cwd=clean,
+        env=child_env,
         check=True,
     )
     assert stale.read_text(encoding="utf-8") == committed
+    assert list(clean.rglob("*.pyc")) == []
+    assert list(clean.rglob("__pycache__")) == []
 
 
 def test_every_endpoint_is_rendered_or_explicitly_excluded() -> None:
@@ -70,14 +90,15 @@ def test_every_endpoint_is_rendered_or_explicitly_excluded() -> None:
     developer-internal direct MCP tool listed in EXCLUDED_MCP_TOOLS. Adding a new
     direct MCP tool without a decision fails here.
     """
-    rendered = render_flow_reference() + render_specialists_reference()
+    ref = _reference_module()
+    rendered = ref.render_flow_reference() + ref.render_specialists_reference()
     for endpoint in discover_mcp_tools():
         if endpoint.kind in ("flow", "specialist"):
             assert f"`{endpoint.name}`" in rendered, (
                 f"{endpoint.name} ({endpoint.kind}) is not in the reference"
             )
         else:
-            assert endpoint.name in EXCLUDED_MCP_TOOLS, (
+            assert endpoint.name in ref.EXCLUDED_MCP_TOOLS, (
                 f"direct MCP tool {endpoint.name!r} is neither rendered nor in "
                 f"EXCLUDED_MCP_TOOLS — decide where it belongs in the reference"
             )
@@ -85,7 +106,7 @@ def test_every_endpoint_is_rendered_or_explicitly_excluded() -> None:
 
 def test_flow_table_has_two_columns_in_hardware_flow_order() -> None:
     """`booley cheat` emits a fixed-width table (a 3rd column overruns it), led by elaboration."""
-    rendered = render_flow_reference()
+    rendered = _reference_module().render_flow_reference()
     assert "| Booley Flow | Purpose |" in rendered
     assert "Execution" not in rendered
     rows = [line.split("`")[1] for line in rendered.splitlines() if line.startswith("| `")]
@@ -93,7 +114,7 @@ def test_flow_table_has_two_columns_in_hardware_flow_order() -> None:
 
 
 def test_every_builtin_flow_has_key_controls() -> None:
-    rendered = render_flow_reference()
+    rendered = _reference_module().render_flow_reference()
     flows = [endpoint.name for endpoint in discover_mcp_tools() if endpoint.kind == "flow"]
     assert flows
     for flow_name in flows:
@@ -108,7 +129,7 @@ def test_purpose_cells_are_summarized_not_the_agent_description() -> None:
     cell into a ~900-char wall. The cheatsheet targets humans; the agent still
     reads the full description via the MCP schema.
     """
-    rendered = render_flow_reference()
+    rendered = _reference_module().render_flow_reference()
     assert "A Target with NO SDC is a hard error" not in rendered
     assert "Do NOT use --trace" not in rendered
     cells = {
@@ -133,7 +154,7 @@ def test_purpose_cells_are_summarized_not_the_agent_description() -> None:
 
 def test_specialist_reference_lists_every_reviewer_focus_and_mutation_mode() -> None:
     assert "reviewer" in {endpoint.name for endpoint in discover_mcp_tools()}
-    rendered = render_specialists_reference()
+    rendered = _reference_module().render_specialists_reference()
     for category, focuses in (("rtl", RTL_FOCUSES), ("tb", TB_FOCUS_CATEGORIES)):
         for focus in focuses:
             assert f"| `{category}` | `{focus}` |" in rendered
@@ -159,7 +180,7 @@ def test_mutation_flow_page_documents_simulation_record_controls() -> None:
 
 
 def test_specialist_examples_use_connected_session_arguments_without_cli_flags() -> None:
-    rendered = render_specialists_reference()
+    rendered = _reference_module().render_specialists_reference()
     assert "booley specialist <name> [args...]" in rendered
     assert "Goal" not in rendered
     assert "--diagnostic" not in rendered  # only current common options are named
@@ -187,7 +208,7 @@ def test_shipped_documentation_never_dispatches_a_specialist_as_a_flow() -> None
 
 
 def test_reviewer_reference_states_kind_scope_and_header_contract():
-    text = render_specialists_reference()
+    text = _reference_module().render_specialists_reference()
     assert "(.v, .vh, .sv, .svh)" in text
     assert "opposite-category sources are refused" in text
     reviewer = text[text.index("#### `reviewer`") :]

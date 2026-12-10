@@ -8,7 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from booley.dev_support.test_profiles import BWAVE_BUILD, native_test_binary
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[2] / ".github" / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from test_profiles import BWAVE_BUILD, native_test_binary
+
 from tests.path_tool_fake import PathToolFake
 
 

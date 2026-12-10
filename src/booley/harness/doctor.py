@@ -209,7 +209,7 @@ _SELFTEST_FOOTPRINT_NOTE = {
         "fail path by hand and record the decision; this stays a WARN, never a FAIL."
     ),
 }
-# Flow exit-code contract (mirror booley.dev_support.base EXIT_SUCCESS/EXIT_FAILURE):
+# Flow exit-code contract:
 # 0 = pass, 1 = graded design failure (fail/elab_error), 2 = infra/contract error.
 _TOOL_EXIT_PASS = 0
 _TOOL_EXIT_DESIGN_FAIL = 1

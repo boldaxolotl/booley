@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import sys
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+_CHECKOUT = _SCRIPTS_DIR.parents[1]
+for _entry in (str(_SCRIPTS_DIR), str(_CHECKOUT / "src")):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
+
+from toolchain_provenance import validate_toolchain_provenance
+
 from booley.core.boundary import BoundaryError, is_str_list, require_dict, require_int, require_str
-from booley.dev_support.toolchain_provenance import validate_toolchain_provenance
 
 __all__ = ["DemoContract", "DemoContractError", "GeneratedInput", "load_contract"]
 
