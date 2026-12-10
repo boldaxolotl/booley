@@ -675,14 +675,10 @@ class TestAuthReseed:
                 ["This Project's codex auth policy 'api_key' uses the stored credential."],
                 id="api_key",
             ),
+            # Every Sandbox offers Codex, whatever [agent] clis lists.
             pytest.param(
-                'default = "claude"\nauth = "subscription"',
-                [
-                    "This Project does not list codex in [agent] clis, so its agents will not "
-                    "use the stored credential.",
-                    "to use it here: add codex to [agent] clis, set [agent.auth] codex = "
-                    '"api_key", then run booley session refresh',
-                ],
+                'clis = ["claude"]\n\n[agent.auth]\nclaude = "subscription"\ncodex = "api_key"',
+                ["This Project's codex auth policy 'api_key' uses the stored credential."],
                 id="unlisted",
             ),
         ],
