@@ -890,9 +890,10 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         ),
         example="booley flow mutation --target sim_soc --count 10 --seed 0",
     )
-    # The coordinating Job holds a zero companion claim; its builds and simulations
+    # The coordinating Job holds a zero-MiB ordinary claim; its builds and simulations
     # reserve their own memory (see ``memory_claims``).
     JOB_CLASS: ClassVar[str | None] = job_slots.CLASS_MEMORY
+    uses_resource_history: ClassVar[bool] = False
     default_timeout: ClassVar[int] = 1800
     timeout_covers_whole_run: ClassVar[bool] = True
 
