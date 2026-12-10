@@ -10,6 +10,7 @@ import subprocess
 import textwrap
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -177,3 +178,76 @@ def edit_while_read(monkeypatch: pytest.MonkeyPatch, core: Path) -> None:
         return read_bytes(path)
 
     monkeypatch.setattr(Path, "read_bytes", edited)
+
+
+_SIM_TARGET = "targets:\n  sim:\n    flow: sim\n    flow_options: {tool: verilator}\n"
+_DEP_RTL = (
+    "CAPI=2:\nname: acme:ip:dep:1.0\nfilesets:\n"
+    "  rtl: {files: [rtl/dep.sv], file_type: systemVerilogSource%s}\n"
+    "targets:\n  default: {filesets: [rtl]}\n"
+)
+_TOP_DEPENDING = (
+    "CAPI=2:\nname: acme:ip:top:1.0\nfilesets:\n"
+    "  rtl: {files: [rtl/top.sv], file_type: systemVerilogSource, depend: ['%s']}\n"
+    + _SIM_TARGET
+    + "    filesets: [rtl]\n    toplevel: top\n"
+)
+# Projects on which conservative static inventory and active Target inspection
+# answer differently (#6983).
+COMPARISON_PROJECTS: dict[str, dict[str, str]] = {
+    "conditional": {
+        "rtl/dut.sv": "module dut; endmodule\n",
+        "tb/vl.sv": "",
+        "tb/ic.sv": "",
+        "top.core": "CAPI=2:\nname: acme:ip:top:1.0\nfilesets:\n"
+        "  rtl: {files: [rtl/dut.sv], file_type: systemVerilogSource}\n"
+        "  vl: {files: [tb/vl.sv], file_type: systemVerilogSource, tags: [tb]}\n"
+        "  ic: {files: [tb/ic.sv], file_type: systemVerilogSource, tags: [tb]}\n"
+        + _SIM_TARGET
+        + "    filesets: [rtl, 'tool_verilator ? (vl)', 'tool_icarus ? (ic)']\n"
+        "    toplevel: vl\n",
+    },
+    "version": {
+        "rtl/top.sv": "",
+        "dep/rtl/dep.sv": "",
+        "top.core": _TOP_DEPENDING % ">=acme:ip:dep:2.0",
+        "dep/dep.core": _DEP_RTL % "",
+    },
+    "rejected": {
+        "rtl/top.sv": "",
+        "dep/rtl/dep.sv": "",
+        "top.core": _TOP_DEPENDING % "acme:ip:dep",
+        "dep/dep.core": _DEP_RTL % ", bogus: 1",
+    },
+    "inherited": {
+        "rtl/top.sv": "",
+        "dep/tb/harness.cpp": "",
+        "top.core": _TOP_DEPENDING % "acme:ip:dep",
+        "dep/dep.core": "CAPI=2:\nname: acme:ip:dep:1.0\nfilesets:\n"
+        "  harness: {files: [tb/harness.cpp], file_type: cppSource}\n"
+        "targets:\n  default: {filesets: [harness]}\n",
+    },
+}
+
+
+def write_comparison_project(root: Path, case: str) -> Path:
+    """Write one ``COMPARISON_PROJECTS`` case under *root* and return its resolved root."""
+    for relative, text in COMPARISON_PROJECTS[case].items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+    return root.resolve()
+
+
+def count_core_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record the file name of every ``.core`` text read while *monkeypatch* is active."""
+    reads: list[str] = []
+    read_text = Path.read_text
+
+    def counting_read_text(path: Path, *args: Any, **kwargs: Any) -> str:
+        if path.suffix == ".core":
+            reads.append(path.name)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+    return reads

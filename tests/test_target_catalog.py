@@ -5,16 +5,19 @@ from __future__ import annotations
 import re
 import textwrap
 from pathlib import Path
+from typing import Any
 
 import pytest
+from fusesoc.coremanager import CoreManager
 
 from booley.core import doctor_selftest
 from booley.core.booley_dir import BooleyPaths
 from booley.flows.baseline_worktree import baseline_worktree
-from booley.fusesoc import target_inspection, target_setup, target_sources
+from booley.fusesoc import core_schema, target_inspection, target_setup, target_sources
 from booley.targets.catalog import PreparedTargetSelection, TargetCatalog
 from booley.targets.domain import (
     AmbiguousTargetError,
+    CoreSources,
     DuplicateTargetError,
     ForeignTargetHandleError,
     FuseSocError,
@@ -24,6 +27,7 @@ from booley.targets.domain import (
     TargetResolutionError,
     UnknownTargetError,
 )
+from tests.fusesoc_test_support import count_core_reads, write_comparison_project
 from tests.subprocess_budget import run_bounded_child
 
 
@@ -159,10 +163,14 @@ def test_catalog_select_many_preserves_authored_order(project: Path) -> None:
 
 def test_unrelated_malformed_core_does_not_hide_valid_targets(project: Path) -> None:
     (project / "broken.core").write_text("CAPI=2:\n- not\n- a\n- mapping\n", encoding="utf-8")
+    (project / "unreadable.core").write_bytes(b"CAPI=2:\nname: \xff\n")
 
     catalog = TargetCatalog.build(project)
 
     assert catalog.select("lint_a").identity == "acme:ip:alpha:1.0#lint_a"
+    # Inspection still refuses a Project with an unreadable core, as its own read did.
+    with pytest.raises(FuseSocError, match=r"could not read \.core .*unreadable\.core"):
+        catalog.inspect(catalog.select("lint_a"))
 
 
 def test_catalog_rejects_same_root_drift(project: Path) -> None:
@@ -707,3 +715,65 @@ def test_inspection_failure_names_unprovided_dependency(tmp_path: Path) -> None:
         "(check first whether the testbench guards its use with an `ifdef` or defines the module "
         "itself)"
     )
+
+
+@pytest.mark.parametrize("case", ["conditional", "version", "rejected", "inherited"])
+def test_static_inventory_and_active_inspection_answer_apart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    root = write_comparison_project(tmp_path, case)
+    catalog = TargetCatalog.build(root)
+    handle = catalog.select("sim")
+
+    with monkeypatch.context() as patch:
+        reads = count_core_reads(patch)
+        if case in {"version", "rejected"}:
+            with pytest.raises(FuseSocError, match="could not inspect Target"):
+                catalog.inspect(handle)
+            active = None
+        else:
+            active = [(item.path, item.tags) for item in catalog.inspect(handle).inputs]
+        assert reads == [], f"catalog.inspect re-read .core files: {reads}"
+
+    if case == "conditional":
+        assert active == [("rtl/dut.sv", ()), ("tb/vl.sv", ("tb",))]
+        assert target_sources.classified_sources(root).tb_files == ("tb/ic.sv", "tb/vl.sv")
+        assert target_sources.explicit_target_sources(root, handle) == CoreSources(
+            rtl_source_files=("rtl/dut.sv",), tb_files=("tb/vl.sv", "tb/ic.sv")
+        )
+    elif case == "inherited":
+        assert active == [("dep/tb/harness.cpp", ("tb",)), ("rtl/top.sv", ())]
+        assert target_sources.classified_sources(root).tb_files == ("dep/tb/harness.cpp",)
+        assert target_sources.explicit_target_sources(root, handle) == CoreSources(
+            rtl_source_files=("dep/tb/harness.cpp", "rtl/top.sv"), tb_files=()
+        )
+    else:
+        closure = catalog.core_closure([handle])
+        assert closure is not None
+        assert root / "dep" / "dep.core" in closure
+        assert catalog.unprovided_dependencies(handle) == ()
+    if case == "rejected":
+        rejection = core_schema.fusesoc_core_rejection(root / "dep" / "dep.core")
+        assert rejection is not None
+        assert "bogus" in rejection.message
+
+
+def test_first_inspection_refuses_a_core_edited_while_fusesoc_scans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # FuseSoC scans the live cores while this catalog's documents classify them, so a
+    # core edited in between would mix two generations of the Project (#6983).
+    root = write_comparison_project(tmp_path, "inherited")
+    catalog = TargetCatalog.build(root)
+    handle = catalog.select("sim")
+    add_library = CoreManager.add_library
+
+    def edit_then_scan(manager: CoreManager, *args: Any, **kwargs: Any) -> None:
+        with (root / "dep" / "dep.core").open("a", encoding="utf-8", newline="\n") as core:
+            core.write("# edited\n")
+        add_library(manager, *args, **kwargs)
+
+    monkeypatch.setattr(CoreManager, "add_library", edit_then_scan)  # FuseSoC, outside Booley
+
+    with pytest.raises(StaleTargetCatalogError, match="is stale"):
+        catalog.inspect(handle)
