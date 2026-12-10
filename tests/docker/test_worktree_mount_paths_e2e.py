@@ -4,9 +4,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import tempfile
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -14,8 +11,6 @@ import pytest
 from tests.docker.isolation.container_names import next_ci_container_name
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
-
-from booley.runtime.images import project_image
 
 
 def _run(args: list[str], *, cwd: Path | None = None):
@@ -31,48 +26,7 @@ def docker_image():
     image = os.environ.get("BOOLEY_WORKTREE_DOCKER_IMAGE", "booley-sandbox:latest")
     inspect = _run(["docker", "image", "inspect", "--format", "{{.Id}}", image])
     assert inspect.returncode == 0, inspect.stderr
-    body = (
-        _canonical_alias_recipe()
-        + f"LABEL io.booley.wheel.sha256={'a' * 64}\n"
-        + "LABEL io.booley.wheel.source-fingerprint=fixture-source\n"
-        + f"LABEL io.booley.sandbox.selection-fingerprint={'c' * 64}\n"
-    )
-    with _derived_image(inspect.stdout.strip(), body) as alias_id:
-        yield alias_id
-
-
-@contextmanager
-def _derived_image(parent_id: str, body: str) -> Iterator[str]:
-    """Build *parent_id* plus the *body* Dockerfile lines, run as root; yield the image ID."""
-    output = f"booley-derived-test-{uuid4().hex}:local"
-    tag = f"127.0.0.1:1/booley-derived-parent-{uuid4().hex}:local"
-    assert _run(["docker", "tag", parent_id, tag]).returncode == 0
-    try:
-        with tempfile.TemporaryDirectory(prefix="booley-derived-image-") as directory:
-            recipe = Path(directory) / "Dockerfile"
-            recipe.write_text(f"FROM parent\nUSER root\n{body}USER agent\n", "utf-8", newline="\n")
-            build = _run(
-                [
-                    "docker",
-                    "build",
-                    "--pull=false",
-                    "--network=none",
-                    "--progress=plain",
-                    "--build-context",
-                    f"parent=docker-image://{tag}",
-                    "-f",
-                    str(recipe),
-                    "-t",
-                    output,
-                    directory,
-                ]
-            )
-        assert build.returncode == 0, build.stderr
-        inspect = _run(["docker", "image", "inspect", "--format", "{{.Id}}", output])
-        assert inspect.returncode == 0, inspect.stderr
-        yield inspect.stdout.strip()
-    finally:
-        _run(["docker", "image", "rm", output, tag])
+    return inspect.stdout.strip()
 
 
 def _repository(tmp_path: Path):
@@ -114,7 +68,7 @@ def _container(image: str, root: Path, mounts: dict[str, Path], script: str):
             "-e",
             "PYTHONPATH=/opt/booley-test-src",
             "-e",
-            "BOOLEY_DIR=/booley",
+            "BOOLEY_DIR=/work/.booley",
             image,
             "-c",
             script,
@@ -131,9 +85,11 @@ def test_canonical_mount_pins_state_and_preserves_discovery_boundary(tmp_path: P
         {"/work/.booley": state},
         """
 import errno
+import os
 import subprocess
 from pathlib import Path
-assert Path('/booley').resolve() == Path('/work/.booley')
+assert not os.path.lexists('/booley')
+assert Path('/booley-docs/TROUBLESHOOTING.md').is_file()
 try:
     Path('/work/.booley').rename('/work/replaced-state')
 except OSError as exc:
@@ -149,30 +105,3 @@ assert not Path('/.git').exists()
     assert result.returncode == 0, result.stderr
     assert state.is_dir()
     assert not (root / "replaced-state").exists()
-
-
-@pytest.mark.slow
-def test_layout_probe_reads_real_images(docker_image):
-    layouts = {
-        "rm -rf /booley": None,
-        "rm -rf /booley && mkdir /booley && chown root:root /booley": False,
-        "rm -rf /booley && mkdir /booley && chown agent:agent /booley": None,
-    }
-    project_image.project_data_alias_capable.cache_clear()
-
-    assert project_image.project_data_alias_capable(docker_image) is True
-    for run, capable in layouts.items():
-        with _derived_image(docker_image, f"RUN {run}\n") as image_id:
-            if capable is None:
-                with pytest.raises(project_image.ImageLayoutMissingError):
-                    project_image.project_data_alias_capable(image_id)
-            else:
-                assert project_image.project_data_alias_capable(image_id) is capable
-
-
-def _canonical_alias_recipe() -> str:
-    recipe_root = Path(__file__).resolve().parents[2] / "src/booley/data/docker"
-    wheel = (recipe_root / "Dockerfile.wheel").read_text()
-    start = wheel.index("RUN if test -e /booley")
-    alias = wheel[start : wheel.index("USER agent", start)]
-    return alias

@@ -201,7 +201,7 @@ def test_in_runtime_doctor_does_not_require_vivado_for_disabled_fpga(
     tmp_path, monkeypatch
 ) -> None:
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
-    _isolate_runtime_files(monkeypatch)
+    _isolate_runtime_files(monkeypatch, tmp_path)
     request = inspection.RuntimeInspectionRequest(
         tmp_path, "image", None, eda={"vivado": EdaConfig("vivado", "host")}, fpga_enabled=False
     )
