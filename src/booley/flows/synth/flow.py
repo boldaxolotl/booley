@@ -1617,37 +1617,28 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     def _record_structure(self, target: str, plan: SynthPlan, progress: _StageProgress) -> None:
         """Run the unjudged structure check and keep its findings; it changes no verdict.
 
-        Its time, reading the report included, is given back to the stage
-        budget: later stages keep their timeouts.
+        All its time is given back to the stage budget: later stages keep their timeouts.
         """
         role = getattr(self, "_execution_role", "candidate")
         announce_unit(f"{role}: structure check", target=target)
-        start = time.monotonic()
-        progress.structural_findings = self._structure_findings(plan, progress)
-        progress.start += time.monotonic() - start
-
-    def _structure_findings(
-        self, plan: SynthPlan, progress: _StageProgress
-    ) -> tuple[synth_waivers.StructuralFinding, ...] | None:
-        """The findings of one structure check; None unless it completed."""
         env = {"TMPDIR": progress.yosys_tmp.as_posix()}
         child = ChildIo(plan.build_dir, plan.build_dir / STRUCTURE_LOG, env)
+        start = time.monotonic()
         with unjudged_commands():
             result = self._execute_boundary(
                 list(STRUCTURE_ARGV), timeout=progress.budget(), child=child
             )
         report = plan.build_dir / structure_report_name(plan.spec.design_name)
         # A missing report is stale too; a timed-out run exits -1.
-        if result.returncode != 0 or self._is_stale_artifact(
-            report, result.dispatched_unix or None
-        ):
-            return None
-        return parse_structure_report(
-            report.read_text(encoding="utf-8", errors="replace"),
-            frontend=plan.spec.frontend,
-            top=plan.spec.design_name,
-            flatten=plan.spec.flatten,
-        )
+        stale = self._is_stale_artifact(report, result.dispatched_unix or None)
+        if result.returncode == 0 and not stale:
+            progress.structural_findings = parse_structure_report(
+                report.read_text(encoding="utf-8", errors="replace"),
+                frontend=plan.spec.frontend,
+                top=plan.spec.design_name,
+                flatten=plan.spec.flatten,
+            )
+        progress.start += time.monotonic() - start
 
     def _spawn_stage(
         self, target: str, plan: SynthPlan, command: StageCommand, progress: _StageProgress

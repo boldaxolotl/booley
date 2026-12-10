@@ -77,10 +77,9 @@ def parse_structure_report(
 ) -> tuple[_Finding, ...] | None:
     """The findings of one structure report; None unless its ``check`` completed.
 
-    Per kind and signal, a definition records the largest count of any one
-    Yosys module elaborating it, so instances never multiply a finding; unnamed
-    latches and nets count once each. With *flatten*, a conflict driven only by
-    tristate instance ports is a bus.
+    Per kind and signal, a definition records the largest count of any one Yosys
+    module elaborating it, so instances never multiply a finding. With *flatten*,
+    a conflict driven only by tristate instance ports is a bus.
     """
     if not _COMPLETE_RE.search(text):
         return None
