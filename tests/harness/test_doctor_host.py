@@ -700,6 +700,7 @@ def test_containment_report_alias_and_symlinks(tmp_path, monkeypatch):
     root, alias = tmp_path / "selected", tmp_path / "alias"
     for directory in (root, alias):
         (directory / "reports").mkdir(parents=True)
+    # No test runs inside a Sandbox's /work/.booley mount: give the in-Sandbox spelling tmp_path.
     monkeypatch.setattr(doctor, "PROJECT_DATA_MOUNT_PATH", root.as_posix())
     original = Path.samefile
     calls = []
@@ -740,6 +741,7 @@ def test_containment_report_rebased_alias_child_symlink(tmp_path, monkeypatch):
     monkeypatch.setattr(
         Path, "samefile", lambda p, q: {p, Path(q)} == {root, alias} or original(p, q)
     )
+    # No test runs inside a Sandbox's /work/.booley mount: give the in-Sandbox spelling tmp_path.
     monkeypatch.setattr(doctor, "PROJECT_DATA_MOUNT_PATH", root.as_posix())
     project = SimpleNamespace(booley_dir=root, project_root=tmp_path)
 

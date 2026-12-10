@@ -29,6 +29,7 @@ from tests.git_support import git
 from tests.path_tool_fake import PathToolFake
 from tests.session_issuance_support import (
     PREVIOUS_EDITOR_KEYS,
+    SANDBOX_IMAGE_ID,
     SHIPPED_T3_POLICY,
     issue_project,
     rewrite_stamp,
@@ -1138,12 +1139,15 @@ def test_issuance_ignores_the_image_booley_entry(
     """An image with no ``/booley``, a real one or the old link issues the same Sandbox (#6376).
 
     The image's built-in T3 Code policy names the worktrees under ``/booley``, and the
-    old image answers a layout probe that issuance must no longer run.
+    old image answers a layout probe that issuance must no longer run. A full image ID
+    lets such a probe reach Docker, so the no-call assertion can fail.
     """
     project = issuable_project
     old_policy = SHIPPED_T3_POLICY.replace(b"/work/.booley/t3-worktrees", b"/booley/t3-worktrees")
     assert b'"/booley/t3-worktrees"' in old_policy
-    docker.images = dict.fromkeys(docker.images, sandbox_image("sha256:image", old_policy))
+    image = sandbox_image(SANDBOX_IMAGE_ID, old_policy)
+    docker.images = dict.fromkeys(docker.images, image)
+    docker.images[project_image_name(project)] = image
     docker.answer("run", "--entrypoint=python3", stdout=f"{probe}\n")
     docker.forget_calls()
 

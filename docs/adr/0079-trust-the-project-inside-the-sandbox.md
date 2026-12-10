@@ -20,9 +20,9 @@ merges first-run state into the per-Sandbox agent home, set-if-absent:
   `[projects."<path>"] trust_level = "trusted"`. Each path is written resolved
   and as spelled, so a symlinked workspace matches whichever form the app
   checks. A symlinked `.booley` is refused (ADR 0073), and a Booley Directory
-  spelling that resolves to the Project Root or one of its parents (a
-  `.booley` link to `/` or the home directory) is never trusted: Claude trusts
-  everything below a trusted directory.
+  spelling that resolves to the Project Root or one of its parents (such as a
+  `BOOLEY_DIR` naming `/` or the home directory) is never trusted: Claude
+  trusts everything below a trusted directory.
 - **Onboarding, only with a credential.** Claude `hasCompletedOnboarding` and
   a default `theme` (`dark`, in the Claude settings file, only when neither
   Claude file sets one) are written only when the registrar's own credential

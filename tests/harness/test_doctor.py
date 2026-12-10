@@ -960,6 +960,7 @@ def test_deep_check_outcomes_are_graded_per_target(tmp_path, monkeypatch, capsys
     )
     _deep_synth_writes_complete_report(monkeypatch, booley_dir)
     if mounted:
+        # No test runs inside a Sandbox's /work/.booley mount: give the in-Sandbox spelling tmp_path.
         monkeypatch.setattr(doctor, "PROJECT_DATA_MOUNT_PATH", booley_dir.as_posix())
 
     def answer(argv, _env):

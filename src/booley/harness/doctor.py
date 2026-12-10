@@ -4298,9 +4298,10 @@ def _display_report_dir(project: ProjectAudit, report_dir: Path) -> str:
 
     Doctor may run inside the Sandbox, where the Booley Directory is the
     ``/work/.booley`` bind mount, while the FAIL hint is often read from the host
-    (where the same files sit under ``<repo>/.booley/``). For that well-known mount, print the
-    repo-relative rendering that resolves on both host and runtime; any other Booley Directory
-    (host default, or an explicit ``BOOLEY_DIR`` override) is printed as-is.
+    (where the same files sit under ``<Project Root>/.booley/``). For that well-known mount,
+    print the Project-Root-relative rendering that resolves on both host and runtime; any
+    other Booley Directory (host default, or an explicit ``BOOLEY_DIR`` override) is printed
+    as-is.
     """
     if project.booley_dir.as_posix() != PROJECT_DATA_MOUNT_PATH:
         return str(report_dir)

@@ -102,6 +102,18 @@ def _apply_default_endpoint_report_root(endpoint: SessionEndpoint) -> EndpointOu
     return None
 
 
+def _prepare_endpoint_report_root(endpoint: SessionEndpoint) -> EndpointOutcome | None:
+    """Select the default root, then anchor a Flow's report directory at the current directory.
+
+    Simulation Record storage is absolute, so a relative report directory would no longer
+    contain the run's own Record.
+    """
+    result = _apply_default_endpoint_report_root(endpoint)
+    if result is None and endpoint.endpoint_kind == "flow":
+        endpoint.args.report_dir = Path(endpoint.args.report_dir).absolute()
+    return result
+
+
 def _record_run_roots(endpoint: SessionEndpoint) -> None:
     """Remember the checkout and its existing Booley Directory, which the run must not recreate."""
     checkout = Path(endpoint.args.work_dir).absolute()
@@ -129,7 +141,7 @@ def prepare_execution(endpoint: SessionEndpoint) -> PreparedExecution | Endpoint
     endpoint._stdout_witness = None
     if (early_outcome := endpoint._apply_pre_state_gate()) is not None:
         return early_outcome
-    if (early_outcome := _apply_default_endpoint_report_root(endpoint)) is not None:
+    if (early_outcome := _prepare_endpoint_report_root(endpoint)) is not None:
         return early_outcome
     _record_run_roots(endpoint)
     endpoint._default_target_args()

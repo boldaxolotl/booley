@@ -310,7 +310,7 @@ def probe_command_cwd(container_id: str, cwd: str) -> None:
     """Refuse a selected Sandbox directory the agent user cannot enter.
 
     Discovery only maps into the issued ``/work``
-    mount, so a probe inside the container is the whole check.
+    mount, so a probe inside the Sandbox is the whole check.
     """
     probe = _session_ops.run_argv(
         [
