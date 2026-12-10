@@ -7,9 +7,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from tests.ci.test_test_profiles import _run_suite
-
-from booley.dev_support import test_profiles as profiles
+from tests.ci.test_test_profiles import _profiles, _run_suite
 
 
 @pytest.mark.parametrize(
@@ -18,6 +16,7 @@ from booley.dev_support import test_profiles as profiles
 def test_native_probe_checks_launchability(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
+    profiles = _profiles()
     binary = profiles.native_test_binary(tmp_path)
     binary.parent.mkdir(parents=True)
     if case == "directory":

@@ -2,23 +2,33 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 from tests.subprocess_budget import run_nested_pytest
 from tests.time_budget import hang_guard_s
 
-from booley.dev_support import test_profiles as profiles
-
 ROOT = Path(__file__).resolve().parents[2]
+_SCRIPTS_DIR = ROOT / ".github" / "scripts"
+
+
+def _profiles() -> ModuleType:
+    scripts = str(_SCRIPTS_DIR)
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    return importlib.import_module("test_profiles")
 
 
 def test_native_path_is_checkout_local_and_platform_specific(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    profiles = _profiles()
     monkeypatch.setenv("BOOLEY_BWAVE_BIN", str(tmp_path / "override"))
     monkeypatch.setattr(profiles.sys, "platform", "win32")
     assert (
@@ -30,6 +40,7 @@ def test_native_path_is_checkout_local_and_platform_specific(
 def test_release_and_override_do_not_satisfy_debug_prerequisite(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    profiles = _profiles()
     release = tmp_path / "crates/bwave/target/release/bwave"
     release.parent.mkdir(parents=True)
     release.write_bytes(b"release")
@@ -49,7 +60,7 @@ def _run_suite(
     suite.mkdir()
     source = (ROOT / "tests/conftest.py").read_text()
     if preflight_ready:
-        source += "\nfrom booley.dev_support import test_profiles\ntest_profiles.native_test_problem = lambda root: None\n"
+        source += "\nimport test_profiles\ntest_profiles.native_test_problem = lambda root: None\n"
     if seed_fallback:
         source += (
             "\nfrom booley.runtime import paths\n"
@@ -69,7 +80,7 @@ def _run_suite(
         "[pytest]\nmarkers =\n    native_bwave: native integration\n"
     )
     env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST_")}
-    env["PYTHONPATH"] = os.pathsep.join([str(ROOT / "src"), str(ROOT)])
+    env["PYTHONPATH"] = os.pathsep.join([str(ROOT / "src"), str(_SCRIPTS_DIR), str(ROOT)])
     return run_nested_pytest(
         [str(suite), "-q", f"--basetemp={tmp_path / 'pytest-temp'}", *options],
         cwd=tmp_path,

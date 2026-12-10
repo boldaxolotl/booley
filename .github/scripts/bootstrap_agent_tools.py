@@ -20,10 +20,15 @@ import uuid
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+_CHECKOUT = _SCRIPTS_DIR.parents[1]
+for _entry in (str(_SCRIPTS_DIR), str(_CHECKOUT / "src")):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
+
+import agent_readiness as readiness
 
 from booley.core.file_lock import wait_for_file_lock
-from booley.dev_support import agent_readiness as readiness
 
 VENV_TIMEOUT_SECONDS = 120
 PIP_TIMEOUT_SECONDS = 900

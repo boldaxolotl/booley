@@ -17,7 +17,7 @@
     "**/test/**",
     "**/tests/**",
     "**/__fixtures__/**",
-    "src/booley/dev_support/dockerfile_syntax.py"
+    ".github/scripts/dockerfile_syntax.py"
   ],
   "ignoreDeps": [
     "booley-runtime-base",
