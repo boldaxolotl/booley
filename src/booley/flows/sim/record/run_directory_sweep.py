@@ -3,17 +3,21 @@
 A run that is killed leaves the owned run directories of its interrupted attempts on
 disk; only resuming that Simulation Record removed them. A new run calls
 :func:`sweep_dead_run_directories` once it holds its own invocation, to do for the
-other records of its report root what a resume does for its own.
+other records of its report root what a resume does for its own. Doctor calls
+:func:`remove_dead_invocation` before it deletes an invocation folder, since that
+folder's checkpoints are the only record of the run directories to clean.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
 
 from booley.core.booley_dir import BooleyPaths
+from booley.core.directories import safe_rmtree
 from booley.core.file_lock import LockContentionError
 from booley.flows.sim.record_reports import (
     invocation_booley_dir,
@@ -62,6 +66,32 @@ def sweep_dead_run_directories(invocation: Path, project_root: Path) -> None:
             logger.warning("cannot sweep run directories of %s: %s", other, exc)
 
 
+def remove_dead_invocation(invocation: Path, project_root: Path) -> bool:
+    """Clean the killed records' run directories of ``invocation``, then delete it.
+
+    Both steps run under the invocation's producer lock, so a live run (or resume)
+    keeps its folder. Return whether the folder is gone; ``False`` when it is live,
+    outside this checkout's Booley Directory (its run directories cannot be found),
+    or could not be deleted.
+    """
+    try:
+        entry = simulation_booley_dir(project_root)
+        if entry is None or invocation_booley_dir(invocation) != entry:
+            return False
+        paths = BooleyPaths.for_checkout(project_root)
+        with simulation_record_invocation_lock(invocation):
+            _sweep_invocation(invocation, paths.checkout_dir, paths.common_dir)
+            safe_rmtree(invocation)
+    except LockContentionError:
+        return False
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.warning("cannot remove Simulation invocation %s: %s", invocation, exc)
+        return False
+    with contextlib.suppress(OSError):
+        invocation.with_name(f".invocation-{invocation.name}.lock").unlink(missing_ok=True)
+    return True
+
+
 def _sweep_invocation(invocation: Path, project_data: Path, main_dir: Path) -> None:
     for checkpoint in sorted((invocation / "targets").glob("*/simulation.json")):
         try:
@@ -97,4 +127,4 @@ def _sweep_record(checkpoint: Path, project_data: Path, main_dir: Path) -> None:
             logger.warning("cannot clean run directory of %s: %s", work_item_id, exc)
 
 
-__all__ = ["sweep_dead_run_directories"]
+__all__ = ["remove_dead_invocation", "sweep_dead_run_directories"]

@@ -869,6 +869,7 @@ def test_invocation_booley_dir_rejects_retired_goals_owner(tmp_path: Path) -> No
         "flow-reports",
         ".runtime/flow-reports",
         "tmp/doctor/flow-reports",
+        "tmp/doctor/checks/sim.sim_0/0123456789ab/flow-reports",
         "job_logs/session-1/.runtime/flow-reports",
         "custom",
         "tmp/flow-reports",

@@ -22,6 +22,7 @@ from booley.flows.sim.record.run_directory import (
     expand_run_directory,
     restore_run_directory_from_project_data,
 )
+from booley.flows.sim.record.run_directory_sweep import remove_dead_invocation
 from booley.flows.sim.record_reports import simulation_record_invocation_lock
 from booley.flows.sim.request import SimRequest
 from tests.conftest import require_symlinks, symlink_or_skip
@@ -486,6 +487,25 @@ def test_next_run_removes_a_killed_records_owned_directory_and_resume_still_runs
         SimulateFlow().execute(
             SimRequest(resume_from=manifest, work_dir=tmp_path, report_dir=reports)
         )
+
+
+@pytest.mark.parametrize("live", [False, True], ids=["killed", "live"])
+def test_doctor_removes_a_killed_invocation_with_its_owned_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live: bool
+) -> None:
+    run = tmp_path / ".booley/tmp/doctor/checks/sim.sim_0/0123456789ab/flow-reports"
+    reports, _manifest, _executions, leftover = _killed_with_leftover(tmp_path, monkeypatch, run)
+    [invocation] = [path for path in (reports / "sim").iterdir() if path.name.isdigit()]
+
+    if live:
+        with simulation_record_invocation_lock(invocation):
+            removed = remove_dead_invocation(invocation, tmp_path)
+    else:
+        removed = remove_dead_invocation(invocation, tmp_path)
+
+    assert removed is not live
+    assert invocation.exists() is live
+    assert leftover.exists() is live
 
 
 @pytest.mark.parametrize("where", ["inside", "replaced"])

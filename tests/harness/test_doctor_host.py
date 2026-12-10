@@ -192,7 +192,7 @@ def test_linked_worktree_runs_the_main_sandbox_with_its_own_git_state_and_target
     assert not any("could not enter the Sandbox" in text for text in texts)
     if venue in _SKIPPED:
         assert (started, flows, set(inspected)) == ([], [], {main})
-        assert not (main / ".booley" / "tmp" / "doctor" / "flow-reports").exists()
+        assert not (main / ".booley" / "tmp" / "doctor" / "checks").exists()
         _assert_flow_checks_skipped(result, *_SKIPPED[venue])
         return
     assert started == [main]
@@ -219,7 +219,9 @@ def _assert_commands_run_in(commands, flows, venue: str) -> None:
     assert probes
     assert {_option(c, "--workdir") for c in flows + resolve + probes} == {mapped}
     assert {_option(c, "--work-dir") for c in flows} == {mapped}
-    assert {_option(c, "--report-dir") for c in flows} == {f"{data}/tmp/doctor/flow-reports"}
+    for report_dir in {_option(c, "--report-dir") for c in flows}:
+        assert report_dir.startswith(f"{data}/tmp/doctor/checks/")
+        assert report_dir.endswith("/flow-reports")
     targets = {_option(c, "--target") for c in flows if "--dry-run" in c}
     assert "sim_cocotb" in targets
 
