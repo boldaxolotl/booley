@@ -13,9 +13,7 @@ from tests.fake_docker_executable import FakeDocker
 from tests.runtime.test_session_issuance import (
     _HOST_GIT,
     _HOST_PATH,
-    _reseal_v6_stamp,
     _set_toml,
-    alias_probe,  # noqa: F401  (fixture)
     docker,  # noqa: F401  (fixture)
     installed_host,  # noqa: F401  (fixture)
     issuable_project,  # noqa: F401  (fixture)
@@ -174,10 +172,12 @@ def test_seal_pins_canonical_directory_mounts(issued) -> None:  # noqa: F811 -- 
     expected_source = str((project / ".booley").resolve())
     assert stamp.project_data_source == expected_source
     expected_mount_source = docker_mount_path(Path(expected_source))
-    assert spec.bind_mounts[1:3] == (
-        sandbox_spec.BindMount(expected_mount_source, "/booley"),
-        sandbox_spec.BindMount(expected_mount_source, "/work/.booley"),
-    )
+    booley_dir = sandbox_spec.BindMount(expected_mount_source, "/work/.booley")
+    assert [b for b in spec.bind_mounts if b.target in {"/booley", "/work/.booley"}] == [
+        booley_dir
+    ]
+    assert spec.bind_mounts[1] == booley_dir
+    assert spec.env["BOOLEY_DIR"] == "/work/.booley"
 
 
 def test_real_git_issued_environment_preserves_host_identity(issued) -> None:  # noqa: F811 -- shared fixture keeps its required name
@@ -276,9 +276,8 @@ def test_physical_disjointness_refuses_private_store_and_t3_policy_overlap(
             runtime_spec.validate_auth_reseed_storage(project)
 
 
-def test_validate_issued_and_reissue_handle_corrupt_records_symlinks_and_alias_loss(
+def test_validate_issued_and_reissue_handle_corrupt_records_and_symlinks(
     issued,  # noqa: F811 -- shared fixture keeps its required name
-    alias_probe,  # noqa: F811 -- shared fixture keeps its required name
 ) -> None:
     project, _spec, _stamp = issued
     stamp_file = runtime_spec.stamp_path(project)
@@ -290,18 +289,5 @@ def test_validate_issued_and_reissue_handle_corrupt_records_symlinks_and_alias_l
 
     # Corrupt prior stamp JSON is ignored when snapshotting for a fresh reissue.
     stamp_file.write_bytes(b"{not-json")
-    alias_probe("canonical-alias")
     reissued_spec, _reissued_stamp = issue_project(project)
     assert runtime_spec.validate_issued(project).spec.image == reissued_spec.image
-
-    # Image losing canonical alias capability refuses validate_issued.
-    alias_probe("directory")
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="canonical Booley Directory alias"):
-        runtime_spec.validate_issued(project)
-
-    alias_probe("canonical-alias")
-    issue_project(project)
-    hidden = {"source": "/tmp/src", "target": "/booley/hidden", "readonly": True}
-    _reseal_v6_stamp(project, lambda doc: doc["sandbox_spec"]["bind_mounts"].append(hidden))
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="forbids alias-subtree mounts"):
-        runtime_spec.validate_issued(project)
