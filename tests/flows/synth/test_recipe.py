@@ -293,7 +293,7 @@ def test_synthesis_spec_maps_the_resolved_target(project, feature_flags, mode, f
     expected_sdc = (build / "constraints" / "dut.sdc",) if mode == "physical" else ()
     assert tuple(Path(path) for path in spec.timing.sdc) == expected_sdc
     # The synth-waivers Feature Flag turns on the structure check.
-    assert spec.structural_inventory is (flag == "on")
+    assert spec.structure_check is (flag == "on")
 
 
 @pytest.mark.parametrize(

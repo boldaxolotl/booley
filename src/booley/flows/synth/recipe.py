@@ -227,7 +227,7 @@ def synthesis_spec(
         abc_script=yosys.abc_script,
         abc_delay_ps=yosys.abc_delay_ps,
         target=target,
-        structural_inventory=feature_enabled(SYNTH_WAIVERS_FLAG, enabled_features(project_root)),
+        structure_check=feature_enabled(SYNTH_WAIVERS_FLAG, enabled_features(project_root)),
     )
 
 

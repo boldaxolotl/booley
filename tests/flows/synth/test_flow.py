@@ -4417,7 +4417,11 @@ def test_captured_tristate_cases_reach_verdict(
 
 
 class _RecordingSynthFlow(AsicSynthesizeFlow):
-    """The ASIC Synthesis Flow, keeping each Target's metrics for the test to read."""
+    """The ASIC Synthesis Flow, keeping each Target's metrics for the test to read.
+
+    Structural findings stay in memory until #7185 reports them, so no public
+    entry point shows them yet.
+    """
 
     recorded: ClassVar[list[SynthMetrics]] = []
 
@@ -4442,8 +4446,11 @@ def _structure_case(synth_cli: SynthCli, case: str) -> tuple[EndpointOutcome, di
             "cell": "NAND2",
             "artifacts": load_capture("tristate_short_sv2v_yosys_0_71.txt"),
             "extra_toml": "" if case == "off" else _SYNTH_WAIVERS_ON,
-            "plan": {"structural_inventory": case != "off"},
-            "structure": SubprocessResult(returncode=1) if case == "on-failed" else answer,
+            "plan": {"structure_check": case != "off"},
+            # A failed check's complete report is not read.
+            "structure": (SubprocessResult(returncode=1), answer[1])
+            if case == "on-failed"
+            else answer,
         },
     )
 
@@ -4470,8 +4477,6 @@ def test_structure_check_leaves_counts_verdicts_and_report_unchanged(
 ) -> None:
     # Real Yosys 0.71 output: a design failing with 4 multi-driven nets, then
     # the structure check of the captured structure RTL.
-    from booley.flows.synth.backends.yosys.structure import parse_structure_report
-
     reference = SynthCli(tmp_path_factory.mktemp("off"), synth_cli.resolution, synth_cli.configure)
     expected, expected_report = _structure_case(reference, "off")
 
@@ -4485,10 +4490,12 @@ def test_structure_check_leaves_counts_verdicts_and_report_unchanged(
     assert structure_runs == ([] if case == "off" else [["yosys", "-s", "structure.ys"]])
     (metrics,) = _RecordingSynthFlow.recorded
     if case == "on":
-        text = load_capture("structure_sv2v_yosys_0_71.txt")["structure_dut.txt"]
-        parsed = parse_structure_report(text, frontend="sv2v", top="dut", flatten=True)
-        assert parsed is not None and len(parsed) == 11
-        assert metrics.structural_findings == parsed
+        findings = metrics.structural_findings
+        assert findings is not None and len(findings) == 11
+        rows = {(f.kind.value, f.module, f.signal) for f in findings}
+        # The flattened sv2v design: the tristate bus merges, the short stays.
+        assert {("latch", "icg_wrap", "en_l"), ("multi_driven", "dut", "sh")} <= rows
+        assert ("multi_driven", "dut", "bus") not in rows
     else:
         assert metrics.structural_findings is None
 
@@ -4518,7 +4525,7 @@ def test_structure_check_leaves_later_stages_their_time(
             cli,
             _physical_files(""),
             mode="physical",
-            plan={"structural_inventory": case == "on"},
+            plan={"structure_check": case == "on"},
             structure=structure_takes_long,
         )
         (index,) = [i for i, argv in enumerate(cli.commands) if argv[0] == "openroad"]

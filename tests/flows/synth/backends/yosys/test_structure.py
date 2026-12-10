@@ -58,7 +58,7 @@ def _spec(frontend: str, build: Path, **overrides) -> SynthSpec:
         "abc_recipe": None,
         "frontend": frontend,
         "timing": StaTimingConfig(mode=SynthMode.LOGICAL),
-        "structural_inventory": True,
+        "structure_check": True,
     }
     fields.update(overrides)
     return SynthSpec(**fields)
@@ -93,7 +93,7 @@ def test_structure_script_ignores_flatten(tmp_path, frontend):
     own = _spec(frontend, build, slang_options=("--best-effort-hierarchy",))
     configure_synthesis(own, build)
     assert "--keep-hierarchy" not in (build / "structure.ys").read_text(encoding="utf-8")
-    configure_synthesis(_spec(frontend, build, structural_inventory=False), build)
+    configure_synthesis(_spec(frontend, build, structure_check=False), build)
     assert not (build / "structure.ys").exists()
 
 
@@ -126,6 +126,7 @@ def test_captured_findings_name_each_definition_once(frontend, flatten):
         ("$paramod\\plat\\W=s32'00000000000000000000000000000100", "sv2v", "plat"),
         ("$paramod$1a2b\\plat", "sv2v", "plat"),
         ("tlat_BDC73", "sv2v", "tlat"),
+        ("$paramod\\tvlat_901D0\\W=s32'00000000000000000000000000000010", "sv2v", "tvlat"),
         ("icg_wrap", "sv2v", "icg_wrap"),
         ("$abstract\\plat", "sv2v", None),
         ("plat$dut.u_p4", "slang", "plat"),
@@ -161,8 +162,28 @@ def test_captured_removed_structures_are_recorded():
     assert _parse("sv2v", flatten=True, text=truncated) is None
 
 
+@pytest.mark.parametrize("frontend", ["sv2v", "slang"])
+def test_captured_edges(frontend):
+    # A latch on each of two block-local variables (slang names neither), a
+    # type and a value parameter together, a tristate port shorted to a module
+    # input, and a loop through a mux select, which is no latch.
+    from booley.flows.synth.backends.yosys.structure import parse_structure_report
+
+    report = load_capture("structure_edges_yosys_0_71.txt")[f"{frontend}/structure_rev.txt"]
+
+    findings = parse_structure_report(report, frontend=frontend, top="rev", flatten=True)
+
+    assert findings is not None
+    locals_ = {"sv2v": ["sv2v_autoblock_1.t", "sv2v_autoblock_2.u"], "slang": [None, None]}
+    assert _rows(findings) == Counter(
+        [("latch", "tvlat", "q"), ("multi_driven", "rev", "mix")]
+        + [("latch", "locals", signal) for signal in locals_[frontend]]
+    )
+
+
 # Real Yosys 0.71+ check output: a constant conflict, a 2-bit net driven twice
-# (one warning per bit), and a wire with no driver.
+# (one warning per bit), and a wire with no driver. The test adds the module
+# lines and the latch listing.
 _EDGE_CHECK = """\
 7. Executing CHECK pass (checking for obvious problems).
 Checking module dut...
@@ -181,10 +202,11 @@ Found and reported 4 problems.
 
 def test_each_net_counts_once_and_unnamed_latches_count():
     # A latch whose output is an internal net has no signal; one whose output
-    # drives nothing is listed by its cell only.
+    # drives nothing is listed by its cell only, and each such cell counts.
     listing = (
         "BOOLEY_LATCH_CELLS\n"
         "leaf/$auto$proc_dlatch.cc:649:proc_dlatch$7\n"
+        "leaf/$auto$proc_dlatch.cc:649:proc_dlatch$8\n"
         "kid/$auto$proc_dlatch.cc:649:proc_dlatch$9\n"
         "BOOLEY_LATCH_SIGNALS\n"
         "kid/$auto$proc_dlatch.cc:649:proc_dlatch$9_Q\n"
@@ -200,6 +222,7 @@ def test_each_net_counts_once_and_unnamed_latches_count():
     assert findings is not None
     assert _rows(findings) == Counter(
         [
+            ("latch", "leaf", None),
             ("latch", "leaf", None),
             ("latch", "kid", None),
             ("multi_driven", "dut", None),
