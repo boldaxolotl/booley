@@ -7,10 +7,6 @@ from pathlib import Path
 import pytest
 from claude_agent_sdk import ClaudeSDKError
 
-from tests.runtime.test_sandbox_layout import project_alias
-
-__all__ = ["project_alias"]
-
 try:
     from claude_agent_sdk._errors import ResultError
 except ModuleNotFoundError:
@@ -1117,29 +1113,3 @@ def test_specialist_opens_and_closes_bounded_point_query(tmp_path: Path, monkeyp
     )
     assert fail_result.exit_code == 2
     assert events == [("open", 1), ("close", 1), ("open", 2), ("close", 2)]
-
-
-def test_image_alias_analyst_binds_canonical_coverage_record(project_alias):
-    alias, root = project_alias
-    path = persist_coverage_record(root)
-    model = Model()
-    specialist = CoverageAnalystSpecialist(model=model)
-    specialist.parse_args(["--work-dir", str(root), "--record", str(path)])
-
-    specialist.coverage_analyst(alias / path.relative_to(root), "explain")
-
-    # The scoped evidence tool is bound to the canonical path, not the image alias.
-    assert [call.nested_mcp_env["BOOLEY_COVERAGE_RECORD"] for call in model.calls] == [str(path)]
-    (root / "linked").symlink_to(root, target_is_directory=True)
-    with pytest.raises(ValueError, match=r"link|traversal"):
-        specialist.coverage_analyst(alias / "linked" / path.relative_to(root), "explain")
-    assert len(model.calls) == 1
-
-
-def test_image_alias_analyst_traversal_uses_domain_error(project_alias) -> None:
-    from booley.flows.sim.coverage_analysis_input import CoverageAnalysisError
-
-    alias, _data = project_alias
-    analyst = CoverageAnalystSpecialist()
-    with pytest.raises(CoverageAnalysisError, match="traversal"):
-        analyst.coverage_analyst(alias / "child/../coverage.json")

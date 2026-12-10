@@ -21,7 +21,8 @@ hand-written Project nothing to record, and Doctor needed a note to excuse it.
   that records it can still be issued a Sandbox, and the record does not carry
   the mode.
 - **A missing `auth` is `subscription` everywhere.** Doctor fails it in a
-  hand-written Sandbox as on the host, and fails a `visitor` outside one.
+  hand-written Sandbox, where the two would otherwise read alike, and fails a
+  `visitor` outside one.
 - **`booley init` replaces `visitor` on the host** with the detected policy and
   keeps it in a hand-written Sandbox. `--auth` and the prompt do not offer it.
 - **`auto` stays retired**, and the issued record keeps its `auto` wire

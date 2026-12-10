@@ -30,6 +30,7 @@ from tests.path_tool_fake import PathToolFake
 from tests.session_issuance_support import (
     PREVIOUS_EDITOR_KEYS,
     SANDBOX_IMAGE_ID,
+    SHIPPED_T3_POLICY,
     issue_project,
     rewrite_stamp,
     sandbox_image,
@@ -55,7 +56,6 @@ from booley.harness import booley, eda_grants, init_cmd
 from booley.harness.session_refresh import _RuntimeImages
 from booley.runtime import auth_token, sandbox_spec
 from booley.runtime import host_docker as idk
-from booley.runtime.images import project_image
 from booley.runtime.platform_paths import docker_mount_path, host_path_from_docker_mount
 from booley.runtime.session import (
     inspection,
@@ -515,10 +515,12 @@ def _write_project_toml(text: str):
             id="project-config",
         ),
         pytest.param(
-            lambda project: rewrite_stamp(project, lambda doc: doc.pop("project_data_layout")),
+            lambda project: rewrite_stamp(
+                project, lambda doc: doc.update(project_data_layout="legacy")
+            ),
             "booley init --seed",
             None,
-            id="missing-layout",
+            id="layout-field",
         ),
         # A Sandbox issued with only the retired variable is stale: refresh reissues it.
         pytest.param(
@@ -906,7 +908,7 @@ def test_missing_project_data_bind_names_source_and_target(issued, operation: st
 
     message = str(caught.value)
     assert docker_mount_path(source) in message
-    assert "/booley" in message
+    assert "/work/.booley" in message
     assert "unavailable" in message
 
 
@@ -990,15 +992,10 @@ def _uncanonical_source(project: Path, _stamp: runtime_spec.Issuance, _docker: F
     rewrite_stamp(project, lambda document: document.update(project_data_source=source))
 
 
-def _external_alias(project: Path, _stamp: runtime_spec.Issuance, _docker: FakeDocker) -> None:
+def _external_source(project: Path, _stamp: runtime_spec.Issuance, _docker: FakeDocker) -> None:
     external = project.parent / "external"
     external.mkdir()
-    rewrite_stamp(
-        project,
-        lambda document: document.update(
-            project_data_layout="canonical-alias", project_data_source=str(external)
-        ),
-    )
+    rewrite_stamp(project, lambda document: document.update(project_data_source=str(external)))
 
 
 @pytest.mark.parametrize(
@@ -1009,7 +1006,7 @@ def _external_alias(project: Path, _stamp: runtime_spec.Issuance, _docker: FakeD
         ),
         pytest.param(_swap_source_for_link, "symlink", id="source-symlink-swap"),
         pytest.param(_uncanonical_source, "no longer canonical", id="source-noncanonical"),
-        pytest.param(_external_alias, "outside Project Root", id="alias-external"),
+        pytest.param(_external_source, "outside Project Root", id="source-external"),
     ],
 )
 def test_validate_refuses_drift_since_issuance(
@@ -1078,8 +1075,7 @@ def test_issue_refuses_an_image_id_docker_resolves_elsewhere(
     issuable_project: Path, docker: FakeDocker
 ) -> None:
     project = issuable_project
-    # Docker answers the pinned ID with another. The ID is deliberately non-canonical, so
-    # `_project_data_alias_capable` skips its Docker probe.
+    # Docker answers the pinned ID with another.
     docker.images["sha256:image"] = "sha256:other"
 
     with pytest.raises(runtime_spec.RuntimeSpecError, match="image is mutable"):
@@ -1136,27 +1132,39 @@ def test_authorized_project_data_source_refuses_env_booley_dir_project_dir(
     assert "delete the key" in message
 
 
-@pytest.fixture
-def alias_probe(docker: FakeDocker, request: pytest.FixtureRequest, tmp_path: Path):
-    """Pin an image the Booley Directory probe reaches Docker for, and answer that probe.
+@pytest.mark.parametrize("probe", ["absent", "directory", "canonical-alias"])
+def test_issuance_ignores_the_image_booley_entry(
+    issuable_project: Path, docker: FakeDocker, probe: str
+) -> None:
+    """An image with no ``/booley``, a real one or the old link issues the same Sandbox (#6376).
 
-    The returned setter takes the layout the image reports, or ``None`` for a failing
-    probe. Clearing the cache models a later process: production caches per image ID.
+    The image's built-in T3 Code policy names the worktrees under ``/booley``, and the
+    old image answers a layout probe that issuance must no longer run. A full image ID
+    lets such a probe reach Docker, so the no-call assertion can fail.
     """
-    # The real sources name the Project's image tag, which the probe resolves to the full ID.
-    for name in (SANDBOX_IMAGE, project_image_name(tmp_path / "project")):
-        docker.images[name] = sandbox_image(SANDBOX_IMAGE_ID)
-    request.addfinalizer(project_image.project_data_alias_capable.cache_clear)
+    project = issuable_project
+    old_policy = SHIPPED_T3_POLICY.replace(b"/work/.booley/t3-worktrees", b"/booley/t3-worktrees")
+    assert b'"/booley/t3-worktrees"' in old_policy
+    image = sandbox_image(SANDBOX_IMAGE_ID, old_policy)
+    docker.images = dict.fromkeys(docker.images, image)
+    docker.images[project_image_name(project)] = image
+    docker.answer("run", "--entrypoint=python3", stdout=f"{probe}\n")
+    docker.forget_calls()
 
-    def answer(layout: str | None) -> None:
-        project_image.project_data_alias_capable.cache_clear()
-        words = ("run", "--entrypoint=python3")
-        if layout is None:
-            docker.answer(*words, code=1, stderr="Docker alias probe unavailable")
-        else:
-            docker.answer(*words, stdout=layout + "\n")
+    spec, stamp = issue_project(project, agent_app="claude")
 
-    return answer
+    assert not [call for call in docker.calls if "--entrypoint=python3" in call]
+    booley_dir = sandbox_spec.BindMount(docker_mount_path(project / ".booley"), "/work/.booley")
+    assert [bind for bind in spec.bind_mounts if bind.target.startswith("/booley")] == []
+    assert [bind for bind in spec.bind_mounts if bind.target == "/work/.booley"] == [booley_dir]
+    assert spec.env["BOOLEY_DIR"] == "/work/.booley"
+    assert spec.env["BOOLEY_COMPILER_CACHE_ROOT"] == "/work/.booley/.runtime/compiler-cache/ccache"
+    settings = json.loads(_issued_t3_policy_file(spec).read_bytes())["settings"]
+    assert settings["worktreesDirectory"] == {
+        "value": "/work/.booley/t3-worktrees",
+        "locked": True,
+    }
+    assert runtime_spec.validate_issued(project).issuance == stamp
 
 
 def _fresh_preview(project: Path) -> runtime_spec.IssuancePreview:
@@ -1225,88 +1233,16 @@ def test_extracted_image_contract_refusals(
         eda_requirements.validate_image_observations(tmp_path)
 
 
-@pytest.mark.parametrize("answer", ["directory", "canonical-alias"], ids=["legacy", "alias"])
-def test_previewed_spec_issues_for_every_project_data_layout(
-    issuable_project: Path, alias_probe, answer: str
-) -> None:
-    """Init's preview -> issue round trip must accept its own layout.
-
-    An in-repository Booley Directory on an alias-capable image yields a
-    canonical-alias spec; that previewed spec must issue without being mistaken
-    for authority drift (the 0.3.0 release-candidate init Step 15 failure).
-    """
-    project = issuable_project
-    alias_probe(answer)
-    expected_layout = "legacy" if answer == "directory" else answer
-    ask = runtime_spec.IssuanceRequest(project, None)
-
-    preview = runtime_spec.preview_issuance(ask)
-    assert preview.prospective_issuance.project_data_layout == expected_layout
-
-    stamp = runtime_spec.issue(ask).issuance
-
-    assert stamp.project_data_layout == expected_layout
-    assert runtime_spec.preview_issuance(ask).issued == stamp
-    # The persisted document carries the current version and an explicit layout,
-    # and a "legacy" layout at the current version still validates.
-    document = json.loads(runtime_spec.stamp_path(project).read_text(encoding="utf-8"))
-    assert document["version"] == runtime_spec.STAMP_VERSION == 6
-    assert document["project_data_layout"] == expected_layout
-    assert document["sandbox_spec"]["env"]["BOOLEY_SPEC_DIGEST"] == stamp.spec_sha256
-    assert runtime_spec.validate_issued(project).issuance == stamp
-    if expected_layout == "canonical-alias":
-        assert "/booley" not in _targets(preview.spec)
-        source = docker_mount_path(project / ".booley")
-        assert sandbox_spec.BindMount(source, "/work/.booley") in preview.spec.bind_mounts
-
-
-@pytest.mark.parametrize("case", ["seal-failure", "validate-failure", "validate-lost"])
-def test_alias_probe_failure_or_loss_is_a_runtime_spec_error(
-    issuable_project: Path, alias_probe, case: str
-) -> None:
-    project = issuable_project
-    if case == "seal-failure":
-        alias_probe(None)
-        with pytest.raises(runtime_spec.RuntimeSpecError, match="cannot prove Booley Directory"):
-            runtime_spec.preview_issuance(runtime_spec.IssuanceRequest(project, None))
-        return
-    alias_probe("canonical-alias")
-    issue_project(project)
-    if case == "validate-failure":
-        alias_probe(None)
-        match = "cannot prove Booley Directory layout"
-    else:
-        alias_probe("directory")
-        match = "no longer proves the canonical Booley Directory alias"
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
-        runtime_spec.validate_issued(project)
-
-
 @pytest.mark.parametrize(
     ("edit", "match"),
     [
         pytest.param(
-            lambda raw: raw.pop("project_data_layout"),
+            lambda raw: raw.update(project_data_layout="legacy"),
             "unexpected or missing fields",
-            id="missing-layout",
+            id="layout-field",
         ),
         pytest.param(
             lambda raw: raw.update(unknown=1), "unexpected or missing fields", id="unknown-field"
-        ),
-        *(
-            pytest.param(
-                lambda raw, layout=layout: raw.update(project_data_layout=layout),
-                "host-issued spec stamp",
-                id=f"layout-{name}",
-            )
-            for name, layout in (
-                ("list", []),
-                ("dict", {}),
-                ("none", None),
-                ("int", 42),
-                ("unknown", "unknown-layout"),
-            )
         ),
     ],
 )
@@ -1385,19 +1321,6 @@ def test_issuance_labels_name_the_project_and_cover_every_value() -> None:
     assert runtime_spec.missing_labels(issuance, container_labels) == (
         f"booley.spec-digest={'a' * 64}",
     )
-
-
-def test_directory_alias_proof_refuses_missing_image_identity_before_docker(
-    docker: FakeDocker,
-) -> None:
-    docker.forget_calls()
-    # private: no public path hands this proof a missing image identity.
-    with pytest.raises(
-        runtime_spec.RuntimeSpecError, match="Sandbox image identity is unavailable"
-    ):
-        runtime_spec._project_data_alias_capable(None)
-
-    assert docker.calls == []
 
 
 def test_policy_change_requires_refresh_even_when_shell_exports_change(issued, monkeypatch):
@@ -2037,25 +1960,6 @@ def test_init_path_refuses_a_forbidden_cli(issued, monkeypatch):
 
     with pytest.raises(runtime_spec.RuntimeSpecError, match=r"codex is not in .*clis"):
         _init_path_spec(project, "codex")
-
-
-def test_issuance_refuses_external_image_without_booley_mount_point(
-    issued, docker: FakeDocker
-) -> None:
-    """An image built for an older Booley (and one the user manages) has no /booley."""
-    project, _spec, _stamp = issued
-    docker.images = dict.fromkeys(docker.images, sandbox_image("sha256:" + "c" * 64))
-    docker.answer("run", "--rm", "--entrypoint=python3", stdout="absent")
-    before = runtime_spec.stamp_path(project).read_bytes()
-    project_image.project_data_alias_capable.cache_clear()
-    try:
-        with pytest.raises(runtime_spec.RuntimeSpecError, match="booley init --seed") as caught:
-            runtime_spec.preview_issuance(runtime_spec.IssuanceRequest(project, None))
-    finally:
-        project_image.project_data_alias_capable.cache_clear()
-
-    assert "rebuild or pull" in str(caught.value)
-    assert runtime_spec.stamp_path(project).read_bytes() == before
 
 
 _CLAUDE_SUBSCRIPTION = _CLAUDE_ONLY + '\n[agent.auth]\nclaude = "subscription"\n'
@@ -2752,7 +2656,7 @@ def _mutate_state_or_view(raw_spec: dict[str, Any], case: str) -> None:
     if case == "foreign-state-volume":
         foreign = {"source": "booley-other-state", "target": "/home/agent/.claude"}
         raw_spec["volume_mounts"].append(foreign)
-    elif case == "booley-dir-view-missing":
+    elif case == "booley-dir-bind-missing":
         binds = raw_spec["bind_mounts"]
         binds[:] = [bind for bind in binds if bind["target"] != "/work/.booley"]
 
@@ -2806,7 +2710,7 @@ def _mutate_mounts_or_env(doc: dict[str, Any], case: str) -> None:
         ("writable-bind", "host bind must be read-only"),
         ("credential-seed", "credential seed violates"),
         ("foreign-state-volume", "not scoped to the canonical Project"),
-        ("booley-dir-view-missing", "workspace view must be pinned"),
+        ("booley-dir-bind-missing", "one exact host-authorized bind"),
     ],
 )
 def test_validate_issued_rejects_drifted_typed_mounts_env_and_labels(

@@ -10,7 +10,7 @@ import os
 import re
 from pathlib import Path, PurePosixPath
 
-from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, PROJECT_DATA_MOUNT_PATH
+from booley.core.sandbox_layout import PROJECT_DATA_MOUNT_PATH
 
 _CONTAINER_MARKER_FILES = (Path("/.dockerenv"), Path("/run/.containerenv"))
 
@@ -48,7 +48,7 @@ def sandbox_doctor(options: str = "") -> str:
 
 _MOUNTINFO = Path("/proc/self/mountinfo")
 #: Mount points only Session Issuance creates; a process cannot unmount them unprivileged.
-_ISSUED_MOUNT_TARGETS = (BOOLEY_DIR_TARGET, PROJECT_DATA_MOUNT_PATH)
+_ISSUED_MOUNT_TARGETS = (PROJECT_DATA_MOUNT_PATH,)
 _OCTAL_ESCAPE = re.compile(r"\\([0-7]{3})")
 
 

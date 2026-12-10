@@ -147,7 +147,6 @@ def _test_issuance(workspace: Path) -> SimpleNamespace:
         relay_image_id="sha256:" + "a" * 64,
         image_id="sha256:" + "b" * 64,
         project_data_source=str(workspace / ".booley"),
-        project_data_layout="legacy",
     )
 
 
@@ -205,15 +204,6 @@ def _changes(fake: FakeDocker) -> list[list[str]]:
 
 
 _NO_JOBS = '{"running": [], "unreadable": []}'  # the Standalone Job probe finding nothing
-
-
-def _answer_layouts(fake: FakeDocker, layouts: dict[str, str]) -> None:
-    """Answer the real Booley Directory layout probe per image from *layouts*."""
-    from booley.runtime.images import project_image
-
-    project_image.project_data_alias_capable.cache_clear()
-    for image, layout in layouts.items():
-        fake.answer("--entrypoint=python3", image, stdout=f"{layout}\n")
 
 
 @pytest.fixture
@@ -748,7 +738,7 @@ class TestUp:
         mounts = _flag_values(created, "--mount")
         assert "source=booley-t3-state-i2c,target=/home/agent/.t3,type=volume" in mounts
         assert "BOOLEY_T3_BASE_DIR=/home/agent/.t3-i2c" in _flag_values(created, "-e")
-        assert any(mount.endswith("target=/booley,type=bind") for mount in mounts)
+        assert any(mount.endswith("target=/work/.booley,type=bind") for mount in mounts)
         assert not any(c[0] == "volume" or (c[0] == "rm" and "-v" in c) for c in later)
 
     def test_existing_container_with_runtime_drift_is_never_started(
@@ -2877,7 +2867,7 @@ def _project_resolution_data(workspace, issuance):
         cli_policies={"claude": "subscription"},
         network="sandbox-network",
         bind_mounts=(sandbox_spec.BindMount(docker_mount_path(workspace), "/work"),),
-        env={"CONTAINER": "yes", "BOOLEY_DIR": "/booley"},
+        env={"CONTAINER": "yes", "BOOLEY_DIR": "/work/.booley"},
         forwarded_env_keys=(_CREDENTIAL_KEY,),
         labels=labels,
     )
@@ -2894,7 +2884,7 @@ def _project_resolution_data(workspace, issuance):
             "WorkingDir": "/work",
             "Env": [
                 "CONTAINER=yes",
-                "BOOLEY_DIR=/booley",
+                "BOOLEY_DIR=/work/.booley",
                 f"{_CREDENTIAL_KEY}=container-held-secret",
             ],
         },
@@ -3252,7 +3242,7 @@ def test_enter_preserves_container_credentials_without_literal_placeholder_overr
     overrides = [argv[index + 1] for index, value in enumerate(argv) if value == "-e"]
     kept_by_container = {*auth_token.CREDENTIAL_ENV_KEYS, *GATEWAY_FORWARDED_ENV}
     assert not any(item.split("=", 1)[0] in kept_by_container for item in overrides)
-    assert "BOOLEY_DIR=/booley" in overrides
+    assert "BOOLEY_DIR=/work/.booley" in overrides
     assert fixture.state["Id"] in argv
     assert argv[-len(command or ["/bin/bash", "-l"]) :] == (command or ["/bin/bash", "-l"])
 
@@ -3549,7 +3539,7 @@ def test_refresh_keeps_sandbox_ignoring_calling_shell_env(
     fixture.state["Config"]["Env"][1] = "BOOLEY_DIR=/elsewhere"
     fixture.place()
     assert _kept_container(workspace) is None
-    fixture.state["Config"]["Env"][1] = "BOOLEY_DIR=/booley"
+    fixture.state["Config"]["Env"][1] = "BOOLEY_DIR=/work/.booley"
     fixture.place()
     assert _kept_container(workspace) == container_id
     other_image = RefreshImage("sha256:" + "e" * 64, None, None, False)

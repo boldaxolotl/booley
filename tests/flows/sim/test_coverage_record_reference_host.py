@@ -22,7 +22,6 @@ from tests.flows.sim.test_coverage_record_reference import (
     _nested_coverage_record,
     _reference,
     _rewrite_reference,
-    project_alias,  # noqa: F401  (fixture)
     published,  # noqa: F401  (fixture)
 )
 
