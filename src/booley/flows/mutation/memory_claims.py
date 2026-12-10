@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, TypeVar
 
 from booley.flows.endpoint_admission import AdmissionContext
+from booley.flows.memory_admission import held_claim
 from booley.flows.prepared_invocation import PreparedInvocation
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import OOM_REQUEUE_REASON, host_oom_kill_explanation
@@ -78,7 +79,8 @@ class CampaignClaims:
             job=admission.work_item_label(target, tests),
         )
         try:
-            yield
+            with held_claim(token):
+                yield
         finally:
             store.release(token)
 

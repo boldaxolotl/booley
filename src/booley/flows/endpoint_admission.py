@@ -22,6 +22,7 @@ from booley.flows.memory_admission import (
     MemorySizing,
     PlannedClaim,
     fixed_job_threads,
+    held_claim,
     job_threads_at_start,
 )
 from booley.flows.prepared_invocation import PreparedExecution
@@ -195,6 +196,7 @@ class AdmissionGate:
                     phase_plan = PhasePlan(memory_plan.phases, memory_plan.claim.reservation_mb)
                     scope.enter_context(shrinking(ReservationShrinker(phase_plan, store, token)))
                 scope.enter_context(fixed_job_threads(claim.threads))
+                scope.enter_context(held_claim(token))
                 yield AdmissionContext(
                     mode="managed" if store is not None else "unmanaged",
                     slot_store=store,

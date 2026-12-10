@@ -76,10 +76,12 @@ read-only, and delegating it would loosen the hardening.
 
 - A phase's memory estimate is the maximum over retained records of its key
   (resident memory plus what the Job swapped out, as a Job that swapped records
-  a resident peak below what it needed), times the swap-dependent margin. The
-  maximum covers cold and warm compiler-cache builds without tracking cache
-  state; too high an estimate costs only parallelism. Wall-clock estimates,
-  used only for jump-ahead, use their own values and the no-swap margin.
+  a resident peak below what it needed), times the swap-dependent margin; a
+  record with an OOM lower bound counts the larger of its margined peak and
+  that bound, which takes no margin. The maximum covers cold and warm
+  compiler-cache builds without tracking cache state; too high an estimate
+  costs only parallelism. Wall-clock estimates, used only for jump-ahead, use
+  their own values and the no-swap margin.
 - RTL changes are ignored: keys carry no input fingerprint. The agent edits
   RTL before nearly every run, so treating a changed input as unknown would
   serialize it. A large jump is caught by the OOM guard and requeue.
@@ -114,7 +116,11 @@ read-only, and delegating it would loosen the hardening.
   RSS double-counts shared pages, so such Jobs often fit.
 - Doctor self-test runs write no records, since they polluted real keys.
   OOM-killed and timed-out runs count as lower bounds: they raise an estimate,
-  never lower it.
+  never lower it. A Sandbox-limit OOM kill's records also store an OOM lower
+  bound (`oom_lower_bound_mb`): 1.5 times the larger of the observed peak and
+  the Memory Reservation the Job held at the kill (the peak alone when it held
+  none). Its measured peaks stay as measured, and `booley resources` shows
+  only those.
 
 ### Reservations and queueing
 

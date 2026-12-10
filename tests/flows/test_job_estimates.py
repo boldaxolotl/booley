@@ -19,6 +19,7 @@ def _record(
     test_run: str = "",
     flags: tuple[str, ...] = (),
     outcome: str = "exit_zero",
+    lower_bound: float | None = None,
 ) -> dict[str, Any]:
     """A history record with only the fields the estimator reads."""
     return {
@@ -26,6 +27,7 @@ def _record(
         "peak_memory_mb": memory,
         "wall_s": wall,
         "outcome": outcome,
+        "oom_lower_bound_mb": lower_bound,
     }
 
 
@@ -65,6 +67,31 @@ def test_oom_killed_record_only_raises_the_estimate(outcome: str) -> None:
         job = estimates.ResourceEstimator(records).estimate([_sim("t", "a")])
 
         assert _phase(job, "sim_run", "a").memory_mb.value == expected, oom_peak
+
+
+@pytest.mark.parametrize(
+    "margin", [estimates.ESTIMATE_MARGIN, estimates.SWAP_MEMORY_MARGIN], ids=["no-swap", "swap"]
+)
+def test_oom_lower_bound_is_reserved_without_a_margin(margin: float) -> None:
+    records = [_record("t", "sim_run", memory=mb, test_run="a") for mb in (2048, 6656)]
+    records.append(
+        _record("t", "sim_run", memory=4000, test_run="a", outcome="oom_kill", lower_bound=12000)
+    )
+
+    def memory(test_run: str) -> Any:
+        job = estimates.ResourceEstimator(records, memory_margin=margin).estimate(
+            [_sim("t", test_run)]
+        )
+        return _phase(job, "sim_run", test_run).memory_mb
+
+    # The bound already carries its factor: reserved as stored, above 6656 x margin.
+    assert memory("a").value == 12000.0 and memory("a").source is estimates.Source.OWN
+    # Another Test Run of the Target borrows it like any record value.
+    assert memory("b").value == 12000.0 and memory("b").source is estimates.Source.TARGET
+
+    # A measured peak whose margined value is above the bound wins.
+    records.append(_record("t", "sim_run", memory=11000, test_run="a"))
+    assert memory("a").value == 11000 * margin
 
 
 def _borrow_records() -> list[dict[str, Any]]:
