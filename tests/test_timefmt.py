@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import zoneinfo
 from datetime import UTC, date, datetime, timedelta, timezone
 
 import pytest
@@ -56,10 +57,43 @@ def test_datetime_serialization_can_preserve_microseconds():
     )
 
 
-def test_detect_host_timezone_falls_back_to_offset(monkeypatch):
+_NEEDS_ZONE_DATABASE = pytest.mark.skipif(
+    "Asia/Tbilisi" not in zoneinfo.available_timezones(),
+    reason="needs the IANA zone database (Windows has none without tzdata)",
+)
+
+
+@pytest.mark.parametrize(
+    ("link", "expected"),
+    [
+        pytest.param(None, "-03:30", id="no-link"),
+        pytest.param("/usr/share/zoneinfo/posixrules", "-03:30", id="non-zone-link"),
+        pytest.param(
+            "/usr/share/zoneinfo/Europe/Berlin",
+            "Europe/Berlin",
+            id="linux-link",
+            marks=_NEEDS_ZONE_DATABASE,
+        ),
+        pytest.param(
+            "/var/db/timezone/zoneinfo/America/New_York",
+            "America/New_York",
+            id="macos-link",
+            marks=_NEEDS_ZONE_DATABASE,
+        ),
+    ],
+)
+def test_detect_host_timezone_prefers_the_zone_link_to_the_offset(monkeypatch, link, expected):
+    """A zone named by the ``/etc/localtime`` link survives a daylight-saving switch."""
     fixed = timezone(timedelta(hours=-3, minutes=-30))
     monkeypatch.delenv("TZ", raising=False)
     monkeypatch.setattr(timefmt.Path, "read_text", lambda *_a, **_kw: "")
+
+    def readlink(_path):
+        if link is None:
+            raise OSError("not a link")
+        return timefmt.Path(link)
+
+    monkeypatch.setattr(timefmt.Path, "readlink", readlink)  # boundary: host zone link
 
     class FixedDatetime(datetime):
         @classmethod
@@ -70,7 +104,7 @@ def test_detect_host_timezone_falls_back_to_offset(monkeypatch):
             return self
 
     monkeypatch.setattr(timefmt, "datetime", FixedDatetime)
-    assert timefmt.detect_host_timezone() == "-03:30"
+    assert timefmt.detect_host_timezone() == expected
 
 
 def test_adaptive_duration_boundaries():

@@ -146,8 +146,8 @@ The Sandbox carries Booley's own `booley-*` skills. Set
 personal skills from `~/.claude/skills` (Claude Code) and `~/.agents/skills`
 (Codex). Each is mounted read-only; symlinked skills work. Booley's built-in
 skills win a name clash, and so does `~/.claude/skills` over
-`~/.agents/skills`. Adding or removing a skill is a change to apply, like any
-setting.
+`~/.agents/skills`. Adding, removing or re-linking a skill is a change to
+apply, like any setting.
 
 ### Python dependencies (`[sandbox].pip_requirements`)
 
@@ -525,6 +525,9 @@ Until you do, Doctor reports that the Sandbox differs from the settings. A
 running Sandbox keeps working, but `booley session up` and
 `booley session enter` do not start a stopped one; after an image change they
 start it from the old image.
+
+On Windows, the Sandbox records the host's offset from UTC, so after a
+daylight-saving change run `booley session refresh` too.
 
 ### After upgrading Booley
 

@@ -57,6 +57,7 @@ from booley.runtime.session.session_admission import (
 _REAL_DEVCONTAINERS_CONTAINERS = getattr(_session_admission_mod, "devcontainers_containers", None)
 from booley.runtime.session.session_refresh import RefreshImage
 from tests.booley_checkouts_support import committed_linked_worktree, isolate_git
+from tests.conftest import symlink_or_skip
 from tests.docker_host_support import fake_docker_host
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.flexnet_relay_topology import healthy_topology
@@ -4268,9 +4269,29 @@ def _skill_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(variable, str(tmp_path / "home"))
 
 
+def _linked_skill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str) -> None:
+    """Point the host skill entry at *target*, a skill directory beside the home."""
+    real = tmp_path / target
+    real.mkdir(exist_ok=True)
+    real.joinpath("SKILL.md").write_bytes(b"# Example skill\n")
+    entry = tmp_path / "home" / ".agents" / "skills" / "example-skill"
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    if entry.is_symlink():
+        entry.unlink()
+    symlink_or_skip(entry, real, target_is_directory=True)
+    for variable in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(variable, str(tmp_path / "home"))
+
+
+_SKILLS_TOML = '[agent]\nprovider = "claude"\n[sandbox]\nmount_host_skills = true\n'
+
+
 def _change_config(case: str, project: Path, tmp_path: Path, mp: pytest.MonkeyPatch) -> str:
     """Change one setting the issued spec was built from; return what a refusal names."""
     config = project / ".booley" / "booley.toml"
+    if case == "skill-relink":
+        _linked_skill(tmp_path, mp, "skill-b")
+        return "booley-host-skills"
     if case == "exported-credential":
         mp.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC")
         return "forwarded_env_keys"
@@ -4285,15 +4306,19 @@ def _change_config(case: str, project: Path, tmp_path: Path, mp: pytest.MonkeyPa
     return {"mask-path": "mask", "host-skills": "booley-host-skills", "memory": "memory"}[case]
 
 
-@pytest.mark.parametrize("case", ["mask-path", "host-skills", "memory", "exported-credential"])
+@pytest.mark.parametrize(
+    "case", ["mask-path", "host-skills", "skill-relink", "memory", "exported-credential"]
+)
 def test_config_change_since_issuance_refuses_start_until_reissued(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     """A start refuses a spec the configuration no longer builds; a running Sandbox is left alone."""
     fake_docker_host(monkeypatch)
-    project, docker = _real_issued_project(
-        tmp_path, monkeypatch, toml='[agent]\nprovider = "claude"\n'
-    )
+    toml = '[agent]\nprovider = "claude"\n'
+    if case == "skill-relink":
+        _linked_skill(tmp_path, monkeypatch, "skill-a")
+        toml = _SKILLS_TOML
+    project, docker = _real_issued_project(tmp_path, monkeypatch, toml=toml)
     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
     _spec, stamp = issue_project(project)
     name = sr.up(project)

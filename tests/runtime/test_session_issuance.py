@@ -3315,6 +3315,10 @@ _GENERATOR_BUGS: dict[str, tuple[Any, Callable[..., sandbox_spec.SandboxSpec], s
 }
 
 
+# Host-skill source authority is checked where a spec is issued or a container starts.
+_START_ONLY = frozenset({"skill-source"})
+
+
 @pytest.mark.parametrize("case", sorted(_GENERATOR_BUGS))
 def test_deny_list_refuses_a_generator_bug_the_rebuild_shares(
     issuable_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
@@ -3334,20 +3338,50 @@ def test_deny_list_refuses_a_generator_bug_the_rebuild_shares(
     def buggy(*args: Any, **kwargs: Any) -> sandbox_spec.SandboxSpec:
         return bug(real(*args, **kwargs), foreign)
 
-    with monkeypatch.context() as generator:
-        # The brief asks for a simulated generator bug; no Project input makes the generator emit one.
-        generator.setattr(sandbox_spec, "build_sandbox_spec", buggy)
-        with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
-            issue_project(project)
-    assert stamp_file.read_bytes() == saved
-
     def store_the_bug(doc: dict[str, Any]) -> None:
         stored = sandbox_spec.SandboxSpec.from_dict(doc["sandbox_spec"])
         doc["sandbox_spec"] = bug(stored, foreign).to_dict()
 
-    _reseal_v6_stamp(project, store_the_bug)
+    # The brief asks for a simulated generator bug; no Project input makes the generator emit one.
+    monkeypatch.setattr(sandbox_spec, "build_sandbox_spec", buggy)
     with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
-        runtime_spec.validate_issued(project)
+        issue_project(project)
+    assert stamp_file.read_bytes() == saved
+
+    _reseal_v6_stamp(project, store_the_bug)
+    if case not in _START_ONLY:
+        with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
+            runtime_spec.validate_issued(project)
+        return
+    # The rebuild shares the bug, so the stored spec is current and only the start check refuses.
+    record = runtime_spec.validate_issued(project)
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
+        runtime_spec.require_current_spec(project, record)
+
+
+def test_relinked_host_skill_is_drift_at_start_only(
+    issuable_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A re-pointed or removed skill link leaves attach and Doctor alone; a start sees drift."""
+    project = issuable_project
+    entry = _skill_mounts_enabled(project, tmp_path, monkeypatch)
+    first, second = tmp_path / "skill-a", tmp_path / "skill-b"
+    for directory in (first, second):
+        directory.mkdir()
+        (directory / "SKILL.md").write_bytes(b"# Example skill\n")
+    shutil.rmtree(entry)
+    symlink_or_skip(entry, first, target_is_directory=True)
+    issue_project(project)
+
+    entry.unlink()
+    symlink_or_skip(entry, second, target_is_directory=True)
+    for change in ("relink", "remove"):
+        if change == "remove":
+            entry.unlink()
+        record = runtime_spec.validate_issued(project, read_only=True)
+        with pytest.raises(runtime_spec.SpecDriftError, match="out of date") as raised:
+            runtime_spec.require_current_spec(project, record)
+        assert any("booley-host-skills" in line for line in raised.value.differences), change
 
 
 def test_deny_list_refuses_a_stored_extra_network(issued) -> None:

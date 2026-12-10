@@ -14,6 +14,7 @@ import tomllib
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
+from typing import NoReturn
 
 from booley.audit.resource_policy import memory_swap_limit
 from booley.config.agent import AGENT_CLIS, SandboxConfig, parse_agent_section
@@ -435,6 +436,7 @@ def _seal_with_requirements(
         (t3_policy, t3_policy_sha256 is not None),
         published=False,
     )
+    _validate_host_skill_sources(unsealed)
     return unsealed
 
 
@@ -2108,7 +2110,8 @@ def _bind_source_authorized(target: str, source: str) -> bool:
             return source == docker_mount_path(auth_token.token_path(app))
     skills_prefix = f"{sandbox_spec.HOST_SKILLS_SIDECAR}/"
     if target.startswith(skills_prefix):
-        return _is_host_skill_source(target.removeprefix(skills_prefix), source)
+        # The source is checked where a spec is issued or a container starts.
+        return _is_host_skill_name(target.removeprefix(skills_prefix))
     if target == NANGATE_PDK_TARGET:
         return _is_nangate_cache_source(source)
     if target.startswith(("/work/", f"{BOOLEY_DIR_TARGET}/")):
@@ -2116,20 +2119,47 @@ def _bind_source_authorized(target: str, source: str) -> bool:
     return False
 
 
+def _is_host_skill_name(name: str) -> bool:
+    """Whether *name* is one path component, the shape of a host skill entry."""
+    return bool(name) and "/" not in name and name not in {".", ".."}
+
+
 def _is_host_skill_source(name: str, source: str) -> bool:
     """Whether *source* is the real directory of the host skill *name*."""
     host = host_path_from_docker_mount(source)
-    if host is None or not name or "/" in name or name in {".", ".."}:
+    if host is None or not _is_host_skill_name(name):
         return False
     home = Path.home()
     for root in (home / ".claude" / "skills", home / ".agents" / "skills"):
         try:
             real = (root / name).resolve(strict=True)
+            if os.path.normcase(real) == os.path.normcase(host) and (real / "SKILL.md").is_file():
+                return True
         except (OSError, RuntimeError):
             continue
-        if os.path.normcase(real) == os.path.normcase(host) and (real / "SKILL.md").is_file():
-            return True
     return False
+
+
+def _validate_host_skill_sources(spec: sandbox_spec.SandboxSpec) -> None:
+    """Refuse a host-skill bind whose source is not that skill's current real directory.
+
+    Issuance and a container start call this; attach and Doctor rely on the container
+    matching the spec this check passed when it started.
+    """
+    skills_prefix = f"{sandbox_spec.HOST_SKILLS_SIDECAR}/"
+    for bind in spec.bind_mounts:
+        target = posixpath.normpath(bind.target)
+        name = target.removeprefix(skills_prefix)
+        if target.startswith(skills_prefix) and not _is_host_skill_source(name, bind.source):
+            _refuse_bind_source(target, bind.source)
+
+
+def _refuse_bind_source(target: str, source: str) -> NoReturn:
+    """Refuse the bind at *target*: its source is missing or not one it may read."""
+    host = host_path_from_docker_mount(source)
+    if host is not None and not host.exists():
+        raise RuntimeSpecError(f"generated bind source for {target} is missing: {source}")
+    raise RuntimeSpecError(f"issued SandboxSpec binds an unauthorized host source at {target}")
 
 
 def _is_nangate_cache_source(source: str) -> bool:
@@ -2151,12 +2181,8 @@ def _validate_bind_source_authority(
     """
     for bind in spec.bind_mounts:
         target = posixpath.normpath(bind.target)
-        if target in checked_targets or _bind_source_authorized(target, bind.source):
-            continue
-        host = host_path_from_docker_mount(bind.source)
-        if host is not None and not host.exists():
-            raise RuntimeSpecError(f"generated bind source for {target} is missing: {bind.source}")
-        raise RuntimeSpecError(f"issued SandboxSpec binds an unauthorized host source at {target}")
+        if target not in checked_targets and not _bind_source_authorized(target, bind.source):
+            _refuse_bind_source(target, bind.source)
 
 
 def _validate_typed_mounts(
@@ -2329,6 +2355,8 @@ def require_current_spec(project_root: Path, issued: IssuedSandboxSpec) -> None:
             "Sandbox spec is out of date with the Project configuration (- issued, + current)",
             tuple(sandbox_spec.bounded_spec_differences(rebuilt, sandbox_spec.comparable(spec))),
         )
+    # Docker runs the stored spec, so its host skills are checked as stored.
+    _validate_host_skill_sources(spec)
 
 
 def spec_project_data_layout(spec: sandbox_spec.SandboxSpec) -> str:
