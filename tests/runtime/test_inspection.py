@@ -505,6 +505,25 @@ def test_handwritten_spec_primary_auth_auto_is_not_malformed(tmp_path, monkeypat
     assert not [m for m in failures if "malformed" in m]
 
 
+def test_hand_written_sandbox_inspects_only_its_listed_clis(tmp_path, monkeypatch):
+    # Codex's unusable key does not matter to a Sandbox that seeds Claude only.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-isolated"))
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "SYNTHETIC OPENAI")
+    (tmp_path / ".booley").mkdir()
+    (tmp_path / ".booley" / "booley.toml").write_bytes(
+        b'[agent]\nclis = ["claude"]\nauth = "api_key"\n'
+    )
+    spec = {
+        "image": SANDBOX_IMAGE,
+        "remoteEnv": {"BOOLEY_AGENT_APP": "claude", "BOOLEY_AGENT_CLIS": "claude=api_key"},
+    }
+
+    failures = _hand_written_failures(tmp_path, monkeypatch, spec)
+
+    assert not any("credential policy or seed could not be inspected" in m for m in failures)
+
+
 def test_spec_for_allowed_cli_set_raises_no_cli_set_failure(tmp_path, monkeypatch):
     # Either listed CLI may be the registered one: the Sandbox seeds both. (The
     # rebuild uses the [agent] default, so a non-default app is drift, not a FAIL.)

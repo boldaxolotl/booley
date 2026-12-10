@@ -219,7 +219,7 @@ def _preconditions_current(
         return False
     if spec.app is None or spec.app not in auth_token.CREDENTIALS:
         return True
-    return _credential_policy_inspectable(request, spec.app, report)
+    return _credential_policy_inspectable(request, spec.app, report, issued=spec.issued)
 
 
 def _host_authority_remedy() -> str:
@@ -319,7 +319,7 @@ def _image_current(
 
 
 def _credential_policy_inspectable(
-    request: RuntimeInspectionRequest, app: str, report: Findings
+    request: RuntimeInspectionRequest, app: str, report: Findings, *, issued: bool
 ) -> bool:
     """Whether the project's credential policy and seed can be read, as init reads them.
 
@@ -335,8 +335,9 @@ def _credential_policy_inspectable(
             request.project_root, booley_dir=request.booley_dir, selected=app
         )
         # Called only for its errors: a policy that cannot be planned cannot be seeded.
-        # Every Agent CLI is planned, as issuance plans them.
-        for cli in tuple(found.policies) if app in auth_token.CREDENTIALS else (app,):
+        # A hand-written Sandbox seeds only the CLIs it lists.
+        listed = found.clis if app in found.clis else (app,)
+        for cli in found.issued_clis(app) if issued else listed:
             auth_token.credential_plan(
                 cli,
                 found.policies.get(cli, found.policies[found.default]),

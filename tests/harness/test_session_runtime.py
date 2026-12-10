@@ -65,7 +65,7 @@ from tests.harness.session_support import (
 )
 from tests.sandbox_spec_support import build_spec
 from tests.sandbox_venue_fake import place
-from tests.session_issuance_support import issue_project, sandbox_image
+from tests.session_issuance_support import issue_project, rewrite_stamp, sandbox_image
 from tests.subprocess_budget import run_bounded_child
 from tests.t3code_fake import TOKEN, echo_listener, serve_t3_code
 from tests.time_budget import hang_guard_s
@@ -3984,7 +3984,7 @@ _BOTH_SUBSCRIPTION = {"claude": "subscription", "codex": "subscription"}
     ],
 )
 def test_an_old_sandbox_is_reissued_for_both_clis_when_it_starts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toml, old_clis, options, start
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, toml, old_clis, options, start
 ) -> None:
     project, docker = _real_issued_project(tmp_path, monkeypatch, toml=toml)
     old, name = _start_as_before_both_clis(project, old_clis, **options)
@@ -3995,8 +3995,10 @@ def test_an_old_sandbox_is_reissued_for_both_clis_when_it_starts(
 
     _stop(docker, name)
     runs = _runs(docker)
+    capsys.readouterr()
     start(project)
 
+    assert capsys.readouterr().err.count("Reissued the Sandbox spec") == 1
     new = runtime_spec.load_issued_record(project).spec
     assert list(new.cli_policies.items()) == list(_BOTH_SUBSCRIPTION.items())
     assert new.agent_app == old.agent_app
@@ -4006,6 +4008,43 @@ def test_an_old_sandbox_is_reissued_for_both_clis_when_it_starts(
     _stop(docker, name)
     start(project)
     assert stamp.read_bytes() == reissued
+    assert "Reissued" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        pytest.param(
+            lambda project: rewrite_stamp(
+                project, lambda doc: doc.__setitem__("spec_sha256", "f" * 64)
+            ),
+            id="stale-spec-digest",
+        ),
+        # An ``[agent]`` edit is refused as for any Sandbox, never carried into the reissue.
+        pytest.param(
+            lambda project: (project / ".booley" / "booley.toml").write_bytes(
+                b'[agent]\ndefault = "claude"\nauth = "api_key"\n'
+            ),
+            id="changed-auth",
+        ),
+    ],
+)
+def test_an_old_sandbox_that_fails_validation_is_refused_not_reissued(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage
+) -> None:
+    project, docker = _real_issued_project(
+        tmp_path, monkeypatch, toml='[agent]\ndefault = "claude"\n'
+    )
+    _old, name = _start_as_before_both_clis(project, ("claude",))
+    _stop(docker, name)
+    damage(project)
+    old = runtime_spec.stamp_path(project).read_bytes()
+
+    with pytest.raises(sr.SessionError, match="refusing Sandbox startup"):
+        sr.ensure(project, ui=False)
+
+    assert runtime_spec.stamp_path(project).read_bytes() == old
+    assert name in docker.containers
 
 
 def test_an_interrupted_reissue_completes_at_the_next_start(

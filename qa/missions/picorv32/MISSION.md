@@ -82,7 +82,8 @@ written.
 Intent: one Project uses both Claude Code and Codex, as
 [CONFIG.md](../../../docs/user/CONFIG.md) `[agent]` and `[models]` describe.
 Try:
-- Allow both: `[agent] clis = ["claude", "codex"]`, with `auth` set per CLI.
+- List both for Specialists: `[agent] clis = ["claude", "codex"]`, with
+  `auth` set per CLI.
   `booley auth --status`, then `booley auth --cli codex` and
   `booley auth --cli claude`.
 - `codex` and `claude` each get Booley's MCP tools, also with

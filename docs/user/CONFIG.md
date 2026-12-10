@@ -186,7 +186,7 @@ Claude Code (`claude`) or Codex (`codex`).
 
 ```toml
 [agent]
-clis = ["claude", "codex"]   # every Agent CLI this Project may use
+clis = ["claude", "codex"]   # the Agent CLIs Specialists may run on
 default = "claude"           # the one used unless you pick another
 ```
 
@@ -194,9 +194,9 @@ default = "claude"           # the one used unless you pick another
   [`[models]`](#model-selection-models) entry needs the other CLI. Without it,
   the first entry of `clis` is the default.
 - **`clis`**: listing a second CLI lets a `[models]` entry run a Specialist on
-  it. Without `clis`, Specialists use only `default`. Booley UI offers both
-  CLIs in every Sandbox, whatever `clis` lists (see
-  [Agent CLI logins in the Sandbox](SANDBOX.md#agent-cli-logins-in-the-sandbox)).
+  it. Without `clis`, Specialists use only `default`. For the CLIs in the
+  Sandbox, see
+  [Agent CLI logins in the Sandbox](SANDBOX.md#agent-cli-logins-in-the-sandbox).
 
 `booley init` asks for the default CLI (Enter picks `claude`) and keeps your
 answer on re-runs. `booley init --provider codex` skips the prompt.
@@ -231,9 +231,6 @@ clis = ["claude", "codex"]
 claude = "subscription"
 codex = "api_key"
 ```
-
-A table may also name a CLI that `clis` does not list, since every Sandbox
-offers both.
 
 `booley doctor` checks that the credential you picked exists, so Booley never
 quietly bills the other one:

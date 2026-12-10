@@ -385,12 +385,7 @@ the login and session history stay across restarts and rebuilds. Under
 
 Booley's tools and skills work in both CLIs, so a plain `claude` or `codex` in
 a container terminal has them. Specialists use the `default` CLI unless their
-model needs another listed one.
-
-A Sandbox set up by an earlier Booley release may offer only one CLI. The next
-`booley session up` or `booley session enter` that starts it adds the other
-CLI and recreates the container; each CLI keeps its login. A running Sandbox
-keeps its CLIs until it next starts.
+model needs another CLI in `[agent] clis`.
 
 After changing `clis`, `auth`, or `default`,
 [apply the change](#after-changing-sandbox-settings). Until you do, a changed

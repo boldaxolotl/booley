@@ -1608,9 +1608,8 @@ def _credential_plans(
 
     found = project_credential_policies(project_root, booley_dir=source, selected=app)
     default_policy = found.policies[found.default]
-    clis = tuple(found.policies) if app in auth_token.CREDENTIALS else (app,)
     plans = []
-    for cli in clis:
+    for cli in found.issued_clis(app):
         policy = found.policies.get(cli, default_policy)
         try:
             plans.append(auth_token.credential_plan(cli, policy, include_login_file=False))

@@ -938,6 +938,10 @@ class ProjectCredentialPolicies:
     default: str
     policies: Mapping[str, str]
 
+    def issued_clis(self, app: str) -> tuple[str, ...]:
+        """The CLIs an issued Sandbox running *app* plans: every Agent CLI, or ``none`` alone."""
+        return tuple(self.policies) if app in AGENT_CLIS else (app,)
+
 
 def project_credential_policies(
     project_root: Path, *, booley_dir: Path | None = None, selected: str | None = None

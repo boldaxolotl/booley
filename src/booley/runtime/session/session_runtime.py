@@ -177,9 +177,9 @@ def _ensure_unlocked(
     before_stop: Callable[[Sandbox], None] | None = None,
 ) -> EnsureResult:
     """Reuse the selected Sandbox, or run the headless startup transaction."""
-    _reissue_for_both_clis(workspace, rebuild=rebuild, before_stop=before_stop)
     sandbox_up.validate_up_spec(workspace)
     refuse_devcontainers_containers(workspace)
+    _reissue_for_both_clis(workspace, rebuild=rebuild, before_stop=before_stop)
     request = replace(sandbox_up.prepare_up_request(workspace), ui=ui)
     _warn_on_unforwarded_credentials(request.spec)
     selected = resolve_running_sandbox(workspace)
@@ -217,6 +217,7 @@ def _reissue_for_both_clis(
 ) -> None:
     """Reissue, once, a spec issued before every Sandbox offered both Agent CLIs.
 
+    The caller has validated the old spec, which stays valid while its Sandbox runs.
     A running Sandbox keeps its spec until it next starts, unless *rebuild* replaces it.
     The old container goes first, since its mounts cannot match the new spec; state
     volumes stay, so each CLI keeps its login. An interruption leaves the old record
@@ -235,7 +236,7 @@ def _reissue_for_both_clis(
     except session_issuance.RuntimeSpecError as exc:
         raise SessionError(
             f"cannot reissue the Sandbox spec for both Agent CLIs: {exc}; "
-            f"{sandbox_remedy(workspace)}"
+            f"{_session_ops.spec_refusal_remedy(workspace, exc)}"
         ) from exc
     print(
         "Reissued the Sandbox spec so it offers both Agent CLIs; the Sandbox is "
@@ -529,11 +530,11 @@ def _validate_selected_runtime(request: sandbox_up.UpRequest, selected: Sandbox)
 
 def _select_or_start_project_runtime(workspace: Path) -> tuple[Sandbox, dict[str, str]]:
     """Select the one current runtime, or create/resume the headless Sandbox."""
-    _reissue_for_both_clis(workspace, rebuild=False)
     sandbox_up.validate_up_spec(workspace)
     selected = resolve_running_sandbox(workspace)
     if selected is None:
         refuse_devcontainers_containers(workspace)
+        _reissue_for_both_clis(workspace, rebuild=False)
     request = sandbox_up.prepare_up_request(workspace)
     command_env = dict(request.spec.env)
     if selected is not None:
