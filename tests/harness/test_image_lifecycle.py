@@ -26,15 +26,6 @@ from tests.fake_docker_executable import image_row, install_fake_docker
 from tests.python_modules import set_importable
 from tests.subprocess_budget import run_bounded_child
 
-_ACTUAL_ALIAS_PROBE = lifecycle.project_image.project_data_alias_capable
-
-
-@pytest.fixture(autouse=True)
-def fake_images_have_ordinary_layout(monkeypatch):
-    monkeypatch.setattr(
-        lifecycle.project_image, "project_data_alias_capable", lambda _image: False
-    )
-
 
 class FakeDocker:
     """DockerPort stand-in for planning and transactions; real Docker commands use the shared fake."""
@@ -2115,25 +2106,6 @@ def test_missing_parent_artifact_is_a_parent_change(tmp_path):
     assert reason is not None and reason.code == "parent-changed"
 
 
-def test_layout_probe_failure_is_not_cached_or_treated_as_directory(docker_cli):
-    image_id = "sha256:" + "1" * 64
-    _ACTUAL_ALIAS_PROBE.cache_clear()
-    with (
-        docker_cli.absent(),
-        pytest.raises(lifecycle.project_image.DockerImageError, match="cannot probe"),
-    ):
-        _ACTUAL_ALIAS_PROBE(image_id)
-    docker_cli.answer("run", stdout="canonical-alias\n")
-    assert _ACTUAL_ALIAS_PROBE(image_id)
-    assert _ACTUAL_ALIAS_PROBE(image_id)
-    assert len([call for call in docker_cli.calls if call[0] == "run"]) == 1  # only the retry
-    for reply in (_fails("invalid alias"), {"stdout": "unknown"}):
-        docker_cli.answer("run", **reply)
-        with pytest.raises(lifecycle.project_image.DockerImageError, match="cannot prove"):
-            _ACTUAL_ALIAS_PROBE("sha256:" + "2" * 64)
-        _ACTUAL_ALIAS_PROBE.cache_clear()
-
-
 def test_release_project_overlay_retains_wheel_identity(tmp_path, monkeypatch):
     root = _project(tmp_path)
     docker = FakeDocker({})
@@ -2431,9 +2403,6 @@ def test_plan_never_selects_or_builds_layout_image(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_DIR", str(external))
     docker = FakeDocker({})
     _wire(monkeypatch, docker)
-    monkeypatch.setattr(  # boundary: Docker image layout probe
-        lifecycle.project_image, "project_data_alias_capable", lambda _image: True
-    )
     base_plan = lifecycle.plan(lifecycle.HostImageScope(), docker=docker)
     _install_planned_graph(docker, base_plan.nodes)
     layout_id = "sha256:" + "d" * 64

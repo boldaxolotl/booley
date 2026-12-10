@@ -17,7 +17,6 @@ from claude_agent_sdk import ClaudeSDKError
 
 from booley.core.boundary import require_dict
 from booley.core.models import AgentCallParams, AgentResult
-from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.flows.cli_help import CliHelp
 from booley.flows.sim.coverage_analysis_input import (
     CoverageAnalysisError,
@@ -108,10 +107,7 @@ class CoverageAnalystSpecialist(Specialist):
             if coverage_record.is_absolute()
             else self.args.work_dir / coverage_record
         )
-        try:
-            coverage_record = canonical_project_alias_path(coverage_record.absolute())
-        except ValueError as exc:
-            raise CoverageAnalysisError(str(exc)) from exc
+        coverage_record = coverage_record.absolute()
         with open_coverage_point_query(coverage_record) as query:
             sources = coverage_sources(query.metadata, self.args.work_dir)
             return self._analyze_bound(query, sources, instruction, coverage_record)

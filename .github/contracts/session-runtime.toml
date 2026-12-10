@@ -99,9 +99,11 @@ required_paths = [
   "/opt/t3code/node_modules/@transcribe-cpp",
   "/opt/t3code/node_modules/@cursor",
   "/opt/t3code/preview-browser-version",
+  "/booley-docs/TROUBLESHOOTING.md",
 ]
 absent_paths = [
   "/OpenROAD",
+  "/booley",
   "/home/agent/.cargo/bin/rustc",
   "/opt/agent-clis/node_modules/@anthropic-ai/claude-code-linux-x64-musl",
   "/opt/agent-clis/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/codex-resources/voice/bin/codex-voice-host",

@@ -221,10 +221,9 @@ def _portable_target(project_root: Path, canon: Path) -> Path:
     """The path a symlink should point at, valid in both launch contexts (F-13).
 
     Inside the Sandbox the Booley Directory is bind-mounted at
-    ``/booley``, outside the workspace — so a link relative to it reads
-    ``../booley/AGENTS.md``, which on the host resolves to a sibling of
-    the repo that does not exist. The host then sees two dangling links and an
-    editor or host-side agent reads no guidance at all.
+    ``/work/.booley``, so a link to that absolute path dangles on the host.
+    The host then sees two dangling links and an editor or host-side agent reads
+    no guidance at all.
 
     ``<project_root>/.booley/AGENTS.md`` names the same file in both
     contexts (the container reaches it through the workspace mount), so prefer it
