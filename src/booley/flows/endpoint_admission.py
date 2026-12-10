@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 from booley.config.jobs import SeatCapError, required_seats
 from booley.core.booley_dir import BooleyPaths
@@ -47,6 +47,8 @@ class AdmissionEndpoint(RunRootEndpoint, Protocol):
     """Endpoint state and hooks consumed by job admission."""
 
     name: str
+    endpoint_kind: ClassVar[str]
+    uses_resource_history: ClassVar[bool]
     _args: Any
     _pre_run_head: str | None
 
