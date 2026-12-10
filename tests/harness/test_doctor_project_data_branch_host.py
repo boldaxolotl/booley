@@ -230,7 +230,8 @@ def test_unlistable_booley_directory_skips_the_classification_check(tmp_path, mo
     scandir = os.scandir
 
     def denied(path="."):
-        if Path(path) == booley_dir / "runtime":
+        # shutil.rmtree lists by file descriptor while Doctor deletes its reports.
+        if not isinstance(path, int) and Path(path) == booley_dir / "runtime":
             raise PermissionError("access denied")
         return scandir(path)
 

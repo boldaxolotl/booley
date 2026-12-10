@@ -43,7 +43,6 @@ from booley.config.gateway import GATEWAY_AUTH
 from booley.config.jobs import SeatCapError, parse_seat_caps, seat_cap_fix
 from booley.config.project_config import lookup_target_section, normalize_tests_toml
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, contains, is_main_checkout
-from booley.core.booley_layout import DOCTOR_TMP_DIR
 from booley.core.boundary import (
     BoundaryError,
     as_dict,
@@ -94,6 +93,12 @@ from booley.harness import (
 from booley.harness import doctor_sim_dump as sim_dump
 from booley.harness import terminal_status as ts
 from booley.harness.doctor_agent_credentials import HIDDEN_GATEWAY_NOTE
+from booley.harness.doctor_check_reports import (
+    CheckReports,
+    DoctorReportFolders,
+    check_key,
+    remove_retired_reports,
+)
 from booley.harness.doctor_shared import (
     AgentCallRecord,
     Check,
@@ -262,6 +267,18 @@ class _DoctorFlowRuntime:
     docker_exe: str | None
     container_name: str | None = None
     startup_error: session.SessionError | None = None
+    report_folders: DoctorReportFolders | None = None
+
+    def folders(self, project: ProjectAudit) -> DoctorReportFolders:
+        """This Doctor run's Flow report folders, created on first use."""
+        if self.report_folders is None:
+            self.report_folders = DoctorReportFolders(project.booley_dir, project.project_root)
+        return self.report_folders
+
+    def close(self) -> None:
+        """Release what this Doctor run holds on its report folders."""
+        if self.report_folders is not None:
+            self.report_folders.close()
 
     @property
     def inside(self) -> bool:
@@ -416,14 +433,14 @@ def run_doctor_result(
         if recovery.startup_error is not None:
             flow_runtime.startup_error = recovery.startup_error
         reporter.diagnostics(recovery.report)
-    _run_runtime_phase(project, docker_exe, verbose, reporter, report_progress)
-    _run_flow_and_core_phase(project, flow_runtime, reporter, report_progress)
-
-    summary = None
-    if deep:
-        summary = _run_deep_phase(project, flow_runtime, reporter)
-
-    result = reporter.result(reporter.finish())
+    try:
+        _run_runtime_phase(project, docker_exe, verbose, reporter, report_progress)
+        _run_flow_and_core_phase(project, flow_runtime, reporter, report_progress)
+        summary = _run_deep_phase(project, flow_runtime, reporter) if deep else None
+        result = reporter.result(reporter.finish())
+    finally:
+        if flow_runtime is not None:
+            flow_runtime.close()
     if project is not None and result.clean and result.health_evidence and record_clean:
         doctor_stamp.record_clean_run(project.common_booley_dir, project_root, deep=deep)
     sandbox_root = project_root if flow_runtime is None else flow_runtime.sandbox_root
@@ -691,6 +708,7 @@ def _run_flow_and_core_phase(
         reporter.skip_("Flow dry-runs skipped - project config invalid")
     else:
         assert flow_runtime is not None
+        remove_retired_reports(project.booley_dir, project.project_root)
         _run_flow_audit(
             project,
             flow_runtime,
@@ -3627,6 +3645,7 @@ def _prepare_selftest_invocation(
     kind: str,
     *,
     flow_runtime: _DoctorFlowRuntime,
+    report_rel: Path,
     _skip: Check,
     _fail: Fail,
 ) -> tuple[list[str], dict[str, str], int] | None:
@@ -3644,6 +3663,7 @@ def _prepare_selftest_invocation(
             case.target,
             dry_run=False,
             flow_runtime=flow_runtime,
+            report_rel=report_rel,
             test_override=case.test,
             doctor_selftest_kind=kind,
         )
@@ -3709,12 +3729,8 @@ def _execute_selftest(
     return result
 
 
-def _selftest_report_path(project: ProjectAudit) -> Path:
-    return project.booley_dir / DOCTOR_TMP_DIR / "flow-reports" / "sim.json"
-
-
-def _read_selftest_simulation_record(project: ProjectAudit, case: _SelftestCase, rc: int) -> dict:
-    report = require_dict(json.loads(_selftest_report_path(project).read_text(encoding="utf-8")))
+def _read_selftest_simulation_record(report_dir: Path, case: _SelftestCase, rc: int) -> dict:
+    report = require_dict(json.loads((report_dir / "sim.json").read_text(encoding="utf-8")))
     if report.get("$schema") != "booley.simulation-report/v3" or report.get("flow") != "sim":
         raise ValueError("report is not a Simulation Flow v3 report")
     if require_int(report.get("exit_code"), field="exit_code") != rc:
@@ -3783,9 +3799,9 @@ def _sim_selftest_evidence(
     raise ValueError("no selected completed behavioral Test failure was observed")
 
 
-def _grade_sim_bad_selftest(project, case, result, label, _pass, _warn) -> bool:
+def _grade_sim_bad_selftest(project, report_dir, case, result, label, _pass, _warn) -> bool:
     try:
-        simulation_record = _read_selftest_simulation_record(project, case, result.returncode)
+        simulation_record = _read_selftest_simulation_record(report_dir, case, result.returncode)
         accepted, compiler_reason = _sim_selftest_evidence(simulation_record, case)
     except (OSError, ValueError, BoundaryError) as exc:
         warning_sink(_warn, "flow.selftest-evidence-unvalidated", subject="sim")(
@@ -3858,29 +3874,40 @@ def _run_one_selftest(
 ) -> bool:
     kind = "good" if expect_pass else "bad"
     label = f"{flow_name} self-test {kind} case '{case.display}'"
+    key = check_key(flow_name, case.target, kind)
     prepared = _prepare_selftest_invocation(
-        project, flow_name, case, label, kind, flow_runtime=flow_runtime, _skip=_skip, _fail=_fail
+        project,
+        flow_name,
+        case,
+        label,
+        kind,
+        flow_runtime=flow_runtime,
+        report_rel=flow_runtime.folders(project).report_rel(key),
+        _skip=_skip,
+        _fail=_fail,
     )
     if prepared is None:
         return False
-    cmd, env, timeout_s = prepared
-    if flow_name == "sim" and not expect_pass:
-        try:
-            _selftest_report_path(project).unlink(missing_ok=True)
-        except OSError as exc:
-            _fail(
-                f"{label} cannot clear prior report: {exc}", "remove the Doctor-owned sim report"
-            )
-            return False
-    _announce_long_check(label, f"real EDA run; timeout {format_duration(timeout_s)}")
-    result = _execute_selftest(project, cmd, env, timeout_s, label, flow_name, _fail=_fail)
-    if result is None:
-        return False
-    if flow_name == "sim" and not expect_pass and result.returncode == _TOOL_EXIT_DESIGN_FAIL:
-        return _grade_sim_bad_selftest(project, case, result, label, _pass, _warn)
-    _grade_selftest_result(result, label, expect_pass=expect_pass, _pass=_pass, _fail=_fail)
+    check = flow_runtime.folders(project).begin(key, flow_name)
+    failures: list[str] = []
 
-    return True
+    def fail(message: str, fix: str) -> None:
+        failures.append(message)
+        _fail(message, f"{fix}; see {_display_report_dir(project, check.root)}")
+
+    cmd, env, timeout_s = prepared
+    _announce_long_check(label, f"real EDA run; timeout {format_duration(timeout_s)}")
+    result = _execute_selftest(project, cmd, env, timeout_s, label, flow_name, _fail=fail)
+    if result is None:
+        completed = False
+    elif flow_name == "sim" and not expect_pass and result.returncode == _TOOL_EXIT_DESIGN_FAIL:
+        completed = _grade_sim_bad_selftest(project, check.root, case, result, label, _pass, _warn)
+    else:
+        _grade_selftest_result(result, label, expect_pass=expect_pass, _pass=_pass, _fail=fail)
+        completed = True
+    # Graded: the Simulation Record was read above, so the reports may go now.
+    check.finish(failed=bool(failures))
+    return completed
 
 
 def _flow_enabled(project: ProjectAudit, flow_name: str) -> bool:
@@ -4007,7 +4034,7 @@ def _grade_flow_check_result(
     elif result.returncode == 0:
         findings.pass_(f"{label} passed")
         _record_output_excerpt(findings, result, max_lines=1)
-    elif _is_simulate_tb_top_skip(project, flow_name, dry_run, result):
+    elif _is_simulate_tb_top_skip(report_dir, flow_name, dry_run, result):
         findings.skip(
             f"{label} skipped - tb_top is resolved at runtime "
             "(no static tb_top in the first config)"
@@ -4099,24 +4126,22 @@ def _is_lint_findings_exit(flow_name: str, result: subprocess.CompletedProcess[s
     )
 
 
-def _flow_report_dir(project: ProjectAudit) -> Path:
-    """Directory holding the reports of Doctor's Flow checks."""
-    return project.booley_dir / DOCTOR_TMP_DIR / "flow-reports"
-
-
 def _prepare_flow_report_dir(
-    project: ProjectAudit, flow_name: str, target: str, dry_run: bool
-) -> Path:
-    """Create the Doctor report directory and remove stale synth evidence."""
-    report_dir = _flow_report_dir(project)
-    report_dir.mkdir(parents=True, exist_ok=True)
+    project: ProjectAudit,
+    flow_runtime: _DoctorFlowRuntime,
+    flow_name: str,
+    target: str,
+    dry_run: bool,
+) -> CheckReports:
+    """Begin this check's report folder and remove stale synth evidence."""
+    reports = flow_runtime.folders(project).begin(check_key(flow_name, target), flow_name)
     if flow_name != "synth" or dry_run:
-        return report_dir
+        return reports
     from booley.flows.implementation_publication import target_report_path
 
     with contextlib.suppress(OSError):
-        target_report_path("synth", target, report_dir).unlink(missing_ok=True)
-    return report_dir
+        target_report_path("synth", target, reports.root).unlink(missing_ok=True)
+    return reports
 
 
 def _doctor_flow_command(
@@ -4132,9 +4157,15 @@ def _doctor_flow_command(
     if not flow_runtime.available:
         findings.skip(f"{label} skipped - '{_CONTAINER_CLI}' runtime not available")
         return None
+    report_rel = flow_runtime.folders(project).report_rel(check_key(flow_name, target))
     try:
         return _flow_command(
-            project, flow_name, target, dry_run=dry_run, flow_runtime=flow_runtime
+            project,
+            flow_name,
+            target,
+            dry_run=dry_run,
+            flow_runtime=flow_runtime,
+            report_rel=report_rel,
         )
     except session.SandboxEntrySkippedError as exc:
         findings.skip(f"{label} skipped - {exc}")
@@ -4188,11 +4219,12 @@ def _run_flow_check(
     cmd = _doctor_flow_command(project, flow_runtime, flow_name, target, dry_run, label, findings)
     if cmd is None:
         return _FlowCheckOutcome(findings.report(), None, completed=False)
-    report_dir = _prepare_flow_report_dir(project, flow_name, target, dry_run)
+    reports = _prepare_flow_report_dir(project, flow_runtime, flow_name, target, dry_run)
     result = _run_flow_check_subprocess(
-        project, cmd, timeout_s=timeout_s, label=label, report_dir=report_dir, findings=findings
+        project, cmd, timeout_s=timeout_s, label=label, report_dir=reports.root, findings=findings
     )
     if result is None:
+        reports.finish(failed=True)
         return _FlowCheckOutcome(findings.report(), None, completed=False)
     _grade_flow_check_result(
         project,
@@ -4201,18 +4233,17 @@ def _run_flow_check(
         target=target,
         dry_run=dry_run,
         label=label,
-        report_dir=report_dir,
+        report_dir=reports.root,
         findings=findings,
     )
-    return _FlowCheckOutcome(
-        findings.report(),
-        result,
-        completed=not _is_simulate_tb_top_skip(project, flow_name, dry_run, result),
-    )
+    completed = not _is_simulate_tb_top_skip(reports.root, flow_name, dry_run, result)
+    report = findings.report()
+    reports.finish(failed=report.health.fail_count > 0)
+    return _FlowCheckOutcome(report, result, completed=completed)
 
 
 def _is_simulate_tb_top_skip(
-    project: ProjectAudit, flow_name: str, dry_run: bool, result: subprocess.CompletedProcess[str]
+    report_dir: Path, flow_name: str, dry_run: bool, result: subprocess.CompletedProcess[str]
 ) -> bool:
     """Recognize the stateless dry-run tb_top limitation as a skip, not a fail.
 
@@ -4226,7 +4257,7 @@ def _is_simulate_tb_top_skip(
     needle = "--tb-top is required"
     if needle in f"{result.stderr or ''}\n{result.stdout or ''}":
         return True
-    report = _flow_report_dir(project) / f"{flow_name}.json"
+    report = report_dir / f"{flow_name}.json"
     try:
         payload = json.loads(report.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -4345,14 +4376,15 @@ def _flow_argv(
     *,
     dry_run: bool,
     flow_runtime: _DoctorFlowRuntime,
+    report_rel: Path,
     test_override: str | None = None,
 ) -> list[str]:
     if flow_runtime.inside:
         work_dir = str(project.project_root)
-        report_dir = str(project.booley_dir / DOCTOR_TMP_DIR / "flow-reports")
+        report_dir = str(project.booley_dir / report_rel)
     else:
         work_dir, booley_dir = flow_runtime.host_paths()
-        report_dir = f"{booley_dir}/{DOCTOR_TMP_DIR.as_posix()}/flow-reports"
+        report_dir = f"{booley_dir}/{report_rel.as_posix()}"
     argv = ["--work-dir", work_dir, "--report-dir", report_dir, "--target", target]
     if dry_run:
         argv.extend(["--dry-run", "--timeout-ms", "30000"])
@@ -4377,6 +4409,7 @@ def _flow_command(
     *,
     dry_run: bool,
     flow_runtime: _DoctorFlowRuntime,
+    report_rel: Path,
     test_override: str | None = None,
     doctor_selftest_kind: str | None = None,
 ) -> list[str]:
@@ -4387,6 +4420,7 @@ def _flow_command(
         target,
         dry_run=dry_run,
         flow_runtime=flow_runtime,
+        report_rel=report_rel,
         test_override=test_override,
     )
 
