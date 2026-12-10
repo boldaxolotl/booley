@@ -9,6 +9,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -809,6 +810,92 @@ def test_materialization_applies_profile_before_out_of_context(
     assert outcome.exit_code == EXIT_SUCCESS
     tcl = _project_tcl(tmp_path)
     assert tcl.index("set_property strategy") < tcl.index("-mode out_of_context")
+
+
+_SYNTH_WAIVERS = b"""
+[[synth_waivers]]
+module = "ro_wrap"
+kind = "comb_loop"
+reason = "ring oscillator"
+
+[[synth_waivers]]
+module = "icg"
+kind = "latch"
+reason = "clock gate"
+
+[[synth_waivers]]
+module = "icg"
+kind = "comb_loop"
+reason = "clock gate feedback"
+"""
+_RECORDED_TRACE = (
+    Path(__file__).resolve().parents[2]
+    / "fixtures"
+    / "vivado_structural"
+    / "booley_structural_findings.txt"
+)
+
+
+def _waive_ro_and_icg(project: Path, *, flag: bool) -> None:
+    """List three Synth Waivers over two modules, with the Feature Flag on or off."""
+    toml = project / ".booley" / "booley.toml"
+    features = b'[features]\nenable = ["synth-waivers"]\n' if flag else b""
+    toml.write_bytes(features + toml.read_bytes() + _SYNTH_WAIVERS)
+
+
+@pytest.mark.parametrize(
+    "flag", [pytest.param(True, id="flag-on"), pytest.param(False, id="flag-off")]
+)
+def test_synth_waiver_trace_follows_the_flag(
+    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution, flag: bool
+) -> None:
+    _write_project_config(tmp_path)
+    _waive_ro_and_icg(tmp_path, flag=flag)
+    resolution.edit = _with_options(out_of_context=True)
+
+    outcome, _ = _run_fpga(tmp_path, "--ppa-profile", "compact")
+
+    assert outcome.exit_code == EXIT_SUCCESS
+    work_root = work_root_for(tmp_path, "fpga", "default")
+    tcl = _project_tcl(tmp_path)
+    xdc = work_root / "booley_synth_waivers.xdc"
+    assert xdc.is_file() is flag
+    if not flag:
+        assert not (work_root / "booley_structural_trace.tcl").exists()
+        assert "booley_structural_trace" not in tcl
+        assert "booley_synth_waivers" not in tcl
+        return
+    kept = re.findall(r"KEEP_HIERARCHY TRUE .*ORIG_REF_NAME == (\w+) ", xdc.read_text("utf-8"))
+    assert kept == ["icg", "ro_wrap"]
+    hook = tcl.index("STEPS.SYNTH_DESIGN.TCL.POST")
+    assert tcl.index("set_property strategy") < hook < tcl.index("-mode out_of_context")
+    assert "add_files -fileset constrs_1 -norecurse $booley_waiver_xdc" in tcl
+
+
+@_EDALIZE_LEAKS_HANDLE
+def test_flag_on_run_records_findings_fresh_and_cached(
+    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution
+) -> None:
+    resolution.edit = _exported
+    _write_project_config(tmp_path)
+    _waive_ro_and_icg(tmp_path, flag=True)
+    trace = _RECORDED_TRACE.read_bytes().decode()
+    vivado.answer(synth={"booley_structural_findings.txt": trace})
+
+    # Private: no report carries the findings until #7187 applies verdicts, so only a
+    # Target's own run shows them.
+    fresh, _ = _fpga_flow(tmp_path)._execute_target("default")
+    cached, _ = _fpga_flow(tmp_path)._execute_target("default")
+
+    assert (fresh.cached, cached.cached) == (False, True)
+    findings = fresh.structural_findings
+    from booley.flows.synth_waivers import StructuralFinding, StructuralFindingKind
+
+    ro_loop = StructuralFinding(StructuralFindingKind.COMB_LOOP, "ro_wrap", "u_ro0")
+    icg_latch = StructuralFinding(StructuralFindingKind.LATCH, "icg", "u_icg")
+    assert {ro_loop, icg_latch} <= set(findings)
+    assert cached.structural_findings == findings
+    assert len(vivado.calls()) == 1
 
 
 def _without_xdc(resolved: ResolvedTarget) -> ResolvedTarget:

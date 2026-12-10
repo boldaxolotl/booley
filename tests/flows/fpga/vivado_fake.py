@@ -3,8 +3,8 @@
 ``FakeVivado.install`` marks this process as a Sandbox through ``BOOLEY_CONTAINER``,
 the variable ``inside_session_runtime`` reads, and replaces ``fpga_run_command``, the
 one function that names the command the Flow runs, with a real child process. The
-child logs its arguments, writes the run log, the routed reports and the bitstream
-Vivado would leave under the work root, prints ``stdout`` and ``stderr`` and exits
+child logs its arguments, writes the run log, the routed reports, the bitstream and
+any synthesis-run files Vivado would leave under the work root, prints ``stdout`` and ``stderr`` and exits
 with ``returncode``. The reports state the answer's metrics as Vivado's report text,
 so the real parser reads them back. Everything between the Flow's entry point and
 that command runs for real: FuseSoC setup, Edalize configure, the profile patches,
@@ -31,6 +31,10 @@ work_root, answer_file, *args = sys.argv[1:]
 answer = json.loads(Path(answer_file).read_text(encoding="utf-8"))
 with (Path(answer_file).parent / "vivado_calls.jsonl").open("a", encoding="utf-8") as log:
     log.write(json.dumps(args) + "\\n")
+synth = Path(work_root) / "top.runs" / "synth_1"
+synth.mkdir(parents=True, exist_ok=True)
+for name, text in answer["synth"].items():
+    (synth / name).write_bytes(text.encode())
 impl = Path(work_root) / "top.runs" / "impl_1"
 impl.mkdir(parents=True, exist_ok=True)
 for name, text in answer["files"].items():
@@ -59,7 +63,7 @@ _UTILIZATION_ROWS = {
     "latch_count": "Register as Latch",
 }
 _METRIC_KEYS = {*_UTILIZATION_ROWS, "wns_ns", "whs_ns", "comb_loop_count", "per_clock"}
-_ANSWER_KEYS = {"stdout", "stderr", "returncode", "route", "metrics", "broken_report"}
+_ANSWER_KEYS = {"stdout", "stderr", "returncode", "route", "metrics", "broken_report", "synth"}
 
 
 def _routed_files(metrics: dict) -> dict[str, str]:
@@ -163,8 +167,9 @@ class FakeVivado:
         ``metrics`` its reports state over ``METRICS`` (a dict, list of dicts, or
         callable ``(work_root, work_dir) -> dict``; ``None`` leaves one out) and a
         ``broken_report`` (``"<report>:<fault>"``, fault ``missing``, ``empty`` or
-        ``stale``). A list answers one run each, in run order: baseline Targets
-        first, then current, each in Target order."""
+        ``stale``) and ``synth``, files (name to text) the run writes into its
+        synthesis run folder. A list answers one run each, in run order: baseline
+        Targets first, then current, each in Target order."""
         metrics = answers.get("metrics", {})
         if not callable(metrics):
             named = set().union(*(metrics if isinstance(metrics, list) else [metrics]))
@@ -187,6 +192,7 @@ class FakeVivado:
             "returncode": returncode,
             "files": _routed_files(metrics) if self._take("route", returncode == 0) else {},
             "broken_report": self._take("broken_report", ""),
+            "synth": self._take("synth", {}),
             "stdout": self._take("stdout", "").replace(
                 "{work_root}", work_root.resolve().as_posix()
             ),
