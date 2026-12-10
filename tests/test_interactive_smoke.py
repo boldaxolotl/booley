@@ -324,8 +324,8 @@ def test_spec_applies_the_host_egress_mode(project: Path) -> None:
 
 
 def test_mask_paths_become_read_only_empty_binds(project: Path) -> None:
-    # Each entry hides its /work view, and the /booley view of a .booley subtree; issuance
-    # creates the empty source dir (docker --mount refuses a missing bind source).
+    # Each entry hides its /work view, so a .booley subtree has exactly one mask mount;
+    # issuance creates the empty source dir (docker --mount refuses a missing bind source).
     (project / ".booley" / "booley.toml").write_text(
         '[sandbox]\nmask_paths = ["secret/oracle", ".booley/lanes/b"]\n',
         encoding="utf-8",
@@ -337,8 +337,11 @@ def test_mask_paths_become_read_only_empty_binds(project: Path) -> None:
     empty = auth_token.config_dir() / "empty-mask"
     assert empty.is_dir() and not any(empty.iterdir())
     source = docker_mount_path(empty)
-    for target in ("/work/secret/oracle", "/work/.booley/lanes/b", "/booley/lanes/b"):
-        assert f"source={source},target={target},type=bind,readonly" in _binds(project)
+    masks = {bind for bind in _binds(project) if bind.startswith(f"source={source},")}
+    assert masks == {
+        f"source={source},target={target},type=bind,readonly"
+        for target in ("/work/secret/oracle", "/work/.booley/lanes/b")
+    }
 
 
 def test_invalid_mask_paths_reported_and_ignored(project: Path, capsys) -> None:
