@@ -7,6 +7,7 @@ import contextlib
 import dataclasses
 import os
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -19,8 +20,10 @@ from booley.runtime.agents import (
     TransientAPIError,
     UsageLimitError,
 )
+from booley.runtime.runtime_context import RuntimeLocation
 from booley.specialists.specialist import Specialist
 from tests.runtime.test_execution_ports import FAR_RESET_MESSAGE
+from tests.sandbox_venue_fake import place
 
 
 def _env_with_state(state_file: Path, slug: str = "test") -> dict[str, str]:
@@ -171,6 +174,10 @@ def per_cli_backends(monkeypatch):
         agent_config.set_backend_config(agent_config.configure_backend(settings))
         return built, calls
 
+    from booley.runtime import auth_token
+
+    # A string pin is checked for a usable CLI before the call; ``logins`` narrows this.
+    monkeypatch.setattr(auth_token, "cli_logged_in", lambda *_a, **_kw: True)
     monkeypatch.setattr(
         "booley.runtime.runtime_context.container_only_error", lambda _command: None
     )
@@ -213,16 +220,29 @@ def test_model_call_timeout_is_raised_to_the_minimum(
     assert [params.timeout_seconds for _cli, params in calls] == [expected_s]
 
 
-def test_specialist_launch_runs_on_its_models_cli(tmp_path: Path, per_cli_backends) -> None:
+def _picked_at_launch(monkeypatch, **fields: Any):
+    """Settings that name no default CLI, on the host, which offers every Agent CLI."""
+    from booley.config.agent import AGENT_CLIS, AgentSettings
+
+    place(monkeypatch, RuntimeLocation.HOST)
+    return AgentSettings(default_picked_at_launch=True, clis=AGENT_CLIS, **fields)
+
+
+@pytest.mark.parametrize("default", ["named", "picked-at-launch"])
+def test_specialist_launch_runs_on_its_models_cli(
+    tmp_path: Path, monkeypatch, per_cli_backends, logins, default: str
+) -> None:
     from booley.config.agent import AgentSettings
 
+    logins.update({"claude", "codex"})
+    fields: dict[str, Any] = {
+        "auth": {"claude": "subscription", "codex": "api_key"},
+        "specialist_models": {"reviewer": "gpt-6-luna"},
+    }
     built, calls = per_cli_backends(
-        AgentSettings(
-            default_cli="claude",
-            clis=("claude", "codex"),
-            auth={"claude": "subscription", "codex": "api_key"},
-            specialist_models={"reviewer": "gpt-6-luna"},
-        )
+        AgentSettings(default_cli="claude", clis=("claude", "codex"), **fields)
+        if default == "named"
+        else _picked_at_launch(monkeypatch, **fields)
     )
 
     assert _launch(_named("reviewer"), tmp_path).exit_code == EXIT_SUCCESS
@@ -241,6 +261,65 @@ def test_specialist_launch_runs_on_its_models_cli(tmp_path: Path, per_cli_backen
     )
     # The default CLI's backend is built up front; codex's once, on first use, with its auth.
     assert built == [("claude", "subscription"), ("codex", "api_key")]
+
+
+@pytest.mark.parametrize(
+    ("logged_in", "cli", "model", "effort"),
+    [
+        pytest.param({"claude", "codex"}, "claude", "claude-opus-5-5", None, id="both"),
+        pytest.param({"codex"}, "codex", "gpt-6.1-sol", "high", id="codex-only"),
+    ],
+)
+def test_unpinned_specialist_runs_on_the_first_usable_cli(
+    tmp_path: Path, monkeypatch, per_cli_backends, logins, logged_in, cli, model, effort
+) -> None:
+    """No ``[models]`` entry and no named default: the first signed-in CLI, Claude first."""
+    logins.update(logged_in)
+    _built, calls = per_cli_backends(_picked_at_launch(monkeypatch))
+
+    result = _launch(_named("reviewer"), tmp_path)
+
+    assert result.exit_code == EXIT_SUCCESS
+    assert [(c, p.model, p.reasoning_effort) for c, p in calls] == [(cli, model, effort)]
+    assert result.detail["specialist_model"] == {"model": model, "agent_cli": cli}
+
+
+@pytest.mark.parametrize(
+    ("pin", "logged_in", "venue"),
+    [
+        pytest.param("gpt-6.1-sol", {"claude"}, RuntimeLocation.HOST, id="pinned-codex-unusable"),
+        pytest.param(None, set(), RuntimeLocation.HOST, id="nothing-usable"),
+        # A hand-written Sandbox with no BOOLEY_AGENT_APP offers no Agent CLI.
+        pytest.param(None, {"claude"}, RuntimeLocation.HAND_WRITTEN_SANDBOX, id="nothing-offered"),
+    ],
+)
+def test_unusable_cli_fails_the_launch_before_any_call(
+    tmp_path: Path, monkeypatch, per_cli_backends, logins, pin, logged_in, venue
+) -> None:
+    from booley.runtime import auth_token
+
+    logins.update(logged_in)
+    models = {"reviewer": pin} if pin else {}
+    settings = _picked_at_launch(monkeypatch, specialist_models=models)
+    for name in ("BOOLEY_AGENT_APP", "BOOLEY_AGENT_CLIS", "BOOLEY_PRIMARY_AUTH"):
+        monkeypatch.delenv(name, raising=False)
+    place(monkeypatch, venue)
+    _built, calls = per_cli_backends(settings)
+
+    result = _launch(_named("reviewer"), tmp_path)
+
+    assert calls == []
+    assert result.exit_code == 2
+    report = result.report_text
+    assert report.startswith("reviewer failed: AgentAuthError: ")
+    codex_fix = auth_token.missing_credential_fix("codex", "subscription")
+    if pin:
+        assert "`[models] reviewer`" in report and codex_fix in report
+    elif venue is RuntimeLocation.HOST:
+        assert auth_token.missing_credential_fix("claude", "subscription") in report
+        assert codex_fix in report
+    else:
+        assert "this Sandbox offers no Agent CLI" in report
 
 
 @pytest.mark.parametrize("pinned", [True, False], ids=["pinned", "built_in"])
@@ -306,7 +385,7 @@ def _refusal_memory() -> dict:
 
 
 @pytest.fixture
-def logins(monkeypatch):
+def logins(monkeypatch, per_cli_backends):
     """Set which Agent CLIs have a login; the process refusal memory starts empty."""
     from booley.runtime import auth_token
 

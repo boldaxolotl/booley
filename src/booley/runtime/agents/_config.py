@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from booley.config.agent import (
     AgentSettings,
     get_agent_settings,
     load_agent_settings,
+    offered_agent_clis,
     set_agent_settings,
 )
+from booley.runtime import auth_token
 
 from ._backend import AgentBackend
 
@@ -50,9 +52,31 @@ def _make_backend(cli: str, auth: str) -> AgentBackend:
     return CodexBackend(auth_mode=auth)
 
 
+def cli_usable(settings: AgentSettings, cli: str) -> bool:
+    """Whether *cli* has a credential under its policy: a sign-in, token, key or gateway."""
+    return auth_token.cli_logged_in(cli, settings.auth_for(cli))
+
+
+def _with_launch_default(settings: AgentSettings) -> AgentSettings:
+    """*settings* with a launch-picked default replaced by the first usable offered CLI.
+
+    Unchanged when no offered CLI is usable: the Specialist launch then fails naming how
+    to sign in.
+    """
+    usable = (cli for cli in offered_agent_clis() if cli_usable(settings, cli))
+    return replace(settings, default_cli=next(usable, settings.default_cli))
+
+
 def configure_backend(settings: AgentSettings) -> BackendConfig:
-    """Install a freshly constructed backend for validated settings."""
+    """Install a freshly constructed backend for validated settings.
+
+    A launch-picked default is chosen here and the chosen settings are installed, so
+    every later reader in this process sees the same CLI.
+    """
     global _backend_config, _backend_injected
+    if settings.default_picked_at_launch:
+        settings = _with_launch_default(settings)
+        set_agent_settings(settings)
     _backend_config = BackendConfig(
         settings=settings,
         active_backend=_make_backend(

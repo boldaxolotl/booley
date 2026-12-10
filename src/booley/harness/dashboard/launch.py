@@ -448,8 +448,9 @@ def _agent_facts(name: str, asked_ms: int, timeout_ms: int) -> dict[str, Any]:
         "warning": "",
     }
     try:
-        settings = worktree_agent_settings(Path.cwd())
-        set_agent_settings(settings)
+        set_agent_settings(worktree_agent_settings(Path.cwd()))
+        # The backend config resolves a launch-picked default CLI as the worker will.
+        settings = get_backend_config().settings
         model, cli = run_choice(settings, name)
         policy = settings.auth_for(cli)
         # ``visitor`` shows as ``auto``, the ``BOOLEY_PRIMARY_AUTH`` spelling a hand-written spec uses.
