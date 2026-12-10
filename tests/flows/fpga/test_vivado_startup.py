@@ -38,12 +38,12 @@ def _inspect(root: Path) -> DiagnosticReport:
     return inspect_vivado_startup(request)
 
 
-def _answer_probe(monkeypatch, answer) -> list[list[str]]:
-    """Answer the probe's bounded command with *answer*; return each command it ran."""
+def _answer_probe(monkeypatch, answer) -> GitCommandFake:
+    """Answer the probe's bounded command with *answer*; the fake records each command it ran."""
     route_bounded_capture_through_subprocess_run(monkeypatch, vivado_startup)
     fake = GitCommandFake.install(monkeypatch)
     fake.others = answer
-    return fake.commands
+    return fake
 
 
 def _summary(report: DiagnosticReport) -> list[tuple[Severity, str, str]]:
@@ -81,14 +81,16 @@ def test_failed_startup_names_its_cause(
     tmp_path: Path, monkeypatch, returncode: int, stdout: str, stderr: str, cause: str
 ) -> None:
     """A start without this attempt's marker FAILs with the tool's error line or a generic cause."""
-    commands = _answer_probe(
+    probe = _answer_probe(
         monkeypatch,
         lambda argv, **_kwargs: subprocess.CompletedProcess(argv, returncode, stdout, stderr),
     )
 
     report = _inspect(tmp_path)
 
-    assert [argv[:2] for argv in commands] == [["sh", "-c"]]
+    assert [argv[:2] for argv in probe.commands] == [["sh", "-c"]]
+    # The outer bound: 27 s for Vivado, 2 s for the kill, and a second of slack.
+    assert [options["timeout"] for options in probe.options] == [30]
 
     assert _summary(report) == [(Severity.FAIL, f"{_LABEL}: {cause}", _DEPENDENCY_FIX)]
 
@@ -174,13 +176,13 @@ def test_timeout_kills_child_process_group(tmp_path, monkeypatch):
         # The probe's own run answers the inner-timeout exit; the captured script
         # is then run with a shortened budget, as the Sandbox would run it.
         with monkeypatch.context() as scoped:
-            captured = _answer_probe(
+            probe = _answer_probe(
                 scoped, lambda argv, **_kwargs: subprocess.CompletedProcess(argv, 124, "", "")
             )
             report = _inspect(case)
         assert [f.severity for f in report.findings] == [Severity.FAIL]
 
-        argv = list(captured[0])
+        argv = list(probe.commands[0])
         assert "timeout --kill-after=2s 27s" in argv[-1]
         assert "--foreground" not in argv[-1]
         argv[-1] = argv[-1].replace("27s", f"{scaled(0.2):g}s")

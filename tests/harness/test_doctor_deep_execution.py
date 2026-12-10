@@ -97,7 +97,7 @@ def _real_simulation_transport(monkeypatch, flow_project, data):
         values = list(argv[argv.index("booley.flows.sim") + 1 :])
         emitted = Path(values[values.index("--report-dir") + 1])
         assert emitted.is_relative_to(data)
-        values[values.index("--work-dir") + 1] = str(flow_project)
+        assert values[values.index("--work-dir") + 1] == str(flow_project)
         with monkeypatch.context() as scoped:
             for name, value in dict(kwargs.get("env", {})).items():
                 scoped.setenv(name, value)

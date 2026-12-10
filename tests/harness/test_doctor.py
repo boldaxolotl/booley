@@ -3236,20 +3236,22 @@ def test_owned_main_dump_declaration(tmp_path, monkeypatch, sim, opens, dumps, f
 
 
 def _probed_binaries(monkeypatch, project_root, target, flow_name) -> list[str]:
-    """Return the binaries the Flow runtime owner probes for *target* (all present)."""
+    """Return the binaries the Flow runtime owner probes for *target*.
+
+    It drops the Doctor run's fakes, whose ``shutil.which`` finds every name, and
+    looks on an empty ``PATH``, so each probed binary is one FAIL that names it.
+    """
+    monkeypatch.undo()
+    empty = project_root / "empty-path"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
     owner = importlib.import_module("booley.flows.runtime_reality")
-    probed: list[str] = []
-
-    def which(binary: str) -> str:
-        probed.append(binary)
-        return "/bin/" + binary
-
-    monkeypatch.setattr(owner.shutil, "which", which)
     request = owner.FlowRuntimeInspectionRequest(
         flow_name=flow_name, targets=(target,), project_root=project_root
     )
-    owner.inspect_flow_runtime_reality(request)
-    return probed
+    report = owner.inspect_flow_runtime_reality(request)
+    assert {f.severity for f in report.findings} <= {Severity.FAIL}
+    return [f.message.split("'")[1] for f in report.findings]
 
 
 @pytest.mark.parametrize(

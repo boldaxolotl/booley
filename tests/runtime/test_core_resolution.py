@@ -274,7 +274,7 @@ def test_missing_incomplete_or_duplicate_verdicts_fail_closed(tmp_path, monkeypa
 @pytest.mark.parametrize(
     ("failure", "cause"), [("missing executable", "python3"), ("timeout", "timed out")]
 )
-def test_sandbox_start_failure_fails(tmp_path, monkeypatch, failure, cause):
+def test_resolver_that_cannot_start_or_finish_fails(tmp_path, monkeypatch, failure, cause):
     """A resolver that cannot start or finish is one FAIL naming the cause."""
     _write_core(tmp_path, "unit", ("sim_ok",))
     sandbox = _Sandbox(monkeypatch, tmp_path, _ok_for_all)

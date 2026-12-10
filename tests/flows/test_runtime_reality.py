@@ -1,8 +1,8 @@
 """The Flow runtime-reality owner grades each Target's EDA binary without Doctor.
 
-Every assertion reads the returned ``DiagnosticReport``. ``shutil.which`` is
-replaced on the stdlib module the owner calls at run time; the probe runs in
-place, in the current Sandbox.
+Every assertion reads the returned ``DiagnosticReport``. The probe runs in place,
+in the current Sandbox: a test sets ``PATH`` to one folder holding only the fakes
+it puts there.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from booley.flows import runtime_reality as owner
 from booley.runtime import sandbox_apply
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
+from tests.path_tool_fake import PathToolFake
 from tests.sandbox_venue_fake import place
 
 _BAKE = "bake verilator into the Sandbox Image, then recreate the Sandbox: "
@@ -51,32 +52,34 @@ def _summary(report: DiagnosticReport) -> list[tuple[Severity, str, str]]:
     return [(f.severity, f.message, f.fix) for f in report.findings]
 
 
-def _which(monkeypatch, found: bool) -> list[str]:
-    """Answer ``shutil.which`` with a path or ``None``; return each probed name."""
-    probed: list[str] = []
+def _path_holding(monkeypatch, root: Path, *binaries: str) -> None:
+    """Make ``PATH`` one folder that holds only a fake of each of *binaries*."""
+    folder = root / "path"
+    folder.mkdir()
+    monkeypatch.setenv("PATH", str(folder))
+    for binary in binaries:
+        PathToolFake.install(folder, binary, monkeypatch)
 
-    def which(binary: str) -> str | None:
-        probed.append(binary)
-        return "/bin/" + binary if found else None
 
-    monkeypatch.setattr(owner.shutil, "which", which)
-    return probed
+def _missing(report: DiagnosticReport) -> list[str]:
+    """The binaries *report* FAILs as missing, in probe order."""
+    assert {f.severity for f in report.findings} <= {Severity.FAIL}
+    return [f.message.split("'")[1] for f in report.findings]
 
 
 def test_present_binary_passes(tmp_path, lint_core, monkeypatch):
-    """A binary ``which`` finds on the Sandbox PATH is one PASS."""
-    probed = _which(monkeypatch, found=True)
+    """A binary found on the Sandbox PATH is one PASS."""
+    _path_holding(monkeypatch, tmp_path, "verilator")
 
     report = owner.inspect_flow_runtime_reality(_request(tmp_path))
 
     assert _summary(report) == [(Severity.PASS, "lint: 'verilator' on the Sandbox PATH", "")]
-    assert probed == ["verilator"]
 
 
 def test_missing_binary_fails(tmp_path, lint_core, monkeypatch):
     """An absent binary FAILs with the in-Sandbox wording and the bake fix."""
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
-    _which(monkeypatch, found=False)
+    _path_holding(monkeypatch, tmp_path)
 
     report = owner.inspect_flow_runtime_reality(_request(tmp_path))
 
@@ -106,23 +109,22 @@ def test_binary_selection_follows_target_eda_tool(tmp_path, monkeypatch):
         "  sim_yosys:\n    flow: sim\n    flow_options: {tool: yosys}\n",
         encoding="utf-8",
     )
-    probed = _which(monkeypatch, found=True)
+    _path_holding(monkeypatch, tmp_path)
     request = _request(
         tmp_path,
         ("lint_a", "lint_b", "lint_c", "lint_d", "missing_target", "sim_icarus", "sim_yosys"),
     )
 
-    owner.inspect_flow_runtime_reality(request)
+    report = owner.inspect_flow_runtime_reality(request)
 
-    assert probed == ["verilator", "verible-verilog-lint", "iverilog", "yosys"]
+    assert _missing(report) == ["verilator", "verible-verilog-lint", "iverilog", "yosys"]
 
 
 def test_unbuildable_catalog_probes_nothing(tmp_path, monkeypatch):
     """A Project whose ``.core`` files cannot be read yields an empty report."""
     (tmp_path / "broken.core").write_text("CAPI=2:\nname: [unterminated\n", encoding="utf-8")
-    probed = _which(monkeypatch, found=True)
+    _path_holding(monkeypatch, tmp_path)
 
     report = owner.inspect_flow_runtime_reality(_request(tmp_path))
 
     assert report.findings == ()
-    assert probed == []
