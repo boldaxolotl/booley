@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from booley.audit.diagnostic_results import DiagnosticFinding, Severity
-from booley.core import doctor_selftest, sandbox_layout
+from booley.core import doctor_selftest
 from booley.core.booley_dir import BooleyPaths
 from booley.core.host_shell import quote_arg
 from booley.harness import doctor
@@ -210,7 +210,7 @@ def _assert_flow_checks_skipped(result, reason: str, remedy: str) -> None:
 
 def _assert_commands_run_in(commands, flows, venue: str) -> None:
     mapped = _MOUNTED[venue]
-    data = "/booley" if venue == "main" else f"{mapped}/.booley"
+    data = "/work/.booley" if venue == "main" else f"{mapped}/.booley"
     resolve = [c for c in commands if "CORE_RESOLVE_JSON" in " ".join(c)]
     bad_kind = f"{doctor_selftest.INTERNAL_KIND_ENV}=bad"
     assert resolve and any(bad_kind in c for c in flows)
@@ -698,7 +698,8 @@ def test_containment_report_alias_and_symlinks(tmp_path, monkeypatch):
     root, alias = tmp_path / "selected", tmp_path / "alias"
     for directory in (root, alias):
         (directory / "reports").mkdir(parents=True)
-    monkeypatch.setattr(sandbox_layout, "BOOLEY_DIR_TARGET", root.as_posix())
+    # No test runs inside a Sandbox's /work/.booley mount: give the in-Sandbox spelling tmp_path.
+    monkeypatch.setattr(doctor, "PROJECT_DATA_MOUNT_PATH", root.as_posix())
     original = Path.samefile
     calls = []
 
@@ -738,7 +739,8 @@ def test_containment_report_rebased_alias_child_symlink(tmp_path, monkeypatch):
     monkeypatch.setattr(
         Path, "samefile", lambda p, q: {p, Path(q)} == {root, alias} or original(p, q)
     )
-    monkeypatch.setattr(sandbox_layout, "BOOLEY_DIR_TARGET", root.as_posix())
+    # No test runs inside a Sandbox's /work/.booley mount: give the in-Sandbox spelling tmp_path.
+    monkeypatch.setattr(doctor, "PROJECT_DATA_MOUNT_PATH", root.as_posix())
     project = SimpleNamespace(booley_dir=root, project_root=tmp_path)
 
     def hint(path):

@@ -23,7 +23,6 @@ from booley.core.boundary import (
 )
 from booley.core.directories import make_directories
 from booley.core.file_hash import file_sha256_and_size
-from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.flows.artifact_durability import durable_in_place, fsync_directory
 from booley.runtime.regular_file import open_regular_nofollow
 
@@ -219,10 +218,7 @@ def _load_extra_dict(raw: str, reserved: frozenset[str]) -> dict[str, object]:
 
 
 def _canonical_path(path: Path) -> Path:
-    try:
-        resolved = canonical_project_alias_path(path.absolute())
-    except ValueError as exc:
-        raise CoverageRecordStoreError("COV_PATH_UNSAFE", str(exc)) from exc
+    resolved = path.absolute()
     if report_link_ancestor(resolved) is not None:
         raise CoverageRecordStoreError(
             "COV_PATH_UNSAFE", f"Coverage Record path contains a link: {path}"

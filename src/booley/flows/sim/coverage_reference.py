@@ -11,7 +11,6 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Self, cast
 
 from booley.core.boundary import BoundaryError, require_int, require_str_value
-from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.flows.artifact_durability import durable_create
 from booley.flows.sim.coverage_json import content_digest, freeze_coverage_mapping
 from booley.flows.sim.coverage_record_store import (
@@ -126,10 +125,7 @@ def publish_coverage_record_reference(
 
 def open_coverage_record_reference_query(path: Path) -> ResolvedCoverageQuery:
     """Validate the reference and open its nested ``coverage.sqlite`` without hydrating points."""
-    try:
-        absolute = canonical_project_alias_path(path.absolute())
-    except ValueError as exc:
-        raise CoverageRecordReferenceError(str(exc)) from exc
+    absolute = path.absolute()
     raw = read_bounded(absolute, limit=MAX_REFERENCE_BYTES, error=CoverageRecordReferenceError)
     return _resolve_located_query(absolute, raw)
 

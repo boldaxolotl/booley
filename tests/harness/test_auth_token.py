@@ -619,7 +619,6 @@ def _auth_reseed_boundaries(project, monkeypatch, issue_error=None):
     monkeypatch.setattr(init_cmd.nangate_pdk, "cache_root", lambda: pdk)
     # Image lookups run Docker; no shared fake covers issuance's Docker calls yet.
     monkeypatch.setattr(session_issuance, "_resolve_image_id", lambda _: "sha256:" + "a" * 64)
-    monkeypatch.setattr(session_issuance, "_project_data_alias_capable", lambda *a: False)
     # private: sealing checks a real image and host files; this test is about reseeding.
     monkeypatch.setattr(
         session_issuance, "_seal_with_requirements", lambda _project, spec, *_rest: spec
@@ -630,7 +629,6 @@ def _auth_reseed_boundaries(project, monkeypatch, issue_error=None):
         policy_revision=1,
         installation=None,
         license_profile=None,
-        project_data_layout="legacy",
     )
     monkeypatch.setattr(session_issuance, "_issuance", lambda *a, **k: issued)
 

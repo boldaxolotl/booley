@@ -54,7 +54,6 @@ from booley.config.feature_flags import FeatureConfigError
 from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_layout import BOOLEY_DIR_NAME, JOB_LOGS_DIR_NAME
 from booley.core.checkout_role import SourceCheckoutProjectError
-from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.mcp import (
     _bootstrap,
     _job_dispatch,
@@ -454,7 +453,7 @@ def _job_logs_dir() -> Path | None:
         paths = BooleyPaths.from_ambient()
         selected = paths.checkout_dir
         common = paths.common_dir
-        booley_dir = canonical_project_alias_path(common)
+        booley_dir = common
     except (FileNotFoundError, SourceCheckoutProjectError):
         return None
     except (OSError, ValueError, RuntimeError) as exc:
