@@ -44,8 +44,6 @@ a rule blocks an import, put the shared piece in the owner named here, not behin
   return immutable results and hide store layout and recovery. Only the coordinator and the
   dedicated `bundle_store` touch storage; an AST check keeps `SimulatorBundleStore` and
   `SharedBuildRecovery` inside them.
-- Contributor tooling (D32): `booley.dev_support` keeps only contributor and CI helpers, and
-  Runtime never imports it.
 - Presentation (D40): terminal colors, tables, and the heartbeat sit below every owner.
 
 Interface widths. A unit is a top-level package of `src/booley`, or a package directly beneath one;
@@ -199,12 +197,6 @@ DIRECTION_RULES = (
         "booley.core and never imports a Flow",
     ),
     DirectionRule(
-        "D32",
-        (prefix("booley.runtime"),),
-        (prefix("booley.dev_support"),),
-        "packaged execution never depends on contributor and CI helpers",
-    ),
-    DirectionRule(
         "D31",
         (prefix("booley"),),
         (exact("booley.flows.sim.record.bundle_store"),),
@@ -262,7 +254,6 @@ DIRECTION_RULES = (
                 "bwave",
                 "config",
                 "criteria",
-                "dev_support",
                 "docker",
                 "eda",
                 "evidence",
@@ -490,7 +481,6 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.data": InterfaceCeiling(0, 0),
     "booley.data.docker": InterfaceCeiling(1, 1),
     "booley.data.edalize": InterfaceCeiling(0, 0),
-    "booley.dev_support": InterfaceCeiling(3, 1),
     "booley.docker": InterfaceCeiling(1, 1),
     "booley.eda": InterfaceCeiling(1, 1),
     "booley.eda.provisioning": InterfaceCeiling(19, 5),

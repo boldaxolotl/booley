@@ -1007,8 +1007,9 @@ def test_issue_1108_legacy_and_grep_dispatch(monkeypatch, extra, subcommand, rem
 @pytest.mark.native_bwave
 @pytest.mark.parametrize("limit", [["--limit", "10001"], ["--limit=2000000"]])
 def test_issue_1108_real_json_cap_preserves_native_warnings(monkeypatch, tmp_path, capfd, limit):
+    from test_profiles import native_test_binary
+
     from booley.bwave import cli as bwave
-    from booley.dev_support.test_profiles import native_test_binary
 
     binary = native_test_binary(BOOLEY_ROOT)
     assert binary.is_file(), "build the native bwave binary before this integration test"
@@ -1050,8 +1051,9 @@ def test_issue_1108_real_json_cap_preserves_native_warnings(monkeypatch, tmp_pat
     ],
 )
 def test_issue_1108_wrapper_preserves_native_input_errors(monkeypatch, extra):
+    from test_profiles import native_test_binary
+
     from booley.bwave import cli as bwave
-    from booley.dev_support.test_profiles import native_test_binary
 
     binary = native_test_binary(BOOLEY_ROOT)
     assert binary.is_file()

@@ -213,7 +213,7 @@ def test_release_semantic_checks_constraints_before_any_project_install() -> Non
 
 def test_readiness_runners_and_ci_requirements_match_constraints() -> None:
     """AC5: readiness runner pins and CI requirement files agree with the constraints file."""
-    from booley.dev_support.agent_readiness import runner_pins
+    from agent_readiness import runner_pins
 
     constrained = _pins(_CONSTRAINTS)
     for name, version in runner_pins(_ROOT).items():

@@ -13,12 +13,12 @@ import os
 import shutil
 from pathlib import Path
 
+import dockerfile_syntax
 import pytest
 from tests.docker.isolation.container_names import next_ci_container_name
 from tests.subprocess_budget import run_bounded_child
 
 from booley.core.resources import package_data_dir
-from booley.dev_support import dockerfile_syntax
 from booley.runtime.sandbox_spec import SandboxSpec
 
 _IMAGE = os.environ.get("BOOLEY_CHROME_E2E_IMAGE", "booley-sandbox")

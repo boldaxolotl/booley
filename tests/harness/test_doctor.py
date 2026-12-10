@@ -36,6 +36,7 @@ from booley.fusesoc import target_inspection
 from booley.harness import (
     developer_probe,
     doctor,
+    doctor_agent_credentials,
     doctor_deep,
     doctor_shared,
     host_diagnostics,
@@ -4044,7 +4045,7 @@ def test_missing_pinned_credential_fails_even_without_cli(tmp_path, monkeypatch)
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     # Private: a host with no Agent CLI installed is host state the whole-run fixture does not set (not yet moved onto the public run).
-    monkeypatch.setattr(doctor, "_agent_app_installed", lambda _: False)
+    monkeypatch.setattr(doctor_agent_credentials, "_agent_app_installed", lambda _: False)
     for key in auth_token.CREDENTIAL_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
     audit = doctor.ProjectAudit(
@@ -4053,9 +4054,8 @@ def test_missing_pinned_credential_fails_even_without_cli(tmp_path, monkeypatch)
         booley_toml={"agent": {"provider": "claude", "auth": "api_key"}},
         first_target="",
     )
-    # Private: a Project with no installed Agent CLI is not reachable through a whole run (see the stub above).
     reporter = doctor_shared.Reporter.create()
-    doctor._run_agent_credential_checks(audit, reporter)
+    doctor_agent_credentials.run_agent_credential_checks(audit, reporter)
     assert any(
         f.severity.value == "fail" and f.check_id == "agent.credential-missing"
         for f in reporter.findings
@@ -4071,7 +4071,7 @@ def test_seed_mount_policy_uses_same_project_policy_as_credential_report(tmp_pat
         first_target="",
     )
     # Private: pins the audited policy name the credential report renders; not yet moved onto the public run.
-    assert doctor._agent_audit(audit, None).policy("claude") == "api_key"
+    assert doctor_agent_credentials._agent_audit(audit, None).policy("claude") == "api_key"
 
 
 def _seed_mount_policy_project(tmp_path, monkeypatch, app, policy):

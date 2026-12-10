@@ -9,11 +9,11 @@ readonly DOCKER_DIR="src/booley/data/docker"
 # Print the FROM reference of a Dockerfile stage through the shared reader.
 # SELECTOR is "only" (single-stage file), "last" (final stage), or a stage alias.
 dockerfile_from() {
-  PYTHONPATH=src python3 -c '
+  PYTHONPATH=.github/scripts python3 -c '
 import sys
 from pathlib import Path
 
-from booley.dev_support import dockerfile_syntax
+import dockerfile_syntax
 
 references = dockerfile_syntax.from_references(Path(sys.argv[1]).read_text(encoding="utf-8"))
 selector = sys.argv[2]

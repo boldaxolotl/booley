@@ -23,13 +23,13 @@ from tests.ci.test_agent_readiness import (
     _write_pinned,
     _write_receipt,
     checkout,  # noqa: F401  (fixture)
+    readiness,
 )
 from tests.git_support import repository
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.time_budget import hang_guard_s
 
 from booley.core import file_lock
-from booley.dev_support import agent_readiness as readiness
 
 LAUNCHER = Path(__file__).parents[2] / ".github/scripts/agent_readiness.py"
 

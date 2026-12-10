@@ -1228,34 +1228,6 @@ def _cheat_lists_sections(args: argparse.Namespace) -> bool:
     )
 
 
-def _cheat_flow_reference(text: str, project_root: Path | None) -> str:
-    """Splice live Flow and Specialist catalogs, retaining committed fallbacks."""
-    try:
-        from booley.dev_support.flow_specialist_reference import (
-            render_flow_reference,
-            render_specialists_reference,
-            splice_generated,
-        )
-
-        if project_root is None:
-            raise ValueError("No selected Project for live reference")
-        project_mcp_tools_dir = BooleyPaths.for_checkout(project_root).checkout_dir / "mcp_tools"
-        body = render_flow_reference(project_mcp_tools_dir=project_mcp_tools_dir)
-        text = splice_generated(text, body)
-        text = splice_generated(
-            text,
-            render_specialists_reference(project_mcp_tools_dir=project_mcp_tools_dir),
-            name="specialists",
-        )
-    except (
-        Exception  # noqa: BLE001 — best-effort live splice; fall back to committed block
-    ):
-        # Markers absent, registry unavailable, or optional deps missing:
-        # fall back to the committed block so `booley cheat` always renders.
-        pass
-    return text
-
-
 # Stands for the raw metrics listing while `render` wraps the prose around it.
 _METRICS_PLACEHOLDER = "METRICSLISTING"
 _METRICS_BLOCK = re.compile(
@@ -1290,7 +1262,6 @@ def _cmd_cheat(args: argparse.Namespace, project_root: Path | None) -> int:
         print("cheatsheet not found", file=sys.stderr)
         return 1
     text = cs.read_text(encoding="utf-8")
-    text = _cheat_flow_reference(text, project_root)
     from booley.targets.domain import FuseSocError
 
     try:
@@ -1301,8 +1272,7 @@ def _cmd_cheat(args: argparse.Namespace, project_root: Path | None) -> int:
     if listing is not None:
         text = _METRICS_BLOCK.sub(_METRICS_PLACEHOLDER, text)
 
-    # Narrow to the requested sections (after splicing, so a filtered view still
-    # shows live registry tables). --all keeps the whole sheet.
+    # Narrow to the requested sections; --all keeps the whole sheet.
     text = cheatsheet.select(
         text,
         []

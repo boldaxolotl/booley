@@ -15,10 +15,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+import dockerfile_syntax
 import pytest
 
 from booley.core.boundary import BoundaryError, require_dict, require_list, require_str
-from booley.dev_support import dockerfile_syntax
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.time_budget import hang_guard_s, scaled
 
