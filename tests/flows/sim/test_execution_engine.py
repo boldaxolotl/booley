@@ -8,7 +8,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
@@ -23,13 +22,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
+from booley.core import doctor_selftest
 from booley.core.build_paths import work_root_for
 from booley.core.file_lock import LockContentionError, acquire_file_lock, release_file_lock
 from booley.flows import run_log
 from booley.flows.base import SubprocessResult
 from booley.flows.memory_admission import JOB_THREADS_ENV
 from booley.flows.observed_process import communicate_observed
+from booley.flows.sim import selftest_overlay
 from booley.flows.sim.adapter_transport import (
     AdapterResult,
     AdapterTestResult,
@@ -65,8 +65,9 @@ from booley.flows.sim.live_progress import LiveProgressSink, install_progress
 from booley.flows.sim.trace_recipe import TraceMode
 from booley.flows.sim.trace_session import TraceSession
 from booley.flows.terminal_progress import TerminalProgress, current_progress
-from booley.fusesoc import fusesoc_registry, selftest_overlay
+from booley.fusesoc import fusesoc_registry
 from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
+from booley.fusesoc.launcher import launcher_command
 from booley.runtime import cpu_budget, resource_history
 from booley.runtime import paths as runtime_paths
 from booley.targets.catalog import TargetCatalog
@@ -76,6 +77,7 @@ from tests.canned_process_support import canned_command, measured_flow
 from tests.flows.sim.launched_work import launched_work
 from tests.flows.sim.leased_session import canned_build_session, split_invoker
 from tests.flows.sim.prepared_group import run_prepared_group
+from tests.flows.sim.simulation_record_test_support import publish_record, recorded_manifest
 from tests.flows.sim.test_verilator_build_reuse_engine import (
     _edit_keeping_mtime,
     _isolate_native_cores,
@@ -1083,11 +1085,7 @@ def test_declared_staged_runtime_input_is_available_at_run_cwd(
 def _real_fusesoc() -> Iterator[None]:
     """Resolve targets through the real FuseSoC command, not the PATH shim."""
     real_resolve = fusesoc_registry.resolve_target_handle
-    fusesoc_cmd = (
-        list(fusesoc_registry.DEFAULT_FUSESOC_CMD)
-        if shutil.which("fusesoc")
-        else [sys.executable, "-c", "from fusesoc.main import main; main()"]
-    )
+    fusesoc_cmd = launcher_command()
     with patch.object(
         fusesoc_registry,
         "resolve_target_handle",
@@ -1430,9 +1428,8 @@ def test_projected_core_bad_overlay_reaches_design_failure(
         encoding="utf-8",
     )
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+    monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
     monkeypatch.setenv("BOOLEY_DIR", str(state))
-    reset_cache()
 
     handle = TargetCatalog.build(project).select("sim", for_flow="sim")
     previous_booley_dir = os.environ.get("BOOLEY_DIR")
@@ -1452,7 +1449,6 @@ def test_projected_core_bad_overlay_reaches_design_failure(
             monkeypatch.delenv("BOOLEY_DIR", raising=False)
         else:
             monkeypatch.setenv("BOOLEY_DIR", previous_booley_dir)
-        reset_cache()
 
 
 @dataclass
@@ -2034,8 +2030,8 @@ def _assert_live_and_preview_build_variant(tmp_path: Path, *, trace: bool, expec
     [
         (False, None, ""),
         (True, None, "trace"),
-        (False, selftest_overlay.BAD_KIND, "doctor-selftest-bad"),
-        (True, selftest_overlay.BAD_KIND, "trace-doctor-selftest-bad"),
+        (False, doctor_selftest.BAD_KIND, "doctor-selftest-bad"),
+        (True, doctor_selftest.BAD_KIND, "trace-doctor-selftest-bad"),
     ],
 )
 def test_live_and_preview_use_the_same_build_variant(
@@ -2046,9 +2042,9 @@ def test_live_and_preview_use_the_same_build_variant(
     expected: str,
 ) -> None:
     if doctor_kind is None:
-        monkeypatch.delenv(selftest_overlay.INTERNAL_KIND_ENV, raising=False)
+        monkeypatch.delenv(doctor_selftest.INTERNAL_KIND_ENV, raising=False)
     else:
-        monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, doctor_kind)
+        monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_kind)
     _assert_live_and_preview_build_variant(tmp_path, trace=trace, expected=expected)
 
 
@@ -2084,7 +2080,7 @@ def _preview(handle: TargetHandle, selection: Any, inspection: Any = None) -> An
 def test_doctor_bad_preview_uses_placeholder_without_filesystem_side_effects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+    monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
     preview = _preview(_handle(tmp_path), NamedTests(("smoke",)))
 
     assert launched_work(preview.commands[0]).run_cwd == "<attempt>"
@@ -3327,9 +3323,9 @@ def test_unified_execution_path_serves_record_and_private_runs(tmp_path: Path) -
     )
     from booley.flows.endpoint_admission import AdmissionContext
     from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore
     from booley.flows.sim.record.coordinator import SimulationRecordPolicy, WorkExecutionRequest
     from booley.flows.sim.record.flow_planning import plan_ordinary_hdl_simulation_record
-    from booley.flows.sim.record.store import SimulationRecordStore
     from booley.flows.test_runs import build_test_run
 
     project = tmp_path / "project"
@@ -3350,16 +3346,16 @@ def test_unified_execution_path_serves_record_and_private_runs(tmp_path: Path) -
         execution_id=str(uuid.uuid4()),
         trace=False,
     )
-    store = SimulationRecordStore(tmp_path / "record")
-    store.publish_manifest(plan.manifest)
-    manifest = store.load_manifest()
+    store = SimulatorBundleStore(tmp_path / "record")
+    publish_record(store.root, plan.manifest, tmp_path)
+    manifest = recorded_manifest(store)
     work_item = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])[0]
     attempt_id = str(uuid.uuid4())
     attempt_ordinal, attempt_dir = store.allocate_attempt_directory(
         cast(str, work_item["work_item_id"]), attempt_id
     )
     request = WorkExecutionRequest(
-        store=store,
+        bundle_store=store,
         manifest=manifest,
         work_item=work_item,
         attempt_id=attempt_id,

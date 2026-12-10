@@ -7,7 +7,7 @@ import posixpath
 import re
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, Protocol
@@ -17,7 +17,7 @@ from booley.flows.job_resources import judged_commands_failing_on_error
 from booley.flows.test_runs import TestRun
 
 from .backends.shared import RunTerminationKind, SimulationFailureKind
-from .coverage_json import FrozenJson, content_digest
+from .coverage_json import FrozenJson, content_digest, freeze_coverage_mapping
 from .coverage_record import (
     NO_DECLARED_INPUTS_FINGERPRINT,
     CoverageArtifact,
@@ -30,6 +30,7 @@ from .coverage_record import (
     SimulationVerdict,
     encode_coverage_point_id,
 )
+from .custom_metrics import CustomMetricObservation, serialize_custom_metrics
 from .execution.artifacts import artifact_path_component
 from .execution.contract import PreSimEvidence, pre_sim_failure_message
 from .execution.freshness import (
@@ -228,6 +229,7 @@ class SimulationRunResult:
     simulator_returncode: int | None = None
     diagnostics: tuple[CoverageFinding, ...] = ()
     cycles: int | None = None
+    custom_metrics: Mapping[str, CustomMetricObservation] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -486,9 +488,16 @@ def _collect_one_run(
             request, context, replace(result, output=f"{result.output}\n{exc}".strip())
         )
     collected = replace(collected, findings=(*collected.findings, *result.diagnostics))
-    if result.cycles is None:
+    if result.cycles is None and not result.custom_metrics:
         return collected
-    attributes = MappingProxyType({**collected.run.attributes, "cycle_count": result.cycles})
+    extra: dict[str, FrozenJson] = {}
+    if result.cycles is not None:
+        extra["cycle_count"] = result.cycles
+    if result.custom_metrics:
+        extra["custom_metrics"] = freeze_coverage_mapping(
+            serialize_custom_metrics(result.custom_metrics)
+        )
+    attributes = MappingProxyType({**collected.run.attributes, **extra})
     return replace(collected, run=replace(collected.run, attributes=attributes))
 
 
@@ -1412,9 +1421,10 @@ def _result(
     )
 
 
-def _build_collection(
+def build_collection(
     request: CoverageCollectionRequest, execution: SimulationExecutionPort
 ) -> tuple[CoverageBuildEvidence, CoverageCollectionResult | None]:
+    """Build the instrumented simulator; the failed collection when no run may start."""
     variant = SimulationBuildVariant(trace=request.trace, coverage=True)
     build = CoverageBuildEvidence(variant, VERILATOR_COVERAGE_INSTRUMENTATION)
     request_finding = coverage_request_finding(request)
@@ -1525,7 +1535,7 @@ def collect(
     request: CoverageCollectionRequest, execution: SimulationExecutionPort
 ) -> CoverageCollectionResult:
     """Collect and normalize one Verilator-native database per selected test."""
-    build, failure = _build_collection(request, execution)
+    build, failure = build_collection(request, execution)
     if failure is not None:
         return failure
     completed: list[_CollectedRun] = []
@@ -1571,31 +1581,50 @@ def _finish_collection(request, execution, build, collected) -> CoverageCollecti
     return result
 
 
+@dataclass(frozen=True)
+class CollectedTestRun:
+    """What one Test Run's process left for its Coverage Record."""
+
+    run: CoverageRun
+    artifact: CoverageArtifact | None
+    findings: tuple[CoverageFinding, ...]
+    infrastructure_error: bool
+
+
+def collect_test_run(
+    request: CoverageCollectionRequest, execution: SimulationExecutionPort, index: int
+) -> CollectedTestRun:
+    """Run the *index*-th selected Test Run (1-based) as :func:`collect` runs it."""
+    collected = _collect_one_run(request, execution, index, request.selected_tests[index - 1])
+    return CollectedTestRun(
+        collected.run, collected.artifact, collected.findings, collected.infrastructure_error
+    )
+
+
+def not_run_test_run(request: CoverageCollectionRequest, index: int) -> CoverageRun:
+    """The *index*-th run as an earlier infrastructure abort leaves it: never started."""
+    return _coverage_run(
+        index,
+        request.selected_tests[index - 1],
+        "inconclusive",
+        "collector_error",
+        None,
+        MappingProxyType(
+            {
+                "execution": "not_run",
+                "failure_kind": "infrastructure",
+                "error_tail": "not run after an earlier infrastructure abort",
+            }
+        ),
+    )
+
+
 def _infrastructure_failure(
     request, build, completed, message, *, code="COV_INFRASTRUCTURE_ERROR"
 ) -> CoverageCollectionResult:
     collected = list(completed)
-    for index, selected in enumerate(request.selected_tests[len(completed) :], len(completed) + 1):
-        collected.append(
-            _CollectedRun(
-                _coverage_run(
-                    index,
-                    selected,
-                    "inconclusive",
-                    "collector_error",
-                    None,
-                    MappingProxyType(
-                        {
-                            "execution": "not_run",
-                            "failure_kind": "infrastructure",
-                            "error_tail": "not run after an earlier infrastructure abort",
-                        }
-                    ),
-                ),
-                None,
-                (),
-            )
-        )
+    for index in range(len(completed) + 1, len(request.selected_tests) + 1):
+        collected.append(_CollectedRun(not_run_test_run(request, index), None, ()))
     observations = tuple(collected)
     capabilities, capability_findings = _capabilities_and_findings(observations)
     findings = tuple(f for item in observations for f in item.findings)

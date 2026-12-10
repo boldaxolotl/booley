@@ -19,7 +19,7 @@ import pytest
 
 from booley.flows.base import SubprocessResult
 from booley.flows.run_log import write_run_log_progress
-from booley.flows.sim.record.codec import canonical_json_bytes
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.test_run_files import TestRunFiles, simulation_record_test_run_files
 from booley.flows.sim.record.test_run_report import (
     PATH_ROW_LIMIT,
@@ -34,6 +34,7 @@ from tests.flows.sim.simulation_record_boundary import (
     SimulationRecordSimRun,
     run_simulation_record_sim,
 )
+from tests.flows.sim.simulation_record_test_support import committed_results
 
 _LOG = "      log: "
 _WAVEFORM = "      waveform: "
@@ -161,21 +162,19 @@ def test_failed_test_run_shows_its_log_and_a_waveform_only_when_traced(
     assert card[failed + 2 + traced] == "  Rerun a failed Test Run with the same seed:"
 
 
-def _only_work_item(tmp_path: Path) -> tuple[Path, dict[str, Any], Path]:
-    """The one result of the record under *tmp_path*: its path, document and attempt directory."""
-    (result,) = (_target_directory(tmp_path) / "record").glob("work-items/*/result.json")
-    document = json.loads(result.read_text("utf-8"))
-    attempt = (
-        result.parent / "attempts" / f"{document['attempt_ordinal']:04d}-{document['attempt_id']}"
-    )
-    return result, document, attempt
+def _only_work_item(tmp_path: Path) -> tuple[dict[str, Any], Path]:
+    """The one result of the record under *tmp_path* and its attempt directory."""
+    store = SimulatorBundleStore(_target_directory(tmp_path) / "record")
+    ((work_item_id, document),) = committed_results(store).items()
+    name = f"{document['attempt_ordinal']:04d}-{document['attempt_id']}"
+    return dict(document), store.work_item_directory(work_item_id) / "attempts" / name
 
 
 def test_traced_attempt_keeps_one_copy_of_each_evidence_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     _run(tmp_path, monkeypatch, ["bad"], failing=("bad",), traced=True, trace_in_work_dir=True)
-    _, _, attempt = _only_work_item(tmp_path)
+    _, attempt = _only_work_item(tmp_path)
 
     names = [
         path.name.split("-", 1)[1] if path.name[:4].isdigit() else path.name
@@ -217,7 +216,7 @@ def test_nested_trace_is_kept_in_place_without_fsync(
         trace_in_work_dir=True,
         trace_subdir="wave/dump",
     )
-    _, document, attempt = _only_work_item(tmp_path)
+    document, attempt = _only_work_item(tmp_path)
 
     (trace,) = [item for item in document["evidence"] if item["kind"] == "trace"]
     assert trace["path"] == "execution-evidence/wave/dump/trace.fst"
@@ -231,7 +230,7 @@ def test_references_and_projection_name_the_kept_files(
     run, simulation = _run(
         tmp_path, monkeypatch, ["bad"], failing=("bad",), traced=True, trace_in_work_dir=True
     )
-    _, document, attempt = _only_work_item(tmp_path)
+    document, attempt = _only_work_item(tmp_path)
 
     for reference in document["evidence"]:
         kept = (attempt / reference["path"]).read_bytes()
@@ -261,7 +260,7 @@ def test_live_log_is_the_log_the_result_keeps(tmp_path: Path, monkeypatch: pytes
         seen["text"] = (tmp_path / seen["log"]["path"]).read_text("utf-8")
 
     _run(tmp_path, monkeypatch, ["bad"], failing=("bad",), on_live=live)
-    _, document, attempt = _only_work_item(tmp_path)
+    document, attempt = _only_work_item(tmp_path)
 
     assert seen["log"]["live"] is True
     assert "LIVE_MARKER" in seen["text"]
@@ -332,7 +331,7 @@ def test_passing_test_run_of_a_traced_run_shows_its_waveform(
         if warned
         else []
     )
-    _, document, _ = _only_work_item(tmp_path)
+    document, _ = _only_work_item(tmp_path)
     assert [
         (item["code"], item["message"])
         for item in document["diagnostics"]
@@ -382,18 +381,22 @@ def test_non_passing_run_without_a_log_renders_without_a_log_line(tmp_path: Path
 
 
 def _simulation_record_stand_in(tmp_path: Path) -> SimpleNamespace:
-    """The outcome of the record under *tmp_path*, as the lookup reads it from disk."""
-    simulation_record = _target_directory(tmp_path) / "record"
-    results = sorted(simulation_record.glob("work-items/*/result.json"))
+    """The outcome of the record under *tmp_path*, as checkpoint acceptance facts carry it."""
+    target_root = _target_directory(tmp_path)
+    simulation = json.loads((target_root / "simulation.json").read_text("utf-8"))
     consumed = [
         {
-            "work_item_id": json.loads(path.read_text("utf-8"))["work_item_id"],
-            "result": {"path": path.relative_to(tmp_path / "reports/sim/1").as_posix()},
+            "work_item_id": item["work_item_id"],
+            "attempt_id": item["result"]["attempt_id"],
+            "attempt_ordinal": item["result"]["attempt_ordinal"],
+            "evidence": item["result"]["evidence"],
+            "diagnostics": item["result"]["diagnostics"],
         }
-        for path in results
+        for item in simulation["checkpoint"]["work_items"]
+        if item.get("result") is not None
     ]
     return SimpleNamespace(
-        manifest_path=simulation_record / "manifest.json",
+        target_root=target_root,
         observations=tuple({"work_item_id": item["work_item_id"]} for item in consumed),
         acceptance_facts=SimpleNamespace(document={"consumed_results": consumed}),
     )
@@ -402,77 +405,110 @@ def _simulation_record_stand_in(tmp_path: Path) -> SimpleNamespace:
 def test_paths_name_the_attempt_the_simulation_record_accepted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """A resumed work item is accepted on its second attempt: the log is that attempt's."""
-    _run(tmp_path, monkeypatch, ["bad"], failing=("bad",))
+    """A resumed work item is accepted on its second attempt: files resolve from it."""
+    _run(tmp_path, monkeypatch, ["bad"], failing=("bad",), traced=True, warnings=(_CUT,))
     outcome = _simulation_record_stand_in(tmp_path)
-    (result,) = (_target_directory(tmp_path) / "record").glob("work-items/*/result.json")
-    document = json.loads(result.read_text("utf-8"))
-    first = result.parent / "attempts" / f"0001-{document['attempt_id']}"
-    accepted = result.parent / "attempts" / f"0002-{document['attempt_id']}"
+    document, first = _only_work_item(tmp_path)
+    accepted = first.with_name(f"0002-{document['attempt_id']}")
+    kept_dir = tmp_path / "kept-run"
+    kept_dir.mkdir()
 
-    # The Simulation Record accepted attempt 2; attempt 1 (an interrupted try) left its own log.
+    # The Simulation Record accepted attempt 2; attempt 1 left its own log.
     first.rename(accepted)
     first.joinpath("evidence").mkdir(parents=True)
     first.joinpath("evidence", "0001-run.log").write_bytes(b"interrupted attempt")
-    document["attempt_ordinal"] = 2
-    result.write_bytes(canonical_json_bytes(document))
+    entry = outcome.acceptance_facts.document["consumed_results"][0]
+    entry["attempt_ordinal"] = 2
+    entry["kept_run_directory"] = str(kept_dir)
 
-    (files,) = simulation_record_test_run_files(outcome)
-    assert files.log is not None
-    assert files.log.parents[1] == accepted
+    (files,) = simulation_record_test_run_files(outcome)  # type: ignore[arg-type]
+    assert files.log is not None and files.log.parents[1] == accepted
+    assert files.trace is not None and files.trace.parents[1] == accepted
+    assert files.trace_warnings == (_CUT,)
+    assert files.run_directory == kept_dir
 
 
-def _stranger(outcome: SimpleNamespace, result: Path) -> SimpleNamespace:
+def _stranger(outcome: SimpleNamespace) -> SimpleNamespace:
     """No consumed result for the observation's work item."""
     return SimpleNamespace(
-        manifest_path=outcome.manifest_path,
-        observations=({"work_item_id": "0099-missing"},),
+        target_root=outcome.target_root,
+        observations=({"work_item_id": "item:0099:0000000000000000"},),
         acceptance_facts=outcome.acceptance_facts,
     )
 
 
-def _without_acceptance_facts(outcome: SimpleNamespace, result: Path) -> SimpleNamespace:
-    return SimpleNamespace(manifest_path=outcome.manifest_path, observations=outcome.observations)
+def _without_acceptance_facts(outcome: SimpleNamespace) -> SimpleNamespace:
+    return SimpleNamespace(target_root=outcome.target_root, observations=outcome.observations)
 
 
-def _stray_manifest(outcome: SimpleNamespace, result: Path) -> SimpleNamespace:
-    """A manifest kept outside an invocation names no results."""
+def _without_target_root(outcome: SimpleNamespace) -> SimpleNamespace:
     return SimpleNamespace(
-        manifest_path=Path("manifest.json"),
+        target_root=None,
         observations=outcome.observations,
         acceptance_facts=outcome.acceptance_facts,
     )
 
 
-def _not_json(outcome: SimpleNamespace, result: Path) -> SimpleNamespace:
-    result.write_bytes(b"not json")
-    return outcome
+def _unhashable_work_item_id(outcome: SimpleNamespace) -> SimpleNamespace:
+    entry = dict(outcome.acceptance_facts.document["consumed_results"][0], work_item_id=["bad"])
+    return SimpleNamespace(
+        target_root=outcome.target_root,
+        observations=({"work_item_id": ["bad"]},),
+        acceptance_facts=SimpleNamespace(document={"consumed_results": [entry]}),
+    )
 
 
-def _wrong_shape(outcome: SimpleNamespace, result: Path) -> SimpleNamespace:
-    """Canonical JSON whose fields have the wrong shape is no result either."""
-    result.write_bytes(canonical_json_bytes({"evidence": [{}]}))
-    return outcome
+def _bad_work_item_id(outcome: SimpleNamespace) -> SimpleNamespace:
+    entry = dict(
+        outcome.acceptance_facts.document["consumed_results"][0], work_item_id="../escape"
+    )
+    return SimpleNamespace(
+        target_root=outcome.target_root,
+        observations=({"work_item_id": "../escape"},),
+        acceptance_facts=SimpleNamespace(document={"consumed_results": [entry]}),
+    )
 
 
-def _gone(outcome: SimpleNamespace, result: Path) -> SimpleNamespace:
-    result.unlink()
-    return outcome
+def _bad_attempt_id(outcome: SimpleNamespace) -> SimpleNamespace:
+    entry = dict(outcome.acceptance_facts.document["consumed_results"][0], attempt_id="../escape")
+    return SimpleNamespace(
+        target_root=outcome.target_root,
+        observations=outcome.observations,
+        acceptance_facts=SimpleNamespace(document={"consumed_results": [entry]}),
+    )
 
 
-def _escaping_reference(outcome: SimpleNamespace, result: Path) -> SimpleNamespace:
-    """The live log reference climbs out of its attempt to a file that exists.
+def _bool_attempt_ordinal(outcome: SimpleNamespace) -> SimpleNamespace:
+    entry = dict(outcome.acceptance_facts.document["consumed_results"][0], attempt_ordinal=True)
+    return SimpleNamespace(
+        target_root=outcome.target_root,
+        observations=outcome.observations,
+        acceptance_facts=SimpleNamespace(document={"consumed_results": [entry]}),
+    )
 
-    Four levels up from the attempt directory is the Simulation Record manifest, so only
-    the containment check can refuse it.
-    """
-    document = json.loads(result.read_text("utf-8"))
-    for reference in document["evidence"]:
-        if reference["kind"] == "live_run_log":
-            reference["path"] = "../../../../manifest.json"
-    result.write_bytes(canonical_json_bytes(document))
-    assert (result.parents[2] / "manifest.json").is_file()
-    return outcome
+
+def _wrong_shape(outcome: SimpleNamespace) -> SimpleNamespace:
+    entry = dict(outcome.acceptance_facts.document["consumed_results"][0], evidence=[{}])
+    return SimpleNamespace(
+        target_root=outcome.target_root,
+        observations=outcome.observations,
+        acceptance_facts=SimpleNamespace(document={"consumed_results": [entry]}),
+    )
+
+
+def _escaping_reference(outcome: SimpleNamespace) -> SimpleNamespace:
+    """The live log reference climbs out of its attempt to a file that exists."""
+    entry = dict(outcome.acceptance_facts.document["consumed_results"][0])
+    entry["evidence"] = [
+        dict(ref, path="../../../../../simulation.json") if ref["kind"] == "live_run_log" else ref
+        for ref in entry["evidence"]
+    ]
+    assert (outcome.target_root / "simulation.json").is_file()
+    return SimpleNamespace(
+        target_root=outcome.target_root,
+        observations=outcome.observations,
+        acceptance_facts=SimpleNamespace(document={"consumed_results": [entry]}),
+    )
 
 
 @pytest.mark.parametrize(
@@ -480,10 +516,12 @@ def _escaping_reference(outcome: SimpleNamespace, result: Path) -> SimpleNamespa
     [
         _stranger,
         _without_acceptance_facts,
-        _stray_manifest,
-        _not_json,
+        _without_target_root,
+        _unhashable_work_item_id,
+        _bad_work_item_id,
+        _bad_attempt_id,
+        _bool_attempt_ordinal,
         _wrong_shape,
-        _gone,
         _escaping_reference,
     ],
 )
@@ -492,9 +530,8 @@ def test_lookup_yields_no_files_for_unreadable_or_missing_records(
 ):
     _run(tmp_path, monkeypatch, ["bad"], failing=("bad",))
     outcome = _simulation_record_stand_in(tmp_path)
-    (result,) = (_target_directory(tmp_path) / "record").glob("work-items/*/result.json")
 
-    assert simulation_record_test_run_files(damage(outcome, result)) == (  # type: ignore[arg-type]
+    assert simulation_record_test_run_files(damage(outcome)) == (  # type: ignore[arg-type]
         TestRunFiles(None, None),
     )
 

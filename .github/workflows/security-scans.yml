@@ -1,0 +1,251 @@
+name: Security scans
+
+# Scans whose result changes with no repository change (#3655), each in its own jobs:
+# the published Sandbox Images, the B-Wave Rust advisories, and an online zizmor
+# audit of the workflows (#7054).
+# A job that runs a scanner holds no write token; only an upload job does.
+# See .github/ci/README.md, "Security scans".
+
+on:
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-scans
+  cancel-in-progress: false
+
+jobs:
+  sandbox-images:
+    name: Resolve published Sandbox Images
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      images: ${{ steps.resolve.outputs.images }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve published Sandbox Images
+        id: resolve
+        shell: bash
+        env:
+          # <flavor>=<image> for every image docker-publish.yml promotes to latest.
+          # The flavor names the code scanning category.
+          SANDBOX_IMAGES: >-
+            standard=ghcr.io/boldaxolotl/booley-sandbox
+            riscv=ghcr.io/boldaxolotl/booley-sandbox-riscv
+        run: |
+          images='[]'
+          for entry in ${SANDBOX_IMAGES}; do
+            flavor="${entry%%=*}"
+            image="${entry#*=}"
+            if ! digest="$(bash .github/scripts/retry.sh docker buildx imagetools inspect \
+              "${image}:latest" --format '{{json .Manifest}}' | jq -er .digest)" \
+              || [[ "${digest}" != sha256:* ]]; then
+              echo "::error title=Sandbox Image missing::${image}:latest could not be resolved"
+              exit 1
+            fi
+            images="$(jq -c --arg flavor "${flavor}" --arg image "${image}" --arg digest "${digest}" \
+              '. + [{flavor: $flavor, image: $image, digest: $digest}]' <<<"${images}")"
+          done
+          echo "images=${images}" >> "${GITHUB_OUTPUT}"
+
+  sandbox-image-scan:
+    name: Sandbox Image scan / ${{ matrix.flavor }}
+    needs: sandbox-images
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.sandbox-images.outputs.images) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Trivy v0.77.0
+        shell: bash
+        env:
+          TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+        run: |
+          archive="${RUNNER_TEMP}/trivy.tar.gz"
+          curl --fail --silent --show-error --location \
+            --retry 8 --retry-all-errors --retry-delay 30 \
+            --output "${archive}" \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo "${TRIVY_SHA256}  ${archive}" | sha256sum --check --strict
+          tar -xzf "${archive}" -C "${RUNNER_TEMP}" trivy
+
+      - name: Download the vulnerability databases
+        shell: bash
+        run: |
+          for database in --download-db-only --download-java-db-only; do
+            bash .github/scripts/retry.sh "${RUNNER_TEMP}/trivy" image "${database}" \
+              --no-progress --disable-telemetry --skip-version-check
+          done
+
+      # No retry wrapper: nine tries of a multi-GB scan would outlast the job
+      # timeout and lose the message. Rerun the job after a transient error.
+      - name: Scan the image
+        shell: bash
+        env:
+          IMAGE: ${{ matrix.image }}@${{ matrix.digest }}
+          FLAVOR: ${{ matrix.flavor }}
+        run: |
+          if ! "${RUNNER_TEMP}/trivy" image --image-src remote --platform linux/amd64 \
+            --scanners vuln --list-all-pkgs --skip-db-update --skip-java-db-update \
+            --ignorefile .github/ci/trivyignore --disable-telemetry --skip-version-check \
+            --quiet --timeout 30m --format json --output "${RUNNER_TEMP}/report.json" "${IMAGE}"; then
+            echo "::error title=Sandbox Image scan::Trivy could not scan ${IMAGE}"
+            exit 1
+          fi
+          # Before any SARIF exists: an empty one would close this category's alerts.
+          if ! python3 .github/scripts/image_scan_report.py --check --flavor "${FLAVOR}" \
+            "${RUNNER_TEMP}/report.json"; then
+            echo "::error title=Sandbox Image scan::Unusable report for ${IMAGE}"
+            exit 1
+          fi
+          mkdir -p "${RUNNER_TEMP}/sarif"
+          "${RUNNER_TEMP}/trivy" convert --quiet --format sarif \
+            --output "${RUNNER_TEMP}/sarif/trivy.sarif" "${RUNNER_TEMP}/report.json"
+
+      - name: Hand the SARIF to the upload job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sandbox-image-sarif-${{ matrix.flavor }}
+          path: ${{ runner.temp }}/sarif/trivy.sarif
+          retention-days: 1
+          if-no-files-found: error
+
+      # Last, so a failing verdict still leaves the SARIF to upload.
+      - name: Report findings
+        shell: bash
+        env:
+          FLAVOR: ${{ matrix.flavor }}
+        run: |
+          python3 .github/scripts/image_scan_report.py --flavor "${FLAVOR}" \
+            "${RUNNER_TEMP}/report.json" >> "${GITHUB_STEP_SUMMARY}"
+
+  sandbox-image-upload:
+    name: Sandbox Image upload / ${{ matrix.flavor }}
+    needs: [sandbox-images, sandbox-image-scan]
+    if: ${{ !cancelled() && needs.sandbox-images.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.sandbox-images.outputs.images) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandbox-image-sarif-${{ matrix.flavor }}
+          path: sarif
+
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: sarif/trivy.sarif
+          category: sandbox-image-${{ matrix.flavor }}
+
+  # Advisories and yanked crates of both B-Wave lockfiles (#7055). Not part of
+  # ci-required: the result changes with no repository change.
+  rust-advisories:
+    name: Rust advisories / ${{ matrix.lockfile }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        lockfile: [crates/bwave/Cargo.lock, crates/bwave/fuzz/Cargo.lock]
+    env:
+      CARGO_NET_RETRY: "20"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: ./.github/actions/install-cargo-deny # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+
+      # cargo-deny's records name what it found, so they go to a file that is
+      # neither logged nor uploaded; the summary gives counts only.
+      - name: Check advisories and yanked crates
+        shell: bash
+        env:
+          LOCKFILE: ${{ matrix.lockfile }}
+        run: |
+          report="${RUNNER_TEMP}/cargo-deny.jsonl"
+          status=0
+          cargo-deny --format json --color never --locked \
+            --manifest-path "${LOCKFILE%.lock}.toml" --config .github/ci/deny.toml \
+            check advisories >/dev/null 2>"${report}" || status=1
+          python3 .github/scripts/cargo_deny_report.py --lockfile "${LOCKFILE}" \
+            "${report}" >> "${GITHUB_STEP_SUMMARY}" || status=1
+          exit "${status}"
+
+  # The online zizmor audits, which the offline gate in test.yml skips (#7054).
+  # SARIF mode succeeds with findings, so they do not fail the run.
+  workflow-audit:
+    name: Workflow audit
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-zizmor # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+
+      - name: Audit workflows and composite actions
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/sarif"
+          "${RUNNER_TEMP}/zizmor/zizmor" --no-config --no-progress --format sarif \
+            .github/workflows .github/actions > "${RUNNER_TEMP}/sarif/zizmor.sarif"
+
+      - name: Hand the SARIF to the upload job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workflow-audit-sarif
+          path: ${{ runner.temp }}/sarif/zizmor.sarif
+          retention-days: 1
+          if-no-files-found: error
+
+  workflow-audit-upload:
+    name: Workflow audit upload
+    needs: workflow-audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: workflow-audit-sarif
+          path: sarif
+
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: sarif/zizmor.sarif
+          category: zizmor

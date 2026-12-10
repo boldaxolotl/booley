@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from booley.core.booley_dir import BooleyPaths
 from booley.flows.cli_selection import CliInvocation
 from booley.flows.prepared_invocation import PreparedInvocation
 from booley.harness.checkout_flow import run_post_setup_hook
@@ -20,7 +21,7 @@ from booley.measurement.mcp_job import REVIEW_ENDPOINT, McpCommandJob
 from booley.measurement.run_key import KeyedCommit, RulesNotVersionedError, resolve_measurement_key
 from booley.review.declared_reviews import ReviewsFileError
 from booley.review.review_resolution import DeclaredReview, load_declared_reviews
-from booley.runtime.commit_export import CommitExport, CommitExportError, export_commit
+from booley.runtime.commit_export import CommitExportError, export_commit
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.runtime.pinned_history import FileCommitError, raw_git
 from booley.specialists.reviewer import ReviewerSpecialist
@@ -91,10 +92,10 @@ def resolve_base_of(project_root: Path, commit: str, requested: str | None) -> t
     return base, base.commit
 
 
-def key_of(project_root: Path, commit: str, paired_commit: str | None = None) -> KeyedCommit:
+def key_of(project_root: Path, commit: str) -> KeyedCommit:
     """The commit's key: rules that are not versioned cannot be reviewed as of a commit."""
     try:
-        return resolve_measurement_key(project_root, commit, booley_commit=paired_commit)
+        return resolve_measurement_key(project_root, commit)
     except (RulesNotVersionedError, ValueError, FileCommitError) as exc:
         raise ReviewRefusedError(str(exc)) from exc
 
@@ -134,36 +135,30 @@ def failure_text(outcome: EndpointOutcome) -> str:
 
 
 def load_live_settings(project_root: Path) -> None:
-    """Read the agent settings from the live Project, before any Reviewer run moves the directory.
+    """Validate the live Project's ambient Booley Directory layout and prime agent settings.
 
-    Each Reviewer run selects the export with --project, which moves the process's Booley
-    Directory there; the model must be the Project's and not the reviewed commit's.
+    Runs before any Reviewer invocation exports the reviewed commit so layout errors fail
+    up front and cached agent settings come from the live Project rather than the export.
     """
     from booley.config.agent import get_agent_settings
-    from booley.core.booley_dir import resolve_booley_dir
 
-    resolve_booley_dir(project_root)
+    BooleyPaths.from_ambient(project_root)
     get_agent_settings()
 
 
 @contextmanager
-def exported_commit(
-    project_root: Path, commit: str, main: Path, run_id: str
-) -> Iterator[tuple[Path, CommitExport]]:
-    """A clean, prepared export of *commit*; it and the cached Booley Directory go on exit."""
-    from booley.core.booley_dir import reset_cache
-
+def exported_commit(project_root: Path, commit: str, main: Path, run_id: str) -> Iterator[Path]:
+    """A clean, prepared export of *commit*; it goes on exit."""
     scratch = Path(tempfile.mkdtemp(prefix="booley-review-"))
     try:
         checkout = scratch / "checkout"
         try:
-            export = export_commit(project_root, commit, checkout)
+            export_commit(project_root, commit, checkout)
         except CommitExportError as exc:
             raise ReviewRefusedError(f"the commit cannot be exported: {exc}") from exc
         _prepare_checkout(checkout, main, run_id)
-        yield checkout, export
+        yield checkout
     finally:
-        reset_cache()  # it names the export, which is deleted next
         shutil.rmtree(scratch, ignore_errors=True)
 
 

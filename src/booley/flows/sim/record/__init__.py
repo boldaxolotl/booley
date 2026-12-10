@@ -17,11 +17,7 @@ from .checkpoint import (
     read_existing_checkpoint_payload,
     recover_simulation_checkpoint,
 )
-from .codec import (
-    SimulationRecordIntegrityError,
-    decode_simulation_record_manifest,
-    encode_simulation_record_manifest,
-)
+from .codec import SimulationRecordIntegrityError, decode_simulation_record_manifest
 from .coordinator import (
     NewSimulationRecordPreview,
     NewSimulationRecordPreviewRequest,
@@ -34,14 +30,10 @@ from .coordinator import (
     SimulationRecordRecoveryStatus,
 )
 from .facts import AcceptanceFacts
-from .inspection import (
-    SimulationRecordWorkItemError,
-    authenticate_work_item,
-    collect_pre_sim_firings,
-)
 from .manifest_view import ManifestTarget, SimulationRecordManifestView
 from .model import SimulationRecordManifest, SimulationRecordPlan
 from .outcome_view import OutcomeObservation, SimulationRecordOutcomeView
+from .pre_sim_collection import collect_pre_sim_firings
 from .projection import (
     SIMULATION_PROJECTION_SCHEMA,
     SimulationProjection,
@@ -75,9 +67,7 @@ __all__ = [
     "SimulationRecordPlan",
     "SimulationRecordPolicy",
     "SimulationRecordRecoveryStatus",
-    "SimulationRecordWorkItemError",
     "ValidatedResumeManifest",
-    "authenticate_work_item",
     "build_artifact_reference",
     "checkpoint_manifest",
     "collect_pre_sim_firings",
@@ -85,7 +75,6 @@ __all__ = [
     "decode_simulation_projection",
     "decode_simulation_record_manifest",
     "encode_artifact_reference",
-    "encode_simulation_record_manifest",
     "read_existing_checkpoint_payload",
     "recover_simulation_checkpoint",
     "resolve_artifact_reference",

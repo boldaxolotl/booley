@@ -20,10 +20,10 @@ import pytest
 
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.endpoint_admission import AdmissionContext
-from booley.flows.endpoint_session import PreparedExecution
 from booley.flows.job_estimates import JobRequest
 from booley.flows.memory_admission import MemorySizing
 from booley.flows.mutation.memory_claims import CampaignClaims
+from booley.flows.prepared_invocation import PreparedExecution
 from booley.flows.tool_runs import OomKill, ToolRun
 from booley.runtime import job_slots, resource_history
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome

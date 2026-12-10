@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import gzip
 import hashlib
-import json
-import os
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -21,6 +18,7 @@ from booley.flows.sim.coverage_waivers import (
     CoverageWaiverValidationError,
     load_approved_waiver_set,
 )
+from tests.conftest import running_as_root
 from tests.flows.sim.test_coverage_flow import _coverage, _coverage_project, _SplitMetricsExecution
 from tests.flows.sim.test_coverage_policy import _TARGET
 from tests.flows.sim.test_coverage_record import _BRANCH_POINT_ID, _POINT_ID, _TESTBENCH_POINT_ID
@@ -274,9 +272,7 @@ def test_non_toml_file_changes_nothing(tmp_path: Path) -> None:
     assert _load(roots).digest != before.digest
 
 
-@pytest.mark.skipif(
-    os.name == "nt" or os.geteuid() == 0, reason="needs a directory mode that denies reading"
-)
+@pytest.mark.skipif(running_as_root(), reason="needs a directory mode that denies reading")
 def test_unreadable_waiver_subdirectory_blocks(tmp_path: Path) -> None:
     roots = _roots(tmp_path)
     locked = _write_waivers(roots, _line_entry()).parent / "locked"
@@ -369,22 +365,19 @@ def test_entries_waive_and_stale_entries_only_warn(
     assert "1 more stale coverage waiver; see coverage.json" in report
     assert any("not a known Target" in item for item in _stale_messages(record))
     # Every published file: the Coverage Record, its point store, and the reports.
+    from booley.flows.sim.coverage_record_store import load_coverage_record
+
     files = [item for item in (tmp_path / "waived").rglob("*") if item.is_file()]
-    assert {"coverage.json", "coverage-points.jsonl.gz"} <= {item.name for item in files}
-    store_path = next(item for item in files if item.name == "coverage-points.jsonl.gz")
+    assert {"coverage.json", "coverage.sqlite"} <= {item.name for item in files}
+    store_path = next(item for item in files if item.name == "coverage.sqlite")
+    loaded = load_coverage_record(store_path.with_name("coverage.json"))
     waived_points = [
-        row
-        for line in gzip.decompress(store_path.read_bytes()).decode("utf-8").splitlines()
-        if (row := json.loads(line)).get("disposition", {}).get("kind") == "waived"
+        point for point in loaded.coverage_record.points if point.disposition["kind"] == "waived"
     ]
     assert len(waived_points) == 1
-    assert set(waived_points[0]["disposition"]["provenance"]) == {
-        "waiver_file",
-        "point_id",
-        "target",
-        "reason",
-        "justification",
-    }
+    provenance = waived_points[0].disposition["provenance"]
+    assert isinstance(provenance, dict | Mapping)
+    assert set(provenance) == {"waiver_file", "point_id", "target", "reason", "justification"}
 
 
 _VALID = _document(_line_entry())
@@ -441,7 +434,7 @@ _FILE_ERRORS: dict[str, tuple[bytes, str]] = {
 def test_file_level_error_blocks_with_exit_2(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    if case == "unreadable" and (os.name == "nt" or os.geteuid() == 0):
+    if case == "unreadable" and running_as_root():
         pytest.skip("needs a file mode that denies reading")
     content, code = _FILE_ERRORS[case]
     waiver_file = _waiver_project(tmp_path, monkeypatch)

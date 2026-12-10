@@ -123,18 +123,6 @@ def test_feedback_audit_warns_softly_for_table_and_scalar(raw: dict[str, object]
     )
 
 
-def test_stealth_audit_enforces_native_core_isolation_contract() -> None:
-    audit = project_schema.audit_stealth_table(
-        {"stealth": {"enabled": False, "ignore_native_cores": True}}
-    )
-
-    assert not audit.is_valid
-    assert audit.findings[0].message == (
-        "booley.toml cannot ignore native .core files while stealth mode is disabled"
-    )
-    assert audit.findings[0].fix == ("set [stealth] enabled = true or ignore_native_cores = false")
-
-
 def test_retired_structural_controls_have_actionable_failures() -> None:
     audits = (
         project_schema.audit_sandbox_table({"sandbox": {"mode": "docker"}}),

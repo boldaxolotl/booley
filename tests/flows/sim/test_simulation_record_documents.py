@@ -79,18 +79,29 @@ def test_a_coverage_run_writes_record_names_in_its_projection_and_report(
 ) -> None:
     run = coverage_invocation(tmp_path, monkeypatch)
     projection = _json(run.target / "simulation.json")
-    record_id = _json(run.target / "record" / "manifest.json")["simulation_record_id"]
+    record_id = projection["simulation_record_id"]
 
-    assert projection["$schema"] == "booley.simulation-projection/v4"
-    assert projection["simulation_record_id"] == record_id
-    for key in ("campaign_id", "campaign_manifest", "coverage_campaign"):
+    assert projection["$schema"] == "booley.simulation-projection/v5"
+    assert record_id == projection["checkpoint"]["simulation_record_id"]
+    for key in (
+        "campaign_id",
+        "campaign_manifest",
+        "coverage_campaign",
+        "simulation_record_manifest",
+    ):
         assert key not in projection
-    assert projection["simulation_record_manifest"]["kind"] == "simulation_record_manifest"
     assert projection["coverage_record"]["kind"] == "coverage_record_reference"
 
     # The layout: ``record/`` and ``coverage-record/`` directories, never the 0.4.0 names.
     target = run.target
-    assert (target / "record" / "manifest.json").is_file()
+    assert (target / "record").is_dir()
+    for retired in (
+        "record/manifest.json",
+        "record/summary.json",
+        "record/work-items/*/result.json",
+        "record/work-items/*/attempts/*/attempt.json",
+    ):
+        assert not list(target.glob(retired)), retired
     assert not (target / "campaign").exists()
     coverage = list(target.glob("record/work-items/*/attempts/*/coverage-record/coverage.json"))
     assert len(coverage) == 1
@@ -98,15 +109,14 @@ def test_a_coverage_run_writes_record_names_in_its_projection_and_report(
     nested = _json(target / "coverage.json")["coverage_record"]["path"]
     assert nested.startswith("record/work-items/")
     assert nested.endswith("/coverage-record/coverage.json")
-    assert projection["simulation_record_manifest"]["path"] == "record/manifest.json"
 
     # Every evidence kind of the invocation's report artifact references is a new one.
     invocation = run.reports / "sim" / "1"
     kinds: set[str] = set()
     for name in ("report.json", "progress.json"):
         kinds |= _kinds(_json(invocation / name))
-    assert {"simulation_record_manifest", "coverage_record_reference"} <= kinds
-    assert not kinds & set(_OLD_KINDS)
+    assert "coverage_record_reference" in kinds
+    assert not kinds & {*_OLD_KINDS, "simulation_record_manifest"}
 
 
 def test_a_cocotb_attempt_writes_the_record_transport(tmp_path: Path) -> None:
@@ -170,17 +180,38 @@ def test_old_projection_keys_and_kinds_are_not_aliases(
         decode_simulation_projection(aliased, coverage_expected=True)
     refusals.append(str(exact.value))
 
-    # (b), (c) An old evidence kind in a current reference is a mismatch, not accepted.
-    for key, old_kind in (
-        ("simulation_record_manifest", _OLD_KINDS[0]),
-        ("coverage_record", _OLD_KINDS[1]),
-    ):
-        altered = json.loads(json.dumps(current))
-        altered[key]["kind"] = old_kind
-        _write(path, altered)
-        with pytest.raises(CoverageAnalysisError) as analysed:
-            read_coverage_record(run.target / "coverage.json")
-        refusals.append(str(analysed.value))
+    # (b) v5 has no manifest reference: carrying one is not an exact projection.
+    manifest_reference = {
+        "path_base": "origin_target",
+        "path": "record/manifest.json",
+        "bytes": 1,
+        "sha256": "sha256:" + "0" * 64,
+        "kind": "simulation_record_manifest",
+        "owner": current["simulation_record_id"],
+    }
+    carried = dict(current, simulation_record_manifest=manifest_reference)
+    carried["$schema"] = "booley.simulation-projection/v5"
+    with pytest.raises(ValueError, match="fields are not exact") as extra:
+        decode_simulation_projection(carried, coverage_expected=True)
+    refusals.append(str(extra.value))
+
+    # (c) A Booley 0.5 v4 projection still decodes, and still checks its reference kind.
+    older = dict(carried)
+    older["$schema"] = "booley.simulation-projection/v4"
+    decoded = decode_simulation_projection(older, coverage_expected=True)
+    assert decoded.trust == "authenticated"
+    older["simulation_record_manifest"] = dict(manifest_reference, kind=_OLD_KINDS[0])
+    with pytest.raises(ValueError, match="manifest reference kind") as kind:
+        decode_simulation_projection(older, coverage_expected=True)
+    refusals.append(str(kind.value))
+
+    # (d) An old evidence kind in a current reference is a mismatch, not accepted.
+    altered = json.loads(json.dumps(current))
+    altered["coverage_record"]["kind"] = _OLD_KINDS[1]
+    _write(path, altered)
+    with pytest.raises(CoverageAnalysisError) as analysed:
+        read_coverage_record(run.target / "coverage.json")
+    refusals.append(str(analysed.value))
 
     assert refusals
     assert all("older Booley" not in text for text in refusals)

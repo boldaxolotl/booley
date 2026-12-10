@@ -5,21 +5,32 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from typing import Any, TypeAlias, cast
+from typing import Any, Protocol, TypeAlias, cast
 
 from booley.flows.sim.coverage_json import (
     CRITERION_FINGERPRINT_JSON,
+    FrozenJson,
     content_digest,
     coverage_mapping_document,
     freeze_coverage_mapping,
 )
 from booley.flows.sim.coverage_record import (
+    EVALUATION_MISMATCH,
     CoverageRecord,
+    CoverageRecordValidationError,
     CoverageRollup,
     DurableTargetIdentity,
     apply_point_dispositions,
 )
 from booley.flows.sim.coverage_waivers import ApprovedWaiver, ApprovedWaiverMatch, WaiverSet
+
+
+class _CoverageMetricsInput(Protocol):
+    @property
+    def evaluation(self) -> Mapping[str, FrozenJson]: ...
+    @property
+    def rollups(self) -> tuple[CoverageRollup, ...]: ...
+
 
 __all__ = [
     "ApprovedWaiver",
@@ -34,6 +45,7 @@ __all__ = [
     "criterion_from_evaluation",
     "evaluate_coverage_record",
     "evaluation_json",
+    "rescore_stored_evaluation",
     "score_thresholds",
     "strict_reevaluation",
 ]
@@ -186,7 +198,7 @@ def score_thresholds(
     return ThresholdScore(tuple(rows), tuple(empty), "pass" if passed else "fail")
 
 
-def coverage_metrics(coverage_record: CoverageRecord) -> dict[str, dict[str, object]]:
+def coverage_metrics(coverage_record: _CoverageMetricsInput) -> dict[str, dict[str, object]]:
     """Report per-metric threshold results for the Job report.
 
     Independent of the aggregate Criterion verdict, so blocked evaluations keep
@@ -415,6 +427,25 @@ def _without_approved_waivers(coverage_record: CoverageRecord) -> CoverageRecord
             if point.disposition.get("kind") == "waived" and "waiver_file" in point.disposition
         },
     )
+
+
+def rescore_stored_evaluation(coverage_record: CoverageRecord) -> CoverageRecord:
+    """Re-score a stored pass/fail evaluation against the record's derived rollups."""
+    if coverage_record.evaluation["status"] not in {"pass", "fail"}:
+        return coverage_record
+    try:
+        criterion = criterion_from_evaluation(coverage_record)
+    except StoredEvaluationError as exc:
+        raise CoverageRecordValidationError((EVALUATION_MISMATCH,)) from exc
+    score = score_thresholds(coverage_record.rollups, criterion.thresholds)
+    if score.empty:
+        raise CoverageRecordValidationError((EVALUATION_MISMATCH,))
+    evaluation = {
+        **coverage_record.evaluation,
+        "status": score.status,
+        "metrics": list(score.metrics),
+    }
+    return replace(coverage_record, evaluation=freeze_coverage_mapping(evaluation))
 
 
 def strict_reevaluation(

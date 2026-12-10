@@ -57,7 +57,7 @@ def test_flow_implementations_are_owned_by_their_flow_packages() -> None:
     assert (FLOWS_ROOT / "fpga" / "backends" / "vivado").is_dir()
     assert not (FLOWS_ROOT / "synth" / "configure.py").exists()
     assert not (FLOWS_ROOT / "synth" / "pipeline.py").exists()
-    assert (FLOWS_ROOT / "synth" / "backends" / "configure.py").is_file()
+    assert not (FLOWS_ROOT / "synth" / "backends" / "configure.py").exists()
     assert (FLOWS_ROOT / "synth" / "backends" / "pipeline.py").is_file()
     assert (FLOWS_ROOT / "synth" / "backends" / "openroad" / "reporting.py").is_file()
 

@@ -32,6 +32,6 @@ if "claude_agent_sdk" not in sys.modules:
 
 @pytest.fixture(autouse=True)
 def _set_booley_dir(tmp_path, monkeypatch):
-    """Prevent resolve_booley_dir() from failing in harness tests."""
+    """Prevent Booley Directory selection from failing in harness tests."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))

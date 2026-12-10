@@ -136,7 +136,6 @@ def test_published_builds_push_no_shared_tag() -> None:
             )
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
 def test_computed_candidate_tags_are_run_scoped(tmp_path: Path) -> None:
     """A tag computed by an earlier step names this run, so it cannot be a shared tag."""
     shim = tmp_path / "bin"
@@ -316,7 +315,6 @@ esac
 """
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="CI inventory steps run under Linux bash")
 @pytest.mark.parametrize(
     ("step", "env"),
     [
@@ -374,7 +372,6 @@ def test_parent_inventory_mismatch_fails_the_step(
     assert " differ: " in result.stdout, result.stdout + result.stderr
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
 @pytest.mark.parametrize(
     ("env", "expected"),
     [
@@ -478,7 +475,6 @@ def _release_step() -> tuple[dict[str, Any], dict[str, str]]:
     return _step_by_id(workflow, "runtime-base", "published"), {"BASE_REF": _PUBLISHED}
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
 def test_stable_base_selection(tmp_path: Path) -> None:
     """A CI image job reuses a matching published base and builds one locally otherwise.
 
@@ -537,7 +533,6 @@ def _run_step(
     return res.returncode, out.read_text(encoding="utf-8").splitlines(), refs
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
 def test_stable_base_promotion_tags_main_and_contract_from_verified_digest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -564,7 +559,6 @@ def test_stable_base_promotion_tags_main_and_contract_from_verified_digest(
     assert docker.calls == [[*head, "--tag", f"{repo}:contract-{chash}", f"{repo}@{dig}"]]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
 @pytest.mark.parametrize("case", ["contract-hit", "fallback-main", "contract-mismatch"])
 def test_consumers_probe_contract_tag_before_main(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
@@ -615,3 +609,61 @@ def test_consumers_probe_contract_tag_before_main(
     assert refs[0] == c_ref and (m_ref in refs) is fb
     fail = rc != 0 and not any(x.startswith("image=") for x in lines)
     assert fail if bad else (rc == 0 and f"image={repo}@{want}" in lines)
+
+
+def _kv_lines(value: object) -> dict[str, str]:
+    pairs: dict[str, str] = {}
+    for line in _lines(value):
+        if "=" in line:
+            k, v = line.split("=", 1)
+            pairs[k] = v
+    return pairs
+
+
+def _assert_schema_v1_with(
+    step_with: dict[str, Any], *, has_parent: bool, is_wheel: bool = False
+) -> None:
+    args = _kv_lines(step_with.get("build-args"))
+    labels = _kv_lines(step_with.get("labels"))
+    assert args.get("BOOLEY_IMAGE_SCHEMA") == "1" and args.get("BOOLEY_IMAGE_INPUT_HASH")
+    assert ("BOOLEY_IMAGE_PARENT_ID" in args) is has_parent
+    assert labels.get("io.booley.provenance.schema") == "3"
+    assert labels.get("io.booley.image.schema") == "1"
+    assert labels.get("io.booley.image.input-hash") == args["BOOLEY_IMAGE_INPUT_HASH"]
+    assert ("io.booley.image.parent-id" in labels) is has_parent
+    if has_parent:
+        assert labels["io.booley.image.parent-id"] == args["BOOLEY_IMAGE_PARENT_ID"]
+    if is_wheel:
+        assert args.get("BOOLEY_WHEEL_SOURCE_FINGERPRINT")
+
+
+def test_publish_and_candidate_builds_emit_schema_v1_contract() -> None:
+    """Every shipped pushing build emits schema-1 build args/labels and publish verifiers check them."""
+    checked_builds = 0
+    for _name, _, _job, step in _pushing_builds():
+        inputs = step.get("with") or {}
+        if inputs.get("target") == "riscv-tooling":
+            continue
+        recipe = str(inputs.get("file", ""))
+        _assert_schema_v1_with(
+            inputs,
+            has_parent=not recipe.endswith("Dockerfile.base"),
+            is_wheel=recipe.endswith("Dockerfile.wheel"),
+        )
+        checked_builds += 1
+    assert checked_builds >= 6, "expected runtime-base, substrates, and wheel overlays"
+
+    base_runs = "\n".join(
+        str(step.get("run", "")) for _, step in _steps(_workflow("docker-base-publish.yml"))
+    )
+    assert "decode_docker_image_contract" in base_runs
+
+    pub_provenance_runs = [
+        str(step.get("run", ""))
+        for _, step in _steps(_workflow("docker-publish.yml"))
+        if "image_provenance.py" in str(step.get("run", ""))
+    ]
+    assert len(pub_provenance_runs) == 2
+    for run_text in pub_provenance_runs:
+        for flag in ("--expected-input-hash", "--expected-flavor", "--expected-version"):
+            assert flag in run_text, flag

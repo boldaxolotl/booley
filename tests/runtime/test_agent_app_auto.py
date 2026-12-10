@@ -15,19 +15,23 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from tests.devcontainer_spec_support import build_spec
+from tests.sandbox_spec_support import write_hand_written_devcontainer
 from tests.sandbox_venue_fake import place
 from tests.t3code_fake import serve_t3_code
 
 from booley.config import agent as config_agent
 from booley.config import agent_app
-from booley.config.agent import BackendConfigError, get_agent_settings, load_agent_settings
+from booley.config.agent import (
+    SANDBOX_IMAGE,
+    BackendConfigError,
+    get_agent_settings,
+    load_agent_settings,
+)
 from booley.config.settings import set_agent_settings
-from booley.harness import auth_cmd, doctor
+from booley.harness import auth_cmd, doctor, doctor_shared
 from booley.harness import booley as booley_cli
 from booley.harness import incontainer_register as entry
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import incontainer_setup as reg
 from booley.runtime.session import inspection
 
@@ -152,7 +156,7 @@ _VISITOR_PROJECT = SimpleNamespace(
 def _doctor_findings(project) -> list:
     # private: run_doctor_result runs every host, Docker and Flow probe first; this
     # is its agent credential section alone.
-    reporter = doctor._Reporter.create()
+    reporter = doctor_shared.Reporter.create()
     doctor._run_agent_credential_checks(project, reporter)
     return reporter.findings
 
@@ -240,7 +244,6 @@ def test_signing_in_after_a_gateway_start_makes_the_stored_health_result_due(
     lands afterwards (an automatic Doctor still in flight).
     """
     from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
-    from booley.core.booley_dir import reset_cache
     from booley.runtime import health
 
     booley_dir = sandbox.project / ".booley"
@@ -249,7 +252,6 @@ def test_signing_in_after_a_gateway_start_makes_the_stored_health_result_due(
         '[project]\nname="auto-health"\n[agent]\nauth = "visitor"\n'
     )
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
 
     def publish_token_warning(started_at: str) -> None:
         finding = DiagnosticFinding(
@@ -282,7 +284,6 @@ def test_signing_in_after_a_gateway_start_makes_the_stored_health_result_due(
 
     publish_token_warning(health.run_start_stamp())  # a run started after the sign-in
     assert health.due_reason(sandbox.project) is None
-    reset_cache()
 
 
 @pytest.mark.parametrize(
@@ -440,11 +441,11 @@ def test_doctor_fails_only_the_default_cli_without_a_recorded_auth(sandbox, monk
 def _auto_spec_report(sandbox, monkeypatch, *, declared_provider):
     """The ``.configuration`` report for a generated spec whose app is ``auto``."""
     monkeypatch.setattr(inspection.idk, "image_id", lambda image: image)
-    spec = build_spec("claude")
-    spec["remoteEnv"]["BOOLEY_AGENT_APP"] = "auto"
-    dc.write_devcontainer(sandbox.project, spec)
+    write_hand_written_devcontainer(
+        sandbox.project, {"image": SANDBOX_IMAGE, "remoteEnv": {"BOOLEY_AGENT_APP": "auto"}}
+    )
     request = inspection.RuntimeInspectionRequest(
-        sandbox.project, dc.SANDBOX_IMAGE, None, declared_provider=declared_provider
+        sandbox.project, SANDBOX_IMAGE, None, declared_provider=declared_provider
     )
     return inspection.inspect_runtime(request).configuration
 

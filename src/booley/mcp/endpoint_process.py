@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from booley.core.booley_dir import resolve_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.mcp.call_context import CallContext
 from booley.mcp.report_encoding import max_stderr_bytes, max_stdout_bytes
 from booley.measurement.mcp_job import MEASURE_ENDPOINT, REVIEW_ENDPOINT
@@ -202,7 +202,7 @@ def effective_runtime_root(env: Mapping[str, str]) -> Path:
     if logs_dir:
         return logs_runtime_dir(logs_dir)
     try:
-        return resolve_booley_dir() / ".runtime"
+        return BooleyPaths.from_ambient().checkout_runtime_dir
     except (OSError, RuntimeError, ValueError):
         return Path(tempfile.gettempdir()) / "booley-runtime"
 

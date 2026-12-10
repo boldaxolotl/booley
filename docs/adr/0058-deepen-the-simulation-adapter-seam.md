@@ -29,11 +29,12 @@ current attempt's evidence.
 - External callers read Simulation Record resume state, Coverage Record
   ownership, or retention eligibility through the record package's read
   capabilities, which authenticate against `simulation.json` checkpoints and
-  return immutable typed evidence (Pre-Sim firing collection still reads
-  `record/manifest.json` alongside the checkpoint). Store layout and summary
-  generation stay private. Read-only inspection never regenerates projections
-  and keeps incomplete recovery, an incomplete summary and corrupt storage
-  distinct.
+  return immutable typed evidence. Pre-Sim firing collection reads every
+  attempt the Target's checkpoint counts and authenticates each firing against
+  that checkpoint and its attempt directory. Only the attempt a result binds is
+  terminal; earlier firings stay as history across retries and resumes.
+  Store layout stays private. Read-only inspection never regenerates
+  projections and keeps incomplete recovery and corrupt storage distinct.
 
 ### Evidence crosses the seam typed
 

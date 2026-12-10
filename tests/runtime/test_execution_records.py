@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import stat
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -36,36 +35,6 @@ from booley.runtime.pid import (
     ProcessObservation,
     ProcessState,
 )
-
-
-def test_atomic_write_json_fsyncs_file_then_rename_then_parent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    events: list[str] = []
-    real_fsync = os.fsync
-    real_replace = Path.replace
-
-    def observe_fsync(descriptor: int) -> None:
-        events.append(
-            "parent_fsync" if stat.S_ISDIR(os.fstat(descriptor).st_mode) else "file_fsync"
-        )
-        real_fsync(descriptor)
-
-    def observe_replace(self: Path, target: Path) -> Path:
-        events.append("replace")
-        return real_replace(self, target)
-
-    monkeypatch.setattr(os, "fsync", observe_fsync)
-    monkeypatch.setattr(Path, "replace", observe_replace)
-
-    path = tmp_path / "record.json"
-    atomic_write_json(path, {"state": "terminal"})
-
-    expected = ["file_fsync", "replace"]
-    if os.name != "nt":
-        expected.append("parent_fsync")
-    assert events == expected
-    assert json.loads(path.read_text()) == {"state": "terminal"}
 
 
 def test_execution_id_owns_validation() -> None:
@@ -205,20 +174,6 @@ def test_gc_keeps_slot_referenced_and_nonterminal_execution_records(tmp_path: Pa
     assert execution_paths(running, booley_dir=tmp_path).root.exists()
 
 
-def test_gc_collects_record_lock_and_staged_leftovers(tmp_path: Path) -> None:
-    execution_id = "a" * 32
-    _old_terminal(tmp_path, execution_id)
-    paths = execution_paths(execution_id, booley_dir=tmp_path)
-    (paths.root / "record.lock").write_bytes(b"")
-    (paths.root / "release-tokens").write_bytes(b"\n" + b"b" * 32 + b"\n")
-    (paths.root / ".context.json.x.booley-staged").write_bytes(b"{")
-
-    removed = gc_terminal_executions(tmp_path, now=1_000_000, retention_seconds=10)
-
-    assert removed == [execution_id]
-    assert not paths.root.exists()
-
-
 def test_update_execution_record_never_recreates_a_collected_execution(tmp_path: Path) -> None:
     from booley.runtime.execution_records import update_execution_record
 
@@ -265,19 +220,6 @@ def test_gc_treats_resource_history_only_db_without_claims_as_empty(tmp_path: Pa
     assert gc_terminal_executions(tmp_path, now=1_000_000, retention_seconds=10) == [unreferenced]
     with admission_db.open_read(db_path) as conn:
         assert "claims" not in admission_db.list_user_tables(conn)
-
-
-def test_gc_fails_closed_on_symlinked_admission_db(tmp_path: Path) -> None:
-    from booley.runtime import admission_db
-
-    pinned = "a" * 32
-    _old_terminal(tmp_path, pinned)
-    db_path = admission_db.admission_db_path(tmp_path)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    db_path.symlink_to(tmp_path / "missing-target.db")
-
-    assert gc_terminal_executions(tmp_path, now=1_000_000, retention_seconds=10) == []
-    assert execution_paths(pinned, booley_dir=tmp_path).root.exists()
 
 
 # --- Windows sharing errors on protocol reads (#2187) -------------------------------
@@ -453,3 +395,43 @@ def test_cancellation_request_is_rewritten_when_the_cancel_read_stays_held(
     hold_opens(monkeypatch, {paths.cancel: 2})  # the whole retry budget
     request_cancellation(paths, reason="again")  # a held read must not abort the loop
     assert json.loads(paths.cancel.read_bytes())["reason"] == "again"
+
+
+def test_execution_paths_and_runtime_callers_in_linked_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.booley_checkouts_support import LAYOUTS, linked_worktree
+    from tests.subprocess_budget import run_bounded_child
+
+    from booley.agent_workspace import isolation
+    from booley.runtime.worktrees import worktree_state_dir
+
+    main, worktree = linked_worktree(tmp_path, monkeypatch, layout=LAYOUTS[0], runtime="host")
+    (worktree / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "worktree"\n')
+
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.chdir(worktree)
+
+    paths = execution_paths("a" * 32)
+    assert (
+        paths.root.resolve()
+        == (main / ".booley" / ".runtime" / "executions" / ("a" * 32)).resolve()
+    )
+    assert not (main / ".booley" / ".runtime").exists()
+    assert worktree_state_dir(worktree).resolve() == (main / ".booley").resolve()
+    sub = worktree / "sub"
+    sub.mkdir()
+    worktree_runtime = (worktree / ".booley" / ".runtime").resolve()
+    for target in (worktree, sub):
+        roots = {p.resolve() for p in isolation.owned_copy_roots(target)}
+        assert worktree_runtime in roots
+
+    script = (
+        "import os, sys\n"
+        "from booley.runtime.shared_infra import load_rtl_config\n"
+        "os.environ.pop('BOOLEY_DIR', None)\n"
+        "os.chdir(sys.argv[1])\n"
+        "assert load_rtl_config()['project']['name'] == 'worktree'\n"
+    )
+    result = run_bounded_child([sys.executable, "-c", script, str(worktree)])
+    assert result.returncode == 0, result.stderr

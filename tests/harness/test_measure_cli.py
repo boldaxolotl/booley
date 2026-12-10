@@ -75,6 +75,13 @@ def _listing(project: Path) -> list[str]:
             id="table-free",
         ),
         pytest.param(None, ["no metrics.toml", "declares nothing"], id="no-file"),
+        pytest.param(
+            '[sim_metrics.queue_depth]\nbetter = "lower"\nunit = "entries"\n'
+            '[sim_metrics.ipc]\nbetter = "higher"\n'
+            '[sim_core.sim]\n"smoke.queue_depth_max" = 4\ntrack = ["smoke.ipc"]\n',
+            ["metrics.toml is valid: 1 table", "[sim_core.sim] 1 bounds, 1 tracked"],
+            id="custom-metrics",
+        ),
     ],
 )
 def test_validate_a_loadable_file_exits_zero_and_writes_nothing(
@@ -204,6 +211,15 @@ BOUND_IS_ABSOLUTE = "; a bound is an absolute number, not a percentage"
             ],
             id="percentage",
         ),
+        pytest.param(
+            '[sim_metrics.Bad]\nbetter = "up"\n[sim_metrics.ipc]\nbetter = "sideways"\n',
+            [
+                "[sim_metrics.Bad]",
+                "[sim_metrics.ipc] better: must be 'lower' or 'higher'",
+                "metrics.toml has 3 load errors",
+            ],
+            id="sim-metrics",
+        ),
     ],
 )
 def test_validate_lists_every_load_error_and_exits_nonzero(
@@ -247,7 +263,7 @@ def test_validate_warns_on_a_clock_no_stored_run_reported(
     assert "metrics.toml is valid: 1 table" in captured.out
     assert captured.err == ""
 
-    keyed = KeyedCommit(MeasurementKey("0" * 40, None), "1" * 40, "m", (), None)
+    keyed = KeyedCommit(MeasurementKey("0" * 40, None), "1" * 40, "m", ())
     identity = "::synth_core:0#synth_core"
     store = MeasurementStore(tmp_path / ".booley")
     first = make_run(
@@ -929,12 +945,17 @@ def test_live_tree_notices(
         assert "untracked" not in err
 
 
-def stealth_project(tmp_path: Path, metrics: str) -> Path:
-    """A project whose ``.booley/`` is its own Git repository, excluded from the RTL one."""
+def nested_repository_project(tmp_path: Path, metrics: str, layout: str) -> Path:
+    """A project whose ``.booley/`` is its own Git repository.
+
+    *layout* ``nested-only`` excludes it from the RTL repository; ``also-in-project``
+    commits the same rules there too.
+    """
     project = write_metrics_project(tmp_path / "proj", metrics)
     git(project, "init", "-q", "-b", "main")
-    exclude = project / ".git" / "info" / "exclude"
-    exclude.write_bytes(exclude.read_bytes() + b"/.booley/\n")
+    if layout == "nested-only":
+        exclude = project / ".git" / "info" / "exclude"
+        exclude.write_bytes(exclude.read_bytes() + b"/.booley/\n")
     git(project, "add", "-A")
     git(project, "commit", "-q", "-m", "rtl")
     data = project / ".booley"
@@ -944,42 +965,20 @@ def stealth_project(tmp_path: Path, metrics: str) -> Path:
     return project
 
 
-@pytest.mark.parametrize("edited", ["tests.toml", "metrics.toml"])
-def test_stealth_notes_uncommitted_booley_directory_changes(
+@pytest.mark.parametrize("layout", ["nested-only", "also-in-project"])
+def test_measure_refuses_a_booley_directory_repository(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    edited: str,
+    layout: str,
 ) -> None:
-    project = stealth_project(tmp_path, ONE_LINT_TABLE)
+    project = nested_repository_project(tmp_path, ONE_LINT_TABLE, layout)
     script_children(monkeypatch, lambda tables, _c: outcome_of(tables, [0]))
-    assert run_command(monkeypatch, project) == 0
-    capsys.readouterr()
-    assert run_command(monkeypatch, project) == 0
-    clean = capsys.readouterr()
-    assert "note:" not in clean.err
-    before = {path: path.read_bytes() for path in stored_runs(project)}
-    with (project / ".booley" / edited).open("ab") as handle:
-        handle.write(b"# edited\n")
-    marker = "uncommitted changes in the Booley Directory's repository"
 
-    for arguments in ((), ("--again",)):
-        assert run_command(monkeypatch, project, *arguments) == 0
-        captured = capsys.readouterr()
-        lines = [text for text in captured.err.splitlines() if marker in text]
-        assert len(lines) == 1, captured.err
-        line = lines[0]
-        assert ("metrics.toml" in line) is (edited == "metrics.toml")
-        assert "working tree" not in captured.err
-        assert "note:" not in captured.out
-        if not arguments:
-            assert captured.out == clean.out
-            assert {path: path.read_bytes() for path in stored_runs(project)} == before
+    assert run_command(monkeypatch, project) != 0
 
-    git(project, "commit", "-q", "--allow-empty", "-m", "same tree")
-    for arguments in (("HEAD~1",), ("--again", "HEAD~1")):
-        assert run_command(monkeypatch, project, *arguments) == 0
-        assert "note:" not in capsys.readouterr().err
+    assert "its own Git repository" in capsys.readouterr().err
+    assert not stored_runs(project)
 
 
 def test_an_unreadable_status_does_not_hide_the_stored_run(
@@ -1546,3 +1545,28 @@ def test_a_mutation_table_runs_its_child_with_count_and_seed_and_keys_the_run(
     assert len(set(keys)) == 3
     store = MeasurementStore(project / ".booley")
     assert [len(store.history(key)) for key in keys] == [1, 1, 1]
+
+
+def test_measure_in_linked_worktree_stores_in_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    from booley.harness.measure_command import MeasureRequest, run_measure
+
+    main = committed_project(tmp_path, "[sim_core.lint]\nwarnings_max = 0\n")
+    linked = tmp_path / "linked"
+    git(main, "worktree", "add", "-q", "-b", "feature", str(linked), "HEAD")
+    (linked / ".booley" / "metrics.toml").write_bytes(b"[sim_core.lint]\nwarnings_max = 3\n")
+    git(linked, "commit", "-q", "-a", "-m", "linked bound")
+    commit, seen = git(linked, "rev-parse", "HEAD"), []
+    script_children(
+        monkeypatch, lambda t, _c: (seen.append(t[0].bounds[0].value), outcome_of(t, [2]))[1]
+    )
+    assert run_measure(linked, MeasureRequest(commit, None, False, False, False, ())) == 0
+    assert seen == [3] and len(stored_runs(main)) == 1
+    assert not (linked / ".booley" / "measurements").exists()
+    shutil.rmtree(linked / ".booley")
+    monkeypatch.setenv("BOOLEY_DIR", str(main / ".booley"))
+    assert run_measure(linked, MeasureRequest(commit, None, False, True, False, ())) == 0
+    assert len(stored_runs(main)) == 2

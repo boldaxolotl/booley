@@ -21,6 +21,7 @@ from booley.config import agent as bc
 from booley.core.models import AgentCallParams
 from booley.runtime import auth_token
 from booley.runtime.agents._claude_backend import ClaudeSDKBackend
+from booley.runtime.sandbox_spec import SandboxSpec
 from tests.claude_cli_fake import record_sdk_options
 from tests.harness.agent_auth_support import credential_findings, install_agent_clis, pin_venue
 from tests.path_tool_fake import PathToolFake
@@ -34,7 +35,7 @@ _BLANK = {"ANTHROPIC_API_KEY": ""}
 
 
 docker = issuance_fixtures.docker
-trusted_validator = issuance_fixtures.trusted_validator
+installed_host = issuance_fixtures.installed_host
 
 
 @pytest.fixture
@@ -273,12 +274,11 @@ def _give_credentials(app, key, stored, login, monkeypatch):
 
 
 @pytest.fixture
-def sealed_host(trusted_validator):
-    """The Docker fake and the trusted launcher a sealed preview needs."""
-    return trusted_validator
+def sealed_host(installed_host):
+    """The Docker fake a sealed preview needs."""
 
 
-def _issue_spec(clean_env, app, policy) -> dict:
+def _issue_spec(clean_env, app, policy) -> SandboxSpec:
     from booley.runtime.session import session_issuance
 
     root = clean_env / "project"
@@ -309,10 +309,11 @@ def test_issued_policy_matrix(clean_env, monkeypatch, app, policy, key, stored, 
     ):
         expected_keys.add(auth_token.CREDENTIALS[app].env_var)
     credential_keys = {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"}
-    assert set(spec["remoteEnv"]) & credential_keys == expected_keys
-    assert spec["remoteEnv"]["BOOLEY_PRIMARY_AUTH"] == policy
-    assert "SYNTHETIC" not in json.dumps(spec)
-    mounts = "\n".join(spec["mounts"])
+    assert set(spec.forwarded_env_keys) & credential_keys == expected_keys
+    assert not set(spec.env) & credential_keys
+    assert spec.env["BOOLEY_PRIMARY_AUTH"] == policy
+    assert "SYNTHETIC" not in json.dumps(spec.to_dict())
+    mounts = "\n".join(mount.target for mount in spec.bind_mounts)
     assert ".claude-creds-seed.json" not in mounts
     assert ".codex-auth-seed.json" not in mounts
     assert ".claude-config-seed.json" not in mounts
@@ -323,24 +324,21 @@ def test_issued_policy_matrix(clean_env, monkeypatch, app, policy, key, stored, 
 
 
 @pytest.mark.parametrize(
-    ("policy", "exported", "reference"),
-    [
-        ("api_key", True, "${localEnv:ANTHROPIC_WORKSPACE_ID}"),
-        ("subscription", True, None),
-        ("api_key", False, None),
-    ],
+    ("policy", "exported", "forwarded"),
+    [("api_key", True, True), ("subscription", True, False), ("api_key", False, False)],
     ids=["api_key", "subscription", "unset"],
 )
 @pytest.mark.usefixtures("sealed_host")
 def test_workspace_id_is_forwarded_as_a_host_reference_only_under_api_key(
-    clean_env, monkeypatch, policy, exported, reference
+    clean_env, monkeypatch, policy, exported, forwarded
 ):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
     if exported:
         monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", "wrkspc_SYNTHETIC")
     spec = _issue_spec(clean_env, "claude", policy)
-    assert spec["remoteEnv"].get("ANTHROPIC_WORKSPACE_ID") == reference
-    assert "wrkspc_SYNTHETIC" not in json.dumps(spec)
+    assert ("ANTHROPIC_WORKSPACE_ID" in spec.forwarded_env_keys) == forwarded
+    assert "ANTHROPIC_WORKSPACE_ID" not in spec.env
+    assert "wrkspc_SYNTHETIC" not in json.dumps(spec.to_dict())
 
 
 @pytest.mark.parametrize(
@@ -844,13 +842,12 @@ def test_auth_status_in_sandbox_mounted_booley_dir(clean_env, monkeypatch, capsy
     assert "revoke" not in output
 
 
-def test_auth_status_host_external_booley_dir_expands_tilde_bypasses_cache_and_rejects_retired(
+def test_auth_status_host_external_booley_dir_expands_tilde_and_rejects_retired(
     clean_env, monkeypatch, capsys
 ):
-    """Host auth --status expands ~, ignores a warmed cache, and surfaces retired-layout errors."""
+    """Host auth --status expands ~ and surfaces retired-layout errors."""
     import argparse
 
-    from booley.core import booley_dir
     from booley.core.booley_layout import BooleyLayoutError
     from booley.harness import auth_cmd
 
@@ -866,11 +863,6 @@ def test_auth_status_host_external_booley_dir_expands_tilde_bypasses_cache_and_r
     (ext / "booley.toml").write_bytes(b'[agent]\nclis = ["claude"]\nauth = "subscription"\n')
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
-
-    # Warm the module cache with the local .booley directory first.
-    booley_dir.reset_cache()
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    assert booley_dir.resolve_booley_dir(root) == (root / ".booley").resolve()
 
     # Tilde-prefixed external BOOLEY_DIR must still be expanded and read.
     monkeypatch.setenv("BOOLEY_DIR", "~/ext-booley")

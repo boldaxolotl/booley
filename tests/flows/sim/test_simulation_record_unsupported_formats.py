@@ -21,8 +21,6 @@ from booley.flows.sim.record.codec import (
     decode_simulation_record_manifest,
     decode_simulator_bundle,
 )
-from booley.flows.sim.record.store import SimulationRecordStore
-from tests.flows.sim.simulation_record_test_support import _retained_invocation
 from tests.flows.sim.test_simulation_record_manifest_codec import _manifest
 
 _MANIFEST = "booley.simulation-campaign-manifest/"
@@ -89,37 +87,15 @@ def _rewrite(path: Path, raw: bytes) -> None:
     path.write_bytes(raw)
 
 
-@pytest.mark.parametrize(
-    "entry", ["decoder_v1", "decoder_v2", "store_in_report_layout", "store_outside_report_layout"]
-)
-def test_a_0_3_0_manifest_is_refused_naming_an_older_booley(
-    tmp_path: Path, reports: Path, entry: str
-) -> None:
-    version = entry[-2:] if entry.startswith("decoder") else "v1"
-    invocation = None
-    if entry.startswith("decoder"):
-        raw = _as_030_manifest(canonical_json_bytes(_manifest()), version)
-
-        def load() -> object:
-            return decode_simulation_record_manifest(raw)
-
-    elif entry == "store_in_report_layout":
-        invocation = copy_older_invocation("0.3.0", "complete", reports)
-        load = SimulationRecordStore(invocation / "targets" / "sim" / "campaign").load_manifest
-    else:
-        store = SimulationRecordStore(tmp_path / "campaign")
-        store.root.mkdir()
-        store.manifest_path.write_bytes(_as_030_manifest(canonical_json_bytes(_manifest()), "v1"))
-        load = store.load_manifest
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_a_0_3_0_manifest_is_refused_naming_an_older_booley(version: str) -> None:
+    raw = _as_030_manifest(canonical_json_bytes(_manifest()), version)
 
     with pytest.raises(ValueError) as excinfo:
-        load()
+        decode_simulation_record_manifest(raw)
 
     _assert_unsupported_type(excinfo.value)
-    _assert_refused(str(excinfo.value), _MANIFEST + version, invocation)
-    if entry == "store_outside_report_layout":
-        # No report layout, so there is no invocation directory to name.
-        assert "delete the Simulation invocation directory" not in str(excinfo.value)
+    _assert_refused(str(excinfo.value), _MANIFEST + version, None)
 
 
 def test_a_schema_less_projection_cannot_authenticate_a_coverage_record() -> None:
@@ -137,7 +113,6 @@ def test_a_schema_less_projection_cannot_authenticate_a_coverage_record() -> Non
 
 
 _SNAPSHOT_V2 = "booley.executable-snapshot/v2"
-_PREVIOUS_RESULT = "booley.simulation-result/v4"
 _PREVIOUS_BUNDLE = "booley.simulator-bundle/v2"
 
 
@@ -159,29 +134,3 @@ def test_previous_version_documents_are_refused(schema: str, decode) -> None:
 def test_a_snapshot_document_that_is_not_a_retired_format_is_corrupt(raw: bytes) -> None:
     with pytest.raises(codec.SimulationRecordIntegrityError):
         codec.refuse_retired_document(raw)
-
-
-@pytest.mark.parametrize("document", ["result", "snapshot"])
-def test_a_previous_version_document_is_refused_by_scan_naming_its_invocation(
-    tmp_path, document: str
-) -> None:
-    reports, _project_data, store = _retained_invocation(tmp_path)
-    if document == "result":
-        schema = _PREVIOUS_RESULT
-        result_path = next(store.root.glob("work-items/*/result.json"))
-        result = json.loads(result_path.read_bytes())
-        result["$schema"] = schema
-        result["executable_snapshot"] = result.pop("bundle_verification")
-        _rewrite(result_path, canonical_json_bytes(result))
-    else:
-        schema = _SNAPSHOT_V2
-        (attempt,) = store.root.glob("work-items/*/attempts/*")
-        snapshot = attempt / "snapshot" / "snapshot.json"
-        snapshot.parent.mkdir()
-        snapshot.write_bytes((_FIXTURES / "simulation_record" / "snapshot.json").read_bytes())
-
-    with pytest.raises(ValueError) as excinfo:
-        store.scan()
-
-    _assert_unsupported_type(excinfo.value)
-    _assert_refused(str(excinfo.value), schema, reports / "sim/1")

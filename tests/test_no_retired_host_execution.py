@@ -8,7 +8,13 @@ import pytest
 from booley.runtime import process_group
 from booley.targets.domain import TargetRef, flow_can_drive
 
-_FORBIDDEN_MODULES = ("booley.feedback", "booley.host_mcp", "booley.mcp_tools", "booley.tools")
+_FORBIDDEN_MODULES = (
+    "booley.feedback",
+    "booley.flows.synth.backends.configure",
+    "booley.host_mcp",
+    "booley.mcp_tools",
+    "booley.tools",
+)
 _FORBIDDEN_SYMBOLS = (
     "CLASS_HOST",
     "max_host",
@@ -57,11 +63,10 @@ def test_production_has_no_retired_host_execution_symbols() -> None:
             if isinstance(node, ast.Import)
             for alias in node.names
         }
-        imports.update(
-            node.module or ""
-            for node in ast.walk(tree)
-            if isinstance(node, ast.ImportFrom) and node.level == 0
-        )
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 0:
+                imports.add(node.module or "")
+                imports.update(f"{node.module}.{alias.name}" for alias in node.names)
         for forbidden in _FORBIDDEN_MODULES:
             assert not any(
                 module == forbidden or module.startswith(f"{forbidden}.") for module in imports
@@ -77,14 +82,6 @@ def test_production_has_no_retired_host_execution_symbols() -> None:
             f"retired direct EDA launcher remains in {path}: "
             f"{sorted(function_names & _FORBIDDEN_FUNCTIONS)}"
         )
-
-
-def test_yosys_configure_surface_has_no_run_action() -> None:
-    # private: the argparse parser has no public builder; this pins that it has no ``run`` action.
-    from booley.flows.synth.backends.configure import _build_parser
-
-    with pytest.raises(SystemExit):
-        _build_parser().parse_args(["run"])
 
 
 def test_retired_packages_and_flat_root_modules_are_absent() -> None:

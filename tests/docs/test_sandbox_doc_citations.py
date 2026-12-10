@@ -31,10 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "src/booley/data"
 SKILLS = DATA / "skills"
 # Python modules whose string literals are agent-facing runtime messages.
-MESSAGE_MODULES = (
-    ROOT / "src/booley/specialists/review_contract.py",
-    ROOT / "src/booley/runtime/worktrees/_pairing.py",
-)
+MESSAGE_MODULES = (ROOT / "src/booley/specialists/review_contract.py",)
 
 _FIXED_PATH = re.compile(r"/booley-docs/(?P<name>[\w-]+\.md)(?:#(?P<anchor>[\w-]+))?")
 _SECTION = re.compile(r"""[`*_)\]]*\s*→\s*(?:"(?P<a>[^"]+)"|“(?P<b>[^”]+)”|`(?P<c>[^`]+)`)""")

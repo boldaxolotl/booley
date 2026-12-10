@@ -23,6 +23,7 @@ from booley.flows.base import FlowMechanics
 from booley.flows.memory_admission import job_threads_at_start
 from booley.flows.sim.execution.contract import SimulationPreview
 from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.capacity import (
     LeaseLostError,
     SimulationRecordCapacity,
@@ -38,7 +39,6 @@ from booley.flows.sim.record.coordinator import (
 from booley.flows.sim.record.flow_planning import plan_ordinary_hdl_simulation_record
 from booley.flows.sim.record.model import create_simulation_record_plan
 from booley.flows.sim.record.scheduler import BoundedSimulationRecordScheduler, ScheduledAttempt
-from booley.flows.sim.record.store import SimulationRecordStore
 from booley.runtime.execution_records import (
     ExecutionId,
     child_context_matches,
@@ -87,6 +87,9 @@ from tests.flows.sim.simulation_record_test_support import (
     _three_item_manifest,
     _two_item_manifest,
     _wait_until,
+    announced_attempts,
+    publish_record,
+    recovery_of,
 )
 from tests.memory_budget_support import pin_budget
 from tests.time_budget import hang_guard_s
@@ -116,8 +119,8 @@ def _child_permit(capacity: SimulationRecordCapacity, work_item_id: str = "item"
 def _record_project(tmp_path: Path):
     """A published two-item manifest, its store, and an empty project with a Booley Directory."""
     manifest = _two_item_manifest()
-    simulation_record_store = SimulationRecordStore(tmp_path / "record")
-    simulation_record_store.publish_manifest(manifest)
+    simulation_record_store = SimulatorBundleStore(tmp_path / "record")
+    publish_record(simulation_record_store.root, manifest, tmp_path)
     project = tmp_path / "project"
     (project / ".booley").mkdir(parents=True, exist_ok=True)
     return manifest, simulation_record_store, project
@@ -533,8 +536,8 @@ class _ExitsDuringFinalWait(threading.Event):
 def test_shutdown_deadline_does_not_fail_when_every_worker_already_exited(tmp_path: Path) -> None:
     """Regression for #977: a lane that exits in the final wait is a clean shutdown."""
     manifest = _two_item_manifest()
-    simulation_record_store = SimulationRecordStore(tmp_path / "record")
-    simulation_record_store.publish_manifest(manifest)
+    simulation_record_store = SimulatorBundleStore(tmp_path / "record")
+    publish_record(simulation_record_store.root, manifest, tmp_path)
     # A zero budget means the shutdown deadline has always passed after the wait.
     capacity = SimpleNamespace(
         managed=False,
@@ -573,13 +576,14 @@ def test_managed_simulation_record_publishes_lane_results_in_plan_order_and_clea
         state.handle.project_root = project
         common = main / ".booley"
     executor = _parallel_executor(monkeypatch, state)
+    announced = announced_attempts(monkeypatch)
     outcome, slot_store, invocation = _run_parallel_simulation_record(
         tmp_path, manifest, plan, project, executor, slots
     )
     assert outcome.complete is True
     assert outcome.aggregate_grade == "fail"
     assert state.compile_count == 1
-    lanes = _assert_child_claim_integrity(invocation, slot_store, plan, common)
+    lanes = _assert_child_claim_integrity(invocation, slot_store, plan, common, announced)
     if checkout is not None:
         for lane in lanes:  # Job status and cancel take the default location
             assert SlotRecovery().execution_is_terminal(lane.root.name)
@@ -618,18 +622,10 @@ def _run_parallel_simulation_record(tmp_path, manifest, plan, project, executor,
     return outcome, slot_store, invocation
 
 
-def _assert_child_claim_integrity(invocation, slot_store, plan, project_data) -> list:
-    store = SimulationRecordStore(invocation / "targets/sim/record")
-    summary = json.loads(store.summary_path.read_text())
-    assert summary["completed"] == list(plan.work_item_ids)
-    attempts = [
-        document
-        for document in (
-            json.loads(path.read_bytes())
-            for path in store.root.glob("work-items/*/attempts/*/attempt.json")
-        )
-        if document["child_execution_id"] is not None
-    ]
+def _assert_child_claim_integrity(invocation, slot_store, plan, project_data, announced) -> list:
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
+    assert recovery_of(store).completed == plan.work_item_ids
+    attempts = [document for document in announced if document["child_execution_id"] is not None]
     assert attempts, "the parallel run scheduled no lane attempt"
     lanes = []
     for attempt in attempts:
@@ -662,7 +658,6 @@ def test_unsized_memory_admitted_simulation_record_runs_work_items_without_child
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A Flow admitted by memory whose Simulation Record sizes no items runs them in series (#3701)."""
-    from booley.flows import endpoint_admission
     from booley.flows.endpoint_admission import AdmissionGate
     from booley.flows.synth.flow import AsicSynthesizeFlow
     from booley.runtime.job_slots import CLASS_MEMORY
@@ -671,12 +666,13 @@ def test_unsized_memory_admitted_simulation_record_runs_work_items_without_child
     plan = create_simulation_record_plan(manifest)
     project, state = _parallel_environment(tmp_path)
     executor = _parallel_executor(monkeypatch, state)
+    attempts = announced_attempts(monkeypatch)
     booley_dir = project / ".booley"
     pin_budget(monkeypatch, 1000)
     monkeypatch.setenv("BOOLEY_RUNTIME_EXECUTION_ID", "a" * 32)
     monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
     monkeypatch.delenv(INHERITED_SLOT_ENV, raising=False)
-    monkeypatch.setattr(endpoint_admission, "resolve_common_booley_dir", lambda: booley_dir)
+    monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
     invocation = tmp_path / "reports" / "000001"
     invocation.mkdir(parents=True)
 
@@ -695,11 +691,6 @@ def test_unsized_memory_admitted_simulation_record_runs_work_items_without_child
     runs = sorted(state.intervals, key=lambda interval: interval[1])
     assert [name for name, _start, _end in runs] == ["alpha", "beta", "gamma"]
     assert all(left[2] <= right[1] for left, right in pairwise(runs))
-    store = SimulationRecordStore(invocation / "targets/sim/record")
-    attempts = [
-        json.loads(path.read_bytes())
-        for path in store.root.glob("work-items/*/attempts/*/attempt.json")
-    ]
     assert len(attempts) == 3
     assert [attempt["child_execution_id"] for attempt in attempts] == [None] * 3
 

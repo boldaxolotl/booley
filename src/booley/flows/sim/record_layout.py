@@ -10,7 +10,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-# ``<invocation>/targets/<Target>/record/manifest.json`` is the Simulation Record.
+# ``<invocation>/targets/<Target>/record/`` holds the Simulation Record's attempts and bundles;
+# ``<invocation>/targets/<Target>/simulation.json`` is its authority.
 RECORD_DIRECTORY = "record"
 # ``.../attempts/<attempt>/coverage-record/`` is one attempt's Coverage Record.
 COVERAGE_RECORD_DIRECTORY = "coverage-record"
@@ -39,13 +40,19 @@ def refuse_older_manifest_path(path: Path) -> None:
         path.name == "manifest.json"
         and path.parent.name == _OLDER_RECORD_DIRECTORY
         and len(path.parents) > 3
-        and path.parents[2].name == "targets"
-        and os.path.lexists(path.parent)
+    ):
+        refuse_older_target_directory(path.parents[1])
+
+
+def refuse_older_target_directory(target_root: Path) -> None:
+    """Refuse ``<invocation>/targets/<Target>`` when it holds the older ``campaign/`` directory."""
+    if target_root.parent.name == "targets" and os.path.lexists(
+        target_root / _OLDER_RECORD_DIRECTORY
     ):
         raise _refusal(
             "Simulation Campaign directory",
-            f"targets/{path.parents[1].name}/{_OLDER_RECORD_DIRECTORY}",
-            path.parents[3],
+            f"targets/{target_root.name}/{_OLDER_RECORD_DIRECTORY}",
+            target_root.parents[1],
         )
 
 

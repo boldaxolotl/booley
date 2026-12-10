@@ -9,7 +9,6 @@ from types import MappingProxyType
 from typing import Any
 
 import pytest
-from tests.devcontainer_spec_support import build_spec
 from tests.fake_docker_executable import install_fake_docker
 from tests.host_platform_fake import use_windows_paths
 from tests.subprocess_budget import run_bounded_child
@@ -17,10 +16,9 @@ from tests.time_budget import hang_guard_s
 
 from booley.config import gateway
 from booley.core import docker_cli
-from booley.runtime import auth_token
+from booley.runtime import auth_token, sandbox_spec
 from booley.runtime.platform_paths import docker_mount_path
 from booley.runtime.sandbox_spec import BindMount, SandboxSpec, VolumeMount
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import session_argv, session_runtime
 
 
@@ -31,142 +29,21 @@ def workspace(tmp_path: Path) -> Path:
     return ws
 
 
-def _spec(app: str = "claude", **kwargs) -> dict:
-    defaults = {
-        "booley_dir_source": "/c/ws/i2c/.booley",
-        "mcp_start_command": dc.mcp_post_start_command(),
-    }
-    return build_spec(app, **{**defaults, **kwargs})
-
-
-def _argv(spec: dict, workspace: Path) -> session_argv.DockerRunArgv:
-    return session_argv.docker_run_argv(spec, workspace, "booley-session-i2c")
-
-
 def _flag_values(argv: list[str], flag: str) -> list[str]:
     return [argv[i + 1] for i, a in enumerate(argv) if a == flag]
 
 
-def test_session_runtime_does_not_expose_the_translation() -> None:
+def test_only_the_typed_launch_translation_remains() -> None:
     names = {"substitute", "docker_run_argv", "DockerRunArgv", "exec_argv", "hook_argv"}
     assert not names & vars(session_runtime).keys()
-
-
-# ---------------------------------------------------------------------------
-# substitute()
-# ---------------------------------------------------------------------------
-
-
-class TestSubstitute:
-    @pytest.mark.parametrize(
-        ("value", "expected"),
-        [
-            ("${localEnv:CLAUDE_CODE_OAUTH_TOKEN}", ""),
-            # Fail loudly at docker, rather than silently mounting the wrong path.
-            ("${containerEnv:HOME}", "${containerEnv:HOME}"),
-        ],
-        ids=["unset-local-env", "unknown-variable"],
-    )
-    def test_unresolved_variables(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch, value: str, expected: str
-    ) -> None:
-        monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
-        assert session_argv.substitute(value, workspace) == expected
-
-
-# ---------------------------------------------------------------------------
-# docker_run_argv()
-# ---------------------------------------------------------------------------
-
-
-class TestDockerRunArgv:
-    def test_names_a_detached_container(self, workspace: Path):
-        argv = _argv(_spec(), workspace)
-        assert argv[:5] == ["docker", "run", "-d", "--name", "booley-session-i2c"]
-
-    def test_ends_with_image_then_keepalive(self, workspace: Path):
-        argv = _argv(_spec(image="booley-sandbox"), workspace)
-        assert argv[-3:] == ["booley-sandbox", "sleep", "infinity"]
-
-    def test_workspace_and_booley_dir_are_mounted(self, workspace: Path):
-        from booley.runtime.platform_paths import docker_mount_path
-
-        mounts = _flag_values(_argv(_spec(), workspace), "--mount")
-        assert f"source={docker_mount_path(workspace)},target=/work,type=bind" in mounts
-        assert "source=/c/ws/i2c/.booley,target=/booley,type=bind" in mounts
-
-    def test_readonly_credential_mounts_survive_translation(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        monkeypatch.setenv("OPENAI_API_KEY", "SYNTHETIC_CODEX_KEY")
-        spec = _spec(
-            app=dc.APP_CODEX,
-            policy="api_key",
-            token_source="/c/home/openai-api-key",
-            credentials={"OPENAI_API_KEY": "SYNTHETIC_CODEX_KEY"},
-        )
-        mounts = _flag_values(_argv(spec, workspace), "--mount")
-        creds = [m for m in mounts if "booley-api-key-seed" in m]
-        assert creds and creds[0].endswith(",readonly")
-
-    def test_state_volume_basename_is_substituted(self, workspace: Path):
-        mounts = _flag_values(_argv(_spec(), workspace), "--mount")
-        assert "source=booley-claude-state-i2c,target=/home/agent/.claude,type=volume" in mounts
-
-    def test_remote_env_becomes_e_flags(self, workspace: Path):
-        env = _flag_values(_argv(_spec(), workspace), "-e")
-        assert "BOOLEY_MCP_DEVELOPER_AGENT=1" in env
-        assert "BOOLEY_DIR=/booley" in env
-        assert "BOOLEY_AGENT_APP=claude" in env
-        assert "HTTP_PROXY=http://booley-proxy:8080" in env
-
-    def test_user_and_workdir(self, workspace: Path):
-        argv = _argv(_spec(), workspace)
-        assert _flag_values(argv, "--user") == ["agent"]
-        assert _flag_values(argv, "--workdir") == ["/work"]
-
-    def test_run_args_carry_network_label_and_hardening(self, workspace: Path):
-        argv = _argv(_spec(memory="8g"), workspace)
-        assert "--init" in argv
-        assert _flag_values(argv, "--network") == [dc.EGRESS_NETWORK]
-        assert _flag_values(argv, "--label") == [dc.INTERACTIVE_ROLE_LABEL]
-        assert _flag_values(argv, "--cap-drop") == ["ALL"]
-        assert _flag_values(argv, "--security-opt") == ["no-new-privileges"]
-        assert _flag_values(argv, "--pids-limit") == [str(dc.SESSION_PIDS_LIMIT)]
-        assert _flag_values(argv, "--memory") == ["8g"]
-
-    def test_no_image_is_a_session_error(self, workspace: Path):
-        with pytest.raises(session_argv.SessionError, match="no 'image'"):
-            session_argv.docker_run_argv({}, workspace, "x")
-
-    def test_oauth_token_is_resolved_not_passed_literally(self, workspace: Path, monkeypatch):
-        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-tok")
-        spec = _spec(credentials={"CLAUDE_CODE_OAUTH_TOKEN": "PLAN_VALUE_UNUSED"})
-        argv = _argv(spec, workspace)
-        env = _flag_values(argv, "-e")
-        assert "CLAUDE_CODE_OAUTH_TOKEN" in env
-        assert "sk-tok" not in str(argv)
-        assert argv.environment["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-tok"
-
-
-def test_docker_run_argv_ignores_leftover_claude_token_and_forwards_export(
-    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
-    legacy = tmp_path / "config" / "booley" / "claude-oauth-token"
-    legacy.parent.mkdir(parents=True, exist_ok=True)
-    legacy.write_bytes(b"SYNTHETIC_STORED_TOKEN\n")
-    (workspace / ".booley").mkdir()
-    (workspace / ".booley" / "booley.toml").write_bytes(b'[agent]\nclis = ["claude"]\n')
-    spec = _spec(credentials={"CLAUDE_CODE_OAUTH_TOKEN": "PLAN_VALUE_UNUSED"})
-
-    argv_unset = _argv(spec, workspace)
-    assert argv_unset.environment["CLAUDE_CODE_OAUTH_TOKEN"] == ""
-
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_EXPORTED_TOKEN")
-    argv_exported = _argv(spec, workspace)
-    assert argv_exported.environment["CLAUDE_CODE_OAUTH_TOKEN"] == "SYNTHETIC_EXPORTED_TOKEN"
+    retired = {
+        "LOCAL_ENV_RE",
+        "substitute",
+        "docker_run_argv",
+        "allowed_credential_keys",
+        "require_forwarded_gateway",
+    }
+    assert not retired & vars(session_argv).keys()
 
 
 class TestExecArgv:
@@ -221,11 +98,11 @@ def _typed_spec(workspace: Path, **overrides: Any) -> SandboxSpec:
         "remote_user": "agent",
         "agent_app": "claude",
         "cli_policies": {"claude": "subscription"},
-        "network": dc.EGRESS_NETWORK,
+        "network": sandbox_spec.EGRESS_NETWORK,
         "extra_networks": ("booley-license",),
         "memory": "8g",
         "memory_swap": "8g",
-        "pids_limit": dc.SESSION_PIDS_LIMIT,
+        "pids_limit": sandbox_spec.SESSION_PIDS_LIMIT,
         "bind_mounts": (
             BindMount(source=docker_mount_path(workspace), target="/work"),
             BindMount(
@@ -286,6 +163,36 @@ def _matching_state(spec: SandboxSpec, *, extra_env: list[str] | None = None) ->
     }
 
 
+def test_launch_ignores_leftover_claude_token_and_forwards_export(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_env(monkeypatch, tmp_path)
+    legacy = tmp_path / "xdg" / "booley" / "claude-oauth-token"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(b"SYNTHETIC_STORED_TOKEN\n")
+    spec = _typed_spec(workspace, forwarded_env_keys=("CLAUDE_CODE_OAUTH_TOKEN",))
+
+    argv = session_argv.docker_run_argv_from_spec(spec, "c1")
+    assert argv.environment["CLAUDE_CODE_OAUTH_TOKEN"] == ""
+
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_EXPORTED_TOKEN")
+    argv = session_argv.docker_run_argv_from_spec(spec, "c1")
+    assert argv.environment["CLAUDE_CODE_OAUTH_TOKEN"] == "SYNTHETIC_EXPORTED_TOKEN"
+
+
+_POLICY = "credential environment violates Sandbox policy"
+_REFRESH = "requires the launching process credential"
+_GATEWAY_KEYS = (gateway.GATEWAY_URL_ENV, gateway.GATEWAY_TOKEN_ENV)
+
+
+def _gateway_overrides(*forwarded: str) -> dict[str, Any]:
+    return {
+        "agent_app": "codex",
+        "cli_policies": {"codex": gateway.GATEWAY_AUTH},
+        "forwarded_env_keys": forwarded,
+    }
+
+
 class TestDockerRunArgvFromSpec:
     def test_serializes_spec_flags_verbatim_without_template_substitution(
         self, workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -298,10 +205,10 @@ class TestDockerRunArgvFromSpec:
         assert "--init" in argv
         assert _flag_values(argv, "--user") == ["agent"]
         assert _flag_values(argv, "--workdir") == ["/work"]
-        assert _flag_values(argv, "--network") == [dc.EGRESS_NETWORK, "booley-license"]
+        assert _flag_values(argv, "--network") == [sandbox_spec.EGRESS_NETWORK, "booley-license"]
         assert _flag_values(argv, "--cap-drop") == ["ALL"]
         assert _flag_values(argv, "--security-opt") == ["no-new-privileges:true"]
-        assert _flag_values(argv, "--pids-limit") == [str(dc.SESSION_PIDS_LIMIT)]
+        assert _flag_values(argv, "--pids-limit") == [str(sandbox_spec.SESSION_PIDS_LIMIT)]
         assert _flag_values(argv, "--memory") == ["8g"]
         assert _flag_values(argv, "--memory-swap") == ["8g"]
         assert _flag_values(argv, "--label") == [
@@ -400,74 +307,125 @@ class TestDockerRunArgvFromSpec:
         assert gateway.GATEWAY_TOKEN_COMMAND_ENV in _flag_values(gw_cmd_argv, "-e")
         assert gw_cmd_argv.environment[gateway.GATEWAY_TOKEN_COMMAND_ENV] == "print-token"
 
+        # A missing key for the non-default Codex must not block the whole Sandbox.
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_ANTHROPIC")
+        monkeypatch.delenv("OPENAI_API_KEY")
+        stored.unlink()
+        both = _typed_spec(
+            workspace,
+            cli_policies={"claude": "api_key", "codex": "api_key"},
+            forwarded_env_keys=("ANTHROPIC_API_KEY", "OPENAI_API_KEY"),
+        )
+        both_argv = session_argv.docker_run_argv_from_spec(both, "c4")
+        assert both_argv.environment["ANTHROPIC_API_KEY"] == "SYNTHETIC_ANTHROPIC"
+        assert both_argv.environment["OPENAI_API_KEY"] == ""
+        assert "SYNTHETIC_ANTHROPIC" not in str(both_argv)
+
     @pytest.mark.parametrize(
-        ("overrides", "env_set", "inject_literal_secret"),
+        ("overrides", "env_set", "literal_key", "message"),
         [
-            ({}, {}, True),
-            ({"forwarded_env_keys": ("ANTHROPIC_API_KEY",)}, {}, False),
-            ({"forwarded_env_keys": (gateway.GATEWAY_URL_ENV,)}, {}, False),
-            (
-                {
-                    "agent_app": "codex",
-                    "cli_policies": {"codex": gateway.GATEWAY_AUTH},
-                    "forwarded_env_keys": (gateway.GATEWAY_URL_ENV,),
-                },
+            pytest.param({}, {}, "OPENAI_API_KEY", _POLICY, id="literal-api-key"),
+            pytest.param({}, {}, gateway.GATEWAY_TOKEN_ENV, _POLICY, id="literal-gateway-value"),
+            pytest.param(
+                {"forwarded_env_keys": ("ANTHROPIC_API_KEY",)},
                 {},
-                False,
+                None,
+                _POLICY,
+                id="unlisted-key",
             ),
-            (
-                {
-                    "agent_app": "codex",
-                    "cli_policies": {"codex": gateway.GATEWAY_AUTH},
-                    "forwarded_env_keys": (gateway.GATEWAY_URL_ENV, gateway.GATEWAY_TOKEN_ENV),
-                },
+            pytest.param(
+                {"forwarded_env_keys": (gateway.GATEWAY_URL_ENV,)},
                 {},
-                False,
+                None,
+                _POLICY,
+                id="gateway-key-without-gateway-policy",
             ),
-            (
-                {
-                    "agent_app": "codex",
-                    "cli_policies": {"codex": gateway.GATEWAY_AUTH},
-                    "forwarded_env_keys": (gateway.GATEWAY_URL_ENV, gateway.GATEWAY_TOKEN_ENV),
-                },
+            pytest.param(
+                _gateway_overrides(gateway.GATEWAY_URL_ENV),
+                {},
+                None,
+                _POLICY,
+                id="no-token-source-issued",
+            ),
+            pytest.param(
+                _gateway_overrides(*_GATEWAY_KEYS),
+                {},
+                None,
+                "BOOLEY_GATEWAY_URL is not set",
+                id="gateway-url-unset",
+            ),
+            pytest.param(
+                _gateway_overrides(*_GATEWAY_KEYS),
                 {gateway.GATEWAY_URL_ENV: "http://bad.example", gateway.GATEWAY_TOKEN_ENV: "tok"},
-                False,
+                None,
+                "BOOLEY_GATEWAY_URL",
+                id="invalid-gateway-url",
             ),
-            (
+            pytest.param(
+                _gateway_overrides(*_GATEWAY_KEYS),
                 {
-                    "agent_app": "codex",
-                    "cli_policies": {"codex": gateway.GATEWAY_AUTH},
-                    "forwarded_env_keys": (
-                        gateway.GATEWAY_URL_ENV,
-                        gateway.GATEWAY_TOKEN_ENV,
-                        gateway.GATEWAY_TOKEN_COMMAND_ENV,
-                    ),
+                    gateway.GATEWAY_URL_ENV: "https://gw.example.test",
+                    gateway.GATEWAY_TOKEN_COMMAND_ENV: "print-token",
                 },
-                {},
-                False,
+                None,
+                "BOOLEY_GATEWAY_TOKEN is not set",
+                id="other-token-source",
             ),
-            (
+            pytest.param(
+                _gateway_overrides(*_GATEWAY_KEYS),
                 {
-                    "agent_app": "codex",
-                    "cli_policies": {"codex": gateway.GATEWAY_AUTH},
-                    "forwarded_env_keys": (
-                        gateway.GATEWAY_URL_ENV,
-                        gateway.GATEWAY_TOKEN_ENV,
-                        gateway.GATEWAY_MODEL_ENV,
-                    ),
+                    gateway.GATEWAY_URL_ENV: "https://gw.example.test",
+                    gateway.GATEWAY_TOKEN_ENV: "tok",
+                    gateway.GATEWAY_TOKEN_COMMAND_ENV: "print-token",
                 },
-                {},
-                False,
+                None,
+                "exactly one",
+                id="both-token-sources-exported",
             ),
-            ({"agent_app": "claude", "cli_policies": {"claude": "api_key"}}, {}, False),
-            (
+            pytest.param(
+                _gateway_overrides(*_GATEWAY_KEYS, gateway.GATEWAY_TOKEN_COMMAND_ENV),
+                {},
+                None,
+                _POLICY,
+                id="both-token-sources-issued",
+            ),
+            pytest.param(
+                _gateway_overrides(*_GATEWAY_KEYS, gateway.GATEWAY_MODEL_ENV),
+                {},
+                None,
+                _POLICY,
+                id="unforwardable-gateway-key",
+            ),
+            pytest.param(
+                {"cli_policies": {"claude": "api_key"}},
+                {},
+                None,
+                _REFRESH,
+                id="api-key-not-forwarded",
+            ),
+            pytest.param(
+                {"cli_policies": {"claude": "api_key"}},
+                {"ANTHROPIC_API_KEY": "SYNTHETIC_LATE_KEY"},
+                None,
+                _REFRESH,
+                id="late-claude-export",
+            ),
+            pytest.param(
+                {"agent_app": "codex", "cli_policies": {"codex": "api_key"}},
+                {"OPENAI_API_KEY": "SYNTHETIC_LATE_KEY"},
+                None,
+                _REFRESH,
+                id="late-codex-export",
+            ),
+            pytest.param(
                 {
-                    "agent_app": "claude",
                     "cli_policies": {"claude": "api_key"},
                     "forwarded_env_keys": ("ANTHROPIC_API_KEY",),
                 },
                 {"ANTHROPIC_API_KEY": "  "},
-                False,
+                None,
+                _REFRESH,
+                id="blank-api-key",
             ),
         ],
     )
@@ -478,15 +436,16 @@ class TestDockerRunArgvFromSpec:
         monkeypatch: pytest.MonkeyPatch,
         overrides: dict[str, Any],
         env_set: dict[str, str],
-        inject_literal_secret: bool,
+        literal_key: str | None,
+        message: str,
     ) -> None:
         _isolate_env(monkeypatch, tmp_path)
         for k, v in env_set.items():
             monkeypatch.setenv(k, v)
         spec = _typed_spec(workspace, **overrides)
-        if inject_literal_secret:
-            object.__setattr__(spec, "env", MappingProxyType({"OPENAI_API_KEY": "SYNTHETIC_LEAK"}))
-        with pytest.raises(session_argv.SessionError):
+        if literal_key:
+            object.__setattr__(spec, "env", MappingProxyType({literal_key: "SYNTHETIC_LEAK"}))
+        with pytest.raises(session_argv.SessionError, match=message):
             session_argv.docker_run_argv_from_spec(spec, "c1")
 
 

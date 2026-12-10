@@ -78,8 +78,8 @@ _CGROUP_MEMORY_CURRENT = Path("/sys/fs/cgroup/memory.current")
 # Bounds one sample's walk of a temporary directory.
 _SAMPLE_ENTRY_LIMIT = 100_000
 
-# Synthesis runs sv2v, Yosys and OpenROAD under one ``make``; attribute each
-# tool's processes (by ``/proc/<pid>/comm``) to its own history phase.
+# Attribute each synthesis tool's processes (by ``/proc/<pid>/comm``) to its own
+# history phase.
 SYNTH_PHASES: Mapping[str, str] = {
     "sv2v": "sv2v",
     "yosys": "yosys",
@@ -122,6 +122,10 @@ class JudgedCommands:
         self._unchanged_repeats: set[int] = set()
         # An enclosing block that nested blocks join: it writes and judges for them.
         self.joinable = False
+
+    def __len__(self) -> int:
+        """How many commands are held, so a Flow can tell which index each one got."""
+        return len(self._builders)
 
     def judge(self, succeeded: bool, command: int | None = None) -> None:
         """Record the Flow's judgment of every held command, or of the one at *command*.
@@ -987,10 +991,10 @@ def _append_to_history(make_records: Callable[[], list[dict[str, Any]]]) -> None
         return
     booley_dir = _common_booley_dir.get()
     if booley_dir is None:
-        from booley.core.booley_dir import resolve_common_booley_dir
+        from booley.core.booley_dir import BooleyPaths
 
         try:
-            booley_dir = resolve_common_booley_dir()
+            booley_dir = BooleyPaths.from_ambient().common_dir
         except (OSError, RuntimeError, ValueError):
             return
     try:

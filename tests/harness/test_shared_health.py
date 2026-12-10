@@ -12,12 +12,13 @@ import pytest
 from mcp.types import TextContent
 
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
-from booley.core.booley_dir import reset_cache
 from booley.core.timefmt import rfc3339_from_datetime
-from booley.harness import auto_doctor, doctor
+from booley.harness import auto_doctor, doctor, doctor_shared
 from booley.harness import booley as cli
 from booley.runtime import health, health_presentation
+from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
+from tests.sandbox_venue_fake import place
 
 NOW = datetime(2026, 10, 12, 12, tzinfo=UTC)
 
@@ -25,17 +26,15 @@ NOW = datetime(2026, 10, 12, 12, tzinfo=UTC)
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     directory = tmp_path / ".booley"
     directory.mkdir()
     (directory / "booley.toml").write_text('[project]\nname="health-test"\n')
     yield tmp_path, directory
-    reset_cache()
 
 
 def _result(severity: Severity) -> doctor.DoctorRunResult:
-    # private: `run_doctor_result` would run every real probe; the reporter renders one result.
-    reporter = doctor._Reporter.create()
+    # `run_doctor_result` would run every real probe; the reporter renders one result.
+    reporter = doctor_shared.Reporter.create()
     observation = DiagnosticFinding(
         severity,
         "probe unavailable" if severity is Severity.FAIL else "observed",
@@ -253,8 +252,8 @@ def test_automatic_crash_becomes_shared_machinery_failure(project, monkeypatch):
 
 def test_interpreted_lint_design_findings_remain_healthy(project):
     root, directory = project
-    # private: `run_doctor_result` would run every real probe.
-    reporter = doctor._Reporter.create()
+    # `run_doctor_result` would run every real probe.
+    reporter = doctor_shared.Reporter.create()
     findings = Findings()
     result = subprocess.CompletedProcess(["lint"], 1, "RESULT: WARN (58 warnings)", "")
     # private: the public flow check runs a Sandbox command; grading its result is all this needs.
@@ -277,6 +276,7 @@ def test_interpreted_lint_design_findings_remain_healthy(project):
 
 
 def test_stale_observation_reaches_doctor_and_mcp(project, monkeypatch, capsys):
+    place(monkeypatch, RuntimeLocation.HOST)
     root, directory = project
     result = _result(Severity.FAIL)
     _write(root, directory, result, age=timedelta(days=2))
@@ -292,7 +292,7 @@ def test_stale_observation_reaches_doctor_and_mcp(project, monkeypatch, capsys):
     assert "1 FAIL" in message
     # Stale findings are never presented as current health.
     assert message.startswith(f"Automatic Doctor result is out of date ({expired}); ")
-    assert "run `booley doctor`" in message
+    assert "booley session enter -- booley doctor" in message
 
     # Doctor's session start schedules a recheck rather than announcing stale findings.
     # private: `booley session up`, the public route, starts a Sandbox.
@@ -344,14 +344,28 @@ def test_upgrade_review_fingerprint_survives_transient_sharing_error(project, mo
 @pytest.mark.parametrize("layout", LAYOUTS)
 def test_published_result_is_current_in_every_checkout(tmp_path, monkeypatch, layout, runtime):
     """One automatic Doctor result serves main and its worktrees, whoever published it."""
+
     main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime=runtime)
+    unrelated = tmp_path / "unrelated" / ".booley"
+    unrelated.mkdir(parents=True)
+    monkeypatch.setenv("BOOLEY_DIR", str(unrelated))
+    if runtime == "sandbox":
+        monkeypatch.setenv("BOOLEY_DIR", str(main / ".booley"))
+    else:
+        monkeypatch.delenv("BOOLEY_DIR", raising=False)
     clean = _result(Severity.PASS)
-    for publisher, reader in ((worktree, main), (main, worktree)):
+    for index, (publisher, reader) in enumerate(((worktree, main), (main, worktree))):
         health.publish_result(
             publisher, trigger="test", duration_s=0, diagnostics=clean.diagnostics, transcript=""
         )
-        reset_cache()  # the reader is another process in real use
         assert health.due_reason(reader) is None
         assert health.load_report(reader) is not None
+        assert health.read_health(reader) is not None
+        assert health.consume_changed_snapshot(reader, channel=f"ch-{index}") is not None
+        assert health.report_path(main / ".booley").is_file()
+        assert (health.state_dir(main / ".booley") / "announcements.json").is_file()
         assert not health.state_dir(worktree / ".booley").exists()
-        reset_cache()
+        assert not health.state_dir(unrelated).exists()
+    health.invalidate(worktree, reason="test")
+    assert (health.state_dir(main / ".booley") / "invalidated.json").is_file()
+    assert not health.state_dir(unrelated).exists()

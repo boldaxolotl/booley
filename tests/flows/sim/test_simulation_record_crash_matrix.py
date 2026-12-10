@@ -26,6 +26,7 @@ from booley.flows.sim.execution.contract import (
 )
 from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.record import collect_pre_sim_firings
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError, canonical_json_bytes
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
@@ -35,12 +36,16 @@ from booley.flows.sim.record.coordinator import (
 from booley.flows.sim.record.coverage_execution import CoverageAggregateExecutor
 from booley.flows.sim.record.model import create_simulation_record_plan
 from booley.flows.sim.record.planning import finalize_manifest
-from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.record_reports import write_compatibility_projection
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.simulation_record_test_support import (
     _admission,
     _coverage_simulation_record_plan,
+    committed_results,
+    handed_results,
+    publish_record,
+    recorded_manifest,
+    recovery_of,
 )
 from tests.flows.sim.test_coverage_transaction import NativeExecution
 from tests.flows.sim.test_simulation_record_manifest_codec import _manifest
@@ -55,7 +60,6 @@ _DURABLE_BOUNDARIES = (
     "runtime_inputs",
     "execution_evidence",
     "simulation_result",
-    "summary_replace",
 )
 _CRASH_POINTS = (
     *(f"{side}:{boundary}" for boundary in _DURABLE_BOUNDARIES for side in ("before", "after")),
@@ -130,7 +134,7 @@ class _CrashGroup:
         self.launches = launches
         self.artifact_paths = (build_root / "simv",)
         self.compile_surface = SimpleNamespace(
-            project_root=build_root.parent.resolve(), authored_paths=(), optional_paths=()
+            project_root=build_root.parent.resolve(), authored_paths=()
         )
 
     def compile(self):
@@ -218,11 +222,15 @@ def _crash_environment(tmp_path: Path):
     return project, build_root, run_log
 
 
+def _record_file(store: SimulatorBundleStore) -> Path:
+    return store.root.parent / "simulation.json"
+
+
 def _resume_crashed_simulation_record(simulation_record, request, store, plan, crash_point):
     if crash_point == "before:manifest_commit":
-        assert not store.manifest_path.exists()
+        assert not _record_file(store).exists()
         return simulation_record.run(request)
-    assert store.manifest_path.is_file()
+    assert _record_file(store).is_file()
     return simulation_record.run(
         NewSimulationRecordRunRequest(
             plan,
@@ -237,12 +245,8 @@ def _resume_crashed_simulation_record(simulation_record, request, store, plan, c
 
 
 def _assert_crash_recovery(outcome, store, crash_point, launches, crash) -> None:
-    recovered = store.scan().items[0]
-    committed = crash_point in {
-        "after:simulation_result",
-        "before:summary_replace",
-        "after:summary_replace",
-    }
+    recovered = recovery_of(store).items[0]
+    committed = crash_point == "after:simulation_result"
     pre_attempt = crash_point in {"before:manifest_commit", "after:manifest_commit"}
     assert outcome.complete is True
     assert recovered.state == "complete"
@@ -261,6 +265,7 @@ def test_serial_publication_boundary_resume_matrix(
     crash = _CrashOnce(crash_point)
     case = _serial_case(tmp_path / "case", monkeypatch, route == "shared")
     manifest, store = case.manifest, case.store
+    handed = handed_results(monkeypatch)
 
     with inject_faults(crash):
         with pytest.raises(_InjectedProcessDeath, match=crash_point):
@@ -274,17 +279,16 @@ def test_serial_publication_boundary_resume_matrix(
     assert bool(private_builds) == (route == "private")
     from booley.flows.sim.record.codec import MANIFEST_SCHEMA, RESULT_SCHEMA
 
-    assert store.load_manifest().document["$schema"] == MANIFEST_SCHEMA
-    result_paths = list(store.root.glob("work-items/*/result.json"))
-    assert len(result_paths) == len(manifest.document["work_items"])
-    for path in result_paths:
-        result = json.loads(path.read_bytes())
-        assert result["$schema"] == RESULT_SCHEMA
-        assert result["bundle_verification"]["verified_after_exit"] is True
+    assert recorded_manifest(store).document["$schema"] == MANIFEST_SCHEMA
+    committed = committed_results(store)
+    assert len(committed) == len(manifest.document["work_items"])
+    full = {result.document["work_item_id"]: result.document for result in handed}
+    for work_item_id, result in committed.items():
+        assert full[work_item_id]["$schema"] == RESULT_SCHEMA
+        assert full[work_item_id]["bundle_verification"]["verified_after_exit"] is True
         assert all("test_run" in observation for observation in result["observations"])
-        attempt = (
-            path.parent / "attempts" / f"{result['attempt_ordinal']:04d}-{result['attempt_id']}"
-        )
+        attempt = store.work_item_directory(work_item_id) / "attempts"
+        attempt /= f"{result['attempt_ordinal']:04d}-{result['attempt_id']}"
         (log,) = [item for item in result["evidence"] if item["kind"] == "live_run_log"]
         assert log["path"] == "execution-evidence/run.log"
         kept = (attempt / log["path"]).read_bytes()
@@ -319,8 +323,8 @@ def test_coverage_aggregate_boundary_resume_matrix(tmp_path: Path, crash_point: 
     assert outcome.complete is True
     assert crash.tripped is True
     # The crashed attempt stays on disk; the resume adds exactly one.
-    assert store.scan().items[0].attempt_count == 2
-    assert len(list(store.root.glob("work-items/*/result.json"))) == 1
+    assert recovery_of(store).items[0].attempt_count == 2
+    assert len(committed_results(store)) == 1
 
 
 # --- Process death in the middle of a durable write (#4213) -------------------------
@@ -488,7 +492,7 @@ def _staging_of(boundary: str) -> tuple[str, ...]:
 class _SerialCase:
     record: SimulationRecord
     request: NewSimulationRecordRunRequest
-    store: SimulationRecordStore
+    store: SimulatorBundleStore
     manifest: object
     plan: object
     launches: list[int]
@@ -523,7 +527,7 @@ def _serial_case(root: Path, monkeypatch: pytest.MonkeyPatch, shared: bool):
     return _SerialCase(
         SimulationRecord(executor),
         request,
-        SimulationRecordStore(invocation / "targets" / "sim" / "record"),
+        SimulatorBundleStore(invocation / "targets" / "sim" / "record"),
         manifest,
         plan,
         launches,
@@ -583,9 +587,9 @@ def _comparable(value, *, per_root: bool = False):
     }
 
 
-def _comparable_results(store: SimulationRecordStore, *, per_root: bool = False) -> list[object]:
-    paths = sorted(store.root.glob("work-items/*/result.json"))
-    return [_comparable(json.loads(path.read_bytes()), per_root=per_root) for path in paths]
+def _comparable_results(store: SimulatorBundleStore, *, per_root: bool = False) -> list[object]:
+    results = sorted(committed_results(store).items())
+    return [_comparable(dict(result), per_root=per_root) for _item, result in results]
 
 
 _STAGED_TMP = re.compile(r"\..+\.[0-9a-f]{16}\.tmp")
@@ -615,7 +619,8 @@ def _serial_kill_case(
             side_file, phase, killed.target_directory, staging=_staging_of(boundary)
         )
 
-        crash_point = "before:manifest_commit" if not killed.store.manifest_path.exists() else "x"
+        committed = _record_file(killed.store).exists()
+        crash_point = "x" if committed else "before:manifest_commit"
         outcome = _resume_crashed_simulation_record(
             killed.record, killed.request, killed.store, killed.plan, crash_point
         )
@@ -624,7 +629,7 @@ def _serial_kill_case(
 
     assert outcome.complete is True
     assert baseline_outcome.complete is True
-    assert {item.state for item in killed.store.scan().items} == {"complete"}
+    assert {item.state for item in recovery_of(killed.store).items} == {"complete"}
     _assert_no_staged_files(killed.target_directory)
     assert _comparable_results(killed.store) == _comparable_results(baseline.store)
     assert _comparable_results(killed.store) != []
@@ -675,7 +680,7 @@ def _coverage_case(root: Path, *, run_cwd: str | None = None):
     request = NewSimulationRecordRunRequest(
         plan, root, invocation.parent, policy, invocation, _admission()
     )
-    store = SimulationRecordStore(invocation / "targets/sim_0/record")
+    store = SimulatorBundleStore(invocation / "targets/sim_0/record")
     resume = NewSimulationRecordRunRequest(
         plan,
         root,
@@ -704,7 +709,7 @@ def _coverage_kill_case(root: Path, boundary: str, phase: str) -> None:
 
     assert outcome.complete is True
     assert baseline.complete is True
-    assert {item.state for item in store.scan().items} == {"complete"}
+    assert {item.state for item in recovery_of(store).items} == {"complete"}
     _assert_no_staged_files(target_directory)
     assert _comparable_results(store, per_root=True) == _comparable_results(
         base_store, per_root=True
@@ -735,7 +740,7 @@ def _pre_sim_kill_case(root: Path, monkeypatch: pytest.MonkeyPatch, access: str)
             lambda: _successful_pre_sim_record(root, monkeypatch, access), root / "trace.txt"
         )
     invocation = root / "reports/1"
-    store = SimulationRecordStore(invocation / "targets/sim/record")
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
     _assert_killed_inside_the_write(side_file, "mid-write", invocation, staging=(_STAGED, ".tmp"))
     # The worker's patches died with it: the resume in this process needs its own.
     from tests.flows.sim.simulation_record_test_support import _handle
@@ -749,15 +754,16 @@ def _pre_sim_kill_case(root: Path, monkeypatch: pytest.MonkeyPatch, access: str)
         lambda _handle: {},
     )
 
-    assert collect_pre_sim_firings(store.manifest_path) == ()
-    assert store.scan().interrupted
+    report = store.root.parent / "simulation.json"
+    assert collect_pre_sim_firings(report) == ()
+    assert recovery_of(store).interrupted
     resumed, counters = _resume_real_hook_crash(root, invocation, store)
     assert counters["launch"] == 1
     assert len(resumed.pre_sim_firings) == 1
     assert all(
         firing.document["stdout_tail"] == "hook-out\n" for firing in resumed.pre_sim_firings
     )
-    assert collect_pre_sim_firings(store.manifest_path) != ()
+    assert collect_pre_sim_firings(report) != ()
     _assert_no_staged_files(invocation)
 
 
@@ -813,12 +819,12 @@ def test_invalid_committed_result_fails_closed_before_executor_entry(tmp_path: P
     manifest = finalize_manifest(document)
     plan = create_simulation_record_plan(manifest)
     invocation = tmp_path / "reports" / "000001"
-    store = SimulationRecordStore(invocation / "targets" / "sim" / "record")
-    store.publish_manifest(manifest)
+    store = SimulatorBundleStore(invocation / "targets" / "sim" / "record")
+    publish_record(store.root, manifest, tmp_path)
     from booley.flows.sim.record.checkpoint import SimulationCheckpointWriter
 
     SimulationCheckpointWriter.open(
-        store.root.parent, manifest, manifest_path=store.manifest_path, checkout_root=tmp_path
+        store.root.parent, manifest, checkout_root=tmp_path
     ).publish_initial()
     sim_json = store.root.parent / "simulation.json"
     doc = json.loads(sim_json.read_text(encoding="utf-8"))
@@ -976,10 +982,10 @@ def test_failed_build_result_publication_is_retryable_and_never_accepted(
         with pytest.raises(_InjectedProcessDeath):
             SimulationRecord(executor).run(request)
 
-        store = SimulationRecordStore(invocation / "targets" / "sim" / "record")
-        recovery = store.scan()
+        store = SimulatorBundleStore(invocation / "targets" / "sim" / "record")
+        recovery = recovery_of(store)
         committed = boundary == "after:simulation_result"
-        assert bool(recovery.complete) is committed
+        assert bool(recovery.completed) is committed
         attempts = sorted(store.root.glob("work-items/*/attempts/*"))
         assert len(attempts) == 1
         result_path = attempts[0] / "private-build" / "build-result.json"
@@ -988,11 +994,11 @@ def test_failed_build_result_publication_is_retryable_and_never_accepted(
         if boundary.startswith("before:simulation"):
             outcome = SimulationRecord(executor).run(request)
             assert outcome.acceptance_ready is False
-            assert store.scan().items[0].attempt_count == 2
+            assert recovery_of(store).items[0].attempt_count == 2
         elif boundary.startswith("after:simulation"):
             outcome = SimulationRecord(executor).run(request)
             assert outcome.acceptance_ready is False
-            assert store.scan().items[0].attempt_count == 1
+            assert recovery_of(store).items[0].attempt_count == 1
 
 
 def _new_request(tmp_path: Path) -> NewSimulationRecordRunRequest:
@@ -1115,7 +1121,7 @@ def _baseline_disclosure_manifest(manifest):
 def _resume_real_hook_crash(tmp_path, invocation, store):
     from tests.flows.sim.simulation_record_test_support import _executor, _legacy_disclosures
 
-    manifest = store.load_manifest()
+    manifest = recorded_manifest(store)
     project = tmp_path / "project"
     destination = invocation.parent / "2"
     destination.mkdir()
@@ -1148,10 +1154,11 @@ def test_process_death_at_actual_hook_publication_recovers_immutable_evidence(
         _successful_pre_sim_record(tmp_path, monkeypatch, access)
     assert crash.tripped
     invocation = tmp_path / "reports/1"
-    store = SimulationRecordStore(invocation / "targets/sim/record")
-    old = collect_pre_sim_firings(store.manifest_path)
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
+    report = store.root.parent / "simulation.json"
+    old = collect_pre_sim_firings(report)
     assert len(old) == int(side == "after")
-    assert store.scan().interrupted
+    assert recovery_of(store).interrupted
     before_bytes = {firing.path: firing.path.read_bytes() for firing in old}
     resumed, counters = _resume_real_hook_crash(tmp_path, invocation, store)
     assert counters["launch"] == 1
@@ -1161,6 +1168,9 @@ def test_process_death_at_actual_hook_publication_recovers_immutable_evidence(
     assert all(
         firing.document["stdout_tail"] == "hook-out\n" for firing in resumed.pre_sim_firings
     )
+    collected = collect_pre_sim_firings(report)
+    assert [firing.key for firing in collected] == [f.key for f in resumed.pre_sim_firings]
+    assert [firing.terminal for firing in collected] == [False] * len(old) + [True]
 
 
 def test_result_commit_and_scan_trust_evidence_changed_after_publication(
@@ -1180,7 +1190,7 @@ def test_result_commit_and_scan_trust_evidence_changed_after_publication(
         outcome = case.record.run(case.request)
 
     assert outcome.complete is True
-    assert [item.state for item in case.store.scan().items] == ["complete"]
+    assert [item.state for item in recovery_of(case.store).items] == ["complete"]
 
 
 def test_checkpoint_decode_and_active_attempt_guards(tmp_path: Path) -> None:
@@ -1234,9 +1244,8 @@ def test_checkpoint_decode_and_active_attempt_guards(tmp_path: Path) -> None:
 
 
 def test_coordinator_coexistence_symlink_and_v4_guards(tmp_path: Path) -> None:
-    """Coexistence check, uncommitted result cleanup, and complete v4 handling fail closed."""
+    """Coexistence check, symlinks, and complete v4 handling fail closed."""
     from booley.flows.sim.record import coordinator as coord_mod
-    from booley.flows.sim.record.projection import SIMULATION_PROJECTION_SCHEMA
     from tests.flows.sim import simulation_record_test_support as support
 
     (tmp_path / "run").mkdir()
@@ -1245,7 +1254,7 @@ def test_coordinator_coexistence_symlink_and_v4_guards(tmp_path: Path) -> None:
     manifest = finalize_manifest(document)
     plan = create_simulation_record_plan(manifest)
     invocation = tmp_path / "reports" / "000001"
-    store = SimulationRecordStore(invocation / "targets" / "sim" / "record")
+    store = SimulatorBundleStore(invocation / "targets" / "sim" / "record")
     request = NewSimulationRecordRunRequest(
         plan,
         tmp_path,
@@ -1258,26 +1267,18 @@ def test_coordinator_coexistence_symlink_and_v4_guards(tmp_path: Path) -> None:
     base_doc = json.loads(sim_json.read_text(encoding="utf-8"))
 
     sim_json.unlink()
-    final = store.scan(manifest)
-    with pytest.raises(SimulationRecordIntegrityError, match="checkpoint is missing"):
-        coord_mod._verify_checkpoint_coexistence(store, final)
+    with pytest.raises(SimulationRecordIntegrityError):
+        coord_mod._recover_final_checkpoint(store, manifest)
     mismatch = json.loads(json.dumps(base_doc))
-    mismatch["checkpoint"]["work_items"][0].update(
-        state="complete", attempt_count=1, result={"grade": "pass"}
-    )
+    mismatch["checkpoint"]["simulation_record_id"] = "00000000-0000-4000-8000-000000000000"
     sim_json.write_text(json.dumps(mismatch), encoding="utf-8")
-    with pytest.raises(SimulationRecordIntegrityError, match="disagree on completed"):
-        coord_mod._verify_checkpoint_coexistence(store, final)
-
-    wid = str(manifest.document["work_items"][0]["work_item_id"])  # type: ignore[index]
-    _assert_uncommitted_result_symlink_rejected(
-        tmp_path, store, wid, manifest.document["work_items"]
-    )
+    with pytest.raises(SimulationRecordIntegrityError, match="disagrees with manifest"):
+        coord_mod._recover_final_checkpoint(store, manifest)
 
     sim_json.write_text(json.dumps(base_doc), encoding="utf-8")
     SimulationRecord(support._NoEdaExecutor()).run(request)
     legacy_v4 = {
-        "$schema": SIMULATION_PROJECTION_SCHEMA,
+        "$schema": "booley.simulation-projection/v4",
         "flow": "sim",
         "mode": "simulate",
         "target": "sim",
@@ -1290,29 +1291,55 @@ def test_coordinator_coexistence_symlink_and_v4_guards(tmp_path: Path) -> None:
         "simulation_record_manifest": {},
         "complete": True,
     }
-    sim_json.write_text(json.dumps(legacy_v4), encoding="utf-8")
-    assert SimulationRecord(support._NoEdaExecutor()).run(request).complete is True
+    sim_json.write_bytes(json.dumps(legacy_v4).encode("utf-8"))
+    with pytest.raises(SimulationRecordIntegrityError, match="no versioned checkpoint"):
+        SimulationRecord(support._NoEdaExecutor()).run(request)
+    with pytest.raises(SimulationRecordIntegrityError, match="no versioned checkpoint"):
+        SimulationRecord().publish_new(request)
+    assert json.loads(sim_json.read_text(encoding="utf-8")) == legacy_v4
+    with pytest.raises(SimulationRecordIntegrityError, match="no versioned checkpoint"):
+        coord_mod._recover_final_checkpoint(store, manifest)
+
+    elab_doc = {"flow": "sim", "mode": "elab_only", "target": "sim", "passed": True}
+    sim_json.write_bytes(json.dumps(elab_doc).encode("utf-8"))
+    with pytest.raises(SimulationRecordIntegrityError):
+        coord_mod._recover_final_checkpoint(store, manifest)
+
+    _assert_probe_and_work_items_symlinks_rejected(tmp_path, store, request)
 
 
-def _assert_uncommitted_result_symlink_rejected(
-    tmp_path: Path, store: SimulationRecordStore, wid: str, work_items: object
+def _assert_probe_and_work_items_symlinks_rejected(
+    tmp_path: Path, store: SimulatorBundleStore, request: NewSimulationRecordRunRequest
 ) -> None:
-    from booley.flows.sim.record import coordinator as coord_mod
+    import shutil
 
-    outside = tmp_path / "outside.json"
-    outside.write_text("keep", encoding="utf-8")
-    res_path = store.work_item_directory(wid) / "result.json"
-    res_path.parent.mkdir(parents=True, exist_ok=True)
+    from booley.flows.sim.record import coordinator as coord_mod
+    from booley.flows.sim.record.checkpoint import probe_simulation_checkpoint
+
+    sim_json = store.root.parent / "simulation.json"
+    outside_sim = tmp_path / "outside_sim.json"
+    outside_sim.write_bytes(b"{}\n")
+    sim_json.unlink()
     try:
-        res_path.symlink_to(outside)
+        sim_json.symlink_to(outside_sim)
     except OSError:
         return
-    if os.name != "nt":
-        outside.chmod(0o400)
     with pytest.raises(SimulationRecordIntegrityError, match="must not contain links"):
-        coord_mod._clear_uncommitted_results(store, work_items)  # type: ignore[arg-type]
-    assert outside.read_text(encoding="utf-8") == "keep"
-    if os.name != "nt":
-        assert (outside.stat().st_mode & 0o777) == 0o400
-        outside.chmod(0o600)
-    res_path.unlink()
+        probe_simulation_checkpoint(sim_json)
+    with pytest.raises(SimulationRecordIntegrityError, match="must not contain links"):
+        coord_mod._recover_final_checkpoint(store, request.plan.manifest)
+    sim_json.unlink()
+
+    outside_dir = tmp_path / "missing_work_items"
+    work_items = store.root / "work-items"
+    if work_items.exists():
+        shutil.rmtree(work_items)
+    try:
+        work_items.symlink_to(outside_dir, target_is_directory=True)
+    except OSError:
+        return
+    assert not work_items.exists()
+    wid = str(request.plan.manifest.document["work_items"][0]["work_item_id"])  # type: ignore[index]
+    with pytest.raises(SimulationRecordIntegrityError):
+        store.allocate_attempt_directory(wid, "550e8400-e29b-41d4-a716-446655440000")
+    work_items.unlink()

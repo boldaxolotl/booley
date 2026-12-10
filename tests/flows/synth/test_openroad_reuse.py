@@ -1,7 +1,7 @@
 """OpenROAD reuse in physical synth (#2473), driven through the real configure half.
 
-The boundary is faked: it emulates the Makefile's ``yosys`` and ``openroad``
-stages and counts OpenROAD invocations, so OpenROAD never runs. Everything
+The boundary is faked: it emulates the ``sv2v``, ``yosys`` and ``openroad``
+stage commands and counts OpenROAD invocations, so OpenROAD never runs. Everything
 else (Target resolution layout, configure, key, slot, interpretation,
 reporting) is the production code.
 """
@@ -12,11 +12,11 @@ import gzip
 import json
 import os
 import shutil
-import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
@@ -27,6 +27,7 @@ from booley.flows.base import SubprocessResult
 from booley.flows.builtin_cli import parse_request
 from booley.flows.reservation_phases import ReservationShrinker
 from booley.flows.synth import openroad_reuse
+from booley.flows.synth.backends import pipeline
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc import fusesoc_registry
 from booley.mcp.base import EXIT_SUCCESS
@@ -36,9 +37,9 @@ from booley.targets.domain import TargetHandle
 from tests.canned_process_support import canned_command
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
 
-pytestmark = pytest.mark.skipif(
-    sys.platform != "linux", reason="OpenROAD reuse runs inside the Linux Sandbox; needs ELF/ldd"
-)
+if TYPE_CHECKING:
+    from booley.flows.base import ChildIo
+
 
 TARGET = "core"
 LOGICAL_TARGET = "core_logical"
@@ -72,11 +73,15 @@ class Bench:
     sdc: str = SDC
     netlist: str = NETLIST
     argv: list[str] = field(default_factory=list)
-    #: Every boundary command, in order.
+    #: Every boundary command, in order, with its timeout and child I/O.
     commands: list[list[str]] = field(default_factory=list)
+    timeouts: list[int] = field(default_factory=list)
+    children: list[ChildIo] = field(default_factory=list)
     openroad_calls: int = 0
     #: Read the SDC in place in the Project, as an SDC the export leaves in place does.
     sdc_in_place: bool = False
+    #: Runs after the sv2v stage's file writes when set.
+    on_sv2v: Callable[[], None] | None = None
     #: Runs after the Yosys stage's file writes when set; may return a result.
     on_yosys: Callable[[], SubprocessResult | None] | None = None
     #: Runs in place of the OpenROAD stage's file writes when set; may return a result.
@@ -85,6 +90,8 @@ class Bench:
     #: which writes the resource history record (the flow under run is in ``flow``).
     measured: bool = False
     flow: AsicSynthesizeFlow | None = None
+    #: The frontend the resolved Target runs; the planning catalog does not see it.
+    frontend: str = "sv2v"
 
     @property
     def lib(self) -> Path:
@@ -118,7 +125,7 @@ class Bench:
             vlnv="::dut:0",
             toplevel="dut",
             eda_tool="yosys",
-            flow_options={"tool": "yosys", "synth_mode": mode},
+            flow_options={"tool": "yosys", "synth_mode": mode, "frontend": self.frontend},
             files=(
                 fusesoc_registry.ResolvedFile(name="src/dut.sv", file_type="systemVerilogSource"),
                 fusesoc_registry.ResolvedFile(name=sdc, file_type="SDC"),
@@ -128,28 +135,31 @@ class Bench:
             edam_path=build_root / "dut_0.eda.yml",
         )
 
-    def boundary(self, cmd: list[str], **_kwargs) -> SubprocessResult:
-        """Emulate a make stage, as a real measured process when ``measured``."""
-        result = self._emulate(cmd)
+    def boundary(self, cmd: list[str], *, timeout: int, child: ChildIo) -> SubprocessResult:
+        """Emulate a stage command, as a real measured process when ``measured``."""
+        self.commands.append(cmd)
+        self.timeouts.append(timeout)
+        self.children.append(child)
+        result = self._emulate(cmd[0], child.directory)
         if not self.measured or self.flow is None or result.returncode == -1:
             return result  # -1: the command never started, as the real run returns it
         real = self.flow._execute(canned_command(result))
         real.dispatched_unix = result.dispatched_unix  # the stale guard sees the bench's files
         return real
 
-    def _emulate(self, cmd: list[str]) -> SubprocessResult:
-        """Emulate ``make -C <dir> [yosys|openroad]``; a bare make runs both stages."""
+    def _emulate(self, tool: str, build: Path) -> SubprocessResult:
+        """Write what *tool* leaves in the build dir."""
         # Stamped before writing: the stale guard stays active while the coarse
         # file clock cannot make this call's own writes look stale.
         dispatched = time.time() - 1
-        self.commands.append(cmd)
-        build = self.root / cmd[2]
-        stage = next((arg for arg in cmd[3:] if "=" not in arg), "all")
-        stdout = ""
-        if stage in {"yosys", "all"}:
+        result = None
+        if tool == "sv2v":
+            (build / "sv2v.log").write_text("")
+            (build / "sv2v_converted.v").write_text("module dut(input clk); endmodule\n")
+            if self.on_sv2v:
+                self.on_sv2v()
+        elif tool == "yosys":
             for name, text in {
-                "sv2v.log": "",
-                "sv2v_converted.v": "module dut(input clk); endmodule\n",
                 "yosys.log": "Chip area for top module '\\dut': 6400.0\nNumber of cells: 100\n",
                 "stat_dut.txt": "Number of cells: 100\n",
                 "premap_check_dut.txt": "Found and reported 0 problems.\n",
@@ -158,19 +168,13 @@ class Bench:
                 "sta_dut.v": self.netlist,
             }.items():
                 (build / name).write_text(text)
-            stdout += "BOOLEY_STAGE: sv2v\nBOOLEY_STAGE: yosys\n"
             result = self.on_yosys() if self.on_yosys else None
-            if result is not None:
-                result.dispatched_unix = dispatched
-                return result
-        if stage in {"openroad", "all"}:
+        else:
             self.openroad_calls += 1
             result = self.on_openroad(build) if self.on_openroad else self._openroad(build)
-            if result is not None:
-                result.dispatched_unix = dispatched
-                return result
-            stdout += "BOOLEY_STAGE: sta\n"
-        return SubprocessResult(returncode=0, stdout=stdout, dispatched_unix=dispatched)
+        result = result or SubprocessResult(returncode=0)
+        result.dispatched_unix = dispatched
+        return result
 
     def _openroad(self, build: Path) -> SubprocessResult | None:
         timing = build / "reports" / "timing"
@@ -245,6 +249,9 @@ def bench(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Bench:
         Path(shutil.which("true") or "/bin/true").resolve(), tmp_path / "bin" / "openroad"
     )
     (tmp_path / "bin" / "openroad").chmod(0o755)
+    for name in ("sv2v", "yosys"):  # found on PATH, never run
+        (tmp_path / "bin" / name).write_text("#!/bin/sh\n")
+        (tmp_path / "bin" / name).chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:/usr/bin:/bin")
     monkeypatch.setenv("PRJ_LIB_DIR", str(bench.lib))
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
@@ -280,22 +287,22 @@ def _without_volatile(value: object) -> object:
 def test_openroad_gets_the_job_thread_share_without_changing_the_reuse_key(bench: Bench) -> None:
     from booley.flows.memory_admission import fixed_job_threads
 
-    def stage_commands(stage: str) -> list[list[str]]:
-        return [cmd for cmd in bench.commands if cmd[3:4] == [stage]]
-
+    plain = ["openroad", "-no_init", "-exit", "run_openroad.tcl"]
     bench.run_fresh()
-    rel = bench.commands[0][2]
-    assert stage_commands("openroad") == [["make", "-C", rel, "openroad"]]
+    assert [cmd[0] for cmd in bench.commands] == ["sv2v", "yosys", "openroad"]
+    assert bench.commands[1:] == [["yosys", "-s", "synth.ys"], plain]
+    build = work_root_for(bench.root, "synth", TARGET) / "synth"
+    assert [(c.directory, c.log) for c in bench.children] == [
+        (build, build / f"{tool}.log") for tool in ("sv2v", "yosys", "openroad")
+    ]
+    # Only Yosys runs under its own short TMPDIR.
+    assert [sorted(c.env) for c in bench.children] == [[], ["TMPDIR"], []]
+    assert bench.timeouts[0] > max(bench.timeouts[1:])  # the stages share one budget
 
     bench.commands.clear()
     with fixed_job_threads(2):
         bench.run_fresh("--no-cache")
-    assert stage_commands("openroad") == [
-        ["make", "-C", rel, "openroad", "BOOLEY_OPENROAD_THREAD_OPTION=-threads 2"]
-    ]
-    yosys = stage_commands("yosys")
-    assert [cmd[:4] for cmd in yosys] == [["make", "-C", rel, "yosys"]]
-    assert yosys[0][4].startswith("BOOLEY_YOSYS_TMPDIR=")
+    assert bench.commands[2] == ["openroad", "-threads", "2", *plain[1:]]
 
     # The slot stored at 2 threads (and the none before) matches at 8: same key.
     with fixed_job_threads(8):
@@ -346,6 +353,9 @@ _KEYED_CHANGES: dict[str, Callable[[Bench, pytest.MonkeyPatch], None]] = {
     "flavor": lambda _, mp: mp.setenv("BOOLEY_SANDBOX_FLAVOR", "slim"),
     "booley_version": lambda _, mp: mp.setattr(booley, "__version__", "0.0.0+changed"),
     "environment": lambda _, mp: mp.setenv("RSZ_MT_SLEW_BIAS", "1"),
+    "invocation": lambda _, mp: mp.setattr(  # the command is a constant: no input changes it
+        pipeline, "OPENROAD_ARGV", (*pipeline.OPENROAD_ARGV, "-no_splash")
+    ),
 }
 
 
@@ -363,6 +373,14 @@ def test_changing_one_keyed_input_misses(
     _KEYED_CHANGES[change](bench, monkeypatch)
 
     bench.run_fresh()
+    bench.run_hit()
+
+
+def test_make_environment_is_not_keyed(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No make runs between Booley and OpenROAD, so its variables reach no result."""
+    bench.run_fresh()
+    for name in ("MAKEFLAGS", "MAKEFILES", "GNUMAKEFLAGS", "MFLAGS"):
+        monkeypatch.setenv(name, "-j4")
     bench.run_hit()
 
 
@@ -578,7 +596,7 @@ def test_stale_guard_still_rejects_old_openroad_outputs(bench: Bench, case: str)
             destination = build / source.relative_to(old_outputs)
             shutil.copyfile(source, destination)
             os.utime(destination, (100, 100))  # older than this run's dispatch
-        return SubprocessResult(returncode=0, stdout="BOOLEY_STAGE: sta\n")
+        return SubprocessResult(returncode=0)
 
     bench.on_openroad = leave_old_outputs
     if case == "fresh_run":
@@ -653,16 +671,9 @@ class _RecordingShrinker(ReservationShrinker):
         self.ends.append((target, phase, self._held(), reused))
 
 
-@pytest.mark.parametrize("scenario", ["reuse", "yosys_fails"])
-def test_reservation_follows_the_synthesis_phases(bench: Bench, scenario: str) -> None:
-    """A synthesis Job holds each tool's estimate and drops it as the tool, or its Target, ends."""
-    from booley.flows import reservation_phases
-    from booley.flows.memory_admission import plan_memory_claim
-    from booley.runtime import job_slots
-    from tests.test_job_slots import FakeWorld, make_store, spawn
-
-    bench.run_fresh()  # core's OpenROAD slot now matches a rerun
-    history = [
+def _phase_history(frontend: str) -> list[dict[str, object]]:
+    """``_PHASE_HISTORY`` as records; a slang Target never measured an sv2v phase."""
+    return [
         {
             "key": {"target": target, "phase": phase, "flags": [], "test_run": ""},
             "peak_memory_mb": peak,
@@ -670,7 +681,29 @@ def test_reservation_follows_the_synthesis_phases(bench: Bench, scenario: str) -
         }
         for target, phases in _PHASE_HISTORY.items()
         for phase, peak in phases.items()
+        if (frontend, phase) != ("slang", "sv2v")
     ]
+
+
+# "slang" plans sv2v but runs without it, as a --baseline Job may: until core2's Yosys ends,
+# the skipped phase holds the whole command's estimate (750). Its first command of each
+# Target is the read_slang check.
+@pytest.mark.parametrize(
+    ("scenario", "first", "core2_start"),
+    [("reuse", "sv2v", 500.0), ("yosys_fails", "sv2v", 500.0), ("slang", "yosys", 750.0)],
+    ids=["reuse", "yosys_fails", "slang"],
+)
+def test_reservation_follows_the_synthesis_phases(
+    bench: Bench, scenario: str, first: str, core2_start: float
+) -> None:
+    """A synthesis Job holds each tool's estimate and drops it as the tool, or its Target, ends."""
+    from booley.flows import reservation_phases
+    from booley.flows.memory_admission import plan_memory_claim
+    from booley.runtime import job_slots
+    from tests.test_job_slots import FakeWorld, make_store, spawn
+
+    bench.frontend = "slang" if scenario == "slang" else "sv2v"
+    bench.run_fresh()  # core's OpenROAD slot now matches a rerun
     flow = AsicSynthesizeFlow()
     flow.parse_args(
         [
@@ -685,7 +718,7 @@ def test_reservation_follows_the_synthesis_phases(bench: Bench, scenario: str) -
     requests = flow.memory_job_requests(
         tuple(TargetCatalog.build(bench.root).select(t) for t in (TARGET, "core2"))
     )
-    plan = plan_memory_claim(requests, history, 10_000.0, None)
+    plan = plan_memory_claim(requests, _phase_history(bench.frontend), 10_000.0, None)
     assert plan.claim.reservation_mb == 2500.0
 
     world = FakeWorld()
@@ -707,10 +740,11 @@ def test_reservation_follows_the_synthesis_phases(bench: Bench, scenario: str) -
         run_log=work_root_for(bench.root, "synth", TARGET) / "run.log",
         held=held,
     )
-    dispatched: list[float] = []
+    #: The reservation and the phases ended as each command starts.
+    dispatched: list[tuple[float, list[str]]] = []
 
-    def boundary(cmd: list[str], **kwargs: object) -> SubprocessResult:
-        dispatched.append(held())
+    def boundary(cmd: list[str], **kwargs: Any) -> SubprocessResult:
+        dispatched.append((held(), [end[1] for end in shrinker.ends]))
         return bench.boundary(cmd, **kwargs)
 
     yosys_runs: list[None] = []
@@ -718,7 +752,7 @@ def test_reservation_follows_the_synthesis_phases(bench: Bench, scenario: str) -
     def fail_core_yosys() -> SubprocessResult | None:
         yosys_runs.append(None)
         if len(yosys_runs) == 1:  # core runs first
-            return SubprocessResult(returncode=1, stdout="BOOLEY_STAGE: yosys\n")
+            return SubprocessResult(returncode=1)
         return None
 
     if scenario == "yosys_fails":
@@ -729,29 +763,36 @@ def test_reservation_follows_the_synthesis_phases(bench: Bench, scenario: str) -
     ):
         flow._run()
 
-    stages = [cmd[3:4] for cmd in bench.commands[1:]]
-    # core's yosys, then (core's OpenROAD ended at the reuse, or never ran) core2's two stages.
-    assert dispatched == [2500.0, 500.0, 125.0]
-    assert stages[-3:] == [["yosys"], ["yosys"], ["openroad"]]
+    # core's two commands, then (core's OpenROAD ended at the reuse, or never ran) core2's three.
+    assert [held for held, _ in dispatched] == [2500.0, 2500.0, core2_start, core2_start, 125.0]
+    assert [cmd[0] for cmd in bench.commands[3:]] == [first, "yosys", first, "yosys", "openroad"]
+    # A run sv2v leaves the reservation before Yosys runs.
+    assert ("sv2v" in dispatched[1][1]) == (first == "sv2v")
     if scenario == "reuse":
         # The OpenROAD phase ends at the reuse, before the restored results are interpreted.
         reuse_end = next(e for e in shrinker.ends if e[:2] == (TARGET, "openroad"))
         assert reuse_end[2:] == (500.0, False)
 
 
-def _fail_yosys(bench: Bench, **files: str | None) -> None:
-    """Append each text to a stage file; a ``None`` text removes the file."""
+def _edit_stage_files(bench: Bench, **files: str | None) -> None:
+    """Append each text to a stage file; a ``None`` text removes the file.
+
+    ``sv2v_converted.v`` is edited as sv2v ends, every other file as Yosys ends.
+    """
 
     def write() -> None:
         for name, text in files.items():
-            path = bench.root / bench.commands[-1][2] / name
+            path = bench.children[-1].directory / name
             if text is None:
                 path.unlink()
                 continue
             with path.open("a", encoding="utf-8") as out:
                 out.write(text)
 
-    bench.on_yosys = write
+    if "sv2v_converted.v" in files:
+        bench.on_sv2v = write
+    else:
+        bench.on_yosys = write
 
 
 _CONFLICTING_DRIVERS = (
@@ -764,12 +805,17 @@ _CONFLICTING_DRIVERS = (
 @pytest.mark.parametrize(
     ("target", "files", "openroad_exit", "outcomes"),
     [
-        (LOGICAL_TARGET, {"yosys.log": "ERROR: boom\n"}, 0, ["exit_nonzero"]),
-        (TARGET, {"yosys.log": "ERROR: boom\n"}, None, ["exit_nonzero", "exit_zero"]),
-        (TARGET, {"check_dut.txt": _CONFLICTING_DRIVERS}, None, ["exit_nonzero", "exit_zero"]),
-        (TARGET, {"sv2v_converted.v": None}, None, ["exit_nonzero", "exit_zero"]),
-        (TARGET, {}, -1, ["exit_zero"]),
-        (TARGET, {}, 1, ["exit_zero", "exit_nonzero"]),
+        (LOGICAL_TARGET, {"yosys.log": "ERROR: boom\n"}, 0, ["exit_zero", "exit_nonzero"]),
+        (TARGET, {"yosys.log": "ERROR: boom\n"}, None, ["exit_zero", "exit_nonzero", "exit_zero"]),
+        (
+            TARGET,
+            {"check_dut.txt": _CONFLICTING_DRIVERS},
+            None,
+            ["exit_zero", "exit_nonzero", "exit_zero"],
+        ),
+        (TARGET, {"sv2v_converted.v": None}, None, ["exit_nonzero"]),
+        (TARGET, {}, -1, ["exit_zero", "exit_zero"]),
+        (TARGET, {}, 1, ["exit_zero", "exit_zero", "exit_nonzero"]),
     ],
     ids=[
         "logical",
@@ -791,7 +837,7 @@ def test_synth_record_outcome_follows_the_failing_stage(
     from booley.runtime import resource_history
 
     bench.measured = True
-    _fail_yosys(bench, **files)
+    _edit_stage_files(bench, **files)
     if openroad_exit is not None:  # -1: it never starts
         bench.on_openroad = lambda _build: SubprocessResult(returncode=openroad_exit)
 

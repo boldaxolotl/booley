@@ -18,12 +18,10 @@ from unittest.mock import Mock
 import pytest
 import tomli
 
-from booley.core import booley_dir
 from booley.harness import incontainer_register as entry
 from booley.harness import incontainer_t3
 from booley.mcp import catalog
-from booley.runtime import auth_token, paths
-from booley.runtime.session import devcontainer as dc
+from booley.runtime import auth_token, paths, sandbox_spec
 from booley.runtime.session import incontainer_setup as reg
 from tests.codex_config_support import count_parses, tomlkit_copy
 from tests.harness.agent_auth_support import pin_venue
@@ -67,7 +65,6 @@ def first_run(tmp_path_factory, monkeypatch):
     """
     for name in _START_ENV:
         monkeypatch.delenv(name, raising=False)
-    booley_dir.reset_cache()
     home, project, booley = (
         tmp_path_factory.mktemp(name)
         for name in ("home", "project", "booley-caf\u00e9-\U0001f600")
@@ -96,7 +93,6 @@ def first_run(tmp_path_factory, monkeypatch):
             server=server,
             doctor=doctor,
         )
-    booley_dir.reset_cache()
 
 
 @pytest.fixture(autouse=True)
@@ -678,7 +674,7 @@ def skill_sources(tmp_path, monkeypatch):
     # The packaged skills live in the installed package; no setting points them elsewhere.
     monkeypatch.setattr(paths, "skills_dir", lambda: packaged)
     # The host-side spec mounts host skills here; registration must read the same place.
-    host = tmp_path / Path(dc.HOST_SKILLS_SIDECAR).relative_to(dc.AGENT_HOME)
+    host = tmp_path / Path(sandbox_spec.HOST_SKILLS_SIDECAR).relative_to(sandbox_spec.AGENT_HOME)
     return {"packaged": (reg.deploy_skills, packaged), "host": (reg.deploy_host_skills, host)}
 
 
@@ -1394,7 +1390,11 @@ def test_an_invalid_user_config_is_refused_before_any_write(
     path.parent.mkdir(exist_ok=True)
     path.write_text(existing, encoding="utf-8")
     # A mounted host skill: deploying it before validation would link it (f1999f6bd).
-    _skills(first_run.home / Path(dc.HOST_SKILLS_SIDECAR).relative_to(dc.AGENT_HOME), "host-a")
+    _skills(
+        first_run.home
+        / Path(sandbox_spec.HOST_SKILLS_SIDECAR).relative_to(sandbox_spec.AGENT_HOME),
+        "host-a",
+    )
     before = sorted(_files(first_run.home))
 
     with pytest.raises(ValueError, match="repair") as refused:
@@ -1941,3 +1941,37 @@ def test_start_incontainer_ui_short_circuits_before_resolving_start_dir(
 
     monkeypatch.setenv(reg.NO_UI_ENV, "1")
     assert session.start_incontainer_ui(fail_start_dir, ("claude",)) == "t3:off dashboard:off"
+
+
+def test_dashboard_and_t3_startup_use_booley_paths_and_make_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    from booley.core.directories import run_roots
+
+    other, project = tmp_path / "other", tmp_path / "target"
+    (other / ".booley").mkdir(parents=True)
+    (project / ".booley").mkdir(parents=True)
+    (other / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "other"\n')
+    (project / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "target"\n')
+
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    t3 = _t3_code(monkeypatch, volume=tmp_path / "t3-volume")
+
+    assert reg.ensure_dashboard_server(project) == "started"
+    assert reg.ensure_t3_server(project) == "started"
+    assert (project / ".booley" / ".runtime" / "dashboard.log").is_file()
+    assert (project / ".booley" / ".runtime" / "t3-serve.log").is_file()
+    assert not (other / ".booley" / ".runtime").exists()
+    assert t3.projects[str(project)] == "target"
+
+    removed = project / ".booley"
+    monkeypatch.setenv("BOOLEY_DIR", str(removed))
+    shutil.rmtree(removed)
+    t3.dashboard_running = False
+    t3.running = False
+    with run_roots(removed), pytest.warns(UserWarning, match="does not exist"):
+        assert reg.ensure_dashboard_server(project) == "failed"
+        assert reg.ensure_t3_server(project) == "failed"
+    assert not removed.exists()

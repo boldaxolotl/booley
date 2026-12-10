@@ -6,6 +6,7 @@ integer settings a Flow declares (a ``mutation`` table's ``count`` and ``seed``)
 ``[defaults.<flow>]`` adds bounds and settings to every table of that Flow. A key is split on
 its last dot; the prefix is a clock for a per-clock metric and a test selector
 for a per-test metric, as the Flow declares (ADR 0092, issue #3045).
+``[sim_metrics.<name>]`` declares a custom per-test metric for ``sim`` tables.
 
 :func:`load_metrics_rules` reads the file of any checkout, collects *every*
 load error, and raises them together so ``booley measure --validate`` can list
@@ -30,9 +31,11 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from booley.config.feature_flags import readable_features
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import is_str_list, require_finite_number_value, require_int
 from booley.flows.metric_declarations import FlowSetting, MetricDeclaration, MetricKind
+from booley.flows.sim.config import resolve_cycle_sentinels
+from booley.flows.sim.custom_metrics import CustomSimMetric, parse_sim_metrics_section
 from booley.flows.target_test_plan import TargetTestPlan
 from booley.flows.target_test_plan_loading import load_checkout_target_test_plan
 from booley.flows.test_runs import SeedCount, parse_test_selector
@@ -46,6 +49,7 @@ from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError
 
 METRICS_FILE = "metrics.toml"
+SIM_METRICS = "sim_metrics"  # the top-level key that declares custom simulation metrics
 TABLE_FLOWS = flows_with_metric_declarations()
 
 Limit = Literal["max", "min"]
@@ -103,6 +107,9 @@ class TableRules:
     tracked: tuple[TrackedMetric, ...]
     # The effective integer settings (``count``, ``seed``) the Flow child gets; ``{}`` if none.
     settings: Mapping[str, int] = field(default_factory=dict[str, int])
+    # The custom simulation metrics this table bounds or tracks, in declaration order.
+    # Stored with the run, so it renders and compares without the file.
+    custom_metrics: tuple[CustomSimMetric, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -257,6 +264,7 @@ class _Loader:
         self.features = features
         self.errors: list[MetricsLoadError] = []
         self.switched_off: dict[tuple[str, str], frozenset[_Address]] = {}
+        self.custom: tuple[CustomSimMetric, ...] = ()
         self._catalog: TargetCatalog | None = None
         self._catalog_failed = False
         self._plans: dict[str, TargetTestPlan | str] = {}
@@ -271,11 +279,12 @@ class _Loader:
 
     def load(self, data: dict[str, Any]) -> tuple[TableRules, ...]:
         """Every table of the parsed file, in file order; errors accumulate in ``self``."""
+        self._load_custom(data.get(SIM_METRICS))
         defaults = self._load_defaults(data.get("defaults", {}))
         tables: list[TableRules] = []
         identities: dict[tuple[str, str], str] = {}
         for target, sections in data.items():
-            if target == "defaults":
+            if target in ("defaults", SIM_METRICS):
                 continue
             if not isinstance(sections, dict):
                 self.error("", target, self._holds_only(target))
@@ -290,6 +299,17 @@ class _Loader:
                 if table is not None:
                     tables.append(table)
         return tuple(tables)
+
+    def _load_custom(self, section: object) -> None:
+        """Read ``[sim_metrics]``; an invalid declaration is reported and left out."""
+        if section is None:
+            return
+        # Without a checkout there is no ``booley.toml`` to name more cycle sentinels.
+        cycle = resolve_cycle_sentinels(self.checkout) if self.checkout is not None else ()
+        self.custom, errors = parse_sim_metrics_section(section, cycle_sentinels=cycle)
+        for error in errors:
+            table = table_header(*error.table.split(".", 1)) if error.table else ""
+            self.error(table, error.key, error.message)
 
     @staticmethod
     def _holds_only(name: str) -> str:
@@ -355,7 +375,9 @@ class _Loader:
             for setting in flow_settings(flow)
         }
         self.switched_off[(target, flow)] = frozenset(ref.address for ref in parsed.off)
-        return TableRules(target, identity, flow, rules[0], rules[1], settings)
+        named = {entry.metric for entry in (*rules[0], *rules[1])} if flow == "sim" else set[str]()
+        custom = tuple(metric for metric in self.custom if metric.name in named)
+        return TableRules(target, identity, flow, rules[0], rules[1], settings, custom)
 
     def _resolve_target(self, header: str, target: str) -> str | None:
         """The identity (``vlnv#name``) a Target key selects, or ``None`` after an error."""
@@ -454,7 +476,8 @@ class _Loader:
                 )
             self.error(header, key, message)
             return
-        declaration = next(d for d in metric_declarations(flow) if d.name == ref.metric)
+        declared = metric_declarations(flow, self.custom)
+        declaration = next(d for d in declared if d.name == ref.metric)
         if self._range_error(header, key, declaration, number):
             return
         out.bounds.append(
@@ -520,7 +543,11 @@ class _Loader:
         prefix_text = prefix or None
         if not bound:
             return (name, None, prefix_text)
-        if relative := _RELATIVE_BOUND.fullmatch(name):
+        # A declared name may itself read as relative syntax (``tail_increase_at_most``).
+        absolute = name.endswith(("_max", "_min")) and any(
+            item.name == name[:-4] for item in metric_declarations(flow, self.custom)
+        )
+        if not absolute and (relative := _RELATIVE_BOUND.fullmatch(name)):
             self._relative_error(header, key, prefix_text, relative)
             return None
         if not name.endswith(("_max", "_min")):
@@ -538,7 +565,7 @@ class _Loader:
         if split is None:
             return None
         metric, limit, prefix = split
-        declared = {item.name: item for item in metric_declarations(flow)}
+        declared = {item.name: item for item in metric_declarations(flow, self.custom)}
         if metric not in declared:
             self.error(
                 header, key, f"unknown metric {metric!r}; {flow} declares: {', '.join(declared)}"
@@ -600,7 +627,8 @@ class _Loader:
 
     def _nameable(self, flow: str, metric: str) -> bool:
         """Whether a table of *flow* may name *metric* under the loader's Feature Flags."""
-        return any(item.name == metric for item in table_metric_declarations(flow, self.features))
+        declared = table_metric_declarations(flow, self.features, self.custom)
+        return any(item.name == metric for item in declared)
 
     # --- test prefixes ----------------------------------------------------------------
 
@@ -784,7 +812,7 @@ def load_metrics_rules(checkout: Path) -> MetricsRules:
     every load error, and ``OSError`` when the file exists but cannot be read.
     The Feature Flags of that ``booley.toml`` apply; none when it cannot be read.
     """
-    path = resolve_checkout_booley_dir(checkout) / METRICS_FILE
+    path = BooleyPaths.for_checkout(checkout).checkout_dir / METRICS_FILE
     try:
         raw = path.read_bytes()
     except FileNotFoundError:

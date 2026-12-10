@@ -19,19 +19,6 @@ APPROVED_MODULE_SCCS: tuple[frozenset[str], ...] = (
     frozenset(("booley.bwave.cli", "booley.bwave.gui_view", "booley.bwave.sessions")),
     frozenset(("booley.config.agent", "booley.config.agent_app")),
     frozenset(("booley.config.jobs", "booley.config.retired")),
-    frozenset(
-        (
-            "booley.flows.base",
-            "booley.flows.builtin_cli",
-            "booley.flows.endpoint_admission",
-            "booley.flows.endpoint_cli",
-            "booley.flows.endpoint_context",
-            "booley.flows.endpoint_reporting",
-            "booley.flows.endpoint_session",
-            "booley.flows.endpoint_state",
-            "booley.flows.prepared_invocation",
-        )
-    ),
     frozenset(("booley.flows.mutation.flow", "booley.flows.mutation.memory_claims")),
     frozenset(("booley.flows.sim.config", "booley.flows.sim.record.own_run_directory")),
     frozenset(("booley.flows.sim.coverage_invocation", "booley.flows.sim.coverage_provenance")),
@@ -42,7 +29,6 @@ APPROVED_MODULE_SCCS: tuple[frozenset[str], ...] = (
             "booley.flows.sim.record_invocation",
         )
     ),
-    frozenset(("booley.flows.sim.record.codec", "booley.flows.sim.record.model")),
     frozenset(("booley.flows.synth.backends.pipeline", "booley.flows.synth.backends.yosys.core")),
     frozenset(("booley.flows.synth.flow", "booley.flows.synth.implementation_report")),
     frozenset(("booley.mcp.endpoint_config", "booley.mcp.registry")),

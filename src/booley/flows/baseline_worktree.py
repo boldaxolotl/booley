@@ -7,12 +7,9 @@ system temp (honouring ``TMPDIR``), with no Git worktree registration and no
 ``.git``, leaving the caller's working tree and Booley Directory untouched. The
 export is removed on context exit, even on failure or cancellation.
 
-For a Paired Checkout, the Versioned Booley Directory is exported at the
-recorded creation base's merge-base with HEAD, falling back to upstream only
-without a recorded base; a detached paired HEAD uses its checked-out commit and
-explicit pins use their exact commit. A standalone Versioned Booley Directory
-exports its ``HEAD``. A non-versioned Booley Directory is copied as a Snapshot
-(ADR 0082) without overwriting files tracked in the baseline commit.
+The live Booley Directory is copied as a Snapshot (ADR 0082) without overwriting
+files tracked in the baseline commit. A checkout whose ``.booley`` has its own
+``.git`` is refused, as in every commit export.
 
 Links in the baseline's Booley Directory are retargeted so Project content and
 authored Booley Directory targets name the baseline's copy, transient Booley
@@ -26,7 +23,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import shutil
 import subprocess
 import tempfile
@@ -35,30 +31,17 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
-from booley.core.booley_dir import (
-    BOOLEY_DIR_NAME,
-    checkout_runtime_dir,
-    main_booley_dir_of,
-    resolve_checkout_booley_dir,
-)
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.core.booley_dir_parts import (
     BooleyDirClass,
     UnclassifiedBooleyPathError,
     booley_dir_class,
 )
-from booley.core.directories import safe_rmtree
-from booley.evidence.acceptance import PairedBaselineMode, PairedProjectBaseline
+from booley.core.directories import make_directories, safe_rmtree
 from booley.flows import job_resources
-from booley.flows.terminal_progress import announce_unit
-from booley.runtime.commit_export import (
-    CommitExportError,
-    export_commit,
-    require_real_placement,
-    versioned_booley_dir,
-)
+from booley.runtime.commit_export import CommitExportError, export_commit, require_real_placement
 from booley.runtime.project_gitignore import is_project_transient_path
 from booley.runtime.project_prepare import find_post_setup_hook, prepare_project
-from booley.runtime.project_repositories import RepositoryCheckoutError, paired_project_repository
 from booley.runtime.worktrees import (
     WorktreeError,
     copy_root_fusesoc_ignore,
@@ -98,33 +81,22 @@ def git_full_sha(ref: str, cwd: Path) -> str | None:
 
 
 @contextmanager
-def baseline_worktree(
-    project_root: Path, ref: str, *, paired_project: PairedProjectBaseline | None = None
-) -> Iterator[Path]:
+def baseline_worktree(project_root: Path, ref: str) -> Iterator[Path]:
     """Yield a clean commit export for *ref* in system temp, then remove it."""
     project_root = Path(project_root)
-    commit = _resolve_baseline_commit(project_root, ref)
-    booley_dir_commit = _resolve_paired_booley_commit(
-        project_root, paired_project or PairedProjectBaseline.standalone()
-    )
+    commit = resolve_baseline_commit(project_root, ref)
     short = git_short_sha(commit, project_root)
     scratch = Path(tempfile.mkdtemp(prefix="booley-baseline-"))
     checkout = scratch / f"baseline-{short}"
     try:
         try:
-            export = export_commit(
-                project_root,
-                commit,
-                checkout,
-                booley_dir_commit=booley_dir_commit,
-                export_booley_dir_submodules=True,
-            )
+            export_commit(project_root, commit, checkout)
         except CommitExportError as exc:
             raise BaselineWorktreeError(str(exc)) from exc
-        dangling = _prepare_baseline_booley_dir(
-            project_root, checkout, scratch, export.paired_commit
-        )
-        (checkout_runtime_dir(checkout) / "commit-export").touch(exist_ok=True)
+        dangling = _prepare_baseline_booley_dir(project_root, checkout, scratch)
+        runtime = BooleyPaths.for_checkout(checkout).checkout_runtime_dir
+        make_directories(runtime)
+        (runtime / "commit-export").touch(exist_ok=True)
         copy_root_fusesoc_ignore(project_root, checkout)
         with job_resources.common_booley_dir_scope(_main_booley_dir(project_root)):
             _run_post_setup(checkout, ref)
@@ -136,12 +108,12 @@ def baseline_worktree(
 
 def _main_booley_dir(project_root: Path) -> Path | None:
     try:
-        return main_booley_dir_of(project_root)
+        return BooleyPaths.for_checkout(project_root).common_dir
     except (OSError, RuntimeError, ValueError):
         return None
 
 
-def _resolve_baseline_commit(project_root: Path, ref: str) -> str:
+def resolve_baseline_commit(project_root: Path, ref: str) -> str:
     result = _git(
         project_root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}", timeout=30
     )
@@ -151,21 +123,6 @@ def _resolve_baseline_commit(project_root: Path, ref: str) -> str:
             f"cannot resolve baseline ref {ref!r}: {detail or result.returncode}"
         )
     return result.stdout.strip()
-
-
-def _resolve_paired_booley_commit(project_root: Path, policy: PairedProjectBaseline) -> str | None:
-    """Resolve the Paired Checkout commit to export, or ``None`` when none applies."""
-    try:
-        paired = paired_project_repository(project_root)
-    except RepositoryCheckoutError as exc:
-        raise BaselineWorktreeError(str(exc)) from exc
-    if paired is None:
-        if policy.pinned:
-            raise BaselineWorktreeError(f"{policy.mode.value} Paired Checkout is unavailable")
-        return None
-    if policy.mode is PairedBaselineMode.ABSENT:
-        raise BaselineWorktreeError("unexpected Paired Checkout: the baseline policy expects none")
-    return policy.sha if policy.pinned else _paired_project_base_sha(paired.worktree)
 
 
 def _cleanup_baseline_export(scratch: Path) -> None:
@@ -194,94 +151,24 @@ def _run_post_setup(wt_dir: Path, ref: str) -> None:
         )
 
 
-def _paired_project_base_sha(project_worktree: Path) -> str:
-    """Resolve and announce the standalone Paired Checkout baseline, refusing probe failures."""
-    try:
-        branch = _git(project_worktree, "symbolic-ref", "--quiet", "HEAD", timeout=30)
-        ref = branch.stdout.strip()
-        if branch.returncode == 1 and not ref and not branch.stderr.strip():
-            rule = "detached HEAD"
-            sha = _paired_project_commit(
-                project_worktree, "HEAD", "cannot resolve Paired Checkout HEAD"
-            )
-        elif branch.returncode == 0 and ref.startswith("refs/heads/"):
-            rule, source = _paired_project_branch_base(
-                project_worktree, ref.removeprefix("refs/heads/")
-            )
-            merge_base = _git(project_worktree, "merge-base", source, "HEAD", timeout=30)
-            if merge_base.returncode != 0 or not merge_base.stdout.strip():
-                raise BaselineWorktreeError(
-                    "could not resolve Paired Checkout baseline fork point"
-                )
-            sha = merge_base.stdout.strip()
-        else:
-            raise BaselineWorktreeError(
-                "could not inspect Paired Checkout branch: "
-                f"{branch.stderr.strip() or 'HEAD is not a branch or detached commit'}"
-            )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise BaselineWorktreeError(f"could not resolve Paired Checkout baseline: {exc}") from exc
-    logger.info("Paired Checkout baseline: %s -> %s", rule, sha)
-    announce_unit(f"baseline: Paired Checkout {rule} -> {sha}")
-    return sha
-
-
-def _paired_project_branch_base(project_worktree: Path, branch: str) -> tuple[str, str]:
-    base = _git(project_worktree, "config", "--get", f"branch.{branch}.booleyBase", timeout=30)
-    ref = base.stdout.strip()
-    if base.returncode == 1 and not ref and not base.stderr.strip():
-        message = "Paired Checkout branch has no baseline upstream or recorded pairing base"
-        return "upstream", _paired_project_commit(project_worktree, "@{upstream}", message)
-    if base.returncode != 0:
-        raise BaselineWorktreeError(
-            f"could not read Paired Checkout recorded base: {base.stderr.strip() or base.returncode}"
-        )
-    message = (
-        "Paired Checkout branch has an invalid recorded pairing base; expected a full commit ID"
-    )
-    if re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", ref) is None:
-        raise BaselineWorktreeError(message)
-    return "recorded base", _paired_project_commit(project_worktree, ref, message)
-
-
-def _paired_project_commit(project_worktree: Path, ref: str, message: str) -> str:
-    result = _git(
-        project_worktree,
-        "rev-parse",
-        "--verify",
-        "--end-of-options",
-        f"{ref}^{{commit}}",
-        timeout=30,
-    )
-    if result.returncode != 0 or not result.stdout.strip():
-        raise BaselineWorktreeError(message)
-    return result.stdout.strip()
-
-
 def _live_checkout_booley_dir(project_root: Path) -> Path | None:
     try:
-        return resolve_checkout_booley_dir(project_root)
+        return BooleyPaths.for_checkout(project_root).checkout_dir
     except FileNotFoundError:
         return None
 
 
-def _prepare_baseline_booley_dir(
-    project_root: Path, checkout: Path, scratch: Path, paired_commit: str | None
-) -> list[Path]:
-    """Populate a non-versioned Snapshot if needed and retarget links in the baseline Booley Dir."""
+def _prepare_baseline_booley_dir(project_root: Path, checkout: Path, scratch: Path) -> list[Path]:
+    """Copy the live Booley Directory Snapshot and retarget links in the baseline's copy."""
     dst = checkout / BOOLEY_DIR_NAME
     try:
         require_real_placement(checkout, dst)
     except CommitExportError as exc:
         raise BaselineWorktreeError(str(exc)) from exc
-    if paired_commit is not None:
-        src = versioned_booley_dir(project_root)
-        assert src is not None
-    else:
-        src = _live_checkout_booley_dir(project_root)
-        if src is None or not src.is_dir():
-            return []
-        _populate_snapshot_booley_dir(src, dst, scratch)
+    src = _live_checkout_booley_dir(project_root)
+    if src is None or not src.is_dir():
+        return []
+    _populate_snapshot_booley_dir(src, dst, scratch)
     try:
         missing = _retarget_links(project_root, checkout, src, dst)
     except OSError as exc:
@@ -330,7 +217,7 @@ def _refuse_dangling_links(links: list[Path], wt_dir: Path, ref: str) -> None:
     missing = [str(link.relative_to(wt_dir)) for link in links if not link.exists()]
     if missing:
         raise BaselineWorktreeError(
-            f"baseline ref {ref!r} has no source for stealth-core resolution "
+            f"baseline ref {ref!r} has no source for Booley Directory "
             f"link(s) {', '.join(missing)}: the target exists in the working tree "
             "but not in the checkout, so the baseline cannot be built from that "
             "ref. Commit the target paths, build them in the post-setup hook, or "

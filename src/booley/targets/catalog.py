@@ -9,8 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
 
-from booley.core.booley_dir import BOOLEY_DIR_NAME
-from booley.fusesoc import fusesoc_registry, selftest_overlay
+from booley.core.doctor_selftest import bad_selftest_requested
+from booley.fusesoc import fusesoc_registry
 from booley.fusesoc.target_inspection import (
     # Intentional private adapter seam: TargetCatalog is the only production
     # owner allowed to drive source inspection.
@@ -52,7 +52,7 @@ def selector_is_alias(authored: str, displayed: str) -> bool:
 
 
 def _doctor_private_authority() -> bool:
-    return os.environ.get(selftest_overlay.INTERNAL_KIND_ENV) == selftest_overlay.BAD_KIND
+    return bad_selftest_requested(os.environ)
 
 
 @dataclass
@@ -67,7 +67,6 @@ class TargetCompileSurface:
 
     project_root: Path
     authored_paths: tuple[Path, ...]
-    optional_paths: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -296,12 +295,9 @@ class TargetCatalog:
                 }
             )
         )
-        stealth_config = self.project_root / BOOLEY_DIR_NAME / "booley.toml"
         self._require_fresh()
         return TargetCompileSurface(
-            project_root=self.project_root,
-            authored_paths=tuple(sorted({*selected, *closure})),
-            optional_paths=(stealth_config,),
+            project_root=self.project_root, authored_paths=tuple(sorted({*selected, *closure}))
         )
 
     def _visible(self, refs: tuple[TargetRef, ...]) -> tuple[TargetRef, ...]:

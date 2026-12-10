@@ -9,7 +9,6 @@ area are available; there is no logical-netlist timing fallback.
 from __future__ import annotations
 
 import os
-import re
 from pathlib import Path
 from typing import NamedTuple
 
@@ -41,10 +40,6 @@ _DONT_USE = "CLKBUF_* AOI211_X1 OAI211_X1"
 # utilization-only fallback retains its historical formula.
 _GP_PAD_SITES = 1
 
-_AREA_RE = re.compile(
-    r"Design\s+area\s+([\d.]+)\s*um?\^2\s+([\d.]+)\s*%\s*utilization", re.IGNORECASE
-)
-
 
 class OpenRoadPdk(NamedTuple):
     """Physical files the OpenROAD timing engine needs alongside the liberty."""
@@ -59,7 +54,7 @@ def openroad_pdk_paths() -> OpenRoadPdk:
 
     Root mirrors :func:`syn_core.resolve_liberty`: ``$PRJ_LIB_DIR`` if set, else
     the platform default lib dir (``/opt/pdk``); files live under
-    ``<root>/nangate45/``. The generated make recipe probes their presence.
+    ``<root>/nangate45/``. The Flow checks their presence before OpenROAD runs.
     """
     root = Path(os.environ.get("PRJ_LIB_DIR") or DEFAULT_LIB_DIR)
     pdk_dir = root / "nangate45"
@@ -185,8 +180,7 @@ def write_openroad_script(
         if config.placement_density is not None
         else min(0.80, util / 100.0 + 0.25)
     )
-    # cwd-relative, NOT work_dir-absolute: the boundary recipe runs OpenROAD
-    # under `make -C work_dir`. Keeping this relative also makes the generated
+    # cwd-relative, NOT work_dir-absolute: the Flow runs OpenROAD in work_dir. Keeping this relative also makes the generated
     # plan relocatable within the Sandbox workspace.
     out_verilog = f"openroad_{design_name}.v"
     rpt = (report_dir / "overall.rpt").as_posix()
@@ -271,31 +265,3 @@ def _tcl_quoted(value: str) -> str:
         .replace("[", "\\[")
         .replace("]", "\\]")
     )
-
-
-def parse_openroad_area(text: str) -> tuple[float | None, float | None]:
-    """Parse ``report_design_area`` output → (area_um2, utilization_pct).
-
-    Accepts both the legacy ``u^2`` unit and 26Q3's ``um^2`` spelling. Returns
-    ``(None, None)`` when the line is absent or unparseable.
-    """
-    m = _AREA_RE.search(text)
-    if not m:
-        return None, None
-    try:
-        return float(m.group(1)), float(m.group(2))
-    except ValueError:
-        return None, None
-
-
-def print_openroad_area_markers(stdout: str) -> None:
-    """Print the informational OPENROAD_DESIGN_AREA_UM2/UTILIZATION_PCT markers.
-
-    Placed area is independent of the timing path group, so it is printed
-    even when only reg->reg (or nothing) timing surfaced.
-    """
-    area_um2, utilization_pct = parse_openroad_area(stdout)
-    if area_um2 is not None:
-        print(f"OPENROAD_DESIGN_AREA_UM2: {area_um2:.3f}")
-    if utilization_pct is not None:
-        print(f"OPENROAD_UTILIZATION_PCT: {utilization_pct:.3f}")

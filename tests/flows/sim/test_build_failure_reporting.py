@@ -35,7 +35,6 @@ from booley.flows.sim.record.coordinator import (
     SimulationRecordPolicy,
 )
 from booley.flows.sim.record.model import create_simulation_record_plan
-from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.verilator_coverage import SimulationBuildResult
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.terminal_progress import TerminalProgress
@@ -51,6 +50,7 @@ from tests.flows.sim.simulation_record_test_support import (
     _named_manifest,
     _plan,
     _run_coverage_simulation_record,
+    recovery_of,
 )
 from tests.flows.sim.simulation_record_test_support import _handle as _shared_handle
 from tests.flows.sim.test_execution_engine import (
@@ -354,8 +354,8 @@ def _published_build_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, out
     simulation_record = SimulationRecord(executor).run(request)
     assert simulation_record.complete is True
     assert simulation_record.aggregate_grade == "error"
-    store = SimulationRecordStore(invocation / "targets" / "sim" / "record")
-    assert store.scan().interrupted == ()
+    store = SimulatorBundleStore(invocation / "targets" / "sim" / "record")
+    assert recovery_of(store).interrupted == ()
     result = _first_build_result(SimulatorBundleStore(store.root))
     assert result["state"] == "infrastructure_error"
     return simulation_record, result
@@ -513,11 +513,11 @@ def test_coverage_simulation_record_build_failure_message_is_reason(
     assert simulation_record.complete is True
     assert simulation_record.aggregate_grade == "error"
 
-    store = SimulationRecordStore(tmp_path / "reports/1/targets/sim_0/record")
+    store = SimulatorBundleStore(tmp_path / "reports/1/targets/sim_0/record")
     observation = _first_build_result(SimulatorBundleStore(store.root))["observation"]
     assert observation["message"] == message
     assert (output.splitlines() or [message])[-1] in observation["detail"]["text"]
-    assert store.scan().interrupted == ()
+    assert recovery_of(store).interrupted == ()
 
 
 def test_prepared_build_failure_reports_missing_executable(tmp_path: Path) -> None:
@@ -619,11 +619,11 @@ def test_large_batch_build_failure_publishes_bounded_terminal_result(
         )
     )
     assert simulation_record.complete
-    store = SimulationRecordStore(invocation / "targets/sim/record")
-    result = store.scan().items[0].result
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
+    result = recovery_of(store).items[0].result
     assert result is not None
-    assert result.document["grade"] == "error"
-    assert [item["test"] for item in result.document["observations"]] == list(names)
+    assert result["grade"] == "error"
+    assert [item["test"] for item in result["observations"]] == list(names)
     assert _first_build_result(SimulatorBundleStore(store.root))["observation"]["detail"][
         "build_stage"
     ]["timed_out"]

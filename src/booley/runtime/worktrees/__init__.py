@@ -1,4 +1,4 @@
-"""Worktree discovery, preparation, pairing, snapshots, and evidence."""
+"""Worktree discovery, preparation, snapshots, and evidence."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from booley.runtime.worktrees._listing import (
     list_worktrees,
     parse_worktree_porcelain,
 )
-from booley.runtime.worktrees._pairing import PairedCheckoutLeftovers, inspect_paired_leftovers
 from booley.runtime.worktrees._paths import worktree_state_dir
 from booley.runtime.worktrees._prepare import (
     PreparedWorktree,
@@ -27,7 +26,6 @@ from booley.runtime.worktrees._snapshot import (
 )
 
 __all__ = [
-    "PairedCheckoutLeftovers",
     "PreparedWorktree",
     "SnapshotError",
     "WorktreeBooleyDir",
@@ -35,7 +33,6 @@ __all__ = [
     "WorktreeError",
     "copy_root_fusesoc_ignore",
     "copy_snapshot",
-    "inspect_paired_leftovers",
     "list_worktrees",
     "parse_worktree_porcelain",
     "prepare_worktree",

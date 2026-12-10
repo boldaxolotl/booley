@@ -134,8 +134,8 @@ build that fails or overruns the caller's budget is `blocked: image build`.
 
 Set the Project up in the QA Host as the demo README's Quick start says:
 upstream picorv32 at the
-[picorv32 mission](../../missions/picorv32/MISSION.md)'s pin, with the demo
-cloned at `main` as its Stealth Booley Directory. Record the demo `main` SHA
+[picorv32 mission](../../missions/picorv32/MISSION.md)'s pin, with the demo's
+`overlay/` committed on top. Record the demo `main` SHA
 in `log.md`.
 
 First remove what an earlier run left for that path, T3 Code's state volume
@@ -156,8 +156,17 @@ Then clone:
 ```sh
 qa$ git clone https://github.com/YosysHQ/picorv32 $QA_PROJECT
 qa$ git -C $QA_PROJECT switch -q -c qa/<short> ef203c2b0a3fb793280f5114941416c425c5b461
-qa$ git clone https://github.com/boldaxolotl/booley-prj-picorv32 $QA_PROJECT/.booley
+qa$ rm -rf ~/scratch/demo-project
+qa$ git clone https://github.com/boldaxolotl/booley-prj-picorv32 ~/scratch/demo-project
+qa$ cp -R ~/scratch/demo-project/overlay/. $QA_PROJECT/
+qa$ git -C $QA_PROJECT add -A
+qa$ git -C $QA_PROJECT -c user.name=QA -c user.email=qa@invalid commit -qm "Add the Booley demo"
+qa$ rm -rf ~/scratch/demo-project
 ```
+
+The demo project's `overlay/` holds `.booley/` and the root `.core` files;
+committing it on `qa/<short>` makes the Project one repository, as the demo
+README's Quick start does.
 
 The pin sits on a local branch `qa/<short>` (never push it): on a detached
 checkout a New worktree thread offers `main`, the upstream tip, as its base,
@@ -288,11 +297,7 @@ once its fetch works. Until
 [#5907](https://github.com/boldaxolotl/booley/issues/5907) is fixed, that
 needs step 3's `github.com` egress. Approve or reject the agent's permission
 requests in the thread. Deleting a thread together with its worktree leaves
-nothing prunable in `git -C /work worktree list`. In Stealth Mode the Booley
-Directory's repository keeps the Paired Checkout's registration, listed
-`prunable` by `git -C /work/.booley worktree list`, until the next
-`booley worktree prepare` or the `git worktree prune` that Doctor's
-`project-data.worktree-prunable` warning names.
+nothing prunable in `git -C /work worktree list`.
 
 ## 6. Interaction rules
 

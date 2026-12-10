@@ -26,7 +26,8 @@ from booley.config.tests_toml_rules import (
     option_key,
     validate_env_table,
 )
-from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
+from booley.core.doctor_selftest import bad_selftest_requested
 from booley.flows import edam as edam_layer
 from booley.flows import source_paths
 from booley.flows.base import SubprocessResult
@@ -37,7 +38,7 @@ from booley.flows.job_resources import (
     resolved_source_bytes,
 )
 from booley.flows.run_log import RunLogIdentity, write_run_log
-from booley.flows.sim import trace_patch
+from booley.flows.sim import selftest_overlay, trace_patch
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.adapter_transport import (
     AdapterResult,
@@ -89,6 +90,11 @@ from booley.flows.sim.config import (
     unfilled_run_cwd,
 )
 from booley.flows.sim.coverage_patch import coverage_option_patch
+from booley.flows.sim.custom_metrics import (
+    CustomSimMetric,
+    extract_custom_metrics,
+    load_custom_sim_metrics,
+)
 from booley.flows.sim.live_progress import (
     attempt_scope,
     end_phase,
@@ -106,7 +112,7 @@ from booley.flows.target_test_plan import TargetTestPlan, TestRunLaunch, batch_t
 from booley.flows.target_test_plan_loading import load_target_test_plan, plusarg_parameter_names
 from booley.flows.terminal_progress import announce_unit, observe_source_names
 from booley.flows.test_runs import TestRun
-from booley.fusesoc import fusesoc_registry, selftest_overlay
+from booley.fusesoc import fusesoc_registry
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 
@@ -240,6 +246,7 @@ class _Attempt:
     simulator_environment: tuple[tuple[str, str], ...]
     cycle_sentinels: tuple[str, ...]
     setup_s: float
+    custom_metrics: tuple[CustomSimMetric, ...] = ()
     log: RunLogIdentity | None = None
     build_inputs: Mapping[str, str] = field(default_factory=dict)
     cache_key: str | None = None
@@ -458,10 +465,10 @@ class PreparedOrdinaryGroup:
     @contextmanager
     def runtime_view(self, run_cwd: Path, attempt_token: str) -> Iterator[Path]:
         """Expose the attempt-scoped Doctor view when fail-path testing is active."""
-        if not selftest_overlay.bad_selftest_requested(os.environ):
+        if not bad_selftest_requested(os.environ):
             yield run_cwd
             return
-        booley_dir = resolve_checkout_booley_dir(self._handle.project_root)
+        booley_dir = BooleyPaths.for_checkout(self._handle.project_root).checkout_dir
         with selftest_overlay.managed_runtime_view(
             self._handle.project_root,
             booley_dir,
@@ -555,6 +562,7 @@ class PreparedOrdinaryGroup:
                 test_runs=test_runs,
                 open_log=False,
                 coverage=coverage,
+                custom_metrics=self._attempt.custom_metrics,
             )
         # Measured while the generation existed; stat-ing it now would find it pruned.
         attempt = replace(attempt, source_bytes=self._attempt.source_bytes)
@@ -1051,6 +1059,7 @@ class SimulationExecution:
             adapter_override=build._adapter,
             test_runs=test_runs,
             open_log=False,
+            custom_metrics=(),
         )
         launches = prepared.work_root / "launches"
         launches.mkdir(mode=0o700, exist_ok=True)
@@ -1273,29 +1282,25 @@ class SimulationExecution:
                 source_bytes=attempt.source_bytes,
             )
 
-    def _prepare_attempt(
+    def _resolve_custom_metrics(
+        self, handle: TargetHandle, override: tuple[CustomSimMetric, ...] | None
+    ) -> tuple[CustomSimMetric, ...]:
+        if override is not None:
+            return override
+        if self._options.custom_metrics is not None:
+            return self._options.custom_metrics
+        return load_custom_sim_metrics(handle.project_root)
+
+    def _attempt_work(
         self,
         handle: TargetHandle,
-        test_names: tuple[str, ...],
-        *,
-        prepared_override: tuple[PreparedSimulationBuild, TraceMode] | None = None,
-        adapter_override: SimulationAdapter | None = None,
-        test_runs: tuple[TestRun, ...] | None = None,
-        open_log: bool = True,
-        coverage: CoverageRunStep | None = None,
-    ) -> _Attempt:
-        """Prepare a fresh candidate, or rebind *prepared_override*'s retained image.
-
-        The override carries the candidate's resolved trace mode: a retained
-        image was built from the same trace recipe, so it must launch with it.
-        Without *open_log* the generation's preparation log is left alone: the
-        launch opens its own under the item's evidence.
-        """
-        started = time.monotonic()
-        observe_stage(handle.selector, "preparing", tests=test_names)
-        prepared, trace_mode = prepared_override or self._prepare_build(handle)
-        adapter = adapter_override or _select_adapter(prepared)
-        identity = _adapter_identity(handle, prepared, test_names, adapter.kind)
+        prepared: PreparedSimulationBuild,
+        identity: AdapterTransportIdentity,
+        trace_mode: TraceMode,
+        coverage: CoverageRunStep | None,
+        test_runs: tuple[TestRun, ...] | None,
+        adapter: SimulationAdapter,
+    ) -> PreparedSimulationWork:
         work = prepare_simulation_work(
             handle,
             prepared,
@@ -1309,8 +1314,36 @@ class SimulationExecution:
             adapter=adapter,
         )
         _adapter_invocation(work)  # fail unsupported adapters before any build starts
+        return work
+
+    def _prepare_attempt(
+        self,
+        handle: TargetHandle,
+        test_names: tuple[str, ...],
+        *,
+        prepared_override: tuple[PreparedSimulationBuild, TraceMode] | None = None,
+        adapter_override: SimulationAdapter | None = None,
+        test_runs: tuple[TestRun, ...] | None = None,
+        open_log: bool = True,
+        coverage: CoverageRunStep | None = None,
+        custom_metrics: tuple[CustomSimMetric, ...] | None = None,
+    ) -> _Attempt:
+        """Prepare a fresh candidate, or rebind *prepared_override*'s retained image.
+
+        The override carries the candidate's resolved trace mode: a retained
+        image was built from the same trace recipe, so it must launch with it.
+        Without *open_log* the generation's preparation log is left alone: the
+        launch opens its own under the item's evidence.
+        """
+        started = time.monotonic()
+        observe_stage(handle.selector, "preparing", tests=test_names)
+        prepared, trace_mode = prepared_override or self._prepare_build(handle)
+        adapter = adapter_override or _select_adapter(prepared)
+        identity = _adapter_identity(handle, prepared, test_names, adapter.kind)
+        work = self._attempt_work(
+            handle, prepared, identity, trace_mode, coverage, test_runs, adapter
+        )
         log = _open_preparation_log(handle, prepared, identity, test_names) if open_log else None
-        paths = _observe_attempt_paths(handle, prepared)
         return _Attempt(
             log=log,
             prepared=prepared,
@@ -1324,10 +1357,11 @@ class SimulationExecution:
             simulator_environment=tuple(simulation_target_environment(handle).items()),
             cycle_sentinels=tuple(resolve_cycle_sentinels(handle.project_root)),
             setup_s=time.monotonic() - started,
+            custom_metrics=self._resolve_custom_metrics(handle, custom_metrics),
             test_runs=test_runs,
             history_tests=history_test_names(handle, prepared, work.test_runs, adapter),
             source_bytes=resolved_source_bytes(prepared.resolved),
-            project_paths=paths,
+            project_paths=_observe_attempt_paths(handle, prepared),
             coverage=coverage,
         )
 
@@ -1479,7 +1513,7 @@ def _adapter_attempt_error(attempt: AdapterAttemptOutcome, build: BuildOutcome) 
 
 def _build_variant(trace: bool) -> str:
     variants = ["trace"] if trace else []
-    if selftest_overlay.bad_selftest_requested(os.environ):
+    if bad_selftest_requested(os.environ):
         variants.append("doctor-selftest-bad")
     return "-".join(variants)
 
@@ -1706,7 +1740,7 @@ def private_run_directory(
     ``{attempt}`` take *attempt_token*, which keeps each launch's directory its own.
     """
     root = handle.project_root
-    if selftest_overlay.bad_selftest_requested(os.environ):
+    if bad_selftest_requested(os.environ):
         yield root / work.run_cwd
         return
     own = own_run_cwd(root)
@@ -1768,7 +1802,7 @@ def _simulation_run_cwd(
     attempt_token: str | None = None,
     configured_run_cwd: Path | None = None,
 ) -> str:
-    if selftest_overlay.bad_selftest_requested(os.environ):
+    if bad_selftest_requested(os.environ):
         if attempt_token is None:
             return "<attempt>"
         return (
@@ -2116,6 +2150,31 @@ def _target_phase_timings(
     return {name: round(duration, 3) for name, duration in phases.items()}
 
 
+def _resolve_test_verdict(
+    item: Any, adapter: AdapterResult | None, process: SubprocessResult
+) -> SimulationVerdict:
+    if item:
+        return item.verdict
+    # A completed result with a trace incident and no per-test row is the
+    # pending partial of an unnamed invocation killed mid-conversion: keep
+    # the simulation verdict, never timeout or crash.
+    sim_finished = (
+        adapter is not None
+        and adapter.termination == "completed"
+        and adapter.trace is not None
+        and adapter.trace.status == "incident"
+    )
+    if sim_finished:
+        return _adapter_verdict(adapter)
+    # A native adapter that times out writes no per-test entry; its termination
+    # (not the wrapper exit status) decides the timeout verdict then.
+    if process.timed_out or (adapter is not None and adapter.termination == "timeout"):
+        return "timeout"
+    if process.returncode < 0:
+        return "crash"
+    return _adapter_verdict(adapter)
+
+
 def _test_outcomes(
     handle: TargetHandle,
     attempt: _Attempt,
@@ -2131,46 +2190,35 @@ def _test_outcomes(
         return (_build_failure_test(handle, attempt, process, build, _run_log_for(logs, name)),)
     names = _outcome_names(handle, attempt, adapter)
     by_name = {test.name: test for test in adapter.test_results} if adapter else {}
-    # A native adapter that times out writes no per-test entry; its termination
-    # (not the wrapper exit status) decides the timeout verdict then.
+    custom_sentinels = tuple(
+        spec.sentinel for spec in attempt.custom_metrics if spec.sentinel is not None
+    )
     results = []
     for index, name in enumerate(names):
         item = by_name.get(name)
-        # A completed result with a trace incident and no per-test row is the
-        # pending partial of an unnamed invocation killed mid-conversion: keep
-        # the simulation verdict, never timeout or crash.
-        sim_finished = (
-            adapter is not None
-            and adapter.termination == "completed"
-            and adapter.trace is not None
-            and adapter.trace.status == "incident"
+        verdict = _resolve_test_verdict(item, adapter, process)
+        cycle = cycle_observation(
+            output, name, attempt.cycle_sentinels, ignored_sentinels=custom_sentinels
         )
-        verdict = (
-            item.verdict
-            if item
-            else _adapter_verdict(adapter)
-            if sim_finished
-            else "timeout"
-            if process.timed_out or (adapter is not None and adapter.termination == "timeout")
-            else "crash"
-            if process.returncode < 0
-            else _adapter_verdict(adapter)
+        custom = extract_custom_metrics(
+            output, name, attempt.custom_metrics, cycle_sentinels=attempt.cycle_sentinels
         )
-        cycle_status, cycles = cycle_observation(output, name, attempt.cycle_sentinels)
         results.append(
-            _test_outcome(
-                attempt,
-                process,
-                build,
-                adapter,
-                item,
-                name,
-                verdict,
-                cycle_status,
-                cycles,
-                _run_log_for(logs, name),
-                trace if index == 0 else None,
-                adapter.sva_errors if adapter is not None and index == 0 else 0,
+            replace(
+                _test_outcome(
+                    attempt,
+                    process,
+                    build,
+                    adapter,
+                    item,
+                    name,
+                    verdict,
+                    cycle,
+                    _run_log_for(logs, name),
+                    trace if index == 0 else None,
+                    adapter.sva_errors if adapter is not None and index == 0 else 0,
+                ),
+                custom_metrics=custom,
             )
         )
     return tuple(results)
@@ -2200,8 +2248,7 @@ def _test_outcome(
     item: Any,
     name: str,
     verdict: SimulationVerdict,
-    cycle_status: str,
-    cycles: int | None,
+    cycle: tuple[str, int | None],
     log: SimulationArtifactEvidence | None,
     trace: SimulationArtifactEvidence | None,
     sva_errors: int,
@@ -2227,8 +2274,8 @@ def _test_outcome(
         verdict=verdict,
         passed=passed,
         elapsed_s=item.elapsed_s if item and item.elapsed_s else process.duration_s,
-        cycles=cycles,
-        cycle_status=cycle_status,
+        cycles=cycle[1],
+        cycle_status=cycle[0],
         inconclusive=inconclusive,
         termination=termination,
         failure_kind=failure_kind,
@@ -2419,7 +2466,7 @@ def _trace_candidates_clause(
     work_dir = (work_dir if work_dir.is_absolute() else root / work_dir).resolve()
     owned = attempt.adapter.owned_trace_paths(work_dir, trace_policy.run_cwd)
     ignored = {(root / BOOLEY_DIR_NAME / ".runtime").resolve()}
-    ignored.add((resolve_checkout_booley_dir(root) / ".runtime").resolve())
+    ignored.add(BooleyPaths.for_checkout(root).checkout_runtime_dir.resolve())
     listed, omitted = trace_policy.fresh_candidates(
         owned=owned, ignored_dirs=tuple(sorted(ignored)), limit=_MAX_TRACE_CANDIDATES
     )
@@ -2453,7 +2500,11 @@ def _with_trace_diagnosis(adapter: AdapterResult, clause: str) -> AdapterResult:
 
 
 def cycle_observation(
-    output: str, name: str, configured_sentinels: tuple[str, ...]
+    output: str,
+    name: str,
+    configured_sentinels: tuple[str, ...],
+    *,
+    ignored_sentinels: Sequence[str] = (),
 ) -> tuple[str, int | None]:
     """Classify the Cycle Count records of *output* for test *name*.
 
@@ -2466,7 +2517,7 @@ def cycle_observation(
     # A line matches the longest sentinel it contains, so a sentinel that is a
     # prefix of another cannot swallow its longer sibling.
     sentinels = sorted(configured_sentinels or (_DEFAULT_CYCLE_SENTINEL,), key=len, reverse=True)
-    records = _cycle_records(output, sentinels)
+    records = _cycle_records(output, sentinels, ignored_sentinels)
     named = [parts for parts in records if len(parts) >= 2 and " ".join(parts[:-1]) == name]
     legacy = [parts[0] for parts in records if len(parts) == 1]
     if len(named) == 1:
@@ -2487,12 +2538,17 @@ def _counted(status: str, count: str) -> tuple[str, int | None]:
     return status, int(count)
 
 
-def _cycle_records(output: str, sentinels: Sequence[str]) -> list[list[str]]:
+def _cycle_records(
+    output: str, sentinels: Sequence[str], ignored_sentinels: Sequence[str] = ()
+) -> list[list[str]]:
+    candidates: list[tuple[str, bool]] = [(value, True) for value in sentinels]
+    candidates.extend((value, False) for value in ignored_sentinels if value)
+    candidates.sort(key=lambda item: len(item[0]), reverse=True)
     records: list[list[str]] = []
     for line in output.splitlines():
-        sentinel = next((value for value in sentinels if value in line), None)
-        if sentinel is not None:
-            records.append(line.split(sentinel, 1)[1].strip().split())
+        matched = next(((value, keep) for value, keep in candidates if value in line), None)
+        if matched is not None and matched[1]:
+            records.append(line.split(matched[0], 1)[1].strip().split())
     return records
 
 

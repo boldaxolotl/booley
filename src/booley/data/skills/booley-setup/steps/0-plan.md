@@ -70,9 +70,8 @@ The resolution modes:
 - **`inferred`** — an ordinary reading of the repo; carry a `high`/`medium`/
   `low` confidence beside it. `low` becomes `review` in unattended mode.
 - **`review`** — a genuine user judgment call, or an inference the evidence
-  points at but does not force. **Rows 16 (git footprint), 19 (agent backend),
-  and 20 (commit-message scrub) can never be evidence-forced.** Interactive:
-  ask the merged history question and any missing backend choice. Unattended:
+  points at but does not force. **Row 19 (agent backend) can never be
+  evidence-forced.** Interactive: ask any missing backend choice. Unattended:
   take the documented fallback, star the row `review`, and surface it in the
   final report as something the user must audit.
 
@@ -80,8 +79,8 @@ Row 17 has no codebase signal for an intentional Specialist opt-out: it takes
 its default (none disabled) and is shown in the defaults block. Unattended:
 record that default as `inferred`/high, without a star.
 
-"Mandatory grill row" means row 4 (unless evidence-forced), merged rows 16 + 20,
-and row 19 only when init left a field unset. Existing hand-set values resolve
+"Mandatory grill row" means row 4 (unless evidence-forced) and row 19 only
+when init left a field unset. Existing hand-set values resolve
 `pre-set` and receive one confirmation line rather than a new question. In
 unattended mode, unresolved mandatory choices take their documented fallback
 and an explicit `review` star; evidence-forced and pre-set rows are unstarred.
@@ -154,21 +153,19 @@ leaves all of this on a blank slate:
 
 - `.booley/booley.toml` and `tests.toml` — **comment-only placeholders
   with zero keys**;
-- `.booley/.gitignore`, a `FUSESOC_IGNORE` marker, a managed
-  `.managed/project-git-hooks.pyz` bundle, and Project-authored `hooks/`;
-- **no inner git repo** and no `/.booley` exclusion: the skeleton records no
-  `[stealth] enabled`, and a missing key means Stealth Mode is off, so
-  `.booley/` shows as untracked in the RTL repo until row 16 is executed;
-- `.git/hooks/commit-msg` + `pre-push` delegators (inactive until Stealth is
-  enabled), and the issued Sandbox specification;
+- `.booley/.gitignore`, a `FUSESOC_IGNORE` marker, and Project-authored
+  `hooks/`;
+- **no inner git repo** and no `/.booley` exclusion, so `.booley/` shows as
+  untracked in the RTL repo until Step 4 commits it;
+- the issued Sandbox specification;
 - one generated block in `.git/info/exclude` under the header
   `# Booley (generated; local, uncommitted)`: `/.claude`,
   `/.booley-projected-*.core`, and the issued Sandbox specification's folder.
   Init consolidates repeated headers.
 
 Tell-tales of a **prior setup** are therefore only things init never writes:
-any actual key in `booley.toml`/`tests.toml` (a `[sandbox].image`, `[stealth]`,
-`[flows]`, or `[agent]` block), a `.booley/docker/` or `cores/` dir, a
+any actual key in `booley.toml`/`tests.toml` (a `[sandbox].image`,
+`[flows]`, or `[agent]` block), a `.booley/docker/` dir, a
 `.booley/AGENTS.md` (and its second exclude block,
 `# Booley guidance links` → `/AGENTS.md`, `/CLAUDE.md`), an existing
 `SETUP-PLAN.md`, `<axis>_<subject>` targets in a `.core`, or a **tracked**
@@ -184,11 +181,10 @@ the only branch that short-circuits the rest is the first.
 - **Config but no plan** (a pre-plan-first or hand-made setup) — do not
   overwrite it. Load every hand-set knob into the decision sheet as the
   *decided* value with evidence "hand-set in `<file>:<line>`, pre-existing", and
-  grill only what is missing or contradicted. `[sandbox].image` (row 7), the git
-  footprint (row 16), and `[stealth]` (row 20) are decisions a human already
-  made; never silently reset them.
+  grill only what is missing or contradicted. `[sandbox].image` (row 7) is a
+  decision a human already made; never silently reset it.
   **How a hand-set knob resolves** — this is the one case where a
-  never-evidence-forced row (16, 17, 19, 20) resolves without asking, because
+  never-evidence-forced row (17, 19) resolves without asking, because
   the value is not a codebase inference, it is *the user's own earlier answer*.
   Resolve it `pre-set`, value = exactly what is on disk, evidence = the config
   line. **Do not star it `review`** (the user already made this call) and do not
@@ -198,18 +194,11 @@ the only branch that short-circuits the rest is the first.
   image doesn't exist, the hand-set Target is gone) — and that is the deviation
   rule, not a silent reset.
 - **Tracked Booley artifacts** (a committed `SETUP-REPORT.md`, a port's `.core`
-  edits) — record them in row 16 as pre-existing tracked footprint and **leave
+  edits) — record them as pre-existing tracked files and **leave
   them alone**. `SKILL.md`'s footprint guardrail forbids *adding* Booley-
   generated files to the tracked tree; it does not ask you to delete what an
   earlier run or the maintainer dogfood workflow already committed. Removing
   tracked files is the user's call, not a setup step.
-  **Exception: scaffold-authored root cores under a hidden footprint.** In a
-  scaffold-origin Project (`# booley-init-origin: scaffold`) with row 16 hidden,
-  Doctor warns `stealth.scaffold-core-tracked` for each tracked scaffold core.
-  Do not leave those in place: plan their move under `.booley/cores/` with
-  repository-root-relative paths, as the WARN says. Interactive: confirm with
-  the user, since it removes tracked files. Unattended: star `review` and keep
-  the WARN. Booley never moves the files itself.
   **A tracked `SETUP-REPORT.md` is not proof the port is finished.** Check its
   mtime and `git log -1 --format=%cr -- SETUP-REPORT.md`: on a maintainer
   dogfood repo it is usually the **current** port's report, created hours ago, with
@@ -456,30 +445,26 @@ script lines) as you go.
   rejects it with `Illegal character in core name`. `--cores-root` is a
   *global* flag and must come **before** `run` — after it, fusesoc 2.4.6 exits
   with `unrecognized arguments: --cores-root`. This raw check is for an in-tree
-  `.core` (`<dir>` is the Project Root). Raw fusesoc is not supported for a
-  stealth authored core under `.booley/cores`: check it with
-  `booley targets <name>` or `booley flow <flow> --dry-run`.
-- **Git submodules.** Run `git submodule status` in the outer repository and,
-  when `.booley` is a standalone Git repository, run
-  `git -C .booley submodule status` too. If either has any, add a
+  `.core` (`<dir>` is the Project Root).
+- **Git submodules.** Run `git submodule status` in the repository. If it lists
+  any, add a
   decision row — but a short one: linked worktrees get their submodules
   reconstructed from local Git objects at the same repository path, never
   cloned, so private SSH URLs are not consulted (mechanics in `/booley-docs/CONFIG.md` →
   "Git submodules"). What the plan owes is the precondition and, if the outer repo
   has heavy submodules nothing builds against, the explicit list:
   - Every selected submodule must be **present, clean, non-shallow, and contain
-    the required pinned commit objects** in its owning repository before any
-    worktree work — host-side `git submodule update --init --recursive` in the
-    outer repo and `git -C .booley submodule update --init --recursive`
-    in a standalone paired repo, with no uncommitted submodule work left.
+    the required pinned commit objects** in the repository before any
+    worktree work — host-side `git submodule update --init --recursive`,
+    with no uncommitted submodule work left.
     Worktree setup hard-errors otherwise with the missing path, dirty checkout,
     shallow history, or incomplete local-object cause.
   - Destination gitlinks are authoritative, so historical pins are preserved.
     `.gitmodules` discovery is the default and needs no config. To materialize
     only some outer-repository entries, set `[submodules].paths` in
     `booley.toml`; an explicit empty list selects none, and a non-empty list is
-    intersected with the selected revision's gitlinks. Every top-level gitlink
-    in a Paired Checkout is materialized. Nested gitlinks are recursive.
+    intersected with the selected revision's gitlinks. Nested gitlinks are
+    recursive.
   - Execution-time check: a new worktree comes up with the submodule
     populated (the main checkout looking fine proves only the precondition).
 - **Design scale.** Past ~250 files or ~150K LOC (`booley doctor` prints a
@@ -544,28 +529,18 @@ separate columns (see "How a row resolves"). The standard checklist:
    enabled or not (`enabled = false` is the explicit opt-out), plus the Target
    it drives. Every enabled Flow executes inside the Sandbox. Record
    any approved commercial provisioning separately in row 14.
-2. **`.core` ownership/placement strategy & Target set** — decide this together
-   with row 16's git footprint. The placement is deterministic:
-   - **Open footprint + native `.core` exists:** reuse the appropriate native
+2. **`.core` ownership/placement strategy & Target set** — the placement is
+   deterministic:
+   - **Native `.core` exists:** reuse the appropriate native
      core. Convert the selected EDA-tool-API Target in place or add the needed
      modern Target to that core; do not create a parallel Booley core. Preserve
      unrelated EDA-tool-API Targets unless the plan explicitly puts them in scope.
-   - **Open footprint + no native `.core`:** author a normal tracked project
-     core at the Project Root or beside its RTL.
-   - **Stealth footprint:** never edit the repo's tracked native cores. Author a
-     distinct-VLNV core under `.booley/cores/` with repository-root-relative
-     fileset paths. Booley uses the core in place; do
-     not create source-resolution symlinks. Native-core modernization findings
-     outside the Doctor-selected Target surface are notes, not setup work.
-   - **Hybrid integration footprint:** use only when the user or an enclosing
-     port workflow explicitly requires it. Keep operational `.booley/`
-     state local and ignored, while tracking the minimal repository-native
-     integration artifacts the project must retain (selected `.core` Target
-     edits, constraints, wrappers, and the setup/port report). This is not the
-     stealth-core layout: the tracked native core remains authoritative.
-   When several native cores could own the new Target, mark this row for user
-   review instead of guessing. A hidden authored core requires row 20's
-   `[stealth] enabled = true`; non-stealth projects use tracked native cores.
+   - **No native `.core`:** author a normal tracked project
+     core at the Project Root or beside its RTL. Booley uses the core in place;
+     do not create source-resolution symlinks.
+   Native-core modernization findings outside the Doctor-selected Target
+   surface are notes, not setup work. When several native cores could own the
+   new Target, mark this row for user review instead of guessing.
 
    **Enumerate the full
    Target list here**, not just a name per intent: each Target with its intent,
@@ -695,8 +670,8 @@ separate columns (see "How a row resolves"). The standard checklist:
       explicitly asks.
     - **The user supplies it.** If the repo ships none, the Target is
       **blocked** until the user provides a file. Interactive: ask for it in
-      the grill (a path, or file contents to place at
-      `.booley/cores/constraints/<target>.sdc` or `.xdc`). Record the
+      the grill (a path, or file contents to save beside the Target's `.core` as
+      `<target>.sdc` or `.xdc`). Record the
       exact file as `user-confirmed`. Copying a file the user supplied into
       the project is not authoring.
       Unattended: leave that Target unconfigured. Star the row `review`, and
@@ -767,45 +742,6 @@ separate columns (see "How a row resolves"). The standard checklist:
     fate (merge / overwrite / leave); any project gotchas the user wants
     recorded (Step 3 only writes gotchas that came from an instruction file or
     from the user — collect them here, not mid-execution).
-16. **Git footprint — Keep Booley out of your git history?** **Always a grill
-    question**, merged with row 20: ask exactly **"Keep Booley out of your git
-    history?"** Explain both effects before taking the answer:
-    - **Yes (hidden):** `.booley/` stays **untracked** in the RTL repo,
-      excluded through the parent repo's `.git/info/exclude` (never tracked
-      `.gitignore`), **and stealth mode turns on**: the commit-message scrub
-      rejects new commit messages that name protected AI/tools; Booley authors
-      its hidden cores under `.booley/cores/` and uses them in place.
-      Row 16 = `hidden`, row 20 = `enabled = true`; both are `user-confirmed`
-      from this one answer, including for hidden config-only projects.
-    - **No (open):** `.booley/` is **committed** to the RTL repo like
-      other project config, builds use tracked native cores, and row 20 =
-      `enabled = false`. Both rows are `user-confirmed` from this answer.
-    Recommend Yes/hidden for a port, and No/open for greenfield. Step 4 executes whichever footprint this row says.
-    **Existing hand-set `[stealth]` wins:** keep row 20 `pre-set` verbatim,
-    explain its effects alongside the footprint answer, and reopen it only if
-    the proposed core layout directly contradicts it.
-    **Hidden without the scrub** is a follow-up only if the user volunteers
-    that preference; never offer it unprompted. It is valid only for a
-    config-only project: resolve row 20 `enabled = false`, flag that the hidden
-    Booley Directory is versioned nowhere, and author no hidden cores. Hidden
-    authored cores require stealth and its scrub together.
-    **Hybrid** is reserved for an explicitly requested port/integration policy:
-    keep `.booley/` hidden and stealth enabled, but track only the named
-    native cores, constraints, wrappers, durable root `AGENTS.md`, and report
-    required by that policy. Record the exact tracked allowlist in this row;
-    keep operational state hidden.
-    Once hidden is settled and native `.core` files exist, ask exactly:
-    **"Should Booley ignore the repository's existing `.core` files and use
-    only the stealth-authored cores?"** Record `ignore_native_cores = true`
-    only from an explicit yes, and only with stealth enabled. Recommend yes
-    when evidence shows the native cores fail the installed FuseSoC schema or
-    cannot express the selected Flow Targets; otherwise recommend no. Explain
-    that the switch affects Booley resolution, not raw
-    `fusesoc --cores-root <repo>` commands.
-    **Unattended:** set row 16 `open`, starred `review`: it is Booley's
-    default footprint, and hiding `.booley/` without consent to the scrub
-    would leave it versioned nowhere. Row 20 follows its unattended rule
-    below, also starred `review` unless pre-set.
 17. **Specialists** — a **defaults block** row: default = none disabled.
     Every installed Specialist is discovered automatically; Step 2 writes
     `[specialists.<name>].enabled = false` only for an intentional opt-out.
@@ -831,22 +767,6 @@ separate columns (see "How a row resolves"). The standard checklist:
     Project may omit one of these fields. In that case ask only for the
     missing choice and record it explicitly: the codebase cannot reveal which
     account the user intends to bill, and neither provider may be inferred.
-20. **Stealth mode (`[stealth]`)** — **always a grill question**, answered by
-    the one merged row-16 git-history question, not a second prompt.
-    Interactive hidden → `enabled = true`, including config-only projects;
-    open → `enabled = false`. Preserve an existing hand-set `[stealth]` block
-    as `pre-set`, including when it differs from those interactive defaults.
-    A commit-msg hook rejects new commit messages that contain a configured
-    banned word (`claude`, `anthropic`, `codex`, `booley`, …); it can also cap
-    the body (`max_body_lines`) or allowlist author identities
-    (`allowed_authors`). Authored hidden cores remain self-contained under
-    `.booley/cores/` and are used in place.
-    **Unattended: write `enabled = false`**, matching row 16's unattended
-    `open`; star the choice `review` unless pre-set. Nobody consented to
-    commit-message rejection, so unattended setup never enables the scrub.
-    `booley init` creates `.booley/`'s own inner git repo *only* while
-    `[stealth] enabled` is on. With the scrub off, a hidden-footprint Booley Directory is versioned nowhere until someone `git init`s it — flag that for
-    Step 4's footprint work rather than letting the combination pass silently.
 23. **Tech Cell Replacement** — one Project-wide mapping shared by all enabled
     synthesis Targets, with each Target recording only the subset it reaches.
     Record the Flow-supplied physical-library family and verified Liberty/LEF
@@ -913,7 +833,7 @@ Refine the decision sheet with concrete options and their tradeoffs:
   leave unanswered decisions open rather than silently inferring them. Settled
   roots expose their downstream questions for the next round.
 - **The mandatory rows are non-negotiable.** Always asked: row 4 (unless
-  evidence-forced), merged rows 16 + 20; row 19 only when init left a field
+  evidence-forced); row 19 only when init left a field
   unset. Hand-set values stay `pre-set`. Everything else: evidence-forced or
   pre-set rows receive one confirmation line; defensible-default rows enter
   the defaults block; low-confidence or no-defensible-default rows become
@@ -929,7 +849,7 @@ Refine the decision sheet with concrete options and their tradeoffs:
   a Target (row 2), or more than ~12 Targets (row 1). Resolve dependencies
   before presenting the block: put it in the same round as the always-asked
   questions when independent, otherwise the next round; rows depending on
-  row 4 or row 16 wait for those answers. This preserves the frontier rule
+  row 4 wait for that answer. This preserves the frontier rule
   against mixing dependency levels. Rows the user names to change become
   `user-confirmed`; accepted defaults are `inferred` at stated high or medium
   confidence. Unattended: take those defaults with confidence, without a star.
@@ -988,7 +908,7 @@ action: `approve`, `edit`, or `cancel` (default `cancel` on ambiguity). On
 place, and continue. Do not stall. The approval line records the contract:
 auto-approved, `N` rows starred `review` for the user to audit, the rest
 `evidence-forced`, `pre-set`, or `inferred`. If *every* mandatory row came back
-`review` (4, 16, 20, and any missing row-19 choice), say
+`review` (4 and any missing row-19 choice), say
 so plainly in the final report — that is a plan the user has to read, not a
 setup that ran itself.
 
@@ -1052,12 +972,8 @@ compile-flag probe.
    (`booley/build_firmware.sh`) rather than holding the build recipe itself,
    so the recipe lives with the sources it builds. The hook is Project
    configuration: commit `.booley/hooks/` with the rest of the Booley
-   Directory (under Hybrid, add it to the tracked allowlist). A hook file
-   Git does not track yet still reaches a new worktree through its Snapshot,
-   where Git shows it as untracked in the open footprint; a Paired Checkout
-   leaves it out. Under a hidden footprint
-   (row 16) with no inner repository, `.booley/` is excluded from the RTL repo
-   and versioned nowhere, so a fresh clone has no hook and builds no firmware.
+   Directory. A hook file Git does not track yet still reaches a new worktree
+   through its Snapshot, where Git shows it as untracked.
 
    Then reference the built ELF/`.vmem` from the Target (a `.core` `files:`
    entry) or the sim's runtime selector. Doctor (Step 4) warns if a referenced

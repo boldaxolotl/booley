@@ -179,6 +179,7 @@ def test_review_runs_needed_reviews_in_the_export_and_keeps_every_run(
     assert (tb["role"], tb["focus"], tb["outcome"]) == ("tb", "quality", "not-needed")
     assert (tb["introduced"], tb["pre_existing"]) == ([], [])
     assert (run["message"].strip(), run["rules_changed"]) == ("Edit a", [])
+    assert "booley_commit" not in run
     shown = capsys.readouterr().out
     assert shown.startswith("Review Report\nReviewed\n")
     where = shown.splitlines()[-1]

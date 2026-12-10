@@ -4,18 +4,12 @@ from __future__ import annotations
 
 import shutil
 from dataclasses import dataclass
-from pathlib import Path
 
-from booley.commit_policy import stealth_enabled
-from booley.core.booley_layout import BOOLEY_DIR_NAME
 from booley.runtime import session
 from booley.runtime.git import add_git_excludes, git_excludes_pending
 
-
-def exclude_names(root: Path) -> tuple[str, ...]:
-    """Fresh non-Stealth Projects keep durable Project content trackable."""
-    names = (".devcontainer", ".claude")
-    return (*names, BOOLEY_DIR_NAME) if stealth_enabled(root) else names
+# The Booley Directory is not among them: durable Project content stays trackable.
+EXCLUDE_NAMES = (".claude",)
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,9 +71,7 @@ def inspect(request: session.IssuanceRequest) -> InteractiveInitPlan:
     return InteractiveInitPlan(
         request=request,
         preview=preview,
-        exclusions_pending=git_excludes_pending(
-            request.project_root, exclude_names(request.project_root)
-        ),
+        exclusions_pending=git_excludes_pending(request.project_root, EXCLUDE_NAMES),
         relay_cleanup_pending=relay_pending,
         runtime_cleanup_pending=runtime_pending,
     )
@@ -102,9 +94,7 @@ def apply(plan: InteractiveInitPlan, *, force: bool = False) -> InteractiveInitC
     runtime_reconciled = session.reconcile_stopped_headless_runtime(
         plan.request.project_root, issuance
     )
-    exclusions_changed = add_git_excludes(
-        plan.request.project_root, exclude_names(plan.request.project_root)
-    )
+    exclusions_changed = add_git_excludes(plan.request.project_root, EXCLUDE_NAMES)
     return InteractiveInitChanges(
         issuance=issuance,
         mounts=mounts,

@@ -410,7 +410,7 @@ def test_dry_run_refuses_missing_literal_run_cwd_like_the_real_run(
     assert _MISSING in dry.outcome.report_text
     assert dry.outcome.report_text == real.outcome.report_text.splitlines()[0]
     if mode != "resume":
-        assert not tuple(tmp_path.glob("reports/sim/*/targets/*/record/manifest.json"))
+        assert not tuple(tmp_path.glob("reports/sim/*/targets/*/simulation.json"))
 
 
 def test_multi_target_coverage_missing_literal_run_cwd_fails_before_any_publication(
@@ -439,7 +439,7 @@ def test_multi_target_coverage_missing_literal_run_cwd_fails_before_any_publicat
     assert _MISSING in result.outcome.report_text
     assert result.outcome.detail["pending_targets"] == ["sim_0", "sim_1"]
     assert result.outcome.detail["targets"] == {}
-    assert not tuple(tmp_path.glob("reports/sim/*/targets/*/record/manifest.json"))
+    assert not tuple(tmp_path.glob("reports/sim/*/targets/*/simulation.json"))
     assert builds == []
 
 

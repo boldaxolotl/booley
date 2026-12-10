@@ -14,9 +14,10 @@ the findings format and cleanup bookkeeping.
 - Booley: the candidate under test (set by the run skill; not pinned here).
 - Upstream RTL (outer repo): https://github.com/YosysHQ/picorv32 @
   `ef203c2b0a3fb793280f5114941416c425c5b461`.
-- Booley Directory: https://github.com/boldaxolotl/booley-prj-picorv32 @
-  `91daba2db4f265549bc52e5394c89817b20a1e84`, cloned as `.booley` inside the
-  upstream checkout (a Stealth, Versioned Booley Directory).
+- Demo project: https://github.com/boldaxolotl/booley-prj-picorv32 @
+  `5ba976cfc9355c28a5b42e53c4486f13bc220e44`. The demo README's Quick start
+  commits its `overlay/` (`.booley/` and the root `.core` files) on top of the
+  upstream checkout.
 - Host: Docker with at least 6 GB free, and both Claude Code and Codex logged
   in. Optional: Vivado on x86-64 Linux.
 - Docs: drive Booley from the candidate's `README.md`, `docs/user/`, `--help`, cheat sheets and
@@ -45,7 +46,7 @@ Try:
   nothing drifts.
 - `booley targets`, then every shipped Verilator sim, Verilator lint and
   physical synthesis (sv2v, Yosys, OpenROAD). Each passes with a fresh report,
-  and both repos stay clean.
+  and the checkout stays clean.
 Look for: undocumented steps, stale images or reports, wrong tool resolution.
 
 ### 2. mdd — Metric-Driven Development core (~70 min)
@@ -54,11 +55,11 @@ following
 [METRIC-DRIVEN-DEVELOPMENT.md](../../../docs/user/METRIC-DRIVEN-DEVELOPMENT.md).
 Try:
 - Declare: `booley cheat --metrics`, then compare its blocks with
-  `fixtures/metrics.toml`. Commit the fixture as `metrics.toml` in the Booley
-  Directory's own repository; `booley measure --validate` lists no error. On a
-  disposable copy, an unquoted dotted key, a relative bound and an unknown
-  metric each get one listed error, all at once, with a `write instead:` line
-  where the doc promises one.
+  `fixtures/metrics.toml`. Commit the fixture as `.booley/metrics.toml`;
+  `booley measure --validate` lists no error. On a disposable copy, an
+  unquoted dotted key, a relative bound and an unknown metric each get one
+  listed error, all at once, with a `write instead:` line where the doc
+  promises one.
 - Measure: in a new worktree commit a harmless change and run
   `booley measure`: exit 0, green header, the commit Measured. Run it again:
   the stored run prints and no Flow starts.
@@ -99,14 +100,15 @@ pick, and a handle that drifts.
 Intent: the Simulation Record names and contracts hold on a small Icarus
 Target.
 Try:
-- Follow `fixtures/simulation-record/RUNBOOK.md`: exact selection, manifest
-  authority under `targets/<t>/record/`, interruption and
-  `--resume-from <...>/record/manifest.json`, and measurement scope. Output,
-  JSON fields and schema names use Record names throughout.
+- Follow `fixtures/simulation-record/RUNBOOK.md`: exact selection, checkpoint
+  authority in `targets/<t>/simulation.json`, interruption and
+  `--resume-from <...>/targets/<t>/simulation.json`, and measurement scope.
+  Output, JSON fields and schema names use Record names throughout.
 - Old records: in a run-owned venv, install the published 0.4.0 wheel and
   write one Simulation Campaign run with it. The candidate reports that run
   directory as written by an older Booley, never as corrupt, and names the
-  directory to delete, for `--resume-from`.
+  directory to delete, for `--resume-from` on that run's Target
+  `simulation.json`.
 Look for: leftover Campaign names, a resume that redoes finished work, and a
 refusal that doesn't say what to delete.
 
@@ -120,8 +122,6 @@ evidence under `evidence/hunt/<thread>/`; a resumed run picks up from that
 log.
 
 Ground only this demo has, so it's worth hunting here:
-- The Paired Checkout that a Versioned Booley Directory adds to every
-  worktree.
 - The RISC-V toolchain image: GCC, srec_cat, dtc, Spike and the specs under
   `/opt/riscv-docs`.
 - A real CPU to measure: the Dhrystone Target from area 2, and further work
@@ -158,15 +158,12 @@ Grants, installations, images and Sessions untouched. Record the final pin state
 - The demo ships `doctor-waivers.toml`. Waived Doctor rows are expected.
 - The demo lists both Agent CLIs in `[agent]`, with Codex as the default.
   Choose Claude or Codex per T3 Code thread.
-- Integrate every worktree branch, and its `booley-worktree/<name>` branch,
-  before cutting the next
-  worktree; a clean outer tree alone does not prove the paired branch is
-  current.
+- Integrate every worktree branch before cutting the next worktree.
 - Flow `--baseline` reuses a stored Measurement Run only once #3845 has
   landed. If it is still open on the candidate, a re-synthesized baseline is
   known, not a finding.
-- `booley measure` reads `metrics.toml` from the Booley Directory repository's
-  committed HEAD (Stealth Mode): commit it with `git -C .booley commit`.
+- `booley measure` reads `.booley/metrics.toml` from the committed HEAD:
+  commit it first.
 - The demo's README still describes a removed feature in its main event and
   ships its records; known, not a finding.
 - A regrant alone leaves the Session spec stale. Reissue it before any Doctor, FPGA or mount
@@ -177,8 +174,6 @@ Grants, installations, images and Sessions untouched. Record the final pin state
 - B-Wave replays must use the child's defaults. Explicit sampling flags aren't equivalent.
 - The Project configures `ALL TESTS PASSED.` as its pass sentinel. Configured sentinels replace
   the built-in `[SIM_RESULT]` markers, so a clean `$finish` alone grades INCONCLUSIVE.
-- Stealth cores resolve fileset paths from the repository root, so a fixture core copied into
-  `.booley/cores/<dir>/` must name its files as `.booley/cores/<dir>/<file>`.
 - Icarus has no `$system`, and SystemVerilog fixtures need `-g2012`. The
   fixture's `slow` test
   spins about 20 s; if it finishes too fast to interrupt, pass `+slow_steps=<n>`.

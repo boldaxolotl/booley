@@ -21,6 +21,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
+from booley.config.feature_flags import enabled_features, feature_enabled
 from booley.config.project_config import lookup_target_section
 from booley.core.directories import make_directories
 from booley.core.file_lock import LockContentionError
@@ -28,9 +29,8 @@ from booley.flows.base import ResultCardLink
 from booley.flows.cli_help import CliHelp
 from booley.flows.display import format_flow_display_label
 from booley.flows.endpoint_admission import AdmissionContext
-from booley.flows.endpoint_session import PreparedExecution
 from booley.flows.job_estimates import JobRequest, sim_job_request, sim_resource_flags
-from booley.flows.prepared_invocation import PreparedInvocation
+from booley.flows.prepared_invocation import PreparedExecution, PreparedInvocation
 from booley.flows.progress_lifecycle import (
     ProgressLifecycle,
     ProgressPublicationError,
@@ -48,6 +48,7 @@ from booley.flows.sim.config import (
 )
 from booley.flows.sim.coverage_invocation import CoverageTargetPlan
 from booley.flows.sim.coverage_progress import CoverageProgress
+from booley.flows.sim.custom_metrics import CustomSimMetric, load_custom_sim_metrics
 from booley.flows.sim.live_progress import (
     LiveProgressSink,
     current_progress,
@@ -56,7 +57,6 @@ from booley.flows.sim.live_progress import (
 )
 from booley.flows.sim.record.run_directory_sweep import sweep_dead_run_directories
 from booley.flows.sim.record_invocation import SimulationRecordInvocation
-from booley.flows.sim.record_layout import RECORD_DIRECTORY
 from booley.flows.sim.record_reports import sim_result_card_links
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import AuthenticatedSimulationExecutionPort
@@ -282,6 +282,7 @@ class SimulateFlow(
         self._resumed_run_cwd: Mapping[str, object] | None = None
         self._work_item_plans: dict[str, TargetTestPlan] = {}
         self._standalone_plan_recipe = None
+        self._custom_sim_metrics: tuple[CustomSimMetric, ...] = ()
 
     def begin_requeued_attempt(self) -> None:
         """Drop the killed attempt's outcomes; keep its Test Runs, seeds and build settings."""
@@ -423,7 +424,9 @@ class SimulateFlow(
         outcomes = self._simulation_record_outcomes
         invocation = self._reserved_invocation_dir
         if outcomes and invocation is not None:
-            result.detail["records"] = simulation_record_detail(outcomes, invocation)
+            result.detail["records"] = simulation_record_detail(
+                outcomes, invocation, custom_metrics=self._custom_sim_metrics
+            )
 
     def prepare_endpoint_invocation(self) -> PreparedInvocation | EndpointOutcome:
         """Prepare a Simulation Record; elaboration-only modes keep the Target-selection invocation."""
@@ -510,11 +513,12 @@ class SimulateFlow(
         return PreparedSimulationEndpoint(resume.target_handles, resume, selected, test_names_map)
 
     def _validate_simulation_knobs(self) -> None:
-        """Raise on a malformed budget or Pre-Sim Commands knob before any spawn."""
+        """Raise on a malformed budget, Pre-Sim Commands, or custom-metrics knob before any spawn."""
         self._effective_build_timeout_ms()
         resolve_sim_trace_convert_timeout_ms(self.args.work_dir)
         resolve_pre_sim_commands(self.args.work_dir)
         resolve_pre_sim_concurrency(self.args.work_dir)
+        self._custom_sim_metrics = load_custom_sim_metrics(Path(self.args.work_dir))
 
     def _selected_target_handles(self) -> tuple[TargetHandle, ...]:
         """The selection, remembered for this checkout's per-Target lookups."""
@@ -569,9 +573,9 @@ class SimulateFlow(
             )
         )
         if prepared.resume is not None:
-            origin_manifest = prepared.resume.record_directory / "manifest.json"
+            origin_report = prepared.resume.path
             return self._attach_published_pre_sim(
-                result, origin_manifest if origin_manifest.is_file() else None
+                result, origin_report if origin_report.is_file() else None
             )
         result.detail["mode"] = self._mode.value
         return self._attach_published_pre_sim(result)
@@ -581,7 +585,7 @@ class SimulateFlow(
         self._current_published_pre_sim_keys.add(key)
 
     def _attach_published_pre_sim(
-        self, result: EndpointOutcome, origin_manifest: Path | None = None
+        self, result: EndpointOutcome, origin_report: Path | None = None
     ) -> EndpointOutcome:
         """Attach hook evidence even when no terminal Simulation Record outcome exists."""
         from .record import collect_pre_sim_firings
@@ -590,13 +594,13 @@ class SimulateFlow(
         if invocation is None:
             return result
         try:
-            paths = sorted((invocation / "targets").glob(f"*/{RECORD_DIRECTORY}/manifest.json"))
+            paths = sorted((invocation / "targets").glob("*/simulation.json"))
             if len(paths) > 4000:
                 raise SimulationRecordIntegrityError(
                     "invocation Simulation Record count exceeds bound"
                 )
-            if origin_manifest is not None:
-                paths.append(origin_manifest)
+            if origin_report is not None:
+                paths.append(origin_report)
             firings = collect_pre_sim_firings(*paths)
         except (OSError, ValueError) as exc:
             return self._retain_pre_sim_after_scan_error(result, exc)
@@ -845,7 +849,10 @@ class SimulateFlow(
         except (OSError, ValueError) as exc:
             # The real run's failure, with every Target still pending.
             return coverage_failure_outcome(
-                (), exc, pending=[_coverage_request_selector(item) for item in requests]
+                (),
+                exc,
+                pending=[_coverage_request_selector(item) for item in requests],
+                custom_metrics=self._custom_sim_metrics,
             )
         outcome = _simulation_record_preview_outcome(previews, planning.aggregate_errors)
         outcome.detail["coverage"] = True
@@ -908,7 +915,9 @@ class SimulateFlow(
         prepared = self._coverage_prepared
         plans = {plan.handle.identity: plan for plan in prepared.targets}
         executor = CoverageAggregateExecutor(
-            plans=plans, execution_factory=self._coverage_simulation_record_execution
+            plans=plans,
+            execution_factory=self._coverage_simulation_record_execution,
+            custom_metrics=self._custom_sim_metrics or None,
         )
         simulation_record = SimulationRecord(
             executor,
@@ -978,10 +987,13 @@ class SimulateFlow(
                 error.cause,
                 invocation=self._reserved_invocation_dir,
                 pending=[_coverage_request_selector(item) for item in requests],
+                custom_metrics=self._custom_sim_metrics,
             )
         if isinstance(error.cause, SimulationRecordCancellationError):
             self._capture_cycle_report(outcomes)
-            return coverage_failure_outcome(outcomes, error.cause)
+            return coverage_failure_outcome(
+                outcomes, error.cause, custom_metrics=self._custom_sim_metrics
+            )
         return self._coverage_simulation_record_failure(
             outcomes, requests, error.index, error.request, error.cause
         )
@@ -1032,6 +1044,7 @@ class SimulateFlow(
             invocation=self._reserved_invocation_dir,
             pending=[_coverage_request_selector(item) for item in requests[index + 1 :]],
             failed=failed,
+            custom_metrics=self._custom_sim_metrics,
         )
 
     def _coverage_failure_evaluation(
@@ -1090,7 +1103,11 @@ class SimulateFlow(
             invocation_id=invocation_id,
             execution_id=execution_id,
             trace=self.args.trace,
-            kind="coverage_aggregate",
+            kind=(
+                "coverage_test_run"
+                if feature_enabled("coverage-resume", enabled_features(plan.handle.project_root))
+                else "coverage_aggregate"
+            ),
             required_suite_catalog_backed=True,
             no_waivers=self.args.no_waivers,
         )
@@ -1245,7 +1262,9 @@ class SimulateFlow(
             manifest_published: Callable[[Path], None],
         ) -> SimulationRecordSteps:
             simulation_record = SimulationRecord(
-                SimulationRecordExecutor(invoke=self._execute_boundary),
+                SimulationRecordExecutor(
+                    invoke=self._execute_boundary, custom_metrics=self._custom_sim_metrics or None
+                ),
                 manifest_published=manifest_published,
                 work_item_request=self.work_item_job_request,
             )
@@ -1292,7 +1311,13 @@ class SimulateFlow(
         if isinstance(error, SimulationRecordCancellationError):
             return self._simulation_record_cancelled_outcome(error)
         detail: dict[str, object] = (
-            {"records": simulation_record_detail(outcomes)} if outcomes else {}
+            {
+                "records": simulation_record_detail(
+                    outcomes, custom_metrics=self._custom_sim_metrics
+                )
+            }
+            if outcomes
+            else {}
         )
         return EndpointOutcome(
             exit_code=EXIT_ERROR,
@@ -1377,7 +1402,7 @@ class SimulateFlow(
             phase=phase,
             targets=targets,
             completed_targets=completed,
-            detail=simulation_record_detail(outcomes),
+            detail=simulation_record_detail(outcomes, custom_metrics=self._custom_sim_metrics),
             extra={"mode": self._mode.value},
         )
         if complete != bool(payload["complete"]):
@@ -1520,6 +1545,7 @@ class SimulateFlow(
             report_path=report_path,
             default_seeds=self._test_runs.default_seeds,
             published_pre_sim_keys=frozenset(self._current_published_pre_sim_keys),
+            custom_metrics=self._custom_sim_metrics,
         )
         result.cycle_report_json = self.cycle_report_json or "{}"
         result.display_label = self._simulation_record_completed_display_label(outcomes)
@@ -1597,6 +1623,7 @@ class SimulateFlow(
                 trace=self.args.trace,
                 timeout_ms=self.args.timeout_ms,
                 build_timeout_ms=self._effective_build_timeout_ms(),
+                custom_metrics=self._custom_sim_metrics or None,
             ),
         )
 

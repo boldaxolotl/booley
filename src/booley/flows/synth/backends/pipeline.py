@@ -1,64 +1,51 @@
-"""Generated-Makefile implementation of the Yosys synthesis flow.
+"""Configure and interpret halves of the Yosys synthesis flow.
 
-The flow uses a ``make`` argv runnable with only the EDA binaries on ``PATH``
-and leaves results as files under the Sandbox workspace. This module
-implements the configure and interpret halves:
+* **configure** (:func:`configure_synthesis`) — renders the Yosys script
+  (frontend read, ABC recipe, netlist + ``stat`` emission) and, in physical
+  mode, the OpenROAD Tcl that loads the Target-owned SDC files directly.
+  :func:`stage_commands` names the tool commands (sv2v → Yosys → OpenROAD),
+  and the ``missing_stage_*`` checks classify what a stage lacks or left out.
+* **interpret** (:func:`boundary_output`) — parses the ``stat`` file, ABC log,
+  stage logs and timing reports into :class:`StageResults` and assembles the
+  human-readable run log. Every artifact is freshness-gated by the caller
+  (``SubprocessResult.dispatched_unix``) so a leftover file from an earlier run
+  is never parsed as a fresh result.
 
-* **configure** (:func:`configure_synthesis`) — renders everything up front:
-  the sv2v command line, the Yosys script (frontend read, ABC recipe, netlist
-  + ``stat`` emission), and, in physical mode, the OpenROAD Tcl that loads the
-  Target-owned SDC files directly,
-  plus a generated ``Makefile`` whose default target chains the stages
-  (sv2v → Yosys → OpenROAD) with each stage's output captured to a log file
-  and ``BOOLEY_STAGE`` markers echoed between stages for post-mortem
-  attribution. Recipes invoke only EDA binaries + POSIX shell.
-* **interpret** (:func:`boundary_output`) — reconstructs the report text the
-  stdout-based flow used to produce, from the stage logs / ``stat`` file /
-  timing reports written by the make run. Every artifact is freshness-gated
-  by the caller (``SubprocessResult.dispatched_unix``) so a leftover file
-  from an earlier run is never parsed as a fresh result.
+Script-internal and command paths are rendered relative to the build directory,
+where each stage runs. Liberty/PDK data live at the Sandbox's issued paths
+(``/opt/pdk`` / ``$PRJ_LIB_DIR``).
 
-Script-internal paths are rendered relative to the build directory (make runs
-with ``-C <build dir>``). Liberty/PDK data live at the Sandbox's issued
-paths (``/opt/pdk`` / ``$PRJ_LIB_DIR``).
-
-This module never spawns a process itself; the Sandbox boundary owns
-execution of the generated Makefile.
+This module never spawns a process itself; the Flow runs the stages.
 """
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import re
-import shlex
 import shutil
 import tempfile
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import NamedTuple
 
 from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
-from booley.flows.eda_failures import FailureKind, new_attempt_token, render_failure_marker
+from booley.flows.eda_failures import EdaFailure, infrastructure_failure
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.synth.backends.openroad import reporting as openroad_reporting
 from booley.flows.synth.backends.openroad import sdc_grammar
 from booley.flows.synth.backends.openroad import timing as openroad_timing
 from booley.flows.synth.backends.yosys import core as syn_core
+from booley.flows.synth.backends.yosys import parsing as yosys_parsing
+from booley.flows.synth.backends.yosys import tristate
 from booley.flows.synth.mode import SynthMode, runs_openroad
 from booley.flows.synth.timing import StaTimingConfig
 from booley.flows.synth.warnings import SynthDiagnostics, parse_synth_diagnostics
 from booley.flows.target_parameters import ParameterValue
 from booley.runtime.platform_paths import posix_relpath
-
-# Bounded log tail echoed by a failing make recipe so the actionable
-# diagnostic reaches the boundary command's own stdout (mirrors the legacy
-# _print_log_tail, sized up because a recipe can't pick "error lines only").
-_FAIL_TAIL_LINES = 40
-
 
 # ---------------------------------------------------------------------------
 # Spec / plan / outcome types
@@ -97,12 +84,24 @@ class SynthSpec:
 
 @dataclass(frozen=True)
 class SynthPlan:
-    """A configured build dir, ready for its ``make -C`` boundary command."""
+    """A configured build dir, ready for its stage commands."""
 
     build_dir: Path
     spec: SynthSpec
     warnings: tuple[str, ...] = ()
-    attempt_token: str = ""
+
+
+@dataclass(frozen=True)
+class StageResults:
+    """What the fresh stage result files of one run measured."""
+
+    stat: yosys_parsing.StatSummary
+    #: ``$dlatch`` mentions in the Yosys files, the latch count without an inventory.
+    latch_mentions: int
+    #: Slowest liberty-mapped ABC netlist delay.
+    abc_delay_ps: float | None
+    #: None in a mode without OpenROAD, or without a fresh ``openroad.log``.
+    openroad: openroad_reporting.OpenRoadResults | None
 
 
 @dataclass(frozen=True)
@@ -111,33 +110,35 @@ class BoundaryOutcome:
 
     ``forced_failure`` carries the first error line found by the
     false-pass log scan (yosys/ABC can emit ``ERROR:`` yet exit 0) when the
-    make run itself exited 0 — the caller downgrades the run to a failure.
+    stages themselves exited 0 — the caller downgrades the run to a failure.
     """
 
-    text: str
+    #: Human-readable run log; metrics come from ``results``.
+    run_log: str
+    results: StageResults
     diagnostics: SynthDiagnostics
     forced_failure: str | None = None
     # A fresh final ``stat_<design>.txt`` is the durable proof that the Yosys
     # stage reached its contractual statistics/check boundary.
     yosys_complete: bool = False
-    attempt_token: str = ""
     stage: str | None = None
     openroad_diagnostic: str | None = None
     stage_log: str = ""
     stage_marker: str | None = None
     design_diagnostic: str | None = None
+    #: A required output an exit-0 run lacks, or what the Flow's stage checks found.
+    stage_failure: EdaFailure | None = None
 
 
 # ---------------------------------------------------------------------------
-# Configure half — render scripts + Makefile into the build dir
+# Configure half — render the scripts into the build dir
 # ---------------------------------------------------------------------------
 
 
 def configure_synthesis(spec: SynthSpec, build_dir: Path) -> SynthPlan:
-    """Render the synthesis scripts and Makefile for *spec* into *build_dir*.
+    """Render the synthesis scripts for *spec* into *build_dir*.
 
-    Writes ``synth.ys`` (+ the sv2v recipe inside the Makefile) and, in
-    physical mode, ``run_openroad.tcl``. Previous
+    Writes ``synth.ys`` and, in physical mode, ``run_openroad.tcl``. Previous
     stage artifacts are cleared so the interpret half never reads a leftover
     (freshness-gating remains the second line of defense).
     """
@@ -163,13 +164,7 @@ def configure_synthesis(spec: SynthSpec, build_dir: Path) -> SynthPlan:
     if runs_openroad(spec.timing.mode):
         spec = _configure_openroad(spec, build_dir)
 
-    attempt_token = new_attempt_token()
-    (build_dir / "Makefile").write_text(
-        _render_makefile(spec, build_dir, attempt_token), encoding="utf-8"
-    )
-    return SynthPlan(
-        build_dir=build_dir, spec=spec, warnings=tuple(warnings), attempt_token=attempt_token
-    )
+    return SynthPlan(build_dir=build_dir, spec=spec, warnings=tuple(warnings))
 
 
 def _configure_openroad(spec: SynthSpec, build_dir: Path) -> SynthSpec:
@@ -180,7 +175,7 @@ def _configure_openroad(spec: SynthSpec, build_dir: Path) -> SynthSpec:
     """
     make_directories(build_dir / "reports" / "timing")
     staged = tuple(_stage_sdc(i, path, build_dir) for i, path in enumerate(spec.timing.sdc))
-    # Relative script-internal paths: the recipes run with cwd=build_dir.
+    # Relative script-internal paths: the stages run with cwd=build_dir.
     openroad_timing.write_openroad_script(
         spec.design_name,
         spec.liberty,
@@ -219,8 +214,8 @@ def _stage_sdc(index: int, path: Path, build_dir: Path) -> Path:
 def _clear_stage_artifacts(build_dir: Path, design: str) -> None:
     """Remove the artifacts a previous run may have left in *build_dir*.
 
-    Cleanup is mandatory: a surviving artifact could satisfy a generated
-    recipe's existence check. Interpretation still applies a freshness gate
+    Cleanup is mandatory: a surviving artifact could satisfy a stage's
+    output check. Interpretation still applies a freshness gate
     for clock skew and externally recreated files.
     """
     stale = [
@@ -228,12 +223,15 @@ def _clear_stage_artifacts(build_dir: Path, design: str) -> None:
         "yosys.log",
         "sta.log",
         "openroad.log",
+        READ_SLANG_LOG,
         syn_core.SV2V_OUTPUT_NAME,
         syn_core.effective_params_filename(design),
         f"stat_{design}.txt",
         f"premap_check_{design}.txt",
         f"check_{design}.txt",
         f"log_abc_{design}.txt",
+        tristate.TRISTATE_MAP_NAME,
+        tristate.tristate_ports_filename(design),
         # No longer emitted (the pre-mapping write_verilog is gone), but still
         # swept so a leftover from an older build dir can't be mistaken for
         # this run's output.
@@ -250,7 +248,7 @@ def _clear_stage_artifacts(build_dir: Path, design: str) -> None:
 
 
 def _rel(path: Path, build_dir: Path) -> str:
-    """POSIX path of *path* relative to the build dir (recipes run with -C).
+    """POSIX path of *path* relative to the build dir (the stages' cwd).
 
     The tools walk each ``..`` physically from their cwd. Under a symlinked
     Booley Directory entry (a Codespace's ``/work/.booley``) the lexical
@@ -296,6 +294,7 @@ def _write_yosys_script(spec: SynthSpec, build_dir: Path) -> None:
         sources=yosys_sources,
         inc_dirs=inc_dirs,
         work_dir=Path(),  # "." — netlist/stat paths come out build-dir-relative
+        tristate_buffer=tristate.write_tristate_map(spec.liberty, build_dir),
     )
     # One command per line: the "; " separators join top-level commands only
     # (ABC's "+strash;balance;..." recipe token has no space after ';', and
@@ -335,64 +334,6 @@ def _write_recipe_artifact(spec: SynthSpec, build_dir: Path) -> None:
     (build_dir / "synthesis_recipe.json").write_text(text, encoding="utf-8")
 
 
-def _sv2v_recipe(spec: SynthSpec, build_dir: Path) -> str:
-    """The sv2v stage's shell command (build-dir-relative paths, quoted).
-
-    The argv itself comes from :func:`syn_core.sv2v_argv` so every synthesis
-    entry point uses the same transpilation contract.
-    """
-    argv = syn_core.sv2v_argv(
-        [Path(_rel(f, build_dir)) for f in spec.sources],
-        [Path(_rel(d, build_dir)) for d in spec.inc_dirs],
-        list(spec.defines),
-        syn_core.SV2V_OUTPUT_NAME,
-    )
-    return " ".join(shlex.quote(a) for a in argv)
-
-
-def _fail_tail(log_name: str) -> str:
-    """Recipe suffix: on failure, echo the log tail and preserve the rc."""
-    return f"|| {{ rc=$$?; tail -n {_FAIL_TAIL_LINES} {log_name}; exit $$rc; }}"
-
-
-def _marker(token: str, kind: FailureKind, stage: str, subject: str) -> str:
-    """Return one shell-quoted authenticated infrastructure marker."""
-    return shlex.quote(render_failure_marker(token, kind, stage, subject))
-
-
-def _eda_tool_preflight(token: str, stage: str, executable: str) -> str:
-    marker = _marker(token, "missing_eda_tool", stage, executable)
-    return f"\t@command -v {executable} >/dev/null 2>&1 || {{ echo {marker}; exit 127; }}"
-
-
-def _required_file(token: str, stage: str, path: str, subject: str | None = None) -> str:
-    marker = _marker(token, "missing_required_file", stage, subject or Path(path).name)
-    return f"\t@test -r {shlex.quote(path)} || {{ echo {marker}; exit 2; }}"
-
-
-def _required_output(token: str, stage: str, path: str, *, nonempty: bool = True) -> str:
-    marker = _marker(token, "missing_output", stage, path)
-    predicate = "-s" if nonempty else "-f"
-    return f"\t@test {predicate} {shlex.quote(path)} || {{ echo {marker}; exit 2; }}"
-
-
-#: Make variable holding OpenROAD's whole thread option; empty leaves OpenROAD's default.
-_OPENROAD_THREAD_OPTION = "BOOLEY_OPENROAD_THREAD_OPTION"
-
-
-def openroad_thread_assignment(threads: int) -> str:
-    """The make command-line assignment that runs OpenROAD with *threads* threads.
-
-    A command-line assignment, not recipe text: the recipe is an OpenROAD
-    reuse-key input and the thread count must not be (spike #2467).
-    """
-    return f"{_OPENROAD_THREAD_OPTION}=-threads {threads}"
-
-
-#: Make variable holding the TMPDIR the Yosys recipe runs under.
-_YOSYS_TMPDIR = "BOOLEY_YOSYS_TMPDIR"
-
-
 @contextmanager
 def yosys_tmpdir() -> Iterator[Path]:
     """A fresh short temporary directory for one run's Yosys, removed on exit.
@@ -411,46 +352,11 @@ def yosys_tmpdir() -> Iterator[Path]:
         shutil.rmtree(directory, ignore_errors=True)
 
 
-def yosys_tmpdir_assignment(directory: Path) -> str:
-    """The make command-line assignment that runs Yosys with TMPDIR *directory*.
-
-    A make variable, not ``TMPDIR=``: make exports command-line variables to
-    every recipe, and sv2v and OpenROAD keep the Job's TMPDIR.
-    """
-    return f"{_YOSYS_TMPDIR}={directory.as_posix()}"
-
-
-def _sta_recipe_lines(spec: SynthSpec, token: str) -> list[str]:
-    """The physical synthesis + timing stage's recipe body."""
-    lines = ["\t@echo 'BOOLEY_STAGE: sta'"]
-    pdk = openroad_timing.openroad_pdk_paths()
-    body = [
-        _eda_tool_preflight(token, "openroad", "openroad"),
-        *(_required_file(token, "openroad", str(path), path.name) for path in pdk),
-        f"\topenroad $({_OPENROAD_THREAD_OPTION}) -no_init -exit run_openroad.tcl"
-        " > openroad.log 2>&1 " + _fail_tail("openroad.log"),
-        _required_output(token, "openroad", "reports/timing/overall.rpt"),
-        _required_output(token, "openroad", "reports/timing/overall.csv.rpt", nonempty=False),
-        _required_output(token, "openroad", f"openroad_{spec.design_name}.v"),
-    ]
-    lines.extend(body)
-    return lines
-
-
-#: Stands in for the per-run attempt token so the recipe text is a stable reuse-key input.
-_RECIPE_TOKEN_PLACEHOLDER = "0" * 32
-
-
-def openroad_recipe_text(spec: SynthSpec) -> str:
-    """The OpenROAD stage's recipe with a fixed token: one OpenROAD reuse-key input."""
-    return "\n".join(_sta_recipe_lines(spec, _RECIPE_TOKEN_PLACEHOLDER))
-
-
 def tool_phases(mode: SynthMode | str, frontend: str) -> tuple[str, ...]:
     """The tool phases one synthesis run goes through, in run order.
 
-    Mirrors the stages :func:`_render_makefile` renders: ``sv2v`` for the sv2v
-    frontend, ``yosys``, and ``openroad`` when the mode runs it.
+    ``sv2v`` for the sv2v frontend, ``yosys``, and ``openroad`` when the mode
+    runs it. :func:`stage_commands` runs one command per phase.
     """
     return (
         *(("sv2v",) if frontend == "sv2v" else ()),
@@ -459,83 +365,110 @@ def tool_phases(mode: SynthMode | str, frontend: str) -> tuple[str, ...]:
     )
 
 
-def _yosys_recipe_lines(spec: SynthSpec, token: str, prereq: str) -> list[str]:
-    """The ``yosys`` stage: its target line, recipe, required outputs and a blank line."""
-    lines = [
-        f"yosys:{prereq}",
-        "\t@echo 'BOOLEY_STAGE: yosys'",
-        _eda_tool_preflight(token, "yosys", "yosys"),
-        _required_file(token, "yosys", spec.liberty.as_posix(), spec.liberty.name),
-    ]
-    if spec.frontend == "slang":
-        marker = _marker(token, "missing_required_file", "yosys", "read_slang")
-        lines.append(
-            "\t@yosys -Q -p 'help read_slang' > .booley_read_slang.log 2>&1; "
-            "grep -q 'No such command' .booley_read_slang.log && "
-            f"{{ echo {marker}; exit 2; }} || true"
+# ---------------------------------------------------------------------------
+# Stage commands and the checks around them
+# ---------------------------------------------------------------------------
+
+#: OpenROAD's command; the Flow adds the Job's thread count, which the reuse key omits.
+OPENROAD_ARGV: tuple[str, ...] = ("openroad", "-no_init", "-exit", "run_openroad.tcl")
+YOSYS_ARGV: tuple[str, ...] = ("yosys", "-s", "synth.ys")
+#: Preflight of the slang frontend; its output goes to :data:`READ_SLANG_LOG`.
+READ_SLANG_PROBE: tuple[str, ...] = ("yosys", "-Q", "-p", "help read_slang")
+READ_SLANG_LOG = ".booley_read_slang.log"
+
+
+class Sv2vInputs(NamedTuple):
+    """What the sv2v command reads."""
+
+    sources: tuple[Path, ...]
+    inc_dirs: tuple[Path, ...]
+    defines: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class StageCommand:
+    """One tool command of a run, with paths relative to the build directory."""
+
+    #: The tool phase, which also names the stage's log (``<tool>.log``).
+    tool: str
+    argv: tuple[str, ...]
+
+
+def stage_commands(
+    frontend: str, mode: SynthMode | str, sv2v: Sv2vInputs, build_dir: Path
+) -> tuple[StageCommand, ...]:
+    """The commands of one run, in run order."""
+    commands: list[StageCommand] = []
+    for tool in tool_phases(mode, frontend):
+        if tool == "sv2v":
+            argv = tuple(
+                syn_core.sv2v_argv(
+                    [Path(_rel(f, build_dir)) for f in sv2v.sources],
+                    [Path(_rel(d, build_dir)) for d in sv2v.inc_dirs],
+                    list(sv2v.defines),
+                    syn_core.SV2V_OUTPUT_NAME,
+                )
+            )
+        else:
+            argv = YOSYS_ARGV if tool == "yosys" else OPENROAD_ARGV
+        commands.append(StageCommand(tool, argv))
+    return tuple(commands)
+
+
+def missing_stage_input(spec: SynthSpec, command: StageCommand) -> EdaFailure | None:
+    """The executable or technology file *command* needs and cannot read, if any."""
+    stage = command.tool
+    if shutil.which(command.argv[0]) is None:
+        return infrastructure_failure("missing_eda_tool", stage, command.argv[0])
+    required: tuple[Path, ...] = ()
+    if stage == "yosys":
+        required = (spec.liberty,)
+    elif stage == "openroad":
+        required = tuple(openroad_timing.openroad_pdk_paths())
+    for path in required:
+        if not (path.is_file() and os.access(path, os.R_OK)):
+            return infrastructure_failure("missing_required_file", stage, path.name)
+    return None
+
+
+def required_outputs(design_name: str, tool: str) -> tuple[tuple[str, bool], ...]:
+    """``(name, must be non-empty)`` for each file *tool* leaves in the build dir."""
+    if tool == "sv2v":
+        return ((syn_core.SV2V_OUTPUT_NAME, True),)
+    if tool == "yosys":
+        return (
+            ("yosys.log", True),
+            (f"stat_{design_name}.txt", True),
+            (f"premap_check_{design_name}.txt", True),
+            (f"check_{design_name}.txt", True),
+            (f"synth_{design_name}.v", True),
         )
-    lines += [
-        f'\tTMPDIR="$({_YOSYS_TMPDIR})" yosys -s synth.ys > yosys.log 2>&1 {_fail_tail("yosys.log")}',
-        _required_output(token, "yosys", f"stat_{spec.design_name}.txt"),
-        _required_output(token, "yosys", f"premap_check_{spec.design_name}.txt"),
-        _required_output(token, "yosys", f"check_{spec.design_name}.txt"),
-        _required_output(token, "yosys", f"synth_{spec.design_name}.v"),
-        "",
-    ]
-    return lines
+    return (
+        ("reports/timing/overall.rpt", True),
+        ("reports/timing/overall.csv.rpt", False),
+        (f"openroad_{design_name}.v", True),
+    )
 
 
-def _render_makefile(spec: SynthSpec, build_dir: Path, token: str) -> str:
-    """Render the stage-chaining Makefile (the boundary command's far side).
+def missing_stage_output(spec: SynthSpec, build_dir: Path, tool: str) -> EdaFailure | None:
+    """The first required output *tool* did not produce, if any."""
+    for name, nonempty in required_outputs(spec.design_name, tool):
+        path = build_dir / name
+        if not path.is_file() or (nonempty and path.stat().st_size == 0):
+            return infrastructure_failure("missing_output", tool, name)
+    return None
 
-    Contract (ADR 0037 §5): recipes use only EDA binaries + POSIX shell — no
-    python, no Booley. Stage stdout/stderr goes to per-stage log files (the
-    interpret half's inputs); ``BOOLEY_STAGE`` markers echo between stages so
-    a post-mortem log still says which stage died. Stage-level timeout
-    enforcement lives with the caller (the Flow executor's budget).
-    """
-    mode = spec.timing.mode
-    default_target = "sta" if runs_openroad(mode) else "yosys"
-    phony = ["all", "yosys"] + (["sv2v"] if spec.frontend == "sv2v" else [])
-    if runs_openroad(mode):
-        phony += ["sta", "openroad"]
 
-    lines = [
-        "# Generated by Booley synth -- do not edit.",
-        "# Boundary Command Contract: runnable with only the EDA binaries on",
-        "# PATH (sv2v/yosys plus OpenROAD in physical mode); results land as",
-        "# files in this directory. BOOLEY_STAGE markers attribute a",
-        "# post-mortem log tail to the stage that died.",
-        ".POSIX:",
-        "",
-        f"{_YOSYS_TMPDIR} = $${{TMPDIR:-/tmp}}",
-        "",
-        f"all: {default_target}",
-        f".PHONY: {' '.join(phony)}",
-        "",
-    ]
-    yosys_prereq = ""
-    if spec.frontend == "sv2v":
-        lines += [
-            "sv2v:",
-            "\t@echo 'BOOLEY_STAGE: sv2v'",
-            _eda_tool_preflight(token, "sv2v", "sv2v"),
-            f"\t{_sv2v_recipe(spec, build_dir)} > sv2v.log 2>&1 {_fail_tail('sv2v.log')}",
-            _required_output(token, "sv2v", syn_core.SV2V_OUTPUT_NAME),
-            "",
-        ]
-        yosys_prereq = " sv2v"
-    lines += _yosys_recipe_lines(spec, token, yosys_prereq)
-    if runs_openroad(mode):
-        # `openroad` is the same stage without the Yosys prerequisite, so the
-        # Flow can run the two stages separately and skip OpenROAD on reuse.
-        recipe = _sta_recipe_lines(spec, token)
-        lines += ["sta: yosys", *recipe, "", "openroad:", *recipe, ""]
-    return "\n".join(lines)
+def read_slang_failure(build_dir: Path) -> EdaFailure | None:
+    """The probe's verdict: a Yosys without ``read_slang`` says it has no such command."""
+    log = build_dir / READ_SLANG_LOG
+    if log.is_file() and "No such command" in log.read_text(encoding="utf-8", errors="replace"):
+        return infrastructure_failure("missing_required_file", "yosys", "read_slang")
+    return None
 
 
 # ---------------------------------------------------------------------------
-# Interpret half — reconstruct the report text from file artifacts
+# Interpret half — read the stage result files
 # ---------------------------------------------------------------------------
 
 
@@ -558,7 +491,7 @@ def _fresh_text_reader(
 
 def _collect_yosys_sections(
     plan: SynthPlan, fresh_text: Callable[[str], str | None]
-) -> tuple[list[str], str | None, str | None]:
+) -> tuple[list[str], str | None]:
     """Collect fresh frontend/Yosys/stat/ABC evidence for one run."""
     spec = plan.spec
     parts = [f"WARNING: {warning}" for warning in plan.warnings]
@@ -568,27 +501,32 @@ def _collect_yosys_sections(
         text = fresh_text(name)
         if text is not None:
             parts.append(f"--- {name} ---\n{text}")
-    parameter_parts, parameter_failure = _effective_parameter_sections(spec, fresh_text)
+    parameter_parts, design_failure = _effective_parameter_sections(spec, fresh_text)
     parts.extend(parameter_parts)
+    tristate_failure = tristate.unmapped_tristate_failure(
+        fresh_text(tristate.tristate_ports_filename(spec.design_name)),
+        fresh_text("yosys.log"),
+        spec.liberty,
+    )
+    if tristate_failure is not None:
+        parts.append(tristate_failure)
+        design_failure = design_failure or tristate_failure
     stat_name = f"stat_{spec.design_name}.txt"
     stat_text = fresh_text(stat_name)
     if stat_text is not None:
         parts.append(f"--- {stat_name} ---\n{stat_text}")
-    abc_marker = _abc_delay_marker(spec.design_name, fresh_text)
-    if abc_marker is not None:
-        parts.append(abc_marker)
-    return parts, parameter_failure, stat_text
+    return parts, design_failure
 
 
 def _false_pass_failure(
     plan: SynthPlan,
     fresh_text: Callable[[str], str | None],
     returncode: int,
-    parameter_failure: str | None,
+    design_failure: str | None,
 ) -> tuple[str | None, str | None]:
     """Select failure and owner together from fresh configured frontend logs."""
-    if parameter_failure:
-        return parameter_failure, "yosys"
+    if design_failure:
+        return design_failure, "yosys"
     if returncode != 0:
         return None, None
     names = ("sv2v.log", "yosys.log") if plan.spec.frontend == "sv2v" else ("yosys.log",)
@@ -628,92 +566,70 @@ def _design_diagnostic(stage: str | None, text: str) -> str | None:
 
 
 def _stage_evidence(
-    plan: SynthPlan, fresh_text: Callable[[str], str | None], stdout: str
+    plan: SynthPlan, fresh_text: Callable[[str], str | None], stage: str | None
 ) -> tuple[str | None, str, str | None]:
-    """Select the outer tool from make markers and substage from its own log."""
-    owners = {"sv2v": "sv2v", "yosys": "yosys", "sta": "openroad"}
-    markers = re.findall(r"^BOOLEY_STAGE:\s*(sv2v|yosys|sta)\s*$", stdout, re.MULTILINE)
-    stage = (
-        owners[markers[-1]]
-        if markers
-        else next(
+    """The tool *stage* (else the last one with a fresh log), its log and substage."""
+    if stage is None:
+        stage = next(
             (
                 tool
-                for tool in ("openroad", "yosys", "sv2v")
-                if (tool != "sv2v" or plan.spec.frontend == "sv2v")
-                and (tool != "openroad" or runs_openroad(plan.spec.timing.mode))
-                and fresh_text(f"{tool}.log") is not None
+                for tool in reversed(tool_phases(plan.spec.timing.mode, plan.spec.frontend))
+                if fresh_text(f"{tool}.log") is not None
             ),
             None,
         )
-    )
     text = fresh_text(f"{stage}.log") or "" if stage else ""
     internal = re.findall(r"^BOOLEY_STAGE:\s*(\S+)", text, re.MULTILINE)
-    marker = (
-        internal[-1] if stage == "openroad" and internal else (markers[-1] if markers else stage)
-    )
-    return stage, text, marker
+    return stage, text, internal[-1] if stage == "openroad" and internal else stage
 
 
-def _missing_output_marker(
-    plan: SynthPlan,
-    fresh_text: Callable[[str], str | None],
-    returncode: int,
-    stat_text: str | None,
-    premap_check: str | None,
-    final_check: str | None,
-) -> str | None:
-    """Validate required outputs without changing the diagnostic owner."""
-    if returncode != 0 or not re.fullmatch(r"[0-9a-f]{32}", plan.attempt_token):
-        return None
-    spec = plan.spec
-    physical = runs_openroad(spec.timing.mode)
-    required_outputs = [
-        ("yosys", "yosys.log", fresh_text("yosys.log")),
-        ("yosys", f"stat_{spec.design_name}.txt", stat_text),
-        ("yosys", f"premap_check_{spec.design_name}.txt", premap_check),
-        ("yosys", f"check_{spec.design_name}.txt", final_check),
-        ("yosys", f"synth_{spec.design_name}.v", fresh_text(f"synth_{spec.design_name}.v")),
-    ]
-    if spec.frontend == "sv2v":
-        required_outputs.insert(
-            0, ("sv2v", syn_core.SV2V_OUTPUT_NAME, fresh_text(syn_core.SV2V_OUTPUT_NAME))
-        )
-    if physical:
-        required_outputs.extend(
-            [
-                (
-                    "openroad",
-                    "reports/timing/overall.rpt",
-                    fresh_text("reports/timing/overall.rpt"),
-                ),
-                (
-                    "openroad",
-                    "reports/timing/overall.csv.rpt",
-                    fresh_text("reports/timing/overall.csv.rpt"),
-                ),
-                (
-                    "openroad",
-                    f"openroad_{spec.design_name}.v",
-                    fresh_text(f"openroad_{spec.design_name}.v"),
-                ),
-            ]
-        )
-    for owner, subject, contents in required_outputs:
-        if contents is None or (subject != "reports/timing/overall.csv.rpt" and not contents):
-            return render_failure_marker(plan.attempt_token, "missing_output", owner, subject)
+def _stale_output_failure(
+    plan: SynthPlan, fresh_text: Callable[[str], str | None]
+) -> EdaFailure | None:
+    """The first required output with no fresh contents: configure's cleanup missed it."""
+    for tool in tool_phases(plan.spec.timing.mode, plan.spec.frontend):
+        for name, nonempty in required_outputs(plan.spec.design_name, tool):
+            contents = fresh_text(name)
+            if contents is None or (nonempty and not contents):
+                return infrastructure_failure("missing_output", tool, name)
     return None
 
 
+def _stage_results(plan: SynthPlan, fresh_text: Callable[[str], str | None]) -> StageResults:
+    """Parse the fresh stage result files."""
+    design = plan.spec.design_name
+    stat_text = fresh_text(f"stat_{design}.txt")
+    yosys_log = fresh_text("yosys.log")
+    checks = (fresh_text(f"premap_check_{design}.txt"), fresh_text(f"check_{design}.txt"))
+    delay_ps = syn_core.parse_abc_mapped_delay_ps(fresh_text(f"log_abc_{design}.txt") or "")
+    openroad = None
+    openroad_log = fresh_text("openroad.log") if runs_openroad(plan.spec.timing.mode) else None
+    if openroad_log is not None:
+        openroad = openroad_reporting.parse_openroad_results(
+            openroad_log, fresh_text("reports/timing/overall.csv.rpt")
+        )
+    return StageResults(
+        stat=yosys_parsing.parse_stage_stat(stat_text, yosys_log),
+        latch_mentions=sum(
+            len(re.findall(r"\$dlatch", text or "")) for text in (yosys_log, stat_text, *checks)
+        ),
+        abc_delay_ps=None if delay_ps is None else round(delay_ps, 3),
+        openroad=openroad,
+    )
+
+
 def _boundary_sections(
-    plan: SynthPlan, fresh_text: Callable[[str], str | None]
-) -> tuple[list[str], str | None, str | None, dict[str, str]]:
-    """Collect authenticated tool artifacts for interpretation."""
+    plan: SynthPlan,
+    fresh_text: Callable[[str], str | None],
+    openroad: openroad_reporting.OpenRoadResults | None,
+) -> tuple[list[str], str | None, dict[str, str]]:
+    """Collect the run log sections and the diagnostic sources."""
     spec = plan.spec
-    parts, parameter_failure, stat_text = _collect_yosys_sections(plan, fresh_text)
-    physical = runs_openroad(spec.timing.mode)
-    if physical:
-        parts.extend(_timing_sections(plan, fresh_text))
+    parts, design_failure = _collect_yosys_sections(plan, fresh_text)
+    if openroad is not None:
+        parts.append(f"--- openroad.log ---\n{fresh_text('openroad.log')}")
+        if not openroad.timing_reported:
+            parts.append("WARNING: STA completed but no timing path slack was reported")
     diagnostic_sources = _diagnostic_sources(plan, fresh_text)
     premap_check = diagnostic_sources.get("premap_check")
     if premap_check is not None:
@@ -721,7 +637,7 @@ def _boundary_sections(
     final_check = diagnostic_sources.get("final_check")
     if final_check is not None:
         parts.append(f"--- check_{spec.design_name}.txt ---\n{final_check}")
-    return parts, parameter_failure, stat_text, diagnostic_sources
+    return parts, design_failure, diagnostic_sources
 
 
 def _yosys_complete(plan: SynthPlan, fresh_text: Callable[[str], str | None]) -> bool:
@@ -743,47 +659,49 @@ def boundary_output(
     returncode: int,
     *,
     is_stale: Callable[[Path], bool],
-    stdout: str = "",
+    stage: str | None = None,
     expected_comb_loops: int = 0,
     project_paths: ProjectSourcePaths | None = None,
 ) -> BoundaryOutcome:
-    """Rebuild synthesis output from freshness-gated make artifacts.
+    """Interpret the freshness-gated stage artifacts of one run.
 
-    Warning messages and the source-provenance text name each source
+    *stage* is the tool the run last ran or restored. Warning messages and the source-provenance text name each source
     *project_paths* maps by its Project path; the log sections stay as printed.
     """
     spec = plan.spec
     paths = project_paths or ProjectSourcePaths()
     fresh_text = _fresh_text_reader(plan.build_dir, is_stale)
-    parts, parameter_failure, stat_text, diagnostic_sources = _boundary_sections(plan, fresh_text)
-    forced_failure, failure_stage = _false_pass_failure(
-        plan, fresh_text, returncode, parameter_failure
+    results = _stage_results(plan, fresh_text)
+    parts, design_failure, diagnostic_sources = _boundary_sections(
+        plan, fresh_text, results.openroad
     )
-    if forced_failure and forced_failure != parameter_failure:
+    forced_failure, failure_stage = _false_pass_failure(
+        plan, fresh_text, returncode, design_failure
+    )
+    if forced_failure and forced_failure != design_failure:
         parts.append("ERROR: synthesis log reports an error despite exit 0:\n  " + forced_failure)
     if returncode != 0 or forced_failure:
         parts.append(_source_provenance_text(plan.build_dir, list(spec.sources), paths))
 
-    stage, stage_log, stage_marker = _stage_evidence(plan, fresh_text, stdout)
+    stage, stage_log, stage_marker = _stage_evidence(plan, fresh_text, stage)
     if returncode == 0 and forced_failure:
         stage = failure_stage
         stage_log = fresh_text(f"{stage}.log") or ""
         stage_marker = stage
-    checks = (diagnostic_sources.get("premap_check"), diagnostic_sources.get("final_check"))
-    parts.append(_missing_output_marker(plan, fresh_text, returncode, stat_text, *checks) or "")
 
     return BoundaryOutcome(
-        text="\n".join(p for p in parts if p),
+        run_log="\n".join(p for p in parts if p),
+        results=results,
         diagnostics=parse_synth_diagnostics(
             diagnostic_sources, paths.project_text, expected_comb_loops=expected_comb_loops
         ),
         forced_failure=forced_failure,
         yosys_complete=_yosys_complete(plan, fresh_text),
-        attempt_token=plan.attempt_token,
         stage=stage,
         stage_log=stage_log,
         stage_marker=stage_marker,
-        design_diagnostic=(parameter_failure if stage == "yosys" else None)
+        stage_failure=_stale_output_failure(plan, fresh_text) if returncode == 0 else None,
+        design_diagnostic=(design_failure if stage == "yosys" else None)
         or _design_diagnostic(stage, stage_log),
         openroad_diagnostic=(
             _generic_master_diagnostic(diagnostic_sources.get("openroad", ""))
@@ -822,15 +740,6 @@ def _diagnostic_sources(
         if text is not None:
             sources[source] = text
     return sources
-
-
-def _abc_delay_marker(design: str, fresh_text: Callable[[str], str | None]) -> str | None:
-    """Build a marker from the dedicated final liberty-mapped ABC log."""
-    abc_text = fresh_text(f"log_abc_{design}.txt")
-    if abc_text is None:
-        return None
-    delay_ps = syn_core.parse_abc_mapped_delay_ps(abc_text)
-    return f"YOSYS_ABC_LOGIC_DELAY_PS: {delay_ps:.3f}" if delay_ps is not None else None
 
 
 _RTLIL_ZERO_RE = re.compile(r"(?:0|[0-9]+'s?0+)")
@@ -898,30 +807,8 @@ def _recipe_summary(spec: SynthSpec) -> str:
     )
 
 
-def _timing_sections(plan: SynthPlan, fresh_text: Callable[[str], str | None]) -> list[str]:
-    """OpenROAD log sections plus re-derived physical STA markers."""
-    report_dir = plan.build_dir / "reports" / "timing"
-    parts: list[str] = []
-    openroad_text = fresh_text("openroad.log")
-
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        surfaced = False
-        if openroad_text is not None:
-            parts.append(f"--- openroad.log ---\n{openroad_text}")
-            surfaced = openroad_reporting.emit_timing_markers(openroad_text, report_dir)
-            openroad_timing.print_openroad_area_markers(openroad_text)
-        if not surfaced and openroad_text is not None:
-            print("WARNING: STA completed but no timing path slack was reported")
-    derived = buf.getvalue()
-    if derived:
-        parts.append(derived.rstrip("\n"))
-    return parts
-
-
 # ---------------------------------------------------------------------------
-# SETUP-26 source provenance (moved from run_yosys_syn so the interpret half
-# can use it; run_yosys_syn re-exports the print-based wrapper)
+# SETUP-26 source provenance
 # ---------------------------------------------------------------------------
 
 # A yosys frontend diagnostic on the sv2v output points at

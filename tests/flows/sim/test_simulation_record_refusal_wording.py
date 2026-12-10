@@ -14,16 +14,15 @@ from booley.flows.sim import acceptance, coverage_analysis_input
 from booley.flows.sim import flow as sim_flow
 from booley.flows.sim.acceptance import publish_simulation_record_projections
 from booley.flows.sim.coverage_analysis_input import CoverageAnalysisError
-from booley.flows.sim.record import decode_simulation_projection, store
+from booley.flows.sim.record import collect_pre_sim_firings, decode_simulation_projection
 from booley.flows.sim.record.capacity import SimulationRecordCapacityError
+from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.coordinator import SimulationRecord, SimulationRecordPolicy
 from booley.flows.sim.record.flow_planning import (
     plan_coarse_simulation_record,
     plan_ordinary_hdl_simulation_record,
 )
-from booley.flows.sim.record.inspection import authenticate_work_item
 from booley.flows.sim.record.model import SimulationRecordDocument
-from booley.flows.sim.record.store import SimulationRecordIntegrityError
 from booley.flows.test_runs import build_test_run
 from booley.runtime.job_slots import SlotStore
 from tests.flows.sim.simulation_record_test_support import _capacity, _managed, _outer_claim
@@ -75,16 +74,14 @@ def test_store_refusals(tmp_path: Path) -> None:
 
     with pytest.raises(SimulationRecordIntegrityError, match="record path escapes store"):
         require_safe_parents(tmp_path / "a", tmp_path / "b")
-    with pytest.raises(SimulationRecordIntegrityError, match="expected exact Simulation Record"):
-        store.collect_pre_sim_firings(tmp_path / "x" / "other.json")
-    with pytest.raises(SimulationRecordIntegrityError, match="expected exact record/manifest"):
-        authenticate_work_item(tmp_path / "x" / "other.json", "item")
+    with pytest.raises(SimulationRecordIntegrityError, match="expected a Target's simulation"):
+        collect_pre_sim_firings(tmp_path / "x" / "other.json")
 
 
 def test_projection_identity_must_be_a_version_four_uuid(tmp_path: Path) -> None:
     outcome = _outcome(tmp_path, _RESET)
     publish_simulation_record_projections((outcome,))
-    path = outcome.manifest_path.parents[1] / "simulation.json"
+    path = outcome.target_root / "simulation.json"
     value = json.loads(path.read_text(encoding="utf-8"))
     for bad in ("not-a-uuid", "00000000-0000-1000-8000-000000000000"):
         value["simulation_record_id"] = bad
@@ -159,8 +156,8 @@ def test_reference_projection_refusals(tmp_path: Path, monkeypatch: pytest.Monke
         reference=SimpleNamespace(
             document={"simulation_record_id": "owner", "simulation_manifest_sha256": "sha"}
         ),
-        loaded=SimpleNamespace(
-            coverage_record=SimpleNamespace(
+        query=SimpleNamespace(
+            metadata=SimpleNamespace(
                 target=SimpleNamespace(selector="sim", identity="a:b:c:1#sim")
             )
         ),
@@ -222,6 +219,7 @@ def test_flow_refusals(monkeypatch: pytest.MonkeyPatch) -> None:
 
     flow = sim_flow.SimulateFlow.__new__(sim_flow.SimulateFlow)
     flow._reserved_invocation_dir = Invocation()  # type: ignore[assignment]
+    flow._custom_sim_metrics = ()
     seen: list[BaseException] = []
 
     def retain(result: object, exc: BaseException) -> object:
@@ -235,7 +233,7 @@ def test_flow_refusals(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(flow, "reserve_invocation_dir", Path, raising=False)
     monkeypatch.setattr(sim_flow, "progress_document", lambda **_kwargs: {"complete": True})
     monkeypatch.setattr(
-        sim_flow, "simulation_record_detail", lambda *_a: {}
+        sim_flow, "simulation_record_detail", lambda *_a, **_kw: {}
     )  # boundary: unreachable detail shape
     monkeypatch.setattr(
         sim_flow.SimulateFlow, "_mode", property(lambda _self: SimpleNamespace(value="run"))

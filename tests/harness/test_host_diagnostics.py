@@ -23,7 +23,6 @@ from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.session import issuance_invalidation, session_admission, session_issuance
 from tests import eda_grant_support
 from tests.booley_checkouts_support import isolate_git, main_project, snapshot
-from tests.conftest import symlink_or_skip
 from tests.path_tool_fake import PathToolFake
 from tests.sandbox_venue_fake import place
 
@@ -226,7 +225,6 @@ def test_host_diagnosis_reports_the_installation_state(
         assert identity.distribution_root not in finding.message
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX shell-script stand-ins for booley")
 def test_host_diagnosis_lists_shadowing_path_install(tmp_path, monkeypatch, offline_host):
     paths: list[Path] = []
     for directory, version in (("old", "0.9.0"), ("new", "1.2.3")):
@@ -361,40 +359,7 @@ def test_host_doctor_reports_session_store_file_named_for_another_root(
     assert stamp_path.read_bytes() == stamp_before
     assert "docker container rm -f" in journal_failure.message
     assert "run any Docker commands it names" in journal_failure.fix
-
-
-@pytest.mark.parametrize("broken", ["content", "symlink"])
-def test_host_doctor_fails_for_this_projects_unusable_stamp_only(
-    tmp_path: Path, offline_host, broken
-):
-    """A broken stamp is one Project's problem: a NOTE for another Project, FAIL for this one."""
-    own_root = tmp_path / "own"
-    own_root.mkdir()
-    stamps = session_issuance.stamp_store()
-    stamps.private.ensure_directory()
-    target = tmp_path / "outside.json"
-    target.write_text("{}", encoding="utf-8")
-    own_name = stamps.filename(str(own_root.resolve()))
-    other_name = hashlib.sha256(b"unrelated").hexdigest() + ".json"
-
-    def break_stamp(name: str) -> None:
-        if broken == "content":
-            stamps.private.atomic_write_text(name, "not json")
-        else:
-            symlink_or_skip(stamps.private.root / name, target, target_is_directory=False)
-
-    break_stamp(other_name)
-    findings = host_diagnostics.inspect_host(own_root, sandbox_root=own_root).report.findings
-    assert not [f for f in findings if f.severity is Severity.FAIL]
-    notes = [f for f in findings if f.severity is Severity.NOTE]
-    assert len(notes) == 1 and other_name in notes[0].message
-
-    break_stamp(own_name)
-    findings = host_diagnostics.inspect_host(own_root, sandbox_root=own_root).report.findings
-    failures = [f for f in findings if f.severity is Severity.FAIL]
-    notes = [f for f in findings if f.severity is Severity.NOTE]
-    assert len(failures) == 1 and own_name in failures[0].message
-    assert len(notes) == 1 and other_name in notes[0].message
+    assert "then rerun `booley host doctor`;" in journal_failure.fix
 
 
 def test_host_doctor_passes_healthy_session_stores(tmp_path: Path, offline_host):

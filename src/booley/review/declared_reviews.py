@@ -23,16 +23,13 @@ from __future__ import annotations
 import posixpath
 import tomllib
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, Literal, cast, get_args
 
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import is_str_list
-from booley.measurement.base import resolve_rules_base
 from booley.measurement.metrics_file import table_header
-from booley.measurement.run_key import KeyedCommit
-from booley.runtime.commit_export import versioned_booley_dir
 from booley.runtime.pinned_history import FileCommitError, commit_file, raw_git
 from booley.specialists.reviewer import RTL_FOCUSES, TB_FOCUS_CATEGORIES
 
@@ -317,30 +314,17 @@ def parse_reviews_as_written(raw: bytes) -> tuple[TargetReviews, ...]:
     return tables
 
 
-def declared_reviews_at(repository: Path, keyed: KeyedCommit) -> tuple[TargetReviews, ...]:
-    """The effective Declared Reviews of the commit *keyed*, read from Git objects.
+def declared_reviews_at(repository: Path, commit: str) -> tuple[TargetReviews, ...]:
+    """The effective Declared Reviews of *commit*, read from Git objects.
 
-    Reads ``reviews.toml`` from the measured tree at its Booley Directory, or, when
-    ``keyed.booley_commit`` is set, at the root of the Versioned Booley Directory at
-    that commit. A missing file declares nothing. No review runs and no checkout is made.
+    Reads ``reviews.toml`` from the commit's tree at its Booley Directory. A missing
+    file declares nothing. No review runs and no checkout is made.
 
     Raises:
         ReviewsFileError: the file has load errors.
-        ValueError: ``keyed.booley_commit`` is set but *repository* has no Versioned
-            Booley Directory.
     """
-    if keyed.booley_commit is None:
-        source, commit = repository, keyed.commit
-        place = PurePosixPath(BOOLEY_DIR_NAME)
-    else:
-        paired = versioned_booley_dir(repository)
-        if paired is None:
-            raise ValueError(
-                "the measured commit's reviews come from a Versioned Booley Directory, "
-                f"but {repository} has none"
-            )
-        source, commit, place = paired, keyed.booley_commit, PurePosixPath()
-    raw = _resolved_file(source, commit, (place / REVIEWS_FILE).as_posix())
+    path = (PurePosixPath(BOOLEY_DIR_NAME) / REVIEWS_FILE).as_posix()
+    raw = _resolved_file(repository, commit, path)
     return () if raw is None else parse_reviews_as_written(raw)
 
 
@@ -397,69 +381,33 @@ def _spec_paths(declared: tuple[TargetReviews, ...]) -> Iterator[str]:
         yield from (entry.spec for entry in table.paths if entry.spec)
 
 
-def _spec_changed(
-    repository: Path, keyed: KeyedCommit, base: str, rules_base: str | None, spec: str
-) -> bool:
-    """Whether *spec* differs between the Base and the commit, in the repository that owns it.
-
-    A path under the commit's Booley Directory placement belongs to the Versioned Booley
-    Directory when the commit has one: it is compared there, relative to the placement,
-    between its rules Base and ``keyed.booley_commit``. Any other path is compared in
-    *repository* between *base* and ``keyed.commit``. What cannot be read counts as changed.
-    """
-    path = PurePosixPath(spec)
+def _spec_changed(repository: Path, commit: str, base: str, spec: str) -> bool:
+    """Whether *spec* differs between the Base and the commit; unreadable counts as changed."""
     try:
-        place = PurePosixPath(BOOLEY_DIR_NAME)
-        if keyed.booley_commit is None or not path.is_relative_to(place):
-            return _resolved_file(repository, base, spec) != _resolved_file(
-                repository, keyed.commit, spec
-            )
-        paired = versioned_booley_dir(repository)
-        if paired is None or rules_base is None:
-            return False
-        inside = path.relative_to(place).as_posix()
-        return _resolved_file(paired, rules_base, inside) != _resolved_file(
-            paired, keyed.booley_commit, inside
-        )
+        return _resolved_file(repository, base, spec) != _resolved_file(repository, commit, spec)
     except (FileCommitError, ValueError):
         return True
 
 
-def _rules_base_of(repository: Path, keyed: KeyedCommit) -> str | None:
-    """The commit of the Versioned Booley Directory the rules are compared with, if any."""
-    paired = versioned_booley_dir(repository)
-    if keyed.booley_commit is None or paired is None:
-        return None
-    return resolve_rules_base(paired, keyed.booley_commit).commit
-
-
-def review_rules_changes(repository: Path, keyed: KeyedCommit, base: str) -> tuple[str, ...]:
+def review_rules_changes(repository: Path, commit: str, base: str) -> tuple[str, ...]:
     """What the commit changed in its review rules since *base*: the files, as declared.
 
     ``reviews.toml`` when the effective Declared Reviews differ (read with
     :func:`declared_reviews_at`; a Base side that cannot be read counts as different), then
     each declared spec path, from either side, whose content differs. Both sides are read
     as the Reviewer reads them: through symlinks, and into submodules at their pinned
-    commit. With a Versioned
-    Booley Directory the Base side is its own rules Base; with none, nothing of it
-    changed. The commit's own declarations are read as :func:`declared_reviews_at` does and
+    commit. The commit's own declarations are read as :func:`declared_reviews_at` does and
     their errors propagate.
     """
-    after = declared_reviews_at(repository, keyed)
-    rules_base = _rules_base_of(repository, keyed)
-    before: tuple[TargetReviews, ...] | None = after  # no rules Base: nothing changed there
-    if keyed.booley_commit is None or rules_base is not None:
-        try:
-            before = declared_reviews_at(
-                repository, replace(keyed, commit=base, booley_commit=rules_base)
-            )
-        except (ReviewsFileError, ValueError, FileCommitError):
-            before = None
+    after = declared_reviews_at(repository, commit)
+    before: tuple[TargetReviews, ...] | None
+    try:
+        before = declared_reviews_at(repository, base)
+    except (ReviewsFileError, ValueError, FileCommitError):
+        before = None
     changed: list[str] = []
     if before is None or frozenset(before) != frozenset(after):
         changed.append(REVIEWS_FILE)
     specs = sorted({*_spec_paths(after), *_spec_paths(before or ())})
-    for spec in specs:
-        if _spec_changed(repository, keyed, base, rules_base, spec):
-            changed.append(spec)
+    changed.extend(spec for spec in specs if _spec_changed(repository, commit, base, spec))
     return tuple(changed)

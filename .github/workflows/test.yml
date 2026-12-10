@@ -118,6 +118,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Classify changed paths
@@ -162,6 +163,8 @@ jobs:
         run: echo "started_at_epoch=$(date +%s)" >> "${GITHUB_OUTPUT}"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: setup-python
@@ -197,10 +200,12 @@ jobs:
 
       - name: Enforce budget
         if: always()
+        env:
+          STARTED_AT_EPOCH: ${{ steps.duration-clock.outputs.started_at_epoch }}
         run: >-
           PYTHONPATH=src python .github/scripts/ci_duration_budget.py
           --label release-semantic
-          --started-at-epoch "${{ steps.duration-clock.outputs.started_at_epoch }}"
+          --started-at-epoch "${STARTED_AT_EPOCH}"
           --budget-seconds 60
           --summary "${GITHUB_STEP_SUMMARY}"
 
@@ -212,6 +217,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Check documentation diff
@@ -260,7 +266,7 @@ jobs:
 
       - name: Publish pytest evidence
         if: always()
-        uses: ./.github/actions/publish-pytest-evidence
+        uses: ./.github/actions/publish-pytest-evidence # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
         with:
           label: docs-check
 
@@ -274,6 +280,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -300,6 +308,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 2
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -325,6 +334,13 @@ jobs:
 
       - name: Validate GitHub Actions workflows
         run: '"${RUNNER_TEMP}/actionlint" -color'
+
+      - uses: ./.github/actions/install-zizmor # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+
+      - name: Audit workflows and composite actions
+        run: >-
+          "${RUNNER_TEMP}/zizmor/zizmor" --offline --no-config --strict-collection
+          --no-progress --format github .github/workflows .github/actions
 
       - name: Reject suppressed test assertions
         run: python .github/scripts/check_suppressed_assertions.py
@@ -394,6 +410,8 @@ jobs:
       matrix: ${{ fromJSON(needs.changes.outputs.test_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
         timeout-minutes: 5
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -422,11 +440,12 @@ jobs:
           PYTHONPATH: .github/scripts
           RUNNER_TEMP: ${{ runner.temp }}
           BOOLEY_PYTEST_EVIDENCE_DIR: ${{ runner.temp }}/pytest-timeouts
+          LINUX_SCHEDULER: ${{ needs.changes.outputs.linux_scheduler }}
         run: >-
           python .github/scripts/ci_pytest_rerun.py --junitxml "${{ runner.temp }}/junit.xml"
           --basetemp "${{ runner.temp }}/pytest"
-          pytest tests/ -q --tb=short -n 4 --dist=${{ needs.changes.outputs.linux_scheduler }}
-          -m "${{ env.TEST_MARK_EXPRESSION }}"
+          pytest tests/ -q --tb=short -n 4 --dist="${LINUX_SCHEDULER}"
+          -m "${TEST_MARK_EXPRESSION}"
           --timeout=60 ${{ runner.os == 'Windows' && '--timeout-headroom-warn=0.5' || '' }}
           --durations=30
           -p ci_pytest_shard
@@ -438,12 +457,12 @@ jobs:
         env:
           RUNNER_TEMP: ${{ runner.temp }}
           BOOLEY_PYTEST_EVIDENCE_DIR: ${{ runner.temp }}/pytest-timeouts
-        run: >-
+        run: >- # zizmor: ignore[template-injection] expands only values this workflow sets (env, matrix, needs outputs), no event data
           python .github/scripts/ci_pytest_rerun.py --junitxml "${{ runner.temp }}/junit.xml"
           --basetemp "${{ runner.temp }}/pytest"
-          pytest tests/architecture/test_compare_report.py tests/config/test_eda.py
+          pytest tests/core/test_atomic_files.py tests/runtime/test_host_install.py
           tests/runtime/test_file_lock.py tests/runtime/test_pid.py
-          tests/runtime/test_process_group.py tests/flows/sim/test_coverage_waivers.py
+          tests/runtime/test_process_group.py tests/flows/sim/test_coverage_waivers_host.py
           -q --tb=short -n 4 --dist=loadscope -m "${{ env.TEST_MARK_EXPRESSION }}"
           --timeout=120 ${{ runner.os == 'Windows' && '--timeout-headroom-warn=0.5' || '' }} --durations=30
 
@@ -455,7 +474,7 @@ jobs:
           RUNNER_TEMP: ${{ runner.temp }}
           BOOLEY_PYTEST_EVIDENCE_DIR: ${{ runner.temp }}/pytest-timeouts
           BOOLEY_PYTEST_TIMING_FILE: ${{ runner.temp }}/pytest-timeouts/test-timings.jsonl
-        run: >-
+        run: >- # zizmor: ignore[template-injection] expands only values this workflow sets (env, matrix, needs outputs), no event data
           python .github/scripts/ci_pytest_rerun.py --junitxml "${{ runner.temp }}/junit.xml"
           --basetemp "${{ runner.temp }}/pytest"
           pytest tests/ -q --tb=short -n 4 --dist=${{ runner.os == 'Linux' && needs.changes.outputs.linux_scheduler || 'worksteal' }}
@@ -470,7 +489,7 @@ jobs:
 
       - name: Publish pytest evidence
         if: always()
-        uses: ./.github/actions/publish-pytest-evidence
+        uses: ./.github/actions/publish-pytest-evidence # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
         with:
           label: ${{ matrix.name }}
           publish-shard: ${{ matrix.mode == 'shard' }}
@@ -499,6 +518,8 @@ jobs:
       matrix: ${{ fromJSON(needs.changes.outputs.stress_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: setup-python
@@ -547,7 +568,7 @@ jobs:
 
       - name: Publish pytest evidence
         if: always()
-        uses: ./.github/actions/publish-pytest-evidence
+        uses: ./.github/actions/publish-pytest-evidence # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
         with:
           label: flake-stress-${{ matrix.name }}
 
@@ -603,6 +624,8 @@ jobs:
             shard_count: 6
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
         timeout-minutes: 5
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -650,7 +673,7 @@ jobs:
 
       - name: Publish pytest evidence
         if: always()
-        uses: ./.github/actions/publish-pytest-evidence
+        uses: ./.github/actions/publish-pytest-evidence # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
         with:
           label: ${{ matrix.name }}
           publish-shard: "true"
@@ -673,6 +696,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -716,6 +741,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -800,8 +827,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy, rustfmt
 
@@ -849,6 +878,34 @@ jobs:
           -A clippy::writeln-empty-string
           -A clippy::wrong-self-convention
 
+  # Bans, licenses and sources of both B-Wave lockfiles (#7055). They depend
+  # only on the repository's files, so they gate ci-required; advisories change
+  # with no repository change and run in security-scans.yml.
+  cargo-deny:
+    name: cargo-deny / ${{ matrix.lockfile }}
+    needs: changes
+    if: fromJSON(needs.changes.outputs.jobs)['cargo-deny']
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        lockfile: [crates/bwave/Cargo.lock, crates/bwave/fuzz/Cargo.lock]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: ./.github/actions/install-cargo-deny # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+      - name: Check bans, licenses and sources
+        env:
+          LOCKFILE: ${{ matrix.lockfile }}
+        run: >-
+          cargo-deny --locked --manifest-path "${LOCKFILE%.lock}.toml"
+          --config .github/ci/deny.toml check --show-stats bans licenses sources
+
   bwave-integration:
     needs: changes
     if: fromJSON(needs.changes.outputs.jobs)['bwave-integration']
@@ -856,6 +913,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: setup-python
@@ -872,7 +931,7 @@ jobs:
         timeout-minutes: 3
         run: python -m pip cache purge
 
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -929,13 +988,15 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: setup-python
         with:
           python-version: "3.13"
           cache: pip
-          cache-dependency-path: .github/ci/requirements-build.txt
+          cache-dependency-path: .github/ci/requirements-build.lock
 
       # A prefix-restored pip cache never shrinks; see .github/ci/README.md#pip-cache.
       - name: Drop pip cache restored from an older dependency set
@@ -943,13 +1004,19 @@ jobs:
         timeout-minutes: 3
         run: python -m pip cache purge
 
+      - name: Install hash-verified packaging tools
+        id: packaging
+        uses: ./.github/actions/packaging-tools # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+
       - name: Build wheel and source distribution
+        env:
+          PACKAGING_PYTHON: ${{ steps.packaging.outputs.python }}
+          PACKAGING_WHEELS: ${{ steps.packaging.outputs.wheels }}
         run: |
-          pip install -r .github/ci/requirements-build.txt
           PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.RUNTIME_IMAGE)'
           trap 'rm -f src/booley/_build_commit.py' EXIT
-          python -m build
-          twine check dist/*
+          PIP_NO_INDEX=1 PIP_FIND_LINKS="${PACKAGING_WHEELS}" "${PACKAGING_PYTHON}" -m build
+          "${PACKAGING_PYTHON}" -m twine check dist/*
 
       - name: Reject redistributed native and Nangate payloads
         run: bash .github/scripts/validate_distribution_payloads.sh dist
@@ -967,6 +1034,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # The validations below install the wheel and its dependencies into
       # fresh environments, so the pip cache follows the project's own pins.
@@ -1010,11 +1079,17 @@ jobs:
             --inventory "${RUNNER_TEMP}/direct-wheel-files.txt" \
             --forbid-root "${GITHUB_WORKSPACE}"
 
+      - name: Install hash-verified packaging tools
+        id: packaging
+        uses: ./.github/actions/packaging-tools # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+
       - name: Build and validate wheel from source distribution
         shell: bash
+        env:
+          PACKAGING_WHEELS: ${{ steps.packaging.outputs.wheels }}
         run: |
           mkdir -p "${RUNNER_TEMP}/sdist-wheel"
-          python -m pip wheel --no-deps --wheel-dir "${RUNNER_TEMP}/sdist-wheel" dist/*.tar.gz
+          PIP_NO_INDEX=1 PIP_FIND_LINKS="${PACKAGING_WHEELS}" python -m pip wheel --no-deps --wheel-dir "${RUNNER_TEMP}/sdist-wheel" dist/*.tar.gz
           python -m venv "${RUNNER_TEMP}/sdist-wheel-venv"
           "${RUNNER_TEMP}/sdist-wheel-venv/bin/pip" install "${RUNNER_TEMP}"/sdist-wheel/*.whl
           cd "${RUNNER_TEMP}"
@@ -1035,6 +1110,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -1057,6 +1134,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: setup-python
@@ -1134,7 +1213,7 @@ jobs:
 
       - name: Publish pytest evidence
         if: always()
-        uses: ./.github/actions/publish-pytest-evidence
+        uses: ./.github/actions/publish-pytest-evidence # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
         with:
           label: renovate-config
 
@@ -1145,6 +1224,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -1212,6 +1293,8 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Issue #2681: the validations run concurrently and, with the image
       # builds, share the runner's `/` (RUNNER_TEMP and the Docker root), which
@@ -1220,9 +1303,9 @@ jobs:
       # purpose, so the cleanup time does not count against the test-phase
       # duration budget.
       - name: Free unused runner disk
-        uses: ./.github/actions/free-runner-disk
+        uses: ./.github/actions/free-runner-disk # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 # zizmor: ignore[cache-poisoning] read-only validation job; no release artifact is built from its cache
         id: setup-python
         with:
           python-version: "3.13"
@@ -1254,7 +1337,11 @@ jobs:
         run: |
           python .github/scripts/docker_base_contract.py \
             --repo . --github-output "${GITHUB_OUTPUT}"
-          echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${GITHUB_OUTPUT}"
+          image_input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer runtime-base)"
+          {
+            echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "image_input_hash=${image_input_hash}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Select compatible stable runtime base
         id: runtime-base
@@ -1283,6 +1370,8 @@ jobs:
             BOOLEY_BASE_SOURCE_REVISION=${{ github.sha }}
             BOOLEY_BASE_CONTRACT=${{ steps.base-contract.outputs.contract }}
             BOOLEY_BASE_BUILT_AT=${{ steps.base-contract.outputs.built_at }}
+            BOOLEY_IMAGE_SCHEMA=1
+            BOOLEY_IMAGE_INPUT_HASH=${{ steps.base-contract.outputs.image_input_hash }}
           cache-from: type=gha,scope=sandbox-runtime-base
 
       # The default daemon-backed builder can consume the locally loaded base
@@ -1292,7 +1381,12 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          parent_id="$(docker image inspect booley-runtime-base:ci --format '{{.Id}}')"
+          input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer standard-substrate --parent-id "${parent_id}")"
           docker buildx build --builder default --load \
+            --build-arg BOOLEY_IMAGE_SCHEMA=1 \
+            --build-arg "BOOLEY_IMAGE_INPUT_HASH=${input_hash}" \
+            --build-arg "BOOLEY_IMAGE_PARENT_ID=${parent_id}" \
             --file src/booley/data/docker/Dockerfile.substrate \
             --tag booley-standard-substrate:ci \
             --build-context booley-runtime-base=docker-image://booley-runtime-base:ci . \
@@ -1306,6 +1400,17 @@ jobs:
           path: ${{ runner.temp }}/stable-base-build.log
           if-no-files-found: warn
 
+      - name: Compute standard substrate schema-1 input hash
+        id: substrate-contract
+        if: steps.runtime-base.outputs.build != 'true'
+        shell: bash
+        env:
+          RUNTIME_BASE_IMAGE: ${{ steps.runtime-base.outputs.image }}
+        run: |
+          input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract \
+            --repo . --layer standard-substrate --parent-id "${RUNTIME_BASE_IMAGE}")"
+          echo "input_hash=${input_hash}" >> "${GITHUB_OUTPUT}"
+
       # Load into the local docker store (not push) so `docker run` below works.
       # Every validation context may restore the trusted main-branch cache, but
       # only a push to main may replace that shared scope.
@@ -1317,6 +1422,10 @@ jobs:
           file: src/booley/data/docker/Dockerfile.substrate
           build-contexts: |
             booley-runtime-base=docker-image://${{ steps.runtime-base.outputs.image }}
+          build-args: |
+            BOOLEY_IMAGE_SCHEMA=1
+            BOOLEY_IMAGE_INPUT_HASH=${{ steps.substrate-contract.outputs.input_hash }}
+            BOOLEY_IMAGE_PARENT_ID=${{ steps.runtime-base.outputs.image }}
           load: true
           tags: booley-standard-substrate:ci
           cache-from: type=gha,scope=sandbox-substrate
@@ -1327,7 +1436,14 @@ jobs:
       - name: Build standard wheel overlay
         shell: bash
         run: |
+          parent_id="$(docker image inspect booley-standard-substrate:ci --format '{{.Id}}')"
+          wheel_source="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
+          input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer wheel-overlay --flavor standard --parent-id "${parent_id}" --wheel-source-fingerprint "${wheel_source}")"
           docker buildx build --builder default --load \
+            --build-arg "BOOLEY_WHEEL_SOURCE_FINGERPRINT=${wheel_source}" \
+            --build-arg BOOLEY_IMAGE_SCHEMA=1 \
+            --build-arg "BOOLEY_IMAGE_INPUT_HASH=${input_hash}" \
+            --build-arg "BOOLEY_IMAGE_PARENT_ID=${parent_id}" \
             --file src/booley/data/docker/Dockerfile.wheel \
             --tag booley-test \
             --build-context booley-substrate=docker-image://booley-standard-substrate:ci .
@@ -1443,13 +1559,14 @@ jobs:
           - name: Run OpenROAD physical runtime probe
             env:
               VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/openroad
+              NANGATE_ROOT: ${{ steps.nangate.outputs.root }}
             run: >-
               .github/scripts/run_with_container_cleanup.sh
               booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-openroad
               docker run --rm --init --network none --user agent
               --name booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-openroad
               --mount type=bind,src="${{ github.workspace }}",dst=/booley-source,readonly
-              --mount type=bind,src="${{ steps.nangate.outputs.root }}",dst=/opt/pdk,readonly
+              --mount type=bind,src="${NANGATE_ROOT}",dst=/opt/pdk,readonly
               --mount type=bind,src="${VALIDATION_TMP}",dst=/evidence
               booley-test bash /booley-source/.github/scripts/verify_openroad_runtime.sh
               /opt/pdk /evidence
@@ -1842,16 +1959,18 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # The standard and RISC-V images together still need the space the
       # shared action frees (#2681).
       - name: Free unused runner disk
-        uses: ./.github/actions/free-runner-disk
+        uses: ./.github/actions/free-runner-disk # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
 
       # Python 3.14: the RISC-V substrate exports its new layers as zstd, and
       # the image contract's `docker save` hard-link audit reads zstd layer
       # tars only on Python >= 3.14.
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 # zizmor: ignore[cache-poisoning] read-only validation job; no release artifact is built from its cache
         id: setup-python
         with:
           python-version: "3.14"
@@ -1912,7 +2031,11 @@ jobs:
         run: |
           python .github/scripts/docker_base_contract.py \
             --repo . --github-output "${GITHUB_OUTPUT}"
-          echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${GITHUB_OUTPUT}"
+          image_input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer runtime-base)"
+          {
+            echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "image_input_hash=${image_input_hash}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Select compatible stable runtime base
         id: runtime-base
@@ -1936,16 +2059,34 @@ jobs:
             BOOLEY_BASE_SOURCE_REVISION=${{ github.sha }}
             BOOLEY_BASE_CONTRACT=${{ steps.base-contract.outputs.contract }}
             BOOLEY_BASE_BUILT_AT=${{ steps.base-contract.outputs.built_at }}
+            BOOLEY_IMAGE_SCHEMA=1
+            BOOLEY_IMAGE_INPUT_HASH=${{ steps.base-contract.outputs.image_input_hash }}
           cache-from: type=gha,scope=sandbox-runtime-base
 
       - name: Build candidate from changed stable base
         if: steps.runtime-base.outputs.build == 'true'
         shell: bash
         run: |
+          parent_id="$(docker image inspect booley-runtime-base:ci --format '{{.Id}}')"
+          input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer standard-substrate --parent-id "${parent_id}")"
           docker buildx build --builder default --load \
+            --build-arg BOOLEY_IMAGE_SCHEMA=1 \
+            --build-arg "BOOLEY_IMAGE_INPUT_HASH=${input_hash}" \
+            --build-arg "BOOLEY_IMAGE_PARENT_ID=${parent_id}" \
             --file src/booley/data/docker/Dockerfile.substrate \
             --tag booley-standard-substrate:ci \
             --build-context booley-runtime-base=docker-image://booley-runtime-base:ci .
+
+      - name: Compute standard substrate schema-1 input hash
+        id: substrate-contract
+        if: steps.runtime-base.outputs.build != 'true'
+        shell: bash
+        env:
+          RUNTIME_BASE_IMAGE: ${{ steps.runtime-base.outputs.image }}
+        run: |
+          input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract \
+            --repo . --layer standard-substrate --parent-id "${RUNTIME_BASE_IMAGE}")"
+          echo "input_hash=${input_hash}" >> "${GITHUB_OUTPUT}"
 
       # Restores the trusted main-branch cache; bwave-smoke stays its only writer.
       - name: Build candidate from published stable base
@@ -1956,6 +2097,10 @@ jobs:
           file: src/booley/data/docker/Dockerfile.substrate
           build-contexts: |
             booley-runtime-base=docker-image://${{ steps.runtime-base.outputs.image }}
+          build-args: |
+            BOOLEY_IMAGE_SCHEMA=1
+            BOOLEY_IMAGE_INPUT_HASH=${{ steps.substrate-contract.outputs.input_hash }}
+            BOOLEY_IMAGE_PARENT_ID=${{ steps.runtime-base.outputs.image }}
           load: true
           tags: booley-standard-substrate:ci
           cache-from: type=gha,scope=sandbox-substrate
@@ -1973,7 +2118,7 @@ jobs:
 
       - name: Prepare exact reviewed PicoRV32 candidate contract
         id: riscv-demo
-        uses: ./.github/actions/prepare-picorv32-demo
+        uses: ./.github/actions/prepare-picorv32-demo # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
 
       - name: Prepare exact reviewed Ibex candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2172,6 +2317,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Check test lines per changed source line
@@ -2210,6 +2356,7 @@ jobs:
       - coverage-shards
       - coverage
       - rust-test
+      - cargo-deny
       - bwave-integration
       - build-dist
       - package-artifacts
@@ -2229,6 +2376,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Resolve required CI status
         env:
@@ -2246,6 +2395,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - if: always()
-        uses: ./.github/actions/collect-ci-metrics
+        uses: ./.github/actions/collect-ci-metrics # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet

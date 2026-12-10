@@ -47,6 +47,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import as_int, as_positive_int, require_finite_number
 from booley.core.timefmt import rfc3339_from_epoch
 from booley.runtime import admission_db
@@ -681,9 +682,7 @@ def slots_dir(booley_dir: Path | None = None) -> Path | None:
     if env:
         return Path(env)
     try:
-        from booley.core.booley_dir import resolve_common_booley_dir
-
-        project = booley_dir if booley_dir is not None else resolve_common_booley_dir()
+        project = booley_dir if booley_dir is not None else BooleyPaths.from_ambient().common_dir
     except (OSError, ValueError, RuntimeError):
         return None
     return project_slots_dir(project)
@@ -691,7 +690,8 @@ def slots_dir(booley_dir: Path | None = None) -> Path | None:
 
 def _default_execution_is_terminal(execution_id: str) -> bool:
     try:
-        payload = read_json(execution_paths(execution_id).record)
+        common = BooleyPaths.from_ambient().common_dir
+        payload = read_json(execution_paths(execution_id, booley_dir=common).record)
     except (OSError, RuntimeError, ValueError):
         # A sharing error that outlasted the read retries, or an unresolvable
         # Booley Directory: terminal is not proven, so release keeps the slot
@@ -706,7 +706,12 @@ def _default_execution_is_terminal(execution_id: str) -> bool:
 
 
 def _default_cancel_execution(execution_id: str) -> None:
-    request_cancellation(execution_paths(execution_id))
+    common = BooleyPaths.from_ambient().common_dir
+    request_cancellation(execution_paths(execution_id, booley_dir=common))
+
+
+def _default_recover_execution(execution_id: str) -> bool:
+    return recover_execution(execution_id, booley_dir=BooleyPaths.from_ambient().common_dir)
 
 
 def _default_recover_process_owner(identity: ProcessIdentity | None) -> bool:
@@ -717,10 +722,8 @@ def _default_inherited_execution_verifier(
     candidate: object, root: Path, owner_pid: int
 ) -> ExecutionId | None:
     try:
-        from booley.core.booley_dir import resolve_common_booley_dir
-
-        common = resolve_common_booley_dir()
-        if root.resolve() != (common / "runtime" / "jobs" / "slots").resolve():
+        common = BooleyPaths.from_ambient().common_dir
+        if root.resolve() != project_slots_dir(common).resolve():
             return None
         return verify_inherited_execution_id(candidate, booley_dir=common, owner_pid=owner_pid)
     except (OSError, RuntimeError, ValueError):
@@ -733,7 +736,7 @@ class SlotRecovery:
 
     execution_is_terminal: Callable[[str], bool] = _default_execution_is_terminal
     cancel_execution: Callable[[str], None] = _default_cancel_execution
-    recover_execution: Callable[[str], bool] = recover_execution
+    recover_execution: Callable[[str], bool] = _default_recover_execution
     recover_process_owner: Callable[[ProcessIdentity | None], bool] = (
         _default_recover_process_owner
     )

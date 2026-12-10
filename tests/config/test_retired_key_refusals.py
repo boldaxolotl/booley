@@ -25,7 +25,6 @@ from tests.source_checkout_support import source_checkout_files
 
 from booley.audit import agent_schema, flow_schema, project_schema
 from booley.audit.config_common import ConfigTableAudit
-from booley.commit_policy import policy as commit_policy_policy
 from booley.config import agent as agent_config
 from booley.config.flow_enablement import flow_enabled_from_config
 from booley.config.host_config import (
@@ -35,11 +34,10 @@ from booley.config.host_config import (
 )
 from booley.config.jobs import RETIRED_JOBS_KEYS
 from booley.config.retired import refuse_retired_config
-from booley.core import booley_dir as booley_dir_module
 from booley.core import booley_layout
 from booley.flows.sim.config import parse_run_cwd_template
 from booley.flows.synth.backends.yosys import core as yosys_core
-from booley.flows.synth.ppa_config import append_ppa_args
+from booley.flows.synth.ppa_config import resolve_ppa_recipe
 from booley.flows.synth.recipe import resolve_synth_mode
 from booley.flows.synth.timing import SynthMode
 from booley.fusesoc.fusesoc_registry import core_schema_errors
@@ -151,7 +149,6 @@ def _refuse_config(toml: str) -> Callable[[Env], str]:
     def trigger(env: Env) -> str:
         _booley_dir(env, toml)
         env.mp.setenv("BOOLEY_DIR", str(env.tmp / ".booley"))
-        booley_dir_module.reset_cache()
         return _raised(lambda: refuse_retired_config(env.tmp))
 
     return trigger
@@ -163,6 +160,11 @@ def _jobs_doctor(toml: str) -> Callable[[Env], str]:
         return _audit(project_schema.audit_retired_jobs_keys(path))
 
     return trigger
+
+
+def _stealth_doctor(env: Env) -> str:
+    path = _booley_dir(env, "[stealth]\nenabled = false\n") / "booley.toml"
+    return _audit(project_schema.audit_retired_stealth_table(path))
 
 
 def _host_file(toml: str) -> Callable[[Env], Path]:
@@ -223,8 +225,8 @@ def _synth_timing_engine(_env: Env) -> str:
 
 def _synth_expert_table(table: str) -> Callable[[Env], str]:
     return lambda _env: _raised(
-        lambda: append_ppa_args(
-            [], {table: {}}, argparse.Namespace(ppa_profile=None), synth_mode=SynthMode.PHYSICAL
+        lambda: resolve_ppa_recipe(
+            {table: {}}, argparse.Namespace(ppa_profile=None), synth_mode=SynthMode.PHYSICAL
         )
     )
 
@@ -417,6 +419,20 @@ CASES: list[Refusal] = [
         _jobs_doctor("[jobs]\nmax_heavy = 1\n"),
     ),
     Refusal(
+        "stealth-disabled",
+        ("src/booley/config/retired.py::retired_stealth_message",),
+        "[stealth]",
+        None,
+        _refuse_config("[stealth]\nenabled = false\n"),
+    ),
+    Refusal(
+        "stealth-doctor",
+        ("src/booley/config/retired.py::retired_stealth_message",),
+        "[stealth]",
+        None,
+        _stealth_doctor,
+    ),
+    Refusal(
         "host-interactive",
         (f"{_HOST}::_legacy_host_policy_message",),
         "[interactive]",
@@ -599,16 +615,6 @@ CASES: list[Refusal] = [
         lambda _env: _audit(project_schema.audit_project_table({"project": {"dir": "state"}})),
     ),
     Refusal(
-        "commit-policy-project-dir",
-        ("src/booley/commit_policy/policy.py::reject_project_dir_config",),
-        "[project].dir",
-        None,
-        lambda env: (
-            (env.tmp / "booley.toml").write_bytes(b'[project]\ndir = "state"\n'),
-            _raised(lambda: commit_policy_policy.stealth_enabled(env.tmp)),
-        )[1],
-    ),
-    Refusal(
         "endpoint-tools",
         ("src/booley/mcp/endpoint_config.py::parse_endpoint_config",),
         "[mcp_tools]",
@@ -675,9 +681,6 @@ NOT_A_KEY: dict[str, str] = {
         "an environment hand-off outside a Sandbox, not a retired key"
     ),
     "src/booley/harness/host_sidecars.py::_remove_egress": "reports a removed Docker resource",
-    "src/booley/harness/init_cmd.py::_sandbox_precondition_failed": (
-        "a repository precondition, not a retired key"
-    ),
     "src/booley/harness/setup/scaffold.py::_cocotb_testbench": (
         "scaffold text about a renamed cocotb file, not configuration"
     ),
@@ -715,7 +718,6 @@ class _Texts:
                 try:
                     self.seen[case.id] = case.trigger(Env(self._factory.mktemp(case.id), mp))
                 finally:
-                    booley_dir_module.reset_cache()
                     agent_config.set_agent_settings(None)  # settings a trigger installed
         return self.seen[case.id]
 

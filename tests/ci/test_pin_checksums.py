@@ -7,7 +7,7 @@ themselves are up to hundreds of megabytes, so ``_stand_in`` serves small
 deterministic bodies and the recorded digest fields (GitHub ``digest``, Node
 ``SHASUMS256.txt``) carry the stand-ins' sha256. The
 xPack stand-in is larger than one hashing chunk. ``fixtures/pin_checksums/repo``
-is a frozen excerpt of the four pinned files holding the expected values, so a
+is a frozen excerpt of the pinned files holding the expected values, so a
 future Renovate bump cannot break these tests.
 """
 
@@ -40,6 +40,9 @@ _MANIFEST = "src/booley/data/docker/agent-clis-package.json"
 _RISCV = "src/booley/data/docker/Dockerfile.riscv"
 _WORKFLOW = ".github/workflows/test.yml"
 _DEMO = ".github/contracts/picorv32-demo.toml"
+_SECURITY = ".github/workflows/security-scans.yml"
+_CARGO_DENY = ".github/actions/install-cargo-deny/action.yml"
+_ZIZMOR = ".github/actions/install-zizmor/action.yml"
 _GITHUB = frozenset({"github.com", "api.github.com"})
 _NODE = frozenset({"nodejs.org"})
 _CHROME = frozenset({"storage.googleapis.com"})
@@ -96,6 +99,14 @@ _CASES: dict[str, tuple[str, str, frozenset[str], dict[str, list[str]]]] = {
         _GITHUB,
         {_WORKFLOW: [r"^ +ACTIONLINT_SHA256: (.*)$"]},
     ),
+    "trivy": ("aquasecurity/trivy", "v0.77.0", _GITHUB, {_SECURITY: [r"^ +TRIVY_SHA256: (.*)$"]}),
+    "cargo-deny": (
+        "EmbarkStudios/cargo-deny",
+        "0.22.3",
+        _GITHUB,
+        {_CARGO_DENY: [r"^ +CARGO_DENY_SHA256: (.*)$"]},
+    ),
+    "zizmor": ("zizmorcore/zizmor", "v1.33.1", _GITHUB, {_ZIZMOR: [r"^ +ZIZMOR_SHA256: (.*)$"]}),
     "node": ("node", "24.21.0", _NODE, {_BASE: _arg("NODE_SHA256", "NPM_VERSION")}),
     "chrome-headless-shell": (
         "chrome-headless-shell",
@@ -114,6 +125,9 @@ _PACKAGE_FILES = {
     "riscv/riscv-debug-spec": _RISCV,
     "riscv-non-isa/riscv-elf-psabi-doc": _RISCV,
     "rhysd/actionlint": _WORKFLOW,
+    "aquasecurity/trivy": _SECURITY,
+    "EmbarkStudios/cargo-deny": _CARGO_DENY,
+    "zizmorcore/zizmor": _ZIZMOR,
     "pingdotgg/t3code": _MANIFEST,
 }
 _SESSION_CONTRACT = ".github/contracts/session-runtime.toml"
@@ -247,6 +261,12 @@ def test_real_files_hold_every_pin_location_once() -> None:
             tree.read(value)
         for download in pin.downloads:
             assert tree.url(download, pin.version.file).startswith("https://")
+    # A file missing here silently drops the rewritten checksum from the Renovate PR.
+    renovate = json.loads((_ROOT / ".github/renovate.json").read_text(encoding="utf-8"))
+    committed = set(renovate["postUpgradeTasks"]["fileFilters"])
+    assert {
+        value.file for pin in _script().PINS.values() for value in _locations(pin)
+    } <= committed
 
 
 def test_second_run_changes_nothing(tmp_path: Path) -> None:

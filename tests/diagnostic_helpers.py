@@ -45,7 +45,7 @@ def _record_environment(finding, **sinks):
 
 
 def _require_doctor_warning(message: str) -> None:
-    """Reject plain-string warnings exactly as ``doctor._Reporter.warn_`` does."""
+    """Reject plain-string warnings exactly as ``doctor_shared.Reporter.warn_`` does."""
     if not isinstance(message, DoctorWarning):
         raise TypeError("Doctor warnings must carry a stable check ID via warning()")
 
@@ -53,7 +53,7 @@ def _require_doctor_warning(message: str) -> None:
 class _Rec:
     """Collects doctor check outcomes as (level, message) tuples.
 
-    The signatures mirror ``_Reporter``'s exactly — ``warn_``/``fail_`` take an
+    The signatures mirror ``Reporter``'s exactly — ``warn_``/``fail_`` take an
     optional fix hint. A stub that accepted fewer args than the real reporter is
     what let the ``warn_(msg, fix)`` TypeError reach a user's `doctor` run: the
     checks that pass fix hints to ``_warn`` had no host-side coverage, so the
@@ -113,8 +113,6 @@ def _issued_runtime_state(tmp_path: Path):
         license_profile=None,
         wrapper_sha256=None,
         relay_image_id=None,
-        validator_sha256="d" * 64,
-        file_sha256="c" * 64,
         project_data_source=str(tmp_path / ".booley"),
     )
     spec = {
@@ -147,6 +145,7 @@ def _issued_runtime_state(tmp_path: Path):
             "Labels": labels,
         },
         "HostConfig": {
+            "Init": True,
             "CapAdd": None,
             "CapDrop": ["ALL"],
             "Privileged": False,

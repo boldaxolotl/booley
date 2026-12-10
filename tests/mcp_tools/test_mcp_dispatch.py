@@ -17,7 +17,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.flows import progress_lifecycle
 from booley.flows.sim.flow import SimulateFlow
 from booley.mcp import catalog, catalog_worker, endpoint_process, job_lifecycle
@@ -1402,7 +1401,6 @@ def test_endpoint_environment_without_project_uses_runtime_fallback(
         monkeypatch.delenv(name)
     if project:
         monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))
-    reset_cache()
 
     mcp_runner_fake.call(app, "probe", {})
 
@@ -1444,7 +1442,7 @@ def test_mcp_simulation_dispatch_reaches_alias_normalization(
 
     assert len(results) == 1
     assert results[0].exit_code == 0, results[0].outcome.report_text
-    assert (data / "reports/sim/1/targets/sim/record/manifest.json").is_file()
+    assert (data / "reports/sim/1/targets/sim/simulation.json").is_file()
 
 
 def _deny_reads(monkeypatch: pytest.MonkeyPatch, files: list[Path]) -> None:
@@ -1596,7 +1594,6 @@ def test_flow_tool_call_refuses_retired_config(app, monkeypatch, tmp_path, confi
     booley_dir.mkdir()
     (booley_dir / "booley.toml").write_bytes(config)
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
-    reset_cache()
     calls = mcp_runner_fake.install(monkeypatch)
 
     payload = mcp_runner_fake.call(app, "sim", {"target": "a"})

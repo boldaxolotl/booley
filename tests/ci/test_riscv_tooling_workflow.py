@@ -24,14 +24,27 @@ from tests.time_budget import hang_guard_s
 _ROOT = Path(__file__).parents[2]
 _CONTEXT = "docker-image://ghcr.io/boldaxolotl/booley-sandbox-base@sha256:" + "d" * 64
 
-pytestmark = pytest.mark.skipif(
-    sys.platform == "win32", reason="workflow steps run under bash on the Linux runner"
-)
 
-# Fake python: log argv, create any --record file the way the real helpers
-# would, print a trivial check script, and fail the resolver when requested.
+_STANDARD_ID = f"sha256:{'1' * 64}"
+_RISCV_ID = f"sha256:{'2' * 64}"
+_WHEEL_FP = "f" * 64
+
+# Fake python: log argv, delegate image_contract to the real CLI against REAL_REPO,
+# create any --record file the way the real helpers would, print a trivial check script,
+# and fail the resolver when requested.
 _FAKE_PYTHON = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "${FAKE_LOG}"
+case "$*" in
+  *"booley.runtime.images.image_contract"*)
+    forwarded=()
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "--repo" ]; then forwarded+=("--repo" "${REAL_REPO}"); shift 2; continue; fi
+      forwarded+=("$1"); shift
+    done
+    PYTHONPATH="${REAL_REPO}/src" exec "${REAL_PYTHON}" "${forwarded[@]}" ;;
+  *"resolve_wheel_source_fingerprint"*)
+    echo "${FAKE_WHEEL_FP}"; exit 0 ;;
+esac
 args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
   if [[ "${args[i]}" == --record ]]; then
@@ -46,11 +59,13 @@ esac
 exit 0
 """
 
-# Fake docker: log argv, fail a build that overrides the tooling stage when
-# asked, and fail a local build when asked.
+# Fake docker: log argv, return valid 64-hex local IDs on inspect, fail a build
+# that overrides the tooling stage when asked, and fail a local build when asked.
 _FAKE_DOCKER = r"""#!/usr/bin/env bash
 printf 'docker %s\n' "$*" >> "${FAKE_LOG}"
 case "$*" in
+  "image inspect booley-standard-substrate:ci"*) echo "${FAKE_STANDARD_ID}"; exit 0 ;;
+  "image inspect booley-riscv-substrate:ci"*) echo "${FAKE_RISCV_ID}"; exit 0 ;;
   "buildx build"*"riscv-tooling=docker-image://"*) exit "${REGISTRY_BUILD_STATUS:-0}" ;;
   "buildx build"*"Dockerfile.riscv"*) exit "${LOCAL_BUILD_STATUS:-0}" ;;
   "buildx build"*"Dockerfile.wheel"*) exit "${WHEEL_BUILD_STATUS:-0}" ;;
@@ -116,6 +131,11 @@ def _run(
             "RUNNER_TEMP": str(runner_temp),
             "GITHUB_OUTPUT": str(tmp_path / "github-output"),
             "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
+            "REAL_PYTHON": sys.executable,
+            "REAL_REPO": str(_ROOT),
+            "FAKE_STANDARD_ID": _STANDARD_ID,
+            "FAKE_RISCV_ID": _RISCV_ID,
+            "FAKE_WHEEL_FP": _WHEEL_FP,
             **env,
         },
         check=False,
@@ -260,12 +280,47 @@ def _fallbacks(calls: list[str]) -> list[str]:
     return [call for call in calls if "riscv_tooling.py fallback" in call]
 
 
+def _input_hash_arg(command: str) -> str:
+    match = re.search(r"--build-arg BOOLEY_IMAGE_INPUT_HASH=([0-9a-f]{64})\b", command)
+    assert match is not None, f"missing valid BOOLEY_IMAGE_INPUT_HASH in {command}"
+    return match.group(1)
+
+
+def _contract_calls(calls: list[str]) -> list[str]:
+    return [call for call in calls if "booley.runtime.images.image_contract" in call]
+
+
+def test_invalid_tooling_context_aborts_without_build_or_fallback(tmp_path: Path) -> None:
+    result, calls = _lane(
+        tmp_path,
+        TOOLING_SOURCE="registry",
+        TOOLING_CONTEXT="docker-image://ghcr.io/boldaxolotl/booley-sandbox-base:mutable",
+    )
+
+    assert result.returncode != 0
+    assert _builds(calls) == []
+    assert _fallbacks(calls) == []
+
+
 def test_registry_hit_overrides_the_stage_and_checks_compatibility(tmp_path: Path) -> None:
     result, calls = _lane(tmp_path, TOOLING_SOURCE="registry")
 
     assert result.returncode == 0, result.stderr
     (build,) = _substrate_builds(calls)
     assert f"--build-context riscv-tooling={_CONTEXT}" in build
+    assert "--build-arg BOOLEY_IMAGE_SCHEMA=1" in build
+    assert f"--build-arg BOOLEY_IMAGE_PARENT_ID={_STANDARD_ID}" in build
+    _input_hash_arg(build)
+    (wheel_build,) = [call for call in _builds(calls) if "Dockerfile.wheel" in call]
+    assert f"--build-arg BOOLEY_WHEEL_SOURCE_FINGERPRINT={_WHEEL_FP}" in wheel_build
+    assert "--build-arg BOOLEY_IMAGE_SCHEMA=1" in wheel_build
+    assert f"--build-arg BOOLEY_IMAGE_PARENT_ID={_RISCV_ID}" in wheel_build
+    _input_hash_arg(wheel_build)
+    sub_contract, wheel_contract = _contract_calls(calls)
+    assert (
+        f"--tooling-pin riscv-tooling={_CONTEXT.removeprefix('docker-image://')}" in sub_contract
+    )
+    assert "--layer wheel-overlay --flavor riscv" in wheel_contract
     assert any("--entrypoint bash booley-riscv-substrate:ci" in call for call in calls)
     assert not _fallbacks(calls)
 
@@ -276,6 +331,11 @@ def test_local_source_builds_the_stage_without_a_compat_check(tmp_path: Path) ->
     assert result.returncode == 0, result.stderr
     (build,) = _substrate_builds(calls)
     assert "riscv-tooling=" not in build
+    assert "--build-arg BOOLEY_IMAGE_SCHEMA=1" in build
+    assert f"--build-arg BOOLEY_IMAGE_PARENT_ID={_STANDARD_ID}" in build
+    _input_hash_arg(build)
+    sub_contract, _ = _contract_calls(calls)
+    assert "--tooling-pin" not in sub_contract
     assert not any("--entrypoint bash booley-riscv-substrate:ci" in call for call in calls)
     assert not _fallbacks(calls)
 
@@ -298,6 +358,10 @@ def test_incompatible_published_tooling_falls_back_to_a_local_build(
     first, second = _substrate_builds(calls)
     assert "riscv-tooling=" in first
     assert "riscv-tooling=" not in second
+    assert _input_hash_arg(first) != _input_hash_arg(second)
+    sub_contracts = [c for c in _contract_calls(calls) if "--layer riscv-substrate" in c]
+    assert len(sub_contracts) == 2
+    assert "--tooling-pin" in sub_contracts[0] and "--tooling-pin" not in sub_contracts[1]
     (fallback,) = _fallbacks(calls)
     assert fallback.endswith(f"--detail {detail}")
     assert f"::warning::Published RISC-V tooling {_CONTEXT} failed: {detail}" in result.stdout

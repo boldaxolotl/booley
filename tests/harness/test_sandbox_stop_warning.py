@@ -5,26 +5,17 @@ from __future__ import annotations
 import json
 import os
 import re
-import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from booley.core import booley_dir as booley_dir_module
 from booley.harness import sandbox_stop_warning
 from booley.harness.standalone_job import standalone_jobs_dir
 from booley.runtime import job_records
 from booley.runtime.pid import capture_process_identity
-from booley.runtime.session import session_admission
 from tests.fake_docker_executable import install_fake_docker
 from tests.harness.session_support import isolate_session_cli, run_cli
-from tests.time_budget import scaled
-
-linux_only = pytest.mark.skipif(
-    not sys.platform.startswith("linux"),
-    reason="the Sandbox probe reads Linux /proc; Sandboxes are Linux containers",
-)
 
 NOW = 1_800_000_000.0  # 2027-01-15T08:00:00Z
 STARTED_AT = "2027-01-15T06:58:00Z"  # 1h 02m before NOW
@@ -73,7 +64,6 @@ class _SessionDown:
         monkeypatch.setattr(sandbox_stop_warning, "wall_clock", lambda: NOW)
         monkeypatch.chdir(self.root)
         monkeypatch.setenv("BOOLEY_DIR", str(self.booley_dir))
-        booley_dir_module.reset_cache()
         isolate_session_cli(monkeypatch, tmp_path)
         # The probe's `docker exec` runs here, as in a Sandbox that mounts this Booley Directory.
         self.docker = install_fake_docker(tmp_path / "docker", monkeypatch, {}, images={})
@@ -138,7 +128,6 @@ def test_session_down_names_running_standalone_job_and_completes(
     assert verbs.index("exec") < verbs.index("stop"), "the probe runs before the stop"
 
 
-@linux_only
 def test_probe_keeps_only_live_running_records(session_down: _SessionDown) -> None:
     own = _own_identity()
     booley = session_down.booley_dir
@@ -161,7 +150,6 @@ def test_probe_keeps_only_live_running_records(session_down: _SessionDown) -> No
     assert err.count("\n") == 3
 
 
-@linux_only
 def test_probe_reports_nothing_without_records_dir(session_down: _SessionDown) -> None:
     err = session_down()
 
@@ -191,32 +179,6 @@ def test_session_down_skips_check_and_completes(
     assert err.count("\n") == 1
 
 
-def test_session_down_completes_after_the_probe_times_out(
-    session_down: _SessionDown, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Private: the probe's 15 s bound is a module constant no caller sets; the test needs
-    # it to expire while the shared fake holds the probe's `docker exec`.
-    monkeypatch.setattr(sandbox_stop_warning, "_PROBE_TIMEOUT_S", scaled(0.5))
-    session_down.answer()  # no probe process runs inside that bound
-    session_down.docker.pause_after("exec")
-
-    err = session_down()
-
-    assert err.startswith("warning: skipped the running Standalone Job check: ")
-    assert "timed out" in err
-
-
-def test_probe_without_a_docker_cli_is_skipped(session_down: _SessionDown) -> None:
-    (sandbox,) = session_admission.running_project_sandboxes(session_down.root)
-
-    with session_down.docker.absent():
-        (line,) = sandbox_stop_warning.standalone_job_warnings(sandbox)
-
-    assert line.startswith("warning: skipped the running Standalone Job check: ")
-    assert "No such file or directory" in line
-
-
-@linux_only
 def test_unreadable_record_is_named_and_live_jobs_still_warned(session_down: _SessionDown) -> None:
     booley = session_down.booley_dir
     _write(booley, "live", identity=_own_identity(), argv=["booley", "specialist", "rtl"])

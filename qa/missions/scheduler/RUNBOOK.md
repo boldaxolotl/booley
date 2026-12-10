@@ -10,14 +10,15 @@ points. The mission says what to exercise; this file says exactly how.
 1. Follow the booley-prj-caliptra README "Quick start" at the mission's pins
    in a fresh disposable directory under the run directory (add it to
    `resources.md`): clone Caliptra at the RTL pin with submodules, clone the
-   Project pin as `.booley`, apply `.booley/patches/*.patch` on a `booley`
-   branch, and `booley init`. A step the README gets wrong is a finding.
+   demo project pin beside it, commit its `overlay/` on a `booley` branch,
+   apply `.booley/patches/*.patch`, and `booley init`. A step the README gets
+   wrong is a finding.
    Add a `resources.md` row for the Project registration `booley init`
    creates (its issued Session image tag and agent-state volume), released by
    `booley session down` then `booley projects forget --purge <project>`
    before the staged directory is deleted.
 2. Copy `<asset>/fixtures/mem_hog.py` to `.booley/mcp_tools/mem_hog.py` and
-   commit it in the Booley Directory.
+   commit it in the Project repository.
 3. Run every command through `booley session enter -- ...` from the host.
    For several Jobs at once, start each in its own host shell (backgrounded,
    its output in a file under the run directory) and note the start times.

@@ -19,12 +19,14 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.build_paths import work_root_for
+from booley.core.doctor_selftest import bad_selftest_requested
 from booley.flows import job_resources
 from booley.flows.eda_failures import classify_eda_failure
+from booley.flows.sim import selftest_overlay
 from booley.flows.source_paths import ProjectSourcePaths
-from booley.fusesoc import fusesoc_registry, selftest_overlay
+from booley.fusesoc import fusesoc_registry
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetInspection
 from booley.targets.parameter_integrity import (
@@ -307,7 +309,8 @@ def simulation_setup_command(
     lane_kind: LaneKind = "admitted",
     inspection: TargetInspection | None = None,
 ) -> list[str]:
-    """Preview the exact FuseSoC setup command used by Simulation preparation."""
+    """Preview the FuseSoC setup command Simulation preparation runs, less the temporary
+    ignored-directories file setup adds."""
     try:
         _, _, backend_arguments = _simulation_recipe_inputs(
             handle, lane_kind=lane_kind, inspection=inspection
@@ -324,9 +327,9 @@ def _stage_doctor_overlay(project_root: Path, build_root: Path) -> None:
     """Apply Doctor's conventional bad fixture to the resolved build root."""
     import os
 
-    if os.environ.get(selftest_overlay.INTERNAL_KIND_ENV) != selftest_overlay.BAD_KIND:
+    if not bad_selftest_requested(os.environ):
         return
-    booley_dir = resolve_checkout_booley_dir(project_root)
+    booley_dir = BooleyPaths.for_checkout(project_root).checkout_dir
     copied = selftest_overlay.stage_bad_overlay(booley_dir, "sim", build_root)
     if copied == 0:
         raise selftest_overlay.SelftestOverlayError(

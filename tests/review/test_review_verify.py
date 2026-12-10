@@ -68,6 +68,14 @@ def discovered(
     return root, first, runs[0] if runs else {}
 
 
+def with_older_field(root: Path, commit: str, run: dict[str, Any]) -> dict[str, Any]:
+    """Rewrite the stored *run* with the separate Booley Directory commit it once recorded."""
+    older = {**run, "booley_commit": "c" * 40}
+    path = root / ".booley" / "reviews" / commit / f"{run['run_id']}.json"
+    path.write_bytes(json.dumps(older).encode())
+    return older
+
+
 def ids_of(run: dict[str, Any]) -> dict[str, str]:
     """Each introduced finding's ID, by summary."""
     (rtl,) = run["reviews"]
@@ -158,7 +166,7 @@ def test_verify_rechecks_open_findings_and_links_its_discovery_run(
     root, first, run = discovered(
         tmp_path, monkeypatch, feature_flags, agent, {"issues": DISCOVERED}
     )
-    ids = ids_of(run)
+    ids = ids_of(with_older_field(root, first, run))
     write(root / "rtl" / "a.sv", FIX_1)
     first_fix = commit_all(root, "Fix 1")
     write(root / "rtl" / "a.sv", FIX_2)
@@ -191,7 +199,7 @@ def test_verify_rechecks_open_findings_and_links_its_discovery_run(
     assert PRE not in prompt
     assert seen[-1] == FIX_2
     (verify,) = stored_runs(root, second_fix)
-    assert verify["kind"] == "verify"
+    assert (verify["kind"], "booley_commit" in verify) == ("verify", False)
     assert verify["discovery"] == {"commit": first, "run_id": run["run_id"]}
     assert verify["commits"] == [first_fix, second_fix]
     assert verify["outcome"] == {0: "pass", 1: "open", 2: "error"}[exit_code]
@@ -404,3 +412,47 @@ def test_the_report_chains_earlier_verify_runs_of_ancestors_only(
     assert "sibling reason" not in report
     assert f"fixed in `{fix[:12]}`:" in report
     assert sibling[:12] not in report
+
+
+def test_review_and_verify_store_in_main(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_flags: FeatureFlagHelper,
+    agent: ScriptedAgent,  # noqa: F811
+) -> None:
+    import shutil
+
+    from booley.harness.review_command import ReviewRequest, run_review
+    from booley.harness.review_support import load_live_settings
+
+    root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
+    linked = tmp_path / "linked"
+    git(root, "worktree", "add", "-q", "-b", "wt-feature", str(linked), "main")
+    write(linked / ".booley" / "reviews.toml", BUGS.format(resolve="minor"))
+    write(linked / "rtl" / "a.sv", A_V2)
+    commit = commit_all(linked, "Linked edit")
+
+    agent.answer({"issues": [finding(summary=RESET)]})
+    assert run_review(linked, ReviewRequest(commit, None, None, False)) == 1
+    (disc,) = stored_runs(root, commit)
+    assert disc["reviews"][0]["resolve"] == "minor"
+    assert not (linked / ".booley" / "reviews").exists()
+
+    shutil.rmtree(linked / ".booley")
+    fid = ids_of(disc)[RESET]
+    steps = (
+        (ReviewRequest(commit, None, None, False), {"issues": [finding(summary=RESET)]}, 1),
+        (
+            ReviewRequest(commit, None, None, False, verify=True),
+            [{"verdicts": [verdict(fid, "fixed")]}],
+            0,
+        ),
+        (ReviewRequest(commit, None, None, False, status=True), None, 0),
+    )
+    for req, ans, code in steps:
+        monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley"))
+        load_live_settings(linked)
+        if ans is not None:
+            agent.answer(ans)
+        assert run_review(linked, req) == code
+    assert [r["kind"] for r in stored_runs(root, commit)] == ["discovery", "discovery", "verify"]

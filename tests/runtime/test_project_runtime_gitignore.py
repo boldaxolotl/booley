@@ -13,8 +13,6 @@ from tests.project_runtime_git_support import (
 )
 from tests.subprocess_budget import run_bounded_child
 
-from booley.core import booley_dir
-
 # The public `initialize_project` also writes skeletons, hooks and Sandbox files,
 # which would hide whether only the tracked evidence changed.
 from booley.harness.init_cmd import InitContext, _backfill_project_gitignore
@@ -74,9 +72,7 @@ def versioned_project(tmp_path, monkeypatch, request):
     (data / "booley.toml").write_text('[project]\nname = "fixture"\n')
     repo = data if request.param == "standalone" else root
     initialize_repository(repo, data, monkeypatch)
-    booley_dir.reset_cache()
     yield root, data, repo
-    booley_dir.reset_cache()
 
 
 @pytest.mark.parametrize("path", RUNTIME_PATHS)
@@ -148,12 +144,13 @@ def _publish_bookkeeping(root, data, repo):
 
 def _publish_logs_and_cache(root, data, repo):
     """Build/trace logs, mutation proposals, diagnostics, MCP transcripts."""
-    from booley.core.booley_dir import runtime_dir
+    from booley.core.booley_dir import BooleyPaths
     from booley.flows.mutation import workspace as mutation_workspace
     from booley.flows.run_log import write_run_log
     from booley.flows.sim.trace_session import TraceSession
 
-    runtime = runtime_dir(root)
+    runtime = BooleyPaths.from_ambient(root).checkout_runtime_dir
+    runtime.mkdir(parents=True, exist_ok=True)
     outputs = []
     for directory in (runtime / "build", data / "logs", data / "job_logs"):
         directory.mkdir(parents=True, exist_ok=True)
@@ -274,6 +271,7 @@ def test_compiler_cache_preparation_keeps_project_clean(versioned_project, monke
 
 
 def test_simulation_record_publications_and_run_lock_keep_project_clean(versioned_project):
+    from tests.flows.sim.simulation_record_test_support import publish_record
     from tests.flows.sim.test_simulation_record_manifest_codec import _manifest
 
     from booley.flows.sim.record.codec import (
@@ -281,15 +279,14 @@ def test_simulation_record_publications_and_run_lock_keep_project_clean(versione
         decode_simulation_record_manifest,
     )
     from booley.flows.sim.record.run_directory import claimed_run_directory, expand_run_directory
-    from booley.flows.sim.record.store import SimulationRecordStore
 
     root, data, repo = versioned_project
-    store = SimulationRecordStore(data / ".runtime/records/audit")
-    store.publish_manifest(decode_simulation_record_manifest(canonical_json_bytes(_manifest())))
-    assert store.manifest_path.is_file()
+    manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
+    store = publish_record(data / ".runtime/records/audit/record", manifest, root)
+    assert (store.root.parent / "simulation.json").is_file()
     assert_clean(repo)
-    store.regenerate_summary()
-    assert store.summary_path.is_file()
+    with store.mutation_lock():
+        assert (store.root / ".lock").is_file()
     assert_clean(repo)
     run = expand_run_directory(
         str(data / ".runtime/record-runs/{attempt}"),

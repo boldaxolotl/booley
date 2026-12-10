@@ -155,12 +155,26 @@ def _one_item_outcome(tmp_path: Path):
 
 
 def test_acceptance_result_reference_hashes_exact_stored_bytes(tmp_path: Path) -> None:
+    from booley.flows.sim.record.checkpoint import recover_simulation_checkpoint
+    from booley.flows.sim.record.codec import canonical_json_bytes
+
     outcome, invocation = _one_item_outcome(tmp_path)
     consumed = outcome.acceptance_facts.document["consumed_results"]
-    reference = consumed[0]["result"]  # type: ignore[index]
-    raw = (invocation / reference["path"]).read_bytes()  # type: ignore[index]
+    entry = consumed[0]  # type: ignore[index]
+    reference = entry["result"]  # type: ignore[index]
+    assert reference["path"] == "targets/sim/simulation.json"  # type: ignore[index]
+    checkpoint = recover_simulation_checkpoint(invocation / "targets/sim/simulation.json")
+    checkpoint_result = checkpoint.items[0].result
+    assert checkpoint_result is not None
+    raw = canonical_json_bytes(checkpoint_result)
     assert raw.endswith(b"\n")
+    assert reference["bytes"] == len(raw)  # type: ignore[index]
     assert reference["sha256"] == "sha256:" + hashlib.sha256(raw).hexdigest()  # type: ignore[index]
+    assert entry["attempt_ordinal"] == checkpoint_result["attempt_ordinal"]  # type: ignore[index]
+    assert json.loads(canonical_json_bytes(entry["evidence"])) == checkpoint_result["evidence"]  # type: ignore[index]
+    assert (
+        json.loads(canonical_json_bytes(entry["diagnostics"])) == checkpoint_result["diagnostics"]
+    )  # type: ignore[index]
 
 
 def test_public_simulation_record_outcome_replays_exact_projection(
@@ -170,7 +184,7 @@ def test_public_simulation_record_outcome_replays_exact_projection(
     outcome, _invocation = _one_item_outcome(tmp_path)
 
     publish_simulation_record_projections((outcome,))
-    projection = outcome.manifest_path.parents[1] / "simulation.json"
+    projection = outcome.target_root / "simulation.json"
     projection_document = json.loads(projection.read_bytes())
     assert projection_document["tests"][0]["error_tail"] == "synthetic no-EDA build failure"
     first_projection = projection.read_bytes()

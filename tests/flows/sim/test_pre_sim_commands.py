@@ -194,10 +194,8 @@ def test_unset_or_empty_pre_run_commands_run_nothing(tmp_path: Path, table: str)
 def test_uninitialized_checkout_uses_build_cache_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.core.booley_dir import reset_cache
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     handle = cast(
         TargetHandle,
         SimpleNamespace(project_root=tmp_path.resolve(), selector="lite", identity="lite-id"),
@@ -369,7 +367,6 @@ def test_main_checkout_pre_sim_commands_see_the_main_booley_dir(
 
 
 def test_python_and_pytest_caches_stay_under_project_runtime(tmp_path: Path, monkeypatch) -> None:
-    from booley.core.booley_dir import reset_cache
 
     handle = _handle(tmp_path)
     helper = tmp_path / "project_helper.py"
@@ -385,7 +382,6 @@ def test_python_and_pytest_caches_stay_under_project_runtime(tmp_path: Path, mon
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
-    reset_cache()
 
     evidence = run_pre_sim_commands(
         handle,
@@ -607,17 +603,17 @@ def test_a_monitor_that_cannot_start_does_not_leave_the_hook_running(tmp_path: P
     record.assert_not_called()
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
 def test_a_firing_records_the_peak_of_a_child_that_exited_between_samples(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Private seam: the host /proc sample; an empty tree is what a 0.25 s sampler
     # sees of a child that exits between samples.
     monkeypatch.setattr(job_resources, "process_tree", lambda pid, **_: {})
-    import resource  # POSIX only; the test is Linux-only
 
     # Bigger than this process's own peak: a reaped child's peak counts its parent's.
-    mib = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss >> 10) + 64
+    status = Path("/proc/self/status").read_text(encoding="utf-8").splitlines()
+    peak_kib = next(int(line.split()[1]) for line in status if line.startswith("VmHWM:"))
+    mib = (peak_kib >> 10) + 64
     allocate = f'b = b"x" * ({mib} << 20)'
     child = f"{shlex.quote(sys.executable)} -c {shlex.quote(allocate)}"
 
@@ -666,12 +662,10 @@ sys.exit(0 if evidence is not None and evidence.status == "passed" else 1)
 
 def _turn_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str) -> Path:
     """A Project with ``pre_sim_concurrency = setting``."""
-    from booley.core.booley_dir import reset_cache
 
     root = tmp_path / "project"
     (root / ".booley").mkdir(parents=True)
     monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley"))
-    reset_cache()
     _write_turn_setting(root, setting)
     return root
 
@@ -782,16 +776,7 @@ _TURN_CASES = [  # (holder via, holder's setting, second Test, setting when the 
     pytest.param("process", "per-target", "t2", "per-target", id="process-per-target"),
     pytest.param("thread", "per-test", "t1", "per-test", id="thread-per-test-same-test"),
     pytest.param("thread", "per-target", "t1", "per-test", id="mode-change"),
-    pytest.param(
-        "process",
-        "per-target",
-        "t2",
-        "per-target",
-        id="process-killed",
-        marks=pytest.mark.skipif(
-            sys.platform == "win32", reason="msvcrt locks are not inherited by the hook"
-        ),
-    ),
+    pytest.param("process", "per-target", "t2", "per-target", id="process-killed"),
 ]
 
 

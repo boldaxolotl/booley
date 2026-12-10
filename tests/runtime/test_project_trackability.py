@@ -11,7 +11,6 @@ from tests.conftest import reset_git_command_config
 from tests.git_support import git
 from tests.sandbox_venue_fake import place
 
-from booley.core.booley_dir import reset_cache
 from booley.core.host_shell import quote_arg
 from booley.runtime import project_trackability as pt
 from booley.runtime.runtime_context import RuntimeLocation
@@ -33,10 +32,8 @@ def project(tmp_path, monkeypatch):
     git(root, "init", "-q", "-b", "main")
     selected = root / ".booley"
     selected.mkdir()
-    (selected / "booley.toml").write_text("[stealth]\nenabled = false\n")
-    reset_cache()
+    (selected / "booley.toml").write_text("[project]\nname = 'demo'\n")
     yield root, selected
-    reset_cache()
 
 
 @pytest.mark.parametrize("source_kind", ["root", "nested", "info", "explicit", "xdg", "home"])
@@ -154,26 +151,28 @@ def test_audited_inputs_and_transient_pruning(project, monkeypatch):
 
 
 @pytest.mark.parametrize("linked", [False, True])
-def test_independent_owner_inputs_and_histories(project, linked):
+def test_a_booley_directory_with_its_own_git_is_inspected_in_the_rtl_repository(project, linked):
     root, selected = project
     selected.rename(root.parent / "seed")
     owner = root.parent / "data" if linked else selected
     owner.mkdir()
     git(owner, "init", "-q", "-b", "main")
-    (owner / "booley.toml").write_text("[stealth]\nenabled = false\n")
+    (owner / "booley.toml").write_text("[project]\nname = 'demo'\n")
     git(owner, "add", "booley.toml")
     git(owner, "commit", "-qm", "seed")
     if linked:
         git(owner, "worktree", "add", "-q", "--detach", str(selected))
     (root / ".gitignore").write_text(".booley/\n")
-    assert not pt.inspect_project_trackability(root, selected).ignored
     (selected / "cores").mkdir(parents=True)
     (selected / "cores/a.core").write_text("input")
-    (selected / ".gitignore").write_text("booley.toml\ncores/\n")
+
     result = pt.inspect_project_trackability(root, selected)
+
     assert not result.errors
-    assert {p for g in result.ignored for p in g.paths} == {"booley.toml", "cores/a.core"}
-    assert all(g.owner == selected for g in result.ignored)
+    assert all(g.owner == root.resolve() for g in result.ignored)
+    found = {p for g in result.ignored for p in g.paths}
+    assert {".booley/booley.toml", ".booley/cores/a.core"} <= found
+    assert pt.fix(root).startswith("once .booley/ is no longer its own repository, edit ")
 
 
 def test_custom_booley_dir_selection(project, monkeypatch):
@@ -308,9 +307,9 @@ def _doctor_findings(root, selected):
     A full Doctor run also needs Docker, the Sandbox and agent backends, and this
     check's mapping of inspection results to check ids is not reachable alone.
     """
-    from booley.harness import doctor
+    from booley.harness import doctor, doctor_shared
 
-    reporter = doctor._Reporter.create()
+    reporter = doctor_shared.Reporter.create()
     doctor._check_project_trackability(root, selected, reporter.warn_)
     return reporter.findings or []
 
@@ -328,13 +327,11 @@ def test_doctor_trackability_fixes_name_the_main_checkout_from_a_linked_worktree
     (selected / "booley.toml").write_text("# init skeleton\n", encoding="utf-8")
     exclude = main / ".git/info/exclude"
     exclude.write_text("/.booley\nbooley.toml\n", encoding="utf-8")
-    reset_cache()
 
     fixes = {f.check_id: f.fix for f in _doctor_findings(worktree, selected)}
 
     init = f"booley init --project {quote_arg(str(main.resolve()))}"
-    assert f"rerun {init}; " in fixes["stealth.enabled-unset"]
-    assert fixes["project.inputs-ignored"].endswith(f"then rerun {init} or booley doctor")
+    assert fixes["project.inputs-ignored"].endswith(f"then rerun {init}")
 
 
 @pytest.mark.parametrize("layout", ["embedded", "separate", "unversioned"])
@@ -353,7 +350,6 @@ def test_doctor_inspects_symlinked_booley_dir_in_target_owner(project, tmp_path,
         (target / ".gitignore").write_text("cores/\n")
     (target / "cores").mkdir(parents=True)
     (target / "cores/old.core").write_text("input")
-    reset_cache()
 
     findings = _doctor_findings(root, selected)
     ids = [finding.check_id for finding in findings]
@@ -367,24 +363,6 @@ def test_doctor_inspects_symlinked_booley_dir_in_target_owner(project, tmp_path,
     else:
         assert ids == ["project.trackability-inspection"]
         assert "no owning Git checkout" in findings[0].message
-
-
-@pytest.mark.parametrize(
-    ("config", "expected"),
-    [("# init skeleton\n", ["stealth.enabled-unset"]), ("[stealth]\nenabled = false\n", [])],
-)
-def test_doctor_names_unrecorded_stealth_choice_for_hidden_booley_dir(project, config, expected):
-    """A once-default Stealth Project (hidden `.booley`, no `enabled` key) learns it is off."""
-    root, selected = project
-    (selected / "booley.toml").write_text(config, encoding="utf-8")
-    exclude = root / ".git/info/exclude"
-    exclude.write_text(exclude.read_text(encoding="utf-8") + "/.booley\n", encoding="utf-8")
-
-    findings = _doctor_findings(root, selected)
-
-    unset = [f for f in findings if f.check_id == "stealth.enabled-unset"]
-    assert [f.check_id for f in unset] == expected
-    assert all("/.booley" in f.message for f in unset)
 
 
 @pytest.mark.parametrize(
@@ -432,7 +410,7 @@ def test_linked_worktree_info_exclude_has_distinct_source_identity(project):
 @pytest.mark.parametrize(
     ("location", "rerun"),
     [
-        ("HOST", "then rerun booley init or booley doctor"),
+        ("HOST", "then rerun booley init"),
         ("HAND_WRITTEN_SANDBOX", "then rerun booley doctor"),
         ("ISSUED_SANDBOX", "then rerun booley init on the host or booley doctor"),
     ],

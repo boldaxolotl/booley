@@ -18,15 +18,16 @@ first line of the report.
    the expected version and commit.
 2. `booley bootstrap --check-only` reports ready after `booley bootstrap`.
 3. `booley init` on a fresh clone of the demo Project succeeds.
-4. `booley doctor` reports no FAIL.
+4. `booley host doctor` and, in the Sandbox, `booley doctor` report no FAIL.
 5. The baseline simulation Target passes.
 6. Lint runs and reports its result.
 7. Synthesis runs and reports area and timing.
 8. `bwave` lists signals from a trace the simulation produced.
 9. One Metric-Driven Development round trip succeeds: commit
    [`missions/picorv32/fixtures/metrics.toml`](missions/picorv32/fixtures/metrics.toml)
-   as `metrics.toml` in the Booley Directory's own repository (`git -C .booley
-   commit`; the demo is Stealth); `booley measure --validate` lists no error;
+   as `metrics.toml` in the Booley Directory and commit it (`git add
+   .booley/metrics.toml`, `git commit`); `booley measure --validate` lists no
+   error;
    in a new T3 Code thread worktree commit a harmless change
    and run `booley measure`: exit 0, green header, the commit Measured; read the
    Measurement Report; run it again: it prints the stored run and starts no

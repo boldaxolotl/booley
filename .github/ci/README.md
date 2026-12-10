@@ -35,14 +35,24 @@ differ by OS tells us nothing new there. The `flake-stress` Windows leg likewise
 repeats only the changed modules that are registered, and is absent when none
 is.
 
-The weekly `full-python-matrix.yml` runs the complete suite on Ubuntu and
-Windows for Python 3.11, 3.13, and 3.14, so a Windows failure in an
-unregistered module still shows within a week. It is the only complete-suite run
-on Windows and on Python 3.13.
+The weekly `full-python-matrix.yml` runs the complete suite on Ubuntu for
+Python 3.11, 3.13, and 3.14, and the registered OS-specific modules on Windows
+for Python 3.11 and 3.13. Most Booley code runs in the Sandbox, so a Windows
+failure outside those modules is rarely a host bug: register a test that meets
+the [OS-specific](#os-specific-tests) rule instead of relying on a Windows run
+of everything. The Tests workflow
+already covers Windows Python 3.14. This weekly run is the only complete-suite
+run on Python 3.13 and the only OS-specific run on Windows Python 3.11 and 3.13.
+
+Each leg runs as four duration-balanced shards, because one job per leg outgrew
+the 30-minute job limit. A `verify` job per leg proves the shards together
+selected every collected test once and reported at least the leg's
+collection-collapse floor (`min_tests`): 10,000 on Ubuntu, 3,000 on Windows.
 
 Every Linux and weekly complete-suite run uses `-m "not native_bwave"`; the
 `bwave-integration` job runs the `native_bwave` tests, which need the compiled
-B-Wave binary. The Windows `test` legs add `os_specific` to that expression.
+B-Wave binary. The Windows legs of both workflows add `os_specific` to that
+expression.
 
 ## Main pushes and the nightly run
 
@@ -78,12 +88,18 @@ text, argument parsing, and config loaders on Windows.
 
 ## OS-specific tests
 
-A test module is OS-specific when its subject depends on OS behavior: paths,
-file locks, process trees, signals, subprocess launching, console encoding,
-symlinks, or a platform branch. Register it by that rule in
-`tests/os_specific.py`, the only place that applies the `os_specific` marker.
+A test runs on Windows only when the code it exercises runs on a Windows host
+and the test drives real OS behavior there; a faked platform or a mocked process
+does not count (see [principle 16][principle-16]).
+Register only such tests in `tests/os_specific.py`, the only place that applies
+the `os_specific` marker. Keep them in small modules: when a module mixes them
+with other tests, move them into a registered `<module>_host.py` sibling. A test
+module of Sandbox-only code that branches on the platform stays registered and
+is listed in `tests/sandbox_only.py`, so Windows collects and skips it.
 The marker skips nothing; the Windows `test` legs select on it (see
 [Which Python and OS runs which tests](#which-python-and-os-runs-which-tests)).
+
+[principle-16]: ../../docs/internals/CODING_PRINCIPLES.md#16-verification-is-deterministic-and-bounded
 
 `tests/architecture/test_os_specific_tests.py` fails on:
 
@@ -376,15 +392,145 @@ exact text, so any edit inside the stage, a comment included, mints a new key.
 Repeated `local-compat-fallback` records for one key mean the published image
 has drifted from the runtime base: republish it by editing the stage.
 
+## Security scans
+
+The `Security scans` workflow (`security-scans.yml`) runs weekly and on
+`workflow_dispatch`. It holds the checks whose result changes with no repository
+change, each scan in its own jobs. A job that runs a scanner holds no write
+token, and only the upload jobs have `security-events: write`.
+
+The Sandbox Image scan resolves the `latest` tag of each published
+[Sandbox Image](../../docs/GLOSSARY.md#using-booley) flavor to a digest and
+scans that digest with Trivy for known vulnerabilities. Read the results in two
+places:
+
+- The run's job summary counts findings by severity for each flavor. It names no
+  vulnerability, because run pages are public.
+- Security → Code scanning lists the findings to people with write access:
+  filter by tool `Trivy`. The API for an alert's instances gives each one's
+  `category`, `sandbox-image-standard` or `sandbox-image-riscv`. The SARIF (the
+  result file that feeds code scanning) passes between jobs as a public artifact
+  kept for one day.
+
+Of the findings, only a High or Critical one with a fix fails its flavor.
+Unfixed findings are uploaded but do not fail it. An image that cannot be
+resolved or scanned also fails the run, and the error names it.
+
+To accept a finding, add it to `.github/ci/trivyignore` with a reason and an
+expiry date, in the format that file's header shows. Until that date the scan
+leaves that ID out of the counts, the verdict, and the upload, for every package
+of both images, so the reason must hold for all of them. The file is public, so
+give public facts only. Report an exploitable finding privately, as
+[SECURITY.md](../../SECURITY.md) describes, never in an issue or pull request.
+
+Renovate updates the Trivy pin in its `ci-tooling` group, and
+`pin_checksums.py` rewrites the download's checksum.
+
+The `rust-advisories` job runs `cargo-deny check advisories` on both B-Wave
+lockfiles against `.github/ci/deny.toml`. A vulnerability, or an unmaintained,
+unsound, or yanked crate, that the file does not ignore fails the run, as does
+a check that cannot finish. The job summary counts findings by kind and names no
+advisory or crate, because run pages are public. To see them, run the [local
+command](#rust-dependency-policy) with `advisories`. No merge waits for this
+job. Renovate updates the cargo-deny pin, in
+`.github/actions/install-cargo-deny`, the same way as the Trivy pin.
+
+The `workflow-audit` job runs zizmor over the workflows and composite actions
+with its online audits, which the
+[offline check in `lint`](#workflow-lint-zizmor) skips. It is advisory: findings
+do not fail the run. They appear in Security → Code scanning under tool
+`zizmor`, category `zizmor`. The job runs only on `main`.
+Its SARIF passes to the upload job as a public artifact kept for one day.
+
+## Workflow lint (zizmor)
+
+The `lint` job in `test.yml` runs zizmor offline over `.github/workflows` and
+`.github/actions`. Any unsuppressed finding fails `lint`, and so `ci-required`.
+To run the same check, use the release pinned in
+`.github/actions/install-zizmor`, from the repository root:
+
+```bash
+zizmor --offline --no-config --strict-collection .github/workflows .github/actions
+```
+
+Fix a finding by following the audit's link in the output, and keep the
+workflow's behavior. To accept one instead, put this comment on the line zizmor
+reports:
+
+```yaml
+# zizmor: ignore[<rule>] <reason>
+```
+
+- Name one rule and give a reason. The file is public, so give public facts
+  only.
+- For `template-injection` in a `run` block, put the comment on the `run:` line,
+  after `|` or `>-`. Inside a folded block it would comment out the rest of the
+  command.
+- That comment covers the whole block, so check it again when you edit the step.
+- `lint` passes `--no-config`: a zizmor configuration file has no effect.
+
+Report an exploitable finding privately, as
+[SECURITY.md](../../SECURITY.md) describes, never in an issue or pull request.
+
+A new zizmor release can flag code already on `main`, and the output of `lint`
+is public. So Renovate opens a zizmor update only after approval on the
+Dependency Dashboard. Before you approve it, run the new release over `main`
+locally and report any exploitable finding privately. `pin_checksums.py`
+rewrites the download's checksum.
+
+## Rust dependency policy
+
+The `cargo-deny` job in `test.yml` checks the bans, licenses, and sources of
+`crates/bwave/Cargo.lock` and `crates/bwave/fuzz/Cargo.lock` against
+`.github/ci/deny.toml`. It runs when the Rust tests run or the policy file
+changes, and `ci-required` fails with it. Duplicate versions of a crate only
+warn.
+
+Change the policy in `.github/ci/deny.toml`:
+
+- **License:** add the SPDX ID to `licenses.allow` with a comment saying why it
+  is compatible with Apache-2.0. For a license that one crate needs, add a
+  `licenses.exceptions` entry with the reason in a comment above it.
+- **Source:** only crates.io is allowed. Add a registry to
+  `sources.allow-registry`, or a Git repository to `sources.allow-git`, with the
+  reason in a comment.
+- **Advisory ignore:** add `{ id = "RUSTSEC-YYYY-NNNN", reason = "..." }` to
+  `advisories.ignore`. For a yanked crate, which has no advisory ID, add
+  `{ crate = "name@version", reason = "..." }`. The file is public, so give
+  public facts only. Report an exploitable finding privately, as
+  [SECURITY.md](../../SECURITY.md) describes, never in an issue or pull request.
+
+To run a check locally with cargo-deny installed, from the repository root:
+
+```bash
+cargo-deny --locked --manifest-path crates/bwave/Cargo.toml \
+  --config .github/ci/deny.toml check bans licenses sources
+```
+
+Use `crates/bwave/fuzz/Cargo.toml` for the fuzz lockfile.
+
 ## Dependency constraints
 
 `.github/ci/constraints.txt` pins every package the project and its extras can
 install; regenerate it with the command in its header, and see
 `.github/scripts/ci_constraints.py` for what the check catches. These installs
-stay unconstrained on purpose: the setuptools build backend in pip's isolated
-build environment, pip, uv, built-wheel installs (`publish.yml`,
+stay unconstrained on purpose: pip, uv, built-wheel installs (`publish.yml`,
 `docker-publish.yml`, `isolated_host_install_smoke.py`), and image Dockerfile
 installs. They verify what users get.
+
+Builds of Booley's distributions take their tools only from hashes:
+`.github/ci/requirements-build.lock` locks build, twine, and the setuptools
+build backend with every dependency and its hashes, so a wrong cache or index
+entry fails the install. The `packaging-tools` action
+(`.github/actions/packaging-tools`) downloads it into a wheelhouse and installs
+build and twine into their own environment; each `python -m build` and sdist
+`pip wheel` runs with `PIP_NO_INDEX=1` and `PIP_FIND_LINKS` set to that
+wheelhouse, so the isolated build environment installs only verified wheels.
+Edit `requirements-build.txt`, then regenerate the lock with the command in its
+header. A security fix in a dependency only the lock pins gets no Renovate PR:
+add `--upgrade-package <name>` to that command. Editable and checkout installs
+and `build.sh` still build with a setuptools fetched by pip; they produce no
+release artifact.
 
 ## pip cache
 
@@ -397,3 +543,15 @@ entry would carry every older wheel forward. Windows Python 3.11 is frozen at
 against about 180 MB fresh and pushed other caches out of the repository's 50 GB
 limit. `test_pip_caches_start_empty_after_a_prefix_restore` in
 `tests/ci/test_ci_requirements.py` requires the step.
+
+## Release jobs restore no cache
+
+Jobs in `publish.yml` and `docker-publish.yml` build and push release
+artifacts, so they restore no Actions cache: no setup-python `cache:`, no
+`rust-cache`, no `actions/cache`, and no Docker `cache-from`. A tag run can
+restore entries that another run saved, and these jobs would build from them
+unchecked. Each build starts cold instead; BWave and the image's small
+substrate and wheel layers rebuild in minutes. The one exception is the
+candidate stable-base build in `docker-publish.yml`, which runs only on a
+dispatch and is never promoted. `tests/ci/test_release_cache_isolation.py`
+enforces this.

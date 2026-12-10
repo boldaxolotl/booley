@@ -15,18 +15,17 @@ from booley.flows.sim.record.bundle import verify_bundle_in_place
 from booley.flows.sim.record.codec import (
     SimulationRecordIntegrityError,
     canonical_json_bytes,
-    decode_simulation_result,
     decode_simulator_bundle,
 )
 from booley.flows.sim.record.coordinator import result_observations
-from booley.flows.sim.record.model import BundleBuildResult
-from booley.flows.sim.record.planning import manifest_digest
+from booley.flows.sim.record.model import BundleBuildResult, SimulationResult
 from tests.flows.sim.simulation_record_test_support import (
     _completed,
     _read,
     _recovery_executor,
     _request,
     _write,
+    recorded_manifest,
 )
 from tests.flows.sim.test_simulation_record_codec_golden import _simulation_result
 
@@ -65,7 +64,6 @@ def test_a_bundle_artifact_path_outside_its_root_is_refused_before_use(tmp_path:
         "shared_failure",
         "shared_failure_text",
         "shared_failure_detail",
-        "ordinal",
         "ready_bundle",
         "bundle_path",
         "execution_reference",
@@ -93,16 +91,11 @@ def test_a_malformed_published_record_is_corrupt_storage(tmp_path: Path, case: s
         }[case]
         build_result.update(state="design_failure", bundle=None, observation=observation)
         _write(build_path, build_result)
-        manifest = store.load_manifest()
+        manifest = recorded_manifest(store)
         item = manifest.document["work_items"][0]
         request = _request(store, manifest, item, tmp_path / "project", invocation=1)
         with pytest.raises(SimulationRecordIntegrityError):
             _recovery_executor(tmp_path / "engine-build").execute(request)
-    elif case == "ordinal":
-        attempt_path = completed.attempt_dir / "attempt.json"
-        _write(attempt_path, _read(attempt_path) | {"attempt_ordinal": "1"})
-        with pytest.raises(SimulationRecordIntegrityError):
-            store.scan()
     else:
         if case == "ready_bundle":
             build_result["bundle"] = None
@@ -138,20 +131,6 @@ def test_a_bundle_inventory_the_decoder_no_longer_checks_is_refused(case: str) -
         require_bundle_inventory(_bundle_with_artifacts(artifacts))
 
 
-def test_a_malformed_published_result_is_corrupt_storage(tmp_path: Path) -> None:
-    """Nested result data the decoder no longer checks fails as the integrity error at its use (#1744)."""
-    completed = _completed(tmp_path)
-    store = completed.store
-    result_path = store.work_item_directory(completed.item_id) / "result.json"
-    result = _read(result_path)
-    result["grade"] = "PASS"
-    _write(result_path, result)
-    manifest = store.load_manifest()
-    digest = manifest_digest(manifest)
-    with pytest.raises(SimulationRecordIntegrityError):
-        store.regenerate_summary(manifest, digest)
-
-
 @pytest.mark.parametrize(
     "alter",
     [
@@ -179,10 +158,45 @@ def test_a_malformed_published_result_is_corrupt_storage(tmp_path: Path) -> None
 )
 def test_result_observations_refuses_a_malformed_observation(alter) -> None:
     document = json.loads(_simulation_result("completed"))
+    assert len(result_observations(document)) == 1
     alter(document)
-    result = decode_simulation_result(canonical_json_bytes(document))
+    with pytest.raises(SimulationRecordIntegrityError):
+        result_observations(document)
+    with pytest.raises(SimulationRecordIntegrityError):
+        result_observations({"observations": ["not-a-mapping"]})
+    result = SimulationResult(document)
     with pytest.raises(SimulationRecordIntegrityError):
         result_observations(result)
+
+
+def test_result_observations_accepts_valid_and_refuses_malformed_custom_metrics() -> None:
+    valid_doc = json.loads(_simulation_result("completed"))
+    valid_doc["observations"][0]["custom_metrics"] = {
+        "loop_cycles": {"status": "observed", "value": 42},
+        "ipc": {"status": "unnamed", "value": 1.25},
+        "miss": {"status": "missing", "value": None},
+    }
+    valid_result = SimulationResult(valid_doc)
+    obs = result_observations(valid_result)
+    assert obs[0]["custom_metrics"] == valid_doc["observations"][0]["custom_metrics"]
+
+    malformed_cases: list[object] = [
+        [],
+        {"": {"status": "missing", "value": None}},
+        {"loop_cycles": "not-a-dict"},
+        {"loop_cycles": {"status": "observed"}},
+        {"loop_cycles": {"status": "bogus", "value": None}},
+        {"loop_cycles": {"status": "observed", "value": None}},
+        {"loop_cycles": {"status": "observed", "value": True}},
+        {"loop_cycles": {"status": "observed", "value": "42"}},
+        {"loop_cycles": {"status": "missing", "value": 1}},
+    ]
+    for bad in malformed_cases:
+        doc = json.loads(_simulation_result("completed"))
+        doc["observations"][0]["custom_metrics"] = bad
+        result = SimulationResult(doc)
+        with pytest.raises(SimulationRecordIntegrityError):
+            result_observations(result)
 
 
 def test_coverage_owner_refuses_malformed_result_evidence(tmp_path: Path) -> None:

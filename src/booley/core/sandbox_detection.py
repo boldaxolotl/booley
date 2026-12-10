@@ -9,11 +9,7 @@ from __future__ import annotations
 import os
 from pathlib import Path, PurePosixPath
 
-from booley.core.sandbox_layout import (
-    BOOLEY_DIR_TARGET,
-    DEVCONTAINER_TARGET,
-    PROJECT_DATA_MOUNT_PATH,
-)
+from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, PROJECT_DATA_MOUNT_PATH
 
 _CONTAINER_MARKER_FILES = (Path("/.dockerenv"), Path("/run/.containerenv"))
 
@@ -38,9 +34,20 @@ def inside_session_runtime() -> bool:
     return container_marker_file()
 
 
+def sandbox_doctor(options: str = "") -> str:
+    """Name `booley doctor` as reached from this side of the Sandbox boundary (ADR 0107)."""
+    command = f"booley doctor{options}"
+    if inside_session_runtime():
+        return f"`{command}`"
+    return (
+        f"`{command}` in a T3 Code thread's terminal "
+        f"(from a host shell: `booley session enter -- {command}`)"
+    )
+
+
 _MOUNTINFO = Path("/proc/self/mountinfo")
 #: Mount points only Session Issuance creates; a process cannot unmount them unprivileged.
-_ISSUED_MOUNT_TARGETS = (BOOLEY_DIR_TARGET, PROJECT_DATA_MOUNT_PATH, DEVCONTAINER_TARGET)
+_ISSUED_MOUNT_TARGETS = (BOOLEY_DIR_TARGET, PROJECT_DATA_MOUNT_PATH)
 
 
 def issued_mount_points(*, unreadable: bool) -> bool:

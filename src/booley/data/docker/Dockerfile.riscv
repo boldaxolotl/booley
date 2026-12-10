@@ -174,7 +174,7 @@ ENV PATH="/opt/riscv/bin:${PATH}"
 # make a broken build fail the image loudly.
 # ---------------------------------------------------------------------------
 # renovate: datasource=git-refs depName=riscv-isa-sim packageName=https://github.com/riscv-software-src/riscv-isa-sim currentValue=master
-ARG SPIKE_REF=4094d29094b690a7c4ae392c6d71260e5ec30b6b
+ARG SPIKE_REF=8d3aef65b44e34d5c34c44ad01ab8cab033cbcbe
 RUN echo ">>> Building Spike (riscv-isa-sim) ${SPIKE_REF} from source..." \
     && git init /tmp/spike \
     && cd /tmp/spike \
@@ -328,6 +328,13 @@ RUN riscv-none-elf-gcc --version >/dev/null \
 
 # Marks the image variant so utility scripts and Doctor can detect the RISC-V flavour.
 ENV BOOLEY_SANDBOX_FLAVOR=riscv
+
+ARG BOOLEY_IMAGE_SCHEMA=unknown
+ARG BOOLEY_IMAGE_INPUT_HASH=unknown
+ARG BOOLEY_IMAGE_PARENT_ID=unknown
+LABEL io.booley.image.schema=${BOOLEY_IMAGE_SCHEMA} \
+      io.booley.image.input-hash=${BOOLEY_IMAGE_INPUT_HASH} \
+      io.booley.image.parent-id=${BOOLEY_IMAGE_PARENT_ID}
 
 # Restore the base image's runtime user/workdir.
 USER agent

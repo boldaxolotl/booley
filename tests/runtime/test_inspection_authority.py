@@ -12,15 +12,14 @@ from tests.docker_cli_guard import (
     route_docker_helper_through_subprocess_run,
 )
 from tests.sandbox_venue_fake import place
-from tests.session_issuance_support import install_trusted_validator
+from tests.session_issuance_support import rewrite_stamp, store_issued_spec
 
 from booley.audit.diagnostic_results import Severity
 from booley.config.eda import EdaConfig
-from booley.core.booley_dir import reset_cache
 from booley.eda.provisioning import authority
 from booley.runtime.images import image_identity
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.session import devcontainer as dc
+from booley.runtime.sandbox_spec import SandboxSpec
 from booley.runtime.session import inspection, session_issuance
 
 
@@ -38,11 +37,9 @@ def _configured_project(tmp_path, monkeypatch, *, active: bool):
     (data / "booley.toml").write_text(
         f"[flows.fpga]\nenabled = {str(active).lower()}\n[eda.vivado]\nprovisioning = 'image'\n"
     )
-    reset_cache()
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    executable = install_trusted_validator(tmp_path, monkeypatch)
-    monkeypatch.setenv("PATH", str(executable.parent))
+    monkeypatch.setenv("PATH", str(tmp_path / "no-host-commands"))
     place(monkeypatch, RuntimeLocation.HOST)
     return project
 
@@ -113,24 +110,22 @@ def issued_environment(request, tmp_path, monkeypatch):
     return inspection_request, observations, calls
 
 
-def test_inspection_preserves_stamp_and_conditional_authority_effects(issued_environment):
+def test_inspection_preserves_stamp_and_creates_no_authority_store(issued_environment):
     request, _, calls = issued_environment
     stamp = session_issuance.stamp_path(request.project_root)
     before = stamp.read_bytes()
     # No registered grants: removing this test-only empty store lets inspection
-    # demonstrate its conditional directory/lock effects from a clean state.
+    # show it is read-only: it neither creates nor locks the authority store.
     if authority.state_dir().exists():
         shutil.rmtree(authority.state_dir())
     report = inspection.inspect_runtime(request).issuance
     assert all(f.severity is Severity.PASS for f in report.findings)
     assert stamp.read_bytes() == before
-    assert authority.state_dir().exists() is request.fpga_enabled
+    assert not authority.state_dir().exists()
     assert not authority.state_path().exists()
-    if request.fpga_enabled:
-        assert list(authority.state_dir().glob("*.lock"))
-        # The authority owner can immediately reacquire its lock after inspection.
-        with authority.resolve_for_issuance(request.project_root, False):
-            pass
+    # The authority owner can still acquire its lock after inspection.
+    with authority.resolve_for_issuance(request.project_root, False):
+        pass
     identity_call = next(
         (argv, kw)
         for argv, kw in calls
@@ -140,12 +135,16 @@ def test_inspection_preserves_stamp_and_conditional_authority_effects(issued_env
     assert identity_call[0][3] == request.image
 
 
+def test_host_issuance_check_reads_the_stored_spec(issued_environment):
+    request, _, _calls = issued_environment
+    report = inspection.inspect_runtime(request).issuance
+    assert any("valid host issuance" in f.message for f in report.findings)
+    assert all(f.severity is Severity.PASS for f in report.findings)
+
+
 def test_owner_detects_issuance_drift_without_doctor_wiring_changes(issued_environment):
     request, _, calls = issued_environment
-    path = dc.devcontainer_path(request.project_root)
-    spec = json.loads(path.read_text())
-    spec["runArgs"].append("--privileged")
-    path.write_text(json.dumps(spec))
+    rewrite_stamp(request.project_root, lambda doc: doc["sandbox_spec"].update(cap_drop=[]))
     report = inspection.inspect_runtime(request).issuance
     assert any(
         f.severity is Severity.FAIL and "host issuance is invalid" in f.message
@@ -192,13 +191,12 @@ def test_malformed_spec_returns_independent_configuration_and_issuance_failures(
     tmp_path, monkeypatch, raw
 ):
     place(monkeypatch, RuntimeLocation.HOST)
-    path = dc.devcontainer_path(tmp_path)
-    path.parent.mkdir()
-    path.write_text(raw)
+    store_issued_spec(tmp_path, SandboxSpec(image="image"))
+    session_issuance.stamp_path(tmp_path).write_text(raw, encoding="utf-8")
     result = inspection.inspect_runtime(
         inspection.RuntimeInspectionRequest(tmp_path, "image", None)
     )
-    assert any(f.severity is Severity.FAIL for f in result.configuration.findings)
+    assert any("no issued Sandbox spec" in f.message for f in result.configuration.findings)
     assert any(f.severity is Severity.FAIL for f in result.issuance.findings)
 
 

@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.harness import booley as cli
 from booley.harness.terminal_status import section_header
 from booley.presentation import colors
@@ -34,6 +33,7 @@ PUBLIC_COMMANDS: list[str] = [
     "auth",
     "bootstrap",
     "eda",
+    "host",
     "projects",
 ]
 
@@ -127,6 +127,15 @@ def test_root_help_fits_the_width_without_cutting(
             assert help_line in flat
 
 
+def test_the_host_group_holds_only_doctor() -> None:
+    """Dispatch exempts all of `booley host`; a new subcommand must decide its own rules."""
+    commands = next(a for a in actions(root_parser()) if isinstance(a, argparse._SubParsersAction))
+    host = next(
+        a for a in actions(commands.choices["host"]) if isinstance(a, argparse._SubParsersAction)
+    )
+    assert list(host.choices) == ["doctor"]
+
+
 def test_cli_reference_has_the_same_public_inventory() -> None:
     reference = Path(__file__).parents[2] / "docs/user/CLI-REFERENCE.md"
     rows = re.findall(
@@ -143,7 +152,7 @@ def test_cli_reference_has_the_same_public_inventory() -> None:
 COMMAND_LOCATION_TABLE = {
     "Sandbox": "dashboard flow specialist measure review worktree",
     "either": "cheat coverage doctor help cleanup upgrade resources targets init",
-    "host": "auth bootstrap eda projects session",
+    "host": "auth bootstrap eda host projects session",
 }
 
 
@@ -186,6 +195,7 @@ def test_sandbox_init_is_documented_for_hand_written_specs() -> None:
     assert "`booley init`" in section
     assert "onCreateCommand" in section
     assert "# Hand-written devcontainer specs" in guide[:start]
+    assert "private store" in guide[: guide.index("\n## ")]
 
 
 def test_init_help_says_it_runs_in_a_hand_written_sandbox(
@@ -194,6 +204,7 @@ def test_init_help_says_it_runs_in_a_hand_written_sandbox(
     help_text = " ".join(_run_cli(monkeypatch, capsys, "init", "--help").split())
     assert "hand-written Sandbox" in help_text
     assert "Booley-issued Sandbox refuses it" in help_text
+    assert "re-issue the Sandbox spec for the Project" in help_text
 
 
 def test_gated_command_exists_only_while_its_flag_is_on(
@@ -270,7 +281,6 @@ def test_sim_verbose_follows_the_selected_projects_removal_flag(
         endpoint = ["flow", "sim", *argv]
         words = [*endpoint, *selector] if tail else [*selector, *endpoint]
         monkeypatch.chdir(cwd)
-        reset_cache()
         code = run_booley(monkeypatch, *words)
         captured = capsys.readouterr()
         return code, captured.out, captured.err

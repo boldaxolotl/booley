@@ -80,7 +80,7 @@ drop the rest.
 
 ### 26. Variants go in collapsed callouts
 
-The main text describes one baseline setup: Stealth Mode off, an HDL
+The main text describes one baseline setup: an HDL
 testbench, Linux, the EDA tools in the Sandbox Image, and the open 45 nm cell
 library. A user on that setup never has to skip a sentence. When a variant
 changes what the user sees or does, put the difference in a collapsed callout
@@ -88,19 +88,19 @@ right after the baseline text it modifies:
 
 ```markdown
 <details markdown>
-<summary>In stealth mode</summary>
+<summary>On Windows</summary>
 
-Commit `AGENTS.md` in the Booley Directory's own repository instead:
-`git -C .booley commit`.
+Init converts CRLF line endings to LF. See
+[Windows support](FEATURES.md#windows-support).
 
 </details>
 ```
 
-- Use one fixed label per variant: `In stealth mode`, `With a cocotb
-  testbench`, `On Windows`, `With host-installed licensed tools`, `With your own
-  image`, and `With the RISC-V image`.
+- Use one fixed label per variant: `With a cocotb testbench`, `On Windows`,
+  `With host-installed licensed tools`, `With your own image`, and `With the
+  RISC-V image`.
 - Say only what differs, and link the variant's own page or section
-  (`STEALTH.md`, `FEATURES.md#windows-support`, ...) for the full story. Keep
+  (`FEATURES.md#windows-support`, ...) for the full story. Keep
   the callout at block level, not inside a list item, and leave blank lines
   around its Markdown body.
 - Leave in the main text: choices every user makes (port or scaffold, FPGA or

@@ -5,14 +5,16 @@ from __future__ import annotations
 import functools
 import re
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
 import pytest
 
+from booley.core import doctor_selftest
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.flows.synth.recipe import synth_target_tools
-from booley.fusesoc import fusesoc_registry, selftest_overlay
+from booley.fusesoc import fusesoc_registry
 from booley.harness import targets_view
 from booley.targets import target_surface
 from booley.targets.catalog import TargetCatalog
@@ -540,7 +542,7 @@ class TestCollectSurface:
         with pytest.raises(UnknownTargetError, match="Unknown target"):
             select_target(project, "lint_selftest_bad", for_flow="lint")
 
-        monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+        monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
 
         handle = select_target(project, "lint_selftest_bad", for_flow="lint")
         assert handle.name == "lint_selftest_bad"
@@ -553,9 +555,9 @@ class TestCollectSurface:
         with pytest.raises(UnknownTargetError, match="Unknown target"):
             select_targets(project, "lint_selftest_bad")
 
-        monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+        monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
         catalog = TargetCatalog.build(project)
-        monkeypatch.delenv(selftest_overlay.INTERNAL_KIND_ENV)
+        monkeypatch.delenv(doctor_selftest.INTERNAL_KIND_ENV)
 
         selected = catalog.select_many(" lint_selftest_bad ", for_flow="lint")
 
@@ -827,11 +829,12 @@ class TestDetail:
     @pytest.mark.parametrize(
         ("error", "expected"),
         [
+            # The launcher runs under this interpreter, so the error names it.
             (
                 OSError("no fusesoc on this host"),
-                "could not invoke fusesoc (fusesoc): no fusesoc on this host",
+                f"could not invoke fusesoc ({sys.executable}): no fusesoc on this host",
             ),
-            (OSError(), "could not invoke fusesoc (fusesoc) with no diagnostic output"),
+            (OSError(), f"could not invoke fusesoc ({sys.executable}) with no diagnostic output"),
         ],
         ids=["diagnostic", "silent"],
     )

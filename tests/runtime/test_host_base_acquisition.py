@@ -20,6 +20,11 @@ from booley.core import timefmt
 from booley.runtime.images import host_base_acquisition as owner
 from booley.runtime.images.docker_capacity import DockerCapacityError
 from booley.runtime.images.image_build_contracts import source_image_build_contracts
+from booley.runtime.images.image_contract import (
+    LABEL_IMAGE_INPUT_HASH,
+    LABEL_IMAGE_PARENT_ID,
+    LABEL_IMAGE_SCHEMA,
+)
 from booley.runtime.images.image_provenance import LABEL_RUNTIME_BASE_CONTRACT, LABEL_SCHEMA
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,10 +37,6 @@ GIB = 2**30
 @pytest.fixture
 def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Install the store-backed fake Docker CLI; call it again to restart with new state."""
-    if os.name == "nt":
-        # host_base_acquisition starts the bare name ``docker``; Windows process creation
-        # finds only ``docker.exe`` for it, and the fake is a ``.cmd`` launcher.
-        pytest.skip("the fake Docker CLI is a .cmd launcher that the bare name docker misses")
     monkeypatch.setenv(SKIP_PREFLIGHT, "1")
 
     def install(replies=None, images=None, **options) -> FakeDocker:
@@ -70,7 +71,9 @@ def _builds(docker: FakeDocker) -> list[list[str]]:
     return [call for call in docker.calls if call[0] == "build"]
 
 
-@pytest.mark.parametrize("case", ["missing", "stale", "stale-label", "refresh"])
+@pytest.mark.parametrize(
+    "case", ["missing", "stale", "stale-label", "forbidden-parent", "refresh"]
+)
 def test_acquire_builds_missing_stale_or_refreshed_base(fake, current, case) -> None:
     images = {
         "missing": {},
@@ -81,6 +84,12 @@ def test_acquire_builds_missing_stale_or_refreshed_base(fake, current, case) -> 
             }
         },
         "stale-label": _stale(current),
+        "forbidden-parent": {
+            owner.REFERENCE: {
+                **current,
+                "Labels": {**current["Labels"], LABEL_IMAGE_PARENT_ID: f"sha256:{'a' * 64}"},
+            }
+        },
         "refresh": {owner.REFERENCE: current},
     }[case]
     docker = fake(images=images)
@@ -97,10 +106,26 @@ def test_acquire_builds_missing_stale_or_refreshed_base(fake, current, case) -> 
     assert labels[LABEL_RUNTIME_BASE_CONTRACT] == contract
     assert labels[ROLE] == "runtime-base"
     assert labels[LABEL_SCHEMA] == "3"  # the persisted label format
+    assert labels[LABEL_IMAGE_SCHEMA] == "1"
+    assert LABEL_IMAGE_PARENT_ID not in labels
+    from booley.runtime.images.image_contract import (
+        ImageLayer,
+        compute_input_hash,
+        repo_layer_inputs,
+    )
+
+    expected_hash = compute_input_hash(repo_layer_inputs(ROOT, ImageLayer.RUNTIME_BASE))
+    assert labels[LABEL_IMAGE_INPUT_HASH] == expected_hash
     build_args = _flags(build, "--build-arg")
-    assert set(build_args) == {"BOOLEY_BASE_CONTRACT"}
+    assert set(build_args) == {
+        "BOOLEY_BASE_CONTRACT",
+        "BOOLEY_IMAGE_SCHEMA",
+        "BOOLEY_IMAGE_INPUT_HASH",
+    }
     assert "--provenance=false" in build
     assert build_args["BOOLEY_BASE_CONTRACT"] == contract
+    assert build_args["BOOLEY_IMAGE_SCHEMA"] == "1"
+    assert build_args["BOOLEY_IMAGE_INPUT_HASH"] == expected_hash
     assert image_id == docker.images[owner.REFERENCE]["Id"]
     assert (image_id != current["Id"]) is (case != "missing")  # the empty store restarts its IDs
 

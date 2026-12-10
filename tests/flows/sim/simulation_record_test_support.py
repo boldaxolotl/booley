@@ -1,5 +1,5 @@
 """Shared builders and fakes for the Simulation Record suites: its executor, execution, sizing,
-admission endpoint and store.
+admission endpoint and record publication.
 """
 
 from __future__ import annotations
@@ -39,16 +39,21 @@ from booley.flows.sim.execution.contract import (
     SimulationTestOutcome,
 )
 from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
+from booley.flows.sim.record import (
+    CheckpointRecovery,
+    SimulationCheckpointWriter,
+    checkpoint_manifest,
+    recover_simulation_checkpoint,
+)
 from booley.flows.sim.record import capacity as simulation_record_capacity
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.child_protocol import ChildExecutionRegistry
 from booley.flows.sim.record.codec import (
     RESULT_SCHEMA,
     canonical_json_bytes,
     decode_bundle_build_attempt,
     decode_bundle_build_result,
-    decode_simulation_attempt,
-    decode_simulation_result,
-    encode_simulation_record_manifest,
+    encode_simulation_record_document,
 )
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
@@ -62,13 +67,13 @@ from booley.flows.sim.record.coverage_execution import CoverageAggregateExecutor
 from booley.flows.sim.record.facts import ACCEPTANCE_FACTS_SCHEMA, AcceptanceFacts
 from booley.flows.sim.record.flow_planning import plan_coarse_simulation_record
 from booley.flows.sim.record.model import (
+    SimulationAttempt,
     SimulationRecordManifest,
     SimulationResult,
     create_simulation_record_plan,
 )
 from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
 from booley.flows.sim.record.scheduler import ScheduledAttempt
-from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.verilator_coverage import SimulationBuildResult
 from booley.flows.test_runs import TestRun, build_test_run, discovered_test_run
 from booley.runtime.execution_records import ExecutionId
@@ -84,6 +89,70 @@ from tests.flows.sim.test_simulation_record_manifest_codec import (
     _sha,
 )
 from tests.time_budget import hang_guard_s
+
+
+def publish_record(
+    directory: Path, manifest: SimulationRecordManifest, project_root: Path
+) -> SimulatorBundleStore:
+    """Publish a record as a run does: its root, then the checkpoint holding *manifest*."""
+    store = SimulatorBundleStore(directory)
+    store.ensure_root()
+    SimulationCheckpointWriter.open(
+        store.root.parent, manifest, checkout_root=project_root
+    ).publish_initial()
+    return store
+
+
+def recovery_of(store: SimulatorBundleStore) -> CheckpointRecovery:
+    """What ``simulation.json`` says about each work item of *store*'s record."""
+    return recover_simulation_checkpoint(store.root.parent / "simulation.json")
+
+
+def committed_results(store: SimulatorBundleStore) -> dict[str, Mapping[str, Any]]:
+    """The results ``simulation.json`` holds for *store*'s record, by work item."""
+    return {
+        item.work_item_id: cast(Mapping[str, Any], item.result)
+        for item in recovery_of(store).items
+        if item.state == "complete" and item.result is not None
+    }
+
+
+def recorded_manifest(store: SimulatorBundleStore) -> SimulationRecordManifest:
+    """The manifest ``simulation.json`` holds for *store*'s record."""
+    return checkpoint_manifest(recovery_of(store))
+
+
+def handed_results(monkeypatch: pytest.MonkeyPatch) -> list[SimulationResult]:
+    """Collect each full result the coordinator hands the checkpoint.
+
+    The checkpoint omits ``build_result``, ``bundle_verification`` and ``runtime_inputs``,
+    so tests of those read the in-memory result.
+    """
+    handed: list[SimulationResult] = []
+    record_result = SimulationCheckpointWriter.record_result
+
+    def collect(writer: SimulationCheckpointWriter, work_item_id: str, result: SimulationResult):
+        record_result(writer, work_item_id, result)
+        handed.append(result)
+
+    monkeypatch.setattr(SimulationCheckpointWriter, "record_result", collect)
+    return handed
+
+
+def announced_attempts(monkeypatch: pytest.MonkeyPatch) -> list[Mapping[str, Any]]:
+    """Collect each attempt the executor announces to the checkpoint.
+
+    ``simulation.json`` keeps only the attempt of an unfinished work item.
+    """
+    announced: list[Mapping[str, Any]] = []
+    record_active_attempt = SimulationCheckpointWriter.record_active_attempt
+
+    def collect(writer: SimulationCheckpointWriter, attempt: SimulationAttempt) -> None:
+        record_active_attempt(writer, attempt)
+        announced.append(attempt.document)
+
+    monkeypatch.setattr(SimulationCheckpointWriter, "record_active_attempt", collect)
+    return announced
 
 
 def _recovery_status(tmp_path: Path) -> SimulationRecordRecoveryStatus:
@@ -150,7 +219,7 @@ def _recorded_simulation_record(
     directory = Path(tempfile.mkdtemp(prefix="recorded-record-", dir=root))
     manifest = _hdl_plan(directory, tuple((run,) for run in runs), required).manifest
     manifest_path = directory / "manifest.json"
-    manifest_path.write_bytes(encode_simulation_record_manifest(manifest))
+    manifest_path.write_bytes(encode_simulation_record_document(manifest))
     return _RecordedSimulationRecord(manifest_path, manifest)
 
 
@@ -188,6 +257,7 @@ def outcome_stub(selector: str, **fields: object) -> SimpleNamespace:
     return SimpleNamespace(
         **{
             "target": target,
+            "target_root": None,
             "acceptance_facts": SimpleNamespace(document=facts),
             "coverage_reference": None,
             "diagnostics": (),
@@ -265,8 +335,6 @@ def _simulation_outcome(
         )
     )
     return SimulationRecordOutcome(
-        recorded.manifest_path,
-        tmp_path / "summary.json",
         facts.document["target"],  # type: ignore[arg-type]
         tuple(facts.document["observations"]),  # type: ignore[arg-type]
         "pass" if passing else "fail",
@@ -275,6 +343,8 @@ def _simulation_outcome(
         facts,
         acceptance_ready,
         _recovery_status(tmp_path),
+        manifest=recorded.manifest,
+        target_root=recorded.manifest_path.parent,
     )
 
 
@@ -512,11 +582,8 @@ def _failed_shared_outcome() -> SimulationTargetOutcome:
     )
 
 
-def _completed_result_documents(store: SimulationRecordStore) -> list[dict[str, object]]:
-    return [
-        json.loads((store.work_item_directory(item) / "result.json").read_text())
-        for item in store.scan().complete
-    ]
+def _completed_result_documents(store: SimulatorBundleStore) -> list[Mapping[str, Any]]:
+    return list(committed_results(store).values())
 
 
 def _derived(group, names):
@@ -533,7 +600,7 @@ def _shared_executor(build_root, run_log, handle, launches, compile_count, bindi
             self.build_root = build_root
             self.artifact_paths = (build_root / "simv",)
             self.compile_surface = SimpleNamespace(
-                project_root=build_root.parent.resolve(), authored_paths=(), optional_paths=()
+                project_root=build_root.parent.resolve(), authored_paths=()
             )
             self.reused = False
 
@@ -595,7 +662,7 @@ _BAD_DIGEST = "sha256:" + "f" * 64
 
 @dataclass(frozen=True)
 class _Completed:
-    store: SimulationRecordStore
+    store: SimulatorBundleStore
     item_id: str
     attempt_dir: Path
     build_dir: Path
@@ -607,7 +674,7 @@ class _TestGroup:
         self.name = name
         self.artifact_paths = (build_root / "simv", build_root / "helper.so")
         self.compile_surface = SimpleNamespace(
-            project_root=build_root.parent.resolve(), authored_paths=(), optional_paths=()
+            project_root=build_root.parent.resolve(), authored_paths=()
         )
 
     def planning_disclosure(self) -> dict[str, object]:
@@ -716,13 +783,13 @@ def _completed(tmp_path: Path) -> _Completed:
     project = tmp_path / "project"
     project.mkdir()
     build_root = _create_build_root(tmp_path / "engine-build")
-    store = SimulationRecordStore(tmp_path / "record")
-    store.publish_manifest(manifest)
+    store = publish_record(tmp_path / "record", manifest, project)
     item = manifest.document["work_items"][0]
-    request = _request(store, manifest, item, project, invocation=1)
+    request = _request(store, manifest, item, project, invocation=1, checkpointed=True)
     result = _recovery_executor(build_root).execute(request)
-    store.publish_result(item["work_item_id"], result)
-    assert store.scan().complete == (item["work_item_id"],)
+    SimulationCheckpointWriter.open(
+        store.root.parent, manifest, checkout_root=project
+    ).record_result(item["work_item_id"], result)
     build_dir = next(store.root.glob("build-variants/*/attempts/*"))
     return _Completed(store, item["work_item_id"], request.attempt_directory, build_dir)
 
@@ -901,17 +968,25 @@ def _executor(
 
 
 def _request(
-    store: SimulationRecordStore,
+    store: SimulatorBundleStore,
     manifest,
     item: object,
     project: Path,
     *,
     invocation: int,
     policy: SimulationRecordPolicy | None = None,
+    checkpointed: bool = False,
 ) -> WorkExecutionRequest:
+    """One work item's request; *checkpointed* records its attempt in ``simulation.json``."""
     item_id = item["work_item_id"]  # type: ignore[index]
     attempt_id = str(uuid.uuid4())
     ordinal, directory = store.allocate_attempt_directory(item_id, attempt_id)
+    writer = None
+    if checkpointed:
+        writer = SimulationCheckpointWriter.open(
+            store.root.parent, manifest, checkout_root=project
+        )
+        writer.publish_initial()
     return WorkExecutionRequest(
         store,
         manifest,
@@ -924,6 +999,7 @@ def _request(
         _admission(),
         project,
         _handle(project),  # type: ignore[arg-type]
+        attempt_published=None if writer is None else writer.record_active_attempt,
     )
 
 
@@ -973,10 +1049,14 @@ def _maximum_hook_selection_plan(names):
 
 def _hook_publication_request(root, names=("alpha", "beta"), invocation=1):
     plan, _ = _maximum_hook_selection_plan(names)
-    store = SimulationRecordStore(root / "record")
-    store.publish_manifest(plan.manifest)
+    store = publish_record(root / "record", plan.manifest, root)
     request = _request(
-        store, plan.manifest, plan.manifest.document["work_items"][0], root, invocation=invocation
+        store,
+        plan.manifest,
+        plan.manifest.document["work_items"][0],
+        root,
+        invocation=invocation,
+        checkpointed=True,
     )
     _executor(root / "build", {}).prepare_attempt(request)
     return request
@@ -993,39 +1073,29 @@ def _publish_request_hook(request, name="alpha", ordinal=1, status="passed", ret
     )
 
 
+def _forge_firing_identity(firing) -> None:
+    """Rewrite *firing*'s sidecar so it names another manifest than its checkpoint."""
+    document = json.loads(firing.path.read_bytes())
+    document["manifest_sha256"] = "sha256:" + "0" * 64
+    firing.path.chmod(0o600)
+    firing.path.write_bytes(canonical_json_bytes(document))
+
+
 def _observe_pre_sim_reads(monkeypatch):
     from collections import Counter
 
-    from booley.flows.sim.record import store as store_module
+    from booley.flows.sim.record import pre_sim_collection
 
-    accesses, decodes, results = Counter(), Counter(), Counter()
+    accesses = Counter()
+    read_sidecar = pre_sim_collection.read_bounded
 
-    def observe(method):
-        def read(store, path, **kwargs):
-            if path.parent.name == "pre-sim":
-                accesses[path] += 1
-            return method(store, path, **kwargs)
+    def count_sidecar(path, **kwargs):
+        accesses[path] += 1
+        return read_sidecar(path, **kwargs)
 
-        return read
-
-    read_bytes = SimulationRecordStore._read  # Private: counting reads has no public hook
-
-    def count_results(store, path, **kwargs):
-        if path.name == "result.json":
-            results[path] += 1
-        return read_bytes(store, path, **kwargs)
-
-    decode = store_module.decode_pre_sim_firing
-
-    def count_decode(raw):
-        document = decode(raw)
-        decodes[(document["attempt_id"], document["ordinal"])] += 1
-        return document
-
-    monkeypatch.setattr(SimulationRecordStore, "_read", observe(count_results))
-    # No public result exposes how many times a recorded firing is decoded.
-    monkeypatch.setattr(store_module, "decode_pre_sim_firing", count_decode)
-    return accesses, decodes, results
+    # No public result exposes how many times a recorded firing is read.
+    monkeypatch.setattr(pre_sim_collection, "read_bounded", count_sidecar)
+    return accesses
 
 
 _BUDGET_MIB = 1000.0
@@ -1183,7 +1253,7 @@ def _remove_child_lease(slots: SlotStore, child_id: str) -> None:
             _remove_slot_entry(slots, token)
 
 
-def _scheduled_attempt(store: SimulationRecordStore, item) -> ScheduledAttempt:
+def _scheduled_attempt(store: SimulatorBundleStore, item) -> ScheduledAttempt:
     attempt_id = os.urandom(16).hex()
     ordinal, directory = store.allocate_attempt_directory(str(item["work_item_id"]), attempt_id)
     return ScheduledAttempt(item, attempt_id, ordinal, directory, attempt_id)
@@ -1209,7 +1279,7 @@ class _ParallelGroup:
         self.build_root = state.build_root
         self.artifact_paths = (state.build_root / "simv",)
         self.compile_surface = SimpleNamespace(
-            project_root=state.build_root.parent.resolve(), authored_paths=(), optional_paths=()
+            project_root=state.build_root.parent.resolve(), authored_paths=()
         )
 
     def planning_disclosure(self):
@@ -1309,13 +1379,13 @@ def _interrupted_simulation_record(tmp_path, monkeypatch, runtime_execution_id):
     _set_runtime_execution_id(monkeypatch, runtime_execution_id)
     monkeypatch.setenv("BOOLEY_RUN_ID", _SimulationRecordAdmissionEndpoint._invocation_id)
     fault_enabled, original_mark = [True], ChildExecutionRegistry.mark_terminal
-    work_items = invocation / "targets/sim/record/work-items"
+    checkpoint = invocation / "targets/sim/simulation.json"
 
     def interrupted_mark(registry, prepared, terminal_cause) -> None:
         if fault_enabled[0]:
             # Interrupt only after every item has published its result.
             _wait_until(
-                lambda: len(tuple(work_items.glob("*/result.json"))) == 3,
+                lambda: len(recover_simulation_checkpoint(checkpoint).completed) == 3,
                 timeout=_PARALLEL_SYNC_TIMEOUT_S,
             )
             raise RuntimeError("injected terminal-record interruption")
@@ -1346,7 +1416,7 @@ def _interrupted_simulation_record(tmp_path, monkeypatch, runtime_execution_id):
             )
     finally:
         slots.release(outer)
-    store = SimulationRecordStore(invocation / "targets/sim/record")
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
     return SimpleNamespace(
         simulation_record=simulation_record,
         fault_enabled=fault_enabled,
@@ -1518,8 +1588,9 @@ def _coverage_simulation_record_plan(
     pre_sim_commands: tuple[str, ...] = (),
     own: bool = False,
     run_cwd: str | None = None,
+    kind: str = "coverage_aggregate",
 ):
-    """Plan the coverage aggregate; *own* commits a tracked ``data/stimulus.bin`` (below *run_cwd*)
+    """Plan the coverage record; *own* commits a tracked ``data/stimulus.bin`` (below *run_cwd*)
     of other bytes than the runtime input in a Git Project."""
     context = project(root)
     if runtime_input:
@@ -1561,7 +1632,7 @@ def _coverage_simulation_record_plan(
         invocation_id=1,
         execution_id="8" * 32,
         trace=False,
-        kind="coverage_aggregate",
+        kind=kind,
     )
     if own:
         (root / (run_cwd or ".") / "data").mkdir(parents=True)
@@ -1611,7 +1682,7 @@ def _run_coverage_simulation_record(
         plan, root, invocation.parent, SimulationRecordPolicy(), invocation, _admission()
     )
     outcome = SimulationRecord(executor).run(request)
-    return outcome, SimulationRecordStore(invocation / "targets/sim_0/record")
+    return outcome, SimulatorBundleStore(invocation / "targets/sim_0/record")
 
 
 _STAMP = "2026-09-22T00:00:00Z"
@@ -1623,6 +1694,12 @@ class _RawDocument:
 
     def canonical_bytes(self) -> bytes:
         return self._raw
+
+
+def _canonical(document: Any) -> bytes:
+    if isinstance(document, _RawDocument):
+        return document.canonical_bytes()
+    return encode_simulation_record_document(document)
 
 
 def _digest(raw: bytes) -> str:
@@ -1645,11 +1722,12 @@ class _NoEdaExecutor:
     def execute(self, request: WorkExecutionRequest) -> SimulationResult:
         self.calls += 1
         attempt, build_attempt, build_result, result = self.documents(request)
-        request.store.publish_attempt(request.attempt_directory, attempt)
+        if request.attempt_published is not None:
+            request.attempt_published(attempt)
         build_root = request.attempt_directory / "private-build"
         build_root.mkdir()
-        request.store.publish_build_attempt(build_root, build_attempt)
-        request.store.publish_build_result(build_root, build_result)
+        request.bundle_store.publish_build_attempt(build_root, build_attempt)
+        request.bundle_store.publish_build_result(build_root, build_result)
         return result
 
     def documents(self, request: WorkExecutionRequest, *, validate: bool = True):
@@ -1689,7 +1767,7 @@ class _NoEdaExecutor:
             "started_at": _STAMP,
         }
         raw = canonical_json_bytes(document)
-        return decode_simulation_attempt(raw) if validate else _RawDocument(raw)
+        return SimulationAttempt(document) if validate else _RawDocument(raw)
 
     @staticmethod
     def _build_attempt(
@@ -1724,7 +1802,7 @@ class _NoEdaExecutor:
 
     @staticmethod
     def _build_result(request, common, attempt_path, attempt, *, validate):
-        raw = attempt.canonical_bytes()
+        raw = _canonical(attempt)
         document = {
             "$schema": "booley.bundle-build-result/v2",
             **{
@@ -1754,7 +1832,7 @@ class _NoEdaExecutor:
 
     @staticmethod
     def _result(request, common, result_path, build_result, *, validate):
-        raw = build_result.canonical_bytes()
+        raw = _canonical(build_result)
         selection = cast(Mapping[str, object], request.work_item["selection"])
         names = cast(tuple[str, ...], selection.get("names", ()))
         observation = {
@@ -1794,7 +1872,7 @@ class _NoEdaExecutor:
             "evidence": [],
         }
         raw = canonical_json_bytes(document)
-        return decode_simulation_result(raw) if validate else _RawDocument(raw)
+        return SimulationResult(document) if validate else _RawDocument(raw)
 
 
 def _common(request: WorkExecutionRequest) -> dict[str, object]:
@@ -1809,95 +1887,65 @@ def _common(request: WorkExecutionRequest) -> dict[str, object]:
 
 def _retained_invocation(
     tmp_path: Path, *, reports: Path | None = None
-) -> tuple[Path, Path, SimulationRecordStore]:
+) -> tuple[Path, Path, SimulatorBundleStore]:
     source = tmp_path / "source"
     source.mkdir()
     (source / ".booley").mkdir()
     source_store = _completed(source).store
     project_data = tmp_path / "project-data"
     reports = reports or project_data / ".runtime" / "flow-reports"
-    invocation = reports / "sim" / "1"
-    target = invocation / "targets" / "sim"
+    target = reports / "sim" / "1" / "targets" / "sim"
     target.mkdir(parents=True)
     shutil.move(str(source_store.root), target / "record")
-    store = SimulationRecordStore(target / "record")
-    store.regenerate_summary()
-    manifest = store.load_manifest().document
-    manifest_target = manifest["target"]
-    (target / "simulation.json").write_bytes(
-        canonical_json_bytes(
-            {
-                "flow": "sim",
-                "mode": "simulate",
-                "complete": True,
-                "target": "sim",
-                "target_identity": (f"{manifest_target['vlnv']}#{manifest_target['name']}"),
-                "passed": True,
-                "inconclusive": False,
-                "tests": [],
-                "record_manifest": str(store.manifest_path),
-                "record_summary": str(store.summary_path),
-            }
-        )
-    )
-    (invocation / "progress.json").write_text(
-        json.dumps(
-            {
-                "flow": "sim",
-                "complete": True,
-                "phase": "complete",
-                "targets": ["sim"],
-                "completed_targets": ["sim"],
-                "pending_targets": [],
-            }
-        ),
-        encoding="utf-8",
-    )
-    return reports, project_data, store
+    shutil.move(str(source_store.root.parent / "simulation.json"), target / "simulation.json")
+    return reports, project_data, SimulatorBundleStore(target / "record")
 
 
 def _own_attempt_run_directory(
-    tmp_path: Path, store: SimulationRecordStore, work_item_id: str, lane_id: str | None
+    tmp_path: Path, store: SimulatorBundleStore, work_item_id: str, lane_id: str | None
 ) -> tuple[Path, dict[str, object]]:
-    """Give one work item's attempt an owned run directory and the lane it ran on."""
+    """Give one work item's recorded attempt an owned run directory and the lane it ran on."""
     from booley.flows.sim.record.run_directory import expand_run_directory
 
-    attempt_path = next(
-        (store.work_item_directory(work_item_id) / "attempts").glob("*/attempt.json")
+    checkpoint = store.root.parent / "simulation.json"
+    envelope = json.loads(checkpoint.read_bytes())
+    record_id = envelope["checkpoint"]["simulation_record_id"]
+    (entry,) = (
+        item
+        for item in envelope["checkpoint"]["work_items"]
+        if item["work_item_id"] == work_item_id
     )
-    document = json.loads(attempt_path.read_bytes())
+    attempt = entry["active_attempt"]
     project_root = tmp_path / "checkout"
     project_root.mkdir(exist_ok=True)
     run = expand_run_directory(
         "work/{record}/{test}/{attempt}",
         project_root=project_root,
-        simulation_record_id=document["simulation_record_id"],
+        simulation_record_id=record_id,
         target_key="sim",
         work_item_key=store.work_item_directory(work_item_id).name,
-        attempt_key=attempt_path.parent.name,
+        attempt_key=f"{attempt['attempt_ordinal']:04d}-{attempt['attempt_id']}",
     )
-    document["run_directory"] = {
+    attempt["run_directory"] = {
         "kind": "templated",
         "configured": "work/{record}/{test}/{attempt}",
         "resolved": str(run.path),
         "collision_key": run.collision_key,
         "owned": True,
     }
-    document["child_execution_id"] = lane_id
-    document["child_entry_sha256"] = None
-    attempt_path.chmod(0o600)
-    attempt_path.write_bytes(canonical_json_bytes(document))
+    attempt["child_execution_id"] = lane_id
+    checkpoint.write_bytes(canonical_json_bytes(envelope))
     run.path.mkdir(parents=True)
     (run.path / ".booley-simulation-attempt.json").write_bytes(
         canonical_json_bytes(
             {
-                "simulation_record_id": document["simulation_record_id"],
+                "simulation_record_id": record_id,
                 "work_item_id": work_item_id,
-                "attempt_id": document["attempt_id"],
+                "attempt_id": attempt["attempt_id"],
             }
         )
     )
-    return run.path, document
+    return run.path, {"simulation_record_id": record_id, **attempt}
 
 
 @dataclass(frozen=True)
@@ -1958,7 +2006,7 @@ def prerequisite_documents(plan: Any, manifest_path: Path) -> list[Mapping[str, 
 
     Resume refuses a record with prerequisites; this builds that format.
     """
-    raw = encode_simulation_record_manifest(plan.manifest)
+    raw = encode_simulation_record_document(plan.manifest)
     manifest_ref = {
         "path_base": "origin_invocation",
         "path": manifest_path.as_posix(),

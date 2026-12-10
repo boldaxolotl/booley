@@ -19,10 +19,13 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from booley.config.flow_enablement import flow_enabled
 from booley.flows import endpoint_admission, endpoint_reporting, endpoint_session
 from booley.flows.cli_help import CliHelp, SurfaceHelp
-from booley.flows.endpoint_session import PreparedExecution
 from booley.flows.job_estimates import JobRequest
 from booley.flows.memory_admission import MemoryAdmissionPlan, measure_memory_claim
-from booley.flows.prepared_invocation import OrdinaryRunInvocation, PreparedInvocation
+from booley.flows.prepared_invocation import (
+    OrdinaryRunInvocation,
+    PreparedExecution,
+    PreparedInvocation,
+)
 from booley.flows.progress_lifecycle import retire_progress_of_requeued_attempt
 from booley.runtime import job_slots
 from booley.runtime.display_identity import DisplayIdentity
@@ -46,6 +49,8 @@ class EndpointState(ABC):
     # The ``$schema`` the report document declares. Project-local endpoints
     # declare none; each shipped endpoint kind (and the Simulation Flow) names its own.
     report_schema: ClassVar[str | None] = None
+    # True when the endpoint manages its own CLI console logging presentation.
+    owns_cli_logging: ClassVar[bool] = False
 
     # --- Class-level metadata (override in subclasses) ---
     name: str = ""

@@ -19,7 +19,6 @@ import yaml
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
-from booley.core.booley_dir import reset_cache
 from booley.flows.mutation.flow import MutationFlow
 from booley.flows.mutation.generator import generate_mutants
 from booley.flows.mutation.request import MutationRequest
@@ -129,7 +128,6 @@ def _seed_with_a_default_mutant_in_the_selection(root: Path) -> int:
 
 def test_real_verilator_build_drops_the_mutant_that_changes_nothing(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
-    reset_cache()
     _write_project(tmp_path)
     seed = _seed_with_a_default_mutant_in_the_selection(tmp_path)
     candidates = generate_mutants(tmp_path, ["rtl/dut.sv"], 10_000, seed).mutants

@@ -4,8 +4,9 @@ A Simulation Record keeps a Test Run's evidence under its work item's accepted a
 ``work-items/<NNNN>-<digest>/attempts/<NNNN>-<attempt id>/``. The names there
 say nothing about the Test Run, so reports and tools ask this module instead
 of searching. The accepted attempt is the one the acceptance facts consumed:
-its ``result.json`` binds the final attempt of the work item and lists the
-evidence that attempt recorded.
+each entry in ``consumed_results`` carries the accepted attempt's identity,
+evidence references, diagnostics, and optional kept run directory from the
+``simulation.json`` checkpoint.
 
 Every lookup is read-only presentation: a record that is missing, unreadable or
 malformed yields no files rather than an error, so a report never fails a run.
@@ -19,12 +20,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, cast
 
-from .codec import (
-    SimulationRecordIntegrityError,
-    UnsupportedSimulationRecordFormatError,
-    decode_simulation_result,
-    validate_relative_path,
-)
+from booley.flows.sim.record_layout import RECORD_DIRECTORY
+
+from .codec import SimulationRecordIntegrityError, validate_relative_path
+from .record_paths import attempt_directory_name, work_item_directory_name
 from .run_directory import stored_run_path
 
 __all__ = ["TestRunFiles", "simulation_record_test_run_files"]
@@ -69,7 +68,7 @@ class _Facts(Protocol):
 
 class _Outcome(Protocol):
     @property
-    def manifest_path(self) -> Path: ...
+    def target_root(self) -> Path | None: ...
 
     @property
     def observations(self) -> tuple[Mapping[str, object], ...]: ...
@@ -85,22 +84,24 @@ def simulation_record_test_run_files(outcome: _Outcome) -> tuple[TestRunFiles, .
     log and waveform. A work item without a consumed result (it never ran, or
     the record was interrupted) has no files.
     """
-    facts = getattr(getattr(outcome, "acceptance_facts", None), "document", {})
-    consumed = cast(Sequence[Mapping[str, object]], facts.get("consumed_results", ()))
-    # ``<invocation>/targets/<Target>/record/manifest.json``: a manifest kept
-    # anywhere else names no invocation to resolve the results against.
-    ancestors = outcome.manifest_path.parents
-    if len(ancestors) < 4:
+    target_root = getattr(outcome, "target_root", None)
+    if not isinstance(target_root, Path):
         return (_NO_FILES,) * len(outcome.observations)
-    invocation = ancestors[3]
-    by_work_item = {
-        item["work_item_id"]: _work_item_files(
-            invocation, cast(Mapping[str, object], item["result"])["path"]
-        )
-        for item in consumed
-    }
+    facts = getattr(getattr(outcome, "acceptance_facts", None), "document", None)
+    raw_consumed = facts.get("consumed_results", ()) if isinstance(facts, Mapping) else ()
+    consumed: Sequence[object] = (
+        raw_consumed
+        if isinstance(raw_consumed, Sequence) and not isinstance(raw_consumed, str | bytes)
+        else ()
+    )
+    by_work_item: dict[str, TestRunFiles] = {}
+    for item in consumed:
+        if isinstance(item, Mapping) and isinstance(wid := item.get("work_item_id"), str):
+            by_work_item[wid] = _work_item_files(target_root, cast(Mapping[str, object], item))
     return tuple(
-        by_work_item.get(observation["work_item_id"], _NO_FILES)
+        by_work_item.get(wid, _NO_FILES)
+        if isinstance(wid := observation.get("work_item_id"), str)
+        else _NO_FILES
         for observation in outcome.observations
     )
 
@@ -110,38 +111,50 @@ def _relative(path: Path | None, base: Path) -> str | None:
     return None if path is None else Path(os.path.relpath(path, base)).as_posix()
 
 
-def _work_item_files(invocation: Path, relative: object) -> TestRunFiles:
-    """The log and waveform of the attempt whose ``result.json`` is at *relative*."""
+def _work_item_files(target_root: Path, item: Mapping[str, object]) -> TestRunFiles:
+    """The log, waveform, trace warnings, and kept run directory for one consumed result."""
     try:
-        result_path = invocation / validate_relative_path(relative)
-        result = decode_simulation_result(result_path.read_bytes()).document
         attempt = (
-            result_path.parent
+            target_root
+            / RECORD_DIRECTORY
+            / "work-items"
+            / work_item_directory_name(cast(str, item["work_item_id"]))
             / "attempts"
-            / (f"{cast(int, result['attempt_ordinal']):04d}-{result['attempt_id']}")
+            / attempt_directory_name(
+                cast(int, item["attempt_ordinal"]), cast(str, item["attempt_id"])
+            )
         )
-        evidence = cast(Sequence[Mapping[str, object]], result["evidence"])
+        evidence = item["evidence"]
+        diagnostics = item["diagnostics"]
+        if (
+            not isinstance(evidence, Sequence)
+            or isinstance(evidence, str | bytes)
+            or not isinstance(diagnostics, Sequence)
+            or isinstance(diagnostics, str | bytes)
+        ):
+            return _NO_FILES
+        warnings = _trace_warnings(diagnostics)
         return TestRunFiles(
             _evidence_file(attempt, evidence, LOG_KIND),
             _evidence_file(attempt, evidence, TRACE_KIND),
-            tuple(
-                cast(str, item["message"])
-                for item in cast(Sequence[Mapping[str, object]], result["diagnostics"])
-                if item["code"] == TRACE_WARNING_CODE
-            ),
-            _kept_run_directory(result),
+            warnings,
+            _kept_run_directory(item),
         )
-    except (
-        OSError,
-        KeyError,
-        TypeError,
-        ValueError,
-        SimulationRecordIntegrityError,
-        UnsupportedSimulationRecordFormatError,
-    ):
-        # Includes a result whose fields have the wrong shape: ``SimulationResult``
-        # checks canonical JSON, not the types of its members.
+    except (OSError, KeyError, TypeError, ValueError, SimulationRecordIntegrityError):
         return _NO_FILES
+
+
+def _trace_warnings(diagnostics: Sequence[object]) -> tuple[str, ...]:
+    warnings: list[str] = []
+    for entry in diagnostics:
+        if not isinstance(entry, Mapping):
+            raise TypeError("diagnostic entry must be a mapping")
+        if entry.get("code") == TRACE_WARNING_CODE:
+            message = entry["message"]
+            if not isinstance(message, str):
+                raise TypeError("trace warning message must be a string")
+            warnings.append(message)
+    return tuple(warnings)
 
 
 def _kept_run_directory(result: Mapping[str, object]) -> Path | None:
@@ -153,11 +166,11 @@ def _kept_run_directory(result: Mapping[str, object]) -> Path | None:
     return path if path.is_dir() else None
 
 
-def _evidence_file(
-    attempt: Path, evidence: Sequence[Mapping[str, object]], kind: str
-) -> Path | None:
+def _evidence_file(attempt: Path, evidence: Sequence[object], kind: str) -> Path | None:
     """The existing file of the first *evidence* reference of *kind*, else ``None``."""
     for reference in evidence:
+        if not isinstance(reference, Mapping):
+            raise TypeError("evidence reference must be a mapping")
         if reference["kind"] == kind:
             path = attempt / validate_relative_path(reference["path"])
             return path if path.is_file() else None

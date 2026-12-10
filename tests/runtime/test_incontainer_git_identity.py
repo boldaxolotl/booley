@@ -373,9 +373,9 @@ def test_cleanup_staging_lock_ownership_on_timeout(applied, monkeypatch, preexis
 
 
 def test_sandbox_identity_preserves_host_and_waiver_guard(workspace):
-    from tests.devcontainer_spec_support import build_spec
+    from tests.sandbox_spec_support import build_spec
 
-    from booley.runtime.session.devcontainer import git_identity_command
+    from booley.runtime.sandbox_spec import git_identity_command
 
     project = workspace / ".booley"
     project.mkdir()
@@ -384,8 +384,9 @@ def test_sandbox_identity_preserves_host_and_waiver_guard(workspace):
     _git(workspace, "config", "user.email", "human@example.invalid")
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(BOOLEY_DIR=str(project), PYTHONPATH=_SOURCE_ROOT)
-    spec = build_spec(app="codex", image="test", booley_dir_source=str(project))
-    sandbox = {**env, **spec["containerEnv"]}
+    spec = build_spec("codex", image="test", booley_dir_source=str(project))
+    # The Sandbox's identity defaults only: the spec's own BOOLEY_DIR names the container path.
+    sandbox = {**env, **{k: v for k, v in spec.env.items() if k.startswith("GIT_CONFIG_")}}
     applied = run_bounded_child(
         [sys.executable, *git_identity_command().split()[1:]], cwd=workspace, env=sandbox
     )

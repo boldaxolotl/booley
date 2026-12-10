@@ -12,8 +12,9 @@ import pytest
 
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows import memory_admission as admission
+from booley.flows.base import TargetSelectionInvocation
 from booley.flows.job_estimates import JobRequest
-from booley.flows.prepared_invocation import OrdinaryRunInvocation, TargetSelectionInvocation
+from booley.flows.prepared_invocation import OrdinaryRunInvocation
 from booley.flows.sim.flow import PreparedSimulationEndpoint, SimulateFlow
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.runtime import job_slots, resource_history

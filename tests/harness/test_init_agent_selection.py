@@ -11,13 +11,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from booley.core.booley_dir import BooleyPaths
 from booley.harness import init_cmd
 from booley.harness.setup import git_repo_policy
 from booley.harness.setup.common import InitContext
 from booley.projects import inventory
 from booley.runtime.images.image_lifecycle import Diagnostic, ImageCleanup
 from booley.runtime.session import session_runtime as sr
-from tests.conftest import symlink_or_skip, use_terminal_stdin
+from tests.conftest import use_terminal_stdin
 from tests.docker_cli_guard import docker_cli_absent, docker_cli_answers
 from tests.harness.init_agent_support import (
     api_key,
@@ -49,7 +50,7 @@ def test_initial_line_ending_baseline_does_not_warn_for_uncreated_data(tmp_path)
         # and the warning it must not raise does not reach init's records.
         assert init_cmd._sample_line_ending_baseline(ctx) == {}
     assert caught == []
-    assert not init_cmd.booley_dir_for_init(tmp_path).exists()
+    assert not BooleyPaths.for_init(tmp_path).checkout_dir.exists()
 
 
 def test_seed_retains_ancestor_project_resolution(tmp_path, monkeypatch):
@@ -62,6 +63,21 @@ def test_seed_retains_ancestor_project_resolution(tmp_path, monkeypatch):
 
     assert parent_config.read_bytes() == b'[agent]\nprovider = "codex"\nauth = "subscription"\n'
     assert not (child / ".booley").exists()
+
+
+def test_seed_ignores_other_project(tmp_path, monkeypatch):
+    other_config = project_config(tmp_path / "other", b'[agent]\nprovider = "codex"\n')
+    uninit = tmp_path / "uninit"
+    uninit.mkdir()
+    stub_host_images(monkeypatch)
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.chdir(tmp_path / "other")
+
+    rc = init_cmd.run_init(argparse.Namespace(seed=True, provider=None, auth=None), uninit)
+
+    assert rc == 2
+    assert other_config.read_bytes() == b'[agent]\nprovider = "codex"\n'
+    assert not (uninit / ".booley").exists()
 
 
 @pytest.mark.parametrize("child_guidance", [False, True])
@@ -80,8 +96,7 @@ def test_nested_child_run_init_isolates_every_project_write(tmp_path, monkeypatc
     parent_git_config = _initialize_nested_git_repositories(parent_booley_dir, child)
     parent_entries = set(parent_booley_dir.iterdir())
     monkeypatch.setenv("BOOLEY_DIR", str(parent_config.parent))
-    init_cmd.reset_cache()
-    assert init_cmd.resolve_booley_dir() == parent_config.parent.resolve()
+    assert BooleyPaths.from_ambient().checkout_dir == parent_config.parent.resolve()
 
     sandbox_calls, docker_calls = _stub_nested_init_services(tmp_path, monkeypatch)
 
@@ -104,7 +119,7 @@ def test_nested_child_run_init_isolates_every_project_write(tmp_path, monkeypatc
         assert (child / "AGENTS.md").read_bytes() == b"# Child Project\n"
     else:
         assert not (child / "AGENTS.md").exists()
-    assert init_cmd.resolve_booley_dir() == parent_booley_dir.resolve()
+    assert BooleyPaths.from_ambient().checkout_dir == parent_booley_dir.resolve()
     assert docker_calls == [["run", "--rm", _SANDBOX_IMAGE, "git", "--version"]]
     assert sandbox_calls == [
         {
@@ -389,23 +404,6 @@ def test_conflicting_flag_is_refused(tmp_path, monkeypatch, capsys, declared, fl
     assert "[agent] provider" not in output
     assert config.read_bytes() == declared
     assert reached == []
-
-
-@pytest.mark.parametrize("check_only", [False, True])
-def test_agent_config_refuses_symlinked_booley_toml(tmp_path, monkeypatch, capsys, check_only):
-    destination = tmp_path / "outside.toml"
-    destination.write_bytes(b"# elsewhere\n")
-    config = project_config(tmp_path)
-    symlink_or_skip(config, destination)
-    planted_target = config.readlink()
-    stub_host_images(monkeypatch)
-
-    seed_init(tmp_path, check_only=check_only)
-
-    assert destination.read_bytes() == b"# elsewhere\n"
-    assert config.readlink() == planted_target
-    captured = capsys.readouterr()
-    assert "refusing symlinked" in captured.out + captured.err
 
 
 @pytest.mark.parametrize("check_only", [False, True], ids=["write", "check-only"])

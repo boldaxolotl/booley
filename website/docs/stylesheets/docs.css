@@ -121,7 +121,7 @@
   .search ~ .theme { margin-left: 0; }
 }
 
-/* Variant callouts ("In stealth mode", "On Windows", ...): a collapsed
+/* Variant callouts ("On Windows", "With a cocotb testbench", ...): a collapsed
    <details> box that says only what changes in that variant. The prose
    around it describes the baseline setup;
    docs/internals/USER_DOCS_PRINCIPLES.md (principle 26) has the rule. GitHub

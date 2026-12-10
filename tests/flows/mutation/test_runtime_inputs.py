@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 
 import booley
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.flows.mutation.flow import run_tool
 from booley.flows.mutation.memory_claims import CampaignClaims
 from booley.flows.sim.backends import cocotb_results as cr
@@ -243,7 +243,7 @@ def test_unusable_templated_run_directory_is_an_infrastructure_failure(
     assert "contains a link" in result.report_text
     assert launches == []
     assert [p.name for p in elsewhere.iterdir()] == ["foreign.txt"]
-    locks = resolve_checkout_booley_dir(tmp_path) / ".runtime/simulation-run-locks"
+    locks = BooleyPaths.for_checkout(tmp_path).checkout_runtime_dir / "simulation-run-locks"
     assert list(locks.glob("*.lock")) == []
 
 

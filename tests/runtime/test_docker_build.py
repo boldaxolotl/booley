@@ -219,7 +219,7 @@ def test_removed_capacity_planning_symbols_and_df_probe(
     [
         ("THIN_OVERLAY_REQUIRED_GIB", 10),
         ("HEAVY_BUILD_REQUIRED_GIB", 35),
-        ("STANDARD_BUILD_REQUIRED_GIB", 40),
+        ("STANDARD_BUILD_REQUIRED_GIB", 43),
         ("RISCV_BUILD_REQUIRED_GIB", 47),
     ],
 )

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -11,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from booley.core.atomic_files import WriteOnceConflictError
-from booley.core.booley_dir import reset_cache, resolve_common_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.flows.fpga import implementation_report as fpga_impl_report
 from booley.flows.metric_declarations import FlowMetricValues
 from booley.flows.synth import implementation_report as synth_impl_report
@@ -28,7 +27,7 @@ from booley.measurement.run_document import (
 from booley.measurement.run_key import KeyedCommit, RulesNotVersionedError, resolve_measurement_key
 from booley.measurement.run_store import FlowReport, MeasurementStore, MeasurementStoreError
 from booley.measurement.toolchain import ToolchainFingerprint
-from booley.runtime.pinned_history import FileCommitError
+from booley.runtime.commit_export import CommitExportError
 from booley.runtime.project_gitignore import PROJECT_GITIGNORE
 from tests.runtime.test_commit_export import (
     commit_all,
@@ -43,12 +42,9 @@ EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 @pytest.fixture(autouse=True)
-def no_ambient_booley_dir(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Drop the env override and the process-wide Booley Directory cache another test warmed."""
+def no_ambient_booley_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drop the env override."""
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
-    yield
-    reset_cache()
 
 
 def in_tree_repository(root: Path) -> tuple[Path, str]:
@@ -149,11 +145,9 @@ def test_linked_worktree_finds_the_main_checkouts_run_and_git_status_is_clean(
     git(repo, "worktree", "add", "-q", "-b", "feature", str(linked), head)
     keyed = key_of(repo, head)
 
-    main_store = MeasurementStore(resolve_common_booley_dir(repo))
+    main_store = MeasurementStore(BooleyPaths.from_ambient(repo).common_dir)
     main_store.write(make_run(keyed, "r1"), [])
-    # In real use the linked worktree is another process: it starts with a cold cache.
-    reset_cache()
-    linked_booley_dir = resolve_common_booley_dir(linked)
+    linked_booley_dir = BooleyPaths.from_ambient(linked).common_dir
     assert linked_booley_dir == repo / ".booley"
     linked_store = MeasurementStore(linked_booley_dir)
 
@@ -202,64 +196,11 @@ def test_stopped_and_cancelled_runs_are_stored_but_not_measured(tmp_path: Path) 
         assert store.measured(keyed.key) is None
 
 
-def test_base_run_prefers_the_run_under_the_given_rules_tree(tmp_path: Path) -> None:
-    repo, booley = make_versioned_booley_directory(tmp_path, "standalone")
-    head = git(repo, "rev-parse", "HEAD")
-    store = MeasurementStore(booley)
-    before = key_of(repo, head)
-    store.write(make_run(before, "r1"), [])
+def test_a_booley_directory_repository_is_refused(tmp_path: Path) -> None:
+    repo, _ = make_versioned_booley_directory(tmp_path)
 
-    write(booley / "metrics.toml", "[syn]\n")
-    git(booley, "add", "metrics.toml")
-    git(booley, "commit", "-q", "-m", "rule")
-    after = key_of(repo, head)
-
-    assert after.key.project_tree == before.key.project_tree
-    assert after.key.booley_tree != before.key.booley_tree
-    assert after.booley_commit == git(booley, "rev-parse", "HEAD")
-    assert store.measured(after.key) is None
-    tree, old, new = after.key.project_tree, before.key.booley_tree, after.key.booley_tree
-    store.write(make_run(after, "r2", minute=1, status="stopped"), [])
-
-    def chosen(preferred: str | None) -> str | None:
-        run = store.base_run(tree, preferred)
-        return None if run is None else run.run_id
-
-    assert chosen(old) == "r1"
-    assert chosen(new) == "r2"
-    assert chosen("0" * 40) == "r2"  # no run under that tree: the latest run
-    assert chosen(None) == "r2"  # no preference: the latest run, whatever its rules tree
-    store.write(make_run(before, "r3", minute=2), [])
-    assert chosen(None) == "r3"
-    assert chosen(new) == "r2"
-    assert store.base_run("1" * 40, new) is None
-
-
-def test_stored_key_follows_the_exported_booley_commit(tmp_path: Path) -> None:
-    repo, booley = make_versioned_booley_directory(tmp_path, "standalone")
-    head = git(repo, "rev-parse", "HEAD")
-    exported = key_of(repo, head)
-    write(booley / "metrics.toml", "[syn]\n")
-    git(booley, "add", "metrics.toml")
-    git(booley, "commit", "-q", "-m", "moved on")
-
-    pinned = resolve_measurement_key(repo, head, booley_commit=exported.booley_commit)
-
-    assert pinned.key == exported.key
-    assert key_of(repo, head).key != exported.key
-    plain, plain_head = in_tree_repository(tmp_path / "plain")
-    with pytest.raises(ValueError, match="needs a Versioned Booley Directory"):
-        resolve_measurement_key(plain, plain_head, booley_commit=plain_head)
-
-
-def test_unversioned_booley_directory_without_commits_is_refused(tmp_path: Path) -> None:
-    repo, _ = make_versioned_booley_directory(tmp_path, "standalone")
-    empty = new_repository(tmp_path / "empty-rules")
-    (repo / ".booley").rename(tmp_path / "moved")
-    empty.rename(repo / ".booley")
-
-    with pytest.raises(RulesNotVersionedError, match="no commit"):
-        key_of(repo, git(repo, "rev-parse", "HEAD"))
+    with pytest.raises(CommitExportError, match=r"own Git repository.*booley doctor"):
+        resolve_measurement_key(repo, git(repo, "rev-parse", "HEAD"))
 
 
 def _gitignored_booley_directory(tmp_path: Path) -> tuple[Path, str]:
@@ -501,14 +442,8 @@ def test_report_of_no_rules_table_is_refused(tmp_path: Path) -> None:
         store.write(make_run(keyed, "r1"), [report])
 
 
-def test_non_commit_booley_commit_and_non_text_timestamp_are_refused(tmp_path: Path) -> None:
-    repo, booley = make_versioned_booley_directory(tmp_path, "standalone")
-    head = git(repo, "rev-parse", "HEAD")
-    with pytest.raises(FileCommitError, match="full canonical"):
-        resolve_measurement_key(repo, head, booley_commit="HEAD")
-
-    store = MeasurementStore(booley)
-    keyed = key_of(repo, head)
+def test_non_text_timestamp_is_refused(tmp_path: Path) -> None:
+    _, store, keyed = store_world(tmp_path)
     stored = store.write(make_run(keyed, "r1"), [])
     stored.path.write_text(
         stored.path.read_text(encoding="utf-8").replace(

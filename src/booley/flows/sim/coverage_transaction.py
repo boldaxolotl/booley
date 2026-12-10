@@ -11,7 +11,7 @@ from booley.core.timefmt import utc_now_rfc3339
 from . import faults
 from .coverage_acceptance import coverage_test_run_rows
 from .coverage_invocation import CoverageTargetPlan
-from .coverage_json import FrozenJson, freeze_coverage_mapping
+from .coverage_json import FrozenJson, coverage_mapping_document, freeze_coverage_mapping
 from .coverage_policy import coverage_metrics, evaluate_coverage_record, threshold_number
 from .coverage_provenance import coverage_digest, validate_coverage_sources
 from .coverage_record import (
@@ -22,8 +22,9 @@ from .coverage_record import (
     CoverageTarget,
     derive_coverage_rollups,
 )
-from .coverage_record_store import POINT_STORE_NAME, publish_coverage_record
+from .coverage_record_store import publish_coverage_record
 from .coverage_source_gaps import source_gap_findings
+from .coverage_sqlite import SQLITE_POINT_STORE_NAME
 from .coverage_waivers import CoverageWaiverValidationError, load_approved_waiver_set
 from .execution.contract import PreSimStatus, pre_sim_failure_message
 from .verilator_coverage import CoverageCollectionResult, SimulationExecutionPort, collect
@@ -190,7 +191,9 @@ def _execute_coverage_transaction(
 
 
 def _start_target(root: Path) -> None:
-    if any((root / name).exists() for name in ("coverage.json", POINT_STORE_NAME, "native")):
+    if any(
+        (root / name).exists() for name in ("coverage.json", SQLITE_POINT_STORE_NAME, "native")
+    ):
         raise ValueError("Coverage attempts cannot resume; allocate a new invocation")
     make_directories(root)
     # Exclusive creation also rejects an interrupted build with no native output.
@@ -277,7 +280,7 @@ def _transaction_error(
             passed=(
                 all(run.simulation_verdict == "pass" for run in result.runs) if observed else None
             ),
-            tests=[_coverage_test_projection(run) for run in result.runs],
+            tests=[coverage_test_projection(run) for run in result.runs],
             simulation=_simulation_status(result) if observed else "not_run",
         )
         if (
@@ -352,7 +355,7 @@ def _simulation_projection(
     result: CoverageCollectionResult,
     passed: bool | None,
 ) -> dict[str, object]:
-    tests = [_coverage_test_projection(run) for run in result.runs]
+    tests = [coverage_test_projection(run) for run in result.runs]
     document: dict[str, object] = {
         "flow": "sim",
         "mode": "simulate",
@@ -391,7 +394,7 @@ def _public_collection_status(
     return coverage_record.collection["status"]
 
 
-def _coverage_test_projection(run: CoverageRun) -> dict[str, object]:
+def coverage_test_projection(run: CoverageRun) -> dict[str, object]:
     """One per-run row: the bare Test, its Test Run, Test Variant, seed and verdict."""
     entry: dict[str, object] = {
         "name": run.test,
@@ -416,6 +419,9 @@ def _coverage_test_projection(run: CoverageRun) -> dict[str, object]:
             field in {"simulator_returncode", "cycle_count"} and isinstance(value, int)
         ):
             entry[field] = value
+    custom_metrics = run.attributes.get("custom_metrics")
+    if isinstance(custom_metrics, Mapping) and custom_metrics:
+        entry["custom_metrics"] = coverage_mapping_document(custom_metrics)
     pre_sim = run.attributes.get("pre_sim")
     if isinstance(pre_sim, Mapping):
         projected = {

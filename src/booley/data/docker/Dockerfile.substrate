@@ -22,5 +22,12 @@ RUN echo '#!/bin/bash\nexec python3 -m booley.bwave.cli "$@"' \
 RUN ! python3 -m pip show booley-rtl >/dev/null 2>&1 \
     && python3 -c 'import importlib.util; assert importlib.util.find_spec("booley") is None'
 
+ARG BOOLEY_IMAGE_SCHEMA=unknown
+ARG BOOLEY_IMAGE_INPUT_HASH=unknown
+ARG BOOLEY_IMAGE_PARENT_ID=unknown
+LABEL io.booley.image.schema=${BOOLEY_IMAGE_SCHEMA} \
+      io.booley.image.input-hash=${BOOLEY_IMAGE_INPUT_HASH} \
+      io.booley.image.parent-id=${BOOLEY_IMAGE_PARENT_ID}
+
 USER agent
 WORKDIR /work

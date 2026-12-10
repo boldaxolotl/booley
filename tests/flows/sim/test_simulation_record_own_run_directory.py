@@ -8,6 +8,7 @@ import shlex
 import sys
 from collections.abc import Iterator
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
 
@@ -15,17 +16,39 @@ import pytest
 
 from booley.flows.base import SubprocessResult
 from booley.flows.sim.flow import SimulateFlow
+from booley.flows.sim.record.checkpoint import checkpoint_manifest, recover_simulation_checkpoint
+from booley.flows.sim.record.codec import (
+    SimulationRecordIntegrityError,
+    encode_simulation_record_document,
+)
+from booley.flows.sim.record.coordinator import (
+    NewSimulationRecordRunRequest,
+    SimulationRecord,
+    SimulationRecordPolicy,
+    WorkExecutionRequest,
+)
+from booley.flows.sim.record.model import SimulationResult
 from booley.flows.sim.record.project_writes import _snapshot as project_snapshot
 from booley.flows.sim.record.run_directory import claimed_run_directory, expand_run_directory
+from booley.flows.sim.record.run_directory_retention import KeptRunDirectories
 from booley.flows.sim.record_reports import simulation_record_invocation_lock
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
-from tests.conftest import require_symlinks
+from tests.conftest import require_symlinks, running_as_root
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.simulation_record_boundary import (
     FAIL_PROCESS,
     PASS_PROCESS,
     Launch,
     run_simulation_record_sim,
+)
+from tests.flows.sim.simulation_record_test_support import (
+    _admission,
+    _executor,
+    _handle,
+    announced_attempts,
+)
+from tests.flows.sim.test_simulation_record_execution_recovery import (
+    _project_relative_hook_simulation_record,
 )
 from tests.project_runtime_git_support import git
 from tests.target_test_support import write_sim_preview_project
@@ -286,6 +309,22 @@ def _write_flag_project(
         (tmp_path / run_cwd / "old.txt").write_bytes(b"old")
 
 
+def _results(reports: Path) -> list[dict[str, Any]]:
+    """Every result committed by a record under *reports*."""
+    return [
+        dict(item.result)
+        for path in reports.rglob("simulation.json")
+        for item in recover_simulation_checkpoint(path).items
+        if item.result is not None
+    ]
+
+
+def _workload(reports: Path) -> dict[str, Any]:
+    (path,) = reports.rglob("simulation.json")
+    manifest = checkpoint_manifest(recover_simulation_checkpoint(path))
+    return json.loads(encode_simulation_record_document(manifest))["workload"]
+
+
 def _assert_kept_run_directories(
     tmp_path: Path, sim_runs: Path, runs: list[Path], run_cwd: str | None
 ) -> None:
@@ -294,10 +333,9 @@ def _assert_kept_run_directories(
     assert sorted(path.resolve() for path in _attempt_dirs(sim_runs)) == kept_runs
     assert all((path / ".booley-simulation-kept.json").is_file() for path in kept_runs)
     assert run_cwd or (tmp_path / "waves/old.fst").read_bytes() == b"tracked\n"
-    results = list((tmp_path / "reports").rglob("result.json"))
+    results = _results(tmp_path / "reports")
     assert len(results) == 2
-    for path in results:
-        document = json.loads(path.read_bytes())
+    for document in results:
         # the one field that names the kept directory
         assert (document.pop("kept_run_directory", None) is None) is bool(run_cwd)
         assert "sim-runs" not in json.dumps(document)
@@ -327,6 +365,7 @@ def _spy_probe_symlinks(monkeypatch: pytest.MonkeyPatch, sim_runs: Path) -> list
 def test_flag_runs_each_attempt_in_its_own_run_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, traced: bool, run_cwd: str | None
 ) -> None:
+    announced = announced_attempts(monkeypatch)
     nested = run_cwd is not None and run_cwd.startswith(".booley")
     base = tmp_path / (run_cwd or ".")
     _write_flag_project(tmp_path, monkeypatch, run_cwd)
@@ -367,10 +406,7 @@ def test_flag_runs_each_attempt_in_its_own_run_directory(
     assert all(
         path.parts[-len(Path(run_cwd).parts) :] == Path(run_cwd).parts for path in runs if run_cwd
     )
-    keys = {
-        json.loads(path.read_bytes())["run_directory"]["collision_key"]
-        for path in (tmp_path / "reports").rglob("attempt.json")
-    }
+    keys = {attempt["run_directory"]["collision_key"] for attempt in announced}
     assert len(keys) == 2
     assert not (base / "top.out").exists()
     assert git(tmp_path, "status", "--porcelain").strip() == ""
@@ -503,8 +539,8 @@ def test_flag_crash_before_publication_keeps_only_the_published_directory(
     with inject_faults(crash_at_second_publication), pytest.raises(_Crash):
         _flagged_run(tmp_path, monkeypatch, FAIL_PROCESS, flow=flow)
     sim_runs = tmp_path / ".booley/.runtime/sim-runs"
-    (result,) = (tmp_path / ".booley/flow-reports").rglob("result.json")
-    published = Path(json.loads(result.read_bytes())["kept_run_directory"])
+    (result,) = _results(tmp_path / ".booley/flow-reports")
+    published = Path(result["kept_run_directory"])
     (crashed,) = (path for path in _attempt_dirs(sim_runs) if path != published)
     assert (crashed / _KEPT).is_file()  # marked, but its result was never published
 
@@ -526,6 +562,49 @@ def test_flag_cancel_after_the_result_is_published_still_removes_the_directory(
         _flagged_run(tmp_path, monkeypatch, tests=("t0",))
 
     assert _attempt_dirs(tmp_path / ".booley/.runtime/sim-runs") == []
+
+
+def test_flag_result_with_foreign_identity_leaves_no_run_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    require_symlinks(tmp_path)
+    isolate_git(tmp_path, monkeypatch)
+    project, plan, disclosures = _project_relative_hook_simulation_record(
+        tmp_path, "shared", "own"
+    )
+    build_root = tmp_path / "engine-build"
+    build_root.mkdir()
+    (build_root / "simv").write_bytes(b"image")
+    executor = _executor(
+        build_root, {"compile": 0, "durable_reuse": 0, "launch": 0}, disclosures=disclosures
+    )
+    execute = executor.execute
+    sim_runs = project / ".booley/.runtime/sim-runs"
+    claimed: list[Path] = []
+
+    def forged(request: WorkExecutionRequest) -> SimulationResult:
+        result = execute(replace(request, target_handle=_handle(project)))
+        claimed.extend(_attempt_dirs(sim_runs))
+        return SimulationResult({**result.document, "attempt_id": "foreign"})
+
+    executor.execute = forged  # type: ignore[method-assign]
+    kept = KeptRunDirectories()
+    request = NewSimulationRecordRunRequest(
+        plan,
+        project,
+        None,
+        SimulationRecordPolicy(),
+        invocation_directory=tmp_path / "reports/sim/1",
+        admission=_admission(),
+        kept_directories=kept,
+    )
+
+    with pytest.raises(SimulationRecordIntegrityError, match="final published attempt"):
+        SimulationRecord(executor).run(request)
+
+    assert len(claimed) == 1  # the Run View existed when the result came back
+    assert not claimed[0].exists() and _attempt_dirs(sim_runs) == []
+    assert kept == KeptRunDirectories()
 
 
 def test_flag_marks_a_directory_whose_kept_marker_name_is_a_project_file(
@@ -554,7 +633,7 @@ def test_flag_build_failure_publishes_its_result_and_keeps_nothing(
     assert run.result.exit_code != 0 and run.launched == []
     assert _attempt_dirs(tmp_path / ".booley/.runtime/sim-runs") == []
     assert "run directories:" not in run.result.outcome.report_text
-    assert list((tmp_path / ".booley/flow-reports").rglob("result.json"))
+    assert _results(tmp_path / ".booley/flow-reports")
 
 
 def test_flag_report_lists_at_most_eight_run_directories(
@@ -682,7 +761,7 @@ def test_an_unlistable_directory_leaves_no_snapshot_to_compare(tmp_path: Path) -
         "data/sub/f.txt": _snapshot_entry(sub / "f.txt")
     }
     assert project_snapshot(tmp_path / "absent", frozenset()) is None
-    if os.name == "nt" or os.geteuid() == 0:
+    if running_as_root():
         return
     sub.chmod(0)
     try:
@@ -743,6 +822,7 @@ def test_flag_falls_back_to_shared_run_directory_when_symlinks_fail(
     exc: BaseException,
     fail_at: str,
 ) -> None:
+    announced = announced_attempts(monkeypatch)
     _write_flag_project(tmp_path, monkeypatch, run_cwd, require_links=False)
     sim_runs = tmp_path / ".booley/.runtime/sim-runs"
     leftovers, real_unlink = _install_probe_failure(monkeypatch, sim_runs, exc, fail_at)
@@ -769,17 +849,13 @@ def test_flag_falls_back_to_shared_run_directory_when_symlinks_fail(
     assert (expected_dir / "t0.out").read_bytes() == b"t0" and (
         expected_dir / "t1.out"
     ).read_bytes() == b"t1"
-    attempts = [
-        json.loads(p.read_bytes())["run_directory"]
-        for p in (tmp_path / "reports").rglob("attempt.json")
-    ]
+    attempts = [attempt["run_directory"] for attempt in announced]
     assert (
         len(attempts) == 2
         and all(not a["owned"] for a in attempts)
         and len({a["collision_key"] for a in attempts}) == 1
     )
-    (manifest,) = (tmp_path / "reports").rglob("manifest.json")
-    assert json.loads(manifest.read_bytes())["workload"]["run_cwd"] == {
+    assert _workload(tmp_path / "reports")["run_cwd"] == {
         "configured": run_cwd or ".",
         "kind": "literal",
         "placeholders": [],
@@ -817,8 +893,7 @@ def test_probe_retries_when_concurrent_probe_removes_sim_runs(
 
     assert run.result.exit_code == 0, run.result.outcome.report_text
     assert raced and len(probes) == 2 and not any(os.path.lexists(p) for p in probes)
-    (manifest,) = (tmp_path / "reports").rglob("manifest.json")
-    assert json.loads(manifest.read_bytes())["workload"]["run_cwd"]["kind"] == "own"
+    assert _workload(tmp_path / "reports")["run_cwd"]["kind"] == "own"
     assert "warning:" not in run.result.outcome.report_text
     assert "warnings" not in cast(dict[str, Any], run.result.outcome.detail)["records"]["sim"]
 
@@ -855,9 +930,8 @@ def test_no_symlink_probe_for_non_view_run_cwd(
 
     assert run.result.exit_code == 0, run.result.outcome.report_text
     assert "warning:" not in run.result.outcome.report_text
-    (manifest,) = (tmp_path / "reports").rglob("manifest.json")
     expected_kind = "templated" if run_cwd == "runs/{attempt}" else "literal"
-    assert json.loads(manifest.read_bytes())["workload"]["run_cwd"]["kind"] == expected_kind
+    assert _workload(tmp_path / "reports")["run_cwd"]["kind"] == expected_kind
 
 
 @pytest.mark.parametrize("marker_location", ["checkout", "runtime-env"])
@@ -865,7 +939,7 @@ def test_commit_export_builds_run_view_with_git_refused_on_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marker_location: str
 ) -> None:
     """Clean commit exports (booley measure / baseline) build Run Views without calling git."""
-    from booley.core.booley_dir import checkout_runtime_dir
+    from booley.core.booley_dir import BooleyPaths
     from booley.flows.sim.record.own_run_directory import OwnRunDirectory
     from booley.measurement.environment import write_git_refusal
 
@@ -874,7 +948,9 @@ def test_commit_export_builds_run_view_with_git_refused_on_path(
     (checkout / ".booley").mkdir(parents=True)
     (checkout / "README.md").write_bytes(b"exported\n")
     if marker_location == "checkout":
-        (checkout_runtime_dir(checkout) / "commit-export").touch(exist_ok=True)
+        marker_dir = BooleyPaths.for_checkout(checkout).checkout_runtime_dir
+        marker_dir.mkdir(parents=True, exist_ok=True)
+        (marker_dir / "commit-export").touch(exist_ok=True)
     else:
         runtime_dir = tmp_path / "scratch-runtime"
         runtime_dir.mkdir()

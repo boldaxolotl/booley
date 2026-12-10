@@ -7,11 +7,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.flows.sim.coverage_json import content_digest
+from booley.flows.sim.coverage_point_query import CoverageRecordMetadata
 from booley.flows.sim.coverage_reference import (
     MAX_REFERENCE_BYTES,
-    ResolvedCoverageRecord,
     encode_coverage_record_reference,
-    resolve_coverage_record_reference,
+    open_coverage_record_reference_query,
 )
 from booley.flows.sim.coverage_reference_owner import authenticate_coverage_record_owner
 from booley.flows.sim.record import (
@@ -23,7 +23,7 @@ from booley.flows.sim.record import (
     encode_artifact_reference,
     read_existing_checkpoint_payload,
 )
-from booley.flows.sim.record.codec import MANIFEST_MAX_BYTES, SimulationRecordIntegrityError
+from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.model import ExecutionObservation
 from booley.flows.sim.record.test_run_files import simulation_record_test_run_files
 from booley.flows.sim.record.test_run_report import evidence_test_run_rows
@@ -39,7 +39,7 @@ class _PublicCoverage:
     """One outcome's public ``coverage.json``: authenticated, with its canonical bytes' digest."""
 
     path: Path
-    resolved: ResolvedCoverageRecord
+    metadata: CoverageRecordMetadata
     size: int
     sha256: str
 
@@ -80,13 +80,6 @@ def _simulation_record_projection(outcome: SimulationRecordOutcome) -> dict[str,
         "tests": _simulation_record_test_projections(outcome, test_runs, target_directory),
         "test_runs": test_runs,
         "simulation_record_id": simulation_record_id,
-        "simulation_record_manifest": _artifact_document(
-            outcome.manifest_path,
-            base=target_directory,
-            kind="simulation_record_manifest",
-            owner=simulation_record_id,
-            maximum=MANIFEST_MAX_BYTES,
-        ),
     }
     if view.coverage_reference is not None:
         projection.update(
@@ -157,7 +150,7 @@ def _coverage_projection_fields(
     outcome: SimulationRecordOutcome, target_directory: Path, simulation_record_id: str
 ) -> dict[str, object]:
     public = _resolve_facts_coverage(outcome)
-    coverage = public.resolved.loaded.coverage_record
+    coverage = public.metadata
     return {
         "coverage_record": _artifact_document(
             public.path,
@@ -193,24 +186,24 @@ def _resolve_facts_coverage(outcome: SimulationRecordOutcome) -> _PublicCoverage
     evidence = bound["reference"]
     if not isinstance(document, Mapping) or not isinstance(evidence, Mapping):
         raise AcceptanceRecordingError("coverage acceptance reference is malformed")
-    resolved = resolve_coverage_record_reference(public_path)
-    raw = encode_coverage_record_reference(resolved.reference)
-    digest = content_digest(raw)
-    invocation = outcome.manifest_path.parents[3]
-    expected_path = public_path.relative_to(invocation).as_posix()
-    if (
-        resolved.reference.document != document
-        or reference.document != document
-        or evidence["path"] != expected_path
-        or evidence["bytes"] != len(raw)
-        or evidence["sha256"] != digest
-        or evidence["owner"] != facts["campaign_id"]
-    ):
-        raise AcceptanceRecordingError(
-            "public Coverage Record reference disagrees with Acceptance Facts"
-        )
-    authenticate_coverage_record_owner(resolved, require_complete=False)
-    return _PublicCoverage(public_path, resolved, len(raw), digest)
+    with open_coverage_record_reference_query(public_path) as resolved:
+        raw = encode_coverage_record_reference(resolved.reference)
+        digest = content_digest(raw)
+        expected_path = f"targets/{view.target_root.name}/coverage.json"
+        if (
+            resolved.reference.document != document
+            or reference.document != document
+            or evidence["path"] != expected_path
+            or evidence["bytes"] != len(raw)
+            or evidence["sha256"] != digest
+            or evidence["owner"] != facts["campaign_id"]
+        ):
+            raise AcceptanceRecordingError(
+                "public Coverage Record reference disagrees with Acceptance Facts"
+            )
+        authenticate_coverage_record_owner(resolved, require_complete=False)
+        metadata = resolved.query.metadata
+    return _PublicCoverage(public_path, metadata, len(raw), digest)
 
 
 __all__ = ["publish_simulation_record_projections"]

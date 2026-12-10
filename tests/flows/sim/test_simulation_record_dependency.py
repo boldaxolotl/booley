@@ -62,7 +62,9 @@ def test_two_role_hooks_share_one_card_and_sim_json_projection(tmp_path, monkeyp
     from booley.flows.sim.record import collect_pre_sim_firings
 
     invocation, candidate, baseline = _two_role_simulation_records(tmp_path, monkeypatch)
-    firings = collect_pre_sim_firings(candidate.manifest_path, baseline.manifest_path)
+    firings = collect_pre_sim_firings(
+        candidate.target_root / "simulation.json", baseline.target_root / "simulation.json"
+    )
     assert len(firings) == 2
 
     flow = SimulateFlow()
@@ -76,12 +78,13 @@ def test_two_role_hooks_share_one_card_and_sim_json_projection(tmp_path, monkeyp
     assert detail["pre_sim_total"] == detail["pre_sim_current"] == 2
     assert detail["pre_sim_historical"] == 0
     assert set(detail["pre_sim_roles"]) == {"candidate", "cycle_count_baseline"}
-    # Each role's manifest reference carries the Simulation Record kind.
-    assert {
-        reference["kind"]
-        for role in detail["pre_sim_roles"].values()
-        for reference in role["manifests"]
-    } == {"simulation_record_manifest"}
+    # Each role's manifest reference names its Target's Simulation projection.
+    references = [
+        reference for role in detail["pre_sim_roles"].values() for reference in role["manifests"]
+    ]
+    assert references
+    assert {reference["kind"] for reference in references} == {"simulation_projection"}
+    assert all(reference["path"].endswith("simulation.json") for reference in references)
     card = result.report_text.splitlines()
     card_hooks = [line for line in card if line.startswith("pre_run_commands ")]
     assert sorted(card_hooks) == sorted(detail["pre_sim_lines"])
@@ -101,16 +104,11 @@ def test_two_role_hooks_share_one_card_and_sim_json_projection(tmp_path, monkeyp
 
 
 def test_an_escaping_work_item_id_is_refused_before_use(tmp_path):
-    from booley.flows.sim.record.codec import SimulationRecordIntegrityError, canonical_json_bytes
-    from booley.flows.sim.record.store import SimulationRecordStore
-    from tests.flows.sim.test_simulation_record_manifest_codec import _manifest
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+    from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 
-    document = _manifest()
     escaping = "item:0000:x/../../e"
-    document["work_items"][0]["work_item_id"] = escaping
-    store = SimulationRecordStore(tmp_path / "reports/1/targets/sim/record")
-    store.root.mkdir(parents=True)
-    store.manifest_path.write_bytes(canonical_json_bytes(document))
+    store = SimulatorBundleStore(tmp_path / "reports/1/targets/sim/record")
 
     with pytest.raises(SimulationRecordIntegrityError, match="not one contained path component"):
         store.work_item_directory(escaping)

@@ -16,14 +16,14 @@ coverage run writes, under `<reports>/sim/<N>/targets/sim_toggle/`:
 
 | Path | What it is |
 |---|---|
-| `record/manifest.json` | The Simulation Record Manifest; the `--resume-from` input |
-| `record/work-items/<item>/result.json` | The work item's terminal Result; absent while unfinished |
-| `record/work-items/<item>/attempts/<attempt>/attempt.json` | One Simulation Attempt |
+| `simulation.json` | The Simulation Record's checkpoint; the `--resume-from` input |
+| `record/work-items/<item>/attempts/<attempt>/` | One Simulation Attempt's evidence |
 | `record/work-items/<item>/attempts/<attempt>/coverage-record/` | That attempt's nested Coverage Record |
-| `simulation.json` | The Target's compatibility projection |
 
 A coverage Simulation Record has exactly one work item, of kind
-`coverage_aggregate`.
+`coverage_aggregate`. Its entry in `simulation.json` under
+`checkpoint.work_items[]` holds its `state`, its `active_attempt` while it
+runs, and its terminal `result` (null while unfinished).
 
 The validators are Python functions, not CLIs. Call them like this, with the
 arguments listed in each case below:
@@ -44,20 +44,19 @@ PYTHONPATH=<asset>/simulation-record python3 -c \
    directory, the native database identity, the merge inputs, the process
    timeline and the terminal state. Do not edit or delete the interrupted
    records.
-4. Run `booley flow sim --resume-from <manifest.json>`, then the same command
-   with `--dry-run`. Each must exit 2 before any EDA launch, with a diagnostic
-   that names a new `booley flow sim ... --coverage` command (a resume would
-   rebuild and rerun every test). The attempt inventory must not change and no
-   new invocation directory may appear.
+4. Run `booley flow sim --resume-from <...>/targets/sim_toggle/simulation.json`,
+   then the same command with `--dry-run`. Each must exit 2 before any EDA
+   launch, with a diagnostic that names a new `booley flow sim ... --coverage`
+   command (a resume would rebuild and rerun every test). The attempt
+   inventory must not change and no new invocation directory may appear.
 5. Run the command the diagnostic prints, plus `--report-dir <owned>`, as the
    control. It must pass.
 6. Write a rejection record (JSON) with `exit_code`, `dry_run_exit_code`,
    `diagnostic`, `attempts_before` and `attempts_after` (the attempt inventory
    as lists), `eda_launches` and `control_exit_code`. Then call
-   `validate_aggregate.validate(manifest, interrupted_attempt_json,
-   interrupted_result_json, rejection_record)` on saved copies;
-   `interrupted_result_json` is the path where the work item's `result.json`
-   would be, and it must not exist.
+   `validate_aggregate.validate(simulation_json, rejection_record)` on a saved
+   copy of the interrupted `simulation.json`, with the saved `record/`
+   attempt directories beside it as in the Target directory.
 7. Run the shared numeric evaluator over the nested Coverage Record that
    the control's Result selects (paths per the shared runbook's "Coverage Record
    paths"); its storage and integrity checks must pass:
@@ -70,29 +69,28 @@ PYTHONPATH=<asset>/simulation-record python3 -c \
 
 ## Corrupt terminal rejection
 
-1. Archive a byte-exact valid `result.json`, then change one byte in a field
-   resume validates in its live copy: the grade (`"pass"` → `"Pass"`),
-   `attempt_id` or `manifest_sha256`. Evidence is trusted on read (ADR 0064),
-   so a well-formed change to an unvalidated field, such as a stored digest, is
-   accepted and proves nothing. Save the valid and corrupt digests, all other
-   terminal records, the attempt inventory and a timestamped process sample.
-2. Resume the exact Manifest with `booley flow sim --resume-from
-   <manifest.json>`. It must exit 2 with a diagnostic naming the Simulation
-   Result, an unchanged attempt inventory, and no EDA process launch. Save
-   the rejected corrupt bytes even when the diagnostic differs.
-3. Restore only the archived Result bytes, check their digest, and resume the
-   same Manifest again with `booley flow sim --resume-from <manifest.json>`. It
-   must exit 2 with the coverage refusal that names a new
-   `booley flow sim --coverage` run, with no EDA process launch and an unchanged
-   attempt inventory. Save the diagnostic and `simulation.json`.
+1. Archive the byte-exact `simulation.json` of a finished coverage run. In the
+   live copy, change the grade of the work item's terminal result in
+   `checkpoint.work_items[]` (`"pass"` → `"Pass"`). Save the valid and corrupt
+   digests, the attempt inventory and a timestamped process sample.
+2. Resume with `booley flow sim --resume-from
+   <...>/targets/sim_toggle/simulation.json`. It must exit 2 with an unchanged
+   attempt inventory and no EDA process launch. Save the diagnostic and the
+   rejected corrupt bytes; do not judge its wording until the 0.6.0 release QA
+   Run ([milestone](https://github.com/boldaxolotl/booley/milestone/2))
+   confirms which refusal Booley prints.
+3. Restore only the archived `simulation.json` bytes, check their digest, and
+   resume again from the same `simulation.json`. It must exit 2 with the
+   coverage refusal that names a new `booley flow sim --coverage` run, with no
+   EDA process launch and an unchanged attempt inventory. Save the diagnostic.
 4. Build the rejection record from the captured exit codes, diagnostic,
    process samples, inventories and digests only; it is an index, not
    evidence. Fields: `exit_code`, `diagnostic`, `attempts_before`,
    `attempts_after`, `attempts_after_restore`, `eda_processes_started` (a
    list), `control_exit_code`, `control_diagnostic`, `valid_sha256`,
    `corrupt_sha256` and `restored_sha256`.
-5. Call `validate_recovery.validate_corrupt_terminal(archived_result,
-   restored_result, rejection_record)`.
+5. Call `validate_recovery.validate_corrupt_terminal(archived_simulation,
+   restored_simulation, rejection_record)`.
 
 ## Resources and cleanup
 

@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import logging
 import sys
-from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar, Protocol
 
+from booley.core.booley_dir import BooleyPaths
 from booley.core.directories import run_roots
 from booley.core.sandbox_layout import canonical_project_alias_path
-from booley.flows.endpoint_cli import runtime_report_root
+from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.endpoint_reporting import (
+    ElapsedClockEndpoint,
+    ReportRootEndpoint,
     StdoutWitness,
     removed_root,
     report_root_removed,
+    runtime_report_root,
     start_elapsed_clock,
 )
+from booley.flows.prepared_invocation import PreparedExecution
 from booley.flows.run_root_watchdog import RunRootWatchdog
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
@@ -31,22 +35,36 @@ from booley.runtime.exception_diagnostics import (
 )
 
 if TYPE_CHECKING:
-    from booley.flows.endpoint_state import EndpointState
     from booley.flows.prepared_invocation import PreparedInvocation
 
 
 logger = logging.getLogger(__name__)
 
 
-@dataclass(frozen=True)
-class PreparedExecution:
-    """Adapter-owned state carried through the neutral execution sequence."""
+class SessionEndpoint(ReportRootEndpoint, ElapsedClockEndpoint, Protocol):
+    """Endpoint state and hooks consumed by preparation and invocation stages."""
 
-    non_persisting_dry_run: bool
-    invocation: PreparedInvocation
+    endpoint_kind: ClassVar[str]
+    name: str
+    _invocation_id: str
+    _requeue_cleanup_errors: list[Exception]
+    _stdout_witness: StdoutWitness | None
+
+    def reset_report_metadata(self) -> None: ...
+    def _pre_state_gate(self) -> EndpointOutcome | None: ...
+    def _apply_pre_state_gate(self) -> EndpointOutcome | None: ...
+    def _default_target_args(self) -> None: ...
+    def prepare_target_endpoint(self) -> EndpointOutcome | None: ...
+    def prepare_endpoint_invocation(self) -> PreparedInvocation | EndpointOutcome: ...
+    def write_report(self, result: EndpointOutcome) -> Path | None: ...
+    def _publish_console_report(self, result: EndpointOutcome) -> None: ...
+    def _is_non_persisting_dry_run(self) -> bool: ...
+    def transcript_path(self) -> Path | None: ...
+    def _finalize_result(self, result: EndpointOutcome) -> None: ...
+    def _finish_main(self, result: EndpointOutcome, *, persist_report: bool) -> int: ...
 
 
-def apply_pre_state_gate(endpoint: EndpointState) -> EndpointOutcome | None:
+def apply_pre_state_gate(endpoint: SessionEndpoint) -> EndpointOutcome | None:
     """Render an early gate rejection without reading or writing ticket state."""
     result = endpoint._pre_state_gate()
     if result is None:
@@ -56,10 +74,8 @@ def apply_pre_state_gate(endpoint: EndpointState) -> EndpointOutcome | None:
 
 
 def _booley_dir_report_root(endpoint_kind: str, work_dir: Path) -> Path:
-    from booley.core.booley_dir import resolve_checkout_booley_dir
-
     leaf = "flow-reports" if endpoint_kind == "flow" else "mcp-tool-reports"
-    return resolve_checkout_booley_dir(work_dir) / leaf
+    return BooleyPaths.for_checkout(work_dir).checkout_dir / leaf
 
 
 def default_report_root(endpoint_kind: str, work_dir: Path) -> Path:
@@ -67,7 +83,7 @@ def default_report_root(endpoint_kind: str, work_dir: Path) -> Path:
     return runtime_report_root(endpoint_kind) or _booley_dir_report_root(endpoint_kind, work_dir)
 
 
-def _apply_default_endpoint_report_root(endpoint: EndpointState) -> EndpointOutcome | None:
+def _apply_default_endpoint_report_root(endpoint: SessionEndpoint) -> EndpointOutcome | None:
     """Select durable Booley Directory after adapters can supply a runtime root."""
     if (
         endpoint.endpoint_kind not in {"flow", "specialist"}
@@ -87,7 +103,7 @@ def _apply_default_endpoint_report_root(endpoint: EndpointState) -> EndpointOutc
     return None
 
 
-def _canonicalize_flow_report_root(endpoint: EndpointState) -> EndpointOutcome | None:
+def _canonicalize_flow_report_root(endpoint: SessionEndpoint) -> EndpointOutcome | None:
     """Normalize the image's authenticated Project alias before side effects."""
     if endpoint.endpoint_kind != "flow":
         return None
@@ -102,20 +118,18 @@ def _canonicalize_flow_report_root(endpoint: EndpointState) -> EndpointOutcome |
     return None
 
 
-def _prepare_endpoint_report_root(endpoint: EndpointState) -> EndpointOutcome | None:
+def _prepare_endpoint_report_root(endpoint: SessionEndpoint) -> EndpointOutcome | None:
     """Select the default root and canonicalize Flow report inputs."""
     result = _apply_default_endpoint_report_root(endpoint)
     return result if result is not None else _canonicalize_flow_report_root(endpoint)
 
 
-def _record_run_roots(endpoint: EndpointState) -> None:
+def _record_run_roots(endpoint: SessionEndpoint) -> None:
     """Remember the checkout and its existing Booley Directory, which the run must not recreate."""
-    from booley.core.booley_dir import resolve_checkout_booley_dir
-
     checkout = Path(endpoint.args.work_dir).absolute()
     booley_dir: Path | None
     try:
-        booley_dir = resolve_checkout_booley_dir(checkout)
+        booley_dir = BooleyPaths.for_checkout(checkout).checkout_dir
     except (OSError, RuntimeError, ValueError):
         booley_dir = None
     if booley_dir is not None and not booley_dir.is_dir():
@@ -124,12 +138,12 @@ def _record_run_roots(endpoint: EndpointState) -> None:
     endpoint._removed_run_root = None
 
 
-def _live_roots(endpoint: EndpointState) -> list[Path]:
+def _live_roots(endpoint: SessionEndpoint) -> list[Path]:
     """The recorded checkout and Booley Directory, which the run must not recreate."""
     return [root for root in endpoint._run_roots or () if root is not None]
 
 
-def prepare_execution(endpoint: EndpointState) -> PreparedExecution | EndpointOutcome:
+def prepare_execution(endpoint: SessionEndpoint) -> PreparedExecution | EndpointOutcome:
     """Adapt CLI arguments into one prepared execution request."""
     start_elapsed_clock(endpoint)
     endpoint.reset_report_metadata()
@@ -150,7 +164,7 @@ def prepare_execution(endpoint: EndpointState) -> PreparedExecution | EndpointOu
     return _prepared_execution(endpoint, invocation)
 
 
-def _prepare_target(endpoint: EndpointState) -> EndpointOutcome | None:
+def _prepare_target(endpoint: SessionEndpoint) -> EndpointOutcome | None:
     """Resolve the Target selection, publishing a refusal."""
     target_error = endpoint.prepare_target_endpoint()
     if target_error is not None:
@@ -160,7 +174,7 @@ def _prepare_target(endpoint: EndpointState) -> EndpointOutcome | None:
 
 
 def _prepared_execution(
-    endpoint: EndpointState, invocation: PreparedInvocation
+    endpoint: SessionEndpoint, invocation: PreparedInvocation
 ) -> PreparedExecution:
     """Carry the prepared invocation once all preparation gates have succeeded."""
     return PreparedExecution(
@@ -168,7 +182,7 @@ def _prepared_execution(
     )
 
 
-def _transcript_diagnostic_path(endpoint: EndpointState) -> Path | None:
+def _transcript_diagnostic_path(endpoint: SessionEndpoint) -> Path | None:
     if getattr(endpoint.args, "transcript_dir", None) is None:
         return None
     try:
@@ -179,7 +193,7 @@ def _transcript_diagnostic_path(endpoint: EndpointState) -> Path | None:
 
 
 def _exception_outcome(
-    endpoint: EndpointState, prepared: PreparedExecution, exc: Exception
+    endpoint: SessionEndpoint, prepared: PreparedExecution, exc: Exception
 ) -> EndpointOutcome:
     logger.debug("Endpoint %s failed with exception", endpoint.name, exc_info=True)
     persist = not prepared.non_persisting_dry_run
@@ -202,7 +216,7 @@ def _exception_outcome(
 
 
 def _run_watched(
-    endpoint: EndpointState, prepared: PreparedExecution, admission: object | None
+    endpoint: SessionEndpoint, prepared: PreparedExecution, admission: object | None
 ) -> EndpointOutcome:
     """Run the invocation, stopping it when a run root is removed.
 
@@ -226,7 +240,7 @@ def _run_watched(
 
 
 def invoke_endpoint(
-    endpoint: EndpointState, prepared: PreparedExecution, *, admission: object | None
+    endpoint: SessionEndpoint, prepared: PreparedExecution, *, admission: object | None
 ) -> EndpointOutcome:
     """Run the prepared invocation under the neutral coordinator."""
     witness = StdoutWitness(sys.stdout)
@@ -244,9 +258,6 @@ def invoke_endpoint(
 
 def _attach_memory_warning(result: EndpointOutcome, admission: object | None) -> None:
     """Put the Job's memory warning, then its work items' distinct ones, in the result."""
-    # Local import: ``endpoint_admission`` imports this module at load.
-    from booley.flows.endpoint_admission import AdmissionContext
-
     if result.refused or not isinstance(admission, AdmissionContext):
         return
     item_warnings = [] if admission.memory_sizing is None else admission.memory_sizing.warnings
@@ -259,7 +270,7 @@ def _attach_memory_warning(result: EndpointOutcome, admission: object | None) ->
 
 
 def finish_execution(
-    endpoint: EndpointState, prepared: PreparedExecution, outcome: EndpointOutcome
+    endpoint: SessionEndpoint, prepared: PreparedExecution, outcome: EndpointOutcome
 ) -> ExecutionResult:
     """Publish completion: refresh the report, then the console report."""
     for cleanup_error in endpoint._requeue_cleanup_errors:

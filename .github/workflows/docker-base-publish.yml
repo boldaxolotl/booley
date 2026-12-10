@@ -50,6 +50,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -86,16 +88,20 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Compute stable-base compatibility contract
         id: base
         run: |
           python .github/scripts/docker_base_contract.py \
             --repo . --github-output "${GITHUB_OUTPUT}"
+          image_input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer runtime-base)"
           {
             echo "revision=$(git rev-parse HEAD)"
             echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.base"),)))')"
+            echo "image_input_hash=${image_input_hash}"
           } >> "${GITHUB_OUTPUT}"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -120,22 +126,29 @@ jobs:
             BOOLEY_BASE_SOURCE_REVISION=${{ steps.base.outputs.revision }}
             BOOLEY_BASE_CONTRACT=${{ steps.base.outputs.contract }}
             BOOLEY_BASE_BUILT_AT=${{ steps.base.outputs.built_at }}
+            BOOLEY_IMAGE_SCHEMA=1
+            BOOLEY_IMAGE_INPUT_HASH=${{ steps.base.outputs.image_input_hash }}
           labels: |
             io.booley.provenance.schema=3
             io.booley.artifact.role=runtime-base
             io.booley.artifact.effective-inputs=${{ steps.base.outputs.contract }}
             io.booley.build.recipe-fingerprint=${{ steps.base.outputs.recipe_fingerprint }}
             io.booley.build.origin=registry
+            io.booley.image.schema=1
+            io.booley.image.input-hash=${{ steps.base.outputs.image_input_hash }}
           cache-from: type=gha,scope=sandbox-runtime-base
           cache-to: type=gha,scope=sandbox-runtime-base,mode=max,ignore-error=true
 
       - name: Verify exact published base compatibility and tools
         env:
           BASE_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+          EXPECTED_IMAGE_INPUT_HASH: ${{ steps.base.outputs.image_input_hash }}
         run: |
           bash .github/scripts/retry.sh docker pull "${BASE_IMAGE}"
           python .github/scripts/docker_base_contract.py --repo . \
             --resolver remote --resolve-image "${BASE_IMAGE}"
+          docker image inspect "${BASE_IMAGE}" | PYTHONPATH=src python -P -c \
+            'import json, os, sys; from booley.runtime.images.image_contract import ImageLayer, decode_docker_image_contract; d = decode_docker_image_contract(os.environ["BASE_IMAGE"], json.load(sys.stdin), layer=ImageLayer.RUNTIME_BASE); assert d.input_hash == os.environ["EXPECTED_IMAGE_INPUT_HASH"] and d.parent is None'
           docker run --rm "${BASE_IMAGE}" python -c \
             'import importlib.util; assert importlib.util.find_spec("booley") is None'
           docker run --rm "${BASE_IMAGE}" sh -c \

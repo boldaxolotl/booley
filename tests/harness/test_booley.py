@@ -20,7 +20,6 @@ import pytest
 
 import booley
 from booley import __version__
-from booley.core.booley_dir import reset_cache
 from booley.harness import booley as tlr
 from booley.harness import bootstrap_cli, sandbox_stop_warning
 from booley.runtime import health, host_install, job_records
@@ -64,11 +63,8 @@ def _parse_argv(monkeypatch, *argv):
             ["init", "--provider", "codex", "--auth", "api-key"],
             {"provider": "codex", "auth": "api_key"},
         ),
-        (["init", "--scaffold", "demo"], {"stealth": False, "style_lint": None}),
-        (
-            ["init", "--scaffold", "demo", "--stealth", "--no-style-lint"],
-            {"stealth": True, "style_lint": False},
-        ),
+        (["init", "--scaffold", "demo"], {"style_lint": None}),
+        (["init", "--scaffold", "demo", "--no-style-lint"], {"style_lint": False}),
         (["init", "--scaffold", "demo", "--style-lint"], {"style_lint": True}),
         (["init", "--skip-credentials"], {"skip_credentials": True}),
         (
@@ -142,6 +138,11 @@ def test_session_enter_help_names_the_t3_code_terminal(monkeypatch, capsys):
             for removed in ["mcp-tool", "link-guidance", "tool", "chat"]
         ),
         pytest.param(["feedback"], "invalid choice", id="removed-feedback"),
+        pytest.param(
+            ["init", "--scaffold", "demo", "--stealth"],
+            "unrecognized arguments: --stealth",
+            id="removed-stealth",
+        ),
     ],
 )
 def test_usage_errors_exit_two_naming_the_problem(argv, message, monkeypatch, capsys):
@@ -181,7 +182,6 @@ def host_main(tmp_path, monkeypatch):
     (tmp_path / ".booley").mkdir()
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
-    reset_cache()
     place(monkeypatch, RuntimeLocation.HOST)
     monkeypatch.setattr(tlr.runtime_context, "ensure_proxy_env", lambda: False)
     monkeypatch.setattr(host_install, "host_install_error", lambda _source: None)
@@ -449,7 +449,6 @@ def mounted_health_project(tmp_path, monkeypatch, request):
     from booley.runtime.session import session_runtime
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     host, sandbox, directory = _health_project_views(
         tmp_path, force_copy=getattr(request, "param", False)
     )
@@ -464,14 +463,12 @@ def mounted_health_project(tmp_path, monkeypatch, request):
                 dirs_exist_ok=True,
                 ignore=shutil.ignore_patterns("doctor"),
             )
-        reset_cache()
         result = auto_doctor.run_if_due(sandbox, trigger=trigger)
         if result is not None and not sandbox.is_symlink():
             for path_fn in (health.report_path, health.transcript_path):
                 target = path_fn(directory)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(path_fn(sandbox / ".booley"), target)
-        reset_cache()
         return result
 
     def ensure(*_args, **_kwargs):
@@ -488,10 +485,7 @@ def mounted_health_project(tmp_path, monkeypatch, request):
         doctor_deep, "observe_deep_status", lambda *_a, **_kw: MagicMock(render=lambda: "deep")
     )
     monkeypatch.setattr(session_runtime, "ensure", ensure)
-    try:
-        yield host, sandbox, directory, calls, starts, run
-    finally:
-        reset_cache()
+    yield host, sandbox, directory, calls, starts, run
 
 
 @pytest.mark.parametrize(

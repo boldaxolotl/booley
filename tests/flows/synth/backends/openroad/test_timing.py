@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from booley.flows.synth.backends.openroad import reporting as openroad_reporting
 from booley.flows.synth.backends.openroad import timing as openroad_timing
 from booley.flows.synth.timing import StaTimingConfig
 
@@ -277,12 +278,12 @@ class TestWriteScript:
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
-        ("Design area 235 u^2 33% utilization.", (235.0, 33.0)),
-        ("Design area 1234.56 u^2 41.7% utilization.", (1234.56, 41.7)),
+        ("Design area 235 u^2 33% utilization.", 235.0),
+        ("Design area 1234.56 u^2 41.7% utilization.", 1234.56),
         # 26Q3 spells the unit um^2.
-        ("Design area 1234.56 um^2 41.7% utilization.", (1234.56, 41.7)),
-        ("no area here", (None, None)),
+        ("Design area 1234.56 um^2 41.7% utilization.", 1234.56),
+        ("no area here", None),
     ],
 )
 def test_parse_openroad_area(text, expected):
-    assert openroad_timing.parse_openroad_area(text) == expected
+    assert openroad_reporting.parse_openroad_area(text) == expected

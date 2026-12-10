@@ -89,7 +89,7 @@ def _store_repair(project_root: Path) -> str:
         "apply the repair in the message, in order (a misnamed file: run any Docker "
         f"commands it names, then remove the file and reissue with {reissue}); "
         "when the message names no repair, remove the file it names; then rerun "
-        "`booley doctor`; Doctor names one file per store, so rerun until it passes"
+        "`booley host doctor`; Doctor names one file per store, so rerun until it passes"
     )
 
 
@@ -176,7 +176,7 @@ def _inspect_sandbox_egress(
         report.fail(
             f"cannot check running Sandboxes against host egress mode: {exc}",
             "resolve the reported Sandbox problem (Sandbox starts are refused for the same "
-            "reason), then rerun booley doctor",
+            "reason), then rerun `booley host doctor`",
         )
         return
     mismatched = [item for item in sandboxes if item.egress != host_egress]
@@ -208,7 +208,7 @@ def _inspect_devcontainers_containers(
     try:
         names = session.devcontainers_containers(sandbox_root)
     except session.AdmissionError as exc:
-        report.fail(str(exc), "restore Docker, then rerun booley doctor")
+        report.fail(str(exc), "restore Docker, then rerun `booley host doctor`")
         return
     if names:
         message, fix = session.devcontainers_finding(names)

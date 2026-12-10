@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from booley.config.flow_enablement import retired_config_error
-from booley.core.booley_dir import resolve_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.config_paths import BooleyTomlError, resolve_toml
 
 SUPPORTED_EDA_KINDS = frozenset({"vivado"})
@@ -66,7 +66,7 @@ _LOCATION_SUFFIX = re.compile(r"\(at line (\d+), column \d+\)$")
 def eda_config_path(project_root: Path) -> Path | None:
     """Return the Project ``booley.toml`` the EDA loader reads, or ``None`` when absent."""
     try:
-        booley_dir = resolve_booley_dir(project_root)
+        booley_dir = BooleyPaths.from_ambient(project_root).checkout_dir
     except FileNotFoundError:
         return None
     path = resolve_toml(booley_dir)

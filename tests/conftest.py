@@ -73,8 +73,7 @@ def adapter_subprocesses_import_this_checkout(monkeypatch: pytest.MonkeyPatch) -
 # - An inherited ``GIT_CONFIG_PARAMETERS`` (what ``git -c`` exports) is read after the
 #   numbered entries, so one that sets these keys overrides them.
 # - Test helpers build a child environment from scratch instead of inheriting it, for
-#   example ``tests/commit_policy/test_pre_push_hook.py::_git``,
-#   ``tests/qa/test_uart_evaluator.py`` and
+#   example ``tests/qa/test_uart_evaluator.py`` and
 #   ``tests/runtime/test_incontainer_git_identity.py``. ``sandbox_git`` in
 #   ``tests/harness/test_doctor_sandbox_git_identity.py`` clears command scope because
 #   it needs exact contents.
@@ -156,9 +155,9 @@ def subprocesses_run_the_test_interpreter(
 ) -> None:
     """A launched bare ``python3``, ``python`` or ``fusesoc`` must come from the test interpreter.
 
-    Production launches adapters as ``python3 -m booley...`` and FuseSoC as
-    ``fusesoc``; both resolve from ``PATH``, which on a developer host finds the
-    system interpreter and a user-site FuseSoC. Putting the interpreter shims and
+    Production launches adapters as ``python3 -m booley...``, and tests may run a
+    bare ``fusesoc``; both resolve from ``PATH``, which on a developer host finds
+    the system interpreter and a user-site FuseSoC. Putting the interpreter shims and
     its scripts directory first makes children independent of the host. Tests that
     set their own ``PATH`` keep precedence. Like the ``PYTHONPATH`` fixture, this
     covers test bodies and function-scoped fixtures, not module or session
@@ -208,6 +207,15 @@ def isolated_git_excludes(
     empty = tmp_path / "empty-excludes"
     empty.write_bytes(b"")
     return empty
+
+
+def running_as_root() -> bool:
+    """Whether the test process is POSIX root, which ignores permission bits.
+
+    Hosts without ``os.geteuid`` have no root user in that sense.
+    """
+    geteuid = getattr(os, "geteuid", None)
+    return geteuid is not None and geteuid() == 0
 
 
 def symlink_or_skip(link: Path, target: Path | str, **kwargs: object) -> None:
@@ -670,16 +678,6 @@ def _isolate_bwave_sessions(
     store = sessions.SessionStore(tmp_path / "bwave-sessions" / "bwave_sessions.json", None)
     # private: autouse isolation of the process-wide bwave session store.
     monkeypatch.setattr(sessions, "_temporary_store", lambda: store)
-
-
-@pytest.fixture(autouse=True)
-def _fresh_booley_dir_selection() -> Iterator[None]:
-    """A cached selection names the previous test's tmp_path; clear it around every test (#5261)."""
-    from booley.core.booley_dir import reset_cache
-
-    reset_cache()
-    yield
-    reset_cache()
 
 
 class FeatureFlagHelper:

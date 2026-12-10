@@ -16,17 +16,11 @@ import booley
 from booley.core import timefmt
 from booley.harness import image_lifecycle as harness_lifecycle
 from booley.harness.setup.docker_image import remote_tag
-from booley.runtime.images import (
-    build_execution,
-    docker_capacity,
-    host_base_acquisition,
-    project_image,
-)
+from booley.runtime.images import build_execution, docker_capacity, host_base_acquisition
 from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.images.image_identity import ImageMetadata
 from booley.runtime.images.image_provenance import ENV_SANDBOX_FLAVOR, LABEL_PAYLOAD_FINGERPRINT
 from booley.runtime.version_attribution import VersionOrigin
-from tests.conftest import symlink_or_skip
 from tests.fake_docker_executable import FakeDocker as FakeDockerCli
 from tests.fake_docker_executable import image_row, install_fake_docker
 from tests.python_modules import set_importable
@@ -117,75 +111,56 @@ class FakeDocker:
         self.images.pop(image, None)
 
 
-def test_required_capacity_gib_selects_floor_from_build_roles(tmp_path: Path) -> None:
-    def _plan(
-        entries: tuple[tuple[lifecycle.ImageRole, lifecycle.PlanAction], ...],
-    ) -> SimpleNamespace:
-        nodes = tuple(
-            SimpleNamespace(reference=f"img-{i}", role=role) for i, (role, _) in enumerate(entries)
-        )
-        steps = tuple(SimpleNamespace(action=action) for _, action in entries)
-        return SimpleNamespace(nodes=nodes, steps=steps, project_root=tmp_path)
+_ROLE = lifecycle.ImageRole
 
-    assert build_execution.required_capacity_gib(SimpleNamespace(nodes=())) is None
-    assert (
-        build_execution.required_capacity_gib(
-            _plan(
-                (
-                    (lifecycle.ImageRole.RUNTIME_BASE, lifecycle.PlanAction.REUSE),
-                    (lifecycle.ImageRole.WHEEL_OVERLAY, lifecycle.PlanAction.PULL),
-                )
-            )
-        )
-        is None
+
+@pytest.mark.parametrize(
+    ("built", "floor"),
+    [
+        pytest.param((), None, id="nothing-built"),
+        pytest.param((_ROLE.WHEEL_OVERLAY,), 10, id="wheel-overlay"),
+        pytest.param((_ROLE.STANDARD_SUBSTRATE,), 10, id="standard-substrate"),
+        pytest.param((_ROLE.STANDARD_SUBSTRATE, _ROLE.WHEEL_OVERLAY), 10, id="standard-and-wheel"),
+        pytest.param((_ROLE.PROJECT_OVERLAY, _ROLE.WHEEL_OVERLAY), 35, id="project-overlay"),
+        pytest.param(
+            (_ROLE.RUNTIME_BASE, _ROLE.STANDARD_SUBSTRATE, _ROLE.WHEEL_OVERLAY),
+            35,
+            id="runtime-base-and-standard",
+        ),
+        pytest.param(
+            (_ROLE.STANDARD_SUBSTRATE, _ROLE.RISCV_SUBSTRATE, _ROLE.WHEEL_OVERLAY),
+            35,
+            id="riscv-without-other-heavy",
+        ),
+        pytest.param(
+            (_ROLE.RUNTIME_BASE, _ROLE.PROJECT_SUBSTRATE, _ROLE.WHEEL_OVERLAY), 43, id="two-heavy"
+        ),
+        pytest.param(
+            (_ROLE.RISCV_SUBSTRATE, _ROLE.PROJECT_SUBSTRATE, _ROLE.WHEEL_OVERLAY),
+            47,
+            id="riscv-and-project",
+        ),
+    ],
+)
+def test_required_capacity_gib_selects_floor_from_build_roles(
+    built: tuple[lifecycle.ImageRole, ...], floor: int | None
+) -> None:
+    pulled = SimpleNamespace(role=_ROLE.WHEEL_OVERLAY, action=lifecycle.PlanAction.PULL)
+    entries = (
+        pulled,
+        *(SimpleNamespace(role=r, action=lifecycle.PlanAction.BUILD) for r in built),
     )
-    assert (
-        build_execution.required_capacity_gib(
-            _plan(
-                (
-                    (lifecycle.ImageRole.RUNTIME_BASE, lifecycle.PlanAction.REUSE),
-                    (lifecycle.ImageRole.WHEEL_OVERLAY, lifecycle.PlanAction.BUILD),
-                )
-            )
-        )
-        == docker_capacity.THIN_OVERLAY_REQUIRED_GIB
-    )
-    assert (
-        build_execution.required_capacity_gib(
-            _plan(
-                (
-                    (lifecycle.ImageRole.RUNTIME_BASE, lifecycle.PlanAction.REUSE),
-                    (lifecycle.ImageRole.PROJECT_OVERLAY, lifecycle.PlanAction.BUILD),
-                    (lifecycle.ImageRole.WHEEL_OVERLAY, lifecycle.PlanAction.BUILD),
-                )
-            )
-        )
-        == docker_capacity.HEAVY_BUILD_REQUIRED_GIB
-    )
-    assert (
-        build_execution.required_capacity_gib(
-            _plan(
-                (
-                    (lifecycle.ImageRole.RUNTIME_BASE, lifecycle.PlanAction.BUILD),
-                    (lifecycle.ImageRole.STANDARD_SUBSTRATE, lifecycle.PlanAction.BUILD),
-                    (lifecycle.ImageRole.WHEEL_OVERLAY, lifecycle.PlanAction.BUILD),
-                )
-            )
-        )
-        == docker_capacity.STANDARD_BUILD_REQUIRED_GIB
-    )
-    assert (
-        build_execution.required_capacity_gib(
-            _plan(
-                (
-                    (lifecycle.ImageRole.STANDARD_SUBSTRATE, lifecycle.PlanAction.BUILD),
-                    (lifecycle.ImageRole.RISCV_SUBSTRATE, lifecycle.PlanAction.BUILD),
-                    (lifecycle.ImageRole.WHEEL_OVERLAY, lifecycle.PlanAction.BUILD),
-                )
-            )
-        )
-        == docker_capacity.RISCV_BUILD_REQUIRED_GIB
-    )
+    plan = SimpleNamespace(nodes=entries, steps=entries)
+
+    assert build_execution.required_capacity_gib(plan) == floor
+
+
+def test_project_standard_substrate_refresh_needs_only_the_thin_floor(
+    tmp_path: Path, docker_builds: SimpleNamespace
+) -> None:
+    build_execution.prepare_convergence(docker_builds.refresh_plan(_project(tmp_path)))
+
+    assert docker_builds.capacity == [10]
 
 
 @pytest.fixture
@@ -549,8 +524,6 @@ def test_wheel_overlay_build_args_ignore_the_clock(
 def test_rebuilt_runtime_base_keeps_project_nodes_current_only_at_the_same_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_id: bool
 ) -> None:
-    if os.name == "nt":
-        pytest.skip("the fake Docker CLI is a .cmd launcher that the bare name docker misses")
     monkeypatch.setenv("BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT", "1")
     cli = install_fake_docker(tmp_path / "docker-bin", monkeypatch, {}, images={})
 
@@ -1218,27 +1191,6 @@ def test_host_reconcile_of_distribution_without_contract_metadata_is_refused(
 
     with pytest.raises(lifecycle.InstalledImageContractError):
         harness_lifecycle.reconcile(intent)
-
-
-def test_recipe_write_never_follows_a_planted_link(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker_builds: SimpleNamespace
-) -> None:
-    root = _requirements_project(tmp_path)
-    planned = docker_builds.refresh_plan(root)
-    destination = tmp_path / "outside-recipe"
-    destination.write_text("user file", encoding="utf-8")
-    (root / ".booley" / "docker").mkdir()
-    recipe = root / ".booley" / "docker" / "Dockerfile"
-    symlink_or_skip(recipe, destination)
-    planted_target = recipe.readlink()
-    # Model the race: the link appears after the ownership check has passed.
-    monkeypatch.setattr(project_image, "is_managed_generated_file", lambda _path: True)
-
-    with pytest.raises(lifecycle.ImageLifecycleError, match="symlink"):
-        build_execution.prepare_convergence(planned)
-
-    assert destination.read_text(encoding="utf-8") == "user file"
-    assert recipe.readlink() == planted_target
 
 
 def test_official_release_plan_observes_only_selected_complete_image(
@@ -2472,13 +2424,11 @@ def test_official_overlay_on_the_other_flavor_reacquires_the_configured_parent(
 
 
 def test_plan_never_selects_or_builds_layout_image(tmp_path, monkeypatch):
-    from booley.core.booley_dir import reset_cache
 
     root = _project(tmp_path)
     external = tmp_path / "external-booley"
     external.mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(external))
-    reset_cache()
     docker = FakeDocker({})
     _wire(monkeypatch, docker)
     monkeypatch.setattr(  # boundary: Docker image layout probe
@@ -2502,7 +2452,6 @@ def test_plan_never_selects_or_builds_layout_image(tmp_path, monkeypatch):
     assert planned.nodes[-1].role is lifecycle.ImageRole.WHEEL_OVERLAY
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     (root / ".booley").mkdir(exist_ok=True)
     for ref in (layout_tag, layout_id):
         (root / ".booley" / "booley.toml").write_text(

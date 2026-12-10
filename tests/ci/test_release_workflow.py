@@ -527,7 +527,6 @@ def _flag_value(args: list[str], flag: str) -> str:
     return args[args.index(flag) + 1]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
 @pytest.mark.parametrize(
     ("step_id", "env", "blocker", "published", "expected_job", "expected_outcome", "reason_part"),
     [

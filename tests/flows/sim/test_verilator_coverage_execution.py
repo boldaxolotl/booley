@@ -29,6 +29,7 @@ from booley.flows.sim.build import PreparedSimulationBuild
 from booley.flows.sim.execution import engine
 from booley.flows.sim.execution.contract import PreSimEvidence, SimulationOptions
 from booley.flows.sim.flow import SimRequest, SimulateFlow
+from booley.flows.sim.record.checkpoint import recover_simulation_checkpoint
 from booley.flows.sim.record.coverage_execution import _coverage_observation
 from booley.flows.sim.verilator_coverage import (
     PINNED_VERILATOR,
@@ -1177,6 +1178,43 @@ def test_coverage_run_reads_the_cycle_count_as_a_plain_run_does(
         assert execution.run(_run_request(target, raw_path)).cycles == cycles
 
 
+def test_coverage_run_reads_custom_sim_metrics_as_a_plain_run_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = tmp_path / ".booley"
+    data.mkdir()
+    (data / "metrics.toml").write_text(
+        "[sim_metrics.loop_cycles]\n"
+        'better = "lower"\n'
+        "[sim_metrics.ipc]\n"
+        'better = "higher"\n'
+        'sentinel = "IPC:"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        captured["process"] = SubprocessResult(
+            returncode=0,
+            stdout="[SIM_RESULT] PASSED\n[SIM_METRIC] wrap loop_cycles 55\nIPC: wrap 1.5\n",
+        )
+        result = execution.run(_run_request(target, raw_path))
+    assert {name: (obs.status, obs.value) for name, obs in result.custom_metrics.items()} == {
+        "loop_cycles": ("observed", 55),
+        "ipc": ("observed", 1.5),
+    }
+
+    # Malformed metrics.toml during coverage build reports an infrastructure error, not elab_error.
+    (data / "metrics.toml").write_text(
+        '[sim_metrics.bad]\nbetter = "sideways"\n', encoding="utf-8", newline="\n"
+    )
+    with _built_coverage(execution, target) as bad_result:
+        assert not bad_result.success
+        assert bad_result.infrastructure_error
+        assert "sim_metrics.bad" in bad_result.output
+
+
 def test_timed_out_coverage_run_without_a_result_reads_the_cycle_count_as_a_plain_run_does(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1679,11 +1717,11 @@ def test_coverage_flow_card_and_results_show_no_test_run_files(
     observations = _observations(report)
     assert observations
     assert {(item["log"], item["trace"]) for item in observations} == {(None, None)}
-    results = list((invocation / "targets").rglob("result.json"))
     kinds = {
         entry["kind"]
-        for path in results
-        for entry in json.loads(path.read_text(encoding="utf-8")).get("evidence", [])
+        for path in (invocation / "targets").rglob("simulation.json")
+        for item in recover_simulation_checkpoint(path).items
+        for entry in (item.result or {}).get("evidence", [])
     }
     assert kinds == {"coverage_record_manifest", "coverage_point_store"}
 

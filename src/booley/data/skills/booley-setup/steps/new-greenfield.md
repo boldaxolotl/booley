@@ -48,18 +48,7 @@ The grill covers:
   declining style lint passes `--no-style-lint`, declining the Verilator Target
   passes `--lint-eda-tool verible`;
 - whether they want `AGENTS.md`;
-- enable metrics now or later? (row 6a; recommend later);
-- one merged git-history question (rows 16 + 20), asked exactly:
-  **"Keep Booley out of your git history?"** Recommend No/open for a repo born
-  with Booley: commit `.booley/`, use native cores, row 20 =
-  `enabled = false`. Explain that Yes/hidden keeps `.booley/` untracked
-  and enables stealth mode (`enabled = true`), including the commit-message
-  scrub. Record both rows
-  `user-confirmed` from this single answer; preserve hand-set `[stealth]` as
-  `pre-set`. Use `../GLOSSARY.md` definitions verbatim on first use. Follow
-  Step 0 row 16 for volunteered scrub exceptions, explicit hybrid requests,
-  and the dependent ignore-native-cores question; unattended setup uses
-  Step 0's unchanged fallback and review stars.
+- enable metrics now or later? (row 6a; recommend later).
 
 When the frontier is empty, summarize the shared understanding and ask the user
 to confirm it. Do not write config or scaffold the project before confirmation.
@@ -75,20 +64,14 @@ only):
   `--sim-eda-tool`, `--tb-style`, `--lint-eda-tool`,
   `--no-style-lint` (only when declined), `--asic`/`--no-asic`,
   `--synth-mode logical|physical` (only with ASIC), `--fpga-part <part>` (only
-  when FPGA is on), plus `--stealth` when the user
-  confirmed Yes/hidden in the grill (it writes `enabled = true` and puts the
-  scaffold cores under `.booley/cores/`); unattended setup omits it, since
-  row 20 keeps `enabled = false` there. Omit `--synth-mode` when
-  ASIC is disabled: an explicit mode with `--no-asic` is rejected. Do not pass
+  when FPGA is on). Omit `--synth-mode` when ASIC is
+  disabled: an explicit mode with `--no-asic` is rejected. Do not pass
   `--provider` or `--auth`: plain `booley init` already recorded `[agent]`, and
-  the scaffold keeps it without asking again. Without `--stealth`, the scaffold
-  also removes an empty inner `.booley` repository and `/.booley` git exclusion
-  that an older plain init may have set up; if it refuses because that inner
-  repository has commits, show the user its message (rerun with `--stealth`, or
-  move the history away) and change nothing yourself. With `--stealth`, the
-  scaffold's init then hides `.booley/` and creates its repository. After a
-  `--stealth` scaffold, commit `.booley/` in its own repository before the
-  Doctor gate, or `project.core-file-untracked` blocks it.
+  the scaffold keeps it without asking again. The scaffold
+  removes a stray `/.booley` git exclusion when no `.booley/.git` exists; if
+  `.booley/.git` is present (even without commits), the scaffold refuses without
+  changing anything — show the user its diagnostic (inspect and remove
+  `.booley/.git` manually) and change nothing yourself.
 
   When the scaffold succeeds, record `scaffold: applied` and the exact command in
   `SETUP-PLAN.md` §3. Then tell the user to run `booley session up` on the
@@ -101,9 +84,6 @@ only):
   Read `flow_options.synth_mode`; missing mode means the physical default.
   A request that differs from existing choices needs the existing plan/confirmation
   and Target-edit process: record the deviation, never destructively re-scaffold.
-  A hidden answer on an open scaffold is such a deviation: plan the Doctor-WARN
-  move of the scaffold cores under `.booley/cores/` (user-confirmed, because it
-  removes tracked files).
 - **Repo has existing RTL/`.core` but isn't scaffolded**: it's a port — run
   the normal plan phase instead of guessing.
 
@@ -142,7 +122,8 @@ The scaffold is a runnable counter starter. Record each extra request in SETUP-P
 - Starter constraints: physical uses a 10 ns SDC, logical emits no SDC, FPGA XDC is independent; design-specific clocks, board pins, sources, interfaces and parameters follow Step 0/2 authority, never invented real-project constraints.
 - Sandbox images, provider/auth and EDA provisioning: use existing initialization/full setup and record unmet requests.
 - Project-specific verification intent (tests, seeds, variants, tracing, coverage, timeout, resources): use full setup; the starter's two deterministic Tests and known-bad Doctor fixtures do not prove unexecuted requested checks.
-- IP name, simulator, TB style, linter, ASIC/FPGA enablement and part, optional AGENTS.md and history/stealth: use the existing choices above.
+- IP name, simulator, TB style, linter, ASIC/FPGA enablement and part, optional
+  AGENTS.md: use the existing choices above.
 
 After Doctor, run **Step 6 §2 (write the report), §3 (walk through it), and §5
 (close out)** per the shared **Delivered Flow results** contract in SKILL.md,

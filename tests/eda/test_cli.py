@@ -170,43 +170,6 @@ def _source_checkout(path: Path) -> None:
     (path / "pyproject.toml").write_text("[tool.booley]\nsource_checkout = true\n")
 
 
-@pytest.mark.parametrize("action", ["add", "revoke"])
-@pytest.mark.parametrize("selection", ["root", "subdirectory", "relative", "symlink"])
-def test_source_project_binding_refuses_target(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    action: str,
-    selection: str,
-) -> None:
-    source = _project(tmp_path / "source")
-    (source / "nested").mkdir()
-    eda_grant_support.register_license()
-    if action == "revoke":
-        eda_grant_support.add_grant(source, license_profile="registered")
-    _source_checkout(source)
-    monkeypatch.chdir(tmp_path)
-    target = {
-        "root": source,
-        "subdirectory": source / "nested",
-        "relative": Path("source"),
-        "symlink": tmp_path / "alias",
-    }[selection]
-    if selection == "symlink":
-        try:
-            target.symlink_to(source, target_is_directory=True)
-        except OSError:
-            pytest.skip("symlinks unavailable")
-    before = authority.load_state()
-    options = ["--license-profile", "registered"] if action == "add" else []
-
-    code, _, err = _eda(capsys, "grant", action, str(target), "--kind", "vivado", *options)
-
-    assert code == 2
-    assert "Source Checkout" in err
-    assert authority.load_state() == before
-
-
 @pytest.mark.parametrize("deleted_nested_project", [True, False])
 @pytest.mark.parametrize("target_form", ["literal", "missing_parent", "file_parent"])
 def test_project_binding_revoke_recorded_identity_under_source(
@@ -230,28 +193,6 @@ def test_project_binding_revoke_recorded_identity_under_source(
     code = _eda(capsys, "grant", "revoke", str(target), "--kind", "vivado")[0]
     assert code == (0 if deleted_nested_project else 2)
     assert authority.load_state().grants == (() if deleted_nested_project else (grant,))
-
-
-@pytest.mark.parametrize("relative", [False, True])
-def test_source_project_binding_revoke_symlink_parent(tmp_path, monkeypatch, capsys, relative):
-    source = _project(tmp_path / "source")
-    (source / ".booley").mkdir()
-    nested = source / "nested"
-    nested.mkdir()
-    eda_grant_support.register_license()
-    grant = eda_grant_support.add_grant(source, "vivado", license_profile="registered")
-    _source_checkout(source)
-    other = tmp_path / "other"
-    other.mkdir()
-    alias = other / "alias"
-    try:
-        alias.symlink_to(nested, target_is_directory=True)
-    except OSError:
-        pytest.skip("symlinks unavailable")
-    monkeypatch.chdir(other)
-    target = Path("alias") / ".." if relative else alias / ".."
-    assert _eda(capsys, "grant", "revoke", str(target), "--kind", "vivado")[0] == 2
-    assert authority.load_state().grants == (grant,)
 
 
 def test_project_binding_inaccessible_revoke_keeps_source_grant(tmp_path, monkeypatch, capsys):

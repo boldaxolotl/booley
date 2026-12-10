@@ -25,9 +25,9 @@ from booley.core.directories import safe_rmtree
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows import endpoint_admission
 from booley.flows.endpoint_admission import AdmissionContext, AdmissionGate, AdmissionIdentityError
-from booley.flows.endpoint_session import PreparedExecution
 from booley.flows.endpoint_state import EndpointState
 from booley.flows.fpga.flow import FpgaImplFlow
+from booley.flows.prepared_invocation import PreparedExecution
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.runtime import admission_db, job_slots, resource_history
@@ -135,7 +135,7 @@ def _build_harness(kind: str, runtime: Path, monkeypatch: pytest.MonkeyPatch) ->
     else:
 
         def prepare() -> None:
-            from booley.flows.prepared_invocation import TargetSelectionInvocation
+            from booley.flows.base import TargetSelectionInvocation
             from tests.flows.invocation_doubles import prepare_as
 
             prepare_as(monkeypatch, flow, TargetSelectionInvocation(flow, None, run))
@@ -519,7 +519,7 @@ def memory_runtime(
     booley_dir.mkdir()
     pin_memory_budget(1000)
     monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
-    monkeypatch.setattr(endpoint_admission, "resolve_common_booley_dir", lambda: booley_dir)
+    monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
     return booley_dir
 
 
@@ -527,7 +527,7 @@ def _target_selection(
     flow: Any, work_dir: Path, *names: str, drivable_by: str = "synth"
 ) -> PreparedExecution:
     """The preparation of *flow* as a Target-selection invocation over the Targets *names*."""
-    from booley.flows.prepared_invocation import TargetSelectionInvocation
+    from booley.flows.base import TargetSelectionInvocation
     from tests.target_test_support import make_target_handle
 
     handles = tuple(make_target_handle(work_dir, n, drivable_by=(drivable_by,)) for n in names)
@@ -644,8 +644,8 @@ def test_memory_admission_survives_a_budget_it_cannot_compute(
 def test_over_budget_job_result_carries_the_memory_warning(
     harness: _Harness, memory_runtime: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from booley.flows.base import TargetSelectionInvocation
     from booley.flows.job_estimates import JobRequest
-    from booley.flows.prepared_invocation import TargetSelectionInvocation
     from booley.flows.sim.record_invocation import SimulationRecordInvocation
 
     # A 2,000 MiB peak is a 2,500 MiB estimate against the 1,000 MiB budget.
@@ -1141,8 +1141,8 @@ def _requeue_harness(
     kind: str, memory_runtime: Path, runtime: Path, monkeypatch: pytest.MonkeyPatch
 ) -> _Harness:
     """A harness whose Job is sized from the Resource History: 400 MiB, reserving 500 MiB."""
+    from booley.flows.base import TargetSelectionInvocation
     from booley.flows.job_estimates import JobRequest
-    from booley.flows.prepared_invocation import TargetSelectionInvocation
     from booley.flows.sim.record_invocation import SimulationRecordInvocation
 
     _seed_history(memory_runtime, ("demo", 400))
@@ -1757,3 +1757,40 @@ def test_inherited_slot_env_bypasses_sizing_and_sqlite_admission(
         assert context.outer_token is None
         assert context.memory_sizing is None
     assert not (fresh_slots / admission_db.DB_FILENAME).exists()
+
+
+def test_admission_and_history_resolve_linked_worktree_common_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pin_memory_budget: Callable[[int], None]
+) -> None:
+    from booley.flows import job_resources
+    from tests.subprocess_budget import run_bounded_child
+
+    project_b, wt = tmp_path / "b", tmp_path / "b_wt"
+    (project_b / ".booley").mkdir(parents=True)
+    (project_b / "f.txt").write_bytes(b"v1\n")
+    for args in (
+        ["git", "init", "-q"],
+        ["git", "add", "f.txt"],
+        ["git", "-c", "user.email=t@e.com", "-c", "user.name=T", "commit", "-qm", "init"],
+        ["git", "worktree", "add", "-q", "-b", "wt", str(wt), "HEAD"],
+    ):
+        run_bounded_child(args, cwd=project_b, check=True)
+    (wt / ".booley").mkdir()
+    pin_memory_budget(1000)
+    for name in (
+        "BOOLEY_DIR",
+        "BOOLEY_SLOTS_DIR",
+        job_slots.INHERITED_SLOT_ENV,
+        job_resources.DOCTOR_RUN_ENV,
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(wt)
+    with AdmissionGate(AsicSynthesizeFlow()).enter() as context:
+        assert context.slot_store is not None
+        assert (
+            context.slot_store.root.resolve()
+            == job_slots.slots_dir(project_b / ".booley").resolve()
+        )
+    job_resources.record_specialist("reviewer", [], 0)
+    assert len(resource_history.load_records(project_b / ".booley")) == 1
+    assert resource_history.load_records(wt / ".booley") == []

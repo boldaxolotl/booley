@@ -23,10 +23,9 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from booley.core.timefmt import LOCAL_TIMEZONE_ENV
+from booley.evidence.measurement_runs import SANDBOX_IMAGE_ID_ENV
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV
 
-# Spelled out: importing ``runtime.session_issuance`` for one name is far too heavy.
-SANDBOX_IMAGE_ID_ENV = "BOOLEY_SANDBOX_IMAGE_ID"
 # Read by the ASIC Synthesis Flow's Liberty and OpenROAD physical-file lookups.
 PDK_ROOT_ENV = "PRJ_LIB_DIR"
 

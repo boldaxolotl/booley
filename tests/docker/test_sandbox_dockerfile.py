@@ -428,7 +428,7 @@ def _write_t3code_fixture_tarball(tarball: Path, case: str) -> None:
             b"gnu-fff",
             0o644,
         )
-    if case != "missing-musl":
+    if case == "unexpected-musl":
         files["t3-9.9.9-linux-x64/node_modules/@ff-labs/fff-bin-linux-x64-musl/libfff_c.so"] = (
             b"musl-fff",
             0o644,
@@ -443,7 +443,7 @@ def _write_t3code_fixture_tarball(tarball: Path, case: str) -> None:
 
 @pytest.mark.skipif(os.name == "nt", reason="the build steps need a POSIX shell")
 @pytest.mark.parametrize(
-    "case", ["good", "checksum", "policy-refused", "missing-gnu", "missing-musl"]
+    "case", ["good", "checksum", "policy-refused", "missing-gnu", "unexpected-musl"]
 )
 def test_t3code_install_verifies_the_manifest_pin(tmp_path: Path, case: str) -> None:
     """Run the shipped install and policy steps against a fixture manifest and tarball."""
@@ -493,7 +493,7 @@ def test_t3code_install_verifies_the_manifest_pin(tmp_path: Path, case: str) -> 
         "checksum": (False, False),
         "policy-refused": (True, False),
         "missing-gnu": (False, False),
-        "missing-musl": (False, False),
+        "unexpected-musl": (False, False),
     }[case]
     assert (root / "opt/t3code").exists() == (case != "checksum")
     if case == "good":
@@ -788,9 +788,18 @@ def test_riscv_tooling_builds_on_the_runtime_base_ubuntu_digest() -> None:
 
 
 def test_no_workflow_overrides_a_riscv_tooling_build_argument() -> None:
-    """A --build-arg would change the tooling without changing its key."""
+    """A --build-arg on the riscv-tooling stage would change tooling without changing its key."""
     riscv = (_DOCKER_DIR / "Dockerfile.riscv").read_text(encoding="utf-8")
-    tooling_arguments = set(re.findall(r"^ARG ([A-Z0-9_]+)=", riscv, re.MULTILINE))
+    tooling_stage = next(
+        ref.stage
+        for ref in dockerfile_syntax.from_references(riscv)
+        if ref.alias == "riscv-tooling"
+    )
+    tooling_arguments = {
+        arg.name
+        for arg in dockerfile_syntax.build_arguments(riscv)
+        if arg.stage in {None, tooling_stage} and arg.default is not None
+    }
     assert tooling_arguments
 
     for path in [*Path(".github/workflows").glob("*.yml"), _DOCKER_DIR / "build-riscv.sh"]:
@@ -1258,3 +1267,62 @@ def test_riscv_xpack_install_aborts_on_missing_python_subdir_or_dangling_symlink
         tarball = case / "xpack.tar.gz"
         _write_xpack_fixture(tarball, gcc_version, **kwargs)
         assert _run_xpack_install(text, release, tarball, case / "opt", case / "dl.tar.gz") != 0
+
+
+def test_sandbox_dockerfiles_declare_schema_v1_labels() -> None:
+    """Each shipped Dockerfile declares schema-1 ARGs/LABELs in its final stage after the last RUN."""
+    for name, has_parent in (
+        ("Dockerfile.base", False),
+        ("Dockerfile.substrate", True),
+        ("Dockerfile.riscv", True),
+        ("Dockerfile.wheel", True),
+    ):
+        text = (_DOCKER_DIR / name).read_text(encoding="utf-8")
+        final_stage = dockerfile_syntax.from_references(text)[-1].stage
+        final_arg_objs = {
+            arg.name: arg
+            for arg in dockerfile_syntax.build_arguments(text)
+            if arg.stage == final_stage
+        }
+        final_args = {name_: arg.default for name_, arg in final_arg_objs.items()}
+        assert final_args.get("BOOLEY_IMAGE_SCHEMA") == "unknown", name
+        assert final_args.get("BOOLEY_IMAGE_INPUT_HASH") == "unknown", name
+        assert ("BOOLEY_IMAGE_PARENT_ID" in final_args) is has_parent, name
+        if has_parent:
+            assert final_args["BOOLEY_IMAGE_PARENT_ID"] == "unknown", name
+        instructions = logical_instructions(text)
+        last_run = max(item.last_line for item in instructions if item.keyword == "RUN")
+        for arg_name in (
+            ("BOOLEY_IMAGE_SCHEMA", "BOOLEY_IMAGE_INPUT_HASH", "BOOLEY_IMAGE_PARENT_ID")
+            if has_parent
+            else ("BOOLEY_IMAGE_SCHEMA", "BOOLEY_IMAGE_INPUT_HASH")
+        ):
+            assert final_arg_objs[arg_name].line > last_run, (name, arg_name)
+        tail_labels = " ".join(
+            item.value for item in instructions if item.keyword == "LABEL" and item.line > last_run
+        )
+        assert "io.booley.image.schema=${BOOLEY_IMAGE_SCHEMA}" in tail_labels, name
+        assert "io.booley.image.input-hash=${BOOLEY_IMAGE_INPUT_HASH}" in tail_labels, name
+        assert ("io.booley.image.parent-id=" in tail_labels) is has_parent, name
+        if has_parent:
+            assert "io.booley.image.parent-id=${BOOLEY_IMAGE_PARENT_ID}" in tail_labels, name
+        if name == "Dockerfile.wheel":
+            assert final_args.get("BOOLEY_WHEEL_SOURCE_FINGERPRINT") == "unknown"
+            all_labels = " ".join(item.value for item in instructions if item.keyword == "LABEL")
+            assert (
+                "io.booley.wheel.source-fingerprint=${BOOLEY_WHEEL_SOURCE_FINGERPRINT}"
+                in all_labels
+            )
+            assert "io.booley.wheel.sha256=${BOOLEY_WHEEL_SHA256}" in all_labels
+        if name == "Dockerfile.riscv":
+            tooling_stage = next(
+                ref.stage
+                for ref in dockerfile_syntax.from_references(text)
+                if ref.alias == "riscv-tooling"
+            )
+            tooling_names = {
+                arg.name
+                for arg in dockerfile_syntax.build_arguments(text)
+                if arg.stage == tooling_stage
+            }
+            assert not any(arg.startswith("BOOLEY_IMAGE_") for arg in tooling_names)

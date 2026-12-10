@@ -27,11 +27,12 @@ from booley.flows.synth.backends.yosys.discovery import (
     abc_dont_use_cells,
     resolve_liberty,
 )
-from booley.flows.synth.backends.yosys.parsing import (
-    NAND2_AREA_UM2,
-    area_to_kge,
-    parse_area_from_stat,
-    parse_params,
+from booley.flows.synth.backends.yosys.parsing import NAND2_AREA_UM2, area_to_kge
+from booley.flows.synth.backends.yosys.tristate import (
+    TRISTATE_MERGE,
+    TRISTATE_RESOLVE,
+    TristateBuffer,
+    tristate_mapping_commands,
 )
 from booley.flows.synth.mode import SYNTH_MODE_CHOICES, SynthMode
 from booley.flows.synth.timing import (
@@ -69,15 +70,14 @@ __all__ = [
     "SV2V_OUTPUT_NAME",
     "SYNTH_MODE_CHOICES",
     "StaTimingConfig",
+    "adds_slang_keep_hierarchy",
     "area_to_kge",
     "build_yosys_script",
     "detect_clock_port",
     "effective_params_filename",
     "enabled_define_names",
     "parse_abc_mapped_delay_ps",
-    "parse_area_from_stat",
     "parse_effective_parameters",
-    "parse_params",
     "resolve_frontend",
     "resolve_liberty",
     "resolve_slang_options",
@@ -104,8 +104,8 @@ def parse_abc_mapped_delay_ps(output: str) -> float | None:
 # ============================================================================
 
 
-# The one name every consumer of the transpile agrees on. The make-driven
-# synth recipe writes it, the synth Yosys script reads it, and the provenance
+# The one name every consumer of the transpile agrees on. The sv2v stage
+# command writes it, the synth Yosys script reads it, and the provenance
 # helper greps Yosys errors for it — a second spelling would silently break the
 # last of those.
 SV2V_OUTPUT_NAME = "sv2v_converted.v"
@@ -153,8 +153,8 @@ def sv2v_argv(
 ) -> list[str]:
     """The sv2v transpile command line: SystemVerilog in, one Verilog file out.
 
-    The single source of truth for the transpile invocation, shared by the
-    make-driven synthesis recipe (``syn_make._sv2v_recipe``).
+    The single source of truth for the transpile invocation, used by the
+    sv2v stage command (``syn_make.stage_commands``).
 
     Parameter overrides are deliberately absent: sv2v preserves parameter
     declarations, and the overrides are applied on the Yosys side
@@ -180,6 +180,12 @@ def _quote_yosys_path(path) -> str:
 
 
 FRONTEND_CHOICES = ("sv2v", "slang")
+
+_SLANG_KEEP_HIERARCHY = "--keep-hierarchy"
+# read_slang accepts a long option with one dash too.
+_SLANG_HIERARCHY_OPTIONS = frozenset(
+    {_SLANG_KEEP_HIERARCHY, "-keep-hierarchy", "--best-effort-hierarchy", "-best-effort-hierarchy"}
+)
 
 # What an unset Target ``flow_options.frontend`` resolves to. Named rather
 # than repeated as a literal default across the synthesis entry points.
@@ -207,13 +213,9 @@ def resolve_frontend(
     """The RTL frontend for the Yosys flows: *override* else the Target recipe.
 
     *recipe* is the selected Target's ``flow_options`` — user-authored, so a
-    wrong value is rejected loudly here rather than becoming an opaque argparse
-    crash inside the sandbox. ``None`` means "neither source picked one", which
-    callers translate to their own default (``sv2v``); it is deliberately
-    distinct from an explicit ``"sv2v"``, so ``asic_synthesize`` can keep
-    forwarding no ``--frontend`` flag at all in that case.
-
-    Shared by the synthesis CLI and Target-driven Flow.
+    wrong value is rejected loudly here rather than failing inside the sandbox.
+    ``None`` means "neither source picked one", which callers translate to
+    their own default (``sv2v``).
     """
     frontend = override or require_opt_str(recipe, "frontend", field=field)
     if frontend is not None and frontend not in FRONTEND_CHOICES:
@@ -249,6 +251,22 @@ def _string_parameter(value: str | ParameterValue, encode: Callable[[str], str])
     )
 
 
+def adds_slang_keep_hierarchy(spec: SynthSpec) -> bool:
+    """Whether Booley adds ``--keep-hierarchy`` to *spec*'s ``read_slang``.
+
+    yosys-slang flattens while it reads, so ``synth`` without ``-flatten``
+    alone keeps no hierarchy. A hierarchy option already in the Target's
+    ``slang_options`` wins: read_slang rejects a repeated option.
+    """
+    return (
+        spec.frontend == "slang"
+        and not spec.flatten
+        and not any(
+            option.split("=", 1)[0] in _SLANG_HIERARCHY_OPTIONS for option in spec.slang_options
+        )
+    )
+
+
 def _slang_read_command(
     source_files: list[Path],
     design_name: str,
@@ -256,6 +274,8 @@ def _slang_read_command(
     defines: list[str],
     params: dict[str, str | ParameterValue] | None,
     slang_options: list[str] | None = None,
+    *,
+    keep_hierarchy: bool = False,
 ) -> str:
     """Build the ``read_slang`` command that reads and lowers SystemVerilog.
 
@@ -272,6 +292,9 @@ def _slang_read_command(
     compilation unit by default, which breaks the common "defines header
     included once, macros leak across the filelist" convention that sv2v,
     Verilator, and event-driven simulators all honor.
+
+    *keep_hierarchy* adds ``--keep-hierarchy``; see
+    :func:`adds_slang_keep_hierarchy`.
     """
     q = _quote_yosys_path
     opts = [f"--top {design_name}"]
@@ -282,6 +305,8 @@ def _slang_read_command(
             f"-G {name}={_string_parameter(value, sv_byte_string_literal)}"
             for name, value in params.items()
         ]
+    if keep_hierarchy:
+        opts.append(_SLANG_KEEP_HIERARCHY)
     opts += slang_options or []
     files_str = " ".join(q(f) for f in source_files)
     return f"read_slang {' '.join(opts)} {files_str}"
@@ -296,6 +321,7 @@ def _rtl_frontend_commands(
     defines: list[str],
     params: dict[str, str | ParameterValue] | None,
     slang_options: list[str] | None,
+    keep_hierarchy: bool,
 ) -> str:
     """Read RTL and prepare the selected top for synthesis tech-mapping.
 
@@ -310,7 +336,13 @@ def _rtl_frontend_commands(
     q = _quote_yosys_path
     if frontend == "slang":
         read_src = _slang_read_command(
-            source_files, design_name, inc_dirs, defines, params, slang_options
+            source_files,
+            design_name,
+            inc_dirs,
+            defines,
+            params,
+            slang_options,
+            keep_hierarchy=keep_hierarchy,
         )
         # read_slang already applied the parameter overrides; hierarchy
         # just re-roots/-checks the design and proc lowers any remaining always
@@ -410,7 +442,12 @@ def _yosys_output_commands(lib_path: str, out_dir: str, design_name: str) -> str
 
 
 def build_yosys_script(
-    spec: SynthSpec, *, sources: list[Path], inc_dirs: list[Path], work_dir: Path
+    spec: SynthSpec,
+    *,
+    sources: list[Path],
+    inc_dirs: list[Path],
+    work_dir: Path,
+    tristate_buffer: TristateBuffer | None,
 ) -> str:
     """Build the Yosys synthesis command script string for *spec*.
 
@@ -421,8 +458,10 @@ def build_yosys_script(
 
     ``spec.frontend`` selects how the RTL enters Yosys — see
     :func:`_rtl_frontend_commands`, which builds the shared read-design prefix.
-    The tech-mapping tail (dfflibmap → ABC → stat) added here is identical for
-    both frontends.
+    The tech-mapping tail (dfflibmap → tristate map → ABC → stat) added here is
+    identical for both frontends. *tristate_buffer* is the liberty's tristate
+    buffer (:func:`~booley.flows.synth.backends.yosys.tristate.write_tristate_map`);
+    with ``None``, a tristate that still drives a port stops the run.
 
     The middle is Yosys's own ``synth`` pass. It used to be a hand-rolled
     ``opt; check -noinit; memory; fsm; techmap``, which skipped the
@@ -450,9 +489,17 @@ def build_yosys_script(
         defines=defines,
         params=spec.params,
         slang_options=list(spec.slang_options),
+        keep_hierarchy=adds_slang_keep_hierarchy(spec),
     )
     parameter_guard = _parameter_guard_commands(design_name, work_dir, defines)
     synth, premap_check = _yosys_synth_commands(spec, out_dir)
+    # Tristates are merged before ``synth`` (after an explicit flatten, so
+    # drivers in different instances share a net) and resolved after it.
+    merge = "; ".join((["flatten"] if spec.flatten else []) + list(TRISTATE_MERGE))
+    resolve = "; ".join(TRISTATE_RESOLVE)
+    tristate_map = tristate_mapping_commands(
+        tristate_buffer, design_name, work_dir, _quote_yosys_path
+    )
     dfflibmap = f"dfflibmap -liberty {lib_path}"
     abc = _build_abc_command(
         lib_path,
@@ -466,7 +513,10 @@ def build_yosys_script(
     final_check = _yosys_final_check_commands(lib_path, out_dir, design_name)
     wout = _yosys_output_commands(lib_path, out_dir, design_name)
 
-    return f"{hls}; {parameter_guard}; {synth}; {premap_check}; {dfflibmap}; {abc}; {final_check}; {wout}"
+    return (
+        f"{hls}; {parameter_guard}; {merge}; {synth}; {resolve}; {premap_check}; "
+        f"{dfflibmap}; {tristate_map}; {abc}; {final_check}; {wout}"
+    )
 
 
 def _build_abc_command(
@@ -692,7 +742,7 @@ def load_timing_config(project_root: Path | None = None) -> dict:
 
     *project_root* pins the booley.toml lookup to an explicit worktree (the
     in-process asic_synthesize configure half, ADR 0037 §8); ``None`` keeps the
-    default project-root resolution path for direct configuration.
+    default project-root resolution path.
     """
     from booley.runtime.shared_infra import load_rtl_config
 
@@ -741,16 +791,12 @@ def _resolve_synth_mode(mode: str | SynthMode | None) -> SynthMode:
 
 
 def _resolve_sta_sdc_paths(sdc: list[str] | None, root: Path | None = None) -> list[Path]:
-    """Resolve ``--sta-sdc`` paths against *root* or the active checkout.
+    """Resolve STA SDC paths against *root* or the active checkout.
 
-    STA constraint SDC files (ADR 0029): one per ``--sta-sdc``, sourced from
-    the Target's ``file_type: SDC`` fileset (the Flow forwards them) or passed
-    directly to the configure surface. A relative path resolves against
-    the Project Root (``/work`` in the Sandbox), not cwd — same
-    convention as ``--inc-dir`` / ``--extra-rtl`` — so a path the caller
-    relativized against the worktree stays valid for the generated boundary
-    command. There is no TOML fallback: ``[flows.synth.timing].sdc`` is a
-    hard-removed key.
+    STA constraint SDC files (ADR 0029) come from the Target's
+    ``file_type: SDC`` fileset. A relative path resolves against the Project
+    Root (``/work`` in the Sandbox), not cwd. There is no TOML fallback:
+    ``[flows.synth.timing].sdc`` is a hard-removed key.
     """
     if not sdc:
         return []
@@ -804,14 +850,14 @@ def synth_timing_config(
     legacy_repair_fallback: bool | None = None,
     project_root: Path | None = None,
 ) -> StaTimingConfig:
-    """Resolve simple-backend timing config from CLI overrides and booley.toml.
+    """Resolve simple-backend timing config from PPA settings and booley.toml.
 
     Physical mode is the default: Yosys mapping followed by OpenROAD placement,
     repair, parasitic estimation, and STA. Logical mode stops after Yosys and
     reports mapped area without timing.
 
     Design constraints are **not** read from ``booley.toml`` (ADR 0029). They
-    arrive only as ``--sta-sdc`` files sourced from the Target's
+    arrive only as *sdc* files sourced from the Target's
     ``file_type: SDC`` fileset. Physical synthesis requires at least one such
     file; logical synthesis does not.
 
@@ -824,11 +870,9 @@ def synth_timing_config(
     an explicit worktree (in-process configure, ADR 0037 §8); ``None`` resolves
     the active checkout lazily.
 
-    The two ``legacy_*_fallback`` controls preserve standalone callers that
-    historically sourced utilization and setup repair from
-    ``[flows.synth.timing]``. ``None`` keeps the old direct-call rule: use TOML
-    only when *ppa* is absent. The profile-aware Booley Flow passes ``False``
-    by forwarding an explicit profile.
+    The two ``legacy_*_fallback`` controls source utilization and setup repair
+    from ``[flows.synth.timing]``. ``None`` means: use TOML only when *ppa* is
+    absent. The profile-aware Booley Flow passes ``False``.
     """
     timing = load_timing_config(project_root)
     _warn_unknown_timing_keys(timing)

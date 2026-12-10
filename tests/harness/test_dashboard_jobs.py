@@ -8,7 +8,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.harness.dashboard.jobs import JobReader, JobView
 from booley.harness.dashboard.resources import Resources, ResourceSampler
 from booley.harness.standalone_job import (
@@ -44,9 +43,7 @@ def layout(tmp_path, monkeypatch):
         (booley_dir / "mcp_tools").mkdir(parents=True, exist_ok=True)
         (booley_dir / "booley.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
     monkeypatch.setenv("BOOLEY_DIR", str(control))
-    reset_cache()
     yield SimpleNamespace(main=main, control=control, worktree=worktree)
-    reset_cache()
 
 
 def snapshot_jobs(

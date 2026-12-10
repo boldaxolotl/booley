@@ -3,8 +3,8 @@
 `.booley/booley.toml` holds your Project's Booley settings. This page covers the
 Project-wide ones: Project identity, extra Protected Inputs, turning Flows and
 Specialists off, Job limits, the Agent CLIs and their billing, models, and Git
-submodules and worktree hooks. Settings for one Flow, the Sandbox, or Stealth
-Mode live on their own pages; the table below says where.
+submodules and worktree hooks. Settings for one Flow or the Sandbox live on
+their own pages; the table below says where.
 
 You rarely edit this file by hand. The `booley-setup` skill writes it during
 [setup](SETUP.md), and afterwards you ask the Developer Agent to change a
@@ -24,7 +24,6 @@ here to look up what a setting means and what its default is.
 | `[flows.mutation]` | [Mutation testing](FLOW-MUTATION.md#configuration-flowsmutation) |
 | `[sandbox]`, host `config.toml`, custom images | [SANDBOX.md](SANDBOX.md) |
 | `[eda.<tool>]` | [Commercial EDA provisioning](SANDBOX.md#commercial-eda-provisioning) |
-| `[stealth]` | [STEALTH.md](STEALTH.md) |
 | `.core` files | [TARGETS.md](TARGETS.md) |
 | Cocotb Targets | [Cocotb Targets](FLOW-SIM.md#cocotb-targets-python-testbenches) |
 | `tests.toml` | [TESTS.md](TESTS.md) |
@@ -339,21 +338,6 @@ Run this once on the host:
 git submodule update --init --recursive
 ```
 
-<details markdown>
-<summary>In stealth mode</summary>
-
-For baseline comparisons, `.booley` is its own Git repository, so initialize
-its submodules too:
-
-```bash
-git -C .booley submodule update --init --recursive
-```
-
-`booley measure` does not export `.booley` submodules. See
-[Stealth Mode](STEALTH.md).
-
-</details>
-
 Each selected submodule must be initialized locally and hold the objects for
 the commit the target revision pins. Otherwise the run stops with
 `submodule objects missing for <path>` and tells you to run
@@ -371,15 +355,6 @@ paths = ["deps/bus_pkg", "deps/axi_verif"]
 Without `paths`, every top-level submodule is exported; `paths = []` exports
 none. Unlisted submodules are left out of the export.
 Submodules nested inside a listed one are always exported.
-
-<details markdown>
-<summary>In stealth mode</summary>
-
-The list applies to the RTL repository only: baseline comparisons export every
-submodule of the `.booley` repository, while `booley measure` does not export
-`.booley` submodules. See [Stealth Mode](STEALTH.md).
-
-</details>
 
 ## Advanced setups
 

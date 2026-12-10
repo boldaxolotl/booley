@@ -4,7 +4,7 @@
 # glibc (2.36) is older than the final image's Ubuntu 26.04 (2.43), so the
 # binary's symbol requirements resolve there.  Identical to the legacy
 # Dockerfile stage so BuildKit shares the cache between the two recipes.
-FROM rust:1.99.1-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd AS bwave-builder
+FROM rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS bwave-builder
 COPY crates/bwave/ /build/bwave/
 RUN CARGO_NET_RETRY=20 CARGO_TARGET_DIR=/build/target cargo build --release --locked \
         --manifest-path /build/bwave/Cargo.toml
@@ -44,6 +44,7 @@ ARG BOOLEY_VERSION=unknown
 ARG BOOLEY_SOURCE_REVISION=unknown
 ARG BOOLEY_SOURCE_UPDATED_AT=unknown
 ARG BOOLEY_PAYLOAD_FINGERPRINT=unknown
+ARG BOOLEY_WHEEL_SOURCE_FINGERPRINT=unknown
 ARG BOOLEY_WHEEL_SHA256=unknown
 ENV BOOLEY_VERSION=${BOOLEY_VERSION} \
     BOOLEY_SOURCE_REVISION=${BOOLEY_SOURCE_REVISION} \
@@ -52,7 +53,9 @@ ENV BOOLEY_VERSION=${BOOLEY_VERSION} \
     BOOLEY_WHEEL_SHA256=${BOOLEY_WHEEL_SHA256}
 LABEL org.opencontainers.image.version=${BOOLEY_VERSION} \
       org.opencontainers.image.revision=${BOOLEY_SOURCE_REVISION} \
-      org.opencontainers.image.source=https://github.com/boldaxolotl/booley
+      org.opencontainers.image.source=https://github.com/boldaxolotl/booley \
+      io.booley.wheel.source-fingerprint=${BOOLEY_WHEEL_SOURCE_FINGERPRINT} \
+      io.booley.wheel.sha256=${BOOLEY_WHEEL_SHA256}
 
 RUN test -x "$(command -v claude)" \
     && python3 -c 'import booley, cocotb, edalize.tools.verible, edalize.tools.veriblelint, fusesoc; print(booley.__file__)' \
@@ -69,6 +72,13 @@ RUN if test -e /booley || test -L /booley; then \
     && ln -sfn "$DOCS_DIR" /booley-docs \
     && chown -h root:root /booley-docs \
     && test -f /booley-docs/TROUBLESHOOTING.md
+
+ARG BOOLEY_IMAGE_SCHEMA=unknown
+ARG BOOLEY_IMAGE_INPUT_HASH=unknown
+ARG BOOLEY_IMAGE_PARENT_ID=unknown
+LABEL io.booley.image.schema=${BOOLEY_IMAGE_SCHEMA} \
+      io.booley.image.input-hash=${BOOLEY_IMAGE_INPUT_HASH} \
+      io.booley.image.parent-id=${BOOLEY_IMAGE_PARENT_ID}
 
 USER agent
 WORKDIR /work

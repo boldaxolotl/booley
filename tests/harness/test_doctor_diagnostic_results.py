@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
-import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -202,8 +201,8 @@ def test_host_doctor_fails_once_for_a_devcontainers_container(tmp_path, monkeypa
         devcontainers=devcontainers,
         setup_project=setup_project,
     )
-    stop_cmd = "& 'docker' 'stop' 'editor'" if os.name == "nt" else "docker stop editor"
-    rm_cmd = "& 'docker' 'rm' 'editor'" if os.name == "nt" else "docker rm editor"
+    stop_cmd = "docker stop editor"
+    rm_cmd = "docker rm editor"
     expected_fix = f"on the host run `{stop_cmd}` and `{rm_cmd}`, then run `booley session up`"
     if case == "other-folder":
         assert not [f for f in result.findings if "editor" in f.message]
@@ -407,7 +406,6 @@ _OBSERVATIONS = [
     ("config", lambda f: f.message in {"booley.toml parses", "booley.toml missing"}),
     ("upgrade", lambda f: f.message.startswith("Booley release review current")),
     ("guidance", lambda f: f.check_id == "guidance.links-unhealthy"),
-    ("project-data-branch", lambda f: f.message.startswith("Booley Directory branch alignment")),
     ("prune", lambda f: "gc.worktreePruneExpire" in f.message),
     ("line-endings", lambda f: "working tree is container-safe" in f.message),
     ("shadow", lambda f: f.check_id == "fusesoc.worktree-core-shadow"),
@@ -609,38 +607,28 @@ def _core_tree_project(root: Path) -> Path:
         encoding="utf-8",
         newline="\n",
     )
-    # An `expression` parameter is a hard
-    # security FAIL and a generator script a Scope-dependent advisory; `hw/` is a nonstandard
-    # directory only the `.core` fileset names, so a Scope hardcoded to `rtl/`, `tb/` misses it.
+    # An `expression` parameter is a hard structural security FAIL; generator scripts
+    # no longer emit `core.security-scope-advisory`, so the waiver below goes unmatched.
     (root / "sec.core").write_text(
         "CAPI=2:\n"
         "name: ::sec:0\n"
         "filesets:\n"
         "  rtl: {files: [rtl/dut.sv: {file_type: systemVerilogSource}]}\n"
         "  tb: {files: [tb/tb.sv: {file_type: systemVerilogSource}], tags: [tb]}\n"
-        "  hw: {files: [hw/top.sv: {file_type: systemVerilogSource}]}\n"
         "parameters:\n"
         "  width: {datatype: expression, paramtype: vlogparam}\n"
         "generators:\n"
         "  gen: {command: rtl/gen.py}\n"
-        "  hw_gen: {command: hw/gen.py}\n"
-        "  fw_gen: {command: fw/gen.py}\n"
         "targets:\n"
         "  sim_sec:\n"
         "    flow: sim\n"
         "    flow_options: {tool: verilator, booley: {doctor: [sim]}}\n"
-        "    filesets: [rtl, tb, hw]\n"
+        "    filesets: [rtl, tb]\n"
         "    toplevel: tb\n",
         encoding="utf-8",
         newline="\n",
     )
-    (root / "hw").mkdir()
-    (root / "hw" / "gen.py").write_text("print('generated')\n", encoding="utf-8", newline="\n")
     (root / "rtl" / "gen.py").write_text("print('generated')\n", encoding="utf-8", newline="\n")
-    # No `.core` fileset names `fw/`, so it is outside the write Scope and its generator is
-    # no advisory: a hardcoded `fw/*` in Doctor's Scope would add one (#4052).
-    (root / "fw").mkdir()
-    (root / "fw" / "gen.py").write_text("print('generated')\n", encoding="utf-8", newline="\n")
     # Vendored (no Doctor Target) with a provider block, at the root so its
     # relative path has no separator: a NOTE.
     (root / "upstream.core").write_text(
@@ -694,10 +682,6 @@ FuseSoC .core checks
   !  2 .core-referenced file(s) exist on disk but are untracked by git (rtl/dut.sv, tb/tb.sv) — if gitignored (vendored firmware / build artifact), force-add with `git add -f <file>` and verify with `git ls-files <file>`; a fresh clone or CI checkout will lack them  project.core-file-untracked:rtl/dut.sv,tb/tb.sv
   ✗  .core security [expr_param] sec.core: parameter 'width' declares datatype 'expression', which is not a CAPI2 literal (bool/file/int/real/str). An HDL expression cannot be a faithful -G vlogparam and Booley ships no evaluator.
      → give parameter 'width' a literal datatype (bool, file, int, real or str) and the literal value as its default
-  ~  .core security [in_scope_script] sec.core: generator 'gen' references 'rtl/gen.py', which is inside the agent's write Scope and therefore mutable. generator and hook scripts must sit outside the agent's write Scope, so they are not files the agent edits as part of its work. (advisory: doctor audits the union of writable category dirs, without a change-specific scope — the binding check runs at commit time)  core.security-scope-advisory:sec.core:-
-     → reason: Accepted for this fixture
-  ~  .core security [in_scope_script] sec.core: generator 'hw_gen' references 'hw/gen.py', which is inside the agent's write Scope and therefore mutable. generator and hook scripts must sit outside the agent's write Scope, so they are not files the agent edits as part of its work. (advisory: doctor audits the union of writable category dirs, without a change-specific scope — the binding check runs at commit time)  core.security-scope-advisory:sec.core:-
-     → reason: Accepted for this fixture
   ·  tests.toml not present (each sim Target runs its testbench's default test)
 """
 
@@ -711,8 +695,14 @@ def test_core_tree_section_output_is_pinned(tmp_path, monkeypatch, capsys):
     booley_dir = _core_tree_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     result = run_doctor(tmp_path, verbose=True, record_clean=True)
-    section = _core_tree_section(capsys.readouterr().out, tmp_path)
+    output = capsys.readouterr().out
+    section = _core_tree_section(output, tmp_path)
     assert section == _CORE_TREE_SECTION.rstrip("\n")
+    assert result.counts["waived"] == 0
+    assert (
+        "Doctor waiver did not match an active warning: "
+        "core.security-scope-advisory subject='sec.core:-'"
+    ) in output
     assert result.exit_code == 1
 
 
@@ -783,7 +773,7 @@ FuseSoC .core checks
   !  1 .core-referenced file(s) exist on disk but are untracked by git (tb/tb.sv) — if gitignored (vendored firmware / build artifact), force-add with `git add -f <file>` and verify with `git ls-files <file>`; a fresh clone or CI checkout will lack them  project.core-file-untracked:tb/tb.sv
   !  1 $readmemh/$readmemb memory image(s) exist on disk but are untracked by git (fw/boot.vmem) — if gitignored (vendored firmware / build output), force-add with `git add -f <file>`; a fresh clone or CI checkout will lack them and the sim boots uninitialized RAM  project.memory-image-untracked:fw/boot.vmem
   !  1 committed artifact(s) look built from in-repo source (firmware/firmware.hex) — ship the toolchain in the sandbox image and rebuild on demand (project Dockerfile + post-setup hook) instead of committing a frozen blob (booley-setup SKILL.md)  project.committed-build-artifact:firmware/firmware.hex
-  ✓  .core security validation passed (no fpga hooks / expr-params / in-scope scripts)
+  ✓  .core security validation passed (no fpga hooks / expr-params)
   ·  tests.toml not present (each sim Target runs its testbench's default test)
 """
 

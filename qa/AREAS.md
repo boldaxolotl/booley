@@ -66,7 +66,7 @@ optional is not covered by a primary run.
 | Measured Commits kept by tree | [coverage/cov-closure](missions/coverage/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/repair](missions/taxi/MISSION.md) |
 | Measurement cancellation and recovery | [gui/stop-resume](missions/gui/MISSION.md), [uart/measure-resume](missions/uart/MISSION.md) (optional) |
 | Measurement Report | [gui/measure-report](missions/gui/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/repair](missions/taxi/MISSION.md) |
-| Worktree branch integration (paired when printed) | [taxi/observability](missions/taxi/MISSION.md), [uart/feature](missions/uart/MISSION.md) |
+| Worktree branch integration | [taxi/observability](missions/taxi/MISSION.md), [uart/feature](missions/uart/MISSION.md) |
 | Crash resume and idempotence | [coverage/cov-retention](missions/coverage/MISSION.md), [gui/stop-resume](missions/gui/MISSION.md), [uart/measure-resume](missions/uart/MISSION.md) (optional) |
 | Trace Artifact | [taxi/bwave](missions/taxi/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
 | Trace registry | [taxi/bwave](missions/taxi/MISSION.md) |
@@ -77,8 +77,6 @@ optional is not covered by a primary run.
 | Dashboard | [gui/dashboard-default](missions/gui/MISSION.md), [gui/dashboard-live](missions/gui/MISSION.md), [gui/matrix](missions/gui/MISSION.md), [gui/stop-resume](missions/gui/MISSION.md) |
 | Terminal output rendering | [gui/terminal-output](missions/gui/MISSION.md) |
 | Dashboard Run form | [gui/run-wizard](missions/gui/MISSION.md) |
-| Stealth Mode | [taxi/setup](missions/taxi/MISSION.md), [uart/bootstrap-init](missions/uart/MISSION.md), [uart/final-regression](missions/uart/MISSION.md) |
-| Stealth core projection | [picorv32/baseline](missions/picorv32/MISSION.md) |
 | Git safety policy | none: taxi takes it over in #3899 |
 | Sandbox isolation | [coverage/cov-analyst](missions/coverage/MISSION.md), [taxi/isolation](missions/taxi/MISSION.md), [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional), [uart/sandbox-isolation](missions/uart/MISSION.md) |
 | Feedback reporting | [uart/interactive-surface](missions/uart/MISSION.md) |

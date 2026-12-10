@@ -16,7 +16,7 @@ import pytest
 
 from booley.core.file_lock import LockContentionError, acquire_file_lock
 from booley.flows.run_log import RUN_LOG_NAME
-from booley.flows.sim import build_session
+from booley.flows.sim import build_session, selftest_overlay
 from booley.flows.sim.build_session import (
     SimulationBuildSession,
     SimulationBuildSlotError,
@@ -27,7 +27,6 @@ from booley.flows.sim.build_session import (
     snapshot_build_inputs,
     snapshot_generation_files,
 )
-from booley.fusesoc import selftest_overlay
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.flows.sim.test_build_reuse import _handle
@@ -73,8 +72,8 @@ def test_resolved_compile_surface_is_target_scoped_and_snapshot_is_walk_free(
     assert project_compile_surface(surface) == before
     config = tmp_path / ".booley/booley.toml"
     config.parent.mkdir(exist_ok=True)
-    config.write_text("[stealth]\nenabled = true\n", encoding="utf-8")
-    assert project_compile_surface(surface) != before
+    config.write_text("[flows.sim]\n", encoding="utf-8")
+    assert project_compile_surface(surface) == before
 
 
 def test_compile_surface_resolution_normalizes_a_stale_target(tmp_path: Path) -> None:

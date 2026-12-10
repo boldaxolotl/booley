@@ -9,7 +9,8 @@ from typing import Any
 
 import pytest
 
-from booley.flows.metric_declarations import FlowMetricValues
+from booley.flows.metric_declarations import Better, FlowMetricValues
+from booley.flows.sim.custom_metrics import CustomSimMetric
 from booley.measurement import run_store
 from booley.measurement.report import (
     agent_summary,
@@ -20,8 +21,7 @@ from booley.measurement.report import (
 from booley.measurement.run_document import RunStatus, Verdict
 from booley.measurement.run_store import FlowReport, MeasurementStore, StoredRun
 from booley.presentation import colors
-from booley.runtime.pinned_history import FileCommitError
-from tests.measurement.metrics_project_support import AREA, SYNTH, versioned_case
+from tests.measurement.metrics_project_support import AREA, SYNTH
 from tests.measurement.test_base_run import Entry, Table, build_run, values
 from tests.measurement.test_run_store import (
     fingerprint,
@@ -349,19 +349,31 @@ def test_delta_reads_no_base_run_then_no_base_value(tmp_path: Path) -> None:
         Entry("area_kge", "area_kge", 12.3),
     )
     table = Table("synth", entries, values(plain={"cell_count": 90, "tests_total": 5}))
-    stored = store.write(build_run(key_of(repo, head), "head", (table,)), [])
+    ipc = (CustomSimMetric("ipc", Better.HIGHER, "instr/cycle"),)
+    sim = Table(
+        "sim",
+        (Entry("smoke.ipc", "ipc", 1.1, prefix="smoke", test_run="smoke@1"),),
+        values(per_test={"ipc": {"smoke@1": 1.1}}),
+        custom=ipc,
+    )
+    stored = store.write(build_run(key_of(repo, head), "head", (table, sim)), [])
+    document = json.loads(stored.path.read_text(encoding="utf-8"))
+    assert document["rules"][1]["custom_metrics"] == [
+        {"name": "ipc", "better": "higher", "unit": "instr/cycle", "sentinel": None}
+    ]
 
     without = markdown_report(view_of(repo, store, stored, head))
 
-    assert section(without, "Metrics").count("no base run") == 3
+    assert section(without, "Metrics").count("no base run") == 4
     assert f"no base run; create it with `booley measure --all {base}`" in without
 
     base_values = values(plain={"cell_count": 80, "area_kge": 12.0, "tests_total": 5})
+    base_sim = Table("sim", values=values(per_test={"ipc": {"smoke@1": 1.3}}), custom=ipc)
     store.write(
         build_run(
             key_of(repo, base),
             "base",
-            (Table("synth", values=base_values),),
+            (Table("synth", values=base_values), base_sim),
             toolchain=fingerprint("sha256:b"),
         ),
         [],
@@ -374,6 +386,8 @@ def test_delta_reads_no_base_run_then_no_base_value(tmp_path: Path) -> None:
     assert "base run `base`" in compared
     assert "toolchain differs from the base run: booley" in compared
     assert "worse than base: core synth cell_count_max 80 → 90" in compared
+    assert metric_row(compared, "ipc (instr/cycle)")[6] == "-0.2"
+    assert "worse than base: core sim smoke.ipc 1.3 → 1.1" in compared
 
     # The commit on ``main`` is its own base: no Base, no Δ, nothing compared.
     own = store.write(make_run(key_of(repo, base), "own", flow="synth"), [])
@@ -495,61 +509,25 @@ def test_targets_without_metrics_are_named_on_one_line(tmp_path: Path) -> None:
     assert "Targets with no metrics" not in terminal_report(every)
 
 
-def stored_in_versioned_case(tmp_path: Path) -> tuple[Path, Path, MeasurementStore, StoredRun]:
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    checkout, booley = versioned_case(tmp_path, "standalone")
-    head = git(checkout, "rev-parse", "HEAD")
-    store = MeasurementStore(booley)
-    run = make_run(key_of(checkout, head), "r1", flow="synth")
-    stored = store.write(replace(run, protected_paths=(".booley/metrics.toml",)), [])
-    return checkout, booley, store, stored
+def test_a_stored_view_from_an_older_release_still_renders(tmp_path: Path) -> None:
+    """A stored 0.5.x ``measure`` Job report can name a separate Booley Directory."""
+    repo, _, head = feature_repo(tmp_path)
+    store = MeasurementStore(repo / ".booley")
+    stored = store.write(make_run(key_of(repo, head), "r1", flow="synth"), [])
+    full = view_of(repo, store, stored, head)
+    view = full["view"]
+    view["commit"].update(booley_tree="a" * 40, booley_commit="b" * 40)
+    view["rules_base"] = {"commit": "c" * 40, "choice": "merge-base with local main"}
+    view["protected_edits"]["booley_directory"] = ["booley.toml", "metrics.toml"]
 
+    markdown = markdown_report(full)
 
-def test_versioned_booley_directory_names_the_rules_base(tmp_path: Path) -> None:
-    checkout, booley, store, stored = stored_in_versioned_case(tmp_path / "a")
-    head = git(checkout, "rev-parse", "HEAD")
-    full = view_of(checkout, store, stored, head)
-    view, markdown = full["view"], markdown_report(full)
-
-    main = git(booley, "rev-parse", "main")
-    assert view["rules_base"]["commit"] == main
-    assert view["protected_edits"]["booley_directory"] == ["booley.toml", "metrics.toml"]
-    assert view["amber"] == ["metrics.toml changed"]
-    commit = view["commit"]
-    assert commit["booley_commit"] == git(booley, "rev-parse", "HEAD")
     header = section(markdown, "Run")
-    assert (
-        f"Booley Directory tree `{commit['booley_tree']}` (commit `{commit['booley_commit']}`)"
-        in header
-    )
-    assert f"rules Base `{main}` (" in header
-    assert "Run r1: metrics.toml changed" in header
+    assert f"Booley Directory tree `{'a' * 40}` (commit `{'b' * 40}`)" in header
+    assert f"rules Base `{'c' * 40}` (merge-base with local main)" in header
     assert "protected edits in the Booley Directory: booley.toml, metrics.toml" in markdown
-    # A later paired commit moves HEAD; the stored one still decides.
-    write(booley / "metrics.toml", SYNTH + "area_kge_max = 999\n")
-    git(booley, "commit", "-q", "-m", "later", "--", "metrics.toml")
-    later = view_of(checkout, store, stored, head)["view"]
-    assert later["protected_edits"] == view["protected_edits"]
-
-    # No Base for the paired commit: say why instead of an empty rules diff.
-    checkout, booley, store, stored = stored_in_versioned_case(tmp_path / "b")
-    for change_branch in (("-m", "feature", "trunk"), ("-D", "main")):
-        git(booley, "branch", *change_branch)
-    reason = "neither origin/HEAD nor local main exists"
-    bare_view = view_of(checkout, store, stored, git(checkout, "rev-parse", "HEAD"))
-    bare, text = bare_view["view"], markdown_report(bare_view)
-    assert bare["rules_base"]["no_base"] == reason
-    assert bare["amber"] == []  # nothing compared, nothing amber
-    assert f"- rules: no base: {reason}" in text
-
-    # A paired commit that no longer exists is not a "shares no history" case.
-    checkout, _, store, stored = stored_in_versioned_case(tmp_path / "c")
-    document = json.loads(stored.path.read_text(encoding="utf-8"))
-    document["booley_commit"] = "c" * 40
-    stored.path.write_bytes(json.dumps(document).encode())
-    (gone,) = store.history(stored.key)
-    with pytest.raises(FileCommitError):
-        view_of(checkout, store, gone, git(checkout, "rev-parse", "HEAD"))
+    view["rules_base"] = {"commit": None, "no_base": "neither origin/HEAD nor local main exists"}
+    assert "- rules: no base: neither origin/HEAD nor local main exists" in markdown_report(full)
 
 
 def busy_view(tmp_path: Path) -> dict[str, Any]:

@@ -64,7 +64,8 @@ class Project(NamedTuple):
         cmd = launcher.launcher_command(
             stealth_core_root=self.cores, project_root=self.root, **extra
         )
-        base = cmd if launched else [sys.executable, "-P", "-m", "fusesoc.main"]
+        # Without the roots the launcher is plain FuseSoC, loading simplesat on 3.15 (#7146).
+        base = cmd if launched else launcher.launcher_command()
         config = ["--config", str(self.tmp / "fusesoc.conf"), "--cores-root", str(self.cores)]
         command = [*base, *config, "run", "--build-root", "build", *args, "::toy:0"]
         return run_bounded_child(command, cwd=self.tmp)
@@ -209,12 +210,101 @@ def test_launcher_applies_an_option_patch(project: Project, api: str, simulator:
     assert _snapshot(project.root) == before  # the Project tree stays unchanged
 
 
+_TOY = "CAPI=2:\nname: ::toy:0\nfilesets:\n  rtl: {{files: [{file}], file_type: verilogSource}}\n"
+_TOY += "targets:\n  plain: {{default_tool: icarus, filesets: [rtl], toplevel: top}}\n"
+
+
+@pytest.mark.parametrize("configured", [False, True], ids=["cores-root", "configured-libraries"])
+def test_launcher_prunes_booley_and_configured_ignored_dirs(
+    tmp_path: Path, configured: bool
+) -> None:
+    """Directories named by ``--ignored-dirs-file`` and by the configuration are not walked."""
+    launcher = import_module("booley.fusesoc.launcher")
+    proj = tmp_path / "proj"
+    for directory, file in {".": "rtl/top.v", "a": "gone.v", "b": "gone.v"}.items():
+        (proj / directory).mkdir(parents=True, exist_ok=True)
+        (proj / directory / "toy.core").write_bytes(_TOY.format(file=file).encode())
+    (proj / "rtl").mkdir()
+    (proj / "rtl" / "top.v").write_bytes(b"module top;\nendmodule\n")
+    config = f"[main]\ncache_root = {tmp_path / 'c'}\nignored_dirs = {proj / 'b'}\n"
+    if configured:  # configured walks come before --cores-root, so they must prune as well
+        config += f"[library.p]\nlocation = {proj}\nsync-type = local\n"
+        config += f"[library.stale]\nlocation = {proj / 'a'}\nsync-type = local\n"
+    (tmp_path / "fusesoc.conf").write_bytes(config.encode())
+    ignored = tmp_path / "ignored.json"  # outside the project, as Booley's setup writes it
+    ignored.write_text(launcher.ignored_dirs_document({proj: [str(proj / "a")]}), encoding="utf-8")
+    command = launcher.launcher_command(ignored_dirs_file=ignored)
+    command += ["--config", str(tmp_path / "fusesoc.conf"), "--cores-root", str(proj)]
+    command += ["run", "--build-root", "build", "--setup", "--target", "plain", "::toy:0"]
+
+    result = run_bounded_child(command, cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    edam = yaml.safe_load(next((tmp_path / "build").rglob("*.eda.yml")).read_bytes())
+    assert [Path(f["name"]).name for f in edam["files"]] == ["top.v"]
+
+
+def test_ignored_dirs_option_is_scoped_per_library_root() -> None:
+    launcher = import_module("booley.fusesoc.launcher")
+    root, other = Path(os.path.realpath(Path.cwd())), Path(os.path.realpath(Path.cwd())) / "other"
+    pruned = {root: [str(root / "build")], other: []}
+    document = {str(root): [str(root / "build")], str(other): []}
+    assert launcher.ignored_dirs_document(pruned) == json.dumps(
+        document, sort_keys=True, separators=(",", ":")
+    )
+    assert launcher.ignored_dirs_document({root: []}) is None
+    manager = launcher.IgnoringCoreManager(
+        Config(),
+        ignored_dirs={str(root): frozenset({str(root / "build")}), str(other): frozenset()},
+    )
+    seen: list[list[str]] = []
+    manager._load_cores = lambda library, ignored: seen.append(list(ignored))  # pyright: ignore[reportAttributeAccessIssue]
+    manager.add_library(Library("l", str(other)), ["cfg"])
+    manager.add_library(Library("n", str(root / "build" / "x")), ["cfg"])
+    manager.add_library(Library("m", str(root / "elsewhere")), ["cfg"])
+    manager.add_library(Library("up", str(root.parent)), ["cfg"])  # walks the roots below it
+    assert seen == [["cfg"], ["cfg", str(root / "build")], ["cfg", str(root / "build")]]
+
+
+def test_library_inside_a_pruned_symlink_target_outside_every_root_is_skipped() -> None:
+    launcher = import_module("booley.fusesoc.launcher")
+    root = Path(os.path.realpath(Path.cwd()))
+    target = root.parent / "cache"  # what a ``build`` link in the root points at
+    manager = launcher.IgnoringCoreManager(
+        Config(), ignored_dirs={str(root): frozenset({str(target)})}
+    )
+    seen: list[list[str]] = []
+    manager._load_cores = lambda library, ignored: seen.append(list(ignored))  # pyright: ignore[reportAttributeAccessIssue]
+    manager.add_library(Library("stale", str(target / "stale")), ["cfg"])
+    manager.add_library(Library("other", str(root.parent / "other")), ["cfg"])
+    assert seen == [["cfg", str(target)]]
+
+
 @pytest.mark.parametrize(
     "argument", ["--stealth-core-root=.", '--option-patch={"add_options":{}}'], ids=["lone", "bad"]
 )
 def test_main_rejects_malformed_leading_options(argument: str) -> None:
     with pytest.raises(SystemExit):
         import_module("booley.fusesoc.launcher").main([argument, "run"])
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [None, b"[]", b'{"rel":[]}', b"ABS", b"nope", b"\xff", b"[" * 100_000],
+    ids=["missing", "list", "relative-root", "relative-dir", "not-json", "not-utf8", "nested"],
+)
+def test_main_rejects_an_unreadable_ignored_dirs_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], contents: bytes | None
+) -> None:
+    file = tmp_path / "ignored.json"
+    if contents is not None:
+        file.write_bytes(contents.replace(b"ABS", json.dumps({str(tmp_path): ["rel"]}).encode()))
+    with pytest.raises(SystemExit) as excinfo:
+        import_module("booley.fusesoc.launcher").main([f"--ignored-dirs-file={file}", "run"])
+    assert excinfo.value.code == 2
+    error = capsys.readouterr().err
+    assert "--ignored-dirs-file" in error
+    assert str(file) in error
 
 
 def test_option_patch_boundary_and_confirmation() -> None:

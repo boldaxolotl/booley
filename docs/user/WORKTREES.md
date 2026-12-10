@@ -35,23 +35,6 @@ root `AGENTS.md` and `CLAUDE.md` to the guidance file in the worktree's own
 Booley Directory, if it has one. Running the command again keeps what exists,
 repairs those links, and runs the hook again. Git submodules are not filled in.
 
-<details markdown>
-<summary>In stealth mode</summary>
-
-With [Stealth Mode](STEALTH.md), your Booley Directory is its own Git
-repository, so the worktree gets a **Paired Checkout** instead: a checkout of
-its last commit on branch `booley-worktree/<folder>`. Uncommitted and untracked
-files are left out, and one warning names them. Commit them first if the
-worktree needs them.
-
-Each run also deletes the `booley-worktree/*` branches whose worktree is gone
-and whose commits are all on the Booley Directory's branch. Doctor warns about
-the others (`project-data.worktree-branch-kept`) with the command that merges or
-deletes each. A reused folder name whose old branch holds commits of its own
-fails, naming the branch: merge or delete it, then run again.
-
-</details>
-
 Outside a Booley Project the command does nothing and exits 0. It refuses the
 main checkout.
 
@@ -62,7 +45,7 @@ worktree. To remove one made with Git, run `git worktree remove <worktree>`
 from the main checkout or another worktree.
 
 Nothing copies anything out first. Deleting a worktree deletes the Flow reports
-and build trees kept in it, and uncommitted edits in its Paired Checkout. Its
+and build trees kept in it, and uncommitted edits in its Booley Directory. Its
 commits stay on its branch, but commits made on a detached HEAD belong to no
 branch: create a branch for them first. Copy out a report you still need before
 you delete the worktree.

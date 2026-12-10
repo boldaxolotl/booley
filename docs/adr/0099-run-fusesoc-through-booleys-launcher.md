@@ -17,15 +17,26 @@ would be stale and large.
 
 ## Decision
 
-- **Booley runs FuseSoC through its own launcher** (`booley.fusesoc.launcher`),
-  a script run by path with `python -P`, so its directory is not put on
-  `sys.path`. A local core found under the Stealth core root gets its fileset
-  root at the Project Root and keeps its core root. A `provider:` core and a
-  core outside the Stealth core root keep FuseSoC's roots.
+- **Booley runs FuseSoC through its own launcher** (`booley.fusesoc.launcher`)
+  for every run: a script run by path with `python -P`, so its directory is
+  not put on `sys.path`. A local core found under the Stealth core root gets
+  its fileset root at the Project Root and keeps its core root. A `provider:`
+  core and a core outside the Stealth core root keep FuseSoC's roots.
 - **The roots and the option patch are leading command-line options**, not
-  environment variables: a recorded command explains itself, and nothing
-  leaks into generators or hooks. The rest of the command line is FuseSoC's
-  own.
+  environment variables: a recorded command explains itself, and nothing leaks
+  into generators or hooks. The rest of the command line is FuseSoC's own.
+- **The ignored directories keep a stale copy from replacing a core.** Booley's
+  core library plan lists, per library, the directories its own discovery
+  skips. The launcher replaces FuseSoC's `CoreManager` for the process with a
+  subclass that adds the directories of the closest mapped library root (every
+  root's, for a library above them) to each library walk, beside the
+  `ignored_dirs` of the user's FuseSoC configuration, and registers no library
+  inside one. Setup therefore does not depend on the `FUSESOC_IGNORE` marker,
+  which protects FuseSoC runs started by hand. The directories travel in a JSON
+  file named by the leading `--ignored-dirs-file` option, because a large
+  tree's list can outgrow one argument. Setup writes it outside the Project
+  Root and deletes it after the run, whatever the outcome, so a recorded setup
+  command names a file that is gone; a preview omits it.
 - **The launcher also applies an option patch** to one run: tool options to
   add, authored options to remove, and files or include directories to add,
   by absolute path. It replaces FuseSoC's `Edalizer` for the process with a
@@ -39,9 +50,10 @@ would be stale and large.
   assign the subclass to their `CoreManager` instead. Directories are compared
   by identity, not spelling, so a symlinked Booley Directory and a
   case-insensitive file system behave as the plain case.
-- **The launcher imports only FuseSoC and the standard library**: it runs
-  where `booley` cannot be imported (a Measured Commit's environment, the
-  preflight of a checkout run). An architecture test enforces it.
+- **The launcher imports only FuseSoC, the standard library, and its sibling
+  simplesat shim**: it runs where `booley` cannot be imported (a Measured
+  Commit's environment, a checkout run's preflight). An architecture test
+  enforces it.
 - **Running `fusesoc` by hand against Stealth cores is unsupported.**
 
 ## Consequences
@@ -51,7 +63,10 @@ would be stale and large.
   the pinned FuseSoC guard it: a FuseSoC update fails the version test first,
   and a test fails if FuseSoC ever resolves a Stealth core without the
   launcher, which then may no longer be needed. The same holds for the
-  `Edalizer` replacement and option patching.
+  `Edalizer` and `CoreManager` replacements and option patching.
+- A temporary second exception loads simplesat on Python 3.15 in the launcher
+  and in any process that imports `booley.fusesoc`, until simplesat releases
+  its fix (#7146).
 - A file that exists beside a Stealth core wins in FuseSoC's export, which
   looks in the core root first. Stealth cores must not carry such files.
 
@@ -61,6 +76,10 @@ would be stale and large.
   a recorded command no longer says what it ran.
 - **Rewriting each core's file paths** into absolute paths before the run: the
   cores on disk would differ from the ones the engineer wrote.
+- **The ignored directories inline** as one JSON option: Linux limits one
+  argument to 128 KiB and Windows a command line to 32,767 characters.
+- **Relying on the `FUSESOC_IGNORE` marker** for setup: it is absent until
+  `booley init` and does not cover `build`.
 - **A fork of FuseSoC**: Booley would carry and release it.
 - **FuseSoC backend arguments** for the patch: FuseSoC splits them at spaces,
   and they cannot remove authored options or add files.

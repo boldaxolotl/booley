@@ -13,6 +13,7 @@ from booley.flows.sim.record_files import document_digest
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 
 from .record.artifact_reference import report_artifact_reference
+from .record.checkpoint import CHECKPOINT_MAX_BYTES
 from .record.pre_sim_evidence import PreSimFiring
 
 _Firings = Mapping[tuple[str, str, str, int], PreSimFiring]
@@ -123,16 +124,16 @@ def _register_pre_sim_role(roles, manifest_refs, firing, invocation, current) ->
     role_detail = roles.setdefault(role, {"total": 0, "current": 0, "manifests": []})
     role_detail["total"] += 1
     role_detail["current"] += int(current)
-    if firing.manifest_path not in manifest_refs:
-        manifest_refs[firing.manifest_path] = report_artifact_reference(
-            firing.manifest_path,
+    if firing.simulation_path not in manifest_refs:
+        manifest_refs[firing.simulation_path] = report_artifact_reference(
+            firing.simulation_path,
             report_invocation=invocation,
             external_origin_target=firing.target_root,
-            kind="simulation_record_manifest",
+            kind="simulation_projection",
             owner=str(document["simulation_record_id"]),
-            maximum=16 * 1024 * 1024,
+            maximum=CHECKPOINT_MAX_BYTES,
         )
-    manifest_ref = manifest_refs[firing.manifest_path]
+    manifest_ref = manifest_refs[firing.simulation_path]
     if manifest_ref not in role_detail["manifests"]:
         role_detail["manifests"].append(manifest_ref)
     role_detail["external_origin_requires_context"] = role_detail.get(

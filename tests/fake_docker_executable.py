@@ -127,6 +127,9 @@ def _container_answers(name: str, value: Any, template: str | None) -> dict[str 
     answers |= {"{{.Image}}": image, "{{json .Image}}": json.dumps(image)}
     answers["{{.State.Running}}"] = json.dumps(document["State"]["Running"])
     answers["{{json .Config.Labels}}"] = labels
+    answers["{{json .NetworkSettings.Networks}}"] = json.dumps(
+        document["NetworkSettings"]["Networks"]
+    )
     return answers | _label_answer(document["Config"], template)
 
 
@@ -271,6 +274,7 @@ _RUN_FLAGS = {
     "--detach",
     "--rm",
     "--init",
+    "--read-only",
     "-i",
     "-t",
     "--privileged",
@@ -376,8 +380,17 @@ def _create_container(state: _State, args: list[str]) -> _Result:
     image = state["images"][key]
     state["counter"] += 1
     name = f"inert-{state['counter']}"
-    files = {} if isinstance(image, str) else image.get("Files", {})
-    state["containers"][name] = {"Image": _id(image), "Running": False, "Files": files}
+    record = {} if isinstance(image, str) else image
+    # An image's declared VOLUME paths each get an anonymous volume, as Docker does.
+    anonymous = [f"{name}-anonymous-{index}" for index, _ in enumerate(record.get("Volumes", ()))]
+    for volume in anonymous:
+        state["volumes"][volume] = {}
+    state["containers"][name] = {
+        "Image": _id(image),
+        "Running": False,
+        "Files": record.get("Files", {}),
+        "Anonymous": anonymous,
+    }
     return 0, name + "\n", ""
 
 
@@ -396,7 +409,13 @@ def _copy_out(state: _State, args: list[str]) -> _Result:
 
 
 def _remove_container(state: _State, args: list[str]) -> _Result:
-    return _change_container(state, args[1:])
+    name = _container(state["containers"], args[-1])
+    anonymous = [] if name is None else _record(state["containers"][name]).get("Anonymous", [])
+    result = _change_container(state, args[1:])
+    if result[0] == 0 and "-v" in args:
+        for volume in anonymous:
+            state["volumes"].pop(volume, None)
+    return result
 
 
 def _network_command(state: _State, args: list[str]) -> _Result:
@@ -421,8 +440,14 @@ def _network_command(state: _State, args: list[str]) -> _Result:
         state["containers"][args[-1]] = container
     else:
         record = _network(networks[name])
-        if "{{.Internal}}" in args:
-            return 0, json.dumps(record.get("Internal", False)) + "\n", ""
+        fields = {
+            "{{.Internal}}": record.get("Internal", False),
+            "{{json .Labels}}": record.get("Labels", {}),
+            "{{json .Options}}": record.get("Options", {}),
+        }
+        for template, value in fields.items():
+            if template in args:
+                return 0, json.dumps(value) + "\n", ""
         attached = {
             f"id-{n}": {"Name": n}
             for n, value in state["containers"].items()
@@ -561,6 +586,7 @@ _VERBS = {
     ("image", "ls"): _list_images,
     ("container", "ls"): _list_named,
     ("container", "create"): _create_container,
+    ("container", "run"): lambda state, args: _run(state, args[1:]),
     ("container", "cp"): _copy_out,
     ("container", "rm"): _remove_container,
     ("volume", "ls"): _list_named,
@@ -882,7 +908,7 @@ def install_fake_docker(
     covers exits 0 with no output.
 
     ``images`` (reference or ID -> image ID, or ``{"Id", "Labels", "Layers", "Env", "Size",
-    "Files"}``, ``Files`` being container path -> text) makes the fake store-backed: calls no
+    "Files", "Volumes"}``, ``Files`` being container path -> text) makes the fake store-backed: calls no
     reply covers are served from the state like Docker serves them, and a command the state
     does not model exits 2. The state serves image ``inspect``/``ls``/``tag``/``rm``/``pull``,
     ``build``, ``ps``, ``run`` (options, image, command), ``rename``, ``rm``, ``start``,

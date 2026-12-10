@@ -10,10 +10,7 @@ import pytest
 
 from booley.flows.sim.acceptance import publish_simulation_record_projections
 from booley.flows.sim.record import AcceptanceFacts, decode_simulation_projection
-from booley.flows.sim.record.codec import (
-    SimulationRecordIntegrityError,
-    encode_simulation_record_manifest,
-)
+from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.test_run_report import evidence_test_run_rows
 from booley.flows.test_runs import build_test_run, test_run_document
 from tests.flows.sim.test_simulation_record_test_runs import (
@@ -24,7 +21,6 @@ from tests.flows.sim.test_simulation_record_test_runs import (
 )
 
 _RESET = build_test_run("reset", seed=1)
-_COUNT = build_test_run("count", variant="soak", seed=42, args=("+iters=9",))
 
 
 def _outcome(tmp_path: Path, *runs):
@@ -56,19 +52,16 @@ def test_evidence_rows_refuse_a_manifest_the_facts_do_not_name(tmp_path: Path):
     outcome = _outcome(tmp_path, _RESET)
     (tmp_path / "other").mkdir()
     other = _hdl_plan(tmp_path / "other", ((_SOAK,),))
-    outcome.manifest_path.write_bytes(encode_simulation_record_manifest(other.manifest))
+    assert evidence_test_run_rows(outcome) == _rows(_RESET)
     with pytest.raises(SimulationRecordIntegrityError, match="not the one its acceptance"):
-        evidence_test_run_rows(outcome)
-    outcome.manifest_path.unlink()
-    with pytest.raises(SimulationRecordIntegrityError, match="cannot be read"):
-        evidence_test_run_rows(outcome)
+        evidence_test_run_rows(replace(outcome, manifest=other.manifest))
 
 
 def _v3_document(tmp_path: Path) -> dict:
     """The ``simulation.json`` that publishing the one-Test-Run outcome writes."""
     outcome = _outcome(tmp_path, _RESET)
     publish_simulation_record_projections((outcome,))
-    path = outcome.manifest_path.parents[1] / "simulation.json"
+    path = outcome.target_root / "simulation.json"
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -87,13 +80,6 @@ def test_projection_v3_refuses_an_inexact_test_run_row(tmp_path: Path, alter, me
     alter(document)
     with pytest.raises(ValueError, match=message):
         decode_simulation_projection(document, coverage_expected=False)
-
-
-def test_evidence_rows_come_from_the_authenticated_manifest(tmp_path: Path):
-    outcome = _outcome(tmp_path, _RESET, _COUNT)
-    outcome.manifest_path.write_bytes(b"{}\n")
-    with pytest.raises(SimulationRecordIntegrityError):
-        evidence_test_run_rows(outcome)
 
 
 def test_evidence_rows_refuse_an_observation_whose_fingerprint_is_not_recorded(tmp_path: Path):

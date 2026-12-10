@@ -1,8 +1,8 @@
-"""Tests for core_security: .core provenance + confinement validation (ADR 0022 dec 21).
+"""Tests for core_security: structural ``.core`` security validation (ADR 0022 dec 21).
 
-The validator checks provenance + confinement, NOT content. These tests cover the
-three rules: reject fpga_impl hooks, reject expr-params, and require generators/hooks
-scripts to be out of the agent's write Scope.
+These tests cover the two deterministic structural rules: reject ``fpga``
+implementation hooks and reject expr-params, along with ``audit_scope``
+filtering and its no-seeds fallback.
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ import yaml
 
 from booley.fusesoc.core_security import CoreViolation, validate_core, validate_project_cores
 from booley.targets.catalog import TargetCatalog
-from tests.conftest import symlink_or_skip
 
 
 def _doc(text: str) -> dict:
@@ -66,14 +65,39 @@ _FPGA_HOOK_CORE = """\
 """
 
 
-def test_clean_core_passes_with_scope_too(tmp_path: Path):
-    # Provenance check is a no-op when there are no imperative sections.
-    assert (
-        validate_core(
-            _doc(_CLEAN), core_file=tmp_path / "d.core", project_root=tmp_path, scope=["rtl/*.sv"]
-        )
-        == []
+def test_clean_core_passes(tmp_path: Path):
+    assert validate_core(_doc(_CLEAN), core_file=tmp_path / "d.core") == []
+
+    imperative_doc = _doc(
+        """\
+        CAPI=2:
+        name: ::demo:0
+        generators:
+          make_pkg:
+            interpreter: python3
+            command: rtl/gen.py
+        scripts:
+          seed:
+            cmd: [python3, tb/seed.py]
+        targets:
+          sim:
+            flow: sim
+            flow_options: {tool: verilator}
+            generate: [make_pkg]
+            hooks:
+              pre_run: [seed]
+        """
     )
+    assert validate_core(imperative_doc, core_file=tmp_path / "imperative.core") == []
+
+    validate_core_any: Any = validate_core
+    with pytest.raises(TypeError):
+        validate_core_any(_doc(_CLEAN), core_file=tmp_path / "d.core", project_root=tmp_path)
+    with pytest.raises(TypeError):
+        validate_core_any(_doc(_CLEAN), core_file=tmp_path / "d.core", scope=["rtl/*"])
+    validate_project_cores_any: Any = validate_project_cores
+    with pytest.raises(TypeError):
+        validate_project_cores_any(tmp_path, scope=["rtl/*"])
 
 
 def _target(name: str, **fields: Any) -> dict[str, Any]:
@@ -121,7 +145,7 @@ def _target(name: str, **fields: Any) -> dict[str, Any]:
             set(),
             id="fpga-generator",
         ),
-        # An in-sandbox Target hook is only governed by provenance, not the fpga check.
+        # Non-fpga Target hooks are allowed by the fpga_hook structural check.
         pytest.param(
             "sim",
             {
@@ -204,134 +228,6 @@ def test_expr_param_rule(params: dict[str, Any], expected: set[str]):
         assert violation.target is None
 
 
-def _write_script(tmp_path: Path, script_rel: str) -> Path:
-    """Write the script a core references and return the core path."""
-    script = tmp_path / script_rel
-    script.parent.mkdir(parents=True, exist_ok=True)
-    script.write_text("# generated\n", encoding="utf-8")
-    return tmp_path / "design.core"
-
-
-_GEN_CORE = """\
-    CAPI=2:
-    name: ::demo:0
-    generators:
-      make_pkg:
-        interpreter: python3
-        command: {script}
-    targets:
-      sim:
-        flow_options: {{tool: verilator}}
-        generate: [make_pkg]
-"""
-
-
-class TestScriptProvenance:
-    @pytest.mark.parametrize(
-        ("scope", "expected"),
-        [
-            (["scripts/gen.py"], {"in_scope_script"}),
-            (["rtl/*.sv"], set()),
-            ([], set()),
-            (None, set()),
-            (["*"], {"unconfinable_script"}),
-            (["* [new]"], {"in_scope_script"}),
-        ],
-    )
-    def test_provenance_decisions(self, tmp_path, scope, expected):
-        core = _write_script(tmp_path, "scripts/gen.py")
-        doc = _doc(_GEN_CORE.format(script="scripts/gen.py"))
-
-        violations = validate_core(doc, core_file=core, project_root=tmp_path, scope=scope)
-
-        assert _kinds(violations) == expected
-        for violation in violations:
-            assert "scripts/gen.py" in violation.message
-
-    @pytest.mark.parametrize("via_symlink", [False, True])
-    def test_external_script_retains_canonical_scope_classification(
-        self, tmp_path: Path, via_symlink: bool
-    ) -> None:
-        project = tmp_path / "project"
-        project.mkdir()
-        outside = tmp_path / "generator.py"
-        outside.write_text("# fixture generator\n")
-        token = "../generator.py"
-        if via_symlink:
-            symlink_or_skip(project / "generator.py", outside)
-            token = "generator.py"
-        core = project / "design.core"
-        doc = _doc(_GEN_CORE.format(script=token))
-        # Existing provenance matching is not a blanket filesystem confinement check.
-        for scope in (None, [], ["rtl"], ["generator.py"]):
-            assert validate_core(doc, core_file=core, project_root=project, scope=scope) == []
-        for scope, kind in [
-            ([str(outside.resolve())], "in_scope_script"),
-            (["*"], "unconfinable_script"),
-        ]:
-            violations = validate_core(doc, core_file=core, project_root=project, scope=scope)
-            assert _kinds(violations) == {kind}
-            assert str(outside.resolve()) in violations[0].message
-
-    def test_script_under_booley_directory_resolution(self, tmp_path: Path) -> None:
-        real_project = tmp_path / "real-project"
-        (real_project / ".booley" / "cores").mkdir(parents=True)
-        (real_project / ".booley" / "cores" / "gen.py").write_text(
-            "# generated\n", encoding="utf-8"
-        )
-        real_core = real_project / ".booley" / "cores" / "x.core"
-        doc = _doc(_GEN_CORE.format(script="gen.py"))
-
-        real_violations = validate_core(
-            doc, core_file=real_core, project_root=real_project, scope=[".booley/cores/gen.py"]
-        )
-        assert _kinds(real_violations) == {"in_scope_script"}
-        assert ".booley/cores/gen.py" in real_violations[0].message
-
-        linked_project = tmp_path / "linked-project"
-        linked_project.mkdir()
-        store = tmp_path / "store"
-        (store / "cores").mkdir(parents=True)
-        gen = store / "cores" / "gen.py"
-        gen.write_text("# generated\n", encoding="utf-8")
-        symlink_or_skip(linked_project / ".booley", store, target_is_directory=True)
-        linked_core = linked_project / ".booley" / "cores" / "x.core"
-
-        assert (
-            validate_core(
-                doc,
-                core_file=linked_core,
-                project_root=linked_project,
-                scope=[".booley/cores/gen.py"],
-            )
-            == []
-        )
-        physical = str(gen.resolve())
-        linked_violations = validate_core(
-            doc, core_file=linked_core, project_root=linked_project, scope=[physical]
-        )
-        assert _kinds(linked_violations) == {"in_scope_script"}
-        assert physical in linked_violations[0].message
-
-    def test_scripts_section_pre_run_hook_script(self, tmp_path: Path):
-        # A top-level `scripts:` entry referenced by an in-sandbox hook, in-scope.
-        body = """\
-            CAPI=2:
-            name: ::demo:0
-            scripts:
-              seed:
-                cmd: [python, tb/seed.py]
-            targets:
-              sim:
-                flow_options: {tool: verilator}
-                hooks:
-                  pre_run: [seed]
-        """
-        core = _write_script(tmp_path, "tb/seed.py")
-        v = validate_core(_doc(body), core_file=core, project_root=tmp_path, scope=["tb/*"])
-        assert _kinds(v) == {"in_scope_script"}
-
-
 class TestProjectLevel:
     def test_validate_project_cores_aggregates(self, tmp_path: Path):
         (tmp_path / "a.core").write_text(textwrap.dedent(_FPGA_HOOK_CORE), encoding="utf-8")
@@ -361,14 +257,14 @@ class TestProjectLevel:
 
 class TestFuseSocScopedAudit:
     """When [fusesoc] scopes the Target namespace, the audit follows only the
-    selectable Targets' dependency closure — a rogue in-Scope script in an
-    unselectable core is no longer flagged (SETUP-19)."""
+    selectable Targets' dependency closure — structural violations in an
+    unreachable core are excluded when ``audit_scope`` is provided, and flagged
+    when no seed Targets exist (SETUP-19)."""
 
     @staticmethod
     def _write_multicore(tmp_path: Path) -> None:
-        # A selectable core (top) that depends on `dep`, plus an unselectable
-        # `rogue` core carrying an in-Scope generator script. Both declare a
-        # `sim` target — the very name collision the [fusesoc] scope resolves.
+        # A selectable core (top) that depends on `dep`, plus an unreachable
+        # `rogue` core carrying structural violations (`fpga_hook` and `expr_param`).
         (tmp_path / "top").mkdir()
         (tmp_path / "top" / "top.core").write_text(
             textwrap.dedent(
@@ -388,6 +284,7 @@ class TestFuseSocScopedAudit:
                 """
             ),
             encoding="utf-8",
+            newline="\n",
         )
         (tmp_path / "dep").mkdir()
         (tmp_path / "dep" / "dep.core").write_text(
@@ -405,47 +302,41 @@ class TestFuseSocScopedAudit:
                 """
             ),
             encoding="utf-8",
+            newline="\n",
         )
-        # Rogue core at the Project Root so its generator path resolves to the
-        # root-relative `rtl/rogue_gen.py` the write Scope (`rtl/*`) covers.
         (tmp_path / "rogue.core").write_text(
             textwrap.dedent(
                 """\
                 CAPI=2:
                 name: acme:lib:rogue:0
-                generators:
-                  gen:
-                    interpreter: python3
-                    command: rtl/rogue_gen.py
+                parameters:
+                  MODE: {datatype: expr, paramtype: vlogparam, default: "pkg::Fast"}
                 targets:
                   sim:
                     flow_options: {tool: verilator}
-                    generate: [gen]
+                  impl:
+                    flow: generic
+                    flow_options: {tool: vivado}
+                    hooks:
+                      post_build: [run_bitstream]
                 """
             ),
             encoding="utf-8",
+            newline="\n",
         )
-        # The in-Scope generator script the rogue core would run.
-        (tmp_path / "rtl").mkdir()
-        (tmp_path / "rtl" / "rogue_gen.py").write_text("# gen\n", encoding="utf-8")
 
-    def test_unselectable_core_script_not_flagged_when_scoped(self, tmp_path: Path):
+    def test_unselectable_core_violations_not_flagged_when_scoped(self, tmp_path: Path):
         self._write_multicore(tmp_path)
-        # `rtl/*` is in the agent's write Scope; the rogue core's generator lives
-        # there, but rogue is unreachable from the seeded Target. `sim` is declared
-        # by both top and rogue, so the seed is qualified `top#sim` (ADR 0030).
         handle = TargetCatalog.build(tmp_path).select("top#sim")
         violations = validate_project_cores(
-            tmp_path,
-            scope=["rtl/*"],
-            audit_scope=TargetCatalog.build(tmp_path).core_closure([handle]),
+            tmp_path, audit_scope=TargetCatalog.build(tmp_path).core_closure([handle])
         )
         assert violations == []
 
-    def test_unselectable_core_script_flagged_without_scope(self, tmp_path: Path):
-        # Same tree, no seed Targets → every core audited → the rogue script
-        # (in-Scope, agent-mutable) is the expected in_scope_script FAIL.
+    def test_unselectable_core_violations_flagged_without_scope(self, tmp_path: Path):
+        # Same tree, no seed Targets → every core audited → rogue's structural
+        # violations are both reported.
         self._write_multicore(tmp_path)
-        violations = validate_project_cores(tmp_path, scope=["rtl/*"])
-        assert _kinds(violations) == {"in_scope_script"}
-        assert any("rogue" in v.core_file.name for v in violations)
+        violations = validate_project_cores(tmp_path)
+        assert _kinds(violations) == {"fpga_hook", "expr_param"}
+        assert all(v.core_file.name == "rogue.core" for v in violations)

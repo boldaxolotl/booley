@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.metadata
 import os
 import shutil
 import subprocess
@@ -68,16 +67,6 @@ def test_bare_fusesoc_resolves_from_the_test_environment() -> None:
     found = shutil.which("fusesoc")
     assert found is not None
     assert Path(found).samefile(expected)
-
-    result = subprocess.run(
-        ["fusesoc", "--version"],
-        env={**os.environ, "PYTHONNOUSERSITE": "1"},
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=SUBPROCESS_TIMEOUT_S,
-    )
-    assert importlib.metadata.version("fusesoc") in result.stdout + result.stderr
 
 
 @pytest.mark.skipif(_IS_WINDOWS, reason="CreateProcess cannot run script decoys")

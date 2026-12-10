@@ -82,29 +82,27 @@ can replace the Python packages.
 | Python | 3.14 |
 | Verilator | v5.054 (commit `bbb60a403932a9f695cb6ff001ceb73de6ad9234`) |
 | Icarus Verilog | v13_0 |
-| Yosys | v0.70, with its built-in `slang` frontend |
+| Yosys | v0.71, with its built-in `slang` frontend |
 | sv2v | v0.0.13 |
 | OpenROAD | 26Q4 (commit `c4d317e4fa2398b9880920a1411c20258a2175a9`; reports itself as `26Q3-2927-gc4d317e4fa`) |
-| Verible | v0.0-4298-g085eef05 |
+| Verible | v0.0-4306-g230db676 |
 | FuseSoC / Edalize | 2.4.7 / 0.6.8 |
 | cocotb | 2.1.0, with `cocotbext-axi` 0.1.28, `cocotbext-uart` 0.1.4, `numpy` 2.5.5 |
 | Cell library | Nangate45 typical corner, downloaded by `booley bootstrap` |
-| Headless Chrome | `chrome-headless-shell` 157.0.8103.78, at `/opt/chrome-headless-shell/chrome-headless-shell` and on `PATH` |
+| Headless Chrome | `chrome-headless-shell` 158.0.8127.88, at `/opt/chrome-headless-shell/chrome-headless-shell` and on `PATH` |
 
 <details markdown>
 <summary>With the RISC-V image</summary>
 
 The [RISC-V image](SANDBOX.md#custom-sandbox-image) adds the xPack RISC-V GCC
 `15.2.0-1` and upstream Spike at commit
-`4094d29094b690a7c4ae392c6d71260e5ec30b6b` (`1.1.1-dev`). This is upstream
+`8d3aef65b44e34d5c34c44ad01ab8cab033cbcbe` (`1.1.1-dev`). This is upstream
 Spike, not lowRISC's `ibex-cosim` fork that Ibex's UVM co-simulation needs.
 
 </details>
 
-To see what your image actually has, run `booley doctor -v` in a host
-terminal: it prints version lines from the Sandbox image for Verilator, Yosys,
-Icarus, and sv2v. Inside the Sandbox it prints none, so run the tools directly
-in a [container terminal](USAGE.md#read-this-first) (a Booley UI thread's
+To see what your image actually has, run the tools directly in a
+[container terminal](USAGE.md#read-this-first) (a Booley UI thread's
 terminal, or `booley session enter` on the host):
 
 ```bash

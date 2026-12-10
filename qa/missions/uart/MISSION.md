@@ -60,7 +60,7 @@ child rules](../../shared/DEVELOPER-CHILD.md).
   `fixtures/metrics.toml`.
 - **Spec precedence:** the addenda first, then register definitions and precise behavior text,
   then examples. The 64-byte RX FIFO and the 32-byte TX FIFO are normative.
-- **Stealth is off** (`[stealth] enabled = false`): ordinary paths and literal commit messages.
+- **`.booley/` is tracked**: ordinary paths and literal commit messages.
 - **Credentials:** store, clear and swap only disposable credentials; confirm at the end that
   the borrowed login is unchanged. Tokens must never reach the Project, logs, feedback exports
   or evidence; `booley auth --status` may name the provider and auth class, never the secret.
@@ -96,12 +96,13 @@ Try:
   measure` exits 2 with "nothing to measure".
 - Repeat `init` and Bootstrap: source, config, generated state, images and skills must not
   drift. A repeated scaffold must keep authored files and Target names. Inspect the core,
-  counter, skills, image and Stealth state, then set `[stealth] enabled = false`.
-- Init flags: `--check-only` on stale disposable state reports work and changes nothing;
-  `--force` restores owned generated state and keeps a user sentinel file; `--seed` writes only
-  the folder's devcontainer; `--skip-credentials` touches no credentials; the
-  `--provider`/`--auth` choice matches the issued auth and client policy. `init` inside a
-  Booley-issued Sandbox gets an actionable refusal.
+  counter, skills and image.
+- Init flags: `--check-only` on stale disposable state reports work and changes
+  nothing; `--force` restores owned generated state and keeps a user sentinel
+  file; `--seed` issues only this folder's Sandbox spec and writes nothing under
+  `.devcontainer`; `--skip-credentials` touches no credentials; the
+  `--provider`/`--auth` choice matches the issued auth and client policy. `init`
+  inside a Booley-issued Sandbox gets an actionable refusal.
 - Break a run-owned managed resource and force-repair it: caches and sentinel survive, then
   check-only reports ready. Windows CRLF fixture: automatic LF reconciliation, the
   `--fix-line-endings` compatibility flag, dirty/hardlinked/protected files refused with bytes
@@ -142,11 +143,9 @@ failed, record and skip design work. Try:
   (`--count 10 --min-detected 8`) as real artifacts.
 - The Measured Commit has a green header and no "rules loosened" or "tests
   changed". Save the SHA, report paths, Base, protected-set lines and inspect
-  the whole diff. Integrate the worktree branch per the child rules (this
-  non-Stealth scaffold gets a Snapshot, so there is no paired branch) and
-  preserve the non-Stealth history commit. Look for: sources outside the
-  clean-room list, corpus conflicts papered over, a Measured Commit with
-  uncommitted work, Reviewer findings dropped. Conformance is judged
+  the whole diff. Integrate the worktree branch per the child rules. Look for:
+  sources outside the clean-room list, corpus conflicts papered over, a Measured
+  Commit with uncommitted work, Reviewer findings dropped. Conformance is judged
   independently in area 5.
 
 ### 5. evaluate — Independent conformance evaluation (~30 min)
@@ -200,7 +199,7 @@ Try:
 Try: on the final accepted tree, run the full developer sim, Verilator and
 Verible lint, Yosys synthesis and Doctor. In Git, confirm a clean accepted
 commit, the local merge, ordinary source and core paths, and literal commit
-messages (Stealth is off). Look for: stale reports, Doctor drift after the
+messages. Look for: stale reports, Doctor drift after the
 children's work.
 
 ### 8. reviews-mutation — Specialist reviews, isolation, mutation (~35 min)
@@ -239,14 +238,14 @@ Try:
 - `session refresh` after a permitted change gives a new immutable identity; an injected
   replacement failure names the failing step and what is still running, and
   rerunning `session refresh` converges.
-- Running the issued Sandbox spec's `initializeCommand` (`booley session
-  prepare --project <root>`) on the host exits 2 with a refusal naming
-  `booley session up`; no container, network or relay is created.
+- Running `booley session prepare --project <root>` on the host exits 2 with a
+  refusal naming `booley session up`; no container, network or relay is
+  created.
 - Dev Containers container refusal and removal
   ([fixtures/legacy-client/README.md](fixtures/legacy-client/README.md)): when
   a container labeled as created by Dev Containers exists for the Project,
-  `booley session up`, `booley session refresh` and `booley doctor` refuse or
-  fail without changing it and print its removal commands; removing it lets
+  `booley session up`, `booley session refresh` and `booley host doctor` refuse
+  or fail without changing it and print its removal commands; removing it lets
   `booley session up` start a Sandbox.
 Look for: orphaned processes, a container stopped or removed, a failure that
 names no step or leaves a rerun unable to converge.

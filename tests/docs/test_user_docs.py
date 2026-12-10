@@ -13,6 +13,7 @@ import re
 from pathlib import Path, PurePosixPath
 
 import pytest
+from tests.source_checkout_support import source_checkout_files
 
 from booley.runtime.docs_links import SITE_URL
 
@@ -22,7 +23,6 @@ _FENCE = re.compile(r"^ *(```+|~~~+)")
 _NO_VS_CODE_DOCS = (
     "docs/user/SANDBOX.md",
     "docs/user/DOCTOR.md",
-    "docs/user/STEALTH.md",
     "docs/user/CONFIG.md",
     "docs/user/CLI-REFERENCE.md",
     "docs/user/FLOW_REFERENCE.md",
@@ -93,6 +93,52 @@ def test_listed_docs_name_no_vs_code_route(doc: str) -> None:
     assert (
         re.findall(r"VS\s?Code|Dev\s+Containers?|Codespaces?|Reopen\s+in\s+Container", text) == []
     )
+
+
+def test_user_facing_text_names_no_stealth_layout() -> None:
+    scope = "docs/user website/docs/docs src/booley/data qa docs/GLOSSARY.md GLOSSARY-MAP.md"
+    retired = re.compile(
+        r"stealth|versioned booley director|paired checkout|\.booley/cores"
+        r"|ignore_native_cores|booley-worktree/",
+        re.IGNORECASE,
+    )
+    hits = [
+        path.relative_to(ROOT).as_posix()
+        for path in source_checkout_files(ROOT, *scope.split())
+        if retired.search(path.read_text(encoding="utf-8", errors="replace"))
+    ]
+    assert not hits, hits
+
+
+_DOCTOR_TEXT = sorted(
+    {
+        *(ROOT / "docs/user").glob("*.md"),
+        ROOT / "src/booley/data/cheatsheet.md",
+        *(ROOT / "src/booley/data/skills").rglob("*.md"),
+        *(ROOT / "qa").rglob("*.md"),
+    }
+)
+# Doctor is two commands, one per side (ADR 0107): host diagnosis is `booley host doctor`.
+_ONE_DOCTOR_FOR_BOTH_SIDES = re.compile(
+    r"context-aware|whichever side|\b(?:from|on|works on) (?:each|either|both) sides?\b"
+    r"|\beach side checks|host[- ]side (?:`booley doctor`|doctor)"
+    r"|(?<!booley )\bhost:? (?:final plain )?(?:`booley doctor|doctor\b)"
+    r"|`booley doctor[^`]*`[^.\n]{0,20}\b(?:on|in) (?:the |a )?\**host\b"
+    r"|\bdoctor (?:once )?on the \**host|`booley doctor`[^.\n]*checks the host",
+    re.IGNORECASE,
+)
+
+
+@pytest.mark.parametrize("doc", _DOCTOR_TEXT, ids=lambda p: p.relative_to(ROOT).as_posix())
+def test_doctor_text_names_one_command_per_side(doc: Path) -> None:
+    lines = doc.read_text(encoding="utf-8").splitlines()
+    # A sentence may wrap, so each line is read with the one before it.
+    windows = [f"{before} {line}" for before, line in zip(["", *lines], lines, strict=False)]
+    assert [
+        line
+        for line in windows
+        if "doctor" in line.lower() and _ONE_DOCTOR_FOR_BOTH_SIDES.search(line)
+    ] == []
 
 
 def _hook():

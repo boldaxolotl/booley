@@ -49,6 +49,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Any, NoReturn, TypeVar
 
+from booley.core.booley_dir import BooleyPaths
 from booley.harness.checkout_flow import CheckoutFlowError, run_post_setup_hook
 from booley.harness.measure_children import (
     ChildPlan,
@@ -61,12 +62,7 @@ from booley.harness.standalone_job import StandaloneJob, checkout_report_root, s
 from booley.measurement.base import BaseError, resolve_base
 from booley.measurement.mcp_job import MEASURE_ENDPOINT, McpCommandJob
 from booley.measurement.measuring_rules import exit_rule
-from booley.measurement.metrics_file import (
-    METRICS_FILE,
-    MetricsFileError,
-    MetricsRules,
-    load_metrics_rules,
-)
+from booley.measurement.metrics_file import MetricsFileError, MetricsRules, load_metrics_rules
 from booley.measurement.report import agent_summary, terminal_report, write_markdown_report
 from booley.measurement.run_document import MeasurementRun, RunStatus
 from booley.measurement.run_key import (
@@ -84,12 +80,7 @@ from booley.measurement.run_store import (
 from booley.measurement.run_view import run_view
 from booley.measurement.toolchain import ToolchainFingerprint, collect_toolchain_fingerprint
 from booley.measurement.verdicts import measure_exit_code
-from booley.runtime.commit_export import (
-    CommitExportError,
-    SubmoduleDrift,
-    export_commit,
-    versioned_booley_dir,
-)
+from booley.runtime.commit_export import CommitExportError, SubmoduleDrift, export_commit
 from booley.runtime.pinned_history import FileCommitError, raw_git
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError
@@ -259,10 +250,10 @@ def _resolve_commit(project_root: Path, request: MeasureRequest) -> str:
     return commit
 
 
-def _key_of(project_root: Path, commit: str, paired_commit: str | None = None) -> KeyedCommit:
-    """The Measurement Key of *commit*, from the Booley Directory commit it was exported with."""
+def _key_of(project_root: Path, commit: str) -> KeyedCommit:
+    """The Measurement Key of *commit*; a refusal explains why it has none."""
     try:
-        return resolve_measurement_key(project_root, commit, booley_commit=paired_commit)
+        return resolve_measurement_key(project_root, commit)
     except (RulesNotVersionedError, ValueError, FileCommitError) as exc:
         raise MeasureRefusedError(str(exc)) from exc
 
@@ -348,13 +339,11 @@ def _preflight(
 def _measure(
     project_root: Path, request: MeasureRequest, hooks: _JobHooks, signals: _CancelSignals
 ) -> int:
-    from booley.core.booley_dir import main_booley_dir_of
-
     commit = _resolve_commit(project_root, request)
     keyed = _key_of(project_root, commit)  # a refusal now saves the export
     for notice in _uncommitted_notices(project_root, commit):
         print(notice, file=sys.stderr)
-    main = main_booley_dir_of(project_root)
+    main = BooleyPaths.for_checkout(project_root).common_dir
     store = MeasurementStore(main)
     if not request.again and request.target is None:
         stored = _measured_run(store, keyed.key)
@@ -419,8 +408,8 @@ def _is_head(project_root: Path, commit: str) -> bool:
     return commit == head
 
 
-def _has_tracked_changes(repository: Path, *paths: str) -> bool:
-    """Whether *repository* (limited to *paths* when given) has an uncommitted tracked change."""
+def _has_tracked_changes(repository: Path) -> bool:
+    """Whether *repository* has an uncommitted tracked change."""
     try:
         changes = raw_git(
             repository,
@@ -429,7 +418,6 @@ def _has_tracked_changes(repository: Path, *paths: str) -> bool:
             "-z",
             "--untracked-files=no",
             "--ignore-submodules=all",
-            *(("--", *paths) if paths else ()),
         )
     except FileCommitError:
         return False  # a note must never refuse a measurement or hide a stored run
@@ -437,25 +425,13 @@ def _has_tracked_changes(repository: Path, *paths: str) -> bool:
 
 
 def _uncommitted_notices(project_root: Path, commit: str) -> list[str]:
-    """What the measurement of *commit* leaves out of the live repositories; only for ``HEAD``."""
-    if not _is_head(project_root, commit):
+    """What the measurement of *commit* leaves out of the live repository; only for ``HEAD``."""
+    if not _is_head(project_root, commit) or not _has_tracked_changes(project_root):
         return []
-    notices: list[str] = []
-    if _has_tracked_changes(project_root):
-        notices.append(
-            "note: uncommitted changes in the working tree are not measured; "
-            f"this measures commit {commit[:_SHORT]}"
-        )
-    versioned = versioned_booley_dir(project_root)
-    if versioned is not None and _has_tracked_changes(versioned):
-        named = (
-            ", metrics.toml among them," if _has_tracked_changes(versioned, METRICS_FILE) else ""
-        )
-        notices.append(
-            f"note: uncommitted changes in the Booley Directory's repository{named} "
-            "are not measured; this measures with its HEAD commit"
-        )
-    return notices
+    return [
+        "note: uncommitted changes in the working tree are not measured; "
+        f"this measures commit {commit[:_SHORT]}"
+    ]
 
 
 def _print_drift(project_root: Path, commit: str, drift: Sequence[SubmoduleDrift]) -> None:
@@ -495,7 +471,7 @@ def _measure_commit(
         except CommitExportError as exc:
             raise MeasureRefusedError(f"the commit cannot be exported: {exc}") from exc
         _print_drift(project_root, commit, export.drift)
-        keyed = _key_of(project_root, commit, export.paired_commit)
+        keyed = _key_of(project_root, commit)
         rules = _load_rules(checkout, main, run_id)
         preflight = _preflight(checkout, main, hooks, rules, request.target)
         rules = preflight.rules

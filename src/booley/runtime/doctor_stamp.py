@@ -2,7 +2,7 @@
 
 ``booley doctor`` is the diagnosis command, but nothing prompted a re-run
 between diagnoses: an environment could drift for weeks (stale sandbox wheel,
-regenerated devcontainer, edited ``booley.toml``) and burn a multi-hour ticket
+reissued Sandbox spec, edited ``booley.toml``) and burn a multi-hour ticket
 sweep before anyone thought to re-run doctor. The stamp closes that gap cheaply.
 
 On every doctor run in the main checkout that ends with **zero FAILs and zero active WARNs**, doctor
@@ -15,9 +15,10 @@ microseconds -- no docker round-trips -- and emit a prominent advisory when
 doctor's blessing has gone stale or the fingerprint no longer matches the
 config on disk.
 
-The fingerprint deliberately contains only inputs both launch contexts hash to the
-same bytes (``booley.toml``, ``doctor-waivers.toml``, and
-``devcontainer.json`` ride the bind mounts). The package version is recorded
+The fingerprint deliberately contains only values both launch contexts compute alike:
+the ``booley.toml`` and ``doctor-waivers.toml`` hashes (they ride the bind mounts) and
+the issued Sandbox spec digest (the host's issued record, an issued Sandbox's
+``BOOLEY_SPEC_DIGEST``). A hand-written Sandbox has none. The package version is recorded
 separately and must match across contexts. Immutable image identity and deep
 completeness belong to the independent evidence policy in ``doctor_deep``; plain
 stamp writes never replace that record.
@@ -37,12 +38,13 @@ from pathlib import Path
 from booley.audit.doctor_waivers import WAIVER_FILENAME
 from booley.audit.health import HEALTHY_MAX_AGE_DAYS
 from booley.core.booley_dir import resolve_main_checkout_root
+from booley.core.boundary import as_str
 from booley.core.differences import format_differences
 from booley.core.file_hash import file_sha256_or_none
-from booley.core.sandbox_layout import devcontainer_path
+from booley.core.sandbox_detection import sandbox_doctor
 from booley.core.sharing_retry import is_transient_read_error, read_file_bytes, replace_file
 from booley.core.timefmt import format_age, format_human_date, parse_timestamp, utc_now_rfc3339
-from booley.runtime import runtime_context
+from booley.runtime import runtime_context, sandbox_spec
 
 STAMP_FILENAME = "doctor_stamp.json"
 
@@ -74,19 +76,32 @@ def compute_fingerprint(booley_dir: Path, project_root: Path) -> dict[str, str |
     """Hash the config inputs whose drift should invalidate the stamp.
 
     The stamp describes the Sandbox and installed package, not one checkout's
-    code (ADR 0082), so *booley_dir* is the Main Booley Directory and the
-    devcontainer comes from the main checkout, never a linked worktree's
-    per-folder copy. Both are identical bytes on host and in-container
-    (bind-mounted), so a fingerprint recorded on either side compares cleanly
-    on the other.
+    code (ADR 0082), so *booley_dir* is the Main Booley Directory and the issued
+    spec is the main checkout's, never a linked worktree's.
     """
     return {
         "booley_toml_sha256": file_sha256_or_none(booley_dir / "booley.toml"),
         "doctor_waivers_sha256": file_sha256_or_none(booley_dir / WAIVER_FILENAME),
-        "devcontainer_json_sha256": file_sha256_or_none(
-            devcontainer_path(resolve_main_checkout_root(project_root))
-        ),
+        "sandbox_spec_sha256": _sandbox_spec_sha256(project_root),
     }
+
+
+def _sandbox_spec_sha256(project_root: Path) -> str | None:
+    """Digest of the issued Sandbox spec as this venue sees it, or ``None``."""
+    location = runtime_context.runtime_location()
+    if location is runtime_context.RuntimeLocation.ISSUED_SANDBOX:
+        return os.environ.get(sandbox_spec.SPEC_DIGEST_ENV)
+    if location is runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX:
+        return None  # Booley issued no spec for it.
+    # The Session package depends on this one, so read the record's digest from its store.
+    store = sandbox_spec.issued_spec_store(
+        RuntimeError, lambda _path, _root: "reissue the Sandbox spec with `booley init`"
+    )
+    try:
+        document = store.read(str(resolve_main_checkout_root(project_root).resolve(strict=True)))
+    except (OSError, RuntimeError):
+        return None
+    return as_str((document or {}).get("spec_sha256"))
 
 
 def record_clean_run(booley_dir: Path, project_root: Path, *, deep: bool) -> Path | None:
@@ -190,7 +205,7 @@ def check_stamp_advisory(
             unreadable
             or "no warning-free `booley doctor` run is stamped -- Doctor records "
             "freshness only after zero FAILs and zero active WARNs; resolve or "
-            "waive the warnings, then re-run `booley doctor`"
+            f"waive the warnings, then re-run {sandbox_doctor()}"
         )
 
     try:
@@ -198,7 +213,7 @@ def check_stamp_advisory(
     except ValueError:
         # An unparsable timestamp is as good as no stamp.
         return StampAdvisory(
-            "the recorded `booley doctor` stamp is unreadable -- re-run `booley doctor`"
+            f"the recorded `booley doctor` stamp is unreadable -- re-run {sandbox_doctor()}"
         )
     passed_on = format_human_date(passed_at)
 
@@ -210,15 +225,15 @@ def check_stamp_advisory(
     if recorded_fingerprint != current_fingerprint:
         differences = _fingerprint_differences(recorded_fingerprint, current_fingerprint)
         return StampAdvisory(
-            f"Doctor config or devcontainer.json changed since the last clean "
-            f"`booley doctor` run ({passed_on}; {differences}) -- re-run `booley doctor`"
+            f"Doctor config or the issued Sandbox spec changed since the last clean "
+            f"`booley doctor` run ({passed_on}; {differences}) -- re-run {sandbox_doctor()}"
         )
 
     age_days = ((now or datetime.now(tz=UTC)) - passed_at).days
     if age_days > max_age_days:
         return StampAdvisory(
             f"last clean `booley doctor` run was {format_age(passed_at, now=now)} "
-            f"({passed_on}) -- re-run `booley doctor`"
+            f"({passed_on}) -- re-run {sandbox_doctor()}"
         )
     return None
 

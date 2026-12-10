@@ -239,35 +239,6 @@ def test_build_command_carries_provenance_labels_and_contexts(tmp_path, fields, 
     assert command[:3] == ["docker", "build", "--provenance=false"]
 
 
-@pytest.mark.parametrize(
-    ("override", "warning"),
-    [
-        pytest.param(None, "", id="default"),
-        pytest.param("1", "", id="override"),
-        pytest.param("never", "invalid BOOLEY_IMAGE_PULL_TIMEOUT='never'", id="invalid"),
-    ],
-)
-def test_registry_pull_timeout(tmp_path, monkeypatch, capsys, docker, override, warning) -> None:
-    monkeypatch.delenv("BOOLEY_IMAGE_PULL_TIMEOUT", raising=False)
-    if override is not None:
-        monkeypatch.setenv("BOOLEY_IMAGE_PULL_TIMEOUT", override)
-    if override != "1":  # the override case keeps the real default, so ignoring it hangs
-        monkeypatch.setattr(  # boundary: the pull deadline; a 7200 s wait is out of reach
-            build_execution, "DEFAULT_IMAGE_PULL_TIMEOUT_S", 1
-        )
-    docker.pause_after("pull")
-
-    failure = _failure(lambda: _host_pull(monkeypatch, tmp_path))
-    docker.resume()
-
-    output = capsys.readouterr().out
-    assert failure is not None
-    assert "could not pull" in failure
-    assert "pull timed out after 1 seconds" in output
-    assert "override with BOOLEY_IMAGE_PULL_TIMEOUT" in output
-    assert warning in output
-
-
 def test_expected_version_falls_back_to_the_distribution_version(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(booley, "__version__", "9.9.9")
 
@@ -380,15 +351,15 @@ def _stale_previous_host_path_image(docker: FakeDocker) -> None:
 
 
 @pytest.mark.parametrize(
-    ("start", "expected"),
+    ("start", "expected", "floor"),
     [
-        pytest.param("empty", {BASE, SUBSTRATE, SANDBOX}, id="empty"),
-        pytest.param("bootstrapped", set(), id="bootstrapped"),
-        pytest.param("previous-host-path", {SUBSTRATE, SANDBOX}, id="previous-host-path"),
+        pytest.param("empty", {BASE, SUBSTRATE, SANDBOX}, 35, id="empty"),
+        pytest.param("bootstrapped", set(), None, id="bootstrapped"),
+        pytest.param("previous-host-path", {SUBSTRATE, SANDBOX}, 10, id="previous-host-path"),
     ],
 )
 def test_bootstrap_check_predicts_the_run_and_a_rerun_builds_nothing(
-    source_checkout, monkeypatch, docker, start, expected
+    source_checkout, monkeypatch, docker, start, expected, floor
 ) -> None:
     if start == "bootstrapped":
         _host_build(monkeypatch, source_checkout)
@@ -403,7 +374,7 @@ def test_bootstrap_check_predicts_the_run_and_a_rerun_builds_nothing(
     required = harness_lifecycle.host_required_capacity_gib(Intent.ENSURE)
     ran = _host_build(monkeypatch, source_checkout)
 
-    assert (required is not None) is bool(expected)
+    assert required == floor
     assert predicted == set(ran.changed_images) == expected
     assert (BASE in _build_tags(docker, first)) is (BASE in expected)
     calls = len(docker.calls)
@@ -554,35 +525,6 @@ def test_local_build_reports_build_failures(
     assert not any(fragment in output for fragment in absent)
 
 
-@pytest.mark.parametrize(
-    ("output", "shown", "force"),
-    [
-        # A raw 0x81 is neither UTF-8 nor cp1252; the locale codec once killed a long rebuild.
-        pytest.param(
-            ">>> Building \u2713 \udc81 from source\n",
-            ">>> Building \u2713 \ufffd from source",
-            False,
-            id="byte-outside-cp1252",
-        ),
-        pytest.param(">>> ok\n", ">>> ok", True, id="forced-keeps-layer-cache"),
-    ],
-)
-def test_local_build_streams_docker_output_as_utf8(
-    source_checkout, monkeypatch, capsys, docker, output, shown, force
-) -> None:
-    # An unclosed output pipe fails the test too: ``filterwarnings`` makes it an error.
-    # The answered build leaves no image behind, so the lifecycle stops after streaming it.
-    docker.answer("build", f"{LABEL_ARTIFACT_ROLE}=wheel-overlay", stdout=output)
-
-    with pytest.raises(ImageLifecycleError, match="produced no image"):
-        _host_build(monkeypatch, source_checkout, force=force, verbose=True)
-
-    assert shown in capsys.readouterr().out
-    builds = [call for call in docker.calls if call[0] == "build"]
-    assert len(builds) == 3
-    assert not any("--no-cache" in call for call in builds)
-
-
 @pytest.mark.parametrize("capacity", [False, True], ids=["timeout", "capacity"])
 def test_runtime_base_build_timeout_names_the_override(
     source_checkout, monkeypatch, capsys, docker, capacity: bool
@@ -686,13 +628,17 @@ def _seed_riscv_script_tree(tmp_path: Path) -> Path:
     return docker_dir
 
 
+_REAL_REPO = Path(__file__).resolve().parents[3]
+
+
 def _fake_script_build_tools(
-    tmp_path: Path, *, build_log: Path, capacity_log: Path, refuse_first: bool
+    tmp_path: Path, *, build_log: Path, capacity_log: Path, contract_log: Path, refuse_first: bool
 ) -> Path:
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir(parents=True, exist_ok=True)
     fake_python = fake_bin / "python"
     exit_code = "9" if refuse_first else "0"
+    wheel_fp = "f" * 64
     fake_python.write_text(
         f"""#!/bin/bash
 set -e
@@ -708,29 +654,68 @@ case "$*" in
   *"booley.runtime.images.docker_capacity"*|*"booley.runtime.images.host_base_acquisition"*)
     printf '%s\\n' "$*" >>"{capacity_log}"
     exit {exit_code} ;;
+  *"booley.runtime.images.image_contract"*)
+    printf '%s\\n' "$*" >>"{contract_log}"
+    forwarded=()
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "--repo" ]; then forwarded+=("--repo" "{_REAL_REPO}"); shift 2; continue; fi
+      forwarded+=("$1"); shift
+    done
+    PYTHONPATH="{_REAL_REPO}/src" exec "{sys.executable}" "${{forwarded[@]}}" ;;
+  *"resolve_wheel_source_fingerprint"*) echo "{wheel_fp}" ;;
   *) echo fingerprint ;;
 esac
 """,
         encoding="utf-8",
+        newline="\n",
     )
     fake_python.chmod(0o755)
     fake_docker = fake_bin / "docker"
+    base_id, std_id, riscv_id = f"sha256:{'1' * 64}", f"sha256:{'2' * 64}", f"sha256:{'3' * 64}"
     fake_docker.write_text(
         f"""#!/bin/bash
 printf '%s\\n' "$*" >>"{build_log}"
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
-  echo "sha256:fake"
+  case "$*" in
+    *"Labels"*) echo "fingerprint" ;;
+    *"booley-runtime-base:local"*) echo "{base_id}" ;;
+    *"booley-sandbox-standard-substrate:local"*) echo "{std_id}" ;;
+    *"booley-sandbox-riscv-substrate:local"*) echo "{riscv_id}" ;;
+    *) echo "{base_id}" ;;
+  esac
 fi
 exit 0
 """,
         encoding="utf-8",
+        newline="\n",
     )
     fake_docker.chmod(0o755)
     return fake_bin
 
 
+def _assert_script_schema_v1_builds(
+    build_lines: list[str], contract_log: Path, script_name: str
+) -> None:
+    hex64 = r"[0-9a-f]{64}"
+    for line in build_lines:
+        assert "--build-arg BOOLEY_IMAGE_SCHEMA=1" in line
+        assert re.search(rf"--build-arg BOOLEY_IMAGE_INPUT_HASH={hex64}\b", line)
+        assert re.search(rf"--build-arg BOOLEY_IMAGE_PARENT_ID=sha256:{hex64}\b", line)
+        assert "--label io.booley.image.schema=1" in line
+        assert re.search(rf"--label io\.booley\.image\.input-hash={hex64}\b", line)
+        assert re.search(rf"--label io\.booley\.image\.parent-id=sha256:{hex64}\b", line)
+        if "Dockerfile.wheel" in line:
+            assert f"--build-arg BOOLEY_WHEEL_SOURCE_FINGERPRINT={'f' * 64}" in line
+    contract_calls = contract_log.read_text(encoding="utf-8").splitlines()
+    expected_layers = ["--layer standard-substrate", "--layer wheel-overlay --flavor standard"]
+    if script_name == "build-riscv.sh":
+        expected_layers += ["--layer riscv-substrate", "--layer wheel-overlay --flavor riscv"]
+    assert len(contract_calls) == len(expected_layers)
+    for call, fragment in zip(contract_calls, expected_layers, strict=True):
+        assert fragment in call
+
+
 @pytest.mark.docker_cli
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell-script execution")
 @pytest.mark.parametrize(
     ("script_name", "expected_upfront", "expected_inner"),
     [("build.sh", "40", 3), ("build-riscv.sh", "47", 5)],
@@ -744,26 +729,37 @@ def test_build_scripts_enforce_capacity_floors_and_cli_args(
 ) -> None:
     docker_dir = _seed_riscv_script_tree(tmp_path)
     refuse_dir = tmp_path / "refuse"
-    refuse_build_log = refuse_dir / "docker.log"
-    refuse_cap_log = refuse_dir / "capacity.log"
+    refuse_build_log, refuse_cap_log = refuse_dir / "docker.log", refuse_dir / "capacity.log"
     refuse_bin = _fake_script_build_tools(
-        refuse_dir, build_log=refuse_build_log, capacity_log=refuse_cap_log, refuse_first=True
+        refuse_dir,
+        build_log=refuse_build_log,
+        capacity_log=refuse_cap_log,
+        contract_log=refuse_dir / "contract.log",
+        refuse_first=True,
     )
     monkeypatch.setenv("PYTHON", str(refuse_bin / "python"))
     monkeypatch.setenv("PATH", f"{refuse_bin}:/usr/bin:/bin")
 
     refused = run_bounded_child([str(docker_dir / script_name)])
 
-    assert refused.returncode == 9
-    assert not refuse_build_log.exists()
-    first_call = refuse_cap_log.read_text(encoding="utf-8").splitlines()[0]
-    assert f"--required-gib {expected_upfront}" in first_call
+    assert refused.returncode == 9 and not refuse_build_log.exists()
+    assert (
+        f"--required-gib {expected_upfront}"
+        in refuse_cap_log.read_text(encoding="utf-8").splitlines()[0]
+    )
 
     pass_dir = tmp_path / "pass"
-    pass_build_log = pass_dir / "docker.log"
-    pass_cap_log = pass_dir / "capacity.log"
+    pass_build_log, pass_cap_log, pass_contract_log = (
+        pass_dir / "docker.log",
+        pass_dir / "capacity.log",
+        pass_dir / "contract.log",
+    )
     pass_bin = _fake_script_build_tools(
-        pass_dir, build_log=pass_build_log, capacity_log=pass_cap_log, refuse_first=False
+        pass_dir,
+        build_log=pass_build_log,
+        capacity_log=pass_cap_log,
+        contract_log=pass_contract_log,
+        refuse_first=False,
     )
     monkeypatch.setenv("PYTHON", str(pass_bin / "python"))
     monkeypatch.setenv("PATH", f"{pass_bin}:/usr/bin:/bin")
@@ -772,8 +768,10 @@ def test_build_scripts_enforce_capacity_floors_and_cli_args(
 
     assert passed.returncode == 0, passed.stderr
     cap_lines = pass_cap_log.read_text(encoding="utf-8").splitlines()
-    assert len(cap_lines) == 1 + expected_inner
-    assert f"--required-gib {expected_upfront}" in cap_lines[0]
+    assert (
+        len(cap_lines) == 1 + expected_inner
+        and f"--required-gib {expected_upfront}" in cap_lines[0]
+    )
     assert all("--required-gib 10" in line for line in cap_lines[1:])
     assert any("host_base_acquisition" in line and "--refresh" in line for line in cap_lines[1:])
     build_lines = [
@@ -781,8 +779,10 @@ def test_build_scripts_enforce_capacity_floors_and_cli_args(
         for line in pass_build_log.read_text(encoding="utf-8").splitlines()
         if line.startswith("build ")
     ]
-    assert build_lines
-    assert all("--no-cache" in line and "--refresh-base" not in line for line in build_lines)
+    assert build_lines and all(
+        "--no-cache" in line and "--refresh-base" not in line for line in build_lines
+    )
+    _assert_script_schema_v1_builds(build_lines, pass_contract_log, script_name)
 
 
 # ---------------------------------------------------------------------------

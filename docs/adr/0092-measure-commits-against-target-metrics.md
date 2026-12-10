@@ -68,9 +68,12 @@ Metrics belong to **Targets**, not to sessions or tasks, and Booley measures
 - **Runs are keyed by Git tree.** A stored **Measurement Run** belongs to the
   tree it measured, not to the commit sha. A rewrite that leaves the files
   identical (an amended message, a squash or rebase with the same content)
-  keeps the commit Measured. With a **Versioned Booley Directory** the rules
-  are not in the RTL repository's tree, so the key is the pair of trees. The
-  toolchain is recorded with each run and is not part of the key.
+  keeps the commit Measured. The rules are in that tree, because `.booley/`
+  is committed in the Project repository. A stored run that also records a
+  separate rules tree never makes a commit Measured, and it serves as a run of
+  the **Base** only behind any run under the Base's own rules, marked as
+  measured under other rules. The toolchain is recorded with each run and is
+  not part of the key.
 - **Tree facts are stored, the comparison is recomputed.** A run stores what
   follows from the tree alone: values, verdicts, the effective rules, the
   toolchain. Whatever depends on the commit and its **Base** (changed files,
@@ -115,7 +118,7 @@ Metrics belong to **Targets**, not to sessions or tasks, and Booley measures
   same-content rebase would need a new run.
 - **A real `git worktree` for the checkout.** It shares Git metadata with the
   live repository, which the Developer Agent can write, and it does not cover
-  submodules at their pinned commits or a Versioned Booley Directory.
+  submodules at their pinned commits.
 - **A separate state-directory override**, so the Booley Directory selection
   could point at the checkout while state went elsewhere. It adds a second
   resolution rule for every caller. Treating the checkout like a Snapshot
@@ -131,8 +134,8 @@ Metrics belong to **Targets**, not to sessions or tasks, and Booley measures
 
 - A commit must exist before anything is accepted. The inner loop stays plain
   `booley flow`; `booley measure` is an end-of-task check.
-- `metrics.toml`, `tests.toml` and `booley.toml` must be versioned. A Booley
-  Directory outside any repository cannot be measured.
+- `metrics.toml`, `tests.toml` and `booley.toml` must be committed in the
+  Project repository, or the commit cannot be measured.
 - A file that needs a Git filter (Git LFS included) cannot be exported, so
   such a Project cannot be measured in v1. A generator or Pre-Sim Command
   that calls Git fails in the checkout with a clear error.

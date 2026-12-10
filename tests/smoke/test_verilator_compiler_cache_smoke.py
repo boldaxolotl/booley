@@ -21,7 +21,6 @@ from tests.flows.sim.prepared_group import run_prepared_group
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.time_budget import hang_guard_s
 
-from booley.core.booley_dir import reset_cache
 from booley.flows.base import SubprocessResult
 from booley.flows.sim.compiler_cache import (
     compose_environment,
@@ -132,7 +131,6 @@ def test_rtl_edit_is_reflected_while_unchanged_objects_hit_cache(tmp_path, monke
     root = tmp_path / "project"
     data = _write_project(root, revision=1)
     monkeypatch.setenv("BOOLEY_DIR", str(data))
-    reset_cache()
     cache_dir = data / COMPILER_CACHE_RELATIVE
     monkeypatch.setenv(COMPILER_CACHE_ROOT_ENV, str(cache_dir))
 

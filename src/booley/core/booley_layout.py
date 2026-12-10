@@ -36,9 +36,10 @@ class SymlinkedBooleyDirError(BooleyLayoutError):
             f"{entry} is a symlink to {target}; a symlinked {BOOLEY_DIR_NAME} is not supported"
         )
         self.remedy = (
-            "on the host, remove the link; move its target to .booley at the Project Root, or, "
-            "if the target is its own Git repository, clone that repository there as a "
-            "Versioned Booley Directory; rerun `booley init`; then recreate a running Sandbox"
+            "on the host, remove the link; move its target to .booley at the Project Root (if "
+            "the target is its own Git repository, keep a clone or archive of it and commit "
+            "its files without the .git entry in the Project repository); rerun "
+            "`booley init`; then recreate a running Sandbox"
         )
         super().__init__(f"{self.detail}; {self.remedy}")
 
@@ -102,12 +103,12 @@ def classify_layout(root: Path) -> Layout:
 
 
 def require_current_layout(root: Path) -> None:
-    """Refuse unsupported local layouts before ancestor, config, or cache fallbacks."""
+    """Refuse unsupported local layouts before ancestor or config fallbacks."""
     classify_layout(root)
 
 
 def validate_selection(path: Path) -> None:
-    """Validate explicit and cached selections without adopting an unsupported layout."""
+    """Validate an explicit selection without adopting an unsupported layout."""
     reject_project_dir_key(path / "booley.toml")
     if path.name == BOOLEY_DIR_NAME:
         require_current_layout(path.parent)

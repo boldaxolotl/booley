@@ -16,8 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
+from booley.core.sandbox_detection import sandbox_doctor
 from booley.fusesoc import core_security, fusesoc_registry
-from booley.fusesoc.stealth_cores import lexical_stealth_path
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle
 
@@ -42,10 +42,9 @@ class CoreTreeInspectionRequest:
 
 @dataclass(frozen=True, slots=True)
 class CoreSecurityInspectionRequest:
-    """Inputs of the provenance and confinement audit of one ``.core`` tree."""
+    """Inputs of the structural security audit of one ``.core`` tree."""
 
     project_root: Path  # the Project Root whose .core tree is audited
-    write_scope: tuple[str, ...]  # writable Scope globs the caller derives
 
 
 def inspect_core_tree(request: CoreTreeInspectionRequest) -> DiagnosticReport:
@@ -58,7 +57,7 @@ def inspect_core_tree(request: CoreTreeInspectionRequest) -> DiagnosticReport:
 
 
 def inspect_core_security(request: CoreSecurityInspectionRequest) -> DiagnosticReport:
-    """Report authored-core provenance and confinement violations (decision 21)."""
+    """Report structural ``.core`` security violations (fpga hooks and expr-params)."""
     findings = Findings()
     catalog = TargetCatalog.build(request.project_root)
     # The first handle per name, exactly as Doctor's Target enumeration keeps it;
@@ -67,9 +66,7 @@ def inspect_core_security(request: CoreSecurityInspectionRequest) -> DiagnosticR
     for handle in catalog.list():
         refs.setdefault(handle.name, handle)
     violations = core_security.validate_project_cores(
-        request.project_root,
-        scope=list(request.write_scope),
-        audit_scope=catalog.core_closure(tuple(refs.values())),
+        request.project_root, audit_scope=catalog.core_closure(tuple(refs.values()))
     )
     for violation in violations:
         target = f" target '{violation.target}'" if violation.target else ""
@@ -77,38 +74,17 @@ def inspect_core_security(request: CoreSecurityInspectionRequest) -> DiagnosticR
             f".core security [{violation.kind}] {violation.core_file.name}"
             f"{target}: {violation.message}"
         )
-        if violation.kind in _SCOPE_DEPENDENT_VIOLATIONS:
-            findings.warn(
-                f"{line} (advisory: doctor audits the union of writable "
-                "category dirs, without a change-specific scope — the binding "
-                "check runs at commit time)",
-                violation.fix,
-                check_id="core.security-scope-advisory",
-                subject=f"{violation.core_file.name}:{violation.target or '-'}",
-            )
-        else:
-            findings.fail(line, violation.fix)
+        findings.fail(line, violation.fix)
     if not violations and refs:
-        findings.pass_(
-            ".core security validation passed (no fpga hooks / expr-params / in-scope scripts)"
-        )
+        findings.pass_(".core security validation passed (no fpga hooks / expr-params)")
     return findings.report()
-
-
-#: ``.core`` security violations whose verdict depends on the agent's write
-#: Scope. doctor only has a synthetic project-wide Scope, so these are
-#: advisory there; the execution Scope check at commit time is the real gate.
-#: Everything else (``fpga_hook``, ``expr_param``) is a property of the
-#: ``.core`` itself and stays a hard FAIL.
-_SCOPE_DEPENDENT_VIOLATIONS = frozenset({"in_scope_script", "unconfinable_script"})
 
 
 def owned_core_files(project_root: Path, seed_targets: Iterable[str]) -> set[Path]:
     """The ``.core`` files whose findings the project can act on (ADR 0036).
 
     A core is "owned" when it hosts a Target selected by Doctor metadata (the
-    project drives it, so its defects are the project's problem) or lives in the
-    state zone (``.booley/cores/`` is always Booley-authored). Everything
+    project drives it, so its defects are the project's problem). Everything
     else is vendored upstream content — advice like "fix the .core" is
     unfollowable for a repo that must stay byte-identical to upstream.
     """
@@ -116,17 +92,21 @@ def owned_core_files(project_root: Path, seed_targets: Iterable[str]) -> set[Pat
     try:
         catalog = TargetCatalog.build(project_root)
     except FuseSocError:
-        catalog = None
-    if catalog is not None:
-        for token in seed_targets:
-            try:
-                owned.add(lexical_stealth_path(project_root, catalog.select(token).core_file))
-            except FuseSocError:
-                continue  # unresolvable config tokens are their own doctor finding
-    for core_file in fusesoc_registry.discover_cores(project_root):
-        if fusesoc_registry.is_stealth_core(project_root, core_file):
-            owned.add(core_file)
+        return owned
+    for token in seed_targets:
+        try:
+            owned.add(_discovered_spelling(project_root, catalog.select(token).core_file))
+        except FuseSocError:
+            continue  # unresolvable config tokens are their own doctor finding
     return owned
+
+
+def _discovered_spelling(project_root: Path, core_file: Path) -> Path:
+    """*core_file* as Core discovery spells it; Target handles carry resolved paths."""
+    cores = fusesoc_registry.discover_cores(project_root)
+    if core_file in cores:
+        return core_file
+    return next((core for core in cores if core.resolve() == core_file), core_file)
 
 
 def fusesoc_rejected_cores(
@@ -153,7 +133,7 @@ def rejected_target_core(
         core_file = TargetCatalog.build(project_root).select(target).core_file
     except FuseSocError:
         return None  # target-resolution diagnostics report this elsewhere
-    core_file = lexical_stealth_path(project_root, core_file)
+    core_file = _discovered_spelling(project_root, core_file)
     return core_file if core_file in rejected_cores else None
 
 
@@ -228,7 +208,9 @@ def _report_recursive_symlink_group(
     relative = sorted(path.relative_to(root).as_posix() for path in paths)
     shown = ", ".join(relative[:3])
     if len(relative) > 3:
-        shown += f", +{len(relative) - 3} more; run booley doctor --verbose for all link paths"
+        shown += (
+            f", +{len(relative) - 3} more; run {sandbox_doctor(' --verbose')} for all link paths"
+        )
     noun = "link" if len(relative) == 1 else "links"
     verb = "resolves" if len(relative) == 1 else "resolve"
     findings.fail(
@@ -265,9 +247,7 @@ def _check_schema(
     subset plus FuseSoC's own parser.
 
     Severity follows ownership. A violation FAILs when the core is one the
-    project actually drives — it hosts a Doctor-selected Target — or
-    lives in the state zone (``.booley/cores/``, always Booley-authored,
-    ADR 0036). A vendored upstream core the project never selects (the pristine
+    project actually drives — it hosts a Doctor-selected Target. A vendored upstream core the project never selects (the pristine
     YosysHQ ``picorv32.core`` ships a bare ``depend:``) is a NOTE instead:
     FuseSoC drops such a core at resolve time, so only *its own* targets are
     unusable — the configured flows are unaffected, and "fix the .core" is

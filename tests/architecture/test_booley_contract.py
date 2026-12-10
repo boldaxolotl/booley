@@ -117,13 +117,8 @@ def test_flow_rule_selectors_preserve_same_flow_and_adapter_set_edges() -> None:
         ("D25", "booley.core.atomic_files", "booley.runtime.platform_paths", "seed.py"),
         ("D23", "booley.config.seed", "booley.eda.provisioning.authority", "seed.py"),
         ("D24", "booley.eda.seed", "booley.runtime.agents", "seed.py"),
-        ("D31", "booley.flows.sim.rogue", "booley.flows.sim.record.store", "seed.py"),
         ("D31", "booley.flows.sim.rogue", "booley.flows.sim.record.bundle_store", "seed.py"),
-        ("D31", "booley.flows.sim.rogue", "booley.flows.sim.record.inspection", "seed.py"),
         ("D32", "booley.runtime.consumer", "booley.dev_support.provider", "seed.py"),
-        ("D34", "booley.commit_policy.consumer", "booley.runtime.provider", "seed.py"),
-        ("D34", "booley.commit_policy.consumer", "booley.harness.provider", "seed.py"),
-        ("D34", "booley.commit_policy.consumer", "booley.dev_support.provider", "seed.py"),
         ("D37", "booley.runtime.job_observation.reader", "booley.targets.catalog", "seed.py"),
         ("D39", "booley.flows.rogue", "booley.harness.cli_goal_notice", "seed.py"),
         ("D39", "booley.flows.runtime_reality", "booley.harness.doctor", "seed.py"),
@@ -234,8 +229,7 @@ def _simulation_record_rule_seed(tmp_path: Path, source: str, statement: str) ->
         "flows/__init__.py",
         "flows/sim/__init__.py",
         "flows/sim/record/__init__.py",
-        "flows/sim/record/store.py",
-        "flows/sim/record/inspection.py",
+        "flows/sim/record/bundle_store.py",
         source,
     )
     for relative in files:

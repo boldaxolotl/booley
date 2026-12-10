@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from booley.flows.sim import record
-from booley.flows.sim.record import codec
+from booley.flows.sim.record import codec, model
 from tests.architecture import booley_contract, import_graph, test_private_name_ratchet
 from tests.architecture import contract as contract_module
 from tests.architecture.booley_contract import (
@@ -32,23 +32,9 @@ _SOURCE_ROOT = Path(__file__).parents[2] / "src" / "booley"
 _TESTS_ROOT = Path(__file__).parents[1]
 _SEED = Path("seed.py")
 
-_SIMULATION_RECORD_STORAGE_TYPES = frozenset(
-    {
-        "SimulationRecordStore",
-        "SimulatorBundleStore",
-        "SimulationRecordRecovery",
-        "WorkItemRecovery",
-        "SharedBuildRecovery",
-    }
-)
+_SIMULATION_RECORD_STORAGE_TYPES = frozenset({"SimulatorBundleStore", "SharedBuildRecovery"})
 _SIMULATION_RECORD_STORAGE_OWNERS = frozenset(
-    {
-        "booley.flows.sim.record.store",
-        "booley.flows.sim.record.bundle_store",
-        "booley.flows.sim.record.coordinator",
-        "booley.flows.sim.record.inspection",
-        "booley.flows.sim.record.run_directory_sweep",
-    }
+    {"booley.flows.sim.record.bundle_store", "booley.flows.sim.record.coordinator"}
 )
 _SIMULATION_RECORD_PREFIX = "booley.flows.sim.record"
 _SIMULATION_RECORD_SCAN = "simulation-record-storage-types"
@@ -162,6 +148,13 @@ def _assert_callers_issue_through_requests() -> None:
         and node.func.id in {"print", "err", "warn"}
     ]
     assert printed == [], "Sandbox Issuance prints"
+
+
+def test_legacy_devcontainer_module_is_retired() -> None:
+    """The dict-spec builder is gone: Sandbox Issuance builds the typed spec (#7087)."""
+    legacy = "booley.runtime.session.devcontainer"
+
+    assert importlib.util.find_spec(legacy) is None, f"{legacy} must be retired"
 
 
 def test_production_source_interface_widths_match_their_ceilings(
@@ -300,22 +293,22 @@ def _resolved_import_from(module: str, is_package: bool, node: ast.ImportFrom) -
 
 
 _ESCAPE_SOURCES = (
-    "from booley.flows.sim.record.coordinator import SimulationRecordStore\n",
-    "from booley.flows.sim.record.coordinator import SimulationRecordStore as Store\n",
+    "from booley.flows.sim.record.coordinator import SimulatorBundleStore\n",
+    "from booley.flows.sim.record.coordinator import SimulatorBundleStore as Store\n",
     "from booley.flows.sim.record.bundle_store import SimulatorBundleStore\n",
     "from booley.flows.sim.record.bundle_store import SharedBuildRecovery\n",
     "import booley.flows.sim.record.coordinator\n"
-    "booley.flows.sim.record.coordinator.SimulationRecordRecovery\n",
-    "import booley.flows.sim.record.coordinator as coordinator\ncoordinator.WorkItemRecovery\n",
+    "booley.flows.sim.record.coordinator.SharedBuildRecovery\n",
+    "import booley.flows.sim.record.coordinator as coordinator\ncoordinator.SimulatorBundleStore\n",
     "from booley.flows.sim.record import coordinator\ncoordinator.SharedBuildRecovery\n",
-    "def deferred():\n    from booley.flows.sim.record.coordinator import SimulationRecordStore\n",
-    "if enabled:\n    from booley.flows.sim.record.coordinator import SimulationRecordRecovery\n",
+    "def deferred():\n    from booley.flows.sim.record.coordinator import SimulatorBundleStore\n",
+    "if enabled:\n    from booley.flows.sim.record.coordinator import SharedBuildRecovery\n",
     "from typing import TYPE_CHECKING\n"
     "if TYPE_CHECKING:\n"
-    "    from booley.flows.sim.record.coordinator import WorkItemRecovery\n",
+    "    from booley.flows.sim.record.coordinator import SharedBuildRecovery\n",
 )
-_RELATIVE_SOURCE = "from .record.coordinator import SimulationRecordStore\n"
-_PUBLIC_IMPORT = "from booley.flows.sim.record.store import SimulationRecordStore\n"
+_RELATIVE_SOURCE = "from .record.coordinator import SimulatorBundleStore\n"
+_PUBLIC_IMPORT = "from booley.flows.sim.record.bundle_store import SimulatorBundleStore\n"
 
 
 @pytest.mark.parametrize(
@@ -851,7 +844,7 @@ def test_retired_runtime_module_scanner_catches_seeded_imports(tmp_path: Path) -
         ),
         pytest.param(
             "booley_dir",
-            (("booley.core.booley_dir", ("contains", "runtime_dir", "checkout_runtime_dir")),),
+            (("booley.core.booley_dir", ("contains", "BooleyPaths")),),
             id="booley_dir",
         ),
         pytest.param(
@@ -893,9 +886,7 @@ _RETIRED_WORKTREE_RUNTIME_MODULES = (
     "worktree_snapshot",
 )
 _WORKTREES_PREFIX = "booley.runtime.worktrees"
-_WORKTREES_TEST_FAULT_INJECTION_ALLOWLIST = frozenset(
-    {"harness/test_worktree_cmd.py", "harness/test_setup_workspace.py"}
-)
+_WORKTREES_TEST_FAULT_INJECTION_ALLOWLIST = frozenset({"harness/test_setup_workspace.py"})
 
 
 def _has_internal_subpackage_import(nodes: Iterable[ast.AST], prefix: str) -> bool:
@@ -1072,14 +1063,18 @@ _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
         "docs/test_shipped_doc_link_forms.py",
         "harness/doctor_environment_support.py",
         "harness/setup/test_docker_image.py",
+        "harness/setup/test_docker_image_host.py",
         "harness/test_bootstrap.py",
+        "harness/test_bootstrap_host.py",
         "harness/test_bounded_docker_host_calls.py",
         "harness/test_build_stamp.py",
         "harness/test_doctor.py",
         "harness/test_host_docker.py",
         "harness/test_host_sidecars.py",
         "harness/test_image_build_contracts.py",
+        "harness/test_image_build_contracts_host.py",
         "harness/test_image_lifecycle.py",
+        "harness/test_image_lifecycle_host.py",
         "harness/test_init_agent_selection.py",
         "harness/test_init_flavor_image.py",
         "harness/test_init_rerun.py",
@@ -1090,12 +1085,14 @@ _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
         "harness/test_session_refresh.py",
         "harness/test_session_refresh_docker.py",
         "harness/test_session_runtime.py",
+        "harness/test_session_runtime_host.py",
         "installed_wheel_support.py",
         "runtime/test_bounded_docker_calls.py",
         "runtime/test_docker_build.py",
         "runtime/test_docs_links.py",
         "runtime/test_host_base_acquisition.py",
         "runtime/test_image_identity.py",
+        "runtime/test_image_identity_host.py",
         "runtime/test_image_provenance.py",
         "runtime/test_inspection.py",
         "runtime/test_inspection_authority.py",
@@ -1103,6 +1100,7 @@ _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
         "runtime/test_packaged_docs.py",
         "runtime/test_project_image_native_dependencies.py",
         "runtime/test_project_resources.py",
+        "runtime/test_project_resources_host.py",
         "runtime/test_session_issuance.py",
         "shipped_docs_support.py",
         "test_project_inventory_cli.py",
@@ -1263,9 +1261,27 @@ def test_images_subpackage_has_no_module_cycles_or_private_leaks(
     assert not private_leaks, f"Private-name leaks involving {_IMAGES_PREFIX}: {private_leaks}"
 
 
-_RETIRED_RESULTS_READER_PATTERN = re.compile(
+_RETIRED_RECORD_STORE_PATTERN = re.compile(
     r"\b(?:"
-    r"simulation_record_results"
+    r"SimulationRecordStore"
+    r"|WorkItemRecovery"
+    r"|SimulationRecordRecovery"
+    r"|authenticate_work_item"
+    r"|SimulationRecordWorkItemError"
+    r"|publish_summary"
+    r"|regenerate_summary"
+    r"|summary_path"
+    r"|SUMMARY_MAX_BYTES"
+    r"|encode_simulation_attempt"
+    r"|decode_simulation_attempt"
+    r"|encode_simulation_result"
+    r"|decode_simulation_result"
+    r"|encode_simulation_record_manifest"
+    r"|summary_replace"
+    r"|simulation-record-summary"
+    r"|sim\.record\.store"
+    r"|sim\.record\.inspection"
+    r"|simulation_record_results"
     r"|read_durable_results"
     r"|DurableSimulationRecordResults"
     r"|SimulationRecordResultsReader"
@@ -1274,28 +1290,45 @@ _RETIRED_RESULTS_READER_PATTERN = re.compile(
 )
 
 
-def test_retired_simulation_record_results_reader_is_deleted() -> None:
-    """The unused durable-results reader module, function, and types are deleted."""
+def test_retired_simulation_record_store_and_readers_are_deleted() -> None:
+    """The legacy record store, its readers, codecs, and exports are deleted."""
+    for module in ("store", "inspection"):
+        assert importlib.util.find_spec(f"booley.flows.sim.record.{module}") is None
+    for name in (
+        "encode_simulation_attempt",
+        "decode_simulation_attempt",
+        "encode_simulation_result",
+        "decode_simulation_result",
+        "encode_simulation_record_manifest",
+        "SUMMARY_MAX_BYTES",
+    ):
+        assert not hasattr(codec, name), name
+    assert not hasattr(model.SimulationRecordDocument, "canonical_bytes")
+    assert not set(record.__all__) & {
+        "authenticate_work_item",
+        "encode_simulation_record_manifest",
+        "SimulationRecordWorkItemError",
+    }
     assert importlib.util.find_spec("booley.flows.simulation_record_results") is None
     assert not (_SOURCE_ROOT / "flows" / "simulation_record_results.py").exists()
     assert codec.OlderBooleyRecordError.__module__ != "booley.flows.simulation_record_results"
     assert not hasattr(record, "read_durable_results")
-    inspection = importlib.import_module("booley.flows.sim.record.inspection")
-    assert not hasattr(inspection, "read_durable_results")
 
     this_file = Path(__file__).resolve()
     repo_root = _SOURCE_ROOT.parents[1]
     hits: list[str] = []
+    # ``tests/qa`` validates captured Booley 0.5 evidence, which still holds the old schemas.
+    captured = _TESTS_ROOT / "qa"
     for root in (_SOURCE_ROOT, _TESTS_ROOT):
         for path in sorted(root.rglob("*.py")):
-            if path.resolve() == this_file:
+            if path.resolve() == this_file or path.is_relative_to(captured):
                 continue
             for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                if _RETIRED_RESULTS_READER_PATTERN.search(line):
+                if _RETIRED_RECORD_STORE_PATTERN.search(line):
                     hits.append(
                         f"{path.relative_to(repo_root).as_posix()}:{lineno}: {line.strip()}"
                     )
-    assert not hits, "References to retired results reader remain:\n" + "\n".join(hits)
+    assert not hits, "References to the retired record store remain:\n" + "\n".join(hits)
 
 
 _STALE_DOCKERFILE_SYNTAX_PATTERN = re.compile(
@@ -1496,11 +1529,9 @@ _SESSION_PREFIX = "booley.runtime.session"
 _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
     {
         "architecture/test_retired_vscode_terms.py",
-        "devcontainer_spec_support.py",
         "diagnostic_helpers.py",
         "docker/agent_policy_probe.py",
         "docker/test_sandbox_dockerfile.py",
-        "docker/test_sandbox_headless_chrome_e2e.py",
         "docker/test_vivado_mount_e2e.py",
         "docker/test_vivado_paid_license_e2e.py",
         "docker_cli_guard.py",
@@ -1509,11 +1540,9 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "flows/fpga/test_vivado_startup.py",
         "flows/test_runtime_reality.py",
         "harness/doctor_environment_support.py",
-        "harness/doctor_run_support.py",
         "harness/session_support.py",
         "harness/setup/test_interactive.py",
         "harness/setup/test_project_origin.py",
-        "harness/setup/test_scaffold.py",
         "harness/test_auth_policy.py",
         "harness/test_auth_token.py",
         "harness/test_auto_doctor.py",
@@ -1521,16 +1550,17 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "harness/test_bootstrap.py",
         "harness/test_bootstrap_egress.py",
         "harness/test_bounded_docker_host_calls.py",
-        "harness/test_devcontainer.py",
         "harness/test_doctor.py",
         "harness/test_doctor_deep.py",
         "harness/test_doctor_deep_execution.py",
         "harness/test_doctor_diagnostic_results.py",
         "harness/test_doctor_handle_maps.py",
+        "harness/test_doctor_host.py",
         "harness/test_doctor_pending_recovery.py",
         "harness/test_doctor_selftest_builtin.py",
         "harness/test_eda_grants.py",
         "harness/test_host_diagnostics.py",
+        "harness/test_host_diagnostics_host.py",
         "harness/test_init_agent_selection.py",
         "harness/test_init_auth.py",
         "harness/test_init_bootstrap.py",
@@ -1540,11 +1570,13 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "harness/test_project_image_ownership.py",
         "harness/test_refresh_project_initialization.py",
         "harness/test_runtime_attachment.py",
-        "harness/test_sandbox_stop_warning.py",
+        "harness/test_sandbox_stop_warning_host.py",
         "harness/test_session_down_deleted_project.py",
         "harness/test_session_refresh.py",
         "harness/test_session_refresh_docker.py",
+        "harness/test_session_refresh_host.py",
         "harness/test_session_runtime.py",
+        "harness/test_session_runtime_host.py",
         "runtime/test_agent_app_auto.py",
         "runtime/test_bounded_docker_calls.py",
         "runtime/test_codex_gateway_per_cli.py",
@@ -1552,7 +1584,6 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "runtime/test_credential_policy_transport.py",
         "runtime/test_image_keepers.py",
         "runtime/test_incontainer_gateway_provider.py",
-        "runtime/test_incontainer_git_identity.py",
         "runtime/test_incontainer_http_server_inspection.py",
         "runtime/test_inspection.py",
         "runtime/test_inspection_authority.py",
@@ -1560,13 +1591,16 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "runtime/test_inspection_runtime_failures.py",
         "runtime/test_inspection_spec_drift.py",
         "runtime/test_issuance_invalidation.py",
+        "runtime/test_issuance_invalidation_host.py",
         "runtime/test_license_relay.py",
         "runtime/test_project_resources.py",
+        "runtime/test_project_resources_host.py",
         "runtime/test_sandbox_remedy_workflows.py",
-        "runtime/test_sandbox_spec.py",
         "runtime/test_session_admission.py",
+        "runtime/test_session_admission_host.py",
         "runtime/test_session_argv.py",
         "runtime/test_session_issuance.py",
+        "runtime/test_session_issuance_host.py",
         "runtime/test_session_stores.py",
         "session_issuance_support.py",
         "t3code_fake.py",

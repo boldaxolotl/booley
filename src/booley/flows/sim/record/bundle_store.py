@@ -39,13 +39,18 @@ from .codec import (
 )
 from .model import BundleBuildAttempt, BundleBuildResult, SimulationRecordDocument, SimulatorBundle
 from .pre_sim_evidence import pre_sim_reference
+from .record_paths import (
+    attempt_directories,
+    attempt_directory_name,
+    pre_sim_paths,
+    validate_attempt_id,
+    work_item_directory_name,
+)
 
 _BUNDLE_MANIFEST_PATH = "evidence/bundle.json"
 
 _T = TypeVar("_T", bound=SimulationRecordDocument)
-_HEX16 = re.compile(r"[0-9a-f]{16}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
-_WORK_ITEM_ORDINAL = re.compile(r"[0-9]{4}")
 _STAGED_TMP = re.compile(r"\..+\.[0-9a-f]{16}\.tmp")
 
 
@@ -106,60 +111,11 @@ def read_record_bytes(path: Path, *, limit: int) -> bytes:
     return read_bounded(path, limit=limit, error=SimulationRecordIntegrityError)
 
 
-def attempt_directories(root: Path) -> tuple[Path, ...]:
-    """Enumerate and validate sequential numbered attempt directories under *root*."""
-    if is_report_link(root):
-        raise SimulationRecordIntegrityError(f"invalid attempts directory: {root}")
-    if not root.exists():
-        return ()
-    if not root.is_dir():
-        raise SimulationRecordIntegrityError(f"invalid attempts directory: {root}")
-    children = sorted(root.iterdir(), key=lambda item: item.name)
-    for ordinal, child in enumerate(children, start=1):
-        prefix = f"{ordinal:04d}-"
-        if not child.name.startswith(prefix) or is_report_link(child) or not child.is_dir():
-            raise SimulationRecordIntegrityError(f"invalid attempt directory: {child}")
-    return tuple(children)
-
-
-def pre_sim_paths(directory: Path) -> list[Path]:
-    """Return sorted Pre-Sim Commands sidecar paths under *directory*."""
-    root = directory / "pre-sim"
-    if is_report_link(root) or (root.exists() and not root.is_dir()):
-        raise SimulationRecordIntegrityError("invalid Pre-Sim Commands evidence directory")
-    paths = sorted(root.glob("*.json"))
-    if len(paths) > 4096:
-        raise SimulationRecordIntegrityError("too many Pre-Sim Commands firings")
-    return paths
-
-
 def _variant_digest(build_variant_id: str) -> str:
     prefix, separator, digest = build_variant_id.partition(":")
     if prefix != "variant" or separator != ":" or _HEX64.fullmatch(digest) is None:
         raise SimulationRecordIntegrityError("invalid shared build variant identity")
     return digest
-
-
-def _work_item_directory_name(work_item_id: str) -> str:
-    if not isinstance(work_item_id, str):
-        raise SimulationRecordIntegrityError(f"invalid work item identity {work_item_id!r}")
-    prefix, sep1, rest = work_item_id.partition(":")
-    ordinal_text, sep2, digest = rest.partition(":")
-    if (
-        prefix != "item"
-        or sep1 != ":"
-        or sep2 != ":"
-        or _WORK_ITEM_ORDINAL.fullmatch(ordinal_text) is None
-    ):
-        raise SimulationRecordIntegrityError(f"invalid work item identity {work_item_id!r}")
-    name = f"{int(ordinal_text) + 1:04d}-{digest}"
-    if "/" in name or "\\" in name:
-        raise SimulationRecordIntegrityError(
-            f"work-item directory name {name!r} is not one contained path component"
-        )
-    if _HEX16.fullmatch(digest) is None:
-        raise SimulationRecordIntegrityError(f"invalid work item identity {work_item_id!r}")
-    return name
 
 
 def _load_build_execution(directory: Path, result: Mapping[str, object]) -> Mapping[str, object]:
@@ -208,28 +164,19 @@ class SimulatorBundleStore:
 
     def work_item_directory(self, work_item_id: str) -> Path:
         """Derive the work-item directory purely from *work_item_id* without disk I/O."""
-        return self.root / "work-items" / _work_item_directory_name(work_item_id)
+        return self.root / "work-items" / work_item_directory_name(work_item_id)
 
     def _allocate_numbered_directory(
         self, attempts: Path, entry_id: str, *, ceiling_message: str
     ) -> tuple[int, Path]:
-        if (
-            not isinstance(entry_id, str)
-            or not entry_id
-            or entry_id != entry_id.strip()
-            or "/" in entry_id
-            or "\\" in entry_id
-            or "\x00" in entry_id
-        ):
-            raise SimulationRecordIntegrityError(f"invalid attempt identity {entry_id!r}")
+        validate_attempt_id(entry_id)
         require_safe_parents(attempts, self.root)
         make_directories(attempts)
         existing = attempt_directories(attempts)
         ordinal = len(existing) + 1
         if ordinal > 9_999:
             raise SimulationRecordIntegrityError(ceiling_message)
-        name = f"{ordinal:04d}-{entry_id}"
-        validate_relative_path(name)
+        name = attempt_directory_name(ordinal, entry_id)
         path = attempts / name
         require_safe_parents(path, self.root)
         path.mkdir(mode=0o700)
@@ -362,9 +309,7 @@ class SimulatorBundleStore:
 __all__ = [
     "SharedBuildRecovery",
     "SimulatorBundleStore",
-    "attempt_directories",
     "create_immutable",
-    "pre_sim_paths",
     "read_record_bytes",
     "require_safe_parents",
 ]

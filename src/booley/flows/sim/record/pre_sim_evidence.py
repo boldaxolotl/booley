@@ -28,7 +28,8 @@ _SCHEMA = "booley.pre-sim-evidence/v2"
 class PreSimFiring:
     """Parsed firing with its origin and terminal provenance."""
 
-    manifest_path: Path
+    target_root: Path
+    """The Target's report directory, which holds the firing's Simulation Record."""
     path: Path
     document: Mapping[str, object]
     terminal: bool
@@ -38,9 +39,9 @@ class PreSimFiring:
         return _firing_key(self.document)
 
     @property
-    def target_root(self) -> Path:
-        """The Target's report directory, which holds the firing's Simulation Record."""
-        return self.manifest_path.parents[1]
+    def simulation_path(self) -> Path:
+        """The Simulation projection ``report.json`` names beside the firing's role."""
+        return self.target_root / "simulation.json"
 
 
 @dataclass(frozen=True)

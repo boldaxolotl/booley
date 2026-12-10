@@ -508,6 +508,11 @@ _STABLE_BASE_JOBS = _ORDINARY_PYTHON_JOBS | {"bwave-smoke", "riscv-image"}
         pytest.param(
             ["src/booley/data/docker/Dockerfile.base"], _STABLE_BASE_JOBS, id="stable-base"
         ),
+        pytest.param(
+            [".github/ci/deny.toml"],
+            {"changes", "release-semantic", "cargo-deny"},
+            id="cargo-deny-config",
+        ),
     ],
 )
 def test_changes_select_their_exact_job_sets(paths: list[str], expected: set[str]) -> None:
@@ -537,6 +542,7 @@ def test_readme_and_website_pull_request_outputs_the_narrow_set(tmp_path: Path) 
 _NOT_SELECTED_BY_SOURCE = {
     "bwave-integration",
     "bwave-smoke",
+    "cargo-deny",
     "renovate-config",
     "riscv-image",
     "rust-test",
@@ -605,6 +611,7 @@ def test_renovate_change_selects_validation_not_full_ci(path: str) -> None:
 
 _CI_REQUIREMENT_FILES = (
     ".github/ci/requirements-build.txt",
+    ".github/ci/requirements-build.lock",
     ".github/ci/requirements-lint.txt",
     ".github/ci/requirements-runners-release.txt",
     ".github/ci/requirements-runners.txt",
@@ -621,6 +628,7 @@ def test_ci_requirements_file_selects_ci_tooling_not_full() -> None:
         assert categories == {"ci_tooling"}, path
         assert {
             "release-semantic",
+            "build-dist",
             "package-artifacts",
             "sidecar-smoke",
             "bwave-smoke",
@@ -827,7 +835,7 @@ def test_rename_classifies_both_old_and_new_paths(tmp_path: Path) -> None:
             ".github/actions/prepare-picorv32-demo/action.yml",
             "demo/picorv32.core",
             # The demo evidence input needs no git to select the RISC-V validation.
-            "src/booley/evidence/acceptance.py",
+            "src/booley/evidence/measurement_runs.py",
         }
     ),
 )
@@ -951,7 +959,6 @@ def test_nightly_manual_and_release_runs_keep_every_job(
     assert _required(outputs) == set(ALL_JOBS) - {STRESS_JOB, "riscv-image"}
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Win32 rejects newlines in path components")
 def test_rust_fixture_and_nul_unsafe_filename_are_not_lost(tmp_path: Path) -> None:
     repo, base = _repository(tmp_path)
     _write(repo, "crates/bwave/tests/fixtures/trace.fst")
@@ -1013,8 +1020,8 @@ def _merged_source_change(tmp_path: Path) -> tuple[Path, str, str]:
 _TODAYS_LINUX_FULL_COMMAND = (
     "python .github/scripts/ci_pytest_rerun.py"
     ' --junitxml "${{ runner.temp }}/junit.xml" --basetemp "${{ runner.temp }}/pytest"'
-    " pytest tests/ -q --tb=short -n 4 --dist=loadscope"
-    ' -m "${{ env.TEST_MARK_EXPRESSION }}"'
+    ' pytest tests/ -q --tb=short -n 4 --dist="loadscope"'
+    ' -m "${TEST_MARK_EXPRESSION}"'
     " --timeout=60 ${{ runner.os == 'Windows' && '"
     "--timeout-headroom-warn=0.5' || '' }}"
     " --durations=30 -p ci_pytest_shard"
@@ -1087,9 +1094,9 @@ def test_default_linux_inputs_shard_ubuntu_in_three_and_keep_linux_command(tmp_p
             windows_shard_count=10,
             linux_options=None if event == "push" else default_opts,
         )
-        rendered = full_step["run"].replace(
-            "${{ needs.changes.outputs.linux_scheduler }}", outputs["linux_scheduler"]
-        )
+        expression = "${{ needs.changes.outputs.linux_scheduler }}"
+        assert full_step["env"]["LINUX_SCHEDULER"] == expression
+        rendered = full_step["run"].replace("${LINUX_SCHEDULER}", outputs["linux_scheduler"])
 
         assert json.loads(outputs["test_matrix"]) == todays_matrix
         assert (outputs["linux_shard_count"], outputs["linux_scheduler"]) == ("3", "loadscope")
@@ -1139,11 +1146,12 @@ def test_paired_jobs_run_together(category: str, stress: bool) -> None:
     """A consumer without build-dist would be skipped; build-dist alone wastes a runner.
 
     ``coverage-shards`` produces the data ``coverage`` combines, so either alone is a bug
-    (914c8401d decoupled them once).
+    (914c8401d decoupled them once). ``cargo-deny`` checks the lockfiles the Rust tests build.
     """
     jobs = required_jobs({category}, stress=stress)
     assert ("build-dist" in jobs) == bool(jobs & _DIST_CONSUMERS), sorted(jobs)
     assert ("coverage" in jobs) == ("coverage-shards" in jobs), sorted(jobs)
+    assert "rust-test" not in jobs or "cargo-deny" in jobs, sorted(jobs)
 
 
 def test_build_dist_selection_covers_both_outcomes() -> None:
