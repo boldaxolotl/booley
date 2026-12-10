@@ -174,10 +174,6 @@ def per_cli_backends(monkeypatch):
         agent_config.set_backend_config(agent_config.configure_backend(settings))
         return built, calls
 
-    from booley.runtime import auth_token
-
-    # A string pin is checked for a usable CLI before the call; ``logins`` narrows this.
-    monkeypatch.setattr(auth_token, "cli_logged_in", lambda *_a, **_kw: True)
     monkeypatch.setattr(
         "booley.runtime.runtime_context.container_only_error", lambda _command: None
     )
@@ -385,7 +381,7 @@ def _refusal_memory() -> dict:
 
 
 @pytest.fixture
-def logins(monkeypatch, per_cli_backends):
+def logins(monkeypatch):
     """Set which Agent CLIs have a login; the process refusal memory starts empty."""
     from booley.runtime import auth_token
 
