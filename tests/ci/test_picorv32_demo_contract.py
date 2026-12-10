@@ -109,7 +109,6 @@ esac
 """
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under bash")
 def test_demo_evidence_names_candidate_digest_and_base_source(tmp_path: Path) -> None:
     step = next(
         (
@@ -822,7 +821,6 @@ def test_demo_contract_cli_reports_success_and_errors(
     assert "ERROR: bad contract" in capsys.readouterr().err
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="verifier executes inside the Linux image")
 def test_demo_verifier_validates_the_overlay_and_measures_the_single_repository(
     tmp_path, monkeypatch
 ):

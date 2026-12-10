@@ -18,14 +18,17 @@ from tests.time_budget import scaled
 
 _TESTS_DIR = Path(__file__).resolve().parent
 
-# CPython's crash probe bypasses ctypes' Windows SEH wrapper and disables core
-# dumps / Windows Error Reporting before dereferencing NULL in native code.
-_READ_NULL = "__import__('faulthandler')._read_null()"
-# On Linux that probe only sets RLIMIT_CORE to 0, which a piped core_pattern
-# (Ubuntu Apport) ignores: the crash would still reach the host's crash
-# reporter. A non-dumpable process makes the kernel skip the dump before the
-# helper starts. The child still dies by SIGSEGV/SIGBUS and faulthandler still
-# writes the fatal stack. If marking fails, the crash goes ahead anyway.
+# On Windows, faulthandler writes the SIGSEGV stack and returns. A second
+# raise invokes the C runtime default action (exit 3, without Windows Error
+# Reporting). The test fails if the child survives both raises.
+_RAISE_SIGSEGV = """\
+import signal
+for _ in range(2):
+    signal.raise_signal(signal.SIGSEGV)
+"""
+# A raised SIGSEGV still dumps core on Linux, and a piped core_pattern (Ubuntu
+# Apport) ignores RLIMIT_CORE. A non-dumpable process makes the kernel skip the
+# dump before the helper starts. If marking fails, the crash goes ahead anyway.
 _CLEAR_LINUX_DUMPABLE = """\
 try:
     import ctypes
@@ -38,15 +41,11 @@ except Exception:
 """
 # One source line, so it embeds in the one-line test and conftest bodies below.
 _NATIVE_CRASH = (
-    f"exec({_CLEAR_LINUX_DUMPABLE!r}); {_READ_NULL}"
+    f"exec({_CLEAR_LINUX_DUMPABLE!r}); exec({_RAISE_SIGSEGV!r})"
     if sys.platform.startswith("linux")
-    else _READ_NULL
+    else f"exec({_RAISE_SIGSEGV!r})"
 )
-_NATIVE_EXIT_CODES = (
-    {0xC0000005}
-    if os.name == "nt"
-    else {-signal.SIGSEGV, -getattr(signal, "SIGBUS", signal.SIGSEGV)}
-)
+_NATIVE_EXIT_CODES = {3} if os.name == "nt" else {-signal.SIGSEGV}
 
 
 @pytest.mark.parametrize("workers", [0, 1])

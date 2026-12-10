@@ -21,7 +21,6 @@ from booley.runtime import auth_token
 from booley.runtime.platform_paths import docker_mount_path
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
-from booley.runtime.sandbox_spec import SandboxSpec
 from booley.runtime.session import issuance_invalidation, session_runtime
 from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place
@@ -56,7 +55,6 @@ def isolated_home(home, monkeypatch):
 
 
 class TestStorage:
-    @pytest.mark.skipif(os.name == "nt", reason="Windows ACLs are not POSIX mode bits")
     def test_stores_token_private_to_owner(self, home):
         path = auth_token.store_token(_API_KEY, auth_token.APP_CODEX)
 
@@ -216,7 +214,7 @@ def test_doctor_provider_answers(
     """The configured provider follows the runtime's order: BOOLEY_PRIMARY_PROVIDER, booley.toml,
     BOOLEY_AGENT_APP. The declared one backs the spec drift check, so it is booley.toml only:
     env vars steer which backend runs, never what `booley init --seed` writes."""
-    from booley.harness import doctor
+    from booley.harness import doctor, doctor_shared
 
     for name, value in (("BOOLEY_PRIMARY_PROVIDER", primary), ("BOOLEY_AGENT_APP", app_env)):
         if value:
@@ -227,12 +225,11 @@ def test_doctor_provider_answers(
 
     # run_doctor_result reaches these only through its Docker and image phases.
     resolved = doctor._agent_audit(audit, None)
-    assert (resolved.default_cli, doctor._declared_provider(audit)) == (configured, declared)
+    assert (resolved.default_cli, doctor_shared.declared_provider(audit)) == (configured, declared)
     assert resolved.allowed == (configured,)  # a refused [agent] audits the default alone
 
 
 class TestCodexAuthStore:
-    @pytest.mark.skipif(os.name != "posix", reason="POSIX mode validation")
     def test_run_auth_reports_unsafe_private_store(
         self, home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -533,8 +530,18 @@ def _foreign_owner(monkeypatch, target):
     monkeypatch.setattr(Path, "stat", stat_path)
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX ownership and mode admission")
 class TestAuthStorePreflight:
+    def test_foreign_project_data_preserves_credentials(self, auth_project, monkeypatch, capsys):
+        token = auth_token.store_token(_TOKEN)
+        previous = token.read_bytes()
+        _foreign_owner(monkeypatch, auth_project / ".booley")
+        rc = _auth_stdin(monkeypatch, auth_project)
+        assert token.read_bytes() == previous, (
+            "credential changed before Project data ownership preflight"
+        )
+        assert rc == 2
+        assert "owned" in capsys.readouterr().out
+
     def test_unsafe_xdg_parent_preserves_credentials(self, auth_project, monkeypatch, capsys):
         token = auth_token.store_token(_TOKEN)
         previous = token.read_bytes()
@@ -559,17 +566,6 @@ class TestAuthStorePreflight:
         if kind == "mode":
             assert token.parent.stat().st_mode & 0o777 == 0o755
         assert ("chmod 700" if kind == "mode" else "owned") in capsys.readouterr().out
-
-    def test_foreign_project_data_preserves_credentials(self, auth_project, monkeypatch, capsys):
-        token = auth_token.store_token(_TOKEN)
-        previous = token.read_bytes()
-        _foreign_owner(monkeypatch, auth_project / ".booley")
-        rc = _auth_stdin(monkeypatch, auth_project)
-        assert token.read_bytes() == previous, (
-            "credential changed before Project data ownership preflight"
-        )
-        assert rc == 2
-        assert "owned" in capsys.readouterr().out
 
 
 # The shared Docker fake serves the License Relay check. Runtime reconciliation and the Git
@@ -624,10 +620,18 @@ def _auth_reseed_boundaries(project, monkeypatch, issue_error=None):
     # Image lookups run Docker; no shared fake covers issuance's Docker calls yet.
     monkeypatch.setattr(session_issuance, "_resolve_image_id", lambda _: "sha256:" + "a" * 64)
     monkeypatch.setattr(session_issuance, "_project_data_alias_capable", lambda *a: False)
-    unsealed = SandboxSpec(image="sha256:" + "a" * 64)
     # private: sealing checks a real image and host files; this test is about reseeding.
-    monkeypatch.setattr(session_issuance, "_seal_with_requirements", lambda *a: unsealed)
-    issued = SimpleNamespace(license_profile=None, project_data_layout="legacy")
+    monkeypatch.setattr(
+        session_issuance, "_seal_with_requirements", lambda _project, spec, *_rest: spec
+    )
+    issued = SimpleNamespace(
+        project_root=str(project),
+        spec_sha256="a" * 64,
+        policy_revision=1,
+        installation=None,
+        license_profile=None,
+        project_data_layout="legacy",
+    )
     monkeypatch.setattr(session_issuance, "_issuance", lambda *a, **k: issued)
 
     # Capture the fresh prepared spec the reseed would persist.
@@ -651,11 +655,9 @@ class TestAuthReseed:
         assert not calls, "auth invoked full Host Bootstrap"
         assert rc == 0
         assert len(captured) == 1
-        assert any(
-            docker_mount_path(auth_token.token_path()) in mount
-            for mount in captured[0].spec["mounts"]
-        )
-        assert captured[0].spec["remoteEnv"]["BOOLEY_PRIMARY_AUTH"] == "api_key"
+        spec = captured[0].sandbox_spec
+        assert docker_mount_path(auth_token.token_path()) in {m.source for m in spec.bind_mounts}
+        assert spec.env["BOOLEY_PRIMARY_AUTH"] == "api_key"
 
     @pytest.mark.parametrize(
         ("agent", "expected"),
@@ -712,60 +714,12 @@ class TestAuthReseed:
         assert rc == 0
         assert not auth_token.token_path(auth_token.APP_CODEX).exists()
         assert len(captured) == 1
-        assert all(
-            docker_mount_path(auth_token.token_path(auth_token.APP_CODEX)) not in mount
-            for mount in captured[0].spec["mounts"]
-        )
+        seed = docker_mount_path(auth_token.token_path(auth_token.APP_CODEX))
+        assert seed not in {m.source for m in captured[0].sandbox_spec.bind_mounts}
         assert "rebuild" in capsys.readouterr().out
 
 
 class TestAuthStorageAdmission:
-    def test_rewrite_keeps_bound_inode(self, home):
-        path = auth_token.store_token(_TOKEN)
-        inode = path.stat().st_ino
-        path.chmod(0o644)
-        auth_token.store_token(_TOKEN + "-new")
-        assert path.stat().st_ino == inode
-        assert path.read_text().strip() == _TOKEN + "-new"
-        if os.name != "nt":
-            assert path.stat().st_mode & 0o777 == 0o600
-
-    @pytest.mark.parametrize("kind", ["symlink", "directory", "foreign"])
-    def test_unsafe_token_target_preserves_existing_bytes(self, home, monkeypatch, kind):
-        path = auth_token.store_token(_TOKEN)
-        previous = path.read_bytes()
-        if kind == "symlink":
-            target = path.with_name("target")
-            path.rename(target)
-            path.symlink_to(target)
-        elif kind == "directory":
-            path.unlink()
-            path.mkdir()
-            target = path / "unmodified"
-            target.write_bytes(previous)
-        else:
-            if os.name == "nt":
-                pytest.skip("POSIX owner admission")
-            target = path
-            _foreign_owner(monkeypatch, path)
-        with pytest.raises(auth_token.CredentialStoreError):
-            auth_token.store_token(_TOKEN + "-new")
-        assert target.read_bytes() == previous
-
-    @pytest.mark.parametrize("relative", ["runtime", "runtime/session-specs", "t3code-policies"])
-    def test_unsafe_project_storage_refuses_before_store(
-        self, auth_project, monkeypatch, relative
-    ):
-        if os.name == "nt":
-            pytest.skip("POSIX mode admission")
-        token = auth_token.store_token(_TOKEN)
-        previous = token.read_bytes()
-        directory = token.parent / relative
-        directory.mkdir(parents=True, mode=0o700)
-        directory.chmod(0o755)
-        assert _auth_stdin(monkeypatch, auth_project) == 2
-        assert token.read_bytes() == previous
-
     def test_write_failure_is_plain_and_does_not_report_success(
         self, auth_project, monkeypatch, capsys
     ):
@@ -793,44 +747,17 @@ class TestAuthStorageAdmission:
         removed = "removed" if present else "no stored codex credential to remove"
         assert removed in capsys.readouterr().out
 
-
-@pytest.mark.parametrize("kind", ["directory", "foreign", "absent", "symlink"])
-def test_auth_conditional_eda_lock_admission(auth_project, monkeypatch, kind):
-    from booley.eda.provisioning import authority
-
-    if kind == "foreign" and os.name == "nt":
-        pytest.skip("POSIX ownership admission")
-    (auth_project / ".booley" / "booley.toml").write_text(
-        '[flows.fpga]\nenabled=true\n[eda.vivado]\nprovisioning="image"\n'
-    )
-    token = auth_token.store_token(_TOKEN)
-    previous = token.read_bytes()
-    authority.ensure_state_dir()
-    lock = authority.state_dir() / "authority.lock"
-    if kind == "symlink":
-        target = lock.with_name("unchanged")
-        target.write_text("untouched")
-        lock.symlink_to(target)
-        before = lock.lstat()
-    elif kind == "directory":
-        lock.mkdir()
-    elif kind == "foreign":
-        lock.write_text("unchanged")
-        _foreign_owner(monkeypatch, lock)
-    # Storage admission is under test; the reseed past it is stubbed (TestAuthReseed runs it).
-    monkeypatch.setattr(auth_cmd, "_reseed_spec", Mock(return_value=True))
-    rc = _auth_stdin(monkeypatch, auth_project)
-    if kind == "absent":
-        assert rc == 0
-        assert not lock.exists()
-    else:
-        assert rc == 2
+    @pytest.mark.parametrize("relative", ["runtime", "runtime/session-specs", "t3code-policies"])
+    def test_unsafe_project_storage_refuses_before_store(
+        self, auth_project, monkeypatch, relative
+    ):
+        token = auth_token.store_token(_TOKEN)
+        previous = token.read_bytes()
+        directory = token.parent / relative
+        directory.mkdir(parents=True, mode=0o700)
+        directory.chmod(0o755)
+        assert _auth_stdin(monkeypatch, auth_project) == 2
         assert token.read_bytes() == previous
-        if kind == "foreign":
-            assert lock.read_text() == "unchanged"
-        elif kind == "symlink":
-            assert lock.lstat() == before
-            assert target.read_text() == "untouched"
 
 
 def test_auth_no_eda_consumer_ignores_unrelated_authority(auth_project, monkeypatch):

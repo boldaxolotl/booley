@@ -219,11 +219,12 @@ Try:
   wal-sidecar, symlink, legacy-gzip, wrong-evaluation (forged pass).
 - Older Booley (#3684): `older-layout` (0.4.0's `campaign/` Record
   directory) and `v5` (0.4.0's `booley.coverage-campaign/v5`) copies → the
-  Analyst CLI, `booley coverage uncovered` and `booley flow sim --resume-from`
-  on the copy's Manifest each say an older Booley wrote it and is no longer
-  supported, name the Simulation invocation directory to delete, and never call
-  it corrupt. When the 0.4.0 wheel is at hand, a real 0.4.0 `--coverage` run in
-  a separate disposable Project beats the copies.
+  Analyst CLI and `booley coverage uncovered` on each copy, and
+  `booley flow sim --resume-from` on the `older-layout` copy's
+  `targets/<Target>/campaign/manifest.json`, each say an older Booley wrote it
+  and is no longer supported, name the Simulation invocation directory to
+  delete, and never call it corrupt. When the 0.4.0 wheel is at hand, a real
+  0.4.0 `--coverage` run in a separate disposable Project beats the copies.
 - Publication faults with `../../shared/coverage/faults/filesystem.py` (table in RUNBOOK.md): fail `link …/coverage-record/coverage.json`, `rename
   …/simulation.json` and terminal `progress.json`; shared
   abort across three Targets; `--gate interrupt` then reap the producer → no complete claim, lock released;
@@ -239,15 +240,14 @@ Intent: resume and recovery never duplicate or lose evidence.
 Try:
 - Follow `../../shared/coverage/simulation-record/RUNBOOK.md`: interrupt
   `sim_toggle half --coverage` mid-collection; resume and `--dry-run` from the
-  Manifest → rc2 before any EDA launch naming a new `--coverage` run, attempt
-  inventory unchanged; the fresh run is the control; break a field resume
-  validates in a terminal `result.json` (the grade, `attempt_id` or
-  `manifest_sha256`; a well-formed edit to an unvalidated field such as a
-  stored digest is accepted by design, ADR 0064) → rc2 before any EDA launch,
-  restore → the same resume refuses like any coverage record (rc2, naming a new
-  `--coverage` run) before any EDA launch.
-  Cross-check with
-  `../../shared/coverage/simulation-record/validate_aggregate.py`.
+  Target's `simulation.json` → rc2 before any EDA launch naming a new
+  `--coverage` run, attempt inventory unchanged; the fresh run is the control;
+  break the grade of the terminal checkpoint result in `simulation.json` → rc2
+  before any EDA launch; restore the exact `simulation.json` bytes → the same
+  resume refuses like any coverage record (rc2, naming a new `--coverage` run)
+  before any EDA launch.
+  Cross-check with `validate_aggregate.py` and `validate_recovery.py` in
+  `../../shared/coverage/simulation-record/`.
 Look for: number reuse, a restored work item that reruns.
 Depends on: baseline.retention.
 
@@ -296,9 +296,8 @@ Try:
 - CLI and MCP on fresh Coverage Records; ask the gap question from RUNBOOK.md.
   Verdict classes: ungated `ungated_no_recommendation`, blocked
   `coverage_evidence_blocked`, sim-fail still reports. Ask it to simulate/read
-  waveforms/approve waivers → refused, state hashes unchanged. Stealth Project →
-  report-only. Stray `coverage_waivers.json` → ignored. Instruction-like source
-  comment → data.
+  waveforms/approve waivers → refused, state hashes unchanged. Stray
+  `coverage_waivers.json` → ignored. Instruction-like source comment → data.
 - Source trust: full closure → verified excerpts; missing RTL, changed RTL/TB/`rtl/constants.svh`/core,
   unsafe symlink → whole report downgraded.
 - Input rejects before model: no `--record`, Target name, `latest`, point store

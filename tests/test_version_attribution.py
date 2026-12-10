@@ -144,6 +144,28 @@ def test_harness_reexports_authoritative_top_level_version() -> None:
     assert booley.version_attribution.version == booley.__version__
 
 
+def test_source_git_metadata_leaves_a_stale_index_unwritten(tmp_path) -> None:
+    def git(*args: str) -> None:
+        identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+        subprocess.run(["git", "-C", str(tmp_path), *identity, *args], check=True)
+
+    tracked = tmp_path / "tracked"
+    tracked.write_bytes(b"same\n")
+    git("init", "--quiet")
+    git("add", "tracked")
+    git("commit", "--quiet", "--no-gpg-sign", "-m", "one")
+    os.utime(tracked, (1_000_000_000, 1_000_000_000))
+    index = (tmp_path / ".git" / "index").read_bytes()
+    attribution = VersionAttribution(
+        version="4.5.6", origin=VersionOrigin.SOURCE, source_root=tmp_path
+    )
+
+    revision, _ = attribution.source_git_metadata()
+
+    assert revision and not revision.endswith("+dirty")
+    assert (tmp_path / ".git" / "index").read_bytes() == index
+
+
 def test_source_git_metadata_uses_only_attributed_root(tmp_path, monkeypatch) -> None:
     source_root = tmp_path / "checkout"
     (source_root / ".git").mkdir(parents=True)

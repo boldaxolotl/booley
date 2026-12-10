@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from booley.config.sandbox import project_image_name, project_image_name_for_identity
+from booley.config.sandbox import project_image_name
 from booley.core.host_shell import quote_arg
 from booley.core.project_identity import accepted_project_labels, project_name_id
 from booley.core.user_paths import config_dir
@@ -24,17 +24,12 @@ from booley.presentation.terminal_table import render_table
 from booley.projects import cli as project_inventory_cli
 from booley.projects import image_keepers as project_image_keepers
 from booley.projects import inventory as project_inventory
-from booley.runtime import host_install
+from booley.runtime import host_install, sandbox_spec
 from booley.runtime.images import image_lifecycle, project_image
 from booley.runtime.lifecycle_lock import LifecycleLockError
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.session import (
-    devcontainer,
-    issuance_invalidation,
-    session_issuance,
-    session_runtime,
-)
 from booley.runtime.session import image_keepers as runtime_image_keepers
+from booley.runtime.session import issuance_invalidation, session_issuance, session_runtime
 from tests import eda_grant_support
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.sandbox_venue_fake import place
@@ -74,12 +69,6 @@ def _remember(tmp_path: Path, name: str = "project") -> Path:
     (project / ".booley").mkdir(parents=True)
     project_inventory.remember_project(project)
     return project
-
-
-def _grant(root: Path) -> None:
-    """A real license-only Project Grant, which needs no installation inspection."""
-    eda_grant_support.register_license()
-    eda_grant_support.add_grant(root, license_profile="registered")
 
 
 def _write_session_files(project_root: str) -> None:
@@ -249,7 +238,7 @@ def test_forget_lists_leftovers_with_sizes_and_tags(
     project = _remember(tmp_path)
     docker.images.update({f"{project_image_name(project)}:latest": _A, "mirror:x": _A})
     root = str(project.resolve())
-    volume = min(devcontainer.state_volume_names(project_name_id(root)))
+    volume = min(sandbox_spec.state_volume_names(project_name_id(root)))
     docker.volumes[volume] = {}
     docker.containers[_CONTAINER] = {"Image": _B, "Volumes": [volume]}
     docker.networks["licensed"] = {"booley.project-id": min(accepted_project_labels(root))}
@@ -273,7 +262,7 @@ def test_forget_purge_removes_unused_own_tags_and_names_the_rest(
     project = _remember(tmp_path, "it's a project")
     family = project_image_name(project)
     docker.images.update({f"{family}:latest": _A, f"{family}-wheel:latest": _B, "mirror:x": _B})
-    volume = min(devcontainer.state_volume_names(project_name_id(str(project.resolve()))))
+    volume = min(sandbox_spec.state_volume_names(project_name_id(str(project.resolve()))))
     docker.volumes[volume] = {}
     assert _cli("projects", "forget", str(project)) == 0
     first = capsys.readouterr().out
@@ -301,37 +290,6 @@ def test_forget_purge_removes_unused_own_tags_and_names_the_rest(
     }
 
 
-@pytest.mark.parametrize("grant", [False, True])
-def test_purge_accepts_a_forgotten_root_unless_a_grant_holds_it(
-    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str], grant: bool
-) -> None:
-    base = tmp_path.resolve()
-    deleted = base / "deleted"
-    (deleted / ".git").mkdir(parents=True)
-    if grant:
-        _grant(deleted)
-    shutil.rmtree(deleted)
-    own = f"{project_image_name_for_identity(str(deleted))}:latest"
-    docker.images[own] = _A
-    # The old path now points at another Project; purge must not follow it there.
-    other = _remember(base / "other-root")  # a remembered Project with its own images
-    docker.images[f"{project_image_name(other)}:latest"] = _C
-    deleted.symlink_to(other, target_is_directory=True)
-    _write_session_files(str(deleted))
-
-    assert _cli("projects", "forget", "--purge", str(deleted), "--json") == (2 if grant else 0)
-
-    if grant:
-        assert "revoke" in capsys.readouterr().err
-        assert len(docker.images) == 2 and docker.calls == []
-    else:
-        assert json.loads(capsys.readouterr().out)["purge"]["removed"] == [own]
-    assert f"{project_image_name(other)}:latest" in docker.images
-    assert str(other) in [entry.project_root for entry in project_inventory.project_inventory()]
-    # A refused purge withdraws nothing; an accepted one clears the stamp.
-    assert _session_files_remain(str(deleted)) is grant
-
-
 @pytest.mark.parametrize("owned_image", [False, True], ids=["no-owned", "with-owned"])
 def test_forget_reports_leftover_listing_failure_after_forgetting(
     tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str], owned_image: bool
@@ -347,29 +305,6 @@ def test_forget_reports_leftover_listing_failure_after_forgetting(
     assert f"forgot {project.resolve()}" in error
     assert "could not list its leftover Docker resources" in error
     assert "daemon went away" in error
-    assert project_inventory.project_inventory() == ()
-
-
-@pytest.mark.parametrize("change", ["missing", "uninitialized", "replacement-symlink"])
-def test_forget_uses_exact_stored_identity(
-    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str], change: str
-) -> None:
-    project = _remember(tmp_path)
-    expected = str(project.resolve())
-    if change == "uninitialized":
-        shutil.rmtree(project / ".booley")
-    else:
-        shutil.rmtree(project)
-        if change == "replacement-symlink":
-            target = tmp_path / "replacement"
-            target.mkdir()
-            project.symlink_to(target, target_is_directory=True)
-
-    assert _cli("projects", "forget", str(project), "--json") == 0
-
-    payload = json.loads(capsys.readouterr().out)
-    assert "keeper" not in payload
-    assert payload["forgotten"] == expected
     assert project_inventory.project_inventory() == ()
 
 

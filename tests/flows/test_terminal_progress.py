@@ -92,7 +92,7 @@ def run_observed(sink, script, *, timeout=SUBPROCESS_TIMEOUT_S, encoding=None, *
         stderr=subprocess.PIPE,
         text=True,
         encoding=encoding,
-        start_new_session=os.name != "nt",
+        start_new_session=True,
         **popen,
     ) as process:
         return communicate_observed(process, sink, timeout=timeout), process
@@ -384,7 +384,6 @@ def test_timeout_preserves_partial_output_and_reaps(tmp_path, startup_delay):
     assert (stdout, stderr, timed_out) == ("partial", "", True)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX inherited pipe descriptor test")
 def test_descendant_held_pipe_does_not_wait_forever(tmp_path):
     sink = observer(tmp_path)
     script = (
@@ -970,7 +969,6 @@ def test_agent_console_progress_is_silent_and_writes_no_event_log(tmp_path, monk
     assert not list(tmp_path.glob("*.jsonl"))
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Windows anonymous pipe compatibility")
 def test_windows_capture_does_not_require_nonblocking_pipe_support(tmp_path, monkeypatch):
     def unavailable(*_args):
         raise OSError("nonblocking pipes unavailable on Python 3.11")
@@ -1489,7 +1487,6 @@ def test_human_text_shortens_hashes_but_not_design_data(tmp_path, text, shown):
     assert text == shown or text not in sink.stream.getvalue()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="needs a POSIX pty or FIFO")
 @pytest.mark.parametrize("terminal", ["pty", "pipe"])
 def test_raw_terminal_lines_reach_job_log_without_frames(tmp_path, monkeypatch, terminal):
     """Raw fd writes bypass a Standalone Job's tee: permanent lines are copied, redraws are not."""

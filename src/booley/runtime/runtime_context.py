@@ -16,6 +16,7 @@ from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, linked_worktree
 from booley.core.egress_modes import EGRESS_MODES
 from booley.core.host_shell import quote_arg
 from booley.core.sandbox_detection import inside_session_runtime, issued_mount_points
+from booley.core.sandbox_detection import sandbox_doctor as _sandbox_doctor
 
 
 class RuntimeLocation(Enum):
@@ -103,6 +104,11 @@ def booley_dir_init_checkout(directory: Path, checkout: Path) -> Path | None:
     ):
         return None
     return checkout
+
+
+def sandbox_doctor(options: str = "") -> str:
+    """Name `booley doctor` as reached from this side, for Doctor's own remedies."""
+    return _sandbox_doctor(options)
 
 
 def booley_init_hint(*, code: bool = False, checkout: Path | None = None) -> str:
@@ -200,7 +206,7 @@ def host_only_error(what: str) -> str | None:
     return (
         f"ERROR: `{what}` is a host-side command and cannot run inside the "
         f"Booley container.\n\n"
-        f"  Run it from a HOST terminal (outside the devcontainer).\n"
+        f"  Run it from a HOST terminal (outside the Sandbox).\n"
         f"  A container that is itself a Booley host sets BOOLEY_CONTAINER=0.\n"
         f"  See `booley --help` for public commands and "
         f"`booley cheat --skills` for guided agent workflows."

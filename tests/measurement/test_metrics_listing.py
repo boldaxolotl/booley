@@ -176,7 +176,7 @@ def test_per_test_keys_are_quoted_selectors_of_one_test_run(tmp_path: Path) -> N
 
 def store_synth_run(project: Path) -> None:
     """Store a synth run of ``synth_core`` that reported two clocks."""
-    keyed = KeyedCommit(MeasurementKey("0" * 40, None), "1" * 40, "m", (), None)
+    keyed = KeyedCommit(MeasurementKey("0" * 40, None), "1" * 40, "m", ())
     run = make_run(
         keyed,
         "r1",

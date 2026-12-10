@@ -10,14 +10,16 @@ from datetime import date
 
 import pytest
 
-from booley.audit.diagnostic_results import Severity
+from booley.audit.diagnostic_results import DiagnosticFinding, Severity
 from booley.audit.doctor_waivers import DoctorWaiver, DoctorWaivers
-from booley.harness import booley as booley_cli
 from booley.harness import doctor
 from booley.presentation import colors
+from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import init_repo
+from tests.harness.booley_cli_support import run_booley
 from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.harness.doctor_run_support import run_doctor, write_project
+from tests.sandbox_venue_fake import place
 
 
 @pytest.fixture(autouse=True)
@@ -26,9 +28,9 @@ def _plain_output(monkeypatch):
     monkeypatch.setattr(colors, "COLORS_ENABLED", False)
 
 
-def _reporter() -> doctor._Reporter:
-    # private: a whole run cannot choose its findings, and these tests need one row of each kind.
-    return doctor._Reporter.create()
+def _reporter() -> doctor.Reporter:
+    # A whole run cannot choose its findings, and these tests need one row of each kind.
+    return doctor.Reporter.create()
 
 
 def _plain_reporter_run(capsys, monkeypatch, *, colored: bool) -> str:
@@ -198,7 +200,9 @@ def _setup_doctor_layout_error(monkeypatch, repo, outside, case):
 @pytest.mark.parametrize(
     "case", ["cwd", "non-directory", "external-selection", "project-flag", "chdir-flag"]
 )
-def test_run_doctor_layout_error_uses_fail_glyph(capsys, monkeypatch, tmp_path, case):
+@pytest.mark.parametrize("command", [["doctor"], ["host", "doctor"]], ids=["doctor", "host"])
+def test_run_doctor_layout_error_uses_fail_glyph(capsys, monkeypatch, tmp_path, case, command):
+    place(monkeypatch, RuntimeLocation.HOST)
     repo, outside = tmp_path / "repo", tmp_path / "outside"
     init_repo(repo)
     outside.mkdir()
@@ -206,9 +210,8 @@ def test_run_doctor_layout_error_uses_fail_glyph(capsys, monkeypatch, tmp_path, 
     argv, cwd, fragment = _setup_doctor_layout_error(monkeypatch, repo, outside, case)
 
     monkeypatch.chdir(cwd)
-    monkeypatch.setattr(sys, "argv", argv)
 
-    assert booley_cli.main() == 2
+    assert run_booley(monkeypatch, *argv[1:-1], *command) == 2
     output = capsys.readouterr()
     assert output.out.startswith("  ✗  ")
     assert fragment in output.out
@@ -217,7 +220,7 @@ def test_run_doctor_layout_error_uses_fail_glyph(capsys, monkeypatch, tmp_path, 
 
 def test_waived_findings_are_counted_but_not_listed_as_problems(capsys):
     reporter = _reporter()
-    reporter.waived_(doctor.DiagnosticFinding(Severity.WAIVED, "old", "approved", "test.waived"))
+    reporter.waived_(DiagnosticFinding(Severity.WAIVED, "old", "approved", "test.waived"))
     capsys.readouterr()
 
     reporter.finish()

@@ -19,8 +19,6 @@ sys.path.insert(0, str(_ROOT / ".github/scripts"))
 
 from fake_model_api import FakeModelApi
 
-_SKIP_WIN = pytest.mark.skipif(sys.platform == "win32", reason="verify_t3code_runtime imports pwd")
-
 
 def _probe_module() -> Any:
     return importlib.import_module("verify_t3code_specialists")
@@ -50,7 +48,6 @@ def _standalone_schemas(all_ok: bool) -> dict[str, Any]:
     return {"t3_thread_launch": {"inputSchema": {"properties": {"clientRequestId": {}}}}}
 
 
-@_SKIP_WIN
 @pytest.mark.parametrize(
     ("case", "expected_failures", "expected_gap_ids"),
     [
@@ -125,7 +122,6 @@ def test_evaluate_standalone_launch(
         assert "serve --base-url=True" in link_gap["observed"]
 
 
-@_SKIP_WIN
 @pytest.mark.parametrize(
     ("case", "expected_failures", "expected_gap_ids"),
     [
@@ -194,7 +190,6 @@ def test_evaluate_workspace_binding(
     assert {gap["id"] for gap in result["gaps"]} == expected_gap_ids
 
 
-@_SKIP_WIN
 @pytest.mark.parametrize(
     ("case", "expected_failures", "expected_gap_ids"),
     [
@@ -285,7 +280,6 @@ def test_evaluate_tool_restriction(
     assert extracted == ["apply_patch", "exec"]
 
 
-@_SKIP_WIN
 @pytest.mark.parametrize(
     ("case", "expected_failures", "expected_gap_ids"),
     [
@@ -426,7 +420,6 @@ def test_fake_model_api_request_gate() -> None:
     _assert_gate_teardown_unblocks()
 
 
-@_SKIP_WIN
 def test_mock_booley_mcp_round_trip() -> None:
     mod = _probe_module()
     with mod._MockBooleyMcp() as server:
@@ -467,7 +460,6 @@ def test_mock_booley_mcp_round_trip() -> None:
         ]
 
 
-@_SKIP_WIN
 def test_render_markdown_summary() -> None:
     mod = _probe_module()
     long_obs = f"field_a={'x' * 160}; field_b={'y' * 120}; trailing_sentinel=PRESERVED"

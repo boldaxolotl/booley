@@ -322,8 +322,6 @@ def test_prepare_refuses_the_main_checkout_and_invalid_targets(
     if case not in ("main", "missing"):
         target = _git_worktree(root, "t3-refused")
     if case == "linked":
-        if os.name == "nt":
-            pytest.skip("needs symlinks")
         (target / ".booley").symlink_to(root / ".booley", target_is_directory=True)
     if case == "dirty-crlf":
         _write(target / "README.md", "edited\n")
@@ -541,8 +539,6 @@ def test_prepare_turns_line_ending_conversion_off_in_a_clean_worktree(project: P
 
 
 def test_prepare_refuses_before_it_writes_any_setting(project: Path, capsys) -> None:
-    if os.name == "nt":
-        pytest.skip("needs symlinks")
     worktree = _git_worktree(project, "t3-early")
     (worktree / ".booley").symlink_to(project / ".booley", target_is_directory=True)
 

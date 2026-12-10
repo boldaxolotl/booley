@@ -22,6 +22,7 @@ from pathlib import Path
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version
+from renovate_artifacts import BUILD_LOCK, BUILD_LOCK_COMMAND, BUILD_REQUIREMENTS
 
 CONSTRAINTS_PATH = ".github/ci/constraints.txt"
 # The ``# via`` annotation uv writes for a direct requirement of this project.
@@ -116,9 +117,53 @@ def stale_reasons(project: dict, text: str) -> list[str]:
     return reasons
 
 
-def failure_message(reasons: list[str], command: str) -> str:
+def _hash_counts(lock_text: str) -> dict[str, int]:
+    """Map each pinned name in a hashed lock to the number of hashes on its entry."""
+    counts: dict[str, int] = {}
+    current = ""
+    for line in lock_text.splitlines():
+        match = _PIN_LINE.match(line)
+        if match:
+            current = canonicalize_name(match["name"])
+            counts[current] = 0
+        elif current and line.strip().startswith("--hash=sha256:"):
+            counts[current] += 1
+    return counts
+
+
+def _shown(versions: list[Version] | None) -> str:
+    return ", ".join(str(version) for version in versions or ()) or "missing"
+
+
+def lock_stale_reasons(
+    build_requires: list[str], requirements_text: str, constraints_text: str, lock_text: str
+) -> list[str]:
+    """Return one sentence per way the packaging-tools lock disagrees with its sources."""
+    lock = parse(lock_text)
+    reasons: list[str] = []
+    if lock.header_command != BUILD_LOCK_COMMAND:
+        reasons.append(f"header command is {lock.header_command or 'missing'!r}")
+    reasons.extend(
+        f"{name} has no --hash" for name, count in _hash_counts(lock_text).items() if not count
+    )
+    for source, pins in (
+        (BUILD_REQUIREMENTS, parse(requirements_text).pins),
+        (CONSTRAINTS_PATH, parse(constraints_text).pins),
+    ):
+        for name, versions in pins.items():
+            locked = lock.pins.get(name)
+            if (locked or source == BUILD_REQUIREMENTS) and locked != versions:
+                reasons.append(f"{name} is {_shown(locked)} but {source} pins {_shown(versions)}")
+    for requirement in (Requirement(item) for item in build_requires):
+        locked = lock.pins.get(canonicalize_name(requirement.name), [])
+        if not any(requirement.specifier.contains(v, prereleases=True) for v in locked):
+            reasons.append(f"[build-system] requires {requirement}, the lock has {_shown(locked)}")
+    return reasons
+
+
+def failure_message(reasons: list[str], command: str, path: str = CONSTRAINTS_PATH) -> str:
     """Join *reasons* and the regenerate command into the CI failure text."""
-    lines = [f"{CONSTRAINTS_PATH} is stale:", *(f"  - {reason}" for reason in reasons)]
+    lines = [f"{path} is stale:", *(f"  - {reason}" for reason in reasons)]
     lines.append(f"Regenerate with: {command}")
     return "\n".join(lines)
 
@@ -126,13 +171,23 @@ def failure_message(reasons: list[str], command: str) -> str:
 def main(root: Path | None = None) -> int:
     """Check the committed file; print the failure message to stderr and return 1 if stale."""
     root = root or Path(__file__).resolve().parents[2]
-    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     text = (root / CONSTRAINTS_PATH).read_text(encoding="utf-8")
-    reasons = stale_reasons(project, text)
+    failures = []
+    reasons = stale_reasons(pyproject["project"], text)
     if reasons:
-        print(failure_message(reasons, regenerate_command(project)), file=sys.stderr)
-        return 1
-    return 0
+        failures.append(failure_message(reasons, regenerate_command(pyproject["project"])))
+    reasons = lock_stale_reasons(
+        pyproject["build-system"]["requires"],
+        (root / BUILD_REQUIREMENTS).read_text(encoding="utf-8"),
+        text,
+        (root / BUILD_LOCK).read_text(encoding="utf-8"),
+    )
+    if reasons:
+        failures.append(failure_message(reasons, BUILD_LOCK_COMMAND, BUILD_LOCK))
+    for failure in failures:
+        print(failure, file=sys.stderr)
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":

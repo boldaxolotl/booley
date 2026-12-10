@@ -38,6 +38,7 @@ requires the Sandbox.
 | `booley auth` | Configure or inspect Developer Agent and Specialist credentials |
 | `booley bootstrap` | Check or reconcile reusable host resources |
 | `booley eda` | Manage host commercial-EDA installations, grants, and licenses |
+| `booley host` | `booley host doctor` checks Docker, the Sandbox Image and the Sandbox's setup; changes nothing |
 | `booley projects` | List remembered Project paths and their Grants |
 
 The [Skills](#skills) are guided workflows you start in a Developer Agent chat,
@@ -247,7 +248,8 @@ it.
 |---------|-------------|
 | `booley init` | Set up project; on the host also pull or build the image |
 | `booley init --force` | Refresh Booley-managed resources; keep caches and user files |
-| `booley doctor` | Verify image + container EDA tools |
+| `booley host doctor` | Check the image and the Sandbox's setup from the host |
+| `booley doctor` | Check the Project's configuration and EDA tools, in the Sandbox |
 | `booley session up [--no-ui]` | Start the Sandbox; print a link that pairs a browser with Booley UI (the Sandbox's web interface); `--no-ui` starts none |
 | `booley session pair` | Print a new Booley UI pairing link for the running Sandbox |
 | `booley session enter [-- cmd]` | Open a shell in it from the host, or run one command; in Booley UI, use a thread's terminal |
@@ -260,4 +262,7 @@ To extend the image, create `.booley/docker/Dockerfile` with `FROM booley-sandbo
 
 **`booley dashboard` runs in the Sandbox.**
 For parallel work, use one linked worktree per session.
-`booley session` runs on the host. `booley init` runs on the host or in a hand-written Sandbox (Project Initialization only); a Booley-issued Sandbox refuses it. Doctor works on either side.
+`booley session` runs on the host. `booley init` runs on the host or in a
+hand-written Sandbox (Project Initialization only); a Booley-issued Sandbox
+refuses it. Run `booley host doctor` on the host and `booley doctor` in the
+Sandbox.

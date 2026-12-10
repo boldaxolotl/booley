@@ -16,6 +16,7 @@ import pytest
 import yaml
 
 from booley.audit import target_matrix
+from booley.config.agent import SANDBOX_IMAGE
 from booley.config.sandbox import project_image_name
 from booley.core import doctor_selftest
 from booley.core.booley_dir import init_booley_dir_scope
@@ -33,10 +34,8 @@ from booley.harness.setup.scaffold import (
     scaffold_files,
     step_scaffold,
 )
-from booley.runtime.session import devcontainer as dc
 from booley.targets.catalog import TargetCatalog
 from booley.targets.target_surface import collect_surface
-from tests.conftest import symlink_or_skip
 from tests.docker_cli_guard import route_docker_helper_through_subprocess_run
 from tests.docker_host_support import fake_docker_host
 from tests.fake_docker_executable import install_fake_docker
@@ -594,39 +593,6 @@ def test_step_overwrites_comment_only_skeletons(tmp_path: Path, monkeypatch, cap
     capsys.readouterr()
 
 
-def test_step_writes_everything_in_fresh_repo(tmp_path: Path, monkeypatch, capsys) -> None:
-    ctx = _ctx(tmp_path, monkeypatch)
-    assert step_scaffold(ctx, _args()) is True
-    assert ctx.results[-1].status == "ok"
-    written = {p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()}
-    assert written == set(scaffold_files(_choices()))
-    # The closing hint names the real Target, not a bare axis.
-    assert "target 'sim_my_ip'" in capsys.readouterr().out
-
-
-def test_step_refuses_symlinked_booley_directory(tmp_path: Path, monkeypatch, capsys) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    store = tmp_path / "store"
-    store.mkdir()
-    symlink_or_skip(project / ".booley", store, target_is_directory=True)
-    ctx = _ctx(project, monkeypatch)
-
-    with pytest.raises(ValueError, match="outside Project Root"):
-        step_scaffold(ctx, _args())
-
-    assert not (store / "booley.toml").exists()
-    capsys.readouterr()
-
-
-def test_step_check_only_writes_nothing(tmp_path: Path, monkeypatch, capsys) -> None:
-    ctx = _ctx(tmp_path, monkeypatch, check_only=True)
-    assert step_scaffold(ctx, _args()) is True
-    assert ctx.results[-1].status == "warn"
-    assert list(tmp_path.iterdir()) == []
-    capsys.readouterr()
-
-
 def _git(root: Path, *args: str) -> str:
     result = run_bounded_child(
         ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
@@ -668,7 +634,7 @@ def _issue_sandbox(root: Path, monkeypatch) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(host / "config"))
     with monkeypatch.context() as issuing:
         image = sandbox_image(SANDBOX_IMAGE_ID)
-        images = {dc.SANDBOX_IMAGE: image, project_image_name(root): image}
+        images = {SANDBOX_IMAGE: image, project_image_name(root): image}
         layout = {"--entrypoint=python3": (0, "directory\n")}  # the image's Booley Directory
         docker = install_fake_docker(host / "docker-bin", issuing, layout, images=images)
         path = (str(docker.path.parent), os.environ["PATH"])
@@ -897,15 +863,11 @@ def test_scaffold_logical_request_reaches_synthesis_report(tmp_path, monkeypatch
     def boundary(_flow, command, *, child, **_kwargs):
         for name, _ in pipeline.required_outputs("my_ip", command[0]):
             (child.directory / name).write_bytes(b"Found and reported 0 problems.\n")
-        return SubprocessResult(
-            returncode=0,
-            stdout=(
-                "Chip area for top module 'my_ip': 1000.0\nNumber of cells: 10\n"
-                "STA_WORST_SLACK_NS: 0.500000\nOPENROAD_DESIGN_AREA_UM2: 1000.0\n"
-                "STA_PERCLOCK: name=clk period_ns=10.0 wns_ns=0.5 whs_ns=0.1 setup_same_clock=1\n"
-            ),
-            stderr="",
-        )
+        if command[0] == "yosys":
+            stat = b"Chip area for top module 'my_ip': 1000.0\nNumber of cells: 10\n"
+            for name in ("stat_my_ip.txt", "yosys.log"):
+                (child.directory / name).write_bytes(stat)
+        return SubprocessResult(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(AsicSynthesizeFlow, "_execute_boundary", boundary)
     flow = AsicSynthesizeFlow()

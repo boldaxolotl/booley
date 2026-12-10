@@ -100,14 +100,15 @@ pick, and a handle that drifts.
 Intent: the Simulation Record names and contracts hold on a small Icarus
 Target.
 Try:
-- Follow `fixtures/simulation-record/RUNBOOK.md`: exact selection, manifest
-  authority under `targets/<t>/record/`, interruption and
-  `--resume-from <...>/record/manifest.json`, and measurement scope. Output,
-  JSON fields and schema names use Record names throughout.
+- Follow `fixtures/simulation-record/RUNBOOK.md`: exact selection, checkpoint
+  authority in `targets/<t>/simulation.json`, interruption and
+  `--resume-from <...>/targets/<t>/simulation.json`, and measurement scope.
+  Output, JSON fields and schema names use Record names throughout.
 - Old records: in a run-owned venv, install the published 0.4.0 wheel and
   write one Simulation Campaign run with it. The candidate reports that run
   directory as written by an older Booley, never as corrupt, and names the
-  directory to delete, for `--resume-from`.
+  directory to delete, for `--resume-from` on that run's Target
+  `simulation.json`.
 Look for: leftover Campaign names, a resume that redoes finished work, and a
 refusal that doesn't say what to delete.
 
@@ -121,8 +122,6 @@ evidence under `evidence/hunt/<thread>/`; a resumed run picks up from that
 log.
 
 Ground only this demo has, so it's worth hunting here:
-- The Paired Checkout that a Versioned Booley Directory adds to every
-  worktree.
 - The RISC-V toolchain image: GCC, srec_cat, dtc, Spike and the specs under
   `/opt/riscv-docs`.
 - A real CPU to measure: the Dhrystone Target from area 2, and further work
@@ -159,10 +158,7 @@ Grants, installations, images and Sessions untouched. Record the final pin state
 - The demo ships `doctor-waivers.toml`. Waived Doctor rows are expected.
 - The demo lists both Agent CLIs in `[agent]`, with Codex as the default.
   Choose Claude or Codex per T3 Code thread.
-- Integrate every worktree branch, and its `booley-worktree/<name>` branch,
-  before cutting the next
-  worktree; a clean outer tree alone does not prove the paired branch is
-  current.
+- Integrate every worktree branch before cutting the next worktree.
 - Flow `--baseline` reuses a stored Measurement Run only once #3845 has
   landed. If it is still open on the candidate, a re-synthesized baseline is
   known, not a finding.
@@ -178,8 +174,6 @@ Grants, installations, images and Sessions untouched. Record the final pin state
 - B-Wave replays must use the child's defaults. Explicit sampling flags aren't equivalent.
 - The Project configures `ALL TESTS PASSED.` as its pass sentinel. Configured sentinels replace
   the built-in `[SIM_RESULT]` markers, so a clean `$finish` alone grades INCONCLUSIVE.
-- Stealth cores resolve fileset paths from the repository root, so a fixture core copied into
-  `.booley/cores/<dir>/` must name its files as `.booley/cores/<dir>/<file>`.
 - Icarus has no `$system`, and SystemVerilog fixtures need `-g2012`. The
   fixture's `slow` test
   spins about 20 s; if it finishes too fast to interrupt, pass `+slow_steps=<n>`.

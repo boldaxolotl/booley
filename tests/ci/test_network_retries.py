@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import os
 import re
-import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-import pytest
 import yaml
 from tests.subprocess_budget import run_bounded_child
 
@@ -93,7 +91,6 @@ def test_workflow_network_commands_retry() -> None:
     assert problems == []
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
 def test_retry_helper_bounds_attempts(tmp_path: Path) -> None:
     """The helper retries up to eight times, 30 s apart, and keeps the last exit status."""
     bin_dir = tmp_path / "bin"

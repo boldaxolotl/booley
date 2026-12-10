@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -31,6 +30,7 @@ from tests.flows.lint import linter_run_fake
 from tests.flows.lint.linter_run_fake import (
     LintRun,
     isolated_verible_fusesoc,
+    launched_fusesoc,
     real_fusesoc_setup,
     stub_resolved,
 )
@@ -284,9 +284,7 @@ def test_real_fusesoc_lint_setup(
     (work_dir / "rtl").mkdir(parents=True)
     (work_dir / "rtl/top.sv").write_text("module top; endmodule\n", encoding="utf-8")
     (work_dir / "lint_demo.core").write_bytes(core_text.encode())
-    real_fusesoc_setup(
-        monkeypatch, [sys.executable, "-c", "from fusesoc.main import main; main()"], tmp_path
-    )
+    real_fusesoc_setup(monkeypatch, launched_fusesoc(), tmp_path)
 
     result, commands = run_lint(_process(), work_dir=work_dir, resolved=None)
 

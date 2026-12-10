@@ -108,38 +108,3 @@ def fill_listing(listing: str, value: int = 1) -> str:
 
 SYNTH = "[synth_core.synth]\n"
 AREA = "area_kge_max = 60\n"
-
-
-def versioned_case(tmp_path: Path) -> tuple[Path, Path]:
-    """A Versioned Booley Directory whose branch raises a ``_max`` and edits ``booley.toml``."""
-    from tests.runtime.test_commit_export import (
-        commit_all,
-        git,
-        make_versioned_booley_directory,
-        write,
-    )
-
-    checkout, booley = make_versioned_booley_directory(tmp_path)
-    write(booley / "metrics.toml", SYNTH + AREA)
-    write(booley / "tests.toml", "[smoke]\n")
-    git(booley, "add", "metrics.toml", "tests.toml")
-    commit_all(booley, "baseline", staged_only=True)
-    git(booley, "checkout", "-q", "-b", "feature")
-    write(booley / "metrics.toml", SYNTH + "area_kge_max = 80\n")
-    write(booley / "booley.toml", "[submodules]\npaths = []\n# edited\n")
-    git(booley, "add", "metrics.toml", "booley.toml")
-    commit_all(booley, "loosen", staged_only=True)
-    # A live, uncommitted edit must not change what is reported.
-    write(booley / "metrics.toml", SYNTH + "area_kge_max = 999\n")
-    return checkout, booley
-
-
-def push_origin(booley_repository: Path, commit: str) -> None:
-    """Push *commit* as ``main`` of a bare ``origin`` beside the repository; make it the default."""
-    from tests.runtime.test_commit_export import git
-
-    origin = booley_repository.parent / "origin.git"
-    git(booley_repository.parent, "init", "--bare", "-q", str(origin))
-    git(booley_repository, "remote", "add", "origin", str(origin))
-    git(booley_repository, "push", "-q", "origin", f"{commit}:refs/heads/main")
-    git(booley_repository, "remote", "set-head", "origin", "main")

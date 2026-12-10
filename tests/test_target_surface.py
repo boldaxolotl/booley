@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import re
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -769,11 +770,12 @@ class TestDetail:
     @pytest.mark.parametrize(
         ("error", "expected"),
         [
+            # The launcher runs under this interpreter, so the error names it.
             (
                 OSError("no fusesoc on this host"),
-                "could not invoke fusesoc (fusesoc): no fusesoc on this host",
+                f"could not invoke fusesoc ({sys.executable}): no fusesoc on this host",
             ),
-            (OSError(), "could not invoke fusesoc (fusesoc) with no diagnostic output"),
+            (OSError(), f"could not invoke fusesoc ({sys.executable}) with no diagnostic output"),
         ],
         ids=["diagnostic", "silent"],
     )

@@ -340,21 +340,6 @@ Run this once on the host:
 git submodule update --init --recursive
 ```
 
-<details markdown>
-<summary>In stealth mode</summary>
-
-For baseline comparisons, `.booley` is its own Git repository, so initialize
-its submodules too:
-
-```bash
-git -C .booley submodule update --init --recursive
-```
-
-`booley measure` does not export `.booley` submodules. See
-[Stealth Mode](STEALTH.md).
-
-</details>
-
 Each selected submodule must be initialized locally and hold the objects for
 the commit the target revision pins. Otherwise the run stops with
 `submodule objects missing for <path>` and tells you to run
@@ -372,15 +357,6 @@ paths = ["deps/bus_pkg", "deps/axi_verif"]
 Without `paths`, every top-level submodule is exported; `paths = []` exports
 none. Unlisted submodules are left out of the export.
 Submodules nested inside a listed one are always exported.
-
-<details markdown>
-<summary>In stealth mode</summary>
-
-The list applies to the RTL repository only: baseline comparisons export every
-submodule of the `.booley` repository, while `booley measure` does not export
-`.booley` submodules. See [Stealth Mode](STEALTH.md).
-
-</details>
 
 ## Advanced setups
 

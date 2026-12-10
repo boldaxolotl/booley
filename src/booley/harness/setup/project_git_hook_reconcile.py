@@ -20,6 +20,7 @@ from pathlib import Path
 from booley.audit import project_schema
 from booley.core.booley_dir import BooleyPaths
 from booley.core.config_paths import resolve_toml
+from booley.core.sandbox_detection import sandbox_doctor
 from booley.harness.setup.common import InitContext, current, err, ok, skip, warn
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.sandbox_apply import shell_command
@@ -442,7 +443,9 @@ def step_project_git_hooks(ctx: InitContext) -> None:
     ctx.step_banner("Project Git-hook retirement")
     if _stealth_declared(ctx.project_root):
         # `session refresh` runs despite the refusal; the guards stay until the user decides.
-        detail = "Project Git hooks kept while booley.toml declares [stealth]; run `booley doctor`"
+        detail = (
+            f"Project Git hooks kept while booley.toml declares [stealth]; run {sandbox_doctor()}"
+        )
         warn(detail)
         ctx.record("project_git_hooks", "warn", detail)
         return

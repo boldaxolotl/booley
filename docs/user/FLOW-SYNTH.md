@@ -106,8 +106,8 @@ Everything else is in the run's numbered directory (`synth/3/` above; see
 
 For the rest of the EDA tools' output, such as the netlist and OpenROAD's
 intermediate files, go to the build directory in your checkout,
-`.booley/.runtime/edalize/synth/<target>/`. The next run of the same Target
-overwrites it.
+`.booley/.runtime/edalize/synth/<target>/synth/`. The next run of the same
+Target overwrites it.
 
 `flow-reports/synth_<target>.json`, next to `synth/`, is a copy of the latest
 run's `targets/<target>.json`. A VLNV-qualified Target selector becomes a
@@ -117,7 +117,7 @@ sanitized file name with a hash suffix.
 |---|---|---:|
 | `PASS` | Synthesis finished, the netlist is clean, timing is met. | `0` |
 | `WARN` | Timing is violated or the EDA tools reported actionable warnings. | `0` |
-| `FAIL` | The design cannot be synthesized, or the final netlist has latches beyond `expected_latches`, combinational loops beyond `expected_comb_loops`, multi-driven nets, or logic that never became cells; or timing is violated while `fail_on_timing_violation = true`. | `1` |
+| `FAIL` | The design cannot be synthesized, or the final netlist has latches beyond `expected_latches`, combinational loops beyond `expected_comb_loops`, multi-driven nets, logic that never became cells, or a tristate port with no tristate buffer in the cell library; or timing is violated while `fail_on_timing_violation = true`. | `1` |
 | `ERROR` | No verdict: missing constraints, bad configuration, timeout, out of memory, or a crash. | `2` |
 
 A timing violation is `WARN` by default, unlike an
@@ -139,11 +139,32 @@ warnings with
 [`expected_comb_loops`](#configuration-flowssynth): they are then listed as
 notes and don't cause `WARN`.
 
+### Tristate buses
+
+A tristate bus is not a multi-driven net. Write each driver as
+`en ? data : 'z`: a `case` or `if` that assigns `'z` in only one branch can
+silently become an always-driven signal.
+
+- A bus that stays inside the design becomes ordinary logic.
+- A tristate that drives a top-level `inout` or `output` port maps to the cell
+  library's tristate buffer, and its area is counted.
+- If the cell library has no tristate buffer, the run fails and names the
+  ports. Drive those ports without high impedance.
+- With flatten off (`--no-flatten`), drivers in different submodule instances
+  on one net still fail as multi-driven. Keep flatten on (the default).
+
 ### Finding where the area is
 
 Ask the agent to synthesize with `--no-flatten`, then check the
 `design hierarchy` section of `run.log` for mapped area by module. Keeping
 hierarchy with `slang` is experimental.
+
+### Measuring the logic that feeds critical endpoints
+
+After a physical synthesis run, ask the Developer Agent to use OpenROAD and the
+run's register-to-register timing report to trace the logic feeding the most
+timing-critical endpoints. Ask for the cell count and area of each fan-in cone,
+and keep hierarchy if you want to identify the modules involved.
 
 ## Synthesis Target
 

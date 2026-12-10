@@ -55,10 +55,6 @@ from tests.flows.sim.test_execution_engine import _project_bytes
 from tests.fusesoc_test_support import is_fusesoc_command
 from tests.time_budget import hang_guard_s, scaled
 
-pytestmark = pytest.mark.skipif(
-    os.name == "nt", reason="Verilator build reuse is proven in the POSIX Sandbox"
-)
-
 _ADAPTER_MODULE = "booley.flows.sim.backends.verilator"
 _HIT = "verified Simulation build reuse"
 _PLAIN = SimulationBuildVariant(trace=False, coverage=True)

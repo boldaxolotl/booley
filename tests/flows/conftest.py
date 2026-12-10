@@ -7,7 +7,6 @@ Stand-in: the Sandbox venue check.
 from __future__ import annotations
 
 import os
-import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -15,6 +14,7 @@ import pytest
 
 from booley.flows import endpoint_reporting
 from booley.fusesoc import fusesoc_registry
+from tests.flows.lint.linter_run_fake import launched_fusesoc
 
 _REAL_RESOLVE_TARGET_HANDLE = fusesoc_registry.resolve_target_handle
 
@@ -58,17 +58,15 @@ def real_fusesoc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     scratch.mkdir()
     config = scratch / "isolated-fusesoc.conf"
     config.write_text("[main]\n", encoding="utf-8")
-    command = [sys.executable, "-c", "from fusesoc.main import main; main()"]
-    command += ["--config", str(config)]
+    command = [*launched_fusesoc(), "--config", str(config)]
     env = dict(os.environ)
     env.pop("FUSESOC_CORES", None)
     for kind in ("CONFIG", "CACHE", "DATA"):
         env[f"XDG_{kind}_HOME"] = str(scratch / f"isolated-{kind.lower()}")
 
     def resolve(handle, **kwargs):
-        # An option patch runs through Booley's launcher, which this stand-in cannot replace.
-        if kwargs.get("option_patch") is None:
-            kwargs["fusesoc_cmd"] = command
-        return _REAL_RESOLVE_TARGET_HANDLE(handle, **{**kwargs, "env": env})
+        return _REAL_RESOLVE_TARGET_HANDLE(
+            handle, **{**kwargs, "fusesoc_cmd": command, "env": env}
+        )
 
     monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", resolve)

@@ -16,10 +16,9 @@ from tests.time_budget import hang_guard_s
 
 from booley.config import gateway
 from booley.core import docker_cli
-from booley.runtime import auth_token
+from booley.runtime import auth_token, sandbox_spec
 from booley.runtime.platform_paths import docker_mount_path
 from booley.runtime.sandbox_spec import BindMount, SandboxSpec, VolumeMount
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import session_argv, session_runtime
 
 
@@ -99,11 +98,11 @@ def _typed_spec(workspace: Path, **overrides: Any) -> SandboxSpec:
         "remote_user": "agent",
         "agent_app": "claude",
         "cli_policies": {"claude": "subscription"},
-        "network": dc.EGRESS_NETWORK,
+        "network": sandbox_spec.EGRESS_NETWORK,
         "extra_networks": ("booley-license",),
         "memory": "8g",
         "memory_swap": "8g",
-        "pids_limit": dc.SESSION_PIDS_LIMIT,
+        "pids_limit": sandbox_spec.SESSION_PIDS_LIMIT,
         "bind_mounts": (
             BindMount(source=docker_mount_path(workspace), target="/work"),
             BindMount(
@@ -206,10 +205,10 @@ class TestDockerRunArgvFromSpec:
         assert "--init" in argv
         assert _flag_values(argv, "--user") == ["agent"]
         assert _flag_values(argv, "--workdir") == ["/work"]
-        assert _flag_values(argv, "--network") == [dc.EGRESS_NETWORK, "booley-license"]
+        assert _flag_values(argv, "--network") == [sandbox_spec.EGRESS_NETWORK, "booley-license"]
         assert _flag_values(argv, "--cap-drop") == ["ALL"]
         assert _flag_values(argv, "--security-opt") == ["no-new-privileges:true"]
-        assert _flag_values(argv, "--pids-limit") == [str(dc.SESSION_PIDS_LIMIT)]
+        assert _flag_values(argv, "--pids-limit") == [str(sandbox_spec.SESSION_PIDS_LIMIT)]
         assert _flag_values(argv, "--memory") == ["8g"]
         assert _flag_values(argv, "--memory-swap") == ["8g"]
         assert _flag_values(argv, "--label") == [

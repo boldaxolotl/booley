@@ -611,6 +611,7 @@ def test_renovate_change_selects_validation_not_full_ci(path: str) -> None:
 
 _CI_REQUIREMENT_FILES = (
     ".github/ci/requirements-build.txt",
+    ".github/ci/requirements-build.lock",
     ".github/ci/requirements-lint.txt",
     ".github/ci/requirements-runners-release.txt",
     ".github/ci/requirements-runners.txt",
@@ -627,6 +628,7 @@ def test_ci_requirements_file_selects_ci_tooling_not_full() -> None:
         assert categories == {"ci_tooling"}, path
         assert {
             "release-semantic",
+            "build-dist",
             "package-artifacts",
             "sidecar-smoke",
             "bwave-smoke",
@@ -957,7 +959,6 @@ def test_nightly_manual_and_release_runs_keep_every_job(
     assert _required(outputs) == set(ALL_JOBS) - {STRESS_JOB, "riscv-image"}
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Win32 rejects newlines in path components")
 def test_rust_fixture_and_nul_unsafe_filename_are_not_lost(tmp_path: Path) -> None:
     repo, base = _repository(tmp_path)
     _write(repo, "crates/bwave/tests/fixtures/trace.fst")

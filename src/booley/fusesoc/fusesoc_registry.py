@@ -38,6 +38,7 @@ import hashlib
 import logging
 import os
 import subprocess
+import tempfile
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
@@ -54,7 +55,12 @@ from booley.core.atomic_files import Durability, atomic_write_text
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.core.boundary import as_dict, is_str_list
 from booley.core.host_shell import quote_arg
-from booley.fusesoc.launcher import OptionPatch, launcher_command, launcher_options
+from booley.fusesoc.launcher import (
+    OptionPatch,
+    ignored_dirs_document,
+    launcher_command,
+    launcher_options,
+)
 from booley.fusesoc.projected_core_cleanup import PROJECTED_CORE_PREFIX
 from booley.targets.domain import (
     CoreSources,
@@ -71,11 +77,6 @@ from booley.targets.selection import vlnv_key as _vlnv_key
 
 logger = logging.getLogger(__name__)
 
-# The default fusesoc invocation. In the Sandbox the ``fusesoc`` console script
-# is on PATH (pinned in the image, Phase 0); callers may override for tests or
-# for an interpreter-relative invocation.
-DEFAULT_FUSESOC_CMD: tuple[str, ...] = ("fusesoc",)
-
 # FuseSoC's implicit fallback Target — CAPI2 plumbing, not a Booley config, so
 # it is never enumerated as a selectable ``--target`` name (decision 10).
 _IMPLICIT_TARGET = "default"
@@ -90,8 +91,9 @@ _BUILD_DIR_NAMES = frozenset({"build", "_build", ".runtime"})
 # there shadows the core at the Project Root in FuseSoC's recursive ``--cores-root`` scan
 # (silently building the worktree's RTL, not ``/work``'s) and collapses under
 # Booley's own version-dedup (:func:`_enumerate_all`). No ``.core`` below it is a
-# source. ``booley init`` also drops a ``FUSESOC_IGNORE`` marker here so FuseSoC's own
-# scanner (out of Booley's code control) skips it too.
+# source. Setup hands the core library plan's ignored directories to the launcher, so its
+# walk skips them; ``booley init`` also drops a ``FUSESOC_IGNORE`` marker here to protect
+# FuseSoC runs started by hand.
 _STATE_DIR_NAME = ".booley"
 
 
@@ -2188,12 +2190,16 @@ def setup_command_for_handle(
     backend_arguments: Sequence[str] = (),
     export: bool = True,
     option_patch: OptionPatch | None = None,
+    ignored_dirs_file: Path | None = None,
 ) -> list[str]:
     """Build FuseSoC setup argv from catalog-authorized Target facts.
 
     ``export=False`` adds ``--no-export``: the EDAM then
     names each file at its original place instead of a copy under the work root.
     An *option_patch* runs FuseSoC through the launcher, which applies it.
+    With *ignored_dirs_file*, writes the core library plan's ignored directories there and
+    names it to the launcher when the plan prunes any; without (a preview), the command omits
+    them.
     """
     root = require_current_target_handle(handle)
     return _setup_argv(
@@ -2207,6 +2213,7 @@ def setup_command_for_handle(
         backend_arguments=backend_arguments,
         export=export,
         option_patch=option_patch,
+        ignored_dirs_file=ignored_dirs_file,
     )
 
 
@@ -2228,14 +2235,27 @@ def require_current_target_handle(
 
 
 def _fusesoc_prefix(
-    fusesoc_cmd: Sequence[str] | None, option_patch: OptionPatch | None
+    library_plan: CoreLibraryPlan,
+    fusesoc_cmd: Sequence[str] | None,
+    option_patch: OptionPatch | None,
+    ignored_dirs_file: Path | None = None,
 ) -> list[str]:
-    """The command that starts FuseSoC: plain, or through the launcher for an option patch."""
-    if option_patch is None:
-        return list(fusesoc_cmd or DEFAULT_FUSESOC_CMD)
+    """The command that starts FuseSoC: the launcher, or *fusesoc_cmd* with its options.
+
+    The launcher even without options, not the ``fusesoc`` console script: only the
+    launcher loads simplesat on Python 3.15 (#7146).
+    """
+    document = ignored_dirs_document(
+        dict(zip(library_plan.roots, library_plan.ignored_dirs, strict=True))
+    )
+    if ignored_dirs_file is not None and document is not None:
+        ignored_dirs_file.write_text(document, encoding="utf-8")
+    else:
+        ignored_dirs_file = None
     if fusesoc_cmd is None:
-        return launcher_command(option_patch)
-    return [*fusesoc_cmd, *launcher_options(option_patch)]
+        return launcher_command(option_patch=option_patch, ignored_dirs_file=ignored_dirs_file)
+    options = launcher_options(option_patch=option_patch, ignored_dirs_file=ignored_dirs_file)
+    return [*fusesoc_cmd, *options]
 
 
 def _setup_argv(
@@ -2250,8 +2270,9 @@ def _setup_argv(
     backend_arguments: Sequence[str] = (),
     export: bool = True,
     option_patch: OptionPatch | None = None,
+    ignored_dirs_file: Path | None = None,
 ) -> list[str]:
-    prefix = _fusesoc_prefix(fusesoc_cmd, option_patch)
+    prefix = _fusesoc_prefix(library_plan, fusesoc_cmd, option_patch, ignored_dirs_file)
     flag_args = ["--flag", f"tool_{eda_tool}"] if flow and eda_tool else []
     library_args = [
         argument
@@ -2347,17 +2368,33 @@ def resolve_target_handle(
     An *option_patch* is applied by the launcher and confirmed in the parsed build description.
     """
     root = require_current_target_handle(handle)
-    build = Path(build_root)
-    vlnv = handle.vlnv
-    cmd = setup_command_for_handle(
-        handle,
-        build_root=build_root,
-        fusesoc_cmd=fusesoc_cmd,
-        backend_arguments=backend_arguments,
-        export=export,
-        option_patch=option_patch,
-    )
-    source_ref = TargetRef(
+    source_ref = _source_ref(handle)
+    with _ignored_dirs_handoff() as ignored_dirs_file:
+        cmd = setup_command_for_handle(
+            handle,
+            build_root=build_root,
+            fusesoc_cmd=fusesoc_cmd,
+            backend_arguments=backend_arguments,
+            export=export,
+            option_patch=option_patch,
+            ignored_dirs_file=ignored_dirs_file,
+        )
+        preflight_target_sources_for_ref(source_ref)
+        return _run_setup_command(
+            cmd,
+            project_root=root,
+            build_root=Path(build_root),
+            target=handle.name,
+            vlnv=handle.vlnv,
+            source_ref=source_ref,
+            env=env,
+            runner=runner,
+            option_patch=option_patch,
+        )
+
+
+def _source_ref(handle: TargetHandle) -> TargetRef:
+    return TargetRef(
         name=handle.name,
         vlnv=handle.vlnv,
         core_file=handle.core_file,
@@ -2368,15 +2405,19 @@ def resolve_target_handle(
         doctor_selftest=handle.doctor_private,
         lint_flow_eda_tool_missing=handle.lint_flow_eda_tool_missing,
     )
-    preflight_target_sources_for_ref(source_ref)
-    return _run_setup_command(
-        cmd,
-        project_root=root,
-        build_root=build,
-        target=handle.name,
-        vlnv=vlnv,
-        source_ref=source_ref,
-        env=env,
-        runner=runner,
-        option_patch=option_patch,
-    )
+
+
+@contextlib.contextmanager
+def _ignored_dirs_handoff() -> Iterator[Path]:
+    """A temporary file for the launcher's ignored directories, removed on every exit.
+
+    ``mkstemp`` uses the process temporary directory, outside the Project Root, with a unique
+    name, so concurrent setups never share a file.
+    """
+    descriptor, name = tempfile.mkstemp(prefix="booley-ignored-dirs-", suffix=".json")
+    path = Path(name)
+    try:
+        os.close(descriptor)
+        yield path
+    finally:
+        path.unlink(missing_ok=True)

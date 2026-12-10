@@ -397,53 +397,6 @@ class TestScanSynthLogs:
         assert failure == "ERROR: genuine failure after the snippets"
 
 
-# ---------------------------------------------------------------------------
-# parse_area_from_stat
-# ---------------------------------------------------------------------------
-
-
-class TestParseAreaFromStat:
-    @pytest.mark.parametrize(
-        ("text", "expected"),
-        [
-            pytest.param(
-                "Number of cells: 1234\n"
-                "Chip area for module '\\sub_mod': 100.50\n"
-                "Chip area for top module '\\design': 456.78\n",
-                456.78,
-                id="top-module-area",
-            ),
-            pytest.param(
-                "Chip area for module '\\a': 100.0\nChip area for module '\\b': 200.0\n",
-                200.0,
-                id="fallback-last-match",
-            ),
-            pytest.param(None, None, id="missing-file"),
-            pytest.param("Number of cells: 42\n", None, id="no-area-line"),
-            # #1078: a non-finite or partial number is no area; the latest complete
-            # statistics section is the one selected.
-            *(
-                pytest.param(f"Chip area for top module dut: {token}\n", None, id=token)
-                for token in ("1.2.3", "1e999", "NaN", "inf", "-")
-            ),
-            pytest.param(
-                "1. Printing statistics.\n=== dut ===\n  Number of cells: 1\n"
-                "  Chip area for top module dut: 1\n"
-                "2. Printing statistics.\n=== dut ===\n  2 - cells\n"
-                "  Chip area for top module dut: 2e1\n"
-                "3. Printing statistics.\n=== dut ===\n",
-                20.0,
-                id="latest-complete-section",
-            ),
-        ],
-    )
-    def test_area(self, tmp_path, text, expected):
-        stat = tmp_path / "stat.txt"
-        if text is not None:
-            stat.write_text(text, encoding="utf-8")
-        assert syn_core.parse_area_from_stat(stat) == expected
-
-
 class TestParseAbcMappedDelay:
     def test_takes_slowest_positive_partition(self):
         output = (
@@ -491,26 +444,6 @@ class TestPhysicalStaHelpers:
         )
         assert syn_core.detect_clock_port(netlist) == "clk_i"
 
-    def test_parse_sta_worst_slack_marker(self):
-        assert openroad_reporting.parse_sta_worst_slack("STA_WORST_SLACK_NS: -0.125") == -0.125
-
-    def test_parse_sta_worst_slack_csv_takes_min(self, tmp_path, capsys):
-        csv = tmp_path / "overall.csv.rpt"
-        assert openroad_reporting.parse_overall_csv_worst_slack(csv) is None  # missing file
-        csv.write_text("a,b,0.100\nc,d,-0.250\n", encoding="utf-8")
-        assert openroad_reporting.parse_overall_csv_worst_slack(csv) == -0.25
-        # The top-N report is worst first; without a marker the worst path is line 1.
-        csv.write_text("a,b,-0.400\nc,d,-0.250\ne,f,0.100\n", encoding="utf-8")
-        assert openroad_reporting.parse_overall_csv_worst_slack(csv) == -0.4
-        report_dir = tmp_path / "reports"
-        report_dir.mkdir()
-        (report_dir / "overall.csv.rpt").write_text(csv.read_text(encoding="utf-8"))
-        capsys.readouterr()
-        assert openroad_reporting.emit_timing_markers("", report_dir)
-        emitted = capsys.readouterr().out
-        assert emitted.count("STA_WORST_SLACK_NS:") == 1
-        assert "STA_WORST_SLACK_NS: -0.400000" in emitted
-
     def test_reg2reg_tcl_is_register_scoped_and_guarded(self):
         tcl = openroad_reporting.reg2reg_timing_tcl()
         # Restricts the worst-path search to register endpoints (internal path).
@@ -552,57 +485,6 @@ class TestPhysicalStaHelpers:
         assert "-path_delay min" in tcl
         assert "catch" in tcl
 
-    def test_parse_reg2reg_slack_marker(self):
-        assert openroad_reporting.parse_reg2reg_slack("STA_REG2REG_SLACK_NS: -0.30") == -0.30
-        assert openroad_reporting.parse_reg2reg_slack("nothing here") is None
-
-    def test_print_reg2reg_fmax_emits_derived(self, capsys):
-        # slack +0.5 ns at a 2000 ps period → crit 1500 ps → 666.667 MHz.
-        stdout = (
-            "STA_REG2REG_SLACK_NS: 0.500000\n"
-            "STA_REG2REG_CLOCKS: same_clock=1 capture_period_ns=2.000000\n"
-        )
-        assert openroad_reporting.print_reg2reg_fmax(stdout) is True
-        out = capsys.readouterr().out
-        assert "STA_REG2REG_CRITICAL_PATH_PS: 1500.000" in out
-        assert "STA_REG2REG_FMAX_MHZ: 666.667" in out
-
-    def test_print_reg2reg_fmax_noop_when_absent(self, capsys):
-        assert openroad_reporting.print_reg2reg_fmax("STA_WORST_SLACK_NS: -1.0") is False
-        assert capsys.readouterr().out == ""
-
-    @pytest.mark.parametrize(
-        "clocks",
-        [
-            pytest.param("", id="no-clocks-marker"),
-            pytest.param(
-                "STA_REG2REG_CLOCKS: same_clock=0 capture_period_ns=2.000000\n", id="cross"
-            ),
-            pytest.param(
-                "STA_REG2REG_CLOCKS: same_clock=0 capture_period_ns=NA\n", id="unclocked"
-            ),
-            pytest.param(
-                "STA_REG2REG_CLOCKS: same_clock=1 capture_period_ns=NA\n", id="no-period"
-            ),
-            pytest.param(
-                "STA_REG2REG_CLOCKS: same_clock=1 capture_period_ns=0.400000\n",
-                id="slack-above-period",
-            ),
-        ],
-    )
-    def test_print_reg2reg_fmax_omits_without_same_clock_period(self, capsys, clocks):
-        # The slack is still reported by the Tcl marker; no critical path or Fmax is invented.
-        assert (
-            openroad_reporting.print_reg2reg_fmax("STA_REG2REG_SLACK_NS: 0.500000\n" + clocks)
-            is True
-        )
-        out = capsys.readouterr().out
-        assert "STA_REG2REG_FMAX_MHZ" not in out
-        if clocks.endswith("capture_period_ns=0.400000\n"):
-            assert "STA_REG2REG_CRITICAL_PATH_PS: -100.000" in out
-        else:
-            assert "STA_REG2REG_CRITICAL_PATH_PS" not in out
-
     def test_path_clocks_tcl_compares_clock_handles_under_catch(self):
         tcl = openroad_reporting.path_clocks_tcl("STA_X_CLOCKS", "[lindex $p 0]")
         assert tcl.startswith("catch {")
@@ -620,115 +502,115 @@ class TestPhysicalStaHelpers:
 
 
 # ---------------------------------------------------------------------------
-# emit_timing_markers — reg2reg survives a false-pathed overall worst path
-# (SETUP-29)
+# parse_openroad_results — each timing query stands alone (SETUP-29)
 # ---------------------------------------------------------------------------
 
+_SAME_CLOCK = "STA_REG2REG_CLOCKS: same_clock=1 capture_period_ns=2.000000\n"
+_REG2REG = "STA_REG2REG_SLACK_NS: 0.500000\n"
+_GPL_LINE = "[INFO GPL-0028] Bin count (X, Y):           4 ,      4\n"
 
-class TestEmitTimingMarkers:
-    def test_overall_and_reg2reg_both_emitted(self, tmp_path, capsys):
-        stdout = (
-            "STA_WORST_SLACK_NS: -0.100000\n"
-            "STA_WORST_CLOCKS: same_clock=1 capture_period_ns=2.000000\n"
-            "STA_REG2REG_SLACK_NS: 0.500000\n"
-            "STA_REG2REG_CLOCKS: same_clock=1 capture_period_ns=2.000000\n"
-        )
-        assert openroad_reporting.emit_timing_markers(stdout, tmp_path) is True
-        out = capsys.readouterr().out
-        assert "STA_WORST_SLACK_NS: -0.100000" in out
-        assert "STA_CRITICAL_PATH_PS: 2100.000" in out
-        assert "STA_REG2REG_FMAX_MHZ: 666.667" in out
-        assert "STA_REPORT:" in out and "STA_CSV_REPORT:" in out
 
-    def test_no_path_log_reports_no_overall_slack(self, tmp_path, capsys):
-        """No STA paths: GPL-0028's comma-separated numbers must not become slack."""
-        stdout = (
-            "[INFO GPL-0028] Bin count (X, Y):           4 ,      4\n"
-            "STA_PERCLOCK: name=clk period_ns=10.000000 wns_ns=NA whs_ns=NA setup_same_clock=0\n"
-        )
-        (tmp_path / "overall.csv.rpt").write_text("", encoding="utf-8")
-        (tmp_path / "overall.rpt").write_text("No paths found.\n", encoding="utf-8")
-        openroad_reporting.emit_timing_markers(stdout, tmp_path)
-        out = capsys.readouterr().out
-        for marker in ("STA_WORST_SLACK_NS", "STA_CRITICAL_PATH_PS", "STA_FMAX_MHZ"):
-            assert marker not in out
-        assert "STA_PERCLOCK: name=clk" in out
+class TestOpenRoadResults:
+    @pytest.mark.parametrize(
+        ("log", "csv", "expected"),
+        [
+            pytest.param(
+                "STA_WORST_SLACK_NS: -0.100000\n" + _REG2REG + _SAME_CLOCK,
+                None,
+                {
+                    "worst_slack_ns": -0.1,
+                    "reg2reg_slack_ns": 0.5,
+                    "reg2reg_fmax_mhz": 666.667,
+                    "timing_reported": True,
+                },
+                id="overall-and-reg2reg",
+            ),
+            # No STA paths: GPL-0028's comma-separated numbers must not become slack.
+            pytest.param(_GPL_LINE, "", {"worst_slack_ns": None}, id="no-path-log"),
+            pytest.param(
+                _GPL_LINE + "STA_WORST_SLACK_NS: -0.100000\n",
+                "a,b,-0.250\n",
+                {"worst_slack_ns": -0.1},
+                id="marker-wins-over-csv",
+            ),
+            # The top-N report is worst first; without a marker its minimum counts.
+            pytest.param(
+                _GPL_LINE,
+                "a,b,-0.400\nc,d,-0.250\ne,f,0.100\n",
+                {"worst_slack_ns": -0.4, "timing_reported": True},
+                id="csv-minimum-without-marker",
+            ),
+            pytest.param("", "a,b,INF\n", {"worst_slack_ns": None}, id="non-finite-csv"),
+            pytest.param(
+                _REG2REG + _SAME_CLOCK,
+                None,
+                {"worst_slack_ns": None, "reg2reg_fmax_mhz": 666.667, "timing_reported": True},
+                id="reg2reg-without-overall",
+            ),
+            pytest.param(
+                "no markers here",
+                None,
+                {
+                    "worst_slack_ns": None,
+                    "reg2reg_slack_ns": None,
+                    "area_um2": None,
+                    "instance_count": None,
+                    "unconstrained": None,
+                    "per_clock": {},
+                    "timing_reported": False,
+                },
+                id="nothing-reported",
+            ),
+            # Without one clock's own period there is a slack but no Fmax.
+            *(
+                pytest.param(
+                    _REG2REG + clocks,
+                    None,
+                    {"reg2reg_slack_ns": 0.5, "reg2reg_fmax_mhz": None},
+                    id=name,
+                )
+                for name, clocks in (
+                    ("no-clocks-marker", ""),
+                    ("cross", "STA_REG2REG_CLOCKS: same_clock=0 capture_period_ns=2.000000\n"),
+                    ("unclocked", "STA_REG2REG_CLOCKS: same_clock=0 capture_period_ns=NA\n"),
+                    ("no-period", "STA_REG2REG_CLOCKS: same_clock=1 capture_period_ns=NA\n"),
+                    (
+                        "slack-above-period",
+                        "STA_REG2REG_CLOCKS: same_clock=1 capture_period_ns=0.400000\n",
+                    ),
+                )
+            ),
+            pytest.param(
+                "STA_PERCLOCK: name=clk period_ns=2.000000 wns_ns=0.750000 whs_ns=0.100000"
+                " setup_same_clock=1\n",
+                None,
+                {
+                    "per_clock": {"clk": synth_timing.PerClockRow(2.0, 0.75, 0.1, True)},
+                    "timing_reported": True,
+                },
+                id="per-clock-only",
+            ),
+            pytest.param(
+                "Design area 235.1234 um^2 33% utilization.\n"
+                "OPENROAD_INSTANCE_COUNT: 7\nOPENROAD_INSTANCE_COUNT: 9\n",
+                None,
+                {"area_um2": 235.123, "instance_count": 9, "timing_reported": False},
+                id="area-and-instance-count",
+            ),
+        ],
+    )
+    def test_parse(self, log, csv, expected):
+        results = openroad_reporting.parse_openroad_results(log, csv)
+        assert {key: getattr(results, key) for key in expected} == expected
 
-    def test_marker_wins_over_comma_log_lines(self, tmp_path, capsys):
-        """A real path keeps its marker slack even beside comma-separated log lines."""
-        stdout = (
-            "[INFO GPL-0028] Bin count (X, Y):           4 ,      4\n"
-            "STA_WORST_SLACK_NS: -0.100000\n"
-            "STA_WORST_CLOCKS: same_clock=1 capture_period_ns=10.000000\n"
-        )
-        assert openroad_reporting.emit_timing_markers(stdout, tmp_path) is True
-        out = capsys.readouterr().out
-        assert "STA_WORST_SLACK_NS: -0.100000" in out
-        assert "STA_CRITICAL_PATH_PS: 10100.000" in out
-
-    def test_csv_slack_wins_over_comma_log_lines_without_marker(self, tmp_path, capsys):
-        """No marker (killed run) but real CSV rows: the CSV slack, not GPL-0028's 4."""
-        stdout = "[INFO GPL-0028] Bin count (X, Y):           4 ,      4\n"
-        (tmp_path / "overall.csv.rpt").write_text("a,b,-0.250\n", encoding="utf-8")
-        assert openroad_reporting.emit_timing_markers(stdout, tmp_path) is True
-        assert "STA_WORST_SLACK_NS: -0.250000" in capsys.readouterr().out
-
-    def test_reg2reg_survives_when_overall_absent(self, tmp_path, capsys):
-        """A false-pathed / I/O-bound overall worst path leaves no
-        STA_WORST_SLACK_NS, but the internal reg->reg Fmax must still surface."""
-        # No overall marker, and no overall.csv.rpt on disk — only reg->reg.
-        stdout = (
-            "STA_REG2REG_SLACK_NS: 0.500000\n"
-            "STA_REG2REG_CLOCKS: same_clock=1 capture_period_ns=2.000000\n"
-        )
-        assert openroad_reporting.emit_timing_markers(stdout, tmp_path) is True
-        out = capsys.readouterr().out
-        assert "STA_WORST_SLACK_NS" not in out
-        assert "STA_REG2REG_CRITICAL_PATH_PS: 1500.000" in out
-        assert "STA_REG2REG_FMAX_MHZ: 666.667" in out
-        # Report pointers surface because timing data (reg->reg) was found.
-        assert "STA_REPORT:" in out
-
-    def test_nothing_surfaced_returns_false(self, tmp_path, capsys):
-        assert openroad_reporting.emit_timing_markers("no markers here", tmp_path) is False
-        assert "STA_REPORT:" not in capsys.readouterr().out
-
-    def test_overall_from_csv_when_stdout_marker_absent(self, tmp_path, capsys):
-        # Overall slack only in the CSV report; reg->reg absent.
-        (tmp_path / "overall.csv.rpt").write_text("startpt,endpt,-0.250000\n", encoding="utf-8")
-        assert openroad_reporting.emit_timing_markers("", tmp_path) is True
-        out = capsys.readouterr().out
-        assert "STA_WORST_SLACK_NS: -0.250000" in out
-        # The CSV report carries no clocks, so its slack gets no critical path or Fmax.
-        assert "STA_CRITICAL_PATH_PS" not in out and "STA_FMAX_MHZ" not in out
-
-    def test_reg2reg_report_pointer_only_when_the_file_exists(self, tmp_path, capsys):
-        """The reg->reg path detail is advertised only when it was written.
-
-        The Tcl skips the report on a register-free design and the pre-repair
-        salvage path never reaches it, so an unconditional pointer would send
-        the reader to a file that isn't there."""
-        stdout = "STA_REG2REG_SLACK_NS: 0.500000\n"
-        assert openroad_reporting.emit_timing_markers(stdout, tmp_path) is True
-        assert "STA_REG2REG_REPORT:" not in capsys.readouterr().out
-
-        (tmp_path / "reg2reg.rpt").write_text("Startpoint: ...\n", encoding="utf-8")
-        assert openroad_reporting.emit_timing_markers(stdout, tmp_path) is True
-        out = capsys.readouterr().out
-        assert f"STA_REG2REG_REPORT: {tmp_path / 'reg2reg.rpt'}" in out
-
-    def test_perclock_surfaces_when_overall_and_reg2reg_absent(self, tmp_path, capsys):
-        # A design whose overall/reg2reg queries are empty still reports genuine
-        # per-clock timing — emit_timing_markers must surface it (return True).
-        stdout = _perclock_marker("clk", 2.0, 0.75, 0.1)
-        assert openroad_reporting.emit_timing_markers(stdout, tmp_path) is True
-        out = capsys.readouterr().out
-        assert "STA_PERCLOCK: name=clk" in out
-        assert "STA_REPORT:" in out
+    def test_constraint_check_block(self):
+        block = "STA_CONSTRAINT_CHECK: begin\nSTA_CONSTRAINT_CHECK: end\n"
+        results = openroad_reporting.parse_openroad_results(block, None)
+        assert results.unconstrained == synth_timing.UnconstrainedTiming((), (), ())
 
 
 # ---------------------------------------------------------------------------
-# Per-clock marker parsing / re-emission (Fmax + critical path are per-clock)
+# Per-clock marker parsing (Fmax + critical path are per-clock)
 # ---------------------------------------------------------------------------
 
 
@@ -792,31 +674,6 @@ class TestPerClockMarkers:
     def test_parse(self, markers, expected):
         output = "".join(_perclock_marker(*marker) for marker in markers)
         assert synth_timing.parse_perclock(output) == expected
-
-    def test_emit_perclock_roundtrip(self, capsys):
-        # Re-emitting parses the input and prints canonical marker lines that
-        # parse back to the same values, including the cross-clock flag.
-        stdout = _perclock_marker("clk", 2.0, 0.75, 0.1) + _perclock_marker(
-            "other", 4.0, 1.5, 0.2, same_clock=False
-        )
-        assert openroad_reporting.emit_perclock_markers(stdout) is True
-        out = capsys.readouterr().out
-        assert synth_timing.parse_perclock(out) == {
-            "clk": synth_timing.PerClockRow(2.0, 0.75, 0.1, True),
-            "other": synth_timing.PerClockRow(4.0, 1.5, 0.2, False),
-        }
-
-    def test_emit_perclock_na_roundtrips_as_na(self, capsys):
-        assert (
-            openroad_reporting.emit_perclock_markers(_perclock_marker("clk", 2.0, None, None))
-            is True
-        )
-        out = capsys.readouterr().out
-        assert "wns_ns=NA" in out and "whs_ns=NA" in out
-
-    def test_emit_perclock_noop_when_absent(self, capsys):
-        assert openroad_reporting.emit_perclock_markers("no markers here") is False
-        assert capsys.readouterr().out == ""
 
 
 # ---------------------------------------------------------------------------

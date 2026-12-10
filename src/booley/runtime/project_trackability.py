@@ -22,10 +22,14 @@ def fix(checkout: Path | None = None) -> str:
     """Return the repair hint, naming where `booley init` runs at the time of the call.
 
     Sandbox ``booley init`` never inspects trackability, so a hand-written Sandbox
-    is sent to ``booley doctor`` alone.
+    is sent to ``booley doctor`` alone. Host ``booley init`` inspects it again and
+    host Doctor does not, so the host is sent to ``booley init`` alone.
     """
-    if runtime_context.runtime_location() is runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX:
+    location = runtime_context.runtime_location()
+    if location is runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX:
         rerun = "booley doctor"
+    elif location is runtime_context.RuntimeLocation.HOST:
+        rerun = runtime_context.booley_init_hint(checkout=checkout)
     else:
         rerun = f"{runtime_context.booley_init_hint(checkout=checkout)} or booley doctor"
     first = ""

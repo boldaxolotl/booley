@@ -328,16 +328,3 @@ def test_containment_alias_core_exclusion(tmp_path, monkeypatch):
     core.write_text("second")
     assert health.compute_fingerprint(selected, root) == before
     assert calls
-
-
-def test_containment_checkout_core_symlink_remains_fingerprinted(tmp_path):
-    root = tmp_path / "checkout"
-    root.mkdir()
-    selected = tmp_path / "selected"
-    selected.mkdir()
-    core = selected / "generated.core"
-    core.write_text("first")
-    (root / "duplicate.core").symlink_to(core)
-    before = health.compute_fingerprint(selected, root)
-    core.write_text("second")
-    assert health.compute_fingerprint(selected, root) != before

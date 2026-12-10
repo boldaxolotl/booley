@@ -1,7 +1,7 @@
 """Variant callouts in docs/user/ carry a fixed label, a variant link, and block formatting.
 
 Rule 26 of docs/internals/USER_DOCS_PRINCIPLES.md keeps text that applies to one
-variant (stealth mode, Windows, a cocotb testbench, host-installed licensed
+variant (Windows, a cocotb testbench, host-installed licensed
 tools, your own Sandbox image, the RISC-V image, one EDA tool of a Flow) out of the main flow, in a ``<details markdown>``
 callout. This guard checks the shape of every callout: the label is one of the
 fixed strings or ``With <EDA tool>``, a fixed-variant body links the variant's
@@ -26,7 +26,6 @@ USER_DOC_DIR = ROOT / "docs/user"
 
 # Label -> (user doc the callout must link, anchor it must link or None for any).
 _VARIANTS: dict[str, tuple[str, str | None]] = {
-    "In stealth mode": ("STEALTH.md", None),
     "On Windows": ("FEATURES.md", "windows-support"),
     "With a cocotb testbench": ("FLOW-SIM.md", "cocotb-targets-python-testbenches"),
     "With host-installed licensed tools": ("SANDBOX.md", "commercial-eda-provisioning"),
@@ -51,7 +50,6 @@ OTHER_LABELS: frozenset[str] = frozenset()
 # Casefolded fragment -> canonical label, used only to name the expected label
 # in a failure message. Order decides ties.
 _VOCABULARY: tuple[tuple[str, str], ...] = (
-    ("stealth", "In stealth mode"),
     ("cocotb", "With a cocotb testbench"),
     ("python", "With a cocotb testbench"),
     ("windows", "On Windows"),
@@ -192,7 +190,6 @@ def _callout(label: str, body: str, *, indent: str = "") -> str:
 
 
 _LINKS = {
-    "In stealth mode": "[Stealth Mode](STEALTH.md)",
     "On Windows": "[Windows support](FEATURES.md#windows-support)",
     "With a cocotb testbench": "[Cocotb Targets](FLOW-SIM.md#cocotb-targets-python-testbenches)",
     "With host-installed licensed tools": "[Commercial EDA](SANDBOX.md#commercial-eda-provisioning)",
@@ -230,7 +227,6 @@ def test_same_page_anchor_counts_only_inside_the_variant_page() -> None:
     [
         ("On windows", "On Windows"),
         ("On Windos", "On Windows"),
-        ("In Stealth Mode", "In stealth mode"),
         ("Cocotb", "With a cocotb testbench"),
         ("With licensed tools", "With host-installed licensed tools"),
     ],
@@ -275,7 +271,7 @@ def test_callout_without_variant_link_fails() -> None:
 
 
 def test_callout_linking_another_variant_fails() -> None:
-    body = "See [Stealth Mode](STEALTH.md) and [site](https://example.com/FEATURES.md#windows-support)."
+    body = "See [Custom image](SANDBOX.md#custom-sandbox-image) and [site](https://example.com/FEATURES.md#windows-support)."
     [problem] = callout_problems(_callout("On Windows", body), "X.md")
     assert "must link FEATURES.md#windows-support" in problem
 

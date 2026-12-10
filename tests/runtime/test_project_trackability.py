@@ -307,9 +307,9 @@ def _doctor_findings(root, selected):
     A full Doctor run also needs Docker, the Sandbox and agent backends, and this
     check's mapping of inspection results to check ids is not reachable alone.
     """
-    from booley.harness import doctor
+    from booley.harness import doctor, doctor_shared
 
-    reporter = doctor._Reporter.create()
+    reporter = doctor_shared.Reporter.create()
     doctor._check_project_trackability(root, selected, reporter.warn_)
     return reporter.findings or []
 
@@ -331,7 +331,7 @@ def test_doctor_trackability_fixes_name_the_main_checkout_from_a_linked_worktree
     fixes = {f.check_id: f.fix for f in _doctor_findings(worktree, selected)}
 
     init = f"booley init --project {quote_arg(str(main.resolve()))}"
-    assert fixes["project.inputs-ignored"].endswith(f"then rerun {init} or booley doctor")
+    assert fixes["project.inputs-ignored"].endswith(f"then rerun {init}")
 
 
 @pytest.mark.parametrize("layout", ["embedded", "separate", "unversioned"])
@@ -410,7 +410,7 @@ def test_linked_worktree_info_exclude_has_distinct_source_identity(project):
 @pytest.mark.parametrize(
     ("location", "rerun"),
     [
-        ("HOST", "then rerun booley init or booley doctor"),
+        ("HOST", "then rerun booley init"),
         ("HAND_WRITTEN_SANDBOX", "then rerun booley doctor"),
         ("ISSUED_SANDBOX", "then rerun booley init on the host or booley doctor"),
     ],

@@ -14,7 +14,6 @@ import contextvars
 import functools
 import json
 import os
-import sys
 import threading
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -116,9 +115,6 @@ PREPARE_PEAK = 50.0  # FuseSoC setup (#3787): every item runs it, so every item 
 BUILD_PEAK = 400.0
 RUN_PEAKS = {"alpha": 100.0, "beta": 200.0, "gamma": 160.0}
 FLOW_REQUESTS = (JobRequest("sim", "sim", test_runs=NAMES),)
-_machine = pytest.mark.skipif(
-    sys.platform != "linux", reason="the lane step machine's recovery scans Linux /proc"
-)
 
 
 def _record(target: str, phase: str, peak: float, *, test_run: str = "", flags=()) -> dict:
@@ -726,7 +722,6 @@ def _private_manifest() -> SimulationRecordManifest:
     return finalize_manifest(document)
 
 
-@_machine
 @pytest.mark.parametrize("case", ["alone", "sized", "private", "several"])
 def test_stepped_record_completes_beside_a_queued_foreign_job(
     machine: LaneStepMachine, stepped: _Stepped, case: str
@@ -775,7 +770,6 @@ def _flow_claim(scenario: _Scenario):
     return FlowClaim(scenario.admission, scenario.admission.memory_sizing, _sizer)
 
 
-@_machine
 @pytest.mark.parametrize("case", ["coverage-record", "private-build", "shared-build"])
 def test_stepped_front_run_item_starts_before_a_later_job(
     machine: LaneStepMachine, stepped: _Stepped, tmp_path: Path, case: str
@@ -981,7 +975,6 @@ def _simulation_record_lanes(scenario: _Scenario) -> set[str]:
     return {name for name in scenario.lanes if name.startswith("booley-record-")}
 
 
-@_machine
 def test_stepped_items_after_the_first_measurement_run_together(
     machine: LaneStepMachine, stepped: _Stepped
 ) -> None:
@@ -1019,7 +1012,6 @@ def test_stepped_items_after_the_first_measurement_run_together(
         _finish(machine, run)
 
 
-@_machine
 @pytest.mark.parametrize(
     ("count", "run_peak", "parties"),
     [
@@ -1094,7 +1086,6 @@ def _lose_item_lease(
     _step(machine, scope.cancelled)
 
 
-@_machine
 @pytest.mark.parametrize("siblings", [False, True], ids=["one-lane", "other-lanes-run"])
 @pytest.mark.parametrize("fault", ["lost-lease", "lease-timeout", "lease-lost-while-waiting"])
 def test_stepped_lost_item_lease_stops_only_that_item(
@@ -1158,7 +1149,6 @@ def _wait_for_busy_slot(handle: Any) -> None:
             SimulationBuildSession(handle, wait_s=hang_guard_s()).__enter__()
 
 
-@_machine
 @pytest.mark.parametrize("parallel", [False, True], ids=["one-lane", "running-lanes"])
 def test_stepped_lost_flow_lease_cancels_lanes_and_withdraws_the_queued_claim(
     machine: LaneStepMachine, stepped: _Stepped, parallel: bool
@@ -1212,7 +1202,6 @@ def test_stepped_lost_flow_lease_cancels_lanes_and_withdraws_the_queued_claim(
     assert names[0] in scenario.state.completion_order
 
 
-@_machine
 def test_stepped_record_queues_one_item_claim_at_a_time(
     machine: LaneStepMachine, stepped: _Stepped
 ) -> None:
@@ -1312,7 +1301,6 @@ def _killed_beside_beta(
     return run, seen
 
 
-@_machine
 @pytest.mark.parametrize("raises", [False, True], ids=["completes", "execution-raises"])
 @pytest.mark.parametrize("times", [1, 2], ids=["requeued-once", "killed-again-while-alone"])
 @pytest.mark.parametrize(
@@ -1447,7 +1435,6 @@ def _look_while_holders_change(
     machine.scheduler.command(lane, "close")
 
 
-@_machine
 @pytest.mark.parametrize(
     ("order", "first", "count"),
     [

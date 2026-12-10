@@ -245,6 +245,7 @@ def test_sandbox_inventory_failure_warns_and_keeps_bootstrap_status(
     assert host.config.read_bytes() == _UNPROXIED
     out = capsys.readouterr().out
     assert "cannot list running Sandboxes to check the egress change: docker is down" in out
+    assert "run `booley host doctor` once Docker is available" in out
     assert "Stopped Sandboxes use the new mode on their next start" in out
 
 

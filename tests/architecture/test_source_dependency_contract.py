@@ -150,18 +150,11 @@ def _assert_callers_issue_through_requests() -> None:
     assert printed == [], "Sandbox Issuance prints"
 
 
-def test_only_session_issuance_imports_the_legacy_devcontainer_module(
-    production_source: SourceTreeAnalysis,
-) -> None:
-    """Remove with the module (#6785), whose only remaining job is writing devcontainer.json."""
+def test_legacy_devcontainer_module_is_retired() -> None:
+    """The dict-spec builder is gone: Sandbox Issuance builds the typed spec (#7087)."""
     legacy = "booley.runtime.session.devcontainer"
-    importers = {
-        dependency.source
-        for dependency in production_source.dependencies
-        if dependency.target == legacy
-    }
 
-    assert importers - {legacy} == {"booley.runtime.session.session_issuance"}
+    assert importlib.util.find_spec(legacy) is None, f"{legacy} must be retired"
 
 
 def test_production_source_interface_widths_match_their_ceilings(
@@ -1070,14 +1063,18 @@ _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
         "docs/test_shipped_doc_link_forms.py",
         "harness/doctor_environment_support.py",
         "harness/setup/test_docker_image.py",
+        "harness/setup/test_docker_image_host.py",
         "harness/test_bootstrap.py",
+        "harness/test_bootstrap_host.py",
         "harness/test_bounded_docker_host_calls.py",
         "harness/test_build_stamp.py",
         "harness/test_doctor.py",
         "harness/test_host_docker.py",
         "harness/test_host_sidecars.py",
         "harness/test_image_build_contracts.py",
+        "harness/test_image_build_contracts_host.py",
         "harness/test_image_lifecycle.py",
+        "harness/test_image_lifecycle_host.py",
         "harness/test_init_agent_selection.py",
         "harness/test_init_flavor_image.py",
         "harness/test_init_rerun.py",
@@ -1088,12 +1085,14 @@ _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
         "harness/test_session_refresh.py",
         "harness/test_session_refresh_docker.py",
         "harness/test_session_runtime.py",
+        "harness/test_session_runtime_host.py",
         "installed_wheel_support.py",
         "runtime/test_bounded_docker_calls.py",
         "runtime/test_docker_build.py",
         "runtime/test_docs_links.py",
         "runtime/test_host_base_acquisition.py",
         "runtime/test_image_identity.py",
+        "runtime/test_image_identity_host.py",
         "runtime/test_image_provenance.py",
         "runtime/test_inspection.py",
         "runtime/test_inspection_authority.py",
@@ -1101,6 +1100,7 @@ _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
         "runtime/test_packaged_docs.py",
         "runtime/test_project_image_native_dependencies.py",
         "runtime/test_project_resources.py",
+        "runtime/test_project_resources_host.py",
         "runtime/test_session_issuance.py",
         "shipped_docs_support.py",
         "test_project_inventory_cli.py",
@@ -1530,7 +1530,6 @@ _SESSION_PREFIX = "booley.runtime.session"
 _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
     {
         "architecture/test_retired_vscode_terms.py",
-        "devcontainer_spec_support.py",
         "diagnostic_helpers.py",
         "docker/agent_policy_probe.py",
         "docker/test_sandbox_dockerfile.py",
@@ -1542,11 +1541,9 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "flows/fpga/test_vivado_startup.py",
         "flows/test_runtime_reality.py",
         "harness/doctor_environment_support.py",
-        "harness/doctor_run_support.py",
         "harness/session_support.py",
         "harness/setup/test_interactive.py",
         "harness/setup/test_project_origin.py",
-        "harness/setup/test_scaffold.py",
         "harness/test_auth_policy.py",
         "harness/test_auth_token.py",
         "harness/test_auto_doctor.py",
@@ -1554,16 +1551,17 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "harness/test_bootstrap.py",
         "harness/test_bootstrap_egress.py",
         "harness/test_bounded_docker_host_calls.py",
-        "harness/test_devcontainer.py",
         "harness/test_doctor.py",
         "harness/test_doctor_deep.py",
         "harness/test_doctor_deep_execution.py",
         "harness/test_doctor_diagnostic_results.py",
         "harness/test_doctor_handle_maps.py",
+        "harness/test_doctor_host.py",
         "harness/test_doctor_pending_recovery.py",
         "harness/test_doctor_selftest_builtin.py",
         "harness/test_eda_grants.py",
         "harness/test_host_diagnostics.py",
+        "harness/test_host_diagnostics_host.py",
         "harness/test_init_agent_selection.py",
         "harness/test_init_auth.py",
         "harness/test_init_bootstrap.py",
@@ -1573,11 +1571,13 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "harness/test_project_image_ownership.py",
         "harness/test_refresh_project_initialization.py",
         "harness/test_runtime_attachment.py",
-        "harness/test_sandbox_stop_warning.py",
+        "harness/test_sandbox_stop_warning_host.py",
         "harness/test_session_down_deleted_project.py",
         "harness/test_session_refresh.py",
         "harness/test_session_refresh_docker.py",
+        "harness/test_session_refresh_host.py",
         "harness/test_session_runtime.py",
+        "harness/test_session_runtime_host.py",
         "runtime/test_agent_app_auto.py",
         "runtime/test_bounded_docker_calls.py",
         "runtime/test_codex_gateway_per_cli.py",
@@ -1585,7 +1585,6 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "runtime/test_credential_policy_transport.py",
         "runtime/test_image_keepers.py",
         "runtime/test_incontainer_gateway_provider.py",
-        "runtime/test_incontainer_git_identity.py",
         "runtime/test_incontainer_http_server_inspection.py",
         "runtime/test_inspection.py",
         "runtime/test_inspection_authority.py",
@@ -1593,13 +1592,16 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "runtime/test_inspection_runtime_failures.py",
         "runtime/test_inspection_spec_drift.py",
         "runtime/test_issuance_invalidation.py",
+        "runtime/test_issuance_invalidation_host.py",
         "runtime/test_license_relay.py",
         "runtime/test_project_resources.py",
+        "runtime/test_project_resources_host.py",
         "runtime/test_sandbox_remedy_workflows.py",
-        "runtime/test_sandbox_spec.py",
         "runtime/test_session_admission.py",
+        "runtime/test_session_admission_host.py",
         "runtime/test_session_argv.py",
         "runtime/test_session_issuance.py",
+        "runtime/test_session_issuance_host.py",
         "runtime/test_session_stores.py",
         "session_issuance_support.py",
         "t3code_fake.py",

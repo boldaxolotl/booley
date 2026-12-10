@@ -382,7 +382,6 @@ def test_deep_reader_rejects_truncated_point_storage(tmp_path: Path) -> None:
     assert error.value.code == "COV_POINT_FORMAT"
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows symlink setup requires host privileges")
 def test_deep_reader_rejects_linked_point_storage(tmp_path: Path) -> None:
     paths = publish_coverage_record(tmp_path, _coverage_record())
     retained = tmp_path / "retained.sqlite"
@@ -394,7 +393,6 @@ def test_deep_reader_rejects_linked_point_storage(tmp_path: Path) -> None:
     assert error.value.code == "COV_PATH_UNSAFE"
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows symlink setup requires host privileges")
 def test_manifest_reader_rejects_linked_parent(tmp_path: Path) -> None:
     retained = tmp_path / "retained"
     paths = publish_coverage_record(retained, _coverage_record())

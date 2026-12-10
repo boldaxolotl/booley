@@ -345,10 +345,10 @@ FUSESOC_IGNORE_BODY = (
 def _backfill_fusesoc_ignore(booley_dir: Path, ctx: InitContext) -> None:
     """Ensure ``.booley/FUSESOC_IGNORE`` exists.
 
-    The load-bearing half of the worktree-shadowing fix: Booley's own
+    Protects FuseSoC runs started by hand from worktree ``.core`` copies: Booley's own
     :func:`~booley.fusesoc.fusesoc_registry.discover_cores` skips ``.booley/``
-    structurally, but FuseSoC's ``--cores-root`` recursive scan is out of
-    Booley's code control — only this on-disk marker reaches it. Idempotent and
+    structurally and its setup hands the ignored directories to the launcher, but
+    a hand-started FuseSoC reads only this on-disk marker. Idempotent and
     self-healing so re-running ``booley init`` repairs a project that predates
     the fix (or one whose marker a user deleted).
     """

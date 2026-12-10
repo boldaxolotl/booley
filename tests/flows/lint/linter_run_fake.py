@@ -101,6 +101,21 @@ def install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> LintRun:
     return run
 
 
+# Runs FuseSoC through the launcher. The caller appends the launcher's leading options after
+# --config, so the script moves them first. Importing booley.fusesoc installs the simplesat
+# compat (#7146).
+_LAUNCH = (
+    "import booley.fusesoc, sys; from booley.fusesoc import launcher; "
+    "lead = [a for a in sys.argv[1:] if a.startswith(launcher._LEADING)]; "
+    "launcher.main([*lead, *(a for a in sys.argv[1:] if a not in lead)])"
+)
+
+
+def launched_fusesoc() -> list[str]:
+    """A FuseSoC command through Booley's launcher, accepting its options after ``--config``."""
+    return [sys.executable, "-c", _LAUNCH]
+
+
 def isolated_verible_fusesoc(root: Path, spelling: str) -> list[str]:
     """A FuseSoC command whose Edalize finds Booley's Verible tool under either spelling."""
     import booley
@@ -116,7 +131,7 @@ def isolated_verible_fusesoc(root: Path, spelling: str) -> list[str]:
         "from edalize.flows.lint import Lint; "
         f"options = Lint.get_tool_options({{'tool': {spelling!r}}}); "
         "assert 'rules' in options and 'ruleset' in options; "
-        "from fusesoc.main import main; main()"
+        f"{_LAUNCH}"
     )
     return [sys.executable, "-c", script]
 

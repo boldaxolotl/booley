@@ -430,7 +430,6 @@ def test_checks_render_tooling_paths_and_every_probe(tmp_path: Path) -> None:
     assert "tooling check failed: first" in script
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="renders a POSIX bash script")
 @pytest.mark.parametrize(
     ("command", "status"),
     [("true", 0), ("false\ntrue", 1), ('set -- a b\ntest "$#" -eq 2', 0)],

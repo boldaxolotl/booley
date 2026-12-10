@@ -263,7 +263,7 @@ def test_validate_warns_on_a_clock_no_stored_run_reported(
     assert "metrics.toml is valid: 1 table" in captured.out
     assert captured.err == ""
 
-    keyed = KeyedCommit(MeasurementKey("0" * 40, None), "1" * 40, "m", (), None)
+    keyed = KeyedCommit(MeasurementKey("0" * 40, None), "1" * 40, "m", ())
     identity = "::synth_core:0#synth_core"
     store = MeasurementStore(tmp_path / ".booley")
     first = make_run(
