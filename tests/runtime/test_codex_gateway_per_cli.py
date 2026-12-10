@@ -46,8 +46,13 @@ _TOML = (
 )
 
 
-def _host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codex: str = "gateway") -> Path:
-    """A Project with Codex on *codex* and a host home holding both logins; returns its root."""
+def _host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codex: str = "gateway", toml: str = ""
+) -> Path:
+    """A Project with Codex on *codex* (or *toml*) and a host home holding both logins.
+
+    Returns the Project Root.
+    """
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -73,7 +78,7 @@ def _host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codex: str = "gateway
         login.write_bytes(json.dumps(body).encode())
     project = tmp_path / "project"
     (project / ".booley").mkdir(parents=True)
-    (project / ".booley" / "booley.toml").write_bytes(_TOML.format(codex=codex).encode())
+    (project / ".booley" / "booley.toml").write_bytes((toml or _TOML.format(codex=codex)).encode())
     return project
 
 
@@ -144,12 +149,21 @@ def test_issuance_without_host_gateway_settings_fails_naming_the_variable(tmp_pa
         _issue(project)
 
 
-def test_issued_sandbox_routes_codex_through_gateway_and_never_claude(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "toml",
+    [
+        pytest.param("", id="codex-table-entry"),
+        # A string ``gateway`` with no ``clis`` routes Codex only; Claude bills its subscription.
+        pytest.param('[agent]\ndefault = "claude"\nauth = "gateway"\n', id="gateway-string"),
+    ],
+)
+def test_issued_sandbox_routes_codex_through_gateway_and_never_claude(tmp_path, monkeypatch, toml):
     sdk_options = record_sdk_options(monkeypatch)
-    project = _host(tmp_path, monkeypatch)
+    project = _host(tmp_path, monkeypatch, toml=toml)
     monkeypatch.setenv("BOOLEY_GATEWAY_URL", _GATEWAY_URL)
     monkeypatch.setenv("BOOLEY_GATEWAY_TOKEN", "SYNTHETIC_TOKEN")
     spec = _issue(project)
+    assert spec.env["BOOLEY_AGENT_CLIS"] == "claude=subscription,codex=gateway"
     toml_data = tomllib.loads((project / ".booley" / "booley.toml").read_text(encoding="utf-8"))
 
     # Add the forwarded host variables to the literal environment, then act as

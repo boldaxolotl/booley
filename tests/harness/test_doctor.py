@@ -356,7 +356,10 @@ def test_doctor_fails_and_does_not_stamp_agent_app_drift(tmp_path, monkeypatch, 
 
     output = colors.strip_ansi(capsys.readouterr().out)
     assert rc == 1
-    assert "  ✗  issued Sandbox spec Agent CLIs ['claude'] (BOOLEY_AGENT_APP 'claude')" in output
+    assert (
+        "  ✗  issued Sandbox spec Agent CLIs ['claude', 'codex'] (BOOLEY_AGENT_APP 'claude')"
+        in output
+    )
     assert re.search(r"^  ✗ failed +1$", output, re.M)
     assert "[agent] clis ['codex']" in output
     assert doctor_stamp.load_stamp(booley_dir) is None
@@ -432,7 +435,7 @@ def test_mcp_checks_report_spec_issued_for_other_cli_set(tmp_path, monkeypatch, 
         ),
         encoding="utf-8",
     )
-    _issue_claude_spec(tmp_path)
+    _issue_claude_spec(tmp_path, ("claude",))  # as Booley issued it before both CLIs
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
 
     rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
@@ -440,8 +443,8 @@ def test_mcp_checks_report_spec_issued_for_other_cli_set(tmp_path, monkeypatch, 
     output = colors.strip_ansi(capsys.readouterr().out)
     assert rc == 1
     assert (
-        "Agent CLIs ['claude'] (BOOLEY_AGENT_APP 'claude') != [agent] clis ['claude', 'codex']"
-        in output
+        "Agent CLIs ['claude'] (BOOLEY_AGENT_APP 'claude') != both Agent CLIs "
+        "['claude', 'codex']" in output
     )
 
 
@@ -454,10 +457,12 @@ def test_doctor_warns_when_no_sandbox_spec_is_issued(tmp_path, monkeypatch, caps
     assert "no issued Sandbox spec" in capsys.readouterr().out
 
 
-def _issue_claude_spec(root: Path) -> None:
-    """Replace the seeded issued record with one for the Claude CLI."""
+def _issue_claude_spec(root: Path, clis: tuple[str, ...] = ("claude", "codex")) -> None:
+    """Replace the seeded issued record with one for the Claude CLI recording *clis*."""
     spec = SandboxSpec(
-        image=project_image_name(root), agent_app="claude", cli_policies={"claude": "subscription"}
+        image=project_image_name(root),
+        agent_app="claude",
+        cli_policies=dict.fromkeys(clis, "subscription"),
     )
     store_issued_spec(root, spec)
 

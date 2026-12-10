@@ -84,7 +84,6 @@ def test_provider_and_string_auth_resolve_as_today(tmp_path, cli):
         ),
         ('[agent]\ndefault = "claude"\nprovider = "codex"\n', ("default", "provider")),
         ('[agent.auth]\nclaude = "gateway"\n', ("[agent.auth] claude",)),
-        ('[agent]\nclis = ["claude", "codex"]\nauth = "gateway"\n', ("[agent] auth", "claude")),
     ],
 )
 def test_invalid_config_fails_loading_naming_key(tmp_path, body, keys):
@@ -251,6 +250,15 @@ def test_project_cli_policies_accept_codex_gateway(tmp_path):
     assert bc.project_cli_policies(tmp_path, booley_dir=booley_dir, cli="claude") == (
         ("claude", "api_key"),
     )
+
+
+def test_auth_table_may_name_a_cli_outside_clis(tmp_path):
+    """Every issued Sandbox offers both CLIs, so either may carry its own policy."""
+    _write_toml(tmp_path, '[agent]\nclis = ["claude"]\n\n[agent.auth]\ncodex = "api_key"\n')
+
+    assert load_agent_settings(tmp_path).auth_for("codex") == "api_key"
+    found = bc.project_credential_policies(tmp_path, booley_dir=tmp_path / ".booley")
+    assert dict(found.policies) == {"claude": "subscription", "codex": "api_key"}
 
 
 def test_malformed_clis_entries_fail_naming_the_key(tmp_path):

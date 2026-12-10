@@ -307,7 +307,11 @@ def validate_up_spec(workspace: Path) -> runtime_spec.IssuedSandboxSpec:
 
 
 def require_current_spec(
-    workspace: Path, spec: sandbox_spec.SandboxSpec, issuance: runtime_spec.Issuance
+    workspace: Path,
+    spec: sandbox_spec.SandboxSpec,
+    issuance: runtime_spec.Issuance,
+    *,
+    agent_clis: tuple[str, ...] | None = None,
 ) -> None:
     """Refuse to start a Sandbox from a spec the Project configuration no longer builds.
 
@@ -316,7 +320,7 @@ def require_current_spec(
     """
     try:
         runtime_spec.require_current_spec(
-            workspace, runtime_spec.IssuedSandboxSpec(spec, issuance)
+            workspace, runtime_spec.IssuedSandboxSpec(spec, issuance), agent_clis=agent_clis
         )
     except runtime_spec.RuntimeSpecError as exc:
         raise _startup_refusal(workspace, exc) from exc
