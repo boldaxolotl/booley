@@ -2802,7 +2802,7 @@ def _mutate_mounts_or_env(doc: dict[str, Any], case: str) -> None:
         ("extra-env", "environment has drifted"),
         ("disallowed-forwarded", "disallowed environment keys"),
         ("drifted-labels", "labels differ from host authority"),
-        ("forbidden-target", "forbidden host authority"),
+        ("forbidden-target", "issued Sandbox spec exposes forbidden host authority"),
         ("writable-bind", "host bind must be read-only"),
         ("credential-seed", "credential seed violates"),
         ("foreign-state-volume", "not scoped to the canonical Project"),

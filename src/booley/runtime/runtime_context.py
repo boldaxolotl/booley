@@ -206,7 +206,7 @@ def host_only_error(what: str) -> str | None:
     return (
         f"ERROR: `{what}` is a host-side command and cannot run inside the "
         f"Booley container.\n\n"
-        f"  Run it from a HOST terminal (outside the devcontainer).\n"
+        f"  Run it from a HOST terminal (outside the Sandbox).\n"
         f"  A container that is itself a Booley host sets BOOLEY_CONTAINER=0.\n"
         f"  See `booley --help` for public commands and "
         f"`booley cheat --skills` for guided agent workflows."
