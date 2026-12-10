@@ -26,13 +26,12 @@ def core_files_roots(
     catalog: TargetCatalog, handle: TargetHandle, *, include_providers: bool = True
 ) -> dict[str, Path]:
     """The file root of every core in the Target's closure, keyed by VLNV."""
-    root = handle.project_root.resolve()
     roots: dict[str, Path] = {}
     for core in catalog.core_closure((handle,)) or ():
         doc = fusesoc_registry.read_core(core)
         if not include_providers and doc.get("provider"):
             continue
-        roots[str(Vlnv(str(doc["name"])))] = fusesoc_registry.core_files_root(core, root)
+        roots[str(Vlnv(str(doc["name"])))] = core.parent
     return roots
 
 

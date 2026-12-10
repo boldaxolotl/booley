@@ -13,7 +13,6 @@ import pytest
 from booley.flows.base import FlowMechanics, SubprocessResult
 from booley.flows.lint.flow import LintFlow
 from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.stealth_cores import stealth_cores_enabled
 from booley.runtime.endpoint_execution import ExecutionResult
 from tests.canned_process_support import canned_command
 from tests.subprocess_budget import run_bounded_child
@@ -157,14 +156,12 @@ def real_fusesoc_setup(monkeypatch: pytest.MonkeyPatch, command: list[str], root
             "text",
         }  # the helper captures text itself
         assert kwargs["env"] == env
-        if "--config" in args[0]:  # a Stealth Project's launcher command has its own config
-            assert args[0][args[0].index("--config") + 1] == str(config)
+        assert args[0][args[0].index("--config") + 1] == str(config)
         return run_bounded_child(args[0], cwd=kwargs.get("cwd"), env=kwargs["env"])
 
     def resolve(handle, **kwargs):
-        # A plain FuseSoC rejects the launcher options of a Stealth Project.
-        if not stealth_cores_enabled(handle.project_root):
-            kwargs["fusesoc_cmd"] = command
-        return real_resolve(handle, **{**kwargs, "runner": bounded_runner, "env": env})
+        return real_resolve(
+            handle, **{**kwargs, "fusesoc_cmd": command, "runner": bounded_runner, "env": env}
+        )
 
     monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", resolve)
