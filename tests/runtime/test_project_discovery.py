@@ -28,6 +28,7 @@ def _sandbox(monkeypatch, work, data):
 
 
 def test_all_checkout_local_data_selections(tmp_path, monkeypatch):
+    from booley.core.booley_dir import BooleyPaths
     from booley.runtime.project_discovery import discover_project_root
 
     outer = tmp_path / "checkout"
@@ -40,6 +41,7 @@ def test_all_checkout_local_data_selections(tmp_path, monkeypatch):
     assert discover_project_root(child) == outer
     monkeypatch.chdir(data)
     assert discover_project_root() == outer
+    assert BooleyPaths.from_ambient(child).common_dir.resolve() == data.resolve()
 
 
 def test_unrelated_nested_checkout_keeps_identity(tmp_path, monkeypatch):

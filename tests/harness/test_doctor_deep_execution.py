@@ -779,8 +779,7 @@ def _qualification_transport(monkeypatch, missing, project):
     "policy,missing,health_failure,data_policy,expected",
     [
         ("true", None, False, None, deep.DeepOutcome.SUCCESS),
-        ("true", None, False, "true", deep.DeepOutcome.SUCCESS),
-        ("true", None, False, "false", deep.DeepOutcome.FAILED),
+        ("true", None, False, "false", deep.DeepOutcome.SUCCESS),
         ("false", None, False, None, deep.DeepOutcome.FAILED),
         (None, None, False, None, deep.DeepOutcome.FAILED),
         ("true", "developer", False, None, deep.DeepOutcome.INCOMPLETE),
@@ -803,13 +802,10 @@ def test_runtime_policy_full_doctor_qualification(
             item.severity == "note" and "host version not rechecked" in item.message
             for item in result.findings
         )
-        assert bool(
-            [
-                item
-                for item in result.findings
-                if item.check_id == "git.worktree-portability" and item.severity == "warn"
-            ]
-        ) is (data_policy == "false")
+        assert not any(
+            item.check_id == "git.worktree-portability" and item.severity == "warn"
+            for item in result.findings
+        )
     record = deep.load_deep_record(audit.booley_dir)
     assert record.outcome is expected
     blocking = {f.check_id for f in result.diagnostics.active_findings if f.check_id}
@@ -824,9 +820,7 @@ def test_runtime_policy_full_doctor_qualification(
     else:
         assert not record.reasons
     assert result.deep_status.current is (expected is deep.DeepOutcome.SUCCESS)
-    assert result.clean is (
-        policy == "true" and data_policy != "false" and missing != "core" and not health_failure
-    )
+    assert result.clean is (policy == "true" and missing != "core" and not health_failure)
     assert commands == ["smoke", "good", "bad", "core"]
 
 

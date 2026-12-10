@@ -9,6 +9,7 @@ import pytest
 from booley.core.booley_dir import BooleyPaths, contains, init_booley_dir_scope, is_main_checkout
 from booley.core.booley_layout import BooleyLayoutError, layout_metadata
 from booley.core.checkout_role import SourceCheckoutProjectError
+from booley.runtime.project_discovery import discover_project_root
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import (
     commit_all,
@@ -270,6 +271,10 @@ def test_common_booley_dir_maps_every_checkout_to_main(tmp_path, monkeypatch, la
     assert BooleyPaths.from_ambient(start).checkout_dir == own
     assert BooleyPaths.from_ambient(start).common_dir == common
     assert is_main_checkout(start) is (layout == "main")
+    # A command started inside `.booley/` (for `paired`, one with leftover metadata).
+    monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
+    assert BooleyPaths.from_ambient(own).common_dir == common
+    assert discover_project_root(own) == own.parent
     for selected in (own, common):
         monkeypatch.setenv("BOOLEY_DIR", str(selected))
         assert BooleyPaths.from_ambient().common_dir == common
