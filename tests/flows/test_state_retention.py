@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
@@ -399,8 +400,13 @@ def test_deletion_error_never_changes_the_flow_outcome(
     real_unlink = os.unlink
 
     def failing_unlink(path: str | os.PathLike[str], *args: object, **kwargs: object) -> None:
-        if ".pruned-" in os.fspath(path):
-            raise PermissionError(13, "denied", os.fspath(path))
+        name = os.fspath(path)
+        # By path the tombstone is in the name; by descriptor only the entry's own name is.
+        in_tombstone = ".pruned-" in name or (
+            kwargs.get("dir_fd") is not None and not name.startswith(".invocation-")
+        )
+        if in_tombstone:
+            raise PermissionError(13, "denied", name)
         real_unlink(path, *args, **kwargs)  # type: ignore[arg-type]
 
     with caplog.at_level(logging.WARNING, logger=_RETENTION_LOGGER):
@@ -506,6 +512,7 @@ def test_read_only_file_gets_write_permission_and_is_deleted(
             raise PermissionError(13, "read-only", os.fspath(path))
         real_unlink(path, *args, **kwargs)  # type: ignore[arg-type]
 
+    monkeypatch.setattr(_retention(), "_BY_DESCRIPTOR", False)  # Windows reaches entries by path
     monkeypatch.setattr(os, "unlink", windows_unlink)  # boundary: the platform's delete rule
     _clean(tmp_path, booley_dir, now)
     monkeypatch.setattr(os, "unlink", real_unlink)
@@ -543,3 +550,170 @@ def test_directory_replaced_by_a_link_during_removal_is_not_followed(tmp_path: P
     assert len(calls) >= 2
     assert (outside / "keep.txt").read_bytes() == b"keep\n"
     assert not os.path.lexists(lint / ".pruned-1")
+
+
+@pytest.mark.parametrize(
+    "swapped", [("build",), ("build", "flow-reports"), ("build", "flow-reports", "lint")]
+)
+def test_ancestor_replaced_by_a_link_during_the_cleanup_is_not_followed(
+    tmp_path: Path, swapped: tuple[str, ...]
+) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    lint = _reports(booley_dir) / "lint"
+    _run_folder(lint, 1, 400, now)
+    ancestor = booley_dir.joinpath(*swapped)
+    outside = tmp_path / "outside"
+    elsewhere = outside / lint.relative_to(ancestor) / "1"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "keep.txt").write_bytes(b"keep\n")
+    (elsewhere / "report.json").write_bytes(b"{}\n")
+    _back_date(elsewhere, 400, now)
+    moved: list[Path] = []
+
+    def keeps(_run: Path) -> bool:  # the run is claimed; the path above it is swapped now
+        moved.append(ancestor.with_name(f"{ancestor.name}-moved"))
+        ancestor.rename(moved[0])
+        symlink_or_skip(ancestor, outside, target_is_directory=True)
+        return False
+
+    _clean(tmp_path, booley_dir, now, keeps=keeps)
+
+    assert (elsewhere / "keep.txt").read_bytes() == b"keep\n"
+    assert not os.path.lexists(elsewhere.parent / ".pruned-1")
+    assert not (moved[0] / lint.relative_to(ancestor) / "1").exists()
+
+
+def test_console_replaced_by_a_link_after_listing_is_not_followed(tmp_path: Path) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    console = _console(booley_dir)
+    _transcript(console, "invocation-a", 400, now)
+    outside = tmp_path / "outside"
+    elsewhere = _transcript(outside, "invocation-a", 400, now)
+    calls: list[None] = []
+
+    def clock() -> float:
+        calls.append(None)
+        if len(calls) == 2:  # the console is listed; its first transcript is not entered yet
+            console.rename(console.with_name("flow-console-moved"))
+            symlink_or_skip(console, outside, target_is_directory=True)
+        return 0.0
+
+    _clean(tmp_path, booley_dir, now, clock=clock)
+
+    assert len(calls) >= 2
+    assert (elsewhere / "tool-output.log").read_bytes() == b"output\n"
+    assert not (console.with_name("flow-console-moved") / "invocation-a").exists()
+
+
+def _opens_a_link_itself(path: Path, *, follow: bool = False) -> int:
+    """The Windows pin on a host without it: open a link as itself, as ``FILE_FLAG_OPEN_REPARSE_POINT`` does."""
+    return os.open(path, os.O_PATH | (0 if follow else os.O_NOFOLLOW))
+
+
+@pytest.mark.parametrize("pin", ["directories", "links-as-themselves"])
+def test_path_walk_without_descriptors_deletes_what_the_descriptor_walk_deletes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pin: str
+) -> None:
+    if pin == "links-as-themselves" and not hasattr(os, "O_PATH"):
+        pytest.skip("this host cannot open a link as itself")
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    lint = _reports(booley_dir) / "lint"
+    run = _run_folder(lint, 1, 400, now)
+    (run / "sub" / "deeper").mkdir(parents=True)
+    (run / "sub" / "deeper" / "a.log").write_bytes(b"a\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_bytes(b"keep\n")
+    symlink_or_skip(run / "sub" / "link", outside, target_is_directory=True)
+    _back_date(run, 400, now)
+    transcript = _transcript(_console(booley_dir), "invocation-a", 400, now)
+    _run_folder(lint, 2, 0, now)
+    monkeypatch.setattr(_retention(), "_BY_DESCRIPTOR", False)
+    if pin == "links-as-themselves":
+        monkeypatch.setattr(_retention(), "_pin", _opens_a_link_itself)
+
+    _clean(tmp_path, booley_dir, now)
+
+    assert not run.exists()
+    assert not (lint / ".pruned-1").exists()
+    assert not transcript.exists()
+    assert (outside / "keep.txt").read_bytes() == b"keep\n"
+    assert (lint / "2" / "report.json").is_file()
+
+
+def test_cleanup_that_cannot_open_the_booley_directory_warns_and_deletes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    run = _run_folder(_reports(booley_dir) / "lint", 1, 400, now)
+
+    def refuse(path: Path, *, follow: bool = False) -> int:
+        raise PermissionError(13, "denied", str(path))
+
+    monkeypatch.setattr(_retention(), "_pin", refuse)
+    with caplog.at_level(logging.WARNING, logger=_RETENTION_LOGGER):
+        _clean(tmp_path, booley_dir, now)
+
+    assert (run / "report.json").is_file()
+    assert "old Flow output was not deleted" in caplog.text
+
+
+def test_missing_booley_directory_is_nothing_to_clean(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger=_RETENTION_LOGGER):
+        _clean(tmp_path, tmp_path / ".booley", time.time())
+
+    assert caplog.text == ""
+
+
+def test_directory_that_cannot_be_opened_is_logged_and_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    run = _run_folder(_reports(booley_dir) / "lint", 1, 400, now)
+    real_open = os.open
+
+    def refuse_run(path: str | os.PathLike[str], *args: object, **kwargs: object) -> int:
+        if os.fspath(path) == "1" and kwargs.get("dir_fd") is not None:
+            raise PermissionError(13, "denied", "1")
+        return real_open(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "open", refuse_run)  # boundary: the filesystem refuses
+    with caplog.at_level(logging.WARNING, logger=_RETENTION_LOGGER):
+        _clean(tmp_path, booley_dir, now)
+    monkeypatch.setattr(os, "open", real_open)
+
+    assert (run / "report.json").is_file()
+    assert "cannot delete" in caplog.text
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the handle pin is Windows-only")
+def test_windows_handle_denies_renaming_a_directory_it_holds(tmp_path: Path) -> None:
+    held = tmp_path / "held"
+    held.mkdir()
+    with (
+        _retention()._Directory.open_root(held),  # pyright: ignore[reportPrivateUsage]
+        pytest.raises(OSError),
+    ):
+        held.rename(tmp_path / "renamed")
+    held.rename(tmp_path / "renamed")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows-only")
+def test_windows_junction_is_not_opened_as_a_directory(tmp_path: Path) -> None:
+    import _winapi  # type: ignore[import-not-found]
+
+    target = tmp_path / "target"
+    target.mkdir()
+    _winapi.CreateJunction(str(target), str(tmp_path / "junction"))  # pyright: ignore[reportAttributeAccessIssue]
+    with (
+        _retention()._Directory.open_root(tmp_path) as root,  # pyright: ignore[reportPrivateUsage]
+        pytest.raises(NotADirectoryError),
+    ):
+        root.child("junction")

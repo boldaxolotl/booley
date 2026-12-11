@@ -20,11 +20,13 @@ import errno
 import logging
 import os
 import stat
+import sys
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from types import TracebackType
 from typing import IO
 
 from booley.config.settings import RetentionConfig
@@ -40,9 +42,18 @@ _TOMBSTONE = ".pruned-"
 _TRANSCRIPT_PREFIX = "invocation-"
 _ACTIVE_TRANSCRIPT = "active"
 _FINISHED_RUN = "report.json"
-_DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_ROOT_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+_DIRECTORY_FLAGS = _ROOT_FLAGS | getattr(os, "O_NOFOLLOW", 0)
 # What os.open raises for a directory replaced by a link (O_NOFOLLOW) or a file.
 _NOT_A_DIRECTORY = frozenset({errno.ELOOP, errno.EMLINK, errno.ENOTDIR})
+# Work through directory descriptors where the platform has them (every POSIX host).
+_BY_DESCRIPTOR = {
+    os.open,
+    os.stat,
+    os.unlink,
+    os.rmdir,
+    os.rename,
+} <= os.supports_dir_fd and os.scandir in os.supports_fd
 
 
 def invocation_lock_path(run: Path) -> Path:
@@ -85,6 +96,217 @@ def release_report_run(handle: IO[bytes] | None) -> None:
         logger.debug("Could not release a report run lock", exc_info=True)
     finally:
         handle.close()
+
+
+if sys.platform == "win32":  # pragma: no cover - runs on native Windows only
+
+    def _pin_handle(path: Path, *, follow: bool) -> int:
+        """Open *path* for the cleanup with a handle that denies delete and rename.
+
+        Without ``FILE_SHARE_DELETE`` no one can rename, replace or delete the directory
+        (or an ancestor) while the handle is open. ``FILE_FLAG_OPEN_REPARSE_POINT`` opens
+        a link or junction itself, so the caller can see it is one.
+        """
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        create = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
+        create.restype = ctypes.c_void_p
+        create.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        ]
+        read_attributes, share_read_write, open_existing = 0x80, 0x1 | 0x2, 3
+        backup_semantics, open_reparse_point = 0x02000000, 0x00200000
+        handle = create(
+            str(path),
+            read_attributes,
+            share_read_write,
+            None,
+            open_existing,
+            backup_semantics | (0 if follow else open_reparse_point),
+            None,
+        )
+        if handle in {None, ctypes.c_void_p(-1).value}:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY)
+
+
+def _pin(path: Path, *, follow: bool = False) -> int:
+    """Open directory *path* by path and keep it open; a link is refused unless *follow*."""
+    if sys.platform == "win32":  # pragma: no cover - runs on native Windows only
+        return _pin_handle(path, follow=follow)
+    return os.open(path, _ROOT_FLAGS if follow else _DIRECTORY_FLAGS)
+
+
+class _Directory:
+    """A directory the cleanup holds open: every deletion goes through it.
+
+    Where the platform has directory descriptors, entries are reached relative to the
+    descriptor, so a path replaced meanwhile changes nothing. Otherwise (Windows) entries
+    are reached by path below a directory whose handle is held with every ancestor, which
+    denies renaming or replacing it. A child is opened without following links.
+    """
+
+    def __init__(self, path: Path, fd: int) -> None:
+        self.path = path
+        self._fd = fd
+
+    @classmethod
+    def open_root(cls, path: Path) -> _Directory:
+        """Open the checkout's Booley Directory itself; it is the owner's, so a link to it is followed."""
+        return cls(path, _pin(path, follow=True))
+
+    def __enter__(self) -> _Directory:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        os.close(self._fd)
+
+    def child(self, name: str) -> _Directory:
+        """Open directory *name*; ``NotADirectoryError`` for a link, reparse point or file."""
+        try:
+            fd = (
+                os.open(name, _DIRECTORY_FLAGS, dir_fd=self._fd)
+                if _BY_DESCRIPTOR
+                else _pin(self.path / name)
+            )
+        except OSError as exc:
+            if exc.errno in _NOT_A_DIRECTORY:
+                raise NotADirectoryError(exc.errno, exc.strerror, name) from exc
+            raise
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode) or _link_info(info):
+            os.close(fd)
+            raise NotADirectoryError(errno.ENOTDIR, "not a plain directory", name)
+        return _Directory(self.path / name, fd)
+
+    def names(self) -> list[str]:
+        with self._scan() as scan:
+            return [entry.name for entry in scan]
+
+    def lstat(self, name: str) -> os.stat_result:
+        if _BY_DESCRIPTOR:
+            return os.stat(name, dir_fd=self._fd, follow_symlinks=False)
+        return (self.path / name).lstat()
+
+    def exists(self, name: str) -> bool:
+        try:
+            self.lstat(name)
+        except FileNotFoundError:
+            return False
+        return True
+
+    def is_link(self, name: str) -> bool:
+        """Whether *name* is a link or reparse point; an unreadable entry counts as one."""
+        try:
+            return _link_info(self.lstat(name))
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+
+    def open_file(self, name: str, flags: int) -> int:
+        if _BY_DESCRIPTOR:
+            return os.open(name, flags, dir_fd=self._fd)
+        return os.open(self.path / name, flags)
+
+    def rename(self, name: str, new_name: str) -> None:
+        if _BY_DESCRIPTOR:
+            os.rename(name, new_name, src_dir_fd=self._fd, dst_dir_fd=self._fd)
+        else:
+            (self.path / name).rename(self.path / new_name)
+
+    def rmdir(self, name: str) -> None:
+        if _BY_DESCRIPTOR:
+            os.rmdir(name, dir_fd=self._fd)
+        else:
+            (self.path / name).rmdir()
+
+    def unlink(self, name: str) -> None:
+        """Remove file or link *name*; a read-only file (Windows refuses those) gets write permission and one retry."""
+        if _BY_DESCRIPTOR:
+            os.unlink(name, dir_fd=self._fd)
+            return
+        path = self.path / name
+        try:
+            path.unlink()
+        except PermissionError:
+            info = path.lstat()
+            if _link_info(info) or info.st_mode & stat.S_IWRITE:
+                raise
+            path.chmod(stat.S_IMODE(info.st_mode) | stat.S_IWRITE)
+            path.unlink()
+
+    def newest_mtime(self) -> float:
+        """The newest modification time of this directory and its direct entries."""
+        newest = os.fstat(self._fd).st_mtime
+        with self._scan() as scan:
+            for entry in scan:
+                newest = max(newest, entry.stat(follow_symlinks=False).st_mtime)
+        return newest
+
+    def clear(self, name: str, sweep: _Sweep) -> bool:
+        """Empty directory *name* until the deadline; ``False`` when not empty or not a plain directory."""
+        try:
+            child = self.child(name)
+        except NotADirectoryError:
+            return False
+        with child:
+            return child.empty(sweep)
+
+    def empty(self, sweep: _Sweep) -> bool:
+        """Remove this directory's contents until the deadline; return whether it is empty.
+
+        A link or reparse point is removed, never entered. The directory itself stays.
+        """
+        for name in self.names():
+            if sweep.spent():
+                return False
+            try:
+                child = self.child(name)
+            except FileNotFoundError:
+                continue
+            except NotADirectoryError:
+                with suppress(FileNotFoundError):
+                    self.unlink(name)
+                continue
+            with child:
+                emptied = child.empty(sweep)
+            if not emptied or sweep.spent():
+                return False
+            with suppress(FileNotFoundError):
+                self.rmdir(name)
+        return True
+
+    def _scan(self) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
+        return os.scandir(self._fd if _BY_DESCRIPTOR else self.path)
+
+
+def _open_below(stack: ExitStack, root: _Directory, parts: tuple[str, ...]) -> _Directory | None:
+    """Open *parts* below *root*, each kept open on *stack*; ``None`` when one is absent or not a plain directory."""
+    directory = root
+    for part in parts:
+        try:
+            directory = stack.enter_context(directory.child(part))
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+    return directory
+
+
+def _parts(row: booley_dir_parts.BooleyDirPath) -> tuple[str, ...]:
+    return tuple(row.pattern.rstrip("/").split("/"))
 
 
 @dataclass(frozen=True)
@@ -130,15 +352,23 @@ def clean_checkout_state(
         deadline=clock() + _BUDGET_S,
         clock=clock,
     )
+    try:
+        root = _Directory.open_root(booley_dir)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except OSError as exc:
+        logger.warning("old Flow output was not deleted: %s", exc)
+        return
     kinds: tuple[Callable[[], None], ...] = (
-        lambda: _clean_report_runs(booley_dir, reports, flow, keeps, sweep),
-        lambda: _clean_transcripts(booley_dir, console, sweep),
+        lambda: _clean_report_runs(root, flow, keeps, sweep),
+        lambda: _clean_transcripts(root, sweep),
     )
-    for kind in kinds:
-        try:
-            kind()
-        except Exception as exc:  # noqa: BLE001 — the Flow-start boundary: cleanup never fails a Flow
-            logger.warning("old Flow output was not deleted: %s", exc)
+    with root:
+        for kind in kinds:
+            try:
+                kind()
+            except Exception as exc:  # noqa: BLE001 — the Flow-start boundary: cleanup never fails a Flow
+                logger.warning("old Flow output was not deleted: %s", exc)
 
 
 def _custom_root_inside(report_dir: Path | None, reports: Path, console: Path) -> bool:
@@ -152,116 +382,126 @@ def _custom_root_inside(report_dir: Path | None, reports: Path, console: Path) -
 
 
 def _clean_report_runs(
-    booley_dir: Path, reports: Path, flow: str, keeps: Callable[[Path], bool], sweep: _Sweep
+    root: _Directory, flow: str, keeps: Callable[[Path], bool], sweep: _Sweep
 ) -> None:
     """Empty leftover tombstones, then delete each old run folder that is over."""
-    flow_dir = reports / flow
-    if (
-        flow in {"", ".", ".."}
-        or Path(flow).name != flow
-        or not _plain_below(booley_dir, flow_dir)
-    ):
+    if flow in {"", ".", ".."} or Path(flow).name != flow:
         return
-    names = _names(flow_dir)
-    for number in sorted(_numbers(names, prefix=_TOMBSTONE)):
-        if sweep.spent():
+    with ExitStack() as stack:
+        flow_dir = _open_below(stack, root, (*_parts(booley_dir_parts.FLOW_REPORTS), flow))
+        if flow_dir is None:
             return
-        _attempt(flow_dir / f"{_TOMBSTONE}{number}", lambda path: _settle(path, sweep))
-    for number in sorted(_numbers(names, prefix="")):
-        if sweep.spent():
-            return
-        _attempt(flow_dir / str(number), lambda run: _prune_run(run, keeps, sweep))
+        names = flow_dir.names()
+        for number in sorted(_numbers(names, prefix=_TOMBSTONE)):
+            if sweep.spent():
+                return
+            _attempt(
+                flow_dir, f"{_TOMBSTONE}{number}", lambda dead: _settle(flow_dir, dead, sweep)
+            )
+        for number in sorted(_numbers(names, prefix="")):
+            if sweep.spent():
+                return
+            _attempt(flow_dir, str(number), lambda run: _prune_run(flow_dir, run, keeps, sweep))
 
 
-def _prune_run(run: Path, keeps: Callable[[Path], bool], sweep: _Sweep) -> None:
-    """Claim *run* under its lock when it is old, over and not kept; then remove it."""
-    lock = invocation_lock_path(run)
-    if _is_link(run) or _is_link(lock) or not run.is_dir() or _newest_mtime(run) >= sweep.cutoff:
+def _prune_run(
+    flow_dir: _Directory, name: str, keeps: Callable[[Path], bool], sweep: _Sweep
+) -> None:
+    """Claim run folder *name* under its lock when it is old, over and not kept; then remove it."""
+    lock = f".invocation-{name}.lock"
+    if flow_dir.is_link(lock):
         return
-    finished = os.path.lexists(run / _FINISHED_RUN)
-    tombstone = run.with_name(f"{_TOMBSTONE}{run.name}")
-    with _taken(lock, required=not finished) as taken:
-        if not taken or keeps(run):
+    try:
+        with flow_dir.child(name) as run:  # closed again before the rename (Windows)
+            if run.newest_mtime() >= sweep.cutoff:
+                return
+            finished = run.exists(_FINISHED_RUN)
+    except NotADirectoryError:  # a link, a reparse point or a file
+        return
+    tombstone = f"{_TOMBSTONE}{name}"
+    with _taken(flow_dir, lock, required=not finished) as taken:
+        if not taken or keeps(flow_dir.path / name):
             return
         try:
-            run.rename(tombstone)
+            flow_dir.rename(name, tombstone)
         except FileNotFoundError:  # a concurrent cleanup claimed it
             return
-    _attempt(tombstone, lambda path: _settle(path, sweep))
+    _attempt(flow_dir, tombstone, lambda dead: _settle(flow_dir, dead, sweep))
 
 
-def _settle(tombstone: Path, sweep: _Sweep) -> None:
-    """Drop the lock file and empty *tombstone*; remove it only when a higher number keeps the numbering."""
-    if sweep.spent() or _is_link(tombstone):
+def _settle(flow_dir: _Directory, name: str, sweep: _Sweep) -> None:
+    """Drop the lock file and empty tombstone *name*; remove it only when a higher number keeps the numbering."""
+    if sweep.spent():
         return
-    number = int(tombstone.name.removeprefix(_TOMBSTONE))
+    number = int(name.removeprefix(_TOMBSTONE))
     with suppress(FileNotFoundError):
-        invocation_lock_path(tombstone.with_name(str(number))).unlink()
-    if not _empty_within(tombstone, sweep) or sweep.spent():
+        flow_dir.unlink(f".invocation-{number}.lock")
+    if not flow_dir.clear(name, sweep) or sweep.spent():
         return
-    names = _names(tombstone.parent)
+    names = flow_dir.names()
     if (
         max(_numbers(names, prefix=""), default=0) > number
         or max(_numbers(names, prefix=_TOMBSTONE), default=0) > number
     ):
         with suppress(FileNotFoundError):
-            tombstone.rmdir()
+            flow_dir.rmdir(name)
 
 
-def _clean_transcripts(booley_dir: Path, console: Path, sweep: _Sweep) -> None:
+def _clean_transcripts(root: _Directory, sweep: _Sweep) -> None:
     """Remove leftover transcript tombstones, then each old finished transcript."""
-    if not _plain_below(booley_dir, console):
-        return
-    names = sorted(_names(console))
-    for name in names:
-        if name.startswith(_TOMBSTONE) and not sweep.spent():
-            _attempt(console / name, lambda path: _drop(path, sweep))
-    for name in names:
-        if name.startswith(_TRANSCRIPT_PREFIX) and not sweep.spent():
-            _attempt(console / name, lambda path: _prune_transcript(path, sweep))
+    with ExitStack() as stack:
+        console = _open_below(stack, root, _parts(booley_dir_parts.FLOW_CONSOLE))
+        if console is None:
+            return
+        names = sorted(console.names())
+        for name in names:
+            if name.startswith(_TOMBSTONE) and not sweep.spent():
+                _attempt(console, name, lambda dead: _drop(console, dead, sweep))
+        for name in names:
+            if name.startswith(_TRANSCRIPT_PREFIX) and not sweep.spent():
+                _attempt(console, name, lambda old: _prune_transcript(console, old, sweep))
 
 
-def _prune_transcript(directory: Path, sweep: _Sweep) -> None:
-    if (
-        _is_link(directory)
-        or not directory.is_dir()
-        or os.path.lexists(directory / _ACTIVE_TRANSCRIPT)
-        or _newest_mtime(directory) >= sweep.cutoff
-    ):
-        return
-    tombstone = directory.with_name(f"{_TOMBSTONE}{directory.name}")
+def _prune_transcript(console: _Directory, name: str, sweep: _Sweep) -> None:
     try:
-        directory.rename(tombstone)
+        with console.child(name) as directory:  # closed again before the rename (Windows)
+            if directory.exists(_ACTIVE_TRANSCRIPT) or directory.newest_mtime() >= sweep.cutoff:
+                return
+    except NotADirectoryError:
+        return
+    tombstone = f"{_TOMBSTONE}{name}"
+    try:
+        console.rename(name, tombstone)
     except FileNotFoundError:  # a concurrent cleanup claimed it
         return
-    _attempt(tombstone, lambda path: _drop(path, sweep))
+    _attempt(console, tombstone, lambda dead: _drop(console, dead, sweep))
 
 
-def _drop(tombstone: Path, sweep: _Sweep) -> None:
+def _drop(console: _Directory, name: str, sweep: _Sweep) -> None:
     """Empty and remove a transcript tombstone."""
-    if not _is_link(tombstone) and _empty_within(tombstone, sweep) and not sweep.spent():
+    if console.clear(name, sweep) and not sweep.spent():
         with suppress(FileNotFoundError):
-            tombstone.rmdir()
+            console.rmdir(name)
 
 
-def _attempt(path: Path, action: Callable[[Path], None]) -> None:
+def _attempt(directory: _Directory, name: str, action: Callable[[str], None]) -> None:
     """Run one item's deletion; a failure is logged and the item left for a later start."""
     try:
-        action(path)
+        action(name)
     except (OSError, ValueError) as exc:
-        logger.warning("cannot delete %s: %s", path, exc)
+        logger.warning("cannot delete %s: %s", directory.path / name, exc)
 
 
 @contextmanager
-def _taken(lock: Path, *, required: bool) -> Iterator[bool]:
-    """Yield whether the run behind *lock* is over: its lock taken, or none needed.
+def _taken(directory: _Directory, lock: str, *, required: bool) -> Iterator[bool]:
+    """Yield whether the run behind lock file *lock* is over: its lock taken, or none needed.
 
     An absent lock file answers ``not required``. The file is never created, followed
     or written; one that cannot be opened or locked keeps the run.
     """
     flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
-        fd = os.open(lock, flags)
+        fd = directory.open_file(lock, flags)
     except FileNotFoundError:
         fd = None
     except OSError:  # a directory, a link (O_NOFOLLOW) or an unreadable file
@@ -289,105 +529,6 @@ def _lock_regular_file(handle: IO[bytes]) -> bool:
     return True
 
 
-def _empty_within(tree: Path, sweep: _Sweep) -> bool:
-    """Remove *tree*'s contents until the deadline; return whether it is empty.
-
-    Links and reparse points are removed, never entered. *tree* itself stays. Where the
-    platform can, the walk goes through directory descriptors, so a directory replaced
-    by a link during the walk is removed, not followed.
-    """
-    if {os.open, os.unlink, os.rmdir} <= os.supports_dir_fd and os.scandir in os.supports_fd:
-        descriptor = os.open(tree, _DIRECTORY_FLAGS)
-        try:
-            return _empty_descriptor(descriptor, sweep)
-        finally:
-            os.close(descriptor)
-    return _empty_by_path(tree, sweep)
-
-
-def _empty_descriptor(directory: int, sweep: _Sweep) -> bool:
-    """Remove the contents of open *directory* until the deadline; return whether it is empty."""
-    with os.scandir(directory) as scan:
-        entries = list(scan)
-    for entry in entries:
-        if sweep.spent():
-            return False
-        try:
-            child = os.open(entry.name, _DIRECTORY_FLAGS, dir_fd=directory)
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            if exc.errno not in _NOT_A_DIRECTORY:
-                raise
-            with suppress(FileNotFoundError):
-                os.unlink(entry.name, dir_fd=directory)
-            continue
-        try:
-            emptied = _empty_descriptor(child, sweep)
-        finally:
-            os.close(child)
-        if not emptied or sweep.spent():
-            return False
-        with suppress(FileNotFoundError):
-            os.rmdir(entry.name, dir_fd=directory)
-    return True
-
-
-def _empty_by_path(tree: Path, sweep: _Sweep) -> bool:
-    """:func:`_empty_within` where the platform has no directory descriptors (Windows)."""
-    stack, directories = [tree], list[Path]()
-    while stack:
-        with os.scandir(stack.pop()) as scan:
-            entries = list(scan)
-        for entry in entries:
-            if sweep.spent():
-                return False
-            info = entry.stat(follow_symlinks=False)
-            if stat.S_ISDIR(info.st_mode) and not _link_info(info):
-                stack.append(Path(entry.path))
-                directories.append(Path(entry.path))
-            else:
-                _remove_file(Path(entry.path), info)
-    for directory in reversed(directories):
-        if sweep.spent():
-            return False
-        with suppress(FileNotFoundError):
-            directory.rmdir()
-    return True
-
-
-def _remove_file(path: Path, info: os.stat_result) -> None:
-    """Unlink *path*; a read-only file (Windows refuses those) gets write permission and one retry."""
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        return
-    except PermissionError:
-        if _link_info(info) or info.st_mode & stat.S_IWRITE:
-            raise
-        path.chmod(stat.S_IMODE(info.st_mode) | stat.S_IWRITE)
-        path.unlink()
-
-
-def _plain_below(booley_dir: Path, path: Path) -> bool:
-    """Whether every directory from *booley_dir* down to *path* is a real directory."""
-    for candidate in (path, *path.parents):
-        if candidate == booley_dir:
-            return True
-        try:
-            info = candidate.lstat()
-        except OSError:
-            return False
-        if not stat.S_ISDIR(info.st_mode) or _link_info(info):
-            return False
-    return False
-
-
-def _names(directory: Path) -> list[str]:
-    with os.scandir(directory) as scan:
-        return [entry.name for entry in scan]
-
-
 def _numbers(names: list[str], *, prefix: str) -> list[int]:
     """The run numbers among *names* that carry exactly *prefix*."""
     return [
@@ -397,15 +538,6 @@ def _numbers(names: list[str], *, prefix: str) -> list[int]:
         and name.removeprefix(prefix).isdigit()
         and name.removeprefix(prefix).isascii()
     ]
-
-
-def _newest_mtime(directory: Path) -> float:
-    """The newest modification time of *directory* and its direct entries."""
-    newest = directory.lstat().st_mtime
-    with os.scandir(directory) as scan:
-        for entry in scan:
-            newest = max(newest, entry.stat(follow_symlinks=False).st_mtime)
-    return newest
 
 
 def _is_link(path: Path) -> bool:
