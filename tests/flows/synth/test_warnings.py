@@ -155,20 +155,29 @@ _EARLIER_DRIVER = "Warning: multiple conflicting drivers for top.sig:\n"
 
 
 @pytest.mark.parametrize(
-    ("expected_comb_loops", "final", "loop", "driver", "actionable"),
+    ("expected_comb_loops", "final", "loop", "driver", "actionable", "judged"),
     [
         # Optimization removed both: actionable, and only loops have an allowance.
-        (0, _CLEAN_CHECK, "advisory", "advisory", 3),
-        (2, _CLEAN_CHECK, "informational", "advisory", 1),
+        (0, _CLEAN_CHECK, "advisory", "advisory", 3, False),
+        (2, _CLEAN_CHECK, "informational", "advisory", 1, False),
         # One more than declared warns again.
-        (1, _CLEAN_CHECK, "advisory", "advisory", 3),
+        (1, _CLEAN_CHECK, "advisory", "advisory", 3, False),
         # A net the final check still reports stays structural.
-        (2, _EARLIER_DRIVER + "Found and reported 1 problem.\n", "informational", "structural", 2),
+        (
+            2,
+            _EARLIER_DRIVER + "Found and reported 1 problem.\n",
+            "informational",
+            "structural",
+            2,
+            False,
+        ),
+        # Synth Waivers judge each loop and net before optimization: the warnings inform.
+        (0, _CLEAN_CHECK, "informational", "informational", 0, True),
     ],
-    ids=["undeclared", "loops_declared", "one_more_loop", "driver_in_final"],
+    ids=["undeclared", "loops_declared", "one_more_loop", "driver_in_final", "judged"],
 )
 def test_removed_loop_warnings_need_a_declared_count(
-    expected_comb_loops, final, loop, driver, actionable
+    expected_comb_loops, final, loop, driver, actionable, judged
 ) -> None:
     diagnostics = parse_synth_diagnostics(
         {
@@ -177,6 +186,7 @@ def test_removed_loop_warnings_need_a_declared_count(
             "final_check": final,
         },
         expected_comb_loops=expected_comb_loops,
+        judged=judged,
     )
 
     groups = {group.category: group for group in diagnostics.warnings.representatives}
@@ -186,8 +196,13 @@ def test_removed_loop_warnings_need_a_declared_count(
     assert "$add$rtl.sv:7$1" in groups["combinational_loop"].message
     rationale = groups["combinational_loop"].rationale or ""
     assert "completed structural checks find no combinational loops" in rationale
-    assert f"expected_comb_loops (this run 2, declared {expected_comb_loops})" in rationale
     driver_rationale = groups["multi_driver"].rationale
+    if judged:
+        for text in (rationale, driver_rationale or ""):
+            assert "Synth Waivers judge the design before optimization." in text
+            assert "expected_comb_loops" not in text
+        return
+    assert f"expected_comb_loops (this run 2, declared {expected_comb_loops})" in rationale
     if driver == "structural":
         assert driver_rationale is None
     else:

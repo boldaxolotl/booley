@@ -20,7 +20,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
@@ -3692,7 +3692,8 @@ def _run_latch_case(
         synth_cli,
         files,
         mode=case.get("mode", "logical"),
-        toml=f"expected_latches = {case.get('expected', 0)}\n" + case.get("extra_toml", ""),
+        toml=(f"expected_latches = {case['expected']}\n" if "expected" in case else "")
+        + case.get("extra_toml", ""),
         stale=stale,
         plan={"frontend": case.get("frontend", "sv2v"), **case.get("plan", {})},
         structure=case.get("structure"),
@@ -4414,93 +4415,203 @@ def test_captured_tristate_cases_reach_verdict(
             assert area_kge == pytest.approx(yosys_parsing.area_to_kge(area_um2), rel=1e-3)
 
 
-class _RecordingSynthFlow(AsicSynthesizeFlow):
-    """The ASIC Synthesis Flow, keeping each Target's metrics for the test to read.
-
-    Structural findings stay in memory until #7185 reports them, so no public
-    entry point shows them yet.
-    """
-
-    recorded: ClassVar[list[SynthMetrics]] = []
-
-    def _execute_target(self, target: str, /) -> tuple[SynthMetrics, str]:
-        metrics, output = super()._execute_target(target)
-        self.recorded.append(metrics)
-        return metrics, output
-
-
 _SYNTH_WAIVERS_ON = '\n[features]\nenable = ["synth-waivers"]\n'
+_SV2V_STRUCTURE = ("structure_sv2v_yosys_0_71.txt", "structure_dut.txt")
+_LOOPS_STRUCTURE = ("structure_loops_yosys_0_71.txt", "sv2v/structure_dut.txt")
+_LISTING_HEADERS = ("BOOLEY_LATCH_CELLS", "BOOLEY_LATCH_SIGNALS", "BOOLEY_TRISTATE_PORTS")
 
 
-def _structure_case(synth_cli: SynthCli, case: str) -> tuple[EndpointOutcome, dict[str, Any]]:
-    """The captured multi-driven design, with the structure check *case* (off, on, on-failed)."""
-    report = load_capture("structure_sv2v_yosys_0_71.txt")["structure_dut.txt"]
-    answer = (_ok(), {"structure_dut.txt": report})
-    synth_cli.flow_type = _RecordingSynthFlow
-    _RecordingSynthFlow.recorded = []
+def _only_structure(capture: tuple[str, str], *keep: str) -> str:
+    """A captured structure report without the listing lines and warnings that name none of *keep*."""
+    name, section = capture
+    lines = load_capture(name)[section].splitlines(keepends=True)
+    kept: list[str] = []
+    listing = False
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        if line.startswith("Warning: "):
+            block = [line]
+            while index < len(lines) and lines[index].startswith("  "):
+                block.append(lines[index])
+                index += 1
+            if any(part in "".join(block) for part in keep):
+                kept.extend(block)
+            continue
+        if line.strip() in _LISTING_HEADERS:
+            listing = True
+        elif listing and (not line.strip() or line.startswith("Checking") or "CHECK" in line):
+            listing = False
+        elif listing and not any(part in line for part in keep):
+            continue
+        kept.append(line)
+    return "".join(kept)
+
+
+def _waiver(module: str, kind: str, reason: str = "on purpose") -> str:
+    return f'\n[[synth_waivers]]\nmodule = "{module}"\nkind = "{kind}"\nreason = "{reason}"\n'
+
+
+def _judged_case(
+    synth_cli: SynthCli,
+    structure: str,
+    waivers: str = "",
+    *,
+    artifacts: dict[str, str] | None = None,
+    structure_rc: int = 0,
+) -> tuple[EndpointOutcome, dict[str, Any]]:
+    """A clean flag-on run whose structure check writes *structure*; *waivers* is TOML."""
     return _run_latch_case(
         synth_cli,
         {
             "cell": "NAND2",
-            "artifacts": load_capture("tristate_short_sv2v_yosys_0_71.txt"),
-            "extra_toml": "" if case == "off" else _SYNTH_WAIVERS_ON,
-            "plan": {"structure_check": case != "off"},
-            # A failed check's complete report is not read.
-            "structure": (SubprocessResult(returncode=1), answer[1])
-            if case == "on-failed"
-            else answer,
+            "artifacts": artifacts or {},
+            "extra_toml": _SYNTH_WAIVERS_ON + waivers,
+            "plan": {"structure_check": True},
+            "structure": (
+                SubprocessResult(returncode=structure_rc),
+                {"structure_dut.txt": structure},
+            ),
         },
     )
 
 
-def _stable_report(report: Any) -> Any:
-    """*report* without what differs between any two runs: times and run identity."""
-    if isinstance(report, dict):
-        varying = {"elapsed_s", "run_id", "timestamp"}
-        return {k: _stable_report(v) for k, v in report.items() if k not in varying}
-    if isinstance(report, list):
-        return [_stable_report(v) for v in report]
-    return report
+def _pasted_entries(text: str) -> str:
+    """The ready-to-paste ``[[synth_waivers]]`` entries a report prints, as TOML."""
+    lines: list[str] = []
+    entry = False
+    for line in text.splitlines():
+        entry = line.strip() == "[[synth_waivers]]" or (entry and line.startswith("    "))
+        if entry:
+            lines.append(line.strip())
+    return "".join(f"{line}\n" for line in lines)
 
 
-def _stable_text(outcome: EndpointOutcome, project: Path) -> str:
-    """The report text with the Project path and run times masked."""
-    text = outcome.report_text.replace(str(project), "<P>")
-    return re.sub(r"\b\d+\.\ds\b", "<T>", text)
+def _critical_rows(text: str) -> list[str]:
+    return [line for line in text.splitlines() if "CRITICAL --" in line]
 
 
-@pytest.mark.parametrize("case", ["off", "on", "on-failed"])
-def test_structure_check_leaves_counts_verdicts_and_report_unchanged(
-    synth_cli: SynthCli, tmp_path_factory: pytest.TempPathFactory, case: str
+def test_waived_icg_latch_and_ring_oscillator_pass(synth_cli: SynthCli) -> None:
+    # Real Yosys 0.71 output (#7183, #7184) reduced to the ICG wrapper's latch
+    # and the ring oscillator `u_o`.
+    structure = _only_structure(_SV2V_STRUCTURE, "icg_wrap/", "u_o.")
+
+    first, _ = _judged_case(synth_cli, structure)
+
+    assert first.exit_code == EXIT_FAILURE
+    waivers = _pasted_entries(first.report_text)
+    assert waivers.count("[[synth_waivers]]") == 2
+    waivers += _waiver("spare", "latch")
+
+    second, report = _judged_case(synth_cli, structure, waivers)
+
+    text = second.report_text
+    assert second.exit_code == EXIT_SUCCESS
+    assert report["passed"] is True
+    assert "RESULT: PASS" in text
+    assert "WAIVED -- latch in icg_wrap: TODO: why icg_wrap holds this latch on purpose" in text
+    assert (
+        "WAIVED -- comb_loop in osc (u_o): TODO: why osc holds this comb_loop on purpose" in text
+    )
+    assert "NOTE -- Synth Waiver spare (latch) is unused in this Target" in text
+    assert _critical_rows(text) == []
+
+    # A completed check that finds nothing passes and lists every waiver unused.
+    clean, _ = _judged_case(synth_cli, _only_structure(_SV2V_STRUCTURE), waivers)
+
+    assert clean.exit_code == EXIT_SUCCESS
+    unused = re.findall(r"Synth Waiver (\S+ \(\w+\)) is unused", clean.report_text)
+    assert unused == ["icg_wrap (latch)", "osc (comb_loop)", "spare (latch)"]
+
+
+@pytest.mark.parametrize(
+    ("capture", "keep", "waivers", "row", "entries"),
+    [
+        pytest.param(_SV2V_STRUCTURE, "icg_wrap/", "", "latch in icg_wrap: en_l", 1, id="latch"),
+        pytest.param(_LOOPS_STRUCTURE, "u_g.", "", "comb_loop in gated (u_g)", 1, id="loop"),
+        pytest.param(
+            _LOOPS_STRUCTURE,
+            "u_i0.",
+            _waiver("inv", "comb_loop"),
+            "comb_loop in unattributed: u_i0 (inv), u_i1 (inv)",
+            0,
+            id="two-instances",
+        ),
+        pytest.param(
+            _LOOPS_STRUCTURE,
+            "u_m.",
+            _waiver("inv", "comb_loop") + _waiver("nand2", "comb_loop"),
+            "comb_loop in unattributed: u_m (inv), u_n (nand2)",
+            0,
+            id="unattributed",
+        ),
+    ],
+)
+def test_each_unwaived_or_unattributable_finding_fails(
+    synth_cli: SynthCli, capture: tuple[str, str], keep: str, waivers: str, row: str, entries: int
 ) -> None:
-    # Real Yosys 0.71 output: a design failing with 4 multi-driven nets, then
-    # the structure check of the captured structure RTL.
-    reference = SynthCli(tmp_path_factory.mktemp("off"), synth_cli.resolution, synth_cli.configure)
-    expected, expected_report = _structure_case(reference, "off")
+    # Real Yosys 0.71 output (#7183, #7184), each reduced to one finding.
+    result, report = _judged_case(synth_cli, _only_structure(capture, keep), waivers)
 
-    result, report = _structure_case(synth_cli, case)
+    text = result.report_text
+    assert result.exit_code == EXIT_FAILURE
+    assert report["passed"] is False
+    assert _critical_rows(text) == [f"  lite: CRITICAL -- {row}"]
+    assert text.count("[[synth_waivers]]") == entries
+    assert len(re.findall(r"Synth Waiver \S+ \(comb_loop\) is unused", text)) == waivers.count(
+        "[[synth_waivers]]"
+    )
 
-    assert result.exit_code == expected.exit_code == EXIT_FAILURE
-    assert _stable_text(result, synth_cli.project) == _stable_text(expected, reference.project)
-    assert _stable_report(report) == _stable_report(expected_report)
-    assert report["implementation"]["conditions"]["multi_driven"] == 4
-    structure_runs = [argv for argv in synth_cli.commands if argv[-1] == "structure.ys"]
-    assert structure_runs == ([] if case == "off" else [["yosys", "-s", "structure.ys"]])
-    (metrics,) = _RecordingSynthFlow.recorded
-    if case == "on":
-        findings = metrics.structural_findings
-        assert findings is not None and len(findings) == 12
-        rows = {(f.kind.value, f.module, f.signal) for f in findings}
-        # The flattened sv2v design: the tristate bus merges, the short stays;
-        # the loop in `osc` is recorded without changing any count or verdict.
-        assert {
-            ("latch", "icg_wrap", "en_l"),
-            ("multi_driven", "dut", "sh"),
-            ("comb_loop", "osc", None),
-        } <= rows
-        assert ("multi_driven", "dut", "bus") not in rows
+
+@pytest.mark.parametrize("case", ["removed", "survives", "check-failed"])
+def test_multi_driven_fails_even_in_a_waived_module(synth_cli: SynthCli, case: str) -> None:
+    # Real Yosys 0.71 output: `dead` holds a latch and a driver conflict that
+    # `synth` removes; the short `sh` survives, so its final check counts 4 nets.
+    if case == "survives":
+        structure = _only_structure(_SV2V_STRUCTURE, "dut.\\sh")
+        waivers = _waiver("dut", "comb_loop")
+        artifacts = load_capture("tristate_short_sv2v_yosys_0_71.txt")
     else:
-        assert metrics.structural_findings is None
+        structure = _only_structure(_SV2V_STRUCTURE, "dead/", "dead.")
+        waivers, artifacts = _waiver("dead", "latch"), None
+
+    result, report = _judged_case(
+        synth_cli,
+        structure,
+        waivers,
+        artifacts=artifacts,
+        structure_rc=int(case == "check-failed"),
+    )
+
+    text = result.report_text
+    assert result.exit_code == EXIT_FAILURE
+    assert report["passed"] is False
+    structure_runs = [argv for argv in synth_cli.commands if argv[-1] == "structure.ys"]
+    assert structure_runs == [["yosys", "-s", "structure.ys"]]
+    assert "[[synth_waivers]]" not in text
+    if case == "check-failed":
+        assert report["structural_checks_complete"] is False
+        assert "structure check did not complete" in text
+    elif case == "removed":
+        assert "WAIVED -- latch in dead: on purpose" in text
+        assert _critical_rows(text) == ["  lite: CRITICAL -- multi_driven in dead"]
+    else:
+        assert _critical_rows(text) == ["  lite: CRITICAL -- multi_driven in dut: sh"]
+        assert "Synth Waiver dut (comb_loop) is unused" in text
+
+
+@pytest.mark.parametrize("key", ["expected_latches", "expected_comb_loops"])
+def test_synth_waivers_refuse_the_expected_keys(synth_cli: SynthCli, key: str) -> None:
+    synth_cli.config(f"{key} = 1\n{_SYNTH_WAIVERS_ON}")
+
+    outcome = synth_cli.run()
+
+    assert outcome.exit_code == EXIT_ERROR
+    assert outcome.refused is True
+    assert f"[flows.synth].{key}" in outcome.report_text
+    assert "[[synth_waivers]]" in outcome.report_text
+    assert synth_cli.commands == []
 
 
 def test_structure_check_leaves_later_stages_their_time(

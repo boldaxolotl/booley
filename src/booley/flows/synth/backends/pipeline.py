@@ -25,7 +25,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -713,9 +713,7 @@ def boundary_output(
     return BoundaryOutcome(
         run_log="\n".join(p for p in parts if p),
         results=results,
-        diagnostics=parse_synth_diagnostics(
-            diagnostic_sources, paths.project_text, expected_comb_loops=expected_comb_loops
-        ),
+        diagnostics=_diagnostics(spec, diagnostic_sources, paths, expected_comb_loops),
         forced_failure=forced_failure,
         yosys_complete=_yosys_complete(plan, fresh_text),
         stage=stage,
@@ -729,6 +727,21 @@ def boundary_output(
             if runs_openroad(spec.timing.mode) and stage == "openroad"
             else None
         ),
+    )
+
+
+def _diagnostics(
+    spec: SynthSpec,
+    sources: Mapping[str, str],
+    paths: ProjectSourcePaths,
+    expected_comb_loops: int,
+) -> SynthDiagnostics:
+    """Warnings and structural conditions; Synth Waivers judge a run that checks structure."""
+    return parse_synth_diagnostics(
+        sources,
+        paths.project_text,
+        expected_comb_loops=expected_comb_loops,
+        judged=spec.structure_check,
     )
 
 

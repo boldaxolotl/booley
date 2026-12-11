@@ -133,3 +133,24 @@ def test_malformed_synth_waiver_is_an_error_naming_the_entry(entries, fragment):
 
     with pytest.raises(SynthWaiverConfigError, match=fragment):
         parse_synth_waivers({"synth_waivers": entries}, ON)
+
+
+@pytest.mark.parametrize("key", ["expected_latches", "expected_comb_loops"])
+def test_doctor_refuses_synth_expected_keys_with_the_flag(
+    tmp_path, monkeypatch, feature_flags, key
+):
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    booley_dir = write_project(tmp_path)
+    toml = booley_dir / "booley.toml"
+    text = (
+        toml.read_bytes().decode("utf-8").replace("[flows.synth]\n", f"[flows.synth]\n{key} = 1\n")
+    )
+    toml.write_bytes(text.encode())
+    feature_flags.enable(booley_dir, "synth-waivers")
+
+    findings = readiness.load_project(tmp_path).report.findings
+
+    failed = [f for f in findings if f.severity == "fail" and key in f.message]
+    assert len(failed) == 1
+    assert f"[flows.synth].{key}" in failed[0].message
+    assert "[[synth_waivers]]" in failed[0].message
