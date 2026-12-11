@@ -15,6 +15,7 @@ import tomllib
 from collections.abc import Iterable
 from pathlib import Path
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 
 # ---------------------------------------------------------------------------
@@ -62,7 +63,10 @@ def _load_toml_from_root(root: Path) -> dict | None:
     from booley.core.booley_dir import BOOLEY_DIR_NAME
 
     booley_dir = Path(os.path.normpath(root.absolute())) / BOOLEY_DIR_NAME
-    candidates = (booley_dir / "booley.toml", booley_dir / "pipeline.toml")
+    candidates = (
+        booley_dir_parts.BOOLEY_TOML.under(booley_dir),
+        booley_dir_parts.PIPELINE_TOML.under(booley_dir),
+    )
     for path in candidates:
         if not path.is_file():
             continue

@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from booley.core import booley_dir_parts
 from booley.core.atomic_files import keep_unreadable
 from booley.core.boundary import (
     as_dict,
@@ -50,7 +51,7 @@ INSERT INTO resource_history (
 
 
 def history_path(booley_dir: Path) -> Path:
-    return booley_dir / "runtime" / "resources" / "history.json"
+    return booley_dir_parts.RESOURCE_HISTORY.under(booley_dir) / "history.json"
 
 
 class HistoryKey(NamedTuple):

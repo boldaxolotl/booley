@@ -24,6 +24,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import is_str_list, require_dict
 from booley.core.config_paths import resolve_toml
@@ -249,7 +250,9 @@ def refuse_booley_dir_repository(repository: Path) -> None:
     Its files could differ from what the commit tracks, so a result keyed to the
     commit would not describe the rules in use.
     """
-    metadata = Path(os.path.normpath(repository.absolute())) / BOOLEY_DIR_NAME / ".git"
+    metadata = booley_dir_parts.LEFTOVER_GIT.under(
+        Path(os.path.normpath(repository.absolute())) / BOOLEY_DIR_NAME
+    )
     if os.path.lexists(metadata):
         raise CommitExportError(
             f"{metadata} makes the Booley Directory its own Git repository, which Booley "

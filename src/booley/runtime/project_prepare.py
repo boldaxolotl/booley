@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.runtime import platform_paths
 from booley.runtime.platform_paths import bash_bin
@@ -38,7 +39,7 @@ class PreparationResult:
 
 def _find_hook(booley_dir: Path) -> Path | None:
     for suffix in (".sh", ".py", ""):
-        candidate = booley_dir / "hooks" / f"post-setup{suffix}"
+        candidate = booley_dir_parts.HOOKS.under(booley_dir) / f"post-setup{suffix}"
         if candidate.is_file():
             return candidate
     return None
@@ -181,7 +182,7 @@ def prepare_project(
     booley_dir = BooleyPaths.for_checkout(checkout).checkout_dir
     hook = _find_hook(booley_dir)
     if hook is None:
-        logger.debug("No post-setup hook in %s", booley_dir / "hooks")
+        logger.debug("No post-setup hook in %s", booley_dir_parts.HOOKS.under(booley_dir))
         return PreparationResult(ok=True)
 
     env = _hook_environment(
