@@ -81,6 +81,8 @@ def _run(metrics: SynthMetrics, *, fatal_timing: bool) -> ImplementationRun:
         **metrics.structural_detail(),
         "process_count": metrics.process_count,
         "io_bound_critical": _io_bound(metrics),
+        # A stored baseline keeps only the counts, which cannot reproduce this verdict.
+        **({"synth_waivers_judged": True} if metrics.judged else {}),
     }
     return ImplementationRun(
         passed=metrics.passed,
