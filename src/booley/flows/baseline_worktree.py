@@ -33,7 +33,7 @@ from pathlib import Path
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
-from booley.core.directories import make_directories, safe_rmtree
+from booley.core.directories import safe_rmtree
 from booley.flows import job_resources
 from booley.runtime.commit_export import CommitExportError, export_commit, require_real_placement
 from booley.runtime.project_gitignore import is_project_transient_path
@@ -90,8 +90,9 @@ def baseline_worktree(project_root: Path, ref: str) -> Iterator[Path]:
         except CommitExportError as exc:
             raise BaselineWorktreeError(str(exc)) from exc
         dangling = _prepare_baseline_booley_dir(project_root, checkout, scratch)
-        marker = BooleyPaths.for_checkout(checkout).path(booley_dir_parts.COMMIT_EXPORT_MARKER)
-        make_directories(marker.parent)
+        marker = BooleyPaths.for_checkout(checkout).build_path(
+            booley_dir_parts.COMMIT_EXPORT_MARKER
+        )
         marker.touch(exist_ok=True)
         copy_root_fusesoc_ignore(project_root, checkout)
         with job_resources.common_booley_dir_scope(_main_booley_dir(project_root)):

@@ -14,7 +14,7 @@ def test_apply_removes_only_the_run_root(tmp_path, capsys):
     booley_dir, run_root = _prepared(tmp_path, capsys)
     _, sibling = _prepared(tmp_path, capsys, "r2")
     outside = tmp_path / "outside.txt"
-    other = booley_dir / "tmp" / "other" / "x.log"
+    other = booley_dir / "build" / "other" / "x.log"
     other.parent.mkdir()
     for path in (outside, other, sibling / "keep.log", tmp_path / "booley.toml"):
         path.write_text("keep", encoding="utf-8")
@@ -32,13 +32,13 @@ def test_apply_removes_only_the_run_root(tmp_path, capsys):
     )
 
 
-@pytest.mark.parametrize("link", ["tmp", "tmp/setup", "tmp/setup/r"])
+@pytest.mark.parametrize("link", ["build", "build/setup", "build/setup/r"])
 def test_apply_refuses_symlinked_boundaries(tmp_path, capsys, link):
-    """A link at ``tmp``, ``tmp/setup`` or the run root is refused and named."""
+    """A link at ``build``, ``build/setup`` or the run root is refused and named."""
     real = tmp_path / "real"
-    (real / "tmp" / "setup" / "r").mkdir(parents=True)
-    (real / "tmp" / "setup" / "r" / MARKER).write_text("x", encoding="utf-8")
-    (real / "tmp" / "setup" / "r" / "keep.txt").write_text("keep", encoding="utf-8")
+    (real / "build" / "setup" / "r").mkdir(parents=True)
+    (real / "build" / "setup" / "r" / MARKER).write_text("x", encoding="utf-8")
+    (real / "build" / "setup" / "r" / "keep.txt").write_text("keep", encoding="utf-8")
     project = tmp_path / "project"
     project.mkdir()
     booley_dir = project / ".booley"
@@ -54,8 +54,8 @@ def test_apply_refuses_symlinked_boundaries(tmp_path, capsys, link):
     code, out = _cli(project, capsys, "apply", "--run-id", "r")
 
     assert code == 2 and f"refusing symlinked path: {booley_dir / link}" in out["error"]
-    assert (real / "tmp" / "setup" / "r" / "keep.txt").exists()
-    assert (real / "tmp" / "setup" / "r" / MARKER).exists()
+    assert (real / "build" / "setup" / "r" / "keep.txt").exists()
+    assert (real / "build" / "setup" / "r" / MARKER).exists()
 
 
 @pytest.mark.parametrize("operation", ["prepare", "preview", "apply"])

@@ -845,6 +845,30 @@ def test_invocation_booley_dir_ignores_a_refused_layout_beside_a_custom_root(
     assert invocation_booley_dir(project / "out" / "flow-reports" / "sim" / "1") is None
 
 
+@pytest.mark.parametrize(
+    "reports_name",
+    [
+        "build/flow-reports",
+        "build/doctor/checks/sim.sim_0/0123456789ab/flow-reports",
+        "tmp/doctor/flow-reports",
+        "flow-reports",
+        ".runtime/flow-reports",
+    ],
+)
+def test_invocation_booley_dir_maps_every_checkout_report_root(
+    tmp_path: Path, reports_name: str
+) -> None:
+    """The default, Doctor, retired and older-layout report roots map to their Booley Directory."""
+    from booley.flows.sim.record_reports import invocation_booley_dir
+
+    project = tmp_path / "project"
+    booley_dir = project / ".booley"
+    invocation = booley_dir / reports_name / "sim" / "1"
+    invocation.mkdir(parents=True)
+
+    assert invocation_booley_dir(invocation) == booley_dir.resolve()
+
+
 def test_invocation_booley_dir_rejects_retired_goals_owner(tmp_path: Path) -> None:
     """Retired ``goals/<id>/.runtime`` is no longer a Booley runtime owner; ``job_logs`` stays."""
     from booley.flows.sim.record_reports import invocation_booley_dir
@@ -866,10 +890,11 @@ def test_invocation_booley_dir_rejects_retired_goals_owner(tmp_path: Path) -> No
 @pytest.mark.parametrize(
     "reports_name",
     [
+        "build/flow-reports",
+        "build/doctor/checks/sim.sim_0/0123456789ab/flow-reports",
         "flow-reports",
         ".runtime/flow-reports",
         "tmp/doctor/flow-reports",
-        "tmp/doctor/checks/sim.sim_0/0123456789ab/flow-reports",
         "job_logs/session-1/.runtime/flow-reports",
         "custom",
         "tmp/flow-reports",

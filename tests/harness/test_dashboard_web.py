@@ -2319,7 +2319,7 @@ def _setup_ownership_world(
     unlisted.write_bytes(b"TOP_SECRET_UNLISTED\n")
     main_cfg = world.booley / "booley.toml"
     main_cfg.write_bytes(b"TOP_SECRET_CONFIG\n")
-    non_sess_other = world.booley / "flow-reports" / "sim" / "other-run" / "secret.txt"
+    non_sess_other = world.booley / "build" / "flow-reports" / "sim" / "other-run" / "secret.txt"
     non_sess_other.parent.mkdir(parents=True)
     non_sess_other.write_bytes(b"TOP_SECRET_NON_SESS\n")
     sess_reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"

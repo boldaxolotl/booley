@@ -195,7 +195,7 @@ def test_reconciled_checkout_stays_clean_after_real_reviewer(tmp_path, monkeypat
         ["-C", str(selected_rtl), "--scope", "rtl/top.sv", "--category", "rtl", "--focus", "bugs"]
     )
     assert result.exit_code == 0, result.outcome.report_text
-    assert list(selected_dir.glob("mcp-tool-reports/**/report.json"))
+    assert list(selected_dir.glob("build/mcp-tool-reports/**/report.json"))
     assert not (directory / "reviewer-state").exists()
     assert git(worktree, "status", "--porcelain") == ""
     assert git(policy_owner, "status", "--porcelain") == ""

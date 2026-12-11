@@ -90,7 +90,7 @@ class TestMakeDirectories:
     def test_creates_subdirectories_in_an_existing_booley_directory(self, tmp_path):
         booley_dir = tmp_path / "checkout" / ".booley"
         booley_dir.mkdir(parents=True)
-        target = booley_dir / "flow-reports" / "lint" / "1"
+        target = booley_dir / "build" / "flow-reports" / "lint" / "1"
 
         with run_roots(tmp_path / "checkout", booley_dir):
             make_directories(target)
@@ -98,7 +98,7 @@ class TestMakeDirectories:
         assert target.is_dir()
 
     def test_creates_a_booley_directory_inside_an_existing_checkout(self, tmp_path):
-        target = tmp_path / "checkout" / ".booley" / ".runtime" / "edalize"
+        target = tmp_path / "checkout" / ".booley" / "build" / "edalize"
         target.parent.parent.parent.mkdir()
 
         make_directories(target)
@@ -109,7 +109,7 @@ class TestMakeDirectories:
         checkout = tmp_path / "checkout"
 
         with pytest.raises(RemovedDirectoryError) as caught:
-            make_directories(checkout / ".booley" / "flow-reports")
+            make_directories(checkout / ".booley" / "build" / "flow-reports")
 
         assert caught.value.directory == checkout
         assert str(checkout) in str(caught.value)
@@ -121,12 +121,12 @@ class TestMakeDirectories:
         checkout.mkdir()
 
         with run_roots(checkout, booley_dir), pytest.raises(RemovedDirectoryError) as caught:
-            make_directories(booley_dir / "flow-reports")
+            make_directories(booley_dir / "build" / "flow-reports")
 
         assert caught.value.directory == booley_dir
         assert not booley_dir.exists()
-        make_directories(booley_dir / "flow-reports")
-        assert (booley_dir / "flow-reports").is_dir()
+        make_directories(booley_dir / "build" / "flow-reports")
+        assert (booley_dir / "build" / "flow-reports").is_dir()
 
     def test_durable_publication_refuses_to_recreate_a_removed_checkout(self, tmp_path):
         from booley.flows.artifact_durability import durable_create
@@ -134,7 +134,7 @@ class TestMakeDirectories:
         checkout = tmp_path / "checkout"
 
         with pytest.raises(RemovedDirectoryError):
-            durable_create(checkout / ".booley" / "flow-reports" / "run.log", b"x")
+            durable_create(checkout / ".booley" / "build" / "flow-reports" / "run.log", b"x")
 
         assert not checkout.exists()
 

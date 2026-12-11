@@ -54,7 +54,7 @@ def pre_sim_turn(handle: TargetHandle, test_names: tuple[str, ...]) -> Iterator[
     from booley.flows.terminal_progress import announce_unit
 
     try:
-        locks_dir = BooleyPaths.for_checkout(handle.project_root).path(
+        locks_dir = BooleyPaths.for_checkout(handle.project_root).build_path(
             booley_dir_parts.SIMULATION_RUN_LOCKS
         )
     except (BooleyLayoutError, FileNotFoundError, SourceCheckoutProjectError):

@@ -342,6 +342,12 @@ def _project_files(root: Path) -> dict[str, bytes]:
         for path in root.rglob("*")
         if path.is_file()
     }
+    # Doctor's scratch moved below build/, which its first write there creates
+    # holding a .gitignore of "*" (ADR 0111): that file alone is allowed.
+    gitignore = files.pop(".booley/build/.gitignore", None)
+    if gitignore is not None:
+        assert gitignore == b"*\n"
+        assert (root / ".booley" / "build" / "doctor").is_dir()
     return {
         name: data
         for name, data in files.items()

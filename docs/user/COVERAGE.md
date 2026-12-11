@@ -69,10 +69,10 @@ A run you start yourself prints a block per Target. Example (Verilator):
 
 ```text
 sim_soc: simulation PASS · coverage collection COMPLETE · evaluation PASS (Simulation Record …)
-  manifest: /work/.booley/flow-reports/sim/12/targets/sim_soc/simulation.json
-  report: /work/.booley/flow-reports/sim/12/report.json
+  manifest: /work/.booley/build/flow-reports/sim/12/targets/sim_soc/simulation.json
+  report: /work/.booley/build/flow-reports/sim/12/report.json
   coverage: line 92.3% · branch 81.0% (min 80%, met) · toggle 64.2%
-  Coverage Record: /work/.booley/flow-reports/sim/12/targets/sim_soc/coverage.json
+  Coverage Record: /work/.booley/build/flow-reports/sim/12/targets/sim_soc/coverage.json
 ```
 
 The first line has three verdicts:
@@ -107,7 +107,7 @@ The other lines:
 
 ### Where the numbers are
 
-Each run gets a numbered directory under `flow-reports/` in the Booley
+Each run gets a numbered directory under `build/flow-reports/` in the Booley
 Directory (or `--report-dir`), `sim/12/` above. Coverage results are in two
 of its files.
 
@@ -177,9 +177,9 @@ you give it. Pass the `Coverage Record:` path the run printed:
 
 ```bash
 # In the Sandbox
-booley coverage uncovered /work/.booley/flow-reports/sim/<N>/targets/<target>/coverage.json
+booley coverage uncovered /work/.booley/build/flow-reports/sim/<N>/targets/<target>/coverage.json
 # On the host, from the Project
-booley coverage uncovered .booley/flow-reports/sim/<N>/targets/<target>/coverage.json
+booley coverage uncovered .booley/build/flow-reports/sim/<N>/targets/<target>/coverage.json
 # Only one metric, or one source file, or both
 booley coverage uncovered <coverage.json> --metric branch
 booley coverage uncovered <coverage.json> --metric toggle --source rtl/fifo.sv

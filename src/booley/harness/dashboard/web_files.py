@@ -196,14 +196,19 @@ def _forbidden_broad_dirs(root: Path) -> tuple[Path, ...]:
     """Return the Booley Directory children below *root* that no broad scope reaches.
 
     ``runtime/`` and ``.runtime/`` have no row of their own, so each is reached
-    as the parent of one of its rows.
+    as the parent of one of its rows. ``build/`` holds every report root, and the
+    report roots an older layout left (ADR 0111) stay forbidden too.
     """
     return (
         booley_dir_parts.JOB_LOGS.under(root),
         booley_dir_parts.JOB_SLOTS.under(root).parent,
         booley_dir_parts.EXECUTIONS.under(root).parent,
-        booley_dir_parts.FLOW_REPORTS.under(root),
-        booley_dir_parts.MCP_TOOL_REPORTS.under(root),
+        booley_dir_parts.BUILD.under(root),
+        *(
+            booley_dir_parts.BooleyDirPath(old, entry.booley_class).under(root)
+            for old, entry in booley_dir_parts.MOVED_BOOLEY_DIR_PATHS.items()
+            if entry in (booley_dir_parts.FLOW_REPORTS, booley_dir_parts.MCP_TOOL_REPORTS)
+        ),
     )
 
 

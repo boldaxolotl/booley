@@ -36,13 +36,13 @@ def _prepared(tmp_path: Path, capsys, run_id: str = "r1") -> tuple[Path, Path]:
     booley_dir = tmp_path / ".booley"
     booley_dir.mkdir(exist_ok=True)
     assert _cli(tmp_path, capsys, "prepare", "--run-id", run_id)[1].get("status") == "prepared"
-    return booley_dir, booley_dir / "tmp" / "setup" / run_id
+    return booley_dir, booley_dir / "build" / "setup" / run_id
 
 
 def test_prepare_creates_marked_run_root(tmp_path, capsys):
     (tmp_path / ".booley").mkdir()
     code, out = _cli(tmp_path, capsys, "prepare", "--run-id", "r1")
-    run_root = tmp_path / ".booley" / "tmp" / "setup" / "r1"
+    run_root = tmp_path / ".booley" / "build" / "setup" / "r1"
     assert (code, out["status"], out["run_root"]) == (0, "prepared", str(run_root))
     assert (run_root / MARKER).is_file()
     code, generated = _cli(tmp_path, capsys, "prepare")
@@ -53,7 +53,7 @@ def test_prepare_rejects_unsafe_and_duplicate_run_ids(tmp_path, capsys):
     (tmp_path / ".booley").mkdir()
     for run_id in (".", "..", "a/b", "é"):
         assert _cli(tmp_path, capsys, "prepare", "--run-id", run_id)[0] == 2
-    assert not (tmp_path / ".booley" / "tmp").exists()
+    assert not (tmp_path / ".booley" / "build").exists()
     assert _cli(tmp_path, capsys, "prepare", "--run-id", "dup")[1].get("status") == "prepared"
     assert _cli(tmp_path, capsys, "prepare", "--run-id", "dup")[0] == 2
     for operation in ("preview", "apply"):
@@ -175,10 +175,10 @@ def test_apply_refuses_when_booley_directory_cannot_be_resolved(tmp_path, capsys
     assert code == 2 and "cannot resolve" in out["error"] and (run_root / MARKER).exists()
 
 
-def test_prepare_refuses_when_tmp_is_a_file(tmp_path, capsys):
+def test_prepare_refuses_when_build_is_a_file(tmp_path, capsys):
     booley_dir = tmp_path / ".booley"
     booley_dir.mkdir()
-    (booley_dir / "tmp").write_text("not a directory", encoding="utf-8")
+    (booley_dir / "build").write_text("not a directory", encoding="utf-8")
     code, out = _cli(tmp_path, capsys, "prepare", "--run-id", "r1")
     assert code == 2 and "error" in out
 
@@ -193,7 +193,7 @@ def test_apply_from_worktree_removes_checkout_run_root_without_touching_main(
     common = main / ".booley"
     leftover_log = common / "findings.jsonl"
     leftover_log.write_bytes(b"corrupt pre-upgrade findings line\n")
-    run_root = worktree / ".booley" / "tmp" / "setup" / "r1"
+    run_root = worktree / ".booley" / "build" / "setup" / "r1"
     assert _cli(worktree, capsys, "prepare", "--run-id", "r1")[1]["status"] == "prepared"
     (run_root / "doctor.log").write_bytes(b"evidence\n")
 

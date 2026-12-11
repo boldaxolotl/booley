@@ -1623,7 +1623,7 @@ def test_missing_new_image_refuses_the_build_and_never_launches(
         nonlocal launched
         result = base_invoke(command, timeout=timeout, **kwargs)
         if "BOOLEY_BUILD_STAGE" in command[-1]:
-            for script in (stale_icarus.project / ".booley" / ".runtime").rglob("*.scr"):
+            for script in (stale_icarus.project / ".booley" / "build").rglob("*.scr"):
                 script.with_suffix("").unlink(missing_ok=True)
         if "booley.flows.sim.backends.icarus" in command[-1]:
             launched = True
@@ -1873,7 +1873,7 @@ def test_icarus_trace_reaches_execution_on_first_and_repeat_run(
 
 def _project_bytes(project: Path) -> dict[str, bytes]:
     """Every file of *project* but the run state under ``.booley/.runtime``."""
-    runtime = project / ".booley" / ".runtime"
+    runtime = project / ".booley" / "build"
     return {
         path.relative_to(project).as_posix(): path.read_bytes()
         for path in project.rglob("*")
@@ -2079,11 +2079,9 @@ def test_doctor_bad_preview_uses_placeholder_without_filesystem_side_effects(
     [
         ("runs/{target}/{attempt}", "runs/<target>/<attempt>"),
         ("/abs/work", "/abs/work"),
-        pytest.param(None, ".booley/.runtime/sim-runs/<record>/<test>/<attempt>", id="own"),
+        pytest.param(None, ".booley/build/sim-runs/<record>/<test>/<attempt>", id="own"),
         pytest.param(
-            "tests/work",
-            ".booley/.runtime/sim-runs/<record>/<test>/<attempt>/tests/work",
-            id="view",
+            "tests/work", ".booley/build/sim-runs/<record>/<test>/<attempt>/tests/work", id="view"
         ),
     ],
 )
@@ -2358,7 +2356,7 @@ _UNQUERYABLE = "trace requested but the retained waveform is not queryable: bad 
             id="unqueryable-detail-survives-verbatim",
         ),
         pytest.param(
-            ("run/new.vcd", "run/dump.vcd", ".booley/.runtime/other/attempt.vcd"),
+            ("run/new.vcd", "run/dump.vcd", ".booley/build/other/attempt.vcd"),
             {"config": 'run_cwd = "."\n', "preexisting": ("run/old.vcd",)},
             None,
             None,
@@ -2476,7 +2474,7 @@ def test_trace_candidates_skip_the_selected_runtime_without_resolving_main(
     clause = _trace_candidates_clause(_handle(linked), cast(Any, attempt), cast(Any, policy))
 
     assert clause == ""
-    assert ignored == [((selected / ".runtime").resolve(),)]
+    assert ignored == [((selected / "build").resolve(),)]
 
 
 def test_stale_compatibility_siblings_do_not_cross_execution_boundary(tmp_path: Path) -> None:

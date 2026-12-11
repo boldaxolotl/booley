@@ -204,7 +204,7 @@ def _checkout_layout(tmp_path: Path, monkeypatch, layout: str) -> tuple[Path, Pa
         root = tmp_path / "main"
         init_repo(root)
         _write_project(root)
-        return root, root / ".booley" / ".runtime" / "mutant_1"
+        return root, root / ".booley" / "build" / "mutant_1"
     main = tmp_path / "main"
     init_repo(main)
     _write_project(main)
@@ -213,7 +213,7 @@ def _checkout_layout(tmp_path: Path, monkeypatch, layout: str) -> tuple[Path, Pa
     worktree = snapshot(main, name="wt")
     # Runs from a linked worktree place the variant build under the main Booley Directory,
     # outside the worktree root.
-    return worktree, main / ".booley" / ".runtime" / "mutant_1"
+    return worktree, main / ".booley" / "build" / "mutant_1"
 
 
 def _prepare_variant(target, root, build_path, mutation=None):

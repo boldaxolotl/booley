@@ -106,6 +106,7 @@ class EndpointState(ABC):
         self._display_identity = DisplayIdentity.current(invocation_id)
         self._invocation_id = self._display_identity.invocation_id
         self._reserved_invocation_dir: Path | None = None
+        self._report_build_booley_dir: Path | None = None
         # The checkout and existing Booley Directory a run must not recreate.
         self._run_roots: tuple[Path, Path | None] | None = None
         # The first of them found removed during the run.
@@ -207,6 +208,9 @@ class EndpointState(ABC):
 
     def reserve_invocation_dir(self) -> Path | None:
         return endpoint_reporting.reserve_invocation_dir(self)
+
+    def make_report_dir(self, directory: Path) -> None:
+        endpoint_reporting.make_report_dir(self, directory)
 
     def write_report(self, result: EndpointOutcome) -> Path | None:
         return endpoint_reporting.write_report(self, result)

@@ -4,7 +4,7 @@
 > `SETUP-REPORT.md`. This step is post-gate: a kept or refused cleanup is
 > reported plainly and never turns a healthy Doctor result into a failed setup.
 
-Step 7 removes one directory: the scratch root `.booley/tmp/setup/<run-id>/`
+Step 7 removes one directory: the scratch root `.booley/build/setup/<run-id>/`
 that this run created. The helper owns path safety; this skill never writes
 `rm`, `git clean`, an ignored-file sweep, or a recursive deletion command.
 

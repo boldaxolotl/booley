@@ -469,3 +469,28 @@ def test_progress_is_recorded_while_the_job_runs_and_never_after_it_ends(project
     assert seen == [{"finished": 1, "total": 3}]
     (rec,) = records(project)
     assert (rec.status, rec.progress) == ("done", {"finished": 1, "total": 3})
+
+
+def test_a_standalone_jobs_default_report_is_observed_below_build(monkeypatch, project):
+    """A shell run's report under the default report root is found below ``build/`` (ADR 0111)."""
+    from booley.flows.endpoint_session import default_report_root
+
+    monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
+    monkeypatch.delenv("BOOLEY_LOGS_DIR", raising=False)
+    invocation = default_report_root("flow", project) / "stub" / "1"
+
+    def write_report() -> int:
+        invocation.mkdir(parents=True)
+        report = {"run_id": os.environ["BOOLEY_RUN_ID"], "flow": "stub"}
+        (invocation / "report.json").write_bytes(json.dumps(report).encode("utf-8"))
+        return 0
+
+    job = prepare(project)
+    assert job is not None
+    assert job.run(write_report) == 0
+
+    (view,) = JobReader(project / ".booley").read().jobs
+    build = (project / ".booley" / "build").resolve()
+    assert view.record.report_root == str(build)
+    assert view.report_path is not None
+    assert view.report_path.resolve() == build / "flow-reports" / "stub" / "1" / "report.json"

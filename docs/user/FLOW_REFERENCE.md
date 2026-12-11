@@ -172,12 +172,12 @@ tail -f <printed tool-output.log path>
 ```
 
 A terminal run prints the path only at the end, so while it runs, follow the
-`tool-output.log` in the `.runtime/flow-console/invocation-*` directory that
+`tool-output.log` in the `build/flow-console/invocation-*` directory that
 holds an `active` file.
 
 Use `tail -F` for `run.log`, because Booley replaces it as it updates.
 
-Transcripts collect under `.runtime/flow-console/` in the Booley Directory and
+Transcripts collect under `build/flow-console/` in the Booley Directory and
 are never cleaned up automatically. Delete finished ones when you need the space,
 but leave any directory that contains an `active` file: that run is still
 going. Quiet runs, dry runs, and `--help` create no transcript.
@@ -198,10 +198,10 @@ printed its pass message. A simulation that runs out of time exits `1`, but a bu
 out of time exits `2`. [Simulation results](FLOW-SIM.md#reading-results)
 has the details.
 
-**Reports.** Each run writes a JSON report and full logs under `flow-reports/`
-in the Booley Directory, or under
+**Reports.** Each run writes a JSON report and full logs under
+`build/flow-reports/` in the Booley Directory, or under
 `--report-dir`. Each run gets the next number under its Flow's directory, such
-as `flow-reports/sim/12/`, with the run's `report.json` at the top. Each
+as `sim/12/`, with the run's `report.json` at the top. Each
 Flow's page says which files in it to open.
 
 **Dry runs.** `--dry-run` prints a JSON plan of each unit of work: Target,
@@ -223,10 +223,10 @@ deletes them:
 | Run started by | Reports | Cleaned up |
 |---|---|---|
 | The Developer Agent | `job_logs/<session>/` in the main checkout's Booley Directory, from any checkout | Not automatically; see below. |
-| You, from the CLI | `flow-reports/` in the Booley Directory of the checkout you run in, or `--report-dir` | With the worktree, for a run in a linked worktree. |
+| You, from the CLI | `build/flow-reports/` in the Booley Directory of the checkout you run in, or `--report-dir` | With the worktree, for a run in a linked worktree. |
 
 In the main checkout nothing removes them, and coverage runs in particular
-grow to gigabytes. Delete the run folders under `flow-reports/` and the
+grow to gigabytes. Delete the run folders under `build/flow-reports/` and the
 sessions under `job_logs/` you don't need, when no run is active. Keep a run
 you may still [resume](FLOW-SIM.md#resuming-an-interrupted-run), and the run a
 resumed run continued from.
@@ -234,7 +234,7 @@ resumed run continued from.
 ### Cleaning up Simulation builds
 
 Simulation keeps each Target's latest reusable build under
-`.booley/.runtime/edalize/sim/` in the checkout for
+`.booley/build/edalize/sim/` in the checkout for
 [build reuse](FLOW-SIM.md#build-reuse). Booley deletes a build once a newer
 one replaces it or nothing can reuse it.
 

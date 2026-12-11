@@ -12,7 +12,7 @@ has lost nothing.
 
 ## Before you start
 
-Read the run's scratch notes under `.booley/tmp/setup/<run-id>/notes.md` (and
+Read the run's scratch notes under `.booley/build/setup/<run-id>/notes.md` (and
 any step notes left in that run root). If the plan has no run ID or no scratch
 notes file exists, continue cleanly and record that in `.booley/SETUP-REPORT.md`.
 

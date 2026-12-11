@@ -349,9 +349,7 @@ def test_linked_worktree_pre_sim_commands_see_its_own_booley_directory(
 
     own = worktree / ".booley"
     assert environment["BOOLEY_DIR"] == str(own)
-    assert environment["PYTHONPYCACHEPREFIX"].startswith(
-        str(own / ".runtime" / "python-artifacts")
-    )
+    assert environment["PYTHONPYCACHEPREFIX"].startswith(str(own / "build" / "python-artifacts"))
 
 
 def test_main_checkout_pre_sim_commands_see_the_main_booley_dir(
@@ -398,7 +396,7 @@ def test_python_and_pytest_caches_stay_under_project_runtime(tmp_path: Path, mon
     )
 
     assert evidence is not None and evidence.status == "passed", evidence
-    runtime = tmp_path / ".booley" / ".runtime" / "python-artifacts"
+    runtime = tmp_path / ".booley" / "build" / "python-artifacts"
     assert any((runtime / "bytecode").rglob("*.pyc"))
     assert any((runtime / "pytest").rglob("*"))
     assert not (tmp_path / "__pycache__").exists()

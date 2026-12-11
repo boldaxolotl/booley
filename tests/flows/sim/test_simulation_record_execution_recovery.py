@@ -367,7 +367,7 @@ def _project_relative_hook_simulation_record(tmp_path: Path, route: str, configu
     if own:
         init_repo(project)
         commit_all(project)
-        configured = ".booley/.runtime/sim-runs/{record}/{test}/{attempt}"
+        configured = ".booley/build/sim-runs/{record}/{test}/{attempt}"
     templated = "{" in configured
     if not templated:
         (project / configured).mkdir(parents=True)

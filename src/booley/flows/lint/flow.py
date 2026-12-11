@@ -25,7 +25,6 @@ from typing import Any, ClassVar
 
 from booley.core.atomic_files import atomic_write_json
 from booley.core.build_paths import work_root_for
-from booley.core.directories import make_directories
 from booley.core.timefmt import format_duration, utc_now_rfc3339
 from booley.flows import eda_parsers
 from booley.flows.cli_help import CliHelp
@@ -1064,7 +1063,7 @@ class LintFlow(BuiltinFlow[LintRequest]):
         """Publish the numbered report, then refresh its flat latest alias."""
         report_dir = self.args.report_dir
         assert report_dir is not None, "every Flow entry resolves a report directory"
-        make_directories(report_dir)
+        self.make_report_dir(report_dir)
 
         warning_details = _build_warning_details(unique_warnings)
         errors = [{"target": cr.target, "message": cr.error} for cr in (errored or [])]

@@ -1961,9 +1961,9 @@ def test_dashboard_and_t3_startup_use_booley_paths_and_make_directories(
 
     assert reg.ensure_dashboard_server(project) == "started"
     assert reg.ensure_t3_server(project) == "started"
-    assert (project / ".booley" / ".runtime" / "dashboard.log").is_file()
-    assert (project / ".booley" / ".runtime" / "t3-serve.log").is_file()
-    assert not (other / ".booley" / ".runtime").exists()
+    assert (project / ".booley" / "build" / "dashboard.log").is_file()
+    assert (project / ".booley" / "build" / "t3-serve.log").is_file()
+    assert not (other / ".booley" / "build").exists()
     assert t3.projects[str(project)] == "target"
 
     removed = project / ".booley"

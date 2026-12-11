@@ -7,16 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_layout import DOCTOR_CHECKS_DIR, DOCTOR_TMP_DIR
-from booley.harness.doctor_check_reports import (
-    RETIRED_REPORTS_DIR,
-    DoctorReportFolders,
-    remove_retired_reports,
-)
+from booley.core.booley_layout import DOCTOR_CHECKS_DIR
+from booley.harness.doctor_check_reports import DoctorReportFolders, remove_retired_reports
 from tests.conftest import symlink_or_skip
 
 _KEY = "lint.lint_fast"
 _ENDED = "0123456789ab"
+# Where Doctor wrote its reports before they moved to its checks folder.
+_RETIRED_REPORTS = Path("tmp", "doctor", "flow-reports")
 
 
 def _booley_dir(root: Path) -> Path:
@@ -28,15 +26,18 @@ def _booley_dir(root: Path) -> Path:
 def test_a_live_doctor_runs_folder_survives_another_doctor(tmp_path: Path) -> None:
     booley_dir = _booley_dir(tmp_path)
     live = DoctorReportFolders(booley_dir, tmp_path)
-    running = live.begin(_KEY, "lint").root / "lint" / "1"
-    running.mkdir(parents=True)
+    try:
+        running = live.begin(_KEY, "lint").root / "lint" / "1"
+        running.mkdir(parents=True)
+        assert running.is_relative_to(booley_dir / "build" / "doctor" / "checks")
+        assert (booley_dir / "build" / ".gitignore").read_bytes() == b"*\n"
 
-    other = DoctorReportFolders(booley_dir, tmp_path)
-    other.begin(_KEY, "lint").finish(failed=False)
-    other.close()
-    assert running.is_dir()
-
-    live.close()
+        other = DoctorReportFolders(booley_dir, tmp_path)
+        other.begin(_KEY, "lint").finish(failed=False)
+        other.close()
+        assert running.is_dir()
+    finally:
+        live.close()
     later = DoctorReportFolders(booley_dir, tmp_path)
     later.begin(_KEY, "lint").finish(failed=False)
     later.close()
@@ -121,7 +122,7 @@ def test_an_ended_run_is_never_deleted_through_a_link(tmp_path: Path, linked: st
     assert os.path.lexists(key_dir / _ENDED)
 
 
-@pytest.mark.parametrize("linked", [RETIRED_REPORTS_DIR, DOCTOR_TMP_DIR])
+@pytest.mark.parametrize("linked", [_RETIRED_REPORTS, _RETIRED_REPORTS.parent])
 def test_a_linked_retired_root_is_left_alone(tmp_path: Path, linked: Path) -> None:
     booley_dir = _booley_dir(tmp_path)
     outside = tmp_path / "outside"

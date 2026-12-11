@@ -62,7 +62,7 @@ baseline: main
   synth_core   45.2 kGE (36,069.6 µm²)   +2.7%   2,380 ps    +3.5%   420.168 MHz   +0.120 ns     61.0s   PASS
 
   synth_core: 12,345 cells, hold slack +0.020 ns, reg2reg Fmax 420.168 MHz
-  synth_core: log: .booley/flow-reports/synth/3/artifacts/synth_synth_core/run.log
+  synth_core: log: .booley/build/flow-reports/synth/3/artifacts/synth_synth_core/run.log
 
 RESULT: PASS
 ```
@@ -106,7 +106,7 @@ Everything else is in the run's numbered directory (`synth/3/` above; see
 
 For the rest of the EDA tools' output, such as the netlist and OpenROAD's
 intermediate files, go to the build directory in your checkout,
-`.booley/.runtime/edalize/synth/<target>/synth/`. The next run of the same
+`.booley/build/edalize/synth/<target>/synth/`. The next run of the same
 Target overwrites it.
 
 `flow-reports/synth_<target>.json`, next to `synth/`, is a copy of the latest

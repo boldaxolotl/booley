@@ -496,7 +496,7 @@ def test_coverage_attempt_stages_runtime_before_binding_and_records_real_build_t
     )
     assert native.records == []  # staged-input ledger is deleted (#6411)
     if own:  # the tracked file the input is staged over stays as it was (#6424)
-        assert (tmp_path / ".booley/.runtime/sim-runs").resolve() in native.run_cwd.parents
+        assert (tmp_path / ".booley/build/sim-runs").resolve() in native.run_cwd.parents
         assert native.run_cwd.as_posix().endswith(run_cwd or "")
         assert (tmp_path / (run_cwd or ".") / "data/stimulus.bin").read_bytes() == b"tracked"
 
