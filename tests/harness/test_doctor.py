@@ -62,13 +62,16 @@ from tests.diagnostic_helpers import _Rec
 from tests.docker_cli_guard import docker_cli_answers, route_docker_helper_through_subprocess_run
 from tests.docker_host_support import fake_sandbox_meminfo
 from tests.harness import test_session_runtime as resolution_fixtures
+from tests.harness.agent_auth_support import pin_issued
 from tests.harness.doctor_environment_support import (
     BROWSER_RECORDS,
     answer_developer_probes,
     answer_image_check,
+    answer_mcp_server_check,
     patch_doctor_environment,
     t3_pin,
     use_real_developer_probes,
+    use_real_mcp_server_check,
 )
 from tests.harness.doctor_host_support import answer_doctor_commands
 from tests.harness.doctor_run_support import (
@@ -301,14 +304,14 @@ def test_doctor_names_the_value_for_a_retired_auto_auth(tmp_path, monkeypatch, a
     toml_path = booley_dir / "booley.toml"
     toml_path.write_text(
         toml_path.read_text(encoding="utf-8").replace(
-            '[agent]\nauth = "subscription"\n',
-            # The Reviewer's fallback entry has Doctor audit Codex too.
-            "[agent]\n" + auth_toml + '[models]\nreviewer = ["claude-opus-5-5", "gpt-5"]\n',
+            '[agent]\nauth = "subscription"\n', "[agent]\n" + auth_toml
         ),
         encoding="utf-8",
     )
     monkeypatch.setenv("OPENAI_API_KEY", "sk-fixture")
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    # Codex has only the exported key, so init would record api_key for it.
+    (Path.home() / ".codex" / "auth.json").unlink()
 
     result = run_doctor(tmp_path)
 
@@ -367,6 +370,7 @@ def _serving_mcp(
     monkeypatch, booley_dir: Path, tools: list[str] | None
 ) -> Iterator[McpServerLaunchFake]:
     """A Sandbox whose start hook serves MCP with *tools*, or serves nothing for None."""
+    use_real_mcp_server_check(monkeypatch)
     monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
     monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
     with McpServerLaunchFake.installed(monkeypatch) as server:
@@ -615,8 +619,6 @@ def test_doctor_backend_hint_matches_mode(tmp_path, monkeypatch, capsys, deep):
 
 @pytest.mark.parametrize("row", ["inside", "invalid-config", "unresolved"])
 def test_sandbox_mcp_server_check_runs_only_inside_sandbox(row, tmp_path, monkeypatch, capsys):
-    from booley.runtime.session import incontainer_setup
-
     runtime_setup(tmp_path, monkeypatch, valid=row != "invalid-config")
     monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
     # `auto` with no published record is the unresolved choice.
@@ -631,7 +633,7 @@ def test_sandbox_mcp_server_check_runs_only_inside_sandbox(row, tmp_path, monkey
         findings.detail("    log tail line", verbose_only=False)
         return findings.report()
 
-    monkeypatch.setattr(incontainer_setup, "inspect_http_server", inspect)
+    answer_mcp_server_check(monkeypatch, inspect)
 
     result = run_doctor(tmp_path)
 
@@ -815,12 +817,9 @@ def test_deep_checks_keep_only_the_latest_failed_report_folder(tmp_path, monkeyp
     targets = "".join(_target(name, doctor=True) for name in ("sim_bad", "sim_good"))
     booley_dir = _core_project(tmp_path, monkeypatch, {"two.core": _core("two", targets)})
     _deep_synth_writes_complete_report(monkeypatch, booley_dir)
-    # Folders this run must not touch, and the shared root earlier Doctor versions wrote.
+    # Folders this run must not touch.
     other = booley_dir / _CHECKS_DIR / "lint.other" / "0123456789ab" / "flow-reports"
     (other / "lint" / "1").mkdir(parents=True)
-    retired = booley_dir / "tmp" / "doctor" / "flow-reports"
-    for endpoint in ("sim", "lint"):
-        (retired / endpoint / "1").mkdir(parents=True)
 
     def answer(argv, _env):
         target = _flow_argv_target(argv)
@@ -861,7 +860,6 @@ def test_deep_checks_keep_only_the_latest_failed_report_folder(tmp_path, monkeyp
         assert bad_runs[bad_folder.parent.name] == ["1"]
         assert len(bad_runs) == (run if undeletable else 1)
         assert len(good_runs) == (run if undeletable else 0)
-        assert retired.exists() is undeletable
     assert (other / "lint" / "1").is_dir()
 
 
@@ -3131,6 +3129,8 @@ def test_missing_pinned_credential_fails_even_without_cli(tmp_path, monkeypatch)
     monkeypatch.setattr(doctor_agent_credentials, "_agent_app_installed", lambda _: False)
     for key in auth_token.CREDENTIAL_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
+    # In an issued Sandbox where neither Agent CLI is usable.
+    pin_issued(monkeypatch)
     audit = doctor.ProjectAudit(
         project_root=tmp_path,
         booley_dir=tmp_path,
@@ -3154,7 +3154,7 @@ def test_seed_mount_policy_uses_same_project_policy_as_credential_report(tmp_pat
         first_target="",
     )
     # Private: pins the audited policy name the credential report renders; not yet moved onto the public run.
-    assert doctor_agent_credentials._agent_audit(audit, None).policy("claude") == "api_key"
+    assert doctor_agent_credentials._agent_audit(audit).policy("claude") == "api_key"
 
 
 def _seed_mount_policy_project(tmp_path, monkeypatch, app, policy):
@@ -4763,3 +4763,151 @@ def test_doctor_fails_on_symlinked_booley_dir(tmp_path, monkeypatch, capsys):
     patch_doctor_environment(monkeypatch, real, real / ".booley")
     ids = {f.check_id for f in run_doctor(real).findings}
     assert "project.booley-dir-pin" not in ids and "project.booley-dir-link" not in ids
+
+
+_LAYOUT_STEP = re.compile(r"^\d+\. Delete `([^`]+)`", re.MULTILINE)
+
+
+def _booley_dir_files(booley_dir: Path) -> list[str]:
+    return sorted(path.relative_to(booley_dir).as_posix() for path in booley_dir.rglob("*"))
+
+
+def _only_layout_failure(result: doctor.DoctorRunResult) -> DiagnosticFinding:
+    """The run's one finding: the ``project.layout`` FAIL Doctor stopped on."""
+    assert [f.check_id for f in result.findings] == ["project.layout"]
+    [finding] = result.findings
+    assert finding.severity is Severity.FAIL and result.exit_code == 1
+    return finding
+
+
+def _assert_layout_steps(fix: str, booley_dir: Path, old: dict[str, str]) -> None:
+    """Steps: no Job running first, one Delete per old path naming its build/ row, rerun last."""
+    lines = fix.splitlines()
+    assert lines[0].startswith("1. ") and "Job" in lines[0] and "docker stop" in lines[0]
+    assert lines[-1].endswith("Rerun Doctor.")
+    deleted = _LAYOUT_STEP.findall(fix)
+    assert [Path(path) for path in deleted] == [booley_dir.resolve() / path for path in old]
+    for path, destination in old.items():
+        assert any(path.rstrip("/") in line and destination in line for line in lines)
+
+
+def test_doctor_reports_old_layout_steps_and_stops(tmp_path, monkeypatch, capsys):
+    """An old layout: Doctor reports one project.layout FAIL with steps; every other entry refuses."""
+    from booley.flows.lint.flow import LintFlow
+    from booley.harness import booley as cli
+    from booley.harness import host_doctor_cmd, init_cmd
+
+    root = tmp_path / "project"
+    root.mkdir()
+    booley_dir = write_project(root)
+    patch_doctor_environment(monkeypatch, root, booley_dir)
+    (booley_dir / ".runtime" / "sim-runs").mkdir(parents=True)
+    (booley_dir / ".runtime" / "sim-runs" / "x").write_bytes(b"run\n")
+    (booley_dir / "flow-reports").mkdir()
+    (booley_dir / "runtime" / "doctor" / "core-resolve").mkdir(parents=True)
+    old = {
+        "runtime/doctor/core-resolve/": "build/core-resolve/",
+        "flow-reports/": "build/flow-reports/",
+        ".runtime/sim-runs/": "build/sim-runs/",
+    }
+    before = _booley_dir_files(booley_dir)
+
+    finding = _only_layout_failure(run_doctor(root))
+    assert str(booley_dir.resolve()) in finding.message and "old" in finding.message
+    _assert_layout_steps(finding.fix, booley_dir, old)
+    assert _booley_dir_files(booley_dir) == before and not (booley_dir / "build").exists()
+
+    def run_cli(*argv: str) -> tuple[int, str, str]:
+        monkeypatch.chdir(root)
+        monkeypatch.setattr(sys, "argv", ["booley", *argv])
+        capsys.readouterr()
+        code = cli.main()
+        captured = capsys.readouterr()
+        return code, captured.out, captured.err
+
+    code, out, err = run_cli("doctor")
+    assert code == 1 and "project.layout" in out and "ERROR:" not in out + err
+
+    place(monkeypatch, RuntimeLocation.HOST)
+    capsys.readouterr()
+    assert host_doctor_cmd.run_host_doctor(argparse.Namespace(), root) == 1
+    assert "project.layout" in capsys.readouterr().out
+    code, _out, err = run_cli("flow", "lint")
+    assert code == 2 and "booley doctor" in err and ".runtime/sim-runs/" in err
+    assert init_cmd.run_init(argparse.Namespace(check_only=True), root) == 2
+    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    result = LintFlow().execute(
+        LintFlow.request_type(target="lint_dut", work_dir=root, report_dir=tmp_path / "reports")
+    )
+    assert result.exit_code != 0 and "booley doctor" in result.outcome.report_text
+    assert _booley_dir_files(booley_dir) == before
+
+
+def test_following_layout_steps_makes_doctor_pass(tmp_path, monkeypatch):
+    """A half-moved layout names the paths left; deleting what the steps list makes Doctor pass."""
+    from booley.core.booley_dir import create_build_folder
+
+    booley_dir = write_project(tmp_path)
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    create_build_folder(booley_dir)
+    (booley_dir / ".runtime" / "flow-reports").mkdir(parents=True)
+    (booley_dir / "tmp" / "setup").mkdir(parents=True)
+    old = {".runtime/flow-reports/": "build/flow-reports/", "tmp/setup/": "build/setup/"}
+
+    finding = _only_layout_failure(run_doctor(tmp_path))
+    assert "half-moved" in finding.message
+    assert all(path in finding.message for path in old)
+    _assert_layout_steps(finding.fix, booley_dir, old)
+
+    for path in _LAYOUT_STEP.findall(finding.fix):
+        shutil.rmtree(path)
+    result = run_doctor(tmp_path)
+    assert result.exit_code == 0
+    assert [f for f in result.findings if f.severity is Severity.FAIL] == []
+
+
+@pytest.mark.parametrize("case", ["home-from-subdir", "worktree-and-main", "selected-worktree"])
+def test_doctor_reports_every_old_directory_the_refusal_reaches(tmp_path, monkeypatch, case):
+    """Doctor finds every old directory the refusal reaches and reports them in one FAIL."""
+    selection = None
+    if case == "home-from-subdir":
+        home = tmp_path / "user"
+        home.mkdir()
+        booley_dir = write_project(home)
+        (home / "src").mkdir()
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+        patch_doctor_environment(monkeypatch, home, booley_dir)
+        start, olds = home / "src", {booley_dir: [".runtime/sim-runs/"]}
+    else:
+        isolate_git(tmp_path, monkeypatch)
+        main = tmp_path / "main"
+        init_repo(main)
+        main_dir = write_project(main)
+        (main / ".gitignore").write_bytes(b".booley/\n")
+        commit_all(main)
+        start = tmp_path / "wt"
+        run_bounded_child(
+            ["git", "-C", str(main), "worktree", "add", "-q", "--detach", str(start)], check=True
+        )
+        shutil.copytree(main_dir, start / ".booley")
+        patch_doctor_environment(monkeypatch, start, start / ".booley")
+        olds = {start / ".booley": ["flow-reports/"], main_dir: [".runtime/sim-runs/"]}
+        if case == "selected-worktree":
+            # Doctor runs outside the Project with the worktree selected; only main is old.
+            selection, olds = start / ".booley", {main_dir: [".runtime/sim-runs/"]}
+            start = tmp_path / "elsewhere"
+            start.mkdir()
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    if selection is not None:
+        monkeypatch.setenv("BOOLEY_DIR", str(selection))
+    for directory, paths in olds.items():
+        for path in paths:
+            (directory / path).mkdir(parents=True)
+
+    finding = _only_layout_failure(run_doctor(start))
+
+    deleted = [Path(path) for path in _LAYOUT_STEP.findall(finding.fix)]
+    for directory, paths in olds.items():
+        assert str(directory.resolve()) in finding.message
+        assert all(directory.resolve() / path in deleted for path in paths)
+    assert len(deleted) == sum(len(paths) for paths in olds.values())

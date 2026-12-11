@@ -17,7 +17,12 @@ from booley.runtime.runtime_context import RuntimeLocation
 from tests.claude_cli_fake import record_sdk_options
 from tests.codex_cli_fake import codex_report, install_fake_codex, write_codex_login
 from tests.gateway_command_support import write_token_command
-from tests.harness.agent_auth_support import credential_findings, install_agent_clis, pin_venue
+from tests.harness.agent_auth_support import (
+    credential_findings,
+    install_agent_clis,
+    pin_issued,
+    pin_venue,
+)
 from tests.sandbox_venue_fake import place, point_mounts
 
 _URL = "https://gateway.example/v1"
@@ -27,7 +32,7 @@ _BEARER = "SYNTHETIC_ANTHROPIC_BEARER"
 
 @pytest.fixture
 def gateway_env(tmp_path, monkeypatch):
-    """Sandbox-like process with the gateway policy selected and a complete config."""
+    """A hand-written Codex Sandbox with the gateway policy selected and a complete config."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("HOME", str(tmp_path / "userhome"))
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "userhome"))
@@ -43,6 +48,8 @@ def gateway_env(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     pin_venue(monkeypatch, inside=True)
     install_agent_clis(tmp_path / "userhome")
+    monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "gateway")
     monkeypatch.setenv("BOOLEY_GATEWAY_URL", _URL)
     monkeypatch.setenv("BOOLEY_GATEWAY_TOKEN", _TOKEN)
@@ -52,7 +59,7 @@ def gateway_env(tmp_path, monkeypatch):
 def _doctor_findings(root, *, host=False):
     """Doctor's Codex credential findings for a Project whose Reviewer runs on Codex.
 
-    Doctor audits Claude too (until #7236); its findings are left out here.
+    Claude's findings, where the Sandbox offers Claude or on the host, are left out.
     """
     (root / ".booley").mkdir(parents=True, exist_ok=True)
     findings = credential_findings(
@@ -106,8 +113,9 @@ def test_doctor_gateway_failing_token_command_fails_quoting_stderr(gateway_env, 
     assert findings[0].fix == "get the gateway token its command reads"
 
 
-def test_doctor_gateway_auto_fallback_without_token_warns(gateway_env, monkeypatch):
-    """Under BOOLEY_AGENT_APP=auto the gateway is a fallback: no token yet is a warning."""
+def test_doctor_gateway_auto_fallback_without_token_fails(gateway_env, monkeypatch):
+    """Under BOOLEY_AGENT_APP=auto with only the gateway Codex offered, no token yet leaves no
+    Agent CLI usable: a FAIL whose fix also offers signing in (ADR 0110)."""
     from booley.config import agent_app
 
     command, _ = write_token_command(gateway_env, [], stderr="no token yet\n", exit_code=1)
@@ -121,9 +129,10 @@ def test_doctor_gateway_auto_fallback_without_token_warns(gateway_env, monkeypat
     findings = _doctor_findings(gateway_env)
 
     assert [(f.severity.value, f.check_id) for f in findings if f.severity.value != "pass"] == [
-        ("warn", "agent.credential-missing")
+        ("fail", "agent.credential-missing")
     ]
     assert "BOOLEY_GATEWAY_TOKEN_COMMAND exited 1" in str(findings[-1].message)
+    assert "sign in to Claude Code or Codex" in findings[-1].fix
 
 
 def test_doctor_gateway_working_token_command_passes(gateway_env, monkeypatch):
@@ -165,21 +174,26 @@ def test_auth_status_states_the_policy_in_words_with_one_glyph_per_line(
     assert lines[:3] == [
         "",
         "Agent auth status",
-        "  \u00b7  auth policy 'gateway'; credentials come from the environment this command inherited",
+        "  \u00b7  codex: auth policy 'gateway'; credentials come from the environment this "
+        "command inherited",
     ]
     assert lines[3].startswith(f"  \u2713  codex: agents run on the gateway at {_URL}")
 
 
-def test_gateway_handoff_grades_claude_under_its_own_policy(gateway_env, capsys):
+def test_gateway_handoff_grades_claude_under_its_own_policy(gateway_env, monkeypatch, capsys):
     """The gateway hand-off routes Codex only: Claude keeps its own policy (ADR 0110)."""
+    pin_issued(monkeypatch, _RECORD)
     (gateway_env / ".booley").mkdir(parents=True, exist_ok=True)
     findings = credential_findings(gateway_env, {"agent": {"auth": "subscription"}})
     _write_toml(gateway_env, '[agent]\nauth = "subscription"\n')
     code, captured = _auth_status(gateway_env, capsys, app=None)
 
-    # Claude is graded under `subscription`: it is not signed in inside this Sandbox.
-    assert [(f.severity.value, f.subject) for f in findings] == [("fail", "claude")]
-    assert "not signed in inside the Sandbox" in findings[0].message
+    # Claude is graded under `subscription`: it is not signed in inside this Sandbox, and
+    # warns because Codex is usable on the gateway.
+    missing = [f for f in findings if f.severity.value != "pass"]
+    assert [(f.severity.value, f.subject) for f in missing] == [("warn", "claude")]
+    assert "not signed in inside the Sandbox" in missing[0].message
+    assert any(f.message.startswith(f"Codex auth: the gateway at {_URL}") for f in findings)
     output = captured.out + captured.err
     assert "routes Codex only" not in output
     assert "claude: auth policy 'subscription'" in output
@@ -250,6 +264,7 @@ _GATEWAY_KEYS = (
 @pytest.fixture
 def claude_session(gateway_env, monkeypatch):
     """An issued ``codex=gateway`` Sandbox seen from a Claude session: values blank, marker set."""
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
     monkeypatch.setenv("BOOLEY_AGENT_CLIS", _RECORD)
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "subscription")
     for key in _GATEWAY_KEYS:
@@ -383,7 +398,8 @@ def test_auth_status_on_host_reads_declared_gateway_as_subscription(
 def test_auth_status_in_handwritten_sandbox_reports_declared_gateway(
     gateway_env, monkeypatch, capsys
 ):
-    """No record and no hand-off: a declared `codex = "gateway"` is still the gateway."""
+    """No record and no hand-off: a declared `codex = "gateway"` is still the gateway, and
+    this hand-written Codex Sandbox offers no Claude to report."""
     monkeypatch.delenv("BOOLEY_PRIMARY_AUTH")
     _write_toml(gateway_env, '[agent.auth]\ncodex = "gateway"\n')
 
@@ -392,7 +408,7 @@ def test_auth_status_in_handwritten_sandbox_reports_declared_gateway(
     output = captured.out + captured.err
     assert code == 0
     assert "agents run on the gateway at" in output
-    assert "claude: auth policy 'subscription'" in output
+    assert "claude:" not in output
     assert "applies inside a Sandbox only" not in output
 
 
@@ -413,6 +429,7 @@ def test_auth_readers_follow_the_sandbox_classification(
     assert (unnamed.default_cli, unnamed.default_picked_at_launch) == ("claude", True)
 
     _write_toml(gateway_env, '[agent.auth]\ncodex = "gateway"\n')
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")  # a hand-written Codex spec
     _code, captured = _auth_status(gateway_env, capsys, app=None)
     output = captured.out + captured.err
     assert ("agents run on the gateway at" in output) is in_sandbox

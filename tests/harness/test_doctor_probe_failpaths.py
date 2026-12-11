@@ -19,12 +19,11 @@ from booley.audit import host_environment
 from booley.audit.diagnostic_results import Severity
 from booley.harness import doctor
 from booley.runtime import agents as runtime_agents
-from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
 from tests.diagnostic_helpers import _Rec, _record_environment
+from tests.harness.doctor_environment_support import place_in_hand_written_sandbox
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
 from tests.harness.doctor_run_support import finding_messages, run_doctor, write_project
-from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import run_bounded_child
 
 
@@ -81,7 +80,7 @@ def test_backend_health_row(project, monkeypatch, cli, deep, rows):
     which = shutil.which
     monkeypatch.setattr(shutil, "which", lambda name: None if name == "codex" else which(name))
     # A hand-written Sandbox offers only its BOOLEY_AGENT_APP, which the backend then serves.
-    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
+    place_in_hand_written_sandbox(monkeypatch)
     monkeypatch.setenv("BOOLEY_AGENT_APP", cli)
 
     result = run_doctor(root, deep=deep)

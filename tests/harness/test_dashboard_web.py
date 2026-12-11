@@ -654,7 +654,7 @@ def test_now_lists_running_and_queued_jobs_with_queue_position(world, monkeypatc
 
 def test_results_are_newest_first_capped_with_counts_and_report_links(world, monkeypatch):
     monkeypatch.setenv("BOOLEY_LOCAL_TIMEZONE", "+02:00")
-    standalone_booley = world.wt / ".booley"
+    standalone_build = world.wt / ".booley" / "build"
     sim_detail = {
         "records": {
             "t12": {"grade": "pass", "observation_counts": {"functional": {"pass": 2, "fail": 0}}}
@@ -697,7 +697,7 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
         session=None,
         ended="2026-10-08T10:01:00Z",
         report={"criterion_key": "k", "criterion_met": True},
-        standalone_report_root=standalone_booley,
+        standalone_report_root=standalone_build,
     )
 
     with _client(world, monkeypatch) as client:

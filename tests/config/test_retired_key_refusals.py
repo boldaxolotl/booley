@@ -620,7 +620,7 @@ CASES: list[Refusal] = [
         "doctor-auth-auto",
         ("src/booley/harness/doctor_agent_credentials.py::_check_auth_recorded",),
         "'auto'",
-        'auth = "api_key"',
+        'claude = "api_key"',
         _doctor_auth_auto,
     ),
     Refusal(

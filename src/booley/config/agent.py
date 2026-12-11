@@ -454,6 +454,9 @@ def retired_cli_keys(data: Mapping[str, Any]) -> tuple[str, ...]:
     )
 
 
+NO_AGENT_CLI_OFFERED = "this Sandbox offers no Agent CLI"
+
+
 def offered_agent_clis() -> tuple[str, ...]:
     """The Agent CLIs a launch may pick its default from, Claude before Codex.
 
@@ -984,11 +987,8 @@ def project_credential_policies(
 
 
 def project_cli_policies(
-    project_root: Path, *, booley_dir: Path | None = None, cli: str | None = None
+    project_root: Path, *, booley_dir: Path | None = None
 ) -> tuple[tuple[str, str], ...]:
-    """Each Agent CLI to report with its declared auth policy: *cli* alone, else every
-    Agent CLI, Claude first."""
+    """Each Agent CLI with its declared auth policy, Claude first."""
     found = project_credential_policies(project_root, booley_dir=booley_dir)
-    return tuple(
-        (name, found.policies.get(name, DEFAULT_AUTH)) for name in ((cli,) if cli else AGENT_CLIS)
-    )
+    return tuple((name, found.policies.get(name, DEFAULT_AUTH)) for name in AGENT_CLIS)

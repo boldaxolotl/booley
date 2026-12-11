@@ -311,6 +311,11 @@ def run_doctor_result(
     )
     if link_failure is not None:
         return link_failure
+    layout_failure = doctor_shared.old_layout_failure(
+        project_root, profile, verbose=verbose, concise=concise
+    )
+    if layout_failure is not None:
+        return layout_failure
     reporter = doctor_shared.create_reporter(
         project_root, profile=profile, verbose=verbose, concise=concise
     )

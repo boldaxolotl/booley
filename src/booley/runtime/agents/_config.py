@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -54,15 +53,8 @@ def _make_backend(cli: str, auth: str) -> AgentBackend:
 
 
 def cli_usable(settings: AgentSettings, cli: str) -> bool:
-    """Whether *cli* has a credential under its policy: a sign-in, token, key or gateway.
-
-    ``visitor`` leaves the CLI its own precedence, so an inherited bearer token counts too.
-    """
-    policy = settings.auth_for(cli)
-    bearers = auth_token.SCRUB_ONLY_ENV_KEYS & auth_token.allowed_credential_keys(cli, policy)
-    if any((os.environ.get(key) or "").strip() for key in bearers):
-        return True
-    return auth_token.cli_logged_in(cli, policy)
+    """Whether *cli* has a credential under its policy: a sign-in, token, key or gateway."""
+    return auth_token.credential_usable(cli, settings.auth_for(cli))
 
 
 def _with_launch_default(settings: AgentSettings) -> AgentSettings:

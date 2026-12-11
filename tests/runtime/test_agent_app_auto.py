@@ -208,10 +208,11 @@ def test_auto_choice_reaches_every_consumer(sandbox, monkeypatch, capsys, kind):
         settings = get_agent_settings()
         assert (settings.default_cli, settings.auth_for(app)) == (app, policy)
     findings = _doctor_findings(_VISITOR_PROJECT)
-    assert [f.message for f in findings if f.severity.value == "fail"] == []
+    # Doctor grades the start's choice; with no credential, no offered CLI is usable.
+    fails = [f.subject for f in findings if f.severity.value == "fail"]
+    assert fails == (["claude"] if kind == "nothing" else [])
     assert [f.subject for f in findings if f.check_id == "agent.credential-policy"] == []
-    # Doctor audits Claude until set grading (#7236), then the start's choice.
-    assert _audited_clis(findings) == {"claude", *clis}
+    assert _audited_clis(findings) == set(clis)
     assert _graded_on_the_gateway(findings) == (policy == "gateway")
 
 
@@ -224,10 +225,7 @@ def test_consumers_keep_the_start_choice_when_a_credential_appears_later(
     _give("claude-login", sandbox.home, monkeypatch)  # appears after the start resolved
 
     findings = _doctor_findings(_VISITOR_PROJECT)
-    assert (_audited_clis(findings), _graded_on_the_gateway(findings)) == (
-        {"claude", "codex"},
-        True,
-    )
+    assert (_audited_clis(findings), _graded_on_the_gateway(findings)) == ({"codex"}, True)
     assert (get_agent_settings().default_cli, get_agent_settings().auth_for("codex")) == (
         "codex",
         "gateway",
@@ -423,7 +421,7 @@ def test_doctor_reports_the_auto_choice_and_accepts_an_unpinned_auto_spec(
     ]
 
 
-def test_doctor_fails_only_the_default_cli_without_a_recorded_auth(sandbox, monkeypatch, capsys):
+def test_doctor_fails_each_offered_cli_without_a_recorded_auth(sandbox, monkeypatch, capsys):
     _give("both", sandbox.home, monkeypatch)
     _start(capsys)
 
@@ -436,7 +434,8 @@ def test_doctor_fails_only_the_default_cli_without_a_recorded_auth(sandbox, monk
             )
         )
         assert [f.subject for f in findings if f.check_id == "agent.credential-policy"] == [
-            "claude"
+            "claude",
+            "codex",
         ]
 
 
@@ -717,10 +716,10 @@ def test_a_vanished_codex_key_is_not_mistaken_for_a_login(sandbox, monkeypatch, 
     assert 'model_provider = "booley_gateway"' in _codex_config(sandbox.home)
 
 
-def test_auth_status_reports_claude_under_its_own_policy_after_a_gateway_start(
+def test_auth_status_after_a_gateway_start_reports_the_gateway_codex_only(
     sandbox, monkeypatch, capsys
 ):
-    """Every Agent CLI is reported (ADR 0110); the gateway start routes Codex only."""
+    """The start offers only Codex on the gateway, so the report names no Claude (ADR 0110)."""
     _give("gateway", sandbox.home, monkeypatch)
     _start(capsys)
     capsys.readouterr()
@@ -730,13 +729,15 @@ def test_auth_status_reports_claude_under_its_own_policy_after_a_gateway_start(
     output = capsys.readouterr()
     text = output.out + output.err
     assert code == 0
-    assert "claude: auth policy 'visitor'" in text
+    assert "claude:" not in text
     assert "routes Codex only" not in text
     assert "codex: agents run on the gateway at" in text
 
 
-def test_auth_status_in_a_project_reports_every_cli_under_auto(sandbox, monkeypatch, capsys):
-    """The start choice does not narrow the report: every Agent CLI, Claude first."""
+def test_auth_status_in_a_project_reports_the_start_choice_under_auto(
+    sandbox, monkeypatch, capsys
+):
+    """The start's choice is the set the Sandbox offers: a Codex-only start reports Codex."""
     _give("codex-api-key", sandbox.home, monkeypatch)
     _start(capsys)
     capsys.readouterr()
@@ -747,7 +748,8 @@ def test_auth_status_in_a_project_reports_every_cli_under_auto(sandbox, monkeypa
     output = capsys.readouterr()
     text = output.out + output.err
     assert code == 0
-    assert text.index("claude: auth policy") < text.index("codex: auth policy")
+    assert "claude:" not in text
+    assert "codex: auth policy 'visitor'" in text
 
 
 def test_no_credential_value_reaches_the_record_or_the_status_line(sandbox, monkeypatch, capsys):

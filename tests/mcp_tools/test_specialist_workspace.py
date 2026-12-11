@@ -374,7 +374,7 @@ def test_snapshot_sanitizes_resolved_copy_roots_and_unregistered_scope(
     roots = [
         data / "selftest/sim/bad-overlay",
         data / "worktrees/case",
-        data / ".runtime/mutation/campaign/variants",
+        data / "build/mutation/campaign/variants",
         repo / "custom-logs/reverted",
         repo / "custom-runtime",
         repo / "custom-output",
