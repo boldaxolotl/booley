@@ -28,7 +28,7 @@ from booley.runtime import incontainer_git_identity, runtime_context, sandbox_sp
 from booley.runtime.images import image_identity, image_inspection
 from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.session import incontainer_setup, inspection, session_issuance, session_runtime
+from booley.runtime.session import incontainer_setup, inspection, session_issuance
 from tests.diagnostic_helpers import _issued_runtime_state
 from tests.docker_cli_guard import (
     route_bounded_captures_through_subprocess_run,
@@ -115,9 +115,6 @@ def patch_doctor_environment(
     )
     monkeypatch.setattr(session_issuance, "validate_issued", lambda _root, **_kw: issued)
     monkeypatch.setattr(session_issuance, "requested_license", lambda _root: None)
-    monkeypatch.setattr(
-        session_runtime, "up_without_recovery", lambda _root: "booley-session-test"
-    )
     comparison = (
         image_identity.Comparison(image_identity.Status.MATCH)
         if bakes_mismatch_detail is None

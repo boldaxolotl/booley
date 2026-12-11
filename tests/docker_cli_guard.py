@@ -14,7 +14,6 @@ from types import ModuleType
 
 import pytest
 
-from booley.flows import runtime_reality
 from booley.flows.fpga import vivado_startup
 from booley.harness import bootstrap, doctor, doctor_deep, sandbox, sandbox_stop_warning
 from booley.harness.setup import readiness
@@ -62,7 +61,7 @@ def route_docker_helper_through_subprocess_run(monkeypatch: pytest.MonkeyPatch) 
     For modules that fake the Docker CLI by patching ``subprocess.run``: the helper itself
     starts it with ``Popen``, which those fakes cannot see.  It also routes the bounded
     capture of the session runtime, ``host_docker``
-    (:func:`route_session_helpers_through_subprocess_run`) and ``HOST_DOCKER_MODULES``.
+    (:func:`route_session_helpers_through_subprocess_run`) and ``BOUNDED_CAPTURE_MODULES``.
     """
 
     def routed(args: list[str], *, timeout: float = 30, executable: str = "docker"):
@@ -79,18 +78,17 @@ def route_docker_helper_through_subprocess_run(monkeypatch: pytest.MonkeyPatch) 
 
     _record_run_docker(monkeypatch, routed)
     route_session_helpers_through_subprocess_run(monkeypatch)
-    route_bounded_capture_through_subprocess_run(monkeypatch, *HOST_DOCKER_MODULES)
+    route_bounded_capture_through_subprocess_run(monkeypatch, *BOUNDED_CAPTURE_MODULES)
 
 
-#: Host-side modules, besides the session runtime and ``host_docker``, whose timed Docker CLI
-#: commands go through ``platform_paths.run_captured_bounded``.
-HOST_DOCKER_MODULES = (
+#: Modules, besides the session runtime and ``host_docker``, whose timed commands go
+#: through ``platform_paths.run_captured_bounded``.
+BOUNDED_CAPTURE_MODULES = (
     bootstrap,
     doctor,
     doctor_deep,
     build_execution,
     readiness,
-    runtime_reality,
     sandbox,
     sandbox_stop_warning,
     server_inspection,
