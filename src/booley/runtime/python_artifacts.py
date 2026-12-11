@@ -7,13 +7,15 @@ import shlex
 from collections.abc import Mapping
 from pathlib import Path
 
+from booley.core import booley_dir_parts
+
 
 def python_artifact_root(environment: Mapping[str, str], fallback: Path) -> Path:
     """Return a stable Booley-owned root from an already-composed environment."""
     if runtime := environment.get("BOOLEY_RUNTIME_DIR"):
         return Path(runtime) / "python-artifacts"
     if project := environment.get("BOOLEY_DIR"):
-        return Path(project) / ".runtime" / "python-artifacts"
+        return booley_dir_parts.PYTHON_ARTIFACTS.under(Path(project))
     return fallback
 
 

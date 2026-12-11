@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from booley.core import docker_cli
 from booley.core.booley_dir import BooleyPaths
-from booley.core.booley_dir_parts import PROJECT_DOCKER
+from booley.core.booley_dir_parts import BOOLEY_TOML, PROJECT_DOCKER
 from booley.core.boundary import (
     BoundaryError,
     is_str_list,
@@ -501,7 +501,7 @@ def _project_docker_dir(project_root: Path) -> Path:
 
 def _sandbox_config(project_root: Path) -> dict[str, object]:
     try:
-        config = _direct_booley_dir(project_root) / "booley.toml"
+        config = BOOLEY_TOML.under(_direct_booley_dir(project_root))
     except FileNotFoundError:
         return {}
     if not config.is_file():

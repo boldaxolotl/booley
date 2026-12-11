@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from booley.core import booley_dir_parts
 from booley.core.boundary import BoundaryError, as_str, require_dict
 from booley.core.sandbox_layout import PROJECT_DATA_MOUNT_PATH
 
@@ -63,7 +64,7 @@ def _identity_field(git: Mapping[str, Any], field: str, default: str) -> str:
 
 def load_git_identity(booley_dir: Path) -> GitIdentity:
     """Load ``[agent.git]`` from the Project's ``booley.toml``."""
-    path = booley_dir / "booley.toml"
+    path = booley_dir_parts.BOOLEY_TOML.under(booley_dir)
     if not path.is_file():
         return GitIdentity(_DEFAULT_NAME, _DEFAULT_EMAIL)
     try:

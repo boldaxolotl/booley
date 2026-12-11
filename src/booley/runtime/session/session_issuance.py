@@ -28,7 +28,7 @@ from booley.config.gateway import (
 )
 from booley.config.host_config import HostConfigError, load_host_policy
 from booley.config.sandbox import project_sandbox_image
-from booley.core import atomic_files, docker_cli
+from booley.core import atomic_files, booley_dir_parts, docker_cli
 from booley.core.booley_layout import BooleyLayoutError, SymlinkedBooleyDirError
 from booley.core.boundary import (
     BoundaryError,
@@ -1151,7 +1151,8 @@ def _project_identity_environment(project_data: Path) -> dict[str, str]:
         return git_identity_environment(load_git_identity(project_data))
     except GitIdentityError as exc:
         raise ProjectConfigError(
-            f"invalid [agent.git] identity: {exc}", project_data / "booley.toml"
+            f"invalid [agent.git] identity: {exc}",
+            booley_dir_parts.BOOLEY_TOML.under(project_data),
         ) from exc
 
 

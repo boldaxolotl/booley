@@ -13,6 +13,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
+from booley.core import booley_dir_parts
 from booley.core.file_lock import release_file_lock, wait_for_file_lock
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.incontainer_git_identity import (
@@ -52,7 +53,7 @@ def mark_fusesoc_ignore(booley_dir: Path) -> None:
     ignored.
     """
     booley_dir.mkdir(parents=True, exist_ok=True)
-    marker = booley_dir / "FUSESOC_IGNORE"
+    marker = booley_dir_parts.FUSESOC_IGNORE.under(booley_dir)
     if not marker.is_file():
         with suppress(OSError):
             marker.write_bytes(_MARKER_LINE)
@@ -61,7 +62,7 @@ def mark_fusesoc_ignore(booley_dir: Path) -> None:
 @contextmanager
 def _parent_git_lock(booley_dir: Path) -> Iterator[None]:
     """Serialize writes to the parent repository's Git config with concurrent creations."""
-    folder = booley_dir / "worktrees" / ".locks"
+    folder = booley_dir_parts.WORKTREES.under(booley_dir) / ".locks"
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / "_parent_git.lock").open("a+", encoding="utf-8") as handle:
         wait_for_file_lock(handle, timeout_s=_PARENT_LOCK_TIMEOUT_S)

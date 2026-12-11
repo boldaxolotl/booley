@@ -25,6 +25,7 @@ from typing import Any
 from booley.audit import health as policy
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
 from booley.audit.health import HealthSnapshot
+from booley.core import booley_dir_parts
 from booley.core.atomic_files import atomic_write_text
 from booley.core.booley_dir import BooleyPaths, contains, resolve_main_checkout_root
 from booley.core.boundary import as_dict
@@ -34,7 +35,6 @@ from booley.core.sharing_retry import read_file_bytes
 from booley.core.timefmt import parse_timestamp, rfc3339_from_datetime, utc_now_rfc3339
 from booley.runtime import doctor_stamp
 
-_STATE_DIR = Path("runtime") / "doctor"
 _REPORT_NAME = "last.json"
 _TRANSCRIPT_NAME = "last.log"
 _ANNOUNCEMENTS_NAME = "announcements.json"
@@ -59,7 +59,7 @@ _INPUT_LABELS = {
 
 def state_dir(booley_dir: Path) -> Path:
     """Return the automatic Doctor runtime directory."""
-    return booley_dir / _STATE_DIR
+    return booley_dir_parts.DOCTOR_STATE.under(booley_dir)
 
 
 def report_path(booley_dir: Path) -> Path:
@@ -86,7 +86,7 @@ def _path_identity(path: Path) -> str | None:
 
 def _core_digest(project_root: Path, booley_dir: Path) -> str:
     """Hash authored core descriptions without scanning runtime worktrees."""
-    roots = [("project", project_root), ("booley-cores", booley_dir / "cores")]
+    roots = [("project", project_root), ("booley-cores", booley_dir_parts.CORES.under(booley_dir))]
     entries: list[tuple[str, Path]] = []
     for origin, root in roots:
         if not root.is_dir():
@@ -115,17 +115,21 @@ def compute_fingerprint(booley_dir: Path, project_root: Path) -> dict[str, Any]:
     project_root = resolve_main_checkout_root(project_root)
 
     fingerprint: dict[str, Any] = doctor_stamp.compute_fingerprint(booley_dir, project_root)
-    for name in ("tests.toml", "AGENTS.md"):
-        fingerprint[f"{name}_sha256"] = file_sha256_or_none(booley_dir / name)
+    # Explicit keys: a later row move must not rename persisted fingerprint keys.
+    for key, entry in (
+        ("tests.toml", booley_dir_parts.TESTS_TOML),
+        ("AGENTS.md", booley_dir_parts.AGENTS_MD),
+    ):
+        fingerprint[f"{key}_sha256"] = file_sha256_or_none(entry.under(booley_dir))
     # Booley ignores configs.toml: Doctor only warns that the file exists.
-    fingerprint["configs_toml_present"] = (booley_dir / "configs.toml").exists()
+    fingerprint["configs_toml_present"] = booley_dir_parts.CONFIGS_TOML.under(booley_dir).exists()
     for name in ("AGENTS.md", "CLAUDE.md"):
         fingerprint[f"root_{name}_identity"] = _path_identity(project_root / name)
     fingerprint["core_files_sha256"] = _core_digest(project_root, booley_dir)
     fingerprint["booley_version"] = booley.__version__
     # Only this input retries: Booley writes and polls it; elsewhere an error just reports drift.
     fingerprint["upgrade_review_sha256"] = file_sha256_or_none(
-        booley_dir / "runtime" / "upgrade_review.json", retry_sharing=True
+        booley_dir_parts.UPGRADE_REVIEW.under(booley_dir), retry_sharing=True
     )
     return fingerprint
 

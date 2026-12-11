@@ -10,6 +10,7 @@ from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Literal, overload
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, contains
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.checkout_role import SourceCheckoutProjectError, require_project_checkout
@@ -205,7 +206,7 @@ def _session_owner(checkout: Path) -> Path:
     """
     from booley.runtime.project_repositories import GitDirectoryInspectionError, git_directories
 
-    owner = located_worktree_owner(checkout, ("worktrees",))
+    owner = located_worktree_owner(checkout, (booley_dir_parts.WORKTREES,))
     if owner is not None:
         return owner
     try:
