@@ -334,6 +334,31 @@ def read_core(core_file: Path | str) -> dict[str, Any]:
     return dict(doc)
 
 
+@dataclass(frozen=True)
+class CoreDocuments:
+    """One read of every discovered ``.core``.
+
+    Documents are keyed by discovered path, in discovery order, so classification
+    rebases a symlinked core's files from the link's directory; read failures keep
+    discovery order so the first one is raised first.
+    """
+
+    documents: Mapping[Path, dict[str, Any]]
+    failures: tuple[FuseSocError, ...]
+
+
+def read_core_documents(project_root: Path | str) -> CoreDocuments:
+    """Read every authored ``.core`` once, keeping each read failure apart."""
+    documents: dict[Path, dict[str, Any]] = {}
+    failures: list[FuseSocError] = []
+    for core_file in discover_cores(project_root):
+        try:
+            documents[core_file] = read_core(core_file)
+        except FuseSocError as exc:
+            failures.append(exc)
+    return CoreDocuments(documents, tuple(failures))
+
+
 def core_target_flow_options(core_doc: Mapping[str, Any], name: str) -> Mapping[str, Any]:
     """Return a Target's declared ``flow_options`` mapping, ``{}`` when absent or not a mapping."""
     targets = core_doc.get("targets") or {}

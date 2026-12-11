@@ -33,8 +33,10 @@ from tests.conftest import require_symlinks, symlink_or_skip
 from tests.fusesoc_test_support import CORE_TEXT as _CORE_TEXT
 from tests.fusesoc_test_support import (
     INHERITED_CORE_TEXT,
+    count_core_reads,
     fusesoc_setup_runner,
     symlinked_booley_dir,
+    write_comparison_project,
 )
 from tests.fusesoc_test_support import write_core as _write_core
 from tests.test_fusesoc_registry import _handle, _leaf_core, _parsed, _ref, _root_core, _sources
@@ -744,6 +746,30 @@ class TestResolveTargetHandleMocked:
         assert resolved.files[0].is_tb
         with pytest.raises(FuseSocError, match=r"design\.core"):
             target_sources.classified_sources(tmp_path, strict=True)
+
+    def test_inherited_untagged_tb_tag_is_restored_from_one_core_read(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        # A dependency's untagged harness is a TB by inference; the restore reads each
+        # core once to recover that role FuseSoC's EDAM writer dropped (#6983).
+        root = write_comparison_project(tmp_path / "proj", "inherited")
+        handle = TargetCatalog.build(root).select("sim")
+        build_root = tmp_path / "build"
+        edam = (
+            build_root / "acme_ip_top_1.0" / "sim" / "acme_ip_top_1.0.eda.yml",
+            "name: top\ntoplevel: top\nfiles:\n"
+            "- {name: ../../dep/tb/harness.cpp, file_type: cppSource}\n"
+            "- {name: ../../rtl/top.sv, file_type: systemVerilogSource}\n",
+        )
+        reads = count_core_reads(monkeypatch)
+
+        resolved = resolve_target_handle(
+            handle, build_root=build_root, runner=fusesoc_setup_runner(edam=edam)
+        )
+
+        roles = {Path(item.name).name: item.is_tb for item in resolved.files}
+        assert roles == {"harness.cpp": True, "top.sv": False}
+        assert reads.count("dep.core") == 1, f"resolution re-read dep.core: {reads}"
 
     def test_resolving_target_runs_no_extra_core_graph_inspection(self, tmp_path, monkeypatch):
         from booley.fusesoc import target_inspection

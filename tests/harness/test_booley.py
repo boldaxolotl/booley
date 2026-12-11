@@ -255,18 +255,6 @@ def _fail_init(monkeypatch, failure):
     monkeypatch.setattr(init_cmd, "run_init", MagicMock(side_effect=failure))
 
 
-def _fail_doctor(monkeypatch, failure):
-    from booley.harness import doctor
-    from booley.runtime.session import session_runtime
-
-    def exercise_runtime(*_args, **_kwargs):
-        # Kept private: only Doctor's own flow runtime starts the Sandbox, and through Docker.
-        doctor._DoctorFlowRuntime(Path("/project"), "docker").command(["true"])
-
-    monkeypatch.setattr(doctor, "run_doctor_result", exercise_runtime)
-    monkeypatch.setattr(session_runtime, "up_without_recovery", MagicMock(side_effect=failure))
-
-
 def _fail_auth(monkeypatch, failure):
     from booley.harness import auth_cmd
 
@@ -290,11 +278,10 @@ def _fail_eda(monkeypatch, failure):
     [
         (["bootstrap"], _fail_bootstrap),
         (["init"], _fail_init),
-        (["doctor"], _fail_doctor),
         (["auth", "--cli", "codex"], _fail_auth),
         (["eda", "grant", "revoke", "/project", "--kind", "vivado"], _fail_eda),
     ],
-    ids=["bootstrap", "init", "doctor", "auth", "eda"],
+    ids=["bootstrap", "init", "auth", "eda"],
 )
 def test_lifecycle_timeout_reaches_main_once_without_traceback(
     argv, fail, host_main, monkeypatch, capsys
@@ -1111,6 +1098,8 @@ def test_selected_source_checkout_is_refused(
     (project / ".booley").mkdir(parents=True)
     selected, cwd = (source, project) if selected_source else (project, source)
     monkeypatch.chdir(cwd)
+    if command == "doctor":
+        place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)  # `booley doctor` runs only there
     roots = []
     # The handler's argument is the one witness of the selected root; the commands run Docker.
     monkeypatch.setitem(tlr._EARLY_COMMANDS, command, lambda _args, root: roots.append(root) or 0)

@@ -39,6 +39,7 @@ from booley.config.feature_flags import (
     readable_features,
 )
 from booley.config.retired import RetiredConfigError, refuse_retired_config
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.core.egress_modes import EGRESS_MODES
 from booley.harness import cheatsheet, coverage_cli, resources_cli, upgrade_cli
@@ -86,7 +87,7 @@ COMMAND_LOCATIONS = {
     "worktree": CommandLocation.SESSION_RUNTIME,
     "cheat": CommandLocation.EITHER,
     "coverage": CommandLocation.EITHER,
-    "doctor": CommandLocation.EITHER,
+    "doctor": CommandLocation.SESSION_RUNTIME,
     "bootstrap": CommandLocation.HOST,
     "init": CommandLocation.EITHER,
     "eda": CommandLocation.HOST,
@@ -1608,9 +1609,9 @@ def _discover_project_mcp_tools(project_root: Path) -> list[McpToolInfo]:
     from booley.mcp.registry import discover_mcp_tools
 
     return discover_mcp_tools(
-        project_mcp_tools_dir=Path(os.path.normpath(project_root.absolute()))
-        / BOOLEY_DIR_NAME
-        / "mcp_tools"
+        project_mcp_tools_dir=booley_dir_parts.MCP_TOOLS.under(
+            Path(os.path.normpath(project_root.absolute())) / BOOLEY_DIR_NAME
+        )
     )
 
 
@@ -1798,7 +1799,7 @@ def _cmd_specialist(args: argparse.Namespace, project_root: Path) -> int:
 
     config, flows = get_endpoint_config(project_root)
     try:
-        project_tools = BooleyPaths.for_checkout(project_root).checkout_dir / "mcp_tools"
+        project_tools = BooleyPaths.for_checkout(project_root).path(booley_dir_parts.MCP_TOOLS)
     except FileNotFoundError:
         project_tools = None
     endpoints = discover_mcp_tools(
@@ -2085,8 +2086,8 @@ def _reject_source_project_command(command: str, project_root: Path) -> int | No
 # Runtime-location table (ADR 0028 Decision 2): where each command may run.
 # Container-only commands ARE the Booley workflow — they act on the Session
 # Runtime. Host-only commands create/serve the container boundary itself.
-# `doctor` is dual (context-aware checks inside); `host doctor` diagnoses the host
-# from the host; `cheat` runs anywhere.
+# `doctor` checks the Project from inside the Sandbox; `host doctor` diagnoses the
+# host from the host; `cheat` runs anywhere.
 # `shell` needs host Docker too, but keeps its own tailored refusal in
 # _cmd_shell ("you are already inside a sandbox — just use this shell").
 _CONTAINER_ONLY_COMMANDS = frozenset(
@@ -2253,7 +2254,7 @@ def _optional_project_root(args: argparse.Namespace) -> Path | None:
         root = require_project_checkout(root)
         booley_dir = BooleyPaths.for_checkout(root).checkout_dir
         require_project_checkout(booley_dir)
-        require_project_checkout(booley_dir / "mcp_tools")
+        require_project_checkout(booley_dir_parts.MCP_TOOLS.under(booley_dir))
         return root
     except (
         ProjectRootDiscoveryError,
@@ -2284,7 +2285,7 @@ def _auth_project_root(args: argparse.Namespace) -> Path | None:
     if root is None:
         return None
     for candidate in (root, *root.parents):
-        own_state = (candidate / ".booley").is_dir() or (candidate / "booley.toml").is_file()
+        own_state = (candidate / BOOLEY_DIR_NAME).is_dir() or (candidate / "booley.toml").is_file()
         if own_state and BooleyPaths.for_authoritative_root(candidate).checkout_dir.is_dir():
             return candidate
         if (candidate / ".git").exists():

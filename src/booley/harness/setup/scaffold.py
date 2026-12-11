@@ -36,6 +36,7 @@ from pathlib import Path
 
 import tomlkit
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.booley_dir_parts import in_linked_worktree
 from booley.harness.setup.common import InitContext, err, info, ok, warn
@@ -133,17 +134,17 @@ def _scaffold_inputs_available(ctx: InitContext) -> bool:
         )
         ctx.record("scaffold", "err", "existing design files")
         return False
-    for cfg_name in ("booley.toml", "tests.toml"):
-        cfg = ctx.project_root / ".booley" / cfg_name
+    for entry in (booley_dir_parts.BOOLEY_TOML, booley_dir_parts.TESTS_TOML):
+        cfg = entry.under(ctx.project_root / BOOLEY_DIR_NAME)
         # A completed plain `booley init` wrote `[agent]` into booley.toml.
         if _config_is_populated(
-            cfg, ignored_tables=("agent",) if cfg_name == "booley.toml" else ()
+            cfg, ignored_tables=("agent",) if entry is booley_dir_parts.BOOLEY_TOML else ()
         ):
             err(
                 f"{cfg} is already populated — scaffold would overwrite deliberate "
                 "config. Remove it first if you really want a fresh start."
             )
-            ctx.record("scaffold", "err", f"{cfg_name} already populated")
+            ctx.record("scaffold", "err", f"{entry.pattern} already populated")
             return False
     return True
 
@@ -1049,7 +1050,7 @@ def _inspect_hidden_footprint(ctx: InitContext) -> _HiddenFootprint | None:
     """
     booley_dir = ctx.project_root / BOOLEY_DIR_NAME
     exclude_entries = git_exclude_entries(ctx.project_root, (BOOLEY_DIR_NAME,))
-    inner_git = booley_dir / ".git"
+    inner_git = booley_dir_parts.LEFTOVER_GIT.under(booley_dir)
     if _has_entry(inner_git):
         err(
             f"{inner_git} is present, and Booley never deletes `.booley/.git` "
@@ -1126,7 +1127,9 @@ def _prepare_scaffold(ctx: InitContext, args) -> _PreparedScaffold | None:
         return None
 
     files = scaffold_files(choices)
-    _keep_agent_table(files, ctx.project_root / ".booley" / "booley.toml")
+    _keep_agent_table(
+        files, booley_dir_parts.BOOLEY_TOML.under(ctx.project_root / BOOLEY_DIR_NAME)
+    )
 
     plan = _plan_scaffold_files(ctx, files)
     if plan.blockers:
@@ -1190,7 +1193,9 @@ def step_scaffold(ctx: InitContext, args) -> bool:
 
 def _publish_scaffold_origin(ctx: InitContext) -> bool:
     try:
-        record_scaffold_origin(ctx.project_root / ".booley/booley.toml")
+        record_scaffold_origin(
+            booley_dir_parts.BOOLEY_TOML.under(ctx.project_root / BOOLEY_DIR_NAME)
+        )
     except OSError as exc:
         err(f"could not record successful scaffold origin: {exc}")
         ctx.record("scaffold", "err", str(exc))

@@ -249,7 +249,9 @@ def test_real_handlers_run_in_the_selected_checkout(projects, monkeypatch, capsy
 def test_dispatch_hands_the_selected_checkout_to_the_handler(
     projects, monkeypatch, capsys, argv, selected, notices
 ):
-    place(monkeypatch, RuntimeLocation.HOST)
+    # `booley doctor` runs in the Sandbox; the other commands here run on the host.
+    sandbox = argv[0] == "doctor"
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX if sandbox else RuntimeLocation.HOST)
     calls = record_dispatch(
         monkeypatch, *("session", "doctor", "cleanup", "upgrade", "init", "auth", "cheat", "shell")
     )

@@ -113,24 +113,18 @@ def _core_depend_entries(core_doc: Mapping[str, Any]) -> set[tuple[str, str]]:
 def _index_core_documents(
     project_root: Path, documents: Mapping[Path, Mapping[str, Any]] | None = None
 ) -> tuple[dict[Path, Mapping[str, Any]], dict[str, list[Path]]]:
-    """Capture/index core documents, or index a catalog's frozen capture."""
+    """Capture/index core documents, or index a catalog's frozen capture.
+
+    Unreadable cores are left out of a fresh capture.
+    """
+    if documents is None:
+        documents = core_discovery.read_core_documents(project_root).documents
+    docs = {core_file.resolve(): doc for core_file, doc in documents.items()}
     by_key: dict[str, list[Path]] = {}
-    docs: dict[Path, Mapping[str, Any]] = {}
-    source_documents = documents
-    if source_documents is None:
-        captured: dict[Path, Mapping[str, Any]] = {}
-        for core_file in core_discovery.discover_cores(project_root):
-            try:
-                captured[core_file.resolve()] = core_discovery.read_core(core_file)
-            except FuseSocError:
-                continue
-        source_documents = captured
-    for core_file, doc in source_documents.items():
-        resolved_core_file = core_file.resolve()
-        docs[resolved_core_file] = doc
+    for core_file, doc in docs.items():
         vlnv = doc.get("name")
         if isinstance(vlnv, str) and vlnv:
-            by_key.setdefault(_vlnv_key(vlnv), []).append(resolved_core_file)
+            by_key.setdefault(_vlnv_key(vlnv), []).append(core_file)
     return docs, by_key
 
 
@@ -479,20 +473,45 @@ def _dependency_fileset_names(doc: Mapping[str, Any]) -> list[str]:
     return list(filesets) if isinstance(filesets, Mapping) else []
 
 
+def _selected_core_document(
+    ref: TargetRef, indexed: Mapping[Path, Mapping[str, Any]]
+) -> Mapping[str, Any]:
+    """The selected Target's core document; one missing from *indexed* is read, so it raises."""
+    doc = indexed.get(ref.core_file.resolve())
+    return doc if doc is not None else core_discovery.read_core(ref.core_file)
+
+
+def _effective_tb_files(root: Path, documents: Mapping[Path, Mapping[str, Any]]) -> set[str]:
+    """The testbench files :func:`classified_sources` reports, from already-read documents."""
+    return set(_classify(root, _usable_classification_documents(documents), strict=False).tb_files)
+
+
 def target_source_files_for_ref(
     project_root: Path | str,
     ref: TargetRef,
     include_dependencies: bool = False,
     *,
     include_headers: bool = False,
+    documents: Mapping[Path, Mapping[str, Any]] | None = None,
 ) -> CoreSources:
-    """Partition sources for a Target reference already resolved by the caller."""
-    doc = core_discovery.read_core(ref.core_file)
+    """Partition sources for a Target reference already resolved by the caller.
+
+    *documents* (discovered ``.core`` path to document) is a capture the caller
+    already read; without it every core is read once here. The effective TB set,
+    the dependency closure, and each partitioned core come from that one capture.
+    Every closure core besides the selected one is in that capture, so an
+    unreadable dependency is never partitioned: resolution reports it.
+    """
+    root = Path(project_root).resolve()
+    if documents is None:
+        documents = core_discovery.read_core_documents(root).documents
+    indexed, _by_key = _index_core_documents(root, documents)
+    doc = _selected_core_document(ref, indexed)
     targets = doc.get("targets") or {}
     target_def = targets.get(ref.name) if isinstance(targets, Mapping) else None
     rtl: list[str] = []
     tb: list[str] = []
-    effective_tb = set(classified_sources(project_root).tb_files)
+    effective_tb = _effective_tb_files(root, documents)
     _partition_fileset_files(
         ref.core_file,
         project_root,
@@ -505,14 +524,9 @@ def target_source_files_for_ref(
     )
 
     if include_dependencies:
-        closure = _selectable_core_closure_for_refs(Path(project_root), [ref])
-        for core_file in sorted(closure):
-            if core_file == ref.core_file:
-                continue  # already partitioned above, per the selected Target
-            try:
-                dep_doc = core_discovery.read_core(core_file)
-            except FuseSocError:
-                continue  # an unreadable dependency is resolve-time's to report
+        closure = _selectable_core_closure_for_refs(root, [ref], documents=documents)
+        for core_file in sorted(closure - {ref.core_file}):
+            dep_doc = indexed[core_file]
             _partition_fileset_files(
                 core_file,
                 project_root,
@@ -836,25 +850,37 @@ def _validate_classification_targets(targets: Any, core_file: Path) -> None:
                 raise FuseSocError(f"{core_file}: Target {name}.{key} must be array of strings")
 
 
+def _usable_classification_documents(
+    documents: Mapping[Path, Mapping[str, Any]],
+) -> dict[Path, Mapping[str, Any]]:
+    """Keep the documents whose declarations classification can read."""
+    usable: dict[Path, Mapping[str, Any]] = {}
+    for core_file, doc in documents.items():
+        try:
+            _validate_classification_doc(doc, core_file)
+        except FuseSocError:
+            continue
+        usable[core_file] = doc
+    return usable
+
+
 def _classification_documents(root: Path, *, strict: bool) -> dict[Path, Mapping[str, Any]]:
+    """Read classification documents; strict raises the first unusable core."""
+    if not strict:
+        return _usable_classification_documents(core_discovery.read_core_documents(root).documents)
     documents: dict[Path, Mapping[str, Any]] = {}
     for core_file in core_discovery.discover_cores(root):
-        try:
-            doc = core_discovery.read_core(core_file)
-            _validate_classification_doc(doc, core_file)
-            documents[core_file] = doc
-        except FuseSocError:
-            if strict:
-                raise
-    if strict and not documents:
+        doc = core_discovery.read_core(core_file)
+        _validate_classification_doc(doc, core_file)
+        documents[core_file] = doc
+    if not documents:
         raise FuseSocError("category isolation requires a usable .core; run booley setup")
     return documents
 
 
 def _classification_declarations(
-    root: Path, *, strict: bool
+    root: Path, documents: Mapping[Path, Mapping[str, Any]], *, strict: bool
 ) -> dict[str, list[tuple[str, bool, str]]]:
-    documents = _classification_documents(root, strict=strict)
     sim_sets = _sim_fileset_inventory(root, documents)
     declarations: dict[str, list[tuple[str, bool, str]]] = {}
     for core_file, doc in documents.items():
@@ -877,7 +903,15 @@ def classified_sources(project_root: Path | str, *, strict: bool = False) -> Cor
     Strict isolation refuses unusable cores; diagnostic diff callers retain the
     no-core fallback. Sim inference follows cheap dependency declarations only.
     """
-    declarations = _classification_declarations(Path(project_root).resolve(), strict=strict)
+    root = Path(project_root).resolve()
+    return _classify(root, _classification_documents(root, strict=strict), strict=strict)
+
+
+def _classify(
+    root: Path, documents: Mapping[Path, Mapping[str, Any]], *, strict: bool
+) -> CoreSources:
+    """Classify already-read documents' declarations as RTL or testbench sources."""
+    declarations = _classification_declarations(root, documents, strict=strict)
     rtl: list[str] = []
     tb: list[str] = []
     for path, roles in declarations.items():

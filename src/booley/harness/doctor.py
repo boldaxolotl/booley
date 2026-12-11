@@ -42,6 +42,7 @@ from booley.config.flow_enablement import flow_enabled_from_config
 from booley.config.gateway import GATEWAY_AUTH
 from booley.config.jobs import SeatCapError, parse_seat_caps, seat_cap_fix
 from booley.config.project_config import lookup_target_section, normalize_tests_toml
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, contains, is_main_checkout
 from booley.core.boundary import (
     BoundaryError,
@@ -901,7 +902,7 @@ def _check_worktree_core_shadow_guard(
     from booley.runtime.worktrees import worktree_state_dir
 
     _warn = warning_sink(_warn, "fusesoc.worktree-core-shadow")
-    marker = booley_dir / "FUSESOC_IGNORE"
+    marker = booley_dir_parts.FUSESOC_IGNORE.under(booley_dir)
     if marker.is_file():
         _pass(
             "FUSESOC_IGNORE present (worktree .core copies can't shadow source at the "
@@ -912,7 +913,9 @@ def _check_worktree_core_shadow_guard(
     init = runtime_context.booley_init_hint(
         code=True, checkout=runtime_context.booley_dir_init_checkout(booley_dir, project_root)
     )
-    worktrees = worktree_state_dir(project_root, booley_dir=booley_dir) / "worktrees"
+    worktrees = booley_dir_parts.WORKTREES.under(
+        worktree_state_dir(project_root, booley_dir=booley_dir)
+    )
     shadow_cores = [
         p for sub in (worktrees, booley_dir) if sub.is_dir() for p in sub.rglob("*.core")
     ]
@@ -2158,7 +2161,7 @@ def _check_project_gitignore(
             checkout=runtime_context.booley_dir_init_checkout(booley_dir, checkout)
         )
     )
-    gitignore = booley_dir / ".gitignore"
+    gitignore = booley_dir_parts.GITIGNORE.under(booley_dir)
     if not gitignore.is_file():
         _warn(".booley/.gitignore missing; transient Booley state may be tracked", fix)
         return
@@ -2345,7 +2348,9 @@ def _check_disabled_endpoints(project: ProjectAudit, _note: Check) -> None:
 
     try:
         specialists, flows = parse_endpoint_config(project.booley_toml)
-        inventory = discover_mcp_inventory(project_mcp_tools_dir=project.booley_dir / "mcp_tools")
+        inventory = discover_mcp_inventory(
+            project_mcp_tools_dir=booley_dir_parts.MCP_TOOLS.under(project.booley_dir)
+        )
         enabled = filter_mcp_tools(inventory, specialist_config=specialists, flow_config=flows)
     except EndpointConfigError:
         return
@@ -3423,7 +3428,7 @@ def _load_tests_toml_normalized(project: ProjectAudit) -> dict[str, dict]:
     Invalidity is reported by ``target_test_plan_inspection``, not this reader — the
     cocotb owner's request just degrades to the no-tests view.
     """
-    tests_path = project.booley_dir / "tests.toml"
+    tests_path = booley_dir_parts.TESTS_TOML.under(project.booley_dir)
     if not tests_path.exists():
         return {}
     try:
@@ -3460,7 +3465,7 @@ def _native_dependency_request(project: ProjectAudit) -> NativeDependencyRequest
     return NativeDependencyRequest(
         project_root=project.project_root,
         sources=tuple(_native_dependency_sources(project)),
-        dockerfile=project.common_booley_dir / "docker" / "Dockerfile",
+        dockerfile=booley_dir_parts.PROJECT_DOCKER.under(project.common_booley_dir) / "Dockerfile",
     )
 
 
@@ -4343,7 +4348,7 @@ def _first_smoke_test(project: ProjectAudit, target: str) -> str | None:
     self-test grading compares with. Without an entry, return None (no --test:
     the Target's single/default run).
     """
-    tests_path = project.booley_dir / "tests.toml"
+    tests_path = booley_dir_parts.TESTS_TOML.under(project.booley_dir)
     if tests_path.is_file():
         try:
             with tests_path.open("rb") as f:

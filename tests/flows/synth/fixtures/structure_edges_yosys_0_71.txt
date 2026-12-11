@@ -1,0 +1,138 @@
+--- rtl.sv ---
+// A loop through a mux select is a combinational loop, not a latch
+module selloop (input logic a, input logic b, output logic y);
+  assign y = y ? a : b;
+endmodule
+
+// A type parameter and a value parameter in one specialization
+module tvlat #(parameter type T = logic, parameter int W = 1)
+  (input T [W-1:0] d, input logic g, output T [W-1:0] q);
+  always_comb if (g) q = d;
+endmodule
+
+// Two latches on block-local variables
+module locals (input logic g, input logic a, input logic b, output logic x, output logic y);
+  always_comb begin
+    logic t;
+    if (g) t = a;
+    x = t;
+  end
+  always_comb begin
+    logic u;
+    if (g) u = b;
+    y = u;
+  end
+endmodule
+
+// A tristate instance port and a module input drive one net
+module tdrv (input logic en, input logic d, output tri pad);
+  assign pad = en ? d : 1'bz;
+endmodule
+
+module rev (input logic a, input logic b, input logic g, input logic en,
+            input logic [1:0] d2, input logic mix,
+            output logic y, output logic [1:0] q1, output logic [3:0] q2,
+            output logic x, output logic z);
+  selloop u_s (.a(a), .b(b), .y(y));
+  tvlat #(.T(logic [1:0]), .W(1)) u_t1 (.d(d2), .g(g), .q(q1));
+  tvlat #(.T(logic [1:0]), .W(2)) u_t2 (.d({d2, d2}), .g(g), .q(q2));
+  locals u_l (.g(g), .a(a), .b(b), .x(x), .y(z));
+  tdrv u_d (.en(en), .d(a), .pad(mix));
+endmodule
+--- sv2v/structure_rev.txt ---
+BOOLEY_LATCH_CELLS
+$paramod\tvlat_901D0\W=s32'00000000000000000000000000000010/$auto$proc_dlatch.cc:649:proc_dlatch$34
+locals/$auto$proc_dlatch.cc:649:proc_dlatch$45
+locals/$auto$proc_dlatch.cc:649:proc_dlatch$48
+$paramod\tvlat_901D0\W=s32'00000000000000000000000000000001/$auto$proc_dlatch.cc:649:proc_dlatch$59
+BOOLEY_LATCH_SIGNALS
+$paramod\tvlat_901D0\W=s32'00000000000000000000000000000010/q
+locals/sv2v_autoblock_2.u
+locals/sv2v_autoblock_1.t
+$paramod\tvlat_901D0\W=s32'00000000000000000000000000000001/q
+BOOLEY_TRISTATE_PORTS
+tdrv/pad
+
+7. Executing CHECK pass (checking for obvious problems).
+Checking module $paramod\tvlat_901D0\W=s32'00000000000000000000000000000010...
+Checking module rev...
+Warning: multiple conflicting drivers for rev.\mix:
+    port pad[0] of cell u_d (tdrv)
+    module input mix[0]
+Checking module tdrv...
+Checking module locals...
+Checking module $paramod\tvlat_901D0\W=s32'00000000000000000000000000000001...
+Checking module selloop...
+Warning: found logic loop in module selloop:
+    cell $sv2v_converted.v:9$ternary$1 ($mux) source: sv2v_converted.v:9.14-9.23
+      S[0] --> Y[0]
+Found and reported 2 problems.
+--- slang/structure_rev.txt ---
+BOOLEY_LATCH_CELLS
+BOOLEY_LATCH_SIGNALS
+BOOLEY_TRISTATE_PORTS
+tdrv$rev.u_d/pad
+
+7. Executing CHECK pass (checking for obvious problems).
+Checking module tdrv$rev.u_d...
+Checking module locals$rev.u_l...
+Warning: found logic loop in module locals$rev.u_l:
+    cell $2 ($buf)
+      A[1] --> Y[1]
+    cell $procmux$3 ($mux) source: rtl.sv:16.12-16.18|rtl.sv:16.5-16.18
+      A[0] --> Y[0]
+Warning: found logic loop in module locals$rev.u_l:
+    cell $5 ($buf)
+      A[1] --> Y[1]
+    cell $procmux$1 ($mux) source: rtl.sv:21.12-21.18|rtl.sv:21.5-21.18
+      A[0] --> Y[0]
+Checking module tvlat$rev.u_t2...
+Warning: found logic loop in module tvlat$rev.u_t2:
+    cell $procmux$5 ($mux) source: rtl.sv:9.22-9.28|rtl.sv:9.15-9.28
+      A[0] --> Y[0]
+    cell $2 ($buf)
+      A[0] --> Y[0]
+    wire \q [0] source: rtl.sv:8.55
+Warning: found logic loop in module tvlat$rev.u_t2:
+    cell $procmux$5 ($mux) source: rtl.sv:9.22-9.28|rtl.sv:9.15-9.28
+      A[1] --> Y[1]
+    cell $2 ($buf)
+      A[1] --> Y[1]
+    wire \q [1] source: rtl.sv:8.55
+Warning: found logic loop in module tvlat$rev.u_t2:
+    cell $procmux$5 ($mux) source: rtl.sv:9.22-9.28|rtl.sv:9.15-9.28
+      A[2] --> Y[2]
+    cell $2 ($buf)
+      A[2] --> Y[2]
+    wire \q [2] source: rtl.sv:8.55
+Warning: found logic loop in module tvlat$rev.u_t2:
+    cell $procmux$5 ($mux) source: rtl.sv:9.22-9.28|rtl.sv:9.15-9.28
+      A[3] --> Y[3]
+    cell $2 ($buf)
+      A[3] --> Y[3]
+    wire \q [3] source: rtl.sv:8.55
+Checking module tvlat$rev.u_t1...
+Warning: found logic loop in module tvlat$rev.u_t1:
+    cell $procmux$7 ($mux) source: rtl.sv:9.22-9.28|rtl.sv:9.15-9.28
+      A[0] --> Y[0]
+    cell $2 ($buf)
+      A[0] --> Y[0]
+    wire \q [0] source: rtl.sv:8.55
+Warning: found logic loop in module tvlat$rev.u_t1:
+    cell $procmux$7 ($mux) source: rtl.sv:9.22-9.28|rtl.sv:9.15-9.28
+      A[1] --> Y[1]
+    cell $2 ($buf)
+      A[1] --> Y[1]
+    wire \q [1] source: rtl.sv:8.55
+Checking module selloop$rev.u_s...
+Warning: found logic loop in module selloop$rev.u_s:
+    cell $0 ($mux) source: rtl.sv:3.14-3.23
+      S[0] --> Y[0]
+    cell $1 ($buf)
+      A[0] --> Y[0]
+    wire \y source: rtl.sv:2.60
+Checking module rev...
+Warning: multiple conflicting drivers for rev.\mix:
+    port pad[0] of cell u_d (tdrv$rev.u_d)
+    module input mix[0]
+Found and reported 10 problems.

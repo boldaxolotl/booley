@@ -68,11 +68,7 @@ _PathT = TypeVar("_PathT", bound=PurePath)
 
 @dataclass(frozen=True, slots=True)
 class BooleyDirPath:
-    """One classified Booley Directory path.
-
-    ``BooleyPaths.path`` resolves it in the part that owns it; :meth:`under`
-    resolves it below a Booley Directory the caller already chose.
-    """
+    """One classified Booley Directory path: resolve it with ``BooleyPaths.path`` or ``under``."""
 
     pattern: str
     booley_class: BooleyDirClass
@@ -83,10 +79,7 @@ class BooleyDirPath:
         return self.booley_class.part
 
     def under(self, booley_dir: _PathT) -> _PathT:
-        """Return this entry below *booley_dir*, whichever part that directory holds.
-
-        The result keeps *booley_dir*'s path type, so a pure container path stays pure.
-        """
+        """Return this path in *booley_dir*, without creating directories."""
         return booley_dir.joinpath(*self.pattern.rstrip("/").split("/"))
 
 
