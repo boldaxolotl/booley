@@ -9,14 +9,12 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import ModuleType
-from unittest import mock
 
 import pytest
 
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.flows import endpoint_reporting
-from booley.flows.endpoint_state import EndpointState
 from booley.flows.lint.flow import LintFlow
 from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult
 from booley.runtime.runtime_context import RuntimeLocation
@@ -106,8 +104,7 @@ def _start_lint(root: Path, monkeypatch: pytest.MonkeyPatch, *extra: str) -> Exe
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
     flow = LintFlow()
     replace_run(monkeypatch, flow, lambda: EndpointOutcome(report_text="lint ok"))
-    with mock.patch.object(EndpointState, "admission", return_value=nullcontext(None)):
-        return flow.execute_cli(["--target", "demo", "--work-dir", str(root), *extra])
+    return flow.execute_cli(["--target", "demo", "--work-dir", str(root), *extra])
 
 
 def _files(tree: Path) -> dict[str, bytes]:
@@ -425,11 +422,9 @@ def test_run_lock_is_released_when_publication_fails(
         raise OSError("disk full")
 
     replace_run(monkeypatch, flow, run)
-    monkeypatch.setattr(
-        endpoint_reporting, "_publish_report", refuse
-    )  # boundary: publication fails
-    with mock.patch.object(EndpointState, "admission", return_value=nullcontext(None)):
-        flow.execute_cli(["--target", "demo", "--work-dir", str(tmp_path)])
+    # boundary: report publication fails
+    monkeypatch.setattr(endpoint_reporting, "_publish_report", refuse)
+    flow.execute_cli(["--target", "demo", "--work-dir", str(tmp_path)])
 
     [folder] = reserved
     assert _retention().invocation_lock_path(folder).is_file()
