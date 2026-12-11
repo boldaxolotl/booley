@@ -9,7 +9,7 @@ from booley.core.models import AgentCallParams, AgentResult
 
 from . import _config, _dispatch
 from ._backend import AgentBackend
-from ._config import BackendConfig, set_backend_config
+from ._config import BackendConfig, launch_settings, set_backend_config
 from ._errors import (
     AgentAuthError,
     AgentProviderError,
@@ -65,6 +65,7 @@ __all__ = [
     "is_context_exhausted",
     "is_model_refusal",
     "is_usage_limit",
+    "launch_settings",
     "load_backend_config",
     "model_unavailable_error",
     "prepare_codex_text_only",

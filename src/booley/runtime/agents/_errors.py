@@ -96,7 +96,8 @@ class AgentProviderError(RuntimeError):
 
 
 class AgentAuthError(AgentProviderError):
-    """The provider rejected the credential (HTTP 401); a fresh token may fix it."""
+    """The provider rejected the credential (HTTP 401), or the Agent CLI has no usable
+    credential; a fresh token or a sign-in may fix it."""
 
 
 class ModelUnavailableError(AgentProviderError):
