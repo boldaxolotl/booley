@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from tests.harness.agent_auth_support import pin_venue
+from tests.harness.agent_auth_support import pin_issued, pin_venue
 
 from booley import config
 from booley.config import agent as agent_config
@@ -146,7 +146,7 @@ def test_issued_record_rules_per_cli_and_hides_nothing_without_codex_gateway(gat
 def test_record_policies_apply_per_cli_over_the_handoff(gateway_container):
     """With a record, ``_auth_policies`` applies it per CLI; the hand-off does not widen it."""
     gateway_container.setenv("BOOLEY_PRIMARY_AUTH", "subscription")
-    gateway_container.setenv("BOOLEY_AGENT_CLIS", "claude=subscription,codex=gateway")
+    pin_issued(gateway_container, "claude=subscription,codex=gateway")
     data = {"agent": {"auth": "api_key"}}
 
     settings = agent_config.settings_from_data(data, lazy=True)

@@ -1,4 +1,4 @@
-"""Doctor's developer probe starts no Booley MCP server and offers no tools (#2437)."""
+"""Doctor's developer probe: no Booley MCP server or tools (#2437), and its billing (#7297)."""
 
 from __future__ import annotations
 
@@ -137,7 +137,9 @@ def test_probe_bills_a_hand_written_handoff(sandbox, monkeypatch):
         sandbox, getrusage=lambda _who: SimpleNamespace(ru_maxrss=1)
     )
 
-    assert isinstance(seen["backend"], _codex_backend.CodexBackend)
+    # A hand-written hand-off applies to every Agent CLI.
+    assert seen["auth"] == {"claude": "api_key", "codex": "api_key"}
     # Eager (Doctor's load) and lazy (a Specialist launch) agree in a Sandbox.
     assert seen["auth"] == dict(agent_config.settings_from_data({}, lazy=True).auth)
-    assert seen["auth"]["codex"] == "api_key"
+    assert isinstance(seen["backend"], _codex_backend.CodexBackend)
+    assert seen["backend"]._auth_mode == "api_key"

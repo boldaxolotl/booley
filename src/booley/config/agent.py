@@ -654,7 +654,7 @@ def parse_models_section(
 def resolve_cli_policies(
     data: Mapping[str, Any], *, lazy: bool, keep_retired_auth: bool = False
 ) -> dict[str, str]:
-    """Each Agent CLI's auth policy: ``[agent] auth``, then the environment.
+    """Each Agent CLI's auth policy: ``[agent] auth``, then (Sandbox or *lazy*) the environment.
 
     The ``[agent]`` half of :func:`settings_from_data` (same arguments, same
     ``BackendConfigError`` for a malformed ``[agent]``), without the retired-key check,
@@ -673,9 +673,10 @@ def settings_from_data(
     """Build and validate settings from a parsed booley.toml, shared by every loader.
 
     *lazy* is the Specialist-subprocess path. Inside a Sandbox both paths apply the issued
-    spec's ``BOOLEY_AGENT_CLIS`` record, else the ``BOOLEY_PRIMARY_AUTH`` hand-off, so
-    Booley's own calls (Doctor, the MCP server) bill as a Specialist launch does. On the
-    host only *lazy* reads them; the eager path uses ``[agent] auth`` alone.
+    spec's ``BOOLEY_AGENT_CLIS`` record, else the ``BOOLEY_PRIMARY_AUTH`` hand-off (a
+    ``gateway`` hand-off routes Codex only), so Booley's own calls (Doctor, the MCP
+    server) bill as a Specialist launch does. On the host only *lazy* reads them; the
+    eager path uses ``[agent] auth`` alone.
     *keep_retired_auth* is :func:`parse_agent_section`'s flag, for Doctor's
     audits. No source names the default CLI: the launch picks the first usable offered
     CLI, and a ``[models]`` string of either prefix loads. Retired ``[agent]`` CLI keys
