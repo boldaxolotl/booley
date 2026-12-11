@@ -54,7 +54,12 @@ from booley import __version__
 from booley.config.feature_flags import FeatureConfigError
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
-from booley.core.booley_layout import BOOLEY_DIR_NAME, JOB_LOGS_DIR_NAME, BooleyLayoutError
+from booley.core.booley_layout import (
+    BOOLEY_DIR_NAME,
+    JOB_LOGS_DIR_NAME,
+    BooleyLayoutError,
+    OldBooleyLayoutError,
+)
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.mcp import (
     _bootstrap,
@@ -420,7 +425,9 @@ def _build_sdk_server(
             if canonical(params.name) not in _BOUNDARY_EXEMPT_TOOLS:
                 try:
                     _validate_project_boundary(validate_project)
-                except BooleyLayoutError as exc:
+                except OldBooleyLayoutError as exc:
+                    # Only an old layout names Doctor; every other boundary refusal keeps the
+                    # MCPError that list_tools also raises.
                     return _tool_refusal(str(exc))
             return await _call_application_tool(application, params, _ctx)
         finally:
