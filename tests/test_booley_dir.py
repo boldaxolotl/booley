@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -753,6 +754,25 @@ def test_build_folder_loses_a_race_to_another_creator_and_refuses_a_non_director
         booley_dir_module.create_build_folder(other)
     assert (other / "build").read_bytes() == b"not a folder"
     assert sorted(entry.name for entry in other.iterdir()) == ["build"]
+
+
+def test_build_folder_never_recreates_a_booley_directory_removed_while_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Booley Directory removed after the staging folder appears stays removed."""
+    booley = tmp_path / ".booley"
+    booley.mkdir()
+    real_mkdtemp = booley_dir_module.tempfile.mkdtemp
+
+    def removed_meanwhile(**kwargs: str) -> str:
+        staging = real_mkdtemp(**kwargs)
+        shutil.rmtree(booley)
+        return staging
+
+    monkeypatch.setattr(booley_dir_module.tempfile, "mkdtemp", removed_meanwhile)
+    with pytest.raises(FileNotFoundError):
+        booley_dir_module.create_build_folder(booley)
+    assert not booley.exists()
 
 
 def test_build_folder_refuses_a_dangling_link_and_keeps_a_linked_folder(tmp_path: Path) -> None:

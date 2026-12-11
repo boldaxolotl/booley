@@ -24,7 +24,7 @@ to reach names that stay in ``bwave`` — the CLI subcommand tables
 
 Store location (issue #3483): every checkout keeps its own sessions, so
 ``@<target>`` and the default session are that checkout's latest traced run.
-The store is ``<Booley Directory>/.runtime/bwave/bwave_sessions.json`` of the
+The store is ``<Booley Directory>/build/bwave/bwave_sessions.json`` of the
 checkout that registers or reads. Outside any Project (no Git checkout or
 initialized directory above the working directory, or a checkout with no
 Booley Directory of its own) it is ``<temporary directory>/bwave/``, resolved

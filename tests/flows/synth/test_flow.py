@@ -658,10 +658,13 @@ def test_dry_run_setup_writes_only_inside_the_booley_directory(synth_cli: SynthC
         path.write_bytes(b"mine")
     before = sorted(synth_cli.project.iterdir())
     during: list[list[str]] = []
+    ignores: list[bytes] = []
     resolve = synth_cli.resolution.resolve
 
     def watch(*args, **kwargs):
         during.append(sorted(synth_cli.project.iterdir()))
+        # The planning scratch lies below build/, which already ignores itself.
+        ignores.append((synth_cli.project / ".booley" / "build" / ".gitignore").read_bytes())
         return resolve(*args, **kwargs)
 
     synth_cli.resolution.resolve = watch
@@ -669,6 +672,7 @@ def test_dry_run_setup_writes_only_inside_the_booley_directory(synth_cli: SynthC
     assert synth_cli.run("--dry-run").exit_code == EXIT_SUCCESS
     assert synth_cli.run().exit_code == EXIT_SUCCESS
     assert during[0] == before
+    assert ignores[0] == b"*\n"
     assert [path.read_bytes() for path in (mine, other)] == [b"mine", b"mine"]
 
 

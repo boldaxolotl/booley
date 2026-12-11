@@ -165,7 +165,9 @@ def create_build_folder(booley_dir: Path) -> Path:
 
     A new folder is assembled under a temporary name and renamed into place, so
     ``build/`` never exists without its ``.gitignore`` (ADR 0111). A folder that
-    lost the file gets it back. *booley_dir* itself is never created.
+    lost the file gets it back. *booley_dir* itself is never created. A creator
+    killed before the rename leaves a ``.build.*.tmp`` folder, which is classified
+    as Build Booley State.
 
     Raises:
         RemovedDirectoryError: *booley_dir* is a run root someone removed.
@@ -178,7 +180,7 @@ def create_build_folder(booley_dir: Path) -> Path:
         missing_directories(booley_dir)  # a removed run root fails as removed
         staging = Path(tempfile.mkdtemp(prefix=".build.", suffix=".tmp", dir=booley_dir))
         try:
-            atomic_write_text(staging / ".gitignore", BUILD_GITIGNORE, mode=None)
+            _write_staged_gitignore(staging)
             staging.rename(build)
         except OSError:
             # Another writer won the rename, or the name is taken by a non-directory.
@@ -190,6 +192,12 @@ def create_build_folder(booley_dir: Path) -> Path:
     if not gitignore.is_file():
         atomic_write_text(gitignore, BUILD_GITIGNORE, mode=None)
     return build
+
+
+def _write_staged_gitignore(staging: Path) -> None:
+    # A plain write never creates *staging*'s parents, so a Booley Directory removed
+    # after mkdtemp fails here instead of coming back.
+    (staging / ".gitignore").write_bytes(BUILD_GITIGNORE.encode())
 
 
 @dataclass(frozen=True, slots=True)

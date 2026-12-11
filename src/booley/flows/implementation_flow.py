@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, ClassVar, Generic, Protocol, TypeVar, cast
 
-from booley.core.build_paths import work_root_for
+from booley.core.build_paths import prepare_work_roots, work_root_for
 from booley.core.directories import make_directories
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
@@ -144,6 +144,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         inside the Booley Directory's ignored build tree, never in Project Root.
         """
         work_root = self._target_work_root(target)
+        prepare_work_roots(self.args.work_dir)
         make_directories(work_root.parent)
         with tempfile.TemporaryDirectory(prefix=".plan-", dir=work_root.parent) as scratch:
             yield Path(scratch) / work_root.name

@@ -119,7 +119,7 @@ def test_common_state_in_worktree_passes_without_stale_copies(
         _plant(worktree / ".booley" / "cores" / "ip.core")  # Versioned state is fine.
         _plant(
             worktree / ".booley" / "build" / "flow-reports" / "r.json"
-        )  # So is source-tied state.
+        )  # So is Build Booley State.
     else:
         shutil.rmtree(worktree / ".booley")
 

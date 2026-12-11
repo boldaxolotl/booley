@@ -201,7 +201,7 @@ has the details.
 **Reports.** Each run writes a JSON report and full logs under
 `build/flow-reports/` in the Booley Directory, or under
 `--report-dir`. Each run gets the next number under its Flow's directory, such
-as `flow-reports/sim/12/`, with the run's `report.json` at the top. Each
+as `sim/12/`, with the run's `report.json` at the top. Each
 Flow's page says which files in it to open.
 
 **Dry runs.** `--dry-run` prints a JSON plan of each unit of work: Target,

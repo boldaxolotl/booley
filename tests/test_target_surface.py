@@ -845,6 +845,7 @@ class TestDetail:
         assert resolved["build_root"] == (
             ".booley/build/edalize/targets/sim/acme_ip_alpha_1.0/sim"
         )
+        assert (project / ".booley" / "build" / ".gitignore").read_bytes() == b"*\n"
         assert resolved["parameters"] == {
             "WIDTH": {"datatype": "int", "default": 8, "paramtype": "vlogparam"}
         }

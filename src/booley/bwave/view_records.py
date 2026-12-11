@@ -1,6 +1,6 @@
 """Worktree-scoped waveform view records: atomic persistence, trace identity, and pruning.
 
-Each record lives at ``<Booley Directory>/.runtime/bwave/views/<record_id>.json`` of the
+Each record lives at ``<Booley Directory>/build/bwave/views/<record_id>.json`` of the
 worktree that created it, never creating a Booley Directory or using a shared temp directory.
 """
 

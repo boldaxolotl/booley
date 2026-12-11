@@ -12,9 +12,9 @@ its error.
 
 Permitted effects: reads ``.core`` files through ``TargetCatalog``; runs one
 ``python3 -c`` resolver in place in the current Sandbox (600-second timeout) and
-never starts a Sandbox; the resolver writes
-FuseSoC build trees under the checkout's Booley Directory at
-``runtime/doctor/core-resolve/<key>``.
+never starts a Sandbox; creates the checkout's ``build/`` holding its
+``.gitignore``; the resolver writes FuseSoC build trees under the checkout's
+Booley Directory at ``build/core-resolve/<key>``.
 """
 
 from __future__ import annotations
