@@ -14,7 +14,6 @@ import pytest
 
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
-from booley.flows import endpoint_reporting
 from booley.flows.lint.flow import LintFlow
 from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult
 from booley.runtime.runtime_context import RuntimeLocation
@@ -416,16 +415,13 @@ def test_run_lock_is_released_when_publication_fails(
         folder = flow.reserve_invocation_dir()
         assert folder is not None
         reserved.append(folder)
+        (folder / "report.json").mkdir()  # both report.json publication attempts fail
         return EndpointOutcome()
 
-    def refuse(*_args: object) -> None:
-        raise OSError("disk full")
-
     replace_run(monkeypatch, flow, run)
-    # boundary: report publication fails
-    monkeypatch.setattr(endpoint_reporting, "_publish_report", refuse)
-    flow.execute_cli(["--target", "demo", "--work-dir", str(tmp_path)])
+    result = flow.execute_cli(["--target", "demo", "--work-dir", str(tmp_path)])
 
+    assert "publish report.json" in result.outcome.report_text
     [folder] = reserved
     assert _retention().invocation_lock_path(folder).is_file()
     handle = _retention().hold_report_run(folder)
