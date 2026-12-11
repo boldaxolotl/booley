@@ -22,7 +22,7 @@ from booley.config.feature_flags import (
     parse_enabled_features,
 )
 from booley.core.boundary import BoundaryError, as_dict, as_str, require_bool
-from booley.targets.flow_names import RETIRED_SPECIALIST_TO_FLOW
+from booley.targets.flow_names import RETIRED_SPECIALIST_TO_FLOW, config_section
 
 KNOWN_BOOLEY_TOML_TABLES = frozenset(
     {
@@ -119,16 +119,29 @@ def _readable_flags(data: Mapping[str, Any]) -> frozenset[str]:
 
 
 def audit_synth_waivers_table(data: Mapping[str, Any]) -> ConfigTableAudit:
-    """Validate ``[[synth_waivers]]`` while the ``synth-waivers`` flag is on."""
+    """Validate ``[[synth_waivers]]`` and refuse the synth counts while the flag is on."""
+    enabled = _readable_flags(data)
+    findings: list[ConfigFinding] = []
     try:
-        synth_waivers.parse_synth_waivers(data, _readable_flags(data))
+        synth_waivers.parse_synth_waivers(data, enabled)
     except synth_waivers.SynthWaiverConfigError as exc:
-        return failure(
-            f"booley.toml {exc}",
-            "fix the named [[synth_waivers]] entry: exactly module, kind (latch or comb_loop) "
-            "and a non-empty reason, one entry per module and kind",
+        findings.append(
+            fail_finding(
+                f"booley.toml {exc}",
+                "fix the named [[synth_waivers]] entry: exactly module, kind (latch or "
+                "comb_loop) and a non-empty reason, one entry per module and kind",
+            )
         )
-    return ConfigTableAudit()
+    if feature_enabled(synth_waivers.SYNTH_WAIVERS_FLAG, enabled):
+        section = config_section(as_dict(data.get("flows")) or {}, "synth")
+        findings.extend(
+            fail_finding(
+                synth_waivers.refused_count_key_message("synth", key),
+                f"delete [flows.synth].{key} and add [[synth_waivers]] entries",
+            )
+            for key in synth_waivers.refused_count_keys(section)
+        )
+    return ConfigTableAudit(tuple(findings))
 
 
 def audit_specialist_table(

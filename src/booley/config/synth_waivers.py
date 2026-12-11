@@ -3,7 +3,8 @@
 A Synth Waiver names a module definition and a kind of structural finding the
 Project accepts in it. Config parses the declarative list and builds nothing;
 the synth and FPGA Flows match findings against it. The list is read only while
-the ``synth-waivers`` Feature Flag is on.
+the ``synth-waivers`` Feature Flag is on; the Flow-wide counts it replaces are
+then refused.
 """
 
 from __future__ import annotations
@@ -20,6 +21,9 @@ SYNTH_WAIVERS_FLAG = "synth-waivers"
 SYNTH_WAIVERS_KEY = "synth_waivers"
 
 _FIELDS = frozenset({"module", "kind", "reason"})
+
+# ``[flows.<flow>]`` counts Synth Waivers replace, and what each one counted.
+RETIRED_COUNT_KEYS = {"expected_latches": "latches", "expected_comb_loops": "combinational loops"}
 
 
 class SynthWaiverKind(StrEnum):
@@ -98,3 +102,17 @@ def _parse_entry(number: int, entry: object) -> SynthWaiver:
     if fields["kind"] not in kinds:
         raise SynthWaiverConfigError(f"{name}: kind must be one of {', '.join(kinds)}")
     return SynthWaiver(fields["module"], SynthWaiverKind(fields["kind"]), fields["reason"])
+
+
+def refused_count_keys(section: Mapping[str, object]) -> tuple[str, ...]:
+    """The retired counts a ``[flows.<flow>]`` table sets; refused while the flag is on."""
+    return tuple(key for key in RETIRED_COUNT_KEYS if key in section)
+
+
+def refused_count_key_message(flow: str, key: str) -> str:
+    """Why ``[flows.<flow>].<key>`` is refused, and the entries that replace it."""
+    return (
+        f"booley.toml [flows.{flow}].{key} is refused while the {SYNTH_WAIVERS_FLAG} "
+        f"Feature Flag is on: delete it and list each module allowed to hold "
+        f"{RETIRED_COUNT_KEYS[key]} as a [[synth_waivers]] entry (module, kind, reason)"
+    )
