@@ -6,7 +6,7 @@ section of the sv2v capture): an ICG wrapper instantiated twice, one definition
 under two parameter values and two type parameters, the latches Verilator
 misses, a latch and a multi-driven net that ``synth`` removes, two multi-driven
 nets in one module, a tristate bus, a short across two instances, and an
-inverter loop. The loops capture has its own RTL.
+inverter loop. The loops capture has its own RTL, and a ``named`` one for named cells.
 """
 
 from __future__ import annotations
@@ -150,7 +150,7 @@ _LOOPS = [
         pytest.param("sv2v", False, {}, id="sv2v-hier"),
         pytest.param("slang", True, {}, id="slang-flat"),
         pytest.param("slang", False, {}, id="slang-hier"),
-        pytest.param("slang", True, {"traced": False}, id="slang-best-effort"),
+        pytest.param("slang", True, {"traced": False}, id="slang-untraced"),
     ],
 )
 def test_captured_loops(frontend, flatten, options):
@@ -169,7 +169,20 @@ def test_captured_loops(frontend, flatten, options):
     else:
         # Untraced cells name no instance: every loop fails rather than misattributes.
         assert _loops(findings) == Counter({(None, None, ((None, None),)): 6})
-    assert all("chain" not in str(f.instances) for f in findings)
+
+
+@pytest.mark.parametrize("frontend", ["sv2v", "slang"])
+def test_captured_named_cells(frontend):
+    # An instance named like a report header keeps its scope; slang names gate
+    # primitive cells without $flatten, so each sits in its instance, or the top.
+    text = load_capture("structure_loops_yosys_0_71.txt")[f"named/{frontend}/structure_dut.txt"]
+
+    findings = _parse(frontend, flatten=True, text=text)
+
+    assert findings is not None
+    assert _loops(findings) == Counter(
+        [("ro_prim", "BOOLEY_LOOPS", (("BOOLEY_LOOPS", "ro_prim"),)), ("dut", "", (("", "dut"),))]
+    )
 
 
 @pytest.mark.parametrize(

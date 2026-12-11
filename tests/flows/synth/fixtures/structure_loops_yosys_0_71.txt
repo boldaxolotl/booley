@@ -509,3 +509,128 @@ Warning: found logic loop in module dut:
     cell $flatten\u_v.$1 ($not) source: rtl.sv:40.14-40.22
       A[3] --> Y[3]
 Found and reported 9 problems.
+--- named/rtl.sv ---
+// Named cells: gate primitives in an instance named like a report header, and at the top
+module ro_prim (input logic en, output logic y);
+  logic a, b;
+  nand g_n (a, y, en);
+  not g_1 (b, a);
+  not g_2 (y, b);
+endmodule
+
+module dut (input logic en, output logic [1:0] ro);
+  ro_prim BOOLEY_LOOPS (.en(en), .y(ro[0]));
+  logic t;
+  not g_t (t, ro[1]);
+  not g_u (ro[1], t);
+endmodule
+--- named/sv2v/structure_dut.txt ---
+BOOLEY_LATCH_CELLS
+BOOLEY_LATCH_SIGNALS
+BOOLEY_TRISTATE_PORTS
+
+7. Executing CHECK pass (checking for obvious problems).
+Checking module dut...
+Warning: found logic loop in module dut:
+    cell $sv2v_converted.v:25$not$6 ($not) source: sv2v_converted.v:25.6-25.20
+      A[0] --> Y[0]
+    cell $sv2v_converted.v:24$not$5 ($not) source: sv2v_converted.v:24.6-24.20
+      A[0] --> Y[0]
+Checking module ro_prim...
+Warning: found logic loop in module ro_prim:
+    cell $sv2v_converted.v:9$not$2 ($not) source: sv2v_converted.v:9.7-9.21
+      A[0] --> Y[0]
+    cell $sv2v_converted.v:10$not$3 ($not) source: sv2v_converted.v:10.6-10.16
+      A[0] --> Y[0]
+    cell $sv2v_converted.v:11$not$4 ($not) source: sv2v_converted.v:11.6-11.16
+      A[0] --> Y[0]
+    cell $sv2v_converted.v:9$and$1 ($and) source: sv2v_converted.v:9.7-9.21
+      A[0] --> Y[0]
+Found and reported 2 problems.
+BOOLEY_SCOPES
+BOOLEY_LOOPS
+  (* module="ro_prim" *)
+  (* module_src="sv2v_converted.v:1.1-12.10" *)
+  (* cell_src="sv2v_converted.v:19.10-22.3" *)
+  (* cell_module_not_derived=00000000000000000000000000000001 *)
+
+BOOLEY_LOOPS
+
+9. Executing CHECK pass (checking for obvious problems).
+Checking module dut...
+Warning: found logic loop in module dut:
+    cell $sv2v_converted.v:25$not$6 ($not) source: sv2v_converted.v:25.6-25.20
+      A[0] --> Y[0]
+    cell $sv2v_converted.v:24$not$5 ($not) source: sv2v_converted.v:24.6-24.20
+      A[0] --> Y[0]
+Warning: found logic loop in module dut:
+    cell $flatten\BOOLEY_LOOPS.$sv2v_converted.v:9$and$1 ($and) source: sv2v_converted.v:9.7-9.21
+      A[0] --> Y[0]
+    cell $flatten\BOOLEY_LOOPS.$sv2v_converted.v:9$not$2 ($not) source: sv2v_converted.v:9.7-9.21
+      A[0] --> Y[0]
+    cell $flatten\BOOLEY_LOOPS.$sv2v_converted.v:10$not$3 ($not) source: sv2v_converted.v:10.6-10.16
+      A[0] --> Y[0]
+    cell $flatten\BOOLEY_LOOPS.$sv2v_converted.v:11$not$4 ($not) source: sv2v_converted.v:11.6-11.16
+      A[0] --> Y[0]
+Found and reported 2 problems.
+--- named/slang/structure_dut.txt ---
+BOOLEY_LATCH_CELLS
+BOOLEY_LATCH_SIGNALS
+BOOLEY_TRISTATE_PORTS
+
+7. Executing CHECK pass (checking for obvious problems).
+Checking module ro_prim$dut.BOOLEY_LOOPS...
+Warning: found logic loop in module ro_prim$dut.BOOLEY_LOOPS:
+    cell g_1 ($not) source: rtl.sv:5.7
+      A[0] --> Y[0]
+    wire \b source: rtl.sv:3.12
+    cell g_2 ($not) source: rtl.sv:6.7
+      A[0] --> Y[0]
+    wire \y source: rtl.sv:2.46
+    cell g_n_yinv ($and) source: rtl.sv:4.8
+      A[0] --> Y[0]
+    wire \g_n_mid
+    cell g_n ($not) source: rtl.sv:4.8
+      A[0] --> Y[0]
+    wire \a source: rtl.sv:3.9
+Checking module dut...
+Warning: found logic loop in module dut:
+    cell g_t ($not) source: rtl.sv:12.7
+      A[0] --> Y[0]
+    wire \t source: rtl.sv:11.9
+    cell g_u ($not) source: rtl.sv:13.7
+      A[0] --> Y[0]
+    wire \ro [1] source: rtl.sv:9.48
+Found and reported 2 problems.
+BOOLEY_SCOPES
+BOOLEY_LOOPS
+  (* module="ro_prim$dut.BOOLEY_LOOPS" *)
+  (* module_src="rtl.sv:2.8" *)
+  (* hdlname="BOOLEY_LOOPS" *)
+  (* cell_src="rtl.sv:10.11" *)
+
+BOOLEY_LOOPS
+
+9. Executing CHECK pass (checking for obvious problems).
+Checking module dut...
+Warning: found logic loop in module dut:
+    cell g_t ($not) source: rtl.sv:12.7
+      A[0] --> Y[0]
+    wire \t source: rtl.sv:11.9
+    cell g_u ($not) source: rtl.sv:13.7
+      A[0] --> Y[0]
+    wire \ro [1] source: rtl.sv:9.48
+Warning: found logic loop in module dut:
+    cell BOOLEY_LOOPS.g_n ($not) source: rtl.sv:4.8
+      A[0] --> Y[0]
+    wire \BOOLEY_LOOPS.a source: rtl.sv:3.9
+    cell BOOLEY_LOOPS.g_1 ($not) source: rtl.sv:5.7
+      A[0] --> Y[0]
+    wire \BOOLEY_LOOPS.b source: rtl.sv:3.12
+    cell BOOLEY_LOOPS.g_2 ($not) source: rtl.sv:6.7
+      A[0] --> Y[0]
+    wire \BOOLEY_LOOPS.y source: rtl.sv:2.46
+    cell BOOLEY_LOOPS.g_n_yinv ($and) source: rtl.sv:4.8
+      A[0] --> Y[0]
+    wire \BOOLEY_LOOPS.g_n_mid
+Found and reported 2 problems.

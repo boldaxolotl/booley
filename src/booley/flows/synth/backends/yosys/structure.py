@@ -117,11 +117,17 @@ def parse_structure_report(
 
 
 def _split_report(lines: Sequence[str]) -> dict[str, list[str]]:
-    """The non-empty lines of each section; the per-module ``check`` follows the listings."""
+    """The non-empty lines of each section; the per-module ``check`` follows the listings.
+
+    The scopes listing prints instance paths bare, and an instance may be named
+    like a header: only the first scopes header and the last loops header count.
+    """
     sections: dict[str, list[str]] = {name: [] for name in (*_HEADERS, _MODULE_CHECK)}
+    scopes_at = lines.index(SCOPES_SECTION) if SCOPES_SECTION in lines else len(lines)
+    loops_at = max((at for at, line in enumerate(lines) if line == LOOPS_SECTION), default=-1)
     current: str | None = None
-    for line in lines:
-        if line in _HEADERS:
+    for at, line in enumerate(lines):
+        if at in (scopes_at, loops_at) or (at < scopes_at and line in _LISTINGS):
             current = line
             continue
         if current in _LISTINGS and (line.startswith(_CHECKING) or _CHECK_PASS in line):
@@ -252,14 +258,15 @@ def _loop_findings(
 def _cell_origin(cell: str, scopes: Mapping[str, str | None]) -> _Origin:
     """The innermost instance ``flatten`` moved *cell* out of, and its definition.
 
-    ``$flatten\\u_a.\\g[0].u_b.$and$3`` sits in ``u_a.g[0].u_b``; a cell without
-    the prefix sits in the top instance, one under no listed instance is untraced.
+    ``$flatten\\u_a.\\g[0].u_b.$and$3`` and the named cell (a gate primitive)
+    ``u_a.g[0].u_b.g_n`` sit in ``u_a.g[0].u_b``. A cell under no listed instance
+    sits in the top instance, unless ``flatten`` named it: that one is untraced.
     """
-    if not cell.startswith(_FLATTENED):
-        return "", scopes[""]
-    name = cell[len(_FLATTENED) :].replace(".\\", ".")
+    name = cell.removeprefix(_FLATTENED).replace(".\\", ".")
     path = max((p for p in scopes if p and name.startswith(f"{p}.")), key=len, default=None)
-    return (path, scopes[path]) if path is not None else (None, None)
+    if path is not None:
+        return path, scopes[path]
+    return (None, None) if cell.startswith(_FLATTENED) else ("", scopes[""])
 
 
 def _loop_finding(origins: frozenset[_Origin]) -> _Finding:

@@ -30,7 +30,8 @@ class StructuralFinding:
 
     kind: StructuralFindingKind
     module: str | None  # None when the module definition could not be traced
-    # The instance path, "" for the top module; None when the finding spans instances.
+    # The instance path, "" for the top module; None when the finding spans instances
+    # or Booley could not trace it.
     instance: str | None = None
     # The latched signal or conflicting net; None for an internal net (two such are two findings).
     signal: str | None = None
