@@ -232,7 +232,7 @@ Sandbox. It fails an `api_key` CLI without its key only when a `[models]`
 entry runs on that CLI, and warns otherwise.
 
 `booley init --auth api-key` (with a hyphen) records `api_key` for every Agent
-CLI, and `booley init` keeps a value you wrote. Why to pick one:
+CLI. Why to pick one:
 [Sign-in and billing](SETUP.md#sign-in-and-billing).
 
 ### Git identity (`[agent.git]`)

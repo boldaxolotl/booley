@@ -95,8 +95,8 @@ booley init
 For a new IP, start from an empty repo (`mkdir my_ip && cd my_ip && git init`).
 When init finds no RTL, its closing advice points you at `/booley-setup new`.
 
-Init asks nothing about Agent CLIs: every Sandbox offers both Claude Code
-and Codex, and each bills your subscription unless you say otherwise; see
+Every Sandbox offers both Claude Code and Codex, and each bills your
+subscription unless you say otherwise; see
 [Sign-in and billing](#sign-in-and-billing). To bill every Agent CLI through
 its API key, pass the policy as a flag:
 
@@ -104,10 +104,9 @@ its API key, pass the policy as a flag:
 booley init --auth api-key
 ```
 
-The choice is recorded as `auth` in the `[agent]` table of
-`.booley/booley.toml`. The flag spells the policy `api-key`; the file spells it
+The flag spells the policy `api-key`; `.booley/booley.toml` spells it
 `api_key`. Re-running init keeps an explicit value; to change it later, edit
-that table (see [CONFIG.md](CONFIG.md)).
+the `[agent]` table (see [CONFIG.md](CONFIG.md)).
 
 `booley init` is safe to re-run. It never overwrites a hand-edited
 `.booley/docker/{Dockerfile,requirements.txt}` (one missing its
@@ -116,7 +115,7 @@ Initialization walks through:
 
 1. Creates `.booley/` with starter config files
 2. Records the auth policy when you pass `--auth api-key`
-3. Checks credentials for each Agent CLI
+3. Checks the API key of each Agent CLI billed by API key
 4. Prepares the Project's Sandbox Image: the Docker image your agent and EDA
    tools run in, built on top of Booley's base image
 5. Sets the repository's Git options for line endings and worktrees
@@ -214,7 +213,7 @@ What lands, wired together and ready to run:
   skeletons
 
 The starter follows a completed plain `booley init`. It keeps what init
-recorded and asks nothing about Agent CLIs or billing.
+recorded.
 
 The scaffold refuses to run in a repo that already contains `.core` or RTL
 files, or any configuration beyond what plain init wrote. That's a porting

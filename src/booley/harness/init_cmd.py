@@ -566,13 +566,11 @@ def _choose_auth(ctx: InitContext, cli: str) -> str | None:
     return detected_auth_policy(cli)
 
 
-def _recorded_auth(
-    declared: str | Mapping[str, str] | None, clis: tuple[str, ...]
-) -> dict[str, str]:
-    """The ``{cli: policy}`` entries ``[agent] auth`` records for *clis*."""
+def _recorded_auth(declared: str | Mapping[str, str] | None) -> dict[str, str]:
+    """The ``{cli: policy}`` entries ``[agent] auth`` records for each Agent CLI."""
     if isinstance(declared, str):
-        return dict.fromkeys(clis, declared)
-    return {cli: declared[cli] for cli in clis if declared and cli in declared}
+        return dict.fromkeys(AGENT_CLIS, declared)
+    return {cli: declared[cli] for cli in AGENT_CLIS if declared and cli in declared}
 
 
 def _resolve_auth(
@@ -593,7 +591,7 @@ def _resolve_auth(
     written, one string when it applies to every CLI, else an ``[agent.auth]`` table of
     the written entries. ``None`` overall: a conflict or aborted prompt.
     """
-    recorded = _recorded_auth(declared, AGENT_CLIS)
+    recorded = _recorded_auth(declared)
     dropped = (RETIRED_AUTH,) if keep_visitor else (RETIRED_AUTH, VISITOR_AUTH)
     kept = {cli: policy for cli, policy in recorded.items() if policy not in dropped}
     if requested is not None and any(policy != requested for policy in kept.values()):
@@ -1354,7 +1352,7 @@ def _published_config_unchanged(booley_dir: Path) -> bool:
 
     Compared by parsed content with ``[agent]`` left out, not by bytes: init
     records the user's auth choice there when the published file
-    leaves them open, and that choice must not turn a pristine checkout into a
+    leaves it open, and that choice must not turn a pristine checkout into a
     "modified" one.
     """
     published = _query_project_git(booley_dir, "show", "HEAD:./booley.toml")

@@ -799,7 +799,7 @@ def _add_init_subparser(sub) -> None:
         type=_agent_auth_arg,
         metavar="{subscription,api-key}",
         help="Bill every Agent CLI through its API key (api-key) or its subscription; "
-        "only api-key is recorded, since a missing policy bills the subscription",
+        "a fresh init records only api-key, since a missing policy bills the subscription",
     )
     _add_init_scaffold_arguments(init_p)
 

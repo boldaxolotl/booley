@@ -407,15 +407,19 @@ def _mutations(calls: list[list[str]]) -> list[list[str]]:
     """
     changing = {"tag", "rm", "stop", "kill", "create", "start", "connect"}
 
-    def is_probe(args: list[str]) -> bool:
-        created = args[:2] == ["container", "create"] and "/bin/false" in args
-        return created or args[:4] == ["container", "rm", "-f", "-v"]
+    def is_create(args: list[str]) -> bool:
+        return args[:2] == ["container", "create"] and "/bin/false" in args
 
+    def is_remove(args: list[str]) -> bool:
+        return args[:4] == ["container", "rm", "-f", "-v"]
+
+    # Exempt the probe only when every creation has its removal.
+    paired = sum(map(is_create, calls)) == sum(map(is_remove, calls))
     return [
         args
         for args in calls
         if (changing & set(args[:2]) or (args[0] == "run" and "--rm" not in args))
-        and not is_probe(args)
+        and not (paired and (is_create(args) or is_remove(args)))
     ]
 
 
@@ -445,11 +449,13 @@ def test_rerun_reports_pending_work_and_check_only_does_none_of_it(
         os.utime(path, ns=(1_000_000_000, 1_000_000_000))
     host.forget_calls()
     before = _tree(tmp_path)
+    containers = dict(host.containers)
 
     result = _sandbox(project, check_only=check_only)
 
     assert result.status == status and detail in result.detail
     assert _tree(tmp_path) == before
+    assert dict(host.containers) == containers
     assert _mutations(host.calls) == []
 
 

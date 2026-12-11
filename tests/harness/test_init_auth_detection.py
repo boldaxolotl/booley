@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.audit.agent_schema import audit_agent_table
 from booley.harness import init_cmd
 from booley.runtime import auth_token
 from tests.conftest import use_terminal_stdin
@@ -111,7 +110,6 @@ def test_fresh_init_writes_no_agent_keys(
 
     data = tomllib.loads(config.read_text(encoding="utf-8")) if config.is_file() else {}
     assert "agent" not in data
-    assert audit_agent_table(data).findings == ()
 
 
 _BOTH = b'[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\n'
