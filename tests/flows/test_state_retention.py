@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext, suppress
@@ -820,8 +821,6 @@ def test_descriptor_path_comes_from_fcntl_where_there_is_no_proc(
 ) -> None:
     if not hasattr(os, "O_DIRECTORY"):
         pytest.skip("reads a descriptor's path")
-    import fcntl
-
     if not Path("/proc/self/fd").is_dir():
         pytest.skip("the fake answers F_GETPATH from /proc")
     now = time.time()
@@ -836,12 +835,12 @@ def test_descriptor_path_comes_from_fcntl_where_there_is_no_proc(
 
     real_readlink = Path.readlink
     monkeypatch.setattr(Path, "readlink", refuse)  # boundary: the host has no /proc
-    monkeypatch.setattr(fcntl, "F_GETPATH", 50, raising=False)  # boundary: macOS only
-    monkeypatch.setattr(
-        fcntl,
-        "fcntl",
-        lambda *args: os.fsencode(real_readlink(Path(f"/proc/self/fd/{args[0]}"))) + b"\0",
-    )  # boundary: macOS answers F_GETPATH
+    macos = ModuleType("fcntl")
+    macos.F_GETPATH = 50  # type: ignore[attr-defined]
+    macos.fcntl = lambda fd, _command, _buffer: (  # type: ignore[attr-defined]
+        os.fsencode(real_readlink(Path(f"/proc/self/fd/{fd}"))) + b"\0"
+    )
+    monkeypatch.setitem(sys.modules, "fcntl", macos)  # boundary: macOS answers F_GETPATH
     _clean(tmp_path, booley_dir, now, keeps=lambda path: asked.append(path) or False)
 
     assert not run.exists()
