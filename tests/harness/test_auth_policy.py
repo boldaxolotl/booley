@@ -220,7 +220,7 @@ def test_shell_env_file_under_subscription_carries_only_the_oauth_token(clean_en
 def test_doctor_grades_an_exported_key_under_the_policy(
     clean_env, monkeypatch, inside, policy, env, expected_note, expected_pass
 ):
-    """Under subscription on the host, Doctor defers to the Sandbox; visitor accepts the key."""
+    """Under subscription on the host, host Doctor defers to the Sandbox; visitor accepts the key."""
 
     for name, value in env.items():
         monkeypatch.setenv(name, value)
@@ -228,7 +228,10 @@ def test_doctor_grades_an_exported_key_under_the_policy(
     pin_venue(monkeypatch, inside=inside)
     install_agent_clis(Path.home())
 
-    findings = credential_findings(clean_env / "project", {"agent": {"auth": policy}})
+    # Only `booley host doctor` runs on the host: it defers a subscription sign-in.
+    findings = credential_findings(
+        clean_env / "project", {"agent": {"auth": policy}}, host=not inside
+    )
 
     by_severity = {
         name: [f.message for f in findings if f.severity.value == name]

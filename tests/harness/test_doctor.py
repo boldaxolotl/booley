@@ -609,7 +609,7 @@ def test_doctor_backend_hint_matches_mode(tmp_path, monkeypatch, capsys, deep):
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     _healthy_doctor_backend(monkeypatch)
-    set_venue(monkeypatch, True)
+    set_venue(monkeypatch)
     monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")
     rss_calls, model_calls = [], []
 
@@ -638,11 +638,11 @@ def test_doctor_backend_hint_matches_mode(tmp_path, monkeypatch, capsys, deep):
     assert bool(model_calls) is deep
 
 
-@pytest.mark.parametrize("row", ["inside", "host", "unresolved"])
+@pytest.mark.parametrize("row", ["inside", "invalid-config", "unresolved"])
 def test_sandbox_mcp_server_check_runs_only_inside_sandbox(row, tmp_path, monkeypatch, capsys):
     from booley.runtime.session import incontainer_setup
 
-    runtime_setup(tmp_path, monkeypatch, inside=row != "host")
+    runtime_setup(tmp_path, monkeypatch, valid=row != "invalid-config")
     monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
     # `auto` with no published record is the unresolved choice.
     monkeypatch.setenv("BOOLEY_AGENT_APP", "auto" if row == "unresolved" else "codex")
@@ -676,6 +676,15 @@ def test_sandbox_mcp_server_check_runs_only_inside_sandbox(row, tmp_path, monkey
         assert [(f.severity, f.message) for f in request.grade_catalog(elsewhere).findings] == [
             (Severity.FAIL, "MCP interactive log setup failed")
         ]
+        # Doctor starts no fresh container to probe the MCP server.
+        assert not any(m.startswith("MCP server probe") for m in finding_messages(result))
+    elif row == "invalid-config":
+        # The running server is checked without a configuration to grade its catalog by.
+        assert [(request.agent_clis, request.grade_catalog) for request in requests] == [
+            (("codex",), None)
+        ]
+        assert [f.severity for f in served] == [Severity.FAIL]
+        assert "Sandbox setup checks skipped - project config invalid" in finding_messages(result)
     else:
         assert requests == [] and served == []
         assert not any(
@@ -1941,7 +1950,7 @@ def _setup_sandbox_memory_row(row, tmp_path, monkeypatch):
             if "hand-written" in row
             else RuntimeLocation.ISSUED_SANDBOX
         )
-        runtime_setup(tmp_path, monkeypatch, inside=True, sandbox=sandbox)
+        runtime_setup(tmp_path, monkeypatch, sandbox=sandbox)
         booley_dir = tmp_path / ".booley"
     else:
         booley_dir = write_project(tmp_path)
@@ -2035,7 +2044,7 @@ def _assert_sandbox_swap_row(row, tmp_path, monkeypatch):
 
 def test_hand_written_sandbox_doctor_names_no_host_steps(tmp_path, monkeypatch):
     """A Sandbox Booley did not create is rebuilt from its own spec: no finding names a host step."""
-    runtime_setup(tmp_path, monkeypatch, inside=True, sandbox=RuntimeLocation.HAND_WRITTEN_SANDBOX)
+    runtime_setup(tmp_path, monkeypatch, sandbox=RuntimeLocation.HAND_WRITTEN_SANDBOX)
     _edit_booley_toml(tmp_path / ".booley", 'memory = "16g"\n', 'memory = "16g"\nswap = "20g"\n')
     meminfo = tmp_path / "meminfo"
     meminfo.write_text("MemTotal: 8388608 kB\nSwapTotal: 0 kB\n", encoding="utf-8")
@@ -2084,19 +2093,15 @@ def test_sandbox_swap_skips_without_memory_or_project(tmp_path, monkeypatch):
 def test_sandbox_swap_reads_the_host_inside_the_sandbox(tmp_path, monkeypatch):
     meminfo = tmp_path / "meminfo"
     meminfo.write_text("MemTotal: 8388608 kB\nSwapTotal: 0 kB\n", encoding="utf-8")
-    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.setattr(doctor, "_PROC_MEMINFO", meminfo)
-    host, why = doctor._read_host_memory(None, "img")
+    host, why = doctor._read_host_memory()
     assert why == ""
     assert (host.memory_bytes, host.swap_bytes) == (8 * 1024**3, 0)
 
     meminfo.write_text("nothing\n", encoding="utf-8")
-    host, why = doctor._read_host_memory(None, "img")
+    host, why = doctor._read_host_memory()
     assert host is None
     assert "cannot read /proc/meminfo" in why
-
-    place(monkeypatch, RuntimeLocation.HOST)
-    assert doctor._read_host_memory(None, "img") == (None, "Docker is not available")
 
 
 def _prepare_row(monkeypatch, row):
@@ -2107,11 +2112,7 @@ def _prepare_row(monkeypatch, row):
 
 def test_runtime_marker_fix_for_a_hand_written_sandbox(tmp_path, monkeypatch):
     runtime_setup(
-        tmp_path,
-        monkeypatch,
-        inside=True,
-        marker=False,
-        sandbox=RuntimeLocation.HAND_WRITTEN_SANDBOX,
+        tmp_path, monkeypatch, marker=False, sandbox=RuntimeLocation.HAND_WRITTEN_SANDBOX
     )
 
     (warning,) = finding_messages(
@@ -2137,7 +2138,7 @@ def test_runtime_location(row, tmp_path, monkeypatch):
     }.get(row, {})
     if row == "inside-unwritable":
         (tmp_path / "file-not-dir").write_text("", encoding="utf-8")  # mkdir under a file fails
-    runtime_setup(tmp_path, monkeypatch, inside=True, **options)
+    runtime_setup(tmp_path, monkeypatch, **options)
     _prepare_row(monkeypatch, row)
 
     result = run_doctor(tmp_path)
@@ -2187,7 +2188,7 @@ def _yosys_fails_to_launch(argv: list[str], _env: dict[str, str]) -> None:
     "sandbox", [RuntimeLocation.ISSUED_SANDBOX, RuntimeLocation.HAND_WRITTEN_SANDBOX]
 )
 def test_sandbox_checks_its_own_payload_in_place(sandbox, tmp_path, monkeypatch):
-    calls = runtime_setup(tmp_path, monkeypatch, inside=True, sandbox=sandbox)
+    calls = runtime_setup(tmp_path, monkeypatch, sandbox=sandbox)
     _prepare_row(monkeypatch, "inside-marker")
     monkeypatch.delenv("BOOLEY_SANDBOX_FLAVOR", raising=False)
     _answer_command(monkeypatch, lambda cmd: cmd == ["bwave", "gui", "--help"], returncode=1)
@@ -2214,7 +2215,7 @@ def test_sandbox_checks_its_own_payload_in_place(sandbox, tmp_path, monkeypatch)
 def test_sandbox_compares_its_uid_with_the_booley_dir_owner(
     row, filesystem, tmp_path, monkeypatch
 ):
-    runtime_setup(tmp_path, monkeypatch, inside=True)
+    runtime_setup(tmp_path, monkeypatch)
     _prepare_row(monkeypatch, "inside-marker")
     booley_dir = tmp_path / ".booley"
     mount_booley_dir(monkeypatch, booley_dir, filesystem)
@@ -2301,7 +2302,7 @@ def _selftest_run(tmp_path, monkeypatch, capsys, exit_by_kind, *, inside=False, 
     from tests.harness.test_doctor_selftest_builtin import _write_sim_bad_report
 
     if inside:
-        runtime_setup(tmp_path, monkeypatch, inside=True)
+        runtime_setup(tmp_path, monkeypatch)
     else:
         patch_doctor_environment(monkeypatch, tmp_path, write_project(tmp_path))
     booley_dir = tmp_path / ".booley"
@@ -2538,7 +2539,7 @@ class TestDeveloperProbe:
         ],
     )
     def test_deep_probe_outcomes(self, tmp_path, monkeypatch, capsys, row, expected, summary):
-        runtime_setup(tmp_path, monkeypatch, inside=True)
+        runtime_setup(tmp_path, monkeypatch)
         _deep_synth_writes_complete_report(monkeypatch, tmp_path / ".booley")
         printed_before_call: list[str] = []
         errors = {
@@ -2585,7 +2586,7 @@ class TestDeveloperProbe:
         from tests.runtime.test_execution_ports import FAR_RESET_MESSAGE
 
         probe_backend(UsageLimitError(FAR_RESET_MESSAGE, provider="claude"))
-        runtime_setup(tmp_path, monkeypatch, inside=True)
+        runtime_setup(tmp_path, monkeypatch)
         _deep_synth_writes_complete_report(monkeypatch, tmp_path / ".booley")
 
         use_real_developer_probes(monkeypatch)
@@ -2626,7 +2627,7 @@ class TestDeveloperProbe:
         assert events[-1] == "flush"
 
     def test_developer_probe_reports_without_a_completeness_tracker(self, tmp_path, monkeypatch):
-        set_venue(monkeypatch, True)
+        set_venue(monkeypatch)
         answer_developer_probes(monkeypatch)
         rec = _Rec()
         # Private seam: the only caller always passes a tracker, so no whole run takes the
@@ -4808,7 +4809,7 @@ def test_nonstealth_doctor_reports_selectively_ignored_config(tmp_path, monkeypa
 def test_doctor_checks_the_preview_browser_version(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, records: tuple[int, str], message: str
 ) -> None:
-    runtime_setup(tmp_path, monkeypatch, inside=True)
+    runtime_setup(tmp_path, monkeypatch)
     asked: list[list[str]] = []
 
     def cat_records(cmd: list[str]) -> bool:
@@ -4852,7 +4853,7 @@ _HOST_RERUN = (
 def test_doctor_checks_the_pinned_t3_code_version(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply: str, returncode: int
 ) -> None:
-    runtime_setup(tmp_path, monkeypatch, inside=True)
+    runtime_setup(tmp_path, monkeypatch)
     # The probe of the Sandbox's own T3 Code port.
     monkeypatch.setattr(incontainer_setup, "t3_state", lambda: "running")
     pin = t3_pin()

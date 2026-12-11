@@ -1,6 +1,6 @@
 """booley doctor - setup and environment health checks.
 
-The default doctor run is the final setup audit: host/container health,
+The default doctor run is the final setup audit: Sandbox health,
 strict project config parsing, guidance-file presence, Flow selection, and
 Flow dry-runs. ``--deep`` adds real first-Target EDA smoke checks.
 """
@@ -290,7 +290,7 @@ def run_doctor(args: argparse.Namespace, project_root: Path) -> int:
     # would pass for the Project's (#5959).
     publish = is_main_checkout(project_root)
     result = run_doctor_result(args, project_root, record_clean=publish)
-    if publish and runtime_context.inside_session_runtime():
+    if publish:
         # Advisory publication must never change the manual result.
         with contextlib.suppress(Exception):
             record_manual_result(project_root, result, started_at=started_at)
@@ -327,14 +327,14 @@ def run_doctor_result(
     doctor_shared.note_linked_worktree(project_root, reporter)
     report_progress = progress or (lambda _message: None)
     report_progress("host/project checks")
-    docker_exe, project = _run_project_phase(project_root, reporter)
+    project = _run_project_phase(project_root, reporter)
     folders = (
         DoctorReportFolders(project.booley_dir, project.project_root)
         if project is not None
         else None
     )
     try:
-        _run_runtime_phase(project, docker_exe, verbose, reporter, report_progress)
+        _run_runtime_phase(project, verbose, reporter, report_progress)
         _run_flow_and_core_phase(project, folders, reporter, report_progress)
         summary = _run_deep_phase(project, folders, reporter) if deep else None
         result = reporter.result(reporter.finish())
@@ -396,14 +396,10 @@ def _report_deep_currency(
     return replace(result, deep_status=status)
 
 
-def _run_project_phase(
-    project_root: Path, reporter: Reporter
-) -> tuple[str | None, ProjectAudit | None]:
-    """Run host, config, and Git checks."""
-    doctor_shared.section("Host checks")
-    host = host_doctor.inspect_host_prerequisites(project_root)
-    reporter.diagnostics(host.report)
-    docker_exe = host.docker_exe
+def _run_project_phase(project_root: Path, reporter: Reporter) -> ProjectAudit | None:
+    """Run installation, config, and Git checks."""
+    doctor_shared.section("Sandbox environment checks")
+    reporter.diagnostics(readiness.inspect_installation())
     loaded = readiness.load_project(project_root)
     reporter.diagnostics(loaded.report)
     booley_dir, project = loaded.booley_dir, loaded.project
@@ -429,7 +425,7 @@ def _run_project_phase(
             project.booley_dir, reporter.pass_, reporter.warn_, project_root=project.project_root
         )
         reporter.diagnostics(readiness.check_booley_dir_cores(project))
-    return docker_exe, project
+    return project
 
 
 _COMMON_STATE_CHECK_ID = "project-data.common-state-in-worktree"
@@ -522,11 +518,7 @@ def _check_upgrade_review(booley_dir: Path | None, reporter: Reporter) -> None:
 
 
 def _run_runtime_phase(
-    project: ProjectAudit | None,
-    docker_exe: str | None,
-    verbose: bool,
-    reporter: Reporter,
-    progress: Check,
+    project: ProjectAudit | None, verbose: bool, reporter: Reporter, progress: Check
 ) -> None:
     """Run runtime-location, container, MCP, and Project checks."""
     progress("Sandbox/auth checks")
@@ -534,61 +526,32 @@ def _run_runtime_phase(
     sandbox = doctor_shared.sandbox_project(project, reporter)
     sandbox_image = doctor_shared.sandbox_image(sandbox)
     if project is not None:
-        if runtime_context.inside_session_runtime():
-            request = readiness.WorktreePortabilityRequest(
-                project=project,
-                docker_exe=docker_exe,
-                sandbox_image=sandbox_image,
-                inside_runtime=True,
-            )
-            reporter.diagnostics(readiness.inspect_worktree_portability(request))
-        else:
-            reporter.diagnostics(
-                host_doctor.inspect_host_worktree_portability(project, docker_exe, sandbox_image)
-            )
-    _check_runtime_location(docker_exe, sandbox_image, reporter)
+        request = readiness.WorktreePortabilityRequest(
+            project=project, docker_exe=None, sandbox_image=sandbox_image, inside_runtime=True
+        )
+        reporter.diagnostics(readiness.inspect_worktree_portability(request))
+    _check_runtime_location(reporter)
     _check_sandbox_memory(sandbox, reporter.pass_, reporter.warn_, reporter.skip_, reporter.note_)
-    _check_sandbox_swap(
-        sandbox, docker_exe, sandbox_image, reporter.pass_, reporter.warn_, reporter.skip_
-    )
+    _check_sandbox_swap(sandbox, reporter.pass_, reporter.warn_, reporter.skip_)
     _check_seat_caps(sandbox, reporter.pass_, reporter.fail_)
-    _run_container_checks(sandbox, docker_exe, sandbox_image, verbose, reporter, checkout=project)
-    _run_mcp_checks(project, sandbox, docker_exe, sandbox_image, reporter)
+    _run_container_checks(sandbox, sandbox_image, verbose, reporter, checkout=project)
+    _run_mcp_checks(project, sandbox, sandbox_image, reporter)
     # Before the Flow phase, which can start a stopped Sandbox.
-    _run_t3_code_checks(sandbox, docker_exe, sandbox_image, reporter, checkout=checkout)
+    _run_t3_code_checks(sandbox, reporter, checkout=checkout)
     progress("Project checks")
-    _run_project_checks(project, reporter, sandbox=sandbox)
+    _run_project_checks(project, reporter)
 
 
 def _run_t3_code_checks(
-    project: ProjectAudit | None,
-    docker_exe: str | None,
-    image: str,
-    reporter: Reporter,
-    *,
-    checkout: Path | None,
+    project: ProjectAudit | None, reporter: Reporter, *, checkout: Path | None
 ) -> None:
-    """Check the pinned T3 Code install, its preview browser, its server and the host relay."""
+    """Check the pinned T3 Code install, its preview browser and its server."""
     doctor_shared.section("T3 Code checks")
     remedy = functools.partial(host_doctor.image_stale_remedy, project, checkout)
     records = ["cat", T3_BROWSER_VERSION_RECORD, CHROME_VERSION_RECORD]
-    if runtime_context.inside_session_runtime():
-        reporter.diagnostics(session.inspect_install(["t3", "--version"], remedy))
-        reporter.diagnostics(session.inspect_preview_browser(records, remedy))
-        reporter.diagnostics(session.inspect_ui_in_sandbox())
-    elif project is None:
-        reporter.skip_("T3 Code checks skipped - project config invalid")
-    elif docker_exe is None:
-        reporter.skip_("T3 Code checks skipped - no Docker/Podman runtime found on this host")
-    else:
-        if host_doctor.docker_image_exists(image, docker_exe=docker_exe):
-            command = [docker_exe, "run", "--rm", image, "t3", "--version"]
-            reporter.diagnostics(session.inspect_install(command, remedy))
-            command = [docker_exe, "run", "--rm", image, *records]
-            reporter.diagnostics(session.inspect_preview_browser(command, remedy))
-        else:
-            reporter.skip_("T3 Code version check skipped - Sandbox Image missing")
-        reporter.diagnostics(host_doctor.inspect_host_t3_relay(project.project_root))
+    reporter.diagnostics(session.inspect_install(["t3", "--version"], remedy))
+    reporter.diagnostics(session.inspect_preview_browser(records, remedy))
+    reporter.diagnostics(session.inspect_ui_in_sandbox())
 
 
 def _run_flow_and_core_phase(
@@ -873,8 +836,8 @@ def _check_sandbox_memory(
     """ADR 0087: ``[sandbox].memory`` sizes the Memory Budget Jobs are admitted against.
 
     Unset, the budget falls back to the installed memory, which an agent and the
-    Jobs then share, so Doctor WARNs. Outside the Sandbox it reads configuration
-    only; inside, it also compares it with the live limit the Memory Budget reads.
+    Jobs then share, so Doctor WARNs. Set, Doctor compares it with the live limit
+    the Memory Budget reads.
     """
     unset_warn = warning_sink(_warn, "sandbox.memory-unset")
     if project is None:
@@ -895,12 +858,9 @@ def _check_sandbox_memory(
             'set [sandbox] memory to a size such as "16g"',
         )
         return
-    if runtime_context.inside_session_runtime():
-        _check_live_sandbox_memory(
-            mem_str, limit, _pass, warning_sink(_warn, "sandbox.memory-drift"), _note
-        )
-        return
-    _pass(f"[sandbox].memory = {resource_policy.format_memory(limit)}: the Memory Budget limit")
+    _check_live_sandbox_memory(
+        mem_str, limit, _pass, warning_sink(_warn, "sandbox.memory-drift"), _note
+    )
 
 
 _MEMORY_DRIFT_FIX = f"recreate the Sandbox: {UNKNOWN_SANDBOX_STEPS}"
@@ -948,21 +908,16 @@ def _check_live_sandbox_memory(
 _PROC_MEMINFO = Path("/proc/meminfo")
 
 
-def _read_host_memory(
-    docker_exe: str | None, sandbox_image: str
-) -> tuple[resource_policy.HostMemory | None, str]:
+def _read_host_memory() -> tuple[resource_policy.HostMemory | None, str]:
     """The Docker host's memory and swap, or ``None`` and why it cannot be read.
 
-    Inside the Sandbox ``/proc/meminfo`` is the Docker host's already; outside, a
-    short probe container of the Sandbox Image reads it.
+    Inside the Sandbox ``/proc/meminfo`` is the Docker host's already.
     """
-    if runtime_context.inside_session_runtime():
-        try:
-            text = _PROC_MEMINFO.read_text(encoding="utf-8")
-            return resource_policy.parse_meminfo(text), ""
-        except (OSError, ValueError) as exc:
-            return None, f"cannot read /proc/meminfo: {exc}"
-    return host_doctor.read_docker_host_memory(docker_exe, sandbox_image)
+    try:
+        text = _PROC_MEMINFO.read_text(encoding="utf-8")
+        return resource_policy.parse_meminfo(text), ""
+    except (OSError, ValueError) as exc:
+        return None, f"cannot read /proc/meminfo: {exc}"
 
 
 def _swap_setting_problem(booley_toml: Mapping[str, object]) -> tuple[str, str] | None:
@@ -984,12 +939,7 @@ def _swap_setting_problem(booley_toml: Mapping[str, object]) -> tuple[str, str] 
 
 
 def _check_sandbox_swap(
-    project: ProjectAudit | None,
-    docker_exe: str | None,
-    sandbox_image: str,
-    _pass: Check,
-    _warn: Warn,
-    _skip: Check,
+    project: ProjectAudit | None, _pass: Check, _warn: Warn, _skip: Check
 ) -> None:
     """ADR 0087: warn when ``[sandbox].swap`` asks for swap the Docker host cannot back.
 
@@ -1015,7 +965,7 @@ def _check_sandbox_swap(
         )
         return
     swap_str = resource_policy.configured_sandbox_swap(project.booley_toml)
-    host, why = _read_host_memory(docker_exe, sandbox_image)
+    host, why = _read_host_memory()
     if host is None:
         _skip(f"sandbox swap skipped - the Docker host's swap is unknown: {why}")
         return
@@ -1038,14 +988,8 @@ def _check_sandbox_swap(
         _pass(f"[sandbox].swap: the Sandbox may swap up to {fmt(swap)} beyond its memory")
 
 
-def _check_runtime_location(
-    docker_exe: str | None, sandbox_image: str, reporter: Reporter
-) -> None:
-    """ADR 0028: runtime detection must be authoritative on both sides."""
-    if not runtime_context.inside_session_runtime():
-        reporter.diagnostics(host_doctor.inspect_host_runtime_location(docker_exe, sandbox_image))
-        return
-
+def _check_runtime_location(reporter: Reporter) -> None:
+    """ADR 0028: runtime detection inside the Sandbox must be authoritative."""
     if os.environ.get("BOOLEY_CONTAINER") == "1":
         reporter.pass_("BOOLEY_CONTAINER=1 set (authoritative runtime detection)")
     else:
@@ -1369,55 +1313,6 @@ def _probe_model_list(
     return True
 
 
-def _check_container_uid(  # noqa: PLR0911 — ordered precondition ladder; each early return is a distinct skip/failure case
-    project: ProjectAudit | None,
-    docker_exe: str | None,
-    image: str,
-    _pass: Check,
-    _warn: Check,
-    _fail: Fail,
-) -> None:
-    """Compare the in-container agent uid against the .booley owner.
-
-    On native Linux, bind-mounted project files keep their host uid; if the
-    container user has a different uid it cannot write into .booley and
-    the MCP server fails opaquely. Docker Desktop (macOS/Windows) remaps mount
-    ownership, so this check only applies on Linux hosts.
-    """
-    _warn = warning_sink(_warn, "sandbox.uid-probe", subject=image)
-    if project is None or not docker_exe:
-        return
-    if not sys.platform.startswith("linux") or not hasattr(os, "getuid"):
-        return
-    try:
-        result = run_captured_bounded([docker_exe, "run", "--rm", image, "id", "-u"], timeout=30)
-    except (subprocess.SubprocessError, FileNotFoundError) as exc:
-        _warn(f"could not probe container uid: {exc}")
-        return
-    if result.returncode != 0:
-        _warn("could not probe container uid")
-        return
-    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    try:
-        container_uid = int(lines[-1])
-    except (IndexError, ValueError):
-        _warn(f"unexpected container uid output: {result.stdout.strip()!r}")
-        return
-    try:
-        owner_uid = project.booley_dir.stat().st_uid
-    except OSError as exc:
-        _warn(f"could not stat {project.booley_dir}: {exc}")
-        return
-    if container_uid == owner_uid:
-        _pass(f"container agent uid {container_uid} matches .booley owner")
-        return
-    _fail(
-        f"container agent uid {container_uid} != .booley owner uid "
-        f"{owner_uid}; bind-mounted files are unwritable in the sandbox",
-        f"rebuild the sandbox image with the agent user pinned to host uid {os.getuid()}",
-    )
-
-
 def _check_sandbox_uid(
     project: ProjectAudit | None, image: str, _pass: Check, _warn: Check, _fail: Fail
 ) -> None:
@@ -1425,9 +1320,8 @@ def _check_sandbox_uid(
 
     A VM-backed host (Docker Desktop, Podman machine) shares the Booley Directory
     through a filesystem that remaps ownership, so a mismatch there means nothing
-    and prints no line, as the host probe prints none on such a host. On a native
-    bind mount every mismatch FAILs, as the host probe's does. The fix names the
-    owner's uid: here ``os.getuid()`` is the container user, not the host user.
+    and prints no line. On a native bind mount every mismatch FAILs. The fix names
+    the owner's uid: here ``os.getuid()`` is the container user, not the host user.
     """
     _warn = warning_sink(_warn, "sandbox.uid-probe", subject=image)
     if project is None or not hasattr(os, "getuid"):
@@ -1647,7 +1541,6 @@ def _check_container_runtime_payload(
 
 def _run_container_checks(
     project: ProjectAudit | None,
-    docker_exe: str | None,
     image: str,
     verbose: bool,
     reporter: Reporter,
@@ -1659,36 +1552,13 @@ def _run_container_checks(
     *project* owns the Sandbox; *checkout*'s Git state and Targets are what runs in it.
     """
     doctor_shared.section("Container checks")
-    if runtime_context.inside_session_runtime():
-        _check_current_runtime_git_identity(
-            project, checkout, reporter.pass_, reporter.warn_, reporter.skip_
-        )
-        flags = readable_features(None if checkout is None else checkout.project_root)
-        probes = feature_enabled("egress-probes", flags)
-        _check_current_runtime_egress(
-            reporter.pass_, reporter.warn_, reporter.fail_, probes=probes
-        )
-        _run_sandbox_payload_checks(project, checkout, image, verbose, reporter)
-        return
-
-    checkout_root = None if checkout is None else checkout.project_root
-    freshness = host_doctor.inspect_sandbox_image_freshness(
-        project, docker_exe, image, checkout=checkout_root
+    _check_current_runtime_git_identity(
+        project, checkout, reporter.pass_, reporter.warn_, reporter.skip_
     )
-    reporter.diagnostics(freshness.report)
-    if not freshness.image_present or docker_exe is None:
-        return
-
-    _check_container_uid(
-        project, docker_exe, image, reporter.pass_, reporter.warn_, reporter.fail_
-    )
-    container_check = _container_command_check(
-        docker_exe, image, verbose, reporter.pass_, reporter.fail_
-    )
-    _run_container_tool_checks(
-        checkout, container_check, lambda: _check_image_web_policy(container_check)
-    )
-    _check_riscv_toolchain(docker_exe, image, reporter.pass_, reporter.skip_, reporter.fail_)
+    flags = readable_features(None if checkout is None else checkout.project_root)
+    probes = feature_enabled("egress-probes", flags)
+    _check_current_runtime_egress(reporter.pass_, reporter.warn_, reporter.fail_, probes=probes)
+    _run_sandbox_payload_checks(project, checkout, image, verbose, reporter)
 
 
 def _run_sandbox_payload_checks(
@@ -1700,12 +1570,12 @@ def _run_sandbox_payload_checks(
 ) -> None:
     """Check this Sandbox's own uid, EDA tools, runtime payload and RISC-V promises in place.
 
-    The commands run as an agent shell here runs them, with the host probe's argv.
+    The commands run as an agent shell here runs them.
     """
     _check_sandbox_uid(project, image, reporter.pass_, reporter.warn_, reporter.fail_)
     _run_container_tool_checks(
         checkout,
-        _command_check([], verbose, reporter.pass_, reporter.fail_),
+        _command_check(verbose, reporter.pass_, reporter.fail_),
         lambda: _check_current_runtime_web_isolation(reporter.pass_, reporter.fail_),
     )
     # The RISC-V flavor bakes its marker into the image's environment, so it is ours too.
@@ -1717,19 +1587,12 @@ def _run_sandbox_payload_checks(
 ContainerCheck = Callable[..., None]
 
 
-def _container_command_check(
-    docker_exe: str, image: str, verbose: bool, _pass: Check, _fail: Fail
-) -> ContainerCheck:
-    """Return a check that passes when *cmd* exits zero in a fresh *image* container."""
-    return _command_check([docker_exe, "run", "--rm", image], verbose, _pass, _fail)
-
-
-def _command_check(prefix: list[str], verbose: bool, _pass: Check, _fail: Fail) -> ContainerCheck:
-    """Return a check that passes when *prefix* + *cmd* exits zero."""
+def _command_check(verbose: bool, _pass: Check, _fail: Fail) -> ContainerCheck:
+    """Return a check that passes when *cmd* exits zero."""
 
     def _container_check(description: str, cmd: list[str], fix: str = "") -> None:
         try:
-            result = run_captured_bounded([*prefix, *cmd], timeout=30)
+            result = run_captured_bounded(cmd, timeout=30)
             if result.returncode == 0:
                 _pass(description)
                 if verbose and result.stdout.strip():
@@ -1785,26 +1648,6 @@ def _run_container_tool_checks(
         )
 
 
-def _check_image_web_policy(_container_check: ContainerCheck) -> None:
-    """Check the provider-side web policy baked into the image, in a fresh container."""
-    _container_check(
-        "agent provider-side web access disabled",
-        ["python3", "-m", "booley.harness.web_isolation"],
-        "rebuild the sandbox image, then rebuild/reopen the Sandbox",
-    )
-
-
-def _check_riscv_toolchain(
-    docker_exe: str, image: str, _pass: Check, _skip: Check, _fail: Fail
-) -> None:
-    """Render the extracted RISC-V image toolchain audit."""
-    flavor = host_doctor.image_env_value(docker_exe, image, "BOOLEY_SANDBOX_FLAVOR")
-    findings = eda_environment.audit_riscv_toolchain(
-        docker_exe, image, flavor, run=run_captured_bounded
-    )
-    _report_eda_findings(findings, _pass, _fail)
-
-
 def _report_eda_findings(
     findings: tuple[eda_environment.EdaEnvironmentFinding, ...], _pass: Check, _fail: Fail
 ) -> None:
@@ -1817,17 +1660,13 @@ def _report_eda_findings(
 
 
 def _inspect_sandbox_runtime_inside(
-    project: ProjectAudit,
-    sandbox: ProjectAudit,
-    docker_exe: str | None,
-    image: str,
-    reporter: Reporter,
+    project: ProjectAudit, sandbox: ProjectAudit, image: str, reporter: Reporter
 ) -> None:
     """Inspect Sandbox runtime and interactive Git from inside the Sandbox."""
     request = session.RuntimeInspectionRequest(
         sandbox.project_root,
         image,
-        docker_exe,
+        None,
         eda=sandbox.eda,
         fpga_enabled=_flow_enabled(sandbox, "fpga"),
         booley_dir=sandbox.booley_dir,
@@ -1841,55 +1680,23 @@ def _inspect_sandbox_runtime_inside(
 
 
 def _run_mcp_checks(
-    project: ProjectAudit | None,
-    sandbox: ProjectAudit | None,
-    docker_exe: str | None,
-    image: str,
-    reporter: Reporter,
+    project: ProjectAudit | None, sandbox: ProjectAudit | None, image: str, reporter: Reporter
 ) -> None:
-    """Validate the Sandbox: devcontainer spec, excludes, Docker objects,
-    auth token, and in-container MCP server discovery (ADR 0018)."""
+    """Validate the Sandbox: its runtime, interactive Git, agent credentials and
+    the running MCP server (ADR 0018)."""
     doctor_shared.section("Sandbox setup checks")
-    inside = runtime_context.inside_session_runtime()
-    if inside:
-        _check_sandbox_mcp_server(reporter, sandbox)
+    _check_sandbox_mcp_server(reporter, sandbox)
     if project is None or sandbox is None:
         reporter.skip_("Sandbox setup checks skipped - project config invalid")
         return
-
-    if inside:
-        _inspect_sandbox_runtime_inside(project, sandbox, docker_exe, image, reporter)
-    else:
-        issuance_request = host_doctor.HostSandboxIssuanceRequest(
-            project=project,
-            sandbox=sandbox,
-            docker_exe=docker_exe,
-            image=image,
-            fpga_enabled=_flow_enabled(sandbox, "fpga"),
-        )
-        reporter.diagnostics(host_doctor.inspect_host_sandbox_issuance(issuance_request))
+    _inspect_sandbox_runtime_inside(project, sandbox, image, reporter)
     doctor_agent_credentials.run_agent_credential_checks(
         sandbox, reporter, checkout=project.project_root
-    )
-    reporter.diagnostics(
-        host_doctor.inspect_host_retained_resources(sandbox.project_root, docker_exe)
-    )
-
-    if not docker_exe:
-        reporter.skip_("MCP server probe skipped - container runtime unavailable")
-        return
-    if not host_doctor.docker_image_exists(image, docker_exe=docker_exe):
-        reporter.skip_("MCP server probe skipped - sandbox image unavailable")
-        return
-    reporter.diagnostics(
-        server_inspection.inspect_mcp_server(
-            _mcp_server_inspection_request(sandbox, docker_exe, image)
-        )
     )
 
 
 def _check_sandbox_mcp_server(reporter: Reporter, sandbox: ProjectAudit | None) -> None:
-    """Check the running HTTP MCP server from inside the Sandbox, where Docker is absent.
+    """Check the running HTTP MCP server, from inside the Sandbox where Docker is absent.
 
     With a valid configuration, the running server's tool list, discovery errors and
     log directory are graded too; Doctor starts no server and creates nothing.
@@ -1917,23 +1724,7 @@ def _check_sandbox_mcp_server(reporter: Reporter, sandbox: ProjectAudit | None) 
     )
 
 
-def _mcp_server_inspection_request(
-    project: ProjectAudit, docker_exe: str, image: str
-) -> server_inspection.McpServerInspectionRequest:
-    """Describe the MCP probe; Doctor alone knows whether it covers the FPGA axis."""
-    return server_inspection.McpServerInspectionRequest(
-        project_root=project.project_root,
-        booley_dir=project.booley_dir,
-        docker_exe=docker_exe,
-        image=image,
-        booley_toml=project.booley_toml,
-        fpga_covered=_fpga_doctor_applicable(project),
-    )
-
-
-def _run_project_checks(
-    project: ProjectAudit | None, reporter: Reporter, *, sandbox: ProjectAudit | None = None
-) -> None:
+def _run_project_checks(project: ProjectAudit | None, reporter: Reporter) -> None:
     """Run shared Project configuration, repository, and backend checks."""
     doctor_shared.section("Project checks")
     if project is None:
@@ -1941,9 +1732,7 @@ def _run_project_checks(
         return
 
     _check_unclassified_paths(project.booley_dir, reporter)
-    _check_handle_map_size(
-        project.common_booley_dir, (sandbox or project).project_root, reporter.warn_
-    )
+    _check_handle_map_size(project.common_booley_dir, reporter.warn_)
     _check_project_gitignore(
         project.booley_dir,
         project.common_booley_dir,
@@ -1963,7 +1752,6 @@ def _run_project_checks(
             reporter.warn_,
             _note=reporter.note_,
             deep=reporter.profile.deep,
-            authority=sandbox or project,
         )
 
 
@@ -1993,7 +1781,7 @@ def _check_unclassified_paths(booley_dir: Path, reporter: Reporter) -> None:
         reporter.pass_(f"every path in {booley_dir} has a Booley Directory classification")
 
 
-def _handle_map_restart(project_root: Path) -> str:
+def _handle_map_restart() -> str:
     """Name the smallest step that restarts the MCP server, which prunes handles at start.
 
     The server starts from ``postStartCommand``, so stopping and resuming the
@@ -2002,14 +1790,12 @@ def _handle_map_restart(project_root: Path) -> str:
     """
     if runtime_context.in_hand_written_sandbox():
         return "stop this Sandbox, then start it again"
-    if runtime_context.inside_session_runtime():
-        return "stop the Sandbox container with `docker stop`, then run `booley session up` on the host"
-    owner = runtime_context.linked_worktree_owner(project_root) or project_root
-    name = quote_arg(session.session_container_name(owner))
-    return f"run `docker stop {name}`, then `booley session up` on the host"
+    return (
+        "stop the Sandbox container with `docker stop`, then run `booley session up` on the host"
+    )
 
 
-def _check_handle_map_size(booley_dir: Path, project_root: Path, _warn: Check) -> None:
+def _check_handle_map_size(booley_dir: Path, _warn: Check) -> None:
     """Warn when the Job handle map nears the cap past which allocation fails."""
     path = handle_maps.HandleStore(booley_dir).path
     try:
@@ -2021,7 +1807,7 @@ def _check_handle_map_size(booley_dir: Path, project_root: Path, _warn: Check) -
             f"job handle map {path} is {size / 2**20:.1f} MiB of its "
             f"{handle_maps.MAX_MAP_BYTES // 2**20} MiB cap",
             "restart the Sandbox so its MCP server prunes expired handles at start: "
-            + _handle_map_restart(project_root),
+            + _handle_map_restart(),
         )
 
 
@@ -2257,7 +2043,6 @@ def _check_agent_backend_health(
     *,
     _note: Check | None = None,
     deep: bool = False,
-    authority: ProjectAudit | None = None,
 ) -> None:
     _warn = warning_sink(_warn, "agent.backend-health")
     try:
@@ -2271,17 +2056,6 @@ def _check_agent_backend_health(
             (_note or _pass)("worker backend health check skipped - set [agent] auth first")
             return
         cfg = get_backend_config()
-        if authority is not None and not runtime_context.inside_session_runtime():
-            default_cli = cfg.settings.default_cli
-            if doctor_agent_credentials.is_sandbox_subscription(
-                authority, default_cli, cfg.settings.auth_for(default_cli)
-            ):
-                if not deep:
-                    (_note or _pass)(
-                        f"worker backend ({cfg.active_backend.name}): "
-                        "subscription sign-in is checked inside the Sandbox"
-                    )
-                return
         warning = cfg.active_backend.health_check()
     except (ImportError, AttributeError, RuntimeError, OSError, ValueError) as exc:
         _warn(f"worker backend health check failed: {exc}")

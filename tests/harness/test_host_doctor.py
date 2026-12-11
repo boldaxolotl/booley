@@ -258,12 +258,6 @@ def _assert_recovery_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert isinstance(corrupt.startup_error, session.SessionError)
     assert corrupt.report.findings == ()
 
-    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
-    in_sandbox = host_doctor.inspect_sandbox_recovery()
-    assert in_sandbox.startup_error is None
-    assert in_sandbox.report.findings == ()
-    place(monkeypatch, RuntimeLocation.HOST)
-
 
 def _assert_runtime_marker_cases(monkeypatch: pytest.MonkeyPatch) -> None:
     from booley.harness import host_doctor
@@ -403,15 +397,22 @@ def test_host_doctor_and_doctor_module_boundaries() -> None:
     for name in _EXTRACTED_DOCTOR_NAMES:
         assert not hasattr(doctor, name), f"extracted host helper still on doctor: {name}"
 
-    # Every producer has a caller: a Doctor command, or the agent credential section both run.
-    referenced = {
-        node.attr
-        for module in ("doctor.py", "doctor_agent_credentials.py", "host_doctor_cmd.py")
-        for node in ast.walk(ast.parse((src_root / "harness" / module).read_bytes()))
-        if isinstance(node, ast.Attribute)
-        and isinstance(node.value, ast.Name)
-        and node.value.id == "host_doctor"
-    }
+    def host_doctor_names(module: str) -> set[str]:
+        tree = ast.parse((src_root / "harness" / module).read_bytes())
+        return {
+            node.attr
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "host_doctor"
+        }
+
+    # Doctor runs in the Sandbox: it calls no host producer, only two shared helpers.
+    assert host_doctor_names("doctor.py") == {"image_stale_remedy", "RUNTIME_MARKER_FIX"}
+    # `booley host doctor` and the credential section it runs call every producer.
+    referenced = host_doctor_names("host_doctor_cmd.py") | host_doctor_names(
+        "doctor_agent_credentials.py"
+    )
     for name in dir(host_doctor):
         if name.startswith(("inspect_host_", "inspect_sandbox_")):
             assert name in referenced, f"unused host_doctor producer: {name}"
@@ -421,13 +422,13 @@ def test_booley_doctor_keeps_its_sections_and_leaves_host_checks_to_host_doctor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """In the Sandbox, booley doctor keeps its section order and points host checks elsewhere."""
-    runtime_setup(tmp_path, monkeypatch, inside=True)
+    runtime_setup(tmp_path, monkeypatch)
     args = argparse.Namespace(verbose=False, deep=False, concise=False)
     result = doctor.run_doctor_result(args, tmp_path, record_clean=False)
     out = capsys.readouterr().out
 
     sections = [
-        "Host checks",
+        "Sandbox environment checks",
         "Container checks",
         "Sandbox setup checks",
         "T3 Code checks",
@@ -435,8 +436,21 @@ def test_booley_doctor_keeps_its_sections_and_leaves_host_checks_to_host_doctor(
     ]
     positions = [out.index(sec) for sec in sections]
     assert positions == sorted(positions)
+    assert "Host checks" not in out
 
-    assert any("BOOLEY_CONTAINER=1" in m for m in finding_messages(result, Severity.PASS))
+    passed = finding_messages(result, Severity.PASS)
+    assert any(m.startswith("Python 3.") for m in passed)
+    assert any(m.startswith("booley package v") for m in passed)
+    assert not any(
+        fixed in m
+        for m in finding_messages(result)
+        for fixed in (
+            "Host Bootstrap check skipped",
+            "container runtime check skipped",
+            "interactive state-volume check skipped",
+        )
+    )
+    assert any("BOOLEY_CONTAINER=1" in m for m in passed)
     assert not finding_messages(result, check_id="session.agent-on-host")
     assert not finding_messages(result, check_id="sandbox.image-stale")
     assert "`booley host doctor`" in out

@@ -1,4 +1,4 @@
-"""Focused regression tests for containerized EDA environment audits."""
+"""Focused regression tests for the in-Sandbox EDA environment audits."""
 
 import ast
 from pathlib import Path
@@ -12,9 +12,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_non_riscv_image_has_no_riscv_probe_surface() -> None:
-    findings = eda_environment.audit_riscv_toolchain(
-        "docker", "booley-sandbox", None, run=refusing_runner
-    )
+    findings = eda_environment.audit_riscv_toolchain_in_place(None, run=refusing_runner)
 
     assert findings == ()
 
@@ -22,9 +20,7 @@ def test_non_riscv_image_has_no_riscv_probe_surface() -> None:
 def test_riscv_image_probes_every_advertised_tool_and_document() -> None:
     runner = CannedRunner()
 
-    findings = eda_environment.audit_riscv_toolchain(
-        "docker", "booley-sandbox-riscv", "riscv", run=runner
-    )
+    findings = eda_environment.audit_riscv_toolchain_in_place("riscv", run=runner)
 
     assert len(findings) == len(eda_environment.riscv_probe_specs())
     assert all(finding.severity is eda_environment.EdaFindingSeverity.PASS for finding in findings)
@@ -38,9 +34,7 @@ def test_riscv_image_probes_every_advertised_tool_and_document() -> None:
     ids=["exit", "launch"],
 )
 def test_failed_riscv_probe_has_one_stable_rebuild_fix(runner: CannedRunner) -> None:
-    findings = eda_environment.audit_riscv_toolchain(
-        "docker", "booley-sandbox-riscv", "riscv", run=runner
-    )
+    findings = eda_environment.audit_riscv_toolchain_in_place("riscv", run=runner)
 
     assert findings
     assert all(finding.severity is eda_environment.EdaFindingSeverity.FAIL for finding in findings)

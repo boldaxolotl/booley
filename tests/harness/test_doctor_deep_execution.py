@@ -323,7 +323,7 @@ def _model_probe_run(
     Returns the result, the model probes' models, every agent call and the deep record.
     """
     git_init(tmp_path)
-    runtime_setup(tmp_path, monkeypatch, inside=True)
+    runtime_setup(tmp_path, monkeypatch)
     booley_dir = tmp_path / ".booley"
     toml = booley_dir / "booley.toml"
     # The fixture's own `[agent]` table would duplicate the one in *config*.
@@ -573,7 +573,7 @@ def _qualification_project(tmp_path, monkeypatch, policy, missing, health_failur
     # A qualifying (SUCCESS) outcome needs a clean run, and a whole Sandbox run on a test host
     # always reports the Sandbox Image's missing files and EDA tools. So these phases are replaced:
     # the outcome then reflects only the deep checks under test.
-    monkeypatch.setattr(doctor, "_run_project_phase", lambda *_args, **_kw: (None, audit))
+    monkeypatch.setattr(doctor, "_run_project_phase", lambda *_args, **_kw: audit)
 
     def health(_project, _folders, reporter, _progress):
         if health_failure:
@@ -698,7 +698,7 @@ def test_pending_review_qualifies_once_and_ack_preserves_deep(tmp_path, monkeypa
     # review the test is about.
     def project_phase(_root, reporter, **_kwargs):
         doctor._check_upgrade_review(audit.booley_dir, reporter)
-        return None, audit
+        return audit
 
     monkeypatch.setattr(doctor, "_run_project_phase", project_phase)
     commands = _qualification_transport(monkeypatch, None, audit)

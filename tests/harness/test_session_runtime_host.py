@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
-from booley.runtime import health
+from booley.core.booley_dir import BooleyPaths
+from booley.runtime import execution_records, health
 from booley.runtime.images import project_image
-from booley.runtime.session import session_argv, t3_relay
+from booley.runtime.session import runtime_attachment, session_argv, t3_relay
 from booley.runtime.session import session_runtime as sr
 from booley.runtime.session.session_refresh import RefreshImage
 from tests.fake_docker_executable import FakeDocker
@@ -445,3 +449,79 @@ class TestT3CodeRelay:
             t3_relay.stop(workspace)
 
         assert not marker.exists()
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="only Windows gives a child a console")
+    def test_the_relay_starts_without_a_console_window(
+        self,
+        workspace: Path,  # noqa: F811 -- shared fixture keeps its required name
+        relay_ports: range,  # noqa: F811 -- shared fixture keeps its required name
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _relay_module(monkeypatch, relay_ports)
+        real_popen = subprocess.Popen
+        relay_flags: list[int] = []
+
+        def spy(argv: list[str], **kwargs: Any) -> subprocess.Popen[str]:
+            if "booley.runtime.session.t3_relay" in argv:
+                relay_flags.append(kwargs.get("creationflags", 0))
+            return real_popen(argv, **kwargs)
+
+        monkeypatch.setattr(  # boundary: process creation; the spy forwards to the real Popen
+            subprocess, "Popen", spy
+        )
+        try:
+            started_relay = t3_relay.start(workspace, "one")
+        finally:
+            t3_relay.stop(workspace)
+
+        assert started_relay.port in relay_ports
+        assert len(relay_flags) == 1
+        assert relay_flags[0] & subprocess.CREATE_NO_WINDOW
+        assert relay_flags[0] & subprocess.CREATE_NEW_PROCESS_GROUP
+
+
+_TRANSPORT_CHILD = """
+import json, os, sys
+execution_id, booley_dir = sys.argv[1], sys.argv[2]
+root = os.path.join(booley_dir, ".runtime", "executions", execution_id)
+record = {
+    "schema_version": int(sys.argv[3]),
+    "state": "terminal",
+    "exit_code": 3,
+    "tree_terminal": True,
+    "terminal_cause": "exited",
+}
+with open(os.path.join(root, "record.json.tmp"), "w", encoding="utf-8") as stream:
+    json.dump(record, stream)
+os.replace(os.path.join(root, "record.json.tmp"), os.path.join(root, "record.json"))
+"""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows has no SIGHUP to capture")
+def test_host_attachment_supervises_a_transport_child_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "project"
+    (root / ".booley").mkdir(parents=True)
+    monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley"))
+    booley_dir = BooleyPaths.for_checkout(root).checkout_dir
+
+    def transport(
+        _container: str, _supervisor: list[str], *, env: Mapping[str, str], **_kwargs: object
+    ) -> list[str]:
+        """A real child in place of `docker exec`: no Docker runs on the Windows runners."""
+        execution_id = env[execution_records.RUNTIME_EXECUTION_ENV]
+        version = str(execution_records.PROTOCOL_VERSION)
+        return [sys.executable, "-c", _TRANSPORT_CHILD, execution_id, str(booley_dir), version]
+
+    monkeypatch.setattr(  # boundary: the `docker exec` argv; Windows runners have no Docker
+        runtime_attachment, "exec_argv", transport
+    )
+    # Host signals are captured only on the main thread, where the SIGHUP probe runs.
+    assert threading.current_thread() is threading.main_thread()
+    handlers = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}
+
+    result = runtime_attachment.run_command(root, "container", ["true"], tty=False)
+
+    assert result == runtime_attachment.ExecutionResult(3, "terminal", True, "exited")
+    assert {signum: signal.getsignal(signum) for signum in handlers} == handlers

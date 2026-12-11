@@ -28,7 +28,6 @@ from typing import Any
 import agent_readiness
 import pytest
 
-from booley.audit import eda_environment
 from booley.audit.diagnostic_results import Findings
 from booley.eda.provisioning.licensing.flexnet_docker import resources_for_session
 from booley.harness import (
@@ -40,7 +39,6 @@ from booley.harness import (
     sandbox_stop_warning,
 )
 from booley.harness.setup import readiness
-from booley.mcp import server_inspection
 from booley.runtime import host_docker
 from booley.runtime.images import ImageBuildReporter, build_execution
 from booley.runtime.session import license_relay
@@ -55,9 +53,6 @@ from tests.time_budget import scaled
 
 _IMAGE_ID = "sha256:" + "a" * 64
 _OUTCOMES = ("ok", "nonzero", "missing", "timeout")
-_MCP_OK_PAYLOAD = (
-    '{"tools": ["bwave", "sim", "lint", "synth", "reviewer"], "errors": [], "logs_dir_ok": true}'
-)
 
 
 @dataclass(frozen=True)
@@ -77,8 +72,6 @@ class _Site:
     ok_stdout: str | Callable[[list[str]], str]
     #: Observation per outcome: ``returned:<value>`` or the raised exception's type name.
     expected: dict[str, str]
-    #: Stdout of earlier commands in the same call (the command under test is the last).
-    prior_stdout: str = ""
     #: Keyword arguments the bounded call must carry (``stdin``, ``text``).
     kwargs: dict[str, Any] = field(default_factory=dict)
 
@@ -135,52 +128,9 @@ def _build_cache_messages() -> list[str]:
     return messages
 
 
-def _first_finding(report: Any) -> tuple[str, str]:
-    finding = report.findings[0]
-    return finding.severity.value, finding.message.partition(" (")[0].partition(": ")[0]
-
-
-def _mcp_request(root: Path) -> server_inspection.McpServerInspectionRequest:
-    return server_inspection.McpServerInspectionRequest(
-        project_root=root,
-        booley_dir=root,
-        docker_exe="docker",
-        image="img",
-        booley_toml={},
-        fpga_covered=False,
-    )
-
-
-def _container_uid_events(root: Path) -> list[tuple[str, str]]:
-    events = _Events()
-    project = SimpleNamespace(booley_dir=root)
-    doctor._check_container_uid(
-        project,  # type: ignore[arg-type]
-        "docker",
-        "img",
-        events.pass_,
-        events.warn,
-        events.fail,
-    )
-    return events.log
-
-
 def _runtime_marker_events() -> list[tuple[str, str]]:
     report = host_doctor.inspect_image_runtime_marker("docker", "img")
     return [(finding.severity.value, finding.message) for finding in report.findings]
-
-
-def _container_check_events() -> list[tuple[str, str]]:
-    events = _Events()
-    check = doctor._container_command_check("docker", "img", False, events.pass_, events.fail)
-    check("tool", ["tool"], "fix")
-    return events.log
-
-
-def _riscv_first_event(root: Path) -> tuple[str, str]:
-    events = _Events()
-    doctor._check_riscv_toolchain("docker", "img", events.pass_, events.skip, events.fail)
-    return events.log[0]
 
 
 def _selftest_result(root: Path) -> tuple[int | None, list[tuple[str, str]]]:
@@ -213,8 +163,6 @@ def _flow_check_result(root: Path) -> tuple[int | None, list[str]]:
 
 # private: the same reason as for the drivers above.
 def _sites() -> list[_Site]:
-    riscv_command = list(eda_environment.riscv_probe_specs()[0].command)
-    riscv_description = eda_environment.riscv_probe_specs()[0].description
     relay = resources_for_session("project")
     sites = [
         _Site(
@@ -303,15 +251,6 @@ def _sites() -> list[_Site]:
             kwargs={"stdin": subprocess.DEVNULL},
         ),
         _Site(
-            "doctor image env value",
-            host_doctor,
-            ["docker", "image", "inspect", "img"],
-            10,
-            lambda _root: host_doctor.image_env_value("docker", "img", "KEY"),
-            '["KEY=value"]',
-            {"ok": "returned:'value'"} | _same("returned:None"),
-        ),
-        _Site(
             "doctor runtime marker",
             host_doctor,
             ["docker", "image", "inspect", "img"],
@@ -344,40 +283,6 @@ def _sites() -> list[_Site]:
             {"ok": "returned:1704067200.0"} | _same("returned:None"),
         ),
         _Site(
-            "doctor container uid",
-            doctor,
-            ["docker", "run", "--rm", "img", "id", "-u"],
-            30,
-            _container_uid_events,
-            f"{os.getuid() if hasattr(os, 'getuid') else 0}\n",
-            {
-                "ok": (
-                    f"returned:[('pass', 'container agent uid "
-                    f"{os.getuid() if hasattr(os, 'getuid') else 0} matches .booley owner')]"
-                ),
-                "nonzero": "returned:[('warn', 'could not probe container uid')]",
-                "missing": "returned:[('warn', 'could not probe container uid: docker')]",
-                "timeout": (
-                    "returned:[('warn', \"could not probe container uid: Command "
-                    "'['docker', 'run', '--rm', 'img', 'id', '-u']' timed out after 30 seconds\")]"
-                ),
-            },
-        ),
-        _Site(
-            "doctor container command check",
-            doctor,
-            ["docker", "run", "--rm", "img", "tool"],
-            30,
-            lambda _root: _container_check_events(),
-            "",
-            {
-                "ok": "returned:[('pass', 'tool')]",
-                "nonzero": "returned:[('fail', 'tool')]",
-                "missing": "returned:[('fail', 'tool (timeout/error)')]",
-                "timeout": "returned:[('fail', 'tool (timeout/error)')]",
-            },
-        ),
-        _Site(
             "doctor self-test",
             doctor,
             ["docker", "exec", "c", "selftest"],
@@ -406,21 +311,6 @@ def _sites() -> list[_Site]:
             },
         ),
         _Site(
-            "doctor riscv toolchain probe",
-            doctor,
-            ["docker", "run", "--rm", "img", riscv_command[0]],
-            30,
-            _riscv_first_event,
-            "",
-            {
-                "ok": f"returned:('pass', {riscv_description!r})",
-                "nonzero": f"returned:('fail', {riscv_description!r})",
-                "missing": f"returned:('fail', {riscv_description + ' (timeout/error)'!r})",
-                "timeout": f"returned:('fail', {riscv_description + ' (timeout/error)'!r})",
-            },
-            prior_stdout='["BOOLEY_SANDBOX_FLAVOR=riscv"]',
-        ),
-        _Site(
             "readiness sandbox image git",
             readiness,
             ["docker", "run", "--rm", "img", "git", "--version"],
@@ -430,20 +320,6 @@ def _sites() -> list[_Site]:
             ),
             "git version 2.40.1\n",
             {"ok": "returned:(2, 40, 1)"} | _same("returned:None"),
-        ),
-        _Site(
-            "mcp server inspection",
-            server_inspection,
-            ["docker", "run", "--init", "--rm"],
-            60,
-            lambda root: _first_finding(server_inspection.inspect_mcp_server(_mcp_request(root))),
-            _MCP_OK_PAYLOAD,
-            {
-                "ok": "returned:('pass', 'MCP server exposes 5 MCP tool(s)')",
-                "nonzero": "returned:('fail', 'MCP server probe failed with exit 1')",
-                "missing": "returned:('fail', 'MCP server probe failed to start')",
-                "timeout": "returned:('fail', 'MCP server probe failed to start')",
-            },
         ),
         _Site(
             "agent_readiness docker daemon",
@@ -491,7 +367,7 @@ def _check_site(
     ) -> subprocess.CompletedProcess[str]:
         calls.append((list(argv), timeout, kwargs))
         if list(argv[: len(site.target)]) != site.target:
-            return subprocess.CompletedProcess(argv, 0, site.prior_stdout, "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
         if outcome == "missing":
             raise FileNotFoundError(argv[0])
         if outcome == "timeout":
@@ -543,9 +419,6 @@ def test_every_timed_docker_call_uses_the_bounded_helper(
 ) -> None:
     """Each audited call goes through the bounded helper and keeps its caller-visible results."""
     sites = _sites()
-    if not (sys.platform.startswith("linux") and hasattr(os, "getuid")):
-        # ``_check_container_uid`` returns before any Docker call outside Linux hosts.
-        sites = [site for site in sites if site.name != "doctor container uid"]
     failures = [
         problem
         for site in sites

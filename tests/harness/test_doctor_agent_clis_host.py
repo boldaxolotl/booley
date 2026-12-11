@@ -10,7 +10,7 @@ import tomlkit
 from booley.audit.diagnostic_results import Severity
 from booley.runtime import auth_token
 from tests.harness.agent_auth_support import pin_venue
-from tests.harness.doctor_run_support import run_doctor
+from tests.harness.doctor_run_support import place_on_host, run_host_doctor
 from tests.harness.test_doctor_agent_clis import (
     _BOTH,
     _LISTED_CODEX,
@@ -80,17 +80,22 @@ def test_doctor_audits_what_the_runtime_resolves(
         assert audit.policy("codex") == codex_policy
 
 
+def _write_agent(root: Path, agent: dict[str, object], models: object) -> None:
+    """Set the Project's ``[agent]`` table to *agent* and its ``[models]`` to *models*."""
+    path = root / ".booley" / "booley.toml"
+    document = tomlkit.parse(path.read_bytes().decode("utf-8"))
+    document["agent"] = agent
+    document["models"] = models
+    path.write_bytes(tomlkit.dumps(document).encode("utf-8"))
+
+
 def _linked_worktree_without_features(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent: dict[str, object], models: object
 ) -> Path:
     from tests.booley_checkouts_support import commit_all, init_repo, isolate_git, snapshot
 
     isolate_git(tmp_path, monkeypatch)
-    path = tmp_path / ".booley" / "booley.toml"
-    doc = tomlkit.parse(path.read_bytes().decode("utf-8"))
-    doc["agent"] = agent
-    doc["models"] = models
-    path.write_bytes(tomlkit.dumps(doc).encode("utf-8"))
+    _write_agent(tmp_path, agent, models)
     init_repo(tmp_path)
     commit_all(tmp_path)
     return snapshot(tmp_path)
@@ -113,7 +118,7 @@ def test_sandbox_login_on_host_defers_subscription_without_host_login_or_rotatio
     monkeypatch,
     case,
 ):
-    """AC2: on the host, subscription CLIs defer to the Sandbox without host-login or rotation findings."""
+    """AC2: host Doctor defers subscription CLIs to the Sandbox without host-login or rotation findings."""
     target = tmp_path
     agent: dict[str, object] = {"auth": "subscription"}
     if case == "host-signed-in":
@@ -131,11 +136,10 @@ def test_sandbox_login_on_host_defers_subscription_without_host_login_or_rotatio
         monkeypatch.setenv("BOOLEY_DIR", str(ext))
     elif case == "linked-worktree":
         target = _linked_worktree_without_features(tmp_path, monkeypatch, agent, _LISTED_CODEX)
-    findings = (
-        list(run_doctor(target).findings)
-        if case == "linked-worktree"
-        else _findings(target, models=_LISTED_CODEX, **agent)
-    )
+    if case != "linked-worktree":
+        _write_agent(target, agent, _LISTED_CODEX)
+    place_on_host(monkeypatch)
+    findings = list(run_host_doctor(monkeypatch, target).findings)
     notes = [f.message for f in findings if f.severity is Severity.NOTE]
     assert any("Claude Code:" in m and "checked inside the Sandbox" in m for m in notes)
     assert not _with_id(findings, "agent.credential-missing", "claude")
@@ -154,17 +158,21 @@ def test_sandbox_login_on_host_defers_subscription_without_host_login_or_rotatio
         )
 
 
-def test_doctor_warns_when_stored_codex_api_key_is_world_readable(home, tmp_path, monkeypatch):  # noqa: F811 -- shared fixture keeps its required name
-    """Doctor keeps warning on a world-readable stored Codex API key under api_key."""
+def test_doctor_leaves_stored_credential_permissions_to_host_doctor(home, tmp_path, monkeypatch):  # noqa: F811 -- shared fixture keeps its required name
+    """A world-readable stored Codex API key is `booley host doctor`'s WARN, not Doctor's."""
     import os
 
-    pin_venue(monkeypatch, inside=False)
+    pin_venue(monkeypatch, inside=True)
     path = auth_token.store_token("sk-synthetic-codex-key", auth_token.APP_CODEX)
     path.chmod(0o644)
     if os.name == "nt":
         monkeypatch.setattr(auth_token, "stored_token_mode", lambda _app: 0o644)
         monkeypatch.setattr(auth_token, "stored_token_is_private", lambda _app: False)
     findings = _findings(tmp_path, models=_PINNED_CODEX, auth="api_key")
-    (perm,) = _with_id(findings, "agent.stored-credential-permissions", "codex")
+    assert not [f for f in findings if f.check_id == "agent.stored-credential-permissions"]
+
+    place_on_host(monkeypatch)
+    host_findings = run_host_doctor(monkeypatch, tmp_path).findings
+    (perm,) = _with_id(host_findings, "agent.stored-credential-permissions", "codex")
     assert perm.severity is Severity.WARN
     assert "chmod 600" in perm.fix

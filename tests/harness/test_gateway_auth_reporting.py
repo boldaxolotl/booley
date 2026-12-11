@@ -49,14 +49,14 @@ def gateway_env(tmp_path, monkeypatch):
     return tmp_path
 
 
-def _doctor_findings(root):
+def _doctor_findings(root, *, host=False):
     """Doctor's Codex credential findings for a Project whose Reviewer runs on Codex.
 
     Doctor audits Claude too (until #7236); its findings are left out here.
     """
     (root / ".booley").mkdir(parents=True, exist_ok=True)
     findings = credential_findings(
-        root, {"agent": {"auth": "subscription"}, "models": {"reviewer": "gpt-5"}}
+        root, {"agent": {"auth": "subscription"}, "models": {"reviewer": "gpt-5"}}, host=host
     )
     return [
         f for f in findings if f.subject != "claude" and not f.message.startswith("Claude Code")
@@ -138,13 +138,15 @@ def test_doctor_gateway_working_token_command_passes(gateway_env, monkeypatch):
     assert _TOKEN not in findings[0].message
 
 
-def test_gateway_handoff_ignored_on_host_with_doctor_warning(gateway_env, monkeypatch):
+@pytest.mark.parametrize("host", [True, False], ids=["host-doctor", "doctor"])
+def test_gateway_handoff_ignored_on_host_with_doctor_warning(gateway_env, monkeypatch, host):
+    """Only `booley host doctor` warns that a host-exported gateway hand-off changes nothing."""
     pin_venue(monkeypatch, inside=False)
 
-    findings = _doctor_findings(gateway_env)
+    findings = _doctor_findings(gateway_env, host=host)
 
     warned = [f for f in findings if f.check_id == "agent.credential-policy"]
-    assert [f.severity.value for f in warned] == ["warn"]
+    assert [f.severity.value for f in warned] == (["warn"] if host else [])
     assert "gateway" not in " ".join(f.message for f in findings if f.severity.value == "pass")
 
 
