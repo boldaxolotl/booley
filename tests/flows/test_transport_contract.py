@@ -123,8 +123,9 @@ def test_typed_request_executes_without_constructing_a_parser(flow_type, runtime
     assert result.exit_code == 0
     assert result.outcome.detail["evidence"] == "same"
     assert request.report_dir is None
-    report_root = runtime / "flow-reports"
+    report_root = runtime / "build/flow-reports"
     assert flow.args.report_dir == report_root
+    assert (runtime / "build/.gitignore").read_bytes() == b"*\n"
     assert (report_root / f"{flow.name}.json").is_file()
     assert (report_root / flow.name / "1/report.json").is_file()
 
@@ -339,7 +340,7 @@ def test_flow_report_root_precedence(runtime, monkeypatch):
 
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR")
     flow.execute(flow.request_type(target="demo", work_dir=runtime))
-    assert flow.args.report_dir == runtime / "flow-reports"
+    assert flow.args.report_dir == runtime / "build/flow-reports"
 
 
 def test_direct_simulation_invocations_share_report_numbering(runtime, monkeypatch):
@@ -357,7 +358,7 @@ def test_direct_simulation_invocations_share_report_numbering(runtime, monkeypat
         result = flow.execute(flow.request_type(target="demo", work_dir=runtime))
         assert result.exit_code == 0
 
-    report_root = runtime / "flow-reports/sim"
+    report_root = runtime / "build/flow-reports/sim"
     assert reserved == [report_root / "1", report_root / "2", report_root / "3"]
 
 
@@ -374,7 +375,7 @@ def test_uninitialized_flow_fails_before_execution(runtime, monkeypatch):
 
     assert result.exit_code == 2
     assert "Run 'booley init'" in result.outcome.report_text
-    assert not (uninitialized / "flow-reports").exists()
+    assert not (uninitialized / "build").exists()
 
 
 def _assert_distinct_artifact_invocations(
@@ -501,7 +502,7 @@ class ProjectEndpoint(BASE):
     assert result.exit_code == 0
     expected = {"configured": "initialized by the argument hook", "timeout": "long"}
     if base == "BooleyFlow":
-        expected["report_dir"] = str(runtime / "flow-reports")
+        expected["report_dir"] = str(runtime / "build/flow-reports")
     else:
         expected["report_dir"] = None
     assert result.outcome.detail == expected
@@ -549,7 +550,7 @@ def test_flow_exception_produces_actionable_report_without_console_traceback(
 
     assert result.exit_code == 2
     assert "lint failed: ValueError: boom" in result.outcome.report_text
-    report_root = runtime / "flow-reports"
+    report_root = runtime / "build/flow-reports"
     report = json.loads((report_root / "lint.json").read_text(encoding="utf-8"))
     assert report["flow"] == "lint"
     assert report["report_text"] == result.outcome.report_text

@@ -1334,7 +1334,7 @@ def test_resume_refusal_command_repeats_the_record(
     tmp_path, monkeypatch, selected, no_waivers, root, expected
 ):
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
-    report_root = tmp_path / (root or ".booley/flow-reports")
+    report_root = tmp_path / (root or ".booley/build/flow-reports")
     if root == "RUNTIME":
         monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "runtime"))
         report_root = tmp_path / "runtime/flow-reports"

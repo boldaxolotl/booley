@@ -178,7 +178,7 @@ def _setup(
 
 def _earlier_report_path(booley_dir):
     """The bad case's report that an ended earlier Doctor run left."""
-    folder = booley_dir / "tmp/doctor/checks/sim.sim_fast+selftest-bad/0123456789ab"
+    folder = booley_dir / "build/doctor/checks/sim.sim_fast+selftest-bad/0123456789ab"
     return folder / "flow-reports" / "sim.json"
 
 

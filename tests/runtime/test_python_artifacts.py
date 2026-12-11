@@ -90,7 +90,7 @@ def test_artifact_root_prefers_runtime_then_project_then_fallback(tmp_path: Path
 
     assert python_artifact_root({}, fallback) == fallback
     assert python_artifact_root({"BOOLEY_DIR": str(project)}, fallback) == (
-        project / ".runtime" / "python-artifacts"
+        project / "build" / "python-artifacts"
     )
     assert (
         python_artifact_root(

@@ -296,6 +296,16 @@ def ensure_http_server(
         return "failed"
 
 
+def _sandbox_log_path(paths: BooleyPaths, entry: booley_dir_parts.BooleyDirPath) -> Path:
+    """Return a Sandbox server log below ``build/``, which holds its ``.gitignore``.
+
+    As before ``build/`` existed, a selected Booley Directory not created yet is
+    created for the log.
+    """
+    make_directories(paths.checkout_dir)
+    return paths.build_path(entry)
+
+
 def ensure_dashboard_server(project_root: Path) -> str:
     """Start the web Dashboard on loopback unless its port already answers.
 
@@ -305,8 +315,9 @@ def ensure_dashboard_server(project_root: Path) -> str:
     if _port_is_serving(DASHBOARD_PORT):
         return "running"
     try:
-        log_path = BooleyPaths.from_ambient(project_root).path(booley_dir_parts.DASHBOARD_LOG)
-        make_directories(log_path.parent)
+        log_path = _sandbox_log_path(
+            BooleyPaths.from_ambient(project_root), booley_dir_parts.DASHBOARD_LOG
+        )
         with log_path.open("ab") as log:
             return _start_detached(
                 [sys.executable, "-m", "booley.harness.booley", "dashboard"],
@@ -574,8 +585,7 @@ def _serve_t3(project_root: Path, base: str) -> str:
     """Start ``t3 serve`` detached and register the Project; never raises."""
     try:
         paths = BooleyPaths.from_ambient(project_root)
-        log_path = paths.path(booley_dir_parts.T3_SERVE_LOG)
-        make_directories(log_path.parent)
+        log_path = _sandbox_log_path(paths, booley_dir_parts.T3_SERVE_LOG)
         title = configured_project_name(paths.checkout_dir)
         # stdout carries T3 Code's startup pairing token, so it goes to no log.
         with log_path.open("ab") as log:

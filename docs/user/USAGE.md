@@ -198,8 +198,9 @@ stuck may just be waiting its turn. To size the budget, see
 [Jobs & concurrency](CONFIG.md#jobs--concurrency-jobs).
 
 The agent tells you the verdict and the paths to the report and logs. Reports
-from normal runs are kept under `.booley/flow-reports/`, never in your RTL. `booley resources`
-shows peak memory and run time per Target. How to read a result:
+and logs stay in the Booley Directory, never in your RTL
+([where](FLOW_REFERENCE.md#cleaning-up-reports)). `booley resources` shows
+peak memory and run time per Target. How to read a result:
 [FLOW_REFERENCE.md](FLOW_REFERENCE.md#reading-results).
 
 ### The dashboard

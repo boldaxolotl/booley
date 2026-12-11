@@ -45,7 +45,7 @@ def test_report_diagnostic_for_a_removed_checkout_prints_instead(tmp_path, capsy
         ValueError("late failure"),
         endpoint_name="lint",
         invocation_id="run",
-        report_dir=checkout / ".booley" / "flow-reports",
+        report_dir=checkout / ".booley" / "build" / "flow-reports",
     )
 
     assert path is None

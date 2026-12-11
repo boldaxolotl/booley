@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 
 import booley
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.flows.mutation.flow import run_tool
 from booley.flows.mutation.memory_claims import CampaignClaims
@@ -210,11 +211,9 @@ def test_pinned_runs_stage_inputs_for_every_adapter(
     # A templated run_cwd: each launch ran in its own filled directory, removed afterwards.
     assert len(set(launched_in)) == 2
     if run_cwd is None or view:  # the own directory leaves the tracked file as it was (#6424)
-        assert all(
-            tmp_path.joinpath(".booley/.runtime/sim-runs") in p.parents for p in launched_in
-        )
+        assert all(tmp_path.joinpath(".booley/build/sim-runs") in p.parents for p in launched_in)
         assert all(p.name == run_cwd for p in launched_in if view)
-        assert not any(tmp_path.joinpath(".booley/.runtime/sim-runs").rglob("*"))
+        assert not any(tmp_path.joinpath(".booley/build/sim-runs").rglob("*"))
         assert (tmp_path / (run_cwd or ".") / "vectors.hex").read_bytes() == b"other\n"
         return
     assert all(p.parent == tmp_path / "runs" for p in launched_in)
@@ -243,7 +242,7 @@ def test_unusable_templated_run_directory_is_an_infrastructure_failure(
     assert "contains a link" in result.report_text
     assert launches == []
     assert [p.name for p in elsewhere.iterdir()] == ["foreign.txt"]
-    locks = BooleyPaths.for_checkout(tmp_path).checkout_runtime_dir / "simulation-run-locks"
+    locks = BooleyPaths.for_checkout(tmp_path).path(booley_dir_parts.SIMULATION_RUN_LOCKS)
     assert list(locks.glob("*.lock")) == []
 
 

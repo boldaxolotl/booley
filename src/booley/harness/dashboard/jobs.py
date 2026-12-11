@@ -31,6 +31,7 @@ _FORBIDDEN_TRANSCRIPT_SUBDIRS = frozenset(
     {
         ".git",
         ".runtime",
+        booley_dir_parts.BUILD.under(Path()).name,
         "runtime",
         JOB_LOGS_DIR_NAME,
         "logs",

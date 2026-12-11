@@ -717,13 +717,13 @@ class TestDetail:
         assert payload["drivable_by"] == ["sim"]
         assert "resolved" not in payload and "resolved_error" not in payload
         assert calls == []
-        assert not (project / ".booley" / ".runtime" / "edalize").exists()
+        assert not (project / ".booley" / "build" / "edalize").exists()
 
     def test_source_checkout_rejection_is_not_a_resolution_error(self, project):
         (project / "pyproject.toml").write_text("[tool.booley]\nsource_checkout = true\n")
         with pytest.raises(SourceCheckoutProjectError, match="cannot be initialized"):
             detail_payload(project, "sim")
-        assert not (project / ".booley" / ".runtime" / "edalize").exists()
+        assert not (project / ".booley" / "build" / "edalize").exists()
 
     def test_resolution_error_names_unprovided_dependency(self, tmp_path: Path):
         (tmp_path / "top.core").write_bytes(
@@ -843,8 +843,9 @@ class TestDetail:
         assert resolved["sdc_files"] == ["constraints/alpha.sdc"]
         assert resolved["xdc_files"] == []
         assert resolved["build_root"] == (
-            ".booley/.runtime/edalize/targets/sim/acme_ip_alpha_1.0/sim"
+            ".booley/build/edalize/targets/sim/acme_ip_alpha_1.0/sim"
         )
+        assert (project / ".booley" / "build" / ".gitignore").read_bytes() == b"*\n"
         assert resolved["parameters"] == {
             "WIDTH": {"datatype": "int", "default": 8, "paramtype": "vlogparam"}
         }
@@ -901,7 +902,7 @@ class TestDetail:
         assert resolved["toplevel"] == "beta"
         assert set(resolved["parameters"]) == {"DEPTH"}
         assert resolved["build_root"] == (
-            ".booley/.runtime/edalize/targets/beta_lint/acme_ip_beta_1.0/lint"
+            ".booley/build/edalize/targets/beta_lint/acme_ip_beta_1.0/lint"
         )
         text = targets_view.render_detail(payload)
         assert "DEPTH" in text

@@ -27,7 +27,7 @@ def _invocation(root: Path, reports: Path) -> Path:
 def test_sweep_logs_when_the_checkout_data_cannot_be_resolved(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    invocation = _invocation(tmp_path, tmp_path / ".booley/flow-reports")
+    invocation = _invocation(tmp_path, tmp_path / ".booley/build/flow-reports")
 
     def fail(*_args: object, **_kwargs: object) -> Path:
         raise OSError("unreadable")
@@ -108,7 +108,7 @@ def test_sweep_skips_elab_only_complete_v4_and_pre_checkpoint_records(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Sweep skips elab_only, complete v4, complete checkpoints, and pre-checkpoint records cleanly."""
-    reports = tmp_path / ".booley/flow-reports"
+    reports = tmp_path / ".booley/build/flow-reports"
     invocation = _invocation(tmp_path, reports)
     targets = reports / "sim/1/targets"
     for name, payload in (

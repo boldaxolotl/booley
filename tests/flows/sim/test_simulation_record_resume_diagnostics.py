@@ -506,15 +506,15 @@ _RUN_CWD_TOML = '[flows.sim]\nrun_cwd = "runs/{}/{{attempt}}"\n'
         pytest.param(
             "runs/{attempt}",
             None,
-            ".booley/.runtime/sim-runs/{record}/{test}/{attempt}",
+            ".booley/build/sim-runs/{record}/{test}/{attempt}",
             "runs",
             id="default-changed",
         ),
         pytest.param(
-            ".booley/.runtime/sim-runs/{record}/{test}/{attempt}",
+            ".booley/build/sim-runs/{record}/{test}/{attempt}",
             None,
             "runs/{attempt}",
-            ".booley/.runtime/sim-runs",
+            ".booley/build/sim-runs",
             id="default-restored",
         ),
         pytest.param(
@@ -611,7 +611,7 @@ def test_resume_keeps_the_run_view(
     (manifest,) = (tmp_path / "reports").rglob("simulation.json")
     resumed_toml = cwd_line if keep_run_cwd else ""
     (tmp_path / ".booley/booley.toml").write_text(resumed_toml, encoding="utf-8", newline="\n")
-    sim_runs = tmp_path / ".booley/.runtime/sim-runs"
+    sim_runs = tmp_path / ".booley/build/sim-runs"
     planned = json.loads(manifest.read_text(encoding="utf-8"))["checkpoint"]["workload"]["run_cwd"]
     assert planned["kind"] == "own"
     assert planned.get("cwd") == run_cwd

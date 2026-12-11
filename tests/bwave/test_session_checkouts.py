@@ -83,7 +83,7 @@ def _trace(directory: Path, name: str) -> Path:
 
 
 def _store(checkout: Path) -> Path:
-    return checkout / ".booley" / ".runtime" / "bwave" / "bwave_sessions.json"
+    return checkout / ".booley" / "build" / "bwave" / "bwave_sessions.json"
 
 
 def _plain_project(root: Path) -> Path:
@@ -154,7 +154,7 @@ def test_subdirectory_of_a_non_git_project_resolves_against_the_root(tmp_path: P
     _register(project, env, trace, "dut")
 
     # The run recorded the trace relative to the Project Root, whatever the shell's directory.
-    assert (project / ".booley" / ".runtime" / "bwave" / "bwave_sessions.json").is_file()
+    assert (project / ".booley" / "build" / "bwave" / "bwave_sessions.json").is_file()
     assert _resolve(project / "rtl", env, "@dut", "list") == trace
 
 

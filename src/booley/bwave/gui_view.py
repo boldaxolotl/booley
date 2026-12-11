@@ -67,7 +67,9 @@ def _require_booley_paths(worktree: Path) -> BooleyPaths:
 
 
 def _convert_direct_vcd(worktree: Path, path: Path) -> str:
-    stores_dir = _require_booley_paths(worktree).path(booley_dir_parts.BWAVE_SESSIONS) / "stores"
+    stores_dir = (
+        _require_booley_paths(worktree).build_path(booley_dir_parts.BWAVE_SESSIONS) / "stores"
+    )
     path_hash = hashlib.sha256(str(path.resolve()).encode("utf-8")).hexdigest()[:12]
     dest = stores_dir / f"{path.stem}-{path_hash}.fst"
     if (

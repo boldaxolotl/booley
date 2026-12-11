@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
 
+from booley.core import booley_dir as booley_dir_module
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths, contains, init_booley_dir_scope, is_main_checkout
+from booley.core.booley_dir_parts import FLOW_REPORTS, JOB_LOGS
 from booley.core.booley_layout import BooleyLayoutError, layout_metadata
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.runtime.project_discovery import discover_project_root
@@ -484,9 +488,9 @@ class TestBooleyPaths:
         )
         assert set(resolved) == {expected}
         paths = resolved[0]
-        assert paths.checkout_runtime_dir == booley.resolve() / ".runtime"
+        assert paths.path(booley_dir_parts.BUILD) == booley.resolve() / "build"
         assert paths.common_runtime_dir == booley.resolve() / ".runtime"
-        assert not paths.checkout_runtime_dir.exists()
+        assert not paths.path(booley_dir_parts.BUILD).exists()
         assert not paths.common_runtime_dir.exists()
         assert paths.contains(booley / "booley.toml") == booley.resolve() / "booley.toml"
         assert paths.contains(tmp_path / "outside") is None
@@ -509,10 +513,9 @@ class TestBooleyPaths:
         assert BooleyPaths.for_checkout(wt) == expected
         assert BooleyPaths.for_authoritative_root(wt) == expected
         assert BooleyPaths.for_init(wt) == expected
-        assert expected.checkout_runtime_dir == (wt / ".booley" / ".runtime").resolve()
+        assert expected.path(booley_dir_parts.BUILD) == (wt / ".booley" / "build").resolve()
         assert expected.common_runtime_dir == (main / ".booley" / ".runtime").resolve()
-        assert expected.checkout_runtime_dir != expected.common_runtime_dir
-        assert not expected.checkout_runtime_dir.exists()
+        assert not expected.path(booley_dir_parts.BUILD).exists()
         assert not expected.common_runtime_dir.exists()
         assert expected.contains(wt / ".booley" / "local.toml") == (
             (wt / ".booley" / "local.toml").resolve()
@@ -689,3 +692,102 @@ class TestBooleyPaths:
             assert scoped == (seed_proj / ".booley").resolve()
             with pytest.warns(UserWarning, match="does not exist"):
                 assert BooleyPaths.from_ambient().checkout_dir == (seed_proj / ".booley").resolve()
+
+
+@pytest.mark.parametrize("state", ["absent", "without-gitignore", "removed-booley-dir"])
+def test_build_folder_is_created_holding_its_gitignore(tmp_path: Path, state: str) -> None:
+    """``build/`` never exists without its ``.gitignore`` of ``*``; a gone Booley Directory stays gone."""
+    project = tmp_path / "project"
+    booley = project / ".booley"
+    booley.mkdir(parents=True)
+    paths = BooleyPaths(project_root=project, checkout_dir=booley, common_dir=booley)
+    build = booley / "build"
+    if state == "without-gitignore":
+        build.mkdir()
+        (build / "kept.txt").write_bytes(b"kept\n")
+    if state == "removed-booley-dir":
+        booley.rmdir()
+        with pytest.raises(FileNotFoundError):
+            paths.build_path(FLOW_REPORTS)
+        assert not booley.exists()
+        return
+
+    reports = paths.build_path(FLOW_REPORTS)
+
+    assert reports == build / "flow-reports"
+    assert not reports.exists()  # only build/ itself is created
+    assert (build / ".gitignore").read_bytes() == b"*\n"
+    assert booley_dir_module.create_build_folder(booley) == build  # idempotent
+    assert sorted(entry.name for entry in booley.iterdir()) == ["build"]  # no staging left
+    if state == "without-gitignore":
+        assert (build / "kept.txt").read_bytes() == b"kept\n"
+    with pytest.raises(ValueError, match="not Build Booley State"):
+        paths.build_path(JOB_LOGS)
+    with pytest.raises(ValueError, match="not Build Booley State"):
+        paths.build_path(booley_dir_parts.BUILD)
+
+
+def test_build_folder_loses_a_race_to_another_creator_and_refuses_a_non_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A concurrent creator's ``build/`` is kept; a file or dangling link named ``build`` refuses."""
+    booley = tmp_path / ".booley"
+    booley.mkdir()
+    build = booley / "build"
+    real_rename = Path.rename
+
+    def other_creator_wins(self: Path, target: Path) -> Path:
+        build.mkdir()
+        (build / "theirs").write_bytes(b"x")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", other_creator_wins)
+    assert booley_dir_module.create_build_folder(booley) == build
+    monkeypatch.undo()
+    assert sorted(entry.name for entry in build.iterdir()) == [".gitignore", "theirs"]
+    assert sorted(entry.name for entry in booley.iterdir()) == ["build"]
+
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "build").write_bytes(b"not a folder")
+    with pytest.raises(OSError):
+        booley_dir_module.create_build_folder(other)
+    assert (other / "build").read_bytes() == b"not a folder"
+    assert sorted(entry.name for entry in other.iterdir()) == ["build"]
+
+
+def test_build_folder_never_recreates_a_booley_directory_removed_while_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Booley Directory removed after the staging folder appears stays removed."""
+    booley = tmp_path / ".booley"
+    booley.mkdir()
+    real_mkdtemp = booley_dir_module.tempfile.mkdtemp
+
+    def removed_meanwhile(**kwargs: str) -> str:
+        staging = real_mkdtemp(**kwargs)
+        shutil.rmtree(booley)
+        return staging
+
+    monkeypatch.setattr(booley_dir_module.tempfile, "mkdtemp", removed_meanwhile)
+    with pytest.raises(FileNotFoundError):
+        booley_dir_module.create_build_folder(booley)
+    assert not booley.exists()
+
+
+def test_build_folder_refuses_a_dangling_link_and_keeps_a_linked_folder(tmp_path: Path) -> None:
+    """A dangling ``build`` link is never replaced; a link to a folder gains the ``.gitignore``."""
+    booley = tmp_path / ".booley"
+    booley.mkdir()
+    symlink_or_skip(booley / "build", tmp_path / "missing", target_is_directory=True)
+    with pytest.raises(OSError):
+        booley_dir_module.create_build_folder(booley)
+    assert (booley / "build").is_symlink()
+    assert sorted(entry.name for entry in booley.iterdir()) == ["build"]
+
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    (booley / "build").unlink()
+    symlink_or_skip(booley / "build", target, target_is_directory=True)
+    assert booley_dir_module.create_build_folder(booley) == booley / "build"
+    assert (target / ".gitignore").read_bytes() == b"*\n"

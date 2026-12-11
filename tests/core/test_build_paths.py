@@ -23,7 +23,7 @@ from booley.core.checkout_role import SourceCheckoutProjectError
 )
 def test_config_directory_identity(tmp_path: Path, config: str, leaf: str) -> None:
     assert work_root_for(tmp_path, "sim", config) == (
-        tmp_path / ".booley" / ".runtime" / "edalize" / "sim" / leaf
+        tmp_path / ".booley" / "build" / "edalize" / "sim" / leaf
     )
     assert not (tmp_path / ".booley").exists()
 
@@ -52,7 +52,7 @@ def test_canonical_checkout_ignores_ambient_project_overrides(
     ambient.mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(ambient))
     monkeypatch.chdir(tmp_path)
-    expected = checkout / ".booley" / ".runtime" / "edalize" / "sim" / "cfg"
+    expected = checkout / ".booley" / "build" / "edalize" / "sim" / "cfg"
     assert work_root_for("checkout", "sim", "cfg") == expected
     alias = tmp_path / "alias"
     symlink_or_skip(alias, checkout, target_is_directory=True)
@@ -86,5 +86,5 @@ def test_nested_independent_checkout_keeps_its_own_builds(tmp_path: Path) -> Non
     nested = tmp_path / "independent"
     (nested / ".git").mkdir(parents=True)
     assert work_root_for(nested, "sim", "cfg") == (
-        nested / ".booley" / ".runtime" / "edalize" / "sim" / "cfg"
+        nested / ".booley" / "build" / "edalize" / "sim" / "cfg"
     )

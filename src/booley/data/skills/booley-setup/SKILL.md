@@ -150,9 +150,9 @@ execution.
 
 Once `booley cleanup prepare` creates the run root at the end of Step 0 Part D,
 every step records friction, workarounds, and first-try wins in the run's
-scratch notes under `.booley/tmp/setup/<run-id>/notes.md` (with the step name,
+scratch notes under `.booley/build/setup/<run-id>/notes.md` (with the step name,
 command, observed output, and expected result). Hold Step 0 observations until
-`prepare` runs; never create `.booley/tmp/setup/<run-id>/` manually.
+`prepare` runs; never create `.booley/build/setup/<run-id>/` manually.
 
 Two rules, and the second is the one that gets skipped:
 
