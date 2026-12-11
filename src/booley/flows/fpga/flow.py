@@ -30,7 +30,7 @@ from typing import Any, ClassVar
 from fusesoc.vlnv import Vlnv
 
 from booley.config import synth_waivers as waiver_config
-from booley.core.boundary import as_dict, as_float, as_int, as_str, require_bool
+from booley.core.boundary import as_float, as_int, as_str, require_bool
 from booley.core.build_paths import work_root_for
 from booley.core.timefmt import format_duration, utc_now_rfc3339
 from booley.evidence.timing import per_clock_from_json, worst_clock
@@ -325,14 +325,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
     def _baseline_payload_matches(
         self, payload: Mapping[str, Any], _plan: TargetPairPlan, /
     ) -> bool:
-        """Reuse a stored baseline only when its counts alone reproduce its verdict.
-
-        A payload Synth Waivers judged lacks the waivers and the trace, so the
-        baseline runs fresh instead of being re-graded from its counts.
-        """
-        conditions = as_dict(payload.get("conditions"), default={}) or {}
-        judged = conditions.get("synth_waivers_judged") is True
-        return isinstance(payload.get("recipe", {}).get("snapshot"), Mapping) and not judged
+        return isinstance(payload.get("recipe", {}).get("snapshot"), Mapping)
 
     def _run_policy_error(self) -> str | None:
         """Refuse an invalid Synth Waiver list, or a retired count while the flag is on."""
