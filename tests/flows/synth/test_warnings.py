@@ -198,9 +198,9 @@ def test_removed_loop_warnings_need_a_declared_count(
     assert "completed structural checks find no combinational loops" in rationale
     driver_rationale = groups["multi_driver"].rationale
     if judged:
-        for text in (rationale, driver_rationale or ""):
-            assert "Synth Waivers judge the design before optimization." in text
-            assert "expected_comb_loops" not in text
+        assert "Synth Waivers judge the design before optimization." in rationale
+        assert "fails every multi-driven net before optimization." in (driver_rationale or "")
+        assert "expected_comb_loops" not in rationale + (driver_rationale or "")
         return
     assert f"expected_comb_loops (this run 2, declared {expected_comb_loops})" in rationale
     if driver == "structural":

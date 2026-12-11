@@ -154,3 +154,19 @@ def test_doctor_refuses_synth_expected_keys_with_the_flag(
     assert len(failed) == 1
     assert f"[flows.synth].{key}" in failed[0].message
     assert "[[synth_waivers]]" in failed[0].message
+
+
+@pytest.mark.parametrize("key", ["expected_latches", "expected_comb_loops"])
+def test_doctor_accepts_synth_expected_keys_without_the_flag(tmp_path, monkeypatch, key):
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    booley_dir = write_project(tmp_path)
+    toml = booley_dir / "booley.toml"
+    text = (
+        toml.read_bytes().decode("utf-8").replace("[flows.synth]\n", f"[flows.synth]\n{key} = 1\n")
+    )
+    assert f"{key} = 1" in text
+    toml.write_bytes(text.encode())
+
+    findings = readiness.load_project(tmp_path).report.findings
+
+    assert [f for f in findings if f.severity == "fail" and key in f.message] == []

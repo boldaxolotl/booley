@@ -381,9 +381,15 @@ def _openroad_records(text: str, project_text: Callable[[str], str]) -> list[_Wa
 
 
 def _removed_rationale(category: str, seen: int, expected_comb_loops: int, judged: bool) -> str:
-    """Say why a removed structure still matters; only loops have an allowance to declare."""
-    if judged:
+    """Say why a removed structure still matters.
+
+    Only loops have an allowance to declare; a *judged* run defers to the
+    structure check, which no Synth Waiver covers for a multi-driven net.
+    """
+    if judged and category == "combinational_loop":
         verdict = "Synth Waivers judge the design before optimization."
+    elif judged:
+        verdict = "The structure check fails every multi-driven net before optimization."
     elif category != "combinational_loop":
         verdict = "Removed is not reviewed: check the RTL and fix it."
     else:

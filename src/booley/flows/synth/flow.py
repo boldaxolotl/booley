@@ -550,13 +550,25 @@ class SynthMetrics:
 
     @property
     def unexpected_latches(self) -> int:
-        """Latches beyond the declared intentional count (never negative)."""
-        return max(0, self.latches - self.expected_latches)
+        """Latches beyond the declared intentional count, or unwaived when judged."""
+        return self._unexpected(
+            synth_waivers.StructuralFindingKind.LATCH, self.latches - self.expected_latches
+        )
 
     @property
     def unexpected_comb_loops(self) -> int:
-        """Combinational loops beyond the declared count (never negative)."""
-        return max(0, self.comb_loops - self.expected_comb_loops)
+        """Combinational loops beyond the declared count, or unwaived when judged."""
+        return self._unexpected(
+            synth_waivers.StructuralFindingKind.COMB_LOOP,
+            self.comb_loops - self.expected_comb_loops,
+        )
+
+    def _unexpected(self, kind: synth_waivers.StructuralFindingKind, excess: int) -> int:
+        """A judged run counts its unwaived findings of *kind*; otherwise the excess counts."""
+        match = self.synth_waiver_match
+        if match is None:
+            return max(0, excess)
+        return sum(finding.kind is kind for finding in match.unwaived)
 
     @property
     def judged(self) -> bool:
@@ -2037,7 +2049,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         metrics = _stage_metrics(outcome.results, elapsed, SynthMode(plan.spec.timing.mode))
         metrics.structural_findings = run.structural_findings
         if plan.spec.structure_check:
-            metrics.synth_waivers = self._synth_waivers or ()
+            metrics.synth_waivers = self._checkout_synth_waivers()
         if producer is not None:
             # At the end: run.log keeps only the tail of very long output.
             output += (
@@ -2249,6 +2261,19 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             )
             or None
         )
+
+    def _checkout_synth_waivers(self) -> tuple[waiver_config.SynthWaiver, ...]:
+        """The Synth Waivers of the checkout this run built.
+
+        A baseline export is judged by its own list, as it is by its own
+        ``booley.toml`` counts with the flag off; a list it cannot load waives nothing.
+        """
+        if getattr(self, "_execution_role", "candidate") != "baseline":
+            return self._synth_waivers or ()
+        try:
+            return synth_waivers.project_synth_waivers(self.args.work_dir) or ()
+        except waiver_config.SynthWaiverConfigError:
+            return ()
 
     def _begin_run(self, targets: list[str], /) -> None:  # noqa: ARG002 — overrides ImplementationFlow._begin_run
         """Reset per-run state so a reused instance never leaks a stale value."""

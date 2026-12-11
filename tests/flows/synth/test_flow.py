@@ -4558,6 +4558,10 @@ def test_each_unwaived_or_unattributable_finding_fails(
     assert result.exit_code == EXIT_FAILURE
     assert report["passed"] is False
     assert _critical_rows(text) == [f"  lite: CRITICAL -- {row}"]
+    # The counts name the unwaived findings, not the clean final netlist.
+    conditions = report["implementation"]["conditions"]
+    unwaived = {"latches": int(row.startswith("latch ")), "comb_loops": int("loop" in row)}
+    assert {kind: conditions[f"unexpected_{kind}"] for kind in unwaived} == unwaived
     assert text.count("[[synth_waivers]]") == entries
     assert len(re.findall(r"Synth Waiver \S+ \(comb_loop\) is unused", text)) == waivers.count(
         "[[synth_waivers]]"
@@ -4599,6 +4603,33 @@ def test_multi_driven_fails_even_in_a_waived_module(synth_cli: SynthCli, case: s
     else:
         assert _critical_rows(text) == ["  lite: CRITICAL -- multi_driven in dut: sh"]
         assert "Synth Waiver dut (comb_loop) is unused" in text
+
+
+@pytest.mark.parametrize(
+    "baseline_waivers",
+    [
+        pytest.param(_waiver("other", "latch"), id="own-list"),
+        pytest.param(_waiver("icg_wrap", "latch", reason=""), id="invalid-list"),
+    ],
+)
+def test_a_baseline_is_judged_by_its_own_synth_waivers(
+    synth_cli: SynthCli, baseline_waivers: str
+) -> None:
+    _git_project(synth_cli.project)
+    synth_cli.config(_SYNTH_WAIVERS_ON + baseline_waivers)
+    for args in (("add", "-f", ".booley/booley.toml"), ("commit", "-q", "-m", "waivers")):
+        identity = ("-c", "user.name=Booley", "-c", "user.email=booley@example.invalid")
+        argv = ["git", *identity, "-c", "commit.gpgsign=false", *args]
+        run_bounded_child(argv, cwd=synth_cli.project, check=True)
+    structure = _only_structure(_SV2V_STRUCTURE, "icg_wrap/")
+    _judged_case(synth_cli, structure, _waiver("icg_wrap", "latch"))
+
+    outcome = synth_cli.run("--baseline", "HEAD")
+
+    # The candidate's waiver covers its latch; the baseline's own list does not.
+    assert outcome.exit_code == EXIT_SUCCESS
+    assert outcome.detail["lite"]["passed"] is True
+    assert outcome.detail["lite"]["baseline_metrics"]["passed"] is False
 
 
 @pytest.mark.parametrize("key", ["expected_latches", "expected_comb_loops"])
