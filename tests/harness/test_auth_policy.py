@@ -376,7 +376,7 @@ def test_reporting_policy_matrix(clean_env, monkeypatch, capsys, app, policy, ke
 
     from booley.harness import auth_cmd
 
-    pin_issued(monkeypatch)
+    pin_issued(monkeypatch, f"claude={policy},codex={policy}")
     root = clean_env / "project"
     data = root / ".booley"
     data.mkdir(parents=True)

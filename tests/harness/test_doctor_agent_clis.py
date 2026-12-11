@@ -120,7 +120,7 @@ _PINNED_CODEX = {"reviewer": "gpt-5"}
 def test_other_allowed_cli_missing_credentials(
     home, tmp_path, monkeypatch, codex_auth, models, severity
 ):
-    pin_issued(monkeypatch)
+    pin_issued(monkeypatch, f"claude=subscription,codex={codex_auth}")
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-x")
     auth = {"claude": "subscription", "codex": codex_auth}
 
