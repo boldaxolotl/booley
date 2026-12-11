@@ -360,7 +360,14 @@ def answer_developer_probes(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+def place_in_hand_written_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Move a run from the issued Sandbox to a hand-written one, which records no CLI set."""
+    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
+    monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
+
+
 def _write_skills_home(root: Path) -> Path:
-    home = root / "home"
+    # Outside the Project, as a Sandbox's home is: files there never show in its Git tree.
+    home = root.parent / f"{root.name}-home"
     (home / ("." + "ag" + "ents") / "skills" / "one").mkdir(parents=True, exist_ok=True)
     return home
