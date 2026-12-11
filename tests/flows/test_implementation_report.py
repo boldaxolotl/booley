@@ -533,11 +533,13 @@ def test_synth_baseline_payload_round_trips_metrics_and_reports(
     )
 
 
-def test_historical_flag_off_synth_payload_keeps_its_declared_count_verdict() -> None:
-    # Frozen from the writer before #7188: 8 latches against 8 declared, unmarked.
+def test_flag_off_synth_payload_keeps_its_declared_count_verdict() -> None:
+    # Written by synth_baseline_payload with the flag off: 8 latches against 8 declared,
+    # unmarked. A release before #7188 deletes the flag would store payloads like this;
+    # #7188 must keep their verdict or refuse them, and change this test to say which.
     fixture = Path(__file__).parent / "fixtures/synth_flag_off_declared_latches_payload.json"
-    payload = json.loads(fixture.read_text(encoding="utf-8"))
-    assert "synth_waivers_judged" not in payload["conditions"]
+    raw = json.loads(fixture.read_text(encoding="utf-8"))
+    payload = impl_report.validate_implementation_baseline(raw, expected_flow="synth")
     assert synth_impl_report.synth_metrics_from_baseline_payload(payload).passed is True
 
 

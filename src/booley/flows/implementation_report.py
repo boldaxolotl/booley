@@ -46,13 +46,12 @@ SYNTH_WAIVERS_JUDGED = "synth_waivers_judged"
 
 
 def judged_by_synth_waivers(payload: Mapping[str, Any]) -> bool:
-    """Whether Synth Waivers judged *payload*'s run.
+    """Whether Synth Waivers judged the run of a validated baseline *payload*.
 
     A stored baseline keeps only the counts, without the waivers and the trace,
     so its counts cannot reproduce a judged verdict.
     """
-    conditions = payload.get("conditions")
-    return isinstance(conditions, Mapping) and conditions.get(SYNTH_WAIVERS_JUDGED) is True
+    return SYNTH_WAIVERS_JUDGED in payload["conditions"]
 
 
 def _json_copy(value: Any) -> Any:

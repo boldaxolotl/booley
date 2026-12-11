@@ -5305,8 +5305,6 @@ _ICG_WAIVED = _SYNTH_WAIVERS_ON + _waiver("icg_wrap", "latch")
 def test_stored_synth_baseline_matches_a_fresh_run(
     synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toml: tuple[str, str]
 ) -> None:
-    from booley.config.feature_flags import enabled_features, feature_enabled
-    from booley.config.synth_waivers import SYNTH_WAIVERS_FLAG
     from tests.flows import baseline_reuse_helpers as reuse
 
     # A judged baseline (8 latches, none declared) runs fresh; its counts cannot re-grade it.
@@ -5324,12 +5322,8 @@ def test_stored_synth_baseline_matches_a_fresh_run(
         runs.append(Path(synth_cli.flow.args.work_dir))
         return _ok(), _yosys_outputs("Chip area for top module dut: 36.176\n  8 - $_DLATCH_P_\n")
 
-    def configure(flow: AsicSynthesizeFlow, target: str, planned: Any) -> syn_make.SynthPlan:
-        plan = _canned_configure(flow, target, planned)
-        on = feature_enabled(SYNTH_WAIVERS_FLAG, enabled_features(Path(flow.args.work_dir)))
-        return dataclasses.replace(plan, spec=dataclasses.replace(plan.spec, structure_check=on))
-
-    synth_cli.tool_output, synth_cli.configure.configure = run, configure
+    synth_cli.configure_for_real(monkeypatch, tmp_path / "pdk")
+    synth_cli.tool_output = run
     synth_cli.run("--baseline", revision, "--no-cache", "--report-dir", str(project / "seed"))
     seed = json.loads((project / "seed/synth_lite.json").read_text("utf-8"))
     payload = reuse.baseline_payload_from_report(seed, flow="synth")
