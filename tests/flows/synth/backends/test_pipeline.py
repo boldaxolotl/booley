@@ -804,7 +804,7 @@ def test_generated_fake_generic_master_latch_design_failure(tmp_path, monkeypatc
     assert metrics.infra_error == ""
     assert metrics.latches == metrics.unexpected_latches == 8
     assert "$_DLATCH_P_" in metrics.failure_output
-    assert "8 latches (actual=8; types: $_DLATCH_P_=8)" in metrics.failure_output
+    assert "8 latches (types: $_DLATCH_P_=8)" in metrics.failure_output
     assert metrics.yosys_complete is True
     assert metrics.timing_complete is False
     assert metrics.ppa_complete is False

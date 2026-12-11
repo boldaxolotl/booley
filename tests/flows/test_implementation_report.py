@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -529,14 +530,35 @@ def test_synth_baseline_payload_round_trips_metrics_and_reports(
     )
 
 
-def test_flag_off_synth_payload_keeps_its_declared_count_verdict() -> None:
-    # Written by synth_baseline_payload with the flag off: 8 latches against 8 declared,
-    # unmarked. A release before #7188 deletes the flag would store payloads like this;
-    # #7188 must keep their verdict or refuse them, and change this test to say which.
+def _declared_latches_payload(variant: str) -> dict[str, Any]:
+    # Written by synth_baseline_payload before every run was judged: 8 latches against 8
+    # declared, unmarked. Its `expected_*` keys are the legacy shape a reused payload may hold.
     fixture = Path(__file__).parent / "fixtures/synth_flag_off_declared_latches_payload.json"
     raw = json.loads(fixture.read_text(encoding="utf-8"))
-    payload = impl_report.validate_implementation_baseline(raw, expected_flow="synth")
-    assert synth_impl_report.synth_metrics_from_baseline_payload(payload).passed is True
+    conditions = raw["conditions"]
+    if variant != "declared-latches":
+        conditions["latches"] = conditions["unexpected_latches"] = 0
+    if variant == "judged":
+        conditions["synth_waivers_judged"] = True
+    if variant == "loop-warning":
+        conditions["warning_summary"]["by_category"]["combinational_loop"] = 1
+    return raw
+
+
+@pytest.mark.parametrize(
+    ("variant", "reproduces"),
+    [
+        pytest.param("declared-latches", False, id="declared-latches"),
+        pytest.param("clean", True, id="clean"),
+        pytest.param("judged", False, id="judged"),
+        pytest.param("loop-warning", False, id="loop-warning"),
+    ],
+)
+def test_stored_payload_counts_reproduce_its_verdict(variant: str, reproduces: bool) -> None:
+    payload = impl_report.validate_implementation_baseline(
+        _declared_latches_payload(variant), expected_flow="synth"
+    )
+    assert impl_report.counts_reproduce_verdict(payload) is reproduces
 
 
 @pytest.mark.parametrize(

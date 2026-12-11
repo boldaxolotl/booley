@@ -161,7 +161,7 @@ class Bench:
         result = None
         tool = cmd[0]
         if tuple(cmd) == STRUCTURE_ARGV:
-            (build / "structure_dut.txt").write_text(CLEAN_STRUCTURE)
+            (build / "structure_dut.txt").write_text(CLEAN_STRUCTURE, encoding="utf-8")
         elif tool == "sv2v":
             (build / "sv2v.log").write_text("")
             (build / "sv2v_converted.v").write_text("module dut(input clk); endmodule\n")

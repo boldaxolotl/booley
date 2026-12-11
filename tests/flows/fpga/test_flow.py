@@ -2325,12 +2325,6 @@ def _setup_fpga_reuse_project(
     return temp_root, project, revision, runs
 
 
-def _unjudged_payload(payload: dict) -> dict:
-    """A payload stored before Synth Waivers judged FPGA runs: its counts give its verdict."""
-    payload["conditions"].pop("synth_waivers_judged")
-    return payload
-
-
 @pytest.mark.parametrize("verdict", ["met", "unmet"])
 def test_fpga_baseline_reuses_stored_measurement_run(
     tmp_path: Path, resolution: _Resolution, monkeypatch: pytest.MonkeyPatch, verdict: str
@@ -2340,6 +2334,7 @@ def test_fpga_baseline_reuses_stored_measurement_run(
     from booley.measurement.run_document import Verdict
     from tests.flows.baseline_reuse_helpers import (
         baseline_payload_from_report,
+        unmarked_payload,
         write_stored_baseline_run,
     )
 
@@ -2360,7 +2355,7 @@ def test_fpga_baseline_reuses_stored_measurement_run(
         flow="fpga",
         target="default",
         identity=fresh_report["baseline_target_identity"],
-        payload=_unjudged_payload(baseline_payload_from_report(fresh_report, flow="fpga")),
+        payload=unmarked_payload(baseline_payload_from_report(fresh_report, flow="fpga")),
         run_id=run_id,
         verdict=Verdict.MET if verdict == "met" else Verdict.UNMET,
     )
@@ -2407,6 +2402,7 @@ def test_fpga_baseline_reuses_stored_measurement_run(
         "toolchain_mismatch",
         "corrupt_store",
         "judged_payload",
+        "unmarked_latch",
     ],
 )
 def test_fpga_baseline_falls_back_to_fresh_worktree(
@@ -2417,6 +2413,7 @@ def test_fpga_baseline_falls_back_to_fresh_worktree(
     from tests.flows.baseline_reuse_helpers import (
         baseline_payload_from_report,
         seed_fallback_case,
+        unmarked_payload,
         write_stored_baseline_run,
     )
 
@@ -2429,9 +2426,12 @@ def test_fpga_baseline_falls_back_to_fresh_worktree(
     payload = baseline_payload_from_report(seed_report, flow="fpga")
     identity = seed_report["baseline_target_identity"]
     extra: list[str] = []
-    if reason == "judged_payload":
-        # Synth Waivers judged it; its counts alone cannot reproduce that verdict.
+    if reason in {"judged_payload", "unmarked_latch"}:
+        # Synth Waivers judged it, or it records a latch: its counts cannot give a fresh verdict.
         assert payload["conditions"]["synth_waivers_judged"] is True
+        if reason == "unmarked_latch":
+            payload = unmarked_payload(payload)
+            payload["conditions"]["latches"] = 1
         write_stored_baseline_run(
             project,
             revision,
@@ -2439,7 +2439,7 @@ def test_fpga_baseline_falls_back_to_fresh_worktree(
             target="default",
             identity=identity,
             payload=payload,
-            run_id="mrun-judged",
+            run_id=f"mrun-{reason}",
         )
     else:
         extra = seed_fallback_case(
@@ -2450,7 +2450,7 @@ def test_fpga_baseline_falls_back_to_fresh_worktree(
             flow="fpga",
             target="default",
             identity=identity,
-            payload=_unjudged_payload(payload),
+            payload=unmarked_payload(payload),
             reason=reason,
         )
     shutil.rmtree(work_root_for(project, "fpga", "default"), ignore_errors=True)

@@ -79,8 +79,10 @@ the build was [reused](#reusing-earlier-runs); a reused build prints no log.
 With `--baseline`, a `baseline: <commit> (reused from Measurement Run <id>)` or
 `baseline: <commit> (fresh)` line comes first and a second row under each Target
 shows the LUT, FF, BRAM and DSP changes, such as `Δ -3.7%`.
-A failing Target also gets notes under the table: the latch, combinational-loop
-and multi-driven counts, or the end of Vivado's output.
+Notes under the table list what the
+[Synth Waivers](#synth-waivers-in-fpga-builds) decided (`WAIVED`, `CRITICAL`
+and `NOTE` rows), for a passing Target too; when Vivado fails, they also hold
+the end of its output.
 
 The run's files are under `build/flow-reports/` in the Booley Directory (or
 `--report-dir`), in the numbered run directory (`fpga/3/` above):
@@ -126,7 +128,7 @@ An FPGA build judges the netlist Vivado synthesizes, not the RTL as written:
 - A loop that an `ALLOW_COMBINATORIAL_LOOPS` constraint allows still needs a
   waiver.
 - A latch or loop that Vivado removes is not seen, so it cannot fail the
-  build; synthesis still judges it.
+  build.
 
 A waiver does not set `ALLOW_COMBINATORIAL_LOOPS`. Vivado's
 `write_bitstream` refuses a combinational loop unless a net on the loop
@@ -216,14 +218,8 @@ pinout. Such a build produces no bitstream.
 ## Configuration (`[flows.fpga]`)
 
 Besides the shared `enabled` and `timeout_ms` (default `7200000`, two hours
-per Target build), FPGA implementation has no other setting in `booley.toml`:
-
-```toml
-[flows.fpga]
-timeout_ms = 7200000
-```
-
-Intentional latches and loops are not set here: list them as
+per Target build), FPGA implementation has no setting of its own in
+`booley.toml`. List intentional latches and loops as
 [Synth Waivers](#synth-waivers-in-fpga-builds).
 
 Everything about how the design is built lives on the Target in the `.core`

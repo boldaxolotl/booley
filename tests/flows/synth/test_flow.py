@@ -710,9 +710,9 @@ def test_dry_run_lists_the_commands_the_run_executes(
     synth_cli.run()
 
     planned = [command["argv"] for command in unit["commands"]]
-    # The plan lists the judged commands; the structure check is not one.
-    assert [*planned, list(STRUCTURE_ARGV)] == synth_cli.commands
-    assert [argv[0] for argv in planned] == ["sv2v", "yosys"]
+    assert planned == synth_cli.commands
+    assert [argv[0] for argv in planned] == ["sv2v", "yosys", "yosys"]
+    assert planned[-1] == list(STRUCTURE_ARGV)
 
 
 def test_physical_dry_run_discloses_runtime_clock_validation(
@@ -2980,16 +2980,19 @@ def test_inline_tool_output_cannot_stand_in_for_stale_stage_files(synth_cli: Syn
 def test_final_check_structural_findings_fail_and_reach_every_report_surface(
     synth_cli: SynthCli, returncode: int
 ) -> None:
-    outcome, report = _synthesize(
-        synth_cli, _final_structural_failure(returncode), returncode=returncode
-    )
+    files = {
+        **_final_structural_failure(returncode),
+        "structure_dut.txt": _only_structure(_LOOPS_STRUCTURE, "u_g."),
+    }
+    outcome, report = _synthesize(synth_cli, files, returncode=returncode)
 
     assert outcome.exit_code == (EXIT_ERROR if returncode else EXIT_FAILURE)
-    # The structure check, which found nothing, judges the loop; the
-    # multi-driven net fails a completed run. A crash leaves the check unrun
-    # and the counts inconclusive.
-    assert "1 comb loop" not in outcome.report_text
-    assert ("INCONCLUSIVE" if returncode else "1 multi-driven") in outcome.report_text
+    # The structure check judges the loop and the multi-driven net fails a completed
+    # run. A crash leaves the check unrun and the counts inconclusive.
+    assert ("CRITICAL -- comb_loop in" in outcome.report_text) is not bool(returncode)
+    assert (
+        "INCONCLUSIVE" if returncode else "1 unwaived structural finding"
+    ) in outcome.report_text
     target = outcome.detail["lite"]
     assert target["total_warnings"] == 2
     assert target["warning_summary"]["by_disposition"] == {"informational": 2}
@@ -3909,7 +3912,7 @@ def test_unrelated_openroad_failure_preserves_tool_status_and_latch_evidence(
     assert report["implementation"]["conditions"]["unexpected_latches"] == 1
     assert openroad in report["infra_error"]
     assert (
-        "8 latches (actual=8; types: $_DLATCH_P_=8)"
+        "8 latches (types: $_DLATCH_P_=8)"
         in report["implementation"]["status"]["diagnostic_excerpt"]
     )
 
@@ -4034,7 +4037,7 @@ def _run_generated_latch_case(
     def run_tool(cmd: list[str]) -> SubprocessResult:
         if tuple(cmd) == STRUCTURE_ARGV:  # real Yosys 0.71 output for a latch
             report = _only_structure(_SV2V_STRUCTURE, "icg_wrap/")
-            (synth_cli.child.directory / "structure_dut.txt").write_text(report)
+            (synth_cli.child.directory / "structure_dut.txt").write_text(report, encoding="utf-8")
             return SubprocessResult(returncode=0)
         process = run_bounded_child(
             cmd,
@@ -4068,7 +4071,7 @@ def test_public_generated_latch_failure(synth_cli: SynthCli, frontend, mode):
     assert report["yosys_complete"] is True
     assert report["ppa_complete"] is False
     assert report["timing_complete"] is False
-    assert "8 latches (actual=8; types: $_DLATCH_P_=8)" in result.report_text
+    assert "8 latches (types: $_DLATCH_P_=8)" in result.report_text
     assert "$_DLATCH_P_" in report["implementation"]["status"]["diagnostic_excerpt"]
 
 
@@ -5085,6 +5088,7 @@ def test_synth_baseline_reuses_stored_measurement_run(
     from booley.measurement.run_document import Verdict
     from tests.flows.baseline_reuse_helpers import (
         baseline_payload_from_report,
+        unmarked_payload,
         write_stored_baseline_run,
     )
 
@@ -5107,7 +5111,7 @@ def test_synth_baseline_reuses_stored_measurement_run(
         flow="synth",
         target="lite",
         identity=fresh_report["baseline_target_identity"],
-        payload=baseline_payload_from_report(fresh_report, flow="synth"),
+        payload=unmarked_payload(baseline_payload_from_report(fresh_report, flow="synth")),
         run_id=run_id,
         verdict=Verdict.MET if verdict == "met" else Verdict.UNMET,
     )
@@ -5153,7 +5157,11 @@ def test_synth_baseline_reuses_stored_measurement_run(
 def test_synth_baseline_falls_back_to_fresh_worktree(
     synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
-    from tests.flows.baseline_reuse_helpers import baseline_payload_from_report, seed_fallback_case
+    from tests.flows.baseline_reuse_helpers import (
+        baseline_payload_from_report,
+        seed_fallback_case,
+        unmarked_payload,
+    )
 
     _, project, revision, runs = _setup_synth_reuse_project(synth_cli, tmp_path, monkeypatch)
     seed = synth_cli.run(
@@ -5169,7 +5177,7 @@ def test_synth_baseline_falls_back_to_fresh_worktree(
         flow="synth",
         target="lite",
         identity=seed_report["baseline_target_identity"],
-        payload=baseline_payload_from_report(seed_report, flow="synth"),
+        payload=unmarked_payload(baseline_payload_from_report(seed_report, flow="synth")),
         reason=reason,
     )
     runs.clear()
@@ -5183,24 +5191,29 @@ def test_synth_baseline_falls_back_to_fresh_worktree(
 
 
 _REUSE_TOML = "[flows.synth]\nenabled = true\n"
-_ICG_WAIVED = _SYNTH_WAIVERS_ON + _waiver("icg_wrap", "latch")
+_ICG_WAIVED = _waiver("icg_wrap", "latch")
 
 
 @pytest.mark.parametrize(
-    "toml",
+    ("toml", "marked"),
     [
-        pytest.param((_ICG_WAIVED, _ICG_WAIVED + _waiver("spare", "latch")), id="waived"),
-        pytest.param((_ICG_WAIVED, ""), id="unwaived"),
-        pytest.param(("expected_latches = 8\n", _SYNTH_WAIVERS_ON), id="flag-off-baseline"),
+        pytest.param((_ICG_WAIVED, _ICG_WAIVED + _waiver("spare", "latch")), True, id="waived"),
+        pytest.param((_ICG_WAIVED, ""), True, id="unwaived"),
+        pytest.param((_ICG_WAIVED, _ICG_WAIVED), False, id="unmarked"),
     ],
 )
 def test_stored_synth_baseline_matches_a_fresh_run(
-    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toml: tuple[str, str]
+    synth_cli: SynthCli,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    toml: tuple[str, str],
+    marked: bool,
 ) -> None:
     from tests.flows import baseline_reuse_helpers as reuse
 
-    # A judged baseline (8 latches, none declared) runs fresh; its counts cannot re-grade it.
-    (baseline, candidate), fresh = toml, _SYNTH_WAIVERS_ON in toml[0]
+    # The stored payload keeps 8 latches and no waivers, so its counts cannot give the verdict
+    # of a run that waives them: a judged one, or an older unmarked one, runs fresh.
+    baseline, candidate = toml
     _, project, revision, runs = _setup_synth_reuse_project(
         synth_cli, tmp_path, monkeypatch, _REUSE_TOML + baseline
     )
@@ -5219,15 +5232,15 @@ def test_stored_synth_baseline_matches_a_fresh_run(
     synth_cli.run("--baseline", revision, "--no-cache", "--report-dir", str(project / "seed"))
     seed = json.loads((project / "seed/synth_lite.json").read_text("utf-8"))
     payload = reuse.baseline_payload_from_report(seed, flow="synth")
+    assert payload["conditions"]["synth_waivers_judged"] is True
+    stored = payload if marked else reuse.unmarked_payload(payload)
     ident = seed["baseline_target_identity"]
     reuse.write_stored_baseline_run(
-        project, revision, flow="synth", target="lite", identity=ident, payload=payload, run_id="r"
+        project, revision, flow="synth", target="lite", identity=ident, payload=stored, run_id="r"
     )
     runs.clear()
     synth_cli.run("--baseline", revision, "--report-dir", str(project / "rerun"))
     rerun = json.loads((project / "rerun/synth_lite.json").read_text("utf-8"))
     status = [r["implementation"]["comparison"]["baseline"]["status"] for r in (seed, rerun)]
     assert [(s["passed"], s["failure_reasons"]) for s in status] == [(True, [])] * 2
-    assert (rerun["baseline"]["reused"], len(runs)) == (not fresh, 2 if fresh else 1)
-    # The stored Measurement Run validated the payload, marker included.
-    assert payload["conditions"].get("synth_waivers_judged") is (True if fresh else None)
+    assert (rerun["baseline"]["reused"], len(runs)) == (False, 2)

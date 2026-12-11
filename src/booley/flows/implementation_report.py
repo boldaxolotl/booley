@@ -45,13 +45,23 @@ _WARNING_DISPOSITIONS: frozenset[str] = frozenset(
 SYNTH_WAIVERS_JUDGED = "synth_waivers_judged"
 
 
-def judged_by_synth_waivers(payload: Mapping[str, Any]) -> bool:
-    """Whether Synth Waivers judged the run of a validated baseline *payload*.
+#: Warning categories whose structures Synth Waivers decide from the structure check.
+_WAIVER_WARNING_CATEGORIES = frozenset({"combinational_loop", "multi_driver"})
 
-    A stored baseline keeps only the counts, without the waivers and the trace,
-    so its counts cannot reproduce a judged verdict.
+
+def counts_reproduce_verdict(payload: Mapping[str, Any]) -> bool:
+    """Whether a validated baseline *payload*'s counts give a fresh run's verdict.
+
+    A payload Synth Waivers judged keeps only counts, without the waivers and
+    findings. An unmarked one, stored before every run was judged, matches a
+    fresh run only when it records no latch, no loop and no loop or
+    multi-driven warning: the waivers then have nothing to decide.
     """
-    return SYNTH_WAIVERS_JUDGED in payload["conditions"]
+    conditions = payload["conditions"]
+    if SYNTH_WAIVERS_JUDGED in conditions or conditions["latches"] or conditions["comb_loops"]:
+        return False
+    categories = conditions.get("warning_summary", {}).get("by_category", {})
+    return not _WAIVER_WARNING_CATEGORIES & categories.keys()
 
 
 def _json_copy(value: Any) -> Any:

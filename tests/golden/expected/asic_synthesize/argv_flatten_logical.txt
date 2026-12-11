@@ -9,3 +9,7 @@ sv2v_converted.v
 yosys
 -s
 synth.ys
+
+yosys
+-s
+structure.ys

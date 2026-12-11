@@ -445,8 +445,8 @@ class SynthMetrics:
     #: Latches, loops and multi-driven nets per module definition, before
     #: optimization; None without a complete structure check.
     structural_findings: tuple[synth_waivers.StructuralFinding, ...] | None = None
-    #: The Project's Synth Waivers; None only for metrics rebuilt from a stored
-    #: baseline, which raw counts judge (#7336).
+    #: The Project's Synth Waivers; None for metrics rebuilt from a stored baseline
+    #: (raw counts judge it) or for an infrastructure error.
     synth_waivers: tuple[waiver_config.SynthWaiver, ...] | None = None
 
     def __post_init__(self) -> None:
@@ -547,12 +547,12 @@ class SynthMetrics:
         """The unwaived findings of *kind*; the raw count when nothing was matched."""
         match = self.synth_waiver_match
         if match is None:
-            return max(0, raw)
+            return raw
         return sum(finding.kind is kind for finding in match.unwaived)
 
     @property
     def judged(self) -> bool:
-        """Whether Synth Waivers judge latches and loops; false only for a stored baseline."""
+        """Whether Synth Waivers judge latches and loops; false for a stored baseline or an infrastructure error."""
         return self.synth_waivers is not None
 
     @property
@@ -714,7 +714,7 @@ def _latch_diagnostic(metrics: SynthMetrics) -> str:
         if metrics.latch_types is not None
         else "unavailable"
     )
-    return f"{metrics.latches} latches (actual={metrics.latches}; types: {types or 'none'})"
+    return f"{metrics.latches} latches (types: {types or 'none'})"
 
 
 def _comb_loop_diagnostic(metrics: SynthMetrics) -> str:
@@ -2324,8 +2324,11 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             parameters=resolved.parameters,
             recipe=plan_recipe,
             commands=tuple(
-                CommandPlan(normalize_plan_argv(stage.argv, root), cwd=cwd, template=True)
+                CommandPlan(normalize_plan_argv(argv, root), cwd=cwd, template=True)
                 for stage in stages
+                for argv in (
+                    (stage.argv, STRUCTURE_ARGV) if stage.tool == "yosys" else (stage.argv,)
+                )
             ),
             expected_artifacts=(
                 normalize_plan_path(self._target_work_root(target) / "run.log", root),

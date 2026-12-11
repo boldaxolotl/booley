@@ -331,7 +331,7 @@ def test_real_yosys_v070_loop_cases_are_counted(fixture, comb_loops, warned) -> 
 
 def test_loop_in_final_check_alone_still_counts() -> None:
     # The larger of the two counts wins, so a loop the final check ever reports
-    # still fails the run even when the pre-mapping check is clean.
+    # is counted even when the pre-mapping check is clean; the structure check judges it.
     loop = "Warning: found logic loop in module top:\n    wire \\feedback\n"
     diagnostics = parse_synth_diagnostics(
         {"premap_check": _CLEAN_CHECK, "final_check": loop + "Found and reported 1 problems.\n"}
@@ -386,9 +386,7 @@ def test_real_read_verilog_located_warning_is_frontend() -> None:
         ("multiple conflicting drivers for top.sig", "multi_driver"),
     ],
 )
-def test_located_structural_warning_keeps_structural_classification(
-    body: str, category: str
-) -> None:
+def test_located_structural_warning_is_informational(body: str, category: str) -> None:
     summary = parse_synth_diagnostics({"yosys": f"top.v:7: Warning: {body}\n"}).warnings
 
     assert summary.by_category == {category: 1}

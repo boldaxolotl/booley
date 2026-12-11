@@ -127,9 +127,9 @@ timing is an estimate, and early constraints are often placeholders. Set
 
 Warnings known to be harmless, and warnings Yosys reports against your own
 source lines, are counted but don't cause `WARN`. Loop and multi-driven
-warnings don't cause `WARN` either: [Synth Waivers](#synth-waivers) decide
-each latch, loop and multi-driven net, and a warning about one that
-optimization removed says so.
+warnings don't cause `WARN` either: the structure check fails each
+multi-driven net and each latch or loop no [Synth Waiver](#synth-waivers)
+accepts.
 
 ### Tristate buses
 
@@ -178,10 +178,6 @@ module = "ring_osc"
 kind = "comb_loop"
 reason = "Ring oscillator for the entropy source"
 ```
-
-Each entry needs all three fields, and a module takes at most one entry per
-kind. `booley doctor` and every synthesis and FPGA run refuse a list with a
-mistake and name the entry.
 
 A waiver accepts every latch, or every loop, in every instance of its module,
 in every Target, in synthesis and in
@@ -456,8 +452,7 @@ fail_on_timing_violation = false   # true: timing violations are FAIL (exit 1)
 timing_report_paths = 10           # worst setup paths listed per timing report
 ```
 
-Intentional latches and loops are not set here: list them as
-[Synth Waivers](#synth-waivers).
+List intentional latches and loops as [Synth Waivers](#synth-waivers).
 
 Keep `fail_on_timing_violation = false` while the constraints are
 placeholders. Turn it on once they are real, so a CI step that reads only the

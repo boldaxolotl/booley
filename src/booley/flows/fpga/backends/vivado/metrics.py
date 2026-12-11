@@ -150,8 +150,8 @@ class FpgaMetrics:
     #: ``None`` means no complete trace (synthesis wrote no fresh trace file);
     #: ``()`` means a trace that found nothing.
     structural_findings: tuple[synth_waivers.StructuralFinding, ...] | None = None
-    #: The checkout's Synth Waivers; None only for metrics rebuilt from an unjudged
-    #: stored baseline, which raw counts judge.
+    #: The checkout's Synth Waivers; None for metrics rebuilt from a stored baseline
+    #: (raw counts judge it) or for an infrastructure error.
     synth_waivers: tuple[waiver_config.SynthWaiver, ...] | None = None
 
     def flow_metrics(self) -> FlowMetricValues:
@@ -197,13 +197,13 @@ class FpgaMetrics:
     def _unexpected(self, kind: synth_waivers.StructuralFindingKind, raw: int) -> int:
         """A judged run counts its unwaived findings of *kind* (none without a trace)."""
         if not self.judged:
-            return max(0, raw)
+            return raw
         match = self.synth_waiver_match
         return 0 if match is None else sum(finding.kind is kind for finding in match.unwaived)
 
     @property
     def judged(self) -> bool:
-        """Whether Synth Waivers judge latches and loops; false only for an old stored baseline."""
+        """Whether Synth Waivers judge latches and loops; false for a stored baseline or an infrastructure error."""
         return self.synth_waivers is not None
 
     @property

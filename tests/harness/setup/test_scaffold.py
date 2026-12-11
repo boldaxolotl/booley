@@ -863,7 +863,8 @@ def test_scaffold_logical_request_reaches_synthesis_report(tmp_path, monkeypatch
         if tuple(command) == STRUCTURE_ARGV:  # a structure check that finds nothing
             (child.directory / "structure_my_ip.txt").write_text(
                 "BOOLEY_LATCH_CELLS\nChecking module my_ip...\nFound and reported 0 problems.\n"
-                "BOOLEY_LOOPS\nFound and reported 0 problems.\n"
+                "BOOLEY_LOOPS\nFound and reported 0 problems.\n",
+                encoding="utf-8",
             )
             return SubprocessResult(returncode=0, stdout="", stderr="")
         for name, _ in pipeline.required_outputs("my_ip", command[0]):

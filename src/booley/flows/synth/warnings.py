@@ -319,7 +319,7 @@ def _disposition(message: str, category: str) -> tuple[WarningDisposition, str |
     # Unknown warning forms default to "advisory" (actionable), so a new message
     # is never silently ignored; only a known-benign form earns "benign".
     if category in {"combinational_loop", "multi_driver"}:
-        return "structural", None
+        return "informational", None
     if _BENIGN_STA_0503_RE.match(message):
         return (
             "benign",
@@ -417,7 +417,7 @@ def _records(
     structural: StructuralConditions,
     project_text: Callable[[str], str],
 ) -> list[_WarningRecord]:
-    """Every warning record; loop and driver warnings are informational (Synth Waivers judge them)."""
+    """Every warning record; loop and driver warnings are informational (the structure check judges them)."""
     records: list[_WarningRecord] = []
     for source in _SOURCE_ORDER:
         text = sources.get(source, "")
@@ -431,10 +431,7 @@ def _records(
             records.extend(_yosys_records(text, project_text))
         else:
             records.extend(_annotate_removed(_yosys_records(text, project_text), structural))
-    return [
-        replace(item, disposition="informational") if item.category in _REMOVED_EVIDENCE else item
-        for item in records
-    ]
+    return records
 
 
 def _sv2v_records(text: str, project_text: Callable[[str], str]) -> list[_WarningRecord]:

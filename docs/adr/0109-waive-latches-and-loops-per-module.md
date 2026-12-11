@@ -64,5 +64,5 @@ The module definition is stable.
   across their boundary.
 - Vivado's timing summary counts allowed loops too, so the FPGA Flow reads its
   design-rule alerts instead.
-- Outside Booley, `write_bitstream` refuses a loop unless one of its nets
-  carries `ALLOW_COMBINATORIAL_LOOPS`.
+- `write_bitstream` refuses a loop unless one of its nets carries
+  `ALLOW_COMBINATORIAL_LOOPS`, in Booley's own builds and outside them.

@@ -217,15 +217,16 @@ per-Target report. Its `artifacts.live_dirs` are mutable work directories that
 the next run overwrites; read the numbered copies of the STA reports
 (`artifacts/synth_<slug>/timing/`) instead.
 
-Actionable warnings (dispositions `advisory` and `structural`) set
-`implementation.status.grade` to `warn` but keep `passed: true`. Located
-frontend warnings are counted too and never set `warn`.
+Actionable warnings (disposition `advisory`; `structural` in reports from
+earlier releases) set `implementation.status.grade` to `warn` but keep
+`passed: true`. Located frontend warnings are counted too and never set
+`warn`.
 
-Loop and multi-driven warnings are `informational`: Synth Waivers decide
-each latch, loop and multi-driven net from the structure check. One from an
-earlier pass that the completed structural checks no longer find also
-carries a `rationale`: optimization removed the structure, and the waivers
-judge the design before optimization.
+Loop and multi-driven warnings are `informational`: the structure check
+fails each multi-driven net and each latch or loop no Synth Waiver accepts.
+One from an earlier pass that the completed structural checks no longer find
+also carries a `rationale`: optimization removed the structure, and the
+structure check judges the design before optimization.
 
 ## `fpga`
 
