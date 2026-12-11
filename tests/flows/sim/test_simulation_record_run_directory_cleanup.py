@@ -27,7 +27,6 @@ from booley.flows.sim.record.run_directory import (
 from booley.flows.sim.record.run_directory_sweep import remove_dead_invocation
 from booley.flows.sim.record_reports import simulation_record_invocation_lock
 from booley.flows.sim.request import SimRequest
-from booley.harness.doctor_check_reports import remove_retired_reports
 from tests.conftest import require_symlinks, symlink_or_skip
 from tests.flows.sim.test_simulation_record_resume_diagnostics import (
     _interrupted_simulation_record,
@@ -513,19 +512,17 @@ def test_doctor_removes_a_killed_invocation_with_its_run_view(
     assert leftover.exists() is live
 
 
-def test_doctor_removes_a_killed_retired_invocation_with_its_run_view(
+def test_removing_a_killed_job_invocation_recreates_build_for_its_run_view(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Earlier Doctors' shared root is still cleaned; recovery recreates build/ with its .gitignore."""
-    retired = tmp_path / ".booley/tmp/doctor/flow-reports"
-    reports, _manifest, _executions, leftover = _killed_with_leftover(
-        tmp_path, monkeypatch, retired
-    )
+    """A Job's report root lives outside build/: cleanup still recreates build/ with its .gitignore."""
+    run = tmp_path / ".booley/job_logs/session-1/.runtime/flow-reports"
+    reports, _manifest, _executions, leftover = _killed_with_leftover(tmp_path, monkeypatch, run)
     [invocation] = [path for path in (reports / "sim").iterdir() if path.name.isdigit()]
     build = tmp_path / ".booley" / "build"
-    safe_rmtree(build)  # as left by a version that wrote no build/
+    safe_rmtree(build)  # build/ is disposable: a user may delete it at any time
 
-    remove_retired_reports(tmp_path / ".booley", tmp_path)
+    assert remove_dead_invocation(invocation, tmp_path) is True
 
     assert not invocation.exists()
     assert not leftover.exists()

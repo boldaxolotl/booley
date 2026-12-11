@@ -35,6 +35,11 @@ def run_host_doctor(args: argparse.Namespace, project_root: Path) -> int:
     )
     if link_failure is not None:
         return link_failure.exit_code
+    layout_failure = doctor_shared.old_layout_failure(
+        project_root, profile, verbose=verbose, concise=concise
+    )
+    if layout_failure is not None:
+        return layout_failure.exit_code
     reporter = doctor_shared.create_reporter(
         project_root, profile=profile, verbose=verbose, concise=concise
     )

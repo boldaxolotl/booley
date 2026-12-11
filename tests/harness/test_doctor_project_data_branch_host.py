@@ -173,7 +173,7 @@ def test_unclassified_path_in_worktree_booley_directory_warns(tmp_path, monkeypa
         config.write('[coverage.waivers]\nanchor = "project_data_repository"\n')
         config.write('directory = "coverage-waivers"\n')
     # Booley writes these in a checkout's Booley Directory in normal use.
-    for written in (".runtime/dashboard.log", "reviews.toml"):
+    for written in ("build/dashboard.log", "reviews.toml"):
         _plant(booley_dir / written)
     if stray:
         # runtime/ is gitignored: Git's exclusions do not hide a missing row.
