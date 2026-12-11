@@ -19,7 +19,6 @@ from tests.git_command_fake import REAL_RUN
 from tests.harness.doctor_environment_support import patch_doctor_environment
 
 _VIVADO_STARTUP = re.compile(r"BOOLEY_VIVADO_STARTUP_[0-9a-f]{32}")
-_SANDBOX_MCP_TOOLS = ["synth", "bwave", "coverage_analyst", "lint", "mutation", "reviewer", "sim"]
 
 
 def serve_healthy_doctor_host(monkeypatch: pytest.MonkeyPatch, root: Path) -> list[list[str]]:
@@ -28,9 +27,7 @@ def serve_healthy_doctor_host(monkeypatch: pytest.MonkeyPatch, root: Path) -> li
     ``patch_doctor_environment`` answers Git for a Project with no repository; this Project
     has one. Vivado's startup probe gets back the marker it asked the Sandbox to print.
     """
-    calls = patch_doctor_environment(
-        monkeypatch, root, root / ".booley", mcp_tools=[*_SANDBOX_MCP_TOOLS, "fpga"]
-    )
+    calls = patch_doctor_environment(monkeypatch, root, root / ".booley")
     host_run = subprocess.run
 
     def run(command, **kwargs):

@@ -17,7 +17,6 @@ import pytest
 from booley.flows.fpga import vivado_startup
 from booley.harness import bootstrap, doctor, doctor_deep, sandbox, sandbox_stop_warning
 from booley.harness.setup import readiness
-from booley.mcp import server_inspection
 from booley.runtime import host_docker, platform_paths
 from booley.runtime.images import _capacity, build_execution, image_lifecycle, project_image
 from booley.runtime.session import _session_ops, inspection
@@ -91,7 +90,6 @@ BOUNDED_CAPTURE_MODULES = (
     readiness,
     sandbox,
     sandbox_stop_warning,
-    server_inspection,
     vivado_startup,
     _capacity,
     image_lifecycle,

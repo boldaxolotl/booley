@@ -1,7 +1,7 @@
 """Whole-run helpers for the Doctor tests: a fixture Project, the run, and its findings.
 
-``set_venue`` and ``runtime_setup`` place the run in the Sandbox or, for a host-placed producer,
-on the host; ``script_flow`` answers a Flow's commands.
+``set_venue`` and ``runtime_setup`` place the run in the Sandbox, ``place_on_host`` places
+`booley host doctor` on the host; ``script_flow`` answers a Flow's commands.
 """
 
 from __future__ import annotations
@@ -38,8 +38,8 @@ def patch_host_doctor_environment(
 
 
 def place_on_host(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Move a whole-run fixture to the host, where `booley host doctor` and Doctor's
-    host-placed producers run, with Docker installed."""
+    """Move a whole-run fixture to the host, where `booley host doctor` runs, with Docker
+    installed."""
     place(monkeypatch, RuntimeLocation.HOST)
     runtime = "doc" + "ker"
     monkeypatch.setattr(shutil, "which", lambda name: runtime if name == runtime else None)
@@ -232,13 +232,9 @@ def git_init(root: Path) -> None:
     run_bounded_child(["git", "init", "-q", str(root)], check=True)
 
 
-def set_venue(
-    monkeypatch: pytest.MonkeyPatch, inside: bool, sandbox=RuntimeLocation.ISSUED_SANDBOX
-) -> None:
-    if inside:
-        place(monkeypatch, sandbox)
-    else:
-        place_on_host(monkeypatch)
+def set_venue(monkeypatch: pytest.MonkeyPatch, sandbox=RuntimeLocation.ISSUED_SANDBOX) -> None:
+    """Place the run in *sandbox*, as a plain terminal there."""
+    place(monkeypatch, sandbox)
     # The suite inherits the shell it runs in, and an agent CLI exports the
     # markers _check_host_agent_session keys off — a run started from Claude
     # Code would otherwise record different events than one from a plain
@@ -266,27 +262,25 @@ def runtime_setup(
     tmp_path,
     monkeypatch,
     *,
-    inside,
     marker=True,
     app=None,
     slots="slots",
     valid=True,
     sandbox=RuntimeLocation.ISSUED_SANDBOX,
 ):
-    """Set up a Project for a Doctor run in or out of the Sandbox; return its recorded commands."""
+    """Set up a Project for a Doctor run in the Sandbox; return its recorded commands."""
     booley_dir = write_project(tmp_path)
     calls = patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     if not valid:
         (booley_dir / "booley.toml").write_text("[project\n", encoding="utf-8")
-    set_venue(monkeypatch, inside, sandbox)
+    set_venue(monkeypatch, sandbox)
     _set_agent_session(monkeypatch, app)
-    if inside:
-        monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")  # keeps the egress check off real DNS
-        monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / slots))
-        if marker:
-            monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-        else:
-            monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
+    monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")  # keeps the egress check off real DNS
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / slots))
+    if marker:
+        monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    else:
+        monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
     return calls
 
 

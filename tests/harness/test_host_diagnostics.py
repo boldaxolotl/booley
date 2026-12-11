@@ -157,23 +157,6 @@ def test_host_egress_check_never_lists_sandboxes_without_ready_docker_and_policy
     assert egress_messages == expected_egress_messages
 
 
-def test_in_runtime_host_diagnosis_does_not_prepare_or_probe_host(monkeypatch, tmp_path):
-    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
-    monkeypatch.setattr(
-        host_diagnostics.bootstrap,
-        "reconcile_bootstrap",
-        lambda *_a: pytest.fail("host preparation"),
-    )
-    monkeypatch.setattr(
-        host_environment, "probe_host_clock", lambda: pytest.fail("host clock probe")
-    )
-    result = host_diagnostics.inspect_host(tmp_path, sandbox_root=tmp_path)
-    assert result.docker_exe is None
-    assert any(
-        f.severity is Severity.SKIP and "inside" in f.message for f in result.report.findings
-    )
-
-
 @pytest.mark.parametrize(
     "case, severity, present, fix",
     [
@@ -267,27 +250,6 @@ def test_agent_detection_uses_config_or_executable(
     assert result.installed is (directory or executable is not None)
     assert result.config_present is directory
     assert result.executable == executable
-
-
-@pytest.mark.parametrize(
-    "severity",
-    [host_environment.EnvironmentSeverity.FAIL, host_environment.EnvironmentSeverity.WARN],
-)
-def test_host_diagnostics_preserves_environment_failures_and_warning_identity(
-    monkeypatch, tmp_path, severity
-):
-    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
-    observation = host_environment.EnvironmentFinding(
-        severity,
-        "legacy package observation",
-        "remove legacy package",
-        "host.legacy-package" if severity is host_environment.EnvironmentSeverity.WARN else None,
-    )
-    monkeypatch.setattr(host_environment, "audit_legacy_distribution", lambda: observation)
-    report = host_diagnostics.inspect_host(tmp_path, sandbox_root=tmp_path).report
-    actual = next(f for f in report.findings if f.message == observation.message)
-    assert actual.severity == severity.value
-    assert (actual.fix, actual.check_id) == (observation.fix, observation.check_id)
 
 
 def _assert_store_repairs(findings, count: int, main: Path | None) -> None:
