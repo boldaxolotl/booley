@@ -32,6 +32,7 @@ from typing import IO
 from booley.config.settings import RetentionConfig
 from booley.core import booley_dir_parts
 from booley.core.file_lock import acquire_file_lock, release_file_lock
+from booley.runtime.regular_file import pin_directory_windows, windows_directory_path
 
 logger = logging.getLogger(__name__)
 
@@ -98,51 +99,16 @@ def release_report_run(handle: IO[bytes] | None) -> None:
         handle.close()
 
 
-if sys.platform == "win32":  # pragma: no cover - runs on native Windows only
-
-    def _pin_handle(path: Path, *, follow: bool) -> int:
-        """Open *path* for the cleanup with a handle that denies delete and rename.
-
-        Without ``FILE_SHARE_DELETE`` no one can rename, replace or delete the directory
-        (or an ancestor) while the handle is open. ``FILE_FLAG_OPEN_REPARSE_POINT`` opens
-        a link or junction itself, so the caller can see it is one.
-        """
-        import ctypes
-        import msvcrt
-        from ctypes import wintypes
-
-        create = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
-        create.restype = ctypes.c_void_p
-        create.argtypes = [
-            wintypes.LPCWSTR,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            ctypes.c_void_p,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            ctypes.c_void_p,
-        ]
-        read_attributes, share_read_write, open_existing = 0x80, 0x1 | 0x2, 3
-        backup_semantics, open_reparse_point = 0x02000000, 0x00200000
-        handle = create(
-            str(path),
-            read_attributes,
-            share_read_write,
-            None,
-            open_existing,
-            backup_semantics | (0 if follow else open_reparse_point),
-            None,
-        )
-        if handle in {None, ctypes.c_void_p(-1).value}:
-            raise ctypes.WinError(ctypes.get_last_error())
-        return msvcrt.open_osfhandle(handle, os.O_RDONLY)
-
-
 def _pin(path: Path, *, follow: bool = False) -> int:
     """Open directory *path* by path and keep it open; a link is refused unless *follow*."""
     if sys.platform == "win32":  # pragma: no cover - runs on native Windows only
-        return _pin_handle(path, follow=follow)
+        return pin_directory_windows(path, follow=follow)
     return os.open(path, _ROOT_FLAGS if follow else _DIRECTORY_FLAGS)
+
+
+def _final_path(fd: int, path: Path) -> Path:
+    """The path directory *fd* really is, every link resolved; a descriptor walk needs none."""
+    return path if _BY_DESCRIPTOR else windows_directory_path(fd)
 
 
 class _Directory:
@@ -150,8 +116,9 @@ class _Directory:
 
     Where the platform has directory descriptors, entries are reached relative to the
     descriptor, so a path replaced meanwhile changes nothing. Otherwise (Windows) entries
-    are reached by path below a directory whose handle is held with every ancestor, which
-    denies renaming or replacing it. A child is opened without following links.
+    are reached by the root's final path, read from its handle once it is held (so a
+    link at or above the Booley Directory is never resolved again), below handles that
+    deny renaming or replacing each directory. A child is opened without following links.
     """
 
     def __init__(self, path: Path, fd: int) -> None:
@@ -161,7 +128,12 @@ class _Directory:
     @classmethod
     def open_root(cls, path: Path) -> _Directory:
         """Open the checkout's Booley Directory itself; it is the owner's, so a link to it is followed."""
-        return cls(path, _pin(path, follow=True))
+        fd = _pin(path, follow=True)
+        try:
+            return cls(_final_path(fd, path), fd)
+        except BaseException:
+            os.close(fd)
+            raise
 
     def __enter__(self) -> _Directory:
         return self
@@ -186,10 +158,13 @@ class _Directory:
             if exc.errno in _NOT_A_DIRECTORY:
                 raise NotADirectoryError(exc.errno, exc.strerror, name) from exc
             raise
-        info = os.fstat(fd)
-        if not stat.S_ISDIR(info.st_mode) or _link_info(info):
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISDIR(info.st_mode) or _link_info(info):
+                raise NotADirectoryError(errno.ENOTDIR, "not a plain directory", name)
+        except BaseException:
             os.close(fd)
-            raise NotADirectoryError(errno.ENOTDIR, "not a plain directory", name)
+            raise
         return _Directory(self.path / name, fd)
 
     def names(self) -> list[str]:
@@ -235,18 +210,25 @@ class _Directory:
             (self.path / name).rmdir()
 
     def unlink(self, name: str) -> None:
-        """Remove file or link *name*; a read-only file (Windows refuses those) gets write permission and one retry."""
+        """Remove file or link *name*.
+
+        A read-only file (Windows refuses those) gets write permission, set without
+        following a link, and one retry; where that cannot be done the file stays.
+        """
         if _BY_DESCRIPTOR:
             os.unlink(name, dir_fd=self._fd)
             return
         path = self.path / name
         try:
             path.unlink()
-        except PermissionError:
+        except PermissionError as refused:
             info = path.lstat()
             if _link_info(info) or info.st_mode & stat.S_IWRITE:
                 raise
-            path.chmod(stat.S_IMODE(info.st_mode) | stat.S_IWRITE)
+            try:
+                path.chmod(stat.S_IMODE(info.st_mode) | stat.S_IWRITE, follow_symlinks=False)
+            except NotImplementedError:  # no chmod that spares a swapped-in link: the file stays
+                raise refused from None
             path.unlink()
 
     def newest_mtime(self) -> float:

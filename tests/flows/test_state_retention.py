@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 from types import ModuleType
 
@@ -511,9 +512,7 @@ def test_read_only_file_gets_write_permission_and_is_deleted(
             raise PermissionError(13, "read-only", os.fspath(path))
         real_unlink(path, *args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(
-        _retention(), "_BY_DESCRIPTOR", False
-    )  # boundary: Windows has no directory descriptors
+    _as_windows(monkeypatch, booley_dir)
     monkeypatch.setattr(os, "unlink", windows_unlink)  # boundary: the platform's delete rule
     _clean(tmp_path, booley_dir, now)
     monkeypatch.setattr(os, "unlink", real_unlink)
@@ -632,9 +631,7 @@ def test_path_walk_without_descriptors_deletes_what_the_descriptor_walk_deletes(
     _back_date(run, 400, now)
     transcript = _transcript(_console(booley_dir), "invocation-a", 400, now)
     _run_folder(lint, 2, 0, now)
-    monkeypatch.setattr(
-        _retention(), "_BY_DESCRIPTOR", False
-    )  # boundary: Windows has no directory descriptors
+    _as_windows(monkeypatch, booley_dir)
     if pin == "links-as-themselves":
         monkeypatch.setattr(
             _retention(), "_pin", _opens_a_link_itself
@@ -696,3 +693,171 @@ def test_directory_that_cannot_be_opened_is_logged_and_kept(
 
     assert (run / "report.json").is_file()
     assert "cannot delete" in caplog.text
+
+
+def _as_windows(monkeypatch: pytest.MonkeyPatch, final: Path) -> None:
+    """Make the walk work by path, as on Windows, where the held root's final path is *final*."""
+    monkeypatch.setattr(
+        _retention(), "_BY_DESCRIPTOR", False
+    )  # boundary: Windows has no directory descriptors
+    monkeypatch.setattr(
+        _retention(), "windows_directory_path", lambda _fd: final.resolve()
+    )  # boundary: the handle's final path
+
+
+@pytest.mark.parametrize("linked", ["root", "upper"])
+@pytest.mark.parametrize("mode", ["descriptors", "paths"])
+def test_cleanup_stays_on_the_directory_it_pinned_when_a_link_above_it_moves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linked: str, mode: str
+) -> None:
+    now = time.time()
+    project = tmp_path / "project"
+    project.mkdir()
+    _booley_dir(project)
+    lints: list[Path] = []
+    for base in (tmp_path / "first", tmp_path / "second"):
+        (base / "data").mkdir(parents=True)
+        lint = _reports(base / "data") / "lint"
+        _run_folder(lint, 1, 400, now)
+        _run_folder(lint, 2, 0, now)
+        lints.append(lint)
+    link = tmp_path / "link"
+
+    def point_at(base: Path) -> None:
+        symlink_or_skip(
+            link, base / "data" if linked == "root" else base, target_is_directory=True
+        )
+
+    point_at(tmp_path / "first")
+    if mode == "paths":
+        _as_windows(monkeypatch, tmp_path / "first" / "data")
+
+    def keeps(_run: Path) -> bool:  # the run is claimed; the link above it moves now
+        link.unlink()
+        point_at(tmp_path / "second")
+        return False
+
+    _clean(project, link if linked == "root" else link / "data", now, keeps=keeps)
+
+    assert not (lints[0] / "1").exists()
+    assert (lints[1] / "1" / "report.json").is_file()
+
+
+def _track_descriptors(patch: pytest.MonkeyPatch) -> tuple[list[int], list[int]]:
+    """Record every descriptor ``os.open`` returns and every one ``os.close`` closes."""
+    opened: list[int] = []
+    closed: list[int] = []
+    real_open, real_close = os.open, os.close
+
+    def tracking_open(path: str | os.PathLike[str], *args: object, **kwargs: object) -> int:
+        opened.append(real_open(path, *args, **kwargs))  # type: ignore[arg-type]
+        return opened[-1]
+
+    def tracking_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    patch.setattr(os, "open", tracking_open)
+    patch.setattr(os, "close", tracking_close)
+    return opened, closed
+
+
+def test_child_descriptor_is_closed_when_it_cannot_be_inspected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    booley_dir = _booley_dir(tmp_path)
+    (booley_dir / "build").mkdir(parents=True)
+
+    def unreadable(_fd: int) -> os.stat_result:
+        raise OSError(errno.EIO, "unreadable")
+
+    with _retention()._Directory.open_root(booley_dir) as root, monkeypatch.context() as patch:
+        opened, closed = _track_descriptors(patch)
+        patch.setattr(os, "fstat", unreadable)  # boundary: the filesystem refuses
+        with pytest.raises(OSError, match="unreadable"):
+            root.child("build")
+
+    assert opened
+    assert set(opened) <= set(closed)
+
+
+def test_root_descriptor_is_closed_when_its_final_path_is_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    booley_dir = _booley_dir(tmp_path)
+
+    def unreadable(_fd: int) -> Path:
+        raise OSError(errno.EIO, "unreadable")
+
+    monkeypatch.setattr(
+        _retention(), "_BY_DESCRIPTOR", False
+    )  # boundary: Windows has no directory descriptors
+    monkeypatch.setattr(
+        _retention(), "windows_directory_path", unreadable
+    )  # boundary: the handle's final path
+    with monkeypatch.context() as patch:
+        opened, closed = _track_descriptors(patch)
+        with pytest.raises(OSError, match="unreadable"):
+            _retention()._Directory.open_root(booley_dir)
+
+    assert opened
+    assert set(opened) <= set(closed)
+
+
+def _read_only_file_in_a_windows_walk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path]:
+    """A read-only file the platform refuses to delete, and the walk's root directory."""
+    booley_dir = _booley_dir(tmp_path)
+    victim = booley_dir / "victim.log"
+    victim.write_bytes(b"log\n")
+    victim.chmod(0o444)
+    real_unlink = os.unlink
+
+    def windows_unlink(path: str | os.PathLike[str], *args: object, **kwargs: object) -> None:
+        if not os.lstat(path).st_mode & 0o200:  # Windows refuses to delete a read-only file
+            raise PermissionError(13, "read-only", os.fspath(path))
+        real_unlink(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    _as_windows(monkeypatch, booley_dir)
+    monkeypatch.setattr(os, "unlink", windows_unlink)  # boundary: the platform's delete rule
+    return booley_dir, victim
+
+
+def test_read_only_retry_never_changes_what_a_swapped_in_link_points_to(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    booley_dir, victim = _read_only_file_in_a_windows_walk(tmp_path, monkeypatch)
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"keep\n")
+    outside.chmod(0o444)
+    real_chmod = os.chmod
+
+    def swapping_chmod(path: str | os.PathLike[str], *args: object, **kwargs: object) -> None:
+        victim.rename(
+            tmp_path / "moved.log"
+        )  # the entry becomes a link between the check and the write
+        symlink_or_skip(victim, outside)
+        real_chmod(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "chmod", swapping_chmod)  # boundary: the swap races the call
+    with _retention()._Directory.open_root(booley_dir) as root, suppress(OSError):
+        root.unlink("victim.log")
+
+    assert outside.stat().st_mode & 0o777 == 0o444
+    assert outside.read_bytes() == b"keep\n"
+
+
+def test_read_only_file_stays_where_chmod_cannot_spare_a_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    booley_dir, victim = _read_only_file_in_a_windows_walk(tmp_path, monkeypatch)
+
+    def unavailable(*_args: object, **_kwargs: object) -> None:
+        raise NotImplementedError("chmod: follow_symlinks unavailable")  # Python before 3.13
+
+    monkeypatch.setattr(os, "chmod", unavailable)  # boundary: the platform's chmod
+    with _retention()._Directory.open_root(booley_dir) as root, pytest.raises(PermissionError):
+        root.unlink("victim.log")
+
+    assert victim.read_bytes() == b"log\n"
