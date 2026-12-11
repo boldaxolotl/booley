@@ -24,6 +24,7 @@ from typing import IO, TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
 from urllib.parse import urlsplit
 
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
@@ -358,7 +359,7 @@ class FlowMechanics:
         except (OSError, RuntimeError, ValueError):
             return env, Path(tempfile.gettempdir()) / "booley-python-artifacts"
         env["BOOLEY_DIR"] = str(paths.checkout_dir)
-        return env, paths.checkout_runtime_dir / "python-artifacts"
+        return env, paths.path(booley_dir_parts.PYTHON_ARTIFACTS)
 
     def _execute_local(
         self,

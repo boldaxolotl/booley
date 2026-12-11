@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from booley.audit.project_schema import audit_specialist_table
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import BoundaryError, as_dict, require_dict
 
@@ -62,7 +63,7 @@ def read_endpoint_config(
         from booley.mcp.registry import discover_mcp_tools
 
         discover_mcp_tools(
-            project_mcp_tools_dir=path.parent / "mcp_tools",
+            project_mcp_tools_dir=booley_dir_parts.MCP_TOOLS.under(path.parent),
             specialist_config=specialists,
             flow_config=flows,
         )
@@ -79,7 +80,7 @@ def get_endpoint_config(project_root: Path | None = None) -> tuple[dict[str, Any
         )
     except FileNotFoundError:
         return {}, {}
-    return read_endpoint_config(paths.checkout_dir / "booley.toml")
+    return read_endpoint_config(paths.path(booley_dir_parts.BOOLEY_TOML))
 
 
 def endpoint_is_enabled(

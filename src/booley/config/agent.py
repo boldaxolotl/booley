@@ -18,6 +18,7 @@ from booley.config.gateway import (
     gateway_model_pin_from_env,
 )
 from booley.config.sandbox import SANDBOX_IMAGE, project_sandbox_image
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.core.boundary import as_dict
 from booley.core.config_paths import resolve_toml
@@ -730,7 +731,10 @@ def _project_toml_from_env() -> dict[str, Any]:
 
 def _project_toml_in(base: Path) -> dict[str, Any]:
     """The parsed ``booley.toml`` in Booley Directory *base* (flat or ``.booley``), else ``{}``."""
-    candidates = (base / "booley.toml", base / ".booley" / "booley.toml")
+    candidates = (
+        booley_dir_parts.BOOLEY_TOML.under(base),
+        booley_dir_parts.BOOLEY_TOML.under(base / BOOLEY_DIR_NAME),
+    )
     return next((data for path in candidates if (data := _read_toml(path)) is not None), {})
 
 

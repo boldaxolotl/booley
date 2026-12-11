@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, ClassVar, cast
 from uuid import uuid4
 
+from booley.core import booley_dir_parts
 from booley.core.atomic_files import atomic_write_json
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.core.boundary import as_dict, as_str_list
@@ -244,7 +245,7 @@ def _guide_paths() -> dict[str, str]:
 
 # Project style-guide overlay file names, read from work_dir's own Booley Directory. Absence is the
 # normal case for a project that has not authored one — never warn on a miss.
-_STYLE_OVERLAYS = {"rtl": "rtl_style_guide.md", "tb": "tb_style_guide.md"}
+_STYLE_OVERLAYS = {"rtl": booley_dir_parts.RTL_STYLE_GUIDE, "tb": booley_dir_parts.TB_STYLE_GUIDE}
 
 
 # TB checks that evaluate existing scenarios separately from demands for new
@@ -1255,11 +1256,11 @@ class ReviewerSpecialist(Specialist):
 
     def _read_style_overlay(self, category: str) -> str:
         """Read the project's style guide overlay, or "" if it has none."""
-        rel = _STYLE_OVERLAYS.get(category)
-        if not rel:
+        entry = _STYLE_OVERLAYS.get(category)
+        if entry is None:
             return ""
         root = Path(self.args.work_dir) if self.args.work_dir else Path.cwd()
-        path = Path(os.path.normpath(root.absolute())) / BOOLEY_DIR_NAME / rel
+        path = entry.under(Path(os.path.normpath(root.absolute())) / BOOLEY_DIR_NAME)
         if not path.is_file():
             return ""
         logger.info("Applying project style guide overlay: %s", path)
@@ -1676,8 +1677,9 @@ object, even after calling the capability.
         if getattr(self.args, "dry_run", False):
             return self._dry_run_preview()
         self._review_evidence_path = (
-            BooleyPaths.from_ambient(Path(self.args.work_dir)).common_dir
-            / "reviewer-evidence"
+            BooleyPaths.from_ambient(Path(self.args.work_dir)).path(
+                booley_dir_parts.REVIEWER_EVIDENCE
+            )
             / f"{self._review_run_id}.json"
         )
         self._sampled_contract = self._review_contract_detail()
@@ -2565,8 +2567,9 @@ object, even after calling the capability.
         if self.args.dry_run:
             return self._recheck_dry_run(recheck)
         self._review_evidence_path = (
-            BooleyPaths.from_ambient(Path(self.args.work_dir)).common_dir
-            / "reviewer-evidence"
+            BooleyPaths.from_ambient(Path(self.args.work_dir)).path(
+                booley_dir_parts.REVIEWER_EVIDENCE
+            )
             / f"{self._review_run_id}.json"
         )
         # The input's contract, so a later --recheck reads the same category, focus and scope.

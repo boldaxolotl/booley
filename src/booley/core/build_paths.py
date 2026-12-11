@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 from booley.core.booley_dir import BOOLEY_DIR_NAME
+from booley.core.booley_dir_parts import EDALIZE_BUILDS
 from booley.core.checkout_role import require_project_checkout
 
 _NAME_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_]+")
@@ -21,4 +22,4 @@ def work_root_for(work_dir: Path | str, flow: str, config: str, *, variant: str 
     root = require_project_checkout(Path(work_dir))
     safe = _NAME_SANITIZE_RE.sub("_", config).strip("_") or "config"
     leaf = f"{safe}-{variant}" if variant else safe
-    return root / BOOLEY_DIR_NAME / ".runtime" / "edalize" / flow / leaf
+    return EDALIZE_BUILDS.under(root / BOOLEY_DIR_NAME) / flow / leaf
