@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import fnmatch
 import glob
-from collections.abc import Callable, Iterable
+import posixpath
+from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -50,39 +52,71 @@ def _fixed_location_glob(root: Path, pattern: str) -> str:
     return (Path(glob.escape(str(root))) / str(path)).as_posix()
 
 
+def _segments_match(pattern: tuple[str, ...], parts: tuple[str, ...]) -> bool:
+    """Match glob *pattern* segments to path *parts* like ``Path.glob``.
+
+    ``*``/``?``/``[..]`` stay within one segment; ``**`` spans zero or more.
+    """
+    if not pattern:
+        return not parts
+    head, rest = pattern[0], pattern[1:]
+    if head == "**":
+        return any(_segments_match(rest, parts[skip:]) for skip in range(len(parts) + 1))
+    return bool(parts) and fnmatch.fnmatchcase(parts[0], head) and _segments_match(rest, parts[1:])
+
+
+def _covers(pattern: str, path: str) -> bool:
+    """True when the ``Path.glob`` *pattern* matches the POSIX *path*."""
+    pattern_parts = PurePosixPath(posixpath.normpath(pattern)).parts
+    return _segments_match(pattern_parts, PurePosixPath(posixpath.normpath(path)).parts)
+
+
+def _declared_input_paths(root: Path, declared_inputs: Iterable[TargetInput]) -> list[str]:
+    """Return each declared input's Project path and, inside *root*, its resolved path."""
+    resolved_root = root.resolve()
+    paths: list[str] = []
+    for item in declared_inputs:
+        lexical = Path(item.path)
+        paths.append(lexical.as_posix())
+        resolved = (root / lexical).resolve()
+        if resolved.is_relative_to(resolved_root):
+            paths.append(resolved.relative_to(resolved_root).as_posix())
+    return paths
+
+
 def _stale_output_patterns(
-    root: Path, target_inputs: Iterable[Iterable[TargetInput]], dumps: list[str]
+    root: Path,
+    sim_target_inputs: Iterable[Iterable[TargetInput]],
+    declared_inputs: Iterable[TargetInput],
 ) -> tuple[list[str], list[str]]:
     """Return the globs of top-level simulation outputs, and the fixed ones runs still use.
 
     The first list is relative to the Project Root; the second holds, as absolute globs, the
-    ``trace_files`` entries and C++ dump names that are absolute or contain ``..``.
+    ``trace_files`` entries that are absolute or contain ``..`` and every declared input.
     """
     from booley.flows.sim.record.own_run_directory import declared_trace_pattern
 
     declared = resolve_trace_files(root)
     stale = [*TRACE_FILE_PATTERNS, *(name for _kind, name in COMPATIBILITY_ARTIFACTS)]
     stale += [str(p) for p in map(declared_trace_pattern, declared) if p is not None]
-    literals = _copyto_output_names(target_inputs)
-    literals += [dump for dump in dumps if not Path(dump).is_absolute()]
-    # A destination or dump name is literal; a path with a directory matches no top-level name.
-    stale += [glob.escape(name) for name in literals]
+    # A destination is literal; a path with a directory matches no top-level name.
+    stale += [glob.escape(name) for name in _copyto_output_names(sim_target_inputs)]
     fixed = [Path(entry).as_posix() for entry in declared if _is_fixed_location(entry)]
-    fixed += [glob.escape(Path(dump).as_posix()) for dump in dumps if _is_fixed_location(dump)]
+    fixed += [glob.escape(path) for path in _declared_input_paths(root, declared_inputs)]
     return stale, [_fixed_location_glob(root, pattern) for pattern in fixed]
 
 
 def stale_top_level_outputs(
     root: Path,
-    target_inputs: Iterable[Iterable[TargetInput]],
-    main_dumps: Iterable[str],
-    covers: Callable[[str, str], bool],
+    sim_target_inputs: Iterable[Iterable[TargetInput]],
+    declared_inputs: Iterable[TargetInput],
 ) -> frozenset[str]:
     """Return the untracked top-level files of *root* that are stale simulation outputs.
 
-    *target_inputs* holds the inputs of each sim Target, *main_dumps* the dump names the C++
-    mains open, and *covers* tells whether a glob matches a POSIX path. Empty, with neither
-    iterable read, unless runs use their own run directory.
+    *sim_target_inputs* holds the inputs of each sim Target, whose ``copyto`` destinations
+    are outputs; *declared_inputs* holds the inputs of every Target. A declared input and a
+    fixed ``trace_files`` entry are never named. Empty, with neither iterable read, unless
+    runs use their own run directory.
 
     Raises:
         RuntimeError: Git cannot list the untracked files.
@@ -92,12 +126,12 @@ def stale_top_level_outputs(
 
     if own_run_cwd(root) is None or probe_run_view_symlinks(root) is not None:
         return frozenset()
-    stale, live = _stale_output_patterns(root, target_inputs, list(main_dumps))
+    stale, live = _stale_output_patterns(root, sim_target_inputs, declared_inputs)
     names = [
         entry.name
         for entry in root.iterdir()
         if not entry.is_dir()
-        and any(covers(pattern, entry.name) for pattern in stale)
-        and not any(covers(pattern, entry.as_posix()) for pattern in live)
+        and any(_covers(pattern, entry.name) for pattern in stale)
+        and not any(_covers(pattern, entry.as_posix()) for pattern in live)
     ]
     return untracked_files(root, names)

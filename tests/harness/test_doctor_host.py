@@ -738,8 +738,8 @@ def test_doctor_ignores_retired_ticket_leftovers_and_legacy_stashes(
 @pytest.mark.parametrize(
     ("tracked", "named"),
     [
-        ((), "SIM.VCD, boot.hex, dump.vcd, lut[1].hex, results.xml, wave.ghw"),
-        (("dump.vcd",), "SIM.VCD, boot.hex, lut[1].hex, results.xml, wave.ghw"),
+        ((), "boot.hex, dump.vcd, lut[1].hex, results.xml, wave.ghw"),
+        (("dump.vcd",), "boot.hex, lut[1].hex, results.xml, wave.ghw"),
     ],
     ids=["untracked", "tracked"],
 )
@@ -751,6 +751,9 @@ def test_stale_top_level_sim_outputs_are_named_for_deletion(tmp_path, monkeypatc
     assert finding.severity is Severity.WARN
     assert finding.message.endswith(f": {named}")
     assert "can be deleted" in finding.fix
+    # Declared Target inputs, fixed trace_files entries, and tracked files stay out of the advice.
+    live = {"stim.vcd", "alias.vcd", "ref.hex", "live.vcd", "sandbox.vcd", *tracked}
+    assert not live & set(finding.message.rsplit(": ", 1)[1].split(", "))
 
 
 def test_stale_sim_output_finding_needs_run_views_and_a_stale_file(tmp_path, monkeypatch):
@@ -771,6 +774,6 @@ def test_stale_sim_output_finding_needs_run_views_and_a_stale_file(tmp_path, mon
         )
         assert not _stale_findings(run_doctor(tmp_path))
 
-    for name in ["SIM.VCD", "boot.hex", "dump.vcd", "lut[1].hex", "results.xml", "wave.ghw"]:
+    for name in ["boot.hex", "dump.vcd", "lut[1].hex", "results.xml", "wave.ghw"]:
         (tmp_path / name).unlink()
     assert not _stale_findings(run_doctor(tmp_path))
