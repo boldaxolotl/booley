@@ -516,7 +516,7 @@ def test_removing_a_killed_job_invocation_recreates_build_for_its_run_view(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A Job's report root lives outside build/: cleanup still recreates build/ with its .gitignore."""
-    run = tmp_path / ".booley/job_logs/session-1/.runtime/flow-reports"
+    run = tmp_path / ".booley/common/job_logs/session-1/.runtime/flow-reports"
     reports, _manifest, _executions, leftover = _killed_with_leftover(tmp_path, monkeypatch, run)
     [invocation] = [path for path in (reports / "sim").iterdir() if path.name.isdigit()]
     build = tmp_path / ".booley" / "build"

@@ -79,7 +79,7 @@ def project(tmp_path: Path, monkeypatch) -> Path:
     # Untracked files in the Booley Directory: configuration that must be copied ...
     _write(data / "booley.toml", "[submodules]\npaths = []\n")
     # ... and live session state that must stay behind.
-    _write(data / "runtime" / "sessions" / "s1" / "state.json", "{}\n")
+    _write(data / "common" / "runtime" / "sessions" / "s1" / "state.json", "{}\n")
     # Nested directories that merely share those names are ordinary contents of the Booley Directory.
     _write(data / "cores" / "runtime" / "local.core", "CAPI=2:\n")
     _write(data / "mcp_tools" / "runtime" / "sessions" / "helper.py", "# helper\n")
@@ -107,7 +107,7 @@ def versioned_project(tmp_path):
     git(source, "init", "-q", "-b", "main")
     git(source, "add", ".")
     git(source, "commit", "-qm", "Project")
-    _write(source / "runtime/doctor/stale.lock", "ignored\n")
+    _write(source / "common/runtime/doctor/stale.lock", "ignored\n")
     return root
 
 
@@ -126,7 +126,7 @@ def test_canonical_transient_classifier_matches_git_including_reincludes(version
         "cores/flow-reports/report.json",
         "logs/log",
         "cores/logs/log",
-        "runtime/doctor_stamp.json",
+        "common/runtime/doctor_stamp.json",
         "cores/top.core",
         "foo/__pycache__/a.pyc",
         "foo/a.pyc",
@@ -398,7 +398,8 @@ def test_prepare_gives_the_worktree_its_booley_directory(layout: str, request, c
         assert _git(worktree, "status", "--porcelain").stdout == ""
     elif layout == "snapshot":
         assert (
-            "cores/runtime/local.core" in files and "runtime/sessions/s1/state.json" not in files
+            "cores/runtime/local.core" in files
+            and "common/runtime/sessions/s1/state.json" not in files
         )
     else:
         assert files["cores/top.core"] == uncommitted
@@ -488,7 +489,7 @@ def test_main_checkout_hook_runs_and_a_failure_only_warns(
         runpy.run_module("booley.harness.incontainer_post_setup", run_name="__main__")
     assert stopped.value.code == 0
 
-    log = data / "worktrees" / ".logs" / "main-checkout.log"
+    log = data / "common" / "worktrees" / ".logs" / "main-checkout.log"
     if outcome == "fails":
         (warning,) = [
             line for line in capsys.readouterr().err.splitlines() if line.startswith("warning: ")

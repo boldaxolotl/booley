@@ -12,7 +12,8 @@ Booley State (``common_dir``, the Main Booley Directory shared by every
 checkout of the Project per ADR 0082). :meth:`BooleyPaths.path` resolves one
 named Booley Directory path from the part that owns it, without creating
 anything; :meth:`BooleyPaths.build_path` also prepares ``build/`` for a writer of
-Build Booley State (:func:`create_build_folder`).
+Build Booley State (:func:`create_build_folder`), and :meth:`BooleyPaths.common_path`
+prepares ``common/`` for a writer of Common Booley State (:func:`create_common_folder`).
 
 :func:`init_booley_dir_scope` pins ``$BOOLEY_DIR`` for the duration of full
 initialization.
@@ -20,7 +21,6 @@ initialization.
 
 from __future__ import annotations
 
-import logging
 import os
 import tempfile
 from collections.abc import Generator
@@ -30,14 +30,20 @@ from pathlib import Path
 from stat import S_ISDIR
 
 from booley.core.atomic_files import atomic_write_text
-from booley.core.booley_dir_parts import BUILD, LEFTOVER_GIT, BooleyDirPart, BooleyDirPath
+from booley.core.booley_dir_parts import (
+    BUILD,
+    COMMON_FOLDER,
+    LEFTOVER_GIT,
+    BooleyDirPart,
+    BooleyDirPath,
+)
 from booley.core.booley_layout import (
     BOOLEY_DIR_NAME,
     BooleyLayoutError,
     OldBooleyLayoutError,
     SymlinkedBooleyDirError,
-    git_common_directory,
     is_non_project_home_entry,
+    main_checkout_root,
     old_layout_error,
     reject_project_dir_config,
     require_current_layout,
@@ -45,8 +51,6 @@ from booley.core.booley_layout import (
 )
 from booley.core.checkout_role import require_project_checkout
 from booley.core.directories import missing_directories, safe_rmtree
-
-logger = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -145,48 +149,80 @@ def _prepare_ambient_start(start: Path | None) -> Path:
     return current
 
 
-BUILD_GITIGNORE = "*\n"
-"""The ``.gitignore`` that makes ``build/`` ignore itself and everything below it."""
+SELF_IGNORING_GITIGNORE = "*\n"
+"""The ``.gitignore`` that makes ``build/`` or ``common/`` ignore itself and everything below."""
+
+
+def _create_self_ignoring_folder(booley_dir: Path, folder: BooleyDirPath) -> Path:
+    """Return *folder* of *booley_dir*, created holding a ``.gitignore`` of ``*``.
+
+    A new folder is assembled under a temporary name and renamed into place, so it
+    never exists without its ``.gitignore`` (ADR 0111). A folder that lost the file
+    gets it back. *booley_dir* itself is never created. A creator killed before the
+    rename leaves a ``.<folder>.*.tmp`` folder, which is classified as the folder's
+    own state.
+
+    Raises:
+        RemovedDirectoryError: *booley_dir* is a run root someone removed.
+        FileNotFoundError: *booley_dir* does not exist.
+        OSError: the folder cannot be created, or its name is taken by something
+            that is not a directory.
+    """
+    created = folder.under(booley_dir)
+    if not created.is_dir():
+        missing_directories(booley_dir)  # a removed run root fails as removed
+        prefix = f".{created.name}."
+        staging = Path(tempfile.mkdtemp(prefix=prefix, suffix=".tmp", dir=booley_dir))
+        try:
+            _write_staged_gitignore(staging)
+            staging.rename(created)
+        except OSError:
+            # Another writer won the rename, or the name is taken by a non-directory.
+            if not created.is_dir():
+                raise
+        finally:
+            safe_rmtree(staging, protect_git_root=False)
+    gitignore = created / ".gitignore"
+    if not gitignore.is_file():
+        atomic_write_text(gitignore, SELF_IGNORING_GITIGNORE, mode=None)
+    return created
 
 
 def create_build_folder(booley_dir: Path) -> Path:
     """Return the ``build/`` folder of *booley_dir*, created holding a ``.gitignore`` of ``*``.
 
-    A new folder is assembled under a temporary name and renamed into place, so
-    ``build/`` never exists without its ``.gitignore`` (ADR 0111). A folder that
-    lost the file gets it back. *booley_dir* itself is never created. A creator
-    killed before the rename leaves a ``.build.*.tmp`` folder, which is classified
-    as Build Booley State.
+    See :func:`_create_self_ignoring_folder` for the guarantees and errors.
+    """
+    return _create_self_ignoring_folder(booley_dir, BUILD)
+
+
+def create_common_folder(main_booley_dir: Path) -> Path:
+    """Return the ``common/`` folder of *main_booley_dir*, created holding a ``.gitignore`` of ``*``.
+
+    See :func:`_create_self_ignoring_folder` for the guarantees and errors.
+    """
+    return _create_self_ignoring_folder(main_booley_dir, COMMON_FOLDER)
+
+
+def common_path(main_booley_dir: Path, entry: BooleyDirPath) -> Path:
+    """Return *entry* below *main_booley_dir*'s ``common/``, created holding its ``.gitignore``.
+
+    Only ``common/`` itself is created (:func:`create_common_folder`); *entry* and
+    its parents are left to the writer.
 
     Raises:
-        RemovedDirectoryError: *booley_dir* is a run root someone removed.
-        FileNotFoundError: *booley_dir* does not exist.
-        OSError: ``build/`` cannot be created, or its name is taken by something
-            that is not a directory.
+        ValueError: *entry* is not Common Booley State below ``common/``.
     """
-    build = BUILD.under(booley_dir)
-    if not build.is_dir():
-        missing_directories(booley_dir)  # a removed run root fails as removed
-        staging = Path(tempfile.mkdtemp(prefix=".build.", suffix=".tmp", dir=booley_dir))
-        try:
-            _write_staged_gitignore(staging)
-            staging.rename(build)
-        except OSError:
-            # Another writer won the rename, or the name is taken by a non-directory.
-            if not build.is_dir():
-                raise
-        finally:
-            safe_rmtree(staging, protect_git_root=False)
-    gitignore = build / ".gitignore"
-    if not gitignore.is_file():
-        atomic_write_text(gitignore, BUILD_GITIGNORE, mode=None)
-    return build
+    if not entry.pattern.startswith(COMMON_FOLDER.pattern) or entry is COMMON_FOLDER:
+        raise ValueError(f"not Common Booley State below {COMMON_FOLDER.pattern}: {entry.pattern}")
+    create_common_folder(main_booley_dir)
+    return entry.under(main_booley_dir)
 
 
 def _write_staged_gitignore(staging: Path) -> None:
     # A plain write never creates *staging*'s parents, so a Booley Directory removed
     # after mkdtemp fails here instead of coming back.
-    (staging / ".gitignore").write_bytes(BUILD_GITIGNORE.encode())
+    (staging / ".gitignore").write_bytes(SELF_IGNORING_GITIGNORE.encode())
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,10 +298,14 @@ class BooleyPaths:
         create_build_folder(self.checkout_dir)
         return self.path(entry)
 
-    @property
-    def common_runtime_dir(self) -> Path:
-        """Return the common ``.runtime`` path without creating directories."""
-        return self.common_dir / ".runtime"
+    def common_path(self, entry: BooleyDirPath) -> Path:
+        """Return *entry* below the Main Booley Directory's ``common/``, created with its
+        ``.gitignore`` (:func:`common_path`).
+
+        Raises:
+            ValueError: *entry* is not Common Booley State below ``common/``.
+        """
+        return common_path(self.common_dir, entry)
 
     def contains(self, path: str | Path) -> Path | None:
         """Return a checkout-root Booley Directory path, or None if membership is unproven."""
@@ -313,24 +353,6 @@ def is_leftover_booley_dir_repository(project_root: Path, booley_dir: Path) -> b
     return False
 
 
-def _main_checkout_root(checkout: Path) -> Path | None:
-    """Return the main checkout of *checkout*'s repository, or ``None`` if unreadable.
-
-    A bare repository, submodule or separate git dir has no ``.git`` directory
-    to take the main checkout from. A malformed marker raises ``BooleyLayoutError``.
-    """
-    try:
-        common = git_common_directory(checkout)
-    except OSError:
-        return None
-    if common is not None and not common.is_dir():
-        logger.warning("Git pointer %s names a missing repository", checkout / ".git")
-        return None
-    if common is None or common.name != ".git":
-        return None
-    return common.parent
-
-
 def _main_booley_dir(selected: Path, *, validate_checkout: bool = True) -> Path | None:
     """Map a selected Booley Directory to the Main one, or ``None`` to keep it.
 
@@ -346,7 +368,7 @@ def _main_booley_dir(selected: Path, *, validate_checkout: bool = True) -> Path 
     # or a nested non-Git Project beneath an enclosing repository.
     if directory != resolved_checkout / BOOLEY_DIR_NAME:
         return None
-    main_root = _main_checkout_root(checkout)
+    main_root = main_checkout_root(checkout)
     if main_root is None or main_root.resolve() == resolved_checkout:
         return None
     if validate_checkout:
@@ -366,7 +388,7 @@ def resolve_main_checkout_root(project_root: Path) -> Path:
     Falls back to *project_root* outside Git or when the Git topology cannot be read.
     A malformed ``.git`` pointer raises ``BooleyLayoutError``.
     """
-    return _main_checkout_root(project_root) or project_root
+    return main_checkout_root(project_root) or project_root
 
 
 def old_layout_errors(project_root: Path) -> list[OldBooleyLayoutError]:
@@ -430,7 +452,7 @@ def is_main_checkout(project_root: Path) -> bool:
             return (Path(os.path.normpath(root)) / BOOLEY_DIR_NAME).samefile(
                 BooleyPaths.from_ambient(root).common_dir
             )
-        main = _main_checkout_root(checkout)
+        main = main_checkout_root(checkout)
         if main is None or main.resolve() != checkout.resolve():
             return False
         selected = BooleyPaths.from_ambient(checkout).common_dir

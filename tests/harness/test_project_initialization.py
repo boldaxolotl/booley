@@ -100,6 +100,23 @@ def test_second_project_initialization_changes_nothing(project: Path) -> None:
     ]
 
 
+@pytest.mark.parametrize("directory", ["existing", "new"])
+def test_initialization_makes_the_common_folder_holding_its_gitignore(
+    project: Path, directory: str
+) -> None:
+    """Skills write Common state before any Booley writer runs: ``common/`` ignores itself first."""
+    if directory == "new":
+        shutil.rmtree(project / ".booley")
+    common = project / ".booley" / "common"
+
+    _initialize(project, check_only=True)
+    assert not common.exists()  # a check never writes
+
+    _initialize(project)
+    assert (common / ".gitignore").read_bytes() == b"*\n"
+    assert _git(project, "status", "--porcelain", "--ignored=no", "--", ".booley/common") == ""
+
+
 def test_project_initialization_runs_without_docker_or_host_private_state(
     project: Path, tmp_path: Path
 ) -> None:

@@ -30,7 +30,7 @@ points. The mission says what to exercise; this file says exactly how.
 | Path | Role |
 |---|---|
 | `<asset>/fixtures/mem_hog.py` | Custom Flow `mem_hog`: allocates and touches `--mb` MiB over `--ramp` seconds, holds it for `--hold` seconds, exits 0. Needs `--target`, as every Custom Flow does; use `--target sim_ecc`, so its history key is `sim_ecc` / `mem_hog` |
-| `<asset>/fixtures/history_edit.py` | Shows, rewrites and restores `runtime/resources/history.json` records (`show`, `set --phase P [--target T] [--memory-mb N] [--wall-s S] [--finished-at T]`, `restore`). Run with `python3 -I`, only while no Job runs |
+| `<asset>/fixtures/history_edit.py` | Shows, rewrites and restores `common/runtime/resources/history.json` records (`show`, `set --phase P [--target T] [--memory-mb N] [--wall-s S] [--finished-at T]`, `restore`). Run with `python3 -I`, only while no Job runs |
 
 ## Reference numbers
 
@@ -89,8 +89,8 @@ step ends.
 
 | What | Where |
 |---|---|
-| Resource History | `booley resources` and `booley resources --json`; the file `.booley/runtime/resources/history.json` |
-| Memory claims, holders and waiters | `.booley/runtime/jobs/slots/admission.db` (`claims` table: `state` `'holding'`/`'waiting'`, `budget_mb`, `reservation_mb`, `run_alone`, `seats_json`; only a claim requeued after an out-of-memory kill also has `queue_reason`). An ordinary waiter's reason is on the CLI `[admission]` line and in `booley_poll`. Query or snapshot the `claims` table while a Job waits or runs to catch shrinks |
+| Resource History | `booley resources` and `booley resources --json`; the file `.booley/common/runtime/resources/history.json` |
+| Memory claims, holders and waiters | `.booley/common/runtime/jobs/slots/admission.db` (`claims` table: `state` `'holding'`/`'waiting'`, `budget_mb`, `reservation_mb`, `run_alone`, `seats_json`; only a claim requeued after an out-of-memory kill also has `queue_reason`). An ordinary waiter's reason is on the CLI `[admission]` line and in `booley_poll`. Query or snapshot the `claims` table while a Job waits or runs to catch shrinks |
 | Queue text on the CLI | stderr of the waiting `booley flow` run: a `[admission]` line about every 30 seconds |
 | OOM score | `cat /proc/<pid>/oom_score_adj` in the Sandbox: static `500` on EDA subprocesses and `0` on coordinators, Developer Agents, the MCP server, and `t3 serve` |
 | OOM kills | `/sys/fs/cgroup/memory.events` in the Sandbox (`oom_kill` counter); the Flow's `[requeue]` line and its result |

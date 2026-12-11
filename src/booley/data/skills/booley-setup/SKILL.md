@@ -17,7 +17,7 @@ agent authentication policy before this design-aware work begins.
 
 The model is **plan-first**: Step 0 gathers feasibility evidence and every
 decision the later steps need, refines them in a grilling session, and writes
-them to `.booley/SETUP-PLAN.md` for approval. Execution then runs
+them to `.booley/common/SETUP-PLAN.md` for approval. Execution then runs
 **gate-free** — no step stops to ask about anything the plan already decided.
 In unattended mode the plan file replaces the approval conversation entirely
 (see `steps/0-plan.md`).
@@ -70,7 +70,7 @@ refers to its parts:
 
 ## Invocation and phase detection
 
-Read `$ARGUMENTS`, then `.booley/SETUP-PLAN.md` (if present) to find
+Read `$ARGUMENTS`, then `.booley/common/SETUP-PLAN.md` (if present) to find
 where setup stands:
 
 - **Empty `$ARGUMENTS`** → phase-detect from the plan's `status`:
@@ -239,7 +239,7 @@ plain-English reason it matters.
 ## Execution phase (after an approved plan)
 
 1. **Step 1 — environment · host.** Only if the plan's row 7 calls for it:
-   write `.booley/docker/Dockerfile` and/or set `[sandbox].image` in
+   write `.booley/common/docker/Dockerfile` and/or set `[sandbox].image` in
    the placeholder `booley.toml`, then re-run `booley init` (idempotent) so it
    builds/pulls the planned image and re-seeds the issued Sandbox
    specification. Skip
@@ -266,13 +266,13 @@ plain-English reason it matters.
 6. **Step 5 — parity · optional.** Only if the plan's row 18 selects an oracle
    (≠ `none`): run `steps/5-parity.md` after the gate to diff Booley against the
    repo's native flow where the EDA tools match. It produces
-   `.booley/PARITY-REPORT.md` and a note in the final report; it never
+   `.booley/common/PARITY-REPORT.md` and a note in the final report; it never
    blocks completion and does not change `status`. Parity is the richest source
    of real Booley findings in the whole run — a number that differs from the
    native flow's is about as unambiguous as evidence gets — so record every
    discrepancy in the run's scratch notes, not just the ones you can explain.
 7. **Step 6 — findings.** Always: `steps/6-findings.md` triages the run's
-   scratch notes, writes `.booley/SETUP-REPORT.md`, and invokes
+   scratch notes, writes `.booley/common/SETUP-REPORT.md`, and invokes
    `/booley-feedback` only when the user explicitly asks to draft a GitHub
    issue. Post-gate and non-blocking.
 8. **Step 7 — cleanup.** Always: `steps/7-cleanup.md` previews and applies the
@@ -309,15 +309,15 @@ a delivered field from the request or config. A missing report limits the claim
 without blocking post-gate reporting.
 
 Before scratch cleanup, snapshot the cited reports and required linked artifacts
-into `setup-evidence/<run-id>/` in the resolved Booley Directory (`.booley/` by
-default), where `<run-id>` is the run ID in the plan's §3 Execution ledger,
-recording original path, source digest and cited field paths. The
-Booley Directory's ignore rules exclude `setup-evidence/`, so Git ignores the
-copies. Cite the retained copies in the report and summary, keeping original
-paths as provenance. That directory lies outside the run's scratch root, so
-Step 7 does not remove it.
+into `common/setup-evidence/<run-id>/` in the resolved Booley Directory
+(`.booley/` by default), where `<run-id>` is the run ID in the plan's §3
+Execution ledger, recording original path, source digest and cited field paths.
+The Booley Directory's ignore rules exclude `common/setup-evidence/`, so Git
+ignores the copies. Cite the retained copies in the report and summary, keeping
+original paths as provenance. That directory lies outside the run's scratch
+root, so Step 7 does not remove it.
 
-Step 6 writes one Delivered Flow results section inside `.booley/SETUP-REPORT.md`
+Step 6 writes one Delivered Flow results section inside `.booley/common/SETUP-REPORT.md`
 (or the root `SETUP-REPORT.md` when an enclosing port workflow selects it); the
 final summary quotes the same evidence rows.
 
@@ -342,7 +342,7 @@ wants you to break these; it doesn't.
   `booley_vcd_dump.sv` trace
   module is **not** one of them: Booley adds it from its
   `refs/` when it builds a traced Icarus Target.) Notes for the next Developer
-  Agent or the user go in `.booley/handoffs/`, not the repo. `.booley/`
+  Agent or the user go in `.booley/common/handoffs/`, not the repo. `.booley/`
   **itself** is a tracked directory of the Project repository: Step 4 commits
   it (mechanics in `steps/4-doctor.md`). Nothing else Booley-generated joins
   the tracked tree.
@@ -358,7 +358,7 @@ wants you to break these; it doesn't.
   it, read it as evidence, leave it in place unless the enclosing port workflow
   explicitly owns and rerenders it, and follow the prior-footprint branch in
   `steps/0-plan.md`. An **untracked**
-  `.booley/SETUP-REPORT.md` is a different thing entirely — the previous
+  `.booley/common/SETUP-REPORT.md` is a different thing entirely — the previous
   setup run's own report, which Step 6 will simply overwrite.
 - **Ship the toolchain, not the artifact.** When a design needs a software
   build step to produce a simulation input (CPU-core firmware, a compiled

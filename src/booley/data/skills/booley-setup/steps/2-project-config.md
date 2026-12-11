@@ -81,7 +81,7 @@ Two project-side extension points:
   runs it in its Git-less checkout of a commit, so it must not call `git`.
 - **Project image** — to add open-source tools and project dependencies that
   must exist in every Sandbox, build an image extending `booley-sandbox` from
-  `.booley/docker/Dockerfile` and point `[sandbox].image` at it.
+  `.booley/common/docker/Dockerfile` and point `[sandbox].image` at it.
   Commercial EDA tools require a built-in Booley provisioning policy; a custom
   Project image does not make one publicly supported.
 
@@ -522,10 +522,10 @@ staged into the build tree at that name.
        RISC-V spec set. Just set `[sandbox].image = "booley-sandbox-riscv"`:
        `booley init` recognises the name and builds/refreshes the image
        itself. If the repo also has Python deps to bake (ibex), extend it in
-       `.booley/docker/Dockerfile` with `FROM booley-sandbox-riscv`
+       `.booley/common/docker/Dockerfile` with `FROM booley-sandbox-riscv`
        (mark `# booley:keep`) and point `[sandbox].image` at that image.
      - **Other toolchains**: add them to a project image extending
-       `booley-sandbox` at `.booley/docker/Dockerfile` and point
+       `booley-sandbox` at `.booley/common/docker/Dockerfile` and point
        `[sandbox].image` at it. Tag it with a name *other* than the
        auto-generated `<slug>-booley-sandbox` (which `booley init` regenerates
        and would overwrite).

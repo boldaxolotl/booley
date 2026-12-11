@@ -7,7 +7,7 @@ this: it bakes exactly the requirements files a project lists in
 ``[sandbox].pip_requirements`` — nothing is auto-discovered. It drops pins on
 Booley-:data:`MANAGED_PACKAGES` so a design repo can't downgrade the driver,
 skips non-bakeable lines (editable/``-r``/``file:``), consolidates the rest,
-generates an untracked ``.booley/docker/{requirements.txt,Dockerfile}``
+generates an untracked ``.booley/common/docker/{requirements.txt,Dockerfile}``
 extending ``booley-sandbox``. The image lifecycle builds the automatically
 selected ``<slug>-booley-sandbox`` image from those files.
 
@@ -34,7 +34,7 @@ from pathlib import Path
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.audit.resource_policy import HostMemory, parse_meminfo
 from booley.config.sandbox import SANDBOX_IMAGE, project_image_name, project_sandbox_image
-from booley.core import docker_cli
+from booley.core import booley_dir_parts, docker_cli
 from booley.runtime.platform_paths import run_captured_bounded
 
 logger = logging.getLogger(__name__)
@@ -466,7 +466,7 @@ class NativeDependencyRequest:
     sources: tuple[str, ...]
     """The selected Targets' compile inputs; the owner scans the C-family ones."""
     dockerfile: Path
-    """The Project image recipe (``.booley/docker/Dockerfile``)."""
+    """The Project image recipe (``.booley/common/docker/Dockerfile``)."""
 
 
 def inspect_native_dependencies(request: NativeDependencyRequest) -> DiagnosticReport:
@@ -558,7 +558,7 @@ def _report_native_dependencies(
             f"C/C++ sources need the native package '{package}' ({where}{more}), "
             "which the base sandbox image does not carry. Baking Python "
             "requirements cannot pull in native deps — add it to "
-            ".booley/docker/Dockerfile and rebuild, or the simulation "
+            f".booley/{booley_dir_parts.PROJECT_DOCKER.pattern}Dockerfile and rebuild, or the simulation "
             "build will fail on a missing header/library",
             check_id="sandbox.native-dependency-missing",
             subject=package,

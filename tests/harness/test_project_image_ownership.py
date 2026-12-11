@@ -98,8 +98,8 @@ def test_matching_manual_recipe_stays_above_wheel_and_preserves_from(
     root = _project(tmp_path, "booley-sandbox-riscv")
     docker = FakeDocker({})
     _bootstrap_base(monkeypatch, docker)
-    recipe = root / ".booley/docker/Dockerfile"
-    recipe.parent.mkdir()
+    recipe = root / ".booley/common/docker/Dockerfile"
+    recipe.parent.mkdir(parents=True)
     body = f"FROM {parent}\nRUN echo custom\n"
     recipe.write_text(body)
     planned = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
@@ -121,8 +121,8 @@ def test_mismatched_or_false_manual_parent_is_ignored(tmp_path, monkeypatch, cap
     root = _project(tmp_path, "booley-sandbox-riscv")
     docker = FakeDocker({})
     _bootstrap_base(monkeypatch, docker)
-    recipe = root / ".booley/docker/Dockerfile"
-    recipe.parent.mkdir()
+    recipe = root / ".booley/common/docker/Dockerfile"
+    recipe.parent.mkdir(parents=True)
     recipe.write_text(body)
     planned = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
     assert planned.nodes[-1].role is lifecycle.ImageRole.WHEEL_OVERLAY
@@ -439,7 +439,7 @@ class _PreservingDependencyBuilder(TransactionBuilder):
     def __init__(self, root, docker, *, recipe_dir=None):
         super().__init__(docker)
         self.root = root
-        self.directory = recipe_dir or root / ".booley/docker"
+        self.directory = recipe_dir or root / ".booley/common/docker"
 
     def prepare(self, node, **kwargs):
         from booley.runtime.images.build_execution import _IncrementalBuildAdapter
@@ -473,8 +473,8 @@ def test_lone_user_requirements_build_and_remain_current(
     root = _project(tmp_path, image)
     docker = FakeDocker({})
     _bootstrap_base(monkeypatch, docker)
-    directory = root / ".booley/docker"
-    directory.mkdir()
+    directory = root / ".booley/common/docker"
+    directory.mkdir(parents=True)
     requirements = directory / "requirements.txt"
     body = b"# user dependencies\r\nrequests==2.32.0\r\n"
     if keep:
@@ -516,8 +516,8 @@ def test_linked_worktree_builds_from_main_docker_recipe(tmp_path, monkeypatch):
     worktree = committed_linked_worktree(
         root, tmp_path / "linked", monkeypatch, os.environ.get("PATH", "")
     )
-    directory = root / ".booley/docker"
-    directory.mkdir()
+    directory = root / ".booley/common/docker"
+    directory.mkdir(parents=True)
     (directory / "requirements.txt").write_bytes(b"requests==2.32.0\n")
 
     planned = lifecycle.plan(lifecycle.ProjectImageScope(worktree), docker=docker)
@@ -527,15 +527,15 @@ def test_linked_worktree_builds_from_main_docker_recipe(tmp_path, monkeypatch):
 
     assert (directory / "Dockerfile").is_file()
     assert lifecycle.project_image.is_managed_generated_file(directory / "Dockerfile")
-    assert not (worktree / ".booley/docker").exists()
+    assert not (worktree / ".booley/common/docker").exists()
 
 
 def test_kept_manual_recipe_and_sibling_survive_convergence(tmp_path, monkeypatch):
     root = _project(tmp_path)
     docker = FakeDocker({})
     _bootstrap_base(monkeypatch, docker)
-    directory = root / ".booley/docker"
-    directory.mkdir()
+    directory = root / ".booley/common/docker"
+    directory.mkdir(parents=True)
     recipe = directory / "Dockerfile"
     recipe_body = b"# booley:keep\nFROM booley-sandbox\nCOPY requirements.txt /tmp/deps\n"
     recipe.write_bytes(recipe_body)
@@ -559,8 +559,8 @@ def test_release_overlay_preserves_lone_user_requirements(tmp_path, monkeypatch)
     root = _project(tmp_path)
     docker = FakeDocker({})
     _wire(monkeypatch, docker)
-    directory = root / ".booley/docker"
-    directory.mkdir()
+    directory = root / ".booley/common/docker"
+    directory.mkdir(parents=True)
     requirements = directory / "requirements.txt"
     body = b"# booley:keep\r\nrequests==2.32.0\r\n"
     requirements.write_bytes(body)

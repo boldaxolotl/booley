@@ -17,7 +17,7 @@ from tests.sandbox_venue_fake import place
 
 def _project(tmp_path: Path) -> Path:
     booley_dir = tmp_path / ".booley"
-    (booley_dir / "runtime").mkdir(parents=True)
+    (booley_dir / "common" / "runtime").mkdir(parents=True)
     return booley_dir
 
 
@@ -32,7 +32,7 @@ def _upgrade(project_root: Path, *argv: str) -> int:
 def test_upgrade_status_observes_without_failing(tmp_path: Path, monkeypatch, capsys, stamp):
     booley_dir = _project(tmp_path)
     if stamp:
-        (booley_dir / "runtime" / "doctor_stamp.json").write_text(
+        (booley_dir / "common" / "runtime" / "doctor_stamp.json").write_text(
             json.dumps({"booley_version": stamp}), encoding="utf-8"
         )
     monkeypatch.setattr("booley.__version__", "1.2.3")
@@ -187,8 +187,8 @@ def test_acknowledge_from_worktree_clears_main_review(
     """The upgrade review is Common Booley State: one record serves every checkout."""
     main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime=runtime)
     common = main / ".booley"
-    (common / "runtime").mkdir(exist_ok=True)
-    (common / "runtime" / "doctor_stamp.json").write_text(
+    (common / "common" / "runtime").mkdir(parents=True, exist_ok=True)
+    (common / "common" / "runtime" / "doctor_stamp.json").write_text(
         json.dumps({"booley_version": "1.0.0"}), encoding="utf-8"
     )
     monkeypatch.setattr("booley.__version__", "1.2.3")
@@ -199,7 +199,7 @@ def test_acknowledge_from_worktree_clears_main_review(
     assert _upgrade(worktree, "acknowledge", "--expected-target", "1.2.3") == 0
 
     assert incontainer_register.observe_upgrade(main) == "current"
-    assert not (worktree / ".booley" / "runtime" / "upgrade_review.json").exists()
+    assert not (worktree / ".booley" / "common" / "runtime" / "upgrade_review.json").exists()
 
 
 def _seed_linked_worktree(
@@ -214,8 +214,8 @@ def _seed_linked_worktree(
     other = tmp_path / "other"
     (other / ".booley").mkdir(parents=True)
     common = main / ".booley"
-    (common / "runtime").mkdir(exist_ok=True)
-    (common / "runtime" / "doctor_stamp.json").write_bytes(
+    (common / "common" / "runtime").mkdir(parents=True, exist_ok=True)
+    (common / "common" / "runtime" / "doctor_stamp.json").write_bytes(
         json.dumps({"booley_version": "0.0.1"}).encode("utf-8")
     )
     resource_history.append_records(

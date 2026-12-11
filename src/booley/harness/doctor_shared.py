@@ -511,27 +511,69 @@ def _layout_clause(error: OldBooleyLayoutError) -> str:
             + ", ".join(error.remaining)
         )
     return (
-        f"{error.booley_dir} has the old Booley Directory layout: Build Booley State is "
-        "still at the paths an earlier Booley used"
+        f"{error.booley_dir} has the old Booley Directory layout: Booley state is "
+        "still at the paths an earlier Booley used: " + ", ".join(error.remaining)
     )
+
+
+def _is_common(old: str) -> bool:
+    return (
+        booley_dir_parts.MOVED_BOOLEY_DIR_PATHS[old].part is booley_dir_parts.BooleyDirPart.COMMON
+    )
+
+
+def _common_steps(error: OldBooleyLayoutError) -> list[str]:
+    """Steps that keep the old Common paths of *error*: move each one, or merge it by hand."""
+    directory = error.booley_dir
+    moves = [old for old in error.remaining if _is_common(old) and old not in error.collisions]
+    steps: list[str] = []
+    common = booley_dir_parts.COMMON_FOLDER.under(directory)
+    if moves and not (common / ".gitignore").is_file():
+        steps.append(f"Create `{common}` holding a file `.gitignore` whose only line is `*`.")
+    for old in moves:
+        new = booley_dir_parts.MOVED_BOOLEY_DIR_PATHS[old].under(directory)
+        steps.append(
+            f"Move `{directory / old}` to `{new}`, creating its parent folders "
+            "(Common Booley State; keep it)."
+        )
+    for old in error.collisions:
+        new = booley_dir_parts.MOVED_BOOLEY_DIR_PATHS[old].under(directory)
+        steps.append(
+            f"Both `{directory / old}` and `{new}` hold Common Booley State: merge them by "
+            f"hand, keeping every Measurement Run and Review Run, then delete `{directory / old}`."
+        )
+    return steps
 
 
 def _layout_steps(errors: list[OldBooleyLayoutError]) -> str:
     """The numbered steps that make an old or half-moved layout current.
 
-    Every map row today is Build Booley State, which Booley rebuilds, so each
-    step deletes it. Rows a later move adds (Common, Config) bring their own steps.
+    Build Booley State is rebuilt, so its steps delete it. Common Booley State is
+    kept: its steps move it into ``common/``, or ask for a merge by hand when its
+    new path is already present, so nothing is ever moved over existing state.
     """
     steps = [
         "Make sure no Job of this Project is running: if the Project's Sandbox still runs, "
         "stop it with `docker stop <container>` (`docker ps` on the host lists it)."
     ]
+    keeping = [error for error in errors if any(_is_common(old) for old in error.remaining)]
+    if keeping:
+        worktrees = booley_dir_parts.WORKTREES.under(Path())
+        steps.append(
+            "If `git worktree list` names a worktree inside a path a step below moves or "
+            f"merges (most often `{keeping[0].booley_dir / worktrees.name}`), remove it with "
+            "`git worktree remove <path>`, or move it out of that path with "
+            "`git worktree move <path> <new path>`, before that step."
+        )
     for error in errors:
         steps.extend(
             f"Delete `{error.booley_dir / old}` (Build Booley State; Booley now keeps it at "
             f"{booley_dir_parts.MOVED_BOOLEY_DIR_PATHS[old].pattern})."
             for old in error.remaining
+            if not _is_common(old)
         )
+    for error in errors:
+        steps.extend(_common_steps(error))
     steps.append("Rerun Doctor.")
     return "\n".join(f"{number}. {step}" for number, step in enumerate(steps, 1))
 
@@ -539,7 +581,7 @@ def _layout_steps(errors: list[OldBooleyLayoutError]) -> str:
 def old_layout_failure(
     project_root: Path, profile: DoctorProfile, *, verbose: bool, concise: bool
 ) -> DoctorRunResult | None:
-    """Report Build Booley State left at an earlier version's paths as the only finding.
+    """Report Booley state left at an earlier version's paths as the only finding.
 
     Every other command refuses this layout, so Doctor stops after this FAIL,
     reads no waiver file and writes nothing.

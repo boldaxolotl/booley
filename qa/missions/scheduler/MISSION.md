@@ -261,8 +261,8 @@ Look for: a Job admitted over the budget, a stalled queue, host swap or OOM
 outside the Sandbox.
 
 ### 13. cleanup — Scheduler cleanup (~20 min)
-Stop every Flow and `mem_hog`, confirm `runtime/jobs/slots/memory/` is empty,
-restore `booley.toml`, `history.json`, forced-rebuild edits and
+Stop every Flow and `mem_hog`, confirm `common/runtime/jobs/slots/memory/` is
+empty, restore `booley.toml`, `history.json`, forced-rebuild edits and
 `[sandbox].memory`, restart the Session if its limit changed, and release the
 staged Project and its resources in `resources.md`: `booley session down`, then
 `booley projects forget --purge <project>`, then delete the staged directory.

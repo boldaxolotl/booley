@@ -12,7 +12,7 @@ from booley.core import booley_dir as booley_dir_module
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths, contains, init_booley_dir_scope, is_main_checkout
 from booley.core.booley_dir_parts import FLOW_REPORTS, JOB_LOGS
-from booley.core.booley_layout import BooleyLayoutError, layout_metadata
+from booley.core.booley_layout import BooleyLayoutError, OldBooleyLayoutError, layout_metadata
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.runtime.project_discovery import discover_project_root
 from booley.runtime.runtime_context import RuntimeLocation
@@ -451,17 +451,30 @@ def test_home_watcher_state_is_not_adopted_even_with_dotfiles_repository(
     assert BooleyPaths.from_ambient(home).checkout_dir == ancestor
 
 
+def _separate_git_dir_project(tmp_path: Path) -> Path:
+    """A Project whose full repository lives outside it, so Common state stays in it."""
+    project = tmp_path / "project"
+    storage = tmp_path / "storage" / "worktrees" / "project.git"
+    storage.parent.mkdir(parents=True)
+    git(tmp_path, "init", "-q", f"--separate-git-dir={storage}", str(project))
+    write_config(project / ".booley", "")
+    return project
+
+
 def _old_layout_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> tuple[Callable[[], BooleyPaths], Path, list[str]]:
     """Return (resolve, the old Booley Directory, its old paths) for one selection *case*."""
     isolate_git(tmp_path, monkeypatch)
-    old = [".runtime/sim-runs/"]
+    old = [".runtime/sim-runs/", "measurements/"]
     if case == "linked-worktree-main":
         main = main_project(tmp_path)
         worktree = snapshot(main)
         booley = main / ".booley"
         (booley / ".runtime" / "sim-runs").mkdir(parents=True)
+        (booley / "measurements").mkdir()
+        # The worktree's Common state routes to main, so its own old names are not read.
+        (worktree / ".booley" / "measurements").mkdir()
         return (lambda: BooleyPaths.for_checkout(worktree)), booley, old
     if case == "home-project":
         home = tmp_path / "user"
@@ -481,12 +494,16 @@ def _old_layout_start(
             symlink_or_skip(selection, booley, target_is_directory=True)
         monkeypatch.setenv("BOOLEY_DIR", str(selection))
         start = None
+    elif case == "separate-git-dir":
+        start = _separate_git_dir_project(tmp_path)
+        booley = start / ".booley"
     else:
         project = tmp_path / "project"
         booley = project / ".booley"
         write_config(booley, "[project]\ndir = 'elsewhere'\n" if case == "project-dir-key" else "")
         start = project
     (booley / ".runtime" / "sim-runs").mkdir(parents=True)
+    (booley / "measurements").mkdir()
     return (lambda: BooleyPaths.from_ambient(start)), booley, old
 
 
@@ -499,19 +516,21 @@ def _old_layout_start(
         "booley-dir-link",
         "linked-worktree-main",
         "project-dir-key",
+        "separate-git-dir",
     ],
 )
 def test_old_build_paths_refuse_every_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    """Old Build Booley State paths refuse before any config is read, whatever selected them."""
+    """Old Build and Common paths refuse before any config is read, whatever selected them."""
     resolve, booley, old = _old_layout_start(tmp_path, monkeypatch, case)
 
-    with pytest.raises(BooleyLayoutError) as raised:
+    with pytest.raises(OldBooleyLayoutError) as raised:
         resolve()
 
+    assert raised.value.booley_dir.resolve() == booley.resolve()
     message = str(raised.value)
-    assert "booley doctor" in message and "old Booley Directory layout" in message
+    assert "booley doctor" in message and "Booley Directory layout" in message
     assert any(str(path) in message for path in (booley, booley.resolve()))
     assert all(path in message for path in old)
     assert "[project].dir" not in message
@@ -537,7 +556,7 @@ def test_layout_classification_ignores_home_state_and_fresh_checkouts(
     booley = project / ".booley"
     write_config(booley, "")
     booley_dir_module.create_build_folder(booley)
-    (booley / ".runtime" / "compiler-cache").mkdir(parents=True)
+    (booley / "common" / ".runtime" / "compiler-cache").mkdir(parents=True)
     assert BooleyPaths.from_ambient(project).checkout_dir == booley.resolve()
     # A folder linked elsewhere is not the Booley Directory's: its old-named
     # content is never reported, so no step can delete through the link.
@@ -571,6 +590,18 @@ def test_half_moved_layout_names_the_paths_left(
     shutil.rmtree(booley / "build")
     error = booley_layout.old_layout_error(booley)
     assert error is not None and "half-moved" not in str(error)
+
+    # build/ beside only old Common paths is not half-moved; common/ beside them is.
+    shutil.rmtree(booley / "tmp")
+    shutil.rmtree(booley / ".runtime")
+    (booley / "reviews").mkdir()
+    booley_dir_module.create_build_folder(booley)
+    error = booley_layout.old_layout_error(booley)
+    assert error is not None and error.remaining == ("reviews/",) and error.moved == ()
+    (booley / "common").mkdir()
+    error = booley_layout.old_layout_error(booley)
+    assert error is not None and error.moved == ("common",)
+    assert "half-moved" in str(error) and "reviews/" in str(error)
 
 
 def test_embedded_booley_source_checkout_is_refused(
@@ -612,9 +643,7 @@ class TestBooleyPaths:
         assert set(resolved) == {expected}
         paths = resolved[0]
         assert paths.path(booley_dir_parts.BUILD) == booley.resolve() / "build"
-        assert paths.common_runtime_dir == booley.resolve() / ".runtime"
         assert not paths.path(booley_dir_parts.BUILD).exists()
-        assert not paths.common_runtime_dir.exists()
         assert paths.contains(booley / "booley.toml") == booley.resolve() / "booley.toml"
         assert paths.contains(tmp_path / "outside") is None
 
@@ -637,9 +666,7 @@ class TestBooleyPaths:
         assert BooleyPaths.for_authoritative_root(wt) == expected
         assert BooleyPaths.for_init(wt) == expected
         assert expected.path(booley_dir_parts.BUILD) == (wt / ".booley" / "build").resolve()
-        assert expected.common_runtime_dir == (main / ".booley" / ".runtime").resolve()
         assert not expected.path(booley_dir_parts.BUILD).exists()
-        assert not expected.common_runtime_dir.exists()
         assert expected.contains(wt / ".booley" / "local.toml") == (
             (wt / ".booley" / "local.toml").resolve()
         )
@@ -817,37 +844,52 @@ class TestBooleyPaths:
                 assert BooleyPaths.from_ambient().checkout_dir == (seed_proj / ".booley").resolve()
 
 
+@pytest.mark.parametrize("folder", ["build", "common"])
 @pytest.mark.parametrize("state", ["absent", "without-gitignore", "removed-booley-dir"])
-def test_build_folder_is_created_holding_its_gitignore(tmp_path: Path, state: str) -> None:
-    """``build/`` never exists without its ``.gitignore`` of ``*``; a gone Booley Directory stays gone."""
+def test_build_folder_is_created_holding_its_gitignore(
+    tmp_path: Path, state: str, folder: str
+) -> None:
+    """``build/`` and ``common/`` never exist without their ``.gitignore`` of ``*`` (ADR 0111).
+
+    A gone Booley Directory stays gone.
+    """
     project = tmp_path / "project"
     booley = project / ".booley"
     booley.mkdir(parents=True)
     paths = BooleyPaths(project_root=project, checkout_dir=booley, common_dir=booley)
-    build = booley / "build"
+    if folder == "build":
+        entry, other, own = FLOW_REPORTS, JOB_LOGS, booley_dir_parts.BUILD
+        prepare, create = paths.build_path, booley_dir_module.create_build_folder
+        refusal = "not Build Booley State"
+    else:
+        entry, other = booley_dir_parts.MEASUREMENTS, FLOW_REPORTS
+        own = booley_dir_parts.COMMON_FOLDER
+        prepare, create = paths.common_path, booley_dir_module.create_common_folder
+        refusal = "not Common Booley State"
+    created = booley / folder
     if state == "without-gitignore":
-        build.mkdir()
-        (build / "kept.txt").write_bytes(b"kept\n")
+        created.mkdir()
+        (created / "kept.txt").write_bytes(b"kept\n")
     if state == "removed-booley-dir":
         booley.rmdir()
         with pytest.raises(FileNotFoundError):
-            paths.build_path(FLOW_REPORTS)
+            prepare(entry)
         assert not booley.exists()
         return
 
-    reports = paths.build_path(FLOW_REPORTS)
+    prepared = prepare(entry)
 
-    assert reports == build / "flow-reports"
-    assert not reports.exists()  # only build/ itself is created
-    assert (build / ".gitignore").read_bytes() == b"*\n"
-    assert booley_dir_module.create_build_folder(booley) == build  # idempotent
-    assert sorted(entry.name for entry in booley.iterdir()) == ["build"]  # no staging left
+    assert prepared == entry.under(booley) and prepared.parent == created
+    assert not prepared.exists()  # only the folder itself is created
+    assert (created / ".gitignore").read_bytes() == b"*\n"
+    assert create(booley) == created  # idempotent
+    assert sorted(child.name for child in booley.iterdir()) == [folder]  # no staging left
     if state == "without-gitignore":
-        assert (build / "kept.txt").read_bytes() == b"kept\n"
-    with pytest.raises(ValueError, match="not Build Booley State"):
-        paths.build_path(JOB_LOGS)
-    with pytest.raises(ValueError, match="not Build Booley State"):
-        paths.build_path(booley_dir_parts.BUILD)
+        assert (created / "kept.txt").read_bytes() == b"kept\n"
+    with pytest.raises(ValueError, match=refusal):
+        prepare(other)
+    with pytest.raises(ValueError, match=refusal):
+        prepare(own)
 
 
 def test_build_folder_loses_a_race_to_another_creator_and_refuses_a_non_directory(

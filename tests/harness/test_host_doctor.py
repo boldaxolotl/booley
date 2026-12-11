@@ -93,7 +93,7 @@ def _freshness_case_setup(
     elif case == "unreadable-input":
         intents = answer_image_check(monkeypatch, raises=OSError("unreadable input"))
     elif case == "custom-dockerfile-stale":
-        dockerfile = booley_dir / "docker" / "Dockerfile"
+        dockerfile = booley_dir / "common" / "docker" / "Dockerfile"
         dockerfile.parent.mkdir(parents=True, exist_ok=True)
         dockerfile.write_bytes(b"FROM booley-sandbox\n")
         os.utime(dockerfile, (2000.0, 2000.0))
@@ -218,7 +218,7 @@ def test_host_doctor_image_freshness_judges_image_build_times(
 
     answer_doctor_commands(monkeypatch, answer)
     if "dockerfile_mtime" in options:
-        dockerfile = booley_dir / "docker" / "Dockerfile"
+        dockerfile = booley_dir / "common" / "docker" / "Dockerfile"
         dockerfile.parent.mkdir(parents=True, exist_ok=True)
         dockerfile.write_bytes(b"FROM booley-sandbox\n")
         os.utime(dockerfile, (options["dockerfile_mtime"],) * 2)
@@ -904,7 +904,7 @@ def test_host_doctor_checks_the_main_checkouts_sandbox_spec_from_a_linked_worktr
         assert "provenance matches" not in out
         return
     # Interactive Git reads the checkout's own Booley Directory, not the main checkout's.
-    assert [o["cwd"] for _, o in git.calls("job_logs")] == [root / ".booley"]
+    assert [o["cwd"] for _, o in git.calls("common/job_logs")] == [root / ".booley"]
     assert "!  issued Sandbox spec differs from the spec `booley init` would issue" in out
     assert "no issued Sandbox spec" not in out
     assert ("this is a linked worktree of" in out) is (checkout == "worktree")

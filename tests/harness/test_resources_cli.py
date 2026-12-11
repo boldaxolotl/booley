@@ -31,8 +31,8 @@ def test_history_is_written_and_read_in_main_from_a_worktree(
 ):
     """Resource history is Common Booley State: a worktree neither forks nor hides it."""
     main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime=runtime)
-    main_db = main / ".booley" / "runtime" / "jobs" / "slots" / "admission.db"
-    worktree_db = worktree / ".booley" / "runtime" / "jobs" / "slots" / "admission.db"
+    main_db = main / ".booley" / "common" / "runtime" / "jobs" / "slots" / "admission.db"
+    worktree_db = worktree / ".booley" / "common" / "runtime" / "jobs" / "slots" / "admission.db"
     monkeypatch.chdir(worktree)
     monkeypatch.setattr(job_resources, "history_records", lambda *_args: [SAMPLE])
 

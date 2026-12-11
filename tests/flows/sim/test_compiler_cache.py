@@ -123,6 +123,24 @@ def test_storage_error_builds_uncached(project, tmp_path, caplog):
     assert "cannot create cache storage" in caplog.text
 
 
+def test_cache_below_the_mounted_common_folder_makes_it_self_ignoring(
+    project, tmp_path, monkeypatch
+):
+    """ccache would create ``common/`` bare; the Sandbox makes it first, holding its ignore file."""
+    root, _data = project
+    mount = tmp_path / "mount"
+    mount.mkdir()
+    monkeypatch.setattr("booley.flows.sim.compiler_cache.PROJECT_DATA_MOUNT_PATH", str(mount))
+    cache = mount / "common" / ".runtime" / "compiler-cache" / "ccache"
+    policy = resolve_policy(root, {COMPILER_CACHE_ROOT_ENV: str(cache)})
+    environment = {**policy.environment(), "PATH": str(fake_ccache(tmp_path / "tools"))}
+
+    assert execution_environment(policy, environment, ambient={})["OBJCACHE"] != ""
+
+    assert cache.is_dir()
+    assert (mount / "common" / ".gitignore").read_bytes() == b"*\n"
+
+
 def test_disabled_exports_no_cache_location_and_keeps_entries(project, tmp_path):
     root, data = project
     (data / "booley.toml").write_text("[flows.sim.compiler_cache]\nenabled=false\n")

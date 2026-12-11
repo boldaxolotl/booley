@@ -72,10 +72,10 @@ def grade_running_mcp_server(
 
 
 def _under_job_logs(logs_dir: object, main_booley_dir: Path) -> bool:
-    """Whether *logs_dir* resolves strictly under the Main Booley Directory's ``job_logs``.
+    """Whether *logs_dir* resolves strictly under the Main Booley Directory's ``common/job_logs``.
 
-    Only the Main Booley Directory is resolved before ``job_logs`` is joined, so a
-    ``job_logs`` link that leads elsewhere fails.
+    Only the Main Booley Directory is resolved before ``common/job_logs`` is joined, so a
+    ``common/job_logs`` link that leads elsewhere fails.
     """
     path = as_str(logs_dir)
     if not path:

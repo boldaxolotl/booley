@@ -338,7 +338,7 @@ one refresh before calling a mismatch.
 | Job owner | Claude: the thread's T3 Code title, else `claude · <short thread id>`. Codex: `codex · started <time>`, where `<time>` is the record's `started_at` in the user's timezone. `you` for a Standalone Job (CLI-REFERENCE, `booley dashboard`) |
 | Dashboard resource figures | The snapshot JSON; roughly, `nproc`, `cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.max` and `df -h /work` |
 | Run form choices and review screen | `booley targets`, `booley specialist <name> --help`, the `[agent]` settings; the shown command run in the Sandbox, whose Job record must match the form's |
-| A `measure` Job and the report it links | The run's own document by run ID (the Job record carries `run_id`): `find /work/.booley/measurements -name '<run_id>.json'` read with `jq .`, and its commit against `git -C <worktree> rev-parse HEAD`. Never run `booley measure` as an oracle on a commit that is not Measured: it starts a measurement |
+| A `measure` Job and the report it links | The run's own document by run ID (the Job record carries `run_id`): `find /work/.booley/common/measurements -name '<run_id>.json'` read with `jq .`, and its commit against `git -C <worktree> rev-parse HEAD`. Never run `booley measure` as an oracle on a commit that is not Measured: it starts a measurement |
 | Doctor | `booley doctor 2>&1 \| grep -v gitconfig-identity` |
 
 A surface with no oracle is still checked against what you did. Record the

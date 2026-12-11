@@ -14,15 +14,16 @@ caller already chose, instead of spelling the pattern again.
 Patterns in :data:`BOOLEY_DIR_PATHS` are ``/``-separated and relative to the
 Booley Directory. A trailing ``/`` covers the directory and everything below it;
 otherwise a pattern names exactly that path. ``*`` matches within one segment.
-The pattern with the most segments wins, so ``runtime/doctor/`` (Common) and
-the old ``runtime/doctor/core-resolve/`` (Source-tied) coexist. Container
+The pattern with the most segments wins, so the old ``runtime/doctor/`` (Common)
+and ``runtime/doctor/core-resolve/`` (Source-tied) coexist. Container
 directories (``.runtime``, ``runtime``, ``tmp``) are not state themselves: only
 their listed children are classified, so a new child must be added to the table
 explicitly.
 
-Build Booley State lives below ``build/`` (ADR 0111). :data:`MOVED_BOOLEY_DIR_PATHS`
+Build Booley State lives below ``build/`` and Common Booley State below
+``common/`` (ADR 0111), except ``t3-worktrees/``. :data:`MOVED_BOOLEY_DIR_PATHS`
 maps each path an older layout kept to the row that replaced it; lookups classify
-an old path as that row.
+an old path as that row, so the old containers stay classified only through it.
 
 Stdlib-only.
 """
@@ -145,44 +146,46 @@ BWAVE_SESSIONS = BooleyDirPath("build/bwave/", _SOURCE_TIED)
 # resolves: kept per checkout and never copied.
 DASHBOARD_LOG = BooleyDirPath("build/dashboard.log", _SOURCE_TIED)
 T3_SERVE_LOG = BooleyDirPath("build/t3-serve.log", _SOURCE_TIED)
-# Common: ADR rows.
-JOB_SLOTS = BooleyDirPath("runtime/jobs/", _COMMON)
-JOB_HANDLES = BooleyDirPath("runtime/job-handles/", _COMMON)
-JOB_LOGS = BooleyDirPath("job_logs/", _COMMON)
-DOCTOR_STAMP = BooleyDirPath("runtime/doctor_stamp.json", _COMMON)
-DOCTOR_DEEP_STAMP = BooleyDirPath("runtime/doctor_deep_stamp.json", _COMMON)
-UPGRADE_REVIEW = BooleyDirPath("runtime/upgrade_review.json", _COMMON)
-COMPILER_CACHE = BooleyDirPath(".runtime/compiler-cache/", _COMMON)
-RESULT_CACHE = BooleyDirPath("result-cache/", _COMMON)
-MEASUREMENTS = BooleyDirPath("measurements/", _COMMON)
-WORKTREES = BooleyDirPath("worktrees/", _COMMON)
+# Common: below ``common/``, which ignores itself through its own ``.gitignore`` (ADR
+# 0111), except T3 Code's worktrees. ADR rows first.
+COMMON_FOLDER = BooleyDirPath("common/", _COMMON)
+JOB_SLOTS = BooleyDirPath("common/runtime/jobs/", _COMMON)
+JOB_HANDLES = BooleyDirPath("common/runtime/job-handles/", _COMMON)
+JOB_LOGS = BooleyDirPath("common/job_logs/", _COMMON)
+DOCTOR_STAMP = BooleyDirPath("common/runtime/doctor_stamp.json", _COMMON)
+DOCTOR_DEEP_STAMP = BooleyDirPath("common/runtime/doctor_deep_stamp.json", _COMMON)
+UPGRADE_REVIEW = BooleyDirPath("common/runtime/upgrade_review.json", _COMMON)
+COMPILER_CACHE = BooleyDirPath("common/.runtime/compiler-cache/", _COMMON)
+RESULT_CACHE = BooleyDirPath("common/result-cache/", _COMMON)
+MEASUREMENTS = BooleyDirPath("common/measurements/", _COMMON)
+WORKTREES = BooleyDirPath("common/worktrees/", _COMMON)
 T3_WORKTREES = BooleyDirPath("t3-worktrees/", _COMMON)
-DIRECTORY_RELOCATION = BooleyDirPath(".directory-relocation.json", _COMMON)
-SETUP_EVIDENCE = BooleyDirPath("setup-evidence/", _COMMON)
-REVIEWER_EVIDENCE = BooleyDirPath("reviewer-evidence/", _COMMON)
-REVIEWER_STATE = BooleyDirPath("reviewer-state/", _COMMON)
-HANDOFFS = BooleyDirPath("handoffs/", _COMMON)
-PROJECT_DOCKER = BooleyDirPath("docker/", _COMMON)
+DIRECTORY_RELOCATION = BooleyDirPath("common/.directory-relocation.json", _COMMON)
+SETUP_EVIDENCE = BooleyDirPath("common/setup-evidence/", _COMMON)
+REVIEWER_EVIDENCE = BooleyDirPath("common/reviewer-evidence/", _COMMON)
+REVIEWER_STATE = BooleyDirPath("common/reviewer-state/", _COMMON)
+HANDOFFS = BooleyDirPath("common/handoffs/", _COMMON)
+PROJECT_DOCKER = BooleyDirPath("common/docker/", _COMMON)
 # Common, written by other Booley modules.
-UPGRADE_REVIEW_LOCK = BooleyDirPath("runtime/upgrade_review.lock", _COMMON)
-REVIEW_RUNS = BooleyDirPath("reviews/", _COMMON)  # Review Runs
-DOCTOR_STATE = BooleyDirPath("runtime/doctor/", _COMMON)
-DEVELOPER_PROBE = BooleyDirPath("runtime/developer_probe.json", _COMMON)
-SYNTH_PROBE = BooleyDirPath("runtime/synth_probe.json", _COMMON)
-RESOURCE_HISTORY = BooleyDirPath("runtime/resources/", _COMMON)
-EXECUTIONS = BooleyDirPath(".runtime/executions/", _COMMON)
-RUNTIME_JOBS = BooleyDirPath(".runtime/jobs/", _COMMON)
-SPECIALIST_SESSIONS = BooleyDirPath(".runtime/sessions/", _COMMON)
-TRANSCRIPTS = BooleyDirPath(".runtime/transcripts/", _COMMON)
-SETUP_REPORT = BooleyDirPath("SETUP-REPORT.md", _COMMON)
-SETUP_PLAN = BooleyDirPath("SETUP-PLAN.md", _COMMON)
-PARITY_REPORT = BooleyDirPath("PARITY-REPORT.md", _COMMON)
-PARITY = BooleyDirPath("parity/", _COMMON)
-PLANS = BooleyDirPath("plans/", _COMMON)
-LOGS = BooleyDirPath("logs/", _COMMON)
-HUMAN_LOGS = BooleyDirPath("human-logs/", _COMMON)  # Markdown copies of .runtime/transcripts/
+UPGRADE_REVIEW_LOCK = BooleyDirPath("common/runtime/upgrade_review.lock", _COMMON)
+REVIEW_RUNS = BooleyDirPath("common/reviews/", _COMMON)  # Review Runs
+DOCTOR_STATE = BooleyDirPath("common/runtime/doctor/", _COMMON)
+DEVELOPER_PROBE = BooleyDirPath("common/runtime/developer_probe.json", _COMMON)
+SYNTH_PROBE = BooleyDirPath("common/runtime/synth_probe.json", _COMMON)
+RESOURCE_HISTORY = BooleyDirPath("common/runtime/resources/", _COMMON)
+EXECUTIONS = BooleyDirPath("common/.runtime/executions/", _COMMON)
+RUNTIME_JOBS = BooleyDirPath("common/.runtime/jobs/", _COMMON)
+SPECIALIST_SESSIONS = BooleyDirPath("common/.runtime/sessions/", _COMMON)
+TRANSCRIPTS = BooleyDirPath("common/.runtime/transcripts/", _COMMON)
+SETUP_REPORT = BooleyDirPath("common/SETUP-REPORT.md", _COMMON)
+SETUP_PLAN = BooleyDirPath("common/SETUP-PLAN.md", _COMMON)
+PARITY_REPORT = BooleyDirPath("common/PARITY-REPORT.md", _COMMON)
+PARITY = BooleyDirPath("common/parity/", _COMMON)
+PLANS = BooleyDirPath("common/plans/", _COMMON)
+LOGS = BooleyDirPath("common/logs/", _COMMON)
+HUMAN_LOGS = BooleyDirPath("common/human-logs/", _COMMON)  # Markdown copies of transcripts
 # Job roots of retired per-session directories, still read for their Jobs.
-LEGACY_SESSION_JOBS = BooleyDirPath("runtime/sessions/", _COMMON)
+LEGACY_SESSION_JOBS = BooleyDirPath("common/runtime/sessions/", _COMMON)
 
 # Every row, once. The constants above are the only place a pattern is classified.
 NAMED_BOOLEY_DIR_PATHS: tuple[BooleyDirPath, ...] = (
@@ -226,6 +229,7 @@ NAMED_BOOLEY_DIR_PATHS: tuple[BooleyDirPath, ...] = (
     BWAVE_SESSIONS,
     DASHBOARD_LOG,
     T3_SERVE_LOG,
+    COMMON_FOLDER,
     JOB_SLOTS,
     JOB_HANDLES,
     JOB_LOGS,
@@ -274,8 +278,9 @@ if len(LIVE_BOOLEY_DIR_PATHS) != len(NAMED_BOOLEY_DIR_PATHS):
     raise ValueError("a Booley Directory pattern has more than one named row")
 
 # Old→new path map (ADR 0111): each path an older layout kept, and the row that
-# replaced it. Lookups classify an old path as its row, so a leftover is never
-# copied into a Snapshot or reported as unclassified. Later moves append here.
+# replaced it: Build rows (deleted by Doctor's steps), then Common rows (moved).
+# Lookups classify an old path as its row, so a leftover is never copied into a
+# Snapshot or reported as unclassified. Later moves append here.
 MOVED_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirPath] = MappingProxyType(
     {
         "tmp/doctor/": DOCTOR_TMP,
@@ -298,6 +303,40 @@ MOVED_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirPath] = MappingProxyType(
         ".runtime/bwave/": BWAVE_SESSIONS,
         ".runtime/dashboard.log": DASHBOARD_LOG,
         ".runtime/t3-serve.log": T3_SERVE_LOG,
+        "runtime/jobs/": JOB_SLOTS,
+        "runtime/job-handles/": JOB_HANDLES,
+        "job_logs/": JOB_LOGS,
+        "runtime/doctor_stamp.json": DOCTOR_STAMP,
+        "runtime/doctor_deep_stamp.json": DOCTOR_DEEP_STAMP,
+        "runtime/upgrade_review.json": UPGRADE_REVIEW,
+        ".runtime/compiler-cache/": COMPILER_CACHE,
+        "result-cache/": RESULT_CACHE,
+        "measurements/": MEASUREMENTS,
+        "worktrees/": WORKTREES,
+        ".directory-relocation.json": DIRECTORY_RELOCATION,
+        "setup-evidence/": SETUP_EVIDENCE,
+        "reviewer-evidence/": REVIEWER_EVIDENCE,
+        "reviewer-state/": REVIEWER_STATE,
+        "handoffs/": HANDOFFS,
+        "docker/": PROJECT_DOCKER,
+        "runtime/upgrade_review.lock": UPGRADE_REVIEW_LOCK,
+        "reviews/": REVIEW_RUNS,
+        "runtime/doctor/": DOCTOR_STATE,
+        "runtime/developer_probe.json": DEVELOPER_PROBE,
+        "runtime/synth_probe.json": SYNTH_PROBE,
+        "runtime/resources/": RESOURCE_HISTORY,
+        ".runtime/executions/": EXECUTIONS,
+        ".runtime/jobs/": RUNTIME_JOBS,
+        ".runtime/sessions/": SPECIALIST_SESSIONS,
+        ".runtime/transcripts/": TRANSCRIPTS,
+        "SETUP-REPORT.md": SETUP_REPORT,
+        "SETUP-PLAN.md": SETUP_PLAN,
+        "PARITY-REPORT.md": PARITY_REPORT,
+        "parity/": PARITY,
+        "plans/": PLANS,
+        "logs/": LOGS,
+        "human-logs/": HUMAN_LOGS,
+        "runtime/sessions/": LEGACY_SESSION_JOBS,
     }
 )
 if any(old in LIVE_BOOLEY_DIR_PATHS for old in MOVED_BOOLEY_DIR_PATHS):
@@ -327,6 +366,28 @@ def in_linked_worktree(relative: str | PurePath) -> bool:
     """Return whether *relative* (to the Booley Directory) is in a linked worktree subtree."""
     parts = PurePath(relative).parts
     return any(_covering_depth(row, parts) is not None for row in LINKED_WORKTREE_DIRECTORIES)
+
+
+def current_relative_path(relative: _PathT) -> _PathT:
+    """Return where the current layout keeps *relative*, a path an older layout may name.
+
+    The deepest old path of :data:`MOVED_BOOLEY_DIR_PATHS` covering *relative* (to the
+    Booley Directory) is replaced by its row's pattern; any other path comes back
+    unchanged.
+    """
+    parts = relative.parts
+    depth, row = max(
+        (
+            (depth, row)
+            for old, row in MOVED_BOOLEY_DIR_PATHS.items()
+            if (depth := _covering_depth(old, parts)) is not None
+        ),
+        key=lambda found: found[0],
+        default=(0, None),
+    )
+    if row is None:
+        return relative
+    return row.under(type(relative)()).joinpath(*parts[depth:])
 
 
 def booley_dir_part(relative: str | PurePath) -> BooleyDirPart:

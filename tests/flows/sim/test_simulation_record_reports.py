@@ -877,7 +877,16 @@ def test_invocation_booley_dir_rejects_retired_goals_owner(tmp_path: Path) -> No
     project = tmp_path / "project"
     booley_dir = project / ".booley"
     booley_dir.mkdir(parents=True)
-    live_root = booley_dir / "job_logs" / "session-1" / ".runtime" / "flow-reports" / "sim" / "1"
+    live_root = (
+        booley_dir
+        / "common"
+        / "job_logs"
+        / "session-1"
+        / ".runtime"
+        / "flow-reports"
+        / "sim"
+        / "1"
+    )
     retired_root = (
         booley_dir / "goals" / "demo-20261027T000000Z" / ".runtime" / "flow-reports" / "sim" / "1"
     )

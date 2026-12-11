@@ -404,10 +404,10 @@ def test_project_after_bootstrap_builds_only_its_own_recipe(
 ) -> None:
     _host_build(monkeypatch, source_checkout)
     project = tmp_path / "project"
-    (project / ".booley" / "docker").mkdir(parents=True)
+    (project / ".booley" / "common" / "docker").mkdir(parents=True)
     (project / ".booley" / "booley.toml").write_bytes(b"[sandbox]\n")
     if recipe == "manual-recipe":
-        (project / ".booley" / "docker" / "Dockerfile").write_bytes(
+        (project / ".booley" / "common" / "docker" / "Dockerfile").write_bytes(
             b"FROM booley-sandbox\nRUN true\n"
         )
     host_id = docker.images[SANDBOX]["Id"]
@@ -422,7 +422,9 @@ def test_project_after_bootstrap_builds_only_its_own_recipe(
         assert own["Id"] == host_id
     else:
         (build,) = builds
-        assert build[build.index("-f") + 1] == str(project / ".booley" / "docker" / "Dockerfile")
+        assert build[build.index("-f") + 1] == str(
+            project / ".booley" / "common" / "docker" / "Dockerfile"
+        )
         assert any(word.startswith("booley-sandbox=docker-image://") for word in build), (
             "the recipe's FROM booley-sandbox resolves to the host image"
         )

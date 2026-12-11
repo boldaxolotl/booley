@@ -2,9 +2,10 @@
 
 The reporting step of setup. Everything recorded in the run's scratch notes
 (written after `booley cleanup prepare` creates the run root at the end of
-Step 0 Part D, through Step 5) gets turned into `.booley/SETUP-REPORT.md` for
-the user, sorted by whose problem each item is. A sanitized GitHub issue draft
-is prepared via `/booley-feedback` only when the user explicitly requests one.
+Step 0 Part D, through Step 5) gets turned into `.booley/common/SETUP-REPORT.md`
+for the user, sorted by whose problem each item is. A sanitized GitHub issue
+draft is prepared via `/booley-feedback` only when the user explicitly requests
+one.
 
 **This step never blocks completion.** Step 4 is the gate; setup is already
 finished by the time you get here. A user who declines everything in this step
@@ -14,7 +15,7 @@ has lost nothing.
 
 Read the run's scratch notes under `.booley/build/setup/<run-id>/notes.md` (and
 any step notes left in that run root). If the plan has no run ID or no scratch
-notes file exists, continue cleanly and record that in `.booley/SETUP-REPORT.md`.
+notes file exists, continue cleanly and record that in `.booley/common/SETUP-REPORT.md`.
 
 If no observations or wins were recorded, something went wrong earlier: a setup
 run that hit **zero** friction and recorded **zero** wins means nobody was
@@ -56,10 +57,10 @@ reproduction, do not upgrade a complaint into a bug report they did not make,
 do not soften a blunt one, and do not fish for praise — "it was fine" is a
 complete answer, and "nothing comes to mind" ends this section.
 
-## 2. Write `.booley/SETUP-REPORT.md`
+## 2. Write `.booley/common/SETUP-REPORT.md`
 
-Write `.booley/SETUP-REPORT.md` directly — the user's local copy, unredacted
-and never published. Include:
+Write `.booley/common/SETUP-REPORT.md` directly — the user's local copy,
+unredacted and never published. Include:
 
 - Triaged items grouped by bucket (`project`, `booley`, `docs`) with severity
   (`blocker`, `workaround`, or `note`) and any workarounds applied.
@@ -67,13 +68,13 @@ and never published. Include:
   right (first-try wins).
 - One **Delivered Flow results** section following `SKILL.md`'s contract,
   citing the retained copies snapshotted into
-  `.booley/setup-evidence/<run-id>/`.
+  `.booley/common/setup-evidence/<run-id>/`.
 
 Keep the report inside `.booley/`. **Do not** put it in the RTL repo's tracked
 tree; that is the footprint guardrail. The enclosing maintainer dogfood flow
 (`booley-port-ip`) may explicitly instruct this step to write `SETUP-REPORT.md`
-at the repository root instead of `.booley/SETUP-REPORT.md`; on a real project,
-always write inside `.booley/`.
+at the repository root instead of `.booley/common/SETUP-REPORT.md`; on a real
+project, always write inside `.booley/`.
 
 This step stays non-blocking. A missing or ambiguous report produces an
 unverified row, never a success inferred from the requested configuration. The

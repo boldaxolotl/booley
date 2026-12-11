@@ -135,7 +135,7 @@ def test_tree_rows_keep_every_path_byte(repo):
         ((".booley/config/booley.toml",), ".booley/config"),
         ((".booley/config/pipeline.toml",), ".booley/config"),
         ((".booley/booley.toml", ".booley/config/booley.toml"), ".booley"),
-        ((".booley/reviews.toml",), None),
+        ((".booley/common/reviews.toml",), None),
     ],
     ids=["old-booley", "old-pipeline", "config-booley", "config-pipeline", "both", "neither"],
 )

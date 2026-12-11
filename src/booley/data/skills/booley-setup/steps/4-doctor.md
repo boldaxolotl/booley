@@ -204,8 +204,8 @@ versions them. Do this once, at the end, when the config has stopped moving.
 
 - `SETUP-PLAN.md`, the setup audit trail, stays in the main checkout's
   `.booley/` and is not committed: the inner `.gitignore` ignores it, and if an
-  earlier commit tracked it, run `git rm --cached .booley/SETUP-PLAN.md`. Say
-  so in the report, so nobody looks for it in the tracked tree.
+  earlier commit tracked it, run `git rm --cached .booley/common/SETUP-PLAN.md`.
+  Say so in the report, so nobody looks for it in the tracked tree.
 - **A leftover `.booley/.git` is the user's to resolve; never delete
   it.** Inspect it with
   `git -C .booley rev-list --all --count`, `git -C .booley remote -v`, and

@@ -38,7 +38,7 @@ def _grade(
     catalog: dict[str, object] = {
         "tools": _ALL_TOOLS if tools is None else tools,
         "errors": [],
-        "logs_dir": str(main / "job_logs" / "s1"),
+        "logs_dir": str(main / "common" / "job_logs" / "s1"),
         "logs_dir_writable": True,
     }
     catalog.update(overrides)
@@ -135,7 +135,7 @@ def test_healthy_catalog_passes_and_lists_tools_verbose_only(tmp_path):
 
 def _running_catalog(main: Path, case: str) -> object:
     """The catalog route's reply for *case*, against the Main Booley Directory *main*."""
-    logs = str(main / "job_logs" / "s1")
+    logs = str(main / "common" / "job_logs" / "s1")
     healthy: dict[str, object] = {
         "tools": _ALL_TOOLS,
         "errors": [],
@@ -147,18 +147,18 @@ def _running_catalog(main: Path, case: str) -> object:
         outside = main.parent / "elsewhere"
         outside.mkdir()
         try:
-            (main / "job_logs").symlink_to(outside, target_is_directory=True)
+            (main / "common" / "job_logs").symlink_to(outside, target_is_directory=True)
         except OSError:
             pytest.skip("symlinks are unavailable on this host")
     overrides: dict[str, dict[str, object]] = {
         "discovery-errors": {"errors": ["boom"]},
         # The server's own substring flag would accept another checkout's `.booley`.
         "logs-outside-main": {
-            "logs_dir": str(main.parent / "other" / ".booley" / "job_logs" / "s1")
+            "logs_dir": str(main.parent / "other" / ".booley" / "common" / "job_logs" / "s1")
         },
         "logs-unwritable": {"logs_dir_writable": False},
         "job-logs-symlink-escapes": {},
-        "linked-worktree-logs": {"logs_dir": str(main / "job_logs" / "s1-abcd1234")},
+        "linked-worktree-logs": {"logs_dir": str(main / "common" / "job_logs" / "s1-abcd1234")},
         "logs-dir-invalid": {"logs_dir": "\x00"},
     }
     if case == "logs-writable-unreported":

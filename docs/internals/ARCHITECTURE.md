@@ -261,7 +261,7 @@ CPU, but they fail by running out of memory.
   cores.
 
 Reservations are rows in the local SQLite database
-(`.booley/runtime/jobs/slots/admission.db`; see
+(`.booley/common/runtime/jobs/slots/admission.db`; see
 [Why plain files](#why-plain-files)). Booley frees one only when the processes
 that used it are provably gone; otherwise a Job whose root process died could
 free its memory while its EDA tools still run, and the next Job would start on
@@ -379,7 +379,7 @@ sources. The MCP server records evidence for each call.
 Booley keeps most state in plain files: evidence state as JSON and Job records,
 so that state can be inspected with `ls` and `cat`. Job claims and Job Resource
 History live together in a local SQLite database
-(`.booley/runtime/jobs/slots/admission.db`) in write-ahead log mode so
+(`.booley/common/runtime/jobs/slots/admission.db`) in write-ahead log mode so
 concurrent Jobs can admit, release, append records, and advance a committed
 revision without lock files or whole-file rewrites. There is no database server
 or state daemon, so nothing needs installing or keeping alive. For the

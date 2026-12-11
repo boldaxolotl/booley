@@ -14,10 +14,9 @@ from urllib.parse import quote, unquote
 from booley.bwave import view_url, waveform_store
 from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.booley_dir import BooleyPaths
-from booley.core.booley_dir_parts import BUILD
+from booley.core.booley_dir_parts import BUILD, JOB_LOGS
 from booley.core.booley_layout import (
     DOCTOR_CHECKS_DIR,
-    JOB_LOGS_DIR_NAME,
     RETIRED_DOCTOR_REPORTS_DIR,
     BooleyLayoutError,
 )
@@ -74,8 +73,8 @@ def simulation_booley_dir(project_root: Path) -> Path | None:
         return None
 
 
-# Booley Directory children whose ``<id>/.runtime`` holds Flow reports for in-Sandbox MCP sessions.
-_RUNTIME_OWNER_DIRS = frozenset({JOB_LOGS_DIR_NAME})
+# The Job logs folder whose ``<id>/.runtime`` holds Flow reports for in-Sandbox MCP sessions.
+_JOB_LOGS_PATH = JOB_LOGS.under(Path())
 
 
 def invocation_booley_dir(root: Path) -> Path | None:
@@ -89,7 +88,7 @@ def reports_root_booley_dir(reports_root: Path) -> Path | None:
     The reports root is ``<entry>/build/flow-reports``, a Doctor check's
     ``<entry>/build/doctor/checks/<key>/<run>/flow-reports``, earlier Doctor versions'
     ``<entry>/tmp/doctor/flow-reports``, a per-session runtime root
-    ``<entry>/<owner>/<id>/.runtime/flow-reports`` (see :data:`_RUNTIME_OWNER_DIRS`), or
+    ``<entry>/common/job_logs/<id>/.runtime/flow-reports``, or
     an older layout's ``<entry>/flow-reports`` or ``<entry>/.runtime/flow-reports``;
     the candidate counts only when it is the configured Booley Directory of the
     checkout containing it. Custom report roots return ``None``.
@@ -105,9 +104,9 @@ def reports_root_booley_dir(reports_root: Path) -> Path | None:
         candidate = candidate.parent
     elif candidate.name == RUNTIME_DIR:
         candidate = candidate.parent
-        # Per-run runtime roots: strip exactly one ``<owner>/<id>`` pair.
-        if candidate.parent.name in _RUNTIME_OWNER_DIRS:
-            candidate = candidate.parent.parent
+        # Per-run runtime roots: strip the Job logs folder and the ``<id>`` below it.
+        if _ends_with(candidate.parent, _JOB_LOGS_PATH):
+            candidate = candidate.parents[len(_JOB_LOGS_PATH.parts)]
     if simulation_booley_dir(candidate.parent) != candidate:
         return None
     return candidate

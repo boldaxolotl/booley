@@ -340,7 +340,7 @@ def test_session_enter_from_booley_worktree_uses_owner_and_worktree_cwd(
     )
     container = "id-" + sr.session_container_name(root)
     observed = [(r, n, c, kw.get("cwd")) for r, n, c, kw in calls]
-    assert observed == [(root, container, command, "/work/.booley/worktrees/goal/rtl")], (
+    assert observed == [(root, container, command, "/work/.booley/common/worktrees/goal/rtl")], (
         "session enter must use the owning Project and mapped worktree cwd"
     )
     assert result == 0
@@ -355,7 +355,7 @@ def test_session_enter_selected_worktree_ignores_unrelated_cwd(tmp_path, monkeyp
     calls = attach_commands(monkeypatch)
     run_cli(monkeypatch, ["-C", str(linked), "session", "enter", "--", "pwd"])
     assert [(r, kw.get("cwd")) for r, _, _, kw in calls] == [
-        (root, "/work/.booley/worktrees/goal")
+        (root, "/work/.booley/common/worktrees/goal")
     ], "explicit worktree selection must control session cwd"
 
 
@@ -366,7 +366,7 @@ def test_enter_passes_worktree_cwd_to_docker_exec(tmp_path, monkeypatch):
     runs = capture_sandbox_executions(monkeypatch, exit_code=7)
     assert run_cli(monkeypatch, ["session", "enter", "--", "printf", "a b;$HOME"]) == 7
     container = "id-" + sr.session_container_name(root)
-    cwd = "/work/.booley/worktrees/goal"
+    cwd = "/work/.booley/common/worktrees/goal"
     argv = runs[0].argv
     assert argv[argv.index("--workdir") + 1] == cwd, "linked worktree cwd must reach docker exec"
     assert argv.index("--workdir") < argv.index(container)
@@ -412,7 +412,7 @@ def test_enter_rejects_unavailable_mapped_cwd(tmp_path, monkeypatch):
     docker.answer("exec --user agent", code=1, stderr="inaccessible")
     runs = capture_sandbox_executions(monkeypatch)
     with pytest.raises(sr.SessionError, match="directory"):
-        sr.enter(root, ["pwd"], tty=False, cwd="/work/.booley/worktrees/goal")
+        sr.enter(root, ["pwd"], tty=False, cwd="/work/.booley/common/worktrees/goal")
     assert runs == []
 
 

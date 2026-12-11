@@ -49,7 +49,7 @@ def _attach(root: Path, script: str, **kwargs) -> runtime_attachment.ExecutionRe
 
 def _wait_for_execution_leader_exit(project: Path, *, timeout_s: float = hang_guard_s()) -> bool:
     deadline = time.monotonic() + timeout_s
-    executions = project / ".runtime" / "executions"
+    executions = project / "common" / ".runtime" / "executions"
     while time.monotonic() < deadline:
         for record in executions.glob("*/record.json"):
             payload = execution_records.read_json(record)
@@ -188,7 +188,9 @@ def test_second_sigint_forces_cleanup(project: Path, tmp_path: Path) -> None:
     assert second_interrupt_sent.is_set()
     assert result.exit_code == 130
     assert result.tree_terminal is True
-    assert list((project / ".booley" / ".runtime" / "executions").glob("*/force-cancel"))
+    assert list(
+        (project / ".booley" / "common" / ".runtime" / "executions").glob("*/force-cancel")
+    )
 
 
 def test_sigint_after_root_exit_cancels_surviving_descendant(
@@ -221,7 +223,7 @@ def test_sigint_after_root_exit_cancels_surviving_descendant(
 
 
 def test_sigint_during_slot_queue_wait_withdraws_waiter(project: Path) -> None:
-    slots = project / ".booley" / "runtime" / "jobs" / "slots"
+    slots = project / ".booley" / "common" / "runtime" / "jobs" / "slots"
     alone = job_slots.MemoryClaim(budget_mb=1024, run_alone=True)
     holder_store = job_slots.SlotStore(slots)
     holder = holder_store.acquire(job_slots.CLASS_MEMORY, pid=os.getpid(), memory=alone)
@@ -229,7 +231,7 @@ def test_sigint_during_slot_queue_wait_withdraws_waiter(project: Path) -> None:
         "import os\n"
         "from booley.runtime import job_slots\n"
         "from booley.core.booley_dir import BooleyPaths\n"
-        "root=BooleyPaths.from_ambient().checkout_dir/'runtime'/'jobs'/'slots'\n"
+        "root=BooleyPaths.from_ambient().checkout_dir/'common'/'runtime'/'jobs'/'slots'\n"
         "store=job_slots.SlotStore(root)\n"
         "alone=job_slots.MemoryClaim(budget_mb=1024,run_alone=True)\n"
         "store.acquire(job_slots.CLASS_MEMORY,pid=os.getpid(),poll_interval=0.02,memory=alone)\n"
@@ -251,7 +253,7 @@ def test_sigint_after_promotion_allows_repeated_slot_cleanup(
         "import os,time\n"
         "from booley.runtime import job_slots\n"
         "from booley.core.booley_dir import BooleyPaths\n"
-        "root=BooleyPaths.from_ambient().checkout_dir/'runtime'/'jobs'/'slots'\n"
+        "root=BooleyPaths.from_ambient().checkout_dir/'common'/'runtime'/'jobs'/'slots'\n"
         "store=job_slots.SlotStore(root)\n"
         "alone=job_slots.MemoryClaim(budget_mb=1024,run_alone=True)\n"
         "store.acquire(job_slots.CLASS_MEMORY,pid=os.getpid(),poll_interval=0.02,memory=alone)\n"
@@ -260,7 +262,7 @@ def test_sigint_after_promotion_allows_repeated_slot_cleanup(
     )
     _signal_in_thread(promoted.exists)
     result = _attach(project, command)
-    store = job_slots.SlotStore(project / ".booley" / "runtime" / "jobs" / "slots")
+    store = job_slots.SlotStore(project / ".booley" / "common" / "runtime" / "jobs" / "slots")
 
     assert result.exit_code == 130
     assert len(store.reap(job_slots.CLASS_MEMORY)) == 1
@@ -457,18 +459,22 @@ def test_run_command_resolution_branches_honor_checkout_and_authoritative_root(
     uninit_auth = tmp_path / "uninit-auth"
     (ambient_project / ".booley").mkdir(parents=True)
     uninit_checkout.mkdir()
-    uninit_auth.mkdir()
+    (uninit_auth / ".booley").mkdir(parents=True)  # the Booley Directory is never created for it
 
     monkeypatch.setenv("BOOLEY_DIR", str(ambient_project / ".booley"))
 
     runtime_attachment.run_command(uninit_checkout, "session-name", ["true"], tty=False)
     assert list(
-        (ambient_project / ".booley" / ".runtime" / "executions").glob("*/attachment-heartbeat")
+        (ambient_project / ".booley" / "common" / ".runtime" / "executions").glob(
+            "*/attachment-heartbeat"
+        )
     )
 
     runtime_attachment.run_command(
         uninit_auth, "session-name", ["true"], tty=False, cwd=str(tmp_path)
     )
     assert list(
-        (uninit_auth / ".booley" / ".runtime" / "executions").glob("*/attachment-heartbeat")
+        (uninit_auth / ".booley" / "common" / ".runtime" / "executions").glob(
+            "*/attachment-heartbeat"
+        )
     )

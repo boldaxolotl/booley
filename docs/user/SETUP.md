@@ -111,7 +111,7 @@ The choice is recorded in the `[agent]` table of `.booley/booley.toml`, as
 change it later, edit that table (see [CONFIG.md](CONFIG.md)).
 
 `booley init` is safe to re-run. It never overwrites a hand-edited
-`.booley/docker/{Dockerfile,requirements.txt}` (one missing its
+`.booley/common/docker/{Dockerfile,requirements.txt}` (one missing its
 `# AUTO-GENERATED` header or carrying `# booley:keep`). Project
 Initialization walks through:
 
@@ -268,7 +268,7 @@ and cleanup. The skill stops for your approval only once, after Step 0.
   timing constraints file), or red (not supported, such as a VHDL-only design).
   It then settles every choice the later steps need. It asks you only a few
   questions and proposes defaults for the rest, which you can accept in one
-  go. It writes the result to `.booley/SETUP-PLAN.md` and stops for your
+  go. It writes the result to `.booley/common/SETUP-PLAN.md` and stops for your
   approval.
 - **1 · Environment · host.** Applies the plan's sandbox-image decision if it
   made one (`booley init` re-run), then hands you into the Sandbox:

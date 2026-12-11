@@ -11,6 +11,7 @@ from typing import Any
 
 from mcp.types import TextContent
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.directories import make_directories
@@ -28,9 +29,9 @@ logger = logging.getLogger(__name__)
 
 
 def _fallback_transcript_runtime_dir() -> Path:
-    """Resolve Common Booley State ``.runtime`` for transcripts, else a tempdir."""
+    """Resolve Common Booley State ``common/.runtime`` for transcripts, else a tempdir."""
     try:
-        runtime_dir = BooleyPaths.from_ambient().common_runtime_dir
+        runtime_dir = BooleyPaths.from_ambient().common_path(booley_dir_parts.TRANSCRIPTS).parent
         logger.info(
             "BOOLEY_LOGS_DIR not set — persisting agent transcripts under "
             "the project runtime dir %s",

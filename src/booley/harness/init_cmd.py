@@ -71,6 +71,7 @@ from booley.core import booley_dir_parts
 from booley.core.booley_dir import (
     BOOLEY_DIR_NAME,
     BooleyPaths,
+    create_common_folder,
     init_booley_dir_scope,
     require_supported_layout,
 )
@@ -368,6 +369,33 @@ def _backfill_fusesoc_ignore(booley_dir: Path, ctx: InitContext) -> None:
     ok(f"added {marker} (worktree cores stay out of FuseSoC's --cores-root scan)")
 
 
+def _secure_booley_dir(ctx: InitContext, target: Path) -> bool | None:
+    """Secure *target* to 0700 (check-only: report it); ``None`` when it cannot be inspected."""
+    if os.name == "nt" or stat.S_IMODE(target.stat().st_mode) == 0o700:
+        return False
+    if not ctx.check_only:
+        target.chmod(0o700)
+        ok(f"secured Booley Directory permissions on {target} to 0700")
+        return False
+    warn(f"would secure Booley Directory permissions on {target} to 0700")
+    if os.access(target, os.R_OK | os.X_OK):
+        return True
+    warn(
+        f"backfill report is incomplete: cannot inspect {target} "
+        "without changing directory permissions"
+    )
+    return None
+
+
+def _make_common_folder(ctx: InitContext, target: Path) -> None:
+    """Make ``common/`` holding its ``.gitignore`` in the Main Booley Directory.
+
+    State a skill writes there before any Booley writer runs then stays out of Git.
+    """
+    if not ctx.check_only and BooleyPaths.for_init(ctx.project_root).common_dir == target:
+        create_common_folder(target)
+
+
 def _step_booley_dir(ctx: InitContext) -> None:
     ctx.step_banner("Booley Directory")
     info(f"{'checking' if ctx.check_only else 'initializing'} project at {ctx.project_root}")
@@ -381,25 +409,15 @@ def _step_booley_dir(ctx: InitContext) -> None:
     target = BooleyPaths.for_init(ctx.project_root).checkout_dir
 
     if target.is_dir():
-        permissions_pending = False
-        if os.name != "nt" and stat.S_IMODE(target.stat().st_mode) != 0o700:
-            if ctx.check_only:
-                warn(f"would secure Booley Directory permissions on {target} to 0700")
-                permissions_pending = True
-                if not os.access(target, os.R_OK | os.X_OK):
-                    warn(
-                        f"backfill report is incomplete: cannot inspect {target} "
-                        "without changing directory permissions"
-                    )
-                    ctx.record("booley_dir", "warn", "permissions need 0700")
-                    return
-            else:
-                target.chmod(0o700)
-                ok(f"secured Booley Directory permissions on {target} to 0700")
+        permissions_pending = _secure_booley_dir(ctx, target)
+        if permissions_pending is None:
+            ctx.record("booley_dir", "warn", "permissions need 0700")
+            return
         current(f"Booley Directory found at {target}")
         _backfill_config_skeletons(target, ctx)
         _backfill_project_gitignore(target, ctx)
         _backfill_fusesoc_ignore(target, ctx)
+        _make_common_folder(ctx, target)
         if permissions_pending:
             ctx.record("booley_dir", "warn", "permissions need 0700")
         elif not any(r.name == "booley_dir" and r.status == "warn" for r in ctx.results):
@@ -421,6 +439,7 @@ def _step_booley_dir(ctx: InitContext) -> None:
     # booley.toml + tests.toml + metrics.toml skeletons (idempotent, never overwrites).
     _backfill_config_skeletons(target, ctx, "# booley-init-origin: port\n" + BOOLEY_TOML_SKELETON)
     _backfill_fusesoc_ignore(target, ctx)
+    _make_common_folder(ctx, target)
 
     ok(f"Booley Directory created at {target}")
     info(

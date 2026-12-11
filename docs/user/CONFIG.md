@@ -170,14 +170,14 @@ Variant of a simulation has its own entry (`tests=first+slow`; the default
 Variant keeps the bare Test name), and the seeds of one Variant share it. A
 synthesis run also has an entry for each tool (`sv2v`, `yosys`, `openroad`).
 Flow runs that `booley doctor` starts are not recorded. Booley stores the
-history in `.booley/runtime/jobs/slots/admission.db` (a SQLite write-ahead log
-database in the main checkout's `.booley` directory). When the first Job
-records into that database, an existing `.booley/runtime/resources/history.json`
+history in `.booley/common/runtime/jobs/slots/admission.db` (a SQLite
+write-ahead log database in the main checkout's `.booley` directory). When the
+first Job records into that database, an existing `.booley/common/runtime/resources/history.json`
 is imported once, or kept as
-`.booley/runtime/resources/history.json.unreadable-<time>` if it is not valid
-JSON or was written by another Booley version. If the history is unreadable,
-`booley resources` exits with an error and Flow Jobs treat the history as
-unknown and run alone.
+`.booley/common/runtime/resources/history.json.unreadable-<time>` if it is not
+valid JSON or was written by another Booley version. If the history is
+unreadable, `booley resources` exits with an error and Flow Jobs treat the
+history as unknown and run alone.
 
 ## Agent CLIs (`[agent]`)
 
@@ -302,9 +302,9 @@ Git. `booley measure` runs the same hook in its checkout of the commit; see
 
 When `booley session up` starts the Sandbox, it also runs the hook in the main
 checkout, before Doctor's [automatic check](DOCTOR.md#automatic-checks). The
-output is shown and logged to `.booley/worktrees/.logs/main-checkout.log`. If
-the hook fails there, a warning names the hook and its log, and the Sandbox
-still starts.
+output is shown and logged to
+`.booley/common/worktrees/.logs/main-checkout.log`. If the hook fails there, a
+warning names the hook and its log, and the Sandbox still starts.
 
 ## Git submodules (`[submodules]`)
 

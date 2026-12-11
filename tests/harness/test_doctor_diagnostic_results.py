@@ -333,7 +333,7 @@ def test_project_observations_keep_the_existing_order(tmp_path, monkeypatch, val
 
 
 # Doctor's own evidence and scratch output stay writable; nothing else may change.
-_DOCTOR_WRITABLE_PREFIXES = (".git/", ".booley/runtime/", ".booley/tmp/")
+_DOCTOR_WRITABLE_PREFIXES = (".git/", ".booley/common/runtime/", ".booley/tmp/")
 
 
 def _project_files(root: Path) -> dict[str, bytes]:

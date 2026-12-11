@@ -18,9 +18,9 @@ second `prepare` refuses because the root exists).
 Every setup-authored capture, exit-code sidecar, probe, conversion, and
 Developer Agent note goes beneath that root; nothing is registered. Flow output
 stays where the Flow writes it. Evidence worth keeping is written outside the
-root, in `.booley/setup-evidence/`, which Git ignores: the Delivered Flow
-results snapshot in `.booley/setup-evidence/<run-id>/` and the parity golden in
-`.booley/setup-evidence/parity/`.
+root, in `.booley/common/setup-evidence/`, which Git ignores: the Delivered Flow
+results snapshot in `.booley/common/setup-evidence/<run-id>/` and the parity
+golden in `.booley/common/setup-evidence/parity/`.
 
 ## 2. Preview and apply
 
@@ -32,7 +32,7 @@ Preview lists every file under the root with its size and changes nothing. Then
 follow row 21 of the approved plan:
 
 - `minimal`: `booley cleanup apply --run-id <run-id>`. Removes only the marked
-  run root; nothing outside it is touched, including `.booley/setup-evidence/`,
+  run root; nothing outside it is touched, including `.booley/common/setup-evidence/`,
   the Flow cache, and Doctor scratch written elsewhere.
 - `diagnostic` skips `booley cleanup apply`: report the retained run root.
 

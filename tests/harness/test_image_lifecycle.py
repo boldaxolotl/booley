@@ -838,7 +838,7 @@ def test_prepare_builds_each_role_from_its_parent_candidate(
     }
     assert (lifecycle.LABEL_WHEEL_SHA256, _WHEEL_SHA256) in specs[-1].labels
     assert candidates[-1].wheel_sha256 == _WHEEL_SHA256
-    recipe = root / ".booley" / "docker" / "Dockerfile"
+    recipe = root / ".booley" / "common" / "docker" / "Dockerfile"
     assert (
         recipe.read_text(encoding="utf-8") == dict(planned.nodes[3].generated_files)["Dockerfile"]
     )
@@ -2043,8 +2043,8 @@ def _planned_kept_recipe(
     root = _project(tmp_path)
     docker = FakeDocker({})
     _wire(monkeypatch, docker)
-    docker_dir = root / ".booley" / "docker"
-    docker_dir.mkdir()
+    docker_dir = root / ".booley" / "common" / "docker"
+    docker_dir.mkdir(parents=True)
     (docker_dir / "Dockerfile").write_text(recipe, encoding="utf-8")
     (docker_dir / "setup.sh").write_text("echo one\n", encoding="utf-8")
     planned = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
@@ -2062,7 +2062,9 @@ def test_project_recipe_fingerprint_includes_arbitrary_context_files(tmp_path, m
     scope = lifecycle.ProjectImageScope(root)
     assert lifecycle.plan(scope, docker=docker).steps[-1].action is lifecycle.PlanAction.REUSE
 
-    (root / ".booley" / "docker" / "setup.sh").write_text("echo two\n", encoding="utf-8")
+    (root / ".booley" / "common" / "docker" / "setup.sh").write_text(
+        "echo two\n", encoding="utf-8"
+    )
 
     assert lifecycle.plan(scope, docker=docker).steps[-1].action is lifecycle.PlanAction.BUILD
 
@@ -2979,8 +2981,8 @@ def test_prepare_reuses_built_sandbox_without_source_pointer(
     )
 
     proj_b = _project(tmp_path / "proj-b")
-    proj_docker = proj_b / ".booley" / "docker"
-    proj_docker.mkdir()
+    proj_docker = proj_b / ".booley" / "common" / "docker"
+    proj_docker.mkdir(parents=True)
     (proj_docker / "Dockerfile").write_bytes(b"FROM booley-sandbox\nRUN true\n")
     res_b = harness_lifecycle.reconcile_planned(
         lifecycle.ProjectImageScope(proj_b), lifecycle.Intent.ENSURE

@@ -30,6 +30,7 @@ from typing import Any, BinaryIO, TextIO
 
 from booley.core import booley_dir_parts
 from booley.core.atomic_files import atomic_replace_bytes
+from booley.core.booley_dir import create_common_folder
 from booley.core.timefmt import compact_utc_now, utc_now_rfc3339
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
 from booley.flows.progress_lifecycle import abort_open_progress, after_progress_publication
@@ -268,6 +269,7 @@ class StandaloneJob:
         log_path = standalone_log_path(self._booley_dir, record.run_id)
         log: BinaryIO | None = None
         try:
+            create_common_folder(self._booley_dir)
             log_path.parent.mkdir(parents=True, exist_ok=True)
             log = log_path.open("ab", buffering=0)  # unbuffered: a signal handler never flushes
             job_records.write_record_strict(record, self._root)
@@ -380,6 +382,7 @@ def submit(booley_dir: Path, request: StandaloneRequest) -> str:
         work_dir=str(request.worktree),
         report_root=checkout_report_root(request.worktree),
     )
+    create_common_folder(booley_dir)
     atomic_replace_bytes(
         standalone_request_path(booley_dir, run_id), json.dumps(document).encode("utf-8")
     )

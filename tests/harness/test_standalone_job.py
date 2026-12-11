@@ -22,7 +22,7 @@ from tests.time_budget import hang_guard_s
 
 # Where the Dashboard already scans for Job records: the common Booley Directory's standalone log
 # root, with machine-owned records under ``.runtime/jobs`` and each run's output beside them.
-STANDALONE_ROOT = Path("job_logs") / "standalone"
+STANDALONE_ROOT = Path("common") / "job_logs" / "standalone"
 JOBS_ROOT = STANDALONE_ROOT / ".runtime" / "jobs"
 
 # Generous bound for a child process or a marker file; only a hang ever reaches it.
@@ -215,7 +215,7 @@ def test_run_outside_standalone_scope_is_unrecorded(monkeypatch, project, case):
         monkeypatch.setenv("BOOLEY_RUN_ID", "sim-outer-1")
     assert booley(monkeypatch, "flow", "stub", "--outcome", "3") == 3
     assert records(project) == []
-    assert not (project / ".booley" / "job_logs").exists()
+    assert not (project / ".booley" / "common" / "job_logs").exists()
 
 
 def test_a_project_without_a_booley_directory_is_not_a_job(project, tmp_path):
@@ -225,7 +225,8 @@ def test_a_project_without_a_booley_directory_is_not_a_job(project, tmp_path):
 
 
 def test_unwritable_record_warns_and_runs_unrecorded(monkeypatch, project, capfd):
-    (project / ".booley" / "job_logs").write_bytes(b"in the way")
+    (project / ".booley" / "common").mkdir(exist_ok=True)
+    (project / ".booley" / "common" / "job_logs").write_bytes(b"in the way")
     assert booley(monkeypatch, "flow", "stub", "--outcome", "3") == 3
     err = capfd.readouterr().err
     assert "WARN: Standalone Job record unavailable:" in err

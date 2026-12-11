@@ -3,9 +3,9 @@
 This capability reads and stores diagnostics; it never executes Doctor. Consumers
 render a single typed HealthSnapshot without acquiring command/SDK dependencies.
 
-Two records, two purposes: `runtime/doctor/last.json` is the last observation (automatic runs and
+Two records, two purposes: `common/runtime/doctor/last.json` is the last observation (automatic runs and
 complete manual in-Sandbox runs in the main checkout publish it, healthy or not; a partial manual
-profile never replaces it), while `runtime/doctor_stamp.json` (`runtime.doctor_stamp`) is the last clean run.
+profile never replaces it), while `common/runtime/doctor_stamp.json` (`runtime.doctor_stamp`) is the last clean run.
 Deep status is metadata beside the findings: it changes neither the active counts nor the
 announcement identity, because a design that correctly fails lint or simulation is a healthy
 machine reporting an unhealthy design.
@@ -27,7 +27,7 @@ from booley.audit.diagnostic_results import DiagnosticReport, Severity
 from booley.audit.health import HealthSnapshot
 from booley.core import booley_dir_parts
 from booley.core.atomic_files import atomic_write_text
-from booley.core.booley_dir import BooleyPaths, contains, resolve_main_checkout_root
+from booley.core.booley_dir import BooleyPaths, common_path, contains, resolve_main_checkout_root
 from booley.core.boundary import as_dict
 from booley.core.file_hash import file_sha256_or_none
 from booley.core.file_lock import try_file_lock
@@ -59,7 +59,7 @@ _INPUT_LABELS = {
 
 def state_dir(booley_dir: Path) -> Path:
     """Return the automatic Doctor runtime directory."""
-    return booley_dir_parts.DOCTOR_STATE.under(booley_dir)
+    return common_path(booley_dir, booley_dir_parts.DOCTOR_STATE)
 
 
 def report_path(booley_dir: Path) -> Path:
