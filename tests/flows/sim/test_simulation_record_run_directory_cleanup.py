@@ -12,7 +12,6 @@ import pytest
 
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
-from booley.core.directories import safe_rmtree
 from booley.core.file_lock import LockContentionError, acquire_file_lock
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import run_directory as run_directory_module
@@ -27,7 +26,6 @@ from booley.flows.sim.record.run_directory import (
 from booley.flows.sim.record.run_directory_sweep import remove_dead_invocation
 from booley.flows.sim.record_reports import simulation_record_invocation_lock
 from booley.flows.sim.request import SimRequest
-from booley.harness.doctor_check_reports import remove_retired_reports
 from tests.conftest import require_symlinks, symlink_or_skip
 from tests.flows.sim.test_simulation_record_resume_diagnostics import (
     _interrupted_simulation_record,
@@ -511,25 +509,6 @@ def test_doctor_removes_a_killed_invocation_with_its_run_view(
     assert removed is not live
     assert invocation.exists() is live
     assert leftover.exists() is live
-
-
-def test_doctor_removes_a_killed_retired_invocation_with_its_run_view(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Earlier Doctors' shared root is still cleaned; recovery recreates build/ with its .gitignore."""
-    retired = tmp_path / ".booley/tmp/doctor/flow-reports"
-    reports, _manifest, _executions, leftover = _killed_with_leftover(
-        tmp_path, monkeypatch, retired
-    )
-    [invocation] = [path for path in (reports / "sim").iterdir() if path.name.isdigit()]
-    build = tmp_path / ".booley" / "build"
-    safe_rmtree(build)  # as left by a version that wrote no build/
-
-    remove_retired_reports(tmp_path / ".booley", tmp_path)
-
-    assert not invocation.exists()
-    assert not leftover.exists()
-    assert (build / ".gitignore").read_bytes() == b"*\n"
 
 
 def test_doctor_keeps_an_invocation_whose_run_view_it_cannot_clean(

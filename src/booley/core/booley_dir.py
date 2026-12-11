@@ -30,19 +30,15 @@ from pathlib import Path
 from stat import S_ISDIR
 
 from booley.core.atomic_files import atomic_write_text
-from booley.core.booley_dir_parts import (
-    BOOLEY_TOML,
-    BUILD,
-    LEFTOVER_GIT,
-    PIPELINE_TOML,
-    BooleyDirPart,
-    BooleyDirPath,
-)
+from booley.core.booley_dir_parts import BUILD, LEFTOVER_GIT, BooleyDirPart, BooleyDirPath
 from booley.core.booley_layout import (
     BOOLEY_DIR_NAME,
     BooleyLayoutError,
+    OldBooleyLayoutError,
     SymlinkedBooleyDirError,
     git_common_directory,
+    is_non_project_home_entry,
+    old_layout_error,
     reject_project_dir_config,
     require_current_layout,
     validate_selection,
@@ -77,18 +73,11 @@ def init_booley_dir_scope(project_root: Path) -> Generator[Path]:
             os.environ.pop(env_name, None)
 
 
-def _is_non_project_home_entry(candidate: Path) -> bool:
-    """Whether *candidate* is a user-home ``~/.booley`` state directory without Project config."""
-    return candidate == Path.home() / BOOLEY_DIR_NAME and not any(
-        entry.under(candidate).is_file() for entry in (BOOLEY_TOML, PIPELINE_TOML)
-    )
-
-
 def _validate_walkup_layout(current: Path, *, allow_symlink: bool = False) -> None:
     """Local unsupported layouts outrank ancestor selections."""
     for parent in (current, *current.parents):
         candidate = parent / BOOLEY_DIR_NAME
-        if not (candidate.is_symlink() and _is_non_project_home_entry(candidate)):
+        if not (candidate.is_symlink() and is_non_project_home_entry(candidate)):
             try:
                 require_current_layout(parent)
             except SymlinkedBooleyDirError:
@@ -221,9 +210,9 @@ class BooleyPaths:
             return _paths_from_selected(explicit, project_root=owning_checkout(explicit))
         for parent in (current, *current.parents):
             candidate = parent / BOOLEY_DIR_NAME
-            if candidate.is_symlink() and not _is_non_project_home_entry(candidate):
+            if candidate.is_symlink() and not is_non_project_home_entry(candidate):
                 raise SymlinkedBooleyDirError(candidate)
-            if candidate.is_dir() and not _is_non_project_home_entry(candidate):
+            if candidate.is_dir() and not is_non_project_home_entry(candidate):
                 return _paths_from_selected(candidate, project_root=parent)
         raise FileNotFoundError("No .booley/ found. Run 'booley init' to set up the project.")
 
@@ -378,6 +367,32 @@ def resolve_main_checkout_root(project_root: Path) -> Path:
     A malformed ``.git`` pointer raises ``BooleyLayoutError``.
     """
     return _main_checkout_root(project_root) or project_root
+
+
+def old_layout_errors(project_root: Path) -> list[OldBooleyLayoutError]:
+    """The old-layout refusal of each Booley Directory a command at *project_root* reads.
+
+    Those are the ``BOOLEY_DIR`` selection, the nearest Project ``.booley`` at or
+    above *project_root*, and the Main Booley Directory of that checkout's
+    repository, each inspected once, resolved.
+    """
+    root = project_root.resolve()
+    candidates: list[Path] = []
+    if selection := os.environ.get("BOOLEY_DIR"):
+        candidates.append(Path(selection))
+    checkout = root
+    for parent in (root, *root.parents):
+        entry = parent / BOOLEY_DIR_NAME
+        if entry.is_dir() and not is_non_project_home_entry(entry):
+            candidates.append(entry)
+            checkout = parent
+            break
+    with suppress(BooleyLayoutError):
+        # A malformed .git marker is the rest of Doctor's to report.
+        candidates.append(resolve_main_checkout_root(checkout) / BOOLEY_DIR_NAME)
+    resolved = dict.fromkeys(candidate.resolve() for candidate in candidates)
+    errors = (old_layout_error(directory) for directory in resolved)
+    return [error for error in errors if error is not None]
 
 
 def linked_worktree_main(project_root: Path) -> Path | None:

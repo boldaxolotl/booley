@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -448,6 +449,114 @@ def test_home_watcher_state_is_not_adopted_even_with_dotfiles_repository(
     (home / ".booley").mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     assert BooleyPaths.from_ambient(home).checkout_dir == ancestor
+
+
+def _old_layout_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> tuple[Callable[[], BooleyPaths], Path, list[str]]:
+    """Return (resolve, the old Booley Directory, its old paths) for one selection *case*."""
+    isolate_git(tmp_path, monkeypatch)
+    old = [".runtime/sim-runs/"]
+    if case == "linked-worktree-main":
+        main = main_project(tmp_path)
+        worktree = snapshot(main)
+        booley = main / ".booley"
+        (booley / ".runtime" / "sim-runs").mkdir(parents=True)
+        return (lambda: BooleyPaths.for_checkout(worktree)), booley, old
+    if case == "home-project":
+        home = tmp_path / "user"
+        booley = home / ".booley"
+        write_config(booley, "")
+        (home / "src").mkdir()
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+        (booley / "flow-reports").mkdir()
+        old.append("flow-reports/")
+        start = home / "src"
+    elif case == "booley-dir-selection":
+        booley = tmp_path / "state"
+        write_config(booley, "")
+        monkeypatch.setenv("BOOLEY_DIR", str(booley))
+        start = None
+    else:
+        project = tmp_path / "project"
+        booley = project / ".booley"
+        write_config(booley, "[project]\ndir = 'elsewhere'\n" if case == "project-dir-key" else "")
+        start = project
+    (booley / ".runtime" / "sim-runs").mkdir(parents=True)
+    return (lambda: BooleyPaths.from_ambient(start)), booley, old
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "checkout",
+        "home-project",
+        "booley-dir-selection",
+        "linked-worktree-main",
+        "project-dir-key",
+    ],
+)
+def test_old_build_paths_refuse_every_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Old Build Booley State paths refuse before any config is read, whatever selected them."""
+    resolve, booley, old = _old_layout_start(tmp_path, monkeypatch, case)
+
+    with pytest.raises(BooleyLayoutError) as raised:
+        resolve()
+
+    message = str(raised.value)
+    assert "booley doctor" in message and "old Booley Directory layout" in message
+    assert any(str(path) in message for path in (booley, booley.resolve()))
+    assert all(path in message for path in old)
+    assert "[project].dir" not in message
+
+
+def test_layout_classification_ignores_home_state_and_fresh_checkouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-Project home state, a fresh layout and Common paths never trip old-layout refusal."""
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    home = tmp_path / "user"
+    (home / ".booley" / ".runtime" / "sim-runs").mkdir(parents=True)
+    (home / "src").mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    with pytest.raises(FileNotFoundError):
+        BooleyPaths.from_ambient(home / "src")
+
+    project = tmp_path / "project"
+    booley = project / ".booley"
+    write_config(booley, "")
+    booley_dir_module.create_build_folder(booley)
+    (booley / ".runtime" / "compiler-cache").mkdir(parents=True)
+    assert BooleyPaths.from_ambient(project).checkout_dir == booley.resolve()
+
+
+def test_half_moved_layout_names_the_paths_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Booley Directory holding ``build/`` beside old paths is half-moved and names them."""
+    from booley.core import booley_layout
+
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    project = tmp_path / "project"
+    booley = project / ".booley"
+    write_config(booley, "")
+    booley_dir_module.create_build_folder(booley)
+    (booley / "tmp" / "doctor").mkdir(parents=True)
+    (booley / ".runtime").mkdir()
+    (booley / ".runtime" / "t3-serve.log").write_bytes(b"log\n")
+
+    with pytest.raises(BooleyLayoutError) as raised:
+        BooleyPaths.from_ambient(project)
+
+    message = str(raised.value)
+    assert "half-moved" in message and "booley doctor" in message
+    assert "tmp/doctor/" in message and ".runtime/t3-serve.log" in message
+    assert raised.value.layout is booley_layout.Layout.HALF_MOVED
+    shutil.rmtree(booley / "build")
+    error = booley_layout.old_layout_error(booley)
+    assert error is not None and error.layout is booley_layout.Layout.OLD
 
 
 def test_embedded_booley_source_checkout_is_refused(
