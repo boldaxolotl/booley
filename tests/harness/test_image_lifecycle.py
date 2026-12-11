@@ -17,7 +17,12 @@ from booley.core import timefmt
 from booley.core.file_hash import file_sha256
 from booley.harness import image_lifecycle as harness_lifecycle
 from booley.harness.setup.docker_image import remote_tag
-from booley.runtime.images import build_execution, docker_capacity, host_base_acquisition
+from booley.runtime.images import (
+    build_execution,
+    docker_capacity,
+    host_base_acquisition,
+    project_image,
+)
 from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.images.image_contract import (
     ImageLayer,
@@ -29,6 +34,7 @@ from booley.runtime.images.image_contract import (
 from booley.runtime.images.image_identity import ImageMetadata
 from booley.runtime.images.image_provenance import ENV_SANDBOX_FLAVOR, LABEL_PAYLOAD_FINGERPRINT
 from booley.runtime.version_attribution import VersionOrigin
+from tests.conftest import symlink_or_skip
 from tests.fake_docker_executable import FakeDocker as FakeDockerCli
 from tests.fake_docker_executable import image_row, install_fake_docker
 from tests.python_modules import set_importable
