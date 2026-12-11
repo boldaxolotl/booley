@@ -13,8 +13,4 @@ COMPILER_CACHE_RELATIVE = (
     booley_dir_parts.COMPILER_CACHE.under(PurePosixPath()).joinpath("ccache").as_posix()
 )
 # The only root Session Issuance hands to a Sandbox.
-ISSUED_COMPILER_CACHE_ROOT = (
-    booley_dir_parts.COMPILER_CACHE.under(PurePosixPath(PROJECT_DATA_MOUNT_PATH))
-    .joinpath("ccache")
-    .as_posix()
-)
+ISSUED_COMPILER_CACHE_ROOT = f"{PROJECT_DATA_MOUNT_PATH}/{COMPILER_CACHE_RELATIVE}"

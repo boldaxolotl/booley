@@ -14,8 +14,9 @@ from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
-from booley.core import booley_dir_parts, docker_cli
+from booley.core import docker_cli
 from booley.core.booley_dir import BooleyPaths
+from booley.core.booley_dir_parts import BOOLEY_TOML, PROJECT_DOCKER
 from booley.core.boundary import (
     BoundaryError,
     is_str_list,
@@ -495,12 +496,12 @@ def _direct_booley_dir(project_root: Path) -> Path:
 
 def _project_docker_dir(project_root: Path) -> Path:
     """Return the Project's Docker recipe directory: Common, so every checkout shares main's."""
-    return BooleyPaths.for_checkout(project_root).path(booley_dir_parts.PROJECT_DOCKER)
+    return BooleyPaths.for_checkout(project_root).path(PROJECT_DOCKER)
 
 
 def _sandbox_config(project_root: Path) -> dict[str, object]:
     try:
-        config = booley_dir_parts.BOOLEY_TOML.under(_direct_booley_dir(project_root))
+        config = BOOLEY_TOML.under(_direct_booley_dir(project_root))
     except FileNotFoundError:
         return {}
     if not config.is_file():
