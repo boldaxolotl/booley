@@ -110,6 +110,7 @@ from booley.flows.synth.backends.yosys.core import (
     echoed_source_lines,
     load_timing_config,
     resolve_frontend,
+    structure_traces_instances,
 )
 from booley.flows.synth.backends.yosys.discovery import resolve_liberty_lenient
 from booley.flows.synth.backends.yosys.structure import (
@@ -1635,6 +1636,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                 frontend=plan.spec.frontend,
                 top=plan.spec.design_name,
                 flatten=plan.spec.flatten,
+                traced=structure_traces_instances(plan.spec),
             )
         progress.start += time.monotonic() - start
 
