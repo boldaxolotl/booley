@@ -4489,10 +4489,15 @@ def test_structure_check_leaves_counts_verdicts_and_report_unchanged(
     (metrics,) = _RecordingSynthFlow.recorded
     if case == "on":
         findings = metrics.structural_findings
-        assert findings is not None and len(findings) == 11
+        assert findings is not None and len(findings) == 12
         rows = {(f.kind.value, f.module, f.signal) for f in findings}
-        # The flattened sv2v design: the tristate bus merges, the short stays.
-        assert {("latch", "icg_wrap", "en_l"), ("multi_driven", "dut", "sh")} <= rows
+        # The flattened sv2v design: the tristate bus merges, the short stays;
+        # the loop in `osc` is recorded without changing any count or verdict.
+        assert {
+            ("latch", "icg_wrap", "en_l"),
+            ("multi_driven", "dut", "sh"),
+            ("comb_loop", "osc", None),
+        } <= rows
         assert ("multi_driven", "dut", "bus") not in rows
     else:
         assert metrics.structural_findings is None
