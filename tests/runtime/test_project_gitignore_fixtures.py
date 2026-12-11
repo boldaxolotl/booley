@@ -160,6 +160,7 @@ def test_reconciled_checkout_stays_clean_after_real_reviewer(tmp_path, monkeypat
 
     from booley.harness import init_cmd
     from booley.harness.setup.common import InitContext
+    from booley.runtime import auth_token
     from booley.specialists.reviewer import ReviewerSpecialist
 
     root, directory, worktree, selected_dir = _old_policy_checkouts(tmp_path, paired)
@@ -173,7 +174,7 @@ def test_reconciled_checkout_stays_clean_after_real_reviewer(tmp_path, monkeypat
     git(policy_owner, "add", ".gitignore" if paired else ".booley/.gitignore")
     git(policy_owner, "commit", "--allow-empty", "-qm", "reconcile selected checkout")
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
-    monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "claude")  # the Sandbox spec hand-off
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")  # the Sandbox spec hand-off
     monkeypatch.setenv("BOOLEY_DIR", str(selected_dir))
     for key in (
         "BOOLEY_STATE_FILE",
@@ -183,6 +184,10 @@ def test_reconciled_checkout_stays_clean_after_real_reviewer(tmp_path, monkeypat
     ):
         monkeypatch.delenv(key, raising=False)
     install_agent(monkeypatch, {"issues": []})  # the otherwise real Reviewer run's agent call
+    # The scripted agent stands in for the provider; the launch still checks for a sign-in.
+    monkeypatch.setattr(  # boundary: the host's Agent CLI sign-ins
+        auth_token, "cli_logged_in", lambda *_a, **_kw: True
+    )
     selected_rtl = worktree
     monkeypatch.chdir(worktree)
 

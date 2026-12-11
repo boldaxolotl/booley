@@ -202,42 +202,45 @@ _HAND_WRITTEN = RuntimeLocation.HAND_WRITTEN_SANDBOX
 
 
 @pytest.mark.parametrize(
-    ("primary", "app_env", "section", "location", "configured", "declared"),
+    ("env", "data", "location", "listed"),
     [
-        ("codex", None, {"provider": "claude"}, _HOST, "codex", "claude"),  # run env wins
-        # A hand-written Sandbox's app beats the default; on the host it names none.
-        (None, "codex", {}, _HAND_WRITTEN, "codex", None),
-        (None, "codex", {}, _HOST, "claude", None),
-        # The toml beats it.
-        (None, "codex", {"provider": "claude"}, _HAND_WRITTEN, "claude", "claude"),
-        ("claude", "claude", {"provider": "codex"}, _HOST, "claude", "codex"),
+        ({}, {}, _HOST, ("claude",)),
+        # A [models] string or list entry adds the CLI it runs on.
+        ({}, {"models": {"reviewer": "gpt-6-luna"}}, _HOST, ("claude", "codex")),
+        (
+            {},
+            {"models": {"reviewer": ["claude-opus-5-5", "gpt-6-luna"]}},
+            _HOST,
+            ("claude", "codex"),
+        ),
+        # Neither the environment nor a retired key moves the audit off Claude.
+        (
+            {"BOOLEY_PRIMARY_PROVIDER": "codex", "BOOLEY_AGENT_APP": "codex"},
+            {"agent": {"provider": "codex"}},
+            _HAND_WRITTEN,
+            ("claude",),
+        ),
         # An invalid [agent] degrades softly.
-        (None, None, {"provider": "bogus"}, _HOST, "claude", None),
-        # Outside clis.
-        (None, None, {"clis": ["codex"], "default": "claude"}, _HOST, "claude", "claude"),
+        ({}, {"agent": {"provider": "bogus"}}, _HOST, ("claude",)),
     ],
 )
-def test_doctor_provider_answers(
-    tmp_path, monkeypatch, primary, app_env, section, location, configured, declared
+def test_doctor_audits_claude_then_each_models_cli(
+    tmp_path, monkeypatch, env, data, location, listed
 ):
-    """The configured provider follows the runtime's order: BOOLEY_PRIMARY_PROVIDER, booley.toml,
-    then the first CLI the Sandbox offers (a hand-written spec's BOOLEY_AGENT_APP), else Claude.
-    The declared one backs the spec drift check, so it is booley.toml only: env vars steer which
-    backend runs, never what `booley init --seed` writes."""
-    from booley.harness import doctor, doctor_agent_credentials, doctor_shared
+    """Until set grading (#7236) Doctor audits Claude as the default CLI, then each CLI a
+    ``[models]`` entry runs on."""
+    from booley.harness import doctor, doctor_agent_credentials
 
     place(monkeypatch, location)
-    for name, value in (("BOOLEY_PRIMARY_PROVIDER", primary), ("BOOLEY_AGENT_APP", app_env)):
-        if value:
-            monkeypatch.setenv(name, value)
-        else:
-            monkeypatch.delenv(name, raising=False)
-    audit = doctor.ProjectAudit(tmp_path, tmp_path / ".booley", {"agent": section}, "")
+    for name in ("BOOLEY_PRIMARY_PROVIDER", "BOOLEY_AGENT_APP"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    audit = doctor.ProjectAudit(tmp_path, tmp_path / ".booley", data, "")
 
-    # run_doctor_result reaches these only through its Docker and image phases.
+    # run_doctor_result reaches this only through its Docker and image phases.
     resolved = doctor_agent_credentials._agent_audit(audit, None)
-    assert (resolved.default_cli, doctor_shared.declared_provider(audit)) == (configured, declared)
-    assert resolved.allowed == (configured,)  # a refused [agent] audits the default alone
+    assert (resolved.default_cli, resolved.listed, resolved.allowed) == ("claude", listed, listed)
 
 
 class TestCodexAuthStore:

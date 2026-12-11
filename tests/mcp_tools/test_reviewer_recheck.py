@@ -864,7 +864,6 @@ def test_recheck_hashes_immutable_snapshot_after_fallback(
     set_agent_settings(
         AgentSettings(
             default_cli="claude",
-            clis=("claude",),
             auth={"claude": "api_key"},
             specialist_models={"reviewer": (first_model, "claude-opus-5-5")},
         )

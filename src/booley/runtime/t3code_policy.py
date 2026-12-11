@@ -9,7 +9,7 @@ from typing import Any
 from booley.core.boundary import as_dict, is_str_list
 from booley.core.sandbox_layout import T3_WORKTREES_DIR
 
-# ``[agent] clis`` name to T3 Code driver name.
+# Agent CLI name to T3 Code driver name.
 _CLI_DRIVERS = {"claude": "claudeAgent", "codex": "codex"}
 
 _SIGNIN_SCRIPTS: dict[str, dict[str, object]] = {

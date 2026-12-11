@@ -218,25 +218,35 @@ def test_windows_rejects_host_provisioning_during_config_audit(
         pytest.param({"agent": {"provider": "cluade"}}, False, ["'cluade'"], id="typo"),
         pytest.param({"agent": "claude"}, False, ["[agent] must be a table"], id="not-a-table"),
         pytest.param(
-            {"agent": {"provider": "codex"}},
-            True,
-            ["booley.toml [agent] default: codex"],
-            id="valid",
+            {"agent": {"provider": "codex"}, "models": {"coverage_analyst": "gpt-6.1-sol"}},
+            False,
+            ['reviewer = "gpt-6.1-sol"'],
+            id="retired-codex-provider",
         ),
         pytest.param({}, True, [], id="absent"),
         pytest.param({"agent": {}}, True, [], id="empty"),
         pytest.param(
+            {"agent": {"auth": "api_key"}}, True, ["booley.toml [agent] auth: api_key"], id="auth"
+        ),
+        pytest.param(
             {"agent": {"clis": ["codex"], "default": "claude"}},
             False,
-            ["not in booley.toml [agent] clis"],
-            id="default-outside-clis",
+            ['coverage_analyst = "gpt-6.1-sol"'],
+            id="clis-without-claude",
+        ),
+        pytest.param(
+            {"agent": {"clis": ["claude", "codex"], "default": "claude"}},
+            True,
+            ["booley.toml uses retired [agent] clis, default, which Booley ignores"],
+            id="retired-claude-keys",
         ),
     ],
 )
 def test_agent_table_fails_only_a_present_and_wrong_value(
     data: dict[str, Any], valid: bool, expected: list[str]
 ) -> None:
-    """The provider may come from BOOLEY_PRIMARY_PROVIDER; only a present wrong value fails."""
+    """Only a present wrong value fails; retired CLI keys that keep Specialists on Claude
+    only warn, and the warning names each key to delete."""
     audit = agent_schema.audit_agent_table(data)
 
     assert audit.is_valid is valid
@@ -244,6 +254,14 @@ def test_agent_table_fails_only_a_present_and_wrong_value(
     assert len(messages) == len(expected)
     for text, message in zip(expected, messages, strict=True):
         assert text in message
+    for finding in audit.findings:
+        if finding.severity is ConfigFindingSeverity.WARN:
+            assert (finding.check_id, finding.fix) == (
+                "config.ignored-key",
+                "delete [agent] clis, default",
+            )
+        elif finding.severity is ConfigFindingSeverity.FAIL and "retired" in finding.message:
+            assert "add the [models] lines above" in finding.fix
 
 
 def test_doctor_reports_every_retired_flow_key_and_a_command_refuses_with_the_first(

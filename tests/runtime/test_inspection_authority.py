@@ -88,7 +88,8 @@ def _fake_runtime_transport(monkeypatch):
 
 
 def _issue_runtime_request(project, *, active: bool):
-    session_issuance.issue(session_issuance.IssuanceRequest(project, None))
+    # `none` reads no T3 Code policy from the image, which this Docker fake does not serve.
+    session_issuance.issue(session_issuance.IssuanceRequest(project, None, agent_app="none"))
     return inspection.RuntimeInspectionRequest(
         project,
         "sha256:" + "a" * 64,

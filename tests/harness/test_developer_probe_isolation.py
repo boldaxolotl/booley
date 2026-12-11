@@ -43,16 +43,16 @@ def sandbox(tmp_path, monkeypatch):
     backend_config.set_backend_config(None)
 
 
-def _project(root: Path, provider: str) -> None:
+def _project(root: Path) -> None:
     (root / ".booley").mkdir(parents=True)
-    (root / ".booley" / "booley.toml").write_text(
-        f'[agent]\nprovider = "{provider}"\nauth = "visitor"\n', encoding="utf-8"
-    )
+    (root / ".booley" / "booley.toml").write_text('[agent]\nauth = "visitor"\n', encoding="utf-8")
 
 
 @pytest.mark.parametrize("flavor", ["claude", "codex-native", "codex-gateway"])
 def test_probe_call_has_no_booley_mcp_server_or_tools(sandbox, monkeypatch, flavor):
-    _project(sandbox, "claude" if flavor == "claude" else "codex")
+    _project(sandbox)
+    # A hand-written spec offers only its BOOLEY_AGENT_APP; the probe runs on it.
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude" if flavor == "claude" else "codex")
     if flavor == "codex-gateway":
         monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "gateway")
         monkeypatch.setenv("BOOLEY_GATEWAY_URL", "https://gateway.example/v1")

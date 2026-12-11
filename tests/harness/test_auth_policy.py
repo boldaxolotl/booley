@@ -190,7 +190,7 @@ def test_shell_env_file_under_subscription_carries_only_the_oauth_token(clean_en
     root = clean_env / "project"
     (root / ".booley").mkdir(parents=True)
     (root / ".booley" / "booley.toml").write_text(
-        '[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n', encoding="utf-8"
+        '[agent]\nauth = "subscription"\n', encoding="utf-8"
     )
     runner = DockerRunner(DockerSandboxConfig(image="test-image", needs_network=False), root)
 
@@ -230,7 +230,7 @@ def test_doctor_grades_an_exported_key_under_the_policy(
 
     # Only `booley host doctor` runs on the host: it defers a subscription sign-in.
     findings = credential_findings(
-        clean_env / "project", {"agent": {"provider": "claude", "auth": policy}}, host=not inside
+        clean_env / "project", {"agent": {"auth": policy}}, host=not inside
     )
 
     by_severity = {
@@ -286,7 +286,7 @@ def _issue_spec(clean_env, app, policy) -> SandboxSpec:
     project_data = root / ".booley"
     project_data.mkdir(parents=True)
     (root / ".devcontainer").mkdir()
-    (project_data / "booley.toml").write_text(f'[agent]\nprovider="{app}"\nauth="{policy}"\n')
+    (project_data / "booley.toml").write_text(f'[agent]\nauth="{policy}"\n')
     # booley init writes this spec through Docker and VS Code; this is the sealed spec it issues.
     ask = session_issuance.IssuanceRequest(root, None, agent_app=app)
     return session_issuance.preview_issuance(ask).spec
@@ -373,7 +373,7 @@ def test_reporting_policy_matrix(clean_env, monkeypatch, capsys, app, policy, ke
     root = clean_env / "project"
     data = root / ".booley"
     data.mkdir(parents=True)
-    (data / "booley.toml").write_text(f'[agent]\nprovider="{app}"\nauth="{policy}"\n')
+    (data / "booley.toml").write_text(f'[agent]\nauth="{policy}"\n')
     _give_credentials(app, key, stored, login, monkeypatch)
     expected = (
         "api_key" if policy != "subscription" and (key or (app == "codex" and stored)) else None
@@ -385,7 +385,14 @@ def test_reporting_policy_matrix(clean_env, monkeypatch, capsys, app, policy, ke
     code = auth_cmd.run_auth(argparse.Namespace(status=True, app=app), root)
     output = capsys.readouterr().out
     install_agent_clis(Path.home())
-    findings = credential_findings(root, {"agent": {"provider": app, "auth": policy}})
+    # A [models] pin makes Codex required; Doctor also audits Claude, the default CLI until
+    # set grading (#7236), so only *app*'s findings are graded here.
+    models = {"reviewer": "gpt-6.1-sol"} if app == "codex" else {}
+    findings = [
+        f
+        for f in credential_findings(root, {"agent": {"auth": policy}, "models": models})
+        if f.subject == app or (f.subject is None and app in f.message.lower())
+    ]
     assert not [f for f in findings if f.check_id == "agent.credential-policy"], policy
     sink = {
         name: [f.message for f in findings if f.severity.value == name]
@@ -419,8 +426,8 @@ _DEFERRED_NOTE = (
             True,
             False,
             [
-                f"codex: auth policy 'subscription'; {_DEFERRED_NOTE}",
                 f"claude: auth policy 'api_key'; {_PROJECT_NOTE}",
+                f"codex: auth policy 'subscription'; {_DEFERRED_NOTE}",
             ],
             0,
             id="every-cli",
@@ -446,8 +453,8 @@ _DEFERRED_NOTE = (
             True,
             True,
             [
-                f"codex: auth policy 'subscription'; {_DEFERRED_NOTE}",
                 f"claude: auth policy 'api_key'; {_PROJECT_NOTE}",
+                f"codex: auth policy 'subscription'; {_DEFERRED_NOTE}",
             ],
             0,
             id="one-cli-broken",
@@ -465,7 +472,7 @@ _DEFERRED_NOTE = (
 def test_auth_status_reports_each_project_cli_under_its_policy(
     clean_env, monkeypatch, capsys, app, in_project, broken, notes, code
 ):
-    """In a Project `auth --status` reports every allowed CLI, default first, each under
+    """In a Project `auth --status` reports every Agent CLI, Claude first, each under
     its own policy; `--cli` filters; one CLI's unplannable credential hides no other."""
     import argparse
 
@@ -477,9 +484,7 @@ def test_auth_status_reports_each_project_cli_under_its_policy(
     data = root / ".booley"
     data.mkdir(parents=True)
     (data / "booley.toml").write_text(
-        '[agent]\nclis = ["claude", "codex"]\ndefault = "codex"\n'
-        '[agent.auth]\nclaude = "api_key"\ncodex = "subscription"\n',
-        encoding="utf-8",
+        '[agent.auth]\nclaude = "api_key"\ncodex = "subscription"\n', encoding="utf-8"
     )
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_API_KEY")
     if broken:
@@ -630,8 +635,8 @@ def _project_with_agent_section(root: Path, agent_toml: str) -> Path:
 @pytest.mark.parametrize(
     ("agent_toml", "named"),
     [
-        ('default = "claude"\nauth = "auto"\n', "auth = 'auto'"),
-        ('default = "codex"\n[agent.auth]\ncodex = "auto"\n', "[agent.auth] codex = 'auto'"),
+        ('auth = "auto"\n', "auth = 'auto'"),
+        ('[agent.auth]\ncodex = "auto"\n', "[agent.auth] codex = 'auto'"),
     ],
     ids=["string", "table"],
 )
@@ -656,7 +661,7 @@ def test_missing_or_visitor_auth_outside_a_hand_written_sandbox_bills_the_subscr
     """The host, a CI runner and a hand-made devcontainer have no env hand-off."""
     pin_venue(monkeypatch, inside=inside)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-exported-api-key")
-    project = _project_with_agent_section(clean_env, f'default = "claude"\n{auth_line}')
+    project = _project_with_agent_section(clean_env, auth_line)
 
     assert bc.load_agent_settings(project).auth_for("claude") == "subscription"
 
@@ -703,7 +708,7 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
     [
         pytest.param(
             True,
-            '[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n',
+            '[agent]\nauth = "subscription"\n',
             (),
             None,
             1,
@@ -713,7 +718,7 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
         ),
         pytest.param(
             True,
-            '[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n',
+            '[agent]\nauth = "subscription"\n',
             ("claude", "codex"),
             None,
             0,
@@ -723,7 +728,7 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
         ),
         pytest.param(
             False,
-            '[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n',
+            '[agent]\nauth = "subscription"\n',
             (),
             None,
             0,
@@ -733,7 +738,7 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
         ),
         pytest.param(
             False,
-            '[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n',
+            '[agent]\nauth = "subscription"\n',
             ("claude", "codex"),
             None,
             0,
@@ -743,17 +748,16 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
         ),
         pytest.param(
             False,
-            '[agent]\nclis = ["codex"]\nauth = "api_key"\n',
+            '[agent]\nauth = "api_key"\n',
             (),
-            '[agent]\nclis = ["claude"]\nauth = "subscription"\n',
+            '[agent]\nauth = "subscription"\n',
             0,
-            ["claude: auth policy 'subscription'", "checked inside the Sandbox"],
-            ["codex", "api_key", "cannot authenticate"],
+            ["claude: auth policy 'subscription'", "codex: auth policy 'subscription'"],
+            ["api_key", "cannot authenticate"],
             id="host-external-booley-dir",
         ),
         pytest.param(
             False,
-            '[agent]\nclis = ["claude", "codex"]\n'
             '[agent.auth]\nclaude = "subscription"\ncodex = "api_key"\n',
             (),
             None,
@@ -767,7 +771,6 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
         ),
         pytest.param(
             False,
-            '[agent]\nclis = ["claude", "codex"]\n'
             '[agent.auth]\nclaude = "subscription"\ncodex = "gateway"\n',
             ("codex",),
             None,
@@ -829,12 +832,10 @@ def test_auth_status_in_sandbox_mounted_booley_dir(clean_env, monkeypatch, capsy
     pin_venue(monkeypatch, inside=True)
     root = clean_env / "project"
     (root / ".booley").mkdir(parents=True)
-    (root / ".booley" / "booley.toml").write_bytes(
-        b'[agent]\nclis = ["claude"]\nauth = "subscription"\n'
-    )
+    (root / ".booley" / "booley.toml").write_bytes(b'[agent]\nauth = "api_key"\n')
     mounted = root / "mounted-booley"
     mounted.mkdir()
-    (mounted / "booley.toml").write_bytes(b'[agent]\nclis = ["claude"]\nauth = "subscription"\n')
+    (mounted / "booley.toml").write_bytes(b'[agent]\nauth = "subscription"\n')
     monkeypatch.setenv("BOOLEY_DIR", str(mounted))
     code = auth_cmd.run_auth(argparse.Namespace(status=True, app=None), root)
     output = capsys.readouterr().out
@@ -855,13 +856,11 @@ def test_auth_status_host_external_booley_dir_expands_tilde_and_rejects_retired(
     pin_venue(monkeypatch, inside=False)
     root = clean_env / "project"
     (root / ".booley").mkdir(parents=True)
-    (root / ".booley" / "booley.toml").write_bytes(
-        b'[agent]\nclis = ["codex"]\nauth = "api_key"\n'
-    )
+    (root / ".booley" / "booley.toml").write_bytes(b'[agent]\nauth = "api_key"\n')
     home = clean_env / "home"
     ext = home / "ext-booley"
     ext.mkdir(parents=True)
-    (ext / "booley.toml").write_bytes(b'[agent]\nclis = ["claude"]\nauth = "subscription"\n')
+    (ext / "booley.toml").write_bytes(b'[agent]\nauth = "subscription"\n')
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
 
@@ -871,7 +870,7 @@ def test_auth_status_host_external_booley_dir_expands_tilde_and_rejects_retired(
     output = capsys.readouterr().out
     assert code == 0
     assert "claude: auth policy 'subscription'" in output
-    assert "codex" not in output
+    assert "api_key" not in output
 
     # An external BOOLEY_DIR setting [project].dir must raise instead of falling back to local .booley.
     invalid = clean_env / "legacy" / "state"

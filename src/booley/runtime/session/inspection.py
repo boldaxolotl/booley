@@ -24,7 +24,7 @@ from pathlib import Path, PurePosixPath
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config import agent_app
-from booley.config.agent import AGENT_CLIS, RetiredAuthError
+from booley.config.agent import RetiredAuthError
 from booley.config.eda import EdaConfig
 from booley.core import booley_dir_parts, docker_cli, sandbox_layout
 from booley.core.booley_dir import BOOLEY_DIR_NAME
@@ -60,8 +60,6 @@ class RuntimeInspectionRequest:
     project_root: Path
     image: str
     docker_exe: str | None
-    declared_provider: str | None = None
-    declared_clis: tuple[str, ...] | None = None
     eda: dict[str, EdaConfig] | None = None
     fpga_enabled: bool = False
     booley_dir: Path | None = None
@@ -207,19 +205,32 @@ def _check_issued_spec(request: RuntimeInspectionRequest, report: Findings) -> N
 def _preconditions_current(
     request: RuntimeInspectionRequest, spec: _InspectedSpec, report: Findings
 ) -> bool:
-    """Whether provider, image and credential policy allow a drift comparison.
+    """Whether the Agent CLI record, image and credential policy allow a drift comparison.
 
     *request.image* is the project-resolved ``[sandbox].image``; the spec's own
     image must match it, else the Sandbox runs a stale image.
-    *request.declared_provider* is the project's *explicit* ``[agent] default`` and
-    *request.declared_clis* its explicit ``[agent] clis`` (``None`` = undeclared); the
-    spec's recorded Agent CLI set must match them.
     """
-    if not _provider_current(request, spec, report) or not _image_current(request, spec, report):
+    if not _cli_record_readable(request, spec, report) or not _image_current(
+        request, spec, report
+    ):
         return False
     if spec.app is None or spec.app not in auth_token.CREDENTIALS:
         return True
     return _credential_policy_inspectable(request, spec.app, report, issued=spec.issued)
+
+
+def _cli_record_readable(
+    request: RuntimeInspectionRequest, spec: _InspectedSpec, report: Findings
+) -> bool:
+    """Whether the spec's Agent CLI record parses: the Sandbox seeds each CLI it lists."""
+    if spec.app is None or spec.app == agent_app.AUTO_APP:
+        return True
+    try:
+        spec.cli_policies()
+    except ValueError as exc:
+        report.fail(f"{spec.source} Agent CLI record is malformed: {exc}", request.remedy)
+        return False
+    return True
 
 
 def _host_authority_remedy() -> str:
@@ -227,63 +238,6 @@ def _host_authority_remedy() -> str:
     if runtime_context.in_hand_written_sandbox():
         return HAND_WRITTEN_SANDBOX_STEPS
     return session_runtime.SANDBOX_HOST_INSPECTION_REMEDY
-
-
-def _provider_current(
-    request: RuntimeInspectionRequest, spec: _InspectedSpec, report: Findings
-) -> bool:
-    """Whether the spec's provider and Agent CLI set agree with ``[agent]``."""
-    pinned = request.declared_provider
-    if pinned is not None and spec.app == agent_app.AUTO_APP:
-        # "auto" resolves per start; a Sandbox without the pinned app's
-        # credential registers the other app while Specialists keep the pin.
-        _spec_warning(
-            request,
-            report,
-            f"devcontainer.json BOOLEY_AGENT_APP 'auto' may resolve to an app other than "
-            f"the [agent] default '{pinned}': without that app's credential the session "
-            f"registers the other app while Specialists still use '{pinned}'; remove "
-            f"[agent] default (or its older name provider) or set BOOLEY_AGENT_APP to '{pinned}'",
-        )
-        return True
-    return _cli_set_current(request, spec, report)
-
-
-def _cli_set_current(
-    request: RuntimeInspectionRequest, spec: _InspectedSpec, report: Findings
-) -> bool:
-    """Whether the spec's recorded Agent CLI set and its app agree with ``[agent]``.
-
-    A Booley-issued record lists every Agent CLI, whatever ``[agent] clis`` lists; a
-    hand-written one lists ``[agent] clis``. Either way ``BOOLEY_AGENT_APP`` is listed.
-    A record issued before every Sandbox offered both CLIs lists ``[agent] clis`` too,
-    and passes until its next start reissues it.
-    """
-    declared = request.declared_clis or (
-        (pinned,) if (pinned := request.declared_provider) else None
-    )
-    if declared is None or spec.app is None or spec.app == agent_app.AUTO_APP:
-        return True
-    try:
-        recorded = tuple(spec.cli_policies())
-    except ValueError as exc:
-        report.fail(f"{spec.source} Agent CLI record is malformed: {exc}", request.remedy)
-        return False
-    expected = f"[agent] clis {list(declared)}"
-    if spec.issued:
-        expected = f"both Agent CLIs {list(AGENT_CLIS)} with BOOLEY_AGENT_APP in {expected}"
-    allowed = (set(declared), set(AGENT_CLIS)) if spec.issued else (set(declared),)
-    if set(recorded) not in allowed or (
-        spec.app in auth_token.CREDENTIALS and spec.app not in declared
-    ):
-        report.fail(
-            f"{spec.source} Agent CLIs {list(recorded)} (BOOLEY_AGENT_APP '{spec.app}') != "
-            f"{expected}: the Sandbox seeds credentials and state for a "
-            "different set, and the Booley MCP entry may be registered for the wrong CLI",
-            request.remedy,
-        )
-        return False
-    return True
 
 
 def _image_current(
@@ -334,18 +288,11 @@ def _credential_policy_inspectable(
     from booley.core.checkout_role import SourceCheckoutProjectError
 
     try:
-        found = project_credential_policies(
-            request.project_root, booley_dir=request.booley_dir, selected=app
-        )
+        found = project_credential_policies(request.project_root, booley_dir=request.booley_dir)
         # Called only for its errors: a policy that cannot be planned cannot be seeded.
-        # A hand-written Sandbox seeds only the CLIs it lists.
-        listed = found.clis if app in found.clis else (app,)
-        for cli in found.issued_clis(app) if issued else listed:
-            auth_token.credential_plan(
-                cli,
-                found.policies.get(cli, found.policies[found.default]),
-                include_login_file=False,
-            )
+        # A hand-written Sandbox seeds only its BOOLEY_AGENT_APP (ADR 0110).
+        for cli in found.issued_clis(app) if issued else (app,):
+            auth_token.credential_plan(cli, found.policies[cli], include_login_file=False)
     except (
         BackendConfigError,
         BooleyLayoutError,

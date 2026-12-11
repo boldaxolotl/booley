@@ -1,4 +1,4 @@
-"""Doctor audits the credential of every Agent CLI a Project allows."""
+"""Doctor audits the credential of Claude and of each Agent CLI a ``[models]`` entry runs on."""
 
 from __future__ import annotations
 
@@ -91,17 +91,27 @@ def _with_id(findings, check_id: str, subject: str) -> list[DiagnosticFinding]:
     return [f for f in findings if (f.check_id, f.subject) == (check_id, subject)]
 
 
+# A [models] list entry on Codex makes Doctor audit Codex without requiring it; a string
+# pin requires it.
+_LISTED_CODEX = {"reviewer": ["claude-opus-5-5", "gpt-5"]}
+_PINNED_CODEX = {"reviewer": "gpt-5"}
+
+
 @pytest.mark.parametrize(
     ("codex_auth", "models", "severity"),
     [
-        # Under subscription inside the Sandbox every listed CLI fails when signed out.
-        ("subscription", None, Severity.FAIL),
-        ("api_key", None, Severity.WARN),
+        # Under subscription inside the Sandbox every audited CLI fails when signed out.
+        ("subscription", _LISTED_CODEX, Severity.FAIL),
+        ("api_key", _LISTED_CODEX, Severity.WARN),
         # A non-default CLI that a [models] pin runs a Specialist on FAILs under every policy.
-        ("subscription", {"reviewer": "gpt-5"}, Severity.FAIL),
-        ("api_key", {"reviewer": "gpt-5"}, Severity.FAIL),
+        ("subscription", _PINNED_CODEX, Severity.FAIL),
+        ("api_key", _PINNED_CODEX, Severity.FAIL),
         # Guard: a pin on the default CLI leaves an api_key secondary CLI at its WARN.
-        ("api_key", {"reviewer": "claude-sonnet-5-5"}, Severity.WARN),
+        (
+            "api_key",
+            {"reviewer": "claude-sonnet-5-5", "coverage_analyst": ["claude-opus-5-5", "gpt-5"]},
+            Severity.WARN,
+        ),
     ],
     ids=["subscription", "api-key", "pinned-subscription", "pinned-api-key", "pin-on-default"],
 )
@@ -112,9 +122,7 @@ def test_other_allowed_cli_missing_credentials(
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-x")
     auth = {"claude": "subscription", "codex": codex_auth}
 
-    findings = _without_pin(
-        _findings(tmp_path, models=models, clis=["claude", "codex"], default="claude", auth=auth)
-    )
+    findings = _without_pin(_findings(tmp_path, models=models, auth=auth))
 
     (missing,) = _with_id(findings, "agent.credential-missing", "codex")
     assert missing.severity is severity
@@ -125,7 +133,7 @@ def test_other_allowed_cli_missing_credentials(
 
 
 @pytest.mark.parametrize(
-    ("models", "severity"), [({"reviewer": "gpt-5"}, Severity.FAIL), (None, Severity.WARN)]
+    ("models", "severity"), [(_PINNED_CODEX, Severity.FAIL), (_LISTED_CODEX, Severity.WARN)]
 )
 def test_specialist_pinned_gateway_codex_grades_like_default(
     home, tmp_path, monkeypatch, models, severity
@@ -138,7 +146,7 @@ def test_specialist_pinned_gateway_codex_grades_like_default(
     monkeypatch.setenv("BOOLEY_GATEWAY_TOKEN_COMMAND", command)
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-x")
 
-    findings = _findings(tmp_path, models=models, clis=["claude", "codex"], default="claude")
+    findings = _findings(tmp_path, models=models)
 
     (missing,) = _with_id(findings, "agent.credential-missing", "codex")
     assert missing.severity is severity
@@ -149,10 +157,7 @@ def test_default_cli_missing_credentials_fail(home, tmp_path, monkeypatch):
     pin_venue(monkeypatch, inside=True)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     findings = _findings(
-        tmp_path,
-        clis=["claude", "codex"],
-        default="claude",
-        auth={"claude": "subscription", "codex": "api_key"},
+        tmp_path, models=_LISTED_CODEX, auth={"claude": "subscription", "codex": "api_key"}
     )
 
     (missing,) = _with_id(findings, "agent.credential-missing", "claude")
@@ -173,58 +178,52 @@ def test_default_cli_missing_credential_carries_login_fix(
 ):
     pin_venue(monkeypatch, inside=True)
     if auth == auth_token.VISITOR_AUTH:
-        _record_visitor(monkeypatch, "codex")
-    agent = {"clis": ["codex"], "default": "codex", **({"auth": auth} if auth else {})}
-    findings = _findings(tmp_path, **agent)
+        _record_visitor(monkeypatch, "claude")
+    findings = _findings(tmp_path, **({"auth": auth} if auth else {}))
 
-    (missing,) = _with_id(findings, "agent.credential-missing", "codex")
+    (missing,) = _with_id(findings, "agent.credential-missing", "claude")
     assert missing.severity is severity
-    assert missing.fix == auth_token.missing_credential_fix("codex", policy)
+    assert missing.fix == auth_token.missing_credential_fix("claude", policy)
     if policy == "subscription":
-        assert "Sign in to Codex" in missing.fix
+        assert "Sign in to Claude" in missing.fix
     else:
-        assert missing.fix.startswith("codex login")
+        assert missing.fix == "run claude and use /login"
 
 
-def test_single_cli_project_output_is_unchanged(home, tmp_path, monkeypatch):
-    """The other CLI's login is present and installed, yet it is never audited."""
+def test_codex_is_not_audited_without_a_models_entry(home, tmp_path, monkeypatch):
+    """Codex's login is present and installed, yet no [models] entry runs on it: unaudited."""
     _login(home, "claude")
     _login(home, "codex")
-    for only, label, login in (
-        ("claude", "Claude Code", home / ".claude/.credentials.json"),
-        ("codex", "Codex", home / ".codex/auth.json"),
-    ):
-        _record_visitor(monkeypatch, only)
-        findings = _without_pin(
-            _findings(tmp_path, clis=[only], default=only, auth=auth_token.VISITOR_AUTH)
-        )
+    _record_visitor(monkeypatch, "claude")
+    findings = _without_pin(_findings(tmp_path, auth=auth_token.VISITOR_AUTH))
 
-        rows = [f for f in findings if f.message.startswith(f"{label} auth:")]
-        assert [(f.severity.name, f.check_id, f.message, f.fix) for f in rows] == [
-            ("PASS", None, f"{label} auth: {login}", "")
-        ]
-        assert not [f for f in findings if f.check_id == "agent.rotation-risk"]
-        agent_rows = [f for f in findings if (f.check_id or "").startswith("agent.")]
-        assert {f.subject for f in agent_rows} <= {None, only}
+    rows = [f for f in findings if f.message.startswith(("Claude Code auth:", "Codex auth:"))]
+    assert [(f.severity.name, f.check_id, f.message, f.fix) for f in rows] == [
+        ("PASS", None, f"Claude Code auth: {home / '.claude/.credentials.json'}", "")
+    ]
+    assert not [f for f in findings if f.check_id == "agent.rotation-risk"]
+    agent_rows = [f for f in findings if (f.check_id or "").startswith("agent.")]
+    assert {f.subject for f in agent_rows} <= {None, "claude"}
 
 
 _RETIRED = "auth 'auto' is retired"
-_CLAUDE = {"clis": ["claude", "codex"], "default": "claude"}
 _NOT_SET = "auth is not set"
 _TABLE = "with an [agent.auth] table that "
 
 
 @pytest.mark.parametrize(
-    ("agent", "logins", "env", "expected"),
+    ("agent", "models", "logins", "env", "expected"),
     [
         (
-            {"clis": ["claude"], "default": "claude"},
+            {},
+            None,
             [],
             {"ANTHROPIC_API_KEY": "sk-ant-api03-x"},
             [("claude", _NOT_SET, "api_key", 'set auth = "api_key" under [agent]')],
         ),
         (
-            {**_CLAUDE, "auth": "auto"},
+            {"auth": "auto"},
+            _LISTED_CODEX,
             ["claude"],
             {"OPENAI_API_KEY": "sk-test"},
             [
@@ -233,13 +232,15 @@ _TABLE = "with an [agent.auth] table that "
             ],
         ),
         (
-            {**_CLAUDE, "auth": {"claude": "subscription"}},
+            {"auth": {"claude": "subscription"}},
+            _LISTED_CODEX,
             ["claude"],
             {"OPENAI_API_KEY": "sk-test"},
             [("codex", _NOT_SET, "api_key", 'set codex = "api_key" under [agent.auth]')],
         ),
         (
-            {"clis": ["codex"], "default": "codex", "auth": {"codex": "auto"}},
+            {"auth": {"claude": "subscription", "codex": "auto"}},
+            _LISTED_CODEX,
             ["codex"],
             {},
             [("codex", _RETIRED, "subscription", 'set codex = "subscription" under [agent.auth]')],
@@ -248,14 +249,14 @@ _TABLE = "with an [agent.auth] table that "
     ids=["missing-string", "auto-string", "missing-table", "auto-table"],
 )
 def test_unrecorded_auth_fails_with_detected_value(
-    home, tmp_path, monkeypatch, agent, logins, env, expected
+    home, tmp_path, monkeypatch, agent, models, logins, env, expected
 ):
     for cli in logins:
         _login(home, cli)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
 
-    fails = _pin_fails(_findings(tmp_path, **agent))
+    fails = _pin_fails(_findings(tmp_path, models=models, **agent))
 
     assert [(f.subject, f.message) for f in fails] == [
         (cli, f"{cli}: booley.toml [agent] {state}; detected: {value}")
@@ -270,8 +271,8 @@ def test_recorded_subscription_passes_with_an_exported_api_key(home, tmp_path, m
     _login(home, "claude")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-x")
 
-    recorded = _findings(tmp_path, clis=["claude"], default="claude", auth="subscription")
-    unrecorded = _findings(tmp_path, clis=["claude"], default="claude")
+    recorded = _findings(tmp_path, auth="subscription")
+    unrecorded = _findings(tmp_path)
 
     assert _agent_fails(recorded) == []
     assert [f.message.rsplit("; ", 1)[-1] for f in _pin_fails(unrecorded)] == [
@@ -285,17 +286,17 @@ _VISITOR_STATE = "'visitor' applies only in a Sandbox set up by hand"
 @pytest.mark.parametrize(
     ("inside", "env", "auth", "failed", "state"),
     [
-        (True, {}, {}, ["codex", "claude"], "is not set"),
-        (True, {"BOOLEY_PRIMARY_AUTH": "api_key"}, {}, ["codex", "claude"], "is not set"),
+        (True, {}, {}, ["claude", "codex"], "is not set"),
+        (True, {"BOOLEY_PRIMARY_AUTH": "api_key"}, {}, ["claude", "codex"], "is not set"),
         (True, {}, {"auth": "visitor"}, [], ""),
         (
             True,
             {"BOOLEY_AGENT_CLIS": "codex=subscription,claude=subscription"},
             {"auth": "visitor"},
-            ["codex", "claude"],
+            ["claude", "codex"],
             _VISITOR_STATE,
         ),
-        (False, {}, {"auth": "visitor"}, ["codex", "claude"], _VISITOR_STATE),
+        (False, {}, {"auth": "visitor"}, ["claude", "codex"], _VISITOR_STATE),
     ],
     ids=[
         "hand-written-missing",
@@ -313,7 +314,7 @@ def test_auth_check_accepts_visitor_only_in_a_hand_written_sandbox(
     for name, value in {"BOOLEY_AGENT_APP": "codex", "BOOLEY_AGENT_CLIS": "", **env}.items():
         monkeypatch.setenv(name, value)
 
-    findings = _findings(tmp_path, clis=["codex", "claude"], default="codex", **auth)
+    findings = _findings(tmp_path, models=_LISTED_CODEX, **auth)
 
     assert [f.message for f in _pin_fails(findings)] == [
         f"{cli}: booley.toml [agent] auth {state}; detected: subscription" for cli in failed
@@ -330,13 +331,13 @@ def _project(tmp_path, agent):
     return doctor.ProjectAudit(tmp_path, tmp_path / ".booley", {"agent": agent}, "")
 
 
-def test_auto_narrowing_keeps_a_listed_codex_from_gatewaying_claude(tmp_path, monkeypatch):
+def test_codex_on_the_gateway_never_gateways_claude(tmp_path, monkeypatch):
     from booley.config.agent_app import AgentAppChoice
     from booley.harness import doctor_agent_credentials
 
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "gateway")
     pin_venue(monkeypatch, inside=True)
-    agent = {"clis": _BOTH, "auth": {"claude": "subscription", "codex": "gateway"}}
+    agent = {"auth": {"claude": "subscription", "codex": "gateway"}}
     choice = AgentAppChoice("claude", None, "only Claude is logged in", ("claude",))
 
     audit = doctor_agent_credentials._agent_audit(_project(tmp_path, agent), choice)
@@ -345,13 +346,27 @@ def test_auto_narrowing_keeps_a_listed_codex_from_gatewaying_claude(tmp_path, mo
     assert audit.policy("claude") == "subscription"
 
 
+@pytest.mark.parametrize(
+    "models",
+    [{"reviewer": " gpt-6.1-sol "}, {"reviewer": [" gpt-6.1-sol "]}],
+    ids=["string", "list"],
+)
+def test_padded_models_entry_audits_its_cli(tmp_path, models):
+    """A padded ``[models]`` entry loads stripped, so Doctor audits the CLI it runs on."""
+    from booley.harness import doctor, doctor_agent_credentials
+
+    project = doctor.ProjectAudit(tmp_path, tmp_path / ".booley", {"models": models}, "")
+
+    assert doctor_agent_credentials._agent_audit(project, None).allowed == ("claude", "codex")
+
+
 def test_auto_choice_does_not_undo_a_refused_agent_table(tmp_path, monkeypatch):
     from booley.config.agent_app import AgentAppChoice
     from booley.harness import doctor_agent_credentials
 
     monkeypatch.delenv("BOOLEY_PRIMARY_AUTH", raising=False)
     pin_venue(monkeypatch, inside=False)
-    agent = {"default": "claude", "clis": ["codex"], "auth": "api_key"}
+    agent = {"provider": "bogus", "auth": "api_key"}
     choice = AgentAppChoice("claude", None, "both logged in", tuple(_BOTH))
 
     audit = doctor_agent_credentials._agent_audit(_project(tmp_path, agent), choice)
@@ -362,11 +377,16 @@ def test_auto_choice_does_not_undo_a_refused_agent_table(tmp_path, monkeypatch):
 _GW_ENV = {"BOOLEY_GATEWAY_URL": "https://gw.example/v1", "BOOLEY_GATEWAY_TOKEN": "SYNTHETIC_GW"}
 
 
+_SUBSCRIPTION = {"auth": "subscription"}
+_BOTH_PINNED = {"reviewer": "gpt-5", "coverage_analyst": "gpt-5"}
+
+
 @pytest.mark.parametrize(
-    ("agent", "logins", "env", "expected_fail", "expected_pass"),
+    ("agent", "models", "logins", "env", "expected_fail", "expected_pass"),
     [
         pytest.param(
-            {"clis": ["claude"], "default": "claude", "auth": "subscription"},
+            _SUBSCRIPTION,
+            None,
             [],
             {},
             [("claude", "Sign in to Claude")],
@@ -374,31 +394,29 @@ _GW_ENV = {"BOOLEY_GATEWAY_URL": "https://gw.example/v1", "BOOLEY_GATEWAY_TOKEN"
             id="claude-signed-out",
         ),
         pytest.param(
-            {"clis": ["codex"], "default": "codex", "auth": "subscription"},
+            _SUBSCRIPTION,
+            _BOTH_PINNED,
             [],
             {},
-            [("codex", "Sign in to Codex")],
+            [("claude", "Sign in to Claude"), ("codex", "Sign in to Codex")],
             [],
             id="codex-signed-out",
         ),
         pytest.param(
-            {"clis": ["claude"], "default": "claude", "auth": "subscription"},
-            ["claude"],
-            {},
-            [],
-            ["Claude Code auth:"],
-            id="claude-signed-in",
+            _SUBSCRIPTION, None, ["claude"], {}, [], ["Claude Code auth:"], id="claude-signed-in"
         ),
         pytest.param(
-            {"clis": ["codex"], "default": "codex", "auth": "subscription"},
-            ["codex"],
+            _SUBSCRIPTION,
+            _BOTH_PINNED,
+            ["claude", "codex"],
             {},
             [],
-            ["Codex auth:"],
+            ["Claude Code auth:", "Codex auth:"],
             id="codex-signed-in",
         ),
         pytest.param(
-            {"clis": _BOTH, "default": "claude", "auth": "subscription"},
+            _SUBSCRIPTION,
+            _LISTED_CODEX,
             ["claude"],
             {},
             [("codex", "Sign in to Codex")],
@@ -406,11 +424,8 @@ _GW_ENV = {"BOOLEY_GATEWAY_URL": "https://gw.example/v1", "BOOLEY_GATEWAY_TOKEN"
             id="unpinned-secondary-codex-signed-out",
         ),
         pytest.param(
-            {
-                "clis": _BOTH,
-                "default": "claude",
-                "auth": {"claude": "subscription", "codex": "gateway"},
-            },
+            {"auth": {"claude": "subscription", "codex": "gateway"}},
+            _LISTED_CODEX,
             [],
             _GW_ENV,
             [("claude", "Sign in to Claude")],
@@ -420,7 +435,7 @@ _GW_ENV = {"BOOLEY_GATEWAY_URL": "https://gw.example/v1", "BOOLEY_GATEWAY_TOKEN"
     ],
 )
 def test_sandbox_login_in_sandbox_grades_cli_signin(
-    home, tmp_path, monkeypatch, agent, logins, env, expected_fail, expected_pass
+    home, tmp_path, monkeypatch, agent, models, logins, env, expected_fail, expected_pass
 ):
     """AC1: in-Sandbox subscription CLIs fail naming T3 sign-in when signed out, pass when signed in."""
     pin_venue(monkeypatch, inside=True)
@@ -428,7 +443,7 @@ def test_sandbox_login_in_sandbox_grades_cli_signin(
         monkeypatch.setenv(name, value)
     for cli in logins:
         _login(home, cli)
-    findings = _findings(tmp_path, **agent)
+    findings = _findings(tmp_path, models=models, **agent)
     for cli, action in expected_fail:
         (missing,) = _with_id(findings, "agent.credential-missing", cli)
         assert missing.severity is Severity.FAIL
@@ -446,11 +461,9 @@ def test_sandbox_login_in_sandbox_mounted_booley_dir(home, tmp_path, monkeypatch
     pin_venue(monkeypatch, inside=True)
     mounted = tmp_path / "mounted-booley"
     mounted.mkdir()
-    (mounted / "booley.toml").write_bytes(
-        b'[agent]\nclis = ["claude"]\ndefault = "claude"\nauth = "subscription"\n'
-    )
+    (mounted / "booley.toml").write_bytes(b'[agent]\nauth = "subscription"\n')
     monkeypatch.setenv("BOOLEY_DIR", str(mounted))
-    findings = _findings(tmp_path, clis=["claude"], default="claude", auth="subscription")
+    findings = _findings(tmp_path, auth="subscription")
     (missing,) = _with_id(findings, "agent.credential-missing", "claude")
     assert missing.severity is Severity.FAIL
     assert "Sign in to Claude" in missing.message

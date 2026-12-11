@@ -659,9 +659,9 @@ def _doctor_findings(root: Path, monkeypatch) -> list:
     config = root / ".booley" / "booley.toml"
     # LF bytes: write_text would turn the tracked file's LF into CRLF on Windows, which
     # Doctor reports as a CRLF checkout.
-    config.write_bytes(
-        config.read_bytes() + b'\n[agent]\ndefault = "claude"\nauth = "subscription"\n'
-    )
+    # Host init still writes the retired [agent] default, which Doctor warns about, until
+    # #7237 stops it; the healthy Project records only auth.
+    config.write_bytes(config.read_bytes() + b'\n[agent]\nauth = "subscription"\n')
     _issue_sandbox(root, monkeypatch)
     serve_healthy_doctor_host(monkeypatch, root)
     result = doctor.run_doctor_result(argparse.Namespace(deep=False), root, record_clean=False)

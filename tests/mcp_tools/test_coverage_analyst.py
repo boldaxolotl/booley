@@ -649,7 +649,7 @@ def test_candidate_is_advice_with_its_source_line_digest(
 
 def test_cli_analysis_never_loads_or_saves_harness_criteria(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "claude")  # the Sandbox spec hand-off
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")  # the Sandbox spec hand-off
     path = persist_coverage_record(tmp_path)
     state = tmp_path / "state.json"
     state.write_text("intentionally not a Harness state")
@@ -670,7 +670,7 @@ def test_cli_analysis_never_loads_or_saves_harness_criteria(tmp_path, monkeypatc
 
 def test_cli_analysis_writes_no_development_state(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "claude")  # the Sandbox spec hand-off
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")  # the Sandbox spec hand-off
     monkeypatch.delenv("BOOLEY_STATE_FILE", raising=False)
     path = persist_coverage_record(tmp_path)
     result = CoverageAnalystSpecialist(model=Model()).execute_cli(

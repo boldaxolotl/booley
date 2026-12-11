@@ -5,7 +5,7 @@ of it raises the dedicated ``ModelUnavailableError``. A *list* of model IDs is a
 deliberately undocumented form (one Project, here the Codespaces demo, must work for
 visitors with different logins). At each Specialist launch the list is walked in order:
 
-* An entry whose Agent CLI is outside ``[agent] clis`` or has no login is skipped
+* An entry whose Agent CLI has no login or is not offered by this Sandbox is skipped
   without a model call.
 * The first remaining entry runs. If the provider refuses that model
   (``ModelUnavailableError``) the next entry is tried.
@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 REASON_NOT_LOGGED_IN = "Agent CLI {cli} is not logged in"
-REASON_NOT_ALLOWED = "Agent CLI {cli} is not in [agent] clis"
+REASON_NOT_OFFERED = "this Sandbox does not offer Agent CLI {cli}"
 REASON_REMEMBERED = "refused by the provider earlier in this process"
 REASON_REFUSED = "refused by the provider"
 
@@ -80,13 +80,14 @@ def entry_skip_reason(
     """Why list entry *model* cannot run at launch, or ``None`` when it may be tried.
 
     Makes no model call. Checked in the order a visitor reads it: a missing login first,
-    then the allowed-CLI set, then (when *remembered*) an earlier refusal in this process.
+    then the CLIs this Sandbox offers, then (when *remembered*) an earlier refusal in this
+    process.
     """
     cli = settings.cli_for_model_id(model)
     if not auth_token.cli_logged_in(cli, settings.auth_for(cli)):
         return REASON_NOT_LOGGED_IN.format(cli=cli)
-    if cli not in settings.clis:
-        return REASON_NOT_ALLOWED.format(cli=cli)
+    if cli not in offered_agent_clis():
+        return REASON_NOT_OFFERED.format(cli=cli)
     if remembered and (cli, model) in _REFUSED:
         return REASON_REMEMBERED
     return None

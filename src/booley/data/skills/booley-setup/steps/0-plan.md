@@ -761,12 +761,12 @@ separate columns (see "How a row resolves"). The standard checklist:
     Unattended: take the default, **`sim`, not `none`** for that identical-tool
     case, otherwise `none`; record `inferred` with confidence, **no star**
     (or `evidence-forced` where no tool matches).
-19. **Agent backend (provider)** — preserve the provider and auth policy that
-    `booley init` already recorded in `[agent]`. Record the row as `pre-set`
-    with that table as evidence; the setup plan does not re-litigate it. A
-    Project may omit one of these fields. In that case ask only for the
-    missing choice and record it explicitly: the codebase cannot reveal which
-    account the user intends to bill, and neither provider may be inferred.
+19. **Agent backend (billing)** — preserve the auth policy that `booley init`
+    already recorded in `[agent]`. Record the row as `pre-set` with that table
+    as evidence; the setup plan does not re-litigate it. Booley offers both
+    Agent CLIs and picks the first usable one, so the plan chooses no CLI.
+    When `auth` is missing, ask only for it and record it explicitly: the
+    codebase cannot reveal which account the user intends to bill.
 23. **Tech Cell Replacement** — one Project-wide mapping shared by all enabled
     synthesis Targets, with each Target recording only the subset it reaches.
     Record the Flow-supplied physical-library family and verified Liberty/LEF
@@ -822,7 +822,7 @@ Refine the decision sheet with concrete options and their tradeoffs:
   decision that depends on it. The current **frontier** is every unresolved
   decision whose prerequisites are already settled. High-impact choices such
   as flow routing, TB flavor, image/toolchain, and the **agent backend** (row
-  19, `claude` vs `codex`) naturally sit near the roots because reversing one
+  19, the billing policy) naturally sit near the roots because reversing one
   late would invalidate much of the sheet.
 - **Ask the whole frontier in one round**, then wait for the user's answers.
   Every question carries a recommended answer, the evidence behind it, and the

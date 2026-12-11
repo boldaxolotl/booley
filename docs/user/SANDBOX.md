@@ -375,9 +375,9 @@ preview the change.
 
 ## Agent CLI logins in the Sandbox
 
-Every Sandbox offers both Agent CLIs, Claude Code and Codex, whatever
-[`[agent] clis`](CONFIG.md#agent-clis-agent) lists. Each one bills under its
-own [`auth`](CONFIG.md#pinning-what-bills-agent-auth). Under `subscription`,
+Every Sandbox offers both [Agent CLIs](CONFIG.md#agent-clis-agent), Claude
+Code and Codex. Each one bills under its own
+[`auth`](CONFIG.md#pinning-what-bills-agent-auth). Under `subscription`,
 the Sandbox never reads or copies host logins; sign each CLI in once per
 Sandbox inside Booley UI (**Sign in to Claude** / **Sign in to Codex**), and
 the login and session history stay across restarts and rebuilds. Under
@@ -388,10 +388,9 @@ variables or first run `booley auth --cli codex`,
 again.
 
 Booley's tools and skills work in both CLIs, so a plain `claude` or `codex` in
-a container terminal has them. Specialists use the `default` CLI unless their
-model needs another CLI in `[agent] clis`.
+a container terminal has them.
 
-After changing `auth` or `default`,
+After changing `auth`,
 [apply the change](#after-changing-sandbox-settings). Changing `auth` changes
 which API keys the Sandbox receives and which sign-in actions Booley UI offers,
 and the agent inside can edit `booley.toml`, so review `[agent]` edits before
