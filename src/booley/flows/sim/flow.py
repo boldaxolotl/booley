@@ -25,6 +25,7 @@ from booley.config.feature_flags import enabled_features, feature_enabled
 from booley.config.project_config import lookup_target_section
 from booley.core.directories import make_directories
 from booley.core.file_lock import LockContentionError
+from booley.flows import state_retention
 from booley.flows.base import ResultCardLink
 from booley.flows.cli_help import CliHelp
 from booley.flows.display import format_flow_display_label
@@ -325,7 +326,7 @@ class SimulateFlow(
         """Simulation is a memory-admitted Sandbox workload."""
         return job_slots.CLASS_MEMORY
 
-    def report_run_kept(self, run: Path) -> bool:
+    def report_run_kept(self, run: state_retention.HeldRun) -> bool:
         """Keep an unfinished or resumed Simulation run folder from the Flow-start cleanup."""
         return simulation_run_kept(run)
 

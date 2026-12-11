@@ -5,12 +5,12 @@ from __future__ import annotations
 import errno
 import logging
 import os
-import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 from types import ModuleType
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -22,6 +22,9 @@ from booley.runtime.runtime_context import RuntimeLocation
 from tests.conftest import symlink_or_skip
 from tests.flows.invocation_doubles import replace_run
 from tests.sandbox_venue_fake import place
+
+if TYPE_CHECKING:
+    from booley.flows.state_retention import HeldRun
 
 DAY = 86_400.0
 _RETENTION_LOGGER = "booley.flows.state_retention"
@@ -91,7 +94,7 @@ def _clean(
     now: float,
     *,
     flow: str = "lint",
-    keeps: Callable[[Path], bool] = lambda _run: False,
+    keeps: Callable[[HeldRun], bool] = lambda _run: False,
     clock: Callable[[], float] = time.monotonic,
     report_dir: Path | None = None,
 ) -> None:
@@ -270,7 +273,10 @@ def test_never_deletes(tmp_path: Path, case: str) -> None:
 
     with _held(kept[0]) if case == "locked-run" else nullcontext():
         _clean(
-            tmp_path, booley_dir, now, keeps=lambda run: case == "kept-by-flow" and run.name == "1"
+            tmp_path,
+            booley_dir,
+            now,
+            keeps=lambda run: case == "kept-by-flow" and run.path.name == "1",
         )
 
     for path in kept:
@@ -572,7 +578,7 @@ def test_ancestor_replaced_by_a_link_during_the_cleanup_is_not_followed(
     _back_date(elsewhere, 400, now)
     moved: list[Path] = []
 
-    def keeps(_run: Path) -> bool:  # the run is claimed; the path above it is swapped now
+    def keeps(_run: HeldRun) -> bool:  # the run is claimed; the path above it is swapped now
         moved.append(ancestor.with_name(f"{ancestor.name}-moved"))
         ancestor.rename(moved[0])
         symlink_or_skip(ancestor, outside, target_is_directory=True)
@@ -733,7 +739,7 @@ def test_cleanup_stays_on_the_directory_it_pinned_when_a_link_above_it_moves(
     if mode == "paths":
         _as_windows(monkeypatch, tmp_path / "first" / "data")
 
-    def keeps(_run: Path) -> bool:  # the run is claimed; the link above it moves now
+    def keeps(_run: HeldRun) -> bool:  # the run is claimed; the link above it moves now
         link.unlink()
         point_at(tmp_path / "second")
         return False
@@ -744,14 +750,10 @@ def test_cleanup_stays_on_the_directory_it_pinned_when_a_link_above_it_moves(
     assert (lints[1] / "1" / "report.json").is_file()
 
 
-@pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="reads a descriptor's path")
-@pytest.mark.parametrize("linked", ["root", "upper"])
-def test_keep_rule_reads_the_tree_it_pinned_when_a_link_above_it_moves(
-    tmp_path: Path, linked: str
-) -> None:
-    from booley.flows.sim.record.run_directory_sweep import mark_resumed, simulation_run_kept
+def _resumed_pair(tmp_path: Path, now: float) -> tuple[Path, list[Path]]:
+    """Two trees ``first`` and ``second``, each with an old run 1; only ``first``'s was resumed."""
+    from booley.flows.sim.record.run_directory_sweep import mark_resumed
 
-    now = time.time()
     project = tmp_path / "project"
     project.mkdir()
     _booley_dir(project)
@@ -765,6 +767,19 @@ def test_keep_rule_reads_the_tree_it_pinned_when_a_link_above_it_moves(
             _back_date(old, 400, now)
         resumed.append(old)
         _run_folder(lint, 2, 0, now)
+    return project, resumed
+
+
+@pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="swaps a directory above a held one")
+@pytest.mark.parametrize("linked", ["root", "upper"])
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_keep_rule_reads_the_tree_it_pinned_when_a_link_above_it_moves(
+    tmp_path: Path, linked: str, when: str
+) -> None:
+    from booley.flows.sim.record.run_directory_sweep import simulation_run_kept
+
+    now = time.time()
+    project, resumed = _resumed_pair(tmp_path, now)
     link = tmp_path / "link"
 
     def point_at(base: Path) -> None:
@@ -772,79 +787,114 @@ def test_keep_rule_reads_the_tree_it_pinned_when_a_link_above_it_moves(
             link, base / "data" if linked == "root" else base, target_is_directory=True
         )
 
+    def retarget() -> None:
+        link.unlink()
+        point_at(tmp_path / "second")
+
     point_at(tmp_path / "first")
     calls = 0
 
     def clock() -> float:  # the start (1) and the first check after the root is held (2)
         nonlocal calls
         calls += 1
-        if calls == 2:
-            link.unlink()
-            point_at(tmp_path / "second")
+        if calls == 2 and when == "before":
+            retarget()
         return 0.0
 
-    _clean(
-        project,
-        link if linked == "root" else link / "data",
-        now,
-        keeps=simulation_run_kept,
-        clock=clock,
-    )
+    def keeps(run: HeldRun) -> bool:
+        if when == "during":  # the keep rule is about to read the held run
+            retarget()
+        return simulation_run_kept(run)
+
+    _clean(project, link if linked == "root" else link / "data", now, keeps=keeps, clock=clock)
 
     assert calls > 1
     assert (resumed[0] / "tool.log").is_file()
     assert (resumed[1] / "tool.log").is_file()  # the other tree was never the cleanup's
 
 
-def test_run_is_kept_when_its_pinned_path_cannot_be_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    if not hasattr(os, "O_DIRECTORY"):
-        pytest.skip("reads a descriptor's path")
+@pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="swaps a directory above a held one")
+def test_keep_rule_reads_the_run_it_holds_when_a_real_ancestor_is_swapped(tmp_path: Path) -> None:
+    from booley.flows.sim.record.run_directory_sweep import simulation_run_kept
+
     now = time.time()
-    booley_dir = _booley_dir(tmp_path)
-    run = _run_folder(_reports(booley_dir) / "lint", 1, 400, now)
-    inspected: list[Path] = []
+    project, resumed = _resumed_pair(tmp_path, now)
+    pinned, decoy = tmp_path / "first" / "data", tmp_path / "second" / "data"
 
-    def refuse(_self: Path) -> Path:
-        raise PermissionError(13, "denied")
+    def keeps(run: HeldRun) -> bool:  # the real directory above the run is renamed away
+        pinned.rename(tmp_path / "moved")
+        decoy.rename(pinned)
+        return simulation_run_kept(run)
 
-    monkeypatch.setattr(Path, "readlink", refuse)  # boundary: the host does not name descriptors
-    _clean(tmp_path, booley_dir, now, keeps=lambda path: inspected.append(path) or False)
+    _clean(project, pinned, now, keeps=keeps)
 
-    assert (run / "report.json").is_file()
-    assert not inspected
+    assert (tmp_path / "moved" / resumed[0].relative_to(pinned) / "tool.log").is_file()
+    assert (pinned / resumed[1].relative_to(decoy) / "tool.log").is_file()
 
 
-def test_descriptor_path_comes_from_fcntl_where_there_is_no_proc(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    if not hasattr(os, "O_DIRECTORY"):
-        pytest.skip("reads a descriptor's path")
-    if not Path("/proc/self/fd").is_dir():
-        pytest.skip("the fake answers F_GETPATH from /proc")
+@pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="checks a descriptor's directory entry")
+def test_run_replaced_while_its_keep_rule_reads_is_kept(tmp_path: Path) -> None:
     now = time.time()
     booley_dir = _booley_dir(tmp_path)
     lint = _reports(booley_dir) / "lint"
     run = _run_folder(lint, 1, 400, now)
     _run_folder(lint, 2, 0, now)
-    asked: list[Path] = []
 
-    def refuse(_self: Path) -> Path:
-        raise FileNotFoundError(2, "no /proc")
+    def keeps(_run: HeldRun) -> bool:  # another folder takes the name the rename would move
+        run.rename(lint / "elsewhere")
+        _run_folder(lint, 1, 400, now)
+        return False
 
-    real_readlink = Path.readlink
-    monkeypatch.setattr(Path, "readlink", refuse)  # boundary: the host has no /proc
-    macos = ModuleType("fcntl")
-    macos.F_GETPATH = 50  # type: ignore[attr-defined]
-    macos.fcntl = lambda fd, _command, _buffer: (  # type: ignore[attr-defined]
-        os.fsencode(real_readlink(Path(f"/proc/self/fd/{fd}"))) + b"\0"
-    )
-    monkeypatch.setitem(sys.modules, "fcntl", macos)  # boundary: macOS answers F_GETPATH
-    _clean(tmp_path, booley_dir, now, keeps=lambda path: asked.append(path) or False)
+    _clean(tmp_path, booley_dir, now, keeps=keeps)
 
-    assert not run.exists()
-    assert [path.name for path in asked] == ["1"]
+    assert (lint / "elsewhere" / "report.json").is_file()
+    assert (lint / "1" / "report.json").is_file()
+    assert not (lint / ".pruned-1").exists()
+
+
+def test_run_is_kept_when_it_goes_before_its_keep_rule_opens_it(tmp_path: Path) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    lint = _reports(booley_dir) / "lint"
+    _run_folder(lint, 1, 400, now)
+    _run_folder(lint, 2, 0, now)
+    real_child = _retention()._Directory.child
+    openings = 0
+
+    def child(self: object, name: str) -> object:  # the run's second opening finds it gone
+        nonlocal openings
+        if name == "1":
+            openings += 1
+            if openings == 2:
+                raise FileNotFoundError(errno.ENOENT, "gone", name)
+        return real_child(self, name)  # type: ignore[arg-type]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_retention()._Directory, "child", child)  # boundary: a concurrent removal
+        _clean(tmp_path, booley_dir, now)
+
+    assert (lint / "1" / "report.json").is_file()
+    assert not (lint / ".pruned-1").exists()
+
+
+@pytest.mark.parametrize("name", ["link", "fifo", "directory", "large"])
+def test_read_file_refuses_what_is_not_a_small_regular_file(tmp_path: Path, name: str) -> None:
+    (tmp_path / "plain").write_bytes(b"abcd")
+    if name == "link":
+        symlink_or_skip(tmp_path / name, tmp_path / "plain")
+    elif name == "fifo":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("no FIFOs")
+        os.mkfifo(tmp_path / name)
+    elif name == "directory":
+        (tmp_path / name).mkdir()
+    else:
+        (tmp_path / name).write_bytes(b"abcde")
+
+    with _retention()._Directory.open_root(tmp_path) as held:
+        assert held.read_file("plain", 4) == b"abcd"
+        with pytest.raises(OSError):
+            held.read_file(name, 4)
 
 
 def _track_descriptors(patch: pytest.MonkeyPatch) -> tuple[list[int], list[int]]:

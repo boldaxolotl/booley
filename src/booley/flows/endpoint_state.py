@@ -37,6 +37,7 @@ from booley.runtime.endpoint_execution import (
 )
 
 if TYPE_CHECKING:
+    from booley.flows.state_retention import HeldRun
     from booley.flows.terminal_progress import TerminalProgress
 
 logger = logging.getLogger(__name__)
@@ -147,7 +148,7 @@ class EndpointState(ABC):
         targets = target.split(",") if isinstance(target, str) else target
         self.set_report_targets([item.strip() for item in targets if item.strip()])
 
-    def report_run_kept(self, run: Path) -> bool:  # noqa: ARG002 — hook; Simulation keeps unfinished runs
+    def report_run_kept(self, run: HeldRun) -> bool:  # noqa: ARG002 — hook; Simulation keeps unfinished runs
         """Whether the Flow-start cleanup must keep this Flow's old run folder *run*."""
         return False
 

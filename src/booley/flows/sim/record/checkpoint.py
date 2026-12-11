@@ -282,6 +282,13 @@ def probe_simulation_checkpoint(
     if not path.exists():
         return None
     env = read_json_object(path, limit=CHECKPOINT_MAX_BYTES, error=SimulationRecordIntegrityError)
+    return probe_checkpoint_envelope(env, allow_elab_only=allow_elab_only)
+
+
+def probe_checkpoint_envelope(
+    env: dict[str, object], *, allow_elab_only: bool = True
+) -> CheckpointRecovery | None:
+    """Decode a parsed ``simulation.json`` as :func:`probe_simulation_checkpoint` does after reading it."""
     raise_if_retired(env)
     if "checkpoint" not in env:
         if env.get("$schema") in READABLE_PROJECTION_SCHEMAS and env.get("complete") is True:

@@ -13,6 +13,7 @@ import pytest
 
 from booley.core import booley_dir_parts
 from booley.flows.state_retention import (
+    HeldRun,
     _Directory,  # pyright: ignore[reportPrivateUsage]
     clean_checkout_state,
 )
@@ -54,7 +55,7 @@ def _data(base: Path, now: float) -> Path:
 def _clean(
     project: Path, booley_dir: Path, now: float, hook: Callable[[], None] = lambda: None
 ) -> None:
-    def keeps(_run: Path) -> bool:
+    def keeps(_run: HeldRun) -> bool:
         hook()
         return False
 

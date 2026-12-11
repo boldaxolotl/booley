@@ -27,7 +27,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, suppre
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
-from typing import IO
+from typing import IO, Protocol
 
 from booley.config.settings import RetentionConfig
 from booley.core import booley_dir_parts
@@ -111,17 +111,26 @@ def _final_path(fd: int, path: Path) -> Path:
     return path if _BY_DESCRIPTOR else windows_directory_path(fd)
 
 
-def _descriptor_path(fd: int) -> Path:
-    """The path directory *fd* is at now, every link resolved; ``OSError`` when the host cannot say."""
-    import fcntl
+class HeldRun(Protocol):
+    """A run folder the cleanup holds open: a keep rule reads it only through this.
 
-    try:
-        return Path(f"/proc/self/fd/{fd}").readlink()
-    except OSError:
-        get_path = getattr(fcntl, "F_GETPATH", None)  # macOS has no /proc
-        if get_path is None:
-            raise
-    return Path(os.fsdecode(fcntl.fcntl(fd, get_path, b"\0" * 1024)).split("\0", 1)[0])
+    Every read goes through the descriptor or handle the cleanup holds on the folder,
+    so a path replaced or a link retargeted meanwhile changes nothing it reads. A link,
+    a reparse point or a file where a directory is expected is never entered.
+    """
+
+    @property
+    def path(self) -> Path: ...
+
+    def exists(self, name: str) -> bool: ...
+
+    def is_link(self, name: str) -> bool: ...
+
+    def names(self) -> list[str]: ...
+
+    def child(self, name: str) -> AbstractContextManager[HeldRun]: ...
+
+    def read_file(self, name: str, limit: int) -> bytes: ...
 
 
 class _Directory:
@@ -184,22 +193,15 @@ class _Directory:
         with self._scan() as scan:
             return [entry.name for entry in scan]
 
-    def held_path(self, name: str) -> Path | None:
-        """A path that reads child *name* of this held directory; ``None`` when that cannot be shown.
+    def holds(self, name: str, child: _Directory) -> bool:
+        """Whether entry *name* is still the directory *child* holds.
 
-        Where entries are reached by descriptor, ``self.path`` may run through a link
-        that has since moved, so the path is read back from the descriptor and must
-        name the very entry the descriptor holds.
+        Without directory descriptors (Windows) the handle denies replacing the entry.
         """
         if not _BY_DESCRIPTOR:
-            return self.path / name  # the final path, below handles that deny renaming
-        try:
-            candidate = _descriptor_path(self._fd) / name
-            held = self.lstat(name)
-            seen = candidate.lstat()
-        except OSError:
-            return None
-        return candidate if (held.st_dev, held.st_ino) == (seen.st_dev, seen.st_ino) else None
+            return True
+        entry, held = self.lstat(name), os.fstat(child._fd)
+        return (entry.st_dev, entry.st_ino) == (held.st_dev, held.st_ino)
 
     def lstat(self, name: str) -> os.stat_result:
         if _BY_DESCRIPTOR:
@@ -226,6 +228,19 @@ class _Directory:
         if _BY_DESCRIPTOR:
             return os.open(name, flags, dir_fd=self._fd)
         return os.open(self.path / name, flags)
+
+    def read_file(self, name: str, limit: int) -> bytes:
+        """Read regular file *name* of at most *limit* bytes; ``OSError`` for a link, another kind or more."""
+        if self.is_link(name):
+            raise OSError(errno.ELOOP, "a link is never read", name)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(self.open_file(name, flags | getattr(os, "O_BINARY", 0)), "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise OSError(errno.EINVAL, "not a regular file", name)
+            raw = handle.read(limit + 1)
+        if len(raw) > limit:
+            raise OSError(errno.EFBIG, "file exceeds its size limit", name)
+        return raw
 
     def rename(self, name: str, new_name: str) -> None:
         if _BY_DESCRIPTOR:
@@ -338,7 +353,7 @@ def clean_checkout_state(
     booley_dir: Path,
     *,
     flow: str,
-    keeps: Callable[[Path], bool],
+    keeps: Callable[[HeldRun], bool],
     report_dir: Path | None = None,
     now: float | None = None,
     clock: Callable[[], float] = time.monotonic,
@@ -347,7 +362,8 @@ def clean_checkout_state(
 
     The age comes from ``[retention] flow_reports_days`` in *project_root*'s
     ``booley.toml``; ``0`` deletes nothing. *keeps* is the starting Flow's own rule
-    for a run folder that must stay. A *report_dir* chosen inside the cleaned roots
+    for a run folder that must stay; it reads the folder only through the descriptor
+    the cleanup holds on it. A *report_dir* chosen inside the cleaned roots
     turns the cleanup off for this start. Never raises.
     """
     reports = booley_dir_parts.FLOW_REPORTS.under(booley_dir)
@@ -394,7 +410,7 @@ def _custom_root_inside(report_dir: Path | None, reports: Path, console: Path) -
 
 
 def _clean_report_runs(
-    root: _Directory, flow: str, keeps: Callable[[Path], bool], sweep: _Sweep
+    root: _Directory, flow: str, keeps: Callable[[HeldRun], bool], sweep: _Sweep
 ) -> None:
     """Empty leftover tombstones, then delete each old run folder that is over."""
     if flow in {"", ".", ".."} or Path(flow).name != flow:
@@ -417,7 +433,7 @@ def _clean_report_runs(
 
 
 def _prune_run(
-    flow_dir: _Directory, name: str, keeps: Callable[[Path], bool], sweep: _Sweep
+    flow_dir: _Directory, name: str, keeps: Callable[[HeldRun], bool], sweep: _Sweep
 ) -> None:
     """Claim run folder *name* under its lock when it is old, over and not kept; then remove it."""
     lock = f".invocation-{name}.lock"
@@ -434,16 +450,26 @@ def _prune_run(
     with _taken(flow_dir, lock, required=not finished) as taken:
         if not taken:
             return
-        inspected = flow_dir.held_path(
-            name
-        )  # the folder the rename below moves, not a path that may lead elsewhere
-        if inspected is None or keeps(inspected):  # identity unproven: keep it
+        if _kept(flow_dir, name, keeps):
             return
         try:
             flow_dir.rename(name, tombstone)
         except FileNotFoundError:  # a concurrent cleanup claimed it
             return
     _attempt(flow_dir, tombstone, lambda dead: _settle(flow_dir, dead, sweep))
+
+
+def _kept(flow_dir: _Directory, name: str, keeps: Callable[[HeldRun], bool]) -> bool:
+    """Whether run folder *name* stays: the Flow's rule, reading the folder it holds, says so.
+
+    The folder that is read must be the entry the rename then moves, so one replaced
+    meanwhile, or gone, stays. The folder is closed again before the rename (Windows).
+    """
+    try:
+        with flow_dir.child(name) as run:
+            return keeps(run) or not flow_dir.holds(name, run)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
 
 
 def _settle(flow_dir: _Directory, name: str, sweep: _Sweep) -> None:
