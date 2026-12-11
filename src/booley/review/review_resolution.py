@@ -13,10 +13,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.config.protected_inputs import declaration_matches
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.measurement.metrics_file import table_header
 from booley.review.declared_reviews import (
-    REVIEWS_FILE,
     PathReviews,
     Resolve,
     ReviewsFileError,
@@ -210,7 +210,7 @@ def load_declared_reviews(checkout: Path) -> DeclaredReviews:
         OSError: the file exists but cannot be read.
         StaleTargetCatalogError: the Project's Targets changed while the catalog was built.
     """
-    path = BooleyPaths.for_checkout(checkout).checkout_dir / REVIEWS_FILE
+    path = BooleyPaths.for_checkout(checkout).path(booley_dir_parts.REVIEWS_TOML)
     try:
         raw = path.read_bytes()
     except FileNotFoundError:

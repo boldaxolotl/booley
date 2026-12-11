@@ -26,6 +26,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from booley.core import booley_dir_parts
 from booley.core.atomic_files import WriteOnceConflictError, atomic_write_once
 from booley.core.boundary import require_dict
 from booley.core.timefmt import parse_timestamp
@@ -174,7 +175,7 @@ class MeasurementStore:
 
         The directory is the Main Booley Directory, or a ``--target`` run's Job directory.
         """
-        self._root = main_booley_dir / "measurements"
+        self._root = booley_dir_parts.MEASUREMENTS.under(main_booley_dir)
 
     def write(self, run: MeasurementRun, reports: Sequence[FlowReport]) -> StoredRun:
         """Store *run* with its text reports, dropping those beyond ``REPORT_CAP_BYTES``.

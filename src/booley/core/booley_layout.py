@@ -8,19 +8,20 @@ import tomllib
 from enum import StrEnum
 from pathlib import Path
 
+from booley.core.booley_dir_parts import BOOLEY_TOML, DOCTOR_TMP, JOB_LOGS
 from booley.core.boundary import as_dict
 from booley.core.checkout_role import is_booley_source_checkout
 from booley.core.user_paths import config_dir
 
 BOOLEY_DIR_NAME = ".booley"
 # Doctor's scratch root inside the Booley Directory; deep checks write Flow reports below it.
-DOCTOR_TMP_DIR = Path("tmp") / "doctor"
+DOCTOR_TMP_DIR = DOCTOR_TMP.under(Path())
 # Doctor's per-check report folders: ``checks/<key>/<run>/flow-reports``, one per Doctor run.
 DOCTOR_CHECKS_DIR = DOCTOR_TMP_DIR / "checks"
 # Job logs inside the Booley Directory: one subdirectory per MCP session, whose Flow
 # reports live at ``<session>/.runtime/flow-reports``, plus ``standalone/`` for
 # Standalone Job logs.
-JOB_LOGS_DIR_NAME = "job_logs"
+JOB_LOGS_DIR_NAME = JOB_LOGS.under(Path()).as_posix()
 
 
 class BooleyLayoutError(RuntimeError):
@@ -87,7 +88,7 @@ def reject_project_dir_key(toml_path: Path) -> None:
 def reject_project_dir_config(root: Path) -> None:
     """Refuse ``[project].dir`` in a Project Root or its Booley Directory."""
     reject_project_dir_key(root / "booley.toml")
-    reject_project_dir_key(root / BOOLEY_DIR_NAME / "booley.toml")
+    reject_project_dir_key(BOOLEY_TOML.under(root / BOOLEY_DIR_NAME))
 
 
 def classify_layout(root: Path) -> Layout:
@@ -111,7 +112,7 @@ def require_current_layout(root: Path) -> None:
 
 def validate_selection(path: Path) -> None:
     """Validate an explicit selection without adopting an unsupported layout."""
-    reject_project_dir_key(path / "booley.toml")
+    reject_project_dir_key(BOOLEY_TOML.under(path))
     if path.name == BOOLEY_DIR_NAME:
         require_current_layout(path.parent)
 

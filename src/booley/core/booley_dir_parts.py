@@ -32,6 +32,7 @@ from enum import StrEnum
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePath
 from types import MappingProxyType
+from typing import TypeVar
 
 
 class BooleyDirPart(StrEnum):
@@ -62,6 +63,8 @@ _COMMON = BooleyDirClass.COMMON
 _VERSIONED = BooleyDirClass.VERSIONED
 _SOURCE_TIED = BooleyDirClass.SOURCE_TIED
 
+_PathT = TypeVar("_PathT", bound=PurePath)
+
 
 @dataclass(frozen=True, slots=True)
 class BooleyDirPath:
@@ -75,7 +78,7 @@ class BooleyDirPath:
         """Return the part of Booley state this path belongs to."""
         return self.booley_class.part
 
-    def under(self, booley_dir: Path) -> Path:
+    def under(self, booley_dir: _PathT) -> _PathT:
         """Return this path in *booley_dir*, without creating directories."""
         return booley_dir.joinpath(*self.pattern.rstrip("/").split("/"))
 

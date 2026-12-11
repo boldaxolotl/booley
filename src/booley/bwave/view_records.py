@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from booley.bwave import view_url
+from booley.core import booley_dir_parts
 from booley.core.atomic_files import atomic_write_json
 from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_layout import BooleyLayoutError
@@ -78,7 +79,11 @@ def _views_dir(worktree: Path) -> Path | None:
         paths = BooleyPaths.for_authoritative_root(worktree)
     except _NO_STORE_ERRORS:
         return None
-    return paths.checkout_runtime_dir / "bwave" / "views" if paths.checkout_dir.is_dir() else None
+    return (
+        paths.path(booley_dir_parts.BWAVE_SESSIONS) / "views"
+        if paths.checkout_dir.is_dir()
+        else None
+    )
 
 
 def _row_payload(row: view_url.ViewRow) -> dict[str, Any]:
