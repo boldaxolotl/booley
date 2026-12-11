@@ -98,55 +98,53 @@ class RetentionConfigError(ValueError):
     """The Project's ``[retention]`` configuration is invalid."""
 
 
+_RETENTION_KEYS = frozenset({"flow_reports_days"})
+
+
 @dataclass(frozen=True)
 class RetentionConfig:
     """How many days old Flow output is kept; ``0`` keeps it forever."""
 
     flow_reports_days: int = 30
 
+    @classmethod
+    def parse(cls, data: Mapping[str, Any]) -> RetentionConfig:
+        """Strictly validate the ``[retention]`` table of a parsed ``booley.toml``."""
+        raw_section = data.get("retention")
+        if raw_section is None:
+            return cls()
+        try:
+            section = require_dict(raw_section, field="[retention]")
+        except BoundaryError as exc:
+            raise RetentionConfigError(str(exc)) from exc
+        unknown = sorted(str(key) for key in section if key not in _RETENTION_KEYS)
+        if unknown:
+            raise RetentionConfigError(f"[retention] has unknown key(s): {', '.join(unknown)}")
+        days = section.get("flow_reports_days", cls.flow_reports_days)
+        message = f"[retention].flow_reports_days must be a whole number of days, 0 or more; got {days!r}"
+        try:
+            days = require_int(days, field="[retention].flow_reports_days")
+        except BoundaryError as exc:
+            raise RetentionConfigError(message) from exc
+        if days < 0:
+            raise RetentionConfigError(message)
+        return cls(flow_reports_days=days)
 
-_RETENTION_KEYS = frozenset({"flow_reports_days"})
+    @classmethod
+    def load(cls, project_root: Path) -> RetentionConfig:
+        """Load and strictly validate the Project's ``[retention]`` configuration.
 
-
-def parse_retention_config(data: Mapping[str, Any]) -> RetentionConfig:
-    """Strictly validate the ``[retention]`` table of a parsed ``booley.toml``."""
-    raw_section = data.get("retention")
-    if raw_section is None:
-        return RetentionConfig()
-    try:
-        section = require_dict(raw_section, field="[retention]")
-    except BoundaryError as exc:
-        raise RetentionConfigError(str(exc)) from exc
-    unknown = sorted(str(key) for key in section if key not in _RETENTION_KEYS)
-    if unknown:
-        raise RetentionConfigError(f"[retention] has unknown key(s): {', '.join(unknown)}")
-    days = section.get("flow_reports_days", RetentionConfig.flow_reports_days)
-    message = (
-        f"[retention].flow_reports_days must be a whole number of days, 0 or more; got {days!r}"
-    )
-    try:
-        days = require_int(days, field="[retention].flow_reports_days")
-    except BoundaryError as exc:
-        raise RetentionConfigError(message) from exc
-    if days < 0:
-        raise RetentionConfigError(message)
-    return RetentionConfig(flow_reports_days=days)
-
-
-def load_retention_config(project_root: Path) -> RetentionConfig:
-    """Load and strictly validate the Project's ``[retention]`` configuration.
-
-    A ``booley.toml`` that cannot be read or parsed raises: its age is never guessed.
-    """
-    toml_path = resolve_booley_toml(project_root)
-    if not toml_path.exists():
-        return RetentionConfig()
-    try:
-        with toml_path.open("rb") as file:
-            data = tomllib.load(file)
-    except (OSError, tomllib.TOMLDecodeError) as exc:
-        raise RetentionConfigError(f"cannot read {toml_path}: {exc}") from exc
-    return parse_retention_config(data)
+        A ``booley.toml`` that cannot be read or parsed raises: its age is never guessed.
+        """
+        toml_path = resolve_booley_toml(project_root)
+        if not toml_path.exists():
+            return cls()
+        try:
+            with toml_path.open("rb") as file:
+                data = tomllib.load(file)
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise RetentionConfigError(f"cannot read {toml_path}: {exc}") from exc
+        return cls.parse(data)
 
 
 # --- Host-owned [sandbox] config compatibility exports ---

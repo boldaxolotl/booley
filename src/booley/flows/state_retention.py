@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
-from booley.config.settings import load_retention_config
+from booley.config.settings import RetentionConfig
 from booley.core import booley_dir_parts
 from booley.core.file_lock import acquire_file_lock, release_file_lock
 
@@ -119,7 +119,7 @@ def clean_checkout_state(
     reports = booley_dir_parts.FLOW_REPORTS.under(booley_dir)
     console = booley_dir_parts.FLOW_CONSOLE.under(booley_dir)
     try:
-        days = load_retention_config(project_root).flow_reports_days
+        days = RetentionConfig.load(project_root).flow_reports_days
         if days == 0 or _custom_root_inside(report_dir, reports, console):
             return
     except Exception as exc:  # noqa: BLE001 — the Flow-start boundary: an invalid key never stops a Flow

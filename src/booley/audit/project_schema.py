@@ -396,10 +396,10 @@ def audit_jobs_table(data: Mapping[str, Any]) -> ConfigTableAudit:
 
 def audit_retention_table(data: Mapping[str, Any]) -> ConfigTableAudit:
     """Validate ``[retention]``; an invalid value turns the Flow-start cleanup off."""
-    from booley.config.settings import parse_retention_config
+    from booley.config.settings import RetentionConfig
 
     try:
-        parse_retention_config(data)
+        RetentionConfig.parse(data)
     except ValueError as exc:  # RetentionConfigError
         return failure(
             f"booley.toml {exc}; old Flow output is not deleted",
