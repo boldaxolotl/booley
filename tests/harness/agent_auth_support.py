@@ -1,7 +1,9 @@
 """Shared set-up for the harness tests of the Agent CLI credential policy.
 
-``pin_venue`` fakes the Sandbox venue check, choosing host or Sandbox, ``install_agent_clis`` makes Doctor see both
-Agent CLIs, and ``credential_findings`` runs the agent credential section alone.
+``pin_venue`` fakes the Sandbox venue check, choosing host or Sandbox, ``pin_issued`` places
+the process in an issued Sandbox with its Agent CLI record, ``install_agent_clis`` makes
+Doctor see both Agent CLIs, and ``credential_findings`` runs the agent credential section
+alone.
 """
 
 from __future__ import annotations
@@ -20,6 +22,15 @@ from tests.sandbox_venue_fake import place
 def pin_venue(monkeypatch: pytest.MonkeyPatch, *, inside: bool) -> None:
     """Make the process a Sandbox (``inside``) or the host for the auth policy and Codex."""
     place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX if inside else RuntimeLocation.HOST)
+
+
+def pin_issued(
+    monkeypatch: pytest.MonkeyPatch, record: str = "claude=subscription,codex=subscription"
+) -> None:
+    """Make the process an issued Sandbox carrying *record*, Claude its default app."""
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
+    monkeypatch.setenv("BOOLEY_AGENT_CLIS", record)
 
 
 def install_agent_clis(home: Path) -> None:

@@ -62,13 +62,16 @@ from tests.diagnostic_helpers import _Rec
 from tests.docker_cli_guard import docker_cli_answers, route_docker_helper_through_subprocess_run
 from tests.docker_host_support import fake_sandbox_meminfo
 from tests.harness import test_session_runtime as resolution_fixtures
+from tests.harness.agent_auth_support import pin_issued
 from tests.harness.doctor_environment_support import (
     BROWSER_RECORDS,
     answer_developer_probes,
     answer_image_check,
+    answer_mcp_server_check,
     patch_doctor_environment,
     t3_pin,
     use_real_developer_probes,
+    use_real_mcp_server_check,
 )
 from tests.harness.doctor_host_support import answer_doctor_commands
 from tests.harness.doctor_run_support import (
@@ -301,14 +304,14 @@ def test_doctor_names_the_value_for_a_retired_auto_auth(tmp_path, monkeypatch, a
     toml_path = booley_dir / "booley.toml"
     toml_path.write_text(
         toml_path.read_text(encoding="utf-8").replace(
-            '[agent]\nauth = "subscription"\n',
-            # The Reviewer's fallback entry has Doctor audit Codex too.
-            "[agent]\n" + auth_toml + '[models]\nreviewer = ["claude-opus-5-5", "gpt-5"]\n',
+            '[agent]\nauth = "subscription"\n', "[agent]\n" + auth_toml
         ),
         encoding="utf-8",
     )
     monkeypatch.setenv("OPENAI_API_KEY", "sk-fixture")
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    # Codex has only the exported key, so init would record api_key for it.
+    (Path.home() / ".codex" / "auth.json").unlink()
 
     result = run_doctor(tmp_path)
 
@@ -367,6 +370,7 @@ def _serving_mcp(
     monkeypatch, booley_dir: Path, tools: list[str] | None
 ) -> Iterator[McpServerLaunchFake]:
     """A Sandbox whose start hook serves MCP with *tools*, or serves nothing for None."""
+    use_real_mcp_server_check(monkeypatch)
     monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
     monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
     with McpServerLaunchFake.installed(monkeypatch) as server:
@@ -615,8 +619,6 @@ def test_doctor_backend_hint_matches_mode(tmp_path, monkeypatch, capsys, deep):
 
 @pytest.mark.parametrize("row", ["inside", "invalid-config", "unresolved"])
 def test_sandbox_mcp_server_check_runs_only_inside_sandbox(row, tmp_path, monkeypatch, capsys):
-    from booley.runtime.session import incontainer_setup
-
     runtime_setup(tmp_path, monkeypatch, valid=row != "invalid-config")
     monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
     # `auto` with no published record is the unresolved choice.
@@ -631,7 +633,7 @@ def test_sandbox_mcp_server_check_runs_only_inside_sandbox(row, tmp_path, monkey
         findings.detail("    log tail line", verbose_only=False)
         return findings.report()
 
-    monkeypatch.setattr(incontainer_setup, "inspect_http_server", inspect)
+    answer_mcp_server_check(monkeypatch, inspect)
 
     result = run_doctor(tmp_path)
 
@@ -3131,6 +3133,8 @@ def test_missing_pinned_credential_fails_even_without_cli(tmp_path, monkeypatch)
     monkeypatch.setattr(doctor_agent_credentials, "_agent_app_installed", lambda _: False)
     for key in auth_token.CREDENTIAL_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
+    # In an issued Sandbox where neither Agent CLI is usable.
+    pin_issued(monkeypatch)
     audit = doctor.ProjectAudit(
         project_root=tmp_path,
         booley_dir=tmp_path,
@@ -3154,7 +3158,7 @@ def test_seed_mount_policy_uses_same_project_policy_as_credential_report(tmp_pat
         first_target="",
     )
     # Private: pins the audited policy name the credential report renders; not yet moved onto the public run.
-    assert doctor_agent_credentials._agent_audit(audit, None).policy("claude") == "api_key"
+    assert doctor_agent_credentials._agent_audit(audit).policy("claude") == "api_key"
 
 
 def _seed_mount_policy_project(tmp_path, monkeypatch, app, policy):

@@ -52,8 +52,8 @@ _CODEX_GATEWAY = {"auth": {"codex": "gateway"}}
 def test_doctor_audits_what_the_runtime_resolves(
     tmp_path, monkeypatch, agent, models, inside, handoff, codex_policy
 ):
-    """Doctor audits Claude, then each CLI a [models] entry runs on, each under the policy
-    the runtime resolves for it."""
+    """Doctor grades every Agent CLI on the host; inside a Sandbox offering none, each CLI a
+    [models] string pins. Each under the policy the runtime resolves for it."""
     from booley.config.agent import settings_from_data
     from booley.harness import doctor, doctor_agent_credentials
 
@@ -67,14 +67,14 @@ def test_doctor_audits_what_the_runtime_resolves(
     project = doctor.ProjectAudit(tmp_path, tmp_path / ".booley", data, "")
 
     # private: a whole run shows the audit only through each CLI's rows.
-    audit = doctor_agent_credentials._agent_audit(project, None)
+    audit = doctor_agent_credentials._agent_audit(project)
 
     runtime = settings_from_data(data, lazy=False, keep_retired_auth=True)
-    expected = ("claude",) if codex_policy is None else ("claude", "codex")
-    assert (audit.default_cli, audit.allowed) == ("claude", expected)
-    # The runtime holds a policy for every Agent CLI; Doctor audits the ones it uses.
-    assert {c: audit.policy(c) for c in audit.allowed} == {
-        c: runtime.auth_for(c) for c in audit.allowed
+    pinned = ("codex",) if models is _PINNED_CODEX else ()
+    assert audit.graded == (pinned if inside else ("claude", "codex"))
+    # The runtime holds a policy for every Agent CLI; Doctor grades the ones it uses.
+    assert {c: audit.policy(c) for c in audit.graded} == {
+        c: runtime.auth_for(c) for c in audit.graded
     }
     if codex_policy is not None:
         assert audit.policy("codex") == codex_policy
@@ -106,6 +106,7 @@ def _linked_worktree_without_features(
     [
         "host-signed-out",
         "host-signed-in",
+        "no-auth",
         "mixed-api-key",
         "mixed-gateway",
         "external-booley-dir",
@@ -124,6 +125,8 @@ def test_sandbox_login_on_host_defers_subscription_without_host_login_or_rotatio
     if case == "host-signed-in":
         _login(home, "claude")
         _login(home, "codex")
+    elif case == "no-auth":
+        agent = {}
     elif case == "mixed-api-key":
         agent["auth"] = {"claude": "subscription", "codex": "api_key"}
     elif case == "mixed-gateway":
@@ -147,7 +150,9 @@ def test_sandbox_login_on_host_defers_subscription_without_host_login_or_rotatio
         f for f in findings if f.check_id in ("agent.backend-health", "agent.rotation-risk")
     ]
     assert not [f for f in findings if "rotation-free" in f.message]
-    if case in ("host-signed-out", "host-signed-in", "linked-worktree"):
+    # A missing auth fails only in a hand-written Sandbox (ADR 0110).
+    assert not [f for f in findings if f.check_id == "agent.credential-policy"]
+    if case in ("host-signed-out", "host-signed-in", "no-auth", "linked-worktree"):
         assert any("Codex:" in m and "checked inside the Sandbox" in m for m in notes)
         assert not _with_id(findings, "agent.credential-missing", "codex")
     elif case == "mixed-api-key":

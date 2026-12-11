@@ -628,8 +628,8 @@ def _add_auth_subparser(sub) -> None:
         default=None,
         help=(
             "Agent CLI (use --cli codex to store or clear a Codex API key; "
-            "status reports this CLI only, else every Agent CLI the Project allows, "
-            "default first, or both outside a Project)"
+            "status reports this CLI only, else every Agent CLI the Sandbox offers, "
+            "Claude first)"
         ),
     )
     # Historical spelling of --cli: same dest, so both parse identically.

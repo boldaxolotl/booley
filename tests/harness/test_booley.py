@@ -165,7 +165,7 @@ def test_auth_cli_and_hidden_app_alias_parse_identically(monkeypatch, capsys):
     assert "--app" not in auth_help
     words = " ".join(auth_help.split())
     assert (
-        "status reports this CLI only, else every Agent CLI the Project allows, default first"
+        "status reports this CLI only, else every Agent CLI the Sandbox offers, Claude first"
         in words
     )
 
@@ -1221,6 +1221,8 @@ def test_auth_token_stdin_outside_a_project_stores_codex_and_explains_pickup(
 
 def test_auth_status_runs_inside_sandbox(tmp_path, monkeypatch, capsys):
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
+    monkeypatch.setenv("BOOLEY_AGENT_CLIS", "claude=subscription,codex=subscription")
     home = tmp_path / "home"
     home.mkdir()
     for var in ("HOME", "USERPROFILE"):
