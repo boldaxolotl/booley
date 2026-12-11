@@ -3,14 +3,16 @@
 One home for the two path-resolution shapes that were previously copy-pasted
 across ``project_config``, ``shared_infra``, ``harness.config`` and
 ``harness._backend_config`` (Issue #4/#7: ~4 loaders, two functions both named
-``_resolve_booley_toml``). Stdlib-only, so it sits at the bottom of the import
-graph with no cycle risk.
+``_resolve_booley_toml``). It imports only the stdlib-only Booley Directory
+table, so it sits at the bottom of the import graph with no cycle risk.
 """
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
+
+from booley.core.booley_dir_parts import BOOLEY_TOML, PIPELINE_TOML
 
 
 class BooleyTomlError(ValueError):
@@ -32,10 +34,10 @@ def resolve_toml(directory: Path) -> Path:
     Returns the ``booley.toml`` path when it exists, otherwise the legacy
     ``pipeline.toml`` path (which may or may not exist — callers check).
     """
-    new = directory / "booley.toml"
+    new = BOOLEY_TOML.under(directory)
     if new.exists():
         return new
-    return directory / "pipeline.toml"
+    return PIPELINE_TOML.under(directory)
 
 
 def resolve_booley_toml(project_root: Path) -> Path:

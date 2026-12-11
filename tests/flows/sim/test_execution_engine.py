@@ -2435,6 +2435,50 @@ def test_trace_candidates_of_an_owned_main_dump(
     assert not any(fragment in reason for fragment in absent)
 
 
+def test_trace_candidates_skip_the_selected_runtime_without_resolving_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A linked checkout without ``.booley`` ignores the selected ``.runtime`` only.
+
+    The main checkout's refused symlinked ``.booley`` is never resolved here.
+    """
+    from booley.flows.sim.execution.engine import _trace_candidates_clause
+    from tests.conftest import symlink_or_skip
+
+    main = tmp_path / "main"
+    (main / ".git" / "worktrees" / "linked").mkdir(parents=True)
+    (main / ".git" / "worktrees" / "linked" / "commondir").write_text("../..", encoding="utf-8")
+    (tmp_path / "elsewhere").mkdir()
+    symlink_or_skip(main / ".booley", tmp_path / "elsewhere", target_is_directory=True)
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    (linked / ".git").write_text(
+        f"gitdir: {main / '.git' / 'worktrees' / 'linked'}\n", encoding="utf-8"
+    )
+    selected = tmp_path / "selected"
+    selected.mkdir()
+    monkeypatch.setenv("BOOLEY_DIR", str(selected))
+    ignored: list[tuple[Path, ...]] = []
+
+    def fresh_candidates(
+        *, owned: frozenset[Path], ignored_dirs: tuple[Path, ...], limit: int
+    ) -> tuple[tuple[Path, ...], int]:
+        del owned, limit
+        ignored.append(ignored_dirs)
+        return (), 0
+
+    attempt = SimpleNamespace(
+        work=SimpleNamespace(work_dir=str(linked), build_dir=str(linked)),
+        adapter=SimpleNamespace(owned_trace_paths=lambda *_: frozenset()),
+    )
+    policy = SimpleNamespace(run_cwd=linked, fresh_candidates=fresh_candidates)
+
+    clause = _trace_candidates_clause(_handle(linked), cast(Any, attempt), cast(Any, policy))
+
+    assert clause == ""
+    assert ignored == [((selected / ".runtime").resolve(),)]
+
+
 def test_stale_compatibility_siblings_do_not_cross_execution_boundary(tmp_path: Path) -> None:
     handle = _handle(tmp_path)
     prepared = _prepared(handle, cocotb=False)

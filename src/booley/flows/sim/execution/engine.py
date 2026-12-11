@@ -26,7 +26,7 @@ from booley.config.tests_toml_rules import (
     option_key,
     validate_env_table,
 )
-from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
+from booley.core.booley_dir import BooleyPaths
 from booley.core.doctor_selftest import bad_selftest_requested
 from booley.flows import edam as edam_layer
 from booley.flows import source_paths
@@ -2466,10 +2466,9 @@ def _trace_candidates_clause(
     work_dir = Path(attempt.work.work_dir or attempt.work.build_dir)
     work_dir = (work_dir if work_dir.is_absolute() else root / work_dir).resolve()
     owned = attempt.adapter.owned_trace_paths(work_dir, trace_policy.run_cwd)
-    ignored = {(root / BOOLEY_DIR_NAME / ".runtime").resolve()}
-    ignored.add(BooleyPaths.for_checkout(root).checkout_runtime_dir.resolve())
+    ignored = (BooleyPaths.for_checkout(root).checkout_runtime_dir.resolve(),)
     listed, omitted = trace_policy.fresh_candidates(
-        owned=owned, ignored_dirs=tuple(sorted(ignored)), limit=_MAX_TRACE_CANDIDATES
+        owned=owned, ignored_dirs=ignored, limit=_MAX_TRACE_CANDIDATES
     )
     if not listed:
         return ""
