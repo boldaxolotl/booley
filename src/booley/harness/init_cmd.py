@@ -469,17 +469,14 @@ def _step_stealth_excludes(ctx: InitContext) -> None:
 
 @dataclass(frozen=True)
 class AgentSelection:
-    """The provider and billing policy that initialization must persist."""
+    """The billing policy initialization reports and, when it changes, persists."""
 
-    provider: str
-    #: The default Agent CLI's policy; ``auth_record`` below is the value to write.
-    auth: str
-    write_default: bool = False
-    #: One policy for every CLI, an ``[agent.auth]`` table, or ``None`` to leave it as recorded.
+    #: Every Agent CLI's policy in force after init, in ``AGENT_CLIS`` order; a CLI with
+    #: no recorded entry carries ``DEFAULT_AUTH`` here and nothing in ``auth_record``.
+    policies: Mapping[str, str]
+    #: One policy for every CLI, an ``[agent.auth]`` table, or ``None`` to write nothing.
     auth_record: str | dict[str, str] | None = None
-    #: The other allowed Agent CLIs with their policies, in ``[agent] clis`` order.
-    others: tuple[tuple[str, str], ...] = ()
-    #: The raw ``[models]`` table; its Specialist pins make another CLI required.
+    #: The raw ``[models]`` table; its Specialist pins make a CLI required.
     models: object = None
 
 
@@ -524,35 +521,6 @@ def _prompt_agent_choice(label: str, choices: tuple[str, ...], *, default: str) 
         info(f"choose one of: {options.replace('/', ', ')}")
     err(f"agent {label} selection aborted after 3 invalid answers")
     return None
-
-
-def _resolve_selection_value(
-    ctx: InitContext,
-    *,
-    name: str,
-    key: str,
-    configured: str | None,
-    requested: str | None,
-    choices: tuple[str, ...],
-    default: str,
-) -> tuple[str | None, bool]:
-    """Resolve one field and whether it must be added to booley.toml.
-
-    ``name`` is the flag and prompt label; ``key`` is the ``[agent]`` config key.
-    """
-    if configured is not None:
-        if requested is not None and requested != configured:
-            err(
-                f"--{name}={requested} conflicts with booley.toml [agent] "
-                f"{key}={configured!r}; edit the project config to change it"
-            )
-            return None, False
-        return configured, False
-    if requested is not None:
-        return requested, True
-    if ctx.interactive:
-        return _prompt_agent_choice(name, choices, default=default), True
-    return default, True
 
 
 def _detected_auth(cli: str) -> tuple[bool, bool]:
@@ -609,21 +577,23 @@ def _recorded_auth(
 
 def _resolve_auth(
     ctx: InitContext,
-    clis: tuple[str, ...],
     declared: str | Mapping[str, str] | None,
     requested: str | None,
     *,
     keep_visitor: bool,
+    fill: tuple[str, ...] = (),
 ) -> tuple[dict[str, str], str | dict[str, str] | None] | None:
     """Resolve each CLI's policy and the ``[agent] auth`` value to write, if any.
 
     A recorded value is kept, except the retired ``auto`` and, unless *keep_visitor* (a
-    Sandbox set up by hand), ``visitor``; those and a missing entry take the
-    ``--auth`` flag, else the policy detected from the CLI's credentials. The record is
-    one string when every CLI agrees, else an ``[agent.auth]`` table in ``clis`` order;
-    it is ``None`` when nothing changes. ``None`` overall: a conflict or aborted prompt.
+    Sandbox set up by hand), ``visitor``; those take the ``--auth`` flag, else the
+    policy detected from the CLI's credentials. A CLI with no entry takes ``--auth
+    api-key``, else (only for the CLIs in *fill*) its detected policy, else stays
+    missing, which bills the subscription. The record is ``None`` when nothing was
+    written, one string when it applies to every CLI, else an ``[agent.auth]`` table of
+    the written entries. ``None`` overall: a conflict or aborted prompt.
     """
-    recorded = _recorded_auth(declared, clis)
+    recorded = _recorded_auth(declared, AGENT_CLIS)
     dropped = (RETIRED_AUTH,) if keep_visitor else (RETIRED_AUTH, VISITOR_AUTH)
     kept = {cli: policy for cli, policy in recorded.items() if policy not in dropped}
     if requested is not None and any(policy != requested for policy in kept.values()):
@@ -632,26 +602,36 @@ def _resolve_auth(
             f"auth={declared!r}; edit the project config to change it"
         )
         return None
-    policies = dict(kept)
-    for cli in clis:
-        if cli not in policies:
+    written: dict[str, str] = {}
+    for cli in AGENT_CLIS:
+        if cli in kept:
+            continue
+        if cli in recorded:
             chosen = requested or _choose_auth(ctx, cli)
-            if chosen is None:
-                return None
-            policies[cli] = chosen
-    policies = {cli: policies[cli] for cli in clis}
-    if policies == recorded:
+        elif requested == "api_key":
+            chosen = requested
+        elif cli in fill:
+            chosen = _choose_auth(ctx, cli)
+        else:
+            continue
+        if chosen is None:
+            return None
+        written[cli] = chosen
+    policies = {cli: written.get(cli) or kept.get(cli, DEFAULT_AUTH) for cli in AGENT_CLIS}
+    if not written:
         return policies, None
-    values = set(policies.values())
-    return policies, next(iter(values)) if len(values) == 1 else policies
+    values = set(written.values())
+    if isinstance(declared, Mapping) or len(values) != 1:
+        return policies, written
+    return policies, next(iter(values))
 
 
 def _resolve_agent_selection(
     ctx: InitContext, args: argparse.Namespace, config_path: Path
 ) -> AgentSelection | None:
-    """Resolve flags, config, prompts, detected credentials, and documented defaults.
+    """Resolve the ``--auth`` flag, the recorded policy, prompts and detected credentials.
 
-    On the host a recorded ``visitor`` is replaced like a missing ``auth``.
+    On the host a recorded ``visitor`` is replaced like a retired ``auto``.
     """
     try:
         declared, models = _read_agent_selection(config_path)
@@ -659,33 +639,12 @@ def _resolve_agent_selection(
         err(f"cannot select an agent from {config_path}: {exc}")
         ctx.record("agent_config", "err", "invalid booley.toml")
         return None
-    provider, write_default = _resolve_selection_value(
-        ctx,
-        name="provider",
-        key="default",
-        configured=declared.default,
-        requested=getattr(args, "provider", None),
-        choices=("claude", "codex"),
-        default="claude",
-    )
-    if provider is None:
-        ctx.record("agent_config", "err", "agent selection aborted")
-        return None
-    resolved = _resolve_auth(
-        ctx,
-        declared.clis or (provider,),
-        declared.auth,
-        getattr(args, "auth", None),
-        keep_visitor=False,
-    )
+    resolved = _resolve_auth(ctx, declared.auth, getattr(args, "auth", None), keep_visitor=False)
     if resolved is None:
         ctx.record("agent_config", "err", "agent selection aborted")
         return None
     policies, record = resolved
-    others = tuple((cli, policy) for cli, policy in policies.items() if cli != provider)
-    return AgentSelection(
-        provider, policies.get(provider, DEFAULT_AUTH), write_default, record, others, models
-    )
+    return AgentSelection(policies, record, models)
 
 
 def _insert_agent_fields(content: str, fields: Mapping[str, str | dict[str, str]]) -> str:
@@ -721,25 +680,15 @@ def _insert_agent_fields(content: str, fields: Mapping[str, str | dict[str, str]
     return document.as_string()
 
 
-def _auth_label(selection: AgentSelection) -> str:
-    """The ``provider/auth`` text for results; a per-CLI table lists every CLI's policy."""
-    auth = selection.auth_record
-    return f"{selection.provider}/{encode_cli_policies(auth) if isinstance(auth, dict) else selection.auth}"
-
-
 def _step_agent_config(ctx: InitContext, selection: AgentSelection, path: Path) -> bool:
-    """Persist a complete [agent] choice before auth checks and Session seeding."""
-    ctx.step_banner("agent provider and authentication policy")
-    label = _auth_label(selection)
-    fields: dict[str, str | dict[str, str]] = {}
-    if selection.write_default:
-        fields["default"] = selection.provider
-    if selection.auth_record is not None:
-        fields["auth"] = selection.auth_record
-    if not fields:
-        skip(f"using existing [agent] {label}")
+    """Persist a changed [agent] auth policy before auth checks and Session seeding."""
+    ctx.step_banner("agent authentication policy")
+    label = encode_cli_policies(selection.policies)
+    if selection.auth_record is None:
+        skip(f"no [agent] auth to record; billing {label}")
         ctx.record("agent_config", "skip", label)
         return True
+    fields: dict[str, str | dict[str, str]] = {"auth": selection.auth_record}
     if path.is_symlink():
         # Same verdict for a dry run and a real run: a link is never written through.
         err(f"cannot persist agent selection: refusing symlinked {path}")
@@ -794,16 +743,13 @@ def _step_auth(
     ctx: InitContext, selection: AgentSelection, *, skip_credentials: bool = False
 ) -> None:
     ctx.step_banner("agent authentication")
-    info(f"configured agent: {selection.provider}/{selection.auth}")
+    info(f"agent auth: {encode_cli_policies(selection.policies)}")
     if skip_credentials:
         skip("credential check skipped by --skip-credentials")
         ctx.record("auth", "skip", "credential check skipped")
         return
-    pieces = {
-        cli: _report_cli_auth(cli, policy)
-        for cli, policy in ((selection.provider, selection.auth), *selection.others)
-    }
-    required = required_agent_clis(selection.provider, selection.models)
+    pieces = {cli: _report_cli_auth(cli, policy) for cli, policy in selection.policies.items()}
+    required = required_agent_clis(selection.models)
     unavailable = any(
         piece.endswith(" unavailable") and (cli in required or not ctx.check_only)
         for cli, piece in pieces.items()
@@ -1142,7 +1088,6 @@ def _step_sandbox(
     ctx: InitContext,
     *,
     nangate_pdk_root: Path | object | None = NANGATE_PDK_NOT_REQUESTED,
-    agent_app: str | None = None,
     runtime_image_id: str | None = None,
     init_will_create_booley_dir: bool = False,
 ) -> None:
@@ -1157,7 +1102,6 @@ def _step_sandbox(
         ctx.project_root,
         runtime_image_id,
         nangate_pdk_root=nangate_pdk_root if isinstance(nangate_pdk_root, Path) else None,
-        agent_app=agent_app,
     )
     plan = _inspect_sandbox_plan(ctx, request)
     if plan is None:
@@ -1409,7 +1353,7 @@ def _published_config_unchanged(booley_dir: Path) -> bool:
     """Whether booley.toml still says what the published commit says.
 
     Compared by parsed content with ``[agent]`` left out, not by bytes: init
-    records the user's provider and auth choice there when the published file
+    records the user's auth choice there when the published file
     leaves them open, and that choice must not turn a pristine checkout into a
     "modified" one.
     """
@@ -1797,7 +1741,7 @@ def _reject_seed_external_booley_dir(ctx: InitContext) -> bool:
     return True
 
 
-def _run_seed(ctx: InitContext, selection: AgentSelection) -> int:
+def _run_seed(ctx: InitContext) -> int:
     """Seed only the Sandbox for this folder/worktree.
 
     Used for each worktree: the long-lived
@@ -1821,10 +1765,10 @@ def _run_seed(ctx: InitContext, selection: AgentSelection) -> int:
         "BOOLEY_DIR" not in os.environ
         and not (Path(os.path.normpath(ctx.project_root.absolute())) / BOOLEY_DIR_NAME).is_dir()
     ):
-        _step_sandbox(ctx, agent_app=selection.provider)
+        _step_sandbox(ctx)
         return _print_summary(ctx)
     pdk_root = nangate_pdk.ready_cache_root()
-    _step_sandbox(ctx, nangate_pdk_root=pdk_root, agent_app=selection.provider)
+    _step_sandbox(ctx, nangate_pdk_root=pdk_root)
     return _print_summary(ctx)
 
 
@@ -2059,23 +2003,13 @@ def _step_worktree_policies(ctx: InitContext, facts: ProjectFacts) -> None:
     )
 
 
-def _step_agent_unset(ctx: InitContext) -> bool:
-    """Note that no source names a default Agent CLI; booley.toml stays untouched."""
-    ctx.step_banner("agent provider and authentication policy")
-    info("no default Agent CLI in booley.toml or BOOLEY_AGENT_APP; left unset")
-    ctx.record("agent_config", "skip", "default Agent CLI left unset")
-    return True
-
-
 def _initialize_project_configuration(
-    ctx: InitContext, selection: AgentSelection | None, agent_config_path: Path
+    ctx: InitContext, selection: AgentSelection, agent_config_path: Path
 ) -> bool:
     """Prepare the Directory before allowing agent configuration writes."""
     _step_booley_dir(ctx)
     if any(result.name == "booley_dir" and result.status == "err" for result in ctx.results):
         return False
-    if selection is None:
-        return _step_agent_unset(ctx)
     return _step_agent_config(ctx, selection, agent_config_path)
 
 
@@ -2094,8 +2028,7 @@ class ProjectFacts:
 class ProjectInitialization:
     """Inputs of one :func:`initialize_project` run, besides the step context."""
 
-    #: ``None`` records no default Agent CLI (a Sandbox with no declared or environment source).
-    agent: AgentSelection | None
+    agent: AgentSelection
     agent_config_path: Path
     #: Called once, after the Booley Directory content steps and before Git integration.
     host_facts: Callable[[], ProjectFacts]
@@ -2187,7 +2120,7 @@ def _run_project_init_steps(
     if getattr(args, "seed", False):
         if not _step_agent_config(ctx, selection, agent_config_path):
             return _print_summary(ctx)
-        return _run_seed(ctx, selection)
+        return _run_seed(ctx)
 
     line_ending_baseline = _sample_line_ending_baseline(ctx)  # before any Project write
 
@@ -2209,7 +2142,6 @@ def _run_project_init_steps(
     _step_sandbox(
         ctx,
         nangate_pdk_root=host.pdk_root,
-        agent_app=selection.provider,
         runtime_image_id=host.runtime_image_id,
         init_will_create_booley_dir=True,
     )
@@ -2322,42 +2254,35 @@ _SANDBOX_REFUSED_OPTIONS = (
     ("seed", "--seed"),
     ("force", "--force"),
     ("scaffold", "--scaffold"),
-    ("provider", "--provider"),
     ("auth", "--auth"),
 )
 
 
-def _sandbox_agent_selection(ctx: InitContext, config_path: Path) -> AgentSelection | None:
-    """Pick the Agent CLI selection inside a Sandbox; ``None`` leaves ``[agent]`` unset.
+def _sandbox_agent_selection(ctx: InitContext, config_path: Path) -> AgentSelection:
+    """Pick the billing policy to report and record inside a Sandbox.
 
-    A default declared in ``booley.toml`` is kept and never written. Otherwise
-    ``BOOLEY_AGENT_APP`` of ``claude`` or ``codex`` is recorded as the default.
-    ``auto`` is not resolved here: the registrar publishes its choice per start,
-    after ``onCreateCommand``, and pinning one start's choice would defeat ``auto``.
-    A missing or retired ``auto`` ``auth`` is recorded from the credentials this Sandbox holds;
-    a recorded ``visitor`` is kept only where it runs (``visitor_mode_honoured``).
-    Raises what :func:`_read_agent_selection` raises for an unreadable ``[agent]``.
+    A recorded policy is kept; a recorded ``visitor`` only where it runs
+    (``visitor_mode_honoured``). In a Sandbox set up by hand whose spec hands off
+    ``BOOLEY_AGENT_APP`` of ``claude`` or ``codex``, a missing or retired ``auto``
+    ``auth`` is recorded from the credentials this Sandbox holds, as Doctor asks there.
+    ``auto`` is not resolved: the registrar publishes its choice per start, after
+    ``onCreateCommand``. Raises what :func:`_read_agent_selection` raises for an
+    unreadable ``[agent]``.
     """
-    declared, _models = _read_agent_selection(config_path)
-    provider = declared.default
-    if provider is None:
-        app = (os.environ.get(agent_app.AGENT_APP_ENV) or "").strip()
-        if app not in AGENT_CLIS:
-            return None
-        provider = app
+    declared, models = _read_agent_selection(config_path)
+    honoured = visitor_mode_honoured()
+    app = (os.environ.get(agent_app.AGENT_APP_ENV) or "").strip()
     resolved = _resolve_auth(
         ctx,
-        declared.clis or (provider,),
         declared.auth,
         None,
-        keep_visitor=visitor_mode_honoured(),
+        keep_visitor=honoured,
+        fill=(app,) if honoured and app in AGENT_CLIS else (),
     )
-    if resolved is None:
-        return None
+    # Without a flag or a prompt, nothing conflicts and nothing aborts.
+    assert resolved is not None
     policies, record = resolved
-    return AgentSelection(
-        provider, policies.get(provider, DEFAULT_AUTH), declared.default is None, record
-    )
+    return AgentSelection(policies, record, models)
 
 
 def _sandbox_init_refusal(args: argparse.Namespace) -> str | None:
@@ -2522,7 +2447,7 @@ def _reseed_auth_unlocked(project_root: Path) -> int:
     selection = _resolve_agent_selection(ctx, args, path)
     if selection is None or not _step_agent_config(ctx, selection, path):
         return _print_summary(ctx)
-    return _run_seed(ctx, selection)
+    return _run_seed(ctx)
 
 
 def reseed_auth_spec(project_root: Path) -> int:

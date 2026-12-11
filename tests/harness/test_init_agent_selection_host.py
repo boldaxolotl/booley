@@ -18,7 +18,7 @@ def test_agent_config_refuses_symlinked_booley_toml(tmp_path, monkeypatch, capsy
     planted_target = config.readlink()
     stub_host_images(monkeypatch)
 
-    seed_init(tmp_path, check_only=check_only)
+    seed_init(tmp_path, check_only=check_only, auth="api_key")
 
     assert destination.read_bytes() == b"# elsewhere\n"
     assert config.readlink() == planted_target

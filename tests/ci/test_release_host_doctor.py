@@ -116,8 +116,6 @@ def test_host_doctor_uses_isolated_paths_and_records_evidence(
             "--lint-eda-tool",
             "verilator",
             "--no-asic",
-            "--provider",
-            "codex",
             "--auth",
             "api-key",
             "--skip-credentials",

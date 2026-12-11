@@ -66,8 +66,8 @@ only):
   `--synth-mode logical|physical` (only with ASIC), `--fpga-part <part>` (only
   when FPGA is on). Omit `--synth-mode` when ASIC is
   disabled: an explicit mode with `--no-asic` is rejected. Do not pass
-  `--provider` or `--auth`: plain `booley init` already recorded `[agent]`, and
-  the scaffold keeps it without asking again. The scaffold
+  `--auth`: plain `booley init` already ran, and the scaffold keeps what it
+  recorded without asking again. The scaffold
   removes a stray `/.booley` git exclusion when no `.booley/.git` exists; if
   `.booley/.git` is present (even without commits), the scaffold refuses without
   changing anything — show the user its diagnostic (inspect and remove
@@ -120,7 +120,8 @@ The scaffold is a runnable counter starter. Record each extra request in SETUP-P
 - `frontend` and `flatten`: keep defaults; confirm expert changes in the existing Target recipe through full setup.
 - Backend expert settings, technology/physical-library choices and custom EDA tools: require design/environment evidence and full setup provisioning; record unsupported requests and claim only tools/libraries actually used. Logical synthesis cannot consume OpenROAD settings.
 - Starter constraints: physical uses a 10 ns SDC, logical emits no SDC, FPGA XDC is independent; design-specific clocks, board pins, sources, interfaces and parameters follow Step 0/2 authority, never invented real-project constraints.
-- Sandbox images, provider/auth and EDA provisioning: use existing initialization/full setup and record unmet requests.
+- Sandbox images, the billing policy and EDA provisioning: use existing
+  initialization/full setup and record unmet requests.
 - Project-specific verification intent (tests, seeds, variants, tracing, coverage, timeout, resources): use full setup; the starter's two deterministic Tests and known-bad Doctor fixtures do not prove unexecuted requested checks.
 - IP name, simulator, TB style, linter, ASIC/FPGA enablement and part, optional
   AGENTS.md: use the existing choices above.

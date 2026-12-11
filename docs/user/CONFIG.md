@@ -231,10 +231,8 @@ On the host, `booley host doctor` leaves `subscription` sign-in to the
 Sandbox. It fails an `api_key` CLI without its key only when a `[models]`
 entry runs on that CLI, and warns otherwise.
 
-`booley init` records the policy it detects: one string when the CLIs agree,
-an `[agent.auth]` table when they differ. It keeps an explicit
-value; `booley init --auth api-key` (with a hyphen) records
-`api_key` without detection. Why to pick one:
+`booley init --auth api-key` (with a hyphen) records `api_key` for every Agent
+CLI, and `booley init` keeps a value you wrote. Why to pick one:
 [Sign-in and billing](SETUP.md#sign-in-and-billing).
 
 ### Git identity (`[agent.git]`)
