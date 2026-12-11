@@ -21,6 +21,10 @@ PROJECTED_CORE_PREFIX = ".booley-projected-"
 PROJECTED_CORE_GLOB = f"{PROJECTED_CORE_PREFIX}*.core"
 _MARKER_PREFIX = "# Booley stealth core projection: "
 _PENDING = "pending.json"
+# Retired state older Booley versions left at fixed spots. Deliberately
+# unclassified (#5626), so these do not move with ADR 0111's folders.
+_RETIRED_ISOLATED_CORES = "tmp/fusesoc-isolated-cores"
+_RETIRED_PUBLICATION_STATE = "tmp/core-projection-publication"
 
 _LEFTOVER_MIRROR_GLOBS = (
     (booley_dir_parts.EDALIZE_BUILDS, "*/*/core-mirror"),
@@ -41,7 +45,7 @@ def leftover_paths(project_root: Path | str) -> tuple[Path, ...]:
     root = Path(project_root)
     booley_dir = root / BOOLEY_DIR_NAME
     found = [path for path in root.glob(PROJECTED_CORE_GLOB) if _is_owned_projection(path)]
-    candidates = [booley_dir / "tmp" / "fusesoc-isolated-cores", _publication_state(booley_dir)]
+    candidates = [booley_dir / _RETIRED_ISOLATED_CORES, _publication_state(booley_dir)]
     for entry, pattern in _LEFTOVER_MIRROR_GLOBS:
         candidates.extend(entry.under(booley_dir).glob(pattern))
     state = _publication_state(booley_dir)
@@ -107,7 +111,7 @@ def sweep_leftovers(project_root: Path | str) -> tuple[Path, ...]:
 
 
 def _publication_state(booley_dir: Path) -> Path:
-    return booley_dir / "tmp" / "core-projection-publication"
+    return booley_dir / _RETIRED_PUBLICATION_STATE
 
 
 def _drop_cancelled_publication(root: Path) -> None:
