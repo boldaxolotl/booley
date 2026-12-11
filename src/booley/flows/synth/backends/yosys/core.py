@@ -31,6 +31,8 @@ from booley.flows.synth.backends.yosys.parsing import NAND2_AREA_UM2, area_to_kg
 from booley.flows.synth.backends.yosys.structure import (
     LATCH_CELLS_SECTION,
     LATCH_SIGNALS_SECTION,
+    LOOPS_SECTION,
+    SCOPES_SECTION,
     TRISTATE_PORTS_SECTION,
     structure_report_name,
 )
@@ -190,9 +192,12 @@ FRONTEND_CHOICES = ("sv2v", "slang")
 
 _SLANG_KEEP_HIERARCHY = "--keep-hierarchy"
 # read_slang accepts a long option with one dash too.
-_SLANG_HIERARCHY_OPTIONS = frozenset(
-    {_SLANG_KEEP_HIERARCHY, "-keep-hierarchy", "--best-effort-hierarchy", "-best-effort-hierarchy"}
-)
+_SLANG_KEEPS_HIERARCHY = frozenset({_SLANG_KEEP_HIERARCHY, "-keep-hierarchy"})
+_SLANG_HIERARCHY_OPTIONS = _SLANG_KEEPS_HIERARCHY | {
+    "--best-effort-hierarchy",
+    "-best-effort-hierarchy",
+}
+_SLANG_NO_PROC = frozenset({"--no-proc", "-no-proc"})
 
 # What an unset Target ``flow_options.frontend`` resolves to. Named rather
 # than repeated as a literal default across the synthesis entry points.
@@ -270,8 +275,22 @@ def adds_slang_keep_hierarchy(spec: SynthSpec) -> bool:
 
 def _slang_hierarchy_unset(spec: SynthSpec) -> bool:
     """Whether *spec* reads with slang and its Target sets no hierarchy option."""
-    return spec.frontend == "slang" and not any(
-        option.split("=", 1)[0] in _SLANG_HIERARCHY_OPTIONS for option in spec.slang_options
+    return spec.frontend == "slang" and not _slang_hierarchy_options(spec)
+
+
+def _slang_hierarchy_options(spec: SynthSpec) -> list[str]:
+    """The hierarchy options among the Target's ``slang_options``, values included."""
+    return [o for o in spec.slang_options if o.split("=", 1)[0] in _SLANG_HIERARCHY_OPTIONS]
+
+
+def structure_traces_instances(spec: SynthSpec) -> bool:
+    """Whether ``structure.ys``'s flattened copy names each cell's instance.
+
+    slang keeps instances only under a bare ``--keep-hierarchy``, Booley's or the
+    Target's; any other hierarchy option lets it flatten cells without a prefix.
+    """
+    return spec.frontend != "slang" or all(
+        option in _SLANG_KEEPS_HIERARCHY for option in _slang_hierarchy_options(spec)
     )
 
 
@@ -284,6 +303,7 @@ def _slang_read_command(
     slang_options: list[str] | None = None,
     *,
     keep_hierarchy: bool = False,
+    keep_dead_logic: bool = False,
 ) -> str:
     """Build the ``read_slang`` command that reads and lowers SystemVerilog.
 
@@ -302,7 +322,8 @@ def _slang_read_command(
     Verilator, and event-driven simulators all honor.
 
     *keep_hierarchy* adds ``--keep-hierarchy``; see
-    :func:`adds_slang_keep_hierarchy`.
+    :func:`adds_slang_keep_hierarchy`. *keep_dead_logic* adds ``--no-proc``
+    unless the Target passes it, so ``proc -noopt`` lowers the processes.
     """
     q = _quote_yosys_path
     opts = [f"--top {design_name}"]
@@ -315,6 +336,8 @@ def _slang_read_command(
         ]
     if keep_hierarchy:
         opts.append(_SLANG_KEEP_HIERARCHY)
+    if keep_dead_logic and not _SLANG_NO_PROC.intersection(slang_options or []):
+        opts.append("--no-proc")
     opts += slang_options or []
     files_str = " ".join(q(f) for f in source_files)
     return f"read_slang {' '.join(opts)} {files_str}"
@@ -330,6 +353,7 @@ def _rtl_frontend_commands(
     params: dict[str, str | ParameterValue] | None,
     slang_options: list[str] | None,
     keep_hierarchy: bool,
+    keep_dead_logic: bool = False,
 ) -> str:
     """Read RTL and prepare the selected top for synthesis tech-mapping.
 
@@ -339,9 +363,11 @@ def _rtl_frontend_commands(
 
     ``sv2v`` reads the single transpiled Verilog file with ``read_verilog`` +
     ``chparam``; ``slang`` hands the raw SystemVerilog (plus ``inc_dirs`` /
-    ``defines`` / ``slang_options``) to ``read_slang``.
+    ``defines`` / ``slang_options``) to ``read_slang``. *keep_dead_logic* lowers
+    processes without optimizing, so a loop gated by a constant stays.
     """
     q = _quote_yosys_path
+    proc = "proc -noopt" if keep_dead_logic else "proc"
     if frontend == "slang":
         read_src = _slang_read_command(
             source_files,
@@ -351,6 +377,7 @@ def _rtl_frontend_commands(
             params,
             slang_options,
             keep_hierarchy=keep_hierarchy,
+            keep_dead_logic=keep_dead_logic,
         )
         # read_slang already applied the parameter overrides; hierarchy
         # just re-roots/-checks the design and proc lowers any remaining always
@@ -358,7 +385,7 @@ def _rtl_frontend_commands(
         # harmless. ``chformal -remove`` runs right after ``proc`` (which lowers
         # the last procedural assertions into cells) and before ``opt``/
         # ``techmap`` — see FORMAL_CELL_TYPES for why it is slang-only.
-        hls = f"hierarchy -check -top {design_name}; proc; {CHFORMAL_REMOVE}"
+        hls = f"hierarchy -check -top {design_name}; {proc}; {CHFORMAL_REMOVE}"
     else:
         read_src = "; ".join(f"read_verilog {q(f)}" for f in source_files)
         chparam_cmd = ""
@@ -368,7 +395,7 @@ def _rtl_frontend_commands(
                 for name, value in params.items()
             )
             chparam_cmd = f"chparam {set_args} {design_name}; "
-        hls = f"{chparam_cmd}hierarchy -libdir ./ -check -top {design_name}; proc"
+        hls = f"{chparam_cmd}hierarchy -libdir ./ -check -top {design_name}; {proc}"
     return f"{read_src}; {hls}"
 
 
@@ -532,11 +559,14 @@ _LATCH_CELLS = "t:$dlatch t:$adlatch %u t:$dlatchsr %u t:$_DLATCH_* %u t:$_DLATC
 
 
 def build_structure_script(spec: SynthSpec, *, sources: list[Path], inc_dirs: list[Path]) -> str:
-    """Build the Yosys script that lists latches and runs ``check`` per module.
+    """Build the Yosys script that lists latches and runs ``check`` per module and flattened.
 
-    It reads the RTL as :func:`build_yosys_script` does, never flattens, and
-    stops before ``synth`` optimizes anything away. Tristates merge per module,
-    so it lists the tristate-driven ports a flattened run merges into a bus.
+    It reads the RTL as :func:`build_yosys_script` does, but lowers processes
+    without optimizing, and stops before ``synth`` optimizes anything away.
+    Tristates merge per module, so it lists the tristate-driven ports a
+    flattened run merges into a bus. The per-module ``check`` finds latches and
+    multi-driven nets; a flattened copy, whatever ``spec.flatten`` says, lists
+    each instance's module and finds combinational loops through any instance.
     """
     hls = _rtl_frontend_commands(
         sources,
@@ -547,6 +577,7 @@ def build_structure_script(spec: SynthSpec, *, sources: list[Path], inc_dirs: li
         params=spec.params,
         slang_options=list(spec.slang_options),
         keep_hierarchy=_slang_hierarchy_unset(spec),
+        keep_dead_logic=True,
     )
     report = _quote_yosys_path(structure_report_name(spec.design_name))
     listings = (
@@ -558,7 +589,16 @@ def build_structure_script(spec: SynthSpec, *, sources: list[Path], inc_dirs: li
         f"tee -q -a {report} select -list t:$tribuf %co o:* %i",
         f"tee -q -a {report} check",
     )
-    return "; ".join((hls, *TRISTATE_MERGE, *listings))
+    flattened = (
+        "setattr -mod -unset keep_hierarchy",
+        "setattr -unset keep_hierarchy",
+        "flatten",
+        f"tee -q -a {report} log {SCOPES_SECTION}",
+        f"tee -q -a {report} printattrs t:$scopeinfo",
+        f"tee -q -a {report} log {LOOPS_SECTION}",
+        f"tee -q -a {report} check",
+    )
+    return "; ".join((hls, *TRISTATE_MERGE, *listings, *flattened))
 
 
 def _build_abc_command(

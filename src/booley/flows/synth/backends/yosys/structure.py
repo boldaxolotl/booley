@@ -1,15 +1,17 @@
-"""Latches and multi-driven nets of the elaborated design, per module definition.
+"""Latches, multi-driven nets and combinational loops of the elaborated design.
 
 ``structure.ys`` (:func:`~booley.flows.synth.backends.yosys.core.build_structure_script`)
 runs in its own Yosys process after the main stage, before ``synth`` optimizes
-anything; :func:`parse_structure_report` attributes each finding to its definition.
+anything. :func:`parse_structure_report` attributes each latch and multi-driven
+net of the per-module ``check`` to its definition, and each loop of the
+flattened copy's ``check`` to the instances its cells come from.
 """
 
 from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 
 from booley.flows import synth_waivers
 
@@ -22,6 +24,11 @@ STRUCTURE_LOG = "structure.log"
 LATCH_CELLS_SECTION = "BOOLEY_LATCH_CELLS"
 LATCH_SIGNALS_SECTION = "BOOLEY_LATCH_SIGNALS"
 TRISTATE_PORTS_SECTION = "BOOLEY_TRISTATE_PORTS"
+SCOPES_SECTION = "BOOLEY_SCOPES"
+LOOPS_SECTION = "BOOLEY_LOOPS"
+_LISTINGS = (LATCH_CELLS_SECTION, LATCH_SIGNALS_SECTION, TRISTATE_PORTS_SECTION)
+_MODULE_CHECK = "check"
+_HEADERS = frozenset((*_LISTINGS, SCOPES_SECTION, LOOPS_SECTION))
 
 
 def structure_report_name(design: str) -> str:
@@ -46,8 +53,13 @@ _HOLD_CELLS = frozenset({"$mux", "$pmux", "$bwmux", "$buf", "$pos"})
 _HOLD_PORTS = frozenset({"A", "B"})
 _PARAMOD_RE = re.compile(r"\$paramod(?:\$[0-9a-f]+)?\\(?P<name>[^\\]+)")
 _SV2V_SPECIALIZATION_RE = re.compile(r"(?P<name>.+)_[0-9A-F]{5}")
+_SCOPE_MODULE_RE = re.compile(r'^\s+\(\* module="(?P<module>.+)" \*\)$')
+_FLATTENED = "$flatten\\"
 
 _Copy = Counter[tuple[_Kind, str | None]]
+# (instance path, module definition); None where Booley could not trace it.
+_Origin = tuple[str | None, str | None]
+_UNTRACED: frozenset[_Origin] = frozenset({(None, None)})
 # (module, kind, what Yosys identifies it by, signal): one finding per identity.
 _Found = tuple[str | None, _Kind, str, str | None]
 
@@ -73,43 +85,50 @@ def definition_name(module: str, *, frontend: str, top: str) -> str | None:
 
 
 def parse_structure_report(
-    text: str, *, frontend: str, top: str, flatten: bool
+    text: str, *, frontend: str, top: str, flatten: bool, traced: bool = True
 ) -> tuple[_Finding, ...] | None:
-    """The findings of one structure report; None unless its ``check`` completed.
+    """The findings of one structure report; None unless both its ``check`` runs completed.
 
     Per kind and signal, a definition records the largest count of any one Yosys
     module elaborating it, so instances never multiply a finding. With *flatten*,
-    a conflict driven only by tristate instance ports is a bus.
+    a conflict driven only by tristate instance ports is a bus. Each loop of the
+    flattened copy follows, traced to the instances of its cells; with *traced*
+    False, or outside the top module, it names no instance or module.
     """
-    if not _COMPLETE_RE.search(text):
+    sections = _split_report(text.splitlines())
+    if not all(
+        any(_COMPLETE_RE.fullmatch(line) for line in sections[name])
+        for name in (_MODULE_CHECK, LOOPS_SECTION)
+    ):
         return None
-    listings, check = _split_report(text.splitlines())
+    check = sections[_MODULE_CHECK]
     modules = [
         line[len(_CHECKING) :].removesuffix("...") for line in check if line.startswith(_CHECKING)
     ]
-    tristate_ports = {_split_object(line, modules) for line in listings[TRISTATE_PORTS_SECTION]}
-    found = set(_listed_latches(listings, modules))
+    tristate_ports = {_split_object(line, modules) for line in sections[TRISTATE_PORTS_SECTION]}
+    found = set(_listed_latches(sections, modules))
     found.update(_check_findings(check, tristate_ports if flatten else None))
     copies: defaultdict[str | None, _Copy] = defaultdict(Counter)
     for module, kind, _identity, signal in found:
         copies[module][(kind, signal)] += 1
-    return _definition_findings(copies, frontend=frontend, top=top)
+    scopes = _scopes(sections[SCOPES_SECTION], frontend=frontend, top=top)
+    loops = _loop_findings(sections[LOOPS_SECTION], scopes, top=top, traced=traced)
+    return _definition_findings(copies, frontend=frontend, top=top) + loops
 
 
-def _split_report(lines: Sequence[str]) -> tuple[dict[str, list[str]], list[str]]:
-    """The non-empty lines of each listing section, and the ``check`` output."""
-    sections = (LATCH_CELLS_SECTION, LATCH_SIGNALS_SECTION, TRISTATE_PORTS_SECTION)
-    listings: dict[str, list[str]] = {section: [] for section in sections}
-    check: list[str] = []
-    current: list[str] | None = None
+def _split_report(lines: Sequence[str]) -> dict[str, list[str]]:
+    """The non-empty lines of each section; the per-module ``check`` follows the listings."""
+    sections: dict[str, list[str]] = {name: [] for name in (*_HEADERS, _MODULE_CHECK)}
+    current: str | None = None
     for line in lines:
-        if line in listings:
-            current = listings[line]
-        elif current is not None and (line.startswith(_CHECKING) or _CHECK_PASS in line):
-            current = check
-        if current is not None and line and line not in listings:
-            current.append(line)
-    return listings, check
+        if line in _HEADERS:
+            current = line
+            continue
+        if current in _LISTINGS and (line.startswith(_CHECKING) or _CHECK_PASS in line):
+            current = _MODULE_CHECK
+        if current is not None and line:
+            sections[current].append(line)
+    return sections
 
 
 def _split_object(line: str, modules: Sequence[str]) -> tuple[str | None, str]:
@@ -136,7 +155,7 @@ def _check_findings(
 ) -> Iterator[_Found]:
     """Multi-driven nets (identified whatever bits conflict) and hold loops of ``check``.
 
-    Other loop warnings belong to the loop check.
+    Other loop warnings belong to the flattened ``check`` (:func:`_loop_findings`).
     """
     for position, (module, header, body) in enumerate(_warnings(check)):
         if header.startswith(_LOOP):
@@ -188,6 +207,68 @@ def _is_hold_loop(body: Sequence[str]) -> bool:
         bool(cells)
         and all(cell is not None and cell.group("type") in _HOLD_CELLS for cell in cells)
         and all(arc is not None and arc.group("port") in _HOLD_PORTS for arc in arcs)
+    )
+
+
+def _scopes(lines: Sequence[str], *, frontend: str, top: str) -> dict[str, str | None]:
+    """``{instance path: module definition}`` of the flattened copy's ``$scopeinfo`` cells.
+
+    The top instance is ``""``.
+    """
+    scopes: dict[str, str | None] = {"": definition_name(top, frontend=frontend, top=top)}
+    path: str | None = None
+    for line in lines:
+        if not line.startswith(" "):
+            path = line
+            continue
+        module = _SCOPE_MODULE_RE.match(line)
+        if module is not None and path is not None:
+            scopes[path] = definition_name(module.group("module"), frontend=frontend, top=top)
+    return scopes
+
+
+def _loop_findings(
+    check: Sequence[str], scopes: Mapping[str, str | None], *, top: str, traced: bool
+) -> tuple[_Finding, ...]:
+    """One ``comb_loop`` per loop of the flattened ``check``, by the instances of its cells.
+
+    Yosys warns once per bit of a vector loop; warnings over the same cells are
+    one loop. A hold loop inside one instance is the latch the per-module
+    ``check`` found.
+    """
+    loops: dict[frozenset[str], frozenset[_Origin]] = {}
+    for module, header, body in _warnings(check):
+        if not header.startswith(_LOOP):
+            continue
+        cells = frozenset(match.group("name") for match in map(_CELL_RE.match, body) if match)
+        origins = frozenset(_cell_origin(cell, scopes) for cell in cells)
+        if _is_hold_loop(body) and len(origins) == 1:
+            continue
+        loops[cells] = origins if traced and module == top and origins else _UNTRACED
+    findings = [_loop_finding(origins) for origins in loops.values()]
+    return tuple(sorted(findings, key=lambda f: [str(part) for part in f.instances]))
+
+
+def _cell_origin(cell: str, scopes: Mapping[str, str | None]) -> _Origin:
+    """The innermost instance ``flatten`` moved *cell* out of, and its definition.
+
+    ``$flatten\\u_a.\\g[0].u_b.$and$3`` sits in ``u_a.g[0].u_b``; a cell without
+    the prefix sits in the top instance, one under no listed instance is untraced.
+    """
+    if not cell.startswith(_FLATTENED):
+        return "", scopes[""]
+    name = cell[len(_FLATTENED) :].replace(".\\", ".")
+    path = max((p for p in scopes if p and name.startswith(f"{p}.")), key=len, default=None)
+    return (path, scopes[path]) if path is not None else (None, None)
+
+
+def _loop_finding(origins: frozenset[_Origin]) -> _Finding:
+    """A loop's finding: its module and instance only when one traced instance holds it."""
+    instances = tuple(sorted(origins, key=lambda origin: [str(part) for part in origin]))
+    (path, module), *others = instances
+    single = not others and path is not None and module is not None
+    return _Finding(
+        _Kind.COMB_LOOP, module if single else None, path if single else None, instances=instances
     )
 
 

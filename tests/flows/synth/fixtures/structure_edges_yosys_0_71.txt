@@ -42,8 +42,8 @@ endmodule
 --- sv2v/structure_rev.txt ---
 BOOLEY_LATCH_CELLS
 $paramod\tvlat_901D0\W=s32'00000000000000000000000000000010/$auto$proc_dlatch.cc:649:proc_dlatch$34
-locals/$auto$proc_dlatch.cc:649:proc_dlatch$45
 locals/$auto$proc_dlatch.cc:649:proc_dlatch$48
+locals/$auto$proc_dlatch.cc:649:proc_dlatch$45
 $paramod\tvlat_901D0\W=s32'00000000000000000000000000000001/$auto$proc_dlatch.cc:649:proc_dlatch$59
 BOOLEY_LATCH_SIGNALS
 $paramod\tvlat_901D0\W=s32'00000000000000000000000000000010/q
@@ -65,6 +65,46 @@ Checking module $paramod\tvlat_901D0\W=s32'00000000000000000000000000000001...
 Checking module selloop...
 Warning: found logic loop in module selloop:
     cell $sv2v_converted.v:9$ternary$1 ($mux) source: sv2v_converted.v:9.14-9.23
+      S[0] --> Y[0]
+Found and reported 2 problems.
+BOOLEY_SCOPES
+u_d
+  (* module="tdrv" *)
+  (* module_src="sv2v_converted.v:60.1-69.10" *)
+  (* cell_src="sv2v_converted.v:116.7-120.3" *)
+  (* cell_module_not_derived=00000000000000000000000000000001 *)
+u_l
+  (* module="locals" *)
+  (* module_src="sv2v_converted.v:29.1-59.10" *)
+  (* cell_src="sv2v_converted.v:109.9-115.3" *)
+  (* cell_module_not_derived=00000000000000000000000000000001 *)
+u_t2
+  (* module="$paramod\tvlat_901D0\W=s32'00000000000000000000000000000010" *)
+  (* module_src="sv2v_converted.v:11.1-28.10" *)
+  (* module_hdlname="tvlat_901D0" *)
+  (* module_dynports=00000000000000000000000000000001 *)
+  (* cell_src="sv2v_converted.v:104.23-108.3" *)
+u_t1
+  (* module="$paramod\tvlat_901D0\W=s32'00000000000000000000000000000001" *)
+  (* module_src="sv2v_converted.v:11.1-28.10" *)
+  (* module_hdlname="tvlat_901D0" *)
+  (* module_dynports=00000000000000000000000000000001 *)
+  (* cell_src="sv2v_converted.v:99.23-103.3" *)
+u_s
+  (* module="selloop" *)
+  (* module_src="sv2v_converted.v:1.1-10.10" *)
+  (* cell_src="sv2v_converted.v:94.10-98.3" *)
+  (* cell_module_not_derived=00000000000000000000000000000001 *)
+
+BOOLEY_LOOPS
+
+9. Executing CHECK pass (checking for obvious problems).
+Checking module rev...
+Warning: multiple conflicting drivers for rev.\u_d.pad:
+    port Y[0] of cell $flatten\u_d.$sv2v_converted.v:68$ternary$7 ($tribuf)
+    module input mix[0]
+Warning: found logic loop in module rev:
+    cell $flatten\u_s.$sv2v_converted.v:9$ternary$1 ($mux) source: sv2v_converted.v:9.14-9.23
       S[0] --> Y[0]
 Found and reported 2 problems.
 --- slang/structure_rev.txt ---
@@ -135,4 +175,91 @@ Checking module rev...
 Warning: multiple conflicting drivers for rev.\mix:
     port pad[0] of cell u_d (tdrv$rev.u_d)
     module input mix[0]
+Found and reported 10 problems.
+BOOLEY_SCOPES
+u_d
+  (* module="tdrv$rev.u_d" *)
+  (* module_src="rtl.sv:27.8" *)
+  (* hdlname="u_d" *)
+  (* cell_src="rtl.sv:39.8" *)
+u_l
+  (* module="locals$rev.u_l" *)
+  (* module_src="rtl.sv:13.8" *)
+  (* hdlname="u_l" *)
+  (* cell_src="rtl.sv:38.10" *)
+u_t2
+  (* module="tvlat$rev.u_t2" *)
+  (* module_src="rtl.sv:7.8" *)
+  (* hdlname="u_t2" *)
+  (* cell_src="rtl.sv:37.35" *)
+u_t1
+  (* module="tvlat$rev.u_t1" *)
+  (* module_src="rtl.sv:7.8" *)
+  (* hdlname="u_t1" *)
+  (* cell_src="rtl.sv:36.35" *)
+u_s
+  (* module="selloop$rev.u_s" *)
+  (* module_src="rtl.sv:2.8" *)
+  (* hdlname="u_s" *)
+  (* cell_src="rtl.sv:35.11" *)
+
+BOOLEY_LOOPS
+
+9. Executing CHECK pass (checking for obvious problems).
+Checking module rev...
+Warning: multiple conflicting drivers for rev.\u_d.pad:
+    port Y[0] of cell $flatten\u_d.$0 ($tribuf)
+    module input mix[0]
+Warning: found logic loop in module rev:
+    cell $flatten\u_s.$1 ($buf)
+      A[0] --> Y[0]
+    wire \u_s.y source: rtl.sv:2.60
+    cell $flatten\u_s.$0 ($mux) source: rtl.sv:3.14-3.23
+      S[0] --> Y[0]
+Warning: found logic loop in module rev:
+    cell $flatten\u_t1.$2 ($buf)
+      A[0] --> Y[0]
+    wire \u_t1.q [0] source: rtl.sv:8.55
+    cell $flatten\u_t1.$procmux$7 ($mux) source: rtl.sv:9.22-9.28|rtl.sv:9.15-9.28
+      A[0] --> Y[0]
+Warning: found logic loop in module rev:
+    cell $flatten\u_t1.$2 ($buf)
+      A[1] --> Y[1]
+    wire \u_t1.q [1] source: rtl.sv:8.55
+    cell $flatten\u_t1.$procmux$7 ($mux) source: rtl.sv:9.22-9.28|rtl.sv:9.15-9.28
+      A[1] --> Y[1]
+Warning: found logic loop in module rev:
+    cell $flatten\u_t2.$2 ($buf)
+      A[0] --> Y[0]
+    wire \u_t2.q [0] source: rtl.sv:8.55
+    cell $flatten\u_t2.$procmux$5 ($mux) source: rtl.sv:9.22-9.28|rtl.sv:9.15-9.28
+      A[0] --> Y[0]
+Warning: found logic loop in module rev:
+    cell $flatten\u_t2.$2 ($buf)
+      A[1] --> Y[1]
+    wire \u_t2.q [1] source: rtl.sv:8.55
+    cell $flatten\u_t2.$procmux$5 ($mux) source: rtl.sv:9.22-9.28|rtl.sv:9.15-9.28
+      A[1] --> Y[1]
+Warning: found logic loop in module rev:
+    cell $flatten\u_t2.$2 ($buf)
+      A[2] --> Y[2]
+    wire \u_t2.q [2] source: rtl.sv:8.55
+    cell $flatten\u_t2.$procmux$5 ($mux) source: rtl.sv:9.22-9.28|rtl.sv:9.15-9.28
+      A[2] --> Y[2]
+Warning: found logic loop in module rev:
+    cell $flatten\u_t2.$2 ($buf)
+      A[3] --> Y[3]
+    wire \u_t2.q [3] source: rtl.sv:8.55
+    cell $flatten\u_t2.$procmux$5 ($mux) source: rtl.sv:9.22-9.28|rtl.sv:9.15-9.28
+      A[3] --> Y[3]
+Warning: found logic loop in module rev:
+    cell $flatten\u_l.$5 ($buf)
+      A[1] --> Y[1]
+    cell $flatten\u_l.$procmux$1 ($mux) source: rtl.sv:21.12-21.18|rtl.sv:21.5-21.18
+      A[0] --> Y[0]
+Warning: found logic loop in module rev:
+    cell $flatten\u_l.$2 ($buf)
+      A[1] --> Y[1]
+    cell $flatten\u_l.$procmux$3 ($mux) source: rtl.sv:16.12-16.18|rtl.sv:16.5-16.18
+      A[0] --> Y[0]
 Found and reported 10 problems.
