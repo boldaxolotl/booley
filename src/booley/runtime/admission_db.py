@@ -14,6 +14,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
+from booley.core import booley_dir_parts
 from booley.core.directories import make_directories
 
 DB_FILENAME = "admission.db"
@@ -34,7 +35,6 @@ _SCHEMA_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS resource_history (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        specialist TEXT,
         target TEXT NOT NULL,
         phase TEXT NOT NULL,
         flags_json TEXT NOT NULL,
@@ -52,7 +52,7 @@ _SCHEMA_STATEMENTS = (
     """,
     """
     CREATE INDEX IF NOT EXISTS idx_resource_history_group
-    ON resource_history (specialist, target, phase, flags_json, test_run, id)
+    ON resource_history (target, phase, flags_json, test_run, id)
     """,
 )
 
@@ -91,14 +91,13 @@ _CLAIMS_SCHEMA_STATEMENTS = (
         reservation_mb REAL,
         run_alone INTEGER NOT NULL CHECK (run_alone IN (0, 1)),
         seats_json TEXT NOT NULL,
-        wall_s REAL CHECK (wall_s IS NULL OR wall_s >= 0),
-        companion INTEGER NOT NULL CHECK (companion IN (0, 1)),
         unmeasured TEXT,
         queue_reason TEXT,
         job_json TEXT,
         admitted INTEGER,
+        admitted_reserving INTEGER CHECK (admitted_reserving IN (0, 1)),
         CHECK (
-            (run_alone = 1 AND reservation_mb IS NULL AND companion = 0)
+            (run_alone = 1 AND reservation_mb IS NULL)
             OR (
                 run_alone = 0
                 AND reservation_mb IS NOT NULL
@@ -140,7 +139,7 @@ def slots_db_path(slots_root: Path) -> Path:
 
 def admission_db_path(booley_dir: Path) -> Path:
     """Path to the shared SQLite WAL database under *booley_dir*."""
-    return slots_db_path(booley_dir / "runtime" / "jobs" / "slots")
+    return slots_db_path(booley_dir_parts.JOB_SLOTS.under(booley_dir) / "slots")
 
 
 def _primary_error_code(exc: sqlite3.Error) -> int | None:

@@ -22,8 +22,9 @@ Every admission request is one row in the ``claims`` table:
 
 The **memory** class (ADR 0087) admits by Memory Reservation: a claim holds
 while the reservations of every holder plus its own fit its budget, or alone
-when it is marked run-alone. A **companion** claim (a Specialist or a
-mutation coordinator) never keeps another claim waiting on it alone. A waiter's
+when it is marked run-alone. A ``0 MiB`` claim (such as a Mutation Flow
+coordinator or a shrunk holder) holds without blocking other Jobs or
+``run_alone`` claims. A waiter's
 owner may replace its claim in place before an admission check
 (``acquire(replan=...)``). A holder may lower its own reservation as its
 phases finish (``shrink_reservation``), never raise it. A claim may take over
@@ -35,17 +36,16 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import os
 import threading
 import time
 import uuid
-from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import as_int, as_positive_int, require_finite_number
 from booley.core.timefmt import rfc3339_from_epoch
@@ -77,7 +77,7 @@ logger = logging.getLogger(__name__)
 CLASS_MEMORY = "memory"
 
 # Requester roles → queue priority (lower sorts first). Interactive work
-# jumps ahead of other queued work; holders are never displaced.
+# goes ahead of other queued work; holders are never displaced.
 ROLE_INTERACTIVE = "interactive"
 # Background baseline Jobs: queued interactive claims overtake them, and a
 # holder is never displaced (ADR 0028 Decision 6).
@@ -106,7 +106,7 @@ _CLAIM_COLUMNS = (
     "created_at, promoted_at, timeout_s, schema_version, execution_id, owner_kind, "
     "lease_state, lease_generation, owner_pid, owner_identity_kind, "
     "owner_identity_scope, owner_start_token, budget_mb, reservation_mb, run_alone, "
-    "seats_json, wall_s, companion, unmeasured, queue_reason, job_json, admitted"
+    "seats_json, unmeasured, queue_reason, job_json, admitted, admitted_reserving"
 )
 _CLASS_ORDER_SQL = (
     "ORDER BY CASE state WHEN 'holding' THEN 0 ELSE 1 END, "
@@ -148,22 +148,20 @@ class MemoryClaim:
     A holder may drop to zero reservation; it then blocks no claim.
     ``seats`` lists the licensed EDA tools the Job holds one seat of, each with
     the Seat Cap it is judged against (persisted like ``budget_mb``).
-    ``wall_s`` is the Job's own wall-clock estimate in seconds (``None`` when it
-    has no history of its own); only such a claim may jump ahead of the queue.
-    ``companion`` marks a Specialist's or a mutation coordinator's claim: it
-    reserves memory but never keeps another claim waiting on it alone (see
-    ``_MemoryLoad._fits``), and is never run-alone.
     """
 
     budget_mb: float
     reservation_mb: float | None = None
     run_alone: bool = False
     seats: tuple[tuple[str, int], ...] = ()
-    wall_s: float | None = None
-    companion: bool = False
     #: The phases a run-alone claim has no measurement of; shown in the wait line,
     #: never read by admission.
     unmeasured: str | None = None
+
+    @property
+    def reserves(self) -> bool:
+        """True when this claim holds memory: a run-alone claim or a reservation above zero."""
+        return self.run_alone or bool(self.reservation_mb)
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_alone, bool):
@@ -173,11 +171,7 @@ class MemoryClaim:
                 raise ValueError(f"Seat Cap of {tool!r} must be a whole number >= 1, got {cap!r}")
         if require_finite_number(self.budget_mb, field="budget_mb") < 0:
             raise ValueError(f"budget_mb must be >= 0, got {self.budget_mb!r}")
-        if self.wall_s is not None and require_finite_number(self.wall_s, field="wall_s") < 0:
-            raise ValueError(f"wall_s must be >= 0, got {self.wall_s!r}")
         if self.run_alone:
-            if self.companion:
-                raise ValueError("a companion memory claim is never run-alone")
             if self.reservation_mb is not None:
                 raise ValueError("a run-alone memory claim carries no reservation_mb")
             return
@@ -197,8 +191,6 @@ class MemoryClaim:
             "reservation_mb": self.reservation_mb,
             "run_alone": self.run_alone,
             "seats": dict(self.seats),
-            "wall_s": self.wall_s,
-            "companion": self.companion,
             "unmeasured": self.unmeasured,
         }
 
@@ -216,8 +208,6 @@ class MemoryClaim:
                 reservation_mb=value.get("reservation_mb"),
                 run_alone=value.get("run_alone") is True,
                 seats=tuple(seats.items()),
-                wall_s=value.get("wall_s"),
-                companion=value.get("companion") is True,
                 unmeasured=_optional_text(value.get("unmeasured")),
             )
         except (KeyError, TypeError, ValueError, OverflowError):
@@ -358,7 +348,7 @@ def _holder_name(token: SlotToken) -> str:
 
 
 def memory_wait(
-    own: SlotToken, holders: list[SlotToken], waiters: list[SlotToken], now: float
+    own: SlotToken, holders: list[SlotToken], waiters: list[SlotToken]
 ) -> MemoryWait | None:
     """What the memory waiter *own* waits for, or None when it holds no memory claim.
 
@@ -372,11 +362,8 @@ def memory_wait(
     if claim is None:
         return None
     ahead = [waiter for waiter in waiters if waiter.path.name < own.path.name]
-    running = [
-        (held.memory, parse_stamp(held.promoted_at) or parse_stamp(held.created_at))
-        for held in holders
-    ]
-    load, started, front = _project_ahead(running, [waiter.memory for waiter in ahead], claim, now)
+    running = [held.memory for held in holders]
+    load, started, front = _project_ahead(running, [waiter.memory for waiter in ahead], claim)
     admitted = [token for token, starts in zip(ahead, started, strict=True) if starts]
     memory_fits = load.fits_memory(claim)
     seats = tuple(
@@ -386,7 +373,7 @@ def memory_wait(
     )
     free_mb = 0.0 if load.alone else max(0.0, claim.budget_mb - load.used_mb)
     stopped = load.stopped
-    starts_now = load.admit(claim, now)
+    starts_now = load.admit(claim)
     return MemoryWait(
         position=1 if starts_now else started.count(False) + 1,
         claim=claim,
@@ -406,7 +393,7 @@ def _largest_holders(
     reserving = [
         (token, token.memory)
         for token in [*holders, *started]
-        if token.memory is not None and _reserves(token.memory)
+        if token.memory is not None and token.memory.reserves
     ]
     largest = sorted(reserving, key=lambda pair: _holder_weight(pair[1]))[:_WAIT_HOLDERS]
     return tuple(
@@ -440,78 +427,37 @@ def _holder_weight(claim: MemoryClaim) -> tuple[int, float]:
     return (0, 0.0) if claim.run_alone else (1, -(claim.reservation_mb or 0.0))
 
 
-def _reserves(claim: MemoryClaim) -> bool:
-    """True when *claim* holds memory: a run-alone claim or a reservation above zero."""
-    return claim.run_alone or bool(claim.reservation_mb)
-
-
-def _reserves_ordinarily(claim: MemoryClaim) -> bool:
-    """True when *claim* holds memory and is not a companion claim."""
-    return _reserves(claim) and not claim.companion
-
-
-def _fits_among(claim: MemoryClaim, running: list[MemoryClaim], budget_mb: float) -> bool:
-    """True when *claim* can start beside the *running* claims under *budget_mb*."""
-    seats_held = Counter(tool for other in running for tool, _cap in other.seats)
-    if any(seats_held[tool] >= cap for tool, cap in claim.seats):
-        return False
-    ordinary_running = any(_reserves_ordinarily(other) for other in running)
-    if claim.run_alone:
-        return not ordinary_running
-    if any(other.run_alone for other in running):
-        return False
-    if not claim.companion and not ordinary_running:
-        return True  # only companions hold: the first other claim starts
-    used_mb = sum(other.reservation_mb or 0.0 for other in running)
-    return used_mb + (claim.reservation_mb or 0.0) <= budget_mb
-
-
-def _finish(start: float | None, wall_s: float | None) -> float:
-    """Estimated finish epoch of a claim started at *start*; ``inf`` when either is unknown."""
-    return math.inf if start is None or wall_s is None else start + wall_s
-
-
 @dataclass
 class _MemoryLoad:
     """Running total of the memory claims virtually started so far."""
 
     budget_mb: float
     used_mb: float = 0.0
-    running: int = 0  # ordinary claims that reserve memory (a zero or companion holder is none)
+    running: int = 0  # claims that reserve memory (a 0 MiB holder is none)
     alone: bool = False
-    stopped: bool = False  # an earlier claim could not start: only a short claim may jump it
+    stopped: bool = False  # an earlier claim could not start: every claim behind it waits
     seats_used: dict[str, int] = field(default_factory=dict[str, int])
-    # Each running claim with its estimated finish (epoch seconds; inf = unknown).
-    finishes: list[tuple[float, MemoryClaim]] = field(default_factory=list)
-    # When the front (first blocked) claim can start; None = unknown, nothing jumps.
-    front_start: float | None = None
 
-    def admit(self, claim: MemoryClaim | None, now: float) -> bool:
-        """Start *claim* if it fits (True); else block it, and the claims behind it unless they jump."""
+    def admit(self, claim: MemoryClaim | None) -> bool:
+        """Start *claim* if nothing ahead is blocked and it fits (True); else block the queue."""
         if claim is None:
             self.stopped = True  # unreadable: an unknown reservation never fits
-            self.front_start = None
             return False
         if self.stopped:
-            if not self._may_jump(claim, now):
-                return False
-        elif not self._fits(claim):
-            if claim.companion:
-                return False  # a waiting companion is never the front: it blocks nobody
-            self.stopped = True
-            self.front_start = self._earliest_start(claim, now)
             return False
-        self.start(claim, _finish(now, claim.wall_s))
+        if not self._fits(claim):
+            self.stopped = True
+            return False
+        self.start(claim)
         return True
 
-    def start(self, claim: MemoryClaim, finish: float) -> None:
-        """Count *claim* as running until the estimated *finish* (``inf`` = unknown)."""
-        self.running += _reserves_ordinarily(claim)
+    def start(self, claim: MemoryClaim) -> None:
+        """Count *claim* as running."""
+        self.running += claim.reserves
         self.alone = self.alone or claim.run_alone
         self.used_mb += claim.reservation_mb or 0.0
         for tool, _cap in claim.seats:
             self.seats_used[tool] = self.seats_used.get(tool, 0) + 1
-        self.finishes.append((finish, claim))
 
     def fits_memory(self, claim: MemoryClaim) -> bool:
         """True when *claim* fits the memory budget, whatever its seats."""
@@ -525,79 +471,38 @@ class _MemoryLoad:
             return self.running == 0
         if self.alone:
             return False
-        if not claim.companion and self.running == 0:
-            return True  # only companions hold: the first other claim starts
-        # A companion claim fits under its own budget: a waiting one is judged as its owner is.
-        budget_mb = claim.budget_mb if claim.companion else self.budget_mb
-        return self.used_mb + (claim.reservation_mb or 0.0) <= budget_mb
-
-    def _earliest_start(self, front: MemoryClaim, now: float) -> float | None:
-        """When *front* can start under its own budget, from the running claims' finishes.
-
-        ``now`` when it already fits; else the first finish, in finish order,
-        after which it fits. An unknown finish reached first makes the answer
-        unknown (None).
-        """
-        running = [held for _finish, held in self.finishes]
-        if _fits_among(front, running, front.budget_mb):
-            return now
-        released = sorted(self.finishes, key=lambda pair: pair[0])
-        # Once every claim has finished the front fits, so a finish is always found.
-        finish = next(
-            when
-            for index, (when, _held) in enumerate(released)
-            if _fits_among(front, [held for _f, held in released[index + 1 :]], front.budget_mb)
-        )
-        return None if math.isinf(finish) else finish
-
-    def _may_jump(self, claim: MemoryClaim, now: float) -> bool:
-        """True when *claim* fits now and is estimated to finish before the front starts."""
-        return (
-            self.front_start is not None
-            and claim.wall_s is not None
-            and self._fits(claim)
-            and now + claim.wall_s < self.front_start
-        )
+        if not claim.reserves:
+            return True
+        return self.used_mb + (claim.reservation_mb or 0.0) <= self.budget_mb
 
 
 def _memory_queue(
-    holders: list[tuple[MemoryClaim | None, float | None]],
-    ahead: list[MemoryClaim | None],
-    claim: MemoryClaim,
-    now: float,
+    holders: list[MemoryClaim | None], ahead: list[MemoryClaim | None], claim: MemoryClaim
 ) -> tuple[bool, int]:
     """Where *claim* stands behind running *holders* and the waiters *ahead*.
 
-    Each holder comes with its start epoch (``None`` when unstamped). Returns
-    ``(starts_now, position)``. The walk starts each claim in order
-    against *claim*'s budget: a run-alone claim starts only when no ordinary
-    claim reserves memory (companion holders do not count), any other claim only
-    when nothing run-alone runs and its reservation still fits, or when only
-    companion holders reserve memory. A companion claim that does not fit is
-    skipped: it never becomes the front. A claim holding a seat of a licensed tool also needs a free seat
+    Returns ``(starts_now, position)``. The walk starts each claim in order
+    against *claim*'s budget: a run-alone claim starts only when no claim
+    reserves memory (a 0 MiB holder does not count), any other claim only
+    when nothing run-alone runs and its reservation still fits (a 0 MiB claim
+    fits beside non-run-alone holders). A claim holding a seat of a licensed tool also needs a free seat
     under its own Seat Cap, which each claim carries (a cap changed while Jobs
     wait applies to new claims only). The first claim that does not start (the
-    front) blocks the claims behind it, except a claim with its own wall-clock
-    estimate that fits now and is estimated to finish before the front can
-    start: it jumps ahead. A holder's
-    finish is its start plus its estimate, unknown without either; an unknown
-    finish the front waits for means nothing jumps. ``None`` (an unreadable
-    claim) never fits and ends jumping, so an unknown reservation cannot
-    overcommit. ``starts_now`` is the promotion rule (no waiter ahead starts
-    first, and the claim starts); ``position`` counts the blocked claims ahead
-    of it, and is 0 for a claim that fits.
+    front) blocks every claim behind it until it starts, however small or short
+    a later claim is. ``None`` (an unreadable claim) never fits and blocks the
+    claims behind it, so an unknown reservation cannot overcommit.
+    ``starts_now`` is the promotion rule (no waiter ahead starts first, and the
+    claim starts); ``position`` counts the blocked claims ahead of it, and is 0
+    for a claim that fits.
     """
-    load, started_ahead, _front = _project_ahead(holders, ahead, claim, now)
-    fits = load.admit(claim, now)
+    load, started_ahead, _front = _project_ahead(holders, ahead, claim)
+    fits = load.admit(claim)
     blocked_ahead = started_ahead.count(False)
     return (fits and not any(started_ahead), 0 if fits else blocked_ahead)
 
 
 def _project_ahead(
-    holders: list[tuple[MemoryClaim | None, float | None]],
-    ahead: list[MemoryClaim | None],
-    claim: MemoryClaim,
-    now: float,
+    holders: list[MemoryClaim | None], ahead: list[MemoryClaim | None], claim: MemoryClaim
 ) -> tuple[_MemoryLoad, list[bool], int | None]:
     """The load after the running *holders* and the waiters *ahead* of *claim* are walked.
 
@@ -606,16 +511,16 @@ def _project_ahead(
     e.g. an unreadable holder stopped the walk).
     """
     load = _MemoryLoad(claim.budget_mb)
-    for held, started in holders:
+    for held in holders:
         if held is None:
             load.stopped = True
         else:
-            load.start(held, _finish(started, held.wall_s))
+            load.start(held)
     started_ahead: list[bool] = []
     front: int | None = None
     for index, waiting in enumerate(ahead):
         was_stopped = load.stopped
-        started_ahead.append(load.admit(waiting, now))
+        started_ahead.append(load.admit(waiting))
         if load.stopped and not was_stopped:
             front = index
     return load, started_ahead, front
@@ -678,6 +583,9 @@ class SlotToken:
     # overlapping Jobs by admission (entry names order by priority and
     # submission, which an interactive claim can disagree with).
     admitted: int | None = None
+    # Memory-class holders only: whether the claim reserved memory when it was
+    # promoted. A holder that later shrinks to zero keeps its share of the cores.
+    admitted_reserving: bool | None = None
 
     @property
     def is_holder(self) -> bool:
@@ -686,7 +594,7 @@ class SlotToken:
 
 def project_slots_dir(booley_dir: Path) -> Path:
     """The slot store of the Project whose Booley Directory is *booley_dir*, with no override."""
-    return booley_dir / "runtime" / "jobs" / "slots"
+    return booley_dir_parts.JOB_SLOTS.under(booley_dir) / "slots"
 
 
 def slots_dir(booley_dir: Path | None = None) -> Path | None:
@@ -829,8 +737,6 @@ def _decode_memory_row(
     reservation_mb: object,
     run_alone: object,
     seats_json: object,
-    wall_s: object,
-    companion: object,
     unmeasured: object,
 ) -> MemoryClaim | None:
     try:
@@ -841,8 +747,6 @@ def _decode_memory_row(
             ),
             run_alone=bool(run_alone),
             seats=_decode_seats(seats_json),
-            wall_s=None if wall_s is None else float(cast("float | int", wall_s)),
-            companion=bool(companion),
             unmeasured=_optional_text(unmeasured),
         )
     except (TypeError, ValueError):
@@ -892,10 +796,11 @@ def _row_to_token(root: Path, row: tuple[Any, ...]) -> SlotToken:
         lease_generation=int(row[16]),
         owner_identity=_decode_owner_identity(*row[17:21]),
         owner_kind=str(row[14]),
-        memory=_decode_memory_row(*row[21:28]),
-        queue_reason=_optional_text(row[28]),
-        job=_decode_job_label(row[29]),
-        admitted=as_int(row[30]),
+        memory=_decode_memory_row(*row[21:26]),
+        queue_reason=_optional_text(row[26]),
+        job=_decode_job_label(row[27]),
+        admitted=as_int(row[28]),
+        admitted_reserving=None if row[29] is None else bool(row[29]),
     )
 
 
@@ -910,7 +815,7 @@ def _insert_claim_row(conn: Any, token: SlotToken) -> None:
     assert token.memory is not None
     ident = token.owner_identity
     conn.execute(
-        f"INSERT INTO claims ({_CLAIM_COLUMNS}) VALUES ({', '.join('?' for _ in range(31))})",
+        f"INSERT INTO claims ({_CLAIM_COLUMNS}) VALUES ({', '.join('?' for _ in range(30))})",
         (
             token.lease_id,
             token.job_class,
@@ -937,12 +842,11 @@ def _insert_claim_row(conn: Any, token: SlotToken) -> None:
             token.memory.reservation_mb,
             1 if token.memory.run_alone else 0,
             json.dumps(dict(token.memory.seats)),
-            token.memory.wall_s,
-            1 if token.memory.companion else 0,
             token.memory.unmeasured,
             token.queue_reason,
             json.dumps(token.job.to_payload()) if token.job is not None else None,
             token.admitted,
+            token.admitted_reserving,
         ),
     )
 
@@ -958,6 +862,7 @@ def _sync_token_from_row(token: SlotToken, current: SlotToken) -> None:
     token.path = current.path
     token.promoted_at = current.promoted_at
     token.admitted = current.admitted
+    token.admitted_reserving = current.admitted_reserving
     token.lease_state = current.lease_state
     token.lease_generation = current.lease_generation
     token.memory = current.memory
@@ -1048,8 +953,6 @@ class SlotStore:
         """Join *job_class* admission; the claim waits in queue order until admitted or withdrawn."""
         if memory is None or job_class != CLASS_MEMORY:
             raise ValueError(f"only the {CLASS_MEMORY} class admits, with a memory claim")
-        if not (_reserves(memory) or memory.companion):
-            raise ValueError("a new memory claim must reserve memory or run alone")
         self.reap(job_class)
         owner_identity = self._capture_identity(pid)
         linked_execution = self._linked_execution(execution_id, pid)
@@ -1131,7 +1034,7 @@ class SlotStore:
     def _resolve_submit_place(
         conn: Any, job_class: str, base_priority: int, succeeds: SlotToken | None
     ) -> tuple[int, int, bool]:
-        if succeeds is None or succeeds.memory is None or not _reserves(succeeds.memory):
+        if succeeds is None or succeeds.memory is None or not succeeds.memory.reserves:
             return base_priority, _next_seq(conn, job_class), False
         row = conn.execute(
             "SELECT state, lease_state, priority, seq, run_alone, reservation_mb "
@@ -1192,19 +1095,18 @@ class SlotStore:
             for item in tokens
             if not item.is_holder and item.path.name < current.path.name
         ]
-        running = [
-            (held.memory, parse_stamp(held.promoted_at) or parse_stamp(held.created_at))
-            for held in holders
-        ]
-        starts_now, position = _memory_queue(running, ahead, current.memory, self._now())
+        running = [held.memory for held in holders]
+        starts_now, position = _memory_queue(running, ahead, current.memory)
         if not starts_now:
             return TokenState(QUEUED, position=position)
         admitted = 1 + max((held.admitted or 0 for held in holders), default=0)
+        reserving = current.memory.reserves
         promoted_at = _utc_stamp(self._now())
         cur = conn.execute(
-            "UPDATE claims SET state = 'holding', promoted_at = ?, admitted = ? "
+            "UPDATE claims SET state = 'holding', promoted_at = ?, admitted = ?, "
+            "admitted_reserving = ? "
             "WHERE lease_id = ? AND state = 'waiting' AND lease_state = 'active'",
-            (promoted_at, admitted, token.lease_id),
+            (promoted_at, admitted, int(reserving), token.lease_id),
         )
         if cur.rowcount != 1:
             return TokenState(QUEUED, position=0)
@@ -1212,6 +1114,7 @@ class SlotStore:
         token.path = self.root / current.job_class / holder_name
         token.promoted_at = promoted_at
         token.admitted = admitted
+        token.admitted_reserving = reserving
         token.memory = current.memory
         return TokenState(HOLDING)
 
@@ -1316,15 +1219,13 @@ class SlotStore:
                 return False
             cur = conn.execute(
                 "UPDATE claims SET budget_mb = ?, reservation_mb = ?, run_alone = ?, "
-                "seats_json = ?, wall_s = ?, companion = ?, unmeasured = ? "
+                "seats_json = ?, unmeasured = ? "
                 "WHERE lease_id = ? AND state = 'waiting' AND lease_state = 'active'",
                 (
                     claim.budget_mb,
                     claim.reservation_mb,
                     1 if claim.run_alone else 0,
                     json.dumps(dict(claim.seats)),
-                    claim.wall_s,
-                    1 if claim.companion else 0,
                     claim.unmeasured,
                     token.lease_id,
                 ),
@@ -1482,7 +1383,7 @@ class SlotStore:
     def _lowers(held: MemoryClaim, reservation_mb: float) -> bool:
         """True when *reservation_mb* is a drop to zero or strictly under a sized *held* claim."""
         if reservation_mb == 0:
-            return _reserves(held)
+            return held.reserves
         return held.reservation_mb is not None and reservation_mb < held.reservation_mb
 
     def observe(self, job_class: str) -> tuple[list[SlotToken], list[SlotToken]]:
@@ -1620,7 +1521,7 @@ class SlotStore:
         holders, waiters = self.snapshot(CLASS_MEMORY)
         for waiter in waiters:
             if waiter.pid == pid:
-                return memory_wait(waiter, holders, waiters, self._now())
+                return memory_wait(waiter, holders, waiters)
         return None
 
     def state_for_pid(self, pid: int) -> TokenState | None:

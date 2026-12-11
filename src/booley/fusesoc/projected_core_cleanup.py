@@ -1,8 +1,7 @@
 """Standalone listing and sweeping of projected-core leftovers from older Booley versions.
 
 Those leftovers are owned root copies, the isolated core registry, source mirrors,
-and interrupted-publication state. This module has no dependency on Stealth core
-resolution.
+and interrupted-publication state.
 """
 
 from __future__ import annotations
@@ -14,6 +13,7 @@ import stat
 from pathlib import Path
 from typing import Any
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import as_dict
 
@@ -21,13 +21,17 @@ PROJECTED_CORE_PREFIX = ".booley-projected-"
 PROJECTED_CORE_GLOB = f"{PROJECTED_CORE_PREFIX}*.core"
 _MARKER_PREFIX = "# Booley stealth core projection: "
 _PENDING = "pending.json"
+# Retired state older Booley versions left at fixed spots. Deliberately
+# unclassified (#5626), so these do not move with ADR 0111's folders.
+_RETIRED_ISOLATED_CORES = "tmp/fusesoc-isolated-cores"
+_RETIRED_PUBLICATION_STATE = "tmp/core-projection-publication"
 
 _LEFTOVER_MIRROR_GLOBS = (
-    ".runtime/edalize/*/*/core-mirror",
-    ".runtime/edalize/sim/*/g/*/core-mirror",
-    ".runtime/edalize/*/.plan-*/*/core-mirror",
-    ".runtime/mutation/campaign/builds/*/core-mirror",
-    "job_logs/*/.runtime/mutation/campaign/builds/*/core-mirror",
+    (booley_dir_parts.EDALIZE_BUILDS, "*/*/core-mirror"),
+    (booley_dir_parts.EDALIZE_BUILDS, "sim/*/g/*/core-mirror"),
+    (booley_dir_parts.EDALIZE_BUILDS, "*/.plan-*/*/core-mirror"),
+    (booley_dir_parts.MUTATION_RUNTIME, "campaign/builds/*/core-mirror"),
+    (booley_dir_parts.JOB_LOGS, "*/.runtime/mutation/campaign/builds/*/core-mirror"),
 )
 
 
@@ -41,9 +45,9 @@ def leftover_paths(project_root: Path | str) -> tuple[Path, ...]:
     root = Path(project_root)
     booley_dir = root / BOOLEY_DIR_NAME
     found = [path for path in root.glob(PROJECTED_CORE_GLOB) if _is_owned_projection(path)]
-    candidates = [booley_dir / "tmp" / "fusesoc-isolated-cores", _publication_state(booley_dir)]
-    for pattern in _LEFTOVER_MIRROR_GLOBS:
-        candidates.extend(booley_dir.glob(pattern))
+    candidates = [booley_dir / _RETIRED_ISOLATED_CORES, _publication_state(booley_dir)]
+    for entry, pattern in _LEFTOVER_MIRROR_GLOBS:
+        candidates.extend(entry.under(booley_dir).glob(pattern))
     state = _publication_state(booley_dir)
     found.extend(
         path
@@ -107,7 +111,7 @@ def sweep_leftovers(project_root: Path | str) -> tuple[Path, ...]:
 
 
 def _publication_state(booley_dir: Path) -> Path:
-    return booley_dir / "tmp" / "core-projection-publication"
+    return booley_dir / _RETIRED_PUBLICATION_STATE
 
 
 def _drop_cancelled_publication(root: Path) -> None:

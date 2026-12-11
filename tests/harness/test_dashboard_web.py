@@ -230,10 +230,10 @@ def _slot(world: World, kind: str, seq: int, pid: int, payload: dict) -> None:
             "created_at, promoted_at, timeout_s, schema_version, execution_id, owner_kind, "
             "lease_state, lease_generation, owner_pid, owner_identity_kind, "
             "owner_identity_scope, owner_start_token, budget_mb, reservation_mb, run_alone, "
-            "seats_json, wall_s, companion, unmeasured, queue_reason, job_json, admitted"
+            "seats_json, unmeasured, queue_reason, job_json, admitted"
             ") VALUES ("
             "?, ?, ?, 1, ?, ?, ?, ?, '[]', ?, NULL, NULL, ?, ?, ?, 'active', 0, "
-            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL"
+            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL"
             ")",
             (
                 f"lease-{seq}-{pid}",
@@ -255,8 +255,6 @@ def _slot(world: World, kind: str, seq: int, pid: int, payload: dict) -> None:
                 None if memory.get("run_alone") else float(memory.get("reservation_mb", 0.0)),
                 1 if memory.get("run_alone") else 0,
                 json.dumps(memory.get("seats", {})),
-                memory.get("wall_s"),
-                1 if memory.get("companion") else 0,
                 memory.get("unmeasured"),
                 payload.get("queue_reason"),
                 json.dumps(payload["job"]) if "job" in payload else None,
@@ -656,7 +654,7 @@ def test_now_lists_running_and_queued_jobs_with_queue_position(world, monkeypatc
 
 def test_results_are_newest_first_capped_with_counts_and_report_links(world, monkeypatch):
     monkeypatch.setenv("BOOLEY_LOCAL_TIMEZONE", "+02:00")
-    standalone_booley = world.wt / ".booley"
+    standalone_build = world.wt / ".booley" / "build"
     sim_detail = {
         "records": {
             "t12": {"grade": "pass", "observation_counts": {"functional": {"pass": 2, "fail": 0}}}
@@ -699,7 +697,7 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
         session=None,
         ended="2026-10-08T10:01:00Z",
         report={"criterion_key": "k", "criterion_met": True},
-        standalone_report_root=standalone_booley,
+        standalone_report_root=standalone_build,
     )
 
     with _client(world, monkeypatch) as client:
@@ -1042,17 +1040,17 @@ def test_cli_jobs_waiting_for_memory_are_queued_and_counted(world, monkeypatch):
 
 def test_header_carries_resources_budget_and_jobs_counted_once(world, monkeypatch):
     ticks = iter((100.0, 110.0))
-    # One Job holding a companion claim and two work-item claims.
+    # One Job holding its own claim and two work-item claims.
     _job(world, "run-a", world.wt, status="running", pid=7010)
-    for seq, mib, extra in ((1, 100.0, {"companion": True}), (2, 200.0, {}), (3, 300.0, {})):
+    for seq, mib, is_own in ((1, 100.0, True), (2, 200.0, False), (3, 300.0, False)):
         _slot(
             world,
             "h",
             seq,
             7010,
             (
-                _own(7010, "run-a", memory=_claim(mib, **extra))
-                if extra
+                _own(7010, "run-a", memory=_claim(mib))
+                if is_own
                 else {"owner_identity": _identity(7010), "memory": _claim(mib)}
             ),
         )
@@ -2321,7 +2319,7 @@ def _setup_ownership_world(
     unlisted.write_bytes(b"TOP_SECRET_UNLISTED\n")
     main_cfg = world.booley / "booley.toml"
     main_cfg.write_bytes(b"TOP_SECRET_CONFIG\n")
-    non_sess_other = world.booley / "flow-reports" / "sim" / "other-run" / "secret.txt"
+    non_sess_other = world.booley / "build" / "flow-reports" / "sim" / "other-run" / "secret.txt"
     non_sess_other.parent.mkdir(parents=True)
     non_sess_other.write_bytes(b"TOP_SECRET_NON_SESS\n")
     sess_reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"

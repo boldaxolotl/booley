@@ -28,7 +28,7 @@ def mutation_dir(logs_dir: Path | str | None = None) -> Path:
     """Return the directory that holds every Mutation Flow scratch tree.
 
     Resolution order: explicit ``logs_dir`` -> ``$BOOLEY_RUNTIME_DIR`` ->
-    ``$BOOLEY_LOGS_DIR/.runtime`` -> the Project's runtime directory ->
+    ``$BOOLEY_LOGS_DIR/.runtime`` -> the checkout's ``build/`` folder ->
     ``./mutation_runtime`` (direct callers in tests only).
     """
     if logs_dir is None:
@@ -40,15 +40,13 @@ def mutation_dir(logs_dir: Path | str | None = None) -> Path:
             logs_dir = str(Path(logs_env) / ".runtime")
         else:
             try:
-                from booley.core.booley_dir import BooleyPaths
-                from booley.core.directories import make_directories
+                from booley.core.booley_dir import BooleyPaths, create_build_folder
 
-                runtime = BooleyPaths.from_ambient().checkout_runtime_dir
+                checkout_dir = BooleyPaths.from_ambient().checkout_dir
             except (FileNotFoundError, ImportError):
                 logs_dir = "mutation_runtime"
             else:
-                make_directories(runtime)
-                logs_dir = str(runtime)
+                logs_dir = str(create_build_folder(checkout_dir))
     return Path(logs_dir) / "mutation"
 
 

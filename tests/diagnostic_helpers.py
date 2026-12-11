@@ -45,7 +45,7 @@ def _record_environment(finding, **sinks):
 
 
 def _require_doctor_warning(message: str) -> None:
-    """Reject plain-string warnings exactly as ``doctor._Reporter.warn_`` does."""
+    """Reject plain-string warnings exactly as ``doctor_shared.Reporter.warn_`` does."""
     if not isinstance(message, DoctorWarning):
         raise TypeError("Doctor warnings must carry a stable check ID via warning()")
 
@@ -53,7 +53,7 @@ def _require_doctor_warning(message: str) -> None:
 class _Rec:
     """Collects doctor check outcomes as (level, message) tuples.
 
-    The signatures mirror ``_Reporter``'s exactly — ``warn_``/``fail_`` take an
+    The signatures mirror ``Reporter``'s exactly — ``warn_``/``fail_`` take an
     optional fix hint. A stub that accepted fewer args than the real reporter is
     what let the ``warn_(msg, fix)`` TypeError reach a user's `doctor` run: the
     checks that pass fix hints to ``_warn`` had no host-side coverage, so the
@@ -166,9 +166,10 @@ def _issued_runtime_state(tmp_path: Path):
     return issuance, spec, labels, state
 
 
-def _isolate_runtime_files(monkeypatch):
-    monkeypatch.setenv("BOOLEY_DIR", "/booley")
-    is_dir = Path.is_dir
+def _isolate_runtime_files(monkeypatch, project_root: Path):
+    """Hide host-authority surfaces and give *project_root* the Sandbox's Booley Directory."""
+    (project_root / ".booley").mkdir(exist_ok=True)
+    monkeypatch.setenv("BOOLEY_DIR", str(project_root / ".booley"))
     exists = Path.exists
     lstat = Path.lstat
     hidden = {
@@ -182,7 +183,6 @@ def _isolate_runtime_files(monkeypatch):
             "/home/agent/.config/booley/eda",
         )
     }
-    monkeypatch.setattr(Path, "is_dir", lambda p: True if p == Path("/booley") else is_dir(p))
     monkeypatch.setattr(Path, "exists", lambda p: False if p in hidden else exists(p))
 
     ssh_dirs = {Path("/root/.ssh"), Path("/home/agent/.ssh")}

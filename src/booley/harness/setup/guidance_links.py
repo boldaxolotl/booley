@@ -21,6 +21,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.runtime.git import add_git_excludes
 from booley.runtime.init_plan import (
@@ -84,7 +85,7 @@ class _GuidanceHostProbe:
 
 def plan_guidance_links(project_root: Path, booley_dir: Path) -> InitPlan:
     """Inspect every root guidance entry without changing any of them."""
-    canon = (booley_dir / CANON_NAME).resolve()
+    canon = booley_dir_parts.AGENTS_MD.under(booley_dir).resolve()
     if not canon.is_file():
         raise FileNotFoundError(f"canonical guidance file not found: {canon}")
     portable_target = _portable_target(project_root, canon)
@@ -122,7 +123,7 @@ def remaining_guidance_hardlinks(project_root: Path, booley_dir: Path) -> tuple[
     (a locked file, an unreadable tracking status). An unreadable status counts as
     remaining: the link may be Booley's.
     """
-    canon = booley_dir / CANON_NAME
+    canon = booley_dir_parts.AGENTS_MD.under(booley_dir)
     remaining: list[Path] = []
     for name in LINK_NAMES:
         link = project_root / name
@@ -149,7 +150,7 @@ def detach_guidance_hardlinks(project_root: Path, booley_dir: Path) -> tuple[Pat
     the affected entry intact; completed removals are still returned so the
     caller can discard its stale plan and restore those links.
     """
-    canon = booley_dir / CANON_NAME
+    canon = booley_dir_parts.AGENTS_MD.under(booley_dir)
     try:
         if not canon.is_file() or canon.stat().st_nlink < 2:
             return ()
@@ -221,16 +222,15 @@ def _portable_target(project_root: Path, canon: Path) -> Path:
     """The path a symlink should point at, valid in both launch contexts (F-13).
 
     Inside the Sandbox the Booley Directory is bind-mounted at
-    ``/booley``, outside the workspace — so a link relative to it reads
-    ``../booley/AGENTS.md``, which on the host resolves to a sibling of
-    the repo that does not exist. The host then sees two dangling links and an
-    editor or host-side agent reads no guidance at all.
+    ``/work/.booley``, so a link to that absolute path dangles on the host.
+    The host then sees two dangling links and an editor or host-side agent reads
+    no guidance at all.
 
     ``<project_root>/.booley/AGENTS.md`` names the same file in both
     contexts (the container reaches it through the workspace mount), so prefer it
     whenever it exists, and fall back to *canon* otherwise.
     """
-    repo_local = project_root / BOOLEY_DIR_NAME / CANON_NAME
+    repo_local = booley_dir_parts.AGENTS_MD.under(project_root / BOOLEY_DIR_NAME)
     return repo_local if repo_local.is_file() else canon
 
 

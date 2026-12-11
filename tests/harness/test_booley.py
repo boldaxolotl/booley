@@ -165,7 +165,7 @@ def test_auth_cli_and_hidden_app_alias_parse_identically(monkeypatch, capsys):
     assert "--app" not in auth_help
     words = " ".join(auth_help.split())
     assert (
-        "status reports this CLI only, else every Agent CLI the Project allows, default first"
+        "status reports this CLI only, else every Agent CLI the Sandbox offers, Claude first"
         in words
     )
 
@@ -255,18 +255,6 @@ def _fail_init(monkeypatch, failure):
     monkeypatch.setattr(init_cmd, "run_init", MagicMock(side_effect=failure))
 
 
-def _fail_doctor(monkeypatch, failure):
-    from booley.harness import doctor
-    from booley.runtime.session import session_runtime
-
-    def exercise_runtime(*_args, **_kwargs):
-        # Kept private: only Doctor's own flow runtime starts the Sandbox, and through Docker.
-        doctor._DoctorFlowRuntime(Path("/project"), "docker").command(["true"])
-
-    monkeypatch.setattr(doctor, "run_doctor_result", exercise_runtime)
-    monkeypatch.setattr(session_runtime, "up_without_recovery", MagicMock(side_effect=failure))
-
-
 def _fail_auth(monkeypatch, failure):
     from booley.harness import auth_cmd
 
@@ -290,11 +278,10 @@ def _fail_eda(monkeypatch, failure):
     [
         (["bootstrap"], _fail_bootstrap),
         (["init"], _fail_init),
-        (["doctor"], _fail_doctor),
         (["auth", "--cli", "codex"], _fail_auth),
         (["eda", "grant", "revoke", "/project", "--kind", "vivado"], _fail_eda),
     ],
-    ids=["bootstrap", "init", "doctor", "auth", "eda"],
+    ids=["bootstrap", "init", "auth", "eda"],
 )
 def test_lifecycle_timeout_reaches_main_once_without_traceback(
     argv, fail, host_main, monkeypatch, capsys
@@ -1050,10 +1037,10 @@ def test_project_independent_commands_run_in_a_source_checkout(
 @pytest.mark.parametrize(
     "layout", ["project", "source", "uninitialized", "unreadable", "ambiguous"]
 )
-def test_cheat_lists_custom_endpoints_only_from_a_project(
+def test_cheat_renders_committed_cheatsheet_without_runtime_splicing(
     host_main, tmp_path, monkeypatch, capsys, layout
 ):
-    """`cheat --all` never imports or lists a source checkout's stale custom endpoints (#1107)."""
+    """`cheat --all` renders the committed cheatsheet without importing or splicing project endpoints."""
     checkout = tmp_path / "checkout"
     tools = checkout / ".booley" / "mcp_tools"
     tools.mkdir(parents=True)
@@ -1094,8 +1081,10 @@ def test_cheat_lists_custom_endpoints_only_from_a_project(
         monkeypatch.setattr(tlr, "find_project_root", discover)
     assert host_main("cheat", "--all") == 0
     output = capsys.readouterr().out
+    assert "sim" in output
+    assert "reviewer" in output
     for endpoint in ("custom_sentinel", "custom_helper"):
-        assert (endpoint in output) is (layout == "project")
+        assert endpoint not in output
     assert not sentinel.exists()
 
 
@@ -1109,6 +1098,8 @@ def test_selected_source_checkout_is_refused(
     (project / ".booley").mkdir(parents=True)
     selected, cwd = (source, project) if selected_source else (project, source)
     monkeypatch.chdir(cwd)
+    if command == "doctor":
+        place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)  # `booley doctor` runs only there
     roots = []
     # The handler's argument is the one witness of the selected root; the commands run Docker.
     monkeypatch.setitem(tlr._EARLY_COMMANDS, command, lambda _args, root: roots.append(root) or 0)
@@ -1165,12 +1156,13 @@ def test_auth_selects_only_the_owning_project(
 
 @pytest.mark.parametrize(
     ("in_project", "app", "expected_apps", "expected_rc"),
-    [(False, None, (), 0), (True, None, ("codex",), 0), (True, "claude", ("claude",), 0)],
+    # A string ``api_key`` bills Claude too, and no Anthropic key is exported: rc 1.
+    [(False, None, (), 0), (True, None, ("claude", "codex"), 0), (True, "claude", ("claude",), 1)],
 )
 def test_auth_status_reports_the_selected_clis(
     auth_main, tmp_path, monkeypatch, capsys, in_project, app, expected_apps, expected_rc
 ):
-    """An omitted selection reports every CLI the Project allows (#1551)."""
+    """An omitted selection reports every Agent CLI (#1551)."""
     ancestor = tmp_path / "ancestor"
     (ancestor / ".booley").mkdir(parents=True)
     project = _checkout(ancestor / "project")
@@ -1179,9 +1171,7 @@ def test_auth_status_reports_the_selected_clis(
     argv = ["--status"]
     if in_project:
         (project / ".booley").mkdir()
-        (project / ".booley" / "booley.toml").write_text(
-            '[agent]\nprovider="codex"\nauth="api_key"\n'
-        )
+        (project / ".booley" / "booley.toml").write_text('[agent]\nauth="api_key"\n')
         argv += ["--project", str(project)]
     if app:
         argv += ["--cli", app]
@@ -1231,6 +1221,8 @@ def test_auth_token_stdin_outside_a_project_stores_codex_and_explains_pickup(
 
 def test_auth_status_runs_inside_sandbox(tmp_path, monkeypatch, capsys):
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
+    monkeypatch.setenv("BOOLEY_AGENT_CLIS", "claude=subscription,codex=subscription")
     home = tmp_path / "home"
     home.mkdir()
     for var in ("HOME", "USERPROFILE"):

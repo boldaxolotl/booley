@@ -15,6 +15,7 @@ from booley.bwave import view_records, view_url, waveform_store
 from booley.bwave.contract import exit_usage
 from booley.bwave.sessions import alias_markers, is_time_token, session_store
 from booley.bwave.waveform_store import ExistingStorePolicy, conversion_failure_messages
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.boundary import as_dict, as_int, as_str
@@ -66,7 +67,9 @@ def _require_booley_paths(worktree: Path) -> BooleyPaths:
 
 
 def _convert_direct_vcd(worktree: Path, path: Path) -> str:
-    stores_dir = _require_booley_paths(worktree).checkout_runtime_dir / "bwave" / "stores"
+    stores_dir = (
+        _require_booley_paths(worktree).build_path(booley_dir_parts.BWAVE_SESSIONS) / "stores"
+    )
     path_hash = hashlib.sha256(str(path.resolve()).encode("utf-8")).hexdigest()[:12]
     dest = stores_dir / f"{path.stem}-{path_hash}.fst"
     if (

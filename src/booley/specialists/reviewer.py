@@ -20,7 +20,7 @@ import os
 import posixpath
 import time
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, ClassVar, cast
 from uuid import uuid4
 
+from booley.core import booley_dir_parts
 from booley.core.atomic_files import atomic_write_json
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.core.boundary import as_dict, as_str_list
@@ -209,7 +210,8 @@ def _warn_unregistered_sources(scope_paths: list[str], work_dir: Path | None) ->
     if not work_dir:
         return
     try:
-        from booley.fusesoc.fusesoc_registry import classified_sources, discover_cores
+        from booley.fusesoc.core_discovery import discover_cores
+        from booley.fusesoc.target_sources import classified_sources
 
         root = Path(work_dir)
         if not discover_cores(root):
@@ -243,7 +245,7 @@ def _guide_paths() -> dict[str, str]:
 
 # Project style-guide overlay file names, read from work_dir's own Booley Directory. Absence is the
 # normal case for a project that has not authored one — never warn on a miss.
-_STYLE_OVERLAYS = {"rtl": "rtl_style_guide.md", "tb": "tb_style_guide.md"}
+_STYLE_OVERLAYS = {"rtl": booley_dir_parts.RTL_STYLE_GUIDE, "tb": booley_dir_parts.TB_STYLE_GUIDE}
 
 
 # TB checks that evaluate existing scenarios separately from demands for new
@@ -839,11 +841,8 @@ def validate_scope_category(
     Returns list of error messages (empty = valid).
     """
     if work_dir is not None:
-        from booley.fusesoc.fusesoc_registry import (
-            canonical_project_path,
-            classified_sources,
-            discover_cores,
-        )
+        from booley.fusesoc.core_discovery import discover_cores
+        from booley.fusesoc.target_sources import canonical_project_path, classified_sources
 
         if discover_cores(work_dir):
             sources = classified_sources(work_dir, strict=True)
@@ -894,6 +893,12 @@ def format_summary_line(
     breakdown = f" ({', '.join(parts)})" if parts else ""
     issue_word = "issue" if issue_count == 1 else "issues"
     return f"[review] {label:<25s} {issue_count} {issue_word}{breakdown:<30s} {duration_s:.0f}s"
+
+
+def group_review_guides(guides: Sequence[ReviewGuide]) -> tuple[tuple[ReviewGuide, ...], ...]:
+    """Group *guides* into concurrent model calls, one per guide kind in first-seen order."""
+    kinds = dict.fromkeys(guide.kind for guide in guides)
+    return tuple(tuple(guide for guide in guides if guide.kind == kind) for kind in kinds)
 
 
 class ReviewerSpecialist(Specialist):
@@ -979,6 +984,12 @@ class ReviewerSpecialist(Specialist):
         self._recheck_input: RecheckInput | None = None
         self._recheck_of: str | None = None
         self._recheck_sample: dict[str, Any] | None = None
+
+    def reset_report_metadata(self) -> None:
+        super().reset_report_metadata()
+        self._scope_contract = None
+        self._resolved_scope = None
+        self._recheck_sample = None
 
     def _on_agent_workspace(self, workspace_cwd: Path) -> None:
         """Re-hash recheck scope files from the immutable snapshot actually inspected."""
@@ -1166,13 +1177,38 @@ class ReviewerSpecialist(Specialist):
             return set()
         return {f.strip().lower() for f in self.args.focus.split(",") if f.strip()}
 
+    def _primary_focus(self) -> str | None:
+        """Deterministic primary focus for pre-admission sizing and single-focus execution."""
+        focuses = self._parse_focus()
+        return sorted(focuses)[0] if focuses else None
+
+    def _concurrent_agent_calls(self) -> int:
+        """Compute guide-group fan-out purely from parsed args before admission (ADR 0087)."""
+        if self._args is None:
+            return 1
+        if bool(getattr(self.args, "recheck", None)) or self._given_recheck is not None:
+            return 1
+        category = getattr(self.args, "category", None)
+        focus = self._primary_focus()
+        if not category or focus is None:
+            return 1
+        contract: ReviewScopeContract | None = None
+        if category == "tb":
+            raw_scope = [s.strip() for s in (self.args.scope or "").split(",") if s.strip()]
+            try:
+                contract = resolve_review_scope(raw_scope, category="tb")
+            except ReviewContractError:
+                contract = ReviewScopeContract()
+        groups = self._guide_calls(focus, category, contract=contract)
+        return max(1, len(groups))
+
     def _criterion_base_key(self) -> str:
         """Derive the criterion base key from category and focus.
 
         Returns the base key without the _done suffix.
         Produces e.g. ``review_rtl_spec``, ``review_tb_quality``.
         """
-        focus = next(iter(self._parse_focus()), "")
+        focus = self._primary_focus() or ""
         return f"review_{self.args.category}_{focus}"
 
     def _resolve_scope_contract(self) -> str | None:
@@ -1191,15 +1227,14 @@ class ReviewerSpecialist(Specialist):
         if self._sampled_contract is not None:
             return deepcopy(self._sampled_contract)
         spec_arg = getattr(self.args, "spec", None)
+        focus = self._primary_focus() or ""
         contract = build_review_contract_detail(
             ReviewInvocation(
                 work_dir=Path(self.args.work_dir),
                 category=self.args.category,
-                focus=next(iter(self._parse_focus()), ""),
+                focus=focus,
                 scope=tuple(self._parse_scope()),
-                guides=self._review_guides(
-                    next(iter(self._parse_focus()), ""), self.args.category
-                ),
+                guides=self._review_guides(focus, self.args.category),
                 mode="done",
                 spec_path=Path(spec_arg) if spec_arg else None,
                 spec_text=getattr(self.args, "spec_text", None),
@@ -1221,11 +1256,11 @@ class ReviewerSpecialist(Specialist):
 
     def _read_style_overlay(self, category: str) -> str:
         """Read the project's style guide overlay, or "" if it has none."""
-        rel = _STYLE_OVERLAYS.get(category)
-        if not rel:
+        entry = _STYLE_OVERLAYS.get(category)
+        if entry is None:
             return ""
         root = Path(self.args.work_dir) if self.args.work_dir else Path.cwd()
-        path = Path(os.path.normpath(root.absolute())) / BOOLEY_DIR_NAME / rel
+        path = entry.under(Path(os.path.normpath(root.absolute())) / BOOLEY_DIR_NAME)
         if not path.is_file():
             return ""
         logger.info("Applying project style guide overlay: %s", path)
@@ -1280,14 +1315,17 @@ match the strength of the evidence.
                 sections.append(guide_content)
                 sections.append("")
 
-    def _review_guides(self, focus: str, category: str) -> tuple[ReviewGuide, ...]:
+    def _review_guides(
+        self, focus: str, category: str, *, contract: ReviewScopeContract | None = None
+    ) -> tuple[ReviewGuide, ...]:
         """The declared guides for this focus; testbench guides only for languages in scope."""
         guides = REVIEW_GUIDES.get((category, focus), ())
         if category != "tb":
             return guides
-        if self._scope_contract is None:
-            self._resolve_scope_contract()
-        contract = self._scope_contract or ReviewScopeContract()
+        if contract is None:
+            if self._scope_contract is None:
+                self._resolve_scope_contract()
+            contract = self._scope_contract or ReviewScopeContract()
         in_scope = {
             "hdl": contract.has_hdl,
             "cocotb": contract.has_cocotb,
@@ -1639,8 +1677,9 @@ object, even after calling the capability.
         if getattr(self.args, "dry_run", False):
             return self._dry_run_preview()
         self._review_evidence_path = (
-            BooleyPaths.from_ambient(Path(self.args.work_dir)).common_dir
-            / "reviewer-evidence"
+            BooleyPaths.from_ambient(Path(self.args.work_dir)).path(
+                booley_dir_parts.REVIEWER_EVIDENCE
+            )
             / f"{self._review_run_id}.json"
         )
         self._sampled_contract = self._review_contract_detail()
@@ -1825,7 +1864,7 @@ object, even after calling the capability.
 
     def _dry_run_preview(self) -> McpToolResult:
         """Describe the validated review without invoking its agent."""
-        focus = next(iter(self._parse_focus()))
+        focus = self._primary_focus() or ""
         guides = self._review_guides(focus, self.args.category)
         summary = (
             f"reviewer dry-run: {self.args.category}/{focus}; "
@@ -1846,7 +1885,7 @@ object, even after calling the capability.
 
     def _execute_review(self) -> McpToolResult:
         """Run one validated discovery review."""
-        self.emit_progress(f"reviewing {self.args.category}/{next(iter(self._parse_focus()))}")
+        self.emit_progress(f"reviewing {self.args.category}/{self._primary_focus() or ''}")
 
         # Run single-focus review
         overall_start = time.monotonic()
@@ -2104,15 +2143,15 @@ object, even after calling the capability.
             reasoning_effort=self._resolve_effort(),
         )
 
-    def _guide_calls(self, focus: str, category: str) -> tuple[tuple[ReviewGuide, ...], ...]:
+    def _guide_calls(
+        self, focus: str, category: str, *, contract: ReviewScopeContract | None = None
+    ) -> tuple[tuple[ReviewGuide, ...], ...]:
         """Group the focus's selected guides into model calls, one per guide kind.
 
         Kinds run in order of first appearance. Scope validation guarantees every accepted
         scope selects at least one guide, so this is never zero calls.
         """
-        guides = self._review_guides(focus, category)
-        kinds = dict.fromkeys(guide.kind for guide in guides)
-        return tuple(tuple(g for g in guides if g.kind == kind) for kind in kinds)
+        return group_review_guides(self._review_guides(focus, category, contract=contract))
 
     def _new_guide_call(
         self, focus: str, prompt: str, guides: tuple[ReviewGuide, ...], *, tagged: bool
@@ -2138,16 +2177,20 @@ object, even after calling the capability.
         except Exception as exc:  # noqa: BLE001 — normalize the review-provider boundary
             run.error = exc
 
-    def _invoke_guide_calls(self, runs: list[_GuideCallRun]) -> None:
-        """Run every call, concurrently when there are several, and wait for all of them.
+    def _invoke_guide_calls(
+        self, runs: list[_GuideCallRun], *, max_workers: int | None = None
+    ) -> None:
+        """Run every call, concurrently up to *max_workers*, and wait for all of them.
 
         Calls are never cancelled: a running agent CLI cannot be stopped cleanly, and no
         partial result may be published, so a failing call still waits for the others.
         """
-        if len(runs) == 1:
-            self._invoke_guide_call(runs[0])
+        workers = max(1, min(len(runs), len(runs) if max_workers is None else max_workers))
+        if workers == 1:
+            for run in runs:
+                self._invoke_guide_call(run)
             return
-        with ThreadPoolExecutor(max_workers=len(runs)) as pool:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             # Each worker runs in a copy of this context, so it resolves the same project scope.
             list(
                 pool.map(
@@ -2182,7 +2225,9 @@ object, even after calling the capability.
                 )
             )
 
-    def _retry_failed_guide_calls(self, focus: str, runs: list[_GuideCallRun]) -> None:
+    def _retry_failed_guide_calls(
+        self, focus: str, runs: list[_GuideCallRun], *, max_workers: int | None = None
+    ) -> None:
         """Run each failed call once more, in place, before the review fails.
 
         One bad answer (for example a ReportFindings entry the consistency check rejects)
@@ -2205,19 +2250,24 @@ object, even after calling the capability.
             retries.append(retry)
         if not retries:
             return
-        self._invoke_guide_calls(retries)
+        self._invoke_guide_calls(retries, max_workers=max_workers)
         for retry in retries:
             self._interpret_guide_call(retry, focus, tagged=True)
 
     def _collect_guide_calls(
-        self, focus: str, runs: list[_GuideCallRun], output_lines: list[str]
+        self,
+        focus: str,
+        runs: list[_GuideCallRun],
+        output_lines: list[str],
+        *,
+        max_workers: int | None = None,
     ) -> list[ReviewIssue] | None:
         """Combine the calls' findings; any failed call makes the review a Specialist error."""
         tagged = len(runs) > 1
         for run in runs:
             self._interpret_guide_call(run, focus, tagged=tagged)
         if tagged:
-            self._retry_failed_guide_calls(focus, runs)
+            self._retry_failed_guide_calls(focus, runs, max_workers=max_workers)
         self._audit_guide = ""
         self._guide_call_rows = [run.evidence_row() for run in runs] if tagged else []
         if not tagged:
@@ -2260,6 +2310,12 @@ object, even after calling the capability.
         """Evidence of this run's guide calls; empty for a single-call review."""
         return {"guide_calls": list(self._guide_call_rows)} if self._guide_call_rows else {}
 
+    def _max_guide_workers(self, group_count: int) -> int:
+        """Bound guide executor concurrency by the pre-admission fan-out."""
+        if self._admitted_concurrency is None:
+            return group_count
+        return min(group_count, self._admitted_concurrency)
+
     def _run_single_review(
         self, *, phase: str = "discovery"
     ) -> tuple[list[ReviewIssue] | None, list[str]]:
@@ -2270,7 +2326,7 @@ object, even after calling the capability.
         JSON wrapper at all" as a Specialist error rather than an implicit clean pass —
         otherwise a stream of free-form prose would slip through as ``0 issues``.
         """
-        focus = next(iter(self._parse_focus()))
+        focus = self._primary_focus() or ""
         output_lines = [
             *self._change_header(),
             f"[review] {self.args.category}/{focus}",
@@ -2284,6 +2340,7 @@ object, even after calling the capability.
         # One user prompt for every call: same scope, spec, change section and origin rule.
         prompt = self._build_prompt(focus_override=focus)
         groups = self._guide_calls(focus, self.args.category)
+        max_workers = self._max_guide_workers(len(groups))
         runs = [
             self._new_guide_call(focus, prompt, guides, tagged=len(groups) > 1)
             for guides in groups
@@ -2293,8 +2350,8 @@ object, even after calling the capability.
         self._guide_call_rows = [run.evidence_row() for run in runs] if len(runs) > 1 else []
         self.emit_progress(f"invoking Reviewer Specialist ({self.args.category}/{focus})")
         try:
-            self._invoke_guide_calls(runs)
-            issues = self._collect_guide_calls(focus, runs, output_lines)
+            self._invoke_guide_calls(runs, max_workers=max_workers)
+            issues = self._collect_guide_calls(focus, runs, output_lines, max_workers=max_workers)
         except Exception as exc:  # noqa: BLE001 — normalize the review-provider boundary
             output_lines.append(
                 self._record_review_provider_failure(
@@ -2510,8 +2567,9 @@ object, even after calling the capability.
         if self.args.dry_run:
             return self._recheck_dry_run(recheck)
         self._review_evidence_path = (
-            BooleyPaths.from_ambient(Path(self.args.work_dir)).common_dir
-            / "reviewer-evidence"
+            BooleyPaths.from_ambient(Path(self.args.work_dir)).path(
+                booley_dir_parts.REVIEWER_EVIDENCE
+            )
             / f"{self._review_run_id}.json"
         )
         # The input's contract, so a later --recheck reads the same category, focus and scope.

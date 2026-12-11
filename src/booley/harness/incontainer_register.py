@@ -50,7 +50,7 @@ def sandbox_trust_paths(start: Path) -> tuple[str, ...]:
     The Project Root is *start*, the lifecycle hook's working directory: the
     workspace folder the Sandbox mounts, Git checkout or not. The Booley
     Directory comes from its own resolution and from a non-symlink
-    ``$BOOLEY_DIR`` spelling (such as ``/booley``). A resolution failure keeps
+    ``$BOOLEY_DIR`` spelling (``/work/.booley`` in a Sandbox). A resolution failure keeps
     the Project Root keys: registration must still run.
     """
     candidates = [start]

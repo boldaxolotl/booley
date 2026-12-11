@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import logging
 import sys
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Protocol
 
-from booley.core.booley_dir import BooleyPaths
+from booley.core import booley_dir_parts
+from booley.core.booley_dir import BooleyPaths, create_build_folder
 from booley.core.directories import run_roots
-from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.endpoint_reporting import (
     ElapsedClockEndpoint,
@@ -73,14 +74,22 @@ def apply_pre_state_gate(endpoint: SessionEndpoint) -> EndpointOutcome | None:
     return result
 
 
-def _booley_dir_report_root(endpoint_kind: str, work_dir: Path) -> Path:
-    leaf = "flow-reports" if endpoint_kind == "flow" else "mcp-tool-reports"
-    return BooleyPaths.for_checkout(work_dir).checkout_dir / leaf
+def _booley_dir_report_root(endpoint_kind: str, work_dir: Path) -> tuple[Path, Path]:
+    """Return the checkout's report root and the Booley Directory whose ``build/`` holds it."""
+    entry = (
+        booley_dir_parts.FLOW_REPORTS
+        if endpoint_kind == "flow"
+        else booley_dir_parts.MCP_TOOL_REPORTS
+    )
+    paths = BooleyPaths.for_checkout(work_dir)
+    return paths.path(entry), paths.checkout_dir
 
 
 def default_report_root(endpoint_kind: str, work_dir: Path) -> Path:
     """Report root a run without ``--report-dir`` writes to from this environment."""
-    return runtime_report_root(endpoint_kind) or _booley_dir_report_root(endpoint_kind, work_dir)
+    return (
+        runtime_report_root(endpoint_kind) or _booley_dir_report_root(endpoint_kind, work_dir)[0]
+    )
 
 
 def _apply_default_endpoint_report_root(endpoint: SessionEndpoint) -> EndpointOutcome | None:
@@ -91,7 +100,9 @@ def _apply_default_endpoint_report_root(endpoint: SessionEndpoint) -> EndpointOu
     ):
         return None
     try:
-        root = _booley_dir_report_root(endpoint.endpoint_kind, Path(endpoint.args.work_dir))
+        root, booley_dir = _booley_dir_report_root(
+            endpoint.endpoint_kind, Path(endpoint.args.work_dir)
+        )
     except (OSError, RuntimeError, ValueError) as exc:
         result = EndpointOutcome(
             exit_code=EXIT_ERROR,
@@ -100,28 +111,21 @@ def _apply_default_endpoint_report_root(endpoint: SessionEndpoint) -> EndpointOu
         endpoint._publish_console_report(result)
         return result
     endpoint.args.report_dir = root
-    return None
-
-
-def _canonicalize_flow_report_root(endpoint: SessionEndpoint) -> EndpointOutcome | None:
-    """Normalize the image's authenticated Project alias before side effects."""
-    if endpoint.endpoint_kind != "flow":
-        return None
-    try:
-        endpoint.args.report_dir = canonical_project_alias_path(
-            Path(endpoint.args.report_dir).absolute()
-        )
-    except ValueError as exc:
-        result = EndpointOutcome(exit_code=EXIT_ERROR, report_text=str(exc))
-        endpoint._publish_console_report(result)
-        return result
+    # The report writers create build/ with its .gitignore (``make_report_dir``).
+    endpoint._report_build_booley_dir = booley_dir
     return None
 
 
 def _prepare_endpoint_report_root(endpoint: SessionEndpoint) -> EndpointOutcome | None:
-    """Select the default root and canonicalize Flow report inputs."""
+    """Select the default root, then anchor a Flow's report directory at the current directory.
+
+    Simulation Record storage is absolute, so a relative report directory would no longer
+    contain the run's own Record.
+    """
     result = _apply_default_endpoint_report_root(endpoint)
-    return result if result is not None else _canonicalize_flow_report_root(endpoint)
+    if result is None and endpoint.endpoint_kind == "flow":
+        endpoint.args.report_dir = Path(endpoint.args.report_dir).absolute()
+    return result
 
 
 def _record_run_roots(endpoint: SessionEndpoint) -> None:
@@ -248,12 +252,28 @@ def invoke_endpoint(
     sys.stdout = witness  # type: ignore[assignment]
     try:
         with run_roots(*_live_roots(endpoint)):
+            _prepare_build_folder(endpoint, prepared)
             result = _run_watched(endpoint, prepared, admission)
     finally:
         sys.stdout = witness.wrapped
     _attach_memory_warning(result, admission)
     endpoint._finalize_result(result)
     return result
+
+
+def _prepare_build_folder(endpoint: SessionEndpoint, prepared: PreparedExecution) -> None:
+    """Create the checkout's ``build/`` holding its ``.gitignore`` before a Flow runs.
+
+    Every Build Booley State tree a Flow writes (edalize builds, Simulation runs and
+    their locks) lies below it (ADR 0111). A refused or non-persisting dry run never
+    gets here, so it leaves the Booley Directory as it was. A failure is left to the
+    writer that needs the folder.
+    """
+    booley_dir = (endpoint._run_roots or (None, None))[1]
+    if endpoint.endpoint_kind != "flow" or prepared.non_persisting_dry_run or booley_dir is None:
+        return
+    with suppress(OSError):
+        create_build_folder(booley_dir)
 
 
 def _attach_memory_warning(result: EndpointOutcome, admission: object | None) -> None:

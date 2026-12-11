@@ -25,6 +25,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: setup-python
@@ -43,7 +45,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: nightly-2026-08-20
+          toolchain: nightly-2026-12-09
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -137,11 +139,13 @@ jobs:
       BUILDX_BUILDER: default
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Issue #2896: the image build preflight needs ~40 GiB free on the Docker
       # storage filesystem, which a stock runner does not have. Same removal
       # list as the Tests workflow's bwave-smoke job; the preflight stays on.
       - name: Free unused runner disk
-        uses: ./.github/actions/free-runner-disk
+        uses: ./.github/actions/free-runner-disk # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: setup-python
         with:
@@ -150,7 +154,6 @@ jobs:
           cache-dependency-path: |
             pyproject.toml
             .github/ci/constraints.txt
-            .github/ci/requirements-build.txt
 
       # A prefix-restored pip cache never shrinks; see .github/ci/README.md#pip-cache.
       - name: Drop pip cache restored from an older dependency set
@@ -158,7 +161,7 @@ jobs:
         timeout-minutes: 3
         run: python -m pip cache purge
       - name: Install worktree test environment
-        run: pip install -e ".[test]" -c .github/ci/constraints.txt -r .github/ci/requirements-build.txt
+        run: pip install -e ".[test]" -c .github/ci/constraints.txt
       - name: Build canonical Sandbox Image
         id: build-image
         shell: bash

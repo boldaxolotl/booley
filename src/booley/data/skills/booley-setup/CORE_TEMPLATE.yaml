@@ -99,7 +99,7 @@ targets:
                              # elaborate / sim), SystemVerilog sources need
                              # iverilog_options: [-g2012] — iverilog defaults to
                              # Verilog-2005 and rejects `logic`/`always_ff` with
-                             # a bare syntax error. `booley doctor` flags this.
+                             # a bare syntax error.
     filesets: [rtl]
     toplevel: dut            # NB: if `dut`'s ports are SystemVerilog interfaces it
                              # CANNOT be elaborated standalone (the ports take the
@@ -107,7 +107,7 @@ targets:
                              # elaboration checks fire: "Interface DATA_W parameter
                              # mismatch"). Point lint AND synth at a flat-port
                              # wrapper that instantiates the interfaces with real
-                             # parameters. `booley doctor` flags this.
+                             # parameters.
   lint_dut_style:            # Verible style lint (row 11; drop when declined)
     flow: lint
     flow_options: {tool: verible, booley: {doctor: [lint]}}

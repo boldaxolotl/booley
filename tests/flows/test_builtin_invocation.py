@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import sys
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -36,6 +34,7 @@ from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import DuplicateTargetError
+from tests.conftest import running_as_root
 from tests.flows.invocation_doubles import prepare_as, replace_run
 from tests.sandbox_venue_fake import place
 
@@ -236,7 +235,7 @@ class _OptionalCustomTimeoutFlow(_CustomTimeoutFlow):
 
 def _unusable_report_dir(kind: str, root: Path) -> Path | None:
     if kind == "unwritable":
-        if sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+        if running_as_root():
             return None  # directory permissions are not enforced here
         locked = root / "locked"
         locked.mkdir()
@@ -288,10 +287,7 @@ def test_typed_request_with_unusable_report_dir_is_refused(tmp_path: Path) -> No
         LintFlow().execute(request)
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
-    reason="directory permissions are not enforced here",
-)
+@pytest.mark.skipif(running_as_root(), reason="directory permissions are not enforced here")
 def test_report_dir_that_cannot_be_inspected_is_refused(tmp_path: Path) -> None:
     locked = tmp_path / "locked"
     locked.mkdir()
@@ -579,8 +575,9 @@ def test_direct_dry_run_uses_project_data_default_without_numbering(
 
     execution = flow.execute_cli(["--target", "demo", "--dry-run", "--work-dir", str(tmp_path)])
 
-    report_root = tmp_path / "flow-reports"
+    report_root = tmp_path / "build" / "flow-reports"
     assert execution.exit_code == 0
+    assert (tmp_path / "build" / ".gitignore").read_bytes() == b"*\n"
     assert (report_root / "dry_contract/flow_plan.json").is_file()
     assert not (report_root / "dry_contract/1").exists()
     assert not (report_root / "dry_contract.json").exists()
@@ -606,7 +603,7 @@ def test_flow_start_sweeps_what_older_versions_left(
     foreign = tmp_path / ".booley-projected-x.core"
     foreign.write_bytes(b"CAPI=2:\nname: ::x:0\n")
     registry = tmp_path / ".booley" / "tmp" / "fusesoc-isolated-cores" / "booley-isolated-a.core"
-    mirror = tmp_path / ".booley" / ".runtime" / "edalize" / "lint" / "demo" / "core-mirror"
+    mirror = tmp_path / ".booley" / "build" / "edalize" / "lint" / "demo" / "core-mirror"
     for leftover in (registry, mirror / "a.sv"):
         leftover.parent.mkdir(parents=True, exist_ok=True)
         leftover.write_bytes(b"x\n")

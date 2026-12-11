@@ -8,6 +8,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import IO
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.checkout_role import SourceCheckoutProjectError
@@ -23,9 +24,9 @@ _POLL_S = 0.5  # how long one wait round lasts before a cancelled scope is notic
 _TEST_STRIPES = 64  # Test keys share this many locks, so a large batch cannot exhaust descriptors
 
 
-def _lock_path(runtime_dir: Path, key: str) -> Path:
+def _lock_path(locks_dir: Path, key: str) -> Path:
     name = hashlib.sha256(key.encode("utf-8")).hexdigest() + ".lock"
-    return runtime_dir / "simulation-run-locks" / "pre-sim" / name
+    return locks_dir / "pre-sim" / name
 
 
 def _lock_keys(handle: TargetHandle, test_names: tuple[str, ...], mode: str) -> list[str]:
@@ -53,7 +54,9 @@ def pre_sim_turn(handle: TargetHandle, test_names: tuple[str, ...]) -> Iterator[
     from booley.flows.terminal_progress import announce_unit
 
     try:
-        runtime_dir = BooleyPaths.for_checkout(handle.project_root).checkout_runtime_dir
+        locks_dir = BooleyPaths.for_checkout(handle.project_root).build_path(
+            booley_dir_parts.SIMULATION_RUN_LOCKS
+        )
     except (BooleyLayoutError, FileNotFoundError, SourceCheckoutProjectError):
         yield ()
         return
@@ -76,7 +79,7 @@ def pre_sim_turn(handle: TargetHandle, test_names: tuple[str, ...]) -> Iterator[
     descriptors: list[int] = []
     with ExitStack() as stack:
         for key in _lock_keys(handle, test_names, mode):
-            path = _lock_path(runtime_dir, key)
+            path = _lock_path(locks_dir, key)
             make_directories(path.parent)
             lock = stack.enter_context(path.open("a+", encoding="utf-8"))
             _take(lock, announce_wait)

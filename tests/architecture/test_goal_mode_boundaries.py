@@ -46,7 +46,6 @@ _REMOVED_MODULES = (
     "booley.flows.sim.coverage_provisional",
     "booley.specialists.coverage_candidate_recording",
     "booley.runtime.job_wait",
-    "booley.dev_support.criteria_reference",
 )
 # Removed with the Criteria and Result Cache packages (#4303). A string constant naming one of
 # these (``importlib.import_module``, ``monkeypatch.setattr``) is a hit too.

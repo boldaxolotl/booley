@@ -13,7 +13,7 @@ the install guide at https://booley.dev/docs/install/ (host doc, not shipped),
 followed by Project Initialization with `booley init` in SETUP.md (host doc,
 not shipped). Host
 Bootstrap deploys this skill; Project Initialization records the Project's
-agent provider and authentication policy before this design-aware work begins.
+agent authentication policy before this design-aware work begins.
 
 The model is **plan-first**: Step 0 gathers feasibility evidence and every
 decision the later steps need, refines them in a grilling session, and writes
@@ -58,10 +58,10 @@ refers to its parts:
 - **`status:`** — `draft` → `approved` | `auto-approved` → `executing` →
   `complete`. Drives phase detection.
 - **§1 Feasibility** — the per-flow verdict table plus determinant evidence.
-- **§2 Decision sheet** — numbered decision rows (row 7 is the sandbox image,
-  row 16 the git footprint, row 20 the commit-message scrub, …), each with
-  a plain-English label, explanation, internal key, value, **resolution mode**,
-  confidence, and evidence (resolution and
+- **§2 Decision sheet** — numbered decision rows
+  (row 7 is the sandbox image), each with a plain-English label,
+  explanation, internal key, value,
+  **resolution mode**, confidence, and evidence (resolution and
   confidence are separate columns — see `steps/0-plan.md`, "How a row
   resolves") — followed by the **execution-time checks** list: planned
   verifications that need the sandbox, run by Steps 2–4 as they are reached.
@@ -150,9 +150,9 @@ execution.
 
 Once `booley cleanup prepare` creates the run root at the end of Step 0 Part D,
 every step records friction, workarounds, and first-try wins in the run's
-scratch notes under `.booley/tmp/setup/<run-id>/notes.md` (with the step name,
+scratch notes under `.booley/build/setup/<run-id>/notes.md` (with the step name,
 command, observed output, and expected result). Hold Step 0 observations until
-`prepare` runs; never create `.booley/tmp/setup/<run-id>/` manually.
+`prepare` runs; never create `.booley/build/setup/<run-id>/` manually.
 
 Two rules, and the second is the one that gets skipped:
 
@@ -249,8 +249,8 @@ plain-English reason it matters.
    [host-authority bootstrap](steps/2-project-config.md#host-authority-bootstrap)
    before creating the licensed/mounted Sandbox. This writes the planned
    `[eda.<kind>]` request, registers the installation, adds the exact Project
-   Grant, reseeds the issued specification, and runs host Doctor. Skip when
-   every selected EDA tool is image-provisioned.
+   Grant, reseeds the issued specification, and runs `booley host doctor`. Skip
+   when every selected EDA tool is image-provisioned.
 3. **Enter the Sandbox** (skip this when already inside it). Tell the user to
    run `booley session up --rebuild` on the host, open the pairing link it
    prints in a browser, start a T3 Code thread on the main checkout, and invoke
@@ -329,30 +329,23 @@ wants you to break these; it doesn't.
 - **Stay out of the repo (minimal footprint).** All of Booley's operational
   state lives under `.booley/` — config, hooks, the project
   `docker/` image, logs, and `SETUP-PLAN.md`. Do **not** add or commit
-  Booley-generated files into the target repo's tracked tree: no
+  Booley-generated files elsewhere in the target repo's tracked tree: no
   `README.booley.md` / integration notes, no logs, no generated artifacts
   explaining the onboarding. **This includes Step 6's own output** — the
   setup report `SETUP-REPORT.md` lives in `.booley/`; a report about the setup
   is still a Booley-generated file. The only Booley-touched files that
   legitimately join the tracked tree are genuine **design/verification inputs
-  the project owns**. For an **open** footprint, that includes a `.core`
+  the project owns**. That includes a `.core`
   design-description: reuse/modernize the appropriate native core when one
-  exists, and create a tracked core only when none exists. For a **hidden**
-  stealth footprint, never edit native tracked cores; its core belongs under
-  `.booley/cores/` and uses repository-root-relative filesets. Booley
+  exists, and create a tracked core only when none exists. Booley
   uses the core in place; do not create source symlinks. (The
   `booley_vcd_dump.sv` trace
   module is **not** one of them: Booley adds it from its
   `refs/` when it builds a traced Icarus Target.) Notes for the next Developer
-  Agent or the user go in `.booley/handoffs/`, not the repo. Whether
-  `.booley/` **itself** is tracked is the plan's row-16 call: **hidden**
-  (default) keeps it out via the
-  parent repo's `.git/info/exclude` — never `.gitignore`, which is tracked and
-  would advertise Booley — and versions it in its own inner git repo; **open**
-  commits it to the RTL repo. (Row 16 selects the footprint; row 20 records
-  the required stealth framing and history policy.) Step 4 executes
-  that row (mechanics in `steps/4-doctor.md`). Either way, nothing else
-  Booley-generated joins the tracked tree.
+  Agent or the user go in `.booley/handoffs/`, not the repo. `.booley/`
+  **itself** is a tracked directory of the Project repository: Step 4 commits
+  it (mechanics in `steps/4-doctor.md`). Nothing else Booley-generated joins
+  the tracked tree.
   **One sanctioned exception:** the maintainer dogfood workflow
   (`booley-port-ip`) may explicitly instruct Step 6 to write the report to the
   *root* of its throwaway public-IP clone (`SETUP-REPORT.md`) and commit it —

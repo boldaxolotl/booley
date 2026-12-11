@@ -150,18 +150,11 @@ def _assert_callers_issue_through_requests() -> None:
     assert printed == [], "Sandbox Issuance prints"
 
 
-def test_only_session_issuance_imports_the_legacy_devcontainer_module(
-    production_source: SourceTreeAnalysis,
-) -> None:
-    """Remove with the module (#6785), whose only remaining job is writing devcontainer.json."""
+def test_legacy_devcontainer_module_is_retired() -> None:
+    """The dict-spec builder is gone: Sandbox Issuance builds the typed spec (#7087)."""
     legacy = "booley.runtime.session.devcontainer"
-    importers = {
-        dependency.source
-        for dependency in production_source.dependencies
-        if dependency.target == legacy
-    }
 
-    assert importers - {legacy} == {"booley.runtime.session.session_issuance"}
+    assert importlib.util.find_spec(legacy) is None, f"{legacy} must be retired"
 
 
 def test_production_source_interface_widths_match_their_ceilings(
@@ -371,15 +364,26 @@ _LOW_LEVEL_TARGET_MECHANICS = frozenset(
     }
 )
 
+# The FuseSoC adapter split into strict downward layers (#6982): name -> layer index.
+_FUSESOC_ADAPTER_LAYERS = {
+    "booley.fusesoc.core_discovery": 0,
+    "booley.fusesoc.core_schema": 1,
+    "booley.fusesoc.target_enumeration": 1,
+    "booley.fusesoc.target_sources": 2,
+    "booley.fusesoc.target_setup": 3,
+}
 _LOW_LEVEL_MODULES = frozenset(
-    {
-        "booley.fusesoc.fusesoc_registry",
-        "booley.fusesoc.target_inspection",
-        "booley.targets.selection",
-    }
+    {*_FUSESOC_ADAPTER_LAYERS, "booley.fusesoc.target_inspection", "booley.targets.selection"}
 )
 _TARGET_ADAPTER_PATHS = frozenset(
-    {"fusesoc/fusesoc_registry.py", "fusesoc/target_inspection.py", "targets/catalog.py"}
+    {
+        *(
+            f"{name.removeprefix('booley.').replace('.', '/')}.py"
+            for name in _FUSESOC_ADAPTER_LAYERS
+        ),
+        "fusesoc/target_inspection.py",
+        "targets/catalog.py",
+    }
 )
 
 
@@ -450,29 +454,74 @@ def test_only_target_adapters_use_low_level_target_mechanics(
 @pytest.mark.parametrize(
     "source",
     [
-        "import booley.fusesoc.fusesoc_registry as registry\nregistry.resolve_ref('.', 'sim')\n",
-        "import booley.fusesoc.fusesoc_registry\n"
-        "booley.fusesoc.fusesoc_registry.resolve_ref('.', 'sim')\n",
-        "from booley.fusesoc import fusesoc_registry as registry\nregistry.resolve_ref('.', 'sim')\n",
-        "from booley.fusesoc.fusesoc_registry import resolve_ref as choose\nchoose('.', 'sim')\n",
+        "import booley.fusesoc.target_enumeration as registry\nregistry.resolve_ref('.', 'sim')\n",
+        "import booley.fusesoc.target_enumeration\n"
+        "booley.fusesoc.target_enumeration.resolve_ref('.', 'sim')\n",
+        "from booley.fusesoc import target_enumeration as registry\n"
+        "registry.resolve_ref('.', 'sim')\n",
+        "from booley.fusesoc.target_enumeration import resolve_ref as choose\nchoose('.', 'sim')\n",
         "from booley.fusesoc.target_inspection import TargetSourceInspector\n"
         "TargetSourceInspector('.')\n",
-        "from booley.fusesoc.fusesoc_registry import _resolve_ref as choose\nchoose('.', 'sim')\n",
+        "from booley.fusesoc.target_enumeration import _resolve_ref as choose\nchoose('.', 'sim')\n",
         "from booley.fusesoc.target_inspection import _TargetSourceInspector\n"
         "_TargetSourceInspector('.')\n",
-        "from booley.fusesoc import fusesoc_registry as registry\n"
+        "from booley.fusesoc import target_enumeration as registry\n"
         "registry._target_declarations('.')\n",
-        "from booley.fusesoc.fusesoc_registry import _enumerate_all as enumerate_all\n"
+        "from booley.fusesoc.target_enumeration import _enumerate_all as enumerate_all\n"
         "enumerate_all('.')\n",
-        "from booley.fusesoc.fusesoc_registry import _selectable_core_closure_for_refs\n"
+        "from booley.fusesoc.target_sources import _selectable_core_closure_for_refs\n"
         "_selectable_core_closure_for_refs('.', [])\n",
-        "from booley.fusesoc.fusesoc_registry import _index_core_documents\n"
+        "from booley.fusesoc.target_sources import _index_core_documents\n"
         "_index_core_documents('.')\n",
         "from booley.targets.selection import resolve as choose\nchoose({}, 'sim')\n",
     ],
 )
 def test_low_level_target_gate_resolves_import_aliases(source: str) -> None:
     assert _target_mechanics_violations(ast.parse(source), "consumer.py")
+
+
+@pytest.mark.parametrize(
+    "module", sorted(_FUSESOC_ADAPTER_LAYERS), ids=lambda name: name.rsplit(".", 1)[-1]
+)
+def test_low_level_target_gate_flags_the_split_fusesoc_modules(module: str) -> None:
+    """A consumer reaching Target mechanics through any split adapter module is caught."""
+    short = module.rsplit(".", 1)[-1]
+    source = f"from booley.fusesoc import {short} as owner\nowner._target_declarations('.')\n"
+
+    assert _target_mechanics_violations(ast.parse(source), "consumer.py") == [
+        "consumer.py:2: _target_declarations"
+    ]
+
+
+def test_fusesoc_adapter_modules_form_acyclic_layers(
+    production_source: SourceTreeAnalysis,
+) -> None:
+    """The split FuseSoC adapter modules form strict downward acyclic layers (#6982)."""
+    layers = _FUSESOC_ADAPTER_LAYERS
+    present = {module.name for module in production_source.modules}
+    missing = sorted(set(layers) - present)
+    assert not missing, f"Missing FuseSoC adapter modules: {missing}"
+    assert "booley.fusesoc.fusesoc_registry" not in present
+    upward = sorted(
+        (edge.source, edge.target)
+        for edge in production_source.dependencies
+        if edge.source in layers
+        and edge.target in layers
+        and layers[edge.source] <= layers[edge.target]
+    )
+    assert not upward, f"Non-downward FuseSoC adapter module edges: {upward}"
+    cyclic = [
+        scc
+        for scc in import_graph.module_sccs(production_source.dependencies)
+        if len(scc) > 1 and (set(scc) & set(layers))
+    ]
+    assert not cyclic, f"FuseSoC adapter modules participate in cycles: {cyclic}"
+    private = sorted(
+        (user, line, name, owner)
+        for user, line, name, owner in test_private_name_ratchet._source_sites()
+        if user in layers and owner in layers
+    )
+    assert not private, f"Private names cross the FuseSoC adapter modules: {private}"
 
 
 def test_shared_health_has_no_transitive_command_or_sdk_dependency(
@@ -893,9 +942,7 @@ _RETIRED_WORKTREE_RUNTIME_MODULES = (
     "worktree_snapshot",
 )
 _WORKTREES_PREFIX = "booley.runtime.worktrees"
-_WORKTREES_TEST_FAULT_INJECTION_ALLOWLIST = frozenset(
-    {"harness/test_worktree_cmd.py", "harness/test_setup_workspace.py"}
-)
+_WORKTREES_TEST_FAULT_INJECTION_ALLOWLIST = frozenset({"harness/test_setup_workspace.py"})
 
 
 def _has_internal_subpackage_import(nodes: Iterable[ast.AST], prefix: str) -> bool:
@@ -1065,21 +1112,24 @@ _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
         "ci/test_sandbox_image_contract.py",
         "docker/test_export_project_dependencies.py",
         "docker/test_validate_installed_artifact.py",
-        "docker/test_worktree_mount_paths_e2e.py",
         "docker_cli_guard.py",
         "docker_host_support.py",
         "docs/test_sandbox_doc_citations.py",
         "docs/test_shipped_doc_link_forms.py",
         "harness/doctor_environment_support.py",
         "harness/setup/test_docker_image.py",
+        "harness/setup/test_docker_image_host.py",
         "harness/test_bootstrap.py",
+        "harness/test_bootstrap_host.py",
         "harness/test_bounded_docker_host_calls.py",
         "harness/test_build_stamp.py",
         "harness/test_doctor.py",
         "harness/test_host_docker.py",
         "harness/test_host_sidecars.py",
         "harness/test_image_build_contracts.py",
+        "harness/test_image_build_contracts_host.py",
         "harness/test_image_lifecycle.py",
+        "harness/test_image_lifecycle_host.py",
         "harness/test_init_agent_selection.py",
         "harness/test_init_flavor_image.py",
         "harness/test_init_rerun.py",
@@ -1090,12 +1140,14 @@ _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
         "harness/test_session_refresh.py",
         "harness/test_session_refresh_docker.py",
         "harness/test_session_runtime.py",
+        "harness/test_session_runtime_host.py",
         "installed_wheel_support.py",
         "runtime/test_bounded_docker_calls.py",
         "runtime/test_docker_build.py",
         "runtime/test_docs_links.py",
         "runtime/test_host_base_acquisition.py",
         "runtime/test_image_identity.py",
+        "runtime/test_image_identity_host.py",
         "runtime/test_image_provenance.py",
         "runtime/test_inspection.py",
         "runtime/test_inspection_authority.py",
@@ -1103,7 +1155,7 @@ _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
         "runtime/test_packaged_docs.py",
         "runtime/test_project_image_native_dependencies.py",
         "runtime/test_project_resources.py",
-        "runtime/test_session_issuance.py",
+        "runtime/test_project_resources_host.py",
         "shipped_docs_support.py",
         "test_project_inventory_cli.py",
     }
@@ -1333,23 +1385,44 @@ def test_retired_simulation_record_store_and_readers_are_deleted() -> None:
     assert not hits, "References to the retired record store remain:\n" + "\n".join(hits)
 
 
-_STALE_DOCKERFILE_SYNTAX_PATTERN = re.compile(
-    r"booley\.runtime\.images(?:\.dockerfile_syntax\b|[^\n]*\bimport\b[^\n]*\bdockerfile_syntax\b)"
+_STALE_DEV_SUPPORT_PATTERN = re.compile(
+    r"booley\.dev_support\b"
+    r"|src/booley/dev_support/"
+    r"|booley\.runtime\.images(?:\.dockerfile_syntax\b|[^\n]*\bimport\b[^\n]*\bdockerfile_syntax\b)"
     r"|src/booley/runtime/images/dockerfile_syntax\.py"
 )
 
+_RELOCATED_CI_SCRIPTS = (
+    "agent_readiness.py",
+    "changed_line_coverage.py",
+    "check_function_length.py",
+    "demo_contract_codec.py",
+    "dockerfile_syntax.py",
+    "flow_specialist_reference.py",
+    "markdown_line_length.py",
+    "picorv32_demo_contract.py",
+    "pytest_basetemp.py",
+    "test_profiles.py",
+    "toolchain_provenance.py",
+)
 
 _GITHUB_TEXT_SUFFIXES = frozenset({".py", ".sh", ".yml", ".yaml", ".json", ".toml", ".md"})
 
 
-def test_dockerfile_syntax_relocated_to_dev_support() -> None:
-    """``dockerfile_syntax`` lives in ``booley.dev_support`` with zero stale runtime references."""
-    assert importlib.util.find_spec("booley.dev_support.dockerfile_syntax") is not None
+def test_dev_support_removed_and_ci_scripts_relocated() -> None:
+    """``booley.dev_support`` is deleted and all CI scripts live directly under ``.github/scripts/``."""
+    assert importlib.util.find_spec("booley.dev_support") is None
+    assert not (_SOURCE_ROOT / "dev_support").exists()
     assert importlib.util.find_spec("booley.runtime.images.dockerfile_syntax") is None
     assert not (_SOURCE_ROOT / "runtime" / "images" / "dockerfile_syntax.py").exists()
+    assert not hasattr(importlib.import_module("booley.runtime.paths"), "dev_support_dir")
+
+    repo_root = _SOURCE_ROOT.parents[1]
+    scripts_dir = repo_root / ".github" / "scripts"
+    missing = [name for name in _RELOCATED_CI_SCRIPTS if not (scripts_dir / name).is_file()]
+    assert not missing, f"Missing relocated CI scripts under .github/scripts/: {missing}"
 
     this_file = Path(__file__).resolve()
-    repo_root = _SOURCE_ROOT.parents[1]
     candidates = [
         *(path for root in (_SOURCE_ROOT, _TESTS_ROOT) for path in sorted(root.rglob("*.py"))),
         *(
@@ -1360,14 +1433,16 @@ def test_dockerfile_syntax_relocated_to_dev_support() -> None:
             and path.is_file()
         ),
     ]
-    hits: list[str] = []
-    for path in candidates:
-        if path.resolve() == this_file:
-            continue
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if _STALE_DOCKERFILE_SYNTAX_PATTERN.search(line):
-                hits.append(f"{path.relative_to(repo_root).as_posix()}:{lineno}: {line.strip()}")
-    assert not hits, "Stale dockerfile_syntax runtime references remain:\n" + "\n".join(hits)
+    hits = [
+        f"{path.relative_to(repo_root).as_posix()}:{lineno}: {line.strip()}"
+        for path in candidates
+        if path.resolve() != this_file
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if _STALE_DEV_SUPPORT_PATTERN.search(line)
+    ]
+    assert not hits, (
+        "Stale booley.dev_support or dockerfile_syntax references remain:\n" + "\n".join(hits)
+    )
 
 
 _RETIRED_AGENT_RUNTIME_MODULES = (
@@ -1415,7 +1490,6 @@ _AGENTS_TEST_INTERNAL_ALLOWLIST = frozenset(
         "harness/test_web_isolation.py",
         "mcp_tools/test_coverage_analyst.py",
         "mcp_tools/test_specialist.py",
-        "mcp_tools/test_specialist_resources.py",
         "runtime/test_codex_gateway_per_cli.py",
         "runtime/test_codex_gateway_spawn.py",
         "runtime/test_execution_ports.py",
@@ -1532,24 +1606,18 @@ _SESSION_PREFIX = "booley.runtime.session"
 _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
     {
         "architecture/test_retired_vscode_terms.py",
-        "devcontainer_spec_support.py",
         "diagnostic_helpers.py",
         "docker/agent_policy_probe.py",
         "docker/test_sandbox_dockerfile.py",
-        "docker/test_sandbox_headless_chrome_e2e.py",
         "docker/test_vivado_mount_e2e.py",
         "docker/test_vivado_paid_license_e2e.py",
         "docker_cli_guard.py",
         "eda/test_cli.py",
         "fake_docker_executable.py",
-        "flows/fpga/test_vivado_startup.py",
-        "flows/test_runtime_reality.py",
         "harness/doctor_environment_support.py",
-        "harness/doctor_run_support.py",
         "harness/session_support.py",
         "harness/setup/test_interactive.py",
         "harness/setup/test_project_origin.py",
-        "harness/setup/test_scaffold.py",
         "harness/test_auth_policy.py",
         "harness/test_auth_token.py",
         "harness/test_auto_doctor.py",
@@ -1557,16 +1625,13 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "harness/test_bootstrap.py",
         "harness/test_bootstrap_egress.py",
         "harness/test_bounded_docker_host_calls.py",
-        "harness/test_devcontainer.py",
         "harness/test_doctor.py",
         "harness/test_doctor_deep.py",
         "harness/test_doctor_deep_execution.py",
-        "harness/test_doctor_diagnostic_results.py",
-        "harness/test_doctor_handle_maps.py",
         "harness/test_doctor_pending_recovery.py",
-        "harness/test_doctor_selftest_builtin.py",
         "harness/test_eda_grants.py",
         "harness/test_host_diagnostics.py",
+        "harness/test_host_diagnostics_host.py",
         "harness/test_init_agent_selection.py",
         "harness/test_init_auth.py",
         "harness/test_init_bootstrap.py",
@@ -1576,19 +1641,19 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "harness/test_project_image_ownership.py",
         "harness/test_refresh_project_initialization.py",
         "harness/test_runtime_attachment.py",
-        "harness/test_sandbox_stop_warning.py",
+        "harness/test_sandbox_stop_warning_host.py",
         "harness/test_session_down_deleted_project.py",
         "harness/test_session_refresh.py",
         "harness/test_session_refresh_docker.py",
+        "harness/test_session_refresh_host.py",
         "harness/test_session_runtime.py",
+        "harness/test_session_runtime_host.py",
         "runtime/test_agent_app_auto.py",
         "runtime/test_bounded_docker_calls.py",
         "runtime/test_codex_gateway_per_cli.py",
-        "runtime/test_core_resolution.py",
         "runtime/test_credential_policy_transport.py",
         "runtime/test_image_keepers.py",
         "runtime/test_incontainer_gateway_provider.py",
-        "runtime/test_incontainer_git_identity.py",
         "runtime/test_incontainer_http_server_inspection.py",
         "runtime/test_inspection.py",
         "runtime/test_inspection_authority.py",
@@ -1596,13 +1661,16 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "runtime/test_inspection_runtime_failures.py",
         "runtime/test_inspection_spec_drift.py",
         "runtime/test_issuance_invalidation.py",
+        "runtime/test_issuance_invalidation_host.py",
         "runtime/test_license_relay.py",
         "runtime/test_project_resources.py",
+        "runtime/test_project_resources_host.py",
         "runtime/test_sandbox_remedy_workflows.py",
-        "runtime/test_sandbox_spec.py",
         "runtime/test_session_admission.py",
+        "runtime/test_session_admission_host.py",
         "runtime/test_session_argv.py",
         "runtime/test_session_issuance.py",
+        "runtime/test_session_issuance_host.py",
         "runtime/test_session_stores.py",
         "session_issuance_support.py",
         "t3code_fake.py",

@@ -31,8 +31,9 @@ read-only, and delegating it would loosen the hardening.
 
 - Every Job that runs EDA tools in the Sandbox needs a Memory Reservation:
   sim (including coverage), synth, fpga, lint and Custom Flows. Specialists
-  and the Mutation Flow's coordinating Job are admitted by memory too, as
-  companion claims (below). No count cap remains: the light Job Class is
+  take ordinary fixed per-call reservations, and the Mutation Flow's
+  coordinating Job holds a `0 MiB` ordinary claim (below). No count cap
+  remains: the light Job Class is
   gone, and the Job queue has no limit. A waiting claim reserves no memory,
   so a long queue costs little, and a cap would refuse work already admitted
   (requeues, measurement children).
@@ -77,8 +78,8 @@ read-only, and delegating it would loosen the hardening.
   (resident memory plus what the Job swapped out, as a Job that swapped records
   a resident peak below what it needed), times the swap-dependent margin. The
   maximum covers cold and warm compiler-cache builds without tracking cache
-  state; too high an estimate costs only parallelism. Wall-clock estimates,
-  used only for jump-ahead, use their own values and the no-swap margin.
+  state; too high an estimate costs only parallelism. Estimates are memory
+  only.
 - RTL changes are ignored: keys carry no input fingerprint. The agent edits
   RTL before nearly every run, so treating a changed input as unknown would
   serialize it. A large jump is caught by the OOM guard and requeue.
@@ -130,21 +131,32 @@ read-only, and delegating it would loosen the hardening.
   implementation stays one phase: one Vivado batch run does both synthesis and
   implementation, so Booley sees no boundary between them. A Custom Flow is
   one opaque command and stays one phase.
-- Order is by priority, but a later Job may jump ahead of a front Job that
-  does not fit when it fits now and is estimated to finish before the front
-  Job can start. A Job without wall-clock history never jumps. Strict order
-  would leave memory idle; "anything that fits starts" could hold a big synth
-  back forever.
+- Order is strict priority FIFO: `interactive` before `background`, and
+  submission order within a priority. The first Job that cannot start blocks
+  every Job behind it; none jumps ahead, whatever its size or expected
+  duration. A running Job is never displaced. Some memory idles while the
+  front waits; in exchange the front Job is never starved ("anything that
+  fits starts" could hold a big synth back forever), and admission keeps no
+  wall-clock estimate, which can be off by large factors.
 - A queued Job tells its caller the memory it needs, the memory free, its
   queue position and the running Jobs holding the most memory. It promises no
-  start time, because wall-clock estimates can be off by large factors.
-- Companion claims (Specialists, a mutation coordinator) never keep another
-  claim waiting on them alone, and a companion that does not fit is not the
-  front. A Specialist's reservation is its own measured peak or a default
-  based on the agent CLI's measured footprint; the coordinator reserves
-  nothing, so it never changes how many Specialists fit. Companions may starve
-  while ordinary claims keep arriving; ordinary claims come first. A
-  companion is never run alone and never requeued.
+  start time.
+- Specialists hold ordinary Memory Reservations equal to a fixed per-call
+  constant (`512 MiB`) times their concurrent Agent CLI call count, derived
+  before admission by the same guide-grouping logic that bounds Reviewer's
+  executor. Agent CLI memory is bounded by the CLI and nested MCP process tree
+  rather than design size, so fixed per-call ordinary claims replace noisy
+  per-Specialist Resource History and remove `companion` starvation rules.
+  Specialists neither read nor write Resource History. When a Specialist's
+  fixed reservation exceeds the Memory Budget or the budget is unavailable, it
+  runs alone with a warning like any other Job. Reserving Specialists count
+  uniformly as reserving holders in queue ordering, `run_alone` exclusion, and
+  EDA core division; Specialists themselves compute no EDA thread count because
+  they run no EDA tools.
+- The Mutation Flow's coordinating Job holds a `0 MiB` ordinary claim: it
+  reserves nothing, does not block `run_alone` or ordinary Jobs, is excluded
+  from EDA core division, reports `queued` when its work item waits with no
+  holding work item, and is never requeued.
 
 ### Out-of-memory guard
 
@@ -202,9 +214,9 @@ read-only, and delegating it would loosen the hardening.
 - A requeue reruns the smallest unit the kill took. A Pre-Sim Command's kill
   is its attempt's, as its simulator's would be: a Simulation Record work
   item's requeues only that item. A mutation campaign's coordinator holds a
-  companion claim, so each Mutant build and simulation, which holds a claim of
-  its own, is the unit: a kill at the Sandbox's limit runs it once more,
-  alone. A second kill, or a host kill, makes that Mutant inconclusive (or
+  `0 MiB` ordinary claim, so each Mutant build and simulation, which holds a
+  claim of its own, is the unit: a kill at the Sandbox's limit runs it once
+  more, alone. A second kill, or a host kill, makes that Mutant inconclusive (or
   fails the baseline), and its reason names the kill.
 
 ### Simulation Records

@@ -26,7 +26,10 @@ from booley.config.tests_toml_rules import (
     option_key,
     validate_env_table,
 )
-from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
+from booley.core.booley_dir import BooleyPaths
+from booley.core.booley_dir_parts import BUILD
+from booley.core.build_paths import prepare_work_roots
+from booley.core.doctor_selftest import bad_selftest_requested
 from booley.flows import edam as edam_layer
 from booley.flows import source_paths
 from booley.flows.base import SubprocessResult
@@ -37,7 +40,7 @@ from booley.flows.job_resources import (
     resolved_source_bytes,
 )
 from booley.flows.run_log import RunLogIdentity, write_run_log
-from booley.flows.sim import trace_patch
+from booley.flows.sim import selftest_overlay, trace_patch
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.adapter_transport import (
     AdapterResult,
@@ -111,9 +114,10 @@ from booley.flows.target_test_plan import TargetTestPlan, TestRunLaunch, batch_t
 from booley.flows.target_test_plan_loading import load_target_test_plan, plusarg_parameter_names
 from booley.flows.terminal_progress import announce_unit, observe_source_names
 from booley.flows.test_runs import TestRun
-from booley.fusesoc import fusesoc_registry, selftest_overlay
+from booley.fusesoc import target_setup
+from booley.fusesoc.launcher import OptionPatch
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle
+from booley.targets.domain import FuseSocError, TargetHandle
 
 from .artifacts import CompatibilityArtifactPolicy, TraceArtifactPolicy
 from .attempt import (
@@ -219,7 +223,7 @@ def _source_declarations(handle: TargetHandle) -> tuple[_SourceDeclaration, ...]
 
 
 def _declared_source_path(
-    item: fusesoc_registry.ResolvedFile, declarations: tuple[_SourceDeclaration, ...]
+    item: target_setup.ResolvedFile, declarations: tuple[_SourceDeclaration, ...]
 ) -> str | None:
     name = os.path.normpath(item.name).replace("\\", "/")
     matches = [
@@ -464,7 +468,7 @@ class PreparedOrdinaryGroup:
     @contextmanager
     def runtime_view(self, run_cwd: Path, attempt_token: str) -> Iterator[Path]:
         """Expose the attempt-scoped Doctor view when fail-path testing is active."""
-        if not selftest_overlay.bad_selftest_requested(os.environ):
+        if not bad_selftest_requested(os.environ):
             yield run_cwd
             return
         booley_dir = BooleyPaths.for_checkout(self._handle.project_root).checkout_dir
@@ -951,6 +955,7 @@ class SimulationExecution:
         The build has no admitted core share, so it prepares on the unreserved lane.
         """
         slot = simulation_build_slot(handle, _build_variant(self._options.trace))
+        prepare_work_roots(handle.project_root)
         with (
             attempt_scope(handle.selector, identity=handle.identity),
             TargetBuildLease(slot, wait_s=self._build_timeout_s()),
@@ -960,7 +965,7 @@ class SimulationExecution:
                     handle, build_root=build_root, lane_kind="unreserved"
                 )
                 adapter = _select_adapter(prepared)
-            except (SimulationBuildPreparationError, fusesoc_registry.FuseSocError) as exc:
+            except (SimulationBuildPreparationError, FuseSocError) as exc:
                 failed = BuildOutcome(
                     ran=False, verdict=None, failure_kind="infrastructure", reason=str(exc)
                 )
@@ -1512,14 +1517,14 @@ def _adapter_attempt_error(attempt: AdapterAttemptOutcome, build: BuildOutcome) 
 
 def _build_variant(trace: bool) -> str:
     variants = ["trace"] if trace else []
-    if selftest_overlay.bad_selftest_requested(os.environ):
+    if bad_selftest_requested(os.environ):
         variants.append("doctor-selftest-bad")
     return "-".join(variants)
 
 
 def _build_patch(
     handle: TargetHandle, coverage: CoverageBuildVariant | None, *, trace: bool
-) -> tuple[fusesoc_registry.OptionPatch | None, TraceMode]:
+) -> tuple[OptionPatch | None, TraceMode]:
     """The launcher patch the build applies to the authored Target, and the trace mode."""
     if coverage is not None:
         patch = coverage_option_patch(
@@ -1739,7 +1744,7 @@ def private_run_directory(
     ``{attempt}`` take *attempt_token*, which keeps each launch's directory its own.
     """
     root = handle.project_root
-    if selftest_overlay.bad_selftest_requested(os.environ):
+    if bad_selftest_requested(os.environ):
         yield root / work.run_cwd
         return
     own = own_run_cwd(root)
@@ -1801,7 +1806,7 @@ def _simulation_run_cwd(
     attempt_token: str | None = None,
     configured_run_cwd: Path | None = None,
 ) -> str:
-    if selftest_overlay.bad_selftest_requested(os.environ):
+    if bad_selftest_requested(os.environ):
         if attempt_token is None:
             return "<attempt>"
         return (
@@ -2464,10 +2469,9 @@ def _trace_candidates_clause(
     work_dir = Path(attempt.work.work_dir or attempt.work.build_dir)
     work_dir = (work_dir if work_dir.is_absolute() else root / work_dir).resolve()
     owned = attempt.adapter.owned_trace_paths(work_dir, trace_policy.run_cwd)
-    ignored = {(root / BOOLEY_DIR_NAME / ".runtime").resolve()}
-    ignored.add(BooleyPaths.for_checkout(root).checkout_runtime_dir.resolve())
+    ignored = (BooleyPaths.for_checkout(root).path(BUILD).resolve(),)
     listed, omitted = trace_policy.fresh_candidates(
-        owned=owned, ignored_dirs=tuple(sorted(ignored)), limit=_MAX_TRACE_CANDIDATES
+        owned=owned, ignored_dirs=ignored, limit=_MAX_TRACE_CANDIDATES
     )
     if not listed:
         return ""

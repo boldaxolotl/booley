@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, NamedTuple, TextIO
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.directories import make_directories
 from booley.core.timefmt import format_age, format_duration, utc_now_rfc3339
@@ -490,7 +491,9 @@ class TerminalProgress:
         if self.log is not None or self.log_failed:
             return
         try:
-            root = BooleyPaths.from_ambient(self.work_dir).checkout_runtime_dir / "flow-console"
+            root = BooleyPaths.from_ambient(self.work_dir).build_path(
+                booley_dir_parts.FLOW_CONSOLE
+            )
             make_directories(root)
             self.directory = Path(tempfile.mkdtemp(prefix="invocation-", dir=root))
             (self.directory / "active").touch()

@@ -24,10 +24,8 @@ post-setup hook, or pass a Codex thread's worktree via cwd (Codex shares one
 - **Booley prepares each new worktree.** The managed T3 script runs `booley
   worktree prepare` before the thread starts (failure blocks launch). Outside a
   Project it is a no-op; it refuses a Booley Directory outside the checkout.
-  Otherwise it creates the worktree's Booley Directory (nothing if tracked in
-  the RTL repository, a Paired Checkout for a Versioned Booley Directory on a
-  branch named after the worktree folder, or a Snapshot otherwise), runs
-  `post-setup`, and prunes deleted Paired Checkout registrations.
+  Otherwise it creates the worktree's Booley Directory (nothing when Git tracks
+  it in the Project repository, otherwise a Snapshot) and runs `post-setup`.
 - **Routing.** MCP tool calls without `work_dir` target the caller's linked
   worktree when present, else the server cwd; explicit `work_dir` wins.
   Project-defined endpoints without `work_dir` are refused for routed callers.
@@ -36,7 +34,8 @@ post-setup hook, or pass a Codex thread's worktree via cwd (Codex shares one
   message rather than testing the main checkout).
 - **Baseline runs use commit exports.** `--baseline` Flow runs export the
   target commit and its submodules to system temp rather than creating a Git
-  worktree in the Booley Directory, staying outside T3's lifecycle.
+  worktree in the Booley Directory, staying outside T3's lifecycle, and copy a
+  Snapshot of the live Booley Directory for the files the commit does not track.
 
 ### Common and Checkout Booley State
 
@@ -49,10 +48,11 @@ the checkout resolver returns the active checkout's directory.
 
 Booley 0.6.0 retires `.baseline-wt-*` and pre-0.5 leftover path tables from
 classification, Git ignore, Specialist Source Isolation, trackability, and
-Doctor (see [ADR 0092](0092-measure-commits-against-target-metrics.md) for Goal
-Mode retirement). Tracked files outside the live table stay ignored by
-Snapshots and Doctor without error, and Doctor skips nested Git checkouts
-generically during core scanning.
+`booley doctor` (see
+[ADR 0092](0092-measure-commits-against-target-metrics.md) for Goal Mode
+retirement). Tracked files outside the live table stay ignored by
+Snapshots and `booley doctor` without error, and `booley doctor` skips nested
+Git checkouts generically during core scanning.
 
 ## Rejected alternatives
 
@@ -68,8 +68,9 @@ generically during core scanning.
 
 ## Consequences
 
-- Deleting a thread's worktree in T3 force-removes uncommitted Paired Checkout
-  edits and local Flow outputs; committed work survives on its branch.
+- Deleting a thread's worktree in T3 force-removes uncommitted edits in its
+  Booley Directory and local Flow outputs; committed work survives on its
+  branch.
 - Terminal-only engineers create worktrees with Git or T3.
-- Doctor verifies that no live Common Booley State path sits in a Worktree
-  Booley Directory.
+- `booley doctor` verifies that no live Common Booley State path sits in a
+  Worktree Booley Directory.

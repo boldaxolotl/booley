@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
 from booley.core.booley_dir import BooleyPaths
+from booley.core.booley_dir_parts import PROJECT_DOCKER
 from booley.core.boundary import as_str
 from booley.core.file_hash import file_sha256
 from booley.core.timefmt import format_duration
@@ -635,7 +636,7 @@ class _IncrementalBuildAdapter:
 
     def _project_docker_dir(self) -> Path:
         assert self.project_root is not None, "only a Project build reads its Docker directory"
-        return BooleyPaths.for_checkout(self.project_root).checkout_dir / "docker"
+        return BooleyPaths.for_checkout(self.project_root).path(PROJECT_DOCKER)
 
     def _materialize_managed_project_recipe(self, node: ImageNode) -> None:
         if node.role not in {ImageRole.PROJECT_SUBSTRATE, ImageRole.PROJECT_OVERLAY}:

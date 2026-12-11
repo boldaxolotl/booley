@@ -156,10 +156,10 @@ runs as a T3 Code thread, which can have its own worktree
 [SETUP.md](../user/SETUP.md) for the lifecycle and
 [USAGE.md](../user/USAGE.md#developer-agent-sessions) for daily use.
 
-The MCP surface is the same for every Agent CLI. A Project lists the Agent CLIs
-it may run (Claude Code, Codex, or both) and names a default for agent
-sessions and Booley's own calls. Configuration is under
-[`[agent]`](../user/CONFIG.md#agent-clis-agent) and
+The MCP surface is the same for every Agent CLI. Every Sandbox offers both
+Claude Code and Codex; a Specialist without a `[models]` entry runs on the
+first usable one, Claude Code first. Billing is under
+[`[agent]`](../user/CONFIG.md#agent-clis-agent), Specialist models under
 [`[models]`](../user/CONFIG.md#model-selection-models); sign-in and billing
 are in [SETUP.md](../user/SETUP.md#sign-in-and-billing).
 
@@ -234,16 +234,18 @@ CPU, but they fail by running out of memory.
   peak recorded for the same Target and phase, plus headroom. A Job with no
   history borrows the largest estimate for that phase elsewhere in the
   Project, except ASIC synthesis and FPGA implementation, which borrow only
-  from the same Target; with nothing to borrow, it runs alone.
+  from the same Target; with nothing to borrow, it runs alone. A Specialist
+  instead reserves a fixed amount for each Agent CLI call it runs at once and
+  records no history, because its memory depends on the Agent CLI, not on the
+  Target.
 - **Admission.** A Job starts when its reservation fits in the memory that is
   free; otherwise it waits, QUEUED, and holds no memory while it waits.
-  Interactive work goes ahead of background work. A later Job may jump ahead
-  of one that doesn't fit yet, but only if it fits now and should finish
-  before the first one could start, so small runs don't wait behind a big
-  synthesis and the big synthesis still gets its turn. A Job estimated above
-  the whole budget waits until nothing else runs, then runs alone. A Job
-  that needs a licensed EDA tool also needs a free seat under the Project's
-  Seat Cap.
+  Queue order is strict: interactive work before background work, oldest
+  first within each. A Job that doesn't fit yet holds back every Job behind it
+  in that order, so a big synthesis is not starved by later, smaller runs. A
+  Job estimated above the whole budget waits until nothing else runs, then
+  runs alone. A Job that needs a licensed EDA tool also needs a free seat
+  under the Project's Seat Cap.
 - **Running.** A running Job is never preempted. Its reservation shrinks as
   its phases finish and never grows, so it never waits partway through.
 - **Out of memory.** On Linux, Booley launches EDA subprocesses with static

@@ -28,11 +28,13 @@ runs:
     - name: Summarize pytest execution and skips
       if: always()
       shell: bash
+      env:
+        LABEL: ${{ inputs.label }}
       run: >-
-        python .github/scripts/assert_junit.py "${{ runner.temp }}/junit.xml"
-        --label "${{ inputs.label }}"
+        python .github/scripts/assert_junit.py "${RUNNER_TEMP}/junit.xml"
+        --label "${LABEL}"
         --min-tests 1 --summary "${GITHUB_STEP_SUMMARY}"
-        --flaky-copy "${{ runner.temp }}/flaky"
+        --flaky-copy "${RUNNER_TEMP}/flaky"
 
     - name: Upload test timing data
       if: always()

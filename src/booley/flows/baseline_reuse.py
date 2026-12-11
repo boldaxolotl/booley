@@ -4,9 +4,10 @@ Follows ADR 0092's trust model: a stored ``COMPLETED`` full Measurement Run for
 the baseline commit's ``MeasurementKey`` is eligible when ``--no-cache`` is off,
 no CLI Flow override is set, the ``ToolchainFingerprint`` matches, and every
 requested Target has a valid, non-errored implementation baseline payload matching
-the current Flow checks (including ``synth``'s resolved Liberty library). Any
-mismatch, missing entry, or unreadable store falls back cleanly to a fresh
-baseline commit export.
+the current Flow checks (including ``synth``'s resolved Liberty library). A payload
+Synth Waivers judged is not eligible: its counts cannot reproduce its verdict, so
+that baseline runs fresh under its own commit's waivers. Any mismatch, missing
+entry, or unreadable store falls back cleanly to a fresh baseline commit export.
 """
 
 from __future__ import annotations
@@ -30,15 +31,9 @@ from booley.evidence.measurement_runs import (
 from booley.runtime.execution_identity import IdentityError
 from booley.runtime.pinned_history import FileCommitError
 
-from .baseline_worktree import (
-    BaselineWorktreeError,
-    PairedProjectBaseline,
-    git_short_sha,
-    resolve_baseline_commit,
-    resolve_paired_booley_commit,
-)
+from .baseline_worktree import BaselineWorktreeError, git_short_sha, resolve_baseline_commit
 from .implementation_comparison import TargetPairPlan
-from .implementation_report import validate_implementation_baseline
+from .implementation_report import judged_by_synth_waivers, validate_implementation_baseline
 from .request import FlowRequest
 
 logger = logging.getLogger(__name__)
@@ -134,7 +129,11 @@ def _reconstruct_all_targets(
     metrics_by_candidate: dict[str, MetricsT] = {}
     for plan in pairs:
         payload = _stored_baseline_payload(document, plan.baseline.identity, flow)
-        if payload is None or not payload_matches(payload, plan):
+        if (
+            payload is None
+            or judged_by_synth_waivers(payload)
+            or not payload_matches(payload, plan)
+        ):
             return None
         metrics = reconstruct_metrics(payload)
         if metrics is None:
@@ -144,17 +143,11 @@ def _reconstruct_all_targets(
 
 
 def _lookup_matching_run(
-    project_root: Path,
-    baseline_ref: str,
-    paired_project: PairedProjectBaseline | None,
-    flow_tools: Collection[str],
+    project_root: Path, baseline_ref: str, flow_tools: Collection[str]
 ) -> tuple[str, str, Mapping[str, Any]] | None:
     try:
         full_sha = resolve_baseline_commit(project_root, baseline_ref)
-        booley_commit = resolve_paired_booley_commit(
-            project_root, paired_project or PairedProjectBaseline.standalone(), announce=False
-        )
-        keyed = resolve_measurement_key(project_root, full_sha, booley_commit=booley_commit)
+        keyed = resolve_measurement_key(project_root, full_sha)
         main_booley_dir = _main_booley_dir(project_root)
         if main_booley_dir is None:
             return None
@@ -185,7 +178,6 @@ def resolve_reused_baseline(
     request: object,
     request_type: type[FlowRequest],
     pairs: Sequence[TargetPairPlan],
-    paired_project: PairedProjectBaseline | None,
     flow_tools: Collection[str],
     reconstruct_metrics: Callable[[Mapping[str, Any]], MetricsT | None],
     payload_matches: Callable[[Mapping[str, Any], TargetPairPlan], bool],
@@ -197,7 +189,7 @@ def resolve_reused_baseline(
         or _has_cli_overrides(request, request_type)
     ):
         return None
-    found = _lookup_matching_run(project_root, baseline_ref, paired_project, flow_tools)
+    found = _lookup_matching_run(project_root, baseline_ref, flow_tools)
     if found is None:
         return None
     run_id, full_sha, document = found

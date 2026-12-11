@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.runtime import platform_paths
 from booley.runtime.platform_paths import bash_bin
@@ -20,7 +21,6 @@ from booley.runtime.process_group import (
     owned_group_kwargs,
     release_process_group,
 )
-from booley.runtime.project_repositories import paired_project_repository
 
 logger = logging.getLogger(__name__)
 
@@ -37,16 +37,9 @@ class PreparationResult:
     error: str = ""
 
 
-def _project_content_dir(worktree: Path) -> Path:
-    paired = paired_project_repository(worktree)
-    if paired is not None:
-        return paired.worktree
-    return BooleyPaths.for_checkout(worktree).checkout_dir
-
-
 def _find_hook(booley_dir: Path) -> Path | None:
     for suffix in (".sh", ".py", ""):
-        candidate = booley_dir / "hooks" / f"post-setup{suffix}"
+        candidate = booley_dir_parts.HOOKS.under(booley_dir) / f"post-setup{suffix}"
         if candidate.is_file():
             return candidate
     return None
@@ -54,7 +47,7 @@ def _find_hook(booley_dir: Path) -> Path | None:
 
 def find_post_setup_hook(checkout: Path) -> Path | None:
     """Return the post-setup hook that :func:`prepare_project` would run in *checkout*."""
-    return _find_hook(_project_content_dir(checkout))
+    return _find_hook(BooleyPaths.for_checkout(checkout).checkout_dir)
 
 
 def _hook_command(hook: Path) -> list[str]:
@@ -186,10 +179,10 @@ def prepare_project(
     """
     root = Path(project_root).resolve()
     checkout = Path(worktree).resolve()
-    booley_dir = _project_content_dir(checkout)
+    booley_dir = BooleyPaths.for_checkout(checkout).checkout_dir
     hook = _find_hook(booley_dir)
     if hook is None:
-        logger.debug("No post-setup hook in %s", booley_dir / "hooks")
+        logger.debug("No post-setup hook in %s", booley_dir_parts.HOOKS.under(booley_dir))
         return PreparationResult(ok=True)
 
     env = _hook_environment(

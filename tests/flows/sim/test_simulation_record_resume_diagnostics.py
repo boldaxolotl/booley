@@ -20,7 +20,7 @@ from booley.flows.sim.record.codec import (
 )
 from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
 from booley.flows.sim.request import SimRequest
-from booley.fusesoc import fusesoc_registry
+from booley.targets.domain import FuseSocError
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.conftest import require_symlinks
 from tests.flows.sim.simulation_record_boundary import (
@@ -286,7 +286,7 @@ def test_resume_refuses_a_planning_failure_before_its_dry_run(tmp_path, monkeypa
     reports, manifest, executions = _interrupted_simulation_record(tmp_path, monkeypatch)
 
     def fail_preview(*_args):
-        raise fusesoc_registry.FuseSocError("broken")
+        raise FuseSocError("broken")
 
     # Private seam: manifest validation refuses a changed Project before planning can fail.
     monkeypatch.setattr(  # boundary: the planner is the failure under test; a real Project always plans
@@ -506,15 +506,15 @@ _RUN_CWD_TOML = '[flows.sim]\nrun_cwd = "runs/{}/{{attempt}}"\n'
         pytest.param(
             "runs/{attempt}",
             None,
-            ".booley/.runtime/sim-runs/{record}/{test}/{attempt}",
+            ".booley/build/sim-runs/{record}/{test}/{attempt}",
             "runs",
             id="default-changed",
         ),
         pytest.param(
-            ".booley/.runtime/sim-runs/{record}/{test}/{attempt}",
+            ".booley/build/sim-runs/{record}/{test}/{attempt}",
             None,
             "runs/{attempt}",
-            ".booley/.runtime/sim-runs",
+            ".booley/build/sim-runs",
             id="default-restored",
         ),
         pytest.param(
@@ -611,7 +611,7 @@ def test_resume_keeps_the_run_view(
     (manifest,) = (tmp_path / "reports").rglob("simulation.json")
     resumed_toml = cwd_line if keep_run_cwd else ""
     (tmp_path / ".booley/booley.toml").write_text(resumed_toml, encoding="utf-8", newline="\n")
-    sim_runs = tmp_path / ".booley/.runtime/sim-runs"
+    sim_runs = tmp_path / ".booley/build/sim-runs"
     planned = json.loads(manifest.read_text(encoding="utf-8"))["checkpoint"]["workload"]["run_cwd"]
     assert planned["kind"] == "own"
     assert planned.get("cwd") == run_cwd

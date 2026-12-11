@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from booley.core import booley_dir_parts
 from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.boundary import require_dict, require_int, require_str_value
 from booley.core.file_lock import release_file_lock, wait_for_file_lock
@@ -108,7 +109,7 @@ class HandleStore:
     """Atomic Job map I/O. Writes are serialized by a lock; readers never create files."""
 
     def __init__(self, booley_dir: Path) -> None:
-        self.root = booley_dir / "runtime" / "job-handles"
+        self.root = booley_dir_parts.JOB_HANDLES.under(booley_dir)
         self.path = self.root / "map.json"
 
     def load(self) -> HandleMap:

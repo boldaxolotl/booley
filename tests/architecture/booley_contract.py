@@ -44,8 +44,6 @@ a rule blocks an import, put the shared piece in the owner named here, not behin
   return immutable results and hide store layout and recovery. Only the coordinator and the
   dedicated `bundle_store` touch storage; an AST check keeps `SimulatorBundleStore` and
   `SharedBuildRecovery` inside them.
-- Contributor tooling (D32): `booley.dev_support` keeps only contributor and CI helpers, and
-  Runtime never imports it.
 - Presentation (D40): terminal colors, tables, and the heartbeat sit below every owner.
 
 Interface widths. A unit is a top-level package of `src/booley`, or a package directly beneath one;
@@ -199,12 +197,6 @@ DIRECTION_RULES = (
         "booley.core and never imports a Flow",
     ),
     DirectionRule(
-        "D32",
-        (prefix("booley.runtime"),),
-        (prefix("booley.dev_support"),),
-        "packaged execution never depends on contributor and CI helpers",
-    ),
-    DirectionRule(
         "D31",
         (prefix("booley"),),
         (exact("booley.flows.sim.record.bundle_store"),),
@@ -262,7 +254,6 @@ DIRECTION_RULES = (
                 "bwave",
                 "config",
                 "criteria",
-                "dev_support",
                 "docker",
                 "eda",
                 "evidence",
@@ -294,7 +285,7 @@ DIRECTION_RULES = (
     #   `runtime.host_docker`, `audit.output_excerpt`) and the value module
     #   `audit.diagnostic_results` stay outside D26.
     # - Doctor builds the request, calls the owner, and renders each report with
-    #   `_Reporter.diagnostics` at the check's position. A moved check keeps its message, fix
+    #   `Reporter.diagnostics` at the check's position. A moved check keeps its message, fix
     #   text, severity, check ID, waiver behavior, order, and exit code. An owner exposes one
     #   operation per position at which its checks render.
     # - Tests assert on the returned report and patch no private Doctor name.
@@ -485,33 +476,32 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.agent_workspace": InterfaceCeiling(4, 1),
     "booley.audit": InterfaceCeiling(33, 14),
     "booley.bwave": InterfaceCeiling(15, 5),
-    "booley.config": InterfaceCeiling(144, 17),
+    "booley.config": InterfaceCeiling(144, 18),
     "booley.core": InterfaceCeiling(168, 33),
     "booley.data": InterfaceCeiling(0, 0),
     "booley.data.docker": InterfaceCeiling(1, 1),
     "booley.data.edalize": InterfaceCeiling(0, 0),
-    "booley.dev_support": InterfaceCeiling(3, 1),
     "booley.docker": InterfaceCeiling(1, 1),
     "booley.eda": InterfaceCeiling(1, 1),
     "booley.eda.provisioning": InterfaceCeiling(19, 5),
     "booley.evidence": InterfaceCeiling(53, 9),
-    "booley.flows": InterfaceCeiling(226, 52),
+    "booley.flows": InterfaceCeiling(226, 53),
     "booley.flows.fpga": InterfaceCeiling(3, 2),
     "booley.flows.lint": InterfaceCeiling(1, 1),
     "booley.flows.mutation": InterfaceCeiling(2, 1),
-    "booley.flows.sim": InterfaceCeiling(84, 18),
+    "booley.flows.sim": InterfaceCeiling(85, 19),
     "booley.flows.synth": InterfaceCeiling(4, 3),
-    "booley.fusesoc": InterfaceCeiling(20, 5),
+    "booley.fusesoc": InterfaceCeiling(19, 9),
     "booley.harness": InterfaceCeiling(7, 4),
     "booley.harness.dashboard": InterfaceCeiling(1, 1),
     "booley.harness.setup": InterfaceCeiling(42, 12),
     "booley.mcp": InterfaceCeiling(17, 5),
-    "booley.measurement": InterfaceCeiling(59, 15),
+    "booley.measurement": InterfaceCeiling(52, 15),
     "booley.presentation": InterfaceCeiling(32, 6),
     "booley.projects": InterfaceCeiling(9, 3),
     "booley.review": InterfaceCeiling(30, 4),
     "booley.runtime": InterfaceCeiling(313, 66),
-    "booley.runtime.agents": InterfaceCeiling(14, 1),
+    "booley.runtime.agents": InterfaceCeiling(15, 1),
     "booley.runtime.images": InterfaceCeiling(40, 1),
     "booley.runtime.job_observation": InterfaceCeiling(2, 1),
     "booley.runtime.session": InterfaceCeiling(15, 1),

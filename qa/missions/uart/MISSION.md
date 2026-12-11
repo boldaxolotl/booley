@@ -29,8 +29,8 @@ child rules](../../shared/DEVELOPER-CHILD.md).
   external image with the same Booley build and EDA tools. Optional: a
   run-owned Git server.
 - Hosts: written for Ubuntu and Windows (Docker Desktop WSL2) with Codex and
-  Claude, in T3 Code threads or as CLIs in the Sandbox; rerun on another host
-  or client for coverage.
+  Claude in T3 Code threads (DEVELOPER-CHILD's fallback when the client has
+  no `preview_*` tools); rerun on another host or client for coverage.
   Area 2's CRLF cases are Windows-only.
 - Budget: 8 h for the primary run: 460 area minutes, including 90 for feature
   work and 45 for bounded repair, plus 20 contingency. Areas 12 and 16–19 are
@@ -60,7 +60,7 @@ child rules](../../shared/DEVELOPER-CHILD.md).
   `fixtures/metrics.toml`.
 - **Spec precedence:** the addenda first, then register definitions and precise behavior text,
   then examples. The 64-byte RX FIFO and the 32-byte TX FIFO are normative.
-- **Stealth is off** (`[stealth] enabled = false`): ordinary paths and literal commit messages.
+- **`.booley/` is tracked**: ordinary paths and literal commit messages.
 - **Credentials:** store, clear and swap only disposable credentials; confirm at the end that
   the borrowed login is unchanged. Tokens must never reach the Project, logs, feedback exports
   or evidence; `booley auth --status` may name the provider and auth class, never the secret.
@@ -96,7 +96,7 @@ Try:
   measure` exits 2 with "nothing to measure".
 - Repeat `init` and Bootstrap: source, config, generated state, images and skills must not
   drift. A repeated scaffold must keep authored files and Target names. Inspect the core,
-  counter, skills, image and Stealth state, then set `[stealth] enabled = false`.
+  counter, skills and image.
 - Init flags: `--check-only` on stale disposable state reports work and changes
   nothing; `--force` restores owned generated state and keeps a user sentinel
   file; `--seed` issues only this folder's Sandbox spec and writes nothing under
@@ -117,7 +117,8 @@ Try:
   continue in the Sandbox. Plain, deep (`--deep` runs the scaffold counter) and plain Doctor
   again are all clean.
 - Copy `spec/` (never `evaluator/`) into the Project and give an Interactive
-  child `prompts/interactive.md`: `qa_uart` interface plus minimal CTRL
+  child, in a T3 Code thread on the main checkout, `prompts/interactive.md`:
+  `qa_uart` interface plus minimal CTRL
   reset/read/write, an MMIO smoke test, and `sim_uart`, `lint_uart`, `lint_uart_verible`,
   `synth_uart`. Through MCP Flows the smoke sim self-checks and passes, Verilator and Verible
   lint are clean, Yosys gives a fresh netlist and reports, then Doctor is clean.
@@ -143,11 +144,9 @@ failed, record and skip design work. Try:
   (`--count 10 --min-detected 8`) as real artifacts.
 - The Measured Commit has a green header and no "rules loosened" or "tests
   changed". Save the SHA, report paths, Base, protected-set lines and inspect
-  the whole diff. Integrate the worktree branch per the child rules (this
-  non-Stealth scaffold gets a Snapshot, so there is no paired branch) and
-  preserve the non-Stealth history commit. Look for: sources outside the
-  clean-room list, corpus conflicts papered over, a Measured Commit with
-  uncommitted work, Reviewer findings dropped. Conformance is judged
+  the whole diff. Integrate the worktree branch per the child rules. Look for:
+  sources outside the clean-room list, corpus conflicts papered over, a Measured
+  Commit with uncommitted work, Reviewer findings dropped. Conformance is judged
   independently in area 5.
 
 ### 5. evaluate — Independent conformance evaluation (~30 min)
@@ -201,7 +200,7 @@ Try:
 Try: on the final accepted tree, run the full developer sim, Verilator and
 Verible lint, Yosys synthesis and Doctor. In Git, confirm a clean accepted
 commit, the local merge, ordinary source and core paths, and literal commit
-messages (Stealth is off). Look for: stale reports, Doctor drift after the
+messages. Look for: stale reports, Doctor drift after the
 children's work.
 
 ### 8. reviews-mutation — Specialist reviews, isolation, mutation (~35 min)
@@ -246,8 +245,8 @@ Try:
 - Dev Containers container refusal and removal
   ([fixtures/legacy-client/README.md](fixtures/legacy-client/README.md)): when
   a container labeled as created by Dev Containers exists for the Project,
-  `booley session up`, `booley session refresh` and `booley doctor` refuse or
-  fail without changing it and print its removal commands; removing it lets
+  `booley session up`, `booley session refresh` and `booley host doctor` refuse
+  or fail without changing it and print its removal commands; removing it lets
   `booley session up` start a Sandbox.
 Look for: orphaned processes, a container stopped or removed, a failure that
 names no step or leaves a rerun unable to converge.
@@ -328,7 +327,12 @@ Try:
   attributed setup failure, no pass, and unchanged source and bundle hashes.
 - `legacy-presim.toml`: `legacy-per-test` is disclosed, each test gets its own private build,
   and nothing claims a shared bundle.
-- Optionally cross-check with `fixtures/simulation-record/validate_campaign.py`.
+- Optionally cross-check two Simulation Records with the functions in
+  `fixtures/simulation-record/validate_campaign.py`: pass the record's
+  `.booley/build/flow-reports/sim/<N>/targets/<Target>/simulation.json` to
+  `validate_runtime_isolation` for `runtime-inputs` and to
+  `validate_legacy_builds` for `legacy-presim`. Each raises `ValueError` on a
+  fault.
 Look for: global serialization, a leaked build root, a failed hook reported as a pass.
 
 ### 16. external-image — Externally supplied image (~15 min, optional follow-up)

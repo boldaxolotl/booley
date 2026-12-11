@@ -18,6 +18,7 @@ import pytest
 
 from booley.harness import booley as cli
 from booley.measurement import base as base_module
+from booley.runtime import auth_token
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.specialists.review_change import ReviewChangeError
 from tests.conftest import FeatureFlagHelper
@@ -62,6 +63,15 @@ def _environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
 
 @pytest.fixture
 def agent(monkeypatch: pytest.MonkeyPatch) -> ScriptedAgent:
+    """The scripted Reviewer model, with every Agent CLI counted as signed in.
+
+    The scripted agent stands in for the provider, and a Reviewer launch with no named
+    default checks for a signed-in CLI before its first call, so host sign-ins may not
+    decide these tests.
+    """
+    monkeypatch.setattr(  # boundary: the host's Agent CLI sign-ins
+        auth_token, "cli_logged_in", lambda *_a, **_kw: True
+    )
     return install_agent(monkeypatch, snapshot=True)
 
 
@@ -69,7 +79,7 @@ def review(monkeypatch: pytest.MonkeyPatch, project: Path, *arguments: str) -> i
     """Run ``booley -C <project> review <arguments>`` in a Sandbox; return its exit status."""
     place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
     monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")  # no proxy restoration into os.environ
-    monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "claude")  # the Sandbox spec hand-off
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")  # the Sandbox spec hand-off
     monkeypatch.setattr(cli, "_host_install_authority_error", lambda *_: None)
     # The parser reads the ambient Project's Feature Flags; dispatch reads the selected one's.
     monkeypatch.chdir(project)
@@ -179,6 +189,7 @@ def test_review_runs_needed_reviews_in_the_export_and_keeps_every_run(
     assert (tb["role"], tb["focus"], tb["outcome"]) == ("tb", "quality", "not-needed")
     assert (tb["introduced"], tb["pre_existing"]) == ([], [])
     assert (run["message"].strip(), run["rules_changed"]) == ("Edit a", [])
+    assert "booley_commit" not in run
     shown = capsys.readouterr().out
     assert shown.startswith("Review Report\nReviewed\n")
     where = shown.splitlines()[-1]

@@ -110,13 +110,15 @@ def test_audited_inputs_and_transient_pruning(project, monkeypatch):
         "cores/__pycache__/cache.pyc",
         "cores/tmp/scratch",
         ".git/objects/a",
+        # Common Booley State: ignored, never a durable input.
+        "docker/requirements.txt",
+        "SETUP-PLAN.md",
     ):
         path = selected / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("local")
     for name in (
         "cores/a.core",
-        "docker/requirements.txt",
         "hooks/check.py",
         "generators/gen.py",
         "mcp_tools/check.py",
@@ -125,7 +127,6 @@ def test_audited_inputs_and_transient_pruning(project, monkeypatch):
         "criteria.toml",
         "doctor-waivers.toml",
         "AGENTS.md",
-        "SETUP-PLAN.md",
         "tickets/history/t.md",
     ):
         path = selected / name
@@ -142,8 +143,9 @@ def test_audited_inputs_and_transient_pruning(project, monkeypatch):
     result = pt.inspect_project_trackability(root, selected)
     paths = [p for g in result.ignored for p in g.paths]
     assert not result.errors
-    assert ".booley/docker/requirements.txt" in paths
     assert ".booley/cores/a.core" in paths
+    assert ".booley/docker/requirements.txt" not in paths
+    assert ".booley/SETUP-PLAN.md" not in paths
     assert ".booley/tickets/history/t.md" not in paths
     assert not any(
         part in p for p in paths for part in ("plans/", "handoffs/", "output/", "huge/")
@@ -151,7 +153,7 @@ def test_audited_inputs_and_transient_pruning(project, monkeypatch):
 
 
 @pytest.mark.parametrize("linked", [False, True])
-def test_independent_owner_inputs_and_histories(project, linked):
+def test_a_booley_directory_with_its_own_git_is_inspected_in_the_rtl_repository(project, linked):
     root, selected = project
     selected.rename(root.parent / "seed")
     owner = root.parent / "data" if linked else selected
@@ -163,14 +165,16 @@ def test_independent_owner_inputs_and_histories(project, linked):
     if linked:
         git(owner, "worktree", "add", "-q", "--detach", str(selected))
     (root / ".gitignore").write_text(".booley/\n")
-    assert not pt.inspect_project_trackability(root, selected).ignored
     (selected / "cores").mkdir(parents=True)
     (selected / "cores/a.core").write_text("input")
-    (selected / ".gitignore").write_text("booley.toml\ncores/\n")
+
     result = pt.inspect_project_trackability(root, selected)
+
     assert not result.errors
-    assert {p for g in result.ignored for p in g.paths} == {"booley.toml", "cores/a.core"}
-    assert all(g.owner == selected for g in result.ignored)
+    assert all(g.owner == root.resolve() for g in result.ignored)
+    found = {p for g in result.ignored for p in g.paths}
+    assert {".booley/booley.toml", ".booley/cores/a.core"} <= found
+    assert pt.fix(root).startswith("once .booley/ is no longer its own repository, edit ")
 
 
 def test_custom_booley_dir_selection(project, monkeypatch):
@@ -305,9 +309,9 @@ def _doctor_findings(root, selected):
     A full Doctor run also needs Docker, the Sandbox and agent backends, and this
     check's mapping of inspection results to check ids is not reachable alone.
     """
-    from booley.harness import doctor
+    from booley.harness import doctor, doctor_shared
 
-    reporter = doctor._Reporter.create()
+    reporter = doctor_shared.Reporter.create()
     doctor._check_project_trackability(root, selected, reporter.warn_)
     return reporter.findings or []
 
@@ -329,7 +333,7 @@ def test_doctor_trackability_fixes_name_the_main_checkout_from_a_linked_worktree
     fixes = {f.check_id: f.fix for f in _doctor_findings(worktree, selected)}
 
     init = f"booley init --project {quote_arg(str(main.resolve()))}"
-    assert fixes["project.inputs-ignored"].endswith(f"then rerun {init} or booley doctor")
+    assert fixes["project.inputs-ignored"].endswith(f"then rerun {init}")
 
 
 @pytest.mark.parametrize("layout", ["embedded", "separate", "unversioned"])
@@ -408,7 +412,7 @@ def test_linked_worktree_info_exclude_has_distinct_source_identity(project):
 @pytest.mark.parametrize(
     ("location", "rerun"),
     [
-        ("HOST", "then rerun booley init or booley doctor"),
+        ("HOST", "then rerun booley init"),
         ("HAND_WRITTEN_SANDBOX", "then rerun booley doctor"),
         ("ISSUED_SANDBOX", "then rerun booley init on the host or booley doctor"),
     ],

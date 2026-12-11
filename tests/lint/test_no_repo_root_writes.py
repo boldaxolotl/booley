@@ -6,7 +6,7 @@ lands in the Git repository root because a tool's output-location argparse argum
 its artifacts under whatever directory it was launched from — often the repo
 root.
 
-This test AST-scans every ``.py`` under ``src/booley/dev_support/`` and FAILS if an
+This test AST-scans every ``.py`` under ``.github/scripts/`` and FAILS if an
 argparse argument whose name implies an OUTPUT location (``--output-dir``,
 ``--out-dir``, ``--report-dir``) defaults to ``Path.cwd()`` /
 ``pathlib.Path.cwd()`` / ``os.getcwd()``. The fix is to leave the default
@@ -36,11 +36,22 @@ _WRITE_FLAGS = {"--output-dir", "--out-dir", "--report-dir"}
 # dest tokens (a dest containing any of these implies an output location).
 _WRITE_DEST_TOKENS = ("output_dir", "out_dir", "report_dir")
 
-# Known-legitimate exceptions: (relative posix path under src/, arg name). Empty
+# Known-legitimate exceptions: (relative posix path from repo root, arg name). Empty
 # by design — add a pair here only with a comment justifying why cwd is correct.
 _ALLOWLIST: set[tuple[str, str]] = set()
 
-_DEV_SUPPORT_DIR = Path(__file__).resolve().parents[2] / "src" / "booley" / "dev_support"
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_SCRIPTS_DIR = _REPO_ROOT / ".github" / "scripts"
+_EXPECTED_MOVED_SCRIPTS = frozenset(
+    {
+        "agent_readiness.py",
+        "changed_line_coverage.py",
+        "check_function_length.py",
+        "flow_specialist_reference.py",
+        "markdown_line_length.py",
+        "picorv32_demo_contract.py",
+    }
+)
 
 
 def _flag_to_dest(flag: str) -> str:
@@ -100,7 +111,7 @@ def _display_name(flags: list[str], dest: str | None) -> str:
 
 
 def _find_violations(py_file: Path) -> list[str]:
-    rel = py_file.relative_to(_DEV_SUPPORT_DIR.parents[2]).as_posix()
+    rel = py_file.relative_to(_REPO_ROOT).as_posix()
     try:
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
     except (SyntaxError, OSError) as e:  # pragma: no cover - unparsable source
@@ -126,14 +137,19 @@ def _find_violations(py_file: Path) -> list[str]:
             f"{rel}: argparse arg {arg!r} defaults to cwd (Path.cwd()/os.getcwd()). "
             "This makes an omitted flag write output into the launch directory "
             "(often the repository root). Leave default=None and resolve lazily under "
-            "the worktree --work-dir or BooleyPaths(...).checkout_runtime_dir instead."
+            "the worktree --work-dir or BooleyPaths(...).build_path instead."
         )
     return violations
 
 
 def test_no_developer_utility_defaults_write_dir_to_cwd() -> None:
-    """No src/booley/dev_support/*.py argparse write-location arg defaults to cwd."""
+    """No .github/scripts/**/*.py argparse write-location arg defaults to cwd."""
+    py_files = sorted(_SCRIPTS_DIR.rglob("*.py"))
+    assert py_files, f"No Python scripts found under {_SCRIPTS_DIR}"
+    scanned_names = {py_file.name for py_file in py_files}
+    missing = sorted(_EXPECTED_MOVED_SCRIPTS - scanned_names)
+    assert not missing, f"Expected relocated CI scripts not scanned: {missing}"
     all_violations: list[str] = []
-    for py_file in sorted(_DEV_SUPPORT_DIR.rglob("*.py")):
+    for py_file in py_files:
         all_violations.extend(_find_violations(py_file))
     assert not all_violations, "\n".join(all_violations)

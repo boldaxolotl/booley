@@ -372,7 +372,7 @@ booley specialist protocol_reviewer --scope rtl/axi_slave.sv
 
 A direct `McpTool` endpoint has no CLI command; exercise it through the agent.
 CLI runs write reports to the checkout's
-Booley Directory (`flow-reports/` for Flows, `mcp-tool-reports/` for
+Booley Directory (`build/flow-reports/` for Flows, `build/mcp-tool-reports/` for
 Specialists) unless you pass `--report-dir`, and return the usual exit codes.
 
 ### Where its output goes

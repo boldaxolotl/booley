@@ -16,6 +16,21 @@ def _set_booley_dir(pin_project_root):
     """Run each endpoint test in tmp_path as the Booley Directory and Project Root."""
 
 
+@pytest.fixture(autouse=True)
+def _agent_clis_signed_in(monkeypatch):
+    """Count every Agent CLI as signed in.
+
+    A scripted agent stands in for the provider, and a Specialist launch checks for a
+    usable CLI before its first model call, so host sign-ins may not decide these
+    tests. A test that needs fewer sign-ins patches again.
+    """
+    from booley.runtime import auth_token
+
+    monkeypatch.setattr(  # boundary: the host's Agent CLI sign-ins
+        auth_token, "cli_logged_in", lambda *_a, **_kw: True
+    )
+
+
 @pytest.fixture
 def fresh_evidence_session(monkeypatch):
     """Start with no bound evidence session: the tool binds one module-global per process."""

@@ -1,6 +1,6 @@
 """Worktree-scoped waveform view records: atomic persistence, trace identity, and pruning.
 
-Each record lives at ``<Booley Directory>/.runtime/bwave/views/<record_id>.json`` of the
+Each record lives at ``<Booley Directory>/build/bwave/views/<record_id>.json`` of the
 worktree that created it, never creating a Booley Directory or using a shared temp directory.
 """
 
@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from booley.bwave import view_url
+from booley.core import booley_dir_parts
 from booley.core.atomic_files import atomic_write_json
 from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_layout import BooleyLayoutError
@@ -73,12 +74,17 @@ class ViewLink:
     record_id: str | None = None
 
 
-def _views_dir(worktree: Path) -> Path | None:
+def _views_dir(worktree: Path, *, create: bool = False) -> Path | None:
+    """Return *worktree*'s view-record folder; *create* prepares ``build/`` for a writer."""
     try:
         paths = BooleyPaths.for_authoritative_root(worktree)
     except _NO_STORE_ERRORS:
         return None
-    return paths.checkout_runtime_dir / "bwave" / "views" if paths.checkout_dir.is_dir() else None
+    if not paths.checkout_dir.is_dir():
+        return None
+    if create:
+        return paths.build_path(booley_dir_parts.BWAVE_SESSIONS) / "views"
+    return paths.path(booley_dir_parts.BWAVE_SESSIONS) / "views"
 
 
 def _row_payload(row: view_url.ViewRow) -> dict[str, Any]:
@@ -194,7 +200,7 @@ def _prune_stale(views_dir: Path, *, keep: str) -> None:
 
 def write_view_record(worktree: Path, selection: view_url.ViewSelection) -> ViewRecord:
     """Validate and atomically publish a view record for *worktree*, then prune stale records."""
-    views_dir = _views_dir(worktree)
+    views_dir = _views_dir(worktree, create=True)
     if views_dir is None:
         raise ViewRecordError("worktree has no Booley Directory for view records")
     if len(selection.all_rows) > MAX_VIEW_ROWS:

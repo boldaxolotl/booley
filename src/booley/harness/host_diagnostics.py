@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import shutil
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -12,6 +11,7 @@ from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.core.host_shell import quote_arg
 from booley.core.private_store import ProjectStore, ProjectStoreEntry
 from booley.harness import bootstrap
+from booley.harness.setup import readiness
 from booley.projects import inventory
 from booley.runtime import runtime_context, session
 from booley.runtime.host_install import (
@@ -24,9 +24,7 @@ from booley.runtime.host_install import (
 )
 from booley.runtime.images import Intent
 from booley.runtime.paths import skills_dir
-from booley.runtime.platform_paths import run_captured_bounded, same_host_path
-
-MIN_PY = (3, 11)
+from booley.runtime.platform_paths import same_host_path
 
 
 @dataclass(frozen=True)
@@ -43,37 +41,25 @@ def inspect_host(project_root: Path, *, sandbox_root: Path) -> HostDiagnosticRes
     *project_root* is the Project Doctor runs for: a Sandbox or Session stamp of that
     Project gates, while the same state of another Project is only a NOTE.
     *sandbox_root* is the root of the Sandbox that serves the checkout.
-    Inside a Sandbox, host preparation and clock probes are skipped.
     Environment probes retain their bounded process/network timeouts.
     """
     report = Findings()
-    version = sys.version_info
-    _add_environment(
-        host_environment.audit_python_version((version.major, version.minor), MIN_PY), report
+    _inspect_host_installation(report)
+    result = bootstrap.reconcile_bootstrap(Intent.CHECK)
+    _add_bootstrap(result, report)
+    docker_ready = any(
+        finding.resource == "docker" and finding.state is bootstrap.BootstrapState.CURRENT
+        for finding in result.findings
     )
-    _inspect_package(report)
-    if runtime_context.inside_session_runtime():
-        report.skip("Host Bootstrap check skipped inside the Sandbox")
-        runtime = host_environment.probe_container_runtime(
-            "docker", inside_session_runtime=True, which=shutil.which, run=run_captured_bounded
-        )
-        _add_environment(runtime.finding, report)
-        docker_exe = runtime.executable
-    else:
-        _inspect_host_installation(report)
-        result = bootstrap.reconcile_bootstrap(Intent.CHECK)
-        _add_bootstrap(result, report)
-        docker_ready = any(
-            finding.resource == "docker" and finding.state is bootstrap.BootstrapState.CURRENT
-            for finding in result.findings
-        )
-        docker_exe = shutil.which("docker") if docker_ready else None
-        if result.policy is not None:
-            _inspect_sandbox_egress(result.policy.egress, docker_ready, project_root, report)
-        _inspect_devcontainers_containers(docker_ready, sandbox_root, report)
-        _add_environment(host_environment.probe_host_clock(), report)
-        _inspect_session_stores(project_root, report)
-    return HostDiagnosticResult(report.report(), docker_exe)
+    docker_exe = shutil.which("docker") if docker_ready else None
+    if result.policy is not None:
+        _inspect_sandbox_egress(result.policy.egress, docker_ready, project_root, report)
+    _inspect_devcontainers_containers(docker_ready, sandbox_root, report)
+    readiness.add_environment_finding(host_environment.probe_host_clock(), report)
+    _inspect_session_stores(project_root, report)
+    return HostDiagnosticResult(
+        DiagnosticReport.merge(readiness.inspect_installation(), report.report()), docker_exe
+    )
 
 
 def _store_repair(project_root: Path) -> str:
@@ -89,7 +75,7 @@ def _store_repair(project_root: Path) -> str:
         "apply the repair in the message, in order (a misnamed file: run any Docker "
         f"commands it names, then remove the file and reissue with {reissue}); "
         "when the message names no repair, remove the file it names; then rerun "
-        "`booley doctor`; Doctor names one file per store, so rerun until it passes"
+        "`booley host doctor`; Doctor names one file per store, so rerun until it passes"
     )
 
 
@@ -176,7 +162,7 @@ def _inspect_sandbox_egress(
         report.fail(
             f"cannot check running Sandboxes against host egress mode: {exc}",
             "resolve the reported Sandbox problem (Sandbox starts are refused for the same "
-            "reason), then rerun booley doctor",
+            "reason), then rerun `booley host doctor`",
         )
         return
     mismatched = [item for item in sandboxes if item.egress != host_egress]
@@ -208,7 +194,7 @@ def _inspect_devcontainers_containers(
     try:
         names = session.devcontainers_containers(sandbox_root)
     except session.AdmissionError as exc:
-        report.fail(str(exc), "restore Docker, then rerun booley doctor")
+        report.fail(str(exc), "restore Docker, then rerun `booley host doctor`")
         return
     if names:
         message, fix = session.devcontainers_finding(names)
@@ -242,29 +228,6 @@ def _inspect_host_installation(report: Findings) -> None:
         f"executable={identity.executable} interpreter={identity.interpreter} "
         f"root={identity.distribution_root}"
     )
-
-
-def _inspect_package(report: Findings) -> None:
-    try:
-        import booley
-
-        report.pass_(f"booley package v{booley.__version__}")
-        _add_environment(host_environment.audit_legacy_distribution(), report)
-    except ImportError:
-        report.fail("booley package not importable", "pip install booley-rtl")
-
-
-def _add_environment(finding: host_environment.EnvironmentFinding, report: Findings) -> None:
-    severity = finding.severity
-    if severity is host_environment.EnvironmentSeverity.PASS:
-        report.pass_(finding.message)
-    elif severity is host_environment.EnvironmentSeverity.SKIP:
-        report.skip(finding.message)
-    elif severity is host_environment.EnvironmentSeverity.FAIL:
-        report.fail(finding.message, finding.fix)
-    else:
-        assert finding.check_id is not None
-        report.warn(finding.message, finding.fix, check_id=finding.check_id)
 
 
 def _add_bootstrap(result: bootstrap.BootstrapResult, report: Findings) -> None:

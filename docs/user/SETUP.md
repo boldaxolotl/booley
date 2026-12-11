@@ -57,12 +57,11 @@ testbench edits:
 | [verilog-pcie](https://github.com/alexforencich/verilog-pcie) | PCIe interface IP | cocotb under pytest | — |
 | [taxi](https://github.com/fpganinja/taxi) | 10G Ethernet MAC | cocotb under pytest | — |
 
-**Use the public projects as references.** Each one is a complete Booley
-Directory (the `.booley/` that setup produces) published as its own
-repository. When you set up your own design, compare your
-[`booley.toml`](CONFIG.md), [`.core` files](TARGETS.md), and
-[`tests.toml`](TESTS.md) with theirs. PicoRV32 is the small one; Caliptra shows a large SoC with firmware
-tests.
+**Use the public projects as references.** Each one publishes the `.booley/`
+and `.core` files that setup produced. When you set up your own design,
+compare your [`booley.toml`](CONFIG.md), [`.core` files](TARGETS.md), and
+[`tests.toml`](TESTS.md) with theirs. PicoRV32 is the small one; Caliptra shows
+a large SoC with firmware tests.
 
 The upstream build systems have nothing in common, which is the useful part:
 the real requirement is just RTL that some EDA tool can already build. If your
@@ -121,7 +120,7 @@ Initialization walks through:
 3. Checks credentials for each Agent CLI the Project allows
 4. Prepares the Project's Sandbox Image: the Docker image your agent and EDA
    tools run in, built on top of Booley's base image
-5. Installs Booley's Git hooks
+5. Sets the repository's Git options for line endings and worktrees
 6. Prints any follow-up advice
 
 `booley init --check-only` reports what init would change and changes nothing.
@@ -156,11 +155,7 @@ Specialist on a second Agent CLI can bill each CLI differently. All values and
 Doctor grading rules are in
 [CONFIG.md](CONFIG.md#pinning-what-bills-agent-auth).
 
-`booley doctor` fails for each listed CLI whose `auth` is missing, naming the
-value init would record. Set it in `booley.toml`, or re-run `booley init` to
-record it for you.
-
-To see which login each Agent CLI your Project allows would use, run
+To see which login each Agent CLI the Sandbox offers would use, run
 `booley auth --status` in a container terminal inside the Sandbox (or from a
 host shell: `booley session enter -- booley auth --status`); add `--cli <name>`
 to see one. On the host, `booley auth --status` checks `api_key` CLIs and
@@ -212,7 +207,6 @@ skill tells you which defaults it used:
 | Lint | Verilator with all warnings (`-Wall`) and Verible style lint (default both) / either one alone |
 | Flows to enable | ASIC synthesis (default on), FPGA (default off, give the part) |
 | ASIC synthesis mode | `physical` (default) / `logical` |
-| Keep Booley out of git history | off (default) / on |
 
 cocotb works with Verilator or Icarus.
 
@@ -229,15 +223,6 @@ What lands, wired together and ready to run:
   `synth_my_ip` (plus SDC in physical mode), `fpga_my_ip` + XDC)
 - `.booley/booley.toml` and [`tests.toml`](TESTS.md), populated rather than
   skeletons
-
-<details markdown>
-<summary>In stealth mode</summary>
-
-Choosing Stealth writes `[stealth] enabled = true` and puts the design and
-Doctor selftest cores under `.booley/cores/`, so the design core lives at
-`.booley/cores/my_ip.core`. See [STEALTH.md](STEALTH.md).
-
-</details>
 
 The starter follows a completed plain `booley init`. It keeps the `[agent]`
 table init wrote and doesn't ask for the provider or auth again.
@@ -270,11 +255,6 @@ invoke it again in a thread on the main checkout to finish.
 /booley-setup new       # a new IP: greenfield mode
 /booley-setup <N>       # runs just step N (0-7), to re-run or resume one
 ```
-
-**Setup asks whether to keep Booley out of your git history.** Yes turns on
-[Stealth Mode](STEALTH.md#stealth-mode), which keeps Booley's files out of
-your repository and rejects commit messages that name AI tools. No, the
-default, leaves Booley's setup in your repository for colleagues to share.
 
 ### Porting an existing project: plan, then execute
 
@@ -322,9 +302,8 @@ Once `booley doctor` (and `--deep`) is green, you're set up: start
 
 After `booley init`, run `/booley-setup new` on the host, in your Claude Code or
 Codex chat at the Project Root. It asks the design choices in one batched round
-(IP name, simulator, testbench style, lint Targets, flows, synthesis mode, and
-whether to keep Booley out of git history, each with a recommended answer),
-then writes a working,
+(IP name, simulator, testbench style, lint Targets, flows, and synthesis mode,
+each with a recommended answer), then writes a working,
 green-by-construction project. So there's no feasibility triage and no config
 to author.
 
@@ -440,7 +419,7 @@ once no other Project uses it. If you upgraded from a Booley release before
 remove unused ones with `docker image rm <repository>:session`.
 
 A deleted Project that Booley no longer remembers can leave a Sandbox record
-on this machine; `booley doctor` shows it as a note. `booley projects
+on this machine; `booley host doctor` shows it as a note. `booley projects
 prune-stamps` lists them; add the deleted folders, `booley projects
 prune-stamps <root>...`, to remove them. The images and state volumes stay
 (`forget --purge` is the choice that removes them too).
@@ -455,11 +434,11 @@ repository.
 | File | What it holds | Reference |
 |---|---|---|
 | `booley.toml` | Project settings: which Flows and Specialists run, Job limits, Agent CLIs and billing, models, and each Flow's options | [CONFIG.md](CONFIG.md) |
-| `*.core` | Targets: which files, top module, parameters and EDA tool each Flow builds with. They can sit anywhere in the repository, or in `.booley/cores/` in [Stealth Mode](STEALTH.md) | [TARGETS.md](TARGETS.md) |
+| `*.core` | Targets: which files, top module, parameters and EDA tool each Flow builds with. They can sit anywhere in the repository | [TARGETS.md](TARGETS.md) |
 | `tests.toml` | The Tests of each simulation Target, their Test Variants and seeds | [TESTS.md](TESTS.md) |
 | `AGENTS.md` | Project guidance for Developer Agents | [Step 3](#porting-an-existing-project-plan-then-execute) |
 | `doctor-waivers.toml` | Doctor warnings you accept, each with a reason | [DOCTOR.md](DOCTOR.md#doctor-waivers-doctor-waiverstoml) |
-| `docker/Dockerfile`, `docker/requirements.txt` | The Project's Sandbox Image. `booley init` generates them; edit them to add tools | [SANDBOX.md](SANDBOX.md#custom-sandbox-image) |
+| `docker/Dockerfile`, `docker/requirements.txt` | The Project's Sandbox Image, in the main checkout only and not committed. `booley init` generates them; edit them to add tools | [SANDBOX.md](SANDBOX.md#custom-sandbox-image) |
 | `hooks/` | Scripts that prepare the main checkout at Sandbox start and each new worktree | [CONFIG.md](CONFIG.md#worktree-setup-hooks-booleyhooks) |
 | `mcp_tools/` | The Project's own tools for the Developer Agent | [CONFIG.md](CONFIG.md#custom-mcp-tools) |
 | `~/.config/booley/config.toml` | Host settings shared by every Project on this machine | [SANDBOX.md](SANDBOX.md#host-configuration-configtoml) |

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from booley.audit import host_environment
 from booley.audit.diagnostic_results import Severity
 from booley.core.host_shell import quote_arg
 from booley.harness.setup import readiness
@@ -97,9 +98,9 @@ def _core(name: str) -> str:
         ),
         pytest.param(
             {"repo.core": "dup", ".booley/cores/s.core": "dup"},
-            "both core roots",
+            None,
             True,
-            id="cross-root-collision",
+            id="same-vlnv-left-in-booley-cores",
         ),
         pytest.param({".booley/cores/s.core": "old"}, None, True, id="left-in-booley-cores"),
         # The core scan reads cores/tmp too, so the transient-folder filter must not hide it.
@@ -109,7 +110,7 @@ def _core(name: str) -> str:
 def test_booley_dir_cores_are_graded(
     tmp_path: Path, cores: dict[str, str], failure: str | None, left: bool
 ):
-    """Cores left in .booley/cores warn; other cores in the Booley Directory fail; no VLNV twice."""
+    """Cores left in .booley/cores warn; other cores in the Booley Directory fail."""
     root = tmp_path / "repo"
     (root / ".booley" / "cores").mkdir(parents=True)
     for rel, name in cores.items():
@@ -250,3 +251,27 @@ def test_project_audit_reports_a_missing_booley_directory(tmp_path, monkeypatch)
     assert loaded.booley_dir is None
     assert loaded.project is None
     assert any("Booley Directory not found" in f.message for f in loaded.report.findings)
+
+
+@pytest.mark.parametrize(
+    "severity",
+    [host_environment.EnvironmentSeverity.FAIL, host_environment.EnvironmentSeverity.WARN],
+)
+def test_installation_check_preserves_environment_failures_and_warning_identity(
+    monkeypatch, severity
+):
+    """The installation check keeps an environment finding's severity, fix and warning ID."""
+    observation = host_environment.EnvironmentFinding(
+        severity,
+        "legacy package observation",
+        "remove legacy package",
+        "host.legacy-package" if severity is host_environment.EnvironmentSeverity.WARN else None,
+    )
+    monkeypatch.setattr(host_environment, "audit_legacy_distribution", lambda: observation)
+    findings = readiness.inspect_installation().findings
+    assert [f.severity for f in findings[:2]] == [Severity.PASS, Severity.PASS]
+    assert findings[0].message.startswith("Python 3.")
+    assert findings[1].message.startswith("booley package v")
+    (actual,) = [f for f in findings if f.message == observation.message]
+    assert actual.severity == severity.value
+    assert (actual.fix, actual.check_id) == (observation.fix, observation.check_id)

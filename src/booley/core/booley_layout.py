@@ -8,17 +8,29 @@ import tomllib
 from enum import StrEnum
 from pathlib import Path
 
+from booley.core.booley_dir_parts import (
+    BOOLEY_TOML,
+    DOCTOR_TMP,
+    JOB_LOGS,
+    MOVED_BOOLEY_DIR_PATHS,
+    PIPELINE_TOML,
+)
 from booley.core.boundary import as_dict
 from booley.core.checkout_role import is_booley_source_checkout
 from booley.core.user_paths import config_dir
 
 BOOLEY_DIR_NAME = ".booley"
 # Doctor's scratch root inside the Booley Directory; deep checks write Flow reports below it.
-DOCTOR_TMP_DIR = Path("tmp") / "doctor"
+DOCTOR_TMP_DIR = DOCTOR_TMP.under(Path())
+# Doctor's per-check report folders: ``checks/<key>/<run>/flow-reports``, one per Doctor run.
+DOCTOR_CHECKS_DIR = DOCTOR_TMP_DIR / "checks"
+# The shared report root Doctor versions before #7247 wrote, at its old location
+# (before ``build/``, ADR 0111): Doctor still deletes what they left there.
+RETIRED_DOCTOR_REPORTS_DIR = Path("tmp", "doctor", "flow-reports")
 # Job logs inside the Booley Directory: one subdirectory per MCP session, whose Flow
 # reports live at ``<session>/.runtime/flow-reports``, plus ``standalone/`` for
 # Standalone Job logs.
-JOB_LOGS_DIR_NAME = "job_logs"
+JOB_LOGS_DIR_NAME = JOB_LOGS.under(Path()).as_posix()
 
 
 class BooleyLayoutError(RuntimeError):
@@ -36,9 +48,10 @@ class SymlinkedBooleyDirError(BooleyLayoutError):
             f"{entry} is a symlink to {target}; a symlinked {BOOLEY_DIR_NAME} is not supported"
         )
         self.remedy = (
-            "on the host, remove the link; move its target to .booley at the Project Root, or, "
-            "if the target is its own Git repository, clone that repository there as a "
-            "Versioned Booley Directory; rerun `booley init`; then recreate a running Sandbox"
+            "on the host, remove the link; move its target to .booley at the Project Root (if "
+            "the target is its own Git repository, keep a clone or archive of it and commit "
+            "its files without the .git entry in the Project repository); rerun "
+            "`booley init`; then recreate a running Sandbox"
         )
         super().__init__(f"{self.detail}; {self.remedy}")
 
@@ -50,8 +63,80 @@ class Layout(StrEnum):
     CURRENT = "current"
 
 
+# The top folders the move creates: the first segment of every new row.
+_MOVED_TO_FOLDERS = tuple(
+    dict.fromkeys(new.pattern.split("/", 1)[0] for new in MOVED_BOOLEY_DIR_PATHS.values())
+)
+
+
+class OldBooleyLayoutError(BooleyLayoutError):
+    """A Booley Directory still holds Build Booley State at an earlier version's paths.
+
+    *remaining* lists those paths in map order; *moved* the top folders the move
+    already created, empty for an old layout and not for a half-moved one.
+    """
+
+    def __init__(
+        self, booley_dir: Path, remaining: tuple[str, ...], moved: tuple[str, ...]
+    ) -> None:
+        self.booley_dir = booley_dir
+        self.remaining = remaining
+        self.moved = moved
+        state = "has a half-moved" if moved else "has the old"
+        super().__init__(
+            f"{booley_dir} {state} Booley Directory layout: Build Booley State remains at "
+            f"{len(remaining)} path(s) an earlier Booley used ({', '.join(remaining)}); "
+            "every command on this Project except Doctor refuses until they are deleted. Run "
+            "`booley host doctor` on the host, or `booley doctor` in the Sandbox, for the steps"
+        )
+
+
 def _present(path: Path) -> bool:
     return path.exists() or path.is_symlink()
+
+
+def is_non_project_home_entry(candidate: Path) -> bool:
+    """Whether *candidate* is a user-home ``~/.booley`` state directory without Project config."""
+    lexical = Path(os.path.normpath(candidate.absolute()))
+    return lexical == Path.home() / BOOLEY_DIR_NAME and not any(
+        entry.under(candidate).is_file() for entry in (BOOLEY_TOML, PIPELINE_TOML)
+    )
+
+
+def _present_inside(booley_dir: Path, old: str) -> bool:
+    """Whether *old* is present in *booley_dir* without passing through a link.
+
+    A folder linked elsewhere is not the Booley Directory's to report: a step to
+    delete through it could reach files Booley does not own.
+    """
+    *folders, leaf = Path(old).parts
+    path = booley_dir
+    for folder in folders:
+        path /= folder
+        if path.is_symlink() or not path.is_dir():
+            return False
+    return _present(path / leaf)
+
+
+def old_layout_error(booley_dir: Path) -> OldBooleyLayoutError | None:
+    """The refusal for a Booley Directory still holding old Build paths, else ``None``.
+
+    Only a real directory with a Project's state is classified: a link keeps its
+    own refusal, and a user-home ``~/.booley`` without Project config is not one.
+    """
+    if not booley_dir.is_dir() or booley_dir.is_symlink() or is_non_project_home_entry(booley_dir):
+        return None
+    remaining = tuple(old for old in MOVED_BOOLEY_DIR_PATHS if _present_inside(booley_dir, old))
+    if not remaining:
+        return None
+    moved = tuple(folder for folder in _MOVED_TO_FOLDERS if _present(booley_dir / folder))
+    return OldBooleyLayoutError(booley_dir, remaining, moved)
+
+
+def _require_moved_layout(booley_dir: Path) -> None:
+    """Refuse a Booley Directory that still holds Build Booley State at old paths."""
+    if (error := old_layout_error(booley_dir)) is not None:
+        raise error
 
 
 def _safe_directory(path: Path) -> None:
@@ -84,13 +169,17 @@ def reject_project_dir_key(toml_path: Path) -> None:
 def reject_project_dir_config(root: Path) -> None:
     """Refuse ``[project].dir`` in a Project Root or its Booley Directory."""
     reject_project_dir_key(root / "booley.toml")
-    reject_project_dir_key(root / BOOLEY_DIR_NAME / "booley.toml")
+    reject_project_dir_key(BOOLEY_TOML.under(root / BOOLEY_DIR_NAME))
 
 
 def classify_layout(root: Path) -> Layout:
-    """Classify a checkout; unsafe and unsupported layouts always refuse."""
-    reject_project_dir_config(root)
+    """Classify a checkout; unsafe and unsupported layouts always refuse.
+
+    Old Build Booley State paths refuse first, before any TOML is read.
+    """
     current = root / BOOLEY_DIR_NAME
+    _require_moved_layout(current)
+    reject_project_dir_config(root)
     if current.is_symlink():
         raise SymlinkedBooleyDirError(current)
     _safe_directory(current)
@@ -107,10 +196,16 @@ def require_current_layout(root: Path) -> None:
 
 
 def validate_selection(path: Path) -> None:
-    """Validate an explicit selection without adopting an unsupported layout."""
-    reject_project_dir_key(path / "booley.toml")
+    """Validate an explicit selection without adopting an unsupported layout.
+
+    Old Build Booley State paths refuse first, before any TOML is read.
+    """
     if path.name == BOOLEY_DIR_NAME:
         require_current_layout(path.parent)
+    else:
+        # Resolved: a selection may be a link to a Project's Booley Directory.
+        _require_moved_layout(path.resolve())
+    reject_project_dir_key(BOOLEY_TOML.under(path))
 
 
 def git_common_directory(root: Path) -> Path | None:

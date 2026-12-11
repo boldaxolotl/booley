@@ -28,8 +28,8 @@ from pathlib import Path
 from types import FrameType
 from typing import Any, BinaryIO, TextIO
 
+from booley.core import booley_dir_parts
 from booley.core.atomic_files import atomic_replace_bytes
-from booley.core.booley_layout import JOB_LOGS_DIR_NAME
 from booley.core.timefmt import compact_utc_now, utc_now_rfc3339
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
 from booley.flows.progress_lifecycle import abort_open_progress, after_progress_publication
@@ -61,7 +61,7 @@ _SignalHandler = signal.Handlers | int | Callable[[int, FrameType | None], objec
 
 def standalone_log_root(booley_dir: Path) -> Path:
     """Human-facing log root of every Standalone Job."""
-    return booley_dir / JOB_LOGS_DIR_NAME / _STANDALONE_DIR
+    return booley_dir_parts.JOB_LOGS.under(booley_dir) / _STANDALONE_DIR
 
 
 def standalone_jobs_dir(booley_dir: Path) -> Path:
@@ -85,13 +85,18 @@ def standalone_transcript_dir(booley_dir: Path, run_id: str) -> Path:
 
 
 def checkout_report_root(project_root: Path) -> str | None:
-    """The Project's resolved checkout Booley Directory, where this run's reports land."""
+    """The resolved ``build/`` folder of the checkout's Booley Directory, without creating it.
+
+    This run's reports land in its ``flow-reports/`` or ``mcp-tool-reports/``. A record
+    written before ADR 0111 names the Booley Directory itself, where its reports stay.
+    """
     from booley.core.booley_dir import BooleyPaths
+    from booley.core.booley_dir_parts import BUILD
 
     try:
         # Resolved like the common directory the Dashboard scans from so a symlinked
         # workspace matches its canonical scan root.
-        return str(BooleyPaths.for_checkout(project_root).checkout_dir.resolve())
+        return str(BooleyPaths.for_checkout(project_root).path(BUILD).resolve())
     except (OSError, ValueError, RuntimeError):
         return None
 

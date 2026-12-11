@@ -239,22 +239,6 @@ def _write_core(project: Path, *, options: str, make_options: str = "") -> None:
     )
 
 
-def _isolate_native_cores(project: Path, core: str = "demo.core") -> None:
-    """Move the Project's *core* into the Stealth core root and isolate native cores.
-
-    A native core FuseSoC rejects stays at the Project Root, so every test
-    that builds the Project shows the core is never loaded.
-    """
-    booley = project / ".booley"
-    (project / "broken.core").write_text("CAPI=2:\nname: [broken\n", encoding="utf-8")
-    (booley / "booley.toml").write_text(
-        "[stealth]\nenabled = true\nignore_native_cores = true\n", encoding="utf-8"
-    )
-    (booley / "FUSESOC_IGNORE").write_text("", encoding="utf-8")
-    (booley / "cores").mkdir()
-    (project / core).rename(booley / "cores" / core)
-
-
 def _edit_keeping_mtime(path: Path, text: str) -> None:
     """Change bytes without moving mtime, so only content hashing can notice."""
     old = path.stat()
@@ -384,18 +368,11 @@ def _flags_line(stdout: str) -> str:
     return next(line for line in stdout.splitlines() if "FLAGS=" in line)
 
 
-@pytest.mark.parametrize("layout", ["native", "stealth"])
 @pytest.mark.parametrize("authored", ["", "-j2"], ids=["booley-jobs", "authored-jobs"])
 def test_unchanged_verilator_target_reuses_verified_image(
-    verilator_env: Path, monkeypatch: pytest.MonkeyPatch, authored: str, layout: str
+    verilator_env: Path, monkeypatch: pytest.MonkeyPatch, authored: str
 ) -> None:
     _write_core(verilator_env, options="--timing", make_options=authored)
-    if layout == "stealth":
-        (verilator_env / ".booley" / "booley.toml").write_text(
-            "[stealth]\nenabled = true\n", encoding="utf-8"
-        )
-        (verilator_env / ".booley" / "cores").mkdir()
-        (verilator_env / "demo.core").rename(verilator_env / ".booley" / "cores" / "demo.core")
     recorder = _Recorder(verilator_env)
     # The Job's core share differs between runs; it must not change the reuse key.
     monkeypatch.setenv(JOB_THREADS_ENV, "24")
@@ -416,11 +393,6 @@ def test_unchanged_verilator_target_reuses_verified_image(
     assert any(key.endswith("rtl/tb.sv") for key in closure)
     assert any(key.endswith("inc/defs.svh") for key in closure)
     assert any(key.endswith("dpi/helper.cpp") for key in closure)
-    if layout == "stealth":
-        assert (
-            _edam_core_file(verilator_env)
-            == (verilator_env / ".booley" / "cores" / "demo.core").resolve()
-        )
 
 
 def test_failed_rebuild_after_edit_never_launches_prior_image(verilator_env: Path) -> None:

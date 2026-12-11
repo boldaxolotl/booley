@@ -12,8 +12,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from booley.config import synth_waivers as waiver_config
 from booley.core.boundary import as_dict, as_float, as_int, as_str
 from booley.evidence.timing import ClockTiming, per_clock_from_json, per_clock_to_json
+from booley.flows import synth_waivers
 from booley.flows.edam import EdamFile
 from booley.flows.metric_declarations import (
     Better,
@@ -124,7 +126,8 @@ class FpgaMetrics:
     multi_driven: int = 0
     #: Latches / combinational loops the design is declared to contain on
     #: purpose (``[flows.fpga].expected_latches`` / ``expected_comb_loops``).
-    #: Raw counts are always reported; only the excess is critical.
+    #: Raw counts are always reported; only the excess is critical. A judged run
+    #: leaves both at 0 and never reads them.
     expected_latches: int = 0
     expected_comb_loops: int = 0
     returncode: int = 0
@@ -149,6 +152,13 @@ class FpgaMetrics:
     run_evidence: dict[str, Any] = field(default_factory=dict)
     #: Current run consuming a prior producer's cached artifacts.
     cache_consumer_run_id: str = ""
+    #: Latch cells and loop or multiple-driver alerts traced to modules while the
+    #: ``synth-waivers`` Feature Flag is on (ADR 0109). ``None`` means no complete
+    #: trace (flag off, or synthesis wrote no fresh trace file); ``()`` means a
+    #: trace that found nothing.
+    structural_findings: tuple[synth_waivers.StructuralFinding, ...] | None = None
+    #: The checkout's Synth Waivers; set only while its ``synth-waivers`` flag is on.
+    synth_waivers: tuple[waiver_config.SynthWaiver, ...] | None = None
 
     def flow_metrics(self) -> FlowMetricValues:
         """Return this run's typed values for :data:`FPGA_METRIC_DECLARATIONS`.
@@ -182,22 +192,58 @@ class FpgaMetrics:
 
     @property
     def unexpected_latches(self) -> int:
-        """Latches beyond the declared intentional count (never negative)."""
-        return max(0, self.latches - self.expected_latches)
+        """Latches beyond the declared intentional count, or unwaived when judged."""
+        return self._unexpected(
+            synth_waivers.StructuralFindingKind.LATCH, self.latches - self.expected_latches
+        )
 
     @property
     def unexpected_comb_loops(self) -> int:
-        """Combinational loops beyond the declared count (never negative)."""
-        return max(0, self.comb_loops - self.expected_comb_loops)
+        """Combinational loops beyond the declared count, or unwaived when judged."""
+        return self._unexpected(
+            synth_waivers.StructuralFindingKind.COMB_LOOP,
+            self.comb_loops - self.expected_comb_loops,
+        )
+
+    def _unexpected(self, kind: synth_waivers.StructuralFindingKind, excess: int) -> int:
+        """A judged run counts its unwaived findings of *kind* (none without a trace)."""
+        if not self.judged:
+            return max(0, excess)
+        match = self.synth_waiver_match
+        return 0 if match is None else sum(finding.kind is kind for finding in match.unwaived)
+
+    @property
+    def judged(self) -> bool:
+        """Whether Synth Waivers, not the declared counts, judge latches and loops."""
+        return self.synth_waivers is not None
+
+    @property
+    def synth_waiver_match(self) -> synth_waivers.SynthWaiverMatch | None:
+        """The findings split by the Synth Waivers; None unless judged with a complete trace."""
+        if self.synth_waivers is None or self.structural_findings is None:
+            return None
+        return synth_waivers.match_synth_waivers(self.synth_waivers, self.structural_findings)
+
+    @property
+    def structural_trace_complete(self) -> bool:
+        """False only for a judged run whose synthesis left no complete trace."""
+        return not self.judged or self.structural_findings is not None
 
     @property
     def has_critical(self) -> bool:
+        if self.judged:
+            # Each unwaived finding fails, multi-driven ones included; the DRC count
+            # still fails a run whose trace named no multi-driven net.
+            match = self.synth_waiver_match
+            return (match is not None and bool(match.unwaived)) or self.multi_driven > 0
         return (
             self.unexpected_latches > 0 or self.unexpected_comb_loops > 0 or self.multi_driven > 0
         )
 
     def critical_summary(self) -> str:
-        """Name each critical structural count with its actual, expected, and excess."""
+        """Name each unwaived finding, or each critical count with its actual, expected, excess."""
+        if self.judged:
+            return self._judged_critical_summary()
         parts = []
         if self.unexpected_latches:
             parts.append(
@@ -213,6 +259,13 @@ class FpgaMetrics:
             parts.append(f"{self.multi_driven} multi-driven")
         return ", ".join(parts)
 
+    def _judged_critical_summary(self) -> str:
+        """The unwaived findings, or the DRC count when the trace named none."""
+        match = self.synth_waiver_match
+        if match is not None and match.unwaived:
+            return synth_waivers.unwaived_summary(match.unwaived)
+        return f"{self.multi_driven} multi-driven" if self.multi_driven else ""
+
     @property
     def passed(self) -> bool:
         return (
@@ -222,6 +275,7 @@ class FpgaMetrics:
             and self.has_primary_metrics
             and self.timing_met
             and not self.has_critical
+            and self.structural_trace_complete
         )
 
 

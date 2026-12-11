@@ -150,7 +150,8 @@ _PACKAGING_FILES = {
 }
 # Pins for the CI-only tools that workflows install (never the project itself).
 _CI_REQUIREMENTS_DIR = ".github/ci/"
-_CI_REQUIREMENTS_NAME = "requirements-*.txt"
+# The pins, and the hashed lock compiled from requirements-build.txt.
+_CI_REQUIREMENTS_NAMES = ("requirements-*.txt", "requirements-*.lock")
 _IMAGE_TEST_PREFIXES = ("tests/docker/", "tests/smoke/")
 _IMAGE_TEST_FILES = {"tests/bwave/test_waveform_store_streaming.py"}
 _RELEASE_SENSITIVE_PREFIXES = (
@@ -188,7 +189,7 @@ _SIDECAR_FILES = {
     "src/booley/data/docker/Dockerfile.flexnet-relay",
     "src/booley/data/docker/Dockerfile.reaper",
     # The evidence script derives the sidecar bases through this reader.
-    "src/booley/dev_support/dockerfile_syntax.py",
+    ".github/scripts/dockerfile_syntax.py",
     "tests/docker/test_egress_proxy.py",
     "tests/docker/test_egress_proxy_image_e2e.py",
     "tests/docker/test_flexnet_relay_e2e.py",
@@ -224,8 +225,8 @@ def _release_image_categories(path: str) -> tuple[str, ...]:
 
 def _ci_tooling_categories(path: str) -> tuple[str, ...]:
     directory, _, name = path.rpartition("/")
-    if directory + "/" == _CI_REQUIREMENTS_DIR and fnmatch.fnmatchcase(
-        name, _CI_REQUIREMENTS_NAME
+    if directory + "/" == _CI_REQUIREMENTS_DIR and any(
+        fnmatch.fnmatchcase(name, pattern) for pattern in _CI_REQUIREMENTS_NAMES
     ):
         return ("ci_tooling",)
     return ()

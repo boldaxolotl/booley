@@ -4,7 +4,7 @@
     "Renovate repository configuration (tracker #2551, part 1 #2996, part 2 #2998, part 3 #2999, cutover #2562).",
     "Literal copies of a pin (docs, contract probes, source constants) have a custom manager each, so Renovate rewrites them in the canonical pin's PR; prBodyNotes list the places no rewrite can reach.",
     "Normal groups open PRs on their schedules. Majors, Cargo lock-file maintenance (the one manager with lock files, monthly) and the manual rows still wait for approval on the Dependency Dashboard. Security updates (vulnerabilityAlerts) open at the next run with no schedule, hold or release-age wait, labelled dependencies and urgent. The cutover (#2562) removed the top-level hold and Dependabot version updates.",
-    "Post-upgrade tasks (#2999): one run per update branch, each a repository script that reads the data file and acts only on the upgrades it owns. pin_checksums.py rewrites the checksums and paired values of a bumped download pin; renovate_artifacts.py agent-cli-lock refreshes the agent CLI lockfile after a manifest bump and renovate_artifacts.py constraints regenerates .github/ci/constraints.txt after a pyproject.toml or .github/ci/requirements-*.txt bump, pinning each proposed version.",
+    "Post-upgrade tasks (#2999): one run per update branch, each a repository script that reads the data file and acts only on the upgrades it owns. pin_checksums.py rewrites the checksums and paired values of a bumped download pin; renovate_artifacts.py agent-cli-lock refreshes the agent CLI lockfile after a manifest bump and renovate_artifacts.py constraints regenerates .github/ci/constraints.txt after a pyproject.toml or .github/ci/requirements-*.txt bump, pinning each proposed version, and then the hashed .github/ci/requirements-build.lock against it.",
     "The commands run only repository scripts from the runner's own default-branch checkout, mounted read-only at /opt/booley, never code from the update branch, and the runner's RENOVATE_ALLOWED_COMMANDS admits them by anchored patterns. npm runs with --ignore-scripts in a directory holding only its two files, uv with --no-build --no-config. A failing command is an artifact error on the PR, never a committed wrong value.",
     "fileFilters lists exactly the files the scripts write; keep it and the allowlist in .github/workflows/renovate.yml in step."
   ],
@@ -17,7 +17,7 @@
     "**/test/**",
     "**/tests/**",
     "**/__fixtures__/**",
-    "src/booley/dev_support/dockerfile_syntax.py"
+    ".github/scripts/dockerfile_syntax.py"
   ],
   "ignoreDeps": [
     "booley-runtime-base",
@@ -58,11 +58,13 @@
       "src/booley/data/docker/Dockerfile.riscv",
       ".github/workflows/test.yml",
       ".github/actions/install-cargo-deny/action.yml",
+      ".github/actions/install-zizmor/action.yml",
       ".github/workflows/security-scans.yml",
       ".github/contracts/picorv32-demo.toml",
       "src/booley/data/docker/agent-clis-package.json",
       "src/booley/data/docker/agent-clis-package-lock.json",
-      ".github/ci/constraints.txt"
+      ".github/ci/constraints.txt",
+      ".github/ci/requirements-build.lock"
     ]
   },
   "stopUpdatingLabel": "queued",
@@ -160,6 +162,17 @@
       ],
       "datasourceTemplate": "github-releases",
       "depNameTemplate": "EmbarkStudios/cargo-deny"
+    },
+    {
+      "description": "zizmor release download in the install-zizmor action. The match runs from the step name to the URL so auto-replace rewrites both versions together.",
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/actions/install-zizmor/action\\.yml$/"],
+      "matchStrings": [
+        "Install zizmor v(?<currentValue>\\d+\\.\\d+\\.\\d+)[\\s\\S]*?releases/download/v\\d+\\.\\d+\\.\\d+/zizmor-x86_64-unknown-linux-gnu"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "zizmorcore/zizmor",
+      "extractVersionTemplate": "^v(?<version>.+)$"
     },
     {
       "description": "Demo contract: upstream IP commit (manual row: approval-only).",
@@ -415,6 +428,13 @@
       "schedule": ["* * * * 1"]
     },
     {
+      "description": "Approval-only, zizmor: before approving, run the new release over main locally (.github/ci/README.md, Workflow lint) and report an exploitable finding privately; the PR's lint output is public.",
+      "matchDepNames": ["zizmorcore/zizmor"],
+      "dependencyDashboardApproval": true,
+      "groupName": "zizmor",
+      "schedule": ["at any time"]
+    },
+    {
       "description": "dev-python: pyproject.toml (the poetry manager reads its PEP 621 tables) extras; runtime dependencies move to sandbox-base below.",
       "matchFileNames": ["pyproject.toml"],
       "groupName": "dev-python",
@@ -435,7 +455,8 @@
         "pytest-asyncio",
         "pytest-timeout",
         "hypothesis",
-        "cryptography"
+        "cryptography",
+        "setuptools"
       ],
       "groupName": "dev-python",
       "schedule": ["* * * * 1"]
@@ -563,7 +584,14 @@
       "description": "PR note: actionlint workaround comment.",
       "matchDepNames": ["rhysd/actionlint"],
       "prBodyNotes": [
-        "Re-verify `.github/actionlint.yaml`: its comment explains a workaround for the pinned release."
+        "Re-verify `.github/actionlint.yaml`: its comment explains a workaround for the pinned release. Once a release accepts `$/` in `uses:`, switch the local `uses: ./` lines to it and drop their `self-repository` zizmor suppressions."
+      ]
+    },
+    {
+      "description": "PR note: zizmor findings of an approved release.",
+      "matchDepNames": ["zizmorcore/zizmor"],
+      "prBodyNotes": [
+        "This update was approved after a local run over `main`. Fix or suppress its remaining findings here as `.github/ci/README.md` describes."
       ]
     },
     {
@@ -577,7 +605,7 @@
       "description": "PR note: FuseSoC behaviour comments.",
       "matchDepNames": ["fusesoc"],
       "prBodyNotes": [
-        "Re-verify the comments that cite behaviour of this FuseSoC release in `src/booley/fusesoc/launcher.py` and `src/booley/fusesoc/fusesoc_registry.py`."
+        "Re-verify the comments that cite behaviour of this FuseSoC release in `src/booley/fusesoc/launcher.py` and the FuseSoC adapter modules beside it in `src/booley/fusesoc/`."
       ]
     },
     {

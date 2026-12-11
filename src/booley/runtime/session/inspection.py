@@ -1,7 +1,7 @@
 """Complete Sandbox observations, independent of Doctor presentation.
 
 Inspection validates current issuance; it never issues or repairs a Runtime.
-Host validation may create/lock the private authority store when EDA is active.
+Host validation reads the private authority store without creating or locking it.
 In-runtime validation probes mounted Vivado (90s), without host authority access.
 A CLI timeout does not itself prove remote container cleanup. Live execution
 must independently validate authority; a diagnostic report grants no authority.
@@ -20,13 +20,13 @@ import stat
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config import agent_app
 from booley.config.agent import RetiredAuthError
 from booley.config.eda import EdaConfig
-from booley.core import docker_cli, sandbox_layout
+from booley.core import booley_dir_parts, docker_cli, sandbox_layout
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import require_dict
 from booley.core.sandbox_layout import devcontainer_path
@@ -60,8 +60,6 @@ class RuntimeInspectionRequest:
     project_root: Path
     image: str
     docker_exe: str | None
-    declared_provider: str | None = None
-    declared_clis: tuple[str, ...] | None = None
     eda: dict[str, EdaConfig] | None = None
     fpga_enabled: bool = False
     booley_dir: Path | None = None
@@ -138,6 +136,7 @@ class _InspectedSpec:
     app: str | None
     cli_policies: Callable[[], Mapping[str, str]]
     image: object
+    issued: bool = False
 
 
 def _check_sandbox_spec(request: RuntimeInspectionRequest, report: Findings) -> None:
@@ -149,7 +148,7 @@ def _check_sandbox_spec(request: RuntimeInspectionRequest, report: Findings) -> 
     """
     location = runtime_context.runtime_location()
     if location is runtime_context.RuntimeLocation.ISSUED_SANDBOX:
-        report.note("Sandbox spec drift is checked by host `booley doctor`")
+        report.note("Sandbox spec drift is checked by `booley host doctor`")
     elif location is runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX:
         _check_hand_written_spec(request, report)
     else:
@@ -197,7 +196,7 @@ def _check_issued_spec(request: RuntimeInspectionRequest, report: Findings) -> N
         )
         return
     inspected = _InspectedSpec(
-        "issued Sandbox spec", spec.agent_app, lambda: spec.cli_policies, spec.image
+        "issued Sandbox spec", spec.agent_app, lambda: spec.cli_policies, spec.image, issued=True
     )
     if _preconditions_current(request, inspected, report):
         _compare_with_expected_spec(request, spec, report)
@@ -206,19 +205,32 @@ def _check_issued_spec(request: RuntimeInspectionRequest, report: Findings) -> N
 def _preconditions_current(
     request: RuntimeInspectionRequest, spec: _InspectedSpec, report: Findings
 ) -> bool:
-    """Whether provider, image and credential policy allow a drift comparison.
+    """Whether the Agent CLI record, image and credential policy allow a drift comparison.
 
     *request.image* is the project-resolved ``[sandbox].image``; the spec's own
     image must match it, else the Sandbox runs a stale image.
-    *request.declared_provider* is the project's *explicit* ``[agent] default`` and
-    *request.declared_clis* its explicit ``[agent] clis`` (``None`` = undeclared); the
-    spec's recorded Agent CLI set must match them.
     """
-    if not _provider_current(request, spec, report) or not _image_current(request, spec, report):
+    if not _cli_record_readable(request, spec, report) or not _image_current(
+        request, spec, report
+    ):
         return False
     if spec.app is None or spec.app not in auth_token.CREDENTIALS:
         return True
-    return _credential_policy_inspectable(request, spec.app, report)
+    return _credential_policy_inspectable(request, spec.app, report, issued=spec.issued)
+
+
+def _cli_record_readable(
+    request: RuntimeInspectionRequest, spec: _InspectedSpec, report: Findings
+) -> bool:
+    """Whether the spec's Agent CLI record parses: the Sandbox seeds each CLI it lists."""
+    if spec.app is None or spec.app == agent_app.AUTO_APP:
+        return True
+    try:
+        spec.cli_policies()
+    except ValueError as exc:
+        report.fail(f"{spec.source} Agent CLI record is malformed: {exc}", request.remedy)
+        return False
+    return True
 
 
 def _host_authority_remedy() -> str:
@@ -226,53 +238,6 @@ def _host_authority_remedy() -> str:
     if runtime_context.in_hand_written_sandbox():
         return HAND_WRITTEN_SANDBOX_STEPS
     return session_runtime.SANDBOX_HOST_INSPECTION_REMEDY
-
-
-def _provider_current(
-    request: RuntimeInspectionRequest, spec: _InspectedSpec, report: Findings
-) -> bool:
-    """Whether the spec's provider and Agent CLI set agree with ``[agent]``."""
-    pinned = request.declared_provider
-    if pinned is not None and spec.app == agent_app.AUTO_APP:
-        # "auto" resolves per start; a Sandbox without the pinned app's
-        # credential registers the other app while Specialists keep the pin.
-        _spec_warning(
-            request,
-            report,
-            f"devcontainer.json BOOLEY_AGENT_APP 'auto' may resolve to an app other than "
-            f"the [agent] default '{pinned}': without that app's credential the session "
-            f"registers the other app while Specialists still use '{pinned}'; remove "
-            f"[agent] default (or its older name provider) or set BOOLEY_AGENT_APP to '{pinned}'",
-        )
-        return True
-    return _cli_set_current(request, spec, report)
-
-
-def _cli_set_current(
-    request: RuntimeInspectionRequest, spec: _InspectedSpec, report: Findings
-) -> bool:
-    """Whether the spec's recorded Agent CLI set is the one ``[agent]`` allows."""
-    declared = request.declared_clis or (
-        (pinned,) if (pinned := request.declared_provider) else None
-    )
-    if declared is None or spec.app is None or spec.app == agent_app.AUTO_APP:
-        return True
-    try:
-        recorded = tuple(spec.cli_policies())
-    except ValueError as exc:
-        report.fail(f"{spec.source} Agent CLI record is malformed: {exc}", request.remedy)
-        return False
-    if set(recorded) != set(declared) or (
-        spec.app in auth_token.CREDENTIALS and spec.app not in recorded
-    ):
-        report.fail(
-            f"{spec.source} Agent CLIs {list(recorded)} (BOOLEY_AGENT_APP '{spec.app}') != "
-            f"[agent] clis {list(declared)}: the Sandbox seeds credentials and state for a "
-            "different set, and the Booley MCP entry may be registered for the wrong CLI",
-            request.remedy,
-        )
-        return False
-    return True
 
 
 def _image_current(
@@ -291,7 +256,7 @@ def _image_current(
         authority = (
             ""
             if runtime_context.in_hand_written_sandbox()
-            else " and host `booley doctor` is authoritative"
+            else " and `booley host doctor` is authoritative"
         )
         report.note(
             f"{spec.source} has an immutable image pin, but [sandbox].image "
@@ -311,7 +276,7 @@ def _image_current(
 
 
 def _credential_policy_inspectable(
-    request: RuntimeInspectionRequest, app: str, report: Findings
+    request: RuntimeInspectionRequest, app: str, report: Findings, *, issued: bool
 ) -> bool:
     """Whether the project's credential policy and seed can be read, as init reads them.
 
@@ -323,17 +288,11 @@ def _credential_policy_inspectable(
     from booley.core.checkout_role import SourceCheckoutProjectError
 
     try:
-        found = project_credential_policies(
-            request.project_root, booley_dir=request.booley_dir, selected=app
-        )
+        found = project_credential_policies(request.project_root, booley_dir=request.booley_dir)
         # Called only for its errors: a policy that cannot be planned cannot be seeded.
-        # Every listed CLI is planned, as init plans them.
-        for cli in found.clis if app in found.clis else (app,):
-            auth_token.credential_plan(
-                cli,
-                found.policies.get(cli, found.policies[found.default]),
-                include_login_file=False,
-            )
+        # A hand-written Sandbox seeds only its BOOLEY_AGENT_APP (ADR 0110).
+        for cli in found.issued_clis(app) if issued else (app,):
+            auth_token.credential_plan(cli, found.policies[cli], include_login_file=False)
     except (
         BackendConfigError,
         BooleyLayoutError,
@@ -347,10 +306,6 @@ def _credential_policy_inspectable(
         )
         return False
     return True
-
-
-# Longest diff shown in one finding; the rest is summarized as a count.
-_MAX_DIFF_LINES = 20
 
 
 def _compare_with_expected_spec(
@@ -373,12 +328,12 @@ def _compare_with_expected_spec(
         report.warn(
             "Sandbox spec drift cannot be checked: the spec `booley init` would issue "
             f"cannot be built: {exc}",
-            "fix the error, then rerun `booley doctor`",
+            "fix the error, then rerun `booley host doctor`",
             check_id="interactive.devcontainer-unverified",
             subject=str(devcontainer_path(request.project_root)),
         )
         return
-    differences = sandbox_spec.spec_differences(expected, sandbox_spec.comparable(spec))
+    differences = sandbox_spec.bounded_spec_differences(expected, sandbox_spec.comparable(spec))
     if not differences:
         report.pass_("issued Sandbox spec matches the spec `booley init` would issue")
         return
@@ -408,10 +363,7 @@ def _report_drift(
             "; no persistent volume for T3 Code's state - its threads and browser "
             "pairings are lost on every rebuild"
         )
-    shown = differences[:_MAX_DIFF_LINES]
-    if len(differences) > len(shown):
-        shown.append(f"... {len(differences) - len(shown)} more")
-    _spec_warning(request, report, header, shown)
+    _spec_warning(request, report, header, differences)
 
 
 def _spec_warning(
@@ -433,12 +385,12 @@ def _check_issued_session_runtime(request: RuntimeInspectionRequest, report: Fin
         _inspect_current_runtime(request, report)
         return
     try:
-        issued = runtime_spec.validate_issued(request.project_root)
+        issued = runtime_spec.validate_issued(request.project_root, read_only=True)
     except (OSError, ValueError, runtime_spec.RuntimeSpecError) as exc:
         if isinstance(exc, runtime_spec.ProjectConfigError):
-            remedy = f"fix {exc.location}, then rerun `booley doctor`"
+            remedy = f"fix {exc.location}, then rerun `booley host doctor`"
         elif isinstance(exc, runtime_spec.DockerUnavailableError):
-            remedy = "check that Docker is running and responsive, then rerun `booley doctor`"
+            remedy = "check that Docker is running and responsive, then rerun `booley host doctor`"
         else:
             remedy = request.remedy
         report.fail(f"Sandbox host issuance is invalid: {exc}", remedy)
@@ -576,20 +528,16 @@ def _check_runtime_booley_version(
 
 
 def _accepted_booley_dir(value: str, project_root: Path) -> bool:
-    """Return whether ``value`` is an accepted in-Sandbox ``BOOLEY_DIR`` spelling (ADR 0073).
+    """Return whether ``value`` is the accepted in-Sandbox ``BOOLEY_DIR`` (ADR 0073).
 
-    Accepted spellings are the image alias ``/booley`` and the ``.booley``
-    directory directly under the inspected Project Root, either one resolving to
-    an existing directory. The ``.booley`` entry must be a real directory, not a
+    The only accepted spelling is the ``.booley`` directory directly under the
+    inspected Project Root. The ``.booley`` entry must be a real directory, not a
     symlink; its parent must be the same location as the Project Root, so
     aliased Project Root spellings are tolerated. Paths alone decide: ambient
     platform variables such as ``CODESPACES`` are spoofable (ADR 0077) and never
     widen the rule.
     """
     selected = Path(value)
-    if value == sandbox_layout.BOOLEY_DIR_TARGET:
-        # Compared as text: a POSIX alias is not "absolute" to a Windows-flavoured Path.
-        return selected.is_dir()
     if not selected.is_absolute() or selected.is_symlink() or not selected.is_dir():
         return False  # relative spellings depend on cwd; symlinks and dangling entries are refused
     if selected.name != BOOLEY_DIR_NAME:
@@ -606,7 +554,7 @@ def _check_booley_dir_identity(project_root: Path, report: Findings) -> None:
     expected = project_root / BOOLEY_DIR_NAME
     report.fail(
         f"Sandbox Booley Directory identity is not accepted: BOOLEY_DIR={value or '<unset>'} "
-        f"is neither {sandbox_layout.BOOLEY_DIR_TARGET} nor {expected}",
+        f"is not {expected}",
         f"set BOOLEY_DIR to {expected} (an existing directory), "
         "or open the Project through an issued Sandbox",
     )
@@ -860,7 +808,10 @@ def _check_job_logs_tracked(booley_dir: Path, report: Findings) -> None:
     """
     try:
         result = platform_paths.run_captured_bounded(
-            ["git", "ls-files", "--", "job_logs"], timeout=10, cwd=booley_dir, errors="strict"
+            ["git", "ls-files", "--", booley_dir_parts.JOB_LOGS.under(PurePosixPath()).as_posix()],
+            timeout=10,
+            cwd=booley_dir,
+            errors="strict",
         )
     except (FileNotFoundError, subprocess.SubprocessError):
         return

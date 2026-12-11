@@ -16,8 +16,9 @@ from fusesoc.librarymanager import Library, LibraryManager
 from fusesoc.utils import merge_dict
 from fusesoc.vlnv import Vlnv
 
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import core_discovery, core_schema, target_sources
 from booley.targets.domain import (
+    FuseSocError,
     MissingTargetToplevelError,
     TargetHandle,
     TargetInput,
@@ -60,17 +61,17 @@ def _inspect_inputs(
     root: Path, cores: list[Any], flags: Mapping[str, Any], *, tb_paths: Collection[str]
 ) -> tuple[TargetInput, ...]:
     inputs: list[TargetInput] = []
-    canonical_tb_paths = {fusesoc_registry.canonical_project_path(root, path) for path in tb_paths}
+    canonical_tb_paths = {target_sources.canonical_project_path(root, path) for path in tb_paths}
     top = cores[-1]
     for core in cores:
         core_flags = dict(flags)
         core_flags["is_toplevel"] = core.name == top.name
         for item in core.get_files(core_flags):
-            path = fusesoc_registry.core_relative_to_project(
+            path = target_sources.core_relative_to_project(
                 Path(core.core_file), root, str(item["name"])
             )
             tags = tuple(item.get("tags") or ())
-            canonical_path = fusesoc_registry.canonical_project_path(root, path)
+            canonical_path = target_sources.canonical_project_path(root, path)
             if canonical_path in canonical_tb_paths and not ({"tb", "rtl"} & set(tags)):
                 tags = (*tags, "tb")
             inputs.append(
@@ -159,34 +160,40 @@ def _conditioned_target_names(value: Any) -> set[str]:
 class _TargetSourceInspector:
     """Inspect and cache Target sources through one Project library view."""
 
-    def __init__(self, project_root: Path | str) -> None:
+    def __init__(
+        self, project_root: Path | str, authored_cores: core_discovery.CoreDocuments
+    ) -> None:
+        """Inspect *project_root* from *authored_cores*, its catalog's one core read."""
         self.root = Path(project_root).resolve()
-        self._prepared_state: tuple[fusesoc_registry.CoreLibraryPlan, CoreManager] | None = None
-        self._startup_error: fusesoc_registry.FuseSocError | None = None
+        self._authored_cores = authored_cores
+        self._prepared_state: tuple[core_discovery.CoreLibraryPlan, CoreManager] | None = None
+        self._startup_error: FuseSocError | None = None
         self._documents: dict[Path, dict[str, Any]] = {}
         self._conditioned_targets: frozenset[str] = frozenset()
         self._inspections: dict[TargetHandle, TargetInspection] = {}
         self._inspection_templates: dict[tuple[object, ...], TargetInspection] = {}
 
-    def _prepare(self) -> tuple[fusesoc_registry.CoreLibraryPlan, CoreManager]:
+    def _prepare(self) -> tuple[core_discovery.CoreLibraryPlan, CoreManager]:
         """Prepare and retain the shared FuseSoC state on first use."""
         if self._startup_error is not None:
             raise self._startup_error
         if self._prepared_state is not None:
             return self._prepared_state
         try:
-            plan = fusesoc_registry.prepare_core_library_plan(self.root)
+            plan = core_discovery.prepare_core_library_plan(self.root)
             manager = CoreManager(_InspectionConfig(), library_manager=LibraryManager())
-            manager.core2parser = fusesoc_registry.fusesoc_core_parser()
+            manager.core2parser = core_schema.fusesoc_core_parser()
             for index, (library_root, ignored_dirs) in enumerate(
                 zip(plan.roots, plan.ignored_dirs, strict=True)
             ):
                 manager.add_library(
                     Library(f"project-{index}", str(library_root)), ignored_dirs=set(ignored_dirs)
                 )
+            if self._authored_cores.failures:
+                raise self._authored_cores.failures[0]
             documents = {
-                core_file.resolve(): fusesoc_registry.read_core(core_file)
-                for core_file in fusesoc_registry.discover_cores(self.root)
+                core_file.resolve(): document
+                for core_file, document in self._authored_cores.documents.items()
             }
             conditioned_targets: set[str] = set()
             for document in documents.values():
@@ -195,11 +202,11 @@ class _TargetSourceInspector:
             self._conditioned_targets = frozenset(conditioned_targets)
             self._prepared_state = (plan, manager)
             return self._prepared_state
-        except fusesoc_registry.FuseSocError as exc:
+        except FuseSocError as exc:
             self._startup_error = exc
             raise
         except (DependencyError, OSError, SyntaxError, RuntimeError, ValueError) as exc:
-            error = fusesoc_registry.FuseSocError(f"could not prepare Target inspection: {exc}")
+            error = FuseSocError(f"could not prepare Target inspection: {exc}")
             self._startup_error = error
             raise error from exc
 
@@ -209,7 +216,7 @@ class _TargetSourceInspector:
         core_file = ref.core_file.resolve()
         document = self._documents.get(core_file)
         if document is None:
-            document = fusesoc_registry.read_core(core_file)
+            document = core_discovery.read_core(core_file)
             self._documents[core_file] = document
         targets = document.get("targets")
         declaration = targets.get(ref.name) if isinstance(targets, Mapping) else None
@@ -227,21 +234,19 @@ class _TargetSourceInspector:
             top = self._get_core(manager, vlnv, identity, core_file, core_file)
             actual_core = Path(top.core_file).resolve()
             if actual_core != core_file.resolve():
-                raise fusesoc_registry.FuseSocError(
+                raise FuseSocError(
                     f"FuseSoC selected {actual_core} for {vlnv}; Booley authored {core_file}"
                 )
             flags.update({**top.get_flags(str(flags["target"])), **flags})
             return manager.get_depends(top.name, dict(flags))
-        except fusesoc_registry.FuseSocError:
+        except FuseSocError:
             raise
         except (DependencyError, OSError, SyntaxError, RuntimeError, ValueError) as exc:
             seed = TargetRef(name=str(flags["target"]), vlnv=vlnv, core_file=core_file.resolve())
-            hint = fusesoc_registry.unprovided_dependency_suffix(
+            hint = target_sources.unprovided_dependency_suffix(
                 self.root, [seed], documents=self._documents
             )
-            raise fusesoc_registry.FuseSocError(
-                f"could not inspect Target {identity!r}: {exc}{hint}"
-            ) from exc
+            raise FuseSocError(f"could not inspect Target {identity!r}: {exc}{hint}") from exc
 
     @staticmethod
     def _get_core(
@@ -257,10 +262,10 @@ class _TargetSourceInspector:
         try:
             return manager.get_core(Vlnv(vlnv))
         except DependencyError:
-            rejection = fusesoc_registry.fusesoc_core_rejection(selected_core)
+            rejection = core_schema.fusesoc_core_rejection(selected_core)
             if rejection is None:
                 raise
-            raise fusesoc_registry.FuseSocError(
+            raise FuseSocError(
                 f"could not inspect Target {identity!r}: FuseSoC rejected {core_file}: "
                 f"{rejection.message}"
             ) from None
@@ -280,8 +285,11 @@ class _TargetSourceInspector:
             doctor_selftest=handle.doctor_private,
             lint_flow_eda_tool_missing=handle.lint_flow_eda_tool_missing,
         )
-        tb_paths = fusesoc_registry.target_source_files_for_ref(
-            self.root, source_ref, include_dependencies=True
+        tb_paths = target_sources.target_source_files_for_ref(
+            self.root,
+            source_ref,
+            include_dependencies=True,
+            documents=self._authored_cores.documents,
         ).tb_files
         cores = self._cores(
             identity=handle.identity, vlnv=handle.vlnv, core_file=handle.core_file, flags=flags
@@ -306,9 +314,7 @@ class _TargetSourceInspector:
                 setup_inputs=_inspect_setup_inputs(self.root, cores, flags, tb_paths=tb_paths),
             )
         except (OSError, SyntaxError, RuntimeError, ValueError) as exc:
-            raise fusesoc_registry.FuseSocError(
-                f"could not inspect Target {handle.identity!r}: {exc}"
-            ) from exc
+            raise FuseSocError(f"could not inspect Target {handle.identity!r}: {exc}") from exc
 
     def inspect_catalog_handle(self, handle: TargetHandle) -> TargetInspection:
         """Inspect a handle after TargetCatalog has validated its provenance."""

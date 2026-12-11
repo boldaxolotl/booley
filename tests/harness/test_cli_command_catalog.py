@@ -19,13 +19,13 @@ from tests.sandbox_venue_fake import place
 
 PUBLIC_COMMANDS: list[str] = [
     "dashboard",
+    "doctor",
     "flow",
     "measure",
     "specialist",
     "worktree",
     "cheat",
     "coverage",
-    "doctor",
     "help",
     "init",
     "resources",
@@ -33,13 +33,14 @@ PUBLIC_COMMANDS: list[str] = [
     "auth",
     "bootstrap",
     "eda",
+    "host",
     "projects",
 ]
 
 
 GROUPS = {
-    "Sandbox": PUBLIC_COMMANDS[:5],
-    "Host or Sandbox": PUBLIC_COMMANDS[5:12],
+    "Sandbox": PUBLIC_COMMANDS[:6],
+    "Host or Sandbox": PUBLIC_COMMANDS[6:12],
     "Host": PUBLIC_COMMANDS[12:],
 }
 
@@ -126,23 +127,32 @@ def test_root_help_fits_the_width_without_cutting(
             assert help_line in flat
 
 
+def test_the_host_group_holds_only_doctor() -> None:
+    """Dispatch exempts all of `booley host`; a new subcommand must decide its own rules."""
+    commands = next(a for a in actions(root_parser()) if isinstance(a, argparse._SubParsersAction))
+    host = next(
+        a for a in actions(commands.choices["host"]) if isinstance(a, argparse._SubParsersAction)
+    )
+    assert list(host.choices) == ["doctor"]
+
+
 def test_cli_reference_has_the_same_public_inventory() -> None:
     reference = Path(__file__).parents[2] / "docs/user/CLI-REFERENCE.md"
     rows = re.findall(
         r"^\| (Sandbox|Either|Host-only) \| ([^|]+) \|$", reference.read_text(), re.M
     )
     assert [(location, re.findall(r"`(\w+)`", commands)) for location, commands in rows] == [
-        ("Sandbox", PUBLIC_COMMANDS[:5]),
-        ("Either", PUBLIC_COMMANDS[5:12]),
+        ("Sandbox", PUBLIC_COMMANDS[:6]),
+        ("Either", PUBLIC_COMMANDS[6:12]),
         ("Host-only", PUBLIC_COMMANDS[12:]),
     ]
 
 
 # The boundary audited by ADR 0028.
 COMMAND_LOCATION_TABLE = {
-    "Sandbox": "dashboard flow specialist measure review worktree",
-    "either": "cheat coverage doctor help cleanup upgrade resources targets init",
-    "host": "auth bootstrap eda projects session",
+    "Sandbox": "dashboard doctor flow specialist measure review worktree",
+    "either": "cheat coverage help cleanup upgrade resources targets init",
+    "host": "auth bootstrap eda host projects session",
 }
 
 
@@ -185,6 +195,7 @@ def test_sandbox_init_is_documented_for_hand_written_specs() -> None:
     assert "`booley init`" in section
     assert "onCreateCommand" in section
     assert "# Hand-written devcontainer specs" in guide[:start]
+    assert "private store" in guide[: guide.index("\n## ")]
 
 
 def test_init_help_says_it_runs_in_a_hand_written_sandbox(
@@ -193,6 +204,7 @@ def test_init_help_says_it_runs_in_a_hand_written_sandbox(
     help_text = " ".join(_run_cli(monkeypatch, capsys, "init", "--help").split())
     assert "hand-written Sandbox" in help_text
     assert "Booley-issued Sandbox refuses it" in help_text
+    assert "re-issue the Sandbox spec for the Project" in help_text
 
 
 def test_gated_command_exists_only_while_its_flag_is_on(

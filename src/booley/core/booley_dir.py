@@ -9,7 +9,10 @@ boundary, resolving afresh on every call:
 
 Each instance separates Checkout Booley State (``checkout_dir``) from Common
 Booley State (``common_dir``, the Main Booley Directory shared by every
-checkout of the Project per ADR 0082) and exposes pure ``.runtime`` paths.
+checkout of the Project per ADR 0082). :meth:`BooleyPaths.path` resolves one
+named Booley Directory path from the part that owns it, without creating
+anything; :meth:`BooleyPaths.build_path` also prepares ``build/`` for a writer of
+Build Booley State (:func:`create_build_folder`).
 
 :func:`init_booley_dir_scope` pins ``$BOOLEY_DIR`` for the duration of full
 initialization.
@@ -19,21 +22,29 @@ from __future__ import annotations
 
 import logging
 import os
+import tempfile
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISDIR
 
+from booley.core.atomic_files import atomic_write_text
+from booley.core.booley_dir_parts import BUILD, LEFTOVER_GIT, BooleyDirPart, BooleyDirPath
 from booley.core.booley_layout import (
     BOOLEY_DIR_NAME,
+    BooleyLayoutError,
+    OldBooleyLayoutError,
     SymlinkedBooleyDirError,
     git_common_directory,
+    is_non_project_home_entry,
+    old_layout_error,
     reject_project_dir_config,
     require_current_layout,
     validate_selection,
 )
 from booley.core.checkout_role import require_project_checkout
+from booley.core.directories import missing_directories, safe_rmtree
 
 logger = logging.getLogger(__name__)
 
@@ -62,18 +73,11 @@ def init_booley_dir_scope(project_root: Path) -> Generator[Path]:
             os.environ.pop(env_name, None)
 
 
-def _is_non_project_home_entry(candidate: Path) -> bool:
-    """Whether *candidate* is a user-home ``~/.booley`` state directory without Project config."""
-    return candidate == Path.home() / BOOLEY_DIR_NAME and not any(
-        (candidate / name).is_file() for name in ("booley.toml", "pipeline.toml")
-    )
-
-
 def _validate_walkup_layout(current: Path, *, allow_symlink: bool = False) -> None:
     """Local unsupported layouts outrank ancestor selections."""
     for parent in (current, *current.parents):
         candidate = parent / BOOLEY_DIR_NAME
-        if not (candidate.is_symlink() and _is_non_project_home_entry(candidate)):
+        if not (candidate.is_symlink() and is_non_project_home_entry(candidate)):
             try:
                 require_current_layout(parent)
             except SymlinkedBooleyDirError:
@@ -141,6 +145,50 @@ def _prepare_ambient_start(start: Path | None) -> Path:
     return current
 
 
+BUILD_GITIGNORE = "*\n"
+"""The ``.gitignore`` that makes ``build/`` ignore itself and everything below it."""
+
+
+def create_build_folder(booley_dir: Path) -> Path:
+    """Return the ``build/`` folder of *booley_dir*, created holding a ``.gitignore`` of ``*``.
+
+    A new folder is assembled under a temporary name and renamed into place, so
+    ``build/`` never exists without its ``.gitignore`` (ADR 0111). A folder that
+    lost the file gets it back. *booley_dir* itself is never created. A creator
+    killed before the rename leaves a ``.build.*.tmp`` folder, which is classified
+    as Build Booley State.
+
+    Raises:
+        RemovedDirectoryError: *booley_dir* is a run root someone removed.
+        FileNotFoundError: *booley_dir* does not exist.
+        OSError: ``build/`` cannot be created, or its name is taken by something
+            that is not a directory.
+    """
+    build = BUILD.under(booley_dir)
+    if not build.is_dir():
+        missing_directories(booley_dir)  # a removed run root fails as removed
+        staging = Path(tempfile.mkdtemp(prefix=".build.", suffix=".tmp", dir=booley_dir))
+        try:
+            _write_staged_gitignore(staging)
+            staging.rename(build)
+        except OSError:
+            # Another writer won the rename, or the name is taken by a non-directory.
+            if not build.is_dir():
+                raise
+        finally:
+            safe_rmtree(staging, protect_git_root=False)
+    gitignore = build / ".gitignore"
+    if not gitignore.is_file():
+        atomic_write_text(gitignore, BUILD_GITIGNORE, mode=None)
+    return build
+
+
+def _write_staged_gitignore(staging: Path) -> None:
+    # A plain write never creates *staging*'s parents, so a Booley Directory removed
+    # after mkdtemp fails here instead of coming back.
+    (staging / ".gitignore").write_bytes(BUILD_GITIGNORE.encode())
+
+
 @dataclass(frozen=True, slots=True)
 class BooleyPaths:
     """Resolved Booley Directory paths for one explicit authority boundary.
@@ -162,9 +210,9 @@ class BooleyPaths:
             return _paths_from_selected(explicit, project_root=owning_checkout(explicit))
         for parent in (current, *current.parents):
             candidate = parent / BOOLEY_DIR_NAME
-            if candidate.is_symlink() and not _is_non_project_home_entry(candidate):
+            if candidate.is_symlink() and not is_non_project_home_entry(candidate):
                 raise SymlinkedBooleyDirError(candidate)
-            if candidate.is_dir() and not _is_non_project_home_entry(candidate):
+            if candidate.is_dir() and not is_non_project_home_entry(candidate):
                 return _paths_from_selected(candidate, project_root=parent)
         raise FileNotFoundError("No .booley/ found. Run 'booley init' to set up the project.")
 
@@ -191,10 +239,28 @@ class BooleyPaths:
         checkout_dir = root / BOOLEY_DIR_NAME
         return _paths_from_selected(checkout_dir, project_root=root, validate_checkout=False)
 
-    @property
-    def checkout_runtime_dir(self) -> Path:
-        """Return the checkout-local ``.runtime`` path without creating directories."""
-        return self.checkout_dir / ".runtime"
+    def path(self, entry: BooleyDirPath) -> Path:
+        """Return *entry* in the part that owns it, without creating directories.
+
+        A Common entry resolves under ``common_dir``, a Checkout entry under
+        ``checkout_dir``.
+        """
+        base = self.common_dir if entry.part is BooleyDirPart.COMMON else self.checkout_dir
+        return entry.under(base)
+
+    def build_path(self, entry: BooleyDirPath) -> Path:
+        """Return *entry* below the checkout's ``build/``, created holding its ``.gitignore``.
+
+        Only ``build/`` itself is created (:func:`create_build_folder`); *entry*
+        and its parents are left to the writer.
+
+        Raises:
+            ValueError: *entry* is not Build Booley State below ``build/``.
+        """
+        if not entry.pattern.startswith(BUILD.pattern) or entry is BUILD:
+            raise ValueError(f"not Build Booley State below {BUILD.pattern}: {entry.pattern}")
+        create_build_folder(self.checkout_dir)
+        return self.path(entry)
 
     @property
     def common_runtime_dir(self) -> Path:
@@ -218,13 +284,33 @@ def _resolve_explicit_booley_dir(root: Path) -> Path | None:
 def owning_checkout(selected: Path) -> Path | None:
     """Return the RTL checkout owning *selected*: its first strict ancestor with ``.git``.
 
-    A Paired Checkout or Versioned Booley Directory has a ``.git`` of its own;
-    skipping it reaches the outer RTL checkout.
+    A ``.booley`` left as its own repository has a ``.git``; looking only at
+    strict ancestors reaches the outer RTL checkout.
     """
     for parent in selected.absolute().parents:
         if (parent / ".git").exists():
             return parent
     return None
+
+
+def is_leftover_booley_dir_repository(project_root: Path, booley_dir: Path) -> bool:
+    """Whether *booley_dir* is this Project's Booley Directory and still holds its own ``.git``.
+
+    The Project's Booley Directory is the one at *project_root* or at its main
+    checkout, matched by file identity so that two spellings of one directory match.
+    """
+    if not os.path.lexists(LEFTOVER_GIT.under(booley_dir)):
+        return False
+    roots = [project_root]
+    with suppress(BooleyLayoutError):
+        roots.append(resolve_main_checkout_root(project_root))
+    for root in roots:
+        try:
+            if (root / BOOLEY_DIR_NAME).samefile(booley_dir):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _main_checkout_root(checkout: Path) -> Path | None:
@@ -283,6 +369,39 @@ def resolve_main_checkout_root(project_root: Path) -> Path:
     return _main_checkout_root(project_root) or project_root
 
 
+def old_layout_errors(project_root: Path) -> list[OldBooleyLayoutError]:
+    """The old-layout refusal of each Booley Directory a command at *project_root* reads.
+
+    Those are the ``BOOLEY_DIR`` selection, the nearest Project ``.booley`` at or
+    above *project_root*, and the Main Booley Directory of the repository of each
+    checkout they belong to, each inspected once, resolved.
+    """
+    root = project_root.resolve()
+    candidates: list[Path] = []
+    checkouts: list[Path] = []
+    if selection := os.environ.get("BOOLEY_DIR"):
+        selected = Path(selection).resolve()
+        candidates.append(selected)
+        owner = owning_checkout(selected)
+        # Only a checkout's own Booley Directory reaches its Main one, as in resolution.
+        if owner is not None and selected == owner.resolve() / BOOLEY_DIR_NAME:
+            checkouts.append(owner)
+    checkout = root
+    for parent in (root, *root.parents):
+        entry = parent / BOOLEY_DIR_NAME
+        if entry.is_dir() and not is_non_project_home_entry(entry):
+            candidates.append(entry)
+            checkout = parent
+            break
+    for each in (*checkouts, checkout):
+        with suppress(BooleyLayoutError):
+            # A malformed .git marker is the rest of Doctor's to report.
+            candidates.append(resolve_main_checkout_root(each) / BOOLEY_DIR_NAME)
+    resolved = dict.fromkeys(candidate.resolve() for candidate in candidates)
+    errors = (old_layout_error(directory) for directory in resolved)
+    return [error for error in errors if error is not None]
+
+
 def linked_worktree_main(project_root: Path) -> Path | None:
     """Return the main checkout when *project_root* is a linked worktree of it.
 
@@ -302,7 +421,7 @@ def is_main_checkout(project_root: Path) -> bool:
     separate git dir), nor another repository whose selected Booley Directory
     belongs to a different checkout. Outside Git, only the directory owning the
     Main Booley Directory counts. Directories are compared by file identity, so
-    the Sandbox's ``/booley`` and ``/work`` mounts of one directory match.
+    a Project Root reached through two spellings matches itself.
     """
     root = project_root.absolute()
     checkout = root if (root / ".git").exists() else owning_checkout(root)

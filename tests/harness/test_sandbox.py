@@ -130,7 +130,7 @@ def test_networked_shell_uses_an_authenticated_proxy_and_releases_it(
     monkeypatch.setattr(sandbox, "_load_egress_proxy_class", lambda: FakeProxy)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
     (project / ".booley" / "booley.toml").write_text(
-        '[agent]\nclis = ["claude"]\nauth = "api_key"\n', encoding="utf-8"
+        '[agent.auth]\nclaude = "api_key"\n', encoding="utf-8"
     )
     runner = _runner(project, needs_network=True)
 
@@ -194,52 +194,48 @@ _CREDENTIAL_CASES = {
         absent=[".credentials.json", "SYNTHETIC"],
         absent_env=["CLAUDE_CODE_OAUTH_TOKEN"],
     ),
-    "listed-clis-only": SimpleNamespace(
-        toml='[agent]\nclis = ["claude"]\nauth = "api_key"\n',
+    # Every Sandbox offers both Agent CLIs: Codex's key arrives with no [models] pin.
+    "codex-api-key-unpinned": SimpleNamespace(
+        toml='[agent]\nauth = "api_key"\n',
         env={"OPENAI_API_KEY": "SYNTHETIC_OPENAI", "ANTHROPIC_API_KEY": "SYNTHETIC_KEY"},
-        env_file=["ANTHROPIC_API_KEY=SYNTHETIC_KEY"],
-        absent=[".codex", "SYNTHETIC_OPENAI"],
-        absent_env=["OPENAI_API_KEY"],
+        env_file=["ANTHROPIC_API_KEY=SYNTHETIC_KEY", "OPENAI_API_KEY=SYNTHETIC_OPENAI"],
+        absent=[".credentials.json", ".codex"],
     ),
     # The gateway reaches a Sandbox only through a Booley-issued spec.
     "codex-gateway": SimpleNamespace(
-        toml='[agent]\nclis = ["claude", "codex"]\n[agent.auth]\ncodex = "gateway"\n',
+        toml='[agent.auth]\ncodex = "gateway"\n',
         env=dict.fromkeys(_GATEWAY_KEYS, "SYNTHETIC_GATEWAY_VALUE"),
         absent=[*_GATEWAY_KEYS, "SYNTHETIC_GATEWAY_VALUE"],
         absent_env=[*_GATEWAY_KEYS, "SYNTHETIC_GATEWAY_VALUE"],
     ),
-    "default-not-listed": SimpleNamespace(
-        toml='[agent]\ndefault = "codex"\nclis = ["claude"]\n',
-        env={"ANTHROPIC_API_KEY": "SYNTHETIC_KEY"},
-        absent=[".credentials.json", ".codex", "--env-file"],
-        warns=True,
+    # A retired [agent] default no longer narrows what the shell forwards.
+    "retired-codex-default": SimpleNamespace(
+        toml='[agent]\ndefault = "codex"\nauth = "api_key"\n',
+        env={"OPENAI_API_KEY": "SYNTHETIC_OPENAI", "ANTHROPIC_API_KEY": "SYNTHETIC_KEY"},
+        env_file=["ANTHROPIC_API_KEY=SYNTHETIC_KEY", "OPENAI_API_KEY=SYNTHETIC_OPENAI"],
+        absent=[".credentials.json", ".codex"],
     ),
-    "unlisted-auth-key": SimpleNamespace(
-        toml='[agent]\nclis = ["claude"]\n[agent.auth]\ncodex = "subscription"\n',
-        env={"ANTHROPIC_API_KEY": "SYNTHETIC_KEY"},
-        absent=[".credentials.json", ".codex", "--env-file"],
+    # One CLI's unforwardable credential starts the shell without any, not a traceback.
+    "unforwardable-credential": SimpleNamespace(
+        toml='[agent]\nauth = "api_key"\n',
+        env={"ANTHROPIC_API_KEY": "SYNTHETIC_KEY", "OPENAI_API_KEY": "SYNTHETIC OPENAI"},
+        absent=[".credentials.json", ".codex", "--env-file", "SYNTHETIC"],
         warns=True,
-    ),
-    # An unresolvable BOOLEY_AGENT_APP falls back instead of stopping the shell (acc1f7bad).
-    "ambiguous-agent-app": SimpleNamespace(
-        toml='[agent]\nclis = ["claude", "codex"]\n',
-        env={"BOOLEY_AGENT_APP": "auto"},
-        absent=[".credentials.json", ".codex", "--env-file"],
     ),
     "subscription": SimpleNamespace(
-        toml='[agent]\nclis = ["claude", "codex"]\n',
+        toml="",
         env={},
         absent=[".credentials.json", ".codex", "--env-file"],
         absent_env=["CLAUDE_CODE_OAUTH_TOKEN"],
     ),
     "subscription-exported-token": SimpleNamespace(
-        toml='[agent]\nclis = ["claude", "codex"]\n',
+        toml="",
         env={"CLAUDE_CODE_OAUTH_TOKEN": "SYNTHETIC_EXPORT"},
         env_file=["CLAUDE_CODE_OAUTH_TOKEN=SYNTHETIC_EXPORT"],
         absent=[".credentials.json", ".codex"],
     ),
     "api-key": SimpleNamespace(
-        toml='[agent]\nclis = ["claude", "codex"]\nauth = "api_key"\n',
+        toml='[agent]\nauth = "api_key"\n',
         env={"ANTHROPIC_API_KEY": "SYNTHETIC_ANTHROPIC"},
         stored={"codex": "SYNTHETIC_STORED_CODEX"},
         env_file=[

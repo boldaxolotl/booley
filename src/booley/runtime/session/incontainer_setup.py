@@ -32,7 +32,7 @@ rewritten. Stale stdio-form registrations from older Booley versions are
 migrated to the URL form.
 
 Doctor's Sandbox-side check (``inspect_http_server``) reads the same port and
-server log.
+server log, and from a running server its catalog route, which Doctor's grader judges.
 
 Note: exact client config locations/schemas vary by app version; the writers
 below target the common formats and are intentionally easy to adjust.
@@ -60,7 +60,7 @@ from typing import IO, cast
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.project_config import configured_project_name
-from booley.core import atomic_files
+from booley.core import atomic_files, booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import require_dict, require_int, require_str
 from booley.core.directories import make_directories
@@ -78,6 +78,7 @@ from booley.runtime.mcp_config import (
     CLAUDE_CALLER_HEADERS,
     DEVELOPER_AGENT_ENV,
     GATEWAY_PROVIDER_ID,
+    HTTP_CATALOG_PATH,
     HTTP_ENDPOINT_PATH,
     HTTP_IDENTITY_PATH,
     HTTP_IDENTITY_SERVER,
@@ -161,12 +162,27 @@ def _http_server_state(port: int) -> str:
     return "port-taken"
 
 
+def _server_catalog(port: int) -> object | None:
+    """The running server's catalog payload from its catalog route, or ``None``."""
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=_IDENTITY_TIMEOUT_SECONDS)
+    except OSError:
+        return None
+    with sock:
+        return _loopback_json(sock, port, HTTP_CATALOG_PATH)
+
+
 @dataclass(frozen=True, slots=True)
 class HttpServerInspectionRequest:
-    """What Doctor's Sandbox-side check needs: the allowed Agent CLIs and the log."""
+    """What Doctor's Sandbox-side check needs: the allowed Agent CLIs, the log and a grader.
+
+    ``grade_catalog`` judges a running server's catalog payload (``None`` when the
+    server did not report one); without it the catalog is not read.
+    """
 
     agent_clis: tuple[str, ...]
     log_path: Path = Path(_SERVER_LOG_PATH)
+    grade_catalog: Callable[[object], DiagnosticReport] | None = None
 
 
 def _not_serving_fix() -> str:
@@ -183,8 +199,10 @@ def inspect_http_server(request: HttpServerInspectionRequest) -> DiagnosticRepor
     """Report whether Booley's HTTP MCP server answers on this Sandbox's port.
 
     Proves that Booley's identity route answers on the loopback port the start
-    hook probes, not MCP protocol health. Skips when no Agent CLI is allowed:
-    the start hook then never starts the server.
+    hook probes, not MCP protocol health. A running server's catalog payload is
+    then graded by ``request.grade_catalog``; a server that is not serving gets no
+    catalog finding. Skips when no Agent CLI is allowed: the start hook then never
+    starts the server.
     """
     findings = Findings()
     if not request.agent_clis:
@@ -201,7 +219,11 @@ def inspect_http_server(request: HttpServerInspectionRequest) -> DiagnosticRepor
             "does not list `booley`, exit the CLI and start it again so it rereads its "
             "MCP configuration"
         )
-        return findings.report()
+        if request.grade_catalog is None:
+            return findings.report()
+        return DiagnosticReport.merge(
+            findings.report(), request.grade_catalog(_server_catalog(port))
+        )
     if state == "port-taken":
         findings.fail(
             f"Sandbox MCP server cannot serve: {_mcp_port_taken(port)}", _MCP_PORT_TAKEN_FIX
@@ -274,6 +296,16 @@ def ensure_http_server(
         return "failed"
 
 
+def _sandbox_log_path(paths: BooleyPaths, entry: booley_dir_parts.BooleyDirPath) -> Path:
+    """Return a Sandbox server log below ``build/``, which holds its ``.gitignore``.
+
+    As before ``build/`` existed, a selected Booley Directory not created yet is
+    created for the log.
+    """
+    make_directories(paths.checkout_dir)
+    return paths.build_path(entry)
+
+
 def ensure_dashboard_server(project_root: Path) -> str:
     """Start the web Dashboard on loopback unless its port already answers.
 
@@ -283,9 +315,9 @@ def ensure_dashboard_server(project_root: Path) -> str:
     if _port_is_serving(DASHBOARD_PORT):
         return "running"
     try:
-        runtime = BooleyPaths.from_ambient(project_root).checkout_runtime_dir
-        make_directories(runtime)
-        log_path = runtime / "dashboard.log"
+        log_path = _sandbox_log_path(
+            BooleyPaths.from_ambient(project_root), booley_dir_parts.DASHBOARD_LOG
+        )
         with log_path.open("ab") as log:
             return _start_detached(
                 [sys.executable, "-m", "booley.harness.booley", "dashboard"],
@@ -553,11 +585,10 @@ def _serve_t3(project_root: Path, base: str) -> str:
     """Start ``t3 serve`` detached and register the Project; never raises."""
     try:
         paths = BooleyPaths.from_ambient(project_root)
-        runtime = paths.checkout_runtime_dir
-        make_directories(runtime)
+        log_path = _sandbox_log_path(paths, booley_dir_parts.T3_SERVE_LOG)
         title = configured_project_name(paths.checkout_dir)
         # stdout carries T3 Code's startup pairing token, so it goes to no log.
-        with (runtime / "t3-serve.log").open("ab") as log:
+        with log_path.open("ab") as log:
             started = _start_detached(
                 [
                     "t3",
@@ -572,7 +603,7 @@ def _serve_t3(project_root: Path, base: str) -> str:
                 ],
                 label="T3 Code server",
                 ready=lambda: _port_is_serving(T3_PORT),
-                log_path=str(runtime / "t3-serve.log"),
+                log_path=str(log_path),
                 stdout=subprocess.DEVNULL,
                 stderr=log,
                 cwd=project_root,
@@ -749,7 +780,7 @@ _SKILLS_REL = {"claude": Path(".claude") / "skills", "codex": Path(".agents") / 
 
 # Sidecar where the devcontainer spec binds the user's HOST agent skills
 # ([sandbox] mount_host_skills), one read-only child dir per skill. Kept in sync
-# with devcontainer.HOST_SKILLS_SIDECAR; duplicated here so this in-container
+# with sandbox_spec.HOST_SKILLS_SIDECAR; duplicated here so this in-container
 # module has no import dependency on the host-side harness package.
 _HOST_SKILLS_SIDECAR = Path(".booley-host-skills")
 
@@ -1054,7 +1085,7 @@ def _prepare_codex_registration(path: Path) -> tuple[str, str, str]:
 #
 # For Codex under ``api_key`` or ``visitor``, the devcontainer spec bind-mounts
 # the API key stored by `booley auth --cli codex` read-only at a home sidecar
-# (see devcontainer.APP_TOKEN_SEED_TARGET). Applying it container-side on
+# (see sandbox_spec.APP_TOKEN_SEED_TARGET). Applying it container-side on
 # every container start lets an updated key propagate on the next start without
 # baking the secret into the spec.
 #
@@ -1365,7 +1396,7 @@ def trust_keys(paths: Sequence[Path]) -> tuple[str, ...]:
     """Config keys under which the agent apps may look up each existing *path*.
 
     Both CLIs check the resolved path; the absolute as-spelled path is kept as
-    well (a symlinked workspace or a ``/booley`` bind spelling).
+    well (a symlinked workspace).
     Ordered, de-duplicated, pure path work.
     """
     keys: dict[str, None] = {}

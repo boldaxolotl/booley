@@ -10,7 +10,6 @@ from typing import Any, cast
 
 import pytest
 
-from booley.core.timefmt import rfc3339_from_epoch
 from booley.runtime import admission_db, job_slots
 from booley.runtime.job_slots import (
     HOLDING,
@@ -37,26 +36,12 @@ def root(tmp_path: Path) -> Path:
 
 
 def claim(
-    reservation_mb: float | None = None,
-    *,
-    run_alone: bool = False,
-    budget_mb: float = BUDGET_MB,
-    wall_s: float | None = None,
-    companion: bool = False,
+    reservation_mb: float | None = None, *, run_alone: bool = False, budget_mb: float = BUDGET_MB
 ):
     """A memory claim against the shared test budget."""
     return job_slots.MemoryClaim(
-        budget_mb=budget_mb,
-        reservation_mb=reservation_mb,
-        run_alone=run_alone,
-        wall_s=wall_s,
-        companion=companion,
+        budget_mb=budget_mb, reservation_mb=reservation_mb, run_alone=run_alone
     )
-
-
-def companion(reservation_mb: float, *, budget_mb: float = BUDGET_MB):
-    """A Specialist's or coordinator's companion claim."""
-    return claim(reservation_mb, budget_mb=budget_mb, companion=True)
 
 
 def join(
@@ -173,18 +158,10 @@ def test_a_long_memory_queue_refuses_no_claim(root, world):
         pytest.param(lambda _store: claim(1, run_alone=True), id="reservation-and-run-alone"),
         pytest.param(lambda _store: claim(), id="neither-reservation-nor-run-alone"),
         pytest.param(lambda _store: claim(2000), id="reservation-above-budget"),
-        pytest.param(
-            lambda store: store.submit(job_slots.CLASS_MEMORY, pid=1, memory=claim(0)),
-            id="new-zero-reservation",
-        ),
         pytest.param(lambda _store: claim(-1), id="negative-reservation"),
         pytest.param(lambda _store: claim(run_alone=cast(Any, 1)), id="non-bool-run-alone"),
         pytest.param(
             lambda store: store.submit("warp", pid=1, memory=claim(1)), id="unknown-class"
-        ),
-        pytest.param(
-            lambda _store: job_slots.MemoryClaim(budget_mb=10, run_alone=True, companion=True),
-            id="companion-run-alone",
         ),
         *[
             pytest.param(
@@ -193,8 +170,6 @@ def test_a_long_memory_queue_refuses_no_claim(root, world):
             for cap in (0, -1, True, 1.5, "1")
         ],
         pytest.param(lambda _store: claim(1, budget_mb=float("nan")), id="non-finite-budget"),
-        pytest.param(lambda _store: claim(1, wall_s=-1.0), id="negative-wall"),
-        pytest.param(lambda _store: claim(1, wall_s=float("inf")), id="non-finite-wall"),
     ],
 )
 def test_claim_shape_is_validated(root, world, attempt):
@@ -253,20 +228,17 @@ def test_seat_cap_of_two_holds_two_claims_together(root, world):
     assert store.refresh(third).state == HOLDING
 
 
-def test_seat_blocked_front_starts_when_the_seat_holder_finishes_so_a_short_claim_jumps(
-    root, world
-):
+def test_seat_blocked_front_holds_back_a_later_claim_that_needs_no_seat(root, world):
     store = make_store(root, world)
-    holder = job_slots.MemoryClaim(
-        budget_mb=BUDGET_MB, reservation_mb=100, wall_s=600.0, seats=(("vivado", 1),)
-    )
-    hold(store, world, 101, holder)
+    seat_holder = hold(store, world, 101, seated(100, 1))
     front = join(store, world, 102, seated(100, 1))  # memory fits; only the seat blocks it
-    short = join(store, world, 103, claim(100, wall_s=60.0))  # needs no seat, ends first
-    long = join(store, world, 104, claim(100, wall_s=900.0))  # outlasts the seat holder
+    later = join(store, world, 103, claim(100))  # needs no seat and fits now
     assert store.refresh(front) == TokenState(QUEUED, position=0)
-    assert store.refresh(long).state == QUEUED
-    assert store.refresh(short).state == HOLDING
+    assert store.refresh(later) == TokenState(QUEUED, position=1)
+    store.release(seat_holder)
+    assert store.refresh(later) == TokenState(QUEUED, position=0)  # the front goes first
+    assert store.refresh(front).state == HOLDING
+    assert store.refresh(later).state == HOLDING
 
 
 def _on_disk_reservation(token) -> float | None:
@@ -329,13 +301,13 @@ def test_holder_drops_to_zero_from_a_reservation_or_run_alone(root, world):
     assert store.renew(sized)
     assert _on_disk_reservation(sized) == 0
     store.release(sized)
-    alone = join(store, world, 102, claim(run_alone=True, wall_s=30.0))
+    alone = join(store, world, 102, claim(run_alone=True))
     assert store.refresh(alone).state == HOLDING
     assert not store.shrink_reservation(alone, 100)
     assert store.shrink_reservation(alone, 0)
     reloaded = stored(store, alone).memory
     assert reloaded is not None
-    assert (reloaded.reservation_mb, reloaded.run_alone, reloaded.wall_s) == (0, False, 30.0)
+    assert (reloaded.reservation_mb, reloaded.run_alone) == (0, False)
     assert reloaded.budget_mb == BUDGET_MB
 
 
@@ -351,8 +323,6 @@ def test_zero_holder_blocks_no_claim(root, world):
     alone = join(store, world, 103, claim(run_alone=True))
     assert store.refresh(alone).state == HOLDING
     assert store.token_absent(holder) is False  # the zero holder keeps its lease
-    with pytest.raises(ValueError, match="must reserve memory or run alone"):
-        store.submit(job_slots.CLASS_MEMORY, pid=1, memory=claim(0))
 
 
 def test_a_requeued_claim_queues_behind_a_long_queue(root, world):
@@ -373,16 +343,14 @@ def test_a_requeued_claim_queues_behind_a_long_queue(root, world):
     assert store.state_for_pid(102) == TokenState(HOLDING, reason=REQUEUE_REASON)
 
 
-def test_shrink_keeps_the_claims_seats_and_wall_clock_estimate(root, world):
-    """A shrink lowers only the reservation: the seat stays held and the estimate stays."""
+def test_shrink_keeps_the_claims_seats(root, world):
+    """A shrink lowers only the reservation: the seat stays held."""
     store = make_store(root, world)
     holder = join(
         store,
         world,
         101,
-        job_slots.MemoryClaim(
-            budget_mb=BUDGET_MB, reservation_mb=800, seats=(("vivado", 1),), wall_s=60.0
-        ),
+        job_slots.MemoryClaim(budget_mb=BUDGET_MB, reservation_mb=800, seats=(("vivado", 1),)),
     )
     assert store.refresh(holder).state == HOLDING
     waiter = join(store, world, 102, seated(100, 1))
@@ -391,14 +359,13 @@ def test_shrink_keeps_the_claims_seats_and_wall_clock_estimate(root, world):
     assert reloaded is not None
     assert reloaded.reservation_mb == 300
     assert reloaded.seats == (("vivado", 1),)
-    assert reloaded.wall_s == 60.0
     # Memory now fits the waiter, but the shrunk holder still owns the only seat.
     assert store.refresh(waiter) == TokenState(QUEUED, position=0)
     store.release(holder)
     assert store.refresh(waiter).state == HOLDING
 
 
-# ------------------------------------------------------------- jumping ahead
+# ------------------------------------------------------------- strict queue order
 
 
 def hold(store: SlotStore, world: FakeWorld, pid: int, memory) -> job_slots.SlotToken:
@@ -408,138 +375,12 @@ def hold(store: SlotStore, world: FakeWorld, pid: int, memory) -> job_slots.Slot
     return token
 
 
-def start_age(token: job_slots.SlotToken, world: FakeWorld, seconds: float) -> None:
-    """Rewrite a holder's promotion stamp in SQLite to *seconds* before now."""
-    db_path = admission_db.slots_db_path(token.path.parent.parent)
-    with admission_db.open_write(db_path) as conn:
-        conn.execute(
-            "UPDATE claims SET promoted_at = ? WHERE lease_id = ?",
-            (rfc3339_from_epoch(world.clock - seconds), token.lease_id),
-        )
-
-
-def test_jumpers_start_in_queue_order(root, world):
+def test_front_starts_under_its_own_budget_before_a_later_claim(root, world):
     store = make_store(root, world)
-    hold(store, world, 101, claim(800, wall_s=600.0))
-    join(store, world, 102, claim(400))
-    first = join(store, world, 103, claim(50, wall_s=60.0))
-    second = join(store, world, 104, claim(50, wall_s=60.0))
-    # Both may jump, but the later one waits for the one ranked ahead of it.
-    assert store.refresh(second).state == QUEUED
-    assert store.refresh(first).state == HOLDING
-    assert store.refresh(second).state == HOLDING
-
-
-JUMP_CASES = {
-    # A frees its 800 MiB at 10 min; the front (400) fits then, not now.
-    "short-starts": (
-        [(800, 600.0)],
-        {"reservation_mb": 400},
-        {"reservation_mb": 100, "wall_s": 180.0},
-        HOLDING,
-    ),
-    "long-waits": (
-        [(800, 600.0)],
-        {"reservation_mb": 400},
-        {"reservation_mb": 100, "wall_s": 720.0},
-        QUEUED,
-    ),
-    # A frees 300 MiB at 5 min, B 500 MiB at 10 min; the front (400) fits after A.
-    "early": (
-        [(300, 300.0), (500, 600.0)],
-        {"reservation_mb": 400},
-        {"reservation_mb": 100, "wall_s": 180.0},
-        HOLDING,
-    ),
-    "late": (
-        [(300, 300.0), (500, 600.0)],
-        {"reservation_mb": 400},
-        {"reservation_mb": 100, "wall_s": 420.0},
-        QUEUED,
-    ),
-    "finishes-as-the-front-starts": (
-        [(300, 300.0), (500, 600.0)],
-        {"reservation_mb": 400},
-        {"reservation_mb": 100, "wall_s": 300.0},
-        QUEUED,
-    ),
-    # A run-alone front waits for the latest finish (10 min).
-    "run-alone-front-early": (
-        [(300, 300.0), (500, 600.0)],
-        {"run_alone": True},
-        {"reservation_mb": 100, "wall_s": 420.0},
-        HOLDING,
-    ),
-    "run-alone-front-late": (
-        [(300, 300.0), (500, 600.0)],
-        {"run_alone": True},
-        {"reservation_mb": 100, "wall_s": 720.0},
-        QUEUED,
-    ),
-    # The front needs A, which has no wall-clock estimate: its start is unknown.
-    "front-needs-an-unknown-finish": (
-        [(500, None), (300, 300.0)],
-        {"reservation_mb": 600},
-        {"reservation_mb": 100, "wall_s": 180.0},
-        QUEUED,
-    ),
-    "front-needs-only-a-known-finish": (
-        [(500, None), (300, 300.0)],
-        {"reservation_mb": 400},
-        {"reservation_mb": 100, "wall_s": 180.0},
-        HOLDING,
-    ),
-    # Short enough to jump, but it does not fit beside the holders now.
-    "short-but-does-not-fit": (
-        [(300, 300.0), (500, 600.0)],
-        {"reservation_mb": 400},
-        {"reservation_mb": 300, "wall_s": 100.0},
-        QUEUED,
-    ),
-    # The front's own 1000 MiB budget applies, not the jumper's 750 MiB one.
-    "front-judged-by-its-own-budget": (
-        [(300, 300.0), (200, 600.0)],
-        {"reservation_mb": 600},
-        {"reservation_mb": 250, "wall_s": 420.0, "budget_mb": 750.0},
-        QUEUED,
-    ),
-}
-
-
-@pytest.mark.parametrize(
-    ("holders", "front", "jumper", "state"), JUMP_CASES.values(), ids=list(JUMP_CASES)
-)
-def test_jump_never_delays_the_front_claim(root, world, holders, front, jumper, state):
-    store = make_store(root, world)
-    for pid, (reservation_mb, wall_s) in enumerate(holders, start=101):
-        hold(store, world, pid, claim(reservation_mb, wall_s=wall_s))
-    assert store.refresh(join(store, world, 201, claim(**front))) == TokenState(QUEUED, position=0)
-    behind = TokenState(HOLDING) if state == HOLDING else TokenState(QUEUED, position=1)
-    assert store.refresh(join(store, world, 202, claim(**jumper))) == behind
-
-
-def test_jump_past_a_holder_overdue_by_its_estimate_waits(root, world):
-    store = make_store(root, world)
-    overdue = hold(store, world, 101, claim(500, wall_s=300.0))
-    hold(store, world, 102, claim(300, wall_s=600.0))
-    start_age(overdue, world, 900.0)  # estimated to be done 10 min ago
-    join(store, world, 201, claim(400))
-    assert store.refresh(join(store, world, 202, claim(100, wall_s=180.0))).state == QUEUED
-
-
-def test_wall_clock_survives_the_entry_file(root, world):
-    store = make_store(root, world)
-    token = hold(store, world, 101, claim(100, wall_s=42.5))
-    assert store.renew(token)
-    assert stored(store, token).memory == claim(100, wall_s=42.5)
-
-
-def test_front_that_can_start_now_under_its_own_budget_is_not_jumped(root, world):
-    store = make_store(root, world)
-    hold(store, world, 101, claim(500, wall_s=600.0))
+    hold(store, world, 101, claim(500))
     front = join(store, world, 102, claim(400))  # fits its own 1000 MiB budget, not 800 MiB
-    jumper = join(store, world, 103, claim(50, wall_s=60.0, budget_mb=800.0))
-    assert store.refresh(jumper).state == QUEUED  # the front starts first, not later
+    later = join(store, world, 103, claim(50, budget_mb=800.0))
+    assert store.refresh(later).state == QUEUED  # the front starts first, not later
     assert store.refresh(front).state == HOLDING
 
 
@@ -771,7 +612,7 @@ def test_holders_that_reserve_nothing_are_not_named_largest(root, world):
     flow = join(store, world, 101, claim(300), job=label("run-3", "sim", "a"))
     assert store.refresh(flow).state == HOLDING
     assert store.shrink_reservation(flow, 0)
-    coordinator = join(store, world, 102, companion(0), job=label("run-3", "sim", "b"))
+    coordinator = join(store, world, 102, claim(0), job=label("run-3", "sim", "b"))
     big = join(store, world, 103, claim(600), job=label("run-3", "sim", "c"))
     join(store, world, 104, claim(500))
     assert store.refresh(coordinator).state == HOLDING and store.refresh(big).state == HOLDING
@@ -809,94 +650,43 @@ def test_job_label_survives_promotion(root, world):
     assert wait is not None and "run-1 (sim, a, t1,t2,t3,+1) 100 MiB" in wait.describe()
 
 
-SPECIALIST_MB = 452.5
-
-
-def test_a_run_alone_claim_starts_beside_companion_holders(root, world):
+def test_zero_mib_coordinator_does_not_block_run_alone_or_ordinary_claims(
+    root: Path, world: FakeWorld
+) -> None:
+    """A 0 MiB ordinary coordinator never blocks run_alone or ordinary Jobs; Specialists are ordinary (AC4)."""
     store = make_store(root, world)
-    specialist = join(store, world, 101, companion(SPECIALIST_MB))
-    coordinator = join(store, world, 102, companion(0))
-    assert store.refresh(specialist).state == HOLDING
-    assert store.refresh(coordinator).state == HOLDING
-    own_simulation = join(store, world, 103, claim(run_alone=True))
-    assert store.refresh(own_simulation).state == HOLDING
-    # A companion does not start beside a run-alone holder, so it never overcommits one.
-    second = join(store, world, 104, companion(SPECIALIST_MB))
-    assert store.refresh(second).state == QUEUED
+    coord = join(store, world, 101, claim(0, budget_mb=1024.0))
+    assert store.refresh(coord).state == HOLDING
+    assert coord.memory is not None and not hasattr(coord.memory, "companion")
 
+    alone = join(store, world, 102, claim(run_alone=True, budget_mb=1024.0))
+    assert store.refresh(alone).state == HOLDING
+    # An ordinary reserving Specialist waits behind run_alone.
+    spec1 = join(store, world, 103, claim(512.0, budget_mb=1024.0))
+    assert store.refresh(spec1).state == QUEUED
+    store.release(alone)
+    assert store.refresh(spec1).state == HOLDING
 
-def test_a_later_work_item_starts_while_its_specialist_holds(root, world):
-    store = make_store(root, world)
-    for pid in (101, 102):
-        assert store.refresh(join(store, world, pid, companion(500))).state == HOLDING
-    flow = join(store, world, 103, claim(300))
-    assert (
-        store.refresh(flow).state == HOLDING
-    )  # only companions held: the first other claim starts
-    assert store.shrink_reservation(flow, 0)
-    first = join(store, world, 104, claim(run_alone=True))
-    second = join(store, world, 105, claim(200))
-    assert store.refresh(first).state == HOLDING
-    assert store.refresh(second) == TokenState(QUEUED, position=0)
-    store.release(first)
-    assert store.refresh(second).state == HOLDING
+    # Second 512 MiB Specialist fits beside coord + spec1 on 1024 MiB budget; a third queues.
+    spec2 = join(store, world, 104, claim(512.0, budget_mb=1024.0))
+    spec3 = join(store, world, 105, claim(512.0, budget_mb=1024.0))
+    assert store.refresh(spec2).state == HOLDING
+    assert store.refresh(spec3).state == QUEUED
+    # A run_alone claim waits behind reserving Specialists (no companion bypass).
+    alone2 = join(store, world, 106, claim(run_alone=True, budget_mb=1024.0))
+    assert store.refresh(alone2).state == QUEUED
 
-
-def test_specialists_beyond_the_budget_queue_until_one_releases(root, world):
-    store = make_store(root, world)
-    tokens = [join(store, world, 101 + n, companion(SPECIALIST_MB)) for n in range(3)]
-    assert [store.refresh(token).state for token in tokens] == [HOLDING, HOLDING, QUEUED]
-    wait = store.memory_wait(103)
-    assert wait is not None and wait.describe().startswith("needs 452 MiB")
-    store.release(tokens[0])
-    assert store.refresh(tokens[2]).state == HOLDING
-
-
-def test_a_waiting_specialist_does_not_block_the_claims_behind_it(root, world):
-    store = make_store(root, world)
-    holder = join(store, world, 101, claim(700))
-    waiting = join(store, world, 102, companion(SPECIALIST_MB))
-    behind = join(store, world, 103, claim(200))
-    assert store.refresh(holder).state == HOLDING
-    assert store.refresh(waiting).state == QUEUED
-    assert store.refresh(behind).state == HOLDING
-    store.release(holder)
-    assert store.refresh(waiting).state == HOLDING
-
-
-def test_a_waiting_specialist_judged_by_its_own_budget_does_not_block_a_sized_claim(root, world):
-    store = make_store(root, world)
-    holder = join(store, world, 101, companion(SPECIALIST_MB, budget_mb=SPECIALIST_MB))
-    waiting = join(store, world, 102, companion(SPECIALIST_MB, budget_mb=SPECIALIST_MB))
-    behind = join(store, world, 103, claim(100))
-    assert store.refresh(holder).state == HOLDING
-    assert store.refresh(waiting).state == QUEUED
-    assert store.refresh(behind).state == HOLDING
-
-
-def test_specialists_filling_the_budget_let_the_first_other_claim_start(root, world):
-    store = make_store(root, world)
-    for pid in (101, 102):
-        assert store.refresh(join(store, world, pid, companion(500))).state == HOLDING
-    first = join(store, world, 103, claim(500))
-    second = join(store, world, 104, claim(500))
-    assert store.refresh(first).state == HOLDING
-    assert store.refresh(second).state == QUEUED
-
-
-def test_the_coordinator_does_not_reduce_how_many_specialists_fit(root, world):
-    budget = 3 * SPECIALIST_MB
-    store = make_store(root, world)
-    coordinator = join(store, world, 101, companion(0, budget_mb=budget))
-    assert store.refresh(coordinator).state == HOLDING
-    specialists = [
-        join(store, world, 102 + n, companion(SPECIALIST_MB, budget_mb=budget)) for n in range(3)
-    ]
-    assert [store.refresh(token).state for token in specialists] == [HOLDING] * 3
-    assert coordinator.memory is not None
-    assert (
-        job_slots.MemoryClaim.from_payload(coordinator.memory.to_payload()) == coordinator.memory
-    )
+    # Even with budget_mb=0.0, a 0 MiB ordinary coordinator fits beside non-run_alone holders.
+    zero_budget_coord = join(store, world, 107, claim(0, budget_mb=0.0))
+    assert store.refresh(zero_budget_coord).state == QUEUED  # behind front spec3
+    store.release(spec2)
+    store.release(spec3)
+    store.release(alone2)
+    # spec1 (512 MiB) is still holding; zero_budget_coord holds beside it despite budget_mb=0.0.
+    assert store.refresh(spec1).state == HOLDING
+    assert store.refresh(zero_budget_coord).state == HOLDING
+    store.release(spec1)
+    assert job_slots.MemoryClaim.from_payload(coord.memory.to_payload()) == coord.memory
 
 
 def take_over(store: SlotStore, holder: job_slots.SlotToken, memory) -> job_slots.SlotToken:
@@ -904,17 +694,14 @@ def take_over(store: SlotStore, holder: job_slots.SlotToken, memory) -> job_slot
     return store.submit(job_slots.CLASS_MEMORY, pid=holder.pid, memory=memory, succeeds=holder)
 
 
-@pytest.mark.parametrize(("wall_s", "expected"), [(180.0, HOLDING), (720.0, QUEUED)])
-def test_a_short_later_claim_still_jumps_a_successor_that_cannot_start(
-    root, world, wall_s, expected
-):
+def test_a_later_claim_waits_behind_a_successor_that_cannot_start(root, world):
     store = make_store(root, world)
-    hold(store, world, 101, claim(300, wall_s=600.0))  # frees its memory in 10 min
+    hold(store, world, 101, claim(300))
     flow = hold(store, world, 102, claim(500))
-    later = join(store, world, 103, claim(300, wall_s=wall_s))
+    later = join(store, world, 103, claim(300))  # fits beside the holders now
     successor = take_over(store, flow, claim(800))
     assert store.refresh(successor) == TokenState(QUEUED, position=0)
-    assert store.refresh(later).state == expected
+    assert store.refresh(later) == TokenState(QUEUED, position=1)
     assert stored(store, flow).memory.reservation_mb == 0
 
 
@@ -978,7 +765,7 @@ def test_exclusive_fit_check_constraint_and_shrink_to_zero_scenarios(
     db_path = root / admission_db.DB_FILENAME
 
     # Scenario 1 & 2: 0 MiB coordinator holds alongside exclusive holder; second exclusive waiter waits.
-    coord = join(store, world, 100, companion(0))
+    coord = join(store, world, 100, claim(0))
     assert store.refresh(coord).state == HOLDING
     assert db_path.is_file()
 
@@ -988,11 +775,13 @@ def test_exclusive_fit_check_constraint_and_shrink_to_zero_scenarios(
     assert store.refresh(alone2).state == QUEUED
 
     with admission_db.open_read(db_path) as conn:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(claims)").fetchall()}
+        assert "companion" not in cols
+        assert "wall_s" not in cols
         row = conn.execute(
-            "SELECT run_alone, reservation_mb, companion FROM claims WHERE lease_id = ?",
-            (alone1.lease_id,),
+            "SELECT run_alone, reservation_mb FROM claims WHERE lease_id = ?", (alone1.lease_id,)
         ).fetchone()
-    assert row == (1, None, 0)
+    assert row == (1, None)
 
     # SQLite CHECK constraint rejects run_alone=1 with non-NULL reservation_mb.
     with pytest.raises(ValueError), admission_db.open_write(db_path) as conn:

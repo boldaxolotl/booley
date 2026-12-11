@@ -8,10 +8,10 @@ result traces back to a configuration you can read and rerun.
 
 Targets live in [FuseSoC](https://github.com/olofk/fusesoc) `.core` files.
 A Project needs at least one `.core` file. Booley finds them anywhere in the
-repository, or in `.booley/cores/` in [Stealth Mode](STEALTH.md). The
-`booley-setup` skill writes them during [setup](SETUP.md). Read this page when
-you review what setup wrote, add a Target, or fix one that Doctor flags. What
-each Target should *verify* (its tests) lives in [`tests.toml`](TESTS.md).
+repository. The `booley-setup` skill writes them during [setup](SETUP.md). Read
+this page when you review what setup wrote, add a Target, or fix one that
+Doctor flags. What each Target should *verify* (its tests) lives in
+[`tests.toml`](TESTS.md).
 
 FuseSoC is mandatory. A `.core` is usually a plain restatement of the build
 you already have: a file list plus a top module. The one thing it can't
@@ -179,15 +179,6 @@ With an enabled `[flows.fpga]` table, Doctor fails until some Target is marked
   cores may each have a Target called `lint` or `sim`; Booley asks you to
   pick only when a bare name is ambiguous, and you then name it as
   `vendor:library:name:version#target`.
-
-<details markdown>
-<summary>In stealth mode</summary>
-
-To leave a vendored repository untouched, set `ignore_native_cores = true` and
-keep your own cores in `.booley/cores/`: Booley then ignores every other
-`.core` file. See [STEALTH.md](STEALTH.md#what-changes).
-
-</details>
 
 ---
 

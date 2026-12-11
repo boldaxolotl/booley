@@ -19,7 +19,7 @@ from urllib.parse import urlencode
 from markdown_it import MarkdownIt
 from starlette.responses import HTMLResponse, Response, StreamingResponse
 
-from booley.core.booley_layout import JOB_LOGS_DIR_NAME
+from booley.core import booley_dir_parts
 from booley.harness import standalone_job
 from booley.harness.dashboard.git_worktrees import Registration
 from booley.harness.dashboard.jobs import (
@@ -53,13 +53,6 @@ _VIEW_PAGE_HEADERS = {
 }
 _MD = MarkdownIt("commonmark", {"html": False}).enable("table").disable("image")
 _SHARED_REPORT_DIRS = frozenset({"flow-reports", "mcp-tool-reports"})
-_FORBIDDEN_BROAD_DIRS = (
-    JOB_LOGS_DIR_NAME,
-    "runtime",
-    ".runtime",
-    "flow-reports",
-    "mcp-tool-reports",
-)
 
 
 @dataclass(frozen=True)
@@ -199,12 +192,32 @@ def _job_scopes(
     return [(s, *_anchor_for(s, anchors)) for s in scopes]
 
 
+def _forbidden_broad_dirs(root: Path) -> tuple[Path, ...]:
+    """Return the Booley Directory children below *root* that no broad scope reaches.
+
+    ``runtime/`` and ``.runtime/`` have no row of their own, so each is reached
+    as the parent of one of its rows. ``build/`` holds every report root, and the
+    report roots an older layout left (ADR 0111) stay forbidden too.
+    """
+    return (
+        booley_dir_parts.JOB_LOGS.under(root),
+        booley_dir_parts.JOB_SLOTS.under(root).parent,
+        booley_dir_parts.EXECUTIONS.under(root).parent,
+        booley_dir_parts.BUILD.under(root),
+        *(
+            booley_dir_parts.BooleyDirPath(old, entry.booley_class).under(root)
+            for old, entry in booley_dir_parts.MOVED_BOOLEY_DIR_PATHS.items()
+            if entry in (booley_dir_parts.FLOW_REPORTS, booley_dir_parts.MCP_TOOL_REPORTS)
+        ),
+    )
+
+
 def _broad_exclusions(
     worktree: Path, registrations: Sequence[Registration], booley_res: Path, cb_res: Path | None
 ) -> tuple[Path, ...]:
     excluded: list[Path] = [worktree / ".git"]
     if cb_res is not None:
-        excluded.append(cb_res / ".git")
+        excluded.append(booley_dir_parts.LEFTOVER_GIT.under(cb_res))
     for reg in registrations:
         other = _safe_resolve(reg.path)
         if other is not None and other != worktree and not worktree.is_relative_to(other):
@@ -212,11 +225,11 @@ def _broad_exclusions(
     for root in (booley_res, cb_res):
         if root is None:
             continue
-        for name in ("worktrees", "t3-worktrees"):
-            container = root / name
+        for row in (booley_dir_parts.WORKTREES, booley_dir_parts.T3_WORKTREES):
+            container = row.under(root)
             if not worktree.is_relative_to(container):
                 excluded.append(container)
-        excluded.extend(root / name for name in _FORBIDDEN_BROAD_DIRS)
+        excluded.extend(_forbidden_broad_dirs(root))
     return tuple(excluded)
 
 

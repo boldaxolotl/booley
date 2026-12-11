@@ -26,6 +26,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from booley.core import booley_dir_parts
 from booley.core.atomic_files import WriteOnceConflictError, atomic_write_once
 from booley.core.boundary import require_dict
 from booley.core.timefmt import parse_timestamp
@@ -174,7 +175,7 @@ class MeasurementStore:
 
         The directory is the Main Booley Directory, or a ``--target`` run's Job directory.
         """
-        self._root = main_booley_dir / "measurements"
+        self._root = booley_dir_parts.MEASUREMENTS.under(main_booley_dir)
 
     def write(self, run: MeasurementRun, reports: Sequence[FlowReport]) -> StoredRun:
         """Store *run* with its text reports, dropping those beyond ``REPORT_CAP_BYTES``.
@@ -242,17 +243,14 @@ class MeasurementStore:
         latest = self.history(key)[-1:]
         return latest[0] if latest and latest[0].measured else None
 
-    def base_run(self, project_tree: str, booley_tree: str | None) -> StoredRun | None:
-        """The latest run of the project tree, preferring one under *booley_tree*, any status.
+    def base_run(self, project_tree: str) -> StoredRun | None:
+        """The latest run of the project tree, preferring its own rules, any status.
 
-        Without a run under *booley_tree* (or with ``None``: no preference) it is the
-        latest run of the project tree, whatever its rules tree.
+        A run an older release stored under a separate rules tree is returned only
+        when the project tree has no other run.
         """
         runs = self._runs_in(project_tree)
-        under = [
-            run for run in runs if booley_tree is not None and run.key.booley_tree == booley_tree
-        ]
-        chosen = under or runs
+        chosen = [run for run in runs if run.key.booley_tree is None] or runs
         return chosen[-1] if chosen else None
 
     def clock_names(self, identity: str, flow: str) -> tuple[str, ...]:

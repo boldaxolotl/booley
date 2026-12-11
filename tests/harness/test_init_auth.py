@@ -209,7 +209,7 @@ def test_issued_policy_uses_authorized_source_not_ambient_auth_handoff(tmp_path,
     (data / "booley.toml").write_text('[agent]\nprovider="claude"\nauth="api_key"\n')
     sources = session_issuance.current_sandbox_spec_sources(data.parent, None, agent_app="claude")
     assert sources.project_data_source == data
-    (plan,) = sources.credential_plans
+    (plan,) = [plan for plan in sources.credential_plans if plan.app == "claude"]
     assert plan.policy == "api_key"
     assert plan.selected.mode == auth_token.MODE_API_KEY
 

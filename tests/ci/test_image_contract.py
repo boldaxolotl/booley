@@ -14,12 +14,11 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+import dockerfile_syntax
 import pytest
 from tests.path_tool_fake import PathToolFake
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s, scaled
-
-from booley.dev_support import dockerfile_syntax
 
 DOCKER_DIR = Path(__file__).parents[2] / "src/booley/data/docker"
 SCRIPT = Path(__file__).parents[2] / ".github/scripts/image_contract.py"
@@ -180,8 +179,7 @@ def _stage_openroad_probe(tmp_path: Path, rev: str, case: str) -> tuple[Path, Pa
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32" or shutil.which("xz") is None,
-    reason="OpenROAD archive probe requires Linux bash and xz",
+    shutil.which("xz") is None, reason="OpenROAD archive probe requires Linux bash and xz"
 )
 @pytest.mark.parametrize(
     "case", ["valid", "bad-sentinel", "missing-regression-bzl", "stripped-binary", "gzip-archive"]
@@ -263,9 +261,6 @@ def test_contract_rejects_invalid_definitions(tmp_path: Path, contract: str, mes
         image_contract.load_contract(path, "standard")
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux", reason="Coreutils contract requires Linux GNU commands"
-)
 @pytest.mark.parametrize("command", ["stat", "date", "sort", "cp"])
 def test_coreutils_contract_rejects_non_gnu_default(tmp_path: Path, command: str) -> None:
     contract = image_contract.load_contract(CONTRACT, "standard")
@@ -469,7 +464,6 @@ def test_layer_audit_names_zstd_when_it_cannot_decode(monkeypatch: pytest.Monkey
 
 
 # `validate` drives a fake `docker` found on PATH; a bare name does not reach a .cmd on Windows.
-posix_only = pytest.mark.skipif(sys.platform == "win32", reason="validate runs on Linux CI")
 _PASSING = {"errors": [], "hard_links": [], "absent_paths": [], "probes": []}
 # Runs the container's ``python3 -c`` argument on the contract fed on stdin.
 _RUN_PROBE = f"""import subprocess, sys
@@ -528,7 +522,6 @@ def _contract(tmp_path: Path, groups: list[list[str]], extra: str = "") -> Path:
     return path
 
 
-@posix_only
 def test_validate_records_probe_absence_hard_links_and_behavior(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -557,7 +550,6 @@ def test_validate_records_probe_absence_hard_links_and_behavior(
     assert evidence["layers"]["additional_layer_count"] == 1
 
 
-@posix_only
 def test_validate_keeps_probe_and_layer_failures_in_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -583,7 +575,6 @@ def _non_daemon_threads() -> list[threading.Thread]:
     return [t for t in threading.enumerate() if t is not threading.main_thread() and not t.daemon]
 
 
-@posix_only
 def test_validate_audits_docker_save_promptly_and_leaves_no_thread(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -600,7 +591,6 @@ def test_validate_audits_docker_save_promptly_and_leaves_no_thread(
     assert _non_daemon_threads() == before
 
 
-@posix_only
 @pytest.mark.parametrize("failure", ["exit", "hung", "closed-output"])
 def test_validate_fails_on_a_failed_docker_save(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
@@ -627,7 +617,6 @@ def test_validate_fails_on_a_failed_docker_save(
     assert time.monotonic() - started < scaled(30)
 
 
-@posix_only
 def test_validate_reaps_docker_save_when_the_parser_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -673,7 +662,6 @@ def _valid_inventory() -> bytes:
     [(_valid_inventory(), True), (None, False), (b'{"schema": 1}', False), (b"{", False)],
     ids=["valid", "missing", "malformed", "truncated"],
 )
-@pytest.mark.skipif(sys.platform == "win32", reason="Sandbox Image probe requires Linux bash")
 def test_package_inventory_probe_changes_contract_status(
     tmp_path: Path, flavor: str, contents: bytes | None, passes: bool
 ) -> None:
@@ -697,7 +685,6 @@ def test_package_inventory_probe_changes_contract_status(
     assert (result.returncode == 0) is passes, result.stderr
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the probe runs in bash")
 @pytest.mark.parametrize(
     "missing", [None, "launcher", "rg", "transcribe", "cursor", "wasm", "font"]
 )
@@ -831,7 +818,6 @@ def _prepare_runtime_loader_probe(
 @pytest.mark.parametrize(
     "case", ["clean", "unused-package", "missing-required-package", "missing-shared-lib"]
 )
-@pytest.mark.skipif(sys.platform == "win32", reason="Sandbox Image probe requires Linux bash")
 def test_runtime_loader_and_pruned_packages_probe_enforces_ldd_and_inventory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flavor: str, case: str
 ) -> None:
@@ -928,7 +914,6 @@ def test_repository_contract_prunes_base_cache_headers_dbg_and_unused_verible() 
         assert "node --version" in agent and "npm --version" in agent
 
 
-@posix_only
 def test_validate_rejects_absent_path_in_intermediate_layer_and_marks_unreadable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -999,7 +984,6 @@ def _setup_spike_probe_env(tmp_path: Path, case: str) -> dict[str, str]:
     return {**os.environ, "PATH": os.pathsep.join((str(stubs), str(rbin), os.environ["PATH"]))}
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Sandbox Image probe requires Linux bash")
 @pytest.mark.parametrize(
     "case",
     (
@@ -1068,7 +1052,6 @@ def _run_probe(command: str, env: dict[str, str] | None = None) -> int:
     ).returncode
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Sandbox Image probe requires Linux bash")
 def test_riscv_xpack_contract_probes_enforce_pruning_symlinks_and_nano_links(
     tmp_path: Path,
 ) -> None:
@@ -1117,7 +1100,6 @@ def test_riscv_xpack_contract_probes_enforce_pruning_symlinks_and_nano_links(
     )
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Sandbox Image probe requires Linux bash")
 def test_riscv_multilib_probe_exercises_nano_lto_and_gdb_across_triples(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

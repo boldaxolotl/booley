@@ -50,9 +50,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import dockerfile_syntax
 import pytest
-
-from booley.dev_support import dockerfile_syntax
 
 _DOCKER_DIR = Path("src/booley/data/docker")
 

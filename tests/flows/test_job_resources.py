@@ -292,6 +292,7 @@ def _synth_tool_fakes(tmp_path: Path, monkeypatch, argv_log: Path) -> SimpleName
         sources=(),
         inc_dirs=(),
         defines=(),
+        structure_check=False,
     )
     return SimpleNamespace(build_dir=tmp_path / "build", spec=spec)
 
@@ -505,23 +506,27 @@ def test_read_swap_bytes_parses_vmswap(tmp_path):
     assert job_resources._read_swap_bytes(43, proc_root=tmp_path) is None
 
 
-def test_specialist_record_keeps_the_largest_swap_peaks():
-    mib = 1 << 20
+def test_a_failed_monitor_start_does_not_leave_later_windows_counted_as_busy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
 
-    def window(swap: int, with_swap: int) -> job_resources.AgentCallUsage:
-        usage = job_resources.Usage(
-            peak_rss=300 * mib,
-            peak_memory=300 * mib,
-            peak_swap=swap * mib,
-            peak_with_swap=with_swap * mib,
-        )
-        measurement = job_resources.JobMeasurement(0.25, usage, {}, None, None, None)
-        return job_resources.AgentCallUsage(measurement, 1.0)
+    monitor = job_resources.JobResourceMonitor()
+    try:
 
-    record = job_resources.specialist_record("reviewer", [window(50, 400), window(120, 380)], 0)
+        def no_thread() -> None:
+            raise RuntimeError("can't start new thread")
 
-    assert record["peak_swap_mb"] == 120.0
-    assert record["peak_memory_with_swap_mb"] == 400.0
+        # The sampler thread's start is the call that fails; nothing public starts it alone.
+        monkeypatch.setattr(monitor._thread, "start", no_thread)
+        with pytest.raises(RuntimeError, match="new thread"):
+            monitor.start(os.getpid())
+
+        # The process-wide busy counter has no public reader.
+        assert job_resources._IN_PROCESS.enter() is not None  # nothing else is active
+        job_resources._IN_PROCESS.leave(None)  # the busy counter has no public reader
+    finally:
+        shutil.rmtree(monitor.tmp_dir, ignore_errors=True)
 
 
 def _oom_counter(monkeypatch, counts, limit=None) -> None:
@@ -1617,29 +1622,54 @@ def test_records_carry_a_label_field_only_when_known(flow, tmp_path, field, valu
     assert set(unknown) == RECORD_FIELDS
 
 
-def test_history_keeps_and_reports_specialist_keys_apart(tmp_path, capsys):
-    shared = {"target": "", "phase": "specialist:reviewer", "flags": [], "test_run": ""}
-    records = []
-    for index in range(21):
-        # A Target record and a Specialist record with the very same four key fields.
-        records.append(_record("", peak_memory_mb=float(index)))
-        records[-1]["key"] = dict(shared)
-        records.append(_record("", peak_memory_mb=float(index)))
-        records[-1]["key"] = {**shared, "specialist": "reviewer"}
+def test_legacy_history_drops_specialist_records_and_keeps_target_records(tmp_path: Path) -> None:
+    """Released v0.5.1 history.json Specialist rows are dropped on load and import; Target rows stay (AC4)."""
+    from booley.runtime import admission_db
 
-    resource_history.append_records(tmp_path, records)
-
-    kept = resource_history.load_records(tmp_path)
-    assert len(kept) == 40
-    for name in (None, "reviewer"):
-        group = [r for r in kept if resource_history.specialist_name(r) == name]
-        assert [r["peak_memory_mb"] for r in group] == [float(i) for i in range(1, 21)]
-
-    summaries = resource_history.summarize(kept)
-    assert [s["key"].get("specialist") for s in summaries] == [None, "reviewer"]
-    assert [s["runs"] for s in summaries] == [20, 20]
-    assert (
-        resource_history.render_report(summaries)
-        .splitlines()[1]
-        .startswith("Specialist reviewer: 20 runs; peak memory ")
+    target_rec = _record("sim_core", peak_memory_mb=128.0)
+    legacy_with_key = _record("", peak_memory_mb=346.0)
+    legacy_with_key["key"] = {
+        "target": "",
+        "phase": "specialist:reviewer",
+        "flags": [],
+        "test_run": "",
+        "specialist": "reviewer",
+    }
+    legacy_phase_only = _record("", peak_memory_mb=362.0)
+    legacy_phase_only["key"] = {
+        "target": "",
+        "phase": "specialist:coverage_analyst",
+        "flags": [],
+        "test_run": "",
+    }
+    legacy_path = resource_history.history_path(tmp_path)
+    legacy_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "$schema": resource_history.SCHEMA,
+                "records": [target_rec, legacy_with_key, legacy_phase_only],
+            }
+        ),
+        encoding="utf-8",
+        newline="\n",
     )
+
+    loaded = resource_history.load_records(tmp_path)
+    assert [r["key"]["target"] for r in loaded] == ["sim_core"]
+
+    # Importing legacy history into SQLite preserves only Target rows and has no specialist column.
+    resource_history.append_records(tmp_path, [_record("synth_core", peak_memory_mb=256.0)])
+    imported = resource_history.load_records(tmp_path)
+    assert [r["key"]["target"] for r in imported] == ["sim_core", "synth_core"]
+    report = resource_history.render_report(resource_history.summarize(imported))
+    assert "Specialist" not in report
+    assert "sim_core" in report and "synth_core" in report
+
+    db_path = admission_db.admission_db_path(tmp_path)
+    with admission_db.open_read(db_path) as conn:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(resource_history)").fetchall()}
+    assert "specialist" not in cols
+    assert not hasattr(resource_history, "specialist_name")
+    assert not hasattr(job_resources, "record_specialist")
+    assert not hasattr(job_resources, "AgentCallUsage")

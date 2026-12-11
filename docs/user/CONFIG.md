@@ -89,11 +89,10 @@ To choose a Specialist's model, see [`[models]`](#model-selection-models).
 ## Jobs & concurrency (`[jobs]`)
 
 Every Flow or Specialist run is a **Job**. Every Job is admitted against a
-**Memory Budget**: a Job starts when its estimated memory fits in what the
+**Memory Budget**: a Job starts when its memory reservation fits in what the
 budget has left, and otherwise waits in a queue instead of failing. The queue
-has no limit: a Job waits until it runs or you cancel it. Specialists and mutation
-campaigns are admitted by memory too, and a Specialist waits when the budget is
-full. Running Jobs are never interrupted. For example:
+has no limit: a Job waits until it runs or you cancel it. Running Jobs are
+never interrupted. For example:
 
 ```toml
 [sandbox]
@@ -110,10 +109,12 @@ swap the budget is smaller, so fewer Jobs run at once: give the Sandbox
 Sandbox has no limit, so Booley starts from the machine's installed memory;
 `booley doctor` warns while it is unset.
 
-Booley reserves what the Job used on earlier runs
+Booley Flow Jobs reserve what they used on earlier runs
 ([resource history](#job-resource-history)), memory and swap together, plus a
-margin. With no record of its own, the Job borrows from the same step on the
-same Target, then anywhere in the Project. ASIC synthesis and FPGA
+margin. Specialists reserve a fixed amount, and a Mutation Flow reserves memory
+for each build and simulation. With no record of its own, a Flow Job borrows
+from the same step on the same Target, then anywhere in the Project. ASIC
+synthesis and FPGA
 implementation borrow only from the same Target, because their memory grows
 with the design: the first run of such a Target runs alone, and Booley says
 it has no measurement yet. A step with no record at all also runs alone. A
@@ -157,17 +158,14 @@ Seat Caps don't share commercial license seats between Projects. See
 
 ### Job resource history
 
-Booley measures every Job's peak memory, peak swap, CPU time, and wall-clock
-time, and keeps the newest 20 runs per Target and Job phase, with no overall
-cap. Each Specialist run that calls its Agent CLI is measured too (the Agent
-CLI's processes, not Booley's own, and not their temporary files) and kept 20
-per Specialist; Specialist runs do not change the figures of any Target. An
-entry with no run in the last 90 days is deleted the next time any Job records.
-Peak memory counts the Job's temporary files only when `TMPDIR` is on tmpfs.
-`booley resources` prints the run count, which counts each Job once, and the
-minimum, median, and maximum peak memory and wall-clock time for each, and the
-peak swap of an entry that swapped, with one line per Specialist after the
-Targets (`--json` for scripts). Use it to choose `[sandbox].memory`. Each Test
+Booley measures every Flow Job's peak memory, peak swap, CPU time, and
+wall-clock time, and keeps the newest 20 runs per Target and Job phase, with no
+overall cap. An entry with no run in the last 90 days is deleted the next time
+any Job records. Peak memory counts the Job's temporary files only when `TMPDIR`
+is on tmpfs. `booley resources` prints the run count, which counts each Job
+once, and the minimum, median, and maximum peak memory and wall-clock time for
+each, and the peak swap of an entry that swapped (`--json` for scripts). Use it
+to choose `[sandbox].memory`. Each Test
 Variant of a simulation has its own entry (`tests=first+slow`; the default
 Variant keeps the bare Test name), and the seeds of one Variant share it. A
 synthesis run also has an entry for each tool (`sv2v`, `yosys`, `openroad`).
@@ -184,25 +182,16 @@ unknown and run alone.
 ## Agent CLIs (`[agent]`)
 
 Booley runs the Developer Agent and the Specialists on an **Agent CLI**:
-Claude Code (`claude`) or Codex (`codex`).
+Claude Code (`claude`) or Codex (`codex`). Every Sandbox offers both; see
+[Agent CLI logins in the Sandbox](SANDBOX.md#agent-cli-logins-in-the-sandbox).
 
-```toml
-[agent]
-clis = ["claude", "codex"]   # every Agent CLI this Project may use
-default = "claude"           # the one used unless you pick another
-```
+A Specialist without a [`[models]`](#model-selection-models) entry runs on the
+first Agent CLI that is signed in (or has its API key, under
+`auth = "api_key"`), Claude Code before Codex. With none signed in, the
+Specialist fails and names what each CLI needs. To run a Specialist on a
+particular CLI, give it a `[models]` entry.
 
-- **`default`** runs Specialists unless a
-  [`[models]`](#model-selection-models) entry needs the other CLI. Without it,
-  the first entry of `clis` is the default.
-- **`clis`**: listing a second CLI lets a `[models]` entry run a Specialist on
-  it and makes it available inside the Sandbox (see
-  [Agent CLI logins in the Sandbox](SANDBOX.md#agent-cli-logins-in-the-sandbox)).
-  It also decides which agents Booley UI offers in the Sandbox. Without `clis`,
-  the Project uses only `default`.
-
-`booley init` asks for the default CLI (Enter picks `claude`) and keeps your
-answer on re-runs. `booley init --provider codex` skips the prompt.
+`[agent]` sets what bills each CLI and who commits in the Sandbox.
 
 ### Pinning what bills (`[agent] auth`)
 
@@ -211,7 +200,6 @@ pays:
 
 ```toml
 [agent]
-default = "claude"
 auth = "subscription"   # "subscription" or "api_key"
 ```
 
@@ -220,37 +208,31 @@ auth = "subscription"   # "subscription" or "api_key"
 - **`api_key`**: the API key pays.
 
 Leave `auth` out and the subscription pays, whatever API key is exported.
-`booley doctor` still fails on a missing `auth`, so the choice is on record.
 
-A single value applies to every CLI in `clis`. To bill each CLI differently,
-use a table with one entry per CLI; `booley doctor` fails for a CLI you leave
-out:
+A single value applies to both CLIs. To bill each CLI differently, use a
+table with one entry per CLI:
 
 ```toml
-[agent]
-clis = ["claude", "codex"]
-
 [agent.auth]
 claude = "subscription"
 codex = "api_key"
 ```
 
-A table may name only CLIs listed in `clis`.
+`booley doctor` checks each Agent CLI the Sandbox offers, and each CLI a
+`[models]` entry runs a Specialist on. A CLI is usable when it has the
+credential its `auth` accepts: a sign-in, a token, an API key, or the gateway.
 
-`booley doctor` checks that the credential you picked exists, so Booley never
-quietly bills the other one:
+- **No usable CLI**: Doctor fails when no offered CLI is usable.
+- **A `[models]` entry's CLI** that is not usable fails, naming the entry.
+- **Any other CLI** that is not usable warns, naming how to sign in or which
+  key to export.
 
-- **Any CLI in `clis`** whose `auth` is missing: fails, naming the value
-  `booley init` would record (`subscription` with a login, `api_key` with only
-  a key). Set it under `[agent]` or `[agent.auth]`, or re-run `booley init`.
-- **`subscription`**: inside the Sandbox, every listed CLI fails if it is not
-  signed in. On the host, Doctor defers `subscription` sign-in checks to the
-  Sandbox.
-- **`api_key`**: the default CLI (or any CLI a `[models]` entry runs a
-  Specialist on) fails without a key; another CLI in `clis` warns.
+On the host, `booley host doctor` leaves `subscription` sign-in to the
+Sandbox. It fails an `api_key` CLI without its key only when a `[models]`
+entry runs on that CLI, and warns otherwise.
 
-`booley init` records the policy it detects for each CLI in `clis`: one string
-when they agree, an `[agent.auth]` table when they differ. It keeps an explicit
+`booley init` records the policy it detects: one string when the CLIs agree,
+an `[agent.auth]` table when they differ. It keeps an explicit
 value; `booley init --auth api-key` (with a hyphen) records
 `api_key` without detection. Why to pick one:
 [Sign-in and billing](SETUP.md#sign-in-and-billing).
@@ -276,26 +258,23 @@ in the Sandbox warns when Git would use another identity, and names the fix.
 
 Each Specialist has its own `[models]` key. The model you name decides which
 Agent CLI runs that Specialist: `claude-*` models run on Claude Code and
-`gpt-*` models on Codex. That CLI must be listed in [`[agent] clis`](#agent-clis-agent):
+`gpt-*` models on Codex:
 
 ```toml
-[agent]
-clis = ["claude", "codex"]
-default = "claude"
-
 [models]
 reviewer = "gpt-6-astra"   # runs on Codex
 ```
 
-The `[models]` keys are `reviewer` and `coverage_analyst`. Any other key, a
-model that is neither `claude-*` nor `gpt-*`, or a model whose CLI isn't in
-`clis` stops Booley from loading the config, and `booley doctor` names the
-entry. `[models]` chooses Specialist models only: you choose a thread's model
-in Booley UI, and a Developer Agent outside it uses your Agent CLI's own model
-setting.
+The `[models]` keys are `reviewer` and `coverage_analyst`. Any other key, or a
+model that is neither `claude-*` nor `gpt-*`, stops Booley from loading the
+config, and `booley doctor` names the entry. A Specialist whose `[models]` CLI
+isn't signed in fails, naming the entry. `[models]` chooses Specialist models
+only: you choose a thread's model in Booley UI, and a Developer Agent outside
+it uses your Agent CLI's own model setting.
 
-A Specialist without an entry uses the default CLI's built-in model, so most
-Projects need no `[models]` at all:
+A Specialist without an entry runs on the
+[first usable Agent CLI](#agent-clis-agent) with that CLI's built-in model, so
+most Projects need no `[models]` at all:
 
 | Used by | Claude Code | Codex |
 |---|---|---|
@@ -340,21 +319,6 @@ Run this once on the host:
 git submodule update --init --recursive
 ```
 
-<details markdown>
-<summary>In stealth mode</summary>
-
-For baseline comparisons, `.booley` is its own Git repository, so initialize
-its submodules too:
-
-```bash
-git -C .booley submodule update --init --recursive
-```
-
-`booley measure` does not export `.booley` submodules. See
-[Stealth Mode](STEALTH.md).
-
-</details>
-
 Each selected submodule must be initialized locally and hold the objects for
 the commit the target revision pins. Otherwise the run stops with
 `submodule objects missing for <path>` and tells you to run
@@ -372,15 +336,6 @@ paths = ["deps/bus_pkg", "deps/axi_verif"]
 Without `paths`, every top-level submodule is exported; `paths = []` exports
 none. Unlisted submodules are left out of the export.
 Submodules nested inside a listed one are always exported.
-
-<details markdown>
-<summary>In stealth mode</summary>
-
-The list applies to the RTL repository only: baseline comparisons export every
-submodule of the `.booley` repository, while `booley measure` does not export
-`.booley` submodules. See [Stealth Mode](STEALTH.md).
-
-</details>
 
 ## Advanced setups
 

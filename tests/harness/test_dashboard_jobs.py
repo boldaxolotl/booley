@@ -390,10 +390,10 @@ def _old_session_jobs_world(tmp_path):
                 "created_at, promoted_at, timeout_s, schema_version, execution_id, owner_kind, "
                 "lease_state, lease_generation, owner_pid, owner_identity_kind, "
                 "owner_identity_scope, owner_start_token, budget_mb, reservation_mb, run_alone, "
-                "seats_json, wall_s, companion, unmeasured, queue_reason, job_json, admitted"
+                "seats_json, unmeasured, queue_reason, job_json, admitted"
                 ") VALUES ("
                 "?, ?, ?, 1, ?, ?, ?, ?, '[]', '2026-10-08T10:00:00Z', NULL, NULL, ?, NULL, "
-                "'process', 'active', 0, ?, ?, ?, ?, ?, ?, 0, '{}', NULL, 0, NULL, NULL, ?, NULL"
+                "'process', 'active', 0, ?, ?, ?, ?, ?, ?, 0, '{}', NULL, NULL, ?, NULL"
                 ")",
                 (
                     f"lease-{seq}",

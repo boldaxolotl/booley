@@ -12,6 +12,7 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 from booley.core.atomic_files import atomic_write_json
+from booley.core.booley_dir import create_build_folder
 from booley.core.directories import make_directories
 from booley.core.timefmt import utc_now_rfc3339
 from booley.presentation.colors import strip_ansi
@@ -37,6 +38,9 @@ class RunRootEndpoint(Protocol):
 
 class ReportRootEndpoint(RunRootEndpoint, Protocol):
     """Endpoint state needed to check whether the report directory vanished."""
+
+    # The Booley Directory whose ``build/`` holds the default report root, if selected.
+    _report_build_booley_dir: Path | None
 
     @property
     def args(self) -> Any: ...
@@ -285,6 +289,18 @@ def next_invocation_dir(endpoint: ReportingEndpoint, report_dir: Path) -> Path:
         return inv_dir
 
 
+def make_report_dir(endpoint: ReportRootEndpoint, directory: Path) -> None:
+    """Create *directory* at or below the report root, ``mkdir -p`` style.
+
+    Under the default report root, ``build/`` is first created holding its
+    ``.gitignore`` (ADR 0111); selecting that root creates nothing, so a refused
+    or dry run leaves the Booley Directory as it was.
+    """
+    if endpoint._report_build_booley_dir is not None:
+        create_build_folder(endpoint._report_build_booley_dir)
+    make_directories(directory)
+
+
 def reserve_invocation_dir(endpoint: ReportingEndpoint) -> Path | None:
     """Reserve the numbered report directory before ``write_report()``.
 
@@ -295,7 +311,7 @@ def reserve_invocation_dir(endpoint: ReportingEndpoint) -> Path | None:
     report_dir = endpoint.args.report_dir
     if report_dir is None:
         return None
-    make_directories(report_dir)
+    make_report_dir(endpoint, report_dir)
     if endpoint._reserved_invocation_dir is None:
         endpoint._reserved_invocation_dir = endpoint._next_invocation_dir(report_dir)
     return endpoint._reserved_invocation_dir
@@ -310,7 +326,7 @@ def write_report(endpoint: ReportingEndpoint, result: EndpointOutcome) -> Path |
     report_dir = endpoint.args.report_dir
     if report_dir is None:
         return None
-    make_directories(report_dir)
+    make_report_dir(endpoint, report_dir)
     if not endpoint._skip_report_detail_refresh:
         endpoint.refresh_report_detail(result)
     report = _report_document(endpoint, result)

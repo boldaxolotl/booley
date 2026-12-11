@@ -6,12 +6,13 @@ import errno
 import ipaddress
 import os
 import threading
+from pathlib import Path
 
 import pytest
 
 from booley.audit.diagnostic_results import Severity
 from tests.harness.doctor_environment_support import patch_doctor_environment
-from tests.harness.doctor_run_support import enter_sandbox, findings, run_doctor, write_project
+from tests.harness.doctor_run_support import findings, run_doctor, write_project
 from tests.harness.network_fake import NetworkFake
 from tests.time_budget import hang_guard_s
 
@@ -51,7 +52,6 @@ def sandbox_doctor(monkeypatch, tmp_path):
     for var in ("BOOLEY_EGRESS", "CLAUDECODE", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.delenv("https_proxy", raising=False)
-    enter_sandbox(monkeypatch)
     return tmp_path
 
 
@@ -64,7 +64,7 @@ def _rows(root, needle):
     ("mode", "resolves", "needle", "severity", "check_id", "fix", "flag"),
     [
         ("unproxied", False, "Unproxied Sandbox", Severity.WARN, "sandbox.unproxied", "", False),
-        (None, False, "does not resolve", Severity.FAIL, None, "BOOLEY_EGRESS=unproxied", False),
+        (None, False, "does not resolve", Severity.FAIL, None, "`booley bootstrap`", False),
         (None, True, "booley-proxy", Severity.PASS, None, "", False),
         ("bogus", True, "BOOLEY_EGRESS", Severity.FAIL, None, "`proxy` or `unproxied`", False),
         ("unproxied", True, "Unproxied Sandbox", Severity.WARN, "sandbox.unproxied", "", True),
@@ -120,10 +120,9 @@ def test_egress_mode_row(
 
 def test_unproxied_warning_is_waivable(sandbox_doctor, monkeypatch, network):
     monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")
-    waiver = (
-        b'version=1\n[[waiver]]\ncheck="sandbox.unproxied"\nreason="No proxy."\npermanent=true\n'
-    )
-    (sandbox_doctor / ".booley" / "doctor-waivers.toml").write_bytes(waiver)
+    doc = (Path(__file__).parents[2] / "docs/user/DOCTOR.md").read_text(encoding="utf-8")
+    example = doc.split("```toml\n", 1)[1].split("```", 1)[0]
+    (sandbox_doctor / ".booley" / "doctor-waivers.toml").write_bytes(example.encode())
 
     [row] = _rows(sandbox_doctor, "Unproxied Sandbox")
 
@@ -247,7 +246,7 @@ _BLOCK_OPEN = os.strerror(errno.EADDRNOTAVAIL)
             {_PROXY: ConnectionRefusedError()},
             "sandbox.egress-proxy",
             "refused",
-            "BOOLEY_EGRESS=unproxied",
+            "`booley bootstrap`",
         ),
         (
             "http://proxy.corp:3128",

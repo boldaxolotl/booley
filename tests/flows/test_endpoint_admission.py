@@ -599,10 +599,7 @@ def test_memory_admission_claims_the_estimated_reservation(
     with AdmissionGate(flow, _selection_prepared(flow, runtime)).enter() as context:
         (holder,) = _held(memory_runtime, job_slots.CLASS_MEMORY)
         assert holder.job == job_slots.JobLabel("run-7", "synth", "a")
-        # One phase with its own history: 1.0 s x the estimator's 1.25 headroom.
-        assert holder.memory == job_slots.MemoryClaim(
-            budget_mb=1000.0, reservation_mb=500.0, wall_s=1.25
-        )
+        assert holder.memory == job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=500.0)
         assert context.mode == "managed"
         assert context.memory_warning is None
 
@@ -696,63 +693,108 @@ def test_a_memory_admitted_job_lends_work_item_sizing(
         assert context.memory_sizing is None
 
 
-def test_mutation_coordinator_holds_a_zero_companion_claim(memory_runtime: Path) -> None:
-    """The coordinator is memory-class with a zero companion claim; its items still take claims (#3772)."""
+def test_mutation_coordinator_holds_a_zero_ordinary_claim(memory_runtime: Path) -> None:
+    """The coordinator holds a 0 MiB ordinary claim and is never requeued after OOM (#6820)."""
     from booley.flows.mutation.flow import MutationFlow
 
-    with AdmissionGate(MutationFlow()).enter() as context:
+    flow = MutationFlow()
+    with AdmissionGate(flow).enter() as context:
         assert context.mode == "managed"
         assert isinstance(context.outer_token, job_slots.SlotToken)
         assert context.outer_token.job_class == job_slots.CLASS_MEMORY
         (holder,) = _held(memory_runtime, job_slots.CLASS_MEMORY)
-        assert holder.memory == job_slots.MemoryClaim(
-            budget_mb=1000.0, reservation_mb=0.0, companion=True
-        )
+        assert holder.memory == job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=0.0)
+        assert not hasattr(holder.memory, "companion")
+        assert not flow.may_requeue_after_oom(_prepared(), context)
         assert context.memory_sizing is not None
         assert context.memory_sizing.booley_dir == memory_runtime
         assert context.memory_sizing.warnings == []
 
 
-def test_a_companion_coordinator_is_never_requeued_after_oom(memory_runtime: Path) -> None:
-    """A coordinator that came back run-alone would never run beside Specialists."""
-    from booley.flows.mutation.flow import MutationFlow
-
-    flow = MutationFlow()
-    with AdmissionGate(flow).enter() as context:
-        assert not flow.may_requeue_after_oom(_prepared(), context)
-
-
-def test_specialist_holds_a_companion_memory_reservation(memory_runtime: Path) -> None:
-    from booley.runtime.resource_history import SCHEMA
+def test_reviewer_reserves_fixed_memory_scaled_by_guide_fanout(
+    memory_runtime: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Reviewer reserves 512 MiB times guide fan-out as an ordinary claim before execution (AC1)."""
     from booley.specialists.reviewer import ReviewerSpecialist
+    from tests.memory_budget_support import pin_budget
 
-    def record(peak: float, specialist: str) -> dict[str, Any]:
-        return {
-            "key": {
-                "target": "",
-                "phase": f"specialist:{specialist}",
-                "flags": [],
-                "test_run": "",
-                "specialist": specialist,
-            },
-            "peak_memory_mb": peak,
-            "wall_s": 1.0,
-        }
+    pin_budget(monkeypatch, 2048)
+    for rel in ("rtl/dut.sv", "tb/tb.sv"):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("// authored\n", encoding="utf-8", newline="\n")
 
-    path = memory_runtime / "runtime" / "resources" / "history.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    records = [record(300, "reviewer"), record(346, "reviewer"), record(900, "other")]
-    path.write_text(json.dumps({"$schema": SCHEMA, "records": records}), encoding="utf-8")
+    cases = [
+        (["--scope", "rtl/dut.sv", "--category", "rtl", "--focus", "spec"], 512.0),
+        (["--scope", "rtl/dut.sv", "--category", "rtl", "--focus", "bugs"], 1024.0),
+        (["--scope", "tb/tb.sv", "--category", "tb", "--focus", "quality"], 1024.0),
+        (["--recheck", "prior.json"], 512.0),
+    ]
+    for args, expected_mb in cases:
+        reviewer = ReviewerSpecialist()
+        reviewer.parse_args(["--work-dir", str(tmp_path), *args])
+        with AdmissionGate(reviewer).enter() as context:
+            (holder,) = _held(memory_runtime, job_slots.CLASS_MEMORY)
+            assert holder.memory == job_slots.MemoryClaim(
+                budget_mb=2048.0, reservation_mb=expected_mb
+            )
+            assert not hasattr(holder.memory, "companion")
+            assert context.mode == "managed"
+            assert context.memory_warning is None
+        assert _held(memory_runtime, job_slots.CLASS_MEMORY) == []
 
-    with AdmissionGate(ReviewerSpecialist()).enter() as context:
-        (holder,) = _held(memory_runtime, job_slots.CLASS_MEMORY)
-        # 346 MiB x the estimator's 1.25 margin; half the 1,000 MiB budget is not reached.
-        assert holder.memory == job_slots.MemoryClaim(
-            budget_mb=1000.0, reservation_mb=432.5, companion=True
-        )
-        assert context.mode == "managed"
-        assert context.memory_warning is None
-    assert _held(memory_runtime, job_slots.CLASS_MEMORY) == []
+
+def test_specialist_admission_and_run_never_read_or_write_resource_history(
+    memory_runtime: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Specialists reserve fixed memory without reading or writing Resource History (AC2)."""
+    from booley.flows import memory_admission
+    from booley.runtime import auth_token
+    from booley.specialists.reviewer import ReviewerSpecialist
+    from tests.mcp_tools.reviewer_support import install_agent
+    from tests.memory_budget_support import pin_budget
+
+    pin_budget(monkeypatch, 2048)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
+    # The scripted agent stands in for the provider; the launch still checks for a sign-in.
+    monkeypatch.setattr(  # boundary: the host's Agent CLI sign-ins
+        auth_token, "cli_logged_in", lambda *_a, **_kw: True
+    )
+    dut = tmp_path / "rtl" / "dut.sv"
+    dut.parent.mkdir(parents=True, exist_ok=True)
+    dut.write_text("// authored\n", encoding="utf-8", newline="\n")
+    install_agent(monkeypatch)
+
+    def forbid(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Specialist must not touch Resource History")
+
+    monkeypatch.setattr(memory_admission, "load_records", forbid)
+    monkeypatch.setattr(memory_admission, "history_revision", forbid)
+    monkeypatch.setattr(resource_history, "load_records", forbid)
+    monkeypatch.setattr(resource_history, "history_revision", forbid)
+    monkeypatch.setattr(resource_history, "append_records", forbid)
+
+    reviewer = ReviewerSpecialist()
+    reviewer.parse_args(
+        [
+            "--work-dir",
+            str(tmp_path),
+            "--scope",
+            "rtl/dut.sv",
+            "--category",
+            "rtl",
+            "--focus",
+            "spec",
+            "--spec-text",
+            "Reset drives q low.",
+        ]
+    )
+    result = reviewer.execute_prepared()
+    assert result.exit_code == 0, result.outcome.report_text
+    db_path = admission_db.admission_db_path(memory_runtime)
+    if db_path.exists():
+        with admission_db.open_read(db_path) as conn:
+            assert "resource_history" not in admission_db.list_user_tables(conn)
 
 
 def test_memory_claim_of_a_job_without_requests_names_the_selected_target(
@@ -847,10 +889,7 @@ def test_lint_job_reserves_its_largest_target_estimate(
     with AdmissionGate(flow, prepared).enter() as context:
         (holder,) = _held(memory_runtime, job_slots.CLASS_MEMORY)
         # The 600 MiB peak of Target b, with the estimator's headroom.
-        # The lint covers two Targets: 2 x 1.25 s of own wall-clock.
-        assert holder.memory == job_slots.MemoryClaim(
-            budget_mb=1000.0, reservation_mb=750.0, wall_s=2.5
-        )
+        assert holder.memory == job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=750.0)
         assert context.mode == "managed"
 
     assert _held(memory_runtime, job_slots.CLASS_MEMORY) == []
@@ -866,7 +905,7 @@ def test_custom_flow_job_reserves_its_flow_phase(memory_runtime: Path) -> None:
 
         with AdmissionGate(flow, prepared).enter():
             (holder,) = _held(memory_runtime, job_slots.CLASS_MEMORY)
-            expected = job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=500.0, wall_s=1.25)
+            expected = job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=500.0)
             assert holder.memory == expected, target
 
         assert _held(memory_runtime, job_slots.CLASS_MEMORY) == [], target
@@ -1000,7 +1039,7 @@ def test_fpga_job_runs_beside_another_vivado_job_under_a_cap_of_two(
         holders = _held(memory_runtime, job_slots.CLASS_MEMORY)
         (mine,) = (token for token in holders if token.seq != first.seq)
         assert mine.memory == job_slots.MemoryClaim(
-            budget_mb=1000.0, reservation_mb=500.0, wall_s=1.25, seats=(("vivado", 2),)
+            budget_mb=1000.0, reservation_mb=500.0, seats=(("vivado", 2),)
         )
         assert len(holders) == 2
 
@@ -1037,9 +1076,7 @@ def test_jobs_owing_no_seat_ignore_seat_caps(memory_runtime: Path, runtime: Path
     flow = AsicSynthesizeFlow()
     with AdmissionGate(flow, _selection_prepared(flow, runtime)).enter():
         (holder,) = _held(memory_runtime, job_slots.CLASS_MEMORY)
-        assert holder.memory == job_slots.MemoryClaim(
-            budget_mb=1000.0, reservation_mb=500.0, wall_s=1.25
-        )
+        assert holder.memory == job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=500.0)
 
     # A disabled FPGA Flow reaches its own refusal instead of a seat refusal.
     _write_jobs(memory_runtime, None, fpga_enabled=False)
@@ -1047,9 +1084,7 @@ def test_jobs_owing_no_seat_ignore_seat_caps(memory_runtime: Path, runtime: Path
     fpga, prepared = _fpga_prepared(runtime)
     with AdmissionGate(fpga, prepared).enter():
         (holder,) = _held(memory_runtime, job_slots.CLASS_MEMORY)
-        assert holder.memory == job_slots.MemoryClaim(
-            budget_mb=1000.0, reservation_mb=500.0, wall_s=1.25
-        )
+        assert holder.memory == job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=500.0)
 
 
 def test_memory_admitted_job_shrinks_when_a_phase_ends(
@@ -1140,12 +1175,10 @@ def test_oom_killed_job_is_requeued_once_to_run_alone(
 
     assert len(harness.invocations) == 2
     first, second = claims
-    assert first.memory == job_slots.MemoryClaim(
-        budget_mb=1000.0, reservation_mb=500.0, wall_s=1.25
-    )
+    assert first.memory == job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=500.0)
     assert first.queue_reason is None
     # The requeued attempt claims the whole budget, with the reason in its entry.
-    assert second.memory == job_slots.MemoryClaim(budget_mb=1000.0, run_alone=True, wall_s=1.25)
+    assert second.memory == job_slots.MemoryClaim(budget_mb=1000.0, run_alone=True)
     assert second.queue_reason == REQUEUE_REASON
     # The caller sees the requeue and the final attempt's result.
     assert result.exit_code == 0
@@ -1751,6 +1784,11 @@ def test_admission_and_history_resolve_linked_worktree_common_state(
             context.slot_store.root.resolve()
             == job_slots.slots_dir(project_b / ".booley").resolve()
         )
-    job_resources.record_specialist("reviewer", [], 0)
+    measurement = job_resources.JobMeasurement(0.25, job_resources.Usage(), {}, None, None, None)
+    process = SimpleNamespace(
+        returncode=0, timed_out=False, oom_killed=False, host_oom_kill=False, duration_s=1.0
+    )
+    label = job_resources.ResourceLabel("top", "synth")
+    job_resources.record_command("synth", label, (), measurement, process)
     assert len(resource_history.load_records(project_b / ".booley")) == 1
     assert resource_history.load_records(wt / ".booley") == []

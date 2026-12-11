@@ -1,8 +1,7 @@
 """Host-side Doctor diagnostic producers.
 
 Returns frozen ``DiagnosticReport`` and typed result dataclasses without
-presentation coupling so ``booley doctor`` (and future host-only entry points)
-can share host diagnostic logic cleanly.
+presentation coupling, for ``booley host doctor`` to compose.
 """
 
 from __future__ import annotations
@@ -13,17 +12,16 @@ import re
 import shutil
 import subprocess
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from booley.audit import resource_policy
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.agent import env_auth_handoff, gateway_handoff_active
 from booley.config.gateway import GATEWAY_AUTH
 from booley.config.sandbox import project_image_name
-from booley.core import docker_cli, sandbox_detection
+from booley.core import booley_dir_parts, docker_cli, sandbox_detection
 from booley.core.boundary import require_list, require_str_value
 from booley.harness import host_diagnostics, image_lifecycle
 from booley.harness.setup import readiness
@@ -32,20 +30,17 @@ from booley.harness.setup.readiness import ProjectAudit
 from booley.runtime import auth_token, runtime_context, sandbox_spec, session
 from booley.runtime import host_docker as idk
 from booley.runtime.images import (
-    DockerImageError,
     IdentityStatus,
     ImageLifecycleError,
     ImageProvenanceError,
     ProjectImageScope,
     compare_issued_build,
-    probe_docker_host_memory,
 )
 from booley.runtime.images import Intent as ImageLifecycleIntent
 from booley.runtime.images import Status as ImageLifecycleStatus
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 
 _CONTAINER_CLI = "doc" + "ker"
-_AGENT_APP_LABELS = {auth_token.APP_CLAUDE: "Claude Code", auth_token.APP_CODEX: "Codex"}
 
 # Both runtime-marker failures share one fix: the marker is baked by
 # the sandbox image build, and the derived-image drift gotcha means the base
@@ -79,27 +74,7 @@ class HostSandboxIssuanceRequest:
     sandbox: ProjectAudit
     docker_exe: str | None
     image: str
-    declared_provider: str | None
-    declared_clis: tuple[str, ...] | None
     fpga_enabled: bool
-
-
-def _merge_reports(*reports: DiagnosticReport) -> DiagnosticReport:
-    """Combine ordered diagnostic reports while preserving detail finding offsets."""
-    findings = tuple(finding for report in reports for finding in report.findings)
-    offsets: list[tuple[int, DiagnosticReport]] = []
-    offset = 0
-    for report in reports:
-        offsets.append((offset, report))
-        offset += len(report.findings)
-    details = tuple(
-        replace(
-            detail, after_finding=detail.after_finding + base if detail.after_finding > 0 else 0
-        )
-        for base, report in offsets
-        for detail in report.details
-    )
-    return DiagnosticReport(findings, details)
 
 
 def inspect_host_prerequisites(project_root: Path) -> host_diagnostics.HostDiagnosticResult:
@@ -110,8 +85,6 @@ def inspect_host_prerequisites(project_root: Path) -> host_diagnostics.HostDiagn
 
 def inspect_sandbox_recovery() -> SandboxRecoveryResult:
     """Warn, before any Sandbox entry, when a lifecycle command must complete recovery."""
-    if runtime_context.inside_session_runtime():
-        return SandboxRecoveryResult(DiagnosticReport())
     try:
         pending = session.recovery_pending()
     except session.SessionError as exc:
@@ -122,7 +95,7 @@ def inspect_sandbox_recovery() -> SandboxRecoveryResult:
     findings = Findings()
     findings.warn(
         f"{error}; Doctor skips the checks that need the Sandbox",
-        "run `booley session up`, which completes the recovery, then rerun `booley doctor`",
+        "run `booley session up`, which completes the recovery, then rerun `booley host doctor`",
         check_id="host.sandbox-recovery-pending",
     )
     return SandboxRecoveryResult(findings.report(), startup_error=error)
@@ -138,16 +111,8 @@ def inspect_host_worktree_portability(
     return readiness.inspect_worktree_portability(request)
 
 
-def expected_sandbox_spec(
-    project_root: Path,
-) -> Callable[[str | None], sandbox_spec.SandboxSpec] | None:
-    """How inspection rebuilds the spec ``booley init`` would issue; ``None`` in a Sandbox.
-
-    Inside a Sandbox the host inputs init reads are invisible, so inspection
-    leaves spec drift to host Doctor.
-    """
-    if runtime_context.inside_session_runtime():
-        return None
+def expected_sandbox_spec(project_root: Path) -> Callable[[str | None], sandbox_spec.SandboxSpec]:
+    """How inspection rebuilds the spec ``booley init`` would issue."""
     from booley.harness import init_cmd
 
     return functools.partial(init_cmd.current_interactive_spec, project_root)
@@ -163,19 +128,6 @@ def image_env(docker_exe: str, image: str) -> list[Any]:
         template="{{json .Config.Env}}",
         require=require_list,
     )
-
-
-def image_env_value(docker_exe: str, image: str, key: str) -> str | None:
-    """Return the baked value of env var *key* in *image*, or None if unset."""
-    try:
-        env_list = image_env(docker_exe, image)
-    except (docker_cli.InspectError, subprocess.SubprocessError, FileNotFoundError):
-        return None
-    prefix = f"{key}="
-    for entry in env_list:
-        if isinstance(entry, str) and entry.startswith(prefix):
-            return entry[len(prefix) :]
-    return None
 
 
 def inspect_image_runtime_marker(docker_exe: str | None, sandbox_image: str) -> DiagnosticReport:
@@ -230,21 +182,9 @@ def inspect_host_runtime_location(docker_exe: str | None, sandbox_image: str) ->
             check_id="sandbox.runtime-marker",
         )
     _check_host_agent_session(findings)
-    return _merge_reports(
+    return DiagnosticReport.merge(
         findings.report(), inspect_image_runtime_marker(docker_exe, sandbox_image)
     )
-
-
-def read_docker_host_memory(
-    docker_exe: str | None, sandbox_image: str
-) -> tuple[resource_policy.HostMemory | None, str]:
-    """Probe the Docker host's memory and swap, or return ``None`` with the error detail."""
-    if docker_exe is None:
-        return None, "Docker is not available"
-    try:
-        return probe_docker_host_memory(sandbox_image), ""
-    except DockerImageError as exc:
-        return None, str(exc)
 
 
 def docker_image_exists(image: str, *, docker_exe: str | None = None) -> bool:
@@ -344,7 +284,7 @@ def _check_custom_image_freshness(
         return
     if image == DOCKER_IMAGE or image == project_image_name(project.project_root):
         return
-    dockerfile = project.common_booley_dir / "docker" / "Dockerfile"
+    dockerfile = booley_dir_parts.PROJECT_DOCKER.under(project.common_booley_dir) / "Dockerfile"
     if not dockerfile.is_file():
         return
     created = image_created_epoch(docker_exe, image)
@@ -425,8 +365,6 @@ def inspect_host_sandbox_issuance(request: HostSandboxIssuanceRequest) -> Diagno
         request.sandbox.project_root,
         request.image,
         request.docker_exe,
-        declared_provider=request.declared_provider,
-        declared_clis=request.declared_clis,
         eda=request.sandbox.eda,
         fpga_enabled=request.fpga_enabled,
         booley_dir=request.sandbox.booley_dir,
@@ -434,7 +372,7 @@ def inspect_host_sandbox_issuance(request: HostSandboxIssuanceRequest) -> Diagno
         checkout=request.project.project_root,
     )
     git_request = session.InteractiveGitRequest(request.project.booley_dir)
-    return _merge_reports(
+    return DiagnosticReport.merge(
         session.inspect_runtime(runtime_request).report,
         session.inspect_interactive_git(git_request),
     )
@@ -468,10 +406,9 @@ def inspect_host_gateway_handoff() -> DiagnosticReport:
 def inspect_host_subscription_note(cli: str) -> DiagnosticReport:
     """Note on the host that *cli*'s subscription sign-in is graded inside the Sandbox."""
     findings = Findings()
-    label = _AGENT_APP_LABELS[cli]
+    label = auth_token.AGENT_CLI_LABELS[cli]
     findings.note(
         f"{label}: subscription sign-in is checked inside the Sandbox; "
-        "run `booley doctor` in a T3 Code thread's terminal to check it "
-        "(from a host shell: `booley session enter -- booley doctor`)"
+        f"run {sandbox_detection.sandbox_doctor()} to check it"
     )
     return findings.report()

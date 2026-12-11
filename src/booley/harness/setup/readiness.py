@@ -10,21 +10,22 @@ from __future__ import annotations
 
 import re
 import subprocess
+import sys
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from booley.audit import agent_schema, config_common, flow_schema, project_schema
+import booley
+from booley.audit import agent_schema, config_common, flow_schema, host_environment, project_schema
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.eda import EdaConfig, parse_eda_config
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths, linked_worktree_main, resolve_main_checkout_root
 from booley.core.booley_dir_parts import in_linked_worktree
-from booley.core.booley_layout import BooleyLayoutError
 from booley.core.config_paths import resolve_toml
 from booley.core.host_shell import quote_arg
-from booley.fusesoc import fusesoc_registry
 from booley.harness.bootstrap import RELATIVE_WORKTREE_MIN_GIT_VERSION, parse_git_version
 from booley.harness.setup import stealth_retirement
 from booley.harness.setup.git_repo_policy import (
@@ -32,7 +33,7 @@ from booley.harness.setup.git_repo_policy import (
     read_local_config,
     worktree_policy_repositories,
 )
-from booley.harness.setup.guidance_links import CANON_NAME, guidance_links_current
+from booley.harness.setup.guidance_links import guidance_links_current
 from booley.harness.setup.line_endings import (
     LineEndingMode,
     LineEndingObservation,
@@ -51,6 +52,7 @@ _REQUIRED_FLOW_TABLES = ("sim", "lint", "synth")
 _GUIDANCE_BTOOL_MARKER = "booley_status"
 _GUIDANCE_SANDBOX_MARKERS = ("inside the sandbox", "session runtime")
 _STATE_TRANSIENT_DIR_NAMES = frozenset({"build", "_build", ".runtime", ".git", "tmp"})
+MIN_PY = (3, 11)
 
 
 @dataclass(frozen=True)
@@ -118,13 +120,41 @@ def check_guidance(project: ProjectAudit) -> DiagnosticReport:
 def check_booley_dir_cores(project: ProjectAudit) -> DiagnosticReport:
     """Grade authored cores; never repairs."""
     report = Findings()
-    _check_booley_dir_cores(project.project_root, project.booley_dir, report)
+    _check_booley_dir_cores(project.booley_dir, report)
     return report.report()
 
 
 def inspect_stealth_leftovers(project_root: Path) -> DiagnosticReport:
     """Report what Stealth Mode left on disk; never repairs."""
     return stealth_retirement.inspect_stealth_leftovers(project_root)
+
+
+def inspect_installation() -> DiagnosticReport:
+    """Check the running Python version and the installed Booley package."""
+    report = Findings()
+    version = sys.version_info
+    add_environment_finding(
+        host_environment.audit_python_version((version.major, version.minor), MIN_PY), report
+    )
+    report.pass_(f"booley package v{booley.__version__}")
+    add_environment_finding(host_environment.audit_legacy_distribution(), report)
+    return report.report()
+
+
+def add_environment_finding(
+    finding: host_environment.EnvironmentFinding, report: Findings
+) -> None:
+    """Add one environment audit finding to *report* at its own severity."""
+    severity = finding.severity
+    if severity is host_environment.EnvironmentSeverity.PASS:
+        report.pass_(finding.message)
+    elif severity is host_environment.EnvironmentSeverity.SKIP:
+        report.skip(finding.message)
+    elif severity is host_environment.EnvironmentSeverity.FAIL:
+        report.fail(finding.message, finding.fix)
+    else:
+        assert finding.check_id is not None
+        report.warn(finding.message, finding.fix, check_id=finding.check_id)
 
 
 def inspect_line_endings(request: LineEndingInspectionRequest) -> DiagnosticReport:
@@ -305,12 +335,12 @@ def _inspect_git_versions(
         elif runtime_context.in_hand_written_sandbox():
             report.note(
                 "host Git capability is unknown in a Sandbox Booley did not create",
-                "if a host also opens this checkout, run `booley doctor` there",
+                "if a host also opens this checkout, run `booley host doctor` on the host",
             )
         else:
             report.warn(
                 "host Git capability is unknown inside the Sandbox",
-                "run `booley doctor` on the host",
+                "run `booley host doctor` on the host",
                 check_id="git.worktree-portability",
                 subject="host-git",
             )
@@ -318,7 +348,14 @@ def _inspect_git_versions(
     _report_git_version("host Git", current, report)
     sandbox = (
         _git_version_at(
-            request.docker_exe, "run", "--rm", request.sandbox_image, "git", "--version"
+            request.docker_exe,
+            "run",
+            "--rm",
+            # Inspection never pulls: a missing image leaves its Git unverified.
+            "--pull=never",
+            request.sandbox_image,
+            "git",
+            "--version",
         )
         if request.docker_exe
         else None
@@ -441,26 +478,15 @@ def _worktree_metadata_problems(worktree: Path) -> tuple[str, ...]:
 
 
 def _live_worktree_paths(project: ProjectAudit) -> tuple[Path, ...]:
-    # Git's registry is shared by every checkout of the repository, so any of them lists
-    # the linked worktrees: T3 Code's anywhere on disk and old ones under .booley/worktrees/.
+    # Git's registry is shared by every checkout of the Project repository, so any of
+    # them lists its linked worktrees: T3 Code's anywhere on disk and old ones under
+    # .booley/worktrees/. A `.git` left inside a Booley Directory is not inspected.
     main = resolve_main_checkout_root(project.project_root)
     try:
         entries = list_worktrees(main)
     except (subprocess.TimeoutExpired, OSError):
         return ()
-    worktrees: list[Path] = []
-    for entry in entries[1:]:
-        outer = entry.path
-        if not (outer / ".git").is_file():
-            continue
-        worktrees.append(outer)
-        try:
-            paired = BooleyPaths.for_checkout(outer).checkout_dir
-        except (FileNotFoundError, ValueError, BooleyLayoutError):
-            continue  # No Booley Directory, or a retired layout: only the outer is checked.
-        if paired.is_relative_to(outer) and (paired / ".git").is_file():
-            worktrees.append(paired)
-    return tuple(worktrees)
+    return tuple(entry.path for entry in entries[1:] if (entry.path / ".git").is_file())
 
 
 def _inspect_live_worktrees(project: ProjectAudit, report: Findings) -> None:
@@ -494,7 +520,7 @@ def _check_project_setup(
     """Strictly parse and validate Booley project setup files."""
     report.pass_(f"Booley Directory found: {booley_dir}")
 
-    configs_path = booley_dir / "configs.toml"
+    configs_path = booley_dir_parts.CONFIGS_TOML.under(booley_dir)
     if configs_path.is_file():
         report.warn(
             "configs.toml is ignored: Booley no longer reads it",
@@ -504,7 +530,7 @@ def _check_project_setup(
         )
 
     init_checkout = runtime_context.booley_dir_init_checkout(booley_dir, project_root)
-    booley_toml = _load_toml(booley_dir / "booley.toml", report, init_checkout)
+    booley_toml = _load_toml(booley_dir_parts.BOOLEY_TOML.under(booley_dir), report, init_checkout)
     if booley_toml is None:
         return None
 
@@ -580,11 +606,14 @@ def _validate_booley_toml(
     valid &= _add_config_audit(project_schema.audit_ignored_settings(data), report)
     valid &= _add_config_audit(project_schema.audit_known_tables(data), report)
     valid &= _add_config_audit(project_schema.audit_features_table(data), report)
+    valid &= _add_config_audit(project_schema.audit_synth_waivers_table(data), report)
     from booley.mcp.registry import discover_mcp_tools
 
     specialists = {
         endpoint.name
-        for endpoint in discover_mcp_tools(project_mcp_tools_dir=booley_dir / "mcp_tools")
+        for endpoint in discover_mcp_tools(
+            project_mcp_tools_dir=booley_dir_parts.MCP_TOOLS.under(booley_dir)
+        )
         if endpoint.kind == "specialist"
     }
     valid &= _add_config_audit(project_schema.audit_specialist_table(data, specialists), report)
@@ -618,7 +647,7 @@ def _check_agents_md(project: ProjectAudit, report: Findings) -> None:
     The canonical AGENTS.md lives in the Booley Directory; the Project Root
     only carries generated AGENTS.md/CLAUDE.md links to it.
     """
-    canon = project.booley_dir / CANON_NAME
+    canon = booley_dir_parts.AGENTS_MD.under(project.booley_dir)
     if not canon.is_file():
         report.note("project guidance file missing; run setup guidance when ready")
         return
@@ -675,10 +704,10 @@ def _in_nested_git_checkout(relative: Path, booley_dir: Path) -> bool:
     )
 
 
-def _check_booley_dir_cores(project_root: Path, booley_dir: Path, report: Findings) -> None:
-    """Diagnose leftover, stranded and colliding authored cores."""
-    cores_root = booley_dir / "cores"
-    # Unfiltered: Booley's core scan still reads every subfolder, ``cores/tmp`` included.
+def _check_booley_dir_cores(booley_dir: Path, report: Findings) -> None:
+    """Diagnose leftover and stranded authored cores."""
+    cores_root = booley_dir_parts.CORES.under(booley_dir)
+    # Unfiltered: Booley reads no core here, so report every one, ``cores/tmp`` included.
     leftover = sorted(cores_root.rglob("*.core"))
     if leftover:
         names = ", ".join(p.relative_to(cores_root).as_posix() for p in leftover)
@@ -710,13 +739,3 @@ def _check_booley_dir_cores(project_root: Path, booley_dir: Path, report: Findin
         )
     else:
         report.pass_("no authored .core stranded in the Booley Directory")
-
-    try:
-        TargetCatalog.build(project_root).list()
-    except fusesoc_registry.CoreCollisionError as exc:
-        report.fail(str(exc), "rename or delete one of the colliding cores")
-    except fusesoc_registry.FuseSocError:
-        # Unreadable/misnamed cores are the core-audit checks' beat, not ours.
-        return
-    else:
-        report.pass_("no VLNV collision between authored cores")

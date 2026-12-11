@@ -33,7 +33,7 @@
 | # | Decision | What it decides | Internal key | Value | Resolution | Confidence | Evidence / why | Open question |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | Which jobs should Booley execute for you (simulate, lint, synthesize, FPGA build)? | Select the Booley Flows and a build Target for each job so only intended work runs. | Flows: enabled + Target per flow |  |  |  |  |  |
-| 2 | Where do Booley's build descriptions (`.core` files) live, and what are the build configurations called? | Choose who owns each build description and its Target names; placement follows the git-history choice. | `.core` ownership/placement strategy & target names (must agree with row 16) |  |  |  |  |  |
+| 2 | Where do Booley's build descriptions (`.core` files) live, and what are the build configurations called? | Choose who owns each build description and its Target names. | `.core` ownership/placement strategy & target names |  |  |  |  |  |
 | 3 | Which module is the top of the design? Does it need a flat-port wrapper? | Select the entry module for each job and adapt interface ports when the simulator needs flat signals. | Toplevel(s); flat-port wrapper? |  |  |  |  |  |
 | 4 | Are your testbenches SystemVerilog, cocotb (Python), or both? | Choose how tests run and how their results are read; this controls the build and test layout. | Testbench flavor (sv/cocotb/mixed) |  |  |  |  |  |
 | 5 | Which log lines mean pass, fail, timeout, or bad input? | Recognize test outcomes without false passes; failure wins ties, and cocotb uses its result file. | Pass/fail/timeout/input-error sentinels (fail wins ties) |  |  |  |  |  |
@@ -49,11 +49,9 @@
 | 13 | How long can jobs run, and how much memory does the heaviest synthesis need? | Set time limits and plan measurements over the synthesis matrix so large jobs have enough memory. | Timeouts, heaviest synth calibration Target, & sandbox memory |  |  |  |  |  |
 | 14 | Which licensed commercial EDA tools may Booley use, and with whose license approval? | Record the approved installation, License Profile, and Project Grant so licensed EDA use has explicit authority. | Commercial EDA provisioning and grant |  |  |  |  |  |
 | 15 | Do you want an `AGENTS.md` guide for Developer Agents working on this repo? | Decide whether to create or merge agent guidance and which documented project gotchas it should retain. | AGENTS.md (wanted? merge fate; gotchas) |  |  |  |  |  |
-| 16 | Keep Booley out of your git history? | Hidden keeps `.booley/` untracked and enables stealth mode; open commits the config and uses native cores. | Git footprint: stealth `.booley/` or open native cores; ignore repository-native `.core` files? |  |  |  |  |  |
 | 17 | Turn off any Specialist (AI reviewer, coverage analyst) from the start? | Keep optional AI helpers available by default, or record the ones you deliberately disable. | Specialists explicitly disabled from the start (reviewer, …) |  |  |  |  |  |
 | 18 | Cross-check Booley's results against your existing scripts (parity check)? | Compare results after setup only when both paths use the same EDA tool; propose sim for an identical runnable script, otherwise none. | Parity check (optional): native EDA-tool match per phase → tier, else `none` |  |  |  |  |  |
-| 19 | Which AI provider and account does Booley use? | Preserve the provider and authentication selected during initialization; ask only for missing fields. | Agent backend: preserve the `[agent] default` (or older `provider`) + `auth` selected by `booley init`; ask only for a missing field |  |  |  |  |  |
-| 20 | Keep AI/tool names out of commit messages (stealth)? | Record the git-history answer’s commit-message scrub policy; existing explicit config wins. | `[stealth]`: history scrub; required by row 16 when hidden cores are authored |  |  |  |  |  |
+| 19 | Which account pays for the AI agents? | Preserve the billing policy selected during initialization; ask only when it is missing. | Agent backend: preserve the `[agent] auth` selected by `booley init`; ask only for a missing value |  |  |  |  |  |
 | 21 | Keep setup's scratch evidence, or clean it up? | Preserve durable configuration and reports; minimal removes the run's scratch root, while diagnostic keeps it. | Setup artifact retention: `minimal` (recommended) or `diagnostic` |  |  |  |  |  |
 | 23 | Swap generic cells for your foundry library's cells (Tech Cell Replacement)? | Record one shared mapping and evidence for all synthesis builds; not applicable when synthesis is disabled. | Tech Cell Replacement: one Project-wide mapping shared by enabled synthesis Targets; `evidence-forced: not applicable` when synthesis is disabled |  |  |  |  |  |
 
@@ -66,8 +64,8 @@
      `user-confirmed`, `inferred`, or `review` (user judgment, or a
      low-confidence inference — starred for the user to audit).
      Confidence column: high/medium/low for `inferred` rows; `—` otherwise.
-     Rows 16/17/19/20 are never evidence-forced. Rows 17 and 18 are
-     defaults-block rows, not grill rows; 16+20 are asked as one question.
+     Rows 17/19 are never evidence-forced. Rows 17 and 18 are
+     defaults-block rows, not grill rows.
      When filling §2, split the canonical table into three sub-tables with the
      same columns and global numbering: ### Decisions you made
      (user-confirmed, and unattended review rows), ### Defaults accepted
@@ -89,7 +87,7 @@
 - **Liberty input:** <path and verification evidence>
 - **LEF input (physical mode):** <path and verification evidence, or N/A>
 - **Authoritative Project-owned replacement location:** <one tracked Project
-  path, or one `.booley/` path for a hidden Project>
+  path>
 
 #### Project inventory
 
@@ -138,7 +136,7 @@
 
 - [ ] <check — e.g. `fusesoc --cores-root <dir> run --setup --work-root "$(mktemp -d)" --target <target> <vlnv>`
       (raw fusesoc, for in-tree cores only: `--cores-root` before `run`,
-      no `<vlnv>#<target>` form; for a stealth core, `booley targets <name>`)>
+      no `<vlnv>#<target>` form)>
 - [ ] <check — e.g. compile one firmware file with the project's exact `-march` flags>
 - [ ] <check — e.g. the packed-struct toplevel passes the synthesis RTL frontend (sv2v)>
 - [ ] <check — e.g. time each smoke candidate and re-pin row 6 to the measured fastest>

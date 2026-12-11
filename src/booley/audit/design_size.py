@@ -8,8 +8,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from booley.fusesoc import fusesoc_registry
 from booley.targets.catalog import TargetCatalog
+from booley.targets.domain import FuseSocError
 
 HDL_SUFFIXES = frozenset({".v", ".sv", ".vh", ".svh"})
 SKIP_DIRECTORIES = frozenset(
@@ -59,7 +59,7 @@ def _configured_hdl_paths(project_root: Path, targets: Iterable[str]) -> set[Pat
     for target in targets:
         try:
             inspection = catalog.inspect(catalog.select(target))
-        except fusesoc_registry.FuseSocError:
+        except FuseSocError:
             continue
         for relative in (*inspection.rtl_files, *inspection.tb_files):
             path = project_root / relative

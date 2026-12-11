@@ -1,9 +1,8 @@
 """``booley worktree prepare [PATH]``: prepare a linked worktree made by Git or T3 Code.
 
 The worktree gets a Booley Directory, Git settings, and the post-setup hook, and the
-run undoes what it created when a step fails. A Versioned Booley Directory gets a Paired
-Checkout on ``booley-worktree/<folder>`` at its last commit (uncommitted files are named in
-a warning and left out); a non-versioned Booley Directory gets a Snapshot. After the
+run undoes what it created when a step fails. The worktree gets a Snapshot of the Booley
+Directory, or nothing when Git tracks it. After the
 post-setup hook, prepare links the root AGENTS.md and CLAUDE.md to the worktree's own
 guidance file (a failure there only warns).
 """
@@ -16,6 +15,7 @@ import sys
 from pathlib import Path
 
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.booley_layout import BooleyLayoutError
 from booley.runtime.project_prepare import find_post_setup_hook, prepare_project
@@ -25,9 +25,6 @@ from booley.runtime.worktrees import (
     rollback_prepared_worktree,
     skipped_line,
 )
-
-# Left-out Project files named in the warning before it falls back to a count.
-_LEFT_OUT_LISTED = 10
 
 
 def add_subparser(subparsers: argparse._SubParsersAction) -> None:
@@ -47,12 +44,8 @@ def _add_prepare_parser(commands: argparse._SubParsersAction) -> None:
         help="Give a worktree made with Git or T3 Code its own Booley Directory",
         description=(
             "Prepare the linked worktree at PATH (default: the current directory), made "
-            "by Git or T3 Code. It gets a Paired Checkout on booley-worktree/<folder> from the Booley Directory repository's "
-            "last commit (uncommitted files are named in a warning and left out), or a "
-            "Snapshot, or nothing when Git tracks the Booley Directory. It also prunes "
-            "the Booley Directory repository's registrations whose folders are gone and "
-            "deletes the booley-worktree/* branches no checkout has when all their commits "
-            "are on its branch, applies the worktree Git settings, runs the post-setup hook, "
+            "by Git or T3 Code. It gets a Snapshot of the Booley Directory, or nothing when "
+            "Git tracks it. It also applies the worktree Git settings, runs the post-setup hook, "
             "and links the root AGENTS.md and CLAUDE.md to the worktree's own guidance file. "
             "It does nothing outside a Booley Project and refuses the main checkout and "
             "a Booley Directory outside the checkout. If a step fails, the run deletes what it "
@@ -79,24 +72,12 @@ def run(args: argparse.Namespace, project_root: Path) -> int:
     return _prepare(args.path or project_root)
 
 
-def _left_out_warning(paths: tuple[str, ...], source: Path) -> str:
-    """One warning naming the first uncommitted Project files the Paired Checkout lacks."""
-    listed = ", ".join(paths[:_LEFT_OUT_LISTED])
-    if len(paths) > _LEFT_OUT_LISTED:
-        listed += f", and {len(paths) - _LEFT_OUT_LISTED} more"
-    return (
-        f"WARNING: the Paired Checkout was made from the last commit of {source.name}; "
-        f"{len(paths)} uncommitted or untracked file(s) there were left out: {listed}. "
-        f"Commit them in {source.name} to include them in later worktrees."
-    )
-
-
 def run_post_setup(booley_dir: Path, worktree: Path, name: str) -> None:
     """Run the Project's post-setup hook in *worktree*, logging its output under *booley_dir*."""
     hook = find_post_setup_hook(worktree)
     if hook is None:
         return
-    log = booley_dir / "worktrees" / ".logs" / f"{name}.log"
+    log = booley_dir_parts.WORKTREES.under(booley_dir) / ".logs" / f"{name}.log"
     shown = os.path.relpath(hook, worktree)
     print(f"Running post-setup hook {shown} (log: {log})...", file=sys.stderr)
     try:
@@ -125,8 +106,6 @@ def _prepare(path: Path) -> int:
     made = prepared.booley_dir
     for skipped in made.skipped:
         print(skipped_line(skipped), file=sys.stderr)
-    if made.left_out and prepared.source is not None:
-        print(_left_out_warning(made.left_out, prepared.source), file=sys.stderr)
     try:
         run_post_setup(prepared.main / BOOLEY_DIR_NAME, prepared.worktree, prepared.name)
     except BaseException as exc:
@@ -148,10 +127,10 @@ def _prepare(path: Path) -> int:
 def _link_root_guidance(main: Path, worktree: Path, booley_dir: Path) -> None:
     """Create or repair the root guidance links, as init does; a failure only warns."""
     from booley.core.worktree_lock import worktree_mutation_lock
-    from booley.harness.setup.guidance_links import CANON_NAME, ensure_guidance_links
+    from booley.harness.setup.guidance_links import ensure_guidance_links
     from booley.runtime.init_plan import InitPreconditionError
 
-    if not (booley_dir / CANON_NAME).is_file():
+    if not booley_dir_parts.AGENTS_MD.under(booley_dir).is_file():
         return
     try:
         with worktree_mutation_lock(main):  # concurrent prepares share info/exclude

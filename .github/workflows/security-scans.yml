@@ -1,6 +1,8 @@
 name: Security scans
 
-# Scans whose result changes with no repository change (#3655), each in its own jobs.
+# Scans whose result changes with no repository change (#3655), each in its own jobs:
+# the published Sandbox Images, the B-Wave Rust advisories, and an online zizmor
+# audit of the workflows (#7054).
 # A job that runs a scanner holds no write token; only an upload job does.
 # See .github/ci/README.md, "Security scans".
 
@@ -177,7 +179,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - uses: ./.github/actions/install-cargo-deny
+      - uses: ./.github/actions/install-cargo-deny # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
 
       # cargo-deny's records name what it found, so they go to a file that is
       # neither logged nor uploaded; the summary gives counts only.
@@ -194,3 +196,56 @@ jobs:
           python3 .github/scripts/cargo_deny_report.py --lockfile "${LOCKFILE}" \
             "${report}" >> "${GITHUB_STEP_SUMMARY}" || status=1
           exit "${status}"
+
+  # The online zizmor audits, which the offline gate in test.yml skips (#7054).
+  # SARIF mode succeeds with findings, so they do not fail the run.
+  workflow-audit:
+    name: Workflow audit
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-zizmor # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+
+      - name: Audit workflows and composite actions
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/sarif"
+          "${RUNNER_TEMP}/zizmor/zizmor" --no-config --no-progress --format sarif \
+            .github/workflows .github/actions > "${RUNNER_TEMP}/sarif/zizmor.sarif"
+
+      - name: Hand the SARIF to the upload job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workflow-audit-sarif
+          path: ${{ runner.temp }}/sarif/zizmor.sarif
+          retention-days: 1
+          if-no-files-found: error
+
+  workflow-audit-upload:
+    name: Workflow audit upload
+    needs: workflow-audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: workflow-audit-sarif
+          path: sarif
+
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: sarif/zizmor.sarif
+          category: zizmor

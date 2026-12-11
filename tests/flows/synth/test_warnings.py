@@ -155,20 +155,29 @@ _EARLIER_DRIVER = "Warning: multiple conflicting drivers for top.sig:\n"
 
 
 @pytest.mark.parametrize(
-    ("expected_comb_loops", "final", "loop", "driver", "actionable"),
+    ("expected_comb_loops", "final", "loop", "driver", "actionable", "judged"),
     [
         # Optimization removed both: actionable, and only loops have an allowance.
-        (0, _CLEAN_CHECK, "advisory", "advisory", 3),
-        (2, _CLEAN_CHECK, "informational", "advisory", 1),
+        (0, _CLEAN_CHECK, "advisory", "advisory", 3, False),
+        (2, _CLEAN_CHECK, "informational", "advisory", 1, False),
         # One more than declared warns again.
-        (1, _CLEAN_CHECK, "advisory", "advisory", 3),
+        (1, _CLEAN_CHECK, "advisory", "advisory", 3, False),
         # A net the final check still reports stays structural.
-        (2, _EARLIER_DRIVER + "Found and reported 1 problem.\n", "informational", "structural", 2),
+        (
+            2,
+            _EARLIER_DRIVER + "Found and reported 1 problem.\n",
+            "informational",
+            "structural",
+            2,
+            False,
+        ),
+        # Synth Waivers judge each loop and net before optimization: the warnings inform.
+        (0, _CLEAN_CHECK, "informational", "informational", 0, True),
     ],
-    ids=["undeclared", "loops_declared", "one_more_loop", "driver_in_final"],
+    ids=["undeclared", "loops_declared", "one_more_loop", "driver_in_final", "judged"],
 )
 def test_removed_loop_warnings_need_a_declared_count(
-    expected_comb_loops, final, loop, driver, actionable
+    expected_comb_loops, final, loop, driver, actionable, judged
 ) -> None:
     diagnostics = parse_synth_diagnostics(
         {
@@ -177,6 +186,7 @@ def test_removed_loop_warnings_need_a_declared_count(
             "final_check": final,
         },
         expected_comb_loops=expected_comb_loops,
+        judged=judged,
     )
 
     groups = {group.category: group for group in diagnostics.warnings.representatives}
@@ -186,8 +196,13 @@ def test_removed_loop_warnings_need_a_declared_count(
     assert "$add$rtl.sv:7$1" in groups["combinational_loop"].message
     rationale = groups["combinational_loop"].rationale or ""
     assert "completed structural checks find no combinational loops" in rationale
-    assert f"expected_comb_loops (this run 2, declared {expected_comb_loops})" in rationale
     driver_rationale = groups["multi_driver"].rationale
+    if judged:
+        assert "Synth Waivers judge the design before optimization." in rationale
+        assert "fails every multi-driven net before optimization." in (driver_rationale or "")
+        assert "expected_comb_loops" not in rationale + (driver_rationale or "")
+        return
+    assert f"expected_comb_loops (this run 2, declared {expected_comb_loops})" in rationale
     if driver == "structural":
         assert driver_rationale is None
     else:
@@ -303,6 +318,30 @@ def test_real_yosys_v070_check_output_is_counted() -> None:
     assert "Checking module chk" in premap_check
     assert "Checking module chk" in final_check
     assert yosys.count("Found and reported") == 2
+
+
+def test_constant_conflict_is_multi_driven() -> None:
+    # Captured from Yosys 0.71: a net driven by the constant 1'0 and by a plain
+    # input. Yosys words it differently from "multiple conflicting drivers", but
+    # it is the same short (#7057), so it must fail the run, not end it WARN.
+    final_check = (
+        "Checking module dut...\n"
+        "Warning: Drivers conflicting with a constant 1'0 driver:\n"
+        "    module input d[0]\n"
+        "Found and reported 1 problems.\n"
+    )
+
+    premap_check = "Checking module dut...\nFound and reported 0 problems.\n"
+
+    diagnostics = parse_synth_diagnostics(
+        {"yosys": "", "premap_check": premap_check, "final_check": final_check}
+    )
+
+    assert diagnostics.structural.complete is True
+    assert diagnostics.structural.multi_driven == 1
+    assert diagnostics.warnings.by_category == {"multi_driver": 1}
+    assert diagnostics.warnings.by_disposition == {"structural": 1}
+    assert diagnostics.warnings.advisory_warnings == 0
 
 
 @pytest.mark.parametrize(

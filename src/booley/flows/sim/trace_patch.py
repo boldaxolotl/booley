@@ -15,12 +15,8 @@ from pathlib import Path
 from typing import Any
 
 from booley.flows.sim.trace_recipe import TraceMode, TraceRecipeError, resolve_verilator_trace_mode
-from booley.fusesoc.fusesoc_registry import (
-    OptionPatch,
-    read_core,
-    require_current_target_handle,
-    target_fileset_names,
-)
+from booley.fusesoc import core_discovery, target_setup, target_sources
+from booley.fusesoc.launcher import OptionPatch
 from booley.targets.domain import FuseSocError, TargetHandle
 
 # The fixed trace depth of every traced build. ``--trace-scope`` left the Booley Flow
@@ -66,7 +62,7 @@ def _target_dump_module_entry(core_doc: Mapping[str, Any], target: str) -> str |
     """
     targets = core_doc.get("targets", {})
     target_def = targets.get(target, {}) if isinstance(targets, Mapping) else {}
-    used = target_fileset_names(target_def)
+    used = target_sources.target_fileset_names(target_def)
     filesets = core_doc.get("filesets", {}) or {}
     want = f"{_VCD_DUMP_MODULE}.sv"
     for fs_name in used:
@@ -111,7 +107,7 @@ def trace_option_patch(handle: TargetHandle) -> TracePatch:
     Verilator/Icarus sim Target, or authors an unsupported trace recipe. Nothing
     is written anywhere.
     """
-    require_current_target_handle(handle)
+    target_setup.require_current_target_handle(handle)
     # A legacy Target (``default_tool``, no ``flow``) is a Simulation Target too.
     if handle.flow not in ("sim", None) or handle.eda_tool not in ("verilator", "icarus"):
         raise FuseSocError(
@@ -119,7 +115,7 @@ def trace_option_patch(handle: TargetHandle) -> TracePatch:
             f"(flow={handle.flow!r}, EDA tool={handle.eda_tool!r}); only Verilator/Icarus "
             f"sim Targets trace."
         )
-    doc = read_core(handle.core_file)
+    doc = core_discovery.read_core(handle.core_file)
     if handle.eda_tool == "verilator":
         mode, options = verilator_trace_recipe(handle, doc)
         patch = OptionPatch({"verilator_options": options}, {}, ()) if options else None

@@ -24,10 +24,10 @@ from typing import IO, TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
 from urllib.parse import urlsplit
 
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
-from booley.evidence.acceptance import PairedProjectBaseline
 from booley.flows import builtin_cli, endpoint_cli, endpoint_reporting, job_resources
 from booley.flows.cli_arguments import BuiltinArguments
 from booley.flows.cli_help import SurfaceHelp
@@ -356,10 +356,11 @@ class FlowMechanics:
         env = {**os.environ, **self._extra_subprocess_env()}
         try:
             paths = BooleyPaths.for_checkout(cwd)
+            cache_root = paths.build_path(booley_dir_parts.PYTHON_ARTIFACTS)
         except (OSError, RuntimeError, ValueError):
             return env, Path(tempfile.gettempdir()) / "booley-python-artifacts"
         env["BOOLEY_DIR"] = str(paths.checkout_dir)
-        return env, paths.checkout_runtime_dir / "python-artifacts"
+        return env, cache_root
 
     def _execute_local(
         self,
@@ -801,10 +802,6 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
         selectors = dict.fromkeys(handle.selector for handle in handles)
         return tuple(JobRequest(self.name, selector) for selector in selectors)
 
-    @property
-    def _paired_project_baseline(self) -> PairedProjectBaseline:
-        return PairedProjectBaseline.standalone()
-
     def parse_args(self, argv: list[str] | None = None) -> RequestT:
         self._start_invocation(builtin_cli.parse_request(self, argv))
         return self.args
@@ -890,7 +887,7 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
         report_dir = self.args.report_dir
         assert report_dir is not None, "every Flow entry resolves a report directory"
         report_path = Path(report_dir) / self.name / "flow_plan.json"
-        make_directories(report_path.parent)
+        self.make_report_dir(report_path.parent)
         serialized = json.dumps(payload, indent=2) + "\n"
         temporary_path: Path | None = None
         try:

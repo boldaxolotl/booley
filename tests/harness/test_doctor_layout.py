@@ -10,14 +10,16 @@ from datetime import date
 
 import pytest
 
-from booley.audit.diagnostic_results import Severity
+from booley.audit.diagnostic_results import DiagnosticFinding, Severity
 from booley.audit.doctor_waivers import DoctorWaiver, DoctorWaivers
-from booley.harness import booley as booley_cli
 from booley.harness import doctor
 from booley.presentation import colors
+from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import init_repo
+from tests.harness.booley_cli_support import run_booley
 from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.harness.doctor_run_support import run_doctor, write_project
+from tests.sandbox_venue_fake import place
 
 
 @pytest.fixture(autouse=True)
@@ -26,9 +28,9 @@ def _plain_output(monkeypatch):
     monkeypatch.setattr(colors, "COLORS_ENABLED", False)
 
 
-def _reporter() -> doctor._Reporter:
-    # private: a whole run cannot choose its findings, and these tests need one row of each kind.
-    return doctor._Reporter.create()
+def _reporter() -> doctor.Reporter:
+    # A whole run cannot choose its findings, and these tests need one row of each kind.
+    return doctor.Reporter.create()
 
 
 def _plain_reporter_run(capsys, monkeypatch, *, colored: bool) -> str:
@@ -40,7 +42,9 @@ def _plain_reporter_run(capsys, monkeypatch, *, colored: bool) -> str:
     reporter.skip_("optional probe unavailable")
     warning = doctor.warning("sim.trace-unavailable", "trace unavailable", subject="sim_fast")
     reporter.warn_(warning, "declare trace_files")
-    reporter.fail_("sandbox broken", "rebuild the image", check_id="sandbox.broken")
+    reporter.fail_(
+        "sandbox broken", "rebuild the image\nthen rerun Doctor", check_id="sandbox.broken"
+    )
     reporter.finish()
     return capsys.readouterr().out
 
@@ -80,6 +84,8 @@ def test_rows_drop_status_words_and_colors_strip_to_the_plain_layout(capsys, mon
     assert fail_row.endswith("  sandbox.broken")
     assert "     → declare trace_files" in lines
     assert "     → rebuild the image" in lines
+    # A multi-line hint keeps its later lines at the hint's own column.
+    assert "       then rerun Doctor" in lines
     assert "     → split it up" in lines
     assert not re.search(r"\b(PASS|WARN|FAIL|NOTE|SKIP)\b", output)
     assert "\033" not in plain
@@ -161,7 +167,7 @@ def test_summary_tables_fit_the_terminal_width(columns, capsys, monkeypatch):
     monkeypatch.setattr(shutil, "get_terminal_size", lambda *_: os.terminal_size((columns, 24)))
     reporter = _reporter()
     message = "the destination branch named by project data is missing from the Project " * 2
-    reporter.warn_(doctor.warning("project-data.destination-branch-missing", message, subject="s"))
+    reporter.warn_(doctor.warning("project-data.common-state-in-worktree", message, subject="s"))
     capsys.readouterr()
     reporter.finish()
 
@@ -198,7 +204,11 @@ def _setup_doctor_layout_error(monkeypatch, repo, outside, case):
 @pytest.mark.parametrize(
     "case", ["cwd", "non-directory", "external-selection", "project-flag", "chdir-flag"]
 )
-def test_run_doctor_layout_error_uses_fail_glyph(capsys, monkeypatch, tmp_path, case):
+@pytest.mark.parametrize("command", [["doctor"], ["host", "doctor"]], ids=["doctor", "host"])
+def test_run_doctor_layout_error_uses_fail_glyph(capsys, monkeypatch, tmp_path, case, command):
+    # Each Doctor command in its own venue: `booley doctor` runs only in the Sandbox.
+    venue = RuntimeLocation.HOST if command[0] == "host" else RuntimeLocation.ISSUED_SANDBOX
+    place(monkeypatch, venue)
     repo, outside = tmp_path / "repo", tmp_path / "outside"
     init_repo(repo)
     outside.mkdir()
@@ -206,9 +216,8 @@ def test_run_doctor_layout_error_uses_fail_glyph(capsys, monkeypatch, tmp_path, 
     argv, cwd, fragment = _setup_doctor_layout_error(monkeypatch, repo, outside, case)
 
     monkeypatch.chdir(cwd)
-    monkeypatch.setattr(sys, "argv", argv)
 
-    assert booley_cli.main() == 2
+    assert run_booley(monkeypatch, *argv[1:-1], *command) == 2
     output = capsys.readouterr()
     assert output.out.startswith("  ✗  ")
     assert fragment in output.out
@@ -217,7 +226,7 @@ def test_run_doctor_layout_error_uses_fail_glyph(capsys, monkeypatch, tmp_path, 
 
 def test_waived_findings_are_counted_but_not_listed_as_problems(capsys):
     reporter = _reporter()
-    reporter.waived_(doctor.DiagnosticFinding(Severity.WAIVED, "old", "approved", "test.waived"))
+    reporter.waived_(DiagnosticFinding(Severity.WAIVED, "old", "approved", "test.waived"))
     capsys.readouterr()
 
     reporter.finish()

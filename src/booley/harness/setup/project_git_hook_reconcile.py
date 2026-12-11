@@ -18,8 +18,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.audit import project_schema
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.config_paths import resolve_toml
+from booley.core.sandbox_detection import sandbox_doctor
 from booley.harness.setup.common import InitContext, current, err, ok, skip, warn
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.sandbox_apply import shell_command
@@ -207,7 +209,7 @@ def _legacy_action(path: Path) -> _Action | None:
 
 def _legacy_actions(booley_dir: Path) -> list[_Action]:
     """Return pending retired-hook migration changes: legacy files, bytecode, cache dir."""
-    hooks = booley_dir / "hooks"
+    hooks = booley_dir_parts.HOOKS.under(booley_dir)
     legacy = (_legacy_action(hooks / name) for name in _LEGACY_MANAGED_HOOKS)
     actions = [action for action in legacy if action is not None]
     cache = hooks / "__pycache__"
@@ -352,7 +354,10 @@ def inspect_hook_retirement(project_root: Path) -> HookRetirement | None:
     if directories is None:
         return None
     common, hooks_dir = directories
-    bundle = BooleyPaths.from_ambient(project_root).checkout_dir / ".managed" / BUNDLE_NAME
+    bundle = (
+        BooleyPaths.from_ambient(project_root).path(booley_dir_parts.MANAGED_HOOK_BUNDLE)
+        / BUNDLE_NAME
+    )
     shims = (
         _build_commit_msg_hook_body(project_root, bundle),
         _build_pre_push_hook_body(project_root, bundle),
@@ -442,7 +447,9 @@ def step_project_git_hooks(ctx: InitContext) -> None:
     ctx.step_banner("Project Git-hook retirement")
     if _stealth_declared(ctx.project_root):
         # `session refresh` runs despite the refusal; the guards stay until the user decides.
-        detail = "Project Git hooks kept while booley.toml declares [stealth]; run `booley doctor`"
+        detail = (
+            f"Project Git hooks kept while booley.toml declares [stealth]; run {sandbox_doctor()}"
+        )
         warn(detail)
         ctx.record("project_git_hooks", "warn", detail)
         return

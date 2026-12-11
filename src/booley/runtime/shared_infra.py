@@ -15,6 +15,7 @@ import tomllib
 from collections.abc import Iterable
 from pathlib import Path
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 
 # ---------------------------------------------------------------------------
@@ -62,7 +63,10 @@ def _load_toml_from_root(root: Path) -> dict | None:
     from booley.core.booley_dir import BOOLEY_DIR_NAME
 
     booley_dir = Path(os.path.normpath(root.absolute())) / BOOLEY_DIR_NAME
-    candidates = (booley_dir / "booley.toml", booley_dir / "pipeline.toml")
+    candidates = (
+        booley_dir_parts.BOOLEY_TOML.under(booley_dir),
+        booley_dir_parts.PIPELINE_TOML.under(booley_dir),
+    )
     for path in candidates:
         if not path.is_file():
             continue
@@ -146,12 +150,12 @@ def _core_source_dirs(project_root: Path | None = None) -> tuple[list[str], list
     project — these accessors feed module-level path constants that must
     stay importable anywhere; the Source-Isolation-critical consumers
     (the Mutation Flow, diff classification) call
-    ``fusesoc_registry.source_dirs_from_core`` directly and get the hard
+    ``target_sources.source_dirs_from_core`` directly and get the hard
     ADR 0039 no-``.core`` error instead of a guessed partition.
     """
     root = project_root or resolve_project_root()
     try:
-        from booley.fusesoc.fusesoc_registry import source_dirs_from_core
+        from booley.fusesoc.target_sources import source_dirs_from_core
 
         return source_dirs_from_core(root)
     except Exception:  # noqa: BLE001 — no project context; legacy defaults

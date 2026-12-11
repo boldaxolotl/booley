@@ -10,10 +10,11 @@ and nested actions.
 | Command | Purpose |
 |---------|---------|
 | `booley dashboard` | Serve the web Dashboard of each worktree's Jobs, its **Run** button for starting enabled built-in Flows and Specialists as Standalone Jobs, and scoped waveform views; a Sandbox with Booley UI already serves it on port 8090 (the Booley Dashboard button opens it), so start another only with `--port` |
+| `booley doctor` | Check Project, Sandbox, and toolchain health |
 | `booley flow` | List or directly run deterministic Booley Flows |
 | `booley measure` | Measure a commit against `metrics.toml`; `--validate` checks the file |
 | `booley specialist` | List or directly run visible Specialists |
-| `booley worktree` | Prepare a linked worktree made with Git or Booley UI (Paired Checkout or Snapshot) |
+| `booley worktree` | Prepare a linked worktree made with Git or Booley UI (copies the main checkout's `.booley/` configuration unless Git tracks it) |
 
 #### Either-location commands
 
@@ -25,7 +26,6 @@ requires the Sandbox.
 | `booley` | either | Show top-level help; on the host, add a getting-started hint |
 | `booley cheat` | either | List sections; use section flags or `--all` to print the reference |
 | `booley coverage` | either | List uncovered coverage points or convert waiver files |
-| `booley doctor` | either | Check project, Sandbox, and toolchain health |
 | `booley help` | either | Show top-level help, same as `booley --help` |
 | `booley init` | either | Initialize the Project; scaffold, reseed, and image work are host-only |
 | `booley resources` | either | Show measured peak memory and run time per Target and Job phase |
@@ -38,6 +38,7 @@ requires the Sandbox.
 | `booley auth` | Configure or inspect Developer Agent and Specialist credentials |
 | `booley bootstrap` | Check or reconcile reusable host resources |
 | `booley eda` | Manage host commercial-EDA installations, grants, and licenses |
+| `booley host` | `booley host doctor` checks Docker, the Sandbox Image and the Sandbox's setup; changes nothing |
 | `booley projects` | List remembered Project paths and their Grants |
 
 The [Skills](#skills) are guided workflows you start in a Developer Agent chat,
@@ -247,7 +248,8 @@ it.
 |---------|-------------|
 | `booley init` | Set up project; on the host also pull or build the image |
 | `booley init --force` | Refresh Booley-managed resources; keep caches and user files |
-| `booley doctor` | Verify image + container EDA tools |
+| `booley host doctor` | Check the image and the Sandbox's setup from the host |
+| `booley doctor` | Check the Project's configuration and EDA tools, in the Sandbox |
 | `booley session up [--no-ui]` | Start the Sandbox; print a link that pairs a browser with Booley UI (the Sandbox's web interface); `--no-ui` starts none |
 | `booley session pair` | Print a new Booley UI pairing link for the running Sandbox |
 | `booley session enter [-- cmd]` | Open a shell in it from the host, or run one command; in Booley UI, use a thread's terminal |
@@ -260,4 +262,7 @@ To extend the image, create `.booley/docker/Dockerfile` with `FROM booley-sandbo
 
 **`booley dashboard` runs in the Sandbox.**
 For parallel work, use one linked worktree per session.
-`booley session` runs on the host. `booley init` runs on the host or in a hand-written Sandbox (Project Initialization only); a Booley-issued Sandbox refuses it. Doctor works on either side.
+`booley session` runs on the host. `booley init` runs on the host or in a
+hand-written Sandbox (Project Initialization only); a Booley-issued Sandbox
+refuses it. Run `booley host doctor` on the host and `booley doctor` in the
+Sandbox.

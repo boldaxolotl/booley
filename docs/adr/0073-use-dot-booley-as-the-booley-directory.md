@@ -19,6 +19,12 @@ Project Root with the directory holding Booley inputs and local state (#1361).
   `.booley` entry is refused as an unsafe Booley Directory. `booley doctor`
   reports a symlinked `.booley` as a single `FAIL` under
   `project.booley-dir-link` and stops before running later checks.
+- **One repository.** `.booley/` is an ordinary directory of the Project's Git
+  repository. Commit exports (measurements, Reviews and `--baseline` runs)
+  refuse a checkout whose `.booley/` has its own `.git`, because the files in
+  use could then differ from the commit. Booley does not delete that `.git`;
+  `booley doctor` reports it with the steps to keep its history and commit
+  `.booley/`.
 - **Refuse `[project].dir` in `booley.toml`.** Project-authored configuration
   must not relocate the Booley Directory across discovery, Git hooks, and
   Sandbox Issuance. Any `booley.toml` setting `[project].dir` (at the Project
@@ -32,15 +38,17 @@ Project Root with the directory holding Booley inputs and local state (#1361).
 - **Sandboxes refuse an external host `BOOLEY_DIR`.** Issuing or refreshing a
   Sandbox (including `booley init --seed`) refuses any host `BOOLEY_DIR`
   outside the Project Root before any Docker or image work, naming the fix to
-  move the Booley Directory to `.booley` and unset `BOOLEY_DIR`. Booley builds
-  and selects no derived layout image to rewrite `/booley`; host commands that
-  do not issue or refresh a Sandbox (such as `booley auth --status`, `booley
-  doctor`, and CI runs) continue to honor an external `BOOLEY_DIR` pointing to
-  a real directory.
-- **In-Sandbox `BOOLEY_DIR` spellings.** In-Sandbox Doctor accepts `BOOLEY_DIR`
-  only when it is `/booley` or `<Project Root>/.booley` (a real directory, not
-  a symlink). Paths decide; ambient platform variables such as `CODESPACES` are
-  ignored (ADR 0077). The identity check does not gate isolation checks.
+  move the Booley Directory to `.booley` and unset `BOOLEY_DIR`. Host commands
+  that do not issue or refresh a Sandbox (such as `booley auth --status` and
+  CI runs) continue to honor an external `BOOLEY_DIR` pointing to a real
+  directory.
+- **One in-Sandbox spelling.** Inside every issued Sandbox the Booley Directory
+  is `/work/.booley`, mounted once there, and `BOOLEY_DIR` names it. Booley has
+  no other in-Sandbox spelling, inspects no image for one, and rewrites no path
+  a user passes. `booley doctor` accepts `BOOLEY_DIR` only as
+  `<Project Root>/.booley` (a real directory, not a symlink). Paths decide;
+  ambient platform variables such as `CODESPACES` are ignored (ADR 0077). The
+  identity check does not gate isolation checks.
 - **No pre-0.5 migration shims (0.6.0 retirement).** Booley 0.6.0 retires the
   pre-0.5 layout refusal shims (`.booley_project`, `BOOLEY_PROJECT_DIR`,
   `directory-migration.json`, and `.booley/project`). Current releases carry no

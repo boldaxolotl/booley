@@ -1,10 +1,11 @@
 """Export a pinned Git commit as a clean checkout: its tracked files and nothing else.
 
-The export holds the commit's tracked files (and its pinned submodules and paired
-Versioned Booley Directory), never the live working tree, untracked or ignored files,
-or ``.git``. Git's built-in checkout machinery writes each blob straight to its final
-path, so no file is held in memory and none is written twice. Git LFS and other
-external filters are refused rather than approximated.
+The export holds the commit's tracked files (and its pinned submodules), never the
+live working tree, untracked or ignored files, or ``.git``. A checkout whose
+``.booley`` has its own ``.git`` is refused. Git's built-in checkout machinery
+writes each blob straight to its final path, so no file is held in memory and none
+is written twice. Git LFS and other external filters are refused rather than
+approximated.
 
 The byte-projection pieces (:func:`shadow_repository`, :func:`pinned_attributes`, :func:`materialize_tree`,
 :func:`configured_submodule_paths`) back :func:`export_commit`, the entry
@@ -23,14 +24,16 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import is_str_list, require_dict
 from booley.core.config_paths import resolve_toml
-from booley.runtime.pinned_history import FileCommitError, raw_git, tree_rows, validate_pin
-from booley.runtime.project_repositories import (
-    RepositoryCheckoutError,
-    is_standalone_git_repository,
-    paired_project_repository,
+from booley.runtime.pinned_history import (
+    FileCommitError,
+    commit_config_dir,
+    raw_git,
+    tree_rows,
+    validate_pin,
 )
 
 CHECKOUT_ATTRIBUTES = ("text", "eol", "filter", "working-tree-encoding", "ident", "crlf")
@@ -57,11 +60,10 @@ class SubmoduleDrift:
 
 @dataclass(frozen=True)
 class CommitExport:
-    """The exported checkout, drifted submodules, and the paired Booley Directory commit."""
+    """The exported checkout and its drifted submodules."""
 
     root: Path
     drift: tuple[SubmoduleDrift, ...]
-    paired_commit: str | None
 
 
 @contextmanager
@@ -208,121 +210,62 @@ def configured_submodule_paths(config: Path) -> tuple[str, ...] | None:
     return tuple(paths)
 
 
-def export_commit(
-    repository: Path,
-    commit: str,
-    destination: Path,
-    *,
-    booley_dir_commit: str | None = None,
-    export_booley_dir_submodules: bool = False,
-) -> CommitExport:
+def export_commit(repository: Path, commit: str, destination: Path) -> CommitExport:
     """Export *commit* of *repository* to a new *destination* directory, atomically.
-
-    When *booley_dir_commit* (a full commit OID reachable from a ref of the Versioned
-    Booley Directory) is named, that commit is exported instead of the Booley
-    Directory's ``HEAD``; the result's ``paired_commit`` reports the exported commit.
-    When *export_booley_dir_submodules* is true, pinned submodules inside the exported
-    Versioned Booley Directory are exported at their pinned commits too.
 
     The destination is staged beside itself and renamed into place on success, so a
     failed or killed export never leaves a directory that looks complete.
 
     Raises:
-        CommitExportError: the commit cannot be exported as a clean checkout.
+        CommitExportError: the commit cannot be exported as a clean checkout, or the
+            checkout's ``.booley`` has its own ``.git``.
     """
     try:
-        return _export_commit(
-            repository,
-            commit,
-            destination.absolute(),
-            booley_dir_commit,
-            export_booley_dir_submodules=export_booley_dir_submodules,
-        )
-    except (FileCommitError, RepositoryCheckoutError) as exc:
+        return _export_commit(repository, commit, destination.absolute())
+    except FileCommitError as exc:
         raise CommitExportError(str(exc) or "Git could not read the commit") from exc
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise CommitExportError(f"export could not be written or read: {exc}") from exc
 
 
-def _export_commit(
-    repository: Path,
-    commit: str,
-    destination: Path,
-    booley_dir_commit: str | None,
-    *,
-    export_booley_dir_submodules: bool = False,
-) -> CommitExport:
+def _export_commit(repository: Path, commit: str, destination: Path) -> CommitExport:
     validate_pin(repository, commit)
-    bd_repository = versioned_booley_dir(repository)
-    paired = _booley_dir_commit(bd_repository, booley_dir_commit)
-    _require_new_destination(repository, bd_repository, destination)
+    refuse_booley_dir_repository(repository)
+    _require_new_destination(repository, destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(dir=destination.parent, prefix=f".{destination.name}.export-"))
     try:
-        drift, paired_commit = _populate(
-            repository,
-            commit,
-            bd_repository,
-            paired,
-            staging,
-            export_booley_dir_submodules=export_booley_dir_submodules,
-        )
+        drift = _populate(repository, commit, staging)
         staging.chmod(0o755)
         staging.rename(destination)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
-    return CommitExport(destination, drift, paired_commit)
+    return CommitExport(destination, drift)
 
 
-def _booley_dir_commit(bd_repository: Path | None, named: str | None) -> str | None:
-    """The Booley Directory commit to export: *named* once checked, else its ``HEAD``."""
-    if bd_repository is None:
-        if named is not None:
-            raise CommitExportError(
-                f"Booley Directory commit {named} was named, but the Project has no "
-                "Versioned Booley Directory"
-            )
-        return None
-    if named is None:
-        return raw_git(bd_repository, "rev-parse", "HEAD").strip().decode("ascii")
-    try:
-        validate_pin(bd_repository, named)
-    except FileCommitError as exc:
-        raise CommitExportError(
-            f"Booley Directory commit {named} cannot be exported: {exc}"
-        ) from exc
-    if raw_git(bd_repository, "rev-list", "-n", "1", named, "--not", "--all").strip():
-        raise CommitExportError(
-            f"Booley Directory commit {named} is not reachable from any ref of the "
-            f"Versioned Booley Directory {bd_repository}"
-        )
-    return named
+def refuse_booley_dir_repository(repository: Path) -> None:
+    """Refuse a checkout whose own ``.booley`` has a ``.git`` entry, without reading it.
 
-
-def versioned_booley_dir(repository: Path) -> Path | None:
-    """The checkout's own Versioned Booley Directory, from its structure only.
-
-    A linked (Paired Checkout) or standalone Git repository at the checkout's own
-    Booley Directory; never ``BOOLEY_DIR`` or an ancestor search.
+    Its files could differ from what the commit tracks, so a result keyed to the
+    commit would not describe the rules in use.
     """
-    paired = paired_project_repository(repository)
-    if paired is not None:
-        return paired.worktree
-    own = Path(os.path.normpath(repository.absolute())) / BOOLEY_DIR_NAME
-    return own if is_standalone_git_repository(own) else None
+    metadata = booley_dir_parts.LEFTOVER_GIT.under(
+        Path(os.path.normpath(repository.absolute())) / BOOLEY_DIR_NAME
+    )
+    if os.path.lexists(metadata):
+        raise CommitExportError(
+            f"{metadata} makes the Booley Directory its own Git repository, which Booley "
+            "does not read; run booley doctor for the steps to commit .booley/ in "
+            "the Project repository"
+        )
 
 
-def _require_new_destination(
-    repository: Path, bd_repository: Path | None, destination: Path
-) -> None:
+def _require_new_destination(repository: Path, destination: Path) -> None:
     if os.path.lexists(destination):
         raise CommitExportError(f"export destination already exists: {destination}")
     target = destination.parent.resolve() / destination.name
-    live = [repository, Path(os.path.normpath(repository.absolute())) / BOOLEY_DIR_NAME]
-    if bd_repository is not None:
-        live.append(bd_repository)
-    for path in live:
+    for path in (repository, Path(os.path.normpath(repository.absolute())) / BOOLEY_DIR_NAME):
         resolved = path.resolve()
         if target == resolved or target.is_relative_to(resolved):
             raise CommitExportError(
@@ -330,36 +273,13 @@ def _require_new_destination(
             )
 
 
-def _populate(
-    repository: Path,
-    commit: str,
-    bd_repository: Path | None,
-    paired_commit: str | None,
-    root: Path,
-    *,
-    export_booley_dir_submodules: bool = False,
-) -> tuple[tuple[SubmoduleDrift, ...], str | None]:
+def _populate(repository: Path, commit: str, root: Path) -> tuple[SubmoduleDrift, ...]:
     rows = _export_repository(repository, commit, root)
-    place = root / BOOLEY_DIR_NAME
-    excluded: frozenset[str] = frozenset()
+    config_dir = commit_config_dir(repository, commit) or BOOLEY_DIR_NAME
+    selected = configured_submodule_paths(resolve_toml(root / config_dir))
     drift: list[SubmoduleDrift] = []
-    if bd_repository is not None and paired_commit is not None:
-        require_real_placement(root, place)
-        bd_rows = _export_repository(bd_repository, paired_commit, place)
-        if export_booley_dir_submodules:
-            _export_gitlinks(
-                bd_repository,
-                bd_rows,
-                place,
-                PurePosixPath(BOOLEY_DIR_NAME),
-                None,
-                frozenset(),
-                drift,
-            )
-        excluded = frozenset({BOOLEY_DIR_NAME})
-    selected = configured_submodule_paths(resolve_toml(place))
-    _export_gitlinks(repository, rows, root, PurePosixPath(), selected, excluded, drift)
-    return tuple(drift), paired_commit
+    _export_gitlinks(repository, rows, root, PurePosixPath(), selected, drift)
+    return tuple(drift)
 
 
 def require_real_placement(root: Path, place: Path) -> None:
@@ -418,14 +338,13 @@ def _export_gitlinks(
     root: Path,
     prefix: PurePosixPath,
     selected: tuple[str, ...] | None,
-    excluded: frozenset[str],
     drift: list[SubmoduleDrift],
 ) -> None:
     """Export each selected gitlink of *rows* at its pinned commit, recursively."""
     for name, metadata in rows.items():
         _mode, kind, oid = metadata.split()
         relative = os.fsdecode(name)
-        if kind != b"commit" or relative in excluded:
+        if kind != b"commit":
             continue
         if selected is not None and relative not in selected:
             continue
@@ -439,7 +358,7 @@ def _export_gitlinks(
             )
         nested = _export_repository(source, pinned, root / relative)
         _record_drift(source, shown, pinned, drift)
-        _export_gitlinks(source, nested, root / relative, shown, None, frozenset(), drift)
+        _export_gitlinks(source, nested, root / relative, shown, None, drift)
 
 
 def has_commit(repository: Path, oid: str) -> bool:

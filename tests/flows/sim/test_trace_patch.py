@@ -9,9 +9,9 @@ import pytest
 import yaml
 
 from booley.flows.sim.trace_recipe import TraceMode
-from booley.fusesoc.fusesoc_registry import FuseSocError, resolve_target_handle
+from booley.fusesoc.target_setup import resolve_target_handle
 from booley.targets.catalog import TargetCatalog
-from tests.flows.test_isolated_build_headers import real_fusesoc  # noqa: F401  (fixture)
+from booley.targets.domain import FuseSocError
 from tests.fusesoc_test_support import CORE_TEXT
 from tests.fusesoc_test_support import write_core as _write_core
 

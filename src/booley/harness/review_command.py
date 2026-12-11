@@ -216,8 +216,8 @@ def _review(project_root: Path, request: ReviewRequest) -> int:
     key_of(project_root, commit)  # a refusal now saves the export
     main = BooleyPaths.for_checkout(project_root).common_dir
     run_id = new_run_id()
-    with exported_commit(project_root, commit, main, run_id) as (checkout, export):
-        keyed = key_of(project_root, commit, export.paired_commit)
+    with exported_commit(project_root, commit, main, run_id) as checkout:
+        keyed = key_of(project_root, commit)
         declared = load_reviews(checkout, request.target)
         changed, folders = _changed_paths(
             changed_files(project_root, base_commit, commit), checkout, declared
@@ -226,13 +226,12 @@ def _review(project_root: Path, request: ReviewRequest) -> int:
         plans = plan_reviews(declared, changed, checkout)
         progress = ReviewProgress(sum(planned.needed for planned in plans))
         results = tuple((planned, _run_reviewer(planned, under, progress)) for planned in plans)
-        rules_changed = review_rules_changes(project_root, keyed, base_commit)
+        rules_changed = review_rules_changes(project_root, commit, base_commit)
     facts = RunFacts(
         run_id,
         rfc3339_from_datetime(started_at),
         rfc3339_from_datetime(datetime.now(UTC)),
         commit,
-        keyed.booley_commit,
         base,
         tuple(sorted(changed)),
         results,

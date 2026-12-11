@@ -225,8 +225,8 @@ def test_real_handlers_run_in_the_selected_checkout(projects, monkeypatch, capsy
     # The run stops at Target selection, before any EDA tool, and reports there.
     assert code == 2
     assert "Unknown target 'nope'" in captured.err
-    assert (b / ".booley/flow-reports/lint").is_dir()
-    assert not (a / ".booley/flow-reports").exists()
+    assert (b / ".booley/build/flow-reports/lint").is_dir()
+    assert not (a / ".booley/build/flow-reports").exists()
 
 
 @pytest.mark.parametrize(
@@ -249,7 +249,9 @@ def test_real_handlers_run_in_the_selected_checkout(projects, monkeypatch, capsy
 def test_dispatch_hands_the_selected_checkout_to_the_handler(
     projects, monkeypatch, capsys, argv, selected, notices
 ):
-    place(monkeypatch, RuntimeLocation.HOST)
+    # `booley doctor` runs in the Sandbox; the other commands here run on the host.
+    sandbox = argv[0] == "doctor"
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX if sandbox else RuntimeLocation.HOST)
     calls = record_dispatch(
         monkeypatch, *("session", "doctor", "cleanup", "upgrade", "init", "auth", "cheat", "shell")
     )
@@ -467,8 +469,8 @@ def test_inherited_marker_and_explicit_transport_origin(projects, monkeypatch, c
     for argv in (["-C", "../b", "flow", "lint", *tail], ["flow", "lint", *tail, "-C", "../b"]):
         assert run_booley(monkeypatch, *argv) == 2
         assert "Unknown target 'nope'" in capsys.readouterr().err
-    assert (b / ".booley/flow-reports/lint").is_dir()
-    assert not (a / ".booley/flow-reports").exists()
+    assert (b / ".booley/build/flow-reports/lint").is_dir()
+    assert not (a / ".booley/build/flow-reports").exists()
     record_dispatch(monkeypatch, "doctor")
     assert run_booley(monkeypatch, "doctor", "--project-root", str(b)) == 0
     assert "--project-root is deprecated" in capsys.readouterr().err

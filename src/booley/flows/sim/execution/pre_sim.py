@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.file_lock import active_child_lease_fd
 from booley.flows.eda_failures import find_missing_executable
@@ -156,11 +157,13 @@ def _pre_sim_environment(
         # The checkout's own directory, not the selected one: a linked worktree
         # inside the Sandbox must not be handed the Main Booley Directory.
         paths = BooleyPaths.for_checkout(root)
+        # Creates ``build/`` with its ``.gitignore`` before a Pre-Sim Command
+        # writes ``$BOOLEY_DIR/build/pre-sim``.
+        cache_root = paths.build_path(booley_dir_parts.PYTHON_ARTIFACTS)
     except (OSError, RuntimeError, ValueError):
         cache_root = build_root / "python-artifacts"
     else:
         environment["BOOLEY_DIR"] = str(paths.checkout_dir)
-        cache_root = paths.checkout_runtime_dir / "python-artifacts"
     scope = f"pre-sim:{handle.selector}:{resolved_run_cwd}:{' '.join(test_names)}"
     return relocate_python_artifacts(environment, cache_root, pytest_scope=scope)
 

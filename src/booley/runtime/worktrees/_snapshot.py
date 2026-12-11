@@ -88,7 +88,7 @@ def unclassified_paths(source: Path) -> list[str]:
 
     A path is left out when Git tracks a file below it and lists none below it
     as neither tracked nor ignored. Its files then reach other checkouts through
-    Git, in a Paired Checkout or the RTL repository, so it needs no row. Unlike
+    Git, in the RTL repository, so it needs no row. Unlike
     the Snapshot's own notice, a path holding only ignored files is returned: a
     Stealth Booley Directory and the ``runtime/`` container are ignored, and an
     unclassified path there must still be noticed. Every unclassified path comes

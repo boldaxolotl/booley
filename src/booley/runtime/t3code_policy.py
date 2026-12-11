@@ -7,8 +7,9 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from booley.core.boundary import as_dict, is_str_list
+from booley.core.sandbox_layout import T3_WORKTREES_DIR
 
-# ``[agent] clis`` name to T3 Code driver name.
+# Agent CLI name to T3 Code driver name.
 _CLI_DRIVERS = {"claude": "claudeAgent", "codex": "codex"}
 
 _SIGNIN_SCRIPTS: dict[str, dict[str, object]] = {
@@ -57,6 +58,21 @@ def _lock_codex_instance(providers: dict[str, Any]) -> bool:
     return True
 
 
+def _lock_worktrees_directory(root: dict[str, object]) -> bool:
+    """Lock ``settings.worktreesDirectory`` to the Booley Directory; return whether it changed."""
+    if "settings" in root:
+        settings = as_dict(root["settings"])
+        if settings is None:
+            raise ValueError("settings is not a JSON object")
+    else:
+        settings = {}
+    locked = {"value": T3_WORKTREES_DIR, "locked": True}
+    if settings.get("worktreesDirectory") == locked:
+        return False
+    root["settings"] = settings | {"worktreesDirectory": locked}
+    return True
+
+
 def _append_signin_scripts(
     root: dict[str, object], cli_policies: Mapping[str, str], kept_drivers: Sequence[str]
 ) -> bool:
@@ -85,8 +101,9 @@ def narrowed_policy_with_status(
     """Return ``(policy_bytes, policy_changed)`` for *base* narrowed to *cli_policies*.
 
     Drivers are only removed, never added. ``limits.providers.instances.codex.locked``
-    is set to ``True`` and sign-in actions are appended for allowed ``subscription``
-    CLIs. When nothing changes, *base* is returned byte for byte. Raises
+    is set to ``True``, ``settings.worktreesDirectory`` is locked to the Booley
+    Directory's ``t3-worktrees/`` whatever *base* names, and sign-in actions are appended
+    for allowed ``subscription`` CLIs. When nothing changes, *base* is returned byte for byte. Raises
     ``ValueError`` when *base* lacks the expected JSON structure.
     """
     try:
@@ -109,15 +126,18 @@ def narrowed_policy_with_status(
     codex_locked = _lock_codex_instance(providers)
     if drivers_changed or codex_locked:
         root["limits"] = limits | {"providers": providers}
+    worktrees_locked = _lock_worktrees_directory(root)
     scripts_changed = _append_signin_scripts(root, cli_policies, kept)
-    policy_changed = codex_locked or scripts_changed
+    policy_changed = codex_locked or worktrees_locked or scripts_changed
     if not drivers_changed and not policy_changed:
         return base, False
     return (json.dumps(root, indent=2) + "\n").encode("utf-8"), policy_changed
 
 
 def narrowed_policy(base: bytes, cli_policies: Mapping[str, str]) -> bytes:
-    """Return *base* narrowed to *cli_policies*, with Codex locked and sign-in actions added.
+    """Return *base* narrowed to *cli_policies*, with Codex and the worktrees directory locked.
+
+    Sign-in actions are added for allowed ``subscription`` CLIs.
 
     Drivers are only removed, never added. When nothing changes, *base* is returned
     byte for byte. Raises ``ValueError`` when *base* lacks the expected JSON structure.

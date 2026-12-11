@@ -17,10 +17,11 @@ from booley.core.booley_dir_parts import BooleyDirClass, booley_dir_class
 # Codex tab calls Booley Flows and Specialists (ADR 0012), and Standalone Job logs.
 #
 # Only *fixed-name*, Booley-owned local output paths belong here — patterns that are
-# correct for every project. ``flow-reports/`` is durable Flow evidence that is
-# transient to Git. ``/logs/`` holds root-level pre-intake diagnostics.
-# ``.runtime/`` (dotted) is the scratch/EDA build root
-# (``BooleyPaths.checkout_runtime_dir``, holds the multi-GB edalize tree);
+# correct for every project. ``build/`` needs no pattern: it holds its own
+# ``.gitignore`` of ``*`` (ADR 0111). ``flow-reports/``, ``mcp-tool-reports/`` and
+# ``tmp/`` stay listed for what older layouts left there. ``/logs/`` holds
+# root-level pre-intake diagnostics. ``.runtime/`` (dotted) holds Common runtime
+# state and an older layout's scratch/EDA build tree;
 # ``runtime/`` (no dot) is the container-lifetime bookkeeping dir — the doctor
 # stamp (``runtime/doctor_stamp.json``), the developer probe, and the job-slot
 # store all live there (F-6: it is a distinct dir from ``.runtime/``, not a
@@ -58,6 +59,13 @@ PROJECT_GITIGNORE_PATTERNS = (
     "/handoffs/",
     # T3 Code's worktrees (Common Booley State): nested checkouts, never committed.
     "/t3-worktrees/",
+    # Common Booley State exists once, in the main checkout: Git never tracks it.
+    "/result-cache/",
+    "/docker/",
+    "/reviews/",
+    "/SETUP-PLAN.md",
+    "/parity/",
+    "/human-logs/",
 )
 
 PROJECT_GITIGNORE = "# Transient Booley state — do not commit.\n" + "".join(

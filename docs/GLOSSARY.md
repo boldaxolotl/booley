@@ -58,8 +58,8 @@ _Avoid_: coding agent, host agent, main agent, outer agent
 
 **Agent CLI**:
 The coding-agent program an agent runs on: Claude Code (`claude`) or Codex
-(`codex`). A Project lists the Agent CLIs it may use and names a default; each
-**Specialist** runs on the Agent CLI its model implies.
+(`codex`). Every **Sandbox** offers both. A **Specialist** runs on the Agent CLI
+its model implies, else on the first usable one, Claude Code first.
 _Avoid_: agent app, provider (in user-facing text)
 
 **Visitor mode**:
@@ -160,10 +160,21 @@ _Avoid_: repo, workspace
 Where Booley keeps everything for a **Project**: configuration, evidence, logs,
 and worktrees; by default `.booley/` at the **Project Root**. **Common Booley
 State**, what all checkouts share, lives only in the **Main Booley Directory**;
-**Checkout Booley State** belongs to one checkout (its versioned configuration,
-build trees and reports). A linked worktree's **Worktree Booley Directory**
-holds only the latter.
+**Checkout Booley State** belongs to one checkout: its **Booley Config** and
+its **Build Booley State**. A linked worktree's **Worktree Booley Directory**
+holds only Checkout Booley State.
 _Avoid_: Project directory, Project dir, Project data, state dir; global state, worktree state (for Common or Checkout Booley State)
+
+**Booley Config**:
+The versioned part of a checkout's **Booley Directory**: the **Project**'s
+Booley configuration, committed with the RTL.
+_Avoid_: settings, Project config (for the whole Booley Directory)
+
+**Build Booley State**:
+The generated part of a checkout's **Booley Directory**, tied to that
+checkout's sources: build trees, Flow reports, locks and logs, not only build
+output.
+_Avoid_: build dir, build output (for all of it), source-tied state
 
 **Project Root**:
 The top directory of a **Project**'s codebase checkout, and the default home of its **Booley Directory**.
@@ -175,24 +186,11 @@ and the main checkout's Checkout Booley State, and so owns the **Project**'s
 lifecycle files.
 _Avoid_: control Project, control Project directory, session Project
 
-**Paired Checkout**:
-A linked worktree's **Booley Directory** when the Booley Directory is a **Versioned Booley Directory**: a Git checkout on the worktree's own branch.
-_Avoid_: paired Project checkout, paired Project repository, paired copy
-
 **Snapshot**:
-A linked worktree's **Booley Directory** when the Booley Directory is not
-versioned: a copy of its configuration taken when the worktree is prepared.
+A linked worktree's **Booley Directory** when Git does not track it: a copy of
+its configuration taken when the worktree is prepared.
 Results, logs, and Common Booley State stay in the Main Booley Directory.
 _Avoid_: clean snapshot, project copy
-
-**Versioned Booley Directory**:
-A **Booley Directory** that is its own Git repository, separate from the RTL repository.
-_Avoid_: Project repository, versioned Project
-
-**Stealth**:
-The Project mode, Stealth Mode in user docs, set by `[stealth] enabled = true`,
-that keeps Booley out of the RTL repository and its history. It is off unless
-enabled.
 
 **Feature Flag**:
 A maintainer-only switch, registered in `FEATURE_FLAGS` and enabled per
@@ -302,10 +300,10 @@ survives edits elsewhere.
 _Avoid_: mutation (for one change), variant, fault; mutator, mutation rule (for an operator)
 
 **Synth Waiver**:
-An entry, approved by merging, that accepts one latch, combinational loop, or
-multi-driven net of a module definition or, for an FPGA combinational loop, of
-a Target. See
-[ADR 0106](adr/0106-waive-synth-structural-findings-per-module-approved-by-merging.md).
+An entry, approved by merging, that lets one module definition contain
+latches or combinational loops, with a reason. It covers every instance of
+that module in the synth and FPGA Flows and names no signal. See
+[ADR 0109](adr/0109-waive-latches-and-loops-per-module.md).
 It is not part of a Simulation Coverage [Waiver
 Set](../src/booley/flows/sim/GLOSSARY.md), which waives Coverage Points.
 _Avoid_: expected count, allowance, structural waiver

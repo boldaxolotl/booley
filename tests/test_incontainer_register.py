@@ -21,8 +21,7 @@ import tomli
 from booley.harness import incontainer_register as entry
 from booley.harness import incontainer_t3
 from booley.mcp import catalog
-from booley.runtime import auth_token, paths
-from booley.runtime.session import devcontainer as dc
+from booley.runtime import auth_token, paths, sandbox_spec
 from booley.runtime.session import incontainer_setup as reg
 from tests.codex_config_support import count_parses, tomlkit_copy
 from tests.harness.agent_auth_support import pin_venue
@@ -675,7 +674,7 @@ def skill_sources(tmp_path, monkeypatch):
     # The packaged skills live in the installed package; no setting points them elsewhere.
     monkeypatch.setattr(paths, "skills_dir", lambda: packaged)
     # The host-side spec mounts host skills here; registration must read the same place.
-    host = tmp_path / Path(dc.HOST_SKILLS_SIDECAR).relative_to(dc.AGENT_HOME)
+    host = tmp_path / Path(sandbox_spec.HOST_SKILLS_SIDECAR).relative_to(sandbox_spec.AGENT_HOME)
     return {"packaged": (reg.deploy_skills, packaged), "host": (reg.deploy_host_skills, host)}
 
 
@@ -1391,7 +1390,11 @@ def test_an_invalid_user_config_is_refused_before_any_write(
     path.parent.mkdir(exist_ok=True)
     path.write_text(existing, encoding="utf-8")
     # A mounted host skill: deploying it before validation would link it (f1999f6bd).
-    _skills(first_run.home / Path(dc.HOST_SKILLS_SIDECAR).relative_to(dc.AGENT_HOME), "host-a")
+    _skills(
+        first_run.home
+        / Path(sandbox_spec.HOST_SKILLS_SIDECAR).relative_to(sandbox_spec.AGENT_HOME),
+        "host-a",
+    )
     before = sorted(_files(first_run.home))
 
     with pytest.raises(ValueError, match="repair") as refused:
@@ -1958,9 +1961,9 @@ def test_dashboard_and_t3_startup_use_booley_paths_and_make_directories(
 
     assert reg.ensure_dashboard_server(project) == "started"
     assert reg.ensure_t3_server(project) == "started"
-    assert (project / ".booley" / ".runtime" / "dashboard.log").is_file()
-    assert (project / ".booley" / ".runtime" / "t3-serve.log").is_file()
-    assert not (other / ".booley" / ".runtime").exists()
+    assert (project / ".booley" / "build" / "dashboard.log").is_file()
+    assert (project / ".booley" / "build" / "t3-serve.log").is_file()
+    assert not (other / ".booley" / "build").exists()
     assert t3.projects[str(project)] == "target"
 
     removed = project / ".booley"

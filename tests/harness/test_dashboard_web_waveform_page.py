@@ -1604,7 +1604,7 @@ def test_hierarchy_picker_edits_record_opened_view_without_mutating_original_rec
     )
     short_rec = view_records.write_view_record(world.wt, short_sel)
     short_rec_path = (
-        world.wt / ".booley" / ".runtime" / "bwave" / "views" / f"{short_rec.record_id}.json"
+        world.wt / ".booley" / "build" / "bwave" / "views" / f"{short_rec.record_id}.json"
     )
     short_bytes_before = short_rec_path.read_bytes()
 
@@ -1612,7 +1612,7 @@ def test_hierarchy_picker_edits_record_opened_view_without_mutating_original_rec
     long_sel = view_url.ViewSelection(str(world.wt), str(trace), long_rows, 0, 100, cursor=45)
     long_rec = view_records.write_view_record(world.wt, long_sel)
     long_rec_path = (
-        world.wt / ".booley" / ".runtime" / "bwave" / "views" / f"{long_rec.record_id}.json"
+        world.wt / ".booley" / "build" / "bwave" / "views" / f"{long_rec.record_id}.json"
     )
     long_bytes_before = long_rec_path.read_bytes()
 

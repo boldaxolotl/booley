@@ -96,7 +96,8 @@ class AgentProviderError(RuntimeError):
 
 
 class AgentAuthError(AgentProviderError):
-    """The provider rejected the credential (HTTP 401); a fresh token may fix it."""
+    """The provider rejected the credential (HTTP 401), or the Agent CLI has no usable
+    credential; a fresh token or a sign-in may fix it."""
 
 
 class ModelUnavailableError(AgentProviderError):
@@ -141,7 +142,7 @@ class ModelUnavailableError(AgentProviderError):
         else:
             fix = (
                 "It is Booley's built-in model for internal calls on that Agent CLI: use an "
-                "account that can run it, or set `[agent] default` to another Agent CLI."
+                "account that can run it."
             )
         message = (
             f"The {provider} provider refused model '{model}': it does not exist or this "

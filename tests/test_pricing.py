@@ -104,18 +104,26 @@ def test_every_builtin_model_has_its_own_row(tmp_path, monkeypatch):
     """A default model without its own row would be priced as another model."""
     from booley.config import agent as agent_config
 
-    for var in ("BOOLEY_PRIMARY_PROVIDER", "BOOLEY_PRIMARY_AUTH", "BOOLEY_DIR"):
+    for var in (
+        "BOOLEY_PRIMARY_PROVIDER",
+        "BOOLEY_PRIMARY_AUTH",
+        "BOOLEY_DIR",
+        "BOOLEY_AGENT_CLIS",
+    ):
         monkeypatch.delenv(var, raising=False)
-    place(monkeypatch, RuntimeLocation.HOST)
+    # A hand-written Sandbox offers only its BOOLEY_AGENT_APP, so that CLI is the default.
+    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
     # private: load_agent_settings installs process-wide settings; patching the
     # cache lets teardown restore whatever an earlier test installed.
     monkeypatch.setattr(agent_config, "_agent_settings", None)
     project_data = tmp_path / ".booley"
     project_data.mkdir()
-    for provider in ("claude", "codex"):
-        (project_data / "booley.toml").write_text(f'[agent]\nprovider = "{provider}"\n')
+    (project_data / "booley.toml").write_text("[agent]\n")
+    for cli in ("claude", "codex"):
+        monkeypatch.setenv("BOOLEY_AGENT_APP", cli)
         agent_config.load_agent_settings(tmp_path)
         settings = agent_config.get_agent_settings()
+        assert settings.default_cli == cli
         assert settings.internal_model() in MODEL_PRICING
         for model in settings.model_settings():
             assert model in MODEL_PRICING

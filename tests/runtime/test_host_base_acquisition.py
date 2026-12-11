@@ -37,10 +37,6 @@ GIB = 2**30
 @pytest.fixture
 def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Install the store-backed fake Docker CLI; call it again to restart with new state."""
-    if os.name == "nt":
-        # host_base_acquisition starts the bare name ``docker``; Windows process creation
-        # finds only ``docker.exe`` for it, and the fake is a ``.cmd`` launcher.
-        pytest.skip("the fake Docker CLI is a .cmd launcher that the bare name docker misses")
     monkeypatch.setenv(SKIP_PREFLIGHT, "1")
 
     def install(replies=None, images=None, **options) -> FakeDocker:

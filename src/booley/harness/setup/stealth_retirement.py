@@ -7,7 +7,9 @@ import subprocess
 from pathlib import Path
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
+from booley.core.sandbox_detection import sandbox_doctor
 from booley.harness.setup.project_git_hook_reconcile import inspect_hook_retirement
 from booley.runtime import runtime_context
 from booley.runtime.git import find_git_common_dir, git_exclude_entries
@@ -16,7 +18,7 @@ _HOOKS_CHECK = "stealth.project-git-hooks"
 
 
 def _check_inner_repository(booley_dir: Path, report: Findings) -> None:
-    inner = booley_dir / ".git"
+    inner = booley_dir_parts.LEFTOVER_GIT.under(booley_dir)
     if not os.path.lexists(inner):
         return
     report.warn(
@@ -48,7 +50,7 @@ def _check_hooks(project_root: Path, report: Findings) -> None:
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
         report.warn(
             f"could not inspect the Project Git hooks: {exc}",
-            "repair repository access and rerun booley doctor",
+            f"repair repository access and rerun {sandbox_doctor()}",
             check_id=_HOOKS_CHECK,
             subject="inspection-incomplete",
         )

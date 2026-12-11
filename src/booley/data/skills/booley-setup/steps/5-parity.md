@@ -58,15 +58,15 @@ The first cut covers **simulation only**, at the cheapest useful strength:
    build dir); `booley flow sim` stdout carries just a truncated summary
    tail. That `run.log` is at a fixed path, so the next run of the same Target
    overwrites it — copy it aside beneath the run's scratch root
-   (`.booley/tmp/setup/<run-id>/`) right after the run you are comparing,
+   (`.booley/build/setup/<run-id>/`) right after the run you are comparing,
    before running anything else against that Target.
 2. **Quarantine the golden.** Write it to
    `.booley/setup-evidence/parity/sim-<target>.golden` — **never** the RTL
    repo's tracked tree. Golden dumps are IP-derived and can be large; the
    minimal-footprint guardrail and the "never commit a design's VCDs into
    Booley" rule both apply. The Booley Directory's ignore rules exclude
-   `setup-evidence/`, so Git ignores the golden in open and stealth mode
-   alike, and Step 7 keeps it because it lies outside the run's scratch root.
+   `setup-evidence/`, so Git ignores the golden, and Step 7 keeps it because it
+   lies outside the run's scratch root.
 3. **Diff.** Run Booley `sim` for the Target and compare its stdout capture
    against the golden. **Same simulator + same design ⇒ expect an exact match**
    on the verdict and on deterministic telemetry — there is no tolerance band at

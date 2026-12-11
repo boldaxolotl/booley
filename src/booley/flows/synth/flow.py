@@ -9,7 +9,7 @@ git ref. The baseline is synthesized in a throwaway commit export (see
 The configure half renders the scripts into the per-target build dir in-process
 (:mod:`booley.flows.synth.backends.pipeline`), the Flow runs sv2v, Yosys and
 OpenROAD as separate commands in that directory, and the interpret half
-reconstructs the report from the files they leave there.
+parses the result files they leave there.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, ClassVar
 
+from booley.config import synth_waivers as waiver_config
 from booley.core.boundary import (
     BoundaryError,
     as_dict,
@@ -44,6 +45,7 @@ from booley.evidence.timing import (
     per_clock_to_json,
     worst_clock,
 )
+from booley.flows import synth_waivers
 from booley.flows.cli_help import CliHelp
 from booley.flows.eda_failures import (
     EdaFailure,
@@ -85,11 +87,13 @@ from booley.flows.result_table import MISSING, TARGET_WIDTH, note_line, status_c
 from booley.flows.run_log import RUN_LOG_NAME, persist_run_log
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.synth import openroad_reuse
+from booley.flows.synth.backends.openroad.reporting import OpenRoadResults
 from booley.flows.synth.backends.pipeline import (
     READ_SLANG_LOG,
     READ_SLANG_PROBE,
     BoundaryOutcome,
     StageCommand,
+    StageResults,
     Sv2vInputs,
     SynthPlan,
     missing_stage_input,
@@ -107,18 +111,19 @@ from booley.flows.synth.backends.yosys.core import (
     echoed_source_lines,
     load_timing_config,
     resolve_frontend,
+    structure_traces_instances,
 )
 from booley.flows.synth.backends.yosys.discovery import resolve_liberty_lenient
-from booley.flows.synth.backends.yosys.parsing import parse_stat
+from booley.flows.synth.backends.yosys.structure import (
+    STRUCTURE_ARGV,
+    STRUCTURE_LOG,
+    parse_structure_report,
+    structure_report_name,
+)
 from booley.flows.synth.cli import SynthArguments
 from booley.flows.synth.mode import SynthMode
 from booley.flows.synth.request import SynthRequest
-from booley.flows.synth.timing import (
-    DEFAULT_TIMING_REPORT_PATHS,
-    UnconstrainedTiming,
-    parse_perclock,
-    parse_unconstrained_timing,
-)
+from booley.flows.synth.timing import DEFAULT_TIMING_REPORT_PATHS, PerClockRow, UnconstrainedTiming
 from booley.flows.synth.warnings import WarningSummary
 from booley.flows.terminal_progress import (
     ProgressText,
@@ -127,12 +132,12 @@ from booley.flows.terminal_progress import (
     observe_source_names,
 )
 from booley.flows.tool_runs import setup_runner
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_setup
 from booley.presentation.terminal_table import render_table
 from booley.runtime.endpoint_execution import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.runtime.platform_paths import posix_relpath
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle
+from booley.targets.domain import FuseSocError, TargetHandle
 from booley.targets.flow_names import config_section
 
 from .. import artifacts
@@ -195,6 +200,8 @@ class _SynthRun:
     #: Set on a fresh OpenROAD run with a provable pre-run key: store under it.
     key: str | None = None
     identity: tuple[tuple[str, str], ...] | None = None
+    #: What a complete structure check found; None when none completed.
+    structural_findings: tuple[synth_waivers.StructuralFinding, ...] | None = None
 
 
 @dataclass
@@ -210,6 +217,7 @@ class _StageProgress:
     spawned: bool = False
     results: list[SubprocessResult] = field(default_factory=list[SubprocessResult])
     started: list[tuple[str, int]] = field(default_factory=list[tuple[str, int]])
+    structural_findings: tuple[synth_waivers.StructuralFinding, ...] | None = None
 
     def budget(self) -> int:
         """The next command's timeout: the whole budget, then what is left of it."""
@@ -231,9 +239,10 @@ class _StageProgress:
         result = _fold_stage_results(self.results, self.started_unix)
         if failure is not None:
             result = replace(result, returncode=2)
-        return _SynthRun(
+        run = _SynthRun(
             result, stage, failure, tuple(self.started), producer, key=key, identity=identity
         )
+        return replace(run, structural_findings=self.structural_findings)
 
 
 def _fold_stage_results(
@@ -424,7 +433,7 @@ class SynthMetrics:
     ppa_complete: bool = True
     peak_rss_mb: float | None = None
     infra_error: str = ""
-    # Error tail of the reconstructed synth output when a builtin run fails
+    # Error tail of the synth output when a builtin run fails
     # without metrics. Surfaced so the real diagnostic (missing EDA tool,
     # unresolved liberty, a yosys/sv2v error out of the stage logs, ...)
     # reaches the report instead of being swallowed behind a generic
@@ -446,6 +455,12 @@ class SynthMetrics:
     #: Set only when OpenROAD was reused: ``producer_run_id`` and
     #: ``producer_started_at`` (UTC RFC 3339) of the run that produced its outputs.
     openroad_reuse: dict[str, str] | None = None
+    #: Latches, loops and multi-driven nets per module definition, before
+    #: optimization; None without a complete structure check.
+    structural_findings: tuple[synth_waivers.StructuralFinding, ...] | None = None
+    #: The Project's Synth Waivers; set only for a run they judge (the recipe
+    #: planned the structure check), which then never reads the declared counts.
+    synth_waivers: tuple[waiver_config.SynthWaiver, ...] | None = None
 
     def __post_init__(self) -> None:
         """Normalize string-compatible construction at the metrics interface."""
@@ -535,21 +550,48 @@ class SynthMetrics:
 
     @property
     def unexpected_latches(self) -> int:
-        """Latches beyond the declared intentional count (never negative)."""
-        return max(0, self.latches - self.expected_latches)
+        """Latches beyond the declared intentional count, or unwaived when judged."""
+        return self._unexpected(
+            synth_waivers.StructuralFindingKind.LATCH, self.latches - self.expected_latches
+        )
 
     @property
     def unexpected_comb_loops(self) -> int:
-        """Combinational loops beyond the declared count (never negative)."""
-        return max(0, self.comb_loops - self.expected_comb_loops)
+        """Combinational loops beyond the declared count, or unwaived when judged."""
+        return self._unexpected(
+            synth_waivers.StructuralFindingKind.COMB_LOOP,
+            self.comb_loops - self.expected_comb_loops,
+        )
+
+    def _unexpected(self, kind: synth_waivers.StructuralFindingKind, excess: int) -> int:
+        """A judged run counts its unwaived findings of *kind*; otherwise the excess counts."""
+        match = self.synth_waiver_match
+        if match is None:
+            return max(0, excess)
+        return sum(finding.kind is kind for finding in match.unwaived)
+
+    @property
+    def judged(self) -> bool:
+        """Whether Synth Waivers, not the declared counts, judge latches and loops."""
+        return self.synth_waivers is not None
+
+    @property
+    def synth_waiver_match(self) -> synth_waivers.SynthWaiverMatch | None:
+        """The findings split by the Synth Waivers; None unless judged and checked."""
+        if self.synth_waivers is None or self.structural_findings is None:
+            return None
+        return synth_waivers.match_synth_waivers(self.synth_waivers, self.structural_findings)
 
     @property
     def has_critical(self) -> bool:
+        match = self.synth_waiver_match
+        if self.judged:
+            # Each unwaived finding fails, multi-driven ones included, removed or not.
+            structure = match is not None and bool(match.unwaived)
+        else:
+            structure = self.unexpected_latches > 0 or self.unexpected_comb_loops > 0
         return self.structural_checks_complete and (
-            self.unexpected_latches > 0
-            or self.unexpected_comb_loops > 0
-            or self.multi_driven > 0
-            or self.process_count > 0
+            structure or self.multi_driven > 0 or self.process_count > 0
         )
 
     @property
@@ -581,7 +623,15 @@ class SynthMetrics:
             return f"rc={self.returncode}" + ("" if self.has_metrics else ", no metrics")
         if not self.has_metrics:
             return "no metrics"
-        return "critical conditions" if self.has_critical else "failed"
+        return self._check_reason()
+
+    def _check_reason(self) -> str:
+        """Why a run that produced metrics failed its checks."""
+        if self.has_critical:
+            return "critical conditions"
+        if self.judged and self.structural_findings is None:
+            return "structure check did not complete"
+        return "failed"
 
 
 # ---------------------------------------------------------------------------
@@ -589,8 +639,8 @@ class SynthMetrics:
 # ---------------------------------------------------------------------------
 
 
-def _parse_per_clock_sta(output: str) -> dict[str, ClockTiming]:
-    """Build the per-clock timing map from ``STA_PERCLOCK`` markers.
+def _per_clock_timing(rows: Mapping[str, PerClockRow]) -> dict[str, ClockTiming]:
+    """Build the per-clock timing map from the ``STA_PERCLOCK`` rows.
 
     Each clock's ``critical_path_ps``/``fmax_mhz`` is derived from its period and
     worst setup slack by the shared :mod:`booley.evidence.timing` helper, so
@@ -602,7 +652,7 @@ def _parse_per_clock_sta(output: str) -> dict[str, ClockTiming]:
     a source here.
     """
     per_clock: dict[str, ClockTiming] = {}
-    for name, row in parse_perclock(output).items():
+    for name, row in rows.items():
         if row.setup_same_clock:
             per_clock[name] = make_clock_timing(name, row.period_ns, row.wns_ns, row.whs_ns)
         else:
@@ -615,32 +665,6 @@ def _parse_per_clock_sta(output: str) -> dict[str, ClockTiming]:
                 fmax_mhz=None,
             )
     return per_clock
-
-
-def _parse_worst_slack(output: str) -> float | None:
-    """Extract physical STA worst setup slack in ns (negative == VIOLATED).
-
-    The synth engines emit ``STA_WORST_SLACK_NS:`` once per STA run; the most
-    pessimistic (minimum) value is the design's worst slack.
-    """
-    matches = re.findall(r"STA_WORST_SLACK_NS:\s*([-+]?\d+(?:\.\d+)?)", output)
-    return min(float(s) for s in matches) if matches else None
-
-
-def _parse_reg2reg_slack(output: str) -> float | None:
-    """Extract the worst register-to-register setup slack in ns, or None.
-
-    Both timing engines emit ``STA_REG2REG_SLACK_NS:`` once; the most
-    pessimistic (minimum) value is the internal worst slack.
-    """
-    matches = re.findall(r"STA_REG2REG_SLACK_NS:\s*([-+]?\d+(?:\.\d+)?)", output)
-    return min(float(s) for s in matches) if matches else None
-
-
-def _parse_reg2reg_fmax(output: str) -> float | None:
-    """Extract the reg->reg Fmax in MHz, or None when the marker is absent."""
-    matches = re.findall(r"STA_REG2REG_FMAX_MHZ:\s*([-+]?\d+(?:\.\d+)?)", output)
-    return min(float(f) for f in matches) if matches else None
 
 
 # Tolerance (ns) for the overall-vs-reg2reg slack comparison below. The two
@@ -688,58 +712,19 @@ def _worst_hold_slack_ns(metrics: SynthMetrics) -> float | None:
     return min(slacks) if slacks else None
 
 
-def _parse_physical_area(output: str) -> float | None:
-    """Extract OpenROAD's post-optimization placed design area in µm²."""
-    matches = re.findall(r"OPENROAD_DESIGN_AREA_UM2:\s*([-+]?\d+(?:\.\d+)?)", output)
-    return float(matches[-1]) if matches else None
-
-
-def _parse_physical_cell_count(output: str) -> int | None:
-    """Extract OpenROAD's instance count after repair and final placement."""
-    matches = re.findall(r"OPENROAD_INSTANCE_COUNT:\s*(\d+)", output)
-    return int(matches[-1]) if matches else None
-
-
-def _cell_count(output: str, mode: SynthMode, yosys_cells: int | None) -> tuple[int | None, str]:
+def _cell_count(
+    mode: SynthMode, openroad: OpenRoadResults | None, yosys_cells: int | None
+) -> tuple[int | None, str]:
     """Return the canonical cell count and its provenance for ``mode``.
 
     OpenROAD modes use the placed netlist's instance count; a run that never
     reached the final report, and logical mode, use the mapped Yosys count.
     """
-    if mode.runs_openroad:
-        placed = _parse_physical_cell_count(output)
-        if placed is not None:
-            return placed, SynthMode.PHYSICAL.area_source
+    if mode.runs_openroad and openroad is not None and openroad.instance_count is not None:
+        return openroad.instance_count, SynthMode.PHYSICAL.area_source
     if yosys_cells is None:
         return None, ""
     return yosys_cells, SynthMode.LOGICAL.area_source
-
-
-def _parse_logical_estimated_fmax(output: str) -> float | None:
-    """Convert the final mapped-ABC delay marker in ps to an Fmax estimate."""
-    matches = re.findall(r"YOSYS_ABC_LOGIC_DELAY_PS:\s*([0-9]+(?:\.[0-9]+)?)", output)
-    delays_ps = [float(value) for value in matches if float(value) > 0]
-    if not delays_ps:
-        return None
-    return 1_000_000.0 / max(delays_ps)
-
-
-def _parse_wire_count(output: str) -> int:
-    """Extract wire count from the authoritative final stat."""
-    return parse_stat(output).wires
-
-
-def _parse_process_count(output: str) -> int:
-    """Extract residual process count from the authoritative final stat."""
-    return parse_stat(output).processes
-
-
-def _count_latches(output: str) -> int:
-    """Count final inferred cells; occurrence fallback only without usable stat."""
-    stat = parse_stat(output)
-    if stat.section is not None:
-        return sum(stat.latch_types.values())
-    return len(re.findall(r"\$dlatch", output))
 
 
 def _latch_diagnostic(metrics: SynthMetrics) -> str:
@@ -749,11 +734,10 @@ def _latch_diagnostic(metrics: SynthMetrics) -> str:
         if metrics.latch_types is not None
         else "unavailable"
     )
-    return (
-        f"{metrics.latches} latches (actual={metrics.latches}, "
-        f"expected={metrics.expected_latches}, excess={metrics.unexpected_latches}; "
-        f"types: {types or 'none'})"
-    )
+    counts = f"actual={metrics.latches}"
+    if not metrics.judged:
+        counts += f", expected={metrics.expected_latches}, excess={metrics.unexpected_latches}"
+    return f"{metrics.latches} latches ({counts}; types: {types or 'none'})"
 
 
 def _comb_loop_diagnostic(metrics: SynthMetrics) -> str:
@@ -765,11 +749,14 @@ def _comb_loop_diagnostic(metrics: SynthMetrics) -> str:
 
 
 def _critical_diagnostic(metrics: SynthMetrics) -> str:
-    """Name each critical structural count that exceeds its declared allowance."""
+    """Name each unwaived finding, or each count that exceeds its declared allowance."""
+    match = metrics.synth_waiver_match
+    if match is not None and match.unwaived:
+        return synth_waivers.unwaived_summary(match.unwaived)
     parts = []
-    if metrics.unexpected_latches:
+    if metrics.unexpected_latches and not metrics.judged:
         parts.append(_latch_diagnostic(metrics))
-    if metrics.unexpected_comb_loops:
+    if metrics.unexpected_comb_loops and not metrics.judged:
         parts.append(_comb_loop_diagnostic(metrics))
     return "; ".join(parts) or "critical structural conditions"
 
@@ -784,12 +771,16 @@ def _design_failure_reason(metrics: SynthMetrics) -> str:
     if "unmapped generic cell:" in metrics.failure_output:
         reason = "unmapped generic cell"
         return f"{reason}; {_latch_diagnostic(metrics)}" if metrics.latches else reason
-    if metrics.latches or metrics.unexpected_comb_loops:
+    match = metrics.synth_waiver_match
+    if match is not None and match.unwaived:
+        return synth_waivers.unwaived_summary(match.unwaived)
+    loops = metrics.unexpected_comb_loops and not metrics.judged
+    if metrics.latches or loops:
         return "; ".join(
             part
             for part in (
                 _latch_diagnostic(metrics) if metrics.latches else "",
-                _comb_loop_diagnostic(metrics) if metrics.unexpected_comb_loops else "",
+                _comb_loop_diagnostic(metrics) if loops else "",
             )
             if part
         )
@@ -808,61 +799,39 @@ def _design_failure_reason(metrics: SynthMetrics) -> str:
     return first_tool_diagnostic(candidates, default=lines[0] if lines else "design failure")
 
 
-def _detect_critical_conditions(output: str) -> tuple[int, int, int]:
-    """Count latches, combinational loops, and multi-driven nets in output.
+def _stage_metrics(results: StageResults, elapsed_s: float, mode: SynthMode) -> SynthMetrics:
+    """Build the metrics of one run from its parsed stage result files.
 
-    Returns (latches, comb_loops, multi_driven).
+    Loop and multi-driven counts come later, from the completed structural checks.
     """
-    latches = _count_latches(output)
-    comb_loops = len(re.findall(r"[Cc]ombinational loop", output))
-    multi_driven = len(re.findall(r"[Mm]ulti-driven", output))
-    return latches, comb_loops, multi_driven
-
-
-def _parse_synth_output(
-    output: str, elapsed_s: float, synth_mode: SynthMode | str = SynthMode.LOGICAL
-) -> SynthMetrics:
-    """Parse all metrics from combined synthesis stdout/stderr."""
-    mode = SynthMode(synth_mode)
-    stat = parse_stat(output)
-    mapped_area_um2 = stat.area_um2
-    cells, cell_count_source = _cell_count(output, mode, stat.cells)
+    stat, openroad = results.stat, results.openroad
+    cells, cell_count_source = _cell_count(mode, openroad, stat.cells)
+    estimated_fmax_mhz = None
     if mode.runs_openroad:
-        area_um2 = _parse_physical_area(output)
-        estimated_fmax_mhz = None
+        area_um2 = openroad.area_um2 if openroad else None
     else:
-        area_um2 = mapped_area_um2
-        estimated_fmax_mhz = _parse_logical_estimated_fmax(output)
-    area_source = mode.area_source if area_um2 is not None else ""
-    area_kge = area_um2 / KGE_DIVISOR if area_um2 is not None else None
-    wns_ns = _parse_worst_slack(output)
-    reg2reg_slack_ns = _parse_reg2reg_slack(output)
-    reg2reg_fmax_mhz = _parse_reg2reg_fmax(output)
-    wire_count = _parse_wire_count(output)
-    process_count = _parse_process_count(output)
-    latches, comb_loops, multi_driven = _detect_critical_conditions(output)
-    peak_matches = re.findall(r"Peak RSS:\s*([\d.]+)\s*MB", output, re.IGNORECASE)
+        area_um2 = stat.area_um2
+        if results.abc_delay_ps:
+            estimated_fmax_mhz = 1_000_000.0 / results.abc_delay_ps
+    inventory = stat.latch_types if stat.section is not None else None
     return SynthMetrics(
         area_um2=area_um2,
-        area_source=area_source,
-        area_kge=area_kge,
+        area_source=mode.area_source if area_um2 is not None else "",
+        area_kge=area_um2 / KGE_DIVISOR if area_um2 is not None else None,
         cells=cells,
         cell_count_source=cell_count_source,
-        wire_count=wire_count,
-        process_count=process_count,
-        wns_ns=wns_ns,
-        per_clock=_parse_per_clock_sta(output),
+        wire_count=stat.wires,
+        process_count=stat.processes,
+        wns_ns=openroad.worst_slack_ns if openroad else None,
+        per_clock=_per_clock_timing(openroad.per_clock) if openroad else {},
         estimated_fmax_mhz=estimated_fmax_mhz,
-        reg2reg_slack_ns=reg2reg_slack_ns,
-        reg2reg_fmax_mhz=reg2reg_fmax_mhz,
-        unconstrained=parse_unconstrained_timing(output),
+        reg2reg_slack_ns=openroad.reg2reg_slack_ns if openroad else None,
+        reg2reg_fmax_mhz=openroad.reg2reg_fmax_mhz if openroad else None,
+        unconstrained=openroad.unconstrained if openroad else None,
         synth_mode=mode,
         elapsed_s=elapsed_s,
-        latches=latches,
-        latch_types=stat.latch_types if stat.section is not None else None,
-        comb_loops=comb_loops,
-        multi_driven=multi_driven,
-        peak_rss_mb=float(peak_matches[-1]) if peak_matches else None,
+        latches=results.latch_mentions if inventory is None else sum(inventory.values()),
+        latch_types=inventory,
     )
 
 
@@ -1327,6 +1296,8 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     code_modifying: bool = False
     # ``[flows.synth].timing_report_paths``, latched by ``_run_policy_error``.
     _report_path_count: int | None = None
+    # ``[[synth_waivers]]``, latched by ``_run_policy_error``; None while the flag is off.
+    _synth_waivers: tuple[waiver_config.SynthWaiver, ...] | None = None
     # Candidate selector -> published baseline timing dir (None: publishing failed).
     _baseline_timing: dict[str, str | None]
     # Minimum outer MCP kill budget (seconds).
@@ -1339,7 +1310,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
 
     def _check_sta_constraints(
         self,
-        resolved: fusesoc_registry.ResolvedTarget,
+        resolved: target_setup.ResolvedTarget,
         target: str,
         work_dir: Path,
         synth_mode: SynthMode,
@@ -1373,7 +1344,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             )
 
     def _warn_if_simulation_target(
-        self, resolved: fusesoc_registry.ResolvedTarget, target: str
+        self, resolved: target_setup.ResolvedTarget, target: str
     ) -> None:
         """Warn early when the Target looks aimed at simulation.
 
@@ -1385,7 +1356,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
 
     def _resolve_synth_target(
         self, target: str, *, build_root: Path | None = None
-    ) -> fusesoc_registry.ResolvedTarget:
+    ) -> target_setup.ResolvedTarget:
         """Clean and resolve one FuseSoC Target into its isolated build root."""
         selected_root = build_root or self._target_work_root(target)
         shutil.rmtree(selected_root, ignore_errors=True)
@@ -1396,9 +1367,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             return resolve_target_execution_ref(
                 handle, ref, build_root=selected_root, runner=runner
             )
-        return fusesoc_registry.resolve_target_handle(
-            handle, build_root=selected_root, runner=runner
-        )
+        return target_setup.resolve_target_handle(handle, build_root=selected_root, runner=runner)
 
     def _record_recipe_evidence(self, target: str, resolved: Any) -> None:
         """Freeze the normalized recipe and run evidence for one Target."""
@@ -1537,7 +1506,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             frontend = (
                 resolve_frontend(dict(options), override=self.args.frontend) or DEFAULT_FRONTEND
             )
-        except (BoundaryError, fusesoc_registry.FuseSocError, OSError, ValueError):
+        except (BoundaryError, FuseSocError, OSError, ValueError):
             return ()  # the run reports the same error
         return tool_phases(mode, frontend)
 
@@ -1565,7 +1534,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         # whole _run.
         try:
             planned = self._resolve_synth_recipe(target)
-        except fusesoc_registry.FuseSocError as exc:
+        except FuseSocError as exc:
             logger.warning("Synth %s: FuseSoC resolution failed: %s", target, exc)
             return _infra_metrics(str(exc)), str(exc)
         except (BoundaryError, OSError, ValueError) as exc:
@@ -1645,6 +1614,8 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                 stopped = self._run_stage(target, plan, command, progress)
                 if stopped is not None:
                     return stopped
+                if command.tool == "yosys" and plan.spec.structure_check:
+                    self._record_structure(target, plan, progress)
                 if all(later.tool in planned for later in stages[position + 1 :]):
                     # Yosys also ends a planned sv2v that its slang frontend skips.
                     skipped = ("sv2v",) if command.tool == "yosys" else ()
@@ -1688,6 +1659,36 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         if result.returncode == -1:
             progress.results.append(result)
         return result
+
+    def _record_structure(self, target: str, plan: SynthPlan, progress: _StageProgress) -> None:
+        """Run the structure check and keep its findings for the Synth Waiver verdict.
+
+        Its exit is not a judged command: a failed check leaves no findings, so a
+        judged run is incomplete.
+
+        All its time is given back to the stage budget: later stages keep their timeouts.
+        """
+        role = getattr(self, "_execution_role", "candidate")
+        announce_unit(f"{role}: structure check", target=target)
+        env = {"TMPDIR": progress.yosys_tmp.as_posix()}
+        child = ChildIo(plan.build_dir, plan.build_dir / STRUCTURE_LOG, env)
+        start = time.monotonic()
+        with unjudged_commands():
+            result = self._execute_boundary(
+                list(STRUCTURE_ARGV), timeout=progress.budget(), child=child
+            )
+        report = plan.build_dir / structure_report_name(plan.spec.design_name)
+        # A missing report is stale too; a timed-out run exits -1.
+        stale = self._is_stale_artifact(report, result.dispatched_unix or None)
+        if result.returncode == 0 and not stale:
+            progress.structural_findings = parse_structure_report(
+                report.read_text(encoding="utf-8", errors="replace"),
+                frontend=plan.spec.frontend,
+                top=plan.spec.design_name,
+                flatten=plan.spec.flatten,
+                traced=structure_traces_instances(plan.spec),
+            )
+        progress.start += time.monotonic() - start
 
     def _spawn_stage(
         self, target: str, plan: SynthPlan, command: StageCommand, progress: _StageProgress
@@ -1790,7 +1791,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     def _read_boundary_output(
         self, plan: Any, run: _SynthRun, project_paths: ProjectSourcePaths
     ) -> tuple[BoundaryOutcome, str]:
-        """Reconstruct fresh synthesis output from boundary artifacts."""
+        """Interpret the fresh stage artifacts and join the run output."""
         from booley.flows.synth.backends import pipeline as syn_make
 
         result = run.result
@@ -1802,11 +1803,10 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             expected_comb_loops=expected_count("synth", self.args.work_dir, "expected_comb_loops"),
             project_paths=project_paths,
         )
-        output = "\n".join(part for part in (result.stdout, result.stderr, outcome.text) if part)
-        # Stage commands write to their logs, so inline stdout is the legacy
-        # evidence that ``legacy_inline`` accepts in place of the output files.
-        unproven = None if result.stdout.strip() else outcome.stage_failure
-        return replace(outcome, stage_failure=run.failure or unproven), output
+        output = "\n".join(
+            part for part in (result.stdout, result.stderr, outcome.run_log) if part
+        )
+        return replace(outcome, stage_failure=run.failure or outcome.stage_failure), output
 
     def _apply_boundary_completion(
         self, metrics: SynthMetrics, outcome: Any, result: SubprocessResult, output: str
@@ -1832,26 +1832,19 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             metrics.returncode = 2
             metrics.infra_error = failure.reason
             metrics.termination = "infrastructure_error"
-        if result.peak_rss_mb is not None:
-            metrics.peak_rss_mb = max(metrics.peak_rss_mb or 0.0, result.peak_rss_mb)
+        metrics.peak_rss_mb = result.peak_rss_mb
         if outcome.forced_failure and metrics.returncode == 0:
             metrics.returncode = 1
             metrics.termination = "eda_tool_failure"
             metrics.failure_output = outcome.forced_failure
-        legacy_inline = (
-            not outcome.yosys_complete
-            and metrics.has_metrics
-            and bool(result.stdout.strip())
-            and "BOOLEY_STAGE:" not in result.stdout
-        )
-        metrics.yosys_complete = outcome.yosys_complete or legacy_inline
+        metrics.yosys_complete = outcome.yosys_complete
         metrics.timing_complete = (
             metrics.termination == "completed"
             and metrics.synth_mode is not None
             and metrics.synth_mode.runs_openroad
             and metrics.has_timing_evidence
         )
-        self._apply_structural_completion(metrics, outcome, result.stdout)
+        self._apply_structural_completion(metrics, outcome)
         if metrics.synth_mode is not None and metrics.synth_mode.runs_openroad:
             metrics.ppa_complete = (
                 metrics.termination == "completed"
@@ -1939,23 +1932,16 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             ) + failure.diagnostic
 
     @staticmethod
-    def _apply_structural_completion(metrics: SynthMetrics, outcome: Any, stdout: str) -> None:
-        """Apply authoritative pre-mapping and final check evidence or legacy inline evidence."""
+    def _apply_structural_completion(metrics: SynthMetrics, outcome: Any) -> None:
+        """Apply the pre-mapping and final check evidence, once both completed."""
         structural = outcome.diagnostics.structural
-        legacy_inline = (
-            not outcome.yosys_complete
-            and not structural.complete
-            and metrics.has_metrics
-            and bool(stdout.strip())
-            and "BOOLEY_STAGE:" not in stdout
+        # A judged run's verdict needs the structure check too; an empty one is clean.
+        metrics.structural_checks_complete = structural.complete and not (
+            metrics.judged and metrics.structural_findings is None
         )
-        metrics.structural_checks_complete = structural.complete or legacy_inline
         if structural.complete:
             metrics.comb_loops = structural.comb_loops
             metrics.multi_driven = structural.multi_driven
-        elif not legacy_inline:
-            metrics.comb_loops = 0
-            metrics.multi_driven = 0
 
     def _record_boundary_diagnostics(
         self,
@@ -2053,7 +2039,10 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         """
         proc_result, producer = run.result, run.producer
         outcome, output = self._read_boundary_output(plan, run, project_paths)
-        metrics = _parse_synth_output(output, elapsed, plan.spec.timing.mode)
+        metrics = _stage_metrics(outcome.results, elapsed, SynthMode(plan.spec.timing.mode))
+        metrics.structural_findings = run.structural_findings
+        if plan.spec.structure_check:
+            metrics.synth_waivers = self._checkout_synth_waivers()
         if producer is not None:
             # At the end: run.log keeps only the tail of very long output.
             output += (
@@ -2250,9 +2239,34 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         try:
             self._timing_violation_is_fatal = _fail_on_timing_violation(self.args.work_dir)
             self._report_path_count = _timing_report_paths(self.args.work_dir)
+            self._synth_waivers = synth_waivers.project_synth_waivers(self.args.work_dir)
         except BoundaryError as exc:
             return f"synth: {exc}"
-        return None
+        except waiver_config.SynthWaiverConfigError as exc:
+            return f"synth: booley.toml {exc}"
+        if self._synth_waivers is None:
+            return None
+        refused = waiver_config.refused_count_keys(_load_flow_config(self.args.work_dir))
+        return (
+            "\n".join(
+                f"synth: {waiver_config.refused_count_key_message('synth', key)}"
+                for key in refused
+            )
+            or None
+        )
+
+    def _checkout_synth_waivers(self) -> tuple[waiver_config.SynthWaiver, ...]:
+        """The Synth Waivers of the checkout this run built.
+
+        A baseline export is judged by its own list, as it is by its own
+        ``booley.toml`` counts with the flag off; a list it cannot load waives nothing.
+        """
+        if getattr(self, "_execution_role", "candidate") != "baseline":
+            return self._synth_waivers or ()
+        try:
+            return synth_waivers.project_synth_waivers(self.args.work_dir) or ()
+        except waiver_config.SynthWaiverConfigError:
+            return ()
 
     def _begin_run(self, targets: list[str], /) -> None:  # noqa: ARG002 — overrides ImplementationFlow._begin_run
         """Reset per-run state so a reused instance never leaks a stale value."""
@@ -2367,7 +2381,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         for target in targets:
             try:
                 candidate_units.append(self._plan_candidate_unit(target, candidate_revision))
-            except (BoundaryError, fusesoc_registry.FuseSocError, OSError, ValueError) as exc:
+            except (BoundaryError, FuseSocError, OSError, ValueError) as exc:
                 errors.append(f"candidate {target}: {exc}")
 
         baseline_ref = self.args.baseline
@@ -2415,9 +2429,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         candidate_handles = self._target_handles
         candidate_refs = self._target_execution_refs
         try:
-            with baseline_worktree(
-                project_root, baseline_ref, paired_project=self._paired_project_baseline
-            ) as worktree:
+            with baseline_worktree(project_root, baseline_ref) as worktree:
                 self.args.work_dir = worktree
                 self._target_handles, self._target_execution_refs = baseline_execution_context(
                     self._target_pairs, worktree
@@ -2435,12 +2447,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                                 target, planned, role="baseline", revision=revision
                             )
                         )
-                    except (
-                        BoundaryError,
-                        fusesoc_registry.FuseSocError,
-                        OSError,
-                        ValueError,
-                    ) as exc:
+                    except (BoundaryError, FuseSocError, OSError, ValueError) as exc:
                         errors.append(f"baseline {target}: {exc}")
         except (BaselineWorktreeError, ImplementationComparisonError) as exc:
             errors.append(f"baseline: {exc}")
@@ -2516,8 +2523,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                 )
             )
         lines.extend(self._constraint_note_lines(tgt, cur))
-        if cur.has_critical:
-            lines.append(self._format_critical_line(tgt, cur))
+        lines.extend(self._structural_note_lines(tgt, cur))
         if cur.warning_summary.total_warnings:
             lines.append(self._format_warning_line(tgt, cur))
             lines.extend(self._removed_warning_lines(tgt, cur))
@@ -2834,6 +2840,19 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         if cur.multi_driven:
             parts.append(f"{cur.multi_driven} multi-driven")
         return note_line(tgt, "CRITICAL", ", ".join(parts))
+
+    @classmethod
+    def _structural_note_lines(cls, tgt: str, cur: SynthMetrics) -> list[str]:
+        """The Synth Waiver rows of a judged run, else the counts' CRITICAL line."""
+        if not cur.judged:
+            return [cls._format_critical_line(tgt, cur)] if cur.has_critical else []
+        match = cur.synth_waiver_match
+        if match is None:
+            return []
+        lines = [note_line(tgt, label, text) for label, text in synth_waivers.report_rows(match)]
+        if cur.multi_driven and not match.unwaived:
+            lines.append(note_line(tgt, "CRITICAL", f"{cur.multi_driven} multi-driven"))
+        return lines
 
     @staticmethod
     def _removed_warning_lines(tgt: str, cur: SynthMetrics) -> list[str]:

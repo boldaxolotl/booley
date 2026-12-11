@@ -349,9 +349,7 @@ def test_linked_worktree_pre_sim_commands_see_its_own_booley_directory(
 
     own = worktree / ".booley"
     assert environment["BOOLEY_DIR"] == str(own)
-    assert environment["PYTHONPYCACHEPREFIX"].startswith(
-        str(own / ".runtime" / "python-artifacts")
-    )
+    assert environment["PYTHONPYCACHEPREFIX"].startswith(str(own / "build" / "python-artifacts"))
 
 
 def test_main_checkout_pre_sim_commands_see_the_main_booley_dir(
@@ -398,7 +396,7 @@ def test_python_and_pytest_caches_stay_under_project_runtime(tmp_path: Path, mon
     )
 
     assert evidence is not None and evidence.status == "passed", evidence
-    runtime = tmp_path / ".booley" / ".runtime" / "python-artifacts"
+    runtime = tmp_path / ".booley" / "build" / "python-artifacts"
     assert any((runtime / "bytecode").rglob("*.pyc"))
     assert any((runtime / "pytest").rglob("*"))
     assert not (tmp_path / "__pycache__").exists()
@@ -603,17 +601,17 @@ def test_a_monitor_that_cannot_start_does_not_leave_the_hook_running(tmp_path: P
     record.assert_not_called()
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
 def test_a_firing_records_the_peak_of_a_child_that_exited_between_samples(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Private seam: the host /proc sample; an empty tree is what a 0.25 s sampler
     # sees of a child that exits between samples.
     monkeypatch.setattr(job_resources, "process_tree", lambda pid, **_: {})
-    import resource  # POSIX only; the test is Linux-only
 
     # Bigger than this process's own peak: a reaped child's peak counts its parent's.
-    mib = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss >> 10) + 64
+    status = Path("/proc/self/status").read_text(encoding="utf-8").splitlines()
+    peak_kib = next(int(line.split()[1]) for line in status if line.startswith("VmHWM:"))
+    mib = (peak_kib >> 10) + 64
     allocate = f'b = b"x" * ({mib} << 20)'
     child = f"{shlex.quote(sys.executable)} -c {shlex.quote(allocate)}"
 
@@ -776,16 +774,7 @@ _TURN_CASES = [  # (holder via, holder's setting, second Test, setting when the 
     pytest.param("process", "per-target", "t2", "per-target", id="process-per-target"),
     pytest.param("thread", "per-test", "t1", "per-test", id="thread-per-test-same-test"),
     pytest.param("thread", "per-target", "t1", "per-test", id="mode-change"),
-    pytest.param(
-        "process",
-        "per-target",
-        "t2",
-        "per-target",
-        id="process-killed",
-        marks=pytest.mark.skipif(
-            sys.platform == "win32", reason="msvcrt locks are not inherited by the hook"
-        ),
-    ),
+    pytest.param("process", "per-target", "t2", "per-target", id="process-killed"),
 ]
 
 

@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 from booley.core.boundary import BoundaryError, require_dict
-from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.flows.sim.coverage_json import FrozenJson, freeze_coverage_mapping
 from booley.flows.sim.coverage_record import CoverageTarget
 from booley.flows.sim.coverage_record_types import CoverageSourceClosure, LoadedCoverageRecord
@@ -94,8 +93,7 @@ def _open_validated_target_query(path: Path) -> SqliteCoveragePointQuery:
 def open_coverage_record_query(path: Path) -> SqliteCoveragePointQuery:
     """Require an exact canonical path and open its validated ``coverage.sqlite`` query."""
     try:
-        canonical = canonical_project_alias_path(path.absolute())
-        return _open_validated_target_query(canonical)
+        return _open_validated_target_query(path.absolute())
     except UnsupportedSimulationRecordFormatError as exc:
         raise CoverageAnalysisError(str(exc)) from exc
     except (OSError, ValueError, BoundaryError) as exc:

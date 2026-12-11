@@ -1,4 +1,4 @@
-"""Doctor's developer probe starts no Booley MCP server and offers no tools (#2437)."""
+"""Doctor's developer probe: no Booley MCP server or tools (#2437), and its billing (#7297)."""
 
 from __future__ import annotations
 
@@ -43,16 +43,16 @@ def sandbox(tmp_path, monkeypatch):
     backend_config.set_backend_config(None)
 
 
-def _project(root: Path, provider: str) -> None:
+def _project(root: Path) -> None:
     (root / ".booley").mkdir(parents=True)
-    (root / ".booley" / "booley.toml").write_text(
-        f'[agent]\nprovider = "{provider}"\nauth = "visitor"\n', encoding="utf-8"
-    )
+    (root / ".booley" / "booley.toml").write_text('[agent]\nauth = "visitor"\n', encoding="utf-8")
 
 
 @pytest.mark.parametrize("flavor", ["claude", "codex-native", "codex-gateway"])
 def test_probe_call_has_no_booley_mcp_server_or_tools(sandbox, monkeypatch, flavor):
-    _project(sandbox, "claude" if flavor == "claude" else "codex")
+    _project(sandbox)
+    # A hand-written spec offers only its BOOLEY_AGENT_APP; the probe runs on it.
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude" if flavor == "claude" else "codex")
     if flavor == "codex-gateway":
         monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "gateway")
         monkeypatch.setenv("BOOLEY_GATEWAY_URL", "https://gateway.example/v1")
@@ -115,3 +115,31 @@ def test_probe_scratch_failure_is_a_probe_error(sandbox, monkeypatch):
     monkeypatch.setattr(developer_probe, "owned_tempdir", refuse)
     with pytest.raises(developer_probe.ProbeError, match="read-only temp"):
         developer_probe.measure_developer_rss(sandbox)
+
+
+def test_probe_bills_a_hand_written_handoff(sandbox, monkeypatch):
+    """The issue's example (#7297): the probe's Codex backend runs under the hand-off."""
+    (sandbox / ".booley").mkdir(parents=True)
+    (sandbox / ".booley" / "booley.toml").write_bytes(b"")
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
+    monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "api_key")
+    monkeypatch.setenv("OPENAI_API_KEY", "SYNTHETIC_OPENAI_KEY")
+    seen = {}
+
+    def answer(params):
+        config = backend_config.get_backend_config()
+        seen["backend"] = config.backend_for(params.agent_cli)
+        seen["auth"] = dict(config.settings.auth)
+        return AgentResult(output="OK")
+
+    install_agent(monkeypatch, answer)
+    developer_probe.measure_developer_rss(
+        sandbox, getrusage=lambda _who: SimpleNamespace(ru_maxrss=1)
+    )
+
+    # A hand-written hand-off applies to every Agent CLI.
+    assert seen["auth"] == {"claude": "api_key", "codex": "api_key"}
+    # Eager (Doctor's load) and lazy (a Specialist launch) agree in a Sandbox.
+    assert seen["auth"] == dict(agent_config.settings_from_data({}, lazy=True).auth)
+    assert isinstance(seen["backend"], _codex_backend.CodexBackend)
+    assert seen["backend"]._auth_mode == "api_key"

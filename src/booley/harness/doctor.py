@@ -1,6 +1,6 @@
 """booley doctor - setup and environment health checks.
 
-The default doctor run is the final setup audit: host/container health,
+The default doctor run is the final setup audit: Sandbox health,
 strict project config parsing, guidance-file presence, Flow selection, and
 Flow dry-runs. ``--deep`` adds real first-Target EDA smoke checks.
 """
@@ -14,13 +14,12 @@ import hashlib
 import json
 import mmap
 import os
-import re
 import socket
 import subprocess
 import sys
 import tomllib
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import SplitResult, urlsplit
@@ -30,37 +29,20 @@ from booley.audit import (
     core_tree_inspection,
     design_size,
     eda_environment,
-    host_environment,
     resource_policy,
     target_matrix,
 )
-from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
-from booley.audit.doctor_waivers import (
-    WAIVER_FILENAME,
-    DoctorWaiverError,
-    DoctorWaivers,
-    DoctorWarning,
-    load_doctor_waivers,
-    warning,
-)
+from booley.audit.diagnostic_results import DiagnosticReport, Findings, Severity
+from booley.audit.doctor_waivers import warning
 from booley.audit.output_excerpt import output_excerpt_lines
 from booley.config import flow_knobs
 from booley.config.feature_flags import feature_enabled, readable_features
 from booley.config.flow_enablement import flow_enabled_from_config
-from booley.config.gateway import (
-    GATEWAY_AUTH,
-    GATEWAY_EFFORT_ENV,
-    GATEWAY_MODEL_ENV,
-    HIDDEN_GATEWAY_ENV,
-    GatewayConfigError,
-    gateway_model_pin_from_env,
-    gateway_settings_from_env,
-)
+from booley.config.gateway import GATEWAY_AUTH
 from booley.config.jobs import SeatCapError, parse_seat_caps, seat_cap_fix
 from booley.config.project_config import lookup_target_section, normalize_tests_toml
-from booley.core import sandbox_layout
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, contains, is_main_checkout
-from booley.core.booley_layout import DOCTOR_TMP_DIR
 from booley.core.boundary import (
     BoundaryError,
     as_dict,
@@ -70,88 +52,93 @@ from booley.core.boundary import (
     require_str,
 )
 from booley.core.checkout_role import SourceCheckoutProjectError
+from booley.core.doctor_selftest import BAD_KIND, INTERNAL_KIND_ENV
 from booley.core.host_shell import quote_arg
 from booley.core.sandbox_layout import (
     CHROME_VERSION_RECORD,
     PROJECT_DATA_MOUNT_PATH,
     T3_BROWSER_VERSION_RECORD,
-    WORK_DIR,
 )
 from booley.core.timefmt import format_duration
 from booley.flows import runtime_reality, target_test_plan_inspection
 from booley.flows.base import DEFAULT_TIMEOUT_S
 from booley.flows.fpga import vivado_startup
 from booley.flows.invocation import default_timeout_ms
+from booley.flows.sim import selftest_overlay
 from booley.flows.sim.backends import cocotb_target_checks
 from booley.flows.sim.config import (
     LITERAL_RUN_CWD_REMEDY,
-    own_run_cwd,
     parse_run_cwd_template,
-    resolve_run_cwd,
     resolve_sim_build_timeout_ms,
     resolve_sim_timeout_ms,
-    resolve_trace_files,
-    shared_literal_run_cwd,
 )
 from booley.flows.target_test_plan_inspection import TargetTestPlanInspectionRequest
 from booley.flows.test_runs import parse_test_selector
-from booley.fusesoc import fusesoc_registry, selftest_overlay
+from booley.fusesoc import core_discovery, core_schema, target_sources
 from booley.harness import (
+    doctor_agent_credentials,
     doctor_deep,
+    doctor_shared,
     egress_probes,
     host_doctor,
     sandbox_git_identity,
     upgrade_cli,
     upgrade_review,
 )
-from booley.harness import doctor_sim_dump as sim_dump
 from booley.harness import terminal_status as ts
+from booley.harness.doctor_agent_credentials import HIDDEN_GATEWAY_NOTE
+from booley.harness.doctor_check_reports import (
+    CheckReports,
+    DoctorReportFolders,
+    check_key,
+    remove_retired_reports,
+)
+from booley.harness.doctor_shared import (
+    AgentCallRecord,
+    Check,
+    DoctorProfile,
+    DoctorRunResult,
+    Fail,
+    Reporter,
+    Warn,
+    warning_sink,
+)
 from booley.harness.setup import readiness
 from booley.harness.setup.common import info
-from booley.harness.setup.docker_image import DOCKER_IMAGE
 from booley.harness.setup.readiness import ProjectAudit
 from booley.mcp import server_inspection
-from booley.presentation.colors import bold, bold_green, bold_red, dim, yellow
-from booley.presentation.terminal_table import render_table, width_budget
 from booley.runtime import (
     auth_token,
     core_repository_hygiene,
     core_resolution,
     doctor_stamp,
     health,
-    project_repositories,
     runtime_context,
     session,
 )
 from booley.runtime import handles as handle_maps
 from booley.runtime import host_docker as idk
 from booley.runtime.agents import ModelUnavailableError
-from booley.runtime.gateway_token import GatewayTokenCommandError, run_token_command
 from booley.runtime.images import NativeDependencyRequest, inspect_native_dependencies
 from booley.runtime.platform_paths import run_captured_bounded
-from booley.runtime.project_discovery import sandbox_mount_path
 from booley.runtime.project_gitignore import is_common_state_pattern, missing_gitignore_patterns
 from booley.runtime.resource_history import DOCTOR_RUN_ENV
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
-from booley.runtime.session import exec_argv
 from booley.runtime.worktrees import unclassified_paths, untracked_common_paths
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import (
     LINT_EDA_TOOL_FAMILIES,
+    CoreSources,
     FuseSocError,
     TargetHandle,
     TargetInspection,
-    TargetRef,
     flow_can_drive,
 )
 from booley.targets.flow_names import config_section
 from booley.targets.selection import TargetSectionConflictError
 
 if TYPE_CHECKING:
-    from booley.config.agent import AgentSettings, DeclaredAgent
-    from booley.config.agent_app import AgentAppChoice
-    from booley.harness import developer_probe
-    from booley.runtime.worktrees import PairedCheckoutLeftovers
+    from booley.config.agent import AgentSettings
     from booley.targets.domain import TargetInput
 
 _DRY_RUN_TIMEOUT_S = 60
@@ -187,7 +174,6 @@ _PROJECT_CONTEXT_ENV = frozenset(
         "BOOLEY_CONTROL_PROJECT_ROOT",
         "BOOLEY_EXECUTION_ID",
         "BOOLEY_LOGS_DIR",
-        "BOOLEY_PAIRED_PROJECT_REPOSITORY",
         "BOOLEY_RUNTIME_DIR",
         "BOOLEY_SLUG",
         "BOOLEY_TICKET_FILE",
@@ -220,105 +206,12 @@ _SELFTEST_FOOTPRINT_NOTE = {
         "fail path by hand and record the decision; this stays a WARN, never a FAIL."
     ),
 }
-# Flow exit-code contract (mirror booley.dev_support.base EXIT_SUCCESS/EXIT_FAILURE):
+# Flow exit-code contract:
 # 0 = pass, 1 = graded design failure (fail/elab_error), 2 = infra/contract error.
 _TOOL_EXIT_PASS = 0
 _TOOL_EXIT_DESIGN_FAIL = 1
-# HDL source suffixes used by Doctor's interface-port scan. Design sizing owns its own
-# source classification in :mod:`booley.audit.design_size`.
-_HDL_SUFFIXES = frozenset({".v", ".sv", ".vh", ".svh"})
-_CONTAINER_CLI = "doc" + "ker"
-Check = Callable[[str], None]
-Fail = Callable[[str, str], None]
-Warn = Callable[..., None]
 FailWithId = Callable[..., None]
 Diagnostics = Callable[[DiagnosticReport], None]
-
-
-@dataclass(frozen=True)
-class _SandboxVenue:
-    """Which Sandbox serves a checkout on the host, and where the checkout is inside it."""
-
-    sandbox_root: Path
-    work_dir: str | None
-    booley_dir: str | None
-    skip: str | None
-
-
-def _sandbox_venue(checkout: Path) -> _SandboxVenue:
-    """Place *checkout* in the Sandbox that serves it, or say why its checks skip."""
-    main = runtime_context.linked_worktree_owner(checkout)
-    if main is None:
-        return _SandboxVenue(checkout, WORK_DIR, sandbox_layout.BOOLEY_DIR_TARGET, None)
-    local = BooleyPaths.for_checkout(checkout).checkout_dir.resolve()
-    if not local.is_relative_to(checkout.resolve()):
-        reason = (
-            f"linked worktree {checkout} has no Booley Directory of its own; "
-            "run `booley worktree prepare` in it"
-        )
-        return _SandboxVenue(main, None, None, reason)
-    data = BooleyPaths.for_authoritative_root(main).checkout_dir
-    work_dir = sandbox_mount_path(main.resolve(), data, checkout.resolve())
-    booley_dir = sandbox_mount_path(main.resolve(), data, local)
-    if work_dir is None or booley_dir is None:
-        reason = (
-            f"linked worktree {checkout} is outside the issued Sandbox mounts; "
-            f"run `booley doctor` from the Project Root {main}"
-        )
-        return _SandboxVenue(main, None, None, reason)
-    return _SandboxVenue(main, work_dir, booley_dir, None)
-
-
-@dataclass
-class _DoctorFlowRuntime:
-    """Lazy, reusable entry into the issued Sandbox that serves this checkout."""
-
-    project_root: Path
-    docker_exe: str | None
-    container_name: str | None = None
-    startup_error: session.SessionError | None = None
-
-    @property
-    def inside(self) -> bool:
-        return runtime_context.inside_session_runtime()
-
-    @property
-    def available(self) -> bool:
-        return self.inside or self.docker_exe is not None
-
-    @functools.cached_property
-    def venue(self) -> _SandboxVenue:
-        return _sandbox_venue(self.project_root)
-
-    @property
-    def sandbox_root(self) -> Path:
-        """The Project Root whose Sandbox this run observes and repairs."""
-        return self.project_root if self.inside else self.venue.sandbox_root
-
-    def host_paths(self) -> tuple[str, str]:
-        """Return the checkout's and its Booley Directory's paths inside the Sandbox."""
-        venue = self.venue
-        if venue.work_dir is None or venue.booley_dir is None:
-            raise session.SandboxEntrySkippedError(venue.skip)
-        return venue.work_dir, venue.booley_dir
-
-    def command(self, inner: list[str], *, env: Mapping[str, str] | None = None) -> list[str]:
-        if self.inside:
-            return inner
-        if self.docker_exe is None:
-            raise session.SessionError("Docker is not available on this host")
-        if self.startup_error is not None:
-            raise self.startup_error
-        work_dir, _booley_dir = self.host_paths()
-        if self.container_name is None:
-            try:
-                self.container_name = session.up_without_recovery(self.sandbox_root)
-            except session.SessionError as exc:
-                self.startup_error = exc
-                raise
-        argv = exec_argv(self.container_name, inner, tty=False, env=env, cwd=work_dir)
-        argv[0] = self.docker_exe
-        return argv
 
 
 class _CoreAuditInputs:
@@ -330,77 +223,14 @@ class _CoreAuditInputs:
         self._inspections: dict[str, TargetInspection] = {}
 
     def inspection_for(self, name: str) -> TargetInspection:
+        """Return the inspection of the Target enumerated as *name*."""
+        return self.inspection_of(self.refs[name])
+
+    def inspection_of(self, handle: TargetHandle) -> TargetInspection:
         """Return one Target inspection, reading it once per audit."""
-        if name not in self._inspections:
-            self._inspections[name] = self.catalog.inspect(self.refs[name])
-        return self._inspections[name]
-
-    def sources_for(self, name: str) -> fusesoc_registry.CoreSources:
-        """Return one Target partition, reading it once per audit."""
-        return self.inspection_for(name).sources
-
-
-def _warning_sink(
-    sink: Warn, check_id: str, *, subject: str | None = None, dedupe: str | None = None
-) -> Warn:
-    """Bind warning metadata while preserving simple callbacks used by checks."""
-
-    def emit(message: str, fix: str = "") -> None:
-        finding = warning(check_id, str(message), subject=subject, dedupe=dedupe)
-        if fix:
-            sink(finding, fix)
-        else:
-            sink(finding)
-
-    return emit
-
-
-@dataclass(frozen=True)
-class _DoctorProfile:
-    """Policy for one Doctor invocation."""
-
-    agent_checks: bool = True
-    deep: bool = False
-
-    @classmethod
-    def from_args(cls, args: argparse.Namespace) -> _DoctorProfile:
-        """Resolve CLI policy once at Doctor's boundary."""
-        return cls(
-            agent_checks=not getattr(args, "skip_agent_checks", False),
-            deep=bool(getattr(args, "deep", False)),
-        )
-
-    @property
-    def records_health_evidence(self) -> bool:
-        """Whether this complete profile may bless normal runtime health."""
-        return self.agent_checks
-
-
-@dataclass(frozen=True)
-class DoctorRunResult:
-    """Machine-readable outcome of one Doctor invocation."""
-
-    counts: dict[str, int]
-    findings: tuple[DiagnosticFinding, ...]
-    exit_code: int
-    health_evidence: bool = True
-    deep_status: doctor_deep.DeepStatus | None = None
-
-    @property
-    def diagnostics(self) -> DiagnosticReport:
-        """Shared typed findings after waiver and deduplication policy."""
-        return DiagnosticReport(self.findings)
-
-    @property
-    def clean(self) -> bool:
-        """True only when no active FAIL or WARN finding remains."""
-        return self.diagnostics.health.clean
-
-
-def _section(title: str) -> None:
-    """Start a Doctor section: a blank line, then its header."""
-    print()
-    print(ts.section_header(title))
+        if handle.identity not in self._inspections:
+            self._inspections[handle.identity] = self.catalog.inspect(handle)
+        return self._inspections[handle.identity]
 
 
 def _announce_long_check(label: str, expectation: str) -> None:
@@ -411,371 +241,6 @@ def _announce_long_check(label: str, expectation: str) -> None:
     hide the line until the check had already finished.
     """
     print(ts.status_line(ts.LineStatus.RUNNING, f"{label} ({expectation})"), flush=True)
-
-
-@dataclass(frozen=True)
-class _AgentCallRecord:
-    """One Booley-owned agent call made by Doctor; ``usage`` None means unknown."""
-
-    label: str
-    usage: developer_probe.ProbeUsage | None
-    # What made the call fail (the provider's own error when known); None = it succeeded.
-    error: BaseException | None = None
-
-
-def _agent_usage_summary(calls: list[_AgentCallRecord]) -> str:
-    """One-line token/cost summary of Doctor's agent-backed checks."""
-    if not calls:
-        return "Agent-backed checks: no agent call ran (0 tokens, $0.00)."
-    known = [call.usage for call in calls if call.usage is not None]
-    unknown = len(calls) - len(known)
-    input_tokens = sum(usage.input_tokens for usage in known)
-    cached_tokens = sum(usage.cached_tokens for usage in known)
-    output_tokens = sum(usage.output_tokens for usage in known)
-    cost_usd = sum(usage.cost_usd for usage in known)
-    noun = "agent call" if len(calls) == 1 else "agent calls"
-    cost = (
-        f"cost ${cost_usd:.4f}"
-        if cost_usd > 0 or not (input_tokens or output_tokens)
-        else "cost not reported by the agent backend"
-    )
-    text = (
-        f"Agent-backed checks: {len(calls)} {noun}, {input_tokens:,} input tokens "
-        f"({cached_tokens:,} cached), {output_tokens:,} output tokens, {cost}"
-    )
-    if unknown:
-        text += f"; usage unknown for {unknown} failed call{'s' if unknown != 1 else ''}"
-    return text + "."
-
-
-@dataclass
-class _Reporter:
-    """Severity tiers, strongest to weakest.
-
-    FAIL is the only tier that reddens the summary and sets a non-zero exit
-    code. WARN means "working now, but here is a real failure mode you can
-    act on". NOTE is the tier below that: a true observation about a healthy
-    setup with nothing to fix (design scale, for instance). The split exists
-    because a WARN nobody can act on trains people to ignore the WARNs that
-    name a genuine trap -- keep this tier for facts, not for muting a check
-    that still has a remedy.
-    """
-
-    counts: dict[str, int]
-    waivers: DoctorWaivers
-    profile: _DoctorProfile
-    verbose: bool = False
-    concise: bool = False
-    _reported_warning_keys: set[tuple[str, str | None, str]] | None = None
-    findings: list[DiagnosticFinding] | None = None
-    agent_calls: list[_AgentCallRecord] | None = None
-    display_overrides: dict[str, str] = field(default_factory=dict)
-
-    @classmethod
-    def create(
-        cls,
-        waivers: DoctorWaivers | None = None,
-        *,
-        profile: _DoctorProfile | None = None,
-        verbose: bool = False,
-        concise: bool = False,
-    ) -> _Reporter:
-        waiver_set = waivers or DoctorWaivers.empty(Path(WAIVER_FILENAME))
-        return cls(
-            counts={"pass": 0, "fail": 0, "warn": 0, "waived": 0, "note": 0, "skip": 0},
-            waivers=waiver_set,
-            profile=profile or _DoctorProfile(),
-            verbose=verbose,
-            concise=concise,
-            _reported_warning_keys=set(),
-            findings=[],
-            agent_calls=[],
-        )
-
-    def record_agent_call(self, record: _AgentCallRecord) -> None:
-        """Remember an agent call so the deep summary can report its spend."""
-        assert self.agent_calls is not None
-        self.agent_calls.append(record)
-
-    def diagnostics(self, report: DiagnosticReport) -> None:
-        """Render an owner's observations without reimplementing its decisions."""
-        for index, finding in enumerate(report.findings, 1):
-            if finding.severity is Severity.PASS:
-                if finding.check_id is not None:
-                    self.pass_(warning(finding.check_id, finding.message))
-                else:
-                    self.pass_(finding.message)
-            elif finding.severity is Severity.NOTE:
-                self.note_(finding.message, finding.fix)
-            elif finding.severity is Severity.SKIP:
-                self.skip_(finding.message)
-            elif finding.severity is Severity.FAIL:
-                self.fail_(finding.message, finding.fix)
-            elif finding.severity is Severity.WAIVED:
-                self.waived_(finding)
-            else:
-                assert finding.check_id is not None
-                self.warn_(
-                    warning(
-                        finding.check_id,
-                        finding.message,
-                        subject=finding.subject,
-                        dedupe=finding.dedupe,
-                    ),
-                    finding.fix,
-                )
-            for detail in report.details:
-                if detail.after_finding == index and (self.verbose or not detail.verbose_only):
-                    info(detail.message)
-
-    def pass_(self, msg: str) -> None:
-        assert self.findings is not None
-        self.findings.append(
-            DiagnosticFinding(
-                Severity.PASS,
-                str(msg),
-                check_id=msg.check_id if isinstance(msg, DoctorWarning) else None,
-            )
-        )
-        if not self.concise:
-            print(
-                ts.status_line(ts.LineStatus.PASS, self.display_overrides.get(str(msg), str(msg)))
-            )
-        self.counts["pass"] += 1
-
-    def note_(self, msg: str, fix: str = "") -> None:
-        assert self.findings is not None
-        self.findings.append(DiagnosticFinding(Severity.NOTE, str(msg), fix))
-        print(ts.status_line(ts.LineStatus.NOTE, str(msg)))
-        if fix:
-            print(ts.hint_line(fix))
-        self.counts["note"] += 1
-
-    def warn_(self, msg: str, fix: str = "") -> None:
-        if not isinstance(msg, DoctorWarning):
-            raise TypeError("Doctor warnings must carry a stable check ID via warning()")
-        key = (msg.check_id, msg.subject, msg.dedupe or str(msg))
-        assert self._reported_warning_keys is not None
-        if key in self._reported_warning_keys:
-            return
-        self._reported_warning_keys.add(key)
-        suffix = _warning_identity(msg)
-        waiver = self.waivers.match(msg)
-        if waiver is not None:
-            self.waived_(
-                DiagnosticFinding(
-                    Severity.WAIVED, str(msg), waiver.reason, msg.check_id, msg.subject
-                )
-            )
-            return
-        assert self.findings is not None
-        self.findings.append(
-            DiagnosticFinding(Severity.WARN, str(msg), fix, msg.check_id, msg.subject)
-        )
-        print(
-            ts.status_line(
-                ts.LineStatus.WARN, self.display_overrides.get(str(msg), str(msg)), check_id=suffix
-            )
-        )
-        if fix:
-            print(ts.hint_line(fix))
-        self.counts["warn"] += 1
-
-    def waived_(self, finding: DiagnosticFinding) -> None:
-        """Render an already-waived observation without making it active again."""
-        assert self.findings is not None
-        self.findings.append(finding)
-        print(
-            ts.status_line(
-                ts.LineStatus.WAIVED,
-                self.display_overrides.get(finding.message, finding.message),
-                check_id=_warning_identity(finding),
-            )
-        )
-        print(ts.hint_line(f"reason: {finding.fix}"))
-        self.counts["waived"] += 1
-
-    def skip_(self, msg: str) -> None:
-        assert self.findings is not None
-        self.findings.append(DiagnosticFinding(Severity.SKIP, str(msg)))
-        print(ts.status_line(ts.LineStatus.SKIP, str(msg)))
-        self.counts["skip"] += 1
-
-    def agent_check_enabled(self, description: str) -> bool:
-        """Report a profile-disabled agent check and return whether to run it."""
-        if self.profile.agent_checks:
-            return True
-        self.skip_(f"{description} skipped by --skip-agent-checks")
-        return False
-
-    def fail_(
-        self, msg: str, fix: str = "", *, check_id: str | None = None, subject: str | None = None
-    ) -> None:
-        assert self.findings is not None
-        self.findings.append(DiagnosticFinding(Severity.FAIL, str(msg), fix, check_id, subject))
-        identity = _warning_identity(self.findings[-1]) if check_id else ""
-        shown = self.display_overrides.get(str(msg), str(msg))
-        print(ts.status_line(ts.LineStatus.FAIL, shown, check_id=identity))
-        if fix:
-            print(ts.hint_line(fix))
-        self.counts["fail"] += 1
-
-    def finish(self) -> int:
-        unused = self.waivers.unused() if self.verbose else ()
-        if self.waivers.expired or unused:
-            # Own header, so these notes do not land under the last check section.
-            _section("Waivers")
-        for item in self.waivers.expired:
-            subject = f" subject={item.subject!r}" if item.subject is not None else ""
-            self.note_(
-                f"expired Doctor waiver ignored: {item.check}{subject} (expired {item.expires})"
-            )
-        for item in unused:
-            subject = f" subject={item.subject!r}" if item.subject is not None else ""
-            self.note_(f"Doctor waiver did not match an active warning: {item.check}{subject}")
-        self._print_summary()
-        if self.profile.deep:
-            assert self.agent_calls is not None
-            print(f"  {_agent_usage_summary(self.agent_calls)}")
-        self._print_verdict()
-        assert self.findings is not None
-        return DiagnosticReport(tuple(self.findings)).health.exit_code
-
-    def _print_summary(self) -> None:
-        """Print the closing problem table (FAIL then WARN) and the counts table."""
-        assert self.findings is not None
-        _section("Summary")
-        # FAIL rows first; the sort is stable, so each tier keeps report order.
-        active = sorted(
-            DiagnosticReport(tuple(self.findings)).active_findings,
-            key=lambda finding: finding.severity is not Severity.FAIL,
-        )
-        budget = width_budget()
-        if active:
-            rows = [
-                [
-                    f"{ts.glyph(_LINE_STATUS[finding.severity])} {finding.severity}",
-                    " ".join(self.display_overrides.get(finding.message, finding.message).split()),
-                    dim(_warning_identity(finding)) if finding.check_id else "",
-                ]
-                for finding in active
-            ]
-            table = render_table(
-                ("Status", "Check", "ID"), rows, max_widths={1: 72, 2: 48}, width=budget
-            )
-            print("\n".join(table))
-        else:
-            print(ts.status_line(ts.LineStatus.PASS, bold_green("no failures or warnings")))
-        print()
-        count_rows = [
-            [f"{ts.glyph(_LINE_STATUS[kind])} {label}", str(self.counts[kind])]
-            for kind, label in _COUNT_LABELS
-        ]
-        print("\n".join(render_table(("Status", "Count"), count_rows, width=budget)))
-
-    def _print_verdict(self) -> None:
-        """End the run with one bold line naming the outcome.
-
-        It is the last line on screen, so the result does not blend into the
-        check rows above it.
-        """
-        fails, warns = self.counts["fail"], self.counts["warn"]
-        print()
-        if fails:
-            noun = "failure" if fails == 1 else "failures"
-            print(bold_red(f"  ✗ {fails} {noun}. Fix every failure before using Booley."))
-        elif warns:
-            noun = "warning" if warns == 1 else "warnings"
-            print(
-                bold(
-                    yellow(
-                        f"  ! {warns} {noun}. Resolve or explicitly waive every warning"
-                        " before calling setup clean."
-                    )
-                )
-            )
-        else:
-            print(bold_green("  ✓ All clear. Booley is ready to use."))
-
-    def result(self, exit_code: int) -> DoctorRunResult:
-        """Freeze the accumulated findings after :meth:`finish`."""
-        assert self.findings is not None
-        return DoctorRunResult(
-            dict(self.counts),
-            tuple(self.findings),
-            exit_code,
-            health_evidence=self.profile.records_health_evidence,
-        )
-
-
-#: Severity -> the glyph status that marks it.
-_LINE_STATUS = {
-    Severity.PASS: ts.LineStatus.PASS,
-    Severity.WARN: ts.LineStatus.WARN,
-    Severity.FAIL: ts.LineStatus.FAIL,
-    Severity.SKIP: ts.LineStatus.SKIP,
-    Severity.NOTE: ts.LineStatus.NOTE,
-    Severity.WAIVED: ts.LineStatus.WAIVED,
-}
-
-#: Counts-table rows in display order: (counter key, label).
-_COUNT_LABELS = (
-    (Severity.PASS, "passed"),
-    (Severity.WARN, "warnings"),
-    (Severity.WAIVED, "waived"),
-    (Severity.NOTE, "notes"),
-    (Severity.SKIP, "skipped"),
-    (Severity.FAIL, "failed"),
-)
-
-
-def _warning_identity(finding: DoctorWarning | DiagnosticFinding) -> str:
-    subject = f":{finding.subject}" if finding.subject is not None else ""
-    return f"{finding.check_id}{subject}"
-
-
-def _load_waivers(project_root: Path) -> tuple[DoctorWaivers, str | None]:
-    """Resolve and load project waivers without hiding config failures."""
-
-    try:
-        booley_dir = BooleyPaths.for_checkout(project_root).checkout_dir
-    except FileNotFoundError:
-        booley_dir = project_root / BOOLEY_DIR_NAME
-    try:
-        return load_doctor_waivers(booley_dir), None
-    except DoctorWaiverError as exc:
-        return DoctorWaivers.empty(booley_dir / WAIVER_FILENAME), str(exc)
-
-
-def _create_reporter(
-    project_root: Path, *, profile: _DoctorProfile, verbose: bool, concise: bool
-) -> _Reporter:
-    waivers, waiver_error = _load_waivers(project_root)
-    reporter = _Reporter.create(waivers, profile=profile, verbose=verbose, concise=concise)
-    if waiver_error:
-        reporter.fail_(
-            f"Doctor waiver file invalid: {waiver_error}", f"fix or remove {waivers.path}"
-        )
-    return reporter
-
-
-def _booley_dir_link_failure(
-    project_root: Path, profile: _DoctorProfile, *, verbose: bool, concise: bool
-) -> DoctorRunResult | None:
-    """Report a symlinked Booley Directory entry as the only finding.
-
-    Every later check would follow the link, so Doctor stops after this FAIL.
-    """
-    from booley.core.booley_layout import SymlinkedBooleyDirError
-
-    entry = project_root / BOOLEY_DIR_NAME
-    if not entry.is_symlink():
-        return None
-    exc = SymlinkedBooleyDirError(entry)
-    waivers = DoctorWaivers.empty(entry / WAIVER_FILENAME)
-    reporter = _Reporter.create(waivers, profile=profile, verbose=verbose, concise=concise)
-    reporter.fail_(exc.detail, exc.remedy, check_id="project.booley-dir-link")
-    return reporter.result(reporter.finish())
 
 
 def record_manual_result(
@@ -807,28 +272,15 @@ def record_manual_result(
 
 def run_doctor(args: argparse.Namespace, project_root: Path) -> int:
     """Run setup health checks."""
-    from booley.core.booley_dir import require_supported_layout
-    from booley.core.booley_layout import (
-        BOOLEY_DIR_NAME,
-        BooleyLayoutError,
-        SymlinkedBooleyDirError,
-    )
-
-    try:
-        require_supported_layout(project_root)
-    except SymlinkedBooleyDirError as exc:
-        if not (project_root / BOOLEY_DIR_NAME).is_symlink():
-            print(ts.status_line(ts.LineStatus.FAIL, str(exc)))
-            return 2
-    except BooleyLayoutError as exc:
-        print(ts.status_line(ts.LineStatus.FAIL, str(exc)))
-        return 2
+    refused = doctor_shared.layout_refusal(project_root)
+    if refused is not None:
+        return refused
     started_at = health.run_start_stamp()
     # Common Booley State describes the main checkout: a worktree's findings
     # would pass for the Project's (#5959).
     publish = is_main_checkout(project_root)
     result = run_doctor_result(args, project_root, record_clean=publish)
-    if publish and runtime_context.inside_session_runtime():
+    if publish:
         # Advisory publication must never change the manual result.
         with contextlib.suppress(Exception):
             record_manual_result(project_root, result, started_at=started_at)
@@ -847,74 +299,50 @@ def run_doctor_result(
     Doctor repairs nothing: manual and automatic runs report the same findings
     and leave the Project's files as they are.
     """
-    _section("Booley Doctor")
+    doctor_shared.section("Booley Doctor")
     info(f"version: {booley.__version__}")
 
     verbose = getattr(args, "verbose", False)
     concise = getattr(args, "concise", False)
     deep = getattr(args, "deep", False)
-    profile = _DoctorProfile.from_args(args)
-    link_failure = _booley_dir_link_failure(
+    profile = DoctorProfile.from_args(args)
+    link_failure = doctor_shared.booley_dir_link_failure(
         project_root, profile, verbose=verbose, concise=concise
     )
     if link_failure is not None:
         return link_failure
-    reporter = _create_reporter(project_root, profile=profile, verbose=verbose, concise=concise)
-    _note_linked_worktree(project_root, reporter)
+    layout_failure = doctor_shared.old_layout_failure(
+        project_root, profile, verbose=verbose, concise=concise
+    )
+    if layout_failure is not None:
+        return layout_failure
+    reporter = doctor_shared.create_reporter(
+        project_root, profile=profile, verbose=verbose, concise=concise
+    )
+    doctor_shared.note_linked_worktree(project_root, reporter)
     report_progress = progress or (lambda _message: None)
     report_progress("host/project checks")
-    docker_exe, project = _run_project_phase(project_root, reporter)
-    flow_runtime = _DoctorFlowRuntime(project_root, docker_exe) if project is not None else None
-    if flow_runtime is not None:
-        recovery = host_doctor.inspect_sandbox_recovery()
-        if recovery.startup_error is not None:
-            flow_runtime.startup_error = recovery.startup_error
-        reporter.diagnostics(recovery.report)
-    _run_runtime_phase(project, docker_exe, verbose, reporter, report_progress)
-    _run_flow_and_core_phase(project, flow_runtime, reporter, report_progress)
-
-    summary = None
-    if deep:
-        summary = _run_deep_phase(project, flow_runtime, reporter)
-
-    result = reporter.result(reporter.finish())
+    project = _run_project_phase(project_root, reporter)
+    folders = (
+        DoctorReportFolders(project.booley_dir, project.project_root)
+        if project is not None
+        else None
+    )
+    try:
+        _run_runtime_phase(project, verbose, reporter, report_progress)
+        _run_flow_and_core_phase(project, folders, reporter, report_progress)
+        summary = _run_deep_phase(project, folders, reporter) if deep else None
+        result = reporter.result(reporter.finish())
+    finally:
+        if folders is not None:
+            folders.close()
     if project is not None and result.clean and result.health_evidence and record_clean:
         doctor_stamp.record_clean_run(project.common_booley_dir, project_root, deep=deep)
-    sandbox_root = project_root if flow_runtime is None else flow_runtime.sandbox_root
-    return _report_deep_currency(
-        project_root, sandbox_root, project, result, summary, record_clean
-    )
-
-
-def _note_linked_worktree(project_root: Path, reporter: _Reporter) -> None:
-    """Say where the Sandbox checks look and where a `booley init` remedy runs."""
-    main = runtime_context.linked_worktree_owner(project_root)
-    if main is not None:
-        reporter.note_(
-            f"this is a linked worktree of {main}: the Sandbox checks inspect that "
-            "checkout's Sandbox, and a remedy that names booley init runs there"
-        )
-
-
-def _sandbox_project(project: ProjectAudit | None, reporter: _Reporter) -> ProjectAudit | None:
-    """The Project whose Sandbox this run inspects: the main checkout's (ADR 0082)."""
-    if project is None:
-        return None
-    main = runtime_context.linked_worktree_owner(project.project_root)
-    if main is None:
-        return project
-    sandbox = readiness.load_project(main).project
-    if sandbox is None:
-        reporter.fail_(
-            f"Sandbox checks skipped - the main checkout {main} has no valid project config",
-            f"run `booley doctor` in {main}",
-        )
-    return sandbox
+    return _report_deep_currency(project_root, project, result, summary, record_clean)
 
 
 def _report_deep_currency(
     project_root: Path,
-    sandbox_root: Path,
     project: ProjectAudit | None,
     result: DoctorRunResult,
     summary: doctor_deep.DeepAttemptSummary | None,
@@ -958,19 +386,15 @@ def _report_deep_currency(
     if summary is not None and not persist:
         # The status line below is the Project's record, not this run's.
         info("deep result was not saved: only a run in the main checkout records it")
-    status = doctor_deep.observe_deep_status(project_root, sandbox_root=sandbox_root)
+    status = doctor_deep.observe_deep_status(project_root)
     info(status.render())
     return replace(result, deep_status=status)
 
 
-def _run_project_phase(
-    project_root: Path, reporter: _Reporter
-) -> tuple[str | None, ProjectAudit | None]:
-    """Run host, config, and Git checks."""
-    _section("Host checks")
-    host = host_doctor.inspect_host_prerequisites(project_root)
-    reporter.diagnostics(host.report)
-    docker_exe = host.docker_exe
+def _run_project_phase(project_root: Path, reporter: Reporter) -> ProjectAudit | None:
+    """Run installation, config, and Git checks."""
+    doctor_shared.section("Sandbox environment checks")
+    reporter.diagnostics(readiness.inspect_installation())
     loaded = readiness.load_project(project_root)
     reporter.diagnostics(loaded.report)
     booley_dir, project = loaded.booley_dir, loaded.project
@@ -984,9 +408,6 @@ def _run_project_phase(
         reporter.skip_("project setup audit skipped - no valid project config")
     else:
         reporter.diagnostics(readiness.check_guidance(project))
-        _check_project_data_destination_branch(project.project_root, reporter)
-    _check_worktree_booley_pairing(project_root, reporter)
-    _check_paired_checkout_leftovers(project_root, reporter)
     _check_common_state_in_worktrees(project_root, reporter)
     _check_worktree_prune_guard(project_root, reporter.pass_, reporter.skip_, reporter.fail_)
     reporter.diagnostics(
@@ -999,159 +420,20 @@ def _run_project_phase(
             project.booley_dir, reporter.pass_, reporter.warn_, project_root=project.project_root
         )
         reporter.diagnostics(readiness.check_booley_dir_cores(project))
-    return docker_exe, project
-
-
-def _check_project_data_destination_branch(project_root: Path, reporter: _Reporter) -> None:
-    """Report whether implicit paired routing has a local Booley Directory destination."""
-    project_repo = project_repositories.resolve_inner_project_repo(project_root)
-    if project_repo is None:
-        try:
-            candidate = BooleyPaths.for_checkout(project_root).checkout_dir.resolve()
-        except (FileNotFoundError, OSError):
-            candidate = None
-        if candidate is not None and (candidate / ".git").is_dir():
-            probe = project_repositories.run_git(candidate, "rev-parse", "--show-toplevel")
-            _warn_project_data_branch_unreadable(
-                candidate, "standalone repository discovery", probe, reporter
-            )
-            return
-        reporter.skip_("Booley Directory branch alignment skipped - no standalone repository")
-        return
-    outer_branch = _outer_branch_for_project_data(project_root, project_repo, reporter)
-    if outer_branch is None:
-        return
-    expected_ref = f"refs/heads/{outer_branch}"
-    project_head = project_repositories.run_git(project_repo, "symbolic-ref", "--quiet", "HEAD")
-    if project_head.returncode == 0 and project_head.stdout.strip() == expected_ref:
-        reporter.pass_(
-            f"Booley Directory destination branch matches outer branch {outer_branch!r}"
-        )
-        return
-    expected = project_repositories.run_git(
-        project_repo, "rev-parse", "--verify", "--quiet", f"{expected_ref}^{{commit}}"
-    )
-    if expected.returncode == 0:
-        reporter.pass_(f"Booley Directory destination branch {outer_branch!r} exists")
-        return
-    if expected.returncode != 1 or (expected.stderr or expected.stdout).strip():
-        _warn_project_data_branch_unreadable(
-            project_repo, f"local branch probe for {expected_ref}", expected, reporter
-        )
-    elif project_head.returncode != 0 and (project_head.stderr or project_head.stdout).strip():
-        _warn_project_data_branch_unreadable(project_repo, "symbolic HEAD", project_head, reporter)
-    else:
-        _warn_missing_project_data_branch(project_repo, outer_branch, project_head, reporter)
-
-
-def _check_worktree_booley_pairing(project_root: Path, reporter: _Reporter) -> None:
-    """Warn when a linked worktree holds a plain copy of a Versioned Booley Directory.
-
-    ``booley worktree prepare`` gives such a worktree a Paired Checkout. A copy
-    made by hand looks healthy, but it records no paired revision, and measurements of
-    its commits read the copy's live files instead of versioned ones.
-    """
-    from booley.core.booley_layout import BooleyLayoutError
-    from booley.runtime.worktrees import primary_checkout
-
-    local = Path(os.path.normpath(project_root.absolute())) / BOOLEY_DIR_NAME
-    is_copy = local.is_dir() and not (local / ".git").exists()
-    if not (project_root / ".git").is_file() or not is_copy:
-        return
-    try:
-        primary = primary_checkout(project_root)
-    except (BooleyLayoutError, OSError, subprocess.TimeoutExpired):
-        return  # Git layout problems are reported by the Git state checks.
-    versioned = primary / BOOLEY_DIR_NAME
-    if primary == project_root.resolve() or not project_repositories.is_standalone_git_repository(
-        versioned
-    ):
-        return  # A Snapshot of a non-versioned Booley Directory is the expected layout.
-    _warning_sink(reporter.warn_, "project-data.worktree-unpaired", subject="project-data")(
-        f"{local} is a plain copy, not a Paired Checkout of the Versioned Booley Directory "
-        f"{versioned}; measurements will not use its committed revisions",
-        f"save any work in {local}, move it out of the worktree, then run "
-        f"`booley worktree prepare` in {project_root}",
-    )
-
-
-def _check_paired_checkout_leftovers(project_root: Path, reporter: _Reporter) -> None:
-    """Warn about what deleted Paired Checkouts leave in the Booley Directory's repository.
-
-    These are registrations whose folders are gone and ``booley-worktree/*`` branches
-    with no registered worktree. ``booley worktree prepare`` prunes the former and
-    deletes a branch once all its commits are on the Booley Directory's branch, so a
-    branch still listed may hold work to merge or discard.
-    """
-    from booley.core.booley_dir import resolve_main_checkout_root
-    from booley.core.booley_layout import BooleyLayoutError
-    from booley.runtime.worktrees import WorktreeError, inspect_paired_leftovers
-
-    try:
-        leftovers = inspect_paired_leftovers(
-            resolve_main_checkout_root(project_root),
-            check_relative_policy=not runtime_context.inside_session_runtime(),
-        )
-    except (WorktreeError, BooleyLayoutError, OSError):
-        return  # Git layout problems are reported by the Git state checks.
-    if leftovers is None:
-        return
-    _warn_deleted_paired_checkouts(leftovers, reporter)
-    repository = f"git -C {quote_arg(str(leftovers.source))}"
-    for branch in leftovers.kept_branches:
-        _warning_sink(reporter.warn_, "project-data.worktree-branch-kept", subject=branch)(
-            f"{branch} in {leftovers.source} has no worktree",
-            f"merge it with `{repository} merge {quote_arg(branch)}` or delete it with "
-            f"`{repository} branch -D {quote_arg(branch)}`",
-        )
-
-
-def _warn_deleted_paired_checkouts(
-    leftovers: PairedCheckoutLeftovers, reporter: _Reporter
-) -> None:
-    """Warn about each ``booley-worktree/*`` registration whose folder is gone.
-
-    On the host, absolute links to Sandbox paths make live checkouts look deleted,
-    so the check runs there only when ``leftovers.source`` asks Git for relative links
-    and no missing checkout is linked by an absolute path (``leftovers.absolute_missing``).
-    """
-    if not runtime_context.inside_session_runtime() and (
-        leftovers.absolute_missing or not leftovers.uses_relative_paths
-    ):
-        reporter.skip_(
-            "deleted Paired Checkouts not checked on the host - the Booley Directory's "
-            "repository may link live Sandbox checkouts by absolute paths; "
-            "run Doctor in the Sandbox"
-        )
-        return
-    prune = f"`git -C {quote_arg(str(leftovers.source))} worktree prune`"
-    fix = f"drop the registration with {prune}"
-    cut_short = [str(entry.path) for entry in leftovers.prunable if entry.path.exists()]
-    if cut_short:
-        fix = (
-            f"first remove each of {', '.join(cut_short)} or restore its .git file, because "
-            f"{prune} would drop that registration and its index too; then {fix}"
-        )
-    for entry in leftovers.prunable:
-        branch = (entry.branch or "").removeprefix("refs/heads/")
-        if branch.startswith("booley-worktree/") and not entry.path.exists():
-            _warning_sink(reporter.warn_, "project-data.worktree-prunable", subject=branch)(
-                f"{entry.path} is gone but still registered in {leftovers.source}, "
-                f"so {branch} counts as checked out",
-                fix,
-            )
+    return project
 
 
 _COMMON_STATE_CHECK_ID = "project-data.common-state-in-worktree"
 _COMMON_STATE_PATHS_SHOWN = 5
 
 
-def _check_common_state_in_worktrees(project_root: Path, reporter: _Reporter) -> None:
+def _check_common_state_in_worktrees(project_root: Path, reporter: Reporter) -> None:
     """Warn when a linked worktree's Booley Directory holds untracked Common Booley State.
 
     Common Booley State lives once per Project, in the Main Booley Directory;
     a copy in a worktree is never read and goes stale. Older Snapshots copied
-    it. Paths Git tracks there arrive by checkout and are not reported.
+    it. Paths the Project repository tracks there arrive by checkout and are
+    not reported.
     """
     from booley.core.booley_layout import BooleyLayoutError
     from booley.runtime.worktrees import list_worktrees, primary_checkout
@@ -1200,13 +482,13 @@ def _check_common_state_in_worktrees(project_root: Path, reporter: _Reporter) ->
 
 
 def _warn_common_state_in_worktree(
-    booley_dir: Path, untracked: list[str], reporter: _Reporter
+    booley_dir: Path, untracked: list[str], reporter: Reporter
 ) -> None:
     shown = ", ".join(untracked[:_COMMON_STATE_PATHS_SHOWN])
     hidden = len(untracked) - _COMMON_STATE_PATHS_SHOWN
     if hidden > 0:
         shown += f", and {hidden} more"
-    _warning_sink(reporter.warn_, _COMMON_STATE_CHECK_ID, subject=str(booley_dir))(
+    warning_sink(reporter.warn_, _COMMON_STATE_CHECK_ID, subject=str(booley_dir))(
         f"{booley_dir} holds Common Booley State ({shown}); Booley reads it from the Main "
         "Booley Directory, so these copies are stale",
         f"save anything you still need from these paths, then delete them from {booley_dir}; "
@@ -1215,60 +497,7 @@ def _warn_common_state_in_worktree(
     )
 
 
-def _warn_missing_project_data_branch(
-    project_repo: Path,
-    outer_branch: str,
-    project_head: subprocess.CompletedProcess[str],
-    reporter: _Reporter,
-) -> None:
-    message = (
-        f"Booley Directory's repository {project_repo} has no local branch {outer_branch!r}; "
-        "implicit Paired Checkout routing will fail"
-    )
-    command = f"git -C {quote_arg(str(project_repo))} switch -c {quote_arg(outer_branch)}"
-    fix = (
-        f"commit or otherwise clean changes to the Booley Directory, then run `{command}` and rerun "
-        "Doctor; if branch names intentionally differ, set project_destination_ref explicitly"
-    )
-    if project_head.stdout.strip() == "refs/heads/master" and outer_branch == "main":
-        fix += "; to replace legacy master instead, a Human may choose `git branch -m main`"
-    _warning_sink(
-        reporter.warn_, "project-data.destination-branch-missing", subject="project-data"
-    )(message, fix)
-
-
-def _warn_project_data_branch_unreadable(
-    project_repo: Path, probe: str, result: subprocess.CompletedProcess[str], reporter: _Reporter
-) -> None:
-    """Report a failed Git probe without misclassifying it as branch absence."""
-    detail = (result.stderr or result.stdout).strip() or f"Git exited {result.returncode}"
-    _warning_sink(
-        reporter.warn_, "project-data.destination-branch-unreadable", subject="project-data"
-    )(
-        f"could not inspect {probe} for Booley Directory's repository {project_repo}: {detail}",
-        f"inspect Git health at {project_repo} before relying on implicit paired routing",
-    )
-
-
-def _outer_branch_for_project_data(
-    project_root: Path, project_repo: Path, reporter: _Reporter
-) -> str | None:
-    """Return the attached outer branch while distinguishing Git failure from detach."""
-    branch = project_repositories.inspect_symbolic_branch(project_root)
-    if branch.branch is not None:
-        return branch.branch
-    if branch.detail:
-        _warn_project_data_branch_unreadable(
-            project_repo, "outer symbolic HEAD", branch.result, reporter
-        )
-    else:
-        reporter.skip_(
-            "Booley Directory branch alignment skipped - outer checkout has detached HEAD"
-        )
-    return None
-
-
-def _check_upgrade_review(booley_dir: Path | None, reporter: _Reporter) -> None:
+def _check_upgrade_review(booley_dir: Path | None, reporter: Reporter) -> None:
     """Observe the running version and render its durable review status."""
     if booley_dir is None:
         return
@@ -1278,97 +507,65 @@ def _check_upgrade_review(booley_dir: Path | None, reporter: _Reporter) -> None:
         reporter.pass_(presentation.summary)
         return
     assert presentation.action is not None
-    _warning_sink(reporter.warn_, presentation.doctor_check_id)(
+    warning_sink(reporter.warn_, presentation.doctor_check_id)(
         presentation.summary, presentation.action
     )
 
 
 def _run_runtime_phase(
-    project: ProjectAudit | None,
-    docker_exe: str | None,
-    verbose: bool,
-    reporter: _Reporter,
-    progress: Check,
+    project: ProjectAudit | None, verbose: bool, reporter: Reporter, progress: Check
 ) -> None:
     """Run runtime-location, container, MCP, and Project checks."""
     progress("Sandbox/auth checks")
     checkout = None if project is None else project.project_root
-    sandbox = _sandbox_project(project, reporter)
-    sandbox_image = _sandbox_image(sandbox)
+    sandbox = doctor_shared.sandbox_project(project, reporter)
+    sandbox_image = doctor_shared.sandbox_image(sandbox)
     if project is not None:
-        if runtime_context.inside_session_runtime():
-            request = readiness.WorktreePortabilityRequest(
-                project=project,
-                docker_exe=docker_exe,
-                sandbox_image=sandbox_image,
-                inside_runtime=True,
-            )
-            reporter.diagnostics(readiness.inspect_worktree_portability(request))
-        else:
-            reporter.diagnostics(
-                host_doctor.inspect_host_worktree_portability(project, docker_exe, sandbox_image)
-            )
-    _check_runtime_location(docker_exe, sandbox_image, reporter)
+        request = readiness.WorktreePortabilityRequest(
+            project=project, docker_exe=None, sandbox_image=sandbox_image, inside_runtime=True
+        )
+        reporter.diagnostics(readiness.inspect_worktree_portability(request))
+    _check_runtime_location(reporter)
     _check_sandbox_memory(sandbox, reporter.pass_, reporter.warn_, reporter.skip_, reporter.note_)
-    _check_sandbox_swap(
-        sandbox, docker_exe, sandbox_image, reporter.pass_, reporter.warn_, reporter.skip_
-    )
+    _check_sandbox_swap(sandbox, reporter.pass_, reporter.warn_, reporter.skip_)
     _check_seat_caps(sandbox, reporter.pass_, reporter.fail_)
-    _run_container_checks(sandbox, docker_exe, sandbox_image, verbose, reporter, checkout=project)
-    _run_mcp_checks(project, sandbox, docker_exe, sandbox_image, reporter)
+    _run_container_checks(sandbox, sandbox_image, verbose, reporter, checkout=project)
+    _run_mcp_checks(project, sandbox, sandbox_image, reporter)
     # Before the Flow phase, which can start a stopped Sandbox.
-    _run_t3_code_checks(sandbox, docker_exe, sandbox_image, reporter, checkout=checkout)
+    _run_t3_code_checks(sandbox, reporter, checkout=checkout)
     progress("Project checks")
-    _run_project_checks(project, reporter, sandbox=sandbox)
+    _run_project_checks(project, reporter)
 
 
 def _run_t3_code_checks(
-    project: ProjectAudit | None,
-    docker_exe: str | None,
-    image: str,
-    reporter: _Reporter,
-    *,
-    checkout: Path | None,
+    project: ProjectAudit | None, reporter: Reporter, *, checkout: Path | None
 ) -> None:
-    """Check the pinned T3 Code install, its preview browser, its server and the host relay."""
-    _section("T3 Code checks")
+    """Check the pinned T3 Code install, its preview browser and its server."""
+    doctor_shared.section("T3 Code checks")
     remedy = functools.partial(host_doctor.image_stale_remedy, project, checkout)
     records = ["cat", T3_BROWSER_VERSION_RECORD, CHROME_VERSION_RECORD]
-    if runtime_context.inside_session_runtime():
-        reporter.diagnostics(session.inspect_install(["t3", "--version"], remedy))
-        reporter.diagnostics(session.inspect_preview_browser(records, remedy))
-        reporter.diagnostics(session.inspect_ui_in_sandbox())
-    elif project is None:
-        reporter.skip_("T3 Code checks skipped - project config invalid")
-    elif docker_exe is None:
-        reporter.skip_("T3 Code checks skipped - no Docker/Podman runtime found on this host")
-    else:
-        if host_doctor.docker_image_exists(image, docker_exe=docker_exe):
-            command = [docker_exe, "run", "--rm", image, "t3", "--version"]
-            reporter.diagnostics(session.inspect_install(command, remedy))
-            command = [docker_exe, "run", "--rm", image, *records]
-            reporter.diagnostics(session.inspect_preview_browser(command, remedy))
-        else:
-            reporter.skip_("T3 Code version check skipped - Sandbox Image missing")
-        reporter.diagnostics(host_doctor.inspect_host_t3_relay(project.project_root))
+    reporter.diagnostics(session.inspect_install(["t3", "--version"], remedy))
+    reporter.diagnostics(session.inspect_preview_browser(records, remedy))
+    reporter.diagnostics(session.inspect_ui_in_sandbox())
 
 
 def _run_flow_and_core_phase(
     project: ProjectAudit | None,
-    flow_runtime: _DoctorFlowRuntime | None,
-    reporter: _Reporter,
+    folders: DoctorReportFolders | None,
+    reporter: Reporter,
     progress: Check,
 ) -> None:
     """Run Flow dry-runs and the authored FuseSoC core audit."""
     progress("Flow dry-runs")
-    _section("Booley Flow setup checks")
+    doctor_shared.section("Booley Flow setup checks")
     if project is None:
         reporter.skip_("Flow dry-runs skipped - project config invalid")
     else:
-        assert flow_runtime is not None
+        assert folders is not None
+        remove_retired_reports(project.booley_dir, project.project_root)
         _run_flow_audit(
             project,
-            flow_runtime,
+            folders,
             reporter.pass_,
             reporter.note_,
             reporter.warn_,
@@ -1377,7 +574,7 @@ def _run_flow_and_core_phase(
             _diagnostics=reporter.diagnostics,
         )
     progress("FuseSoC .core audit")
-    _section("FuseSoC .core checks")
+    doctor_shared.section("FuseSoC .core checks")
     if project is None:
         reporter.skip_(".core audit skipped - project config invalid")
     else:
@@ -1388,26 +585,23 @@ def _run_flow_and_core_phase(
             reporter.skip_,
             reporter.fail_,
             _diagnostics=reporter.diagnostics,
-            _note=reporter.note_,
         )
 
 
 def _run_deep_phase(
-    project: ProjectAudit | None, flow_runtime: _DoctorFlowRuntime | None, reporter: _Reporter
+    project: ProjectAudit | None, folders: DoctorReportFolders | None, reporter: Reporter
 ) -> doctor_deep.DeepAttemptSummary:
-    _section("Deep checks")
+    doctor_shared.section("Deep checks")
     if project is None:
         reporter.skip_("deep checks skipped - project config invalid")
         return doctor_deep.DeepAttemptSummary(("project-config",))
-    assert flow_runtime is not None
+    assert folders is not None
     tracker = doctor_deep.DeepCheckTracker()
-    image_id, sandbox_version = doctor_deep.observe_sandbox_identity(
-        flow_runtime.sandbox_root, flow_runtime.container_name
-    )
+    image_id, sandbox_version = doctor_deep.observe_sandbox_identity(project.project_root)
     _track_developer_probe(project, reporter, tracker)
     _run_deep_checks(
         project,
-        flow_runtime,
+        folders,
         reporter.pass_,
         reporter.warn_,
         reporter.skip_,
@@ -1415,7 +609,7 @@ def _run_deep_phase(
         _diagnostics=reporter.diagnostics,
         completeness=tracker,
     )
-    _run_core_resolution(project, flow_runtime, reporter, tracker)
+    _run_core_resolution(project, reporter, tracker)
     issues = _deep_identity_reasons(image_id, sandbox_version)
     if not reporter.profile.records_health_evidence:
         tracker.require("agent-checks")
@@ -1423,10 +617,7 @@ def _run_deep_phase(
 
 
 def _run_core_resolution(
-    project: ProjectAudit,
-    flow_runtime: _DoctorFlowRuntime,
-    reporter: _Reporter,
-    tracker: doctor_deep.DeepCheckTracker,
+    project: ProjectAudit, reporter: Reporter, tracker: doctor_deep.DeepCheckTracker
 ) -> None:
     """Deep: resolve each Doctor-selected Target in the Sandbox; track completion.
 
@@ -1443,9 +634,7 @@ def _run_core_resolution(
     for identifier in identifiers.values():
         tracker.require(identifier)
     result = core_resolution.inspect_core_resolution(
-        core_resolution.CoreResolutionRequest(
-            project.project_root, tuple(selected), flow_runtime.available, flow_runtime.command
-        )
+        core_resolution.CoreResolutionRequest(project.project_root, tuple(selected))
     )
     reporter.diagnostics(result.report)
     for selector in result.completed:
@@ -1453,7 +642,7 @@ def _run_core_resolution(
 
 
 def _track_developer_probe(
-    project: ProjectAudit, reporter: _Reporter, tracker: doctor_deep.DeepCheckTracker
+    project: ProjectAudit, reporter: Reporter, tracker: doctor_deep.DeepCheckTracker
 ) -> None:
     """Measure the agent before EDA children can contaminate its RSS observation.
 
@@ -1480,15 +669,6 @@ def _deep_identity_reasons(image_id: str | None, sandbox_version: str | None) ->
     elif sandbox_version != booley.__version__:
         reasons.append("booley-version-mismatch")
     return tuple(reasons)
-
-
-def _sandbox_image(project: ProjectAudit | None) -> str:
-    """Return configured sandbox image, falling back to the base image."""
-    if project is None:
-        return DOCKER_IMAGE
-    from booley.config.sandbox import project_sandbox_image
-
-    return project_sandbox_image(project.project_root)
 
 
 def _check_worktree_prune_guard(
@@ -1552,30 +732,34 @@ def _check_worktree_prune_guard(
 def _check_worktree_core_shadow_guard(
     booley_dir: Path, _pass: Check, _warn: Check, *, project_root: Path
 ) -> None:
-    """Ensure ``.booley/FUSESOC_IGNORE`` keeps worktree cores out of scan.
+    """Ensure ``.booley/FUSESOC_IGNORE`` keeps worktree cores out of FuseSoC runs started by hand.
 
     Linked git worktrees under ``.booley/`` (``t3-worktrees/`` and
     ``worktrees/``) are full checkouts carrying COPIES of the project's ``.core`` files (same VLNV). A
-    stale copy shadows the source at the Project Root in FuseSoC's recursive
-    ``--cores-root`` scan — silently building the worktree's RTL, not ``/work``'s.
-    ``booley init`` and ``booley worktree prepare`` drop the marker that suppresses
+    stale copy shadows the source at the Project Root in a FuseSoC run started by hand
+    (its recursive ``--cores-root`` scan) — silently building the worktree's RTL, not ``/work``'s.
+    Booley's own setup passes its ignored directories to the launcher and does not need the
+    marker. ``booley init`` and ``booley worktree prepare`` drop the marker that suppresses
     this; catch a project that predates the fix (or whose marker was removed),
     escalating the message when a live shadowing ``.core`` is already present.
     """
     from booley.runtime.worktrees import worktree_state_dir
 
-    _warn = _warning_sink(_warn, "fusesoc.worktree-core-shadow")
-    marker = booley_dir / "FUSESOC_IGNORE"
+    _warn = warning_sink(_warn, "fusesoc.worktree-core-shadow")
+    marker = booley_dir_parts.FUSESOC_IGNORE.under(booley_dir)
     if marker.is_file():
         _pass(
-            "FUSESOC_IGNORE present (worktree .core copies can't shadow source at the Project Root)"
+            "FUSESOC_IGNORE present (worktree .core copies can't shadow source at the "
+            "Project Root in FuseSoC runs started by hand)"
         )
         return
     # Marker absent — is there a .core under .booley/ to shadow with right now?
     init = runtime_context.booley_init_hint(
         code=True, checkout=runtime_context.booley_dir_init_checkout(booley_dir, project_root)
     )
-    worktrees = worktree_state_dir(project_root, booley_dir=booley_dir) / "worktrees"
+    worktrees = booley_dir_parts.WORKTREES.under(
+        worktree_state_dir(project_root, booley_dir=booley_dir)
+    )
     shadow_cores = [
         p for sub in (worktrees, booley_dir) if sub.is_dir() for p in sub.rglob("*.core")
     ]
@@ -1583,12 +767,13 @@ def _check_worktree_core_shadow_guard(
         _warn(
             f".booley/FUSESOC_IGNORE missing and {len(shadow_cores)} "
             ".core file(s) under .booley/ can shadow the source at the Project Root in "
-            f"FuseSoC's --cores-root scan; run {init} to add the marker"
+            f"FuseSoC runs started by hand; Booley's own setup skips them; run {init} to add the marker"
         )
     else:
         _warn(
             ".booley/FUSESOC_IGNORE missing; a future worktree's "
-            f".core could shadow the source at the Project Root — run {init}"
+            ".core could shadow the source at the Project Root in FuseSoC runs "
+            f"started by hand — run {init}"
         )
 
 
@@ -1645,10 +830,10 @@ def _check_sandbox_memory(
     """ADR 0087: ``[sandbox].memory`` sizes the Memory Budget Jobs are admitted against.
 
     Unset, the budget falls back to the installed memory, which an agent and the
-    Jobs then share, so Doctor WARNs. Outside the Sandbox it reads configuration
-    only; inside, it also compares it with the live limit the Memory Budget reads.
+    Jobs then share, so Doctor WARNs. Set, Doctor compares it with the live limit
+    the Memory Budget reads.
     """
-    unset_warn = _warning_sink(_warn, "sandbox.memory-unset")
+    unset_warn = warning_sink(_warn, "sandbox.memory-unset")
     if project is None:
         _skip("sandbox memory skipped - no valid project config")
         return
@@ -1667,12 +852,9 @@ def _check_sandbox_memory(
             'set [sandbox] memory to a size such as "16g"',
         )
         return
-    if runtime_context.inside_session_runtime():
-        _check_live_sandbox_memory(
-            mem_str, limit, _pass, _warning_sink(_warn, "sandbox.memory-drift"), _note
-        )
-        return
-    _pass(f"[sandbox].memory = {resource_policy.format_memory(limit)}: the Memory Budget limit")
+    _check_live_sandbox_memory(
+        mem_str, limit, _pass, warning_sink(_warn, "sandbox.memory-drift"), _note
+    )
 
 
 _MEMORY_DRIFT_FIX = f"recreate the Sandbox: {UNKNOWN_SANDBOX_STEPS}"
@@ -1720,21 +902,16 @@ def _check_live_sandbox_memory(
 _PROC_MEMINFO = Path("/proc/meminfo")
 
 
-def _read_host_memory(
-    docker_exe: str | None, sandbox_image: str
-) -> tuple[resource_policy.HostMemory | None, str]:
+def _read_host_memory() -> tuple[resource_policy.HostMemory | None, str]:
     """The Docker host's memory and swap, or ``None`` and why it cannot be read.
 
-    Inside the Sandbox ``/proc/meminfo`` is the Docker host's already; outside, a
-    short probe container of the Sandbox Image reads it.
+    Inside the Sandbox ``/proc/meminfo`` is the Docker host's already.
     """
-    if runtime_context.inside_session_runtime():
-        try:
-            text = _PROC_MEMINFO.read_text(encoding="utf-8")
-            return resource_policy.parse_meminfo(text), ""
-        except (OSError, ValueError) as exc:
-            return None, f"cannot read /proc/meminfo: {exc}"
-    return host_doctor.read_docker_host_memory(docker_exe, sandbox_image)
+    try:
+        text = _PROC_MEMINFO.read_text(encoding="utf-8")
+        return resource_policy.parse_meminfo(text), ""
+    except (OSError, ValueError) as exc:
+        return None, f"cannot read /proc/meminfo: {exc}"
 
 
 def _swap_setting_problem(booley_toml: Mapping[str, object]) -> tuple[str, str] | None:
@@ -1756,19 +933,14 @@ def _swap_setting_problem(booley_toml: Mapping[str, object]) -> tuple[str, str] 
 
 
 def _check_sandbox_swap(
-    project: ProjectAudit | None,
-    docker_exe: str | None,
-    sandbox_image: str,
-    _pass: Check,
-    _warn: Warn,
-    _skip: Check,
+    project: ProjectAudit | None, _pass: Check, _warn: Warn, _skip: Check
 ) -> None:
     """ADR 0087: warn when ``[sandbox].swap`` asks for swap the Docker host cannot back.
 
     Checks the allowance issuance writes (``memory_swap_limit``), so a current
     Sandbox specification and this check agree; a stale one is the drift WARN.
     """
-    _warn = _warning_sink(_warn, "sandbox.swap-unbacked")
+    _warn = warning_sink(_warn, "sandbox.swap-unbacked")
     if project is None:
         _skip("sandbox swap skipped - no valid project config")
         return
@@ -1787,7 +959,7 @@ def _check_sandbox_swap(
         )
         return
     swap_str = resource_policy.configured_sandbox_swap(project.booley_toml)
-    host, why = _read_host_memory(docker_exe, sandbox_image)
+    host, why = _read_host_memory()
     if host is None:
         _skip(f"sandbox swap skipped - the Docker host's swap is unknown: {why}")
         return
@@ -1810,14 +982,8 @@ def _check_sandbox_swap(
         _pass(f"[sandbox].swap: the Sandbox may swap up to {fmt(swap)} beyond its memory")
 
 
-def _check_runtime_location(
-    docker_exe: str | None, sandbox_image: str, reporter: _Reporter
-) -> None:
-    """ADR 0028: runtime detection must be authoritative on both sides."""
-    if not runtime_context.inside_session_runtime():
-        reporter.diagnostics(host_doctor.inspect_host_runtime_location(docker_exe, sandbox_image))
-        return
-
+def _check_runtime_location(reporter: Reporter) -> None:
+    """ADR 0028: runtime detection inside the Sandbox must be authoritative."""
     if os.environ.get("BOOLEY_CONTAINER") == "1":
         reporter.pass_("BOOLEY_CONTAINER=1 set (authoritative runtime detection)")
     else:
@@ -1864,24 +1030,11 @@ def _check_slot_store_writable(_pass: Check, _fail: Fail) -> None:
     _pass(f"Memory Reservation store root writable: {root}")
 
 
-# Shown wherever a Claude session cannot grade the gateway it was deliberately kept from.
-_HIDDEN_GATEWAY_NOTE = (
-    "Codex gateway settings are hidden from Claude sessions; "
-    "run `booley doctor` in a T3 Code thread's terminal to check them "
-    "(from a host shell: `booley session enter -- booley doctor`)"
-)
-
-
-def _gateway_hidden_here() -> bool:
-    """Whether this process is a Claude session with the gateway settings scrubbed."""
-    return os.environ.get(HIDDEN_GATEWAY_ENV) == "1"
-
-
 def _probe_runs_on_hidden_gateway(project: ProjectAudit) -> bool:
     """Whether the internal model's Agent CLI is Codex on the gateway, hidden from this session."""
     from booley.config.agent import BackendConfigError, load_agent_settings
 
-    if not _gateway_hidden_here():
+    if not doctor_agent_credentials.gateway_hidden_here():
         return False
     try:
         settings = load_agent_settings(project.project_root, booley_dir=project.booley_dir)
@@ -1902,7 +1055,7 @@ def _run_developer_probe(
     _fail: Fail,
     *,
     completeness: doctor_deep.DeepCheckTracker | None = None,
-) -> _AgentCallRecord | None:
+) -> AgentCallRecord | None:
     """ADR 0028 Decision 12: measure the provider CLI's peak RSS.
 
     ``--deep``-only and in-container-only: the number that matters is the
@@ -1933,7 +1086,7 @@ def _run_developer_probe(
         measurement = developer_probe.measure_developer_rss(project.project_root)
     except Exception as exc:  # noqa: BLE001 — fail-soft by contract (Decision 12); SKIP, never crash
         record = (
-            _AgentCallRecord("agent probe", getattr(exc, "usage", None), exc.__cause__ or exc)
+            AgentCallRecord("agent probe", getattr(exc, "usage", None), exc.__cause__ or exc)
             if getattr(exc, "agent_called", False)
             else None
         )
@@ -1942,7 +1095,7 @@ def _run_developer_probe(
             return record
         if getattr(exc, "agent_failure", False):
             if _probe_runs_on_hidden_gateway(project):
-                _skip(_HIDDEN_GATEWAY_NOTE)  # this session cannot reach the gateway by design
+                _skip(HIDDEN_GATEWAY_NOTE)  # this session cannot reach the gateway by design
             else:
                 _fail(
                     f"Specialist provider probe could not complete a trivial call — every "
@@ -1952,7 +1105,7 @@ def _run_developer_probe(
             return record
         _skip(f"Specialist provider memory probe skipped - {exc}")
         return record
-    record = _AgentCallRecord("agent probe", measurement.usage)
+    record = AgentCallRecord("agent probe", measurement.usage)
     bound = "" if measurement.exact else " (upper bound)"
     _pass(
         "provider CLI peak RSS measured: "
@@ -1974,9 +1127,9 @@ _DEVELOPER_PROBE_FIX = (
 
 def _run_model_access_probes(
     project: ProjectAudit,
-    reporter: _Reporter,
+    reporter: Reporter,
     tracker: doctor_deep.DeepCheckTracker,
-    internal_record: _AgentCallRecord | None,
+    internal_record: AgentCallRecord | None,
 ) -> None:
     """Probe every model the ``[models]`` table resolves, so a refusal fails Doctor, not a later Specialist run.
 
@@ -2032,7 +1185,7 @@ class _ModelProbe:
     fix: str = ""
 
 
-def _run_model_probe(project: ProjectAudit, reporter: _Reporter, model: str) -> _ModelProbe:
+def _run_model_probe(project: ProjectAudit, reporter: Reporter, model: str) -> _ModelProbe:
     """Probe *model* once and grade the verdict; spend is recorded on *reporter*."""
     from booley.harness import developer_probe
 
@@ -2044,7 +1197,7 @@ def _run_model_probe(project: ProjectAudit, reporter: _Reporter, model: str) -> 
         cause = exc.__cause__ or exc
         if getattr(exc, "agent_called", False):
             reporter.record_agent_call(
-                _AgentCallRecord("model probe", getattr(exc, "usage", None), cause)
+                AgentCallRecord("model probe", getattr(exc, "usage", None), cause)
             )
         if isinstance(cause, ModelUnavailableError):
             return _ModelProbe("refused", str(cause), _MODEL_REFUSAL_FIX)
@@ -2055,13 +1208,13 @@ def _run_model_probe(project: ProjectAudit, reporter: _Reporter, model: str) -> 
                 "check the provider's error in the harness log",
             )
         return _ModelProbe("skipped", f"Specialist model {model} probe skipped - {exc}")
-    reporter.record_agent_call(_AgentCallRecord("model probe", usage))
+    reporter.record_agent_call(AgentCallRecord("model probe", usage))
     return _ModelProbe("accepted")
 
 
 def _probe_one_model(
     project: ProjectAudit,
-    reporter: _Reporter,
+    reporter: Reporter,
     model: str,
     keys: tuple[str, ...],
     verdicts: dict[str, _ModelProbe],
@@ -2083,11 +1236,11 @@ def _probe_one_model(
 
 def _probe_model_list(
     project: ProjectAudit,
-    reporter: _Reporter,
+    reporter: Reporter,
     settings: AgentSettings,
     name: str,
     entries: tuple[str, ...],
-    internal_record: _AgentCallRecord | None,
+    internal_record: AgentCallRecord | None,
     verdicts: dict[str, _ModelProbe],
 ) -> bool:
     """Walk the hidden ``[models] <name>`` fallback list as a launch would (#2836).
@@ -2154,52 +1307,41 @@ def _probe_model_list(
     return True
 
 
-def _check_container_uid(  # noqa: PLR0911 — ordered precondition ladder; each early return is a distinct skip/failure case
-    project: ProjectAudit | None,
-    docker_exe: str | None,
-    image: str,
-    _pass: Check,
-    _warn: Check,
-    _fail: Fail,
+def _check_sandbox_uid(
+    project: ProjectAudit | None, image: str, _pass: Check, _warn: Check, _fail: Fail
 ) -> None:
-    """Compare the in-container agent uid against the .booley owner.
+    """Compare this Sandbox user's uid with the .booley owner, in place.
 
-    On native Linux, bind-mounted project files keep their host uid; if the
-    container user has a different uid it cannot write into .booley and
-    the MCP server fails opaquely. Docker Desktop (macOS/Windows) remaps mount
-    ownership, so this check only applies on Linux hosts.
+    A VM-backed host (Docker Desktop, Podman machine) shares the Booley Directory
+    through a filesystem that remaps ownership, so a mismatch there means nothing
+    and prints no line. On a native bind mount every mismatch FAILs. The fix names
+    the owner's uid: here ``os.getuid()`` is the container user, not the host user.
     """
-    _warn = _warning_sink(_warn, "sandbox.uid-probe", subject=image)
-    if project is None or not docker_exe:
+    _warn = warning_sink(_warn, "sandbox.uid-probe", subject=image)
+    if project is None or not hasattr(os, "getuid"):
         return
-    if not sys.platform.startswith("linux") or not hasattr(os, "getuid"):
-        return
-    try:
-        result = run_captured_bounded([docker_exe, "run", "--rm", image, "id", "-u"], timeout=30)
-    except (subprocess.SubprocessError, FileNotFoundError) as exc:
-        _warn(f"could not probe container uid: {exc}")
-        return
-    if result.returncode != 0:
-        _warn("could not probe container uid")
-        return
-    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    try:
-        container_uid = int(lines[-1])
-    except (IndexError, ValueError):
-        _warn(f"unexpected container uid output: {result.stdout.strip()!r}")
-        return
+    uid = os.getuid()
     try:
         owner_uid = project.booley_dir.stat().st_uid
     except OSError as exc:
         _warn(f"could not stat {project.booley_dir}: {exc}")
         return
-    if container_uid == owner_uid:
-        _pass(f"container agent uid {container_uid} matches .booley owner")
+    if uid == owner_uid:
+        _pass(f"container agent uid {uid} matches .booley owner")
+        return
+    remapped = runtime_context.remaps_ownership(project.booley_dir)
+    if remapped is None:
+        _warn(
+            "could not read this Sandbox's mount table to tell whether the host remaps "
+            "bind-mount ownership"
+        )
+        return
+    if remapped:
         return
     _fail(
-        f"container agent uid {container_uid} != .booley owner uid "
+        f"container agent uid {uid} != .booley owner uid "
         f"{owner_uid}; bind-mounted files are unwritable in the sandbox",
-        f"rebuild the sandbox image with the agent user pinned to host uid {os.getuid()}",
+        f"rebuild the sandbox image with the agent user pinned to host uid {owner_uid}",
     )
 
 
@@ -2222,23 +1364,6 @@ def _project_declares_verible_lint(project: ProjectAudit | None) -> bool:
         and LINT_EDA_TOOL_FAMILIES.get(handle.eda_tool or "") == "verible"
         for handle in handles
     )
-
-
-def _no_docker_skip_reason() -> str:
-    """Why the container checks are being skipped inside the Sandbox.
-
-    Reading "runtime or sandbox image not available" from *inside* the Session
-    Runtime sounds like a fault (fpu F-19). It isn't: the sandbox deliberately
-    has no nested Docker, and these checks probe the *host's* images — so say
-    that, instead of a message written for the host case.
-    """
-    inside = (
-        "container checks not applicable in here - you are already inside the "
-        "Sandbox, which has no nested Docker"
-    )
-    if runtime_context.in_hand_written_sandbox():
-        return inside
-    return f"{inside}. Run `booley doctor` on the host to audit the sandbox images"
 
 
 def _check_current_runtime_web_isolation(_pass: Check, _fail: Fail) -> None:
@@ -2311,7 +1436,7 @@ def _check_current_runtime_egress(
         )
         return
     if mode == "unproxied":
-        _warning_sink(_warn, "sandbox.unproxied")(
+        warning_sink(_warn, "sandbox.unproxied")(
             "Unproxied Sandbox (BOOLEY_EGRESS=unproxied): Booley does not force its "
             "egress proxy, so egress is not mediated by Booley"
         )
@@ -2330,7 +1455,7 @@ def _check_current_runtime_egress(
     except OSError:
         _fail(
             f"egress proxy {host} does not resolve; agent and model-service calls cannot leave this Sandbox",
-            "start the Sandbox from a Booley-issued devcontainer spec, or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied in the spec's containerEnv",
+            "on the host, run `booley bootstrap` to restore the egress proxy, or `booley session up` to work in a Booley-issued Sandbox; a hand-written spec can instead declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied in its containerEnv",
         )
         return
     _pass(f"egress proxy {host} resolves")
@@ -2368,7 +1493,7 @@ def _check_egress_probes(proxy_url: str, _pass: Check, _fail: FailWithId) -> Non
         failed = True
         _fail(
             f"egress proxy {target} {result.proxy_error}; agent and model-service calls cannot leave this Sandbox",
-            "start the proxy that HTTPS_PROXY or HTTP_PROXY names in the Sandbox spec's containerEnv (or start the Sandbox from a Booley-issued devcontainer spec), or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied",
+            "start the proxy that HTTPS_PROXY or HTTP_PROXY names in the Sandbox spec's containerEnv (for a Booley-issued Sandbox, run `booley bootstrap` on the host), or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied in a hand-written spec's containerEnv",
             check_id="sandbox.egress-proxy",
         )
     seen = ", ".join(f"{probe.label}: {probe.observed}" for probe in result.direct if probe.open)
@@ -2384,8 +1509,10 @@ def _check_egress_probes(proxy_url: str, _pass: Check, _fail: FailWithId) -> Non
         _pass(f"egress proxy {target} accepts connections; direct connects blocked ({tried})")
 
 
-def _check_container_runtime_payload(check: Callable[[str, list[str], str], None]) -> None:
-    """Check Booley, bwave, and provider-web policy baked into the image."""
+def _check_container_runtime_payload(
+    check: Callable[[str, list[str], str], None], web_policy: Callable[[], None]
+) -> None:
+    """Check Booley, bwave, and (through *web_policy*) provider-web policy baked into the image."""
     check(
         "bwave binary (native)",
         [
@@ -2403,19 +1530,14 @@ def _check_container_runtime_payload(check: Callable[[str, list[str], str], None
     check(
         "booley package in container", ["python3", "-c", "import booley"], "rebuild sandbox image"
     )
-    check(
-        "agent provider-side web access disabled",
-        ["python3", "-m", "booley.harness.web_isolation"],
-        "rebuild the sandbox image, then rebuild/reopen the Sandbox",
-    )
+    web_policy()
 
 
 def _run_container_checks(
     project: ProjectAudit | None,
-    docker_exe: str | None,
     image: str,
     verbose: bool,
-    reporter: _Reporter,
+    reporter: Reporter,
     *,
     checkout: ProjectAudit | None,
 ) -> None:
@@ -2423,65 +1545,67 @@ def _run_container_checks(
 
     *project* owns the Sandbox; *checkout*'s Git state and Targets are what runs in it.
     """
-    _section("Container checks")
-    if runtime_context.inside_session_runtime():
-        _check_current_runtime_web_isolation(reporter.pass_, reporter.fail_)
-        _check_current_runtime_git_identity(
-            project, checkout, reporter.pass_, reporter.warn_, reporter.skip_
-        )
-        flags = readable_features(None if checkout is None else checkout.project_root)
-        probes = feature_enabled("egress-probes", flags)
-        _check_current_runtime_egress(
-            reporter.pass_, reporter.warn_, reporter.fail_, probes=probes
-        )
-        reporter.skip_(_no_docker_skip_reason())
-        return
+    doctor_shared.section("Container checks")
+    _check_current_runtime_git_identity(
+        project, checkout, reporter.pass_, reporter.warn_, reporter.skip_
+    )
+    flags = readable_features(None if checkout is None else checkout.project_root)
+    probes = feature_enabled("egress-probes", flags)
+    _check_current_runtime_egress(reporter.pass_, reporter.warn_, reporter.fail_, probes=probes)
+    _run_sandbox_payload_checks(project, checkout, image, verbose, reporter)
 
-    checkout_root = None if checkout is None else checkout.project_root
-    freshness = host_doctor.inspect_sandbox_image_freshness(
-        project, docker_exe, image, checkout=checkout_root
-    )
-    reporter.diagnostics(freshness.report)
-    if not freshness.image_present or docker_exe is None:
-        return
 
-    _check_container_uid(
-        project, docker_exe, image, reporter.pass_, reporter.warn_, reporter.fail_
+def _run_sandbox_payload_checks(
+    project: ProjectAudit | None,
+    checkout: ProjectAudit | None,
+    image: str,
+    verbose: bool,
+    reporter: Reporter,
+) -> None:
+    """Check this Sandbox's own uid, EDA tools, runtime payload and RISC-V promises in place.
+
+    The commands run as an agent shell here runs them.
+    """
+    _check_sandbox_uid(project, image, reporter.pass_, reporter.warn_, reporter.fail_)
+    _run_container_tool_checks(
+        checkout,
+        _command_check(verbose, reporter.pass_, reporter.fail_),
+        lambda: _check_current_runtime_web_isolation(reporter.pass_, reporter.fail_),
     )
-    container_check = _container_command_check(
-        docker_exe, image, verbose, reporter.pass_, reporter.fail_
-    )
-    _run_container_tool_checks(checkout, container_check)
-    _check_riscv_toolchain(docker_exe, image, reporter.pass_, reporter.skip_, reporter.fail_)
+    # The RISC-V flavor bakes its marker into the image's environment, so it is ours too.
+    flavor = os.environ.get("BOOLEY_SANDBOX_FLAVOR")
+    findings = eda_environment.audit_riscv_toolchain_in_place(flavor, run=run_captured_bounded)
+    _report_eda_findings(findings, reporter.pass_, reporter.fail_)
 
 
 ContainerCheck = Callable[..., None]
 
 
-def _container_command_check(
-    docker_exe: str, image: str, verbose: bool, _pass: Check, _fail: Fail
-) -> ContainerCheck:
-    """Return a check that passes when *cmd* exits zero in a fresh *image* container."""
+def _command_check(verbose: bool, _pass: Check, _fail: Fail) -> ContainerCheck:
+    """Return a check that passes when *cmd* exits zero."""
 
     def _container_check(description: str, cmd: list[str], fix: str = "") -> None:
         try:
-            result = run_captured_bounded([docker_exe, "run", "--rm", image, *cmd], timeout=30)
+            result = run_captured_bounded(cmd, timeout=30)
             if result.returncode == 0:
                 _pass(description)
                 if verbose and result.stdout.strip():
                     info(f"    {result.stdout.strip().splitlines()[0]}")
             else:
                 _fail(description, fix)
-        except (subprocess.SubprocessError, FileNotFoundError):
+        except (subprocess.SubprocessError, OSError):
             _fail(f"{description} (timeout/error)", fix)
 
     return _container_check
 
 
 def _run_container_tool_checks(
-    project: ProjectAudit | None, _container_check: ContainerCheck
+    project: ProjectAudit | None, _container_check: ContainerCheck, web_policy: Callable[[], None]
 ) -> None:
-    """Check the EDA tools and Booley runtime payload baked into the sandbox image."""
+    """Check the EDA tools and Booley runtime payload baked into the sandbox image.
+
+    *web_policy* reports the provider-side web policy row, after the Booley package row.
+    """
     _container_check("verilator", ["verilator", "--version"], "rebuild sandbox image")
     _container_check("yosys", ["yosys", "-V"], "rebuild sandbox image")
     _container_check("iverilog", ["iverilog", "-V"], "rebuild sandbox image")
@@ -2504,7 +1628,7 @@ def _run_container_tool_checks(
     #     it shadowing the wrapper on PATH, so `bwave gui` fails for a human
     #     at a shell while the MCP tool (which calls the wrapper directly)
     #     keeps working — exactly the asymmetry this check makes visible.
-    _check_container_runtime_payload(_container_check)
+    _check_container_runtime_payload(_container_check, web_policy)
 
     # Conditional (ADR 0034 / F1): only a project with a Cocotb Target needs
     # cocotb in the image — the vanilla SV project is never faulted for it.
@@ -2518,14 +1642,10 @@ def _run_container_tool_checks(
         )
 
 
-def _check_riscv_toolchain(
-    docker_exe: str, image: str, _pass: Check, _skip: Check, _fail: Fail
+def _report_eda_findings(
+    findings: tuple[eda_environment.EdaEnvironmentFinding, ...], _pass: Check, _fail: Fail
 ) -> None:
-    """Render the extracted RISC-V image toolchain audit."""
-    flavor = host_doctor.image_env_value(docker_exe, image, "BOOLEY_SANDBOX_FLAVOR")
-    findings = eda_environment.audit_riscv_toolchain(
-        docker_exe, image, flavor, run=run_captured_bounded
-    )
+    """Render EDA environment findings as PASS or FAIL lines."""
     for finding in findings:
         if finding.severity is eda_environment.EdaFindingSeverity.PASS:
             _pass(finding.message)
@@ -2534,19 +1654,13 @@ def _check_riscv_toolchain(
 
 
 def _inspect_sandbox_runtime_inside(
-    project: ProjectAudit,
-    sandbox: ProjectAudit,
-    docker_exe: str | None,
-    image: str,
-    reporter: _Reporter,
+    project: ProjectAudit, sandbox: ProjectAudit, image: str, reporter: Reporter
 ) -> None:
     """Inspect Sandbox runtime and interactive Git from inside the Sandbox."""
     request = session.RuntimeInspectionRequest(
         sandbox.project_root,
         image,
-        docker_exe,
-        declared_provider=_declared_provider(sandbox),
-        declared_clis=_declared_clis(sandbox),
+        None,
         eda=sandbox.eda,
         fpga_enabled=_flow_enabled(sandbox, "fpga"),
         booley_dir=sandbox.booley_dir,
@@ -2560,55 +1674,27 @@ def _inspect_sandbox_runtime_inside(
 
 
 def _run_mcp_checks(
-    project: ProjectAudit | None,
-    sandbox: ProjectAudit | None,
-    docker_exe: str | None,
-    image: str,
-    reporter: _Reporter,
+    project: ProjectAudit | None, sandbox: ProjectAudit | None, image: str, reporter: Reporter
 ) -> None:
-    """Validate the Sandbox: devcontainer spec, excludes, Docker objects,
-    auth token, and in-container MCP server discovery (ADR 0018)."""
-    _section("Sandbox setup checks")
-    inside = runtime_context.inside_session_runtime()
-    if inside:
-        _check_sandbox_mcp_server(reporter)
+    """Validate the Sandbox: its runtime, interactive Git, agent credentials and
+    the running MCP server (ADR 0018)."""
+    doctor_shared.section("Sandbox setup checks")
+    _check_sandbox_mcp_server(reporter, sandbox)
     if project is None or sandbox is None:
         reporter.skip_("Sandbox setup checks skipped - project config invalid")
         return
-
-    if inside:
-        _inspect_sandbox_runtime_inside(project, sandbox, docker_exe, image, reporter)
-    else:
-        issuance_request = host_doctor.HostSandboxIssuanceRequest(
-            project=project,
-            sandbox=sandbox,
-            docker_exe=docker_exe,
-            image=image,
-            declared_provider=_declared_provider(sandbox),
-            declared_clis=_declared_clis(sandbox),
-            fpga_enabled=_flow_enabled(sandbox, "fpga"),
-        )
-        reporter.diagnostics(host_doctor.inspect_host_sandbox_issuance(issuance_request))
-    _run_agent_credential_checks(sandbox, reporter, checkout=project.project_root)
-    reporter.diagnostics(
-        host_doctor.inspect_host_retained_resources(sandbox.project_root, docker_exe)
-    )
-
-    if not docker_exe:
-        reporter.skip_("MCP server probe skipped - container runtime unavailable")
-        return
-    if not host_doctor.docker_image_exists(image, docker_exe=docker_exe):
-        reporter.skip_("MCP server probe skipped - sandbox image unavailable")
-        return
-    reporter.diagnostics(
-        server_inspection.inspect_mcp_server(
-            _mcp_server_inspection_request(sandbox, docker_exe, image)
-        )
+    _inspect_sandbox_runtime_inside(project, sandbox, image, reporter)
+    doctor_agent_credentials.run_agent_credential_checks(
+        sandbox, reporter, checkout=project.project_root
     )
 
 
-def _check_sandbox_mcp_server(reporter: _Reporter) -> None:
-    """Check the running HTTP MCP server from inside the Sandbox, where Docker is absent."""
+def _check_sandbox_mcp_server(reporter: Reporter, sandbox: ProjectAudit | None) -> None:
+    """Check the running HTTP MCP server, from inside the Sandbox where Docker is absent.
+
+    With a valid configuration, the running server's tool list, discovery errors and
+    log directory are graded too; Doctor starts no server and creates nothing.
+    """
     from booley.config import agent, agent_app
 
     try:
@@ -2617,499 +1703,30 @@ def _check_sandbox_mcp_server(reporter: _Reporter) -> None:
         # The start hook exits before starting the server; the agent checks FAIL this choice.
         reporter.skip_(f"Sandbox MCP server check skipped - {exc}")
         return
+    grade_catalog = None
+    if sandbox is not None:
+        grading = server_inspection.RunningMcpServerGradingRequest(
+            booley_toml=sandbox.booley_toml,
+            fpga_covered=_fpga_doctor_applicable(sandbox),
+            main_booley_dir=sandbox.common_booley_dir,
+        )
+        grade_catalog = functools.partial(server_inspection.grade_running_mcp_server, grading)
     reporter.diagnostics(
-        session.inspect_http_server(session.HttpServerInspectionRequest(agent_clis=clis))
-    )
-
-
-def _mcp_server_inspection_request(
-    project: ProjectAudit, docker_exe: str, image: str
-) -> server_inspection.McpServerInspectionRequest:
-    """Describe the MCP probe; Doctor alone knows whether it covers the FPGA axis."""
-    return server_inspection.McpServerInspectionRequest(
-        project_root=project.project_root,
-        booley_dir=project.booley_dir,
-        docker_exe=docker_exe,
-        image=image,
-        booley_toml=project.booley_toml,
-        fpga_covered=_fpga_doctor_applicable(project),
-    )
-
-
-def _is_sandbox_subscription(project: ProjectAudit | None, cli: str, auth_policy: str) -> bool:
-    """Whether *cli* runs under ``subscription`` rather than host/gateway."""
-    return (
-        auth_policy == "subscription"
-        and _recorded_auth(_declared_agent(project), cli) != GATEWAY_AUTH
-    )
-
-
-def _run_agent_credential_checks(
-    project: ProjectAudit, reporter: _Reporter, *, checkout: Path | None = None
-) -> None:
-    """Run credential checks when the invocation profile includes agents."""
-    if not reporter.agent_check_enabled("agent credential checks"):
-        return
-    reported, auto_choice = _report_agent_app_choice(reporter)
-    if not reported:
-        return
-    audit = _agent_audit(project, auto_choice)
-    default_cli, allowed = audit.default_cli, audit.allowed
-    _check_auth_recorded(project, audit.listed, reporter, checkout=checkout)
-    reporter.diagnostics(host_doctor.inspect_host_gateway_handoff())
-    # Pins apply to gateway-routed Codex only, so judge them under Codex's policy when it is listed.
-    pin_cli = auth_token.APP_CODEX if auth_token.APP_CODEX in allowed else default_cli
-    _check_gateway_model_pin(audit.policy(pin_cli), pin_cli, reporter)
-    from booley.config.agent import required_agent_clis
-
-    required = required_agent_clis(default_cli, project.booley_toml.get("models"))
-    for cli in allowed:
-        _check_cli_credentials(
-            project,
-            cli,
-            reporter,
-            is_default=cli == default_cli,
-            required=cli in required,
-            auto_choice=auto_choice,
-            auth_policy=audit.policy(cli),
+        session.inspect_http_server(
+            session.HttpServerInspectionRequest(agent_clis=clis, grade_catalog=grade_catalog)
         )
-
-
-def _recorded_auth_fix(
-    declared: DeclaredAgent | None, clis: tuple[str, ...], cli: str, value: str, init: str
-) -> str:
-    """How to record *value* for *cli*, in the form ``[agent] auth`` already has."""
-    auth = declared.auth if declared else None
-    if isinstance(auth, dict):
-        where = f'set {cli} = "{value}" under [agent.auth]'
-    elif len(clis) == 1:
-        where = f'set auth = "{value}" under [agent]'
-    elif auth is None:
-        where = f'set {cli} = "{value}" under [agent.auth]'
-    else:
-        where = (
-            f'replace auth = "{auth}" under [agent] with an [agent.auth] table that sets '
-            f'{cli} = "{value}"'
-        )
-    return f"{where} in booley.toml, or re-run {init}"
-
-
-def _check_auth_recorded(
-    project: ProjectAudit,
-    clis: tuple[str, ...],
-    reporter: _Reporter,
-    *,
-    checkout: Path | None = None,
-) -> None:
-    """FAIL each Project CLI whose ``[agent] auth`` is missing, ``auto``, or a stray ``visitor``.
-
-    ``visitor`` is stray outside a Sandbox set up by hand.
-
-    A Project records its billing choice. The finding names the value ``booley init``
-    would record. ``visitor`` runs only where ``visitor_mode_honoured`` holds.
-    """
-    from booley.config.agent import RETIRED_AUTH, visitor_mode_honoured
-    from booley.harness import init_cmd
-
-    declared = _declared_agent(project)
-    for cli in clis:
-        recorded = _recorded_auth(declared, cli)
-        if recorded not in (None, RETIRED_AUTH, auth_token.VISITOR_AUTH):
-            continue
-        if recorded == auth_token.VISITOR_AUTH and visitor_mode_honoured():
-            continue
-        value = init_cmd.detected_auth_policy(cli)
-        state = {None: "is not set", RETIRED_AUTH: f"{RETIRED_AUTH!r} is retired"}.get(
-            recorded, f"{recorded!r} applies only in a Sandbox set up by hand"
-        )
-        reporter.fail_(
-            f"{cli}: booley.toml [agent] auth {state}; detected: {value}",
-            _recorded_auth_fix(
-                declared, clis, cli, value, runtime_context.booley_init_command(checkout)
-            ),
-            check_id="agent.credential-policy",
-            subject=cli,
-        )
-
-
-def _check_gateway_cli(
-    cli: str, reporter: _Reporter, *, auto_choice: AgentAppChoice | None, required: bool
-) -> None:
-    if _gateway_hidden_here():
-        reporter.note_(_HIDDEN_GATEWAY_NOTE)
-        return
-    _check_gateway_auth(cli, reporter, chosen_by_auto=auto_choice is not None or not required)
-
-
-def _check_cli_credentials(
-    project: ProjectAudit | None,
-    cli: str,
-    reporter: _Reporter,
-    *,
-    is_default: bool,
-    required: bool,
-    auto_choice: AgentAppChoice | None,
-    auth_policy: str,
-) -> None:
-    """Audit one allowed Agent CLI's credential and policy."""
-    if auth_policy == GATEWAY_AUTH:
-        _check_gateway_cli(cli, reporter, auto_choice=auto_choice, required=required)
-        return
-    sandbox_sub = _is_sandbox_subscription(project, cli, auth_policy)
-    if sandbox_sub and not runtime_context.inside_session_runtime():
-        reporter.diagnostics(host_doctor.inspect_host_subscription_note(cli))
-        return
-    try:
-        plan = auth_token.credential_plan(cli, auth_policy)
-    except ValueError as exc:
-        reporter.fail_(str(exc), check_id="agent.credential-policy", subject=cli)
-        return
-    _check_agent_auth_token(
-        cli,
-        reporter.pass_,
-        reporter.warn_,
-        reporter.skip_,
-        policy=auth_policy,
-        plan=plan,
-        _fail=(
-            (
-                lambda message, fix="": reporter.fail_(
-                    message, fix, check_id="agent.credential-missing", subject=cli
-                )
-            )
-            if (required or sandbox_sub)
-            else None
-        ),
-        missing_fix=auth_token.missing_credential_fix(cli, auth_policy),
-        is_default=is_default,
-        missing_fails=required and not is_default,
-    )
-    _check_stored_credential_permissions(cli, auth_policy, reporter)
-
-
-def _check_stored_credential_permissions(cli: str, auth_policy: str, reporter: _Reporter) -> None:
-    if (
-        not auth_token.uses_stored_credential(cli, auth_policy)
-        or auth_token.stored_token_mode(cli) is None
-        or auth_token.stored_token_is_private(cli)
-    ):
-        return
-    path = auth_token.token_path(cli)
-    warn = _warning_sink(reporter.warn_, "agent.stored-credential-permissions", subject=cli)
-    warn(
-        f"{_AGENT_APP_LABELS[cli]}: stored credential is readable by others: {path}",
-        f"run `chmod 600 {quote_arg(str(path))}`",
     )
 
 
-def _report_agent_app_choice(reporter: _Reporter) -> tuple[bool, AgentAppChoice | None]:
-    """PASS the app ``BOOLEY_AGENT_APP=auto`` chose; FAIL when it cannot be honored.
-
-    Prints nothing for explicit values. Returns whether the remaining agent
-    checks should run (``False`` after a FAIL, which they would only repeat)
-    and the ``auto`` choice, ``None`` for an explicit app.
-    """
-    from booley.config import agent_app
-
-    try:
-        choice = agent_app.auto_choice()
-    except agent_app.AgentAppError as exc:
-        reporter.fail_(str(exc), check_id="agent.credential-policy", subject="BOOLEY_AGENT_APP")
-        return False, None
-    if choice is not None:
-        labels = [_AGENT_APP_LABELS[cli] for cli in choice.clis]
-        if len(labels) > 1:
-            labels[0] += " (default)"
-            subject = "Agent CLIs: " + ", ".join(labels)
-        else:
-            subject = f"Agent app: {labels[0]}"
-        reporter.pass_(f"{subject} chosen by BOOLEY_AGENT_APP=auto ({choice.reason})")
-    return True, choice
-
-
-def _check_gateway_model_pin(auth_policy: str, provider: str, reporter: _Reporter) -> None:
-    """FAIL an invalid gateway model/effort pin; NOTE pin variables set where they are ignored.
-
-    The pin applies only under the gateway policy with the Codex provider, as in
-    ``config.agent._gateway_pin``. A valid pin prints nothing (the gateway check
-    stays one PASS). Values are never printed.
-    """
-    if auth_policy == GATEWAY_AUTH and provider == auth_token.APP_CODEX:
-        try:
-            gateway_model_pin_from_env()
-        except GatewayConfigError as exc:
-            reporter.fail_(str(exc), check_id="agent.credential-policy", subject=provider)
-        return
-    ignored = [
-        name
-        for name in (GATEWAY_MODEL_ENV, GATEWAY_EFFORT_ENV)
-        if (os.environ.get(name) or "").strip()
-    ]
-    if ignored:
-        reporter.note_(
-            f"{' and '.join(ignored)} ignored: only BOOLEY_PRIMARY_AUTH=gateway "
-            "with the Codex provider inside a Sandbox applies them"
-        )
-
-
-def _check_gateway_auth(provider: str, reporter: _Reporter, *, chosen_by_auto: bool) -> None:
-    """Grade the env-selected gateway policy: it routes Codex only and needs URL + token.
-
-    *chosen_by_auto* means ``BOOLEY_AGENT_APP=auto`` picked the gateway because it
-    found no Claude or Codex login, or because the CLI is not the Project's default
-    (it cannot run yet), so a token command that cannot print a token yet is a
-    warning. With an explicit default app it stays a FAIL.
-    """
-    if provider != auth_token.APP_CODEX:
-        reporter.fail_(
-            f"auth '{GATEWAY_AUTH}' routes Codex only; set [agent] default = 'codex'",
-            check_id="agent.credential-missing",
-            subject=provider,
-        )
-        return
-    try:
-        settings = gateway_settings_from_env()
-    except GatewayConfigError as exc:
-        reporter.fail_(str(exc), check_id="agent.credential-missing", subject=provider)
-        return
-    if settings.token_command:
-        # A fresh check, not the cache: Doctor reports whether the command works now.
-        try:
-            run_token_command(settings.token_command)
-        except GatewayTokenCommandError as exc:
-            if chosen_by_auto:
-                # Like a missing login in the visitor mode: the user has not signed in
-                # yet, which is a warning, not a broken setup.
-                reporter.warn_(
-                    warning("agent.credential-missing", str(exc), subject=provider),
-                    "get the gateway token its command reads, or sign in to Claude Code or "
-                    "Codex and run `python -m booley.harness.incontainer_register`",
-                )
-            else:
-                reporter.fail_(
-                    str(exc),
-                    "get the gateway token its command reads",
-                    check_id="agent.credential-missing",
-                    subject=provider,
-                )
-            return
-    reporter.pass_(f"Codex auth: the gateway at {settings.url} ({settings.token_source})")
-
-
-def _declared_agent(project: ProjectAudit | None) -> DeclaredAgent | None:
-    """The project's ``[agent]`` shape, or ``None`` when absent or invalid.
-
-    Fail-soft (Decision 12): an invalid table degrades to ``None`` here;
-    :func:`_validate_agent_table` already FAILed on it upstream.
-    """
-    from booley.config.agent import BackendConfigError, parse_agent_section
-
-    agent_section = project.booley_toml.get("agent") if project is not None else None
-    if not isinstance(agent_section, dict):
-        return None
-    try:
-        # A retired ``auth = "auto"`` is read, not refused, so Doctor can name its fix.
-        return parse_agent_section(agent_section, keep_retired_auth=True)
-    except BackendConfigError:
-        return None
-
-
-def _declared_provider(project: ProjectAudit | None) -> str | None:
-    """The project's *explicitly declared* default Agent CLI, else ``None``.
-
-    Deliberately NOT env-aware: this exists to drift-check the on-disk devcontainer
-    spec, so it must mirror exactly what re-seeding would decide --
-    ``session_issuance._select_agent_app`` consults booley.toml and nothing else.
-    An undeclared default means the seeder falls back to host detection, which no
-    on-disk value can be compared against, so the caller skips the check.
-    """
-    declared = _declared_agent(project)
-    return declared.default if declared else None
-
-
-def _declared_clis(project: ProjectAudit | None) -> tuple[str, ...] | None:
-    """The Agent CLIs ``[agent]`` explicitly allows (declared ``clis``, else the default)."""
-    declared = _declared_agent(project)
-    if declared is None:
-        return None
-    return declared.clis or ((declared.default,) if declared.default else None)
-
-
-def _recorded_auth(declared: DeclaredAgent | None, cli: str) -> str | None:
-    """The auth policy booley.toml records for *cli*, ``None`` when it records none."""
-    auth = declared.auth if declared else None
-    return auth if isinstance(auth, str) else (auth or {}).get(cli)
-
-
-@dataclass(frozen=True)
-class _AgentAudit:
-    """The Agent CLIs a Project run resolves and the policy each one runs under."""
-
-    default_cli: str
-    listed: tuple[str, ...]  # the Project's Agent CLIs, default first
-    allowed: tuple[str, ...]  # the CLIs to audit, default first
-    policies: dict[str, str]  # CLI -> the resolver's policy
-    fallback: str  # the policy of a CLI the resolver gave none
-
-    def policy(self, cli: str) -> str:
-        """*cli*'s policy; the hand-off audits a sole listed Claude as gateway (it routes Codex only)."""
-        from booley.config.agent import RETIRED_AUTH, gateway_handoff_active
-
-        if gateway_handoff_active() and self.listed == (cli,):
-            return GATEWAY_AUTH
-        policy = self.policies.get(cli, self.fallback)
-        return self.fallback if policy == RETIRED_AUTH else policy
-
-
-def _resolved_agent(
-    project: ProjectAudit | None, clis: tuple[str, ...] = ()
-) -> tuple[str, tuple[str, ...], dict[str, str]] | None:
-    """What the runtime resolves from the Project's ``[agent]``; ``None`` when it refuses it.
-
-    *clis*, when given, replaces ``[agent] clis``. The config audit FAILs a refused table.
-    """
-    from booley.config.agent import BackendConfigError, resolve_agent_clis
-
-    if project is None:
-        return None
-    agent: dict[str, Any] = as_dict(project.booley_toml.get("agent"), default={}) or {}
-    if clis:
-        agent["clis"] = list(clis)
-    try:
-        return resolve_agent_clis({"agent": agent}, lazy=False, keep_retired_auth=True)
-    except BackendConfigError:
-        return None
-
-
-def _agent_audit(project: ProjectAudit | None, auto_choice: AgentAppChoice | None) -> _AgentAudit:
-    """The default CLI, allowed CLIs and policies Doctor audits, from the runtime resolver.
-
-    A table the resolver refuses audits the default CLI alone. Without a Project the
-    ambient ``BOOLEY_PRIMARY_AUTH`` hand-off is the policy.
-    """
-    from booley.config.agent import (
-        _DEFAULT_PROVIDER,
-        DEFAULT_AUTH,
-        VALID_AUTH_MODES,
-        env_auth_handoff,
-        resolve_default_cli,
-    )
-
-    resolved = _resolved_agent(project)
-    if resolved is None:
-        found = resolve_default_cli(_declared_agent(project))
-        default_cli, others, policies = (found[0] if found else _DEFAULT_PROVIDER), (), {}
-    else:
-        default_cli, clis, policies = resolved
-        others = tuple(cli for cli in clis if cli != default_cli)
-    listed = (default_cli, *others)
-    allowed = listed
-    if auto_choice is not None:  # the auto set can name a CLI that [agent] clis does not list
-        allowed = (default_cli, *(cli for cli in auto_choice.clis if cli != default_cli))
-        widened = _resolved_agent(project, allowed) if resolved else None
-        policies = widened[2] if widened else policies
-    fallback = DEFAULT_AUTH
-    if project is None:
-        env_auth = env_auth_handoff() or ""
-        if env_auth in (*VALID_AUTH_MODES, auth_token.VISITOR_AUTH):
-            fallback = env_auth
-    return _AgentAudit(default_cli, listed, allowed, policies, fallback)
-
-
-_AGENT_APP_LABELS = {auth_token.APP_CLAUDE: "Claude Code", auth_token.APP_CODEX: "Codex"}
-
-
-def _agent_app_installed(provider: str) -> bool:
-    """Whether *provider*'s CLI is on this host (indirection keeps both
-    detectors monkeypatchable as module globals)."""
-    if provider == auth_token.APP_CLAUDE:
-        return host_environment.inspect_agent_installation("claude").installed
-    return host_environment.inspect_agent_installation("codex").installed
-
-
-def _provider_not_installed_reason(provider: str, *, is_default: bool = True) -> str:
-    """Explain an unchecked auth audit: the selected provider is absent here."""
-    if is_default:
-        return f"the configured [agent] default ({provider}) is not installed on this host"
-    return f"the allowed Agent CLI ({provider}) is not installed on this host"
-
-
-def _missing_pinned_credential_message(provider: str, policy: str, missing_fix: str) -> str:
-    if policy == "subscription":
-        return f"{provider}: not signed in inside the Sandbox; {missing_fix}"
-    return (
-        f"{provider}: no usable credential under auth = '{policy}'; provide the pinned credential"
-    )
-
-
-def _missing_cli_credential_message(provider: str, label: str, policy: str) -> str:
-    hint = (
-        f"[agent] auth = '{policy}' pins the billing mode — provide that credential "
-        "or change the knob"
-        if not auth_token.defers_to_cli(policy)
-        else "run its login or export an API key"
-    )
-    return (
-        f"{label} detected but no usable credential under auth = '{policy}' "
-        f"(login file: {auth_token.subscription_creds_path(provider)}) — {hint}"
-    )
-
-
-def _check_agent_auth_token(
-    provider: str,
-    _pass: Check,
-    _warn: Warn,
-    _skip: Check,
-    policy: str = "subscription",
-    *,
-    _fail: Fail | None = None,
-    plan: auth_token.CredentialPlan | None = None,
-    missing_fix: str = "",
-    is_default: bool = True,
-    missing_fails: bool = False,
-) -> None:
-    """ADR 0018: verify the agent's credential where it actually lives (not assumed)."""
-    _warn = _warning_sink(_warn, "agent.credential-missing", subject=provider)
-    plan = plan or auth_token.credential_plan(provider, policy)
-    if not auth_token.defers_to_cli(policy) and plan.selected is None:
-        message = _missing_pinned_credential_message(provider, policy, missing_fix)
-        if _fail:
-            _fail(message, missing_fix)
-        else:
-            _warn(message, missing_fix)
-        return
-    if not _agent_app_installed(provider):
-        reason = _provider_not_installed_reason(provider, is_default=is_default)
-        _skip(f"agent auth token check skipped - {reason}")
-        return
-    label = _AGENT_APP_LABELS[provider]
-    effective = plan.selected
-    if effective is None:
-        message = _missing_cli_credential_message(provider, label, policy)
-        if missing_fails and _fail:
-            _fail(message, missing_fix)
-        else:
-            _warn(message, missing_fix)
-        return
-    line = f"{label} auth: {effective.source}"
-    if effective.overridden:
-        line += " — outranks " + ", ".join(effective.overridden)
-    _pass(line)
-
-
-def _run_project_checks(
-    project: ProjectAudit | None, reporter: _Reporter, *, sandbox: ProjectAudit | None = None
-) -> None:
+def _run_project_checks(project: ProjectAudit | None, reporter: Reporter) -> None:
     """Run shared Project configuration, repository, and backend checks."""
-    _section("Project checks")
+    doctor_shared.section("Project checks")
     if project is None:
         reporter.skip_("Project checks skipped - project config invalid")
         return
 
     _check_unclassified_paths(project.booley_dir, reporter)
-    _check_handle_map_size(
-        project.common_booley_dir, (sandbox or project).project_root, reporter.warn_
-    )
+    _check_handle_map_size(project.common_booley_dir, reporter.warn_)
     _check_project_gitignore(
         project.booley_dir,
         project.common_booley_dir,
@@ -3129,7 +1746,6 @@ def _run_project_checks(
             reporter.warn_,
             _note=reporter.note_,
             deep=reporter.profile.deep,
-            authority=sandbox or project,
         )
 
 
@@ -3138,7 +1754,7 @@ def _printable(text: str) -> str:
     return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
-def _check_unclassified_paths(booley_dir: Path, reporter: _Reporter) -> None:
+def _check_unclassified_paths(booley_dir: Path, reporter: Reporter) -> None:
     """Warn about each path of *booley_dir* that no classification row covers."""
     try:
         unclassified = unclassified_paths(booley_dir)
@@ -3148,7 +1764,7 @@ def _check_unclassified_paths(booley_dir: Path, reporter: _Reporter) -> None:
     for path in unclassified:
         # A warning subject must not be blank, and a file name can be.
         subject = _printable(path) if path.strip() else repr(path)
-        _warning_sink(reporter.warn_, "project-data.unclassified-path", subject=subject)(
+        warning_sink(reporter.warn_, "project-data.unclassified-path", subject=subject)(
             f"{_printable(str(booley_dir / path))} has no Booley Directory classification: "
             "a Snapshot does not copy it, and it is not protected as Common Booley State",
             "move it out of the Booley Directory if you put it there, or commit it if Git "
@@ -3159,7 +1775,7 @@ def _check_unclassified_paths(booley_dir: Path, reporter: _Reporter) -> None:
         reporter.pass_(f"every path in {booley_dir} has a Booley Directory classification")
 
 
-def _handle_map_restart(project_root: Path) -> str:
+def _handle_map_restart() -> str:
     """Name the smallest step that restarts the MCP server, which prunes handles at start.
 
     The server starts from ``postStartCommand``, so stopping and resuming the
@@ -3168,14 +1784,12 @@ def _handle_map_restart(project_root: Path) -> str:
     """
     if runtime_context.in_hand_written_sandbox():
         return "stop this Sandbox, then start it again"
-    if runtime_context.inside_session_runtime():
-        return "stop the Sandbox container with `docker stop`, then run `booley session up` on the host"
-    owner = runtime_context.linked_worktree_owner(project_root) or project_root
-    name = quote_arg(session.session_container_name(owner))
-    return f"run `docker stop {name}`, then `booley session up` on the host"
+    return (
+        "stop the Sandbox container with `docker stop`, then run `booley session up` on the host"
+    )
 
 
-def _check_handle_map_size(booley_dir: Path, project_root: Path, _warn: Check) -> None:
+def _check_handle_map_size(booley_dir: Path, _warn: Check) -> None:
     """Warn when the Job handle map nears the cap past which allocation fails."""
     path = handle_maps.HandleStore(booley_dir).path
     try:
@@ -3183,11 +1797,11 @@ def _check_handle_map_size(booley_dir: Path, project_root: Path, _warn: Check) -
     except OSError:
         return
     if size > handle_maps.MAP_WARN_BYTES:
-        _warning_sink(_warn, "handles.map-size", subject="job")(
+        warning_sink(_warn, "handles.map-size", subject="job")(
             f"job handle map {path} is {size / 2**20:.1f} MiB of its "
             f"{handle_maps.MAX_MAP_BYTES // 2**20} MiB cap",
             "restart the Sandbox so its MCP server prunes expired handles at start: "
-            + _handle_map_restart(project_root),
+            + _handle_map_restart(),
         )
 
 
@@ -3199,7 +1813,7 @@ def _check_project_gitignore(
     A linked worktree holds no Common Booley State, so patterns for that state
     are skipped there, and the fix goes through a commit in the main checkout.
     """
-    _warn = _warning_sink(_warn, "project.gitignore")
+    _warn = warning_sink(_warn, "project.gitignore")
     main_dir = main_booley_dir.resolve()
     linked = booley_dir.resolve() != main_dir
     fix = (
@@ -3210,7 +1824,7 @@ def _check_project_gitignore(
             checkout=runtime_context.booley_dir_init_checkout(booley_dir, checkout)
         )
     )
-    gitignore = booley_dir / ".gitignore"
+    gitignore = booley_dir_parts.GITIGNORE.under(booley_dir)
     if not gitignore.is_file():
         _warn(".booley/.gitignore missing; transient Booley state may be tracked", fix)
         return
@@ -3236,12 +1850,12 @@ def _check_project_trackability(root: Path, booley_dir: Path, _warn: Warn) -> No
 
     inspection = inspect_project_trackability(root, booley_dir)
     for group in inspection.ignored:
-        _warning_sink(_warn, "project.inputs-ignored", subject=group.subject)(
+        warning_sink(_warn, "project.inputs-ignored", subject=group.subject)(
             group.message, fix(root)
         )
     for error in inspection.errors:
-        _warning_sink(_warn, "project.trackability-inspection", subject="inspection-incomplete")(
-            error, "repair repository access and rerun booley doctor"
+        warning_sink(_warn, "project.trackability-inspection", subject="inspection-incomplete")(
+            error, f"repair repository access and rerun {runtime_context.sandbox_doctor()}"
         )
 
 
@@ -3334,7 +1948,7 @@ def _check_repo_footprint(project_root: Path, _pass: Check, _warn: Check) -> Non
     with Booley scaffolding. Warn (the repo still builds) with a `git rm
     --cached` remedy; notes belong under `.booley/`.
     """
-    _warn = _warning_sink(_warn, "project.scaffolding-tracked")
+    _warn = warning_sink(_warn, "project.scaffolding-tracked")
     try:
         result = subprocess.run(
             ["git", "ls-files", "--", *_BOOLEY_FOOTPRINT_PATHSPECS],
@@ -3379,7 +1993,7 @@ def _check_custom_endpoints(project_root: Path, _pass: Check, _warn: Warn, _fail
         )
         return
     for item in skipped:
-        _warning_sink(_warn, "project.custom-endpoint-skipped", subject=item.file)(
+        warning_sink(_warn, "project.custom-endpoint-skipped", subject=item.file)(
             f"custom endpoint {item.file} skipped: {item.reason}", item.fix
         )
     if not skipped:
@@ -3397,7 +2011,9 @@ def _check_disabled_endpoints(project: ProjectAudit, _note: Check) -> None:
 
     try:
         specialists, flows = parse_endpoint_config(project.booley_toml)
-        inventory = discover_mcp_inventory(project_mcp_tools_dir=project.booley_dir / "mcp_tools")
+        inventory = discover_mcp_inventory(
+            project_mcp_tools_dir=booley_dir_parts.MCP_TOOLS.under(project.booley_dir)
+        )
         enabled = filter_mcp_tools(inventory, specialist_config=specialists, flow_config=flows)
     except EndpointConfigError:
         return
@@ -3421,9 +2037,8 @@ def _check_agent_backend_health(
     *,
     _note: Check | None = None,
     deep: bool = False,
-    authority: ProjectAudit | None = None,
 ) -> None:
-    _warn = _warning_sink(_warn, "agent.backend-health")
+    _warn = warning_sink(_warn, "agent.backend-health")
     try:
         from booley.config.agent import RetiredAuthError
         from booley.runtime.agents import get_backend_config, load_backend_config
@@ -3435,17 +2050,6 @@ def _check_agent_backend_health(
             (_note or _pass)("worker backend health check skipped - set [agent] auth first")
             return
         cfg = get_backend_config()
-        if authority is not None and not runtime_context.inside_session_runtime():
-            default_cli = cfg.settings.default_cli
-            if _is_sandbox_subscription(
-                authority, default_cli, cfg.settings.auth_for(default_cli)
-            ):
-                if not deep:
-                    (_note or _pass)(
-                        f"worker backend ({cfg.active_backend.name}): "
-                        "subscription sign-in is checked inside the Sandbox"
-                    )
-                return
         warning = cfg.active_backend.health_check()
     except (ImportError, AttributeError, RuntimeError, OSError, ValueError) as exc:
         _warn(f"worker backend health check failed: {exc}")
@@ -3458,7 +2062,7 @@ def _check_agent_backend_health(
             f"worker backend configured locally: {cfg.active_backend.name}; "
             "provider authorization was not exercised and the CLI was not started "
             "by plain Doctor "
-            "(run `booley doctor --deep` for a live check)"
+            f"(run {runtime_context.sandbox_doctor(' --deep')} for a live check)"
         )
 
 
@@ -3502,7 +2106,7 @@ def _check_design_size(project: ProjectAudit, _pass: Check, _note: Check) -> Non
 
 def _run_flow_audit(
     project: ProjectAudit,
-    flow_runtime: _DoctorFlowRuntime,
+    folders: DoctorReportFolders,
     _pass: Check,
     _note: Check,
     _warn: Check,
@@ -3544,9 +2148,7 @@ def _run_flow_audit(
         )
         if not targets:
             continue
-        _run_flow_runtime_inspection(
-            project, flow_name, targets, flow_runtime=flow_runtime, _diagnostics=_diagnostics
-        )
+        _run_flow_runtime_inspection(project, flow_name, targets, _diagnostics=_diagnostics)
         for target in targets:
             rejected_core = core_tree_inspection.rejected_target_core(
                 project.project_root, target, rejected_cores
@@ -3562,7 +2164,7 @@ def _run_flow_audit(
                 flow_name,
                 target=target,
                 dry_run=True,
-                flow_runtime=flow_runtime,
+                folders=folders,
                 # The fusesoc roots scan alone can exceed 60s on large repos.
                 timeout_s=_configured_timeout_s(project, flow_name, _DRY_RUN_TIMEOUT_S),
             )
@@ -3570,22 +2172,11 @@ def _run_flow_audit(
 
 
 def _run_flow_runtime_inspection(
-    project: ProjectAudit,
-    flow_name: str,
-    targets: list[str],
-    *,
-    flow_runtime: _DoctorFlowRuntime,
-    _diagnostics: Diagnostics,
+    project: ProjectAudit, flow_name: str, targets: list[str], *, _diagnostics: Diagnostics
 ) -> None:
     """Render the Flow's runtime probe: Vivado startup for FPGA, else per-binary checks."""
     request = runtime_reality.FlowRuntimeInspectionRequest(
-        flow_name=flow_name,
-        targets=tuple(targets),
-        project_root=project.project_root,
-        sandbox_root=flow_runtime.sandbox_root,
-        runtime_available=flow_runtime.available,
-        inside_sandbox=flow_runtime.inside,
-        sandbox_command=flow_runtime.command,
+        flow_name=flow_name, targets=tuple(targets), project_root=project.project_root
     )
     if flow_name == "fpga":
         _diagnostics(vivado_startup.inspect_vivado_startup(request))
@@ -3624,47 +2215,32 @@ def _check_doctor_target_compatibility(root: Path, _pass: Check, _fail: Fail) ->
 
 
 def _check_sim_target_setup(
-    project: ProjectAudit,
-    inputs: _CoreAuditInputs,
-    _pass: Check,
-    _warn: Check,
-    _fail: Fail,
-    note_sink: Check,
+    project: ProjectAudit, inputs: _CoreAuditInputs, _pass: Check, _warn: Check, _fail: Fail
 ) -> None:
     """Run source-backed setup checks for every simulation Target."""
     for name, ref in sorted(inputs.refs.items()):
         if not flow_can_drive("sim", ref):
             continue
         try:
-            sources = inputs.sources_for(name)
-        except fusesoc_registry.FuseSocError:
+            inspection = inputs.inspection_for(name)
+        except FuseSocError:
             continue  # malformed CAPI2 is already reported by the schema audit
-        explicit = fusesoc_registry.explicit_target_sources(project.project_root, ref)
+        explicit = target_sources.explicit_target_sources(project.project_root, ref)
         inferred = sorted(
             item.path
-            for item in inputs.inspection_for(name).inputs
+            for item in inspection.inputs
             if item.file_type.lower() in {"cppsource", "csource"}
             and "tb" in item.tags
-            and fusesoc_registry.canonical_project_path(project.project_root, item.path)
+            and target_sources.canonical_project_path(project.project_root, item.path)
             not in explicit.tb_files
         )
         if inferred:
-            _warning_sink(_warn, "sim.harness-untagged", subject=name)(
+            warning_sink(_warn, "sim.harness-untagged", subject=name)(
                 f"sim Target '{name}' untagged C/C++ harness files: {', '.join(inferred)}; add tags:[tb] to their fileset"
             )
         if ref.flow != "sim":
             continue  # preserve legacy setup auditing while still warning on inferred roles
         _check_sim_target_tb_staging(name, explicit, _pass, _fail)
-        _check_sim_verdict_setup(
-            project,
-            project.project_root,
-            name,
-            ref,
-            _pass,
-            _warn,
-            sources=sources,
-            _note=note_sink,
-        )
 
 
 def _enumerate_core_audit_targets(
@@ -3702,7 +2278,6 @@ class _CoreAuditContext:
     warn: Check
     skip: Check
     fail: Fail
-    note: Check
 
     @property
     def root(self) -> Path:
@@ -3718,7 +2293,6 @@ def _check_target_metadata(
     _check_synth_recipe_migrations(refs, audit.warn)
     _check_target_flow_option_defines(audit.root, audit.fail)
     _check_yosys_targets_have_arch(refs, audit.pass_, audit.warn)
-    _check_sim_traceable(refs, audit.pass_, audit.warn)
     diagnostics(
         cocotb_target_checks.inspect_cocotb_targets(
             cocotb_target_checks.CocotbTargetRequest(
@@ -3740,8 +2314,8 @@ def _check_target_flow_option_defines(root: Path, _fail: Fail) -> None:
         if not handle.doctor_flows:
             continue
         try:
-            document = fusesoc_registry.read_core(handle.core_file)
-        except fusesoc_registry.FuseSocError:
+            document = core_discovery.read_core(handle.core_file)
+        except FuseSocError:
             continue  # The owning core audit reports unreadable declarations.
         targets = as_dict(document.get("targets"), default={}) or {}
         target = as_dict(targets.get(handle.name), default={}) or {}
@@ -3767,15 +2341,15 @@ def _check_synth_recipe_migrations(refs: dict[str, TargetHandle], warn: Check) -
         if not flow_can_drive("synth", ref):
             continue
         try:
-            document = fusesoc_registry.read_core(ref.core_file)
-        except fusesoc_registry.FuseSocError:
+            document = core_discovery.read_core(ref.core_file)
+        except FuseSocError:
             continue  # The owning core audit reports unreadable declarations.
         targets = as_dict(document.get("targets"), default={}) or {}
         target = as_dict(targets.get(name), default={}) or {}
         options = as_dict(target.get("flow_options"), default={}) or {}
         for key in ("timing_engine", "yosys", "openroad"):
             if key in options:
-                _warning_sink(warn, "core.synth-recipe-migration", subject=f"{name}:{key}")(
+                warning_sink(warn, "core.synth-recipe-migration", subject=f"{name}:{key}")(
                     retired_option_message(key, f"Target {name!r} flow_options")
                 )
 
@@ -3784,18 +2358,7 @@ def _check_target_sources(
     audit: _CoreAuditContext, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
 ) -> None:
     """Run Target checks that share source partitions."""
-    _check_sim_target_setup(audit.project, inputs, audit.pass_, audit.warn, audit.fail, audit.note)
-    _check_icarus_sv_language_mode(
-        refs,
-        audit.pass_,
-        audit.warn,
-        audit.fail,
-        _note=audit.note,
-        selected_targets=set(_project_target_matrix(audit.project).seed_targets) or None,
-        inputs=inputs,
-    )
-    _check_toplevel_interface_ports(audit.root, refs, audit.pass_, audit.warn, inputs=inputs)
-    _check_sim_dump_declared(audit.root, refs, audit.pass_, audit.warn, inputs=inputs)
+    _check_sim_target_setup(audit.project, inputs, audit.pass_, audit.warn, audit.fail)
     _check_stale_sim_outputs(audit, refs, inputs)
 
 
@@ -3808,19 +2371,22 @@ def _sim_target_inputs(
             continue
         try:
             yield inputs.inspection_for(name).inputs
-        except (fusesoc_registry.FuseSocError, OSError):
+        except (FuseSocError, OSError):
             continue  # Source diagnostics own unavailable inspections.
 
 
-def _main_dump_names(
-    root: Path, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
-) -> Iterator[str]:
-    """Yield the dump names the owned Verilator C++ mains open."""
-    for name, _ref in _owned_main_verilator_sims(refs):
+def _declared_target_inputs(inputs: _CoreAuditInputs) -> Iterator[TargetInput]:
+    """Yield the declared inputs of every Target, those that share a name included.
+
+    Raises:
+        RuntimeError: a Target cannot be inspected, so the files it reads are unknown.
+    """
+    for handle in inputs.catalog.list():
         try:
-            yield from sim_dump.owned_main_dump_literals(root, inputs.inspection_for(name))
-        except (fusesoc_registry.FuseSocError, OSError):
-            continue  # Source diagnostics own unavailable inspections.
+            inspection = inputs.inspection_of(handle)
+        except (FuseSocError, OSError) as exc:
+            raise RuntimeError(f"Target '{handle.selector}' cannot be inspected: {exc}") from exc
+        yield from inspection.inputs
 
 
 def _check_stale_sim_outputs(
@@ -3834,10 +2400,7 @@ def _check_stale_sim_outputs(
 
     try:
         stale = stale_top_level_outputs(
-            audit.root,
-            _sim_target_inputs(refs, inputs),
-            _main_dump_names(audit.root, refs, inputs),
-            sim_dump.glob_covers,
+            audit.root, _sim_target_inputs(refs, inputs), _declared_target_inputs(inputs)
         )
     except RuntimeError as exc:
         audit.skip(f"stale simulation output check skipped - {exc}")
@@ -3848,7 +2411,7 @@ def _check_stale_sim_outputs(
     listed = ", ".join(
         os.fsencode(name).decode("utf-8", "backslashreplace") for name in sorted(stale)
     )
-    _warning_sink(audit.warn, "sim.stale-output")(
+    warning_sink(audit.warn, "sim.stale-output")(
         "the Project Root holds simulation outputs that no run writes or reads since "
         f"each attempt runs in its own Run View: {listed}",
         "delete them: they can be deleted since Git does not track them",
@@ -3863,10 +2426,9 @@ def _run_core_audit(
     _fail: Fail,
     *,
     _diagnostics: Diagnostics,
-    _note: Check | None = None,
 ) -> None:
     """Coordinate the structural, security, and metadata core audits."""
-    audit = _CoreAuditContext(project, _pass, _warn, _skip, _fail, _note or _pass)
+    audit = _CoreAuditContext(project, _pass, _warn, _skip, _fail)
     _diagnostics(
         core_tree_inspection.inspect_core_tree(
             core_tree_inspection.CoreTreeInspectionRequest(
@@ -3901,7 +2463,7 @@ def _run_core_audit(
 
 
 def _check_sim_target_tb_staging(
-    name: str, sources: fusesoc_registry.CoreSources, _pass: Check, _fail: Fail
+    name: str, sources: CoreSources, _pass: Check, _fail: Fail
 ) -> None:
     """Fail a sim Target whose staged fileset carries no usable testbench.
 
@@ -3933,79 +2495,6 @@ def _check_sim_target_tb_staging(
         _pass(f"sim Target '{name}' TB fileset tagged")
 
 
-def _sim_pass_sentinels(project: ProjectAudit) -> tuple[list[str], bool]:
-    """Return configured verdict sentinels and whether they were explicit."""
-    flows = project.booley_toml.get("flows", {})
-    sim_cfg = flows.get("sim", {}) if isinstance(flows, dict) else {}
-    sentinels = [str(s) for s in (sim_cfg.get("pass_sentinels") or [])] or ["[SIM_RESULT] PASSED"]
-    configured = isinstance(sim_cfg, dict) and bool(sim_cfg.get("pass_sentinels"))
-    return sentinels, configured
-
-
-def _tb_emits_sentinel(root: Path, tb_files: tuple[str, ...], sentinels: list[str]) -> bool:
-    """Return whether any readable TB source contains a verdict sentinel."""
-    for rel in tb_files:
-        try:
-            text = (root / rel).read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        if any(sentinel in text for sentinel in sentinels):
-            return True
-    return False
-
-
-def _warn_missing_sim_sentinel(
-    name: str, tb_files: tuple[str, ...], shown: str, _warn: Check
-) -> None:
-    """Explain the correct sentinel remedy for HDL and Python testbenches."""
-    emit = _warning_sink(_warn, "sim.pass-sentinel-missing", subject=name)
-    if any(Path(rel).suffix == ".py" for rel in tb_files):
-        emit(
-            f"sim Target '{name}' TB emits no configured pass sentinel ({shown}) "
-            "and its TB fileset is Python — for a cocotb TB declare "
-            "flow_options.cocotb_module on the Target so the verdict "
-            "comes from results.xml; $display sentinels only apply to SV TBs"
-        )
-        return
-    emit(
-        f"sim Target '{name}' TB emits no configured pass sentinel ({shown}) "
-        "— a passing run will read as INCONCLUSIVE; add a $display sentinel "
-        "(refs/sim_result_sentinel.sv) or set [flows.sim].pass_sentinels"
-    )
-
-
-def _check_sim_verdict_setup(
-    project: ProjectAudit,
-    root: Path,
-    name: str,
-    ref: TargetRef | TargetHandle,
-    _pass: Check,
-    _warn: Check,
-    *,
-    sources: fusesoc_registry.CoreSources,
-    _note: Check | None = None,
-) -> None:
-    """Check that a non-cocotb simulation TB can emit a pass verdict."""
-    if ref.cocotb_module:
-        return
-    sentinels, configured = _sim_pass_sentinels(project)
-    tb_files = sources.tb_files
-    if not tb_files:
-        return  # the untagged-TB check already covered "sim Target has no TB"
-    if _tb_emits_sentinel(root, tb_files, sentinels):
-        _pass(f"sim Target '{name}' TB emits a recognized pass sentinel")
-        return
-    shown = ", ".join(repr(sentinel) for sentinel in sentinels)
-    if configured:
-        (_note or _pass)(
-            f"sim Target '{name}' uses explicitly configured pass sentinel(s) ({shown}); "
-            "none appears literally in its tagged TB sources, so validate the runtime "
-            "producer with this Target's simulation"
-        )
-        return
-    _warn_missing_sim_sentinel(name, tb_files, shown, _warn)
-
-
 def _check_yosys_targets_have_arch(refs: dict, _pass: Check, _warn: Check) -> None:
     """Warn when a Yosys synth Target omits the mandatory ``flow_options.arch``.
 
@@ -4025,385 +2514,19 @@ def _check_yosys_targets_have_arch(refs: dict, _pass: Check, _warn: Check) -> No
         return
     for name, ref in yosys_targets:
         try:
-            doc = fusesoc_registry.read_core(ref.core_file)
-        except fusesoc_registry.FuseSocError:
+            doc = core_discovery.read_core(ref.core_file)
+        except FuseSocError:
             continue
-        arch = fusesoc_registry.core_target_flow_option(doc, name, "arch")
+        arch = core_discovery.core_target_flow_option(doc, name, "arch")
         if arch:
             _pass(f"synth Target '{name}' (yosys) declares flow_options.arch")
         else:
-            _warning_sink(_warn, "core.yosys-arch-missing", subject=name)(
+            warning_sink(_warn, "core.yosys-arch-missing", subject=name)(
                 f"synth Target '{name}' (yosys) has no flow_options.arch — "
                 "edalize's yosys backend requires it and --deep resolution will "
                 "fail with \"yosys requires tool option 'arch'\"; add e.g. "
                 "flow_options: {tool: yosys, arch: xilinx}"
             )
-
-
-# iverilog language-generation flags that enable SystemVerilog parsing.
-# iverilog's DEFAULT generation is IEEE1364-2005 (plain Verilog), so a .sv
-# fileset compiled without one of these dies on the first `logic`/`always_ff`
-# with a bare syntax error that reads like a design bug — a staging defect
-# that has manufactured whole benchmark failures. -g2012 is the one Booley
-# recommends; the older SV-enabling spellings are accepted so a working .core
-# is not nagged into churn.
-_ICARUS_SV_FLAGS = frozenset({"-g2005-sv", "-g2009", "-g2012"})
-
-
-def _icarus_sv_flag_state(
-    name: str, ref: TargetRef | TargetHandle, sources: fusesoc_registry.CoreSources
-) -> bool | None:
-    """Return SV-flag presence, or ``None`` when the check does not apply."""
-    has_sv = any(
-        str(path).lower().endswith(".sv")
-        for path in (*sources.rtl_source_files, *sources.tb_files)
-    )
-    if not has_sv:
-        return None
-    try:
-        doc = fusesoc_registry.read_core(ref.core_file)
-    except fusesoc_registry.FuseSocError:
-        return None
-    options = fusesoc_registry.core_target_flow_option(doc, name, "iverilog_options")
-    flags = {str(option) for option in options} if isinstance(options, list) else set()
-    return bool(flags & _ICARUS_SV_FLAGS)
-
-
-def _report_missing_icarus_sv_flag(
-    name: str,
-    ref: TargetRef | TargetHandle,
-    selected_targets: set[str] | None,
-    _note: Check,
-    _warn: Check,
-    _fail: Fail,
-) -> None:
-    """Report a missing Icarus SV flag at Target-appropriate severity."""
-    message = (
-        f"Target '{name}': SV sources with Icarus but iverilog_options "
-        "missing -g2012 — iverilog defaults to Verilog-2005 and rejects "
-        "SystemVerilog syntax (`logic`, `always_ff`) at compile"
-    )
-    fix = f"add iverilog_options: [-g2012] to the Target's flow_options in {ref.core_file.name}"
-    qualified = f"{ref.vlnv}#{name}"
-    selected = (
-        selected_targets is None or name in selected_targets or qualified in selected_targets
-    )
-    if not selected:
-        _note(
-            f"{message} — this Target is not selected by the project, so modernizing it is optional"
-        )
-    elif ref.flow == "sim":
-        _fail(message, fix)
-    else:
-        _warning_sink(_warn, "core.icarus-sv-mode-missing", subject=name)(f"{message}; fix: {fix}")
-
-
-def _check_icarus_sv_language_mode(
-    refs: dict,
-    _pass: Check,
-    _warn: Check,
-    _fail: Fail,
-    *,
-    _note: Check | None = None,
-    selected_targets: set[str] | None = None,
-    inputs: _CoreAuditInputs,
-) -> None:
-    """Flag Icarus Targets whose SystemVerilog sources lack an SV flag."""
-    icarus_targets = [
-        (name, ref)
-        for name, ref in sorted(refs.items())
-        if (ref.eda_tool or "").lower() == "icarus"
-    ]
-    if not icarus_targets:
-        return
-    for name, ref in icarus_targets:
-        try:
-            sources = inputs.sources_for(name)
-        except fusesoc_registry.FuseSocError:
-            continue  # an unresolvable Target is enumeration's to report
-        flag_state = _icarus_sv_flag_state(name, ref, sources)
-        if flag_state is None:
-            continue
-        if flag_state:
-            _pass(f"Target '{name}' (icarus) declares an SV language flag for its .sv sources")
-            continue
-        _report_missing_icarus_sv_flag(name, ref, selected_targets, _note or _pass, _warn, _fail)
-
-
-# Verilator's own build-a-binary entry points: both generate the vanilla auto
-# main (`traceEverOn(true)` but no tracer object), so `sim --trace` has
-# nothing to hook. A trace-capable Verilator sim Target instead ships a cppSource
-# `--exe` main that opens the VCD or FST tracer matching its authored options —
-# so the presence of either flag is the definitive "cannot trace" signal.
-_VERILATOR_AUTO_MAIN_FLAGS = frozenset({"--main", "--binary"})
-
-
-def _check_sim_traceable(refs: dict, _pass: Check, _warn: Check) -> None:
-    """Warn when a Verilator sim Target cannot produce a waveform under --trace.
-
-    Booley traces a Verilator Target through a launcher option patch. It
-    preserves an authored VCD/FST recipe, or injects VCD tracing when no format
-    is authored, and never *synthesises* a tracer. A Target built with Verilator's
-    auto ``--main`` (or ``--binary``) has no C++ main to construct a
-    ``VerilatedVcdC`` or ``VerilatedFstC``, so the trace option hooks into nothing: the
-    run produces no usable waveform (typically a bare ~443-byte FST header with
-    **0 signals**), and a run that would otherwise pass is reported inconclusive
-    (exit 1; an Error, exit 2, if the trace pipeline stalls) — a trap that
-    otherwise surfaces only on the first trace run. The
-    remedy is the convention traceable sim Targets already follow: a committed
-    ``cppSource`` ``--exe`` main that opens the matching tracer and honors
-    ``+trace``/``+tracefile=<file>`` (or the project's declared
-    ``[flows.sim].trace_args``), and drop ``--main``/``--binary``.
-
-    Verilator-only by design: for Icarus/Xcelium/VCS the traced build
-    *auto-supplies* the ``booley_vcd_dump`` module from Booley's ``refs/`` when
-    the design lacks it (:func:`booley.flows.sim.trace_patch.trace_option_patch`),
-    so those EDA tools self-heal — a pre-flight check earns nothing there. The
-    findings are aggregated into a single WARN: a project with many untraced unit
-    TBs (each independently fixable) should not spray one WARN per Target and
-    train the reader to ignore the tier.
-    """
-    verilator_sims = [
-        (name, ref)
-        for name, ref in sorted(refs.items())
-        if ref.flow == "sim" and (ref.eda_tool or "").lower() == "verilator"
-    ]
-    if not verilator_sims:
-        return
-    non_traceable: list[str] = []
-    traceable = 0
-    for name, ref in verilator_sims:
-        try:
-            doc = fusesoc_registry.read_core(ref.core_file)
-        except fusesoc_registry.FuseSocError:
-            continue  # a malformed .core is the .core-schema check's to report
-        opts = fusesoc_registry.core_target_flow_option(doc, name, "verilator_options") or []
-        if {str(o) for o in opts} & _VERILATOR_AUTO_MAIN_FLAGS:
-            non_traceable.append(name)
-        else:
-            traceable += 1
-    if traceable:
-        _pass(f"{traceable} Verilator sim Target(s) trace-capable (own a --exe main)")
-    if non_traceable:
-        offending = ", ".join(sorted(non_traceable))
-        _warning_sink(_warn, "sim.trace-unavailable", subject=offending)(
-            f"Verilator sim Target(s) cannot trace: {offending} — they build with "
-            "Verilator's auto --main/--binary, which has no tracer for "
-            "`sim --trace` to hook, so a traced run produces no usable waveform: "
-            "one that would otherwise pass ends inconclusive (exit 1), or as an "
-            "Error (exit 2) if the trace pipeline stalls. Give each "
-            "a cppSource --exe main that opens the matching VCD/FST tracer and "
-            "handles Booley's +trace and +tracefile=<file> arguments (or declare "
-            "[flows.sim].trace_args for the options your main accepts), and drop "
-            "--main/--binary from verilator_options (mirror a traceable sim Target's "
-            "tb_cpp fileset)."
-        )
-
-
-def _owned_main_verilator_sims(refs: dict) -> list[tuple[str, TargetHandle]]:
-    """Verilator sim Targets that own their C++ ``main()`` (no auto ``--main``)."""
-    owned: list[tuple[str, TargetHandle]] = []
-    for name, ref in sorted(refs.items()):
-        if ref.flow != "sim" or (ref.eda_tool or "").lower() != "verilator":
-            continue
-        try:
-            doc = fusesoc_registry.read_core(ref.core_file)
-        except fusesoc_registry.FuseSocError:
-            continue  # a malformed .core is the .core-schema check's to report
-        opts = fusesoc_registry.core_target_flow_option(doc, name, "verilator_options") or []
-        if not {str(o) for o in opts} & _VERILATOR_AUTO_MAIN_FLAGS:
-            owned.append((name, ref))
-    return owned
-
-
-def _effective_dump_run_cwd(root: Path) -> str:
-    """Return the effective run working directory for trace-dump declaration checks."""
-    configured = resolve_run_cwd(root)
-    has_fields = bool(_safe_run_cwd_fields(configured))
-    if shared_literal_run_cwd(root) is not None:
-        return "." if has_fields else configured
-    own = own_run_cwd(root)
-    if own is not None:
-        return own if has_fields or configured == "." else f"{own}/{configured}"
-    return configured
-
-
-def _check_sim_dump_declared(
-    root: Path, refs: dict, _pass: Check, _warn: Check, *, inputs: _CoreAuditInputs
-) -> None:
-    """Warn when an owned C++ main's hardcoded dump is not in ``trace_files``.
-
-    ``sim --trace`` adopts a Verilator owned-main dump only when
-    ``[flows.sim].trace_files`` declares it (the trace patch adds no dump module for
-    Verilator), so an undeclared ``tfp->open("sim.vcd")`` makes every traced run
-    inconclusive. The C++ sources are scanned textually
-    (:mod:`booley.harness.doctor_sim_dump`): a non-literal open, a macro or a
-    generated source yields silence, never a false WARN. Targets built with
-    ``--main``/``--binary`` own no ``main()`` and are the ``sim.trace-unavailable``
-    check's business. A file that mentions a Verilator tracer *and* unrelatedly
-    ``.open("x.vcd")``s something is an accepted false positive.
-    """
-    candidates = _owned_main_verilator_sims(refs)
-    if not candidates:
-        return
-    patterns = resolve_trace_files(root)
-    run_cwd = _effective_dump_run_cwd(root)
-    is_template = bool(_safe_run_cwd_fields(run_cwd))
-    undeclared: dict[str, list[str]] = {}
-    scanned = 0
-    for name, _ref in candidates:
-        try:
-            literals = sim_dump.owned_main_dump_literals(root, inputs.inspection_for(name))
-        except (fusesoc_registry.FuseSocError, OSError):
-            continue
-        if not literals:
-            continue
-        scanned += 1
-        missing = [
-            literal
-            for literal in literals
-            if not sim_dump.literal_is_declared(
-                literal,
-                patterns,
-                project_root=root,
-                run_cwd=run_cwd,
-                run_cwd_is_template=is_template,
-            )
-        ]
-        if missing:
-            undeclared[name] = missing
-    if undeclared:
-        _warn_undeclared_dumps(_warn, undeclared, patterns)
-    elif scanned:
-        _pass(
-            f"{scanned} Verilator sim Target(s) declare their C++ main's dump "
-            "in [flows.sim].trace_files"
-        )
-
-
-def _safe_run_cwd_fields(run_cwd: str) -> tuple[str, ...]:
-    """Return ``run_cwd`` placeholders; an invalid template counts as none."""
-    try:
-        return parse_run_cwd_template(run_cwd)
-    except ValueError:
-        return ()
-
-
-def _warn_undeclared_dumps(
-    warn_sink: Check, undeclared: dict[str, list[str]], patterns: list[str]
-) -> None:
-    """Emit the single aggregated ``sim.trace-dump-undeclared`` WARN."""
-    detail = "; ".join(
-        f"{name} opens {', '.join(lits)}" for name, lits in sorted(undeclared.items())
-    )
-    literals = sorted({lit for lits in undeclared.values() for lit in lits})
-    _warning_sink(warn_sink, "sim.trace-dump-undeclared", subject=", ".join(sorted(undeclared)))(
-        f"Verilator sim Target(s) write a waveform that [flows.sim].trace_files does "
-        f"not declare ({detail}) — `sim --trace` cannot adopt it, so traced runs "
-        "come back inconclusive",
-        sim_dump.trace_files_fix(patterns, literals),
-    )
-
-
-# A SystemVerilog interface port on a module's port list, e.g.
-#     taxi_axis_if.snk  s_axis_tx,
-# The `<type>.<modport> <name>` shape is unambiguous — no other port syntax has
-# a dot in the type position — so matching it is safe. A *bare* interface port
-# (`taxi_axis_if s_axis_tx`) is deliberately NOT matched: it is textually
-# identical to an ordinary user-defined-type port (`my_pkg_t cfg`), and a check
-# that cried wolf on every typed port would be worse than no check.
-_IFACE_PORT_RE = re.compile(
-    r"^\s*(?P<iface>[A-Za-z_]\w*)\.(?P<modport>[A-Za-z_]\w*)\s+(?P<port>[A-Za-z_]\w*)\s*(?:,|\)|$)",
-    re.MULTILINE,
-)
-
-# Line comments are stripped before the header scan so a commented-out example
-# port (or a `// foo.bar baz` note) cannot fabricate a finding.
-_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
-
-
-def _module_header(text: str, module: str) -> str:
-    """The ``module <module> ... ;`` header (params + port list), or ``""``.
-
-    Everything from the module keyword to the first ``;`` — which, for a module
-    declaration, is exactly the end of the ANSI port list.
-    """
-    stripped = _LINE_COMMENT_RE.sub("", text)
-    m = re.search(rf"\bmodule\s+{re.escape(module)}\b", stripped)
-    if not m:
-        return ""
-    end = stripped.find(";", m.end())
-    return stripped[m.start() : end if end != -1 else len(stripped)]
-
-
-def _interface_ports(
-    root: Path, sources: fusesoc_registry.CoreSources, toplevel: str
-) -> list[str] | None:
-    """Interface ports on *toplevel*, or ``None`` if its source can't be read.
-
-    ``None`` (source not found / unreadable) and ``[]`` (found, no interface
-    ports) are deliberately distinct: only the latter is worth a PASS.
-    """
-    for rel in sources.rtl_source_files:
-        path = root / rel
-        if path.suffix.lower() not in _HDL_SUFFIXES:
-            continue
-        try:
-            header = _module_header(path.read_text(encoding="utf-8", errors="replace"), toplevel)
-        except OSError:
-            continue
-        if not header:
-            continue  # this file doesn't declare the toplevel
-        return [
-            f"{m.group('iface')}.{m.group('modport')} {m.group('port')}"
-            for m in _IFACE_PORT_RE.finditer(header)
-        ]
-    return None
-
-
-def _target_interface_ports(
-    root: Path, inputs: _CoreAuditInputs, name: str, ref: TargetRef | TargetHandle
-) -> tuple[str, list[str]] | None:
-    """Return an auditable Target's toplevel and interface ports."""
-    try:
-        doc = fusesoc_registry.read_core(ref.core_file)
-    except fusesoc_registry.FuseSocError:
-        return None
-    toplevel = fusesoc_registry.core_target_toplevel(doc, name)
-    if not toplevel:
-        return None
-    try:
-        sources = inputs.sources_for(name)
-    except (fusesoc_registry.FuseSocError, OSError):
-        return None
-    ports = _interface_ports(root, sources, toplevel)
-    return None if ports is None else (toplevel, ports)
-
-
-def _check_toplevel_interface_ports(
-    root: Path, refs: dict, _pass: Check, _warn: Check, *, inputs: _CoreAuditInputs
-) -> None:
-    """Warn when a lint/synth toplevel cannot elaborate without interfaces."""
-    for name, ref in sorted(refs.items()):
-        if ref.flow == "sim":
-            continue
-        target_ports = _target_interface_ports(root, inputs, name, ref)
-        if target_ports is None:
-            continue
-        toplevel, ports = target_ports
-        if not ports:
-            _pass(f"{ref.flow} Target '{name}' toplevel '{toplevel}' elaborates standalone")
-            continue
-        shown = ", ".join(ports[:3]) + (f", +{len(ports) - 3} more" if len(ports) > 3 else "")
-        _warning_sink(_warn, "core.interface-toplevel", subject=name)(
-            f"{ref.flow} Target '{name}' toplevel '{toplevel}' has SystemVerilog "
-            f"interface ports ({shown}) — it cannot be elaborated standalone, so "
-            f"{ref.flow} will fail on an interface parameter mismatch, not on a "
-            "real defect in the RTL",
-            "point this Target at a flat-port wrapper: a thin module that "
-            "instantiates the interfaces with real parameters, instantiates the "
-            "toplevel, and exposes plain signal ports of its own",
-        )
 
 
 def _git_output(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str] | None:
@@ -4447,7 +2570,7 @@ def _check_sim_run_cwd(project: ProjectAudit, _pass: Check, _warn: Check) -> Non
     path = (project.project_root / configured).absolute()
     problem = literal_run_cwd_problem(project.project_root)
     if problem is not None:
-        _warning_sink(_warn, "sim.run-cwd-missing", subject=configured)(
+        warning_sink(_warn, "sim.run-cwd-missing", subject=configured)(
             problem, LITERAL_RUN_CWD_REMEDY
         )
         return
@@ -4461,7 +2584,7 @@ def _check_sim_run_cwd(project: ProjectAudit, _pass: Check, _warn: Check) -> Non
     # git resolves the innermost repository that owns the directory.
     tree = _git_output(["ls-tree", "-r", "--name-only", "HEAD", "--", "."], path)
     if tree is None or tree.returncode != 0 or not tree.stdout.strip():
-        _warning_sink(_warn, "sim.run-cwd-untracked", subject=configured)(
+        warning_sink(_warn, "sim.run-cwd-untracked", subject=configured)(
             f"sim run_cwd {configured} exists but contains no committed file "
             "(gitignored, untracked, or only staged), so it will be missing in a "
             "fresh checkout or worktree",
@@ -4477,7 +2600,7 @@ def _load_tests_toml_normalized(project: ProjectAudit) -> dict[str, dict]:
     Invalidity is reported by ``target_test_plan_inspection``, not this reader — the
     cocotb owner's request just degrades to the no-tests view.
     """
-    tests_path = project.booley_dir / "tests.toml"
+    tests_path = booley_dir_parts.TESTS_TOML.under(project.booley_dir)
     if not tests_path.exists():
         return {}
     try:
@@ -4514,13 +2637,13 @@ def _native_dependency_request(project: ProjectAudit) -> NativeDependencyRequest
     return NativeDependencyRequest(
         project_root=project.project_root,
         sources=tuple(_native_dependency_sources(project)),
-        dockerfile=project.common_booley_dir / "docker" / "Dockerfile",
+        dockerfile=booley_dir_parts.PROJECT_DOCKER.under(project.common_booley_dir) / "Dockerfile",
     )
 
 
 def _run_deep_checks(
     project: ProjectAudit,
-    flow_runtime: _DoctorFlowRuntime,
+    folders: DoctorReportFolders,
     _pass: Check,
     _warn: Check,
     _skip: Check,
@@ -4555,12 +2678,12 @@ def _run_deep_checks(
                 flow_name,
                 target=target,
                 dry_run=False,
-                flow_runtime=flow_runtime,
+                folders=folders,
                 timeout_s=timeout_s,
             )
             _diagnostics(outcome.report)
             tracker.completed(identifier, outcome.completed)
-    _run_selftest_checks(project, flow_runtime, _pass, _warn, _skip, _fail, completeness=tracker)
+    _run_selftest_checks(project, folders, _pass, _warn, _fail, completeness=tracker)
 
 
 @dataclass(frozen=True)
@@ -4589,7 +2712,7 @@ def _warn_unvalidated_selftest(flow_name: str, _warn: Check) -> None:
             f"add a known-bad Target named {_LINT_SELFTEST_BAD_TARGET!r} in a dedicated "
             ".core with booley.doctor_selftest metadata"
         )
-    _warning_sink(_warn, "flow.fail-path-unvalidated", subject=flow_name)(
+    warning_sink(_warn, "flow.fail-path-unvalidated", subject=flow_name)(
         f"{flow_name} fail-path unvalidated - {requirement} so --deep proves a "
         "known-bad grades as a failure (not a false pass). The setup agent authors "
         f"the known-bad fixture. {_SELFTEST_FOOTPRINT_NOTE[flow_name]} "
@@ -4615,8 +2738,8 @@ def _selftest_plan(project: ProjectAudit, flow_name: str, _warn: Check) -> _Self
             good=_SelftestCase(target, test, display),
             bad=_SelftestCase(target, test, f"{display} + bad overlay"),
         )
-    previous_kind = os.environ.get(selftest_overlay.INTERNAL_KIND_ENV)
-    os.environ[selftest_overlay.INTERNAL_KIND_ENV] = selftest_overlay.BAD_KIND
+    previous_kind = os.environ.get(INTERNAL_KIND_ENV)
+    os.environ[INTERNAL_KIND_ENV] = BAD_KIND
     try:
         bad_handle = TargetCatalog.build(project.project_root).select(_LINT_SELFTEST_BAD_TARGET)
     except FuseSocError:
@@ -4624,9 +2747,9 @@ def _selftest_plan(project: ProjectAudit, flow_name: str, _warn: Check) -> _Self
         return None
     finally:
         if previous_kind is None:
-            os.environ.pop(selftest_overlay.INTERNAL_KIND_ENV, None)
+            os.environ.pop(INTERNAL_KIND_ENV, None)
         else:
-            os.environ[selftest_overlay.INTERNAL_KIND_ENV] = previous_kind
+            os.environ[INTERNAL_KIND_ENV] = previous_kind
     if not bad_handle.doctor_private:
         _warn_unvalidated_selftest(flow_name, _warn)
         return None
@@ -4638,10 +2761,9 @@ def _selftest_plan(project: ProjectAudit, flow_name: str, _warn: Check) -> _Self
 
 def _run_selftest_checks(
     project: ProjectAudit,
-    flow_runtime: _DoctorFlowRuntime,
+    folders: DoctorReportFolders,
     _pass: Check,
     _warn: Check,
-    _skip: Check,
     _fail: Fail,
     *,
     completeness: doctor_deep.DeepCheckTracker | None = None,
@@ -4668,10 +2790,9 @@ def _run_selftest_checks(
             flow_name,
             plan.good,
             expect_pass=True,
-            flow_runtime=flow_runtime,
+            folders=folders,
             _pass=_pass,
             _warn=_warn,
-            _skip=_skip,
             _fail=_fail,
         )
         tracker.completed(f"{flow_name}.selftest.good", completed)
@@ -4680,10 +2801,9 @@ def _run_selftest_checks(
             flow_name,
             plan.bad,
             expect_pass=False,
-            flow_runtime=flow_runtime,
+            folders=folders,
             _pass=_pass,
             _warn=_warn,
-            _skip=_skip,
             _fail=_fail,
         )
 
@@ -4691,46 +2811,19 @@ def _run_selftest_checks(
 
 
 def _prepare_selftest_invocation(
-    project: ProjectAudit,
-    flow_name: str,
-    case: _SelftestCase,
-    label: str,
-    kind: str,
-    *,
-    flow_runtime: _DoctorFlowRuntime,
-    _skip: Check,
-    _fail: Fail,
-) -> tuple[list[str], dict[str, str], int] | None:
-    """Resolve the Flow configuration and build the argv for one self-test case.
-
-    Returns ``None`` after reporting why the Sandbox cannot be entered.
-    """
-    if not flow_runtime.available:
-        _skip(f"{label} skipped - '{_CONTAINER_CLI}' runtime not available")
-        return None
-    try:
-        cmd = _flow_command(
-            project,
-            flow_name,
-            case.target,
-            dry_run=False,
-            flow_runtime=flow_runtime,
-            test_override=case.test,
-            doctor_selftest_kind=kind,
-        )
-    except session.SandboxEntrySkippedError as exc:
-        _skip(f"{label} skipped - {exc}")
-        return None
-    except session.SessionError as exc:
-        _fail(
-            f"{label} could not enter the Sandbox: {exc}",
-            session.sandbox_entry_remedy(
-                flow_runtime.sandbox_root, exc, checkout=flow_runtime.project_root
-            ),
-        )
-        return None
+    project: ProjectAudit, flow_name: str, case: _SelftestCase, kind: str, *, report_rel: Path
+) -> tuple[list[str], dict[str, str], int]:
+    """Resolve the Flow configuration and build the argv for one self-test case."""
+    cmd = _flow_command(
+        project,
+        flow_name,
+        case.target,
+        dry_run=False,
+        report_rel=report_rel,
+        test_override=case.test,
+    )
     env = _doctor_subprocess_env(project)
-    env[selftest_overlay.INTERNAL_KIND_ENV] = kind
+    env[INTERNAL_KIND_ENV] = kind
     timeout_s = _deep_timeout_s(project, flow_name)
     return cmd, env, timeout_s
 
@@ -4780,12 +2873,8 @@ def _execute_selftest(
     return result
 
 
-def _selftest_report_path(project: ProjectAudit) -> Path:
-    return project.booley_dir / DOCTOR_TMP_DIR / "flow-reports" / "sim.json"
-
-
-def _read_selftest_simulation_record(project: ProjectAudit, case: _SelftestCase, rc: int) -> dict:
-    report = require_dict(json.loads(_selftest_report_path(project).read_text(encoding="utf-8")))
+def _read_selftest_simulation_record(report_dir: Path, case: _SelftestCase, rc: int) -> dict:
+    report = require_dict(json.loads((report_dir / "sim.json").read_text(encoding="utf-8")))
     if report.get("$schema") != "booley.simulation-report/v3" or report.get("flow") != "sim":
         raise ValueError("report is not a Simulation Flow v3 report")
     if require_int(report.get("exit_code"), field="exit_code") != rc:
@@ -4854,18 +2943,18 @@ def _sim_selftest_evidence(
     raise ValueError("no selected completed behavioral Test failure was observed")
 
 
-def _grade_sim_bad_selftest(project, case, result, label, _pass, _warn) -> bool:
+def _grade_sim_bad_selftest(project, report_dir, case, result, label, _pass, _warn) -> bool:
     try:
-        simulation_record = _read_selftest_simulation_record(project, case, result.returncode)
+        simulation_record = _read_selftest_simulation_record(report_dir, case, result.returncode)
         accepted, compiler_reason = _sim_selftest_evidence(simulation_record, case)
     except (OSError, ValueError, BoundaryError) as exc:
-        _warning_sink(_warn, "flow.selftest-evidence-unvalidated", subject="sim")(
+        warning_sink(_warn, "flow.selftest-evidence-unvalidated", subject="sim")(
             f"{label} fail-path unvalidated - {exc}"
         )
         return False
     if not accepted:
         overlay = selftest_overlay.bad_overlay_dir(project.booley_dir, "sim").resolve()
-        _warning_sink(_warn, "flow.selftest-overlay-build-failed", subject="sim")(
+        warning_sink(_warn, "flow.selftest-overlay-build-failed", subject="sim")(
             f"{label}: bad overlay no longer builds against the current design — update {overlay}"
         )
         for line in (compiler_reason or "").splitlines()[-8:]:
@@ -4921,37 +3010,36 @@ def _run_one_selftest(
     case: _SelftestCase,
     *,
     expect_pass: bool,
-    flow_runtime: _DoctorFlowRuntime,
+    folders: DoctorReportFolders,
     _pass: Check,
     _warn: Check,
-    _skip: Check,
     _fail: Fail,
 ) -> bool:
     kind = "good" if expect_pass else "bad"
     label = f"{flow_name} self-test {kind} case '{case.display}'"
-    prepared = _prepare_selftest_invocation(
-        project, flow_name, case, label, kind, flow_runtime=flow_runtime, _skip=_skip, _fail=_fail
+    key = check_key(flow_name, case.target, kind)
+    cmd, env, timeout_s = _prepare_selftest_invocation(
+        project, flow_name, case, kind, report_rel=folders.report_rel(key)
     )
-    if prepared is None:
-        return False
-    cmd, env, timeout_s = prepared
-    if flow_name == "sim" and not expect_pass:
-        try:
-            _selftest_report_path(project).unlink(missing_ok=True)
-        except OSError as exc:
-            _fail(
-                f"{label} cannot clear prior report: {exc}", "remove the Doctor-owned sim report"
-            )
-            return False
-    _announce_long_check(label, f"real EDA run; timeout {format_duration(timeout_s)}")
-    result = _execute_selftest(project, cmd, env, timeout_s, label, flow_name, _fail=_fail)
-    if result is None:
-        return False
-    if flow_name == "sim" and not expect_pass and result.returncode == _TOOL_EXIT_DESIGN_FAIL:
-        return _grade_sim_bad_selftest(project, case, result, label, _pass, _warn)
-    _grade_selftest_result(result, label, expect_pass=expect_pass, _pass=_pass, _fail=_fail)
+    check = folders.begin(key, flow_name)
+    failures: list[str] = []
 
-    return True
+    def fail(message: str, fix: str) -> None:
+        failures.append(message)
+        _fail(message, f"{fix}; see {_display_report_dir(project, check.root)}")
+
+    _announce_long_check(label, f"real EDA run; timeout {format_duration(timeout_s)}")
+    result = _execute_selftest(project, cmd, env, timeout_s, label, flow_name, _fail=fail)
+    if result is None:
+        completed = False
+    elif flow_name == "sim" and not expect_pass and result.returncode == _TOOL_EXIT_DESIGN_FAIL:
+        completed = _grade_sim_bad_selftest(project, check.root, case, result, label, _pass, _warn)
+    else:
+        _grade_selftest_result(result, label, expect_pass=expect_pass, _pass=_pass, _fail=fail)
+        completed = True
+    # Graded: the Simulation Record was read above, so the reports may go now.
+    check.finish(failed=bool(failures))
+    return completed
 
 
 def _flow_enabled(project: ProjectAudit, flow_name: str) -> bool:
@@ -5003,16 +3091,13 @@ def _display_report_dir(project: ProjectAudit, report_dir: Path) -> str:
     """Render *report_dir* so the hint is valid where it is READ, not where run.
 
     Doctor may run inside the Sandbox, where the Booley Directory is the
-    ``/booley`` bind mount — a path that exists in no other runtime, while
-    the FAIL hint is often read from the host (where the same files sit under
-    ``<repo>/.booley/``). For that well-known mount, print the
-    repo-relative rendering that resolves on both host and runtime; any other Booley Directory
-    (host default, or an explicit ``BOOLEY_DIR`` override) is printed as-is.
+    ``/work/.booley`` bind mount, while the FAIL hint is often read from the host
+    (where the same files sit under ``<Project Root>/.booley/``). For that well-known mount,
+    print the Project-Root-relative rendering that resolves on both host and runtime; any
+    other Booley Directory (host default, or an explicit ``BOOLEY_DIR`` override) is printed
+    as-is.
     """
-    if project.booley_dir.as_posix() not in {
-        sandbox_layout.BOOLEY_DIR_TARGET,
-        PROJECT_DATA_MOUNT_PATH,
-    }:
+    if project.booley_dir.as_posix() != PROJECT_DATA_MOUNT_PATH:
         return str(report_dir)
     canonical = contains(report_dir, booley_dir=project.booley_dir)
     if canonical is None:
@@ -5081,7 +3166,7 @@ def _grade_flow_check_result(
     elif result.returncode == 0:
         findings.pass_(f"{label} passed")
         _record_output_excerpt(findings, result, max_lines=1)
-    elif _is_simulate_tb_top_skip(project, flow_name, dry_run, result):
+    elif _is_simulate_tb_top_skip(report_dir, flow_name, dry_run, result):
         findings.skip(
             f"{label} skipped - tb_top is resolved at runtime "
             "(no static tb_top in the first config)"
@@ -5173,54 +3258,18 @@ def _is_lint_findings_exit(flow_name: str, result: subprocess.CompletedProcess[s
     )
 
 
-def _flow_report_dir(project: ProjectAudit) -> Path:
-    """Directory holding the reports of Doctor's Flow checks."""
-    return project.booley_dir / DOCTOR_TMP_DIR / "flow-reports"
-
-
 def _prepare_flow_report_dir(
-    project: ProjectAudit, flow_name: str, target: str, dry_run: bool
-) -> Path:
-    """Create the Doctor report directory and remove stale synth evidence."""
-    report_dir = _flow_report_dir(project)
-    report_dir.mkdir(parents=True, exist_ok=True)
+    folders: DoctorReportFolders, flow_name: str, target: str, dry_run: bool
+) -> CheckReports:
+    """Begin this check's report folder and remove stale synth evidence."""
+    reports = folders.begin(check_key(flow_name, target), flow_name)
     if flow_name != "synth" or dry_run:
-        return report_dir
+        return reports
     from booley.flows.implementation_publication import target_report_path
 
     with contextlib.suppress(OSError):
-        target_report_path("synth", target, report_dir).unlink(missing_ok=True)
-    return report_dir
-
-
-def _doctor_flow_command(
-    project: ProjectAudit,
-    flow_runtime: _DoctorFlowRuntime,
-    flow_name: str,
-    target: str,
-    dry_run: bool,
-    label: str,
-    findings: Findings,
-) -> list[str] | None:
-    """Build a Flow command or record why the issued Sandbox cannot run it."""
-    if not flow_runtime.available:
-        findings.skip(f"{label} skipped - '{_CONTAINER_CLI}' runtime not available")
-        return None
-    try:
-        return _flow_command(
-            project, flow_name, target, dry_run=dry_run, flow_runtime=flow_runtime
-        )
-    except session.SandboxEntrySkippedError as exc:
-        findings.skip(f"{label} skipped - {exc}")
-        return None
-    except session.SessionError as exc:
-        findings.fail(
-            f"{label} could not enter the Sandbox: {exc}",
-            session.sandbox_entry_remedy(
-                flow_runtime.sandbox_root, exc, checkout=flow_runtime.project_root
-            ),
-        )
-        return None
+        target_report_path("synth", target, reports.root).unlink(missing_ok=True)
+    return reports
 
 
 def _is_synth_warning_verdict(
@@ -5253,20 +3302,25 @@ def _run_flow_check(
     *,
     target: str,
     dry_run: bool,
-    flow_runtime: _DoctorFlowRuntime,
+    folders: DoctorReportFolders,
     timeout_s: int,
 ) -> _FlowCheckOutcome:
     """Run one Flow smoke check and return its graded report."""
     findings = Findings()
     label = f"{flow_name} {'dry-run' if dry_run else 'deep check'} [{target}]"
-    cmd = _doctor_flow_command(project, flow_runtime, flow_name, target, dry_run, label, findings)
-    if cmd is None:
-        return _FlowCheckOutcome(findings.report(), None, completed=False)
-    report_dir = _prepare_flow_report_dir(project, flow_name, target, dry_run)
+    cmd = _flow_command(
+        project,
+        flow_name,
+        target,
+        dry_run=dry_run,
+        report_rel=folders.report_rel(check_key(flow_name, target)),
+    )
+    reports = _prepare_flow_report_dir(folders, flow_name, target, dry_run)
     result = _run_flow_check_subprocess(
-        project, cmd, timeout_s=timeout_s, label=label, report_dir=report_dir, findings=findings
+        project, cmd, timeout_s=timeout_s, label=label, report_dir=reports.root, findings=findings
     )
     if result is None:
+        reports.finish(failed=True)
         return _FlowCheckOutcome(findings.report(), None, completed=False)
     _grade_flow_check_result(
         project,
@@ -5275,18 +3329,17 @@ def _run_flow_check(
         target=target,
         dry_run=dry_run,
         label=label,
-        report_dir=report_dir,
+        report_dir=reports.root,
         findings=findings,
     )
-    return _FlowCheckOutcome(
-        findings.report(),
-        result,
-        completed=not _is_simulate_tb_top_skip(project, flow_name, dry_run, result),
-    )
+    completed = not _is_simulate_tb_top_skip(reports.root, flow_name, dry_run, result)
+    report = findings.report()
+    reports.finish(failed=report.health.fail_count > 0)
+    return _FlowCheckOutcome(report, result, completed=completed)
 
 
 def _is_simulate_tb_top_skip(
-    project: ProjectAudit, flow_name: str, dry_run: bool, result: subprocess.CompletedProcess[str]
+    report_dir: Path, flow_name: str, dry_run: bool, result: subprocess.CompletedProcess[str]
 ) -> bool:
     """Recognize the stateless dry-run tb_top limitation as a skip, not a fail.
 
@@ -5300,7 +3353,7 @@ def _is_simulate_tb_top_skip(
     needle = "--tb-top is required"
     if needle in f"{result.stderr or ''}\n{result.stdout or ''}":
         return True
-    report = _flow_report_dir(project) / f"{flow_name}.json"
+    report = report_dir / f"{flow_name}.json"
     try:
         payload = json.loads(report.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -5324,7 +3377,7 @@ def _check_doctor_targets(
     _fail: Fail,
     *,
     _skip: Check | None = None,
-    rejected_cores: Mapping[Path, fusesoc_registry.FuseSocCoreRejection] | None = None,
+    rejected_cores: Mapping[Path, core_schema.FuseSocCoreRejection] | None = None,
 ) -> list[str]:
     """Validate and return the Target matrix selected for *flow_name*.
 
@@ -5387,7 +3440,7 @@ def _first_smoke_test(project: ProjectAudit, target: str) -> str | None:
     self-test grading compares with. Without an entry, return None (no --test:
     the Target's single/default run).
     """
-    tests_path = project.booley_dir / "tests.toml"
+    tests_path = booley_dir_parts.TESTS_TOML.under(project.booley_dir)
     if tests_path.is_file():
         try:
             with tests_path.open("rb") as f:
@@ -5418,16 +3471,17 @@ def _flow_argv(
     target: str,
     *,
     dry_run: bool,
-    flow_runtime: _DoctorFlowRuntime,
+    report_rel: Path,
     test_override: str | None = None,
 ) -> list[str]:
-    if flow_runtime.inside:
-        work_dir = str(project.project_root)
-        report_dir = str(project.booley_dir / DOCTOR_TMP_DIR / "flow-reports")
-    else:
-        work_dir, booley_dir = flow_runtime.host_paths()
-        report_dir = f"{booley_dir}/{DOCTOR_TMP_DIR.as_posix()}/flow-reports"
-    argv = ["--work-dir", work_dir, "--report-dir", report_dir, "--target", target]
+    argv = [
+        "--work-dir",
+        str(project.project_root),
+        "--report-dir",
+        str(project.booley_dir / report_rel),
+        "--target",
+        target,
+    ]
     if dry_run:
         argv.extend(["--dry-run", "--timeout-ms", "30000"])
     if flow_name == "fpga" and not dry_run:
@@ -5450,36 +3504,21 @@ def _flow_command(
     target: str,
     *,
     dry_run: bool,
-    flow_runtime: _DoctorFlowRuntime,
+    report_rel: Path,
     test_override: str | None = None,
-    doctor_selftest_kind: str | None = None,
 ) -> list[str]:
-    host_entry = not flow_runtime.inside
     argv = _flow_argv(
         project,
         flow_name,
         target,
         dry_run=dry_run,
-        flow_runtime=flow_runtime,
+        report_rel=report_rel,
         test_override=test_override,
     )
 
     from booley.targets.flow_names import implementation_module
 
-    inner = [
-        "python3" if host_entry else sys.executable,
-        "-m",
-        f"booley.flows.{implementation_module(flow_name)}",
-        *argv,
-    ]
-    from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
-
-    command_env = dict.fromkeys(_PROJECT_CONTEXT_ENV, "")
-    command_env[INVOCATION_ORIGIN_ENV] = "transport"
-    command_env[DOCTOR_RUN_ENV] = "1"
-    if doctor_selftest_kind is not None:
-        command_env[selftest_overlay.INTERNAL_KIND_ENV] = doctor_selftest_kind
-    return flow_runtime.command(inner, env=command_env)
+    return [sys.executable, "-m", f"booley.flows.{implementation_module(flow_name)}", *argv]
 
 
 def _print_text_excerpt(text: str, max_lines: int = 8) -> None:

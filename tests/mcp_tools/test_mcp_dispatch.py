@@ -13,12 +13,11 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 
 from booley.flows import progress_lifecycle
-from booley.flows.sim.flow import SimulateFlow
 from booley.mcp import catalog, catalog_worker, endpoint_process, job_lifecycle
 from booley.mcp.application import McpApplication, McpDispatchResult, McpToolPayload
 from booley.mcp.base import McpTool
@@ -32,11 +31,10 @@ from tests.booley_checkouts_support import isolate_git, main_project, snapshot
 from tests.flows.sim.test_verilator_build_reuse_record import flow_project
 from tests.flows.test_progress_lifecycle import _write_progress
 from tests.host_platform_fake import use_sys_platform
-from tests.runtime.test_sandbox_layout import project_alias
 from tests.sharing_error_support import flaky, hold_opens, no_retry_delay
 from tests.time_budget import hang_guard_s, scaled
 
-__all__ = ["flow_project", "project_alias"]
+__all__ = ["flow_project"]
 
 # Poll window the blocked fake job must not beat (the poll answers RUNNING / queued).
 _SHORT_POLL_S = scaled(0.05)
@@ -1409,40 +1407,9 @@ def test_endpoint_environment_without_project_uses_runtime_fallback(
     prefix = Path(environment["PYTHONPYCACHEPREFIX"])
     assert prefix.parts[-2:] == ("python-artifacts", "bytecode")
     if project:
-        assert runtime.resolve() == (tmp_path / ".runtime").resolve()
+        assert runtime.resolve() == (tmp_path / "build").resolve()
+        assert (tmp_path / "build" / ".gitignore").read_bytes() == b"*\n"
         assert prefix.resolve().is_relative_to(runtime.resolve())
-
-
-def test_mcp_simulation_dispatch_reaches_alias_normalization(
-    flow_project, project_alias, monkeypatch
-):
-    alias, data = project_alias
-    monkeypatch.chdir(flow_project)
-    results = []
-
-    async def child(cmd, **_kwargs):
-        result = SimulateFlow().execute_cli(cmd[cmd.index("--work-dir") :])
-        results.append(result)
-        return result.exit_code, "", "", False
-
-    mcp_runner_fake.install(monkeypatch, child)
-    arguments = {
-        "work_dir": str(flow_project),
-        "report_dir": str(alias / "reports"),
-        "target": "sim",
-        "test": ["first"],
-    }
-    definition = {"module": "sim", "module_path": "booley.flows.sim"}
-    from booley.mcp import _endpoint_dispatch
-
-    # private: `report_dir` is not a tool argument, so the tool's schema rejects it.
-    asyncio.run(
-        _endpoint_dispatch.dispatch_booley_mcp_tool("sim", arguments, definition, {}, MagicMock())
-    )
-
-    assert len(results) == 1
-    assert results[0].exit_code == 0, results[0].outcome.report_text
-    assert (data / "reports/sim/1/targets/sim/simulation.json").is_file()
 
 
 def _deny_reads(monkeypatch: pytest.MonkeyPatch, files: list[Path]) -> None:

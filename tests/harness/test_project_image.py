@@ -16,10 +16,8 @@ from tests.fake_docker_executable import FakeDocker, install_fake_docker
 
 @pytest.fixture
 def docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """The fake Docker CLI, alone on ``PATH``; the layout probe's cache is emptied."""
-    pi.project_data_alias_capable.cache_clear()
-    yield install_fake_docker(tmp_path / "docker-fake", monkeypatch, {}, images={})
-    pi.project_data_alias_capable.cache_clear()
+    """The fake Docker CLI, alone on ``PATH``."""
+    return install_fake_docker(tmp_path / "docker-fake", monkeypatch, {}, images={})
 
 
 class TestImageName:
@@ -315,42 +313,6 @@ class TestRequirementName:
         assert pi.requirement_name("pkg @ https://example.com/pkg.whl") == "pkg"
         assert pi.requirement_name("-r other.txt") is None
         assert pi.requirement_name("https://example.com/pkg.whl") is None
-
-
-_IMAGE_ID = "sha256:" + "d" * 64
-
-
-@pytest.mark.parametrize(
-    ("stdout", "expected"),
-    [("canonical-alias\n", True), ("directory\n", False), ("absent\n", None)],
-)
-def test_layout_probe(docker: FakeDocker, stdout: str, expected: bool | None) -> None:
-    """``None``: an image without the Booley Directory mount point is refused."""
-    docker.answer("--entrypoint=python3", stdout=stdout)
-
-    if expected is None:
-        with pytest.raises(pi.DockerImageError, match="booley init") as caught:
-            pi.project_data_alias_capable(_IMAGE_ID)
-        assert isinstance(caught.value, pi.ImageLayoutMissingError)
-        assert _IMAGE_ID in str(caught.value)
-        assert "/booley " in str(caught.value)
-        assert "'/booley'" in docker.calls[-1][-1]
-    else:
-        assert pi.project_data_alias_capable(_IMAGE_ID) is expected
-
-
-@pytest.mark.parametrize(
-    ("code", "stdout", "detail"),
-    [(1, "exec format error", "exec format error"), (125, "", "exit 125")],
-    ids=["stdout-only", "no-output"],
-)
-def test_layout_probe_failure_names_what_docker_reported(
-    docker: FakeDocker, code: int, stdout: str, detail: str
-) -> None:
-    docker.answer("--entrypoint=python3", code=code, stdout=stdout)
-
-    with pytest.raises(pi.DockerImageError, match=f"layout of {_IMAGE_ID}: {detail}"):
-        pi.project_data_alias_capable(_IMAGE_ID)
 
 
 def test_probe_docker_host_memory(docker: FakeDocker) -> None:

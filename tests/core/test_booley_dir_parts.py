@@ -38,6 +38,21 @@ import pytest
         (".runtime/commit-export", "source-tied"),
         ("reviews/0123abc/run-1.json", "common"),
         ("reviews.toml", "versioned"),
+        # Build Booley State lives below build/, which ignores itself (ADR 0111).
+        ("build/edalize/sim/x", "source-tied"),
+        ("build/flow-reports/sim/1/report.json", "source-tied"),
+        ("build/.gitignore", "source-tied"),
+        (".build.ab12.tmp", "source-tied"),  # create_build_folder's staging folder
+        # Old Build paths an earlier layout left stay classified through the map.
+        ("tmp/doctor/x", "source-tied"),
+        ("tmp/setup/r/notes.md", "source-tied"),
+        (".runtime/flow-reports/x", "source-tied"),
+        # Legacy Session Job roots that session_paths.project_job_roots still reads.
+        pytest.param(
+            "runtime/sessions/s1/.runtime/jobs/j.json",
+            "common",
+            id="runtime/sessions/s1/.runtime/jobs/j.json",
+        ),
     ],
 )
 def test_paths_are_classified(path: str | PurePath, expected: str) -> None:
@@ -54,12 +69,52 @@ def test_paths_are_classified(path: str | PurePath, expected: str) -> None:
     assert booley_dir_part(path) is part
 
 
+def test_every_row_has_one_named_helper() -> None:
+    """Each row has one named constant, resolved from its own part (ADR 0111)."""
+    from booley.core import booley_dir_parts as parts
+    from booley.core.booley_dir import BooleyPaths
+    from booley.core.booley_dir_parts import BOOLEY_DIR_PATHS, BooleyDirPart
+
+    named = parts.NAMED_BOOLEY_DIR_PATHS
+    moved = parts.MOVED_BOOLEY_DIR_PATHS
+    assert sorted([entry.pattern for entry in named] + list(moved)) == sorted(BOOLEY_DIR_PATHS)
+    for old, entry in moved.items():
+        assert entry in named
+        assert entry.pattern.startswith(parts.BUILD.pattern), old
+        assert BOOLEY_DIR_PATHS[old] is entry.booley_class
+    checkout, common = Path("checkout"), Path("common")
+    paths = BooleyPaths(project_root=None, checkout_dir=checkout, common_dir=common)
+    for entry in named:
+        base = common if entry.part is BooleyDirPart.COMMON else checkout
+        assert paths.path(entry).is_relative_to(base)
+    assert parts.DOCTOR_STAMP.under(checkout) == checkout / "runtime" / "doctor_stamp.json"
+    assert paths.path(parts.DOCTOR_STAMP) == common / "runtime" / "doctor_stamp.json"
+    assert paths.path(parts.SETUP_TMP) == checkout / "build" / "setup"
+
+
+def test_an_entry_resolves_under_any_booley_directory() -> None:
+    """`under` places a row below the given directory and keeps its path type."""
+    from pathlib import PurePosixPath
+
+    from booley.core import booley_dir_parts as parts
+
+    main = Path("main")
+    assert parts.JOB_SLOTS.under(main) == main / "runtime" / "jobs"
+    assert parts.BOOLEY_TOML.under(main) == main / "booley.toml"
+    # A pure path keeps its flavor, so a container mount path stays POSIX.
+    mount = PurePosixPath("/work/.booley")
+    resolved = parts.COMPILER_CACHE.under(mount)
+    assert type(resolved) is PurePosixPath
+    assert resolved == mount / ".runtime" / "compiler-cache"
+
+
 def test_retired_leftovers_are_removed_from_booley_dir_parts() -> None:
     from booley.core import booley_dir_parts
     from booley.core.booley_dir_parts import (
         BOOLEY_DIR_PATHS,
         LINKED_WORKTREE_DIRECTORIES,
         LIVE_BOOLEY_DIR_PATHS,
+        MOVED_BOOLEY_DIR_PATHS,
         UnclassifiedBooleyPathError,
         booley_dir_class,
         in_linked_worktree,
@@ -76,7 +131,8 @@ def test_retired_leftovers_are_removed_from_booley_dir_parts() -> None:
     ):
         assert not hasattr(booley_dir_parts, name), f"{name} still exists"
 
-    assert BOOLEY_DIR_PATHS == LIVE_BOOLEY_DIR_PATHS
+    moved = {old: entry.booley_class for old, entry in MOVED_BOOLEY_DIR_PATHS.items()}
+    assert {**LIVE_BOOLEY_DIR_PATHS, **moved} == BOOLEY_DIR_PATHS
     assert ".baseline-wt-*/" not in LINKED_WORKTREE_DIRECTORIES
     assert not in_linked_worktree(".baseline-wt-1-ab/x")
     assert in_linked_worktree("worktrees/s1/x")
@@ -108,10 +164,11 @@ def _seed_legacy_project(root: Path) -> Path:
     from tests.booley_checkouts_support import commit_all, init_repo
 
     init_repo(root)
+    (root / "live.core").write_bytes(b"CAPI=2:\nname: ::live:0\n")
     booley_dir = root / ".booley"
     tracked = {
         "booley.toml": b'[project]\nname = "legacy"\n',
-        "cores/live.core": b"CAPI=2:\nname: ::live:0\n",
+        "cores/retired.core": b"CAPI=2:\nname: ::retired:0\n",
         "goals/history/G1.md": b"# old goal\n",
         "tickets/history/T1.md": b"# old ticket\n",
         "project/legacy.txt": b"old\n",
@@ -140,7 +197,7 @@ def test_project_with_tracked_retired_histories_and_old_nested_checkout_stays_cl
 
     from booley.core.booley_dir import BooleyPaths
     from booley.core.booley_dir_parts import BooleyDirClass, iter_booley_dir
-    from booley.fusesoc.fusesoc_registry import discover_cores
+    from booley.fusesoc.core_discovery import discover_cores
     from booley.runtime.worktrees import copy_snapshot, unclassified_paths, untracked_common_paths
 
     isolate_git(tmp_path, monkeypatch)
@@ -161,13 +218,13 @@ def test_project_with_tracked_retired_histories_and_old_nested_checkout_stays_cl
 
     dest = tmp_path / "snapshot"
     skipped = set(copy_snapshot(booley_dir, dest))
-    assert (dest / "booley.toml").is_file() and (dest / "cores" / "live.core").is_file()
+    assert (dest / "booley.toml").is_file() and (dest / "cores" / "retired.core").is_file()
     assert not (dest / "goals").exists() and not (dest / "tickets").exists()
     assert not (dest / ".baseline-wt-old").exists()
     assert skipped.isdisjoint({"goals", "tickets", "project"})
 
     assert untracked_common_paths(root, booley_dir) == ["runtime/jobs"]
-    assert discover_cores(root) == [(booley_dir / "cores" / "live.core").resolve()]
+    assert discover_cores(root) == [(root / "live.core").resolve()]
 
 
 def test_unclassified_path_is_rejected():
@@ -184,39 +241,6 @@ def test_unclassified_path_is_rejected():
     ):
         with pytest.raises(UnclassifiedBooleyPathError):
             booley_dir_part(path)
-
-
-def test_walk_yields_topmost_uniform_entries(tmp_path):
-    from booley.core.booley_dir_parts import BooleyDirClass, iter_booley_dir
-
-    def touch(relative: str) -> None:
-        path = tmp_path / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("x\n", encoding="utf-8")
-
-    for relative in (
-        "cores/ip/deep/file.core",  # One entry: the whole subtree is versioned.
-        "runtime/jobs/j1/state.json",  # runtime/ is a container.
-        "runtime/unknown.json",
-        "runtime/doctor/core-resolve/x",
-        "runtime/doctor/stale.lock",
-        "eval_tmp/x",  # Unclassified, no rows below: one entry, not walked.
-    ):
-        touch(relative)
-    (tmp_path / "linked").symlink_to(tmp_path / "cores", target_is_directory=True)
-
-    walked = dict(iter_booley_dir(tmp_path))
-
-    assert walked == {
-        "cores": BooleyDirClass.VERSIONED,
-        "eval_tmp": None,
-        "linked": None,  # A symlink is a leaf, never followed.
-        "runtime/doctor/core-resolve": BooleyDirClass.SOURCE_TIED,
-        "runtime/doctor/stale.lock": BooleyDirClass.COMMON,
-        "runtime/jobs": BooleyDirClass.COMMON,
-        "runtime/unknown.json": None,
-    }
-    assert list(walked) == sorted(walked)
 
 
 def test_copy_snapshot_reports_an_unreadable_source(tmp_path: Path) -> None:
@@ -297,6 +321,12 @@ def test_copy_snapshot_names_unclassified_paths_and_skips_tool_state(tmp_path: P
     source = tmp_path / "data"
     for relative in (
         "eval_tmp/x",
+        # Old Build leftovers (ADR 0111) and the new build/ are never copied nor reported.
+        "flow-reports/sim/1/report.json",
+        ".runtime/edalize/x",
+        "tmp/doctor/x",
+        "runtime/doctor/core-resolve/x",
+        "build/flow-reports/x",
         "cores/ip/x.core",
         "cores/ip/.git/HEAD",
         "cores/ip/rtl.v",
@@ -310,13 +340,13 @@ def test_copy_snapshot_names_unclassified_paths_and_skips_tool_state(tmp_path: P
     assert copy_snapshot(source, destination) == ["eval_tmp"]
 
     copied = sorted(path.relative_to(destination).as_posix() for path in destination.rglob("*"))
+    assert not [path for path in copied if not path.startswith("cores")]
     assert [path for path in copied if path.startswith("cores/ip/")] == [
         "cores/ip/rtl.v",
         "cores/ip/x.core",
     ]
 
 
-@pytest.mark.skipif(os.name == "nt", reason="needs symlinks and FIFOs")
 def test_copy_snapshot_replaces_existing_entries_without_following_links(tmp_path: Path) -> None:
     from booley.runtime.worktrees import SnapshotError, copy_snapshot
 

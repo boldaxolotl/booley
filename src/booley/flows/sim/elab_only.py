@@ -37,7 +37,6 @@ from booley.flows.run_log import RUN_LOG_NAME, write_run_log
 from booley.flows.sim.live_progress import attempt_scope, observe_stage, publish_checkpoint
 from booley.flows.sim.record_reports import target_report_directory
 from booley.flows.source_paths import ProjectSourcePaths
-from booley.fusesoc import fusesoc_registry
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
     EXIT_FAILURE,
@@ -47,7 +46,7 @@ from booley.runtime.endpoint_execution import (
 )
 from booley.runtime.platform_paths import posix_relpath
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle
+from booley.targets.domain import FuseSocError, TargetHandle, TargetResolutionError
 
 from .. import edam as edam_layer
 from .build import (
@@ -298,7 +297,7 @@ class ElabOnlyMixin:
         for target in targets:
             try:
                 units.append(self._elaboration_work_unit(target))
-            except (fusesoc_registry.FuseSocError, OSError, ValueError) as exc:
+            except (FuseSocError, OSError, ValueError) as exc:
                 errors.append(f"{target}: {exc}")
         standalone, standalone_error = self._planned_standalone_unit(targets)
         if standalone is not None:
@@ -364,7 +363,7 @@ class ElabOnlyMixin:
             return None, None
         try:
             standalone = self._plan_standalone_check(targets)
-        except (fusesoc_registry.FuseSocError, OSError, ValueError) as exc:
+        except (FuseSocError, OSError, ValueError) as exc:
             return None, f"standalone: {exc}"
         self._standalone_plan_recipe = standalone
         return self._standalone_work_unit(targets, standalone), None
@@ -655,7 +654,6 @@ class ElabOnlyMixin:
             "timestamp": utc_now_rfc3339(),
             **self._elab_only_detail(result),
         }
-        make_directories(report_dir)
         invocation_dir = self.reserve_invocation_dir()
         assert invocation_dir is not None
         path = target_report_directory(invocation_dir, result.target) / "simulation.json"
@@ -694,7 +692,7 @@ class ElabOnlyMixin:
             handle = self._target_handle(target)
             build_root = preview_generation_root(handle)
             setup = simulation_setup_command(handle, build_root=build_root)
-        except (fusesoc_registry.TargetResolutionError, SimulationBuildPreparationError) as exc:
+        except (TargetResolutionError, SimulationBuildPreparationError) as exc:
             return [f"ERROR: sim elab-only dry-run: {exc}"]
         rel = edam_layer.relpath_for_make(build_root, self.args.work_dir)
         parts = [

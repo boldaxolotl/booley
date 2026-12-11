@@ -8,7 +8,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
@@ -23,12 +22,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from booley.core import doctor_selftest
 from booley.core.build_paths import work_root_for
 from booley.core.file_lock import LockContentionError, acquire_file_lock, release_file_lock
 from booley.flows import run_log
 from booley.flows.base import SubprocessResult
 from booley.flows.memory_admission import JOB_THREADS_ENV
 from booley.flows.observed_process import communicate_observed
+from booley.flows.sim import selftest_overlay
 from booley.flows.sim.adapter_transport import (
     AdapterResult,
     AdapterTestResult,
@@ -64,22 +65,20 @@ from booley.flows.sim.live_progress import LiveProgressSink, install_progress
 from booley.flows.sim.trace_recipe import TraceMode
 from booley.flows.sim.trace_session import TraceSession
 from booley.flows.terminal_progress import TerminalProgress, current_progress
-from booley.fusesoc import fusesoc_registry, selftest_overlay
-from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
+from booley.fusesoc import target_setup
+from booley.fusesoc.launcher import launcher_command
+from booley.fusesoc.target_setup import ResolvedFile, ResolvedTarget
 from booley.runtime import cpu_budget, resource_history
 from booley.runtime import paths as runtime_paths
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle
+from booley.targets.domain import FuseSocError, TargetHandle
 from tests.bwave.native_binary import fake_native_binary
 from tests.canned_process_support import canned_command, measured_flow
 from tests.flows.sim.launched_work import launched_work
 from tests.flows.sim.leased_session import canned_build_session, split_invoker
 from tests.flows.sim.prepared_group import run_prepared_group
 from tests.flows.sim.simulation_record_test_support import publish_record, recorded_manifest
-from tests.flows.sim.test_verilator_build_reuse_engine import (
-    _edit_keeping_mtime,
-    _isolate_native_cores,
-)
+from tests.flows.sim.test_verilator_build_reuse_engine import _edit_keeping_mtime
 from tests.fusesoc_test_support import is_fusesoc_command
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
@@ -1082,14 +1081,10 @@ def test_declared_staged_runtime_input_is_available_at_run_cwd(
 @contextmanager
 def _real_fusesoc() -> Iterator[None]:
     """Resolve targets through the real FuseSoC command, not the PATH shim."""
-    real_resolve = fusesoc_registry.resolve_target_handle
-    fusesoc_cmd = (
-        list(fusesoc_registry.DEFAULT_FUSESOC_CMD)
-        if shutil.which("fusesoc")
-        else [sys.executable, "-c", "from fusesoc.main import main; main()"]
-    )
+    real_resolve = target_setup.resolve_target_handle
+    fusesoc_cmd = launcher_command()
     with patch.object(
-        fusesoc_registry,
+        target_setup,
         "resolve_target_handle",
         # A build with an option patch needs Booley's launcher, which applies it.
         side_effect=lambda *args, **kwargs: real_resolve(
@@ -1178,7 +1173,7 @@ def test_copyto_runtime_input_resolves_through_real_fusesoc_flow(
 
     def read_edam(build_root: Path) -> None:
         # The generation is deleted when its lease ends, so read it while leased.
-        resolved = fusesoc_registry.parse_edam(
+        resolved = target_setup.parse_edam(
             next(build_root.rglob("*.eda.yml")), target="sim", vlnv=handle.vlnv
         )
         user_files.extend(
@@ -1246,7 +1241,7 @@ def test_preparation_rejects_declared_and_configured_simulator_disagreement(
     resolved = replace(_prepared(handle, cocotb=False).resolved, configured_eda_tool="verilator")
 
     with (
-        patch.object(fusesoc_registry, "resolve_target_handle", return_value=resolved),
+        patch.object(target_setup, "resolve_target_handle", return_value=resolved),
         patch(
             "booley.flows.sim.build.TargetCatalog.build", return_value=_inspection(cocotb=False)
         ),
@@ -1391,7 +1386,7 @@ def test_preparation_rejects_missing_or_unknown_configured_simulator(
     )
 
     with (
-        patch.object(fusesoc_registry, "resolve_target_handle", return_value=resolved),
+        patch.object(target_setup, "resolve_target_handle", return_value=resolved),
         patch(
             "booley.flows.sim.build.TargetCatalog.build", return_value=_inspection(cocotb=False)
         ),
@@ -1430,7 +1425,7 @@ def test_projected_core_bad_overlay_reaches_design_failure(
         encoding="utf-8",
     )
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+    monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
     monkeypatch.setenv("BOOLEY_DIR", str(state))
 
     handle = TargetCatalog.build(project).select("sim", for_flow="sim")
@@ -1628,7 +1623,7 @@ def test_missing_new_image_refuses_the_build_and_never_launches(
         nonlocal launched
         result = base_invoke(command, timeout=timeout, **kwargs)
         if "BOOLEY_BUILD_STAGE" in command[-1]:
-            for script in (stale_icarus.project / ".booley" / ".runtime").rglob("*.scr"):
+            for script in (stale_icarus.project / ".booley" / "build").rglob("*.scr"):
                 script.with_suffix("").unlink(missing_ok=True)
         if "booley.flows.sim.backends.icarus" in command[-1]:
             launched = True
@@ -1848,19 +1843,12 @@ def _assert_execution_trace(
     [False, pytest.param(True, marks=pytest.mark.native_bwave)],
     ids=["execution", "queryable"],
 )
-@pytest.mark.parametrize("stealth", [False, True], ids=["plain", "stealth"])
 def test_icarus_trace_reaches_execution_on_first_and_repeat_run(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    stale_icarus: _StaleIcarus,
-    queryable: bool,
-    stealth: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale_icarus: _StaleIcarus, queryable: bool
 ) -> None:
     native_bwave = runtime_paths.native_bwave_binary()
     if queryable and native_bwave is None:
         pytest.skip("native B-Wave binary is required to verify a queryable Trace Artifact")
-    if stealth:
-        _isolate_native_cores(stale_icarus.project, core="multi.core")
     _write_fake_trace_tools(tmp_path)
     if not queryable:
         fake_native_binary(tmp_path / "bwave", monkeypatch).answer(
@@ -1885,7 +1873,7 @@ def test_icarus_trace_reaches_execution_on_first_and_repeat_run(
 
 def _project_bytes(project: Path) -> dict[str, bytes]:
     """Every file of *project* but the run state under ``.booley/.runtime``."""
-    runtime = project / ".booley" / ".runtime"
+    runtime = project / ".booley" / "build"
     return {
         path.relative_to(project).as_posix(): path.read_bytes()
         for path in project.rglob("*")
@@ -1894,10 +1882,9 @@ def _project_bytes(project: Path) -> dict[str, bytes]:
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
-@pytest.mark.parametrize("stealth", [False, True], ids=["plain", "stealth"])
 @pytest.mark.parametrize("tool", ["icarus", "verilator"])
 def test_traced_run_killed_in_setup_leaves_the_project_unchanged(
-    tmp_path: Path, tool: str, stealth: bool
+    tmp_path: Path, tool: str
 ) -> None:
     from tests.flows.sim.test_simulation_record_crash_matrix import _KILLED, _run_killed
 
@@ -1907,8 +1894,6 @@ def test_traced_run_killed_in_setup_leaves_the_project_unchanged(
     _write_runtime_input_project(
         project, tool_declaration=f"    flow: sim\n    flow_options: {{tool: {tool}}}\n"
     )
-    if stealth:
-        _isolate_native_cores(project, core="runtime_input.core")
     handle = TargetCatalog.build(project).select("sim", for_flow="sim")
     before = _project_bytes(project)
 
@@ -1997,7 +1982,7 @@ def _assert_live_and_preview_build_variant(tmp_path: Path, *, trace: bool, expec
             "booley.flows.sim.execution.engine.prepare_simulation_build", return_value=prepared
         ) as prepare,
         patch(
-            "booley.flows.sim.execution.engine.fusesoc_registry.setup_command_for_handle",
+            "booley.flows.sim.execution.engine.target_setup.setup_command_for_handle",
             return_value=["setup"],
         ) as setup,
         patch(
@@ -2032,8 +2017,8 @@ def _assert_live_and_preview_build_variant(tmp_path: Path, *, trace: bool, expec
     [
         (False, None, ""),
         (True, None, "trace"),
-        (False, selftest_overlay.BAD_KIND, "doctor-selftest-bad"),
-        (True, selftest_overlay.BAD_KIND, "trace-doctor-selftest-bad"),
+        (False, doctor_selftest.BAD_KIND, "doctor-selftest-bad"),
+        (True, doctor_selftest.BAD_KIND, "trace-doctor-selftest-bad"),
     ],
 )
 def test_live_and_preview_use_the_same_build_variant(
@@ -2044,9 +2029,9 @@ def test_live_and_preview_use_the_same_build_variant(
     expected: str,
 ) -> None:
     if doctor_kind is None:
-        monkeypatch.delenv(selftest_overlay.INTERNAL_KIND_ENV, raising=False)
+        monkeypatch.delenv(doctor_selftest.INTERNAL_KIND_ENV, raising=False)
     else:
-        monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, doctor_kind)
+        monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_kind)
     _assert_live_and_preview_build_variant(tmp_path, trace=trace, expected=expected)
 
 
@@ -2072,7 +2057,7 @@ def _preview(handle: TargetHandle, selection: Any, inspection: Any = None) -> An
             return_value=inspection or _inspection(cocotb=False),
         ),
         patch(
-            "booley.flows.sim.execution.engine.fusesoc_registry.setup_command_for_handle",
+            "booley.flows.sim.execution.engine.target_setup.setup_command_for_handle",
             return_value=["setup"],
         ),
     ):
@@ -2082,7 +2067,7 @@ def _preview(handle: TargetHandle, selection: Any, inspection: Any = None) -> An
 def test_doctor_bad_preview_uses_placeholder_without_filesystem_side_effects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+    monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
     preview = _preview(_handle(tmp_path), NamedTests(("smoke",)))
 
     assert launched_work(preview.commands[0]).run_cwd == "<attempt>"
@@ -2094,11 +2079,9 @@ def test_doctor_bad_preview_uses_placeholder_without_filesystem_side_effects(
     [
         ("runs/{target}/{attempt}", "runs/<target>/<attempt>"),
         ("/abs/work", "/abs/work"),
-        pytest.param(None, ".booley/.runtime/sim-runs/<record>/<test>/<attempt>", id="own"),
+        pytest.param(None, ".booley/build/sim-runs/<record>/<test>/<attempt>", id="own"),
         pytest.param(
-            "tests/work",
-            ".booley/.runtime/sim-runs/<record>/<test>/<attempt>/tests/work",
-            id="view",
+            "tests/work", ".booley/build/sim-runs/<record>/<test>/<attempt>/tests/work", id="view"
         ),
     ],
 )
@@ -2373,7 +2356,7 @@ _UNQUERYABLE = "trace requested but the retained waveform is not queryable: bad 
             id="unqueryable-detail-survives-verbatim",
         ),
         pytest.param(
-            ("run/new.vcd", "run/dump.vcd", ".booley/.runtime/other/attempt.vcd"),
+            ("run/new.vcd", "run/dump.vcd", ".booley/build/other/attempt.vcd"),
             {"config": 'run_cwd = "."\n', "preexisting": ("run/old.vcd",)},
             None,
             None,
@@ -2448,6 +2431,50 @@ def test_trace_candidates_of_an_owned_main_dump(
         assert reason.endswith(suffix)
     assert all(fragment in reason for fragment in present)
     assert not any(fragment in reason for fragment in absent)
+
+
+def test_trace_candidates_skip_the_selected_runtime_without_resolving_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A linked checkout without ``.booley`` ignores the selected ``.runtime`` only.
+
+    The main checkout's refused symlinked ``.booley`` is never resolved here.
+    """
+    from booley.flows.sim.execution.engine import _trace_candidates_clause
+    from tests.conftest import symlink_or_skip
+
+    main = tmp_path / "main"
+    (main / ".git" / "worktrees" / "linked").mkdir(parents=True)
+    (main / ".git" / "worktrees" / "linked" / "commondir").write_text("../..", encoding="utf-8")
+    (tmp_path / "elsewhere").mkdir()
+    symlink_or_skip(main / ".booley", tmp_path / "elsewhere", target_is_directory=True)
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    (linked / ".git").write_text(
+        f"gitdir: {main / '.git' / 'worktrees' / 'linked'}\n", encoding="utf-8"
+    )
+    selected = tmp_path / "selected"
+    selected.mkdir()
+    monkeypatch.setenv("BOOLEY_DIR", str(selected))
+    ignored: list[tuple[Path, ...]] = []
+
+    def fresh_candidates(
+        *, owned: frozenset[Path], ignored_dirs: tuple[Path, ...], limit: int
+    ) -> tuple[tuple[Path, ...], int]:
+        del owned, limit
+        ignored.append(ignored_dirs)
+        return (), 0
+
+    attempt = SimpleNamespace(
+        work=SimpleNamespace(work_dir=str(linked), build_dir=str(linked)),
+        adapter=SimpleNamespace(owned_trace_paths=lambda *_: frozenset()),
+    )
+    policy = SimpleNamespace(run_cwd=linked, fresh_candidates=fresh_candidates)
+
+    clause = _trace_candidates_clause(_handle(linked), cast(Any, attempt), cast(Any, policy))
+
+    assert clause == ""
+    assert ignored == [((selected / "build").resolve(),)]
 
 
 def test_stale_compatibility_siblings_do_not_cross_execution_boundary(tmp_path: Path) -> None:
@@ -3192,9 +3219,7 @@ def test_execution_engine_honors_adapter_seam_capabilities(tmp_path: Path) -> No
     cocotb_root = tmp_path / "cocotb-trace"
     cocotb_root.mkdir()
     cocotb_handle = _handle(cocotb_root, eda_tool="verilator")
-    with pytest.raises(
-        fusesoc_registry.FuseSocError, match="Cocotb Target 'sim' requests native FST"
-    ):
+    with pytest.raises(FuseSocError, match="Cocotb Target 'sim' requests native FST"):
         _run_execution(
             cocotb_handle,
             _prepared(cocotb_handle, cocotb=True, eda_tool="verilator"),

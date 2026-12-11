@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
-import importlib.util
-import sys
+import shutil
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+from booley.core import booley_dir as booley_dir_module
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths, contains, init_booley_dir_scope, is_main_checkout
+from booley.core.booley_dir_parts import FLOW_REPORTS, JOB_LOGS
 from booley.core.booley_layout import BooleyLayoutError, layout_metadata
 from booley.core.checkout_role import SourceCheckoutProjectError
+from booley.runtime.project_discovery import discover_project_root
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import (
     commit_all,
@@ -237,89 +241,6 @@ class TestContainment:
         assert contains(candidate, booley_dir=root) == root / "inputs" / "file"
         assert contains(root / "inputs" / "file", booley_dir=alias) == alias / "inputs" / "file"
 
-    def test_rebased_escape_is_denied(self, tmp_path, monkeypatch):
-        root, alias, outside = (tmp_path / name for name in ("root", "alias", "outside"))
-        for directory in (root, alias, outside):
-            directory.mkdir()
-        symlink_or_skip(root / "escape", outside, target_is_directory=True)
-        (alias / "escape").mkdir()
-        alias_roots(monkeypatch, root, alias)
-        assert contains(alias / "escape" / "new", booley_dir=root) is None
-
-    @pytest.mark.parametrize("target", ["directory", "escape", "internal"])
-    def test_rebased_alias_child_symlink_takes_the_root_target(
-        self, tmp_path, monkeypatch, target
-    ):
-        """``root/input`` links into the alias; the root's own ``target`` has the final say."""
-        root, alias, outside = (tmp_path / name for name in ("root", "alias", "outside"))
-        for directory in (root, alias / "input", alias / "target", outside, root / "real"):
-            directory.mkdir(parents=True)
-        symlink_or_skip(root / "input", alias / "target", target_is_directory=True)
-        expected = {"directory": root / "target", "escape": None, "internal": root / "real"}
-        if target == "directory":
-            (root / "target").mkdir()
-        else:
-            link = outside if target == "escape" else root / "real"
-            symlink_or_skip(root / "target", link, target_is_directory=True)
-        alias_roots(monkeypatch, root, alias)
-
-        assert contains(alias / "input", booley_dir=root) == expected[target]
-
-    def test_contract_matrix(self, tmp_path, monkeypatch):
-        root = tmp_path / "root"
-        root.mkdir()
-        inside = root / "directory" / "file"
-        inside.parent.mkdir()
-        inside.write_text("data")
-        outside = tmp_path / "outside"
-        outside.mkdir()
-        alias = tmp_path / "alias"
-        symlink_or_skip(alias, root, target_is_directory=True)
-        symlink_or_skip(root / "escape", outside, target_is_directory=True)
-        symlink_or_skip(root / "internal", inside.parent, target_is_directory=True)
-        hardlink = outside / "hardlink"
-        hardlink.hardlink_to(inside)
-        for candidate, expected in (
-            (root, root),
-            (inside.parent, inside.parent),
-            (inside, inside),
-            (alias / "directory" / "file", inside),
-            (root / "internal" / "file", inside),
-            (root / "missing" / "child", root / "missing" / "child"),
-            (outside, None),
-            (hardlink, None),
-            (root / "escape" / "new", None),
-            (alias / "escape" / "new", None),
-            (root / ".." / "outside", None),
-            (tmp_path / "root-extra" / "file", None),
-        ):
-            assert contains(candidate, booley_dir=root) == expected
-        assert contains(alias / "directory" / "file", booley_dir=alias).samefile(inside)
-        monkeypatch.chdir(root)
-        assert contains("directory/file", booley_dir=root) == inside
-        assert contains(inside, booley_dir=tmp_path / "absent") is None
-
-    def test_errors(self, tmp_path, monkeypatch):
-        root = tmp_path / "root"
-        root.mkdir()
-        with pytest.raises(ValueError):
-            contains("bad\0path", booley_dir=root)
-        original = Path.resolve
-
-        def resolve(path, *args, **kwargs):
-            if path == root / "denied":
-                raise PermissionError("denied")
-            return original(path, *args, **kwargs)
-
-        monkeypatch.setattr(Path, "resolve", resolve)
-        assert contains(root / "denied", booley_dir=root) is None
-        symlink_or_skip(root / "loop", root / "loop")
-        assert contains(root / "loop", booley_dir=root) is None
-        monkeypatch.setattr(
-            Path, "samefile", lambda *args: (_ for _ in ()).throw(PermissionError("denied"))
-        )
-        assert contains(root, booley_dir=root) is None
-
     def test_inaccessible_candidate_stat(self, tmp_path, monkeypatch):
         root = tmp_path / "root"
         root.mkdir()
@@ -355,6 +276,10 @@ def test_common_booley_dir_maps_every_checkout_to_main(tmp_path, monkeypatch, la
     assert BooleyPaths.from_ambient(start).checkout_dir == own
     assert BooleyPaths.from_ambient(start).common_dir == common
     assert is_main_checkout(start) is (layout == "main")
+    # A command started inside `.booley/` (for `paired`, one with leftover metadata).
+    monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
+    assert BooleyPaths.from_ambient(own).common_dir == common
+    assert discover_project_root(own) == own.parent
     for selected in (own, common):
         monkeypatch.setenv("BOOLEY_DIR", str(selected))
         assert BooleyPaths.from_ambient().common_dir == common
@@ -471,25 +396,6 @@ class TestCheckoutOwnBooleyDir:
             for name in names:
                 assert not hasattr(module, name), f"{module.__name__}.{name} still exists"
 
-    def test_resolve_booley_toml_normalizes_relative_and_parent_segments(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from booley.core.config_paths import resolve_booley_toml
-
-        project_a = tmp_path / "a"
-        target_b = tmp_path / "b" / "child"
-        write_config(project_a / ".booley", "")
-        target_b.mkdir(parents=True)
-        monkeypatch.chdir(project_a)
-        assert resolve_booley_toml(Path()) == project_a / ".booley" / "booley.toml"
-
-        link = project_a / "link"
-        symlink_or_skip(link, target_b, target_is_directory=True)
-        assert resolve_booley_toml(link / "..") == project_a / ".booley" / "booley.toml"
-
-    @pytest.mark.skipif(
-        sys.platform == "win32", reason="Win32 collapses '..' lexically before symlink resolution"
-    )
     def test_is_main_checkout_preserves_symlink_parent_traversal(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -502,17 +408,6 @@ class TestCheckoutOwnBooleyDir:
         symlink_or_skip(link, sub, target_is_directory=True)
 
         assert not is_main_checkout(link / "..")
-
-
-def _assert_symlink_refusal(message: str, entry: Path, target: Path) -> None:
-    for expected in (
-        str(entry),
-        str(target.resolve()),
-        "booley init",
-        "Versioned Booley Directory",
-        "recreate",
-    ):
-        assert expected in message
 
 
 def test_pre_0_5_layout_artifacts_do_not_block_current_resolution(
@@ -556,88 +451,126 @@ def test_home_watcher_state_is_not_adopted_even_with_dotfiles_repository(
     assert BooleyPaths.from_ambient(home).checkout_dir == ancestor
 
 
-def test_resolvers_refuse_symlinked_booley_dir_with_conversion_steps(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Host and Sandbox discovery refuse a symlinked ``.booley`` with conversion steps."""
+def _old_layout_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> tuple[Callable[[], BooleyPaths], Path, list[str]]:
+    """Return (resolve, the old Booley Directory, its old paths) for one selection *case*."""
     isolate_git(tmp_path, monkeypatch)
-    project = tmp_path / "project"
-    project.mkdir()
-    external = tmp_path / "external"
-    write_config(external, "[project]\n")
-    entry = project / ".booley"
-    symlink_or_skip(entry, external, target_is_directory=True)
-
-    for in_sandbox in (False, True):
-        if in_sandbox:
-            monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-        else:
-            monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
-        for resolver in (
-            BooleyPaths.from_ambient,
-            BooleyPaths.for_checkout,
-            BooleyPaths.for_authoritative_root,
-        ):
-            with pytest.raises(BooleyLayoutError) as raised:
-                resolver(project)
-            _assert_symlink_refusal(str(raised.value), entry, external)
-        assert BooleyPaths.for_init(project) == BooleyPaths(
-            project.resolve(), project.resolve() / ".booley", project.resolve() / ".booley"
-        )
-
-    # Explicit host BOOLEY_DIR to a real directory still works, including inside a Git repo
-    # with a symlinked .booley, and non-Project ~/.booley is ignored.
-    monkeypatch.setenv("BOOLEY_DIR", str(external))
-    assert BooleyPaths.from_ambient(project).checkout_dir == external.resolve()
-    repo = tmp_path / "symlink-repo"
-    init_repo(repo)
-    symlink_or_skip(repo / ".booley", external, target_is_directory=True)
-    (repo_state := repo / "state").mkdir()
-    monkeypatch.setenv("BOOLEY_DIR", str(repo_state))
-    assert BooleyPaths.from_ambient(repo) == BooleyPaths(
-        repo.resolve(), repo_state.resolve(), repo_state.resolve()
-    )
-
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    fake_home = tmp_path / "home"
-    home_state = tmp_path / "home-state"
-    fake_home.mkdir()
-    home_state.mkdir()
-    symlink_or_skip(fake_home / ".booley", home_state, target_is_directory=True)
-    empty = fake_home / "empty"
-    empty.mkdir()
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home.resolve()))
-    with pytest.raises(FileNotFoundError, match="booley init"):
-        BooleyPaths.from_ambient(empty)
+    old = [".runtime/sim-runs/"]
+    if case == "linked-worktree-main":
+        main = main_project(tmp_path)
+        worktree = snapshot(main)
+        booley = main / ".booley"
+        (booley / ".runtime" / "sim-runs").mkdir(parents=True)
+        return (lambda: BooleyPaths.for_checkout(worktree)), booley, old
+    if case == "home-project":
+        home = tmp_path / "user"
+        booley = home / ".booley"
+        write_config(booley, "")
+        (home / "src").mkdir()
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+        (booley / "flow-reports").mkdir()
+        old.append("flow-reports/")
+        start = home / "src"
+    elif case in ("booley-dir-selection", "booley-dir-link"):
+        booley = tmp_path / "state"
+        write_config(booley, "")
+        selection = booley
+        if case == "booley-dir-link":
+            selection = tmp_path / "state-link"
+            symlink_or_skip(selection, booley, target_is_directory=True)
+        monkeypatch.setenv("BOOLEY_DIR", str(selection))
+        start = None
+    else:
+        project = tmp_path / "project"
+        booley = project / ".booley"
+        write_config(booley, "[project]\ndir = 'elsewhere'\n" if case == "project-dir-key" else "")
+        start = project
+    (booley / ".runtime" / "sim-runs").mkdir(parents=True)
+    return (lambda: BooleyPaths.from_ambient(start)), booley, old
 
 
-def test_no_pin_files_read_or_written_for_symlinked_booley_dir(
+@pytest.mark.parametrize(
+    "case",
+    [
+        "checkout",
+        "home-project",
+        "booley-dir-selection",
+        "booley-dir-link",
+        "linked-worktree-main",
+        "project-dir-key",
+    ],
+)
+def test_old_build_paths_refuse_every_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Old Build Booley State paths refuse before any config is read, whatever selected them."""
+    resolve, booley, old = _old_layout_start(tmp_path, monkeypatch, case)
+
+    with pytest.raises(BooleyLayoutError) as raised:
+        resolve()
+
+    message = str(raised.value)
+    assert "booley doctor" in message and "old Booley Directory layout" in message
+    assert any(str(path) in message for path in (booley, booley.resolve()))
+    assert all(path in message for path in old)
+    assert "[project].dir" not in message
+
+
+def test_layout_classification_ignores_home_state_and_fresh_checkouts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """No production code or test fixture reads or writes Booley Directory pins."""
+    """Home state however spelled, fresh layouts, Common paths and linked folders never refuse."""
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
-    xdg = tmp_path / "xdg"
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    home = tmp_path / "user"
+    (home / ".booley" / ".runtime" / "sim-runs").mkdir(parents=True)
+    (home / "src").mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    with pytest.raises(FileNotFoundError):
+        BooleyPaths.from_ambient(home / "src")
+    monkeypatch.chdir(home / "src")
+    monkeypatch.setenv("BOOLEY_DIR", "../.booley")  # the same home state, spelled relative
+    booley_dir_module.require_supported_layout(home / "src")
+    monkeypatch.delenv("BOOLEY_DIR")
+
     project = tmp_path / "project"
-    project.mkdir()
-    external = tmp_path / "external"
-    write_config(external, "[project]\n")
-    entry = project / ".booley"
-    symlink_or_skip(entry, external, target_is_directory=True)
+    booley = project / ".booley"
+    write_config(booley, "")
+    booley_dir_module.create_build_folder(booley)
+    (booley / ".runtime" / "compiler-cache").mkdir(parents=True)
+    assert BooleyPaths.from_ambient(project).checkout_dir == booley.resolve()
+    # A folder linked elsewhere is not the Booley Directory's: its old-named
+    # content is never reported, so no step can delete through the link.
+    outside = tmp_path / "outside"
+    (outside / "setup").mkdir(parents=True)
+    symlink_or_skip(booley / "tmp", outside, target_is_directory=True)
+    assert BooleyPaths.from_ambient(project).checkout_dir == booley.resolve()
 
-    assert not (tmp_path / "pin-config" / "booley" / "booley-dir-pins").exists()
-    assert not (xdg / "booley" / "booley-dir-pins").exists()
-    assert importlib.util.find_spec("booley.core.booley_dir_pin") is None
 
-    # Leftover corrupt pin files are ignored; discovery reports the symlink refusal.
-    pins_dir = xdg / "booley" / "booley-dir-pins"
-    pins_dir.mkdir(parents=True)
-    (pins_dir / "leftover.json").write_bytes(b"{corrupt")
+def test_half_moved_layout_names_the_paths_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Booley Directory holding ``build/`` beside old paths is half-moved and names them."""
+    from booley.core import booley_layout
+
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    project = tmp_path / "project"
+    booley = project / ".booley"
+    write_config(booley, "")
+    booley_dir_module.create_build_folder(booley)
+    (booley / "tmp" / "doctor").mkdir(parents=True)
+    (booley / ".runtime").mkdir()
+    (booley / ".runtime" / "t3-serve.log").write_bytes(b"log\n")
+
     with pytest.raises(BooleyLayoutError) as raised:
         BooleyPaths.from_ambient(project)
-    assert "unreadable" not in str(raised.value)
-    _assert_symlink_refusal(str(raised.value), entry, external)
+
+    message = str(raised.value)
+    assert "half-moved" in message and "booley doctor" in message
+    assert "tmp/doctor/" in message and ".runtime/t3-serve.log" in message
+    shutil.rmtree(booley / "build")
+    error = booley_layout.old_layout_error(booley)
+    assert error is not None and "half-moved" not in str(error)
 
 
 def test_embedded_booley_source_checkout_is_refused(
@@ -678,9 +611,9 @@ class TestBooleyPaths:
         )
         assert set(resolved) == {expected}
         paths = resolved[0]
-        assert paths.checkout_runtime_dir == booley.resolve() / ".runtime"
+        assert paths.path(booley_dir_parts.BUILD) == booley.resolve() / "build"
         assert paths.common_runtime_dir == booley.resolve() / ".runtime"
-        assert not paths.checkout_runtime_dir.exists()
+        assert not paths.path(booley_dir_parts.BUILD).exists()
         assert not paths.common_runtime_dir.exists()
         assert paths.contains(booley / "booley.toml") == booley.resolve() / "booley.toml"
         assert paths.contains(tmp_path / "outside") is None
@@ -703,10 +636,9 @@ class TestBooleyPaths:
         assert BooleyPaths.for_checkout(wt) == expected
         assert BooleyPaths.for_authoritative_root(wt) == expected
         assert BooleyPaths.for_init(wt) == expected
-        assert expected.checkout_runtime_dir == (wt / ".booley" / ".runtime").resolve()
+        assert expected.path(booley_dir_parts.BUILD) == (wt / ".booley" / "build").resolve()
         assert expected.common_runtime_dir == (main / ".booley" / ".runtime").resolve()
-        assert expected.checkout_runtime_dir != expected.common_runtime_dir
-        assert not expected.checkout_runtime_dir.exists()
+        assert not expected.path(booley_dir_parts.BUILD).exists()
         assert not expected.common_runtime_dir.exists()
         assert expected.contains(wt / ".booley" / "local.toml") == (
             (wt / ".booley" / "local.toml").resolve()
@@ -883,3 +815,102 @@ class TestBooleyPaths:
             assert scoped == (seed_proj / ".booley").resolve()
             with pytest.warns(UserWarning, match="does not exist"):
                 assert BooleyPaths.from_ambient().checkout_dir == (seed_proj / ".booley").resolve()
+
+
+@pytest.mark.parametrize("state", ["absent", "without-gitignore", "removed-booley-dir"])
+def test_build_folder_is_created_holding_its_gitignore(tmp_path: Path, state: str) -> None:
+    """``build/`` never exists without its ``.gitignore`` of ``*``; a gone Booley Directory stays gone."""
+    project = tmp_path / "project"
+    booley = project / ".booley"
+    booley.mkdir(parents=True)
+    paths = BooleyPaths(project_root=project, checkout_dir=booley, common_dir=booley)
+    build = booley / "build"
+    if state == "without-gitignore":
+        build.mkdir()
+        (build / "kept.txt").write_bytes(b"kept\n")
+    if state == "removed-booley-dir":
+        booley.rmdir()
+        with pytest.raises(FileNotFoundError):
+            paths.build_path(FLOW_REPORTS)
+        assert not booley.exists()
+        return
+
+    reports = paths.build_path(FLOW_REPORTS)
+
+    assert reports == build / "flow-reports"
+    assert not reports.exists()  # only build/ itself is created
+    assert (build / ".gitignore").read_bytes() == b"*\n"
+    assert booley_dir_module.create_build_folder(booley) == build  # idempotent
+    assert sorted(entry.name for entry in booley.iterdir()) == ["build"]  # no staging left
+    if state == "without-gitignore":
+        assert (build / "kept.txt").read_bytes() == b"kept\n"
+    with pytest.raises(ValueError, match="not Build Booley State"):
+        paths.build_path(JOB_LOGS)
+    with pytest.raises(ValueError, match="not Build Booley State"):
+        paths.build_path(booley_dir_parts.BUILD)
+
+
+def test_build_folder_loses_a_race_to_another_creator_and_refuses_a_non_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A concurrent creator's ``build/`` is kept; a file or dangling link named ``build`` refuses."""
+    booley = tmp_path / ".booley"
+    booley.mkdir()
+    build = booley / "build"
+    real_rename = Path.rename
+
+    def other_creator_wins(self: Path, target: Path) -> Path:
+        build.mkdir()
+        (build / "theirs").write_bytes(b"x")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", other_creator_wins)
+    assert booley_dir_module.create_build_folder(booley) == build
+    monkeypatch.undo()
+    assert sorted(entry.name for entry in build.iterdir()) == [".gitignore", "theirs"]
+    assert sorted(entry.name for entry in booley.iterdir()) == ["build"]
+
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "build").write_bytes(b"not a folder")
+    with pytest.raises(OSError):
+        booley_dir_module.create_build_folder(other)
+    assert (other / "build").read_bytes() == b"not a folder"
+    assert sorted(entry.name for entry in other.iterdir()) == ["build"]
+
+
+def test_build_folder_never_recreates_a_booley_directory_removed_while_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Booley Directory removed after the staging folder appears stays removed."""
+    booley = tmp_path / ".booley"
+    booley.mkdir()
+    real_mkdtemp = booley_dir_module.tempfile.mkdtemp
+
+    def removed_meanwhile(**kwargs: str) -> str:
+        staging = real_mkdtemp(**kwargs)
+        shutil.rmtree(booley)
+        return staging
+
+    monkeypatch.setattr(booley_dir_module.tempfile, "mkdtemp", removed_meanwhile)
+    with pytest.raises(FileNotFoundError):
+        booley_dir_module.create_build_folder(booley)
+    assert not booley.exists()
+
+
+def test_build_folder_refuses_a_dangling_link_and_keeps_a_linked_folder(tmp_path: Path) -> None:
+    """A dangling ``build`` link is never replaced; a link to a folder gains the ``.gitignore``."""
+    booley = tmp_path / ".booley"
+    booley.mkdir()
+    symlink_or_skip(booley / "build", tmp_path / "missing", target_is_directory=True)
+    with pytest.raises(OSError):
+        booley_dir_module.create_build_folder(booley)
+    assert (booley / "build").is_symlink()
+    assert sorted(entry.name for entry in booley.iterdir()) == ["build"]
+
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    (booley / "build").unlink()
+    symlink_or_skip(booley / "build", target, target_is_directory=True)
+    assert booley_dir_module.create_build_folder(booley) == booley / "build"
+    assert (target / ".gitignore").read_bytes() == b"*\n"

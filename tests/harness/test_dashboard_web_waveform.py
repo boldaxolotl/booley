@@ -605,7 +605,7 @@ def test_waveform_routes_resolve_view_record_and_enforce_limits_and_refusals(
         )
         # 257-row inline trace_info and tampered 257-row record are refused with 400.
         assert _info(client, world.wt, trace, [f"tb.s{i}" for i in range(257)]).status_code == 400
-        rec_file = world.wt / ".booley" / ".runtime" / "bwave" / "views" / f"{rec.record_id}.json"
+        rec_file = world.wt / ".booley" / "build" / "bwave" / "views" / f"{rec.record_id}.json"
         tampered = json.loads(rec_file.read_text(encoding="utf-8"))
         tampered["selection"]["rows"] = [
             {"name": f"tb.s{i}", "radix": "h", "color": None} for i in range(257)
@@ -636,7 +636,7 @@ def test_waveform_routes_resolve_view_record_and_enforce_limits_and_refusals(
 def test_view_record_named_trace_is_isolated_to_its_worktree(world, tmp_path, monkeypatch):
     fake = _engine(tmp_path, monkeypatch)
     trace = _view_record(world, world.main)
-    main_views = world.main / ".booley" / ".runtime" / "bwave" / "views"
+    main_views = world.main / ".booley" / "build" / "bwave" / "views"
     rec_id = next(main_views.glob("*.json")).stem
 
     with _client(world) as client:
@@ -1012,15 +1012,11 @@ def _seed_sim_card_jobs(world, tmp_path: Path) -> tuple[Path, Path, Path, Path]:
     )
     _seed_sim_trace(world, "run-none", world.wt, "uart", [{"name": "t0", "trace": None}])
 
+    build = world.wt / ".booley" / "build"
     web_tests._job(
-        world,
-        "run-standalone",
-        world.wt,
-        session=None,
-        report={},
-        standalone_report_root=world.wt / ".booley",
+        world, "run-standalone", world.wt, session=None, report={}, standalone_report_root=build
     )
-    st_dir = world.wt / ".booley" / "flow-reports" / "sim" / "run-standalone" / "targets" / "uart"
+    st_dir = build / "flow-reports" / "sim" / "run-standalone" / "targets" / "uart"
     st_first, st_second = tmp_path / "st1.fst", tmp_path / "st2.fst"
     st_first.write_bytes(MINIMAL_FST_BYTES)
     st_second.write_bytes(MINIMAL_FST_BYTES)
@@ -1107,7 +1103,7 @@ def test_sim_card_waveform_link_opens_default_view_and_unbuilt_store_shows_note(
 
         # Once bwave gui builds the VCD's converted store, re-polling gains a clickable link.
         digest = hashlib.sha256(str(vcd_trace.resolve()).encode("utf-8")).hexdigest()[:12]
-        converted = checkout / ".booley" / ".runtime" / "bwave" / "stores" / f"raw-{digest}.fst"
+        converted = checkout / ".booley" / "build" / "bwave" / "stores" / f"raw-{digest}.fst"
         converted.parent.mkdir(parents=True, exist_ok=True)
         converted.write_bytes(MINIMAL_FST_BYTES)
         rows_after_build = _snapshot_by_run(client, checkout)
@@ -1212,7 +1208,7 @@ def test_waveform_open_returns_json_errors_on_bad_listing_empty_trace_and_write_
                 {"data": {**LISTING["data"], "signal_count": len(long_sigs), "signals": long_sigs}}
             )
         )
-        blocker = world.wt / ".booley" / ".runtime" / "bwave" / "views"
+        blocker = world.wt / ".booley" / "build" / "bwave" / "views"
         blocker.parent.mkdir(parents=True, exist_ok=True)
         blocker.write_bytes(b"not-a-directory")
         write_err = _open(client, world.wt, trace, follow_redirects=False)
@@ -1352,7 +1348,7 @@ def test_link_route_builds_inline_and_spillover_links_without_altering_existing_
     from booley.bwave import view_records, view_url
 
     trace = name(world, world.wt)
-    views = world.wt / ".booley" / ".runtime" / "bwave" / "views"
+    views = world.wt / ".booley" / "build" / "bwave" / "views"
     with _picker_client(world) as c:
         short = _link(
             c,
@@ -1396,7 +1392,7 @@ def test_link_route_refuses_unnamed_traces_unbuilt_stores_and_invalid_selections
     unbuilt = world.wt / "sim" / "unbuilt.fst"
     unbuilt.write_bytes(b"not-an-fst")
     sessions.register_trace(unbuilt, "b", store=sessions.session_store(world.wt))
-    views = world.wt / ".booley" / ".runtime" / "bwave" / "views"
+    views = world.wt / ".booley" / "build" / "bwave" / "views"
     bad: list[dict[str, object]] = [
         {"worktree": str(world.main)},
         {"worktree": "rel/wt"},
@@ -1469,7 +1465,7 @@ def test_link_route_enforces_post_guard_before_git_or_disk_reads(
 ):
     git_fake = GitCommandFake.install(monkeypatch)
     git_fake.answer("worktree", returncode=128)
-    views = world.wt / ".booley" / ".runtime" / "bwave" / "views"
+    views = world.wt / ".booley" / "build" / "bwave" / "views"
     hdrs = {"content-type": "application/json", **headers}
     with _picker_client(world) as c:
         resp = c.post(

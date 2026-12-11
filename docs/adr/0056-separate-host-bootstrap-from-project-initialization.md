@@ -33,7 +33,8 @@ caches and user-owned files. For both commands, `--check-only` returns 0 when
 current, 1 when work is pending, and 2 when inspection cannot complete or the
 environment is invalid. Host Bootstrap and Project Initialization reconcile
 images through the same authoritative lifecycle module using explicit host and
-Project scopes, and host-side Doctor consumes the same structured readiness.
+Project scopes, and `booley host doctor` consumes the same structured
+readiness.
 
 ## Considered options
 

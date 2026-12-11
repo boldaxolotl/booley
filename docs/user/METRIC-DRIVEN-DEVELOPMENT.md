@@ -158,15 +158,6 @@ Here `synth_core` must meet its area and timing bounds, `sim_core` must lint
 clean, finish the `smoke` test within 1000 cycles and reach 90 percent line
 coverage, and `sim_fifo` only reports how many tests fail.
 
-<details markdown>
-<summary>In stealth mode</summary>
-
-Booley reads the rules from the committed `HEAD` of the Booley Directory's own
-repository, so commit `metrics.toml` there with `git -C .booley commit`.
-See [Stealth Mode](STEALTH.md).
-
-</details>
-
 ## Check the file
 
 `booley measure --validate` checks the `metrics.toml` of your working tree. It
@@ -197,7 +188,6 @@ metric lists the metrics of its Flow instead.
 [sim_core.coverage] line_coverage_min: line_coverage must be within [0, 100], got 100.01
   write instead: line_coverage_min = 100
 ```
-
 
 `--validate` also warns when a per-clock key or a tracked metric names a clock
 that no stored measurement of its table reported, and lists the clocks that
@@ -306,15 +296,6 @@ since the Base under **Changed files**, and marks the header amber when
 `metrics.toml`, `tests.toml`, or coverage waivers changed. It never blocks on
 those edits; inspect the exact changes in `git diff` or pull request review.
 
-<details markdown>
-<summary>In stealth mode</summary>
-
-Your rules are compared with the Booley Directory's own repository, including
-rules committed in its local `main` but not yet pushed. `--base` moves only the
-Base of your RTL. See [Stealth Mode](STEALTH.md).
-
-</details>
-
 ## Base runs
 
 The Base is the merge-base of your commit with the default branch; `--base`
@@ -325,15 +306,6 @@ exists, the report adds the Δ column and warns where a metric got worse.
 Without one, the report prints the command to create it:
 `booley measure --all <base>`. A commit on the default branch's own history
 has no Base; name an earlier commit with `--base`.
-
-<details markdown>
-<summary>In stealth mode</summary>
-
-The base run is the latest run of the Base's tree measured under the same
-rules as your rules comparison. When no run was, the latest run of that tree is
-used and the report says "its rules differ". See [Stealth Mode](STEALTH.md).
-
-</details>
 
 ## Limits
 

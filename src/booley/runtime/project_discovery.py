@@ -10,10 +10,11 @@ from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Literal, overload
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, contains
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.checkout_role import SourceCheckoutProjectError, require_project_checkout
-from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, WORK_DIR
+from booley.core.sandbox_layout import WORK_DIR
 from booley.runtime.runtime_context import located_worktree_owner
 
 
@@ -45,11 +46,9 @@ def _data_root(
             return parent
         if parent in checkouts:
             break
-    configured = [os.environ.get("BOOLEY_DIR")]
-    if os.environ.get("BOOLEY_CONTAINER") == "1":
-        configured.append(BOOLEY_DIR_TARGET)
+    configured = os.environ.get("BOOLEY_DIR")
     directories = chain(
-        (Path(value).resolve() for value in configured if value),
+        (Path(configured).resolve(),) if configured else (),
         (
             data.resolve()
             for checkout in checkouts
@@ -207,7 +206,7 @@ def _session_owner(checkout: Path) -> Path:
     """
     from booley.runtime.project_repositories import GitDirectoryInspectionError, git_directories
 
-    owner = located_worktree_owner(checkout, ("worktrees",))
+    owner = located_worktree_owner(checkout, (booley_dir_parts.WORKTREES,))
     if owner is not None:
         return owner
     try:
@@ -285,17 +284,15 @@ def discover_session_context(
         location = checkout
         if invocation_cwd is not None and invocation_cwd.resolve().is_relative_to(checkout):
             location = invocation_cwd.resolve()
-        cwd = sandbox_mount_path(owner, data, location)
+        cwd = sandbox_mount_path(owner, location)
     return SessionContext(owner, checkout, data, cwd)
 
 
-def sandbox_mount_path(project_root: Path, booley_dir: Path, location: Path) -> str | None:
-    """Map resolved host *location* into the Project's Sandbox mounts, or ``None`` outside them."""
-    mounts = ((project_root, WORK_DIR), (booley_dir.resolve(), BOOLEY_DIR_TARGET))
-    for source, target in mounts:
-        if location.is_relative_to(source):
-            # Container paths are POSIX even when the host is Windows.
-            return PurePosixPath(target, *location.relative_to(source).parts).as_posix()
+def sandbox_mount_path(project_root: Path, location: Path) -> str | None:
+    """Map resolved host *location* into the Project's ``/work`` mount, or ``None`` outside it."""
+    if location.is_relative_to(project_root):
+        # Container paths are POSIX even when the host is Windows.
+        return PurePosixPath(WORK_DIR, *location.relative_to(project_root).parts).as_posix()
     return None
 
 

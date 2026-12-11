@@ -23,9 +23,12 @@ from tests.memory_budget_support import measure_or_fall_back, pin_budget
 from tests.python_command_support import interpreter_first_path, python_path_entry
 
 _SOURCE_ROOT = Path(__file__).resolve().parents[1]
+_SCRIPTS_DIR = _SOURCE_ROOT / ".github" / "scripts"
 
-# Ensure src/ is importable (fallback when not installed via pip install -e .)
+# Ensure src/ and .github/scripts/ are importable (fallback when not installed via pip install -e .)
 sys.path.insert(0, str(_SOURCE_ROOT / "src"))
+if _SCRIPTS_DIR.is_dir() and str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
 
 pytest_plugins = [
     "tests.timeout_evidence",
@@ -155,9 +158,9 @@ def subprocesses_run_the_test_interpreter(
 ) -> None:
     """A launched bare ``python3``, ``python`` or ``fusesoc`` must come from the test interpreter.
 
-    Production launches adapters as ``python3 -m booley...`` and FuseSoC as
-    ``fusesoc``; both resolve from ``PATH``, which on a developer host finds the
-    system interpreter and a user-site FuseSoC. Putting the interpreter shims and
+    Production launches adapters as ``python3 -m booley...``, and tests may run a
+    bare ``fusesoc``; both resolve from ``PATH``, which on a developer host finds
+    the system interpreter and a user-site FuseSoC. Putting the interpreter shims and
     its scripts directory first makes children independent of the host. Tests that
     set their own ``PATH`` keep precedence. Like the ``PYTHONPATH`` fixture, this
     covers test bodies and function-scoped fixtures, not module or session
@@ -207,6 +210,15 @@ def isolated_git_excludes(
     empty = tmp_path / "empty-excludes"
     empty.write_bytes(b"")
     return empty
+
+
+def running_as_root() -> bool:
+    """Whether the test process is POSIX root, which ignores permission bits.
+
+    Hosts without ``os.geteuid`` have no root user in that sense.
+    """
+    geteuid = getattr(os, "geteuid", None)
+    return geteuid is not None and geteuid() == 0
 
 
 def symlink_or_skip(link: Path, target: Path | str, **kwargs: object) -> None:
@@ -335,7 +347,7 @@ def _configure_test_profile(config: pytest.Config) -> None:
         )
     if profile == "full" and not hasattr(config, "workerinput") and not config.option.help:
         _validate_full_selection(config)
-        from booley.dev_support.test_profiles import BWAVE_BUILD, native_test_problem
+        from test_profiles import BWAVE_BUILD, native_test_problem
 
         problem = native_test_problem(_SOURCE_ROOT)
         if problem:
@@ -347,7 +359,7 @@ def _native_source_test_binary(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     if request.node.get_closest_marker("native_bwave"):
-        from booley.dev_support.test_profiles import native_test_binary
+        from test_profiles import native_test_binary
 
         binary = native_test_binary(_SOURCE_ROOT)
         monkeypatch.setenv("BOOLEY_BWAVE_BIN", str(binary))
@@ -438,11 +450,11 @@ def prune_orphan_basetemps(config: pytest.Config) -> None:
     """Claim and record this checkout's tools-cache basetemp; prune those of removed checkouts.
 
     Controller only: xdist workers share the controller's basetemp, and one
-    prune per session is enough. See ``booley.dev_support.pytest_basetemp``.
+    prune per session is enough. See ``.github/scripts/pytest_basetemp.py``.
     """
     if hasattr(config, "workerinput"):
         return
-    from booley.dev_support.pytest_basetemp import BasetempLockError, record_and_prune
+    from pytest_basetemp import BasetempLockError, record_and_prune
 
     stack = ExitStack()
     try:
@@ -453,7 +465,7 @@ def prune_orphan_basetemps(config: pytest.Config) -> None:
 
 
 # (report, fingerprint) of a controller run that writes Cobertura XML; see
-# booley.dev_support.changed_line_coverage.
+# .github/scripts/changed_line_coverage.py.
 _COVERAGE_STAMP = pytest.StashKey[tuple[Path, str]]()
 _SESSION_PASSED = pytest.StashKey[bool]()
 
@@ -464,7 +476,7 @@ def _begin_coverage_stamp(config: pytest.Config) -> None:
     xml = reports.get("xml") if isinstance(reports, dict) else None
     if not xml or hasattr(config, "workerinput"):
         return
-    from booley.dev_support.changed_line_coverage import begin_stamp
+    from changed_line_coverage import begin_stamp
 
     report = Path(xml).resolve()
     config.stash[_COVERAGE_STAMP] = (report, begin_stamp(_SOURCE_ROOT, report))
@@ -481,7 +493,7 @@ def pytest_unconfigure(config: pytest.Config) -> None:
 
     stamp = config.stash.get(_COVERAGE_STAMP, None)
     if stamp is not None and config.stash.get(_SESSION_PASSED, False):
-        from booley.dev_support.changed_line_coverage import finish_stamp
+        from changed_line_coverage import finish_stamp
 
         finish_stamp(_SOURCE_ROOT, *stamp)
 
@@ -629,6 +641,22 @@ def _isolate_host_config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     fallback delete it.
     """
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+
+
+@pytest.fixture(autouse=True)
+def _fresh_agent_settings() -> Iterator[None]:
+    """Start and end each test with no agent settings or Runtime backend installed.
+
+    Both are cached once per process, and a launch-picked default CLI is checked for
+    a usable credential before a Specialist's first call. Without this, settings an
+    earlier test in the same worker installed (a host-side ``booley doctor`` loads
+    them) would decide a later test's Agent CLI.
+    """
+    from booley.runtime.agents import set_backend_config
+
+    set_backend_config(None)
+    yield
+    set_backend_config(None)
 
 
 @pytest.fixture(autouse=True)

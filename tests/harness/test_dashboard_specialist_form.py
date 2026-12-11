@@ -37,7 +37,7 @@ FULLEST = {
 }
 
 COVERAGE_FULLEST = {
-    "coverage_record": ".booley/flow-reports/sim/3/targets/sim_fifo/coverage.json",
+    "coverage_record": ".booley/build/flow-reports/sim/3/targets/sim_fifo/coverage.json",
     "instruction": "focus the FIFO",
     "more": "on",
     "max_turns": "9",
@@ -172,7 +172,7 @@ def test_finished_coverage_records_are_listed_newest_first_with_target_and_date(
 ):
     monkeypatch.setenv("BOOLEY_LOCAL_TIMEZONE", "+00:00")
     worktree = tmp_path / "wt"
-    reports = worktree / ".booley" / "flow-reports" / "sim"
+    reports = worktree / ".booley" / "build" / "flow-reports" / "sim"
     write_coverage_record(reports / "2", "sim_fifo")
     write_coverage_record(reports / "10", "sim_fifo")
     write_coverage_record(reports / "10", "sim_wide")
@@ -192,7 +192,7 @@ def test_finished_coverage_records_are_listed_newest_first_with_target_and_date(
         SimRun(outside, "not a time"),
     ]
     found = finished_coverage_records(worktree, runs)
-    base = ".booley/flow-reports/sim"
+    base = ".booley/build/flow-reports/sim"
     assert [choice.path for choice in found] == [
         f"{base}/2/targets/sim_fifo/coverage.json",
         f"{base}/10/targets/sim_fifo/coverage.json",
@@ -211,7 +211,7 @@ def test_finished_coverage_records_are_listed_newest_first_with_target_and_date(
 def test_an_unreadable_coverage_record_does_not_hide_the_readable_ones(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    reports = tmp_path / "wt" / ".booley" / "flow-reports" / "sim"
+    reports = tmp_path / "wt" / ".booley" / "build" / "flow-reports" / "sim"
     write_coverage_record(reports / "1", "sim_a")
     write_coverage_record(reports / "1", "sim_b")
     real_is_file = Path.is_file
@@ -226,5 +226,5 @@ def test_an_unreadable_coverage_record_does_not_hide_the_readable_ones(
         tmp_path / "wt", [SimRun(reports / "1", "2024-03-01T10:00:00Z")]
     )
     assert [choice.path for choice in found] == [
-        ".booley/flow-reports/sim/1/targets/sim_b/coverage.json"
+        ".booley/build/flow-reports/sim/1/targets/sim_b/coverage.json"
     ]

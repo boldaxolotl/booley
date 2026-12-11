@@ -31,7 +31,7 @@ from booley.flows.sim.mode import SimulationMode
 from booley.flows.sim.request import SimRequest
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.terminal_progress import current_progress
-from booley.fusesoc.fusesoc_registry import ResolvedFile
+from booley.fusesoc.target_setup import ResolvedFile
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.mcp.flow_adapter import flow_schema
 from booley.targets.catalog import TargetCatalog
@@ -590,7 +590,7 @@ def test_one_target_executes_only_authenticated_make_and_resolves_its_build_budg
     log = tmp_path / "reports/sim/1/artifacts/sim_sim_dut/run.log"
     assert log.read_text(encoding="utf-8").startswith("complete compiler output")
     # An elaboration-only build is never promoted, so its generation is pruned.
-    slots = list(tmp_path.glob(".booley/.runtime/edalize/sim/*/lease.lock"))
+    slots = list(tmp_path.glob(".booley/build/edalize/sim/*/lease.lock"))
     assert len(slots) == 1
     assert list((slots[0].parent / "g").iterdir()) == []
 

@@ -18,6 +18,7 @@ from booley.config.gateway import (
     gateway_model_pin_from_env,
 )
 from booley.config.sandbox import SANDBOX_IMAGE, project_sandbox_image
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.core.boundary import as_dict
 from booley.core.config_paths import resolve_toml
@@ -33,9 +34,8 @@ logger = logging.getLogger(__name__)
 AGENT_CLIS = ("claude", "codex")
 _MODEL_PREFIX_CLI = (("claude-", "claude"), ("gpt-", "codex"))
 
-# The CLI used when nothing else names one. Claude — never codex — so a
-# missing/dropped config degrades to Booley's actual backend instead of an
-# unauthenticated Codex call that 401s.
+# The placeholder default CLI when nothing names one and the Sandbox offers none; the
+# launch replaces a placeholder with the first usable offered CLI (Runtime).
 _DEFAULT_PROVIDER = "claude"
 
 # [agent] auth: which credential each Agent CLI must bill. A missing ``auth`` is
@@ -65,8 +65,8 @@ VALID_AUTH_MODES = ("subscription", "api_key")
 _ENV_AUTH_MODES = (*VALID_AUTH_MODES, GATEWAY_AUTH, VISITOR_AUTH)
 DEFAULT_AUTH = "subscription"
 
-# remoteEnv key of a Booley-issued Sandbox spec recording its allowed Agent CLIs and
-# each CLI's policy, as ``claude=subscription,codex=api_key`` in ``[agent] clis`` order.
+# remoteEnv key of a Booley-issued Sandbox spec recording its Agent CLIs and each CLI's
+# policy, as ``claude=subscription,codex=api_key``, Claude first.
 AGENT_CLIS_ENV = "BOOLEY_AGENT_CLIS"
 
 
@@ -107,7 +107,7 @@ def decode_cli_policies(raw: str, *, legacy_auto: bool = False) -> dict[str, str
 
 
 # The agents whose model may be pinned in ``[models]``: each is a Specialist that runs
-# as its own `python -m booley.dev_support.<name>` subprocess and re-reads booley.toml,
+# as its own `booley specialist <name>` subprocess and re-reads booley.toml,
 # so the key must equal ``Specialist.name``. Explicit rather than derived from the MCP
 # registry (importing it would drag the endpoint packages into the config layer); a
 # cross-check test fails if a new Specialist is added without extending this set.
@@ -164,7 +164,7 @@ def cli_for_model(model: str) -> str | None:
 def required_agent_clis(default_cli: str, models: object) -> frozenset[str]:
     """The Agent CLIs a Project cannot run without.
 
-    The default CLI, and each CLI a ``[models]`` pin runs a Specialist on. *models*
+    *default_cli*, and each CLI a ``[models]`` pin runs a Specialist on. *models*
     is the raw ``[models]`` value, read fail-soft: a non-table, a non-string pin, or an
     unknown model prefix adds nothing (``agent.backend-health`` reports an invalid one).
     """
@@ -201,9 +201,11 @@ class AgentSettings:
     """Validated agent, model, sandbox, and job settings consumed by Runtime."""
 
     default_cli: str = _DEFAULT_PROVIDER
-    # The Agent CLIs this Project may run; empty means just the default CLI.
-    clis: tuple[str, ...] = ()
-    # One auth policy per listed CLI; an unlisted CLI reads as ``subscription``.
+    # True when ``default_cli`` is a placeholder (the first offered CLI, else Claude) that
+    # the launch replaces with the first usable offered CLI (``booley.runtime.agents``).
+    # Every config load sets it; a caller building settings by hand may name the CLI.
+    default_picked_at_launch: bool = False
+    # One auth policy per Agent CLI (an issued Sandbox offers both).
     auth: Mapping[str, str] = field(default_factory=dict)
     # [models]: Specialist name -> pinned model ID. Absent = the default CLI's built-in model.
     # A ``tuple`` value is the hidden fallback list (ADR 0084 amendment, #2836): models tried
@@ -216,8 +218,7 @@ class AgentSettings:
     effort_pin: str | None = None
 
     def __post_init__(self) -> None:
-        """Freeze caller-owned mappings and default the CLI set to the default CLI."""
-        object.__setattr__(self, "clis", self.clis or (self.default_cli,))
+        """Freeze caller-owned mappings."""
         object.__setattr__(self, "auth", MappingProxyType(dict(self.auth)))
         object.__setattr__(
             self, "specialist_models", MappingProxyType(dict(self.specialist_models))
@@ -303,34 +304,21 @@ class AgentSettings:
 _agent_settings: AgentSettings | None = None
 
 
-def _gateway_pin(auth: Mapping[str, str]) -> GatewayModelPin:
-    """The env model/effort pin; empty unless Codex's policy is the gateway."""
-    if auth.get("codex") == GATEWAY_AUTH:
+def _gateway_pin(offered: tuple[str, ...], auth: Mapping[str, str]) -> GatewayModelPin:
+    """The env model/effort pin; empty unless Specialists may run Codex on the gateway."""
+    if "codex" in offered and auth.get("codex") == GATEWAY_AUTH:
         return gateway_model_pin_from_env()
     return GatewayModelPin()
-
-
-def _unresolved_provider_error() -> BackendConfigError:
-    return BackendConfigError(
-        "Agent provider unresolved inside container: BOOLEY_PRIMARY_PROVIDER "
-        "is unset, no booley.toml with an [agent] default was found at "
-        "BOOLEY_DIR, and BOOLEY_AGENT_APP names no provider. "
-        "If you are running a specialist directly (e.g. "
-        "`python -m booley.dev_support.reviewer ...`), pin the backend with one "
-        "of:\n"
-        "  * export BOOLEY_PRIMARY_PROVIDER=claude   # or codex\n"
-        '  * add an [agent] default = "claude" block to booley.toml\n'
-        "In a developer run this instead means the propagation broke — "
-        "rebuild the sandbox image if it predates the provider hand-off."
-    )
 
 
 @dataclass(frozen=True)
 class DeclaredAgent:
     """What ``[agent]`` declares before the environment or ``[models]`` is consulted.
 
-    ``default`` is ``default``, else its ``provider`` alias, else the first of ``clis``;
-    ``auth`` is one policy for every listed CLI, or a ``{cli: policy}`` table.
+    ``clis`` and ``default`` are the retired keys (``default`` is ``default``, else its
+    ``provider`` alias, else the first of ``clis``): only :func:`retired_cli_keys` and
+    ``booley init`` read them. ``auth`` is one policy for every Agent CLI, or a
+    ``{cli: policy}`` table.
     """
 
     clis: tuple[str, ...] | None = None
@@ -359,8 +347,8 @@ def parse_agent_section(
     *keep_retired_auth*: the two readers that repair or report it (``booley init`` and
     Doctor) keep it so they can name the replacement.
 
-    Environment-free, so every reader agrees on it; the checks that need the effective
-    CLI set (an environment hand-off can change it) live in :func:`resolve_agent_clis`.
+    Environment-free, so every reader agrees on it. ``clis`` and ``default`` are retired:
+    :func:`retired_cli_keys` decides whether a load refuses or ignores them.
     """
     raw_clis, clis = agent.get("clis"), None
     if raw_clis is not None:
@@ -397,7 +385,7 @@ def _retired_auth_error(where: str) -> BackendConfigError:
     """The load error for ``auth = "auto"``; *where* names the string or table entry."""
     return RetiredAuthError(
         f'booley.toml {where} = {RETIRED_AUTH!r} is retired; set "subscription" or '
-        '"api_key" (booley doctor names the one your credentials suggest), or re-run booley init'
+        '"api_key", or re-run booley init'
     )
 
 
@@ -432,23 +420,53 @@ def _parse_auth(
     return table
 
 
-def resolve_default_cli(declared: DeclaredAgent | None) -> tuple[str, str] | None:
-    """The default Agent CLI and its source, or ``None`` when no source names one.
+_RETIRED_CLI_KEYS = ("clis", "default", "provider")
 
-    Precedence (shared by every loader and Doctor): ``BOOLEY_PRIMARY_PROVIDER``, the
-    declared default, then ``BOOLEY_AGENT_APP``.
+
+def retired_cli_keys(data: Mapping[str, Any]) -> tuple[str, ...]:
+    """The retired ``[agent]`` CLI keys present in *data*, which every load then ignores.
+
+    Raises ``BackendConfigError`` when honoring them would move Specialists off Claude
+    (a declared default other than Claude, or a ``clis`` set without Claude): the text
+    gives the ``[models]`` lines that keep each unpinned Specialist on that CLI. A
+    malformed value keeps :func:`parse_agent_section`'s shape error.
     """
-    env_cli = (os.environ.get("BOOLEY_PRIMARY_PROVIDER") or "").strip()
-    if env_cli in AGENT_CLIS:
-        return env_cli, "BOOLEY_PRIMARY_PROVIDER"
-    if env_cli:
-        logger.warning("Ignoring unknown BOOLEY_PRIMARY_PROVIDER %r", env_cli)
-    if declared is not None and declared.default is not None:
-        return declared.default, "[agent] default"
-    from booley.config import agent_app
+    agent = data.get("agent", {})
+    section = agent if isinstance(agent, dict) else {}
+    declared = parse_agent_section(section, keep_retired_auth=True)
+    present = tuple(key for key in _RETIRED_CLI_KEYS if key in section)
+    if declared.default not in (None, "claude"):
+        cli = declared.default
+    elif declared.clis and "claude" not in declared.clis:
+        cli = declared.clis[0]
+    else:
+        return present
+    keys = ", ".join(present)
+    models = data.get("models")
+    pinned = set(models) if isinstance(models, dict) else set()
+    lines = "".join(
+        f'\n{name} = "{_DEFAULT_SPECIALIST_MODEL[cli]}"' for name in sorted(SPECIALISTS - pinned)
+    )
+    keep = f"To keep them on {cli}, add:\n[models]{lines}\nthen delete" if lines else "Delete"
+    raise BackendConfigError(
+        f"booley.toml uses retired [agent] {keys}: Specialists now run on the first usable "
+        f"Agent CLI, Claude Code first. {keep} [agent] {keys}."
+    )
 
-    app = agent_app.resolved_app((os.environ.get("BOOLEY_AGENT_APP") or "").strip())
-    return (app, "BOOLEY_AGENT_APP") if app in AGENT_CLIS else None
+
+NO_AGENT_CLI_OFFERED = "this Sandbox offers no Agent CLI"
+
+
+def offered_agent_clis() -> tuple[str, ...]:
+    """The Agent CLIs a launch may pick its default from, Claude before Codex.
+
+    Inside a Sandbox, those :func:`sandbox_agent_clis` allows (empty when it allows
+    none); on the host, every Agent CLI. Reads the environment only, no credential.
+    """
+    if not inside_session_runtime():
+        return AGENT_CLIS
+    allowed = sandbox_agent_clis()
+    return tuple(cli for cli in AGENT_CLIS if cli in allowed)
 
 
 def visitor_mode_honoured() -> bool:
@@ -504,35 +522,40 @@ def unrecorded_cli_policy(cli: str, project_root: Path) -> str:
     return VISITOR_AUTH if policy == GATEWAY_AUTH else policy
 
 
-def _declared_policies(declared: DeclaredAgent, clis: tuple[str, ...]) -> dict[str, str]:
-    """One declared policy per listed CLI: ``[agent] auth``, else ``subscription``."""
+def _declared_policies(declared: DeclaredAgent) -> dict[str, str]:
+    """One declared policy per Agent CLI, Claude first.
+
+    The ``[agent.auth]`` entry, else a string ``[agent] auth`` the CLI accepts, else
+    ``subscription``. A string ``gateway`` routes Codex only, so Claude then bills its
+    subscription.
+    """
     auth = declared.auth
     if isinstance(auth, str):
-        if auth == GATEWAY_AUTH and "claude" in clis:
-            raise BackendConfigError(
-                "booley.toml [agent] auth='gateway' routes Codex only but claude is listed; "
-                "use an [agent.auth] table: codex = 'gateway'"
-            )
-        return dict.fromkeys(clis, policy_in_force(auth))
-    unlisted = [cli for cli in auth or {} if cli not in clis]
-    if unlisted:
-        raise BackendConfigError(f"booley.toml [agent.auth] {unlisted[0]} is not in [agent] clis")
-    return {cli: policy_in_force((auth or {}).get(cli)) for cli in clis}
+        return {
+            cli: policy_in_force(None if auth == GATEWAY_AUTH and cli == "claude" else auth)
+            for cli in AGENT_CLIS
+        }
+    return {cli: policy_in_force((auth or {}).get(cli)) for cli in AGENT_CLIS}
 
 
-def _auth_policies(
-    declared: DeclaredAgent, clis: tuple[str, ...], default_cli: str, *, lazy: bool
-) -> dict[str, str]:
-    """One policy per listed CLI: the declared one, then the environment hand-off."""
-    policies = _declared_policies(declared, clis)
-    if lazy and (recorded := _recorded_cli_policies()):  # an issued spec: the record rules
-        policies.update({cli: p for cli, p in recorded.items() if cli in policies})
+def _auth_policies(declared: DeclaredAgent, *, lazy: bool) -> dict[str, str]:
+    """One policy per Agent CLI: the declared one, then the issued record or the hand-off.
+
+    A hand-written spec's hand-off applies to every Agent CLI, so whichever CLI the
+    launch picks bills under it. Inside a Sandbox every path reads the environment, so
+    Booley's own calls bill as a Specialist launch does; on the host only *lazy* does.
+    """
+    policies = _declared_policies(declared)
+    inside = inside_session_runtime()
+    from_env = lazy or inside
+    if from_env and (recorded := _recorded_cli_policies()):  # an issued spec: the record rules
+        policies.update(recorded)
     elif gateway_handoff_active():
-        if "codex" in policies:
-            policies["codex"] = GATEWAY_AUTH
-    elif lazy and env_auth_handoff() is not None:
-        policies[default_cli] = _env_auth()  # a hand-written spec without the CLI record
-    if not inside_session_runtime():  # the gateway is honored in a Sandbox only
+        policies["codex"] = GATEWAY_AUTH
+    elif from_env and env_auth_handoff() is not None:
+        # A hand-written spec without the CLI record.
+        policies.update(dict.fromkeys(AGENT_CLIS, _env_auth()))
+    if not inside:  # the gateway is honored in a Sandbox only
         policies = {cli: DEFAULT_AUTH if p == GATEWAY_AUTH else p for cli, p in policies.items()}
     return policies
 
@@ -560,26 +583,19 @@ def _retired_models_error(models: Mapping[str, Any], default_cli: str) -> Backen
     tiers.update({t: models[t].strip() for t in tiers if isinstance(models.get(t), str)})
     raw_roles = models.get("roles")
     roles = raw_roles if isinstance(raw_roles, dict) else {}
-    lines, clis, notes = [], [default_cli], []
+    lines, notes = [], []
     for name in sorted(SPECIALISTS):
         pin = roles.get(name)
         model = tiers.get(pin, pin) if isinstance(pin, str) and pin.strip() else tiers["standard"]
         lines.append(f'{name} = "{model}"')
-        cli = cli_for_model(model)
-        if cli is None:
+        if cli_for_model(model) is None:
             notes.append(f"replace the {name} model with a claude-* or gpt-* ID")
-        elif cli not in clis:
-            clis.append(cli)
     if "heavy" in models or "light" in models:
         notes.append("heavy and light have no equivalent; delete them")
-    agent = f'[agent]\nclis = {clis!r}\ndefault = "{default_cli}"\n'.replace("'", '"')
     return BackendConfigError(
         "booley.toml [models] tier keys and [models.roles] are retired: each Specialist now "
         "has its own [models] key and its model implies the Agent CLI. Replace them with:\n"
-        + (agent if len(clis) > 1 else "")
-        + "[models]\n"
-        + "\n".join(lines)
-        + (f"\n({'; '.join(notes)})" if notes else "")
+        "[models]\n" + "\n".join(lines) + (f"\n({'; '.join(notes)})" if notes else "")
     )
 
 
@@ -599,15 +615,16 @@ def _list_entry_model(name: str, value: Any, index: int) -> str:
 
 
 def parse_models_section(
-    models: Mapping[str, Any], clis: tuple[str, ...], default_cli: str
+    models: Mapping[str, Any], default_cli: str
 ) -> dict[str, str | tuple[str, ...]]:
-    """Check ``[models]`` against the listed CLIs; return the Specialist -> model pins.
+    """Check ``[models]``; return the Specialist -> model pins.
 
-    A value is one model ID (strict: its CLI must be in *clis*, no fallback) or the
-    hidden fallback list: a non-empty array of model IDs tried in order at launch
-    (ADR 0084 amendment, #2836; deliberately absent from user docs). A list entry
-    whose Agent CLI is outside *clis* still loads: the launch skips it, which lets
-    one list serve visitors logged in to different Agent CLIs.
+    A value is one model ID (strict: it runs on its prefix's Agent CLI, no fallback) or
+    the hidden fallback list: a non-empty array of model IDs tried in order at launch
+    (ADR 0084 amendment, #2836; deliberately absent from user docs). The launch skips a
+    list entry whose Agent CLI the Sandbox does not offer or has no login, which lets
+    one list serve visitors logged in to different Agent CLIs. *default_cli* fills the
+    retired tier keys' migration text.
     """
     if RETIRED_MODEL_KEYS & set(models):
         raise _retired_models_error(models, default_cli)
@@ -630,38 +647,24 @@ def parse_models_section(
                 f"booley.toml [models] {name}={value!r} names no known Agent CLI: "
                 "claude-* models run on Claude Code and gpt-* models on Codex."
             )
-        if cli not in clis:
-            raise BackendConfigError(
-                f"booley.toml [models] {name}={model!r} needs the {cli} Agent CLI, "
-                f"which is not in [agent] clis; add {cli!r}."
-            )
         pins[name] = model
     return pins
 
 
-def resolve_agent_clis(
+def resolve_cli_policies(
     data: Mapping[str, Any], *, lazy: bool, keep_retired_auth: bool = False
-) -> tuple[str, tuple[str, ...], dict[str, str]]:
-    """The default Agent CLI, the allowed Agent CLIs and each one's auth policy.
+) -> dict[str, str]:
+    """Each Agent CLI's auth policy: ``[agent] auth``, then (Sandbox or *lazy*) the environment.
 
     The ``[agent]`` half of :func:`settings_from_data` (same arguments, same
-    ``BackendConfigError``), without ``[models]`` or the gateway pin, so Doctor
-    audits what the runtime resolves.
+    ``BackendConfigError`` for a malformed ``[agent]``), without the retired-key check,
+    ``[models]`` or the gateway pin, for Doctor's audits.
     """
     agent = data.get("agent", {})
     declared = parse_agent_section(
         agent if isinstance(agent, dict) else {}, keep_retired_auth=keep_retired_auth
     )
-    resolved = resolve_default_cli(declared)
-    if resolved is None and lazy and inside_session_runtime():
-        raise _unresolved_provider_error()
-    default_cli, source = resolved or (_DEFAULT_PROVIDER, "default")
-    clis = declared.clis or (default_cli,)
-    if default_cli not in clis:
-        raise BackendConfigError(
-            f"{source} names {default_cli!r}, which is not in booley.toml [agent] clis."
-        )
-    return default_cli, clis, _auth_policies(declared, clis, default_cli, lazy=lazy)
+    return _auth_policies(declared, lazy=lazy)
 
 
 def settings_from_data(
@@ -669,23 +672,34 @@ def settings_from_data(
 ) -> AgentSettings:
     """Build and validate settings from a parsed booley.toml, shared by every loader.
 
-    *lazy* is the Specialist-subprocess path: it honors every ``BOOLEY_PRIMARY_AUTH``
-    hand-off and refuses to guess an unresolved CLI inside a Sandbox. *keep_retired_auth*
-    is :func:`parse_agent_section`'s flag, for Doctor's audits.
+    *lazy* is the Specialist-subprocess path. Inside a Sandbox both paths apply the issued
+    spec's ``BOOLEY_AGENT_CLIS`` record, else the ``BOOLEY_PRIMARY_AUTH`` hand-off (a
+    ``gateway`` hand-off routes Codex only), so Booley's own calls (Doctor, the MCP
+    server) bill as a Specialist launch does. On the host only *lazy* reads them; the
+    eager path uses ``[agent] auth`` alone.
+    *keep_retired_auth* is :func:`parse_agent_section`'s flag, for Doctor's
+    audits. No source names the default CLI: the launch picks the first usable offered
+    CLI, and a ``[models]`` string of either prefix loads. Retired ``[agent]`` CLI keys
+    are ignored or refused (:func:`retired_cli_keys`), as is ``BOOLEY_PRIMARY_PROVIDER``.
     """
-    default_cli, clis, policies = resolve_agent_clis(
-        data, lazy=lazy, keep_retired_auth=keep_retired_auth
-    )
+    retired_cli_keys(data)
+    if (os.environ.get("BOOLEY_PRIMARY_PROVIDER") or "").strip():
+        logger.warning(
+            "BOOLEY_PRIMARY_PROVIDER is retired and ignored; remove it from the environment"
+        )
+    policies = resolve_cli_policies(data, lazy=lazy, keep_retired_auth=keep_retired_auth)
+    offered = offered_agent_clis()
+    default_cli = next(iter(offered), _DEFAULT_PROVIDER)
     models = data.get("models", {})
     if not isinstance(models, dict):
         logger.warning("booley.toml [models] is not a table; ignoring")
         models = {}
-    pin = _gateway_pin(policies)
+    pin = _gateway_pin(offered, policies)
     return AgentSettings(
         default_cli=default_cli,
-        clis=clis,
+        default_picked_at_launch=True,
         auth=policies,
-        specialist_models=parse_models_section(models, clis, default_cli),
+        specialist_models=parse_models_section(models, default_cli),
         model_pin=pin.model,
         effort_pin=pin.effort,
     )
@@ -733,7 +747,10 @@ def _project_toml_from_env() -> dict[str, Any]:
 
 def _project_toml_in(base: Path) -> dict[str, Any]:
     """The parsed ``booley.toml`` in Booley Directory *base* (flat or ``.booley``), else ``{}``."""
-    candidates = (base / "booley.toml", base / ".booley" / "booley.toml")
+    candidates = (
+        booley_dir_parts.BOOLEY_TOML.under(base),
+        booley_dir_parts.BOOLEY_TOML.under(base / BOOLEY_DIR_NAME),
+    )
     return next((data for path in candidates if (data := _read_toml(path)) is not None), {})
 
 
@@ -813,9 +830,8 @@ def _resolve_booley_toml(project_data: Path) -> Path:
 def load_agent_settings(project_root: Path, *, booley_dir: Path | None = None) -> AgentSettings:
     """Load and install validated agent, model, sandbox, and job settings.
 
-    The default Agent CLI comes from ``BOOLEY_PRIMARY_PROVIDER``, ``[agent] default``
-    or ``BOOLEY_AGENT_APP`` (else Claude); ``[agent] clis`` lists the CLIs a Project may
-    run and ``[models]`` pins Specialists. ``booley_dir`` lets callers that already
+    The launch picks the default Agent CLI (the first usable offered CLI); ``[models]``
+    pins Specialists. ``booley_dir`` lets callers that already
     resolved the canonical Booley Directory avoid repeating path discovery. Invalid
     ``[agent]`` or ``[models]`` content raises ``BackendConfigError`` — we never
     silently run a backend or model the project didn't ask for.
@@ -922,8 +938,7 @@ def _env_auth() -> str:
     """The auth mode from ``BOOLEY_PRIMARY_AUTH``, warning-and-defaulting on junk.
 
     The env var is a harness hand-off, not user config, so an unknown value is
-    degraded to the default with a warning rather than raised (mirrors how
-    ``resolve_default_cli`` treats an unknown ``BOOLEY_PRIMARY_PROVIDER``).
+    degraded to the default with a warning rather than raised.
     ``gateway`` on a host (outside a Sandbox) is treated as unknown.
     """
     raw = env_auth_handoff() or VISITOR_AUTH
@@ -935,21 +950,22 @@ def _env_auth() -> str:
 
 @dataclass(frozen=True, slots=True)
 class ProjectCredentialPolicies:
-    """The Agent CLIs a Project allows, its default and each CLI's declared policy."""
+    """Every Agent CLI's declared policy, Claude first."""
 
-    clis: tuple[str, ...]
-    default: str
     policies: Mapping[str, str]
+
+    def issued_clis(self, app: str) -> tuple[str, ...]:
+        """The CLIs an issued Sandbox running *app* plans: every Agent CLI, or ``none`` alone."""
+        return tuple(self.policies) if app in AGENT_CLIS else (app,)
 
 
 def project_credential_policies(
-    project_root: Path, *, booley_dir: Path | None = None, selected: str | None = None
+    project_root: Path, *, booley_dir: Path | None = None
 ) -> ProjectCredentialPolicies:
-    """The allowed CLI set with each CLI's declared policy at an already-selected root.
+    """Every Agent CLI's declared policy at an already-selected root.
 
     Reads booley.toml, and the environment only to tell where ``visitor`` runs
-    (:func:`policy_in_force`), and fails closed on invalid input. With no
-    ``[agent]`` CLI declared the set is *selected* when that names a CLI, else Claude.
+    (:func:`policy_in_force`), and fails closed on invalid input.
     """
     import tomllib
 
@@ -968,27 +984,12 @@ def project_credential_policies(
     agent = data.get("agent", {})
     if not isinstance(agent, dict):
         raise BackendConfigError("booley.toml [agent] must be a table")
-    declared = parse_agent_section(agent)
-    undeclared = selected if selected in AGENT_CLIS else _DEFAULT_PROVIDER
-    default = declared.default or undeclared
-    clis = declared.clis or (default,)
-    if default not in clis:
-        raise BackendConfigError(f"booley.toml [agent] default {default!r} is not in [agent] clis")
-    return ProjectCredentialPolicies(clis, default, _declared_policies(declared, clis))
+    return ProjectCredentialPolicies(_declared_policies(parse_agent_section(agent)))
 
 
 def project_cli_policies(
-    project_root: Path,
-    *,
-    booley_dir: Path | None = None,
-    cli: str | None = None,
-    selected: str | None = None,
+    project_root: Path, *, booley_dir: Path | None = None
 ) -> tuple[tuple[str, str], ...]:
-    """Each Agent CLI to report with its declared auth policy: *cli* alone, else every
-    allowed CLI, the default first. *selected* (default *cli*) is the CLI an undeclared
-    set falls back to, as in :func:`project_credential_policies`."""
-    found = project_credential_policies(
-        project_root, booley_dir=booley_dir, selected=selected or cli
-    )
-    clis = (cli,) if cli else (found.default, *(c for c in found.clis if c != found.default))
-    return tuple((name, found.policies.get(name, DEFAULT_AUTH)) for name in clis)
+    """Each Agent CLI with its declared auth policy, Claude first."""
+    found = project_credential_policies(project_root, booley_dir=booley_dir)
+    return tuple((name, found.policies.get(name, DEFAULT_AUTH)) for name in AGENT_CLIS)

@@ -10,6 +10,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from booley.config.feature_flags import enabled_features, feature_enabled
+from booley.config.synth_waivers import SYNTH_WAIVERS_FLAG
 from booley.core.boundary import BoundaryError, require_bool, require_opt_str
 from booley.evidence.fields import (
     BASELINE_RECIPE_FINGERPRINT_DETAIL,
@@ -38,7 +40,7 @@ from booley.flows.synth.backends.yosys.discovery import resolve_liberty, resolve
 from booley.flows.synth.mode import SYNTH_MODE_CHOICES, SynthMode
 from booley.flows.synth.request import SynthRequest
 from booley.flows.target_parameters import ParameterValue, vlogdefine_args, vlogparam_specs
-from booley.fusesoc.fusesoc_registry import ResolvedTarget
+from booley.fusesoc.target_setup import ResolvedTarget
 from booley.targets.target_surface import SynthTools
 
 from .ppa_config import PpaRecipe, resolve_ppa_recipe
@@ -225,6 +227,7 @@ def synthesis_spec(
         abc_script=yosys.abc_script,
         abc_delay_ps=yosys.abc_delay_ps,
         target=target,
+        structure_check=feature_enabled(SYNTH_WAIVERS_FLAG, enabled_features(project_root)),
     )
 
 

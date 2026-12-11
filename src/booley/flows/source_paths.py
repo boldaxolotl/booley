@@ -17,7 +17,7 @@ from pathlib import Path
 
 from fusesoc.vlnv import Vlnv
 
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import core_discovery, target_setup, target_sources
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle
 
@@ -26,13 +26,12 @@ def core_files_roots(
     catalog: TargetCatalog, handle: TargetHandle, *, include_providers: bool = True
 ) -> dict[str, Path]:
     """The file root of every core in the Target's closure, keyed by VLNV."""
-    root = handle.project_root.resolve()
     roots: dict[str, Path] = {}
     for core in catalog.core_closure((handle,)) or ():
-        doc = fusesoc_registry.read_core(core)
+        doc = core_discovery.read_core(core)
         if not include_providers and doc.get("provider"):
             continue
-        roots[str(Vlnv(str(doc["name"])))] = fusesoc_registry.core_files_root(core, root)
+        roots[str(Vlnv(str(doc["name"])))] = core.parent
     return roots
 
 
@@ -49,7 +48,7 @@ class ProjectSourcePaths:
 
     @classmethod
     def for_target(
-        cls, handle: TargetHandle, resolved: fusesoc_registry.ResolvedTarget
+        cls, handle: TargetHandle, resolved: target_setup.ResolvedTarget
     ) -> ProjectSourcePaths:
         """Map each resolved file named ``src/<core>/<name>`` to its Project path.
 
@@ -73,7 +72,7 @@ class ProjectSourcePaths:
             source = Path(os.path.normpath(roots[item.core] / name[len(prefix) :]))
             if not source.is_file():
                 continue  # a name FuseSoC staged (copyto) or generated has no source
-            project_path = fusesoc_registry.canonical_project_path(root, source)
+            project_path = target_sources.canonical_project_path(root, source)
             if not Path(project_path).is_absolute():
                 by_name[_normalized(item.name)] = project_path
         return cls(by_name)

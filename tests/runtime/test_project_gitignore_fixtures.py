@@ -27,6 +27,7 @@ def test_nested_gitignore_patterns_treat_leading_slash_as_equivalent() -> None:
 
 
 def test_managed_patterns_classify_through_the_booley_directory_table() -> None:
+    from booley.core.booley_dir_parts import BOOLEY_DIR_PATHS, BooleyDirClass
     from booley.runtime.project_gitignore import is_common_state_pattern, is_project_transient_path
 
     # Raises, so fails, for an anchored managed pattern the table does not classify.
@@ -37,6 +38,14 @@ def test_managed_patterns_classify_through_the_booley_directory_table() -> None:
     for name in ("board", "state", "waiver-candidates", "logs", "locks"):
         assert not is_project_transient_path(f"tickets/{name}/entry")
     assert "tickets/" not in PROJECT_GITIGNORE
+    # Every Common row is ignored, so Git never tracks Common Booley State.
+    uncovered = [
+        row
+        for row, owner in BOOLEY_DIR_PATHS.items()
+        if owner is BooleyDirClass.COMMON
+        and not is_project_transient_path(row + "probe" if row.endswith("/") else row)
+    ]
+    assert uncovered == []
 
 
 @pytest.fixture
@@ -151,6 +160,7 @@ def test_reconciled_checkout_stays_clean_after_real_reviewer(tmp_path, monkeypat
 
     from booley.harness import init_cmd
     from booley.harness.setup.common import InitContext
+    from booley.runtime import auth_token
     from booley.specialists.reviewer import ReviewerSpecialist
 
     root, directory, worktree, selected_dir = _old_policy_checkouts(tmp_path, paired)
@@ -164,7 +174,7 @@ def test_reconciled_checkout_stays_clean_after_real_reviewer(tmp_path, monkeypat
     git(policy_owner, "add", ".gitignore" if paired else ".booley/.gitignore")
     git(policy_owner, "commit", "--allow-empty", "-qm", "reconcile selected checkout")
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
-    monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "claude")  # the Sandbox spec hand-off
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")  # the Sandbox spec hand-off
     monkeypatch.setenv("BOOLEY_DIR", str(selected_dir))
     for key in (
         "BOOLEY_STATE_FILE",
@@ -174,6 +184,10 @@ def test_reconciled_checkout_stays_clean_after_real_reviewer(tmp_path, monkeypat
     ):
         monkeypatch.delenv(key, raising=False)
     install_agent(monkeypatch, {"issues": []})  # the otherwise real Reviewer run's agent call
+    # The scripted agent stands in for the provider; the launch still checks for a sign-in.
+    monkeypatch.setattr(  # boundary: the host's Agent CLI sign-ins
+        auth_token, "cli_logged_in", lambda *_a, **_kw: True
+    )
     selected_rtl = worktree
     monkeypatch.chdir(worktree)
 
@@ -181,7 +195,7 @@ def test_reconciled_checkout_stays_clean_after_real_reviewer(tmp_path, monkeypat
         ["-C", str(selected_rtl), "--scope", "rtl/top.sv", "--category", "rtl", "--focus", "bugs"]
     )
     assert result.exit_code == 0, result.outcome.report_text
-    assert list(selected_dir.glob("mcp-tool-reports/**/report.json"))
+    assert list(selected_dir.glob("build/mcp-tool-reports/**/report.json"))
     assert not (directory / "reviewer-state").exists()
     assert git(worktree, "status", "--porcelain") == ""
     assert git(policy_owner, "status", "--porcelain") == ""

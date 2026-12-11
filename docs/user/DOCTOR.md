@@ -1,6 +1,6 @@
 # Doctor
 
-`booley doctor` checks that Booley's setup works in your Project: the
+Doctor checks that Booley's setup works in your Project: the
 configuration, Targets and `.core` files, the Sandbox and its image, the
 EDA tools, and the agent's access to its model provider. Run it after setup,
 after updating Booley, and whenever a Flow or the agent stops working.
@@ -10,23 +10,22 @@ reports a failing test is healthy machinery; the Flows judge the design.
 
 ## Run Doctor
 
-Doctor checks what it can see from where it runs, so it gives a different view
-from each side:
+Doctor has one command for each side of the Sandbox:
 
-- **Host terminal:** the Booley install, Docker, the Sandbox Image, Booley UI,
-  the relay that connects your browser to it, the
-  [Dashboard](USAGE.md#the-dashboard) that the Sandbox serves with Booley UI,
-  and the Project configuration. Doctor starts the Sandbox for its Flow
-  dry-runs. It never completes pending Sandbox recovery: it warns and skips
-  the checks that need the Sandbox until `booley session up` completes it.
-- **[Container terminal](USAGE.md#read-this-first)** (a Booley UI thread's
-  terminal, or `booley session enter` on the host): the same configuration plus
-  the tools, the MCP server (Booley's own server must answer on its port;
-  another process holding the port fails the check), Booley UI, the Dashboard,
-  and agent setup inside the Sandbox.
+- **`booley host doctor`** in a host terminal; see
+  [Check the host only](#check-the-host-only).
+- **`booley doctor`** in a [container terminal](USAGE.md#read-this-first) (a
+  Booley UI thread's terminal, or `booley session enter -- booley doctor` on
+  the host): the configuration, the tools, the MCP server, Booley UI, the
+  [Dashboard](USAGE.md#the-dashboard), and agent setup inside
+  the Sandbox. Typed in a host terminal, `booley doctor` stops and prints the
+  `booley session enter -- booley doctor` form instead. It fails when no Agent
+  CLI is usable or a `[models]` entry's CLI is not, and warns for the rest; see
+  [Pinning what bills](CONFIG.md#pinning-what-bills-agent-auth).
 
-Run plain `booley doctor` for everyday checks. It checks configuration and
-prepares each Flow without running a simulation, lint, or synthesis.
+Run plain `booley doctor` in the Sandbox for everyday checks. It checks
+configuration and prepares each Flow without running a simulation, lint, or
+synthesis.
 
 Run `booley doctor --deep` in the Sandbox, on the main checkout, when Doctor
 says deep validation is due (see [Deep checks](#deep-checks)). It runs real
@@ -46,6 +45,22 @@ prints its findings but doesn't update them.
 | `--skip-agent-checks` | With `--deep`, skip the agent credential check and the model-provider probes |
 | `-C PATH`, `--project PATH` | Check the Project at `PATH` instead of the one containing the current directory |
 
+### Check the host only
+
+Run `booley host doctor` in a host terminal, inside your Project, to check the
+host without changing anything: the Booley install, Docker, the Project
+configuration, the Sandbox Image, the Sandbox's setup, the credential setup of
+each Agent CLI, and Booley UI's relay. The credential checks flag a stored
+credential others can read, a missing API key, and `[agent] auth` set to
+`visitor`. They note `BOOLEY_GATEWAY_MODEL` or
+`BOOLEY_GATEWAY_EFFORT` set on the host, where neither applies. It
+never starts the Sandbox and saves no health record. It also runs before
+`booley bootstrap` and reports a missing or mismatched install.
+
+Results, [waivers](#doctor-waivers-doctor-waiverstoml), and the exit code work
+as [below](#read-the-result). It takes `--concise`, `--verbose`, and `-C PATH`,
+and has no `--deep`.
+
 ## Read the result
 
 Each line starts with a glyph:
@@ -59,7 +74,7 @@ Each line starts with a glyph:
 | `·` | Note or skipped check; read it, usually no action needed |
 
 A problem line is followed by a `→` line with the suggested fix. Warnings
-also print an ID such as `sim.trace-unavailable:sim_fast`; you need it only to
+also print an ID such as `flow.fail-path-unvalidated:lint`; you need it only to
 write a waiver. The **Summary** at the end lists every open failure and warning.
 
 The exit code is 1 when anything failed and 0 otherwise, so a run with only
@@ -81,7 +96,7 @@ To fix a problem yourself, follow the `→` hint under it.
 
 | Check ID | Level | Meaning and fix |
 |---|---|---|
-| `project.booley-dir-link` | `✗` | `.booley` at the Project Root is a symlink, so Doctor stops immediately. On the host, remove the link, move its target to `.booley` at the Project Root (or, if the target is its own Git repository, clone it to `.booley`), rerun `booley init`, then recreate a running Sandbox. |
+| `project.booley-dir-link` | `✗` | `.booley` at the Project Root is a symlink, so Doctor stops immediately. On the host, remove the link, move its target to `.booley` at the Project Root, rerun `booley init`, then recreate a running Sandbox. |
 
 ## Automatic checks
 
@@ -151,28 +166,27 @@ Doctor, and marks the review done. It asks you to run any step it can't reach.
 
 ## Doctor waivers (`doctor-waivers.toml`)
 
-Some warnings describe a deliberate choice, such as a testbench that can't
-write traces. Record that choice in `.booley/doctor-waivers.toml`. Waived
-warnings still show, marked `~` with your reason, but don't count as
-problems. Failures can't be waived.
+Some warnings describe a deliberate choice, such as a Flow with no known-bad
+self-test fixture yet. Record that choice in
+`.booley/doctor-waivers.toml`. Waived warnings still show, marked `~` with
+your reason, but don't count as problems. Failures can't be waived.
 
 Copy the `check` and `subject` from the warning's ID: in
-`sim.trace-unavailable:sim_fast`, the check is `sim.trace-unavailable` and the
-subject is `sim_fast`.
+`flow.fail-path-unvalidated:lint`, the check is `flow.fail-path-unvalidated`
+and the subject is `lint`.
 
 ```toml
 version = 1
 
 [[waiver]]
-check = "sim.trace-unavailable"
-subject = "sim_fast"
-reason = "The upstream C++ harness has no trace switch; functional simulation is sufficient."
+check = "flow.fail-path-unvalidated"
+subject = "lint"
+reason = "The lint fail path was proven by hand; the self-test fixture lands next sprint."
 expires = 2026-12-01
 
 [[waiver]]
-check = "project.git-excludes-missing"
-subject = ".devcontainer"
-reason = "This project deliberately tracks .devcontainer in its repository."
+check = "sandbox.unproxied"
+reason = "This Sandbox runs on a network that has no Booley egress proxy."
 permanent = true
 ```
 

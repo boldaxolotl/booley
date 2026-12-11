@@ -40,7 +40,7 @@ it applies, `--target`. Two options exist only on the command line:
   format of a Flow's [`--timeout`](FLOW_REFERENCE.md#common-options). A value
   below the Specialist's minimum of 10 minutes is raised to it.
 
-Reports go to `mcp-tool-reports/` in the Booley Directory, or under
+Reports go to `build/mcp-tool-reports/` in the Booley Directory, or under
 `--report-dir`.
 
 ## Configuring Specialists

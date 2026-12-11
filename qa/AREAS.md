@@ -41,7 +41,7 @@ optional is not covered by a primary run.
 | Developer Agent sessions | [gui/dashboard-live](missions/gui/MISSION.md), [picorv32/agent-clis](missions/picorv32/MISSION.md), [taxi/bwave](missions/taxi/MISSION.md), [taxi/interactive](missions/taxi/MISSION.md), [uart/interactive-surface](missions/uart/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
 | MCP job control | [taxi/bwave](missions/taxi/MISSION.md), [taxi/interactive](missions/taxi/MISSION.md) |
 | Mode-specific MCP surface | [uart/interactive-surface](missions/uart/MISSION.md) |
-| Job admission control | [scheduler/sched-admission](missions/scheduler/MISSION.md), [scheduler/sched-companions](missions/scheduler/MISSION.md), [scheduler/sched-fullchip](missions/scheduler/MISSION.md) (optional), [scheduler/sched-jump](missions/scheduler/MISSION.md), [scheduler/sched-records](missions/scheduler/MISSION.md), [taxi/sim-record](missions/taxi/MISSION.md), [taxi/interactive](missions/taxi/MISSION.md) |
+| Job admission control | [scheduler/sched-admission](missions/scheduler/MISSION.md), [scheduler/sched-specialists](missions/scheduler/MISSION.md), [scheduler/sched-fullchip](missions/scheduler/MISSION.md) (optional), [scheduler/sched-fifo](missions/scheduler/MISSION.md), [scheduler/sched-records](missions/scheduler/MISSION.md), [taxi/sim-record](missions/taxi/MISSION.md), [taxi/interactive](missions/taxi/MISSION.md) |
 | Job resource history | [scheduler/sched-history](missions/scheduler/MISSION.md) |
 | Memory reservation shrinking | [scheduler/sched-shrink](missions/scheduler/MISSION.md) |
 | Out-of-memory requeue | [scheduler/sched-oom](missions/scheduler/MISSION.md) |
@@ -65,20 +65,18 @@ optional is not covered by a primary run.
 | Base runs | [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [uart/repair](missions/uart/MISSION.md) |
 | Measured Commits kept by tree | [coverage/cov-closure](missions/coverage/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/repair](missions/taxi/MISSION.md) |
 | Measurement cancellation and recovery | [gui/stop-resume](missions/gui/MISSION.md), [uart/measure-resume](missions/uart/MISSION.md) (optional) |
-| Measurement Report | [gui/measure-report](missions/gui/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/repair](missions/taxi/MISSION.md) |
-| Worktree branch integration (paired when printed) | [taxi/observability](missions/taxi/MISSION.md), [uart/feature](missions/uart/MISSION.md) |
+| Measurement Report | [gui/measure-report](missions/gui/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/observability](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [uart/feature](missions/uart/MISSION.md), [uart/repair](missions/uart/MISSION.md) |
+| Worktree branch integration | [taxi/observability](missions/taxi/MISSION.md), [uart/feature](missions/uart/MISSION.md) |
 | Crash resume and idempotence | [coverage/cov-retention](missions/coverage/MISSION.md), [gui/stop-resume](missions/gui/MISSION.md), [uart/measure-resume](missions/uart/MISSION.md) (optional) |
 | Trace Artifact | [taxi/bwave](missions/taxi/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
 | Trace registry | [taxi/bwave](missions/taxi/MISSION.md) |
 | Waveform queries | [gui/bwave-gui](missions/gui/MISSION.md), [taxi/bwave](missions/taxi/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
 | Waveform time model | [taxi/bwave](missions/taxi/MISSION.md) |
 | Waveform Viewer | [gui/bwave-gui](missions/gui/MISSION.md), [taxi/bwave](missions/taxi/MISSION.md) |
-| T3 Code pairing and onboarding | [gui/docs-site](missions/gui/MISSION.md), [gui/setup](missions/gui/MISSION.md), [gui/stop-resume](missions/gui/MISSION.md) |
-| Dashboard | [gui/dashboard-default](missions/gui/MISSION.md), [gui/dashboard-live](missions/gui/MISSION.md), [gui/matrix](missions/gui/MISSION.md), [gui/stop-resume](missions/gui/MISSION.md) |
+| T3 Code pairing and onboarding | [gui/docs-site](missions/gui/MISSION.md), [gui/setup](missions/gui/MISSION.md), [gui/stop-resume](missions/gui/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [scheduler/sched-admission](missions/scheduler/MISSION.md), [taxi/interactive](missions/taxi/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
+| Dashboard | [gui/dashboard-default](missions/gui/MISSION.md), [gui/dashboard-live](missions/gui/MISSION.md), [gui/matrix](missions/gui/MISSION.md), [gui/stop-resume](missions/gui/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [scheduler/sched-admission](missions/scheduler/MISSION.md), [taxi/observability](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [uart/feature](missions/uart/MISSION.md), [uart/repair](missions/uart/MISSION.md) |
 | Terminal output rendering | [gui/terminal-output](missions/gui/MISSION.md) |
 | Dashboard Run form | [gui/run-wizard](missions/gui/MISSION.md) |
-| Stealth Mode | [taxi/setup](missions/taxi/MISSION.md), [uart/bootstrap-init](missions/uart/MISSION.md), [uart/final-regression](missions/uart/MISSION.md) |
-| Stealth core projection | [picorv32/baseline](missions/picorv32/MISSION.md) |
 | Git safety policy | none: taxi takes it over in #3899 |
 | Sandbox isolation | [coverage/cov-analyst](missions/coverage/MISSION.md), [taxi/isolation](missions/taxi/MISSION.md), [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional), [uart/sandbox-isolation](missions/uart/MISSION.md) |
 | Feedback reporting | [uart/interactive-surface](missions/uart/MISSION.md) |

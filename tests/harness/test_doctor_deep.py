@@ -80,10 +80,9 @@ def attempt(monkeypatch):
     monkeypatch.setenv(IMAGE_ENV, IMAGE)
 
     def project_phase(root, _reporter):
-        audit = readiness.ProjectAudit(root, BooleyPaths.for_checkout(root).checkout_dir, {}, "")
-        return None, audit
+        return readiness.ProjectAudit(root, BooleyPaths.for_checkout(root).checkout_dir, {}, "")
 
-    def flow_phase(_project, _flow_runtime, reporter, _progress):
+    def flow_phase(_project, _folders, reporter, _progress):
         for finding in plan.findings:
             if finding.severity is Severity.FAIL:
                 reporter.fail_(finding.message, check_id=finding.check_id)
@@ -298,7 +297,7 @@ def test_observation_only_deep_run_writes_neither_stamp(tmp_path, booley_dir, at
 
 def _recorded_sandbox_run(tmp_path, monkeypatch):
     """A whole in-Sandbox Doctor host holding one matching success; return its stamp."""
-    runtime_setup(tmp_path, monkeypatch, inside=True)
+    runtime_setup(tmp_path, monkeypatch)
     monkeypatch.setenv(IMAGE_ENV, IMAGE)
     booley_dir = tmp_path / ".booley"
     assert deep.record_deep_attempt(booley_dir, _record())
@@ -331,7 +330,7 @@ def test_plain_run_preserves_deep_state_and_never_runs_deep(tmp_path, monkeypatc
 
 
 def test_completed_invalid_config_attempt_vetoes_previous_success(tmp_path, monkeypatch):
-    runtime_setup(tmp_path, monkeypatch, inside=True, valid=False)
+    runtime_setup(tmp_path, monkeypatch, valid=False)
     monkeypatch.setenv(IMAGE_ENV, IMAGE)
     booley_dir = tmp_path / ".booley"
     assert deep.record_deep_attempt(booley_dir, _record())
@@ -444,10 +443,6 @@ def test_host_currency_reads_identity_inside_the_selected_sandbox(
     assert all(options["stdin"] is subprocess.DEVNULL for _command, options in probes)
     if selected is SELECTED and container is None:
         assert resolved_roots == [tmp_path]
-        resolved_roots.clear()
-        owner = tmp_path / "owner"
-        assert _codes(deep.observe_deep_status(tmp_path, sandbox_root=owner)) == codes
-        assert resolved_roots == [owner]
 
 
 @pytest.mark.parametrize(

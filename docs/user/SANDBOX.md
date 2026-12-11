@@ -28,8 +28,8 @@ host Git writes outside the Project. This is
 [issue #1529](https://github.com/boldaxolotl/Booley/issues/1529); a fix is
 scheduled for reconsideration on **31 DEC 2026**, not promised for that date.
 
-Doctor does not detect the tampering, and host-side Doctor can itself trigger
-it. A clean Doctor run or a clean diff is not a security clearance: Git
+Doctor does not detect the tampering, and `booley host doctor` can itself
+trigger it. A clean Doctor run or a clean diff is not a security clearance: Git
 configuration and hooks don't show up in the diff.
 
 Until it is fixed, after untrusted agent work:
@@ -37,7 +37,7 @@ Until it is fixed, after untrusted agent work:
 - Inspect Git only inside an already-running Sandbox.
 - Avoid host Git on that checkout, including your editor's automatic Git
   integration and Booley commands that call Git (`booley init`,
-  `booley session refresh`, host-side `booley doctor`). No host Booley command
+  `booley session refresh`, `booley host doctor`). No host Booley command
   is known to be safe there.
 - Don't approve host execution of Project files such as workspace tasks or
   `.envrc`.
@@ -146,8 +146,8 @@ The Sandbox carries Booley's own `booley-*` skills. Set
 personal skills from `~/.claude/skills` (Claude Code) and `~/.agents/skills`
 (Codex). Each is mounted read-only; symlinked skills work. Booley's built-in
 skills win a name clash, and so does `~/.claude/skills` over
-`~/.agents/skills`. Adding or removing a skill is a change to apply, like any
-setting.
+`~/.agents/skills`. Adding, removing or re-linking a skill is a change to
+apply, like any setting.
 
 ### Python dependencies (`[sandbox].pip_requirements`)
 
@@ -170,17 +170,6 @@ packages (cocotb BFMs, test helpers) are baked into its image:
    Project image on top of the selected base and switches to it; you don't set
    `image`. The file is read only at build time, so apply again after each
    edit.
-
-<details markdown>
-<summary>In stealth mode</summary>
-
-Keep the file in the Booley Directory instead, for example
-`.booley/sim-requirements.txt`, but not `.booley/docker/requirements.txt`:
-Booley generates that one. A fresh clone won't have the file, so `booley init`
-there builds without your pins. See
-[Stealth Mode: What changes](STEALTH.md#what-changes).
-
-</details>
 
 **What is left out.** Booley skips these lines and warns about each one:
 
@@ -226,8 +215,9 @@ imports succeed but simulation hangs. See
 ## Custom sandbox image
 
 To add tools that must exist in every container before anything runs, such
-as an extra EDA tool, write a Dockerfile at `.booley/docker/Dockerfile` and
-[apply the change](#after-changing-sandbox-settings):
+as an extra EDA tool, write a Dockerfile at `.booley/docker/Dockerfile` in the
+main checkout and [apply the change](#after-changing-sandbox-settings). Every
+worktree uses that one copy, and it is not committed:
 
 ```dockerfile
 FROM booley-sandbox
@@ -331,7 +321,7 @@ Run these commands on the host, outside the Sandbox:
 5. [Apply the change](#after-changing-sandbox-settings).
 
 `booley projects` lists every Project on this machine with its Grants. If
-Vivado will not start, run `booley doctor` on the host.
+Vivado will not start, run `booley host doctor`.
 Flow options and optimization profiles are in [FLOW-FPGA.md](FLOW-FPGA.md).
 
 **Floating licenses are experimental.** `booley eda license register` records a
@@ -375,8 +365,8 @@ unknown key or an invalid value.
 
 After editing the file, run `booley bootstrap`. A changed `egress` also needs
 [each Project's Sandbox recreated](#after-changing-sandbox-settings); until
-then a running Sandbox keeps its previous mode. Host-side Doctor warns about
-this Project's own Sandbox and notes other Projects' Sandboxes.
+then a running Sandbox keeps its previous mode. `booley host doctor` warns
+about this Project's own Sandbox and notes other Projects' Sandboxes.
 
 To switch `egress` without editing the file, run
 `booley bootstrap --egress unproxied` (or `proxy`). It records the mode,
@@ -385,23 +375,26 @@ preview the change.
 
 ## Agent CLI logins in the Sandbox
 
-The Sandbox allows only the Agent CLIs listed in
-[`[agent] clis`](CONFIG.md#agent-clis-agent). Under `subscription`, the Sandbox
-never reads or copies host logins; sign each listed CLI in inside Booley UI
-(**Sign in to Claude** / **Sign in to Codex**), and the login and session
-history stay across restarts and rebuilds. Under `api_key`, keys come from your
-shell environment or, for Codex, from `booley auth --cli codex`.
+Every Sandbox offers both [Agent CLIs](CONFIG.md#agent-clis-agent), Claude
+Code and Codex. Each one bills under its own
+[`auth`](CONFIG.md#pinning-what-bills-agent-auth). Under `subscription`,
+the Sandbox never reads or copies host logins; sign each CLI in once per
+Sandbox inside Booley UI (**Sign in to Claude** / **Sign in to Codex**), and
+the login and session history stay across restarts and rebuilds. Under
+`api_key`, keys come from your shell environment or, for Codex, from
+`booley auth --cli codex`. After you export a different set of credential
+variables or first run `booley auth --cli codex`,
+[apply the change](#after-changing-sandbox-settings) before the Sandbox starts
+again.
 
-Booley's tools and skills work in every listed CLI, so a plain `claude` or
-`codex` in a container terminal has them. Specialists use the `default` CLI
-unless their model needs another listed one.
+Booley's tools and skills work in both CLIs, so a plain `claude` or `codex` in
+a container terminal has them.
 
-After changing `clis`, `auth`, or `default`,
-[apply the change](#after-changing-sandbox-settings). Until you do, a changed
-CLI set or `auth` stops the Sandbox from starting. Changing `clis` or `auth`
-changes which Agent CLIs Booley UI offers and which API keys the Sandbox
-receives, and the agent inside can edit `booley.toml`, so review `[agent]`
-edits before you apply them.
+After changing `auth`,
+[apply the change](#after-changing-sandbox-settings). Changing `auth` changes
+which API keys the Sandbox receives and which sign-in actions Booley UI offers,
+and the agent inside can edit `booley.toml`, so review `[agent]` edits before
+you apply them.
 
 ## Git credential helpers in the Sandbox
 
@@ -439,8 +432,8 @@ taken the relay's port.
 Booley UI runs under a managed policy:
 
 - Telemetry, remote connections and update checks are off.
-- Threads run only with Claude or Codex, and only with those listed in
-  [`[agent] clis`](#agent-cli-logins-in-the-sandbox).
+- Threads run only with
+  [Claude or Codex](#agent-cli-logins-in-the-sandbox).
 - A thread's runtime mode is capped at `auto`, below **Full access**. In Codex
   threads, the Sandbox itself provides filesystem and network isolation instead
   of Codex's nested sandbox, while approval checks remain active.
@@ -530,7 +523,18 @@ only `booley bootstrap`.
 
 Run `booley session refresh` on the host.
 
-Until you do, Doctor reports that the Sandbox differs from the settings.
+Until you do, Doctor reports that the Sandbox differs from the settings. A
+running Sandbox keeps working, but `booley session up` and
+`booley session enter` do not start a stopped one; after an image change they
+start it from the old image.
+
+<details markdown>
+<summary>On Windows</summary>
+
+Run `booley session refresh` after each daylight-saving change. See
+[Windows support](FEATURES.md#windows-support).
+
+</details>
 
 ### After upgrading Booley
 

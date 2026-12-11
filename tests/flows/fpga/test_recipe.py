@@ -10,7 +10,7 @@ import pytest
 
 from booley.evidence.recipe import recipe_changes
 from booley.flows.fpga.recipe import fpga_recipe_snapshot, fpga_recipe_snapshot_fingerprint
-from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
+from booley.fusesoc.target_setup import ResolvedFile, ResolvedTarget
 
 
 def _resolved(root: Path) -> ResolvedTarget:

@@ -38,10 +38,7 @@ from booley.flows.sim.request import SimRequest
 from booley.flows.test_runs import build_test_run, test_run_document
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 from booley.targets.catalog import TargetCatalog
-from tests.runtime.test_sandbox_layout import project_alias
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S
-
-__all__ = ["project_alias"]
 
 
 def _sha(value: object) -> str:
@@ -666,19 +663,6 @@ def test_prepared_manifest_pair_corpus(case):
         with pytest.raises(planning.SimulationRecordWorkloadMismatchError) as exc:
             planning.verify_workload(left, right)
         assert exc.value.diagnostic == diagnostic
-
-
-def test_image_alias_resume_returns_canonical_manifest(project_alias, monkeypatch):
-    alias, root = project_alias
-    manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
-    store = SimulatorBundleStore(root / "sim/1/targets/sim/record")
-    sim_json = _publish_checkpoint(store, manifest, root)
-    _stub_resume_target(monkeypatch, manifest)
-    validated = validate_resume_manifest(alias / sim_json.relative_to(root), project_root=root)
-    assert validated.candidate.path == sim_json
-    (root / "linked").symlink_to(root, target_is_directory=True)
-    with pytest.raises(SimulationRecordIntegrityError, match=r"link|regular"):
-        validate_resume_manifest(alias / "linked" / sim_json.relative_to(root), project_root=root)
 
 
 def test_finalize_manifest_writes_the_planned_fingerprints() -> None:

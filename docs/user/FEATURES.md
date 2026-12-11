@@ -34,7 +34,6 @@ glossary and its rejected synonyms.
     - [Waveform-Based Debug](#waveform-based-debug)
 - [Safety and Privacy](#safety-and-privacy)
     - [Docker Sandboxing](#docker-sandboxing)
-    - [Stealth Mode](#stealth-mode)
 - [Setup and Extension](#setup-and-extension)
     - [Guided Project Setup](#guided-project-setup)
     - [Extensible Toolkit](#extensible-toolkit)
@@ -107,17 +106,17 @@ direction is Booley as a **standalone ADE**.
 
 Teams settle on different Agent CLIs, and per-token API billing adds up in
 a token-hungry workflow like RTL development. Booley works with either
-Agent CLI: **Codex CLI** (OpenAI) or **Claude Code** (Anthropic).
-`booley.toml [agent] default` picks the one the Developer Agent runs on
-([details](CONFIG.md#agent-clis-agent)). Each platform brings its own agentic
-runtime, MCP tool integration, and execution model, which Booley drives
-through a unified interface.
+Agent CLI: **Codex CLI** (OpenAI) or **Claude Code** (Anthropic). Every
+Sandbox offers both, and you pick the one a thread runs on in Booley UI
+([setup](SETUP.md#open-the-project-in-booley-ui--host)). Each platform
+brings its own agentic runtime, MCP tool integration, and execution model,
+which Booley drives through a unified interface.
 
 Supporting both also lets one vendor's model check the other's work. A model
 reviewing code that the same model wrote tends to share its blind spots; a
 model from another vendor misses different things, so it catches more of what
-the author missed. List both CLIs in `[agent] clis` and name the other
-vendor's model for a Specialist in `[models]`: with the Developer Agent on
+the author missed. Name the other vendor's model for a Specialist in
+`[models]`: with the Developer Agent on
 Claude Code, one line runs the Reviewer on Codex
 ([details](CONFIG.md#model-selection-models)). Nothing else changes. You ask
 for a review the same way, and Booley starts the Reviewer on the other CLI.
@@ -381,16 +380,6 @@ Internet access is limited to the LLM API through a Booley proxy, so a
 prompt-injection payload has nowhere else to reach. The Sandbox Image comes
 with the open-source EDA tools and both Claude Code and Codex preinstalled, and
 you can extend it with your own.
-
-### Stealth Mode
-
-Some teams can't add AI tooling files or AI attribution to their RTL
-repository. Stealth Mode keeps your AI-assisted workflow out of your repository
-and its history. Booley's configuration, and any FuseSoC cores it writes for
-your design, live in a `.booley/` folder that Git ignores, so your RTL repo
-gains no Booley files. A commit-message hook keeps AI attribution lines and
-words you ban out of commit messages, such as tool or internal project names.
-Setup asks whether you want it. See [STEALTH.md](STEALTH.md).
 
 ## Setup and Extension
 

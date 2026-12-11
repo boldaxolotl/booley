@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import logging
 import os
@@ -51,10 +52,15 @@ from mcp.types import Tool as McpSdkTool
 
 from booley import __version__
 from booley.config.feature_flags import FeatureConfigError
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
-from booley.core.booley_layout import BOOLEY_DIR_NAME, JOB_LOGS_DIR_NAME
+from booley.core.booley_layout import (
+    BOOLEY_DIR_NAME,
+    JOB_LOGS_DIR_NAME,
+    BooleyLayoutError,
+    OldBooleyLayoutError,
+)
 from booley.core.checkout_role import SourceCheckoutProjectError
-from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.mcp import (
     _bootstrap,
     _job_dispatch,
@@ -81,6 +87,7 @@ from booley.runtime.heartbeat import REAPER_HEARTBEAT_PATH, touch_reaper_heartbe
 from booley.runtime.mcp_config import (
     DEFAULT_HTTP_PORT,
     DEVELOPER_AGENT_ENV,
+    HTTP_CATALOG_PATH,
     HTTP_ENDPOINT_PATH,
     HTTP_IDENTITY_PATH,
     HTTP_PORT_ENV,
@@ -216,7 +223,21 @@ def build_mcp_probe_payload() -> dict[str, Any]:
     application, _mcp_tools, discovery_errors = _bootstrap.build_mcp_catalog(
         _McpLifetime(None, None)
     )
-    logs_dir = os.environ.get("BOOLEY_LOGS_DIR") or str(_job_logs_dir() or "")
+    return _catalog_payload(application, discovery_errors, _configured_logs_dir())
+
+
+def _configured_logs_dir() -> str:
+    """The interactive log directory: ``BOOLEY_LOGS_DIR``, else the Sandbox default, else ``""``."""
+    return os.environ.get("BOOLEY_LOGS_DIR") or str(_job_logs_dir() or "")
+
+
+def _catalog_payload(
+    application: McpApplication, discovery_errors: list[str], logs_dir: str
+) -> dict[str, Any]:
+    """Doctor's payload for a built catalog: tools, discovery errors and the log checks.
+
+    The log checks run on each call and create nothing.
+    """
     return {
         "tools": [tool.name for tool in application.list_tools()],
         "errors": discovery_errors,
@@ -267,6 +288,11 @@ def _sdk_tool_result(
     )
 
 
+def _tool_refusal(text: str) -> CallToolResult:
+    """A refusal the calling agent reads and acts on, such as a layout that names Doctor."""
+    return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
+
+
 async def _call_application_tool(
     application: McpApplication,
     params: CallToolRequestParams,
@@ -275,9 +301,7 @@ async def _call_application_tool(
     """Translate one application result or failure into MCP SDK types."""
     caller = await _caller_checkout(context, params)
     if caller is not None and caller.refusal is not None:
-        return CallToolResult(
-            content=[TextContent(type="text", text=caller.refusal)], is_error=True
-        )
+        return _tool_refusal(caller.refusal)
     request = await _request_context(context, params, caller)
     try:
         if context is None:
@@ -293,6 +317,8 @@ async def _call_application_tool(
         raise MCPError(INVALID_PARAMS, f"Unknown MCP tool: {exc.name}") from None
     except MCPError:
         raise
+    except BooleyLayoutError as exc:
+        return _tool_refusal(str(exc))
     except Exception as exc:
         logger.exception("Unexpected MCP tool failure for %s", params.name)
         message = "Internal server error"
@@ -397,7 +423,12 @@ def _build_sdk_server(
             from booley.targets.flow_names import canonical
 
             if canonical(params.name) not in _BOUNDARY_EXEMPT_TOOLS:
-                _validate_project_boundary(validate_project)
+                try:
+                    _validate_project_boundary(validate_project)
+                except OldBooleyLayoutError as exc:
+                    # Only an old layout names Doctor; every other boundary refusal keeps the
+                    # MCPError that list_tools also raises.
+                    return _tool_refusal(str(exc))
             return await _call_application_tool(application, params, _ctx)
         finally:
             lifetime.mark_mcp_endpoint_end()
@@ -418,8 +449,13 @@ def _build_sdk_server(
 
 def _build_server(
     lifetime: _McpLifetime | None = None, *, server_identity: str | None = None
-) -> tuple[Server, list[dict[str, Any]]]:
-    """Build the MCP v2 adapter around the Booley MCP application."""
+) -> tuple[Server, Callable[[], dict[str, Any]]]:
+    """Build the MCP v2 adapter around the Booley MCP application.
+
+    Also returns a reader of the catalog payload for the catalog just built, its log
+    directory made absolute here, so a relative ``BOOLEY_LOGS_DIR`` is reported against
+    this server's working directory.
+    """
     _job_dispatch.reconcile_orphaned_jobs()
     lifetime = lifetime or _McpLifetime(None, None)
     application, mcp_tools, discovery_errors = _bootstrap.build_mcp_catalog(
@@ -431,7 +467,10 @@ def _build_server(
     with contextlib.suppress(SourceCheckoutProjectError):
         project_dir = selected_directory()
     server = _build_sdk_server(application, lifetime, validate_project=project_dir is not None)
-    return server, mcp_tools
+    logs_dir = _configured_logs_dir()
+    if logs_dir:
+        logs_dir = str(Path(logs_dir).absolute())
+    return server, functools.partial(_catalog_payload, application, discovery_errors, logs_dir)
 
 
 def _sdk_tool(tool: McpToolDefinition) -> McpSdkTool:
@@ -454,7 +493,7 @@ def _job_logs_dir() -> Path | None:
         paths = BooleyPaths.from_ambient()
         selected = paths.checkout_dir
         common = paths.common_dir
-        booley_dir = canonical_project_alias_path(common)
+        booley_dir = common
     except (FileNotFoundError, SourceCheckoutProjectError):
         return None
     except (OSError, ValueError, RuntimeError) as exc:
@@ -467,7 +506,7 @@ def _job_logs_dir() -> Path | None:
         # Host servers of different checkouts share a hostname: keep their Job
         # records, reports and Specialist sessions apart in the shared directory.
         session_id += "-" + hashlib.sha256(str(selected.resolve()).encode()).hexdigest()[:8]
-    return booley_dir / JOB_LOGS_DIR_NAME / session_id
+    return booley_dir_parts.JOB_LOGS.under(booley_dir) / session_id
 
 
 def _maybe_configure_job_logs_dir() -> None:
@@ -558,14 +597,14 @@ def _run_http(port: int) -> None:
     _maybe_configure_job_logs_dir()
     _load_agent_settings_from_toml()
     lifetime = _McpLifetime.from_env(self_exit=False)
-    server, _ = _build_server(
+    server, catalog = _build_server(
         lifetime,
         server_identity=job_ownership.http_server_identity(
             _protocol_handlers.interactive_session_id(), port
         ),
     )
     handle_pruning.prune_at_start()
-    app = _streamable_http_app(server)
+    app = _streamable_http_app(server, catalog)
     try:
         sock = loopback_http.listen(_HTTP_HOST, port)
     except loopback_http.PortUnavailableError as exc:
@@ -594,7 +633,26 @@ def _identity_route(security: Any) -> Any:
     return Route(HTTP_IDENTITY_PATH, identity, methods=["GET"])
 
 
-def _streamable_http_app(server: Server):
+def _catalog_route(security: Any, catalog: Callable[[], dict[str, Any]]) -> Any:
+    """A read-only route giving Doctor this server's catalog payload, under ``/mcp``'s checks.
+
+    Like the identity route it opens no MCP session, and the payload's log checks create nothing.
+    """
+    from mcp.server.transport_security import TransportSecurityMiddleware
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse, Response
+    from starlette.routing import Route
+
+    middleware = TransportSecurityMiddleware(security)
+
+    async def catalog_reply(request: Request) -> Response:
+        refusal = await middleware.validate_request(request, False)
+        return refusal or JSONResponse(catalog())
+
+    return Route(HTTP_CATALOG_PATH, catalog_reply, methods=["GET"])
+
+
+def _streamable_http_app(server: Server, catalog: Callable[[], dict[str, Any]]):
     """Build Booley's JSON-response HTTP adapter with loopback-only headers."""
     from mcp.server.transport_security import TransportSecuritySettings
 
@@ -608,7 +666,7 @@ def _streamable_http_app(server: Server):
         max_request_body_size=4 * 1024 * 1024,
         transport_security=security,
         host=_HTTP_HOST,
-        custom_starlette_routes=[_identity_route(security)],
+        custom_starlette_routes=[_identity_route(security), _catalog_route(security, catalog)],
     )
 
 

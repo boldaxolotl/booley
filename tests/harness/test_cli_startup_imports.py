@@ -25,7 +25,11 @@ from tests.subprocess_budget import run_bounded_child
 FORBIDDEN_AT_STARTUP = (
     "booley.harness.doctor",
     "booley.audit.design_size",
-    "booley.fusesoc.fusesoc_registry",
+    "booley.fusesoc.core_discovery",
+    "booley.fusesoc.core_schema",
+    "booley.fusesoc.target_enumeration",
+    "booley.fusesoc.target_sources",
+    "booley.fusesoc.target_setup",
     "fusesoc",
     "pyparsing",
     "pydantic",

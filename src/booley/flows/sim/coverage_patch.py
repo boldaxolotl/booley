@@ -12,7 +12,8 @@ from typing import Any
 
 from booley.core.boundary import as_dict
 from booley.flows.sim.trace_patch import TracePatch, verilator_trace_recipe
-from booley.fusesoc.fusesoc_registry import OptionPatch, read_core, require_current_target_handle
+from booley.fusesoc import core_discovery, target_setup
+from booley.fusesoc.launcher import OptionPatch
 from booley.runtime.paths import refs_dir
 from booley.targets.domain import FuseSocError, TargetHandle
 
@@ -47,14 +48,14 @@ def coverage_option_patch(
     replaced by one copy of each. Raises :class:`FuseSocError` if the handle is
     stale, is not a Verilator sim Target, or authors an unsupported trace recipe.
     """
-    require_current_target_handle(handle)
+    target_setup.require_current_target_handle(handle)
     if handle.flow != "sim" or handle.eda_tool != "verilator":
         raise FuseSocError(
             f"coverage unsupported for Target {handle.name!r} "
             f"(flow={handle.flow!r}, EDA tool={handle.eda_tool!r}); only Verilator "
             "sim Targets support native coverage."
         )
-    doc = read_core(handle.core_file)
+    doc = core_discovery.read_core(handle.core_file)
     mode, trace_options = verilator_trace_recipe(handle, doc)
     switches = tuple(instrumentation)
     patch = OptionPatch(

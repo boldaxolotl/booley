@@ -92,7 +92,7 @@ def run_observed(sink, script, *, timeout=SUBPROCESS_TIMEOUT_S, encoding=None, *
         stderr=subprocess.PIPE,
         text=True,
         encoding=encoding,
-        start_new_session=os.name != "nt",
+        start_new_session=True,
         **popen,
     ) as process:
         return communicate_observed(process, sink, timeout=timeout), process
@@ -165,7 +165,7 @@ def test_progress_footer_preserves_each_log_owner(tmp_path):
 @pytest.fixture
 def lint_pair(tmp_path, monkeypatch):
     """Two lint Targets resolved without Verilator; returns ``build(boundary) -> LintFlow``."""
-    from booley.fusesoc import fusesoc_registry
+    from booley.fusesoc import target_setup
 
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
     monkeypatch.delenv(INVOCATION_ORIGIN_ENV, raising=False)
@@ -185,7 +185,7 @@ def lint_pair(tmp_path, monkeypatch):
     )
 
     def resolve(target, *, build_root, **_kwargs):
-        return fusesoc_registry.ResolvedTarget(
+        return target_setup.ResolvedTarget(
             name=target.selector,
             vlnv=target.vlnv,
             toplevel="top",
@@ -194,10 +194,10 @@ def lint_pair(tmp_path, monkeypatch):
             parameters={},
             build_root=build_root,
             edam_path=build_root / "demo.eda.yml",
-            files=(fusesoc_registry.ResolvedFile(str(source), "systemVerilogSource"),),
+            files=(target_setup.ResolvedFile(str(source), "systemVerilogSource"),),
         )
 
-    monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", resolve)
+    monkeypatch.setattr(target_setup, "resolve_target_handle", resolve)
 
     def build(boundary):
         flow = LintFlow()
@@ -384,7 +384,6 @@ def test_timeout_preserves_partial_output_and_reaps(tmp_path, startup_delay):
     assert (stdout, stderr, timed_out) == ("partial", "", True)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX inherited pipe descriptor test")
 def test_descendant_held_pipe_does_not_wait_forever(tmp_path):
     sink = observer(tmp_path)
     script = (
@@ -522,7 +521,7 @@ def test_cli_installs_only_at_human_adapter_boundary(tmp_path, monkeypatch, mode
         execute_cli(LintFlow(), args)
     assert (observed[0] is not None) == (mode == "human")
     assert current_progress() is None
-    assert not (tmp_path / ".runtime" / "flow-console").exists()
+    assert not (tmp_path / "build" / "flow-console").exists()
 
 
 @pytest.mark.parametrize("flow_type", BUILTINS)
@@ -630,6 +629,7 @@ def prepare_synth_unit(flow, tmp_path, monkeypatch):
         frontend="sv2v",
         design_name="demo",
         liberty=tmp_path / "cells.lib",
+        structure_check=False,
     )
     plan = SimpleNamespace(build_dir=build, spec=spec)
     recipe = SimpleNamespace(
@@ -970,7 +970,6 @@ def test_agent_console_progress_is_silent_and_writes_no_event_log(tmp_path, monk
     assert not list(tmp_path.glob("*.jsonl"))
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Windows anonymous pipe compatibility")
 def test_windows_capture_does_not_require_nonblocking_pipe_support(tmp_path, monkeypatch):
     def unavailable(*_args):
         raise OSError("nonblocking pipes unavailable on Python 3.11")
@@ -1184,7 +1183,7 @@ REDIRECTED_GOLDEN = "\n".join(
     [
         f"{_RECORD} stage=simulation elapsed=0s ",
         f"{_RECORD} stage=simulation elapsed=0s "
-        "transcript=<ROOT>/.runtime/flow-console/invocation-ID/tool-output.log",
+        "transcript=<ROOT>/build/flow-console/invocation-ID/tool-output.log",
         f"{_RECORD} stage=simulation elapsed=0s command started",
         f"{_RECORD} stage=simulation elapsed=5s heartbeat (elapsed time; process health unknown)",
         f"{_RECORD} stage=simulation elapsed=5s output: serial one",
@@ -1196,7 +1195,7 @@ REDIRECTED_GOLDEN = "\n".join(
         f"{_RECORD} stage={_RESET_STAGE} elapsed=10s ",
         f"{_RECORD} stage={_RESET_STAGE} elapsed=10s log=<ROOT>/run.log",
         f"{_RECORD} stage={_RESET_STAGE} elapsed=10s "
-        "transcript=<ROOT>/.runtime/flow-console/invocation-ID/tool-output.log",
+        "transcript=<ROOT>/build/flow-console/invocation-ID/tool-output.log",
         f"{_RECORD} stage={_RESET_STAGE} elapsed=10s log=<ROOT>/run.log",
         "",
     ]
@@ -1437,7 +1436,7 @@ def test_tty_lane_keeps_its_first_failing_status(tmp_path):
 
 def test_tty_transcript_failure_prints_one_plain_line(tmp_path):
     sink = observer(tmp_path, tty=True)
-    (tmp_path / ".runtime").write_bytes(b"")
+    (tmp_path / "build").write_bytes(b"")
     with sink.installed():
         sink.begin_command()
         sink.end_command()
@@ -1489,7 +1488,6 @@ def test_human_text_shortens_hashes_but_not_design_data(tmp_path, text, shown):
     assert text == shown or text not in sink.stream.getvalue()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="needs a POSIX pty or FIFO")
 @pytest.mark.parametrize("terminal", ["pty", "pipe"])
 def test_raw_terminal_lines_reach_job_log_without_frames(tmp_path, monkeypatch, terminal):
     """Raw fd writes bypass a Standalone Job's tee: permanent lines are copied, redraws are not."""
@@ -1540,12 +1538,12 @@ def test_checkout_runtime_and_per_checkout_config(
         sink.begin_command()
         sink.end_command()
     sink.close()
-    wt_runtime = (wt / ".booley" / ".runtime").resolve()
+    wt_build = (wt / ".booley" / "build").resolve()
     assert sink.log_path is not None and sink.log_path.resolve().is_relative_to(
-        wt_runtime / "flow-console"
+        wt_build / "flow-console"
     )
-    assert mutation_dir() == wt_runtime / "mutation"
+    assert mutation_dir() == wt_build / "mutation"
     plain = tmp_path / "plain"
     plain.mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(wt / ".booley"))
-    assert sim_runs_root(plain).resolve() == wt_runtime / "sim-runs"
+    assert sim_runs_root(plain).resolve() == wt_build / "sim-runs"

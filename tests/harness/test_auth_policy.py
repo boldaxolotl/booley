@@ -21,8 +21,14 @@ from booley.config import agent as bc
 from booley.core.models import AgentCallParams
 from booley.runtime import auth_token
 from booley.runtime.agents._claude_backend import ClaudeSDKBackend
+from booley.runtime.sandbox_spec import SandboxSpec
 from tests.claude_cli_fake import record_sdk_options
-from tests.harness.agent_auth_support import credential_findings, install_agent_clis, pin_venue
+from tests.harness.agent_auth_support import (
+    credential_findings,
+    install_agent_clis,
+    pin_issued,
+    pin_venue,
+)
 from tests.path_tool_fake import PathToolFake
 from tests.runtime import test_session_issuance as issuance_fixtures
 
@@ -189,7 +195,7 @@ def test_shell_env_file_under_subscription_carries_only_the_oauth_token(clean_en
     root = clean_env / "project"
     (root / ".booley").mkdir(parents=True)
     (root / ".booley" / "booley.toml").write_text(
-        '[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n', encoding="utf-8"
+        '[agent]\nauth = "subscription"\n', encoding="utf-8"
     )
     runner = DockerRunner(DockerSandboxConfig(image="test-image", needs_network=False), root)
 
@@ -219,16 +225,19 @@ def test_shell_env_file_under_subscription_carries_only_the_oauth_token(clean_en
 def test_doctor_grades_an_exported_key_under_the_policy(
     clean_env, monkeypatch, inside, policy, env, expected_note, expected_pass
 ):
-    """Under subscription on the host, Doctor defers to the Sandbox; visitor accepts the key."""
+    """Under subscription on the host, host Doctor defers to the Sandbox; visitor accepts the key."""
 
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-x")
     pin_venue(monkeypatch, inside=inside)
+    if inside:
+        monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")  # a hand-written Claude Sandbox
     install_agent_clis(Path.home())
 
+    # Only `booley host doctor` runs on the host: it defers a subscription sign-in.
     findings = credential_findings(
-        clean_env / "project", {"agent": {"provider": "claude", "auth": policy}}
+        clean_env / "project", {"agent": {"auth": policy}}, host=not inside
     )
 
     by_severity = {
@@ -241,15 +250,15 @@ def test_doctor_grades_an_exported_key_under_the_policy(
 
 
 def test_unconfigured_policy_is_subscription(clean_env, monkeypatch):
-    from booley.harness import doctor
+    from booley.harness import doctor_agent_credentials
 
     pin_venue(monkeypatch, inside=False)
 
     # private: no Doctor entry point passes a missing Project; tests/runtime/test_agent_app_auto.py
     # also pins this fallback.
-    assert doctor._agent_audit(None, None).policy("claude") == "subscription"
+    assert doctor_agent_credentials._agent_audit(None).policy("claude") == "subscription"
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "api_key")
-    assert doctor._agent_audit(None, None).policy("claude") == "api_key"
+    assert doctor_agent_credentials._agent_audit(None).policy("claude") == "api_key"
 
 
 def _give_credentials(app, key, stored, login, monkeypatch):
@@ -277,14 +286,14 @@ def sealed_host(installed_host):
     """The Docker fake a sealed preview needs."""
 
 
-def _issue_spec(clean_env, app, policy) -> dict:
+def _issue_spec(clean_env, app, policy) -> SandboxSpec:
     from booley.runtime.session import session_issuance
 
     root = clean_env / "project"
     project_data = root / ".booley"
     project_data.mkdir(parents=True)
     (root / ".devcontainer").mkdir()
-    (project_data / "booley.toml").write_text(f'[agent]\nprovider="{app}"\nauth="{policy}"\n')
+    (project_data / "booley.toml").write_text(f'[agent]\nauth="{policy}"\n')
     # booley init writes this spec through Docker and VS Code; this is the sealed spec it issues.
     ask = session_issuance.IssuanceRequest(root, None, agent_app=app)
     return session_issuance.preview_issuance(ask).spec
@@ -308,10 +317,11 @@ def test_issued_policy_matrix(clean_env, monkeypatch, app, policy, key, stored, 
     ):
         expected_keys.add(auth_token.CREDENTIALS[app].env_var)
     credential_keys = {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"}
-    assert set(spec["remoteEnv"]) & credential_keys == expected_keys
-    assert spec["remoteEnv"]["BOOLEY_PRIMARY_AUTH"] == policy
-    assert "SYNTHETIC" not in json.dumps(spec)
-    mounts = "\n".join(spec["mounts"])
+    assert set(spec.forwarded_env_keys) & credential_keys == expected_keys
+    assert not set(spec.env) & credential_keys
+    assert spec.env["BOOLEY_PRIMARY_AUTH"] == policy
+    assert "SYNTHETIC" not in json.dumps(spec.to_dict())
+    mounts = "\n".join(mount.target for mount in spec.bind_mounts)
     assert ".claude-creds-seed.json" not in mounts
     assert ".codex-auth-seed.json" not in mounts
     assert ".claude-config-seed.json" not in mounts
@@ -322,24 +332,21 @@ def test_issued_policy_matrix(clean_env, monkeypatch, app, policy, key, stored, 
 
 
 @pytest.mark.parametrize(
-    ("policy", "exported", "reference"),
-    [
-        ("api_key", True, "${localEnv:ANTHROPIC_WORKSPACE_ID}"),
-        ("subscription", True, None),
-        ("api_key", False, None),
-    ],
+    ("policy", "exported", "forwarded"),
+    [("api_key", True, True), ("subscription", True, False), ("api_key", False, False)],
     ids=["api_key", "subscription", "unset"],
 )
 @pytest.mark.usefixtures("sealed_host")
 def test_workspace_id_is_forwarded_as_a_host_reference_only_under_api_key(
-    clean_env, monkeypatch, policy, exported, reference
+    clean_env, monkeypatch, policy, exported, forwarded
 ):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
     if exported:
         monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", "wrkspc_SYNTHETIC")
     spec = _issue_spec(clean_env, "claude", policy)
-    assert spec["remoteEnv"].get("ANTHROPIC_WORKSPACE_ID") == reference
-    assert "wrkspc_SYNTHETIC" not in json.dumps(spec)
+    assert ("ANTHROPIC_WORKSPACE_ID" in spec.forwarded_env_keys) == forwarded
+    assert "ANTHROPIC_WORKSPACE_ID" not in spec.env
+    assert "wrkspc_SYNTHETIC" not in json.dumps(spec.to_dict())
 
 
 @pytest.mark.parametrize(
@@ -369,11 +376,11 @@ def test_reporting_policy_matrix(clean_env, monkeypatch, capsys, app, policy, ke
 
     from booley.harness import auth_cmd
 
-    pin_venue(monkeypatch, inside=True)
+    pin_issued(monkeypatch, f"claude={policy},codex={policy}")
     root = clean_env / "project"
     data = root / ".booley"
     data.mkdir(parents=True)
-    (data / "booley.toml").write_text(f'[agent]\nprovider="{app}"\nauth="{policy}"\n')
+    (data / "booley.toml").write_text(f'[agent]\nauth="{policy}"\n')
     _give_credentials(app, key, stored, login, monkeypatch)
     expected = (
         "api_key" if policy != "subscription" and (key or (app == "codex" and stored)) else None
@@ -385,7 +392,14 @@ def test_reporting_policy_matrix(clean_env, monkeypatch, capsys, app, policy, ke
     code = auth_cmd.run_auth(argparse.Namespace(status=True, app=app), root)
     output = capsys.readouterr().out
     install_agent_clis(Path.home())
-    findings = credential_findings(root, {"agent": {"provider": app, "auth": policy}})
+    # A [models] pin makes Codex fail when unusable, as Claude does when Codex is too (the
+    # Sandbox offers both); only *app*'s findings are graded here.
+    models = {"reviewer": "gpt-6.1-sol"} if app == "codex" else {}
+    findings = [
+        f
+        for f in credential_findings(root, {"agent": {"auth": policy}, "models": models})
+        if f.subject == app or (f.subject is None and app in f.message.lower())
+    ]
     assert not [f for f in findings if f.check_id == "agent.credential-policy"], policy
     sink = {
         name: [f.message for f in findings if f.severity.value == name]
@@ -419,8 +433,8 @@ _DEFERRED_NOTE = (
             True,
             False,
             [
-                f"codex: auth policy 'subscription'; {_DEFERRED_NOTE}",
                 f"claude: auth policy 'api_key'; {_PROJECT_NOTE}",
+                f"codex: auth policy 'subscription'; {_DEFERRED_NOTE}",
             ],
             0,
             id="every-cli",
@@ -446,8 +460,8 @@ _DEFERRED_NOTE = (
             True,
             True,
             [
-                f"codex: auth policy 'subscription'; {_DEFERRED_NOTE}",
                 f"claude: auth policy 'api_key'; {_PROJECT_NOTE}",
+                f"codex: auth policy 'subscription'; {_DEFERRED_NOTE}",
             ],
             0,
             id="one-cli-broken",
@@ -456,7 +470,10 @@ _DEFERRED_NOTE = (
             None,
             False,
             False,
-            [f"auth policy 'subscription'; {_DEFERRED_NOTE}"],
+            [
+                f"claude: auth policy 'subscription'; {_DEFERRED_NOTE}",
+                f"codex: auth policy 'subscription'; {_DEFERRED_NOTE}",
+            ],
             0,
             id="outside-project",
         ),
@@ -465,7 +482,7 @@ _DEFERRED_NOTE = (
 def test_auth_status_reports_each_project_cli_under_its_policy(
     clean_env, monkeypatch, capsys, app, in_project, broken, notes, code
 ):
-    """In a Project `auth --status` reports every allowed CLI, default first, each under
+    """In a Project `auth --status` reports every Agent CLI, Claude first, each under
     its own policy; `--cli` filters; one CLI's unplannable credential hides no other."""
     import argparse
 
@@ -477,9 +494,7 @@ def test_auth_status_reports_each_project_cli_under_its_policy(
     data = root / ".booley"
     data.mkdir(parents=True)
     (data / "booley.toml").write_text(
-        '[agent]\nclis = ["claude", "codex"]\ndefault = "codex"\n'
-        '[agent.auth]\nclaude = "api_key"\ncodex = "subscription"\n',
-        encoding="utf-8",
+        '[agent.auth]\nclaude = "api_key"\ncodex = "subscription"\n', encoding="utf-8"
     )
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_API_KEY")
     if broken:
@@ -525,6 +540,78 @@ def test_auth_status_requested_cli_is_allowed_when_project_declares_none(
     output = capsys.readouterr().out
     assert code == 0
     assert "auth policy 'api_key'" in output
+
+
+def _row_clis(output: str) -> list[str]:
+    """The Agent CLIs that ``booley auth --status`` rows name, in order, once each."""
+    rows = (line.split("  ", 2)[-1] for line in output.splitlines())
+    named = (row.split(":", 1)[0] for row in rows if ":" in row)
+    return list(dict.fromkeys(cli for cli in named if cli in bc.AGENT_CLIS))
+
+
+@pytest.mark.parametrize(
+    ("venue", "in_project", "app", "clis", "error", "code"),
+    [
+        pytest.param("hand-written", True, None, ["claude"], None, 0, id="hand-written-claude"),
+        pytest.param("auto", False, None, ["claude", "codex"], None, 0, id="auto-both"),
+        pytest.param(
+            "issued-gateway",
+            False,
+            None,
+            ["claude", "codex"],
+            None,
+            0,
+            id="issued-gateway-no-project",
+        ),
+        pytest.param(
+            "hand-written",
+            True,
+            "codex",
+            ["codex"],
+            "codex: this Sandbox does not offer Codex",
+            1,
+            id="cli-not-offered",
+        ),
+    ],
+)
+def test_auth_status_lists_the_clis_the_sandbox_offers(
+    clean_env, monkeypatch, capsys, venue, in_project, app, clis, error, code
+):
+    """`booley auth --status` reports each Agent CLI the Sandbox offers, each on its own
+    rows; `--cli` naming one the Sandbox does not offer is an error."""
+    import argparse
+
+    from booley.config import agent_app
+    from booley.harness import auth_cmd
+
+    _give_credentials("claude", False, False, True, monkeypatch)
+    if venue == "issued-gateway":
+        pin_issued(monkeypatch, "claude=subscription,codex=gateway")
+        monkeypatch.setenv("BOOLEY_GATEWAY_URL", "https://gw.example/v1")
+        monkeypatch.setenv("BOOLEY_GATEWAY_TOKEN", "SYNTHETIC_GW")
+    else:
+        pin_venue(monkeypatch, inside=True)
+        monkeypatch.setenv("BOOLEY_AGENT_APP", "claude" if venue == "hand-written" else "auto")
+    if venue == "auto":
+        choice = agent_app.AgentAppChoice("claude", None, "both signed in", ("claude", "codex"))
+        agent_app.record_path().write_bytes(agent_app.encode(choice))
+    root = clean_env / "project"
+    if in_project:
+        (root / ".booley").mkdir(parents=True)
+        (root / ".booley" / "booley.toml").write_bytes(b'[agent]\nauth = "subscription"\n')
+
+    result = auth_cmd.run_auth(
+        argparse.Namespace(status=True, app=app), root if in_project else None
+    )
+
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert _row_clis(output) == clis
+    assert result == code
+    if error is not None:
+        assert error in output
+    if venue == "issued-gateway":
+        assert "codex: agents run on the gateway at https://gw.example/v1" in output
 
 
 @pytest.mark.asyncio
@@ -630,8 +717,8 @@ def _project_with_agent_section(root: Path, agent_toml: str) -> Path:
 @pytest.mark.parametrize(
     ("agent_toml", "named"),
     [
-        ('default = "claude"\nauth = "auto"\n', "auth = 'auto'"),
-        ('default = "codex"\n[agent.auth]\ncodex = "auto"\n', "[agent.auth] codex = 'auto'"),
+        ('auth = "auto"\n', "auth = 'auto'"),
+        ('[agent.auth]\ncodex = "auto"\n', "[agent.auth] codex = 'auto'"),
     ],
     ids=["string", "table"],
 )
@@ -656,7 +743,7 @@ def test_missing_or_visitor_auth_outside_a_hand_written_sandbox_bills_the_subscr
     """The host, a CI runner and a hand-made devcontainer have no env hand-off."""
     pin_venue(monkeypatch, inside=inside)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-exported-api-key")
-    project = _project_with_agent_section(clean_env, f'default = "claude"\n{auth_line}')
+    project = _project_with_agent_section(clean_env, auth_line)
 
     assert bc.load_agent_settings(project).auth_for("claude") == "subscription"
 
@@ -703,7 +790,7 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
     [
         pytest.param(
             True,
-            '[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n',
+            '[agent]\nauth = "subscription"\n',
             (),
             None,
             1,
@@ -713,7 +800,7 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
         ),
         pytest.param(
             True,
-            '[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n',
+            '[agent]\nauth = "subscription"\n',
             ("claude", "codex"),
             None,
             0,
@@ -723,7 +810,7 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
         ),
         pytest.param(
             False,
-            '[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n',
+            '[agent]\nauth = "subscription"\n',
             (),
             None,
             0,
@@ -733,7 +820,7 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
         ),
         pytest.param(
             False,
-            '[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n',
+            '[agent]\nauth = "subscription"\n',
             ("claude", "codex"),
             None,
             0,
@@ -743,17 +830,16 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
         ),
         pytest.param(
             False,
-            '[agent]\nclis = ["codex"]\nauth = "api_key"\n',
+            '[agent]\nauth = "api_key"\n',
             (),
-            '[agent]\nclis = ["claude"]\nauth = "subscription"\n',
+            '[agent]\nauth = "subscription"\n',
             0,
-            ["claude: auth policy 'subscription'", "checked inside the Sandbox"],
-            ["codex", "api_key", "cannot authenticate"],
+            ["claude: auth policy 'subscription'", "codex: auth policy 'subscription'"],
+            ["api_key", "cannot authenticate"],
             id="host-external-booley-dir",
         ),
         pytest.param(
             False,
-            '[agent]\nclis = ["claude", "codex"]\n'
             '[agent.auth]\nclaude = "subscription"\ncodex = "api_key"\n',
             (),
             None,
@@ -767,7 +853,6 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
         ),
         pytest.param(
             False,
-            '[agent]\nclis = ["claude", "codex"]\n'
             '[agent.auth]\nclaude = "subscription"\ncodex = "gateway"\n',
             ("codex",),
             None,
@@ -798,7 +883,10 @@ def test_auth_status_sandbox_login(
 
     from booley.harness import auth_cmd
 
-    pin_venue(monkeypatch, inside=inside)
+    if inside:
+        pin_issued(monkeypatch)
+    else:
+        pin_venue(monkeypatch, inside=False)
     for app in logins:
         _give_credentials(app, False, False, True, monkeypatch)
     root = clean_env / "project"
@@ -826,15 +914,13 @@ def test_auth_status_in_sandbox_mounted_booley_dir(clean_env, monkeypatch, capsy
 
     from booley.harness import auth_cmd
 
-    pin_venue(monkeypatch, inside=True)
+    pin_issued(monkeypatch)
     root = clean_env / "project"
     (root / ".booley").mkdir(parents=True)
-    (root / ".booley" / "booley.toml").write_bytes(
-        b'[agent]\nclis = ["claude"]\nauth = "subscription"\n'
-    )
+    (root / ".booley" / "booley.toml").write_bytes(b'[agent]\nauth = "api_key"\n')
     mounted = root / "mounted-booley"
     mounted.mkdir()
-    (mounted / "booley.toml").write_bytes(b'[agent]\nclis = ["claude"]\nauth = "subscription"\n')
+    (mounted / "booley.toml").write_bytes(b'[agent]\nauth = "subscription"\n')
     monkeypatch.setenv("BOOLEY_DIR", str(mounted))
     code = auth_cmd.run_auth(argparse.Namespace(status=True, app=None), root)
     output = capsys.readouterr().out
@@ -855,13 +941,11 @@ def test_auth_status_host_external_booley_dir_expands_tilde_and_rejects_retired(
     pin_venue(monkeypatch, inside=False)
     root = clean_env / "project"
     (root / ".booley").mkdir(parents=True)
-    (root / ".booley" / "booley.toml").write_bytes(
-        b'[agent]\nclis = ["codex"]\nauth = "api_key"\n'
-    )
+    (root / ".booley" / "booley.toml").write_bytes(b'[agent]\nauth = "api_key"\n')
     home = clean_env / "home"
     ext = home / "ext-booley"
     ext.mkdir(parents=True)
-    (ext / "booley.toml").write_bytes(b'[agent]\nclis = ["claude"]\nauth = "subscription"\n')
+    (ext / "booley.toml").write_bytes(b'[agent]\nauth = "subscription"\n')
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
 
@@ -871,7 +955,7 @@ def test_auth_status_host_external_booley_dir_expands_tilde_and_rejects_retired(
     output = capsys.readouterr().out
     assert code == 0
     assert "claude: auth policy 'subscription'" in output
-    assert "codex" not in output
+    assert "api_key" not in output
 
     # An external BOOLEY_DIR setting [project].dir must raise instead of falling back to local .booley.
     invalid = clean_env / "legacy" / "state"

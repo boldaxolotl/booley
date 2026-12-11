@@ -19,6 +19,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from booley.core import booley_dir_parts
 from booley.core.booley_layout import BOOLEY_DIR_NAME
 from booley.core.boundary import BoundaryError, require_int, require_str
 from booley.core.private_store import PrivateStore, ProjectStore
@@ -176,7 +177,11 @@ def _project_is_gone(root: str, booley_dir: str | None) -> bool:
     if booley_dir is not None:
         data_dirs.append(Path(booley_dir))
     files = [Path(root, "booley.toml")]
-    files += [d / name for d in data_dirs for name in ("booley.toml", "pipeline.toml")]
+    files += [
+        entry.under(d)
+        for d in data_dirs
+        for entry in (booley_dir_parts.BOOLEY_TOML, booley_dir_parts.PIPELINE_TOML)
+    ]
     return all(path_is_gone(file) for file in files)
 
 

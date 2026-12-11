@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from booley.core import booley_dir_parts
 from booley.core.directories import RemovedDirectoryError, run_roots
 from booley.core.timefmt import rfc3339_from_epoch, utc_now_rfc3339
 from booley.mcp import (
@@ -23,6 +24,7 @@ from booley.mcp import (
     registry,
 )
 from booley.mcp import server as mcp_server
+from booley.mcp.call_context import CallContext
 from booley.runtime import detached_job, execution_records, handles, job_records, job_slots
 from booley.runtime.handles import HandleStore, register_job
 from booley.runtime.pid import capture_process_identity
@@ -114,7 +116,7 @@ def test_reviewer_writes_evidence_to_main_and_no_review_state(
     }
     argv = ["--scope", "rtl/dut.sv", "--category", "rtl", "--focus", "bugs"]
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
-    monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "claude")  # the Sandbox spec hand-off
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")  # the Sandbox spec hand-off
     agent = install_agent(monkeypatch)
     agent.answer({"issues": [issue]})
     if env_dir is None:
@@ -212,7 +214,15 @@ def _assert_project_b_isolated(
     ]
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
 
-    assert endpoint_process.effective_runtime_root({}) == b_dir / ".runtime"
+    # Without a session root, a Job runtime root falls back to the checkout's build/.
+    assert endpoint_process.effective_runtime_root({}) == booley_dir_parts.BUILD.under(b_dir)
+    assert not booley_dir_parts.BUILD.under(b_dir).exists()
+    with monkeypatch.context() as scoped:
+        scoped.delenv("BOOLEY_RUNTIME_DIR", raising=False)
+        scoped.delenv("BOOLEY_LOGS_DIR", raising=False)
+        child = endpoint_process.endpoint_subprocess_env(CallContext(proj_b, None, None, None, {}))
+    assert child["BOOLEY_RUNTIME_DIR"] == str(booley_dir_parts.BUILD.under(b_dir))
+    assert (b_dir / "build" / ".gitignore").read_bytes() == b"*\n"
     assert not (b_dir / ".runtime").exists()
     with run_roots(b_dir / ".runtime"), pytest.raises(RemovedDirectoryError):
         _endpoint_dispatch.resolve_transcript_dir("advisor", {"advisor": 0})

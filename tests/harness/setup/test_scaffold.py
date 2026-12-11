@@ -16,10 +16,14 @@ import pytest
 import yaml
 
 from booley.audit import target_matrix
+from booley.config.agent import SANDBOX_IMAGE
 from booley.config.sandbox import project_image_name
+from booley.core import doctor_selftest
 from booley.core.booley_dir import init_booley_dir_scope
-from booley.fusesoc import fusesoc_registry, selftest_overlay
-from booley.fusesoc.fusesoc_registry import core_schema_errors, read_core
+from booley.flows.sim import selftest_overlay
+from booley.fusesoc import target_setup
+from booley.fusesoc.core_discovery import read_core
+from booley.fusesoc.core_schema import core_schema_errors
 from booley.harness import doctor, init_cmd
 from booley.harness.init_cmd import BOOLEY_TOML_SKELETON, TESTS_TOML_SKELETON
 from booley.harness.setup.common import InitContext
@@ -31,10 +35,8 @@ from booley.harness.setup.scaffold import (
     scaffold_files,
     step_scaffold,
 )
-from booley.runtime.session import devcontainer as dc
 from booley.targets.catalog import TargetCatalog
 from booley.targets.target_surface import collect_surface
-from tests.conftest import symlink_or_skip
 from tests.docker_cli_guard import route_docker_helper_through_subprocess_run
 from tests.docker_host_support import fake_docker_host
 from tests.fake_docker_executable import install_fake_docker
@@ -46,9 +48,9 @@ from tests.subprocess_budget import run_bounded_child
 def _resolve(root, selector, build_root, *, doctor_private=False):
     with pytest.MonkeyPatch.context() as patch:
         if doctor_private:
-            patch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+            patch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
         handle = TargetCatalog.build(root).select(selector)
-    return fusesoc_registry.resolve_target_handle(handle, build_root=build_root)
+    return target_setup.resolve_target_handle(handle, build_root=build_root)
 
 
 @pytest.fixture(autouse=True)
@@ -273,7 +275,7 @@ def test_scaffold_supplies_doctor_fail_path_fixtures(
     assert {"sim_my_ip", "synth_my_ip", *lint_targets} <= public
     assert "lint_selftest_bad" not in public
     assert "lint_selftest_bad" not in {entry.name for entry in collect_surface(tmp_path).entries()}
-    monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+    monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
     assert TargetCatalog.build(tmp_path).select("lint_selftest_bad").doctor_private
 
 
@@ -592,39 +594,6 @@ def test_step_overwrites_comment_only_skeletons(tmp_path: Path, monkeypatch, cap
     capsys.readouterr()
 
 
-def test_step_writes_everything_in_fresh_repo(tmp_path: Path, monkeypatch, capsys) -> None:
-    ctx = _ctx(tmp_path, monkeypatch)
-    assert step_scaffold(ctx, _args()) is True
-    assert ctx.results[-1].status == "ok"
-    written = {p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()}
-    assert written == set(scaffold_files(_choices()))
-    # The closing hint names the real Target, not a bare axis.
-    assert "target 'sim_my_ip'" in capsys.readouterr().out
-
-
-def test_step_refuses_symlinked_booley_directory(tmp_path: Path, monkeypatch, capsys) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    store = tmp_path / "store"
-    store.mkdir()
-    symlink_or_skip(project / ".booley", store, target_is_directory=True)
-    ctx = _ctx(project, monkeypatch)
-
-    with pytest.raises(ValueError, match="outside Project Root"):
-        step_scaffold(ctx, _args())
-
-    assert not (store / "booley.toml").exists()
-    capsys.readouterr()
-
-
-def test_step_check_only_writes_nothing(tmp_path: Path, monkeypatch, capsys) -> None:
-    ctx = _ctx(tmp_path, monkeypatch, check_only=True)
-    assert step_scaffold(ctx, _args()) is True
-    assert ctx.results[-1].status == "warn"
-    assert list(tmp_path.iterdir()) == []
-    capsys.readouterr()
-
-
 def _git(root: Path, *args: str) -> str:
     result = run_bounded_child(
         ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
@@ -666,7 +635,7 @@ def _issue_sandbox(root: Path, monkeypatch) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(host / "config"))
     with monkeypatch.context() as issuing:
         image = sandbox_image(SANDBOX_IMAGE_ID)
-        images = {dc.SANDBOX_IMAGE: image, project_image_name(root): image}
+        images = {SANDBOX_IMAGE: image, project_image_name(root): image}
         layout = {"--entrypoint=python3": (0, "directory\n")}  # the image's Booley Directory
         docker = install_fake_docker(host / "docker-bin", issuing, layout, images=images)
         path = (str(docker.path.parent), os.environ["PATH"])
@@ -690,9 +659,9 @@ def _doctor_findings(root: Path, monkeypatch) -> list:
     config = root / ".booley" / "booley.toml"
     # LF bytes: write_text would turn the tracked file's LF into CRLF on Windows, which
     # Doctor reports as a CRLF checkout.
-    config.write_bytes(
-        config.read_bytes() + b'\n[agent]\ndefault = "claude"\nauth = "subscription"\n'
-    )
+    # Host init still writes the retired [agent] default, which Doctor warns about, until
+    # #7237 stops it; the healthy Project records only auth.
+    config.write_bytes(config.read_bytes() + b'\n[agent]\nauth = "subscription"\n')
     _issue_sandbox(root, monkeypatch)
     serve_healthy_doctor_host(monkeypatch, root)
     result = doctor.run_doctor_result(argparse.Namespace(deep=False), root, record_clean=False)
@@ -701,8 +670,6 @@ def _doctor_findings(root: Path, monkeypatch) -> list:
         for f in result.findings
         if f.severity in {"warn", "fail"}
     ]
-    # Not merely quiet: Doctor read the issued record and compared it.
-    assert any("issued Sandbox spec matches" in f.message for f in result.findings)
     return list(result.findings)
 
 
@@ -722,9 +689,8 @@ def _assert_variant_sources_and_header(tmp_path, simulator, tb_style, linter, as
     assert ("tb_cpp" in core["filesets"]) is owned
     assert (tmp_path / "tb/sim_main.cpp").exists() is owned
     if owned:
-        assert doctor.sim_dump.dump_literals_in((tmp_path / "tb/sim_main.cpp").read_text()) == (
-            "dump.vcd",
-        )
+        main = (tmp_path / "tb/sim_main.cpp").read_text(encoding="utf-8")
+        assert 'trace.open("dump.vcd")' in main
         assert core["filesets"]["tb_cpp"] == {
             "files": [{"tb/sim_main.cpp": {"file_type": "cppSource"}}],
             "tags": ["tb"],
@@ -895,15 +861,11 @@ def test_scaffold_logical_request_reaches_synthesis_report(tmp_path, monkeypatch
     def boundary(_flow, command, *, child, **_kwargs):
         for name, _ in pipeline.required_outputs("my_ip", command[0]):
             (child.directory / name).write_bytes(b"Found and reported 0 problems.\n")
-        return SubprocessResult(
-            returncode=0,
-            stdout=(
-                "Chip area for top module 'my_ip': 1000.0\nNumber of cells: 10\n"
-                "STA_WORST_SLACK_NS: 0.500000\nOPENROAD_DESIGN_AREA_UM2: 1000.0\n"
-                "STA_PERCLOCK: name=clk period_ns=10.0 wns_ns=0.5 whs_ns=0.1 setup_same_clock=1\n"
-            ),
-            stderr="",
-        )
+        if command[0] == "yosys":
+            stat = b"Chip area for top module 'my_ip': 1000.0\nNumber of cells: 10\n"
+            for name in ("stat_my_ip.txt", "yosys.log"):
+                (child.directory / name).write_bytes(stat)
+        return SubprocessResult(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(AsicSynthesizeFlow, "_execute_boundary", boundary)
     flow = AsicSynthesizeFlow()

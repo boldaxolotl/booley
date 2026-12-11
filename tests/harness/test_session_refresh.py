@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -33,7 +31,6 @@ from booley.runtime.images.image_lifecycle import (
     Status,
 )
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import (
     issuance_invalidation,
     license_relay,
@@ -44,14 +41,18 @@ from booley.runtime.session import (
 from booley.runtime.session import session_issuance as runtime_spec
 from booley.runtime.session import session_runtime as sr
 from tests import eda_grant_support
-from tests.conftest import symlink_or_skip
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.flexnet_relay_topology import relay_inspect
 from tests.git_support import repository
 from tests.runtime import test_session_issuance as issuance_fixtures
 from tests.runtime.test_sandbox_remedy_workflows import EXTERNAL, HEADLESS_RESEED
 from tests.sandbox_venue_fake import place
-from tests.session_issuance_support import issue_project, rewrite_stamp, sandbox_image
+from tests.session_issuance_support import (
+    issue_project,
+    rewrite_stamp,
+    sandbox_image,
+    write_v5_spec_file,
+)
 
 issued = issuance_fixtures.issued
 docker = issuance_fixtures.docker
@@ -85,6 +86,8 @@ def _sandbox(name: str, container_id: str) -> session_admission.Sandbox:
 
 
 _REAL_PREPARE = sandbox_up.prepare_up_request
+# `getattr` keeps this file importable when the red-phase check applies it to the base commit.
+_REAL_REQUIRE_CURRENT_SPEC = getattr(sandbox_up, "require_current_spec", None)
 _REAL_TRANSACTION = sandbox_up.run_up_transaction
 _REAL_VALIDATE_ISSUED = runtime_spec.validate_issued
 _REAL_MATCHES = sr.container_matches_issuance
@@ -194,7 +197,14 @@ class _Host:
         self.events.append("check")
         if self.check_error is not None:
             raise self.check_error
-        return SimpleNamespace(name=self.canonical, spec=sandbox_spec.SandboxSpec(image=NEW_IMAGE))
+        return SimpleNamespace(
+            name=self.canonical, spec=sandbox_spec.SandboxSpec(image=NEW_IMAGE), issuance=None
+        )
+
+    def require_current_spec(self, *args: object) -> None:
+        # The spec above is fabricated, so there is no configuration to rebuild it from.
+        if self.real_runtime:
+            _REAL_REQUIRE_CURRENT_SPEC(*args)
 
     def remove_relay(self, _relay: object) -> bool:
         self.events.append("remove_relay")
@@ -238,6 +248,10 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) ->
     monkeypatch.setattr(sr, "container_matches_issuance", fake.container_matches_issuance)
     monkeypatch.setattr(sr, "verify_refreshed_session", fake.verify_refreshed_session)
     monkeypatch.setattr(sandbox_up, "prepare_up_request", fake.prepare_up_request)
+    # The fake issues no spec, so the comparison has no configuration to rebuild it from.
+    monkeypatch.setattr(
+        sandbox_up, "require_current_spec", fake.require_current_spec, raising=False
+    )
     monkeypatch.setattr(sandbox_up, "run_up_transaction", fake.run_up_transaction)
     monkeypatch.setattr(license_relay, "remove", fake.remove_relay)
     return fake
@@ -263,51 +277,6 @@ def _images(
     images.reissue.side_effect = record("reissue")
     images.finalize.side_effect = record("finalize")
     return images
-
-
-@pytest.mark.parametrize(
-    "kind",
-    [
-        "direct",
-        pytest.param(
-            "internal-symlink",
-            marks=pytest.mark.skipif(
-                os.name == "nt", reason="directory symlink requires host privilege"
-            ),
-        ),
-        pytest.param(
-            "symlink-dotdot",
-            marks=pytest.mark.skipif(
-                os.name == "nt", reason="directory symlink requires host privilege"
-            ),
-        ),
-    ],
-)
-def test_refresh_refuses_external_booley_dir_before_image_work(
-    host: _Host, monkeypatch: pytest.MonkeyPatch, kind: str
-) -> None:
-    external = host.project.parent / "external-booley"
-    external.mkdir()
-    if kind == "direct":
-        value = str(external)
-    else:
-        linked = host.project / "linked-data"
-        symlink_or_skip(linked, external, target_is_directory=True)
-        (external / "sub").mkdir()
-        value = str(linked) if kind == "internal-symlink" else str(linked / "sub" / "..")
-    monkeypatch.setenv("BOOLEY_DIR", value)
-    images = _images(host, _image())
-
-    with pytest.raises(sr.SessionError) as exc_info:
-        session_refresh.refresh(host.project, images)
-
-    message = str(exc_info.value)
-    assert "BOOLEY_DIR" in message
-    assert value in message
-    assert "unset" in message and ".booley" in message
-    images.inspect.assert_not_called()
-    images.converge.assert_not_called()
-    assert host.events == []
 
 
 def test_changed_image_replaces_running_sandbox(host: _Host) -> None:
@@ -482,7 +451,7 @@ def test_start_failure_keeps_reissued_spec_for_session_up(
     project_local_booley_dir, issued, host: _Host, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project, spec, stamp = issued
-    assert {"customizations", "postAttachCommand"}.isdisjoint(spec)
+    assert {"customizations", "postAttachCommand"}.isdisjoint(spec.to_dict())
     host.project = project
     runtime_spec.invalidate_project(str(project))  # the previous stamp is gone
     images = _images(host, _image(stamp.image_id))
@@ -497,7 +466,7 @@ def test_start_failure_keeps_reissued_spec_for_session_up(
     assert runtime_spec.stamp_path(project).exists()
     assert sr.validate(project)
     assert sr.status(project) == "absent"
-    host.docker.networks[dc.EGRESS_NETWORK] = {}
+    host.docker.networks[sandbox_spec.EGRESS_NETWORK] = {}
     assert sr.up(project) == sr.session_container_name(project)
     assert sr.session_container_name(project) in host.docker.containers
 
@@ -591,8 +560,8 @@ def test_devcontainers_container_refuses_refresh_before_any_change(host: _Host) 
     record = host.docker.containers.pop(name)
     record["Labels"]["devcontainer.local_folder"] = str(host.project)
     host.docker.containers["vscode-box"] = record
-    stop_cmd = "& 'docker' 'stop' 'vscode-box'" if os.name == "nt" else "docker stop vscode-box"
-    rm_cmd = "& 'docker' 'rm' 'vscode-box'" if os.name == "nt" else "docker rm vscode-box"
+    stop_cmd = "docker stop vscode-box"
+    rm_cmd = "docker rm vscode-box"
 
     images = _images(host, _image())
     images.inspect.side_effect = AssertionError("refresh reached images.inspect")
@@ -726,9 +695,6 @@ def test_refresh_refuses_external_image_with_owner_steps(
     assert {call[0] for call in host.docker.calls} <= {"ps", "container"}
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32", reason="the fake's docker.cmd is not found by the bare name `docker`"
-)
 def test_harness_refresh_reinitializes_project_after_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -822,15 +788,15 @@ def test_refresh_prepares_spec_in_host_egress_mode(project_local_booley_dir, iss
     images.prepare_spec(project, _image(stamp.image_id))
 
     spec = images._preview.spec
-    networks = [spec["runArgs"][i + 1] for i, a in enumerate(spec["runArgs"]) if a == "--network"]
-    assert networks == [dc.UNPROXIED_NETWORK]
-    assert spec["containerEnv"]["BOOLEY_EGRESS"] == "unproxied"
+    assert spec.networks == (sandbox_spec.UNPROXIED_NETWORK,)
+    assert spec.env["BOOLEY_EGRESS"] == "unproxied"
     assert not images.spec_is_current(project)
 
 
 def _to_v5_stamp(v5_digest: str) -> Callable[[dict[str, object]], None]:
     def mutate(doc: dict[str, object]) -> None:
         doc["version"] = 5
+        doc["project_data_layout"] = "legacy"  # a released v5 stamp carries the layout field
         doc["spec_sha256"] = v5_digest
         doc.pop("sandbox_spec", None)
         doc.pop("keeper_image", None)
@@ -881,10 +847,10 @@ def _setup_licensed_v5_project(project: Path, docker: FakeDocker):
     )
     issuance_fixtures._enable_vivado(project, "image")
     docker.images[flexnet_docker.RELAY_IMAGE] = issuance_fixtures._RELAY_ID
-    docker.networks[dc.EGRESS_NETWORK] = {}
+    docker.networks[sandbox_spec.EGRESS_NETWORK] = {}
     eda_grant_support.add_grant(project, "vivado", license_profile="site")
-    spec, stamp = issue_project(project)
-    v5_digest = hashlib.sha256(dc.write_devcontainer(project, spec).read_bytes()).hexdigest()
+    _spec, stamp = issue_project(project)
+    v5_digest = hashlib.sha256(write_v5_spec_file(project, [])).hexdigest()
     assert v5_digest != stamp.spec_sha256
     rewrite_stamp(project, _to_v5_stamp(v5_digest))
     canonical, relay = sr.session_container_name(project), license_relay.resources(project)
@@ -925,6 +891,7 @@ def test_v5_to_v6_upgrade_recovery_preserves_relay_and_is_idempotent(
     assert replaced.outcome == "replaced" and raw_v6["version"] == runtime_spec.STAMP_VERSION
     assert v6.spec_sha256 != v5_digest and isinstance(raw_v6.get("sandbox_spec"), dict)
     assert "keeper_image" not in raw_v6
+    assert "project_data_layout" not in raw_v6
     assert f"BOOLEY_SPEC_DIGEST={v6.spec_sha256}" in docker.containers[canonical]["Env"]
     assert docker.containers[canonical]["Labels"]["booley.spec-digest"] == v6.spec_sha256
     _assert_live_relay(docker, relay, v6)
@@ -943,8 +910,8 @@ def test_v5_to_v6_upgrade_recovery_preserves_relay_and_is_idempotent(
         b'[sandbox]\nimage = "own:1"\n'
     )
     docker.images["own:1"] = sandbox_image("sha256:own1")
-    ext_spec = issue_project(project)[0]
-    ext_v5 = dc.write_devcontainer(project, ext_spec).read_bytes()
+    issue_project(project)
+    ext_v5 = write_v5_spec_file(project, [])
     rewrite_stamp(project, _to_v5_stamp(hashlib.sha256(ext_v5).hexdigest()))
     with pytest.raises(sr.SessionError) as caught:
         sr.up(project)

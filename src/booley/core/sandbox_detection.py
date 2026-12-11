@@ -7,9 +7,10 @@ same question.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path, PurePosixPath
 
-from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, PROJECT_DATA_MOUNT_PATH
+from booley.core.sandbox_layout import PROJECT_DATA_MOUNT_PATH
 
 _CONTAINER_MARKER_FILES = (Path("/.dockerenv"), Path("/run/.containerenv"))
 
@@ -34,9 +35,30 @@ def inside_session_runtime() -> bool:
     return container_marker_file()
 
 
+def sandbox_doctor(options: str = "") -> str:
+    """Name `booley doctor` as reached from this side of the Sandbox boundary (ADR 0107)."""
+    command = f"booley doctor{options}"
+    if inside_session_runtime():
+        return f"`{command}`"
+    return (
+        f"`{command}` in a T3 Code thread's terminal "
+        f"(from a host shell: `booley session enter -- {command}`)"
+    )
+
+
 _MOUNTINFO = Path("/proc/self/mountinfo")
 #: Mount points only Session Issuance creates; a process cannot unmount them unprivileged.
-_ISSUED_MOUNT_TARGETS = (BOOLEY_DIR_TARGET, PROJECT_DATA_MOUNT_PATH)
+_ISSUED_MOUNT_TARGETS = (PROJECT_DATA_MOUNT_PATH,)
+_OCTAL_ESCAPE = re.compile(r"\\([0-7]{3})")
+
+
+def _mount_point(field: str) -> PurePosixPath:
+    """Decode a mountinfo mount point field.
+
+    The kernel writes space, tab, newline and backslash in it as three-digit octal
+    escapes (``\\040``, ``\\011``, ``\\012``, ``\\134``).
+    """
+    return PurePosixPath(_OCTAL_ESCAPE.sub(lambda match: chr(int(match[1], 8)), field))
 
 
 def issued_mount_points(*, unreadable: bool) -> bool:
@@ -54,8 +76,33 @@ def issued_mount_points(*, unreadable: bool) -> bool:
         fields = line.split()
         if len(fields) < 5:
             continue
-        # Field 5 is the mount point; spaces in it are escaped as ``\040``.
-        mount_point = PurePosixPath(fields[4].replace("\\040", " "))
+        mount_point = _mount_point(fields[4])
         if any(mount_point.is_relative_to(target) for target in _ISSUED_MOUNT_TARGETS):
             return True
     return False
+
+
+def mount_filesystem_type(path: Path) -> str | None:
+    """Return the filesystem type of the mount that holds *path*.
+
+    The deepest mount point containing the real path wins; at one mount point the
+    last line wins, as the later mount covers the earlier. ``None`` when mountinfo
+    is unreadable or no mount holds *path*.
+    """
+    try:
+        lines = _MOUNTINFO.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    target = PurePosixPath(os.path.realpath(path))
+    best: tuple[int, str] | None = None
+    for line in lines:
+        # The optional fields end at " - "; the filesystem type comes right after it.
+        head, _, tail = line.partition(" - ")
+        fields, rest = head.split(), tail.split()
+        if len(fields) < 5 or not rest:
+            continue
+        mount_point = _mount_point(fields[4])
+        depth = len(mount_point.parts)
+        if target.is_relative_to(mount_point) and (best is None or depth >= best[0]):
+            best = (depth, rest[0])
+    return None if best is None else best[1]

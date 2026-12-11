@@ -13,6 +13,8 @@ from tests.project_runtime_git_support import (
 )
 from tests.subprocess_budget import run_bounded_child
 
+from booley.core import booley_dir_parts
+
 # The public `initialize_project` also writes skeletons, hooks and Sandbox files,
 # which would hide whether only the tracked evidence changed.
 from booley.harness.init_cmd import InitContext, _backfill_project_gitignore
@@ -45,6 +47,7 @@ RUNTIME_PATHS = (
     "logs/diagnostic.log",
     "hooks/__pycache__/hook.pyc",
     "SETUP-REPORT.md",
+    "SETUP-PLAN.md",
 )
 AUTHORED_PATHS = (
     "booley.toml",
@@ -52,7 +55,6 @@ AUTHORED_PATHS = (
     "criteria.toml",
     "AGENTS.md",
     "FUSESOC_IGNORE",
-    "SETUP-PLAN.md",
     "doctor-waivers.toml",
     "cores/top.core",
     "selftest/sim/fixture.sv",
@@ -144,13 +146,13 @@ def _publish_bookkeeping(root, data, repo):
 
 def _publish_logs_and_cache(root, data, repo):
     """Build/trace logs, mutation proposals, diagnostics, MCP transcripts."""
+    from booley.core import booley_dir_parts
     from booley.core.booley_dir import BooleyPaths
     from booley.flows.mutation import workspace as mutation_workspace
     from booley.flows.run_log import write_run_log
     from booley.flows.sim.trace_session import TraceSession
 
-    runtime = BooleyPaths.from_ambient(root).checkout_runtime_dir
-    runtime.mkdir(parents=True, exist_ok=True)
+    runtime = BooleyPaths.from_ambient(root).build_path(booley_dir_parts.MUTATION_RUNTIME).parent
     outputs = []
     for directory in (runtime / "build", data / "logs", data / "job_logs"):
         directory.mkdir(parents=True, exist_ok=True)
@@ -202,27 +204,49 @@ def test_audited_storage_families_keep_project_clean(versioned_project):
 
 
 @pytest.mark.parametrize("family", ["lint", "sim", "synth", "fpga"])
-@pytest.mark.parametrize("owner", ["flow-reports", "tmp/doctor/flow-reports"])
-def test_actual_flow_report_publication_keeps_project_clean(versioned_project, family, owner):
-    from booley.flows import endpoint_reporting
+@pytest.mark.parametrize("owner", ["default", "doctor"])
+def test_actual_flow_report_publication_keeps_project_clean(
+    versioned_project, monkeypatch, family, owner
+):
+    from tests.sandbox_venue_fake import place
+
+    from booley.flows import endpoint_reporting, endpoint_session
     from booley.flows.fpga.flow import FpgaImplFlow
     from booley.flows.lint.flow import LintFlow
     from booley.flows.sim.flow import SimulateFlow
     from booley.flows.synth.flow import AsicSynthesizeFlow
+    from booley.harness.doctor_check_reports import DoctorReportFolders, check_key
     from booley.runtime.endpoint_execution import EndpointOutcome
+    from booley.runtime.runtime_context import RuntimeLocation
 
     root, data, repo = versioned_project
+    monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
+    monkeypatch.delenv("BOOLEY_LOGS_DIR", raising=False)
     flow = {
         "lint": LintFlow,
         "sim": SimulateFlow,
         "synth": AsicSynthesizeFlow,
         "fpga": FpgaImplFlow,
     }[family]()
-    flow.parse_args(["--target", "demo", "-C", str(root), "--report-dir", str(data / owner)])
-    with flow.publication_resources:
-        path = endpoint_reporting.write_report(flow, EndpointOutcome(exit_code=0))
+    folders = DoctorReportFolders(data, root)
+    if owner == "default":
+        place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+        flow.parse_args(["--target", "demo", "-C", str(root)])
+        # Selects (and creates) the default report root; the later outcome is not under test.
+        endpoint_session.prepare_execution(flow)
+    else:
+        reports = folders.begin(check_key(family, "demo"), family).root
+        flow.parse_args(["--target", "demo", "-C", str(root), "--report-dir", str(reports)])
+    report_root = Path(flow.args.report_dir)
+    assert report_root.is_relative_to(data / "build")
+    try:
+        with flow.publication_resources:
+            path = endpoint_reporting.write_report(flow, EndpointOutcome(exit_code=0))
+    finally:
+        folders.close()
     assert path is not None and path.is_file()
-    assert (data / owner / f"{family}.json").is_file()
+    assert (report_root / f"{family}.json").is_file()
+    assert (data / "build" / ".gitignore").read_bytes() == b"*\n"
     assert_clean(repo)
     if family == "lint":
         # A lint report is otherwise written only after a real Verilator run.
@@ -342,4 +366,6 @@ def test_default_mutation_log_storage_keeps_project_clean(versioned_project, mon
     mutant_log.parent.mkdir(parents=True, exist_ok=True)
     mutant_log.write_bytes(b"mutant simulator output\n")
     assert mutant_log.is_file()
+    # No ignore pattern names build/: its own .gitignore keeps the tree clean.
+    assert mutant_log.is_relative_to(booley_dir_parts.BUILD.under(data))
     assert_clean(repo)

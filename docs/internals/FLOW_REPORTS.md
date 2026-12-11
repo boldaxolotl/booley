@@ -20,7 +20,7 @@ Booley picks the report root in this order:
    endpoint subprocess sets it: a Developer Agent call uses the server's
    session runtime
    (`job_logs/<session>/.runtime` in the Booley Directory).
-3. Otherwise, `flow-reports/` in the Booley Directory of the checkout.
+3. Otherwise, `build/flow-reports/` in the Booley Directory of the checkout.
 
 Each run reserves the next number `N` under `<report-root>/<flow>/`. Every Flow
 writes these files:
@@ -253,5 +253,5 @@ durable evidence of the one campaign:
 ```
 
 A run without a report directory keeps the variants only under the Booley
-Directory's `.runtime/mutation/` scratch tree. A run passes when
+Directory's `build/mutation/` scratch tree. A run passes when
 `detected >= min_detected`.

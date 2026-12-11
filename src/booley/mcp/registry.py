@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.mcp.endpoint_config import endpoint_is_enabled, parse_specialist_config
 
@@ -60,7 +61,10 @@ def custom_directory(directory: Path | None) -> Path | None:
     """Validate the retired directory boundary, including later installations."""
     if directory is None:
         return None
-    current, retired = directory / "mcp_tools", directory / "tools"
+    current, retired = (
+        booley_dir_parts.MCP_TOOLS.under(directory),
+        booley_dir_parts.RETIRED_TOOLS.under(directory),
+    )
     if retired.is_dir() and not current.is_dir():
         raise RuntimeError(
             f"{retired} is retired; rename it to {current} and migrate legacy `Tool` classes "

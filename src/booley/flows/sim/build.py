@@ -21,12 +21,15 @@ from typing import Any, Literal
 
 from booley.core.booley_dir import BooleyPaths
 from booley.core.build_paths import work_root_for
+from booley.core.doctor_selftest import bad_selftest_requested
 from booley.flows import job_resources
 from booley.flows.eda_failures import classify_eda_failure
+from booley.flows.sim import selftest_overlay
 from booley.flows.source_paths import ProjectSourcePaths
-from booley.fusesoc import fusesoc_registry, selftest_overlay
+from booley.fusesoc import target_setup
+from booley.fusesoc.launcher import OptionPatch
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle, TargetInspection
+from booley.targets.domain import FuseSocError, TargetHandle, TargetInspection
 from booley.targets.parameter_integrity import (
     ParameterIntegrityError,
     validate_top_parameter_intent,
@@ -47,7 +50,7 @@ from .compiler_cache import (
 )
 from .config import DEFAULT_SIM_BUILD_TIMEOUT_MS
 
-# Runs one command for ``fusesoc_registry``: ``(cmd, *, cwd, env, capture_output, text)``.
+# Runs one command for ``target_setup``: ``(cmd, *, cwd, env, capture_output, text)``.
 SetupRunner = Callable[..., subprocess.CompletedProcess[str]]
 # What the Flow's process transport accepts: ``(command, *, timeout, cwd)``.
 SetupInvoker = Callable[..., SubprocessResult]
@@ -60,7 +63,7 @@ class SimulationBuildPreparationError(RuntimeError):
     """An expected Target/configuration failure before the build can run."""
 
 
-def _validated_simulator(handle: TargetHandle, resolved: fusesoc_registry.ResolvedTarget) -> str:
+def _validated_simulator(handle: TargetHandle, resolved: target_setup.ResolvedTarget) -> str:
     """Return the configured simulator after authenticating it against the Target."""
     declaration_help = (
         "declare either `flow: sim` with `flow_options.tool`, or legacy `default_tool`"
@@ -101,7 +104,7 @@ class PreparedSimulationBuild:
 
     target: str
     target_identity: str
-    resolved: fusesoc_registry.ResolvedTarget
+    resolved: target_setup.ResolvedTarget
     work_root: Path
     build_root: Path
     eda_tool: str
@@ -118,7 +121,7 @@ class PreparedSimulationBuild:
     # The reuse key leaves their jobs count out.
     booley_make_options: tuple[str, ...] = ()
     # The launcher's option patch of this build, part of the Verilator reuse key.
-    option_patch: fusesoc_registry.OptionPatch | None = None
+    option_patch: OptionPatch | None = None
 
 
 @dataclass(frozen=True)
@@ -157,7 +160,7 @@ def prepare_simulation_build(
     environment: Mapping[str, str] | None = None,
     lane_kind: LaneKind = "admitted",
     setup_runner: SetupRunner | None = None,
-    option_patch: fusesoc_registry.OptionPatch | None = None,
+    option_patch: OptionPatch | None = None,
 ) -> PreparedSimulationBuild:
     """Resolve and prepare the simulator image used by normal Simulation.
 
@@ -176,7 +179,7 @@ def prepare_simulation_build(
             option_patch=option_patch,
         )
     except (
-        fusesoc_registry.FuseSocError,
+        FuseSocError,
         ParameterIntegrityError,
         selftest_overlay.SelftestOverlayError,
         OSError,
@@ -191,11 +194,11 @@ def _resolve_judged_setup(
     work_root: Path,
     backend_arguments: Sequence[str],
     setup_runner: SetupRunner | None,
-    option_patch: fusesoc_registry.OptionPatch | None,
-) -> fusesoc_registry.ResolvedTarget:
+    option_patch: OptionPatch | None,
+) -> target_setup.ResolvedTarget:
     """Resolve the Target; its FuseSoC setup records a failure when the Flow refuses its output."""
     with job_resources.judged_commands_failing_on_error() as setup:
-        resolved = fusesoc_registry.resolve_target_handle(
+        resolved = target_setup.resolve_target_handle(
             handle,
             build_root=work_root,
             backend_arguments=backend_arguments,
@@ -215,7 +218,7 @@ def _prepare_simulation_build(
     environment: Mapping[str, str] | None,
     lane_kind: LaneKind,
     setup_runner: SetupRunner | None,
-    option_patch: fusesoc_registry.OptionPatch | None,
+    option_patch: OptionPatch | None,
 ) -> PreparedSimulationBuild:
     """Prepare one supported simulator Target after boundary normalization."""
     root, inspection, backend_arguments = _simulation_recipe_inputs(handle, lane_kind=lane_kind)
@@ -257,7 +260,7 @@ def _verilator_build_inputs(
     eda_tool: str,
     root: Path,
     environment: dict[str, str],
-    resolved: fusesoc_registry.ResolvedTarget,
+    resolved: target_setup.ResolvedTarget,
     inspection: TargetInspection,
     work_root: Path,
 ) -> tuple[CompilerCachePolicy | None, dict[str, str], Mapping[str, str] | None]:
@@ -294,7 +297,7 @@ def _simulation_recipe_inputs(
     handle: TargetHandle, *, lane_kind: LaneKind, inspection: TargetInspection | None = None
 ) -> tuple[Path, TargetInspection, tuple[str, ...]]:
     """Return validated Project, Target facts, and backend setup arguments."""
-    root = fusesoc_registry.require_current_target_handle(handle)
+    root = target_setup.require_current_target_handle(handle)
     selected = inspection or TargetCatalog.build(root).inspect(handle)
     backend_arguments = verilator_backend_arguments(selected, lane_kind=lane_kind)
     return root, selected, backend_arguments
@@ -307,24 +310,25 @@ def simulation_setup_command(
     lane_kind: LaneKind = "admitted",
     inspection: TargetInspection | None = None,
 ) -> list[str]:
-    """Preview the exact FuseSoC setup command used by Simulation preparation."""
+    """Preview the FuseSoC setup command Simulation preparation runs, less the temporary
+    ignored-directories file setup adds."""
     try:
         _, _, backend_arguments = _simulation_recipe_inputs(
             handle, lane_kind=lane_kind, inspection=inspection
         )
-    except (fusesoc_registry.FuseSocError, OSError) as exc:
+    except (FuseSocError, OSError) as exc:
         raise SimulationBuildPreparationError(str(exc)) from exc
     kwargs: dict[str, Any] = {"build_root": build_root}
     if backend_arguments:
         kwargs["backend_arguments"] = backend_arguments
-    return fusesoc_registry.setup_command_for_handle(handle, **kwargs)
+    return target_setup.setup_command_for_handle(handle, **kwargs)
 
 
 def _stage_doctor_overlay(project_root: Path, build_root: Path) -> None:
     """Apply Doctor's conventional bad fixture to the resolved build root."""
     import os
 
-    if os.environ.get(selftest_overlay.INTERNAL_KIND_ENV) != selftest_overlay.BAD_KIND:
+    if not bad_selftest_requested(os.environ):
         return
     booley_dir = BooleyPaths.for_checkout(project_root).checkout_dir
     copied = selftest_overlay.stage_bad_overlay(booley_dir, "sim", build_root)
@@ -452,7 +456,7 @@ def measured_setup_runner(invoke: SetupInvoker, *, target: str, timeout_s: int) 
     """Run FuseSoC setup through the Flow's measured transport as phase ``sim_prepare``.
 
     *invoke* is the Flow's process runner. The result is a runner for
-    ``fusesoc_registry.resolve_target_handle``: it records the setup in the
+    ``target_setup.resolve_target_handle``: it records the setup in the
     Resource History under *target* and no Test Run (the key the Job request
     lists), so memory admission can reserve it and see an OOM kill of it.
 

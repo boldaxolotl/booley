@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from booley.core import booley_dir_parts
 from booley.core.atomic_files import STAGED_SUFFIX, atomic_write_json
 from booley.core.booley_dir import BooleyPaths
 from booley.core.directories import make_directories
@@ -78,12 +79,12 @@ def execution_paths(
 ) -> ExecutionPaths:
     """Resolve protocol paths for one validated opaque execution ID."""
     validated_id = ExecutionId(execution_id)
-    runtime_root = (
-        booley_dir / ".runtime"
+    executions = (
+        booley_dir_parts.EXECUTIONS.under(booley_dir)
         if booley_dir is not None
-        else BooleyPaths.from_ambient().common_runtime_dir
+        else BooleyPaths.from_ambient().path(booley_dir_parts.EXECUTIONS)
     )
-    root = runtime_root / "executions" / validated_id
+    root = executions / validated_id
     return ExecutionPaths(
         root=root,
         record=root / "record.json",
@@ -393,7 +394,7 @@ def gc_terminal_executions(
     retention_seconds: float = EXECUTION_RETENTION_SECONDS,
 ) -> list[str]:
     """Remove old complete records not pinned by any current Job lease."""
-    executions = booley_dir / ".runtime" / "executions"
+    executions = booley_dir_parts.EXECUTIONS.under(booley_dir)
     if not executions.is_dir():
         return []
     referenced = _referenced_execution_ids(booley_dir)

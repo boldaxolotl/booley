@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import InitVar, dataclass
 from pathlib import Path
 
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_setup
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle
 
@@ -153,11 +153,11 @@ def resolve_target_execution_ref(
     *,
     build_root: Path | str,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-) -> fusesoc_registry.ResolvedTarget:
+) -> target_setup.ResolvedTarget:
     """Resolve the plan's exact callable selector after handle verification."""
     if handle.identity != ref.identity or handle.vlnv != ref.vlnv:
         raise ImplementationComparisonError(
             f"Target execution reference {ref.identity!r} does not match "
             f"selected handle {handle.identity!r}"
         )
-    return fusesoc_registry.resolve_target_handle(handle, build_root=build_root, runner=runner)
+    return target_setup.resolve_target_handle(handle, build_root=build_root, runner=runner)

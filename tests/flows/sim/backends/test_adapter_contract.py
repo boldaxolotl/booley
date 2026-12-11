@@ -229,7 +229,7 @@ def _assert_adapter_selection(tmp_path: Path, v_adp: Any, i_adp: Any, c_adp: Any
         select_adapter_for_build,
         select_adapter_for_inspection,
     )
-    from booley.fusesoc.fusesoc_registry import ResolvedTarget
+    from booley.fusesoc.target_setup import ResolvedTarget
 
     with pytest.raises(UnsupportedSimulationAdapterError):
         adapter_for_kind("unknown")

@@ -79,8 +79,6 @@ def _fake_runtime_transport(monkeypatch):
                 },
             }
             return subprocess.CompletedProcess(argv, 0, json.dumps(document), "")
-        if argv[1] == "run" and "--entrypoint=python3" in argv and "canonical-alias" in argv[-1]:
-            return subprocess.CompletedProcess(argv, 0, "directory\n", "")
         if argv[1] == "ps":
             return subprocess.CompletedProcess(argv, int(observations["listing_error"]), "", "")
         pytest.fail(f"unexpected command: {argv}")
@@ -90,7 +88,8 @@ def _fake_runtime_transport(monkeypatch):
 
 
 def _issue_runtime_request(project, *, active: bool):
-    session_issuance.issue(session_issuance.IssuanceRequest(project, None))
+    # `none` reads no T3 Code policy from the image, which this Docker fake does not serve.
+    session_issuance.issue(session_issuance.IssuanceRequest(project, None, agent_app="none"))
     return inspection.RuntimeInspectionRequest(
         project,
         "sha256:" + "a" * 64,
@@ -110,24 +109,22 @@ def issued_environment(request, tmp_path, monkeypatch):
     return inspection_request, observations, calls
 
 
-def test_inspection_preserves_stamp_and_conditional_authority_effects(issued_environment):
+def test_inspection_preserves_stamp_and_creates_no_authority_store(issued_environment):
     request, _, calls = issued_environment
     stamp = session_issuance.stamp_path(request.project_root)
     before = stamp.read_bytes()
     # No registered grants: removing this test-only empty store lets inspection
-    # demonstrate its conditional directory/lock effects from a clean state.
+    # show it is read-only: it neither creates nor locks the authority store.
     if authority.state_dir().exists():
         shutil.rmtree(authority.state_dir())
     report = inspection.inspect_runtime(request).issuance
     assert all(f.severity is Severity.PASS for f in report.findings)
     assert stamp.read_bytes() == before
-    assert authority.state_dir().exists() is request.fpga_enabled
+    assert not authority.state_dir().exists()
     assert not authority.state_path().exists()
-    if request.fpga_enabled:
-        assert list(authority.state_dir().glob("*.lock"))
-        # The authority owner can immediately reacquire its lock after inspection.
-        with authority.resolve_for_issuance(request.project_root, False):
-            pass
+    # The authority owner can still acquire its lock after inspection.
+    with authority.resolve_for_issuance(request.project_root, False):
+        pass
     identity_call = next(
         (argv, kw)
         for argv, kw in calls
@@ -200,27 +197,3 @@ def test_malformed_spec_returns_independent_configuration_and_issuance_failures(
     )
     assert any("no issued Sandbox spec" in f.message for f in result.configuration.findings)
     assert any(f.severity is Severity.FAIL for f in result.issuance.findings)
-
-
-def test_doctor_issuance_owner_reports_alias_probe_failure_without_mutation(
-    issued_environment, monkeypatch
-):
-    from booley.runtime.images import project_image
-
-    request, _observations, _calls = issued_environment
-    project = request.project_root
-    monkeypatch.setattr(project_image, "project_data_alias_capable", lambda _image: True)
-    session_issuance.issue(session_issuance.IssuanceRequest(project, None))
-    stamp = session_issuance.stamp_path(project)
-    before = stamp.read_bytes()
-
-    def unavailable(_image):
-        raise project_image.DockerImageError("Docker alias probe unavailable")
-
-    monkeypatch.setattr(project_image, "project_data_alias_capable", unavailable)
-    report = inspection.inspect_runtime(request).issuance
-    assert any(
-        f.severity is Severity.FAIL and "alias probe unavailable" in f.message
-        for f in report.findings
-    )
-    assert stamp.read_bytes() == before

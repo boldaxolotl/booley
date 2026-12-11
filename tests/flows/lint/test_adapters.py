@@ -37,7 +37,7 @@ async def test_cli_and_mcp_adapters_return_equivalent_structured_outcomes(
 
     diagnostic = "lint Target selection failed: Unknown target 'missing'; selectable Targets: (none authored)"
     assert cli_result.outcome.report_text == diagnostic
-    reports = list((project / "flow-reports" / "lint").glob("*/report.json"))
+    reports = list((project / "build" / "flow-reports" / "lint").glob("*/report.json"))
     assert len(reports) == 1
     published = json.loads(reports[0].read_text())
     assert published["report_text"] == diagnostic

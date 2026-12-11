@@ -2,19 +2,13 @@
 
 from __future__ import annotations
 
-import ast
 import json
-import sys
-from importlib import import_module
 from pathlib import Path
 
 import pytest
 
-from booley.fusesoc import stealth_cores
 from tests.conftest import symlink_or_skip
-from tests.subprocess_budget import run_bounded_child
 
-_REPO_ROOT = Path(__file__).resolve().parents[1]
 _CORE = "CAPI=2:\nname: booley::demo:0\nfilesets: {}\ntargets: {}\n"
 _OWNED = (
     b"CAPI=2:\n# Booley stealth core projection: .booley/cores/demo.core\nname: booley::demo:0\n"
@@ -37,53 +31,6 @@ def _project(tmp_path: Path, *, stealth: str = "true") -> Path:
     return root
 
 
-def _direct_stealth_cores_imports(source_path: Path) -> list[str]:
-    tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
-    hits: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if "stealth_cores" in alias.name:
-                    hits.append(alias.name)
-        elif isinstance(node, ast.ImportFrom):
-            module = node.module or ""
-            names = [alias.name for alias in node.names]
-            if "stealth_cores" in module or "stealth_cores" in names:
-                hits.append(f"{module}:{','.join(names)}")
-    return hits
-
-
-def test_cleanup_module_init_and_flow_do_not_import_stealth_cores() -> None:
-    targets = (
-        _REPO_ROOT / "src/booley/fusesoc/projected_core_cleanup.py",
-        _REPO_ROOT / "src/booley/harness/init_cmd.py",
-        _REPO_ROOT / "src/booley/flows/base.py",
-    )
-    for path in targets:
-        assert _direct_stealth_cores_imports(path) == [], (
-            f"{path.relative_to(_REPO_ROOT)} must not import booley.fusesoc.stealth_cores"
-        )
-
-    run_bounded_child(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import sys, booley.fusesoc.projected_core_cleanup; "
-                "assert 'booley.fusesoc.stealth_cores' not in sys.modules"
-            ),
-        ],
-        check=True,
-    )
-    for moved in (
-        "leftover_paths",
-        "sweep_leftovers",
-        "PROJECTED_CORE_PREFIX",
-        "PROJECTED_CORE_GLOB",
-    ):
-        assert not hasattr(stealth_cores, moved)
-
-
 @pytest.mark.parametrize("stealth", ["true", "false"], ids=["enabled", "disabled"])
 def test_sweep_deletes_only_what_older_versions_left(tmp_path: Path, stealth: str) -> None:
     root = _project(tmp_path, stealth=stealth)
@@ -99,15 +46,15 @@ def test_sweep_deletes_only_what_older_versions_left(tmp_path: Path, stealth: st
     gone = [
         bd / "tmp" / "fusesoc-isolated-cores",
         bd / "tmp" / "core-projection-publication",
-        bd / ".runtime/edalize/lint/demo/core-mirror",
-        bd / ".runtime/edalize/sim/demo/g/0a/core-mirror",
-        bd / ".runtime/edalize/lint/.plan-1/demo/core-mirror",
-        bd / ".runtime/mutation/campaign/builds/baseline/core-mirror",
+        bd / "build/edalize/lint/demo/core-mirror",
+        bd / "build/edalize/sim/demo/g/0a/core-mirror",
+        bd / "build/edalize/lint/.plan-1/demo/core-mirror",
+        bd / "build/mutation/campaign/builds/baseline/core-mirror",
         bd / "job_logs/s1/.runtime/mutation/campaign/builds/baseline/core-mirror",
     ]
-    deeper = bd / ".runtime/edalize/lint/demo/src/x/core-mirror"
+    deeper = bd / "build/edalize/lint/demo/src/x/core-mirror"
     outside = tmp_path / "outside"
-    linked = bd / ".runtime/edalize/synth/linked"
+    linked = bd / "build/edalize/synth/linked"
     for directory in (*gone, deeper, outside / "core-mirror"):
         directory.mkdir(parents=True)
         (directory / "keep.sv").write_bytes(b"x\n")
@@ -133,21 +80,9 @@ def test_sweep_deletes_only_what_older_versions_left(tmp_path: Path, stealth: st
     assert _cleanup().leftover_paths(root) == ()
 
 
-def test_launcher_names_match_the_sweep() -> None:
-    launcher = import_module("booley.fusesoc.launcher")
-    assert launcher._PROJECTED_CORE_PREFIX == _cleanup().PROJECTED_CORE_PREFIX
-    assert _cleanup()._MARKER_PREFIX.encode() == launcher._PROJECTION_MARKER
-
-
 def test_unreadable_candidate_is_not_an_owned_copy(tmp_path: Path) -> None:
-    launcher = import_module("booley.fusesoc.launcher")
-    missing = tmp_path / ".booley-projected-gone.core"
-    assert not launcher._is_owned_projection(missing)
-
     root = _project(tmp_path)
-    as_dir = root / ".booley-projected-dir.core"
-    as_dir.mkdir()
-    assert not launcher._is_owned_projection(as_dir)
+    (root / ".booley-projected-dir.core").mkdir()
     assert _cleanup().leftover_paths(root) == ()
 
 

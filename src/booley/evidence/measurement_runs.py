@@ -17,16 +17,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import require_dict
 from booley.core.timefmt import parse_timestamp
-from booley.runtime.commit_export import versioned_booley_dir
+from booley.runtime.commit_export import refuse_booley_dir_repository
 from booley.runtime.execution_identity import (
     IdentityError,
     booley_build_identity,
     booley_source_identity,
 )
-from booley.runtime.pinned_history import FileCommitError, raw_git, validate_pin
+from booley.runtime.pinned_history import commit_config_dir, raw_git, validate_pin
 
 SANDBOX_IMAGE_ID_ENV = "BOOLEY_SANDBOX_IMAGE_ID"
 MEASUREMENT_RUN_SCHEMA = 1
@@ -55,7 +56,7 @@ class MeasurementStoreError(RuntimeError):
 @dataclass(frozen=True)
 class MeasurementKey:
     project_tree: str  # ``<commit>^{tree}`` of the RTL repository
-    booley_tree: str | None  # tree of the Versioned Booley Directory commit, else None
+    booley_tree: str | None  # set only by older releases: a separate rules tree
 
 
 @dataclass(frozen=True)
@@ -64,7 +65,6 @@ class KeyedCommit:
     commit: str  # the full sha that was measured
     message: str
     parents: tuple[str, ...]
-    booley_commit: str | None  # the Versioned Booley Directory commit the rules come from
 
 
 @dataclass(frozen=True)
@@ -93,51 +93,28 @@ def _text(repository: Path, *args: str) -> str:
     return raw_git(repository, *args).decode("utf-8", "replace").strip()
 
 
-def _in_tree(repository: Path, commit: str, path: str) -> bool:
-    try:
-        raw_git(repository, "cat-file", "-e", f"{commit}:{path}")
-    except FileCommitError:
-        return False
-    return True
-
-
 def _require_rules_in_commit(repository: Path, commit: str) -> None:
-    """Fail unless the commit's own tree holds the Project's ``booley.toml``."""
-    names = (f"{BOOLEY_DIR_NAME}/booley.toml", f"{BOOLEY_DIR_NAME}/pipeline.toml")
-    if not any(_in_tree(repository, commit, name) for name in names):
+    """Fail unless the commit's own tree holds the Project's Booley Config, in either layout."""
+    if commit_config_dir(repository, commit) is None:
         raise RulesNotVersionedError(
-            f"rules must be versioned: {names[0]} is not in commit {commit[:12]}"
+            f"rules must be versioned: {BOOLEY_DIR_NAME}/booley.toml is not in commit {commit[:12]}"
         )
 
 
-def resolve_measurement_key(
-    repository: Path, commit: str, *, booley_commit: str | None = None
-) -> KeyedCommit:
-    """Return the key and recorded identity of *commit* (a full commit id) in *repository*."""
+def resolve_measurement_key(repository: Path, commit: str) -> KeyedCommit:
+    """Return the key and recorded identity of *commit* (a full commit id) in *repository*.
+
+    Raises:
+        CommitExportError: the checkout's ``.booley`` has its own ``.git``.
+        RulesNotVersionedError: the commit's tree holds no Project config.
+    """
     validate_pin(repository, commit)
+    refuse_booley_dir_repository(repository)
+    _require_rules_in_commit(repository, commit)
     project_tree = _text(repository, "rev-parse", "--verify", f"{commit}^{{tree}}")
-    versioned = versioned_booley_dir(repository)
-    booley_tree: str | None = None
-    if versioned is None:
-        if booley_commit is not None:
-            raise ValueError("booley_commit needs a Versioned Booley Directory")
-        _require_rules_in_commit(repository, commit)
-    else:
-        if booley_commit is not None:
-            validate_pin(versioned, booley_commit)
-        else:
-            try:
-                booley_commit = _text(versioned, "rev-parse", "--verify", "HEAD^{commit}")
-            except FileCommitError as exc:
-                raise RulesNotVersionedError(
-                    f"rules must be versioned: the Versioned Booley Directory has no commit ({exc})"
-                ) from exc
-        booley_tree = _text(versioned, "rev-parse", "--verify", f"{booley_commit}^{{tree}}")
     message = raw_git(repository, "log", "-1", "--format=%B", commit).decode("utf-8", "replace")
     parents = tuple(_text(repository, "rev-parse", f"{commit}^@").split())
-    return KeyedCommit(
-        MeasurementKey(project_tree, booley_tree), commit, message, parents, booley_commit
-    )
+    return KeyedCommit(MeasurementKey(project_tree, None), commit, message, parents)
 
 
 def _probe(executable: str, arguments: tuple[str, ...], timeout_s: int) -> str:
@@ -200,7 +177,7 @@ def latest_completed_measurement_run(
     main_booley_dir: Path, key: MeasurementKey
 ) -> StoredMeasurementRun | None:
     """Return the latest ``completed`` full Measurement Run for *key*, failing closed on errors."""
-    directory = main_booley_dir / "measurements" / key.project_tree
+    directory = booley_dir_parts.MEASUREMENTS.under(main_booley_dir) / key.project_tree
     if not directory.is_dir():
         return None
     runs = sorted(

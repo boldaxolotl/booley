@@ -1,16 +1,22 @@
 """Fixtures for Booley Flow tests.
 
 Stand-in: the Sandbox venue check.
+``real_fusesoc`` runs the installed FuseSoC with private user configuration.
 """
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from booley.flows import endpoint_reporting
+from booley.fusesoc import target_setup
+from tests.flows.lint.linter_run_fake import launched_fusesoc
+
+_REAL_RESOLVE_TARGET_HANDLE = target_setup.resolve_target_handle
 
 
 @pytest.fixture(autouse=True)
@@ -43,3 +49,24 @@ def report_clock(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
         now[0] += seconds
 
     return advance
+
+
+@pytest.fixture
+def real_fusesoc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Route resolution through the installed FuseSoC with private user config."""
+    scratch = tmp_path.parent / f"{tmp_path.name}-fusesoc"
+    scratch.mkdir()
+    config = scratch / "isolated-fusesoc.conf"
+    config.write_text("[main]\n", encoding="utf-8")
+    command = [*launched_fusesoc(), "--config", str(config)]
+    env = dict(os.environ)
+    env.pop("FUSESOC_CORES", None)
+    for kind in ("CONFIG", "CACHE", "DATA"):
+        env[f"XDG_{kind}_HOME"] = str(scratch / f"isolated-{kind.lower()}")
+
+    def resolve(handle, **kwargs):
+        return _REAL_RESOLVE_TARGET_HANDLE(
+            handle, **{**kwargs, "fusesoc_cmd": command, "env": env}
+        )
+
+    monkeypatch.setattr(target_setup, "resolve_target_handle", resolve)

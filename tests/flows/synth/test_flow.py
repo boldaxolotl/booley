@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -30,7 +31,7 @@ from booley.flows.base import SubprocessResult
 from booley.flows.edam import try_work_root_lease, work_root_lease
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.synth.backends import pipeline as syn_make
-from booley.flows.synth.backends.yosys.parsing import parse_stat
+from booley.flows.synth.backends.yosys import parsing as yosys_parsing
 from booley.flows.synth.flow import AsicSynthesizeFlow, SynthMetrics, synth_target_report_slug
 from booley.flows.synth.recipe import (
     default_recipe_args,
@@ -41,12 +42,11 @@ from booley.flows.synth.recipe import (
 )
 from booley.flows.synth.request import SynthRequest
 from booley.flows.synth.timing import StaTimingConfig
-from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.stealth_cores import stealth_cores_enabled
+from booley.fusesoc import target_setup
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle
+from booley.targets.domain import TargetHandle, TargetResolutionError
 from tests.canned_process_support import canned_command
 from tests.conftest import symlink_or_skip
 from tests.flows.synth.captured_yosys import load_capture
@@ -190,17 +190,10 @@ targets:
 
 def _fake_synth_resolved(
     work_dir: Path, *, config: str = "lite", toplevel: str = "dut"
-) -> fusesoc_registry.ResolvedTarget:
+) -> target_setup.ResolvedTarget:
     """A ResolvedTarget shaped like a real synth EDAM, under asic_synthesize's work root."""
     build_root = (
-        Path(work_dir)
-        / ".booley"
-        / ".runtime"
-        / "edalize"
-        / "synth"
-        / config
-        / "syn_demo_0"
-        / "syn"
+        Path(work_dir) / ".booley" / "build" / "edalize" / "synth" / config / "syn_demo_0" / "syn"
     )
     for rel, body in (
         ("rtl/include/defs.svh", b"`define WIDTH 8\n"),
@@ -212,22 +205,22 @@ def _fake_synth_resolved(
         staged.parent.mkdir(parents=True, exist_ok=True)
         staged.write_bytes(body)
     files = (
-        fusesoc_registry.ResolvedFile(
+        target_setup.ResolvedFile(
             name="src/syn_demo_0/rtl/include/defs.svh",
             file_type="systemVerilogSource",
             is_include=True,
         ),
-        fusesoc_registry.ResolvedFile(
+        target_setup.ResolvedFile(
             name="src/syn_demo_0/rtl/pkg.sv", file_type="systemVerilogSource"
         ),
-        fusesoc_registry.ResolvedFile(
+        target_setup.ResolvedFile(
             name="src/syn_demo_0/rtl/dut.sv", file_type="systemVerilogSource"
         ),
         # A file_type:SDC fileset is the post-ADR-0029 norm for a synth Target
         # and (ADR 0031) the thing whose absence is now a hard error — so the
         # default fake carries one, exercising the timing SDC path.
-        fusesoc_registry.ResolvedFile(name="src/syn_demo_0/constraints/dut.sdc", file_type="SDC"),
-        fusesoc_registry.ResolvedFile(
+        target_setup.ResolvedFile(name="src/syn_demo_0/constraints/dut.sdc", file_type="SDC"),
+        target_setup.ResolvedFile(
             name="src/syn_demo_0/tb/tb_dut.sv", file_type="systemVerilogSource", tags=("tb",)
         ),
     )
@@ -260,7 +253,7 @@ def _fake_synth_resolved(
         ):
             if key in flow_cfg:
                 recipe[key] = flow_cfg[key]
-    return fusesoc_registry.ResolvedTarget(
+    return target_setup.ResolvedTarget(
         name=config,
         vlnv="::syn_demo:0",
         toplevel=toplevel,
@@ -274,8 +267,8 @@ def _fake_synth_resolved(
 
 
 def _with_synth_mode(
-    resolved: fusesoc_registry.ResolvedTarget, mode: str
-) -> fusesoc_registry.ResolvedTarget:
+    resolved: target_setup.ResolvedTarget, mode: str
+) -> target_setup.ResolvedTarget:
     """Return a fake Target with an explicit synthesis mode."""
     return dataclasses.replace(
         resolved, flow_options={**resolved.flow_options, "synth_mode": mode}
@@ -303,23 +296,12 @@ def _write_syn_demo_project(work_dir: Path) -> None:
 
 # The Target-handle entry points that fixtures here replace per test; the AC4
 # test needs the genuine ones.
-_REAL_RESOLVE_HANDLE = fusesoc_registry.resolve_target_handle
-_REAL_SETUP_HANDLE = fusesoc_registry.setup_command_for_handle
-
-
-def _fusesoc_cmd() -> list[str]:
-    """Return the FuseSoC argv: the console script, else ``python -c`` without one."""
-    import sys
-
-    if shutil.which("fusesoc"):
-        return list(fusesoc_registry.DEFAULT_FUSESOC_CMD)
-    return [sys.executable, "-c", "from fusesoc.main import main; main()"]
+_REAL_RESOLVE_HANDLE = target_setup.resolve_target_handle
+_REAL_SETUP_HANDLE = target_setup.setup_command_for_handle
 
 
 def _real_resolve_handle(handle, **kwargs):
-    """Run the genuine Target-handle resolver; a Stealth Project runs through the launcher."""
-    if not stealth_cores_enabled(handle.project_root):
-        kwargs["fusesoc_cmd"] = _fusesoc_cmd()
+    """Run the genuine Target-handle resolver on the installed FuseSoC, through the launcher."""
     return _REAL_RESOLVE_HANDLE(handle, **kwargs)
 
 
@@ -327,7 +309,7 @@ def _real_resolve_handle(handle, **kwargs):
 class _Resolution:
     """The FuseSoC resolver the autouse fake delegates to; a test swaps ``resolve``."""
 
-    resolve: Callable[..., fusesoc_registry.ResolvedTarget]
+    resolve: Callable[..., target_setup.ResolvedTarget]
 
 
 @pytest.fixture(autouse=True)
@@ -348,7 +330,7 @@ def _stub_fusesoc_resolution(tmp_path: Path):
         return resolution.resolve(*args, **kwargs)  # a test may have replaced it
 
     # Same seam as `_REAL_RESOLVE_HANDLE`: no FuseSoC run or `.core` exists on a test host.
-    with patch.object(fusesoc_registry, "resolve_target_handle", side_effect=resolve):
+    with patch.object(target_setup, "resolve_target_handle", side_effect=resolve):
         yield resolution
 
 
@@ -356,7 +338,7 @@ def _stub_plan(
     work_dir: Path, target: str, *, mode: str = "logical", design: str = "dut"
 ) -> syn_make.SynthPlan:
     """A minimal configured SynthPlan under *target*'s real build dir."""
-    build_dir = Path(work_dir) / ".booley" / ".runtime" / "edalize" / "synth" / target / "synth"
+    build_dir = Path(work_dir) / ".booley" / "build" / "edalize" / "synth" / target / "synth"
     build_dir.mkdir(parents=True, exist_ok=True)
     spec = syn_make.SynthSpec(
         design_name=design,
@@ -402,8 +384,8 @@ class _Configure:
 def _stub_configure_synth():
     """Default the configure half (ADR 0037 §8) to a canned plan.
 
-    The execution-path tests mock the boundary executor and feed it synthetic
-    output; real script rendering would fail on a host without a Liberty file.
+    The execution-path tests mock the boundary executor and write canned stage
+    files; real script rendering would fail on a host without a Liberty file.
     Tests of what the configure half builds swap the real one back in
     (``SynthCli.configure_for_real``).
     """
@@ -423,13 +405,64 @@ def _stub_configure_synth():
 # Commands and invocation (through the Flow's CLI)
 # ===========================================================================
 
-_PASS_OUTPUT = SubprocessResult(
-    returncode=0,
-    stdout="Chip area for top module '\\dut': 6400.0\nNumber of cells: 100\n",
-    stderr="",
-    duration_s=1.0,
-)
-_SYNTH_ROOT = ".booley/.runtime/edalize/synth/lite"
+_CLEAN_CHECK = "Found and reported 0 problems.\n"
+_FINAL_LOOP_WARNING = "Warning: found logic loop in module dut:\n    wire \\feedback\n"
+
+
+def _yosys_outputs(stat: str) -> dict[str, str]:
+    """The files a finished Yosys stage leaves: the stat twice, clean checks, the netlists."""
+    return {
+        "stat_dut.txt": stat,
+        "yosys.log": stat,
+        "premap_check_dut.txt": _CLEAN_CHECK,
+        "check_dut.txt": _CLEAN_CHECK,
+        "synth_dut.v": "module dut; endmodule\n",
+        "sv2v_converted.v": "module dut; endmodule\n",
+    }
+
+
+def _stat_files(area: float, cells: int, log: str = "") -> dict[str, str]:
+    """A finished Yosys stage with *area* and *cells*; *log* is appended to ``yosys.log``."""
+    stat = f"Number of cells: {cells}\nChip area for top module dut: {area}\n"
+    mapped = f"Chip area for top module '\\dut': {area}\nNumber of cells: {cells}\n"
+    return {**_yosys_outputs(stat), "yosys.log": mapped + log}
+
+
+def _latch_loop_files(area: float, latches: int) -> dict[str, str]:
+    """A Yosys stage whose log names *latches* latches and whose check found one loop."""
+    stat = f"Chip area for top module dut: {area}\n"
+    mentions = "".join(f"$dlatch cell {index}\n" for index in range(latches))
+    return {
+        **_yosys_outputs(stat),
+        "yosys.log": stat + mentions,
+        "premap_check_dut.txt": _FINAL_LOOP_WARNING + "Found and reported 1 problems.\n",
+    }
+
+
+def _leave(build: Path, files: dict[str, str]) -> None:
+    """Write *files* under *build* as a run in progress would (newer than its dispatch)."""
+    fresh = time.time() + 1
+    for name, text in files.items():
+        path = build / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+        os.utime(path, (fresh, fresh))
+
+
+#: A fake command's result, alone or with the files it leaves in its build dir.
+_Run = SubprocessResult | tuple[SubprocessResult, dict[str, str]]
+
+
+def _split(run: _Run) -> tuple[SubprocessResult, dict[str, str]]:
+    return run if isinstance(run, tuple) else (run, {})
+
+
+def _ok(**process: Any) -> SubprocessResult:
+    return SubprocessResult(returncode=0, stdout="", stderr="", duration_s=1.0, **process)
+
+
+_PASS_OUTPUT: _Run = (_ok(), _stat_files(6400.0, 100))
+_SYNTH_ROOT = ".booley/build/edalize/synth/lite"
 _STAGED_SRC = f"{_SYNTH_ROOT}/syn_demo_0/syn/src/syn_demo_0"
 
 
@@ -445,7 +478,7 @@ class SynthCli:
     project: Path
     resolution: _Resolution
     configure: _Configure
-    tool_output: SubprocessResult | Callable[[list[str]], SubprocessResult] = dataclasses.field(
+    tool_output: _Run | Callable[[list[str]], _Run] = dataclasses.field(
         default_factory=lambda: _PASS_OUTPUT
     )
     commands: list[list[str]] = dataclasses.field(default_factory=list)
@@ -454,6 +487,10 @@ class SynthCli:
     flow: AsicSynthesizeFlow | None = None
     #: Cleared by a test whose sv2v stage ``tool_output`` answers.
     silent_sv2v: bool = True
+    #: Each command's timeout.
+    timeouts: list[int | None] = dataclasses.field(default_factory=list)
+    #: The Flow class to run; a subclass may observe a Target's metrics.
+    flow_type: type[AsicSynthesizeFlow] = AsicSynthesizeFlow
 
     @property
     def child(self) -> ChildIo:
@@ -492,20 +529,23 @@ class SynthCli:
 
     def _drive(self, invoke: Callable[[AsicSynthesizeFlow], ExecutionResult]) -> EndpointOutcome:
         def execute(
-            _flow: AsicSynthesizeFlow, cmd: list[str], *, child: ChildIo, **_kwargs
+            _flow: AsicSynthesizeFlow, cmd: list[str], *, child: ChildIo, **kwargs: Any
         ) -> SubprocessResult:
             """Answer sv2v with a silent success (unless cleared) and the rest from the test."""
             self.commands.append(list(cmd))
             self.children.append(child)
+            self.timeouts.append(kwargs.get("timeout"))
             if cmd[0] == "sv2v" and self.silent_sv2v:
                 result = SubprocessResult(returncode=0)
             else:
-                result = self.tool_output(cmd) if callable(self.tool_output) else self.tool_output
+                run = self.tool_output(cmd) if callable(self.tool_output) else self.tool_output
+                result, files = _split(run)
+                _leave(child.directory, files)
             if result.returncode == 0:
                 self._leave_outputs(cmd[0], child.directory)
             return result
 
-        self.flow = AsicSynthesizeFlow()
+        self.flow = self.flow_type()
         # No EDA tool runs on test hosts, so the Sandbox subprocess boundary is
         # the one faked seam.
         with patch.object(AsicSynthesizeFlow, "_execute", execute):
@@ -542,7 +582,7 @@ class SynthCli:
 
     def report(self, target: str = "lite") -> dict:
         """The per-Target JSON report the last run wrote."""
-        path = self.project / ".booley" / "flow-reports" / f"synth_{target}.json"
+        path = self.project / ".booley" / "build" / "flow-reports" / f"synth_{target}.json"
         return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -578,8 +618,8 @@ def _has_tokens(argv: list[str], *tokens: str) -> bool:
 
 
 def _staged(
-    resolved: fusesoc_registry.ResolvedTarget, data: bytes | None = None
-) -> fusesoc_registry.ResolvedTarget:
+    resolved: target_setup.ResolvedTarget, data: bytes | None = None
+) -> target_setup.ResolvedTarget:
     """Write the resolved files under the build root, as a FuseSoC setup does.
 
     Files that already exist keep their content unless *data* is given.
@@ -592,7 +632,7 @@ def _staged(
     return resolved
 
 
-def _resolving(make: Callable[[Path], fusesoc_registry.ResolvedTarget]):
+def _resolving(make: Callable[[Path], target_setup.ResolvedTarget]):
     """A resolver that builds and stages its Target for the checkout it is asked about."""
 
     def resolve(handle, **_kwargs):
@@ -618,10 +658,13 @@ def test_dry_run_setup_writes_only_inside_the_booley_directory(synth_cli: SynthC
         path.write_bytes(b"mine")
     before = sorted(synth_cli.project.iterdir())
     during: list[list[str]] = []
+    ignores: list[bytes] = []
     resolve = synth_cli.resolution.resolve
 
     def watch(*args, **kwargs):
         during.append(sorted(synth_cli.project.iterdir()))
+        # The planning scratch lies below build/, which already ignores itself.
+        ignores.append((synth_cli.project / ".booley" / "build" / ".gitignore").read_bytes())
         return resolve(*args, **kwargs)
 
     synth_cli.resolution.resolve = watch
@@ -629,6 +672,7 @@ def test_dry_run_setup_writes_only_inside_the_booley_directory(synth_cli: SynthC
     assert synth_cli.run("--dry-run").exit_code == EXIT_SUCCESS
     assert synth_cli.run().exit_code == EXIT_SUCCESS
     assert during[0] == before
+    assert ignores[0] == b"*\n"
     assert [path.read_bytes() for path in (mine, other)] == [b"mine", b"mine"]
 
 
@@ -671,40 +715,17 @@ def test_physical_dry_run_discloses_runtime_clock_validation(
     assert "clock creation is validated by OpenROAD at runtime" in recipe["clock_validation"]
 
 
-def test_dry_run_records_evidence_for_projected_stealth_core(
-    synth_cli: SynthCli, tmp_path: Path
-) -> None:
-    work_dir = tmp_path / "proj"
-    _write_syn_demo_project(work_dir)
-    booley_dir = work_dir / ".booley"
-    cores = booley_dir / "cores"
-    cores.mkdir(parents=True)
-    (work_dir / "syn_demo.core").replace(cores / "syn_demo.core")
-    (booley_dir / "booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
-    (booley_dir / "FUSESOC_IGNORE").write_text("", encoding="utf-8")
-    synth_cli.project = work_dir
-    synth_cli.resolution.resolve = _REAL_RESOLVE_HANDLE
-
-    dry = synth_cli.plan(target="syn")
-    synth_cli.run(target="syn")
-
-    assert dry["work_units"][0]["selector"] == "syn"
-    assert dry["semantic_plan_fingerprint"] == synth_cli.run_plan.semantic_plan_fingerprint
-    assert synth_cli.report("syn")["run_evidence"]["source_sha256"]
-
-
 @pytest.mark.skipif(
     shutil.which("git") is None or os.name == "nt",
     reason="`booley worktree prepare` runs only in the Sandbox on POSIX with git",
 )
-@pytest.mark.parametrize("isolation", ["isolated", "projected"])
 def test_synth_plan_identity_matches_in_booley_worktree(
-    isolation: str, synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The same Target and inputs plan identically in the main and a worktree checkout.
 
-    Both Stealth variants name sources by FuseSoC's export name, so the
-    identity does not depend on the checkout.
+    Sources are named by FuseSoC's export name, so the identity does not
+    depend on the checkout.
     """
     import argparse
 
@@ -717,18 +738,14 @@ def test_synth_plan_identity_matches_in_booley_worktree(
     root = tmp_path / "repo"
     _write_syn_demo_project(root)
     booley_dir = root / ".booley"
-    (booley_dir / "cores").mkdir(parents=True)
-    (root / "syn_demo.core").replace(booley_dir / "cores" / "syn_demo.core")
-    isolate = "ignore_native_cores = true\n" if isolation == "isolated" else ""
-    (booley_dir / "booley.toml").write_text(
-        f"[stealth]\nenabled = true\n{isolate}", encoding="utf-8"
-    )
+    booley_dir.mkdir()
+    (booley_dir / "booley.toml").write_text("[flows.synth]\n", encoding="utf-8")
     (booley_dir / "FUSESOC_IGNORE").write_text("", encoding="utf-8")
     for args in (
         ("init",),
         ("config", "user.name", "Test User"),
         ("config", "user.email", "test@example.com"),
-        ("add", "rtl", "tb", "constraints"),
+        ("add", "rtl", "tb", "constraints", "syn_demo.core"),
         ("commit", "-m", "init"),
     ):
         run_bounded_child(["git", *args], cwd=root, check=True)
@@ -745,10 +762,8 @@ def test_synth_plan_identity_matches_in_booley_worktree(
     def plans(checkout: Path):
         synth_cli.project = checkout
         with (
-            patch.object(
-                fusesoc_registry, "resolve_target_handle", side_effect=_real_resolve_handle
-            ),
-            patch.object(fusesoc_registry, "setup_command_for_handle", _REAL_SETUP_HANDLE),
+            patch.object(target_setup, "resolve_target_handle", side_effect=_real_resolve_handle),
+            patch.object(target_setup, "setup_command_for_handle", _REAL_SETUP_HANDLE),
         ):
             dry = synth_cli.plan(target="syn")
             synth_cli.run(target="syn")
@@ -973,7 +988,7 @@ def _physical_target_without_usable_sdc(case: str, project: Path):
         outside = project.parent / "outside.sdc"
         outside.write_text("create_clock -period 4 [get_ports clk]\n", encoding="utf-8")
         return dataclasses.replace(
-            resolved, files=(fusesoc_registry.ResolvedFile(name=str(outside), file_type="SDC"),)
+            resolved, files=(target_setup.ResolvedFile(name=str(outside), file_type="SDC"),)
         )
     if case == "missing":
         resolved.sdc_files[0].absolute(resolved.build_root).unlink()
@@ -1187,7 +1202,7 @@ def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
             staged_rtl.write_bytes(b"// CORRUPTED\n")
         return _real_resolve_handle(handle, build_root=build_root, **kwargs)
 
-    def tool_output(_cmd: list[str]) -> SubprocessResult:
+    def tool_output(_cmd: list[str]) -> _Run:
         if getattr(synth_cli.flow, "_execution_role", "candidate") == "candidate":
             executed_rtl.append(staged_rtl.read_bytes())
         return _PASS_OUTPUT
@@ -1227,7 +1242,7 @@ def test_execution_stale_catalog_error_surfaces_as_infra_error(
             )
         return _real_resolve_handle(handle, build_root=build_root, **kwargs)
 
-    def tool_output(_cmd: list[str]) -> SubprocessResult:
+    def tool_output(_cmd: list[str]) -> _Run:
         nonlocal candidate_dispatched
         if getattr(synth_cli.flow, "_execution_role", "candidate") == "candidate":
             candidate_dispatched += 1
@@ -1246,7 +1261,7 @@ def test_execution_stale_catalog_error_surfaces_as_infra_error(
 
 def test_resolution_failure_is_an_infrastructure_error(synth_cli: SynthCli) -> None:
     def fail(*_args, **_kwargs):
-        raise fusesoc_registry.TargetResolutionError("no such target")
+        raise TargetResolutionError("no such target")
 
     synth_cli.resolution.resolve = fail
 
@@ -1271,7 +1286,7 @@ def test_sandbox_gives_yosys_a_short_tmpdir_removed_after_the_run(
     synth_cli: SynthCli,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    result: SubprocessResult,
+    result: _Run,
     physical: bool,
 ) -> None:
     """Yosys's ABC hangs under a TMPDIR over 35 characters (#4730): it gets its own."""
@@ -1281,7 +1296,7 @@ def test_sandbox_gives_yosys_a_short_tmpdir_removed_after_the_run(
     monkeypatch.setattr("tempfile.tempdir", str(long_tmp))
     carried: list[tuple[str, Path, bool]] = []
 
-    def record(cmd: list[str]) -> SubprocessResult:
+    def record(cmd: list[str]) -> _Run:
         if "TMPDIR" in synth_cli.child.env:
             directory = Path(synth_cli.child.env["TMPDIR"])
             carried.append((cmd[0], directory, directory.is_dir()))
@@ -1306,7 +1321,7 @@ def test_synth_label_carries_target_source_bytes(synth_cli: SynthCli) -> None:
 
     labels: list[job_resources.ResourceLabel | None] = []
 
-    def record_label(_cmd: list[str]) -> SubprocessResult:
+    def record_label(_cmd: list[str]) -> _Run:
         labels.append(job_resources.current_label())
         return _PASS_OUTPUT
 
@@ -1360,7 +1375,7 @@ def test_real_fusesoc_synth_setup(
     assert spec.defines == ("SYNTHESIS",)
     assert spec.params == {"WIDTH": "8"}
     # Resolved build dir lives under the worktree and is relocatable.
-    edam = next((work_dir / ".booley" / ".runtime").rglob("*.eda.yml"))
+    edam = next((work_dir / ".booley" / "build").rglob("*.eda.yml"))
     assert str(work_dir) not in edam.read_text(encoding="utf-8")
 
 
@@ -1448,9 +1463,9 @@ def test_4996_synthesis_output_names_project_paths(
     for fragment in failure:
         assert fragment in failure_text
     assert "syn_demo_0/rtl/dut.sv" not in failure_text + outcome.report_text
-    run_log = (
-        work_dir / ".booley" / ".runtime" / "edalize" / "synth" / "syn" / "run.log"
-    ).read_text(encoding="utf-8")
+    run_log = (work_dir / ".booley" / "build" / "edalize" / "synth" / "syn" / "run.log").read_text(
+        encoding="utf-8"
+    )
     assert warning in run_log
     for line in provenance:
         assert line in run_log
@@ -1465,7 +1480,7 @@ def test_failed_fusesoc_setup_is_recorded_as_synth_prepare(
     work_dir = tmp_path / "proj"
     _write_syn_demo_project(work_dir)
     monkeypatch.setattr(TargetCatalog, "build", _REAL_CATALOG_BUILD)
-    monkeypatch.setattr(fusesoc_registry, "setup_command_for_handle", _REAL_SETUP_HANDLE)
+    monkeypatch.setattr(target_setup, "setup_command_for_handle", _REAL_SETUP_HANDLE)
     failing_setup = canned_command(SubprocessResult(returncode=1, stderr="setup broke"))
     synth_cli.project = work_dir
     synth_cli.resolution.resolve = lambda handle, **kwargs: _REAL_RESOLVE_HANDLE(
@@ -1503,7 +1518,7 @@ def test_recipe_identity_ignores_isolated_checkout_path(tmp_path: Path) -> None:
     left = dataclasses.replace(
         left,
         files=(
-            fusesoc_registry.ResolvedFile(
+            target_setup.ResolvedFile(
                 name=str(left_root / constraint), file_type="SDC", core="::syn_demo:0"
             ),
         ),
@@ -1511,7 +1526,7 @@ def test_recipe_identity_ignores_isolated_checkout_path(tmp_path: Path) -> None:
     right = dataclasses.replace(
         right,
         files=(
-            fusesoc_registry.ResolvedFile(
+            target_setup.ResolvedFile(
                 name=str(right_root / constraint), file_type="SDC", core="::syn_demo:0"
             ),
         ),
@@ -1628,20 +1643,6 @@ def _perclock_marker(name: str, period_ns, wns_ns, whs_ns, same_clock: bool = Tr
 # Yosys stat grammar and tool output (public parser and the Flow's own run)
 # ===========================================================================
 
-_CLEAN_CHECK = "Found and reported 0 problems.\n"
-
-
-def _yosys_outputs(stat: str) -> dict[str, str]:
-    """The files a finished Yosys stage leaves: the stat twice, clean checks, the netlists."""
-    return {
-        "stat_dut.txt": stat,
-        "yosys.log": stat,
-        "premap_check_dut.txt": _CLEAN_CHECK,
-        "check_dut.txt": _CLEAN_CHECK,
-        "synth_dut.v": "module dut; endmodule\n",
-        "sv2v_converted.v": "module dut; endmodule\n",
-    }
-
 
 def _synthesize(
     synth_cli: SynthCli,
@@ -1652,13 +1653,15 @@ def _synthesize(
     stale: Collection[str] = (),
     plan: dict[str, Any] | None = None,
     at: str = "",
+    structure: _Run | Callable[[], _Run] | None = None,
     **process: Any,
 ) -> tuple[EndpointOutcome, dict[str, Any]]:
     """Run the Flow once; the fake command leaves *files* under the build dir.
 
     Names in *stale* get an mtime older than the dispatch. *process* shapes the fake
     result for the stage *at* (the last one by default); the other stages succeed.
-    A *plan* dict replaces those fields of the configured plan's spec.
+    A *plan* dict replaces those fields of the configured plan's spec. *structure*
+    answers the structure check.
     """
     synth_cli.config(f'synth_mode = "{mode}"\n{toml}')
     build = synth_cli.project / _SYNTH_ROOT / "synth"
@@ -1677,6 +1680,8 @@ def _synthesize(
             path.write_bytes(text.encode("utf-8"))
             stamp = 0 if name in stale else fresh
             os.utime(path, (stamp, stamp))
+        if structure is not None and argv[-1] == "structure.ys":
+            return structure() if callable(structure) else structure
         return SubprocessResult(**process) if argv[0] == at else SubprocessResult(returncode=0)
 
     synth_cli.tool_output = tool_output
@@ -1703,8 +1708,8 @@ def _report_view(outcome: EndpointOutcome, report: dict[str, Any]) -> dict[str, 
     }
 
 
-def _stat_view(text: str) -> dict[str, Any]:
-    stat = parse_stat(text)
+def _stat_view(stat_text: str, log: str | None = None) -> dict[str, Any]:
+    stat = yosys_parsing.parse_stage_stat(stat_text, log)
     return {
         "area": stat.area_um2,
         "cells": stat.cells,
@@ -1770,9 +1775,7 @@ _STAT_STAGE = "Printing statistics.\n"
         pytest.param("", {"area": None, "cells": None, "wires": 0, "processes": 0}, id="empty"),
         # #1078: a complete but malformed token leaves the area unknown.
         pytest.param("Chip area for top module dut: e+-\n", {"area": None}, id="token-e+-"),
-        pytest.param("Number of wires:   450\n", {"wires": 450}, id="wires"),
         pytest.param("no wire info", {"wires": 0}, id="no-wires"),
-        pytest.param("Number of processes:      3\n", {"processes": 3}, id="processes"),
         pytest.param("synthesis completed", {"processes": 0}, id="no-processes"),
         pytest.param(
             "3. Printing statistics.\n=== child ===\n  1 cells\n  1 $_DLATCH_P_\n"
@@ -1816,7 +1819,7 @@ _STAT_STAGE = "Printing statistics.\n"
             "Printing statistics.\n=== top ===\n  2 cells\n  2 child\n"
             "=== child ===\n  1 cells\n  1 2.66 DLH_X1\n"
             "=== design hierarchy ===\n  2 cells\n  2 5.32 DLH_X1\n"
-            "End of script.\n--- openroad.log ---\n  99 2.66 DLL_X1\n",
+            "End of script.\n",
             {"latches": 2},
             id="mapped-latches-count-hierarchy-once-and-ignore-unused-mapping",
         ),
@@ -1834,13 +1837,14 @@ _STAT_STAGE = "Printing statistics.\n"
             id="top-area-survives-module-inventory-selection",
         ),
         pytest.param(
-            "Printing statistics.\n  8 cells\n  8 $_DLATCH_P_\nEnd of script.\n"
-            "--- stat_dut.txt ---\n=== dut ===\n  2 2e1 cells\n  5 - wires\n"
-            "  10 - wire bits\n  99 - public wires\n  99 - memory bits\n"
-            "  2 - processes\n  2 2e1 NAND2\n"
-            "--- openroad.log ---\n  99 $_DLATCH_P_\n",
+            (
+                "=== dut ===\n  2 2e1 cells\n  5 - wires\n"
+                "  10 - wire bits\n  99 - public wires\n  99 - memory bits\n"
+                "  2 - processes\n  2 2e1 NAND2\n",
+                "Printing statistics.\n  8 cells\n  8 $_DLATCH_P_\nEnd of script.\n",
+            ),
             {"cells": 2, "wires": 5, "processes": 2, "latch_types": {}},
-            id="standalone-final-stat-overrides-earlier-stage-and-lookalikes",
+            id="stat-file-overrides-the-earlier-log-stage",
         ),
         pytest.param(
             "Warning: found $dlatch in cell A\n  9 $_DFF_P_\nPrinting statistics.\n=== dut ===\n",
@@ -1869,7 +1873,6 @@ _STAT_STAGE = "Printing statistics.\n"
             (_STAT_STAGE + "        1   $_DLATCH_P_\n")
             + "Executing Verilog backend.\n"
             + (_STAT_STAGE + "        1   $_DLATCH_P_\n")
-            + "--- stat_top.txt ---\n"
             + (_STAT_STAGE + "        1   $_DLATCH_P_\n"),
             {"latches": 1},
             id="repeated-stat-blocks-are-not-summed",
@@ -1910,10 +1913,37 @@ _STAT_STAGE = "Printing statistics.\n"
             id="stat-ran-with-no-latch-row",
         ),
         pytest.param("proc $dlatch here\nanother $dlatch\n", {"latches": None}, id="no-stat"),
+        pytest.param(
+            "Number of cells: 1234\n"
+            "Chip area for module '\\sub_mod': 100.50\n"
+            "Chip area for top module '\\design': 456.78\n",
+            {"area": 456.78},
+            id="top-module-area",
+        ),
+        pytest.param(
+            "Chip area for module '\\a': 100.0\nChip area for module '\\b': 200.0\n",
+            {"area": 200.0},
+            id="fallback-last-match",
+        ),
+        # #1078: a non-finite or partial number is no area; the latest complete
+        # statistics section is the one selected.
+        *(
+            pytest.param(f"Chip area for top module dut: {token}\n", {"area": None}, id=token)
+            for token in ("1.2.3", "1e999", "NaN", "inf", "-")
+        ),
+        pytest.param(
+            "1. Printing statistics.\n=== dut ===\n  Number of cells: 1\n"
+            "  Chip area for top module dut: 1\n"
+            "2. Printing statistics.\n=== dut ===\n  2 - cells\n"
+            "  Chip area for top module dut: 2e1\n"
+            "3. Printing statistics.\n=== dut ===\n",
+            {"area": 20.0},
+            id="latest-complete-section",
+        ),
     ],
 )
-def test_final_stat_inventory(text: str, expected: dict[str, Any]) -> None:
-    view = _stat_view(text)
+def test_final_stat_inventory(text: str | tuple[str, str], expected: dict[str, Any]) -> None:
+    view = _stat_view(text) if isinstance(text, str) else _stat_view(*text)
     assert {key: view[key] for key in expected} == expected
 
 
@@ -1928,15 +1958,20 @@ def test_modern_stat_latch_columns(area: str, cell_first: bool) -> None:
 @pytest.mark.parametrize("cell", ["DLH_X1", "DLL_X1", "custom_latch"])
 @pytest.mark.parametrize("row", ["  {cell} 2", "  2 {cell}", "  2 5.32 {cell}"])
 def test_mapped_latches_use_dfflibmap_types_and_final_inventory(cell: str, row: str) -> None:
-    text = (
+    log = (
         f"    \\{cell} _DLATCH_P_ (.D( D), .G( E), .Q( Q));\n"
         "    \\DFF_X1 _DFF_P_ (.CK( C), .D( D), .Q( Q));\n"
         "Printing statistics.\n=== top ===\n  3 cells\n  3 $_DLATCH_P_\n"
-        "End of script.\n--- stat_top.txt ---\n"
+        "End of script.\n"
+    )
+    stat = (
         "Printing statistics.\n=== top ===\n  4 10.0 cells\n"
         f"{row.format(cell=cell)}\n  1 2.66 $_DLATCH_N_\n  1 4.52 DFF_X1\n"
     )
-    assert parse_stat(text).latch_types == {cell: 2, "$_DLATCH_N_": 1}
+    expected = {cell: 2, "$_DLATCH_N_": 1}
+    assert yosys_parsing.parse_stage_stat(stat, log).latch_types == expected
+    # A stat file without an inventory falls back to the log's last statistics.
+    assert yosys_parsing.parse_stage_stat("no inventory\n", log + stat).latch_types == expected
 
 
 @pytest.mark.parametrize(
@@ -1948,44 +1983,39 @@ def test_reset_and_set_reset_latch_inventory(cell: str, cell_first: bool) -> Non
     assert _stat_view(f"Printing statistics.\n  3 - cells\n  {row}\n")["latches"] == 3
 
 
-_LOGICAL_TIMING = (
+_MAPPED_STAT = (
     "Chip area for top module '\\design_top': 52480.00\n"
     "Number of cells: 12345\n"
     "Number of wires: 42\n"
+)
+_ABC_NETLIST = "ABC: netlist : i/o = 4/2 area =10.0 delay ={delay} lev = 3\n"
+_PLACED_STAT = "Number of cells: 100\nChip area for top module '\\top': 500.0\n"
+_PLACED_AREA = "Design area 640.25 u^2 50% utilization.\nOPENROAD_INSTANCE_COUNT: 112\n"
+_PHYSICAL_TIMING = (
     # period 2.0 ns, wns +0.75 ns -> crit path (2.0-0.75)*1000 = 1250 ps, Fmax 800 MHz.
     "STA_PERCLOCK: name=clk period_ns=2.000000 wns_ns=0.750000 whs_ns=0.100000"
     " setup_same_clock=1\n"
     # A cross-clock worst path has a slack but no critical path or Fmax.
     "STA_PERCLOCK: name=x period_ns=8.000000 wns_ns=1.429488 whs_ns=0.200000"
     " setup_same_clock=0\n"
+    "STA_PERCLOCK: name=slow period_ns=4.000000 wns_ns=NA whs_ns=NA setup_same_clock=1\n"
     "STA_WORST_SLACK_NS: 0.500000\n"
     "STA_WORST_SLACK_NS: -0.200000\n"
     "STA_REG2REG_SLACK_NS: -0.400000\n"
-    "STA_REG2REG_FMAX_MHZ: 476.190\n"
-    "YOSYS_ABC_LOGIC_DELAY_PS: 125.000\n"
-    "YOSYS_ABC_LOGIC_DELAY_PS: 400.000\n"
-    "OPENROAD_DESIGN_AREA_UM2: 640.250\n"
-    "OPENROAD_INSTANCE_COUNT: 112\n"
-)
-_PHYSICAL_TIMING = (
-    "Number of cells: 100\n"
-    "Chip area for top module '\\top': 500.0\n"
-    "Number of wires: 42\n"
-    "YOSYS_ABC_LOGIC_DELAY_PS: 250.000\n"
-    "OPENROAD_DESIGN_AREA_UM2: 640.250\n"
-    "OPENROAD_INSTANCE_COUNT: 112\n"
-    "STA_PERCLOCK: name=clk period_ns=4.000000 wns_ns=2.000000 whs_ns=0.100000"
-    " setup_same_clock=1\n"
-    "STA_PERCLOCK: name=slow period_ns=4.000000 wns_ns=NA whs_ns=NA setup_same_clock=1\n"
+    "STA_REG2REG_CLOCKS: same_clock=1 capture_period_ns=1.700000\n"
 )
 
 
 @pytest.mark.parametrize(
-    ("mode", "stdout", "expected", "clocks"),
+    ("mode", "files", "expected", "clocks"),
     [
         pytest.param(
             "logical",
-            _LOGICAL_TIMING,
+            {
+                **_yosys_outputs(_MAPPED_STAT),
+                "log_abc_dut.txt": _ABC_NETLIST.format(delay="125.00")
+                + _ABC_NETLIST.format(delay="400.00"),
+            },
             {
                 "area_um2": 52480.0,
                 "area_kge": pytest.approx(65.7644),
@@ -1993,28 +2023,23 @@ _PHYSICAL_TIMING = (
                 "cell_count": 12345,
                 "cell_count_source": "yosys_mapped",
                 "wire_count": 42,
-                "wns_ns": -0.2,
-                "reg2reg_slack_ns": -0.4,
-                "reg2reg_fmax_mhz": 476.19,
+                "wns_ns": None,
+                "reg2reg_slack_ns": None,
+                "reg2reg_fmax_mhz": None,
                 "estimated_fmax_mhz": pytest.approx(2500.0),
                 "yosys_complete": True,
                 "structural_checks_complete": True,
                 "passed": True,
             },
-            {
-                "clk": {
-                    "wns_ns": 0.75,
-                    "whs_ns": 0.1,
-                    "critical_path_ps": 1250.0,
-                    "fmax_mhz": 800.0,
-                },
-                "x": {"wns_ns": 1.429488, "whs_ns": 0.2, "critical_path_ps": None},
-            },
+            {},
             id="logical",
         ),
         pytest.param(
             "logical",
-            "Chip area for top module '\\t': 100.0\nYOSYS_ABC_LOGIC_DELAY_PS: 0.000\n",
+            {
+                **_yosys_outputs("Chip area for top module '\\t': 100.0\n"),
+                "log_abc_dut.txt": _ABC_NETLIST.format(delay="0.00"),
+            },
             {
                 "area_um2": 100.0,
                 "wns_ns": None,
@@ -2026,24 +2051,37 @@ _PHYSICAL_TIMING = (
         ),
         pytest.param(
             "physical",
-            _PHYSICAL_TIMING,
+            {
+                **_yosys_outputs(_PLACED_STAT + "Number of wires: 42\n"),
+                "log_abc_dut.txt": _ABC_NETLIST.format(delay="250.00"),
+                "openroad.log": _PLACED_AREA + _PHYSICAL_TIMING,
+            },
             {
                 "area_um2": 640.25,
                 "area_source": "openroad_post_optimization",
                 "cell_count": 112,
                 "cell_count_source": "openroad_post_optimization",
                 "wire_count": 42,
+                "wns_ns": -0.2,
+                "reg2reg_slack_ns": -0.4,
+                "reg2reg_fmax_mhz": 476.19,
                 "estimated_fmax_mhz": None,
             },
             {
-                "clk": {"wns_ns": 2.0, "critical_path_ps": 2000.0},
+                "clk": {
+                    "wns_ns": 0.75,
+                    "whs_ns": 0.1,
+                    "critical_path_ps": 1250.0,
+                    "fmax_mhz": 800.0,
+                },
+                "x": {"wns_ns": 1.429488, "whs_ns": 0.2, "critical_path_ps": None},
                 "slow": {"wns_ns": None, "whs_ns": None, "critical_path_ps": None},
             },
             id="physical",
         ),
         pytest.param(
             "physical",
-            "Number of cells: 100\nChip area for top module '\\top': 500.0\n",
+            {**_yosys_outputs(_PLACED_STAT), "openroad.log": "no placement report\n"},
             {"cell_count": 100, "cell_count_source": "yosys_mapped"},
             {},
             id="physical-no-instance-count",
@@ -2051,9 +2089,13 @@ _PHYSICAL_TIMING = (
     ],
 )
 def test_tool_output_reaches_the_report(
-    synth_cli: SynthCli, mode: str, stdout: str, expected: dict[str, Any], clocks: dict[str, Any]
+    synth_cli: SynthCli,
+    mode: str,
+    files: dict[str, str],
+    expected: dict[str, Any],
+    clocks: dict[str, Any],
 ) -> None:
-    outcome, report = _synthesize(synth_cli, mode=mode, stdout=stdout)
+    outcome, report = _synthesize(synth_cli, files, mode=mode)
     view = _report_view(outcome, report)
     # An absent value is omitted from the report; the table spells it None.
     assert {key: view.get(key) for key in expected} == expected
@@ -2067,7 +2109,7 @@ _INLINE_AREA = "Chip area for module 'dut': 100.0\n"
 
 
 @pytest.mark.parametrize(
-    ("stdout", "expected"),
+    ("log", "expected"),
     [
         pytest.param(
             _INLINE_AREA + "Warning: found $dlatch in cell A\nWarning: found $dlatch in cell B\n",
@@ -2087,11 +2129,6 @@ _INLINE_AREA = "Chip area for module 'dut': 100.0\n"
             "  NAND2_X1                        41\n" + _INLINE_AREA,
             {"latches": 1},
             id="stat-tally",
-        ),
-        pytest.param(
-            _INLINE_AREA + "ERROR: Combinational loop detected\nWarning: multi-driven net \\sig\n",
-            {"comb_loops": 1, "multi_driven": 1, "has_critical": True},
-            id="loop-and-multi-driven",
         ),
         pytest.param(
             "Number of processes: 3\nNumber of cells: 10\n" + _INLINE_AREA,
@@ -2129,10 +2166,11 @@ _INLINE_AREA = "Chip area for module 'dut': 100.0\n"
         ),
     ],
 )
-def test_inline_structural_output_decides_the_verdict(
-    synth_cli: SynthCli, stdout: str, expected: dict[str, Any]
+def test_yosys_stage_files_decide_the_structural_verdict(
+    synth_cli: SynthCli, log: str, expected: dict[str, Any]
 ) -> None:
-    outcome, report = _synthesize(synth_cli, stdout=stdout)
+    files = {**_yosys_outputs(_INLINE_AREA), "yosys.log": log}
+    outcome, report = _synthesize(synth_cli, files)
     view = _report_view(outcome, report)
     assert {key: view[key] for key in expected} == expected
 
@@ -2202,7 +2240,7 @@ _ECHOED_INPUT_ERROR = "    5 | // BOOLEY_INPUT_ERROR: echoed comment\n      | ^\
         pytest.param(
             "logical",
             None,
-            {"stdout": _INLINE_AREA + _ECHOED_INPUT_ERROR},
+            {"files": _yosys_outputs(_INLINE_AREA), "stdout": _ECHOED_INPUT_ERROR},
             {"returncode": 0, "passed": True},
             [],
             [],
@@ -2284,52 +2322,38 @@ def _sta(
     worst: float,
     *clocks: tuple[str, float, float | None, float | None],
     reg2reg_slack: float | None = None,
-    reg2reg_fmax: float | None = None,
+    reg2reg_period: float | None = None,
 ) -> str:
     """An OpenROAD log with the area, the worst slack, per-clock markers and reg2reg results."""
     text = f"{_OPENROAD_AREA}STA_WORST_SLACK_NS: {worst:.6f}\n"
     if reg2reg_slack is not None:
         text += f"STA_REG2REG_SLACK_NS: {reg2reg_slack:.6f}\n"
-    if reg2reg_fmax is not None:
-        text += f"STA_REG2REG_FMAX_MHZ: {reg2reg_fmax:.3f}\n"
+    if reg2reg_period is not None:
+        text += f"STA_REG2REG_CLOCKS: same_clock=1 capture_period_ns={reg2reg_period:.6f}\n"
     return text + "".join(_perclock_marker(*clock) for clock in clocks)
 
 
-def _stat_files(area: float, cells: int, log: str = "") -> dict[str, str]:
-    """A finished Yosys stage with *area* and *cells*; *log* is appended to ``yosys.log``."""
-    stat = f"Number of cells: {cells}\nChip area for top module dut: {area}\n"
-    mapped = f"Chip area for top module '\\dut': {area}\nNumber of cells: {cells}\n"
-    return {**_yosys_outputs(stat), "yosys.log": mapped + log}
-
-
-def _leave(build: Path, files: dict[str, str]) -> None:
-    """Write *files* under *build* as a run in progress would (newer than its dispatch)."""
-    fresh = time.time() + 1
-    for name, text in files.items():
-        path = build / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(text.encode("utf-8"))
-        os.utime(path, (fresh, fresh))
-
-
-_Run = SubprocessResult | tuple[SubprocessResult, dict[str, str]]
-
-
-def _split(run: _Run) -> tuple[SubprocessResult, dict[str, str]]:
-    return run if isinstance(run, tuple) else (run, {})
+def _violated(slack: float = -0.1, *clocks: tuple[str, float, float, None]) -> _Run:
+    """A finished physical run whose worst setup slack is *slack*."""
+    return _ok(), _physical_files(_sta(slack, *clocks))
 
 
 def _by_target(synth_cli: SynthCli, outputs: dict[str, _Run]) -> None:
-    """Answer each Target's tools from *outputs*; its build dir gets the files."""
+    """Answer each Target's tools from *outputs*; an OpenROAD log makes it physical."""
     synth_cli.silent_sv2v = False
+    physical = {name for name, run in outputs.items() if "openroad.log" in _split(run)[1]}
+    resolve = synth_cli.resolution.resolve
 
-    def run(_argv: list[str]) -> SubprocessResult:
-        build_dir = synth_cli.child.directory
-        result, files = _split(outputs[build_dir.parent.name])
-        _leave(build_dir, files)
-        return result
+    def resolve_mode(handle, **kwargs):
+        resolved = resolve(handle, **kwargs)
+        # The fake stages its SDC under the Project, so a baseline export stays logical.
+        in_project = Path(handle.project_root).resolve() == synth_cli.project.resolve()
+        if in_project and handle.selector in physical:
+            return _with_synth_mode(resolved, "physical")
+        return resolved
 
-    synth_cli.tool_output = run
+    synth_cli.resolution.resolve = resolve_mode
+    synth_cli.tool_output = lambda _argv: outputs[synth_cli.child.directory.parent.name]
 
 
 def _git_project(project: Path) -> str:
@@ -2377,13 +2401,9 @@ def _baseline_then_candidate(
     return roles
 
 
-def _ok(stdout: str, **process: Any) -> SubprocessResult:
-    return SubprocessResult(returncode=0, stdout=stdout, stderr="", duration_s=1.0, **process)
-
-
 _SUMMARY_CASES: dict[str, dict[str, Any]] = {
     "pass": {
-        "openroad": _sta(0.12, ("clk", 2.5, 0.12, 0.1), reg2reg_fmax=263.435),
+        "openroad": _sta(0.12, ("clk", 2.5, 0.12, 0.1), reg2reg_slack=0.12, reg2reg_period=3.916),
         "has": [
             "RESULT: PASS",
             "65.8 kGE (52,480 µm²)",
@@ -2413,7 +2433,10 @@ _SUMMARY_CASES: dict[str, dict[str, Any]] = {
         "has": ["reg2reg slack -0.500 ns"],
     },
     "logical-estimate": {
-        "stdout": "Chip area for top module '\\t': 6400.25\nYOSYS_ABC_LOGIC_DELAY_PS: 3796.000\n",
+        "files": {
+            **_yosys_outputs("Chip area for top module '\\t': 6400.25\n"),
+            "log_abc_dut.txt": "ABC: netlist : area =10.0 delay =3796.00 lev = 3\n",
+        },
         "has": [
             "8.0 kGE (6,400.25 µm²)",
             "logical estimate",
@@ -2444,15 +2467,18 @@ _SUMMARY_CASES: dict[str, dict[str, Any]] = {
         "fields": {"io_bound_critical": False},
     },
     "latches-and-loop": {
-        "stdout": (
-            "Chip area for top module '\\t': 52480.0\n"
-            "$dlatch cell A\n$dlatch cell B\nCombinational loop detected\n"
-        ),
+        "files": _latch_loop_files(52480.0, 2),
         "exit_code": EXIT_FAILURE,
         "has": ["FAIL", "CRITICAL", "2 latches", "1 comb loop"],
     },
     "physical-without-timing": {
-        "stdout": "Chip area for top module '\\t': 6400.0\nNumber of cells: 100\n",
+        "files": {
+            **_stat_files(6400.0, 100),
+            "openroad.log": "no timing\n",
+            "openroad_dut.v": "module dut; endmodule\n",
+            "reports/timing/overall.rpt": "timing report\n",
+            "reports/timing/overall.csv.rpt": "",
+        },
         "mode": "physical",
         "exit_code": EXIT_FAILURE,
         "has": ["RESULT: FAIL", "PARTIAL"],
@@ -2477,8 +2503,9 @@ def test_run_result_reaches_the_summary(synth_cli: SynthCli, name: str) -> None:
     else:
         outcome, report = _synthesize(
             synth_cli,
+            case.get("files"),
             mode=case.get("mode", "logical"),
-            stdout=case["stdout"],
+            stdout=case.get("stdout", ""),
             stderr=case.get("stderr", ""),
             returncode=case.get("returncode", 0),
         )
@@ -2505,9 +2532,9 @@ def test_run_publishes_report_log_and_build_dir(synth_cli: SynthCli, case: str) 
     else:
         outcome, report = _synthesize(
             synth_cli,
-            files,
+            files if failed else {**files, **_stat_files(6400.0, 100)},
             returncode=1 if failed else 0,
-            stdout="Yosys died before stat output\n" if failed else _YOSYS_AREA,
+            stdout="Yosys died before stat output\n" if failed else "",
             stderr=_CORRUPT_RC if failed else "",
         )
     published = report["artifacts"]
@@ -2521,7 +2548,7 @@ def test_run_publishes_report_log_and_build_dir(synth_cli: SynthCli, case: str) 
         {"timing"} if case == "physical" else set()
     )
     assert ("timing" in published["live_dirs"]) is (case == "physical")
-    assert published["report"] == ".booley/flow-reports/synth/1/targets/lite.json"
+    assert published["report"] == ".booley/build/flow-reports/synth/1/targets/lite.json"
     assert published["live_dirs"]["build"].endswith("synth/lite/synth")
     assert not published["live_dirs"]["build"].startswith("/")
     if case != "physical":
@@ -2578,7 +2605,7 @@ def test_timing_snapshot_failure_cleans_partial_evidence(synth_cli: SynthCli) ->
 
     assert timing_calls == 2
     assert "timing" not in report["artifacts"]
-    published = synth_cli.project / ".booley/flow-reports/synth/1/artifacts/synth_lite"
+    published = synth_cli.project / ".booley/build/flow-reports/synth/1/artifacts/synth_lite"
     assert not (published / "timing").exists()
 
 
@@ -2663,18 +2690,8 @@ class TestSingleConfigRun:
         assert "unlock failed" in outcome.detail["lite"]["infra_error"]
 
 
-_RUN_PASS = SubprocessResult(
-    returncode=0,
-    stdout="Chip area for top module '\\t': 52480.0\nNumber of cells: 100\n",
-    stderr="",
-    duration_s=1.0,
-)
-_RUN_LATCH = SubprocessResult(
-    returncode=0,
-    stdout="Chip area for top module '\\t': 52480.0\n$dlatch cell A\nCombinational loop detected\n",
-    stderr="",
-    duration_s=1.0,
-)
+_RUN_PASS: _Run = (_ok(), _stat_files(52480.0, 100))
+_RUN_LATCH: _Run = (_ok(), _latch_loop_files(52480.0, 1))
 _RUN_CRASH = SubprocessResult(returncode=1, stdout="", stderr="yosys crashed", duration_s=1.0)
 
 
@@ -2688,7 +2705,7 @@ def test_synthesis_run_records_no_criterion(
     synth_cli: SynthCli,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    process: SubprocessResult,
+    process: _Run,
     exit_code: int,
     verdict: int,
     named_state: bool,
@@ -2752,7 +2769,7 @@ def test_timed_out_synthesis_returns_no_values_and_names_the_timeout_on_every_ro
     flow.begin_invocation()
     flow.args.report_dir = outer / "flow-reports"
     timed_out = SubprocessResult(
-        returncode=-9, timed_out=True, stdout="Number of cells: 11954\n", duration_s=1.0
+        returncode=-9, timed_out=True, stdout="Yosys running\n", duration_s=1.0
     )
     with patch.object(flow, "_execute", return_value=timed_out):
         outcome = flow._run()
@@ -2782,7 +2799,6 @@ def test_timed_out_synthesis_returns_no_values_and_names_the_timeout_on_every_ro
 # Stage files (results come from files under the build dir, stale-gated by dispatch time)
 # ===========================================================================
 
-_FINAL_LOOP_WARNING = "Warning: found logic loop in module dut:\n    wire \\feedback\n"
 _UNKNOWN_AREA_STAT = (
     "13. Printing statistics.\n"
     "\n=== dut ===\n"
@@ -2925,6 +2941,15 @@ def test_stage_files_decide_the_verdict(
     assert all(text in run_log for text in log_has)
 
 
+def test_inline_tool_output_cannot_stand_in_for_stale_stage_files(synth_cli: SynthCli) -> None:
+    outcome, report = _synthesize(
+        synth_cli, _stat_files(6400.0, 100), stale=("stat_dut.txt",), stdout=_YOSYS_AREA
+    )
+    assert outcome.exit_code == EXIT_ERROR
+    assert "yosys did not produce required output: stat_dut.txt" in outcome.report_text
+    assert _report_view(outcome, report)["yosys_complete"] is False
+
+
 @pytest.mark.parametrize("returncode", [0, 2])
 def test_final_check_structural_findings_fail_and_reach_every_report_surface(
     synth_cli: SynthCli, returncode: int
@@ -3005,10 +3030,11 @@ def _assert_constraint_outcome(
 
 
 @pytest.mark.parametrize("scenario", ["clock_only", "constrained", "unchecked"])
-def test_timing_markers_rederived_from_openroad_log(synth_cli: SynthCli, scenario: str) -> None:
-    """The Python-derived Fmax/critical-path markers (legacy in-process
-    prints) are reconstructed from the STA log file at interpret time, and
-    the constraint check block becomes a NOTE that never moves the verdict."""
+def test_openroad_log_decides_timing_and_constraint_note(
+    synth_cli: SynthCli, scenario: str
+) -> None:
+    """Timing is read from the STA log file, and the constraint check block
+    becomes a NOTE that never moves the verdict."""
     files = {
         **_yosys_outputs(_STAT_AREA),
         "yosys.log": _YOSYS_AREA,
@@ -3022,7 +3048,7 @@ def test_timing_markers_rederived_from_openroad_log(synth_cli: SynthCli, scenari
 
     assert outcome.exit_code == EXIT_SUCCESS
     # period 4 ns, wns 2 ns -> crit path 2000 ps -> Fmax 500 MHz, derived
-    # at interpret time from the log file (not from process stdout).
+    # from the log file (not from process stdout).
     assert "8.8 kGE (7,000 µm²)" in outcome.report_text
     assert "2,000 ps" in outcome.report_text
     assert "500.000 MHz" in outcome.report_text
@@ -3039,8 +3065,7 @@ def test_timing_markers_rederived_from_openroad_log(synth_cli: SynthCli, scenari
 
 
 @contextmanager
-def _fake_baseline_worktree(project_root: Path, ref: str, *, paired_project):
-    del paired_project
+def _fake_baseline_worktree(project_root: Path, ref: str):
     """Stand-in for ``baseline_worktree``: yields a real dir under the project
     (so path derivations work) without touching git. Records nothing itself;
     tests that need enter/exit tracking define their own."""
@@ -3074,12 +3099,12 @@ class TestBaselineFlow:
         roles = _baseline_then_candidate(
             synth_cli,
             baseline={
-                "lite": (_ok(""), {**_stat_files(51200.0, 100, advisory), **sta(2.0, 7000.0)}),
-                "full": (_ok(""), {**_stat_files(6400.0, 100), **sta(2.0, 7000.0)}),
+                "lite": (_ok(), {**_stat_files(51200.0, 100, advisory), **sta(2.0, 7000.0)}),
+                "full": (_ok(), {**_stat_files(6400.0, 100), **sta(2.0, 7000.0)}),
             },
             candidate={
-                "lite": (_ok(""), {**_stat_files(52480.0, 110), **sta(1.5, 7175.0)}),
-                "full": (_ok(""), {**_stat_files(6300.0, 100), **sta(2.0, 6890.0)}),
+                "lite": (_ok(), {**_stat_files(52480.0, 110), **sta(1.5, 7175.0)}),
+                "full": (_ok(), {**_stat_files(6300.0, 100), **sta(2.0, 6890.0)}),
             },
         )
 
@@ -3156,16 +3181,16 @@ class TestBaselineFlow:
             ):
                 baseline_calls[handle.selector] = baseline_calls.get(handle.selector, 0) + 1
                 if baseline_calls[handle.selector] > 1:
-                    raise fusesoc_registry.TargetResolutionError(message)
+                    raise TargetResolutionError(message)
             return resolve(handle, **kwargs)
 
         synth_cli.resolution.resolve = failing_baseline_execution
         _by_target(
             synth_cli,
             {
-                "broken": _ok(_YOSYS_AREA + "$dlatch cell A\nCombinational loop detected\n"),
+                "broken": (_ok(), _latch_loop_files(6400.0, 1)),
                 "ok": _PASS_OUTPUT,
-                "slow": _ok(_YOSYS_AREA + "STA_WORST_SLACK_NS: -0.100000\n"),
+                "slow": _violated(),
             },
         )
 
@@ -3304,7 +3329,7 @@ def test_baseline_timing_reports_are_published_beside_candidate(
     if case == "absent":
         baseline = {k: v for k, v in baseline.items() if not k.startswith("reports/")}
     candidate = {**_physical_files(timing), "reports/timing/overall.rpt": "candidate timing"}
-    _baseline_then_candidate(synth_cli, (_ok(""), baseline), (_ok(""), candidate))
+    _baseline_then_candidate(synth_cli, (_ok(), baseline), (_ok(), candidate))
     real_publish = artifacts.publish_file
 
     def failing_publish(invocation_dir, components, source, **kwargs):
@@ -3383,10 +3408,8 @@ def test_fail_on_timing_violation_policy(synth_cli: SynthCli, case: str) -> None
         return
     toml, slack, exit_code, grade, statuses = _TIMING_POLICY_CASES[case]
     synth_cli.config(toml)
-    lite = f"{_YOSYS_AREA}STA_WORST_SLACK_NS: {slack:.6f}\n" + _perclock_marker(
-        "clk", 4.0, slack, None
-    )
-    _by_target(synth_cli, {"lite": _ok(lite), "ok": _PASS_OUTPUT})
+    lite = _violated(slack, ("clk", 4.0, slack, None))
+    _by_target(synth_cli, {"lite": lite, "ok": _PASS_OUTPUT})
 
     outcome = synth_cli.run(target="lite,ok")
 
@@ -3572,7 +3595,7 @@ _OOM_KILL = SubprocessResult(returncode=2, oom_kill_delta=1, oom_killed=True)
         # The container's OOM counter moved, but this command's own process was not killed.
         pytest.param(
             "logical",
-            [SubprocessResult(returncode=1, stdout=_YOSYS_AREA, oom_kill_delta=1)],
+            [SubprocessResult(returncode=1, stdout="Yosys exited\n", oom_kill_delta=1)],
             "infrastructure_error",
             id="other-jobs-oom",
         ),
@@ -3666,9 +3689,11 @@ def _run_latch_case(
         synth_cli,
         files,
         mode=case.get("mode", "logical"),
-        toml=f"expected_latches = {case.get('expected', 0)}\n" + case.get("extra_toml", ""),
+        toml=(f"expected_latches = {case['expected']}\n" if "expected" in case else "")
+        + case.get("extra_toml", ""),
         stale=stale,
-        plan={"frontend": case.get("frontend", "sv2v")},
+        plan={"frontend": case.get("frontend", "sv2v"), **case.get("plan", {})},
+        structure=case.get("structure"),
         **case.get("process", {}),
     )
 
@@ -4209,9 +4234,8 @@ def test_1095_aggregate_error_reasons_match_exit(flow_and_state, kind):
     ) in result.report_text
 
 
-@pytest.mark.parametrize("topology", ["standalone", "linked"])
 def test_synth_baseline_materializes_project_topologies(
-    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, topology: str
+    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tests.flows.test_baseline_worktree import (
         _assert_topology_baseline,
@@ -4219,7 +4243,7 @@ def test_synth_baseline_materializes_project_topologies(
         _project_topology_checkout,
     )
 
-    root, revision = _project_topology_checkout(tmp_path, monkeypatch, topology)
+    root, revision = _project_topology_checkout(tmp_path, monkeypatch)
     _git(root, "reset", "--mixed", revision)
     monkeypatch.setattr(TargetCatalog, "build", _REAL_CATALOG_BUILD)
     roots: list[Path] = []
@@ -4349,6 +4373,334 @@ def test_captured_comb_loop_cases_reach_verdict(
 
 
 @pytest.mark.parametrize(
+    ("fixture", "frontend", "exit_code", "multi_driven", "area_um2"),
+    [
+        ("tristate_sv2v_yosys_0_71.txt", "sv2v", EXIT_SUCCESS, 0, 28.196),
+        ("tristate_slang_yosys_0_71.txt", "slang", EXIT_SUCCESS, 0, 28.196),
+        ("tristate_hier_sv2v_yosys_0_71.txt", "sv2v", EXIT_SUCCESS, 0, None),
+        ("tristate_short_sv2v_yosys_0_71.txt", "sv2v", EXIT_FAILURE, 4, None),
+    ],
+    ids=["sv2v", "slang", "hier", "short"],
+)
+def test_captured_tristate_cases_reach_verdict(
+    synth_cli: SynthCli, fixture, frontend, exit_code, multi_driven, area_um2
+):
+    # Real Yosys 0.71 output (#7057). Tristate buses synthesize with no finding,
+    # and their mapped buffers count in the area. The short design drives
+    # outputs and internal nets from two ordinary drivers, a tristate plus an
+    # ordinary driver, and a constant tristate plus an ordinary driver: all four
+    # still fail as multi-driven.
+    captured = load_capture(fixture)
+    result, report = _run_latch_case(
+        synth_cli, {"cell": "NAND2", "frontend": frontend, "artifacts": captured}
+    )
+
+    assert result.exit_code == exit_code
+    assert report["structural_checks_complete"] is True
+    conditions = report["implementation"]["conditions"]
+    assert conditions["multi_driven"] == multi_driven
+    assert "$_TBUF_" not in captured["stat_dut.txt"]
+    assert "TBUF_X1" in captured["stat_dut.txt"]
+    if multi_driven:
+        assert report["passed"] is False
+        assert "4 multi-driven" in result.report_text
+    else:
+        assert report["passed"] is True
+        area_kge = report["implementation"]["metrics"]["area_kge"]
+        assert area_kge > 0
+        if area_um2 is not None:
+            assert area_kge == pytest.approx(yosys_parsing.area_to_kge(area_um2), rel=1e-3)
+
+
+_SYNTH_WAIVERS_ON = '\n[features]\nenable = ["synth-waivers"]\n'
+_SV2V_STRUCTURE = ("structure_sv2v_yosys_0_71.txt", "structure_dut.txt")
+_LOOPS_STRUCTURE = ("structure_loops_yosys_0_71.txt", "sv2v/structure_dut.txt")
+_LISTING_HEADERS = ("BOOLEY_LATCH_CELLS", "BOOLEY_LATCH_SIGNALS", "BOOLEY_TRISTATE_PORTS")
+
+
+def _only_structure(capture: tuple[str, str], *keep: str) -> str:
+    """A captured structure report without the listing lines and warnings that name none of *keep*."""
+    name, section = capture
+    lines = load_capture(name)[section].splitlines(keepends=True)
+    kept: list[str] = []
+    listing = False
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        if line.startswith("Warning: "):
+            block = [line]
+            while index < len(lines) and lines[index].startswith("  "):
+                block.append(lines[index])
+                index += 1
+            if any(part in "".join(block) for part in keep):
+                kept.extend(block)
+            continue
+        if line.strip() in _LISTING_HEADERS:
+            listing = True
+        elif listing and (not line.strip() or line.startswith("Checking") or "CHECK" in line):
+            listing = False
+        elif listing and not any(part in line for part in keep):
+            continue
+        kept.append(line)
+    return "".join(kept)
+
+
+def _waiver(module: str, kind: str, reason: str = "on purpose") -> str:
+    return f'\n[[synth_waivers]]\nmodule = "{module}"\nkind = "{kind}"\nreason = "{reason}"\n'
+
+
+def _judged_case(
+    synth_cli: SynthCli,
+    structure: str,
+    waivers: str = "",
+    *,
+    artifacts: dict[str, str] | None = None,
+    structure_rc: int = 0,
+) -> tuple[EndpointOutcome, dict[str, Any]]:
+    """A clean flag-on run whose structure check writes *structure*; *waivers* is TOML."""
+    return _run_latch_case(
+        synth_cli,
+        {
+            "cell": "NAND2",
+            "artifacts": artifacts or {},
+            "extra_toml": _SYNTH_WAIVERS_ON + waivers,
+            "plan": {"structure_check": True},
+            "structure": (
+                SubprocessResult(returncode=structure_rc),
+                {"structure_dut.txt": structure},
+            ),
+        },
+    )
+
+
+def _pasted_entries(text: str) -> str:
+    """The ready-to-paste ``[[synth_waivers]]`` entries a report prints, as TOML."""
+    lines: list[str] = []
+    entry = False
+    for line in text.splitlines():
+        entry = line.strip() == "[[synth_waivers]]" or (entry and line.startswith("    "))
+        if entry:
+            lines.append(line.strip())
+    return "".join(f"{line}\n" for line in lines)
+
+
+def _critical_rows(text: str) -> list[str]:
+    return [line for line in text.splitlines() if "CRITICAL --" in line]
+
+
+def test_waived_icg_latch_and_ring_oscillator_pass(synth_cli: SynthCli) -> None:
+    # Real Yosys 0.71 output (#7183, #7184) reduced to the ICG wrapper's latch
+    # and the ring oscillator `u_o`.
+    structure = _only_structure(_SV2V_STRUCTURE, "icg_wrap/", "u_o.")
+
+    first, _ = _judged_case(synth_cli, structure)
+
+    assert first.exit_code == EXIT_FAILURE
+    waivers = _pasted_entries(first.report_text)
+    assert waivers.count("[[synth_waivers]]") == 2
+    waivers += _waiver("spare", "latch")
+
+    second, report = _judged_case(synth_cli, structure, waivers)
+
+    text = second.report_text
+    assert second.exit_code == EXIT_SUCCESS
+    assert report["passed"] is True
+    assert "RESULT: PASS" in text
+    assert "WAIVED -- latch in icg_wrap: TODO: why icg_wrap holds this latch on purpose" in text
+    assert (
+        "WAIVED -- comb_loop in osc (u_o): TODO: why osc holds this comb_loop on purpose" in text
+    )
+    assert "NOTE -- Synth Waiver spare (latch) is unused in this Target" in text
+    assert _critical_rows(text) == []
+
+    # A completed check that finds nothing passes and lists every waiver unused.
+    clean, _ = _judged_case(synth_cli, _only_structure(_SV2V_STRUCTURE), waivers)
+
+    assert clean.exit_code == EXIT_SUCCESS
+    unused = re.findall(r"Synth Waiver (\S+ \(\w+\)) is unused", clean.report_text)
+    assert unused == ["icg_wrap (latch)", "osc (comb_loop)", "spare (latch)"]
+
+
+@pytest.mark.parametrize(
+    ("capture", "keep", "waivers", "row", "entries"),
+    [
+        pytest.param(_SV2V_STRUCTURE, "icg_wrap/", "", "latch in icg_wrap: en_l", 1, id="latch"),
+        pytest.param(_LOOPS_STRUCTURE, "u_g.", "", "comb_loop in gated (u_g)", 1, id="loop"),
+        pytest.param(
+            _LOOPS_STRUCTURE,
+            "u_i0.",
+            _waiver("inv", "comb_loop"),
+            "comb_loop in unattributed: u_i0 (inv), u_i1 (inv)",
+            0,
+            id="two-instances",
+        ),
+        pytest.param(
+            _LOOPS_STRUCTURE,
+            "u_m.",
+            _waiver("inv", "comb_loop") + _waiver("nand2", "comb_loop"),
+            "comb_loop in unattributed: u_m (inv), u_n (nand2)",
+            0,
+            id="unattributed",
+        ),
+    ],
+)
+def test_each_unwaived_or_unattributable_finding_fails(
+    synth_cli: SynthCli, capture: tuple[str, str], keep: str, waivers: str, row: str, entries: int
+) -> None:
+    # Real Yosys 0.71 output (#7183, #7184), each reduced to one finding.
+    result, report = _judged_case(synth_cli, _only_structure(capture, keep), waivers)
+
+    text = result.report_text
+    assert result.exit_code == EXIT_FAILURE
+    assert report["passed"] is False
+    assert _critical_rows(text) == [f"  lite: CRITICAL -- {row}"]
+    # The counts name the unwaived findings, not the clean final netlist.
+    conditions = report["implementation"]["conditions"]
+    unwaived = {"latches": int(row.startswith("latch ")), "comb_loops": int("loop" in row)}
+    assert {kind: conditions[f"unexpected_{kind}"] for kind in unwaived} == unwaived
+    assert text.count("[[synth_waivers]]") == entries
+    assert len(re.findall(r"Synth Waiver \S+ \(comb_loop\) is unused", text)) == waivers.count(
+        "[[synth_waivers]]"
+    )
+
+
+@pytest.mark.parametrize("case", ["removed", "survives", "check-failed"])
+def test_multi_driven_fails_even_in_a_waived_module(synth_cli: SynthCli, case: str) -> None:
+    # Real Yosys 0.71 output: `dead` holds a latch and a driver conflict that
+    # `synth` removes; the short `sh` survives, so its final check counts 4 nets.
+    if case == "survives":
+        structure = _only_structure(_SV2V_STRUCTURE, "dut.\\sh")
+        waivers = _waiver("dut", "comb_loop")
+        artifacts = load_capture("tristate_short_sv2v_yosys_0_71.txt")
+    else:
+        structure = _only_structure(_SV2V_STRUCTURE, "dead/", "dead.")
+        waivers, artifacts = _waiver("dead", "latch"), None
+
+    result, report = _judged_case(
+        synth_cli,
+        structure,
+        waivers,
+        artifacts=artifacts,
+        structure_rc=int(case == "check-failed"),
+    )
+
+    text = result.report_text
+    assert result.exit_code == EXIT_FAILURE
+    assert report["passed"] is False
+    structure_runs = [argv for argv in synth_cli.commands if argv[-1] == "structure.ys"]
+    assert structure_runs == [["yosys", "-s", "structure.ys"]]
+    assert "[[synth_waivers]]" not in text
+    if case == "check-failed":
+        assert report["structural_checks_complete"] is False
+        assert "structure check did not complete" in text
+    elif case == "removed":
+        assert "WAIVED -- latch in dead: on purpose" in text
+        assert _critical_rows(text) == ["  lite: CRITICAL -- multi_driven in dead"]
+    else:
+        assert _critical_rows(text) == ["  lite: CRITICAL -- multi_driven in dut: sh"]
+        assert "Synth Waiver dut (comb_loop) is unused" in text
+
+
+@pytest.mark.parametrize(
+    "baseline_waivers",
+    [
+        pytest.param(_waiver("other", "latch"), id="own-list"),
+        pytest.param(_waiver("icg_wrap", "latch", reason=""), id="invalid-list"),
+    ],
+)
+def test_a_baseline_is_judged_by_its_own_synth_waivers(
+    synth_cli: SynthCli, baseline_waivers: str
+) -> None:
+    _git_project(synth_cli.project)
+    synth_cli.config(_SYNTH_WAIVERS_ON + baseline_waivers)
+    for args in (("add", "-f", ".booley/booley.toml"), ("commit", "-q", "-m", "waivers")):
+        identity = ("-c", "user.name=Booley", "-c", "user.email=booley@example.invalid")
+        argv = ["git", *identity, "-c", "commit.gpgsign=false", *args]
+        run_bounded_child(argv, cwd=synth_cli.project, check=True)
+    structure = _only_structure(_SV2V_STRUCTURE, "icg_wrap/")
+    _judged_case(synth_cli, structure, _waiver("icg_wrap", "latch"))
+
+    outcome = synth_cli.run("--baseline", "HEAD")
+
+    # The candidate's waiver covers its latch; the baseline's own list does not.
+    assert outcome.exit_code == EXIT_SUCCESS
+    assert outcome.detail["lite"]["passed"] is True
+    assert outcome.detail["lite"]["baseline_metrics"]["passed"] is False
+
+
+@pytest.mark.parametrize("key", ["expected_latches", "expected_comb_loops"])
+def test_synth_waivers_refuse_the_expected_keys(synth_cli: SynthCli, key: str) -> None:
+    synth_cli.config(f"{key} = 1\n{_SYNTH_WAIVERS_ON}")
+
+    outcome = synth_cli.run()
+
+    assert outcome.exit_code == EXIT_ERROR
+    assert outcome.refused is True
+    assert f"[flows.synth].{key}" in outcome.report_text
+    assert "[[synth_waivers]]" in outcome.report_text
+    assert synth_cli.commands == []
+
+
+def test_structure_check_leaves_later_stages_their_time(
+    synth_cli: SynthCli, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The check's time is not charged to OpenROAD: a check that took most of
+    # the budget leaves OpenROAD the timeout it gets without the check.
+    from booley.flows.synth import flow as synth_flow
+    from booley.flows.synth.backends.yosys.structure import STRUCTURE_ARGV
+
+    skew = [0.0]
+    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + skew[0], time=time.time)
+    monkeypatch.setattr(synth_flow, "time", clock)
+    timeouts: dict[str, int | None] = {}
+    for case in ("off", "on"):
+        cli = SynthCli(tmp_path_factory.mktemp(case), synth_cli.resolution, synth_cli.configure)
+
+        def structure_takes_long(cli: SynthCli = cli) -> _Run:
+            budget = cli.timeouts[0]  # sv2v's: the whole budget
+            assert budget is not None
+            skew[0] += 0.9 * budget
+            return _ok()
+
+        _synthesize(
+            cli,
+            _physical_files(""),
+            mode="physical",
+            plan={"structure_check": case == "on"},
+            structure=structure_takes_long,
+        )
+        (index,) = [i for i, argv in enumerate(cli.commands) if argv[0] == "openroad"]
+        timeouts[case] = cli.timeouts[index]
+        checks = [argv for argv in cli.commands if tuple(argv) == STRUCTURE_ARGV]
+        assert len(checks) == (case == "on")
+
+    assert timeouts["off"] is not None and timeouts["on"] is not None
+    assert abs(timeouts["on"] - timeouts["off"]) <= 1
+
+
+@pytest.mark.parametrize("listing", ["dut/pad\ndut/y\n", ""], ids=["ports", "empty-listing"])
+def test_captured_missing_tristate_cell_fails_naming_ports(synth_cli: SynthCli, listing):
+    # Real Yosys 0.71 output (#7057): a liberty with no tristate-buffer cell stops
+    # Yosys at the port guard, before stat, with exit 1. With an empty listing the
+    # failure still comes from the guard's assertion in the log.
+    captured = load_capture("tristate_no_cell_sv2v_yosys_0_71.txt")
+    captured["tristate_ports_dut.txt"] = listing
+    result, report = _run_latch_case(
+        synth_cli, {"artifacts": captured, "process": {"returncode": 1}}
+    )
+
+    assert result.exit_code == EXIT_FAILURE
+    assert report["termination"] == "design_failure"
+    named = "dut.pad, dut.y" if listing else "the design's tristate outputs"
+    for text in (report["failure_output"], result.report_text):
+        assert named in text
+        assert "no tristate-buffer cell" in text
+    for wording in ("multi-driven", "conflicting", "unknown"):
+        assert wording not in report["failure_output"]
+
+
+@pytest.mark.parametrize(
     ("declared", "grade", "label"), [(8, "pass", "NOTE"), (7, "warn", "WARNING")]
 )
 def test_declared_removed_loops_pass_and_one_more_warns(
@@ -4425,7 +4777,7 @@ class _TtyOut(io.StringIO):
 
 
 _LONG_NAME = "a_very_long_target_name_" * 3
-_VIOLATED = _ok(_YOSYS_AREA + "STA_WORST_SLACK_NS: -0.100000\n")
+_VIOLATED = _violated()
 _ADVISORY_FILES = _stat_files(6400.0, 100, "ABC: Warning: The network has multiple outputs.\n")
 _PARSE_ERROR = "dut.sv:2:3: Parse error: unexpected token 'killed'"
 _DESIGN_FAILURE = (SubprocessResult(returncode=2), {"sv2v.log": f"{_PARSE_ERROR}\n"})
@@ -4480,7 +4832,7 @@ class TestSummaryTable:
         self, synth_cli: SynthCli, targets: tuple[str, ...]
     ) -> None:
         runs: dict[str, _Run] = {"lite": _PASS_OUTPUT}
-        runs[_LONG_NAME] = _ok(_YOSYS_AREA.replace("6400.0", "1200.0"))
+        runs[_LONG_NAME] = (_ok(), _stat_files(1200.0, 100))
         _by_target(synth_cli, runs)
 
         outcome = synth_cli.run(target=",".join(targets))
@@ -4497,7 +4849,7 @@ class TestSummaryTable:
             assert len(name_cell) <= 40 and name_cell.endswith("…")
         # The invocation report records the EDA tool, or the tool of each Target.
         invocation = json.loads(
-            (synth_cli.project / "flow-reports/synth.json").read_text(encoding="utf-8")
+            (synth_cli.project / "build/flow-reports/synth.json").read_text(encoding="utf-8")
         )
         expected = (
             {"eda_tool": "yosys"}
@@ -4521,9 +4873,7 @@ class TestSummaryTable:
             {
                 "lite": _PASS_OUTPUT,
                 "slow": _VIOLATED,
-                "latched": _ok(
-                    _YOSYS_AREA + "$dlatch cell A\n$dlatch cell B\nCombinational loop detected\n"
-                ),
+                "latched": (_ok(), _latch_loop_files(6400.0, 2)),
                 "dead": SubprocessResult(returncode=2, stdout="", stderr="boom"),
             },
         )
@@ -4554,7 +4904,7 @@ class TestSummaryTable:
             )
         ]
         assert any("latched: CRITICAL --" in line for line in notes)
-        pointer = "flow-reports/synth/1/artifacts/synth_latched/run.log"
+        pointer = "build/flow-reports/synth/1/artifacts/synth_latched/run.log"
         assert any(line.strip() == f"latched: log: {pointer}" for line in notes)
 
     @pytest.mark.parametrize(
@@ -4567,11 +4917,7 @@ class TestSummaryTable:
                 id="pass",
             ),
             pytest.param(
-                {
-                    "core": _PASS_OUTPUT,
-                    "slow": _VIOLATED,
-                    "noisy": (_PASS_OUTPUT, _ADVISORY_FILES),
-                },
+                {"core": _PASS_OUTPUT, "slow": _VIOLATED, "noisy": (_ok(), _ADVISORY_FILES)},
                 {"core": "PASS", "slow": "WARN (timing)", "noisy": "WARN (EDA warnings)"},
                 "WARN",
                 id="warn",
@@ -4732,7 +5078,7 @@ def test_synth_output_matches_golden(
     assert "µm²" not in rows[0] and "None" not in rows[0]
 
 
-@pytest.mark.parametrize("topology", ["plain", "stealth-versioned", "non-versioned"])
+@pytest.mark.parametrize("topology", ["plain", "non-versioned"])
 def test_synth_baseline_commit_export_topologies_and_delta(
     synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, topology: str
 ) -> None:
@@ -4748,14 +5094,14 @@ def test_synth_baseline_commit_export_topologies_and_delta(
     monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
     seen: list[tuple[Path, bool, int]] = []
 
-    def run(_argv: list[str]) -> SubprocessResult:
+    def run(_argv: list[str]) -> _Run:
         assert synth_cli.flow is not None
         active = Path(synth_cli.flow.args.work_dir)
         seen.append((active, (active / ".git").exists(), _worktree_count(project)))
         rtl = (active / rtl_rel).read_text(encoding="utf-8")
         area = 6400.0 if "historical" in rtl else 8000.0
         cells = 100 if "historical" in rtl else 125
-        return _ok(f"Chip area for top module '\\dut': {area}\nNumber of cells: {cells}\n")
+        return _ok(), _stat_files(area, cells)
 
     synth_cli.tool_output = run
     outcome = synth_cli.run("--baseline", revision, "--report-dir", str(project / "reports"))
@@ -4808,29 +5154,33 @@ def test_synth_baseline_refuses_git_filter_before_build(
 
 
 def _setup_synth_reuse_project(
-    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, baseline_toml: str = ""
 ) -> tuple[Path, Path, str, list[Path]]:
     from tests.flows.baseline_reuse_helpers import (
         install_stub_tool_versions,
         make_versioned_baseline_project,
     )
-    from tests.flows.test_baseline_worktree import _isolate_tmpdir
+    from tests.flows.test_baseline_worktree import _commit_all, _git, _isolate_tmpdir
 
     temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
     install_stub_tool_versions(tmp_path, monkeypatch, {"yosys": "Yosys 0.45"})
     project, revision, rtl_rel = make_versioned_baseline_project(tmp_path)
+    if baseline_toml:
+        (project / ".booley/booley.toml").write_bytes(baseline_toml.encode("utf-8"))
+        _commit_all(project, "baseline policy")
+        revision = _git(project, "rev-parse", "HEAD")
     synth_cli.project = project
     monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
     runs: list[Path] = []
 
-    def run(_argv: list[str]) -> SubprocessResult:
+    def run(_argv: list[str]) -> _Run:
         assert synth_cli.flow is not None
         active = Path(synth_cli.flow.args.work_dir)
         runs.append(active)
         rtl = (active / rtl_rel).read_text(encoding="utf-8")
         area = 6400.0 if "historical" in rtl else 8000.0
         cells = 100 if "historical" in rtl else 125
-        return _ok(f"Chip area for top module '\\dut': {area}\nNumber of cells: {cells}\n")
+        return _ok(), _stat_files(area, cells)
 
     synth_cli.tool_output = run
     return temp_root, project, revision, runs
@@ -4938,3 +5288,54 @@ def test_synth_baseline_falls_back_to_fresh_worktree(
     report = json.loads((project / "check/synth_lite.json").read_text("utf-8"))
     assert report["baseline"]["reused"] is False
     assert report["baseline"]["measurement_run_id"] is None
+
+
+_REUSE_TOML = "[flows.synth]\nenabled = true\n"
+_ICG_WAIVED = _SYNTH_WAIVERS_ON + _waiver("icg_wrap", "latch")
+
+
+@pytest.mark.parametrize(
+    "toml",
+    [
+        pytest.param((_ICG_WAIVED, _ICG_WAIVED + _waiver("spare", "latch")), id="waived"),
+        pytest.param((_ICG_WAIVED, ""), id="unwaived"),
+        pytest.param(("expected_latches = 8\n", _SYNTH_WAIVERS_ON), id="flag-off-baseline"),
+    ],
+)
+def test_stored_synth_baseline_matches_a_fresh_run(
+    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toml: tuple[str, str]
+) -> None:
+    from tests.flows import baseline_reuse_helpers as reuse
+
+    # A judged baseline (8 latches, none declared) runs fresh; its counts cannot re-grade it.
+    (baseline, candidate), fresh = toml, _SYNTH_WAIVERS_ON in toml[0]
+    _, project, revision, runs = _setup_synth_reuse_project(
+        synth_cli, tmp_path, monkeypatch, _REUSE_TOML + baseline
+    )
+    (project / ".booley/booley.toml").write_bytes((_REUSE_TOML + candidate).encode("utf-8"))
+    structure = {"structure_dut.txt": _only_structure(_SV2V_STRUCTURE, "icg_wrap/")}
+
+    def run(argv: list[str]) -> _Run:
+        if argv[-1] == "structure.ys":
+            return _ok(), structure
+        assert synth_cli.flow is not None
+        runs.append(Path(synth_cli.flow.args.work_dir))
+        return _ok(), _yosys_outputs("Chip area for top module dut: 36.176\n  8 - $_DLATCH_P_\n")
+
+    synth_cli.configure_for_real(monkeypatch, tmp_path / "pdk")
+    synth_cli.tool_output = run
+    synth_cli.run("--baseline", revision, "--no-cache", "--report-dir", str(project / "seed"))
+    seed = json.loads((project / "seed/synth_lite.json").read_text("utf-8"))
+    payload = reuse.baseline_payload_from_report(seed, flow="synth")
+    ident = seed["baseline_target_identity"]
+    reuse.write_stored_baseline_run(
+        project, revision, flow="synth", target="lite", identity=ident, payload=payload, run_id="r"
+    )
+    runs.clear()
+    synth_cli.run("--baseline", revision, "--report-dir", str(project / "rerun"))
+    rerun = json.loads((project / "rerun/synth_lite.json").read_text("utf-8"))
+    status = [r["implementation"]["comparison"]["baseline"]["status"] for r in (seed, rerun)]
+    assert [(s["passed"], s["failure_reasons"]) for s in status] == [(True, [])] * 2
+    assert (rerun["baseline"]["reused"], len(runs)) == (not fresh, 2 if fresh else 1)
+    # The stored Measurement Run validated the payload, marker included.
+    assert payload["conditions"].get("synth_waivers_judged") is (True if fresh else None)

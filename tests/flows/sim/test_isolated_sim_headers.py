@@ -1,11 +1,8 @@
-"""#2895: ``ignore_native_cores`` simulation and coverage builds read only fileset-listed headers.
+"""#2895: simulation and coverage builds read only fileset-listed headers.
 
-An ``ignore_native_cores`` Project resolves its Stealth cores in place, like any
-Stealth Project, while a deliberately broken native core at the Project Root is
-never loaded. FuseSoC exports the listed files into the build, so each include
-directory holds only them. These tests use real FuseSoC/Edalize and need no
-simulator: they pin the prepared include directories, the source names, the
-dry-run preview and the unchanged non-isolated behavior.
+FuseSoC exports the listed files into the build, so each include directory holds
+only them. These tests use real FuseSoC/Edalize and need no simulator: they pin
+the prepared include directories, the source names and the dry-run preview.
 """
 
 from __future__ import annotations
@@ -39,12 +36,10 @@ from booley.flows.sim.verilator_coverage_execution import (
     VerilatorCoverageExecution,
     prepare_coverage_collection,
 )
-from booley.fusesoc.fusesoc_registry import parse_edam, setup_command_for_handle
-from booley.fusesoc.stealth_cores import stealth_core_root
+from booley.fusesoc.target_setup import parse_edam, setup_command_for_handle
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.flows.sim.test_verilator_coverage_build_reuse import _Invoker
-from tests.flows.test_isolated_build_headers import real_fusesoc  # noqa: F401  (fixture)
 
 pytest.importorskip("fusesoc")
 pytest.importorskip("edalize")
@@ -108,17 +103,8 @@ _DEPENDENCY_CORE = "CAPI=2:\n" + yaml.safe_dump(
 
 
 def _write_project(
-    root: Path,
-    variant: str = "isolated",
-    *,
-    dependency: bool = False,
-    absolute_include: Path | None = None,
+    root: Path, *, dependency: bool = False, absolute_include: Path | None = None
 ) -> Path:
-    """Create a Project: ``isolated`` or ``projected`` (stealth, native core) or ``plain``.
-
-    An ``isolated`` Project also holds a native core that FuseSoC rejects, so
-    every test that resolves it shows the core is never loaded.
-    """
     (root / "rtl" / "inc").mkdir(parents=True)
     (root / "rtl" / "top.v").write_text(_TOP, encoding="utf-8")
     (root / "data").mkdir()
@@ -126,26 +112,14 @@ def _write_project(
         (root / "data" / f"{name}.hex").write_text("00\n", encoding="utf-8")
     for name in ("listed", "keep", "unlisted"):
         (root / "rtl" / "inc" / f"{name}.vh").write_text(f"// {name} v1\n", encoding="utf-8")
-    booley = root / ".booley"
-    booley.mkdir(exist_ok=True)
-    if variant == "isolated":
-        (root / "broken.core").write_text("CAPI=2:\nname: [broken\n", encoding="utf-8")
-    stealth = {
-        "isolated": "[stealth]\nenabled = true\nignore_native_cores = true\n",
-        "projected": "[stealth]\nenabled = true\n",
-        "plain": "[flows.sim]\n",
-    }[variant]
-    (booley / "booley.toml").write_text(stealth, encoding="utf-8")
-    cores = stealth_core_root(root) if variant == "isolated" else root
-    cores.mkdir(parents=True, exist_ok=True)
-    (cores / "design.core").write_text(
-        _core(dependency=dependency, absolute_include=absolute_include), encoding="utf-8"
-    )
+    (root / ".booley").mkdir()
+    (root / ".booley" / "booley.toml").write_text("[flows.sim]\n", encoding="utf-8")
+    _write_project_core(root, dependency=dependency, absolute_include=absolute_include)
     if dependency:
         (root / "dep" / "inc").mkdir(parents=True)
         (root / "dep" / "dep.v").write_text("module dep; endmodule\n", encoding="utf-8")
         (root / "dep" / "inc" / "dep.vh").write_text("// dep\n", encoding="utf-8")
-        (cores / "dep.core").write_text(_DEPENDENCY_CORE, encoding="utf-8")
+        (root / "dep.core").write_text(_DEPENDENCY_CORE, encoding="utf-8")
     return root
 
 
@@ -223,7 +197,7 @@ def test_isolated_traced_sim_resolves_in_place(tmp_path: Path) -> None:
 
 @pytest.mark.usefixtures("real_fusesoc")
 def test_isolated_traced_verilator_sim_resolves_in_place(tmp_path: Path) -> None:
-    """AC1 for traced Verilator in a Stealth Project: the trace options reach the build."""
+    """AC1 for traced Verilator: the trace options reach the build."""
     from booley.flows.sim.trace_patch import trace_option_patch
 
     root = _write_project(tmp_path / "proj")
@@ -252,16 +226,13 @@ def test_isolated_absolute_include_keeps_reuse_off(tmp_path: Path) -> None:
 
 
 def _write_project_core(root: Path, **core_options: Any) -> None:
-    """Rewrite the isolated Project core under the Stealth core root."""
-    path = stealth_core_root(root) / "design.core"
-    path.write_text(_core(**core_options), encoding="utf-8")
+    (root / "design.core").write_text(_core(**core_options), encoding="utf-8")
 
 
 @pytest.mark.usefixtures("real_fusesoc")
-@pytest.mark.parametrize("variant", ["plain", "projected"])
-def test_non_isolated_sim_preparation_is_unchanged(tmp_path: Path, variant: str) -> None:
-    """AC4: build roots untouched, literal include dirs and names, same key records."""
-    root = _write_project(tmp_path / "proj", variant)
+def test_non_isolated_sim_preparation_is_unchanged(tmp_path: Path) -> None:
+    """Build roots untouched, literal include dirs and names, same key records."""
+    root = _write_project(tmp_path / "proj")
     sentinel = work_root_for(root, "sim", "sim_verilator", variant="build") / "sentinel"
     sentinel.mkdir(parents=True)
     prepared = _prepare(root, "sim_verilator")
@@ -273,18 +244,14 @@ def test_non_isolated_sim_preparation_is_unchanged(tmp_path: Path, variant: str)
 
 
 @pytest.mark.usefixtures("real_fusesoc")
-@pytest.mark.parametrize("variant", ["isolated", "plain", "projected"])
-def test_sim_dry_run_command_by_layout(tmp_path: Path, variant: str) -> None:
+def test_sim_dry_run_command_by_layout(tmp_path: Path) -> None:
     """The preview is the setup command the run uses and writes nothing."""
-    root = _write_project(tmp_path / "proj", variant)
+    root = _write_project(tmp_path / "proj")
     handle = _handle(root, "sim_icarus")
     build_root = work_root_for(root, "sim", "sim_icarus", variant="preview")
     command = simulation_setup_command(handle, build_root=build_root)
     assert command == setup_command_for_handle(handle, build_root=build_root)
     assert not build_root.exists()
-    if variant == "isolated":
-        assert command[command.index("--cores-root") + 1] == str(stealth_core_root(root).resolve())
-        assert any(argument.startswith("--stealth-core-root=") for argument in command)
 
 
 def _coverage_build_description(root: Path, seen: Path, *, trace: bool) -> Path:

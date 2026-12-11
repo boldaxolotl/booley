@@ -22,8 +22,8 @@ from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import encode_simulation_record_document
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import SimulationRunResult
-from booley.fusesoc import fusesoc_registry
 from booley.mcp.flow_adapter import flow_schema
+from booley.targets.domain import FuseSocError
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.simulation_record_test_support import (
     committed_results,
@@ -664,7 +664,6 @@ def test_post_commit_collection_failure_reports_incomplete_collection(
     assert "coverage_record" not in detail
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX unreadable-directory regression")
 @pytest.mark.parametrize("relative", ["unreadable", ".booley/unreadable"])
 def test_unreadable_unrelated_directory_does_not_block_coverage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: str
@@ -1335,7 +1334,7 @@ def test_resume_refusal_command_repeats_the_record(
     tmp_path, monkeypatch, selected, no_waivers, root, expected
 ):
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
-    report_root = tmp_path / (root or ".booley/flow-reports")
+    report_root = tmp_path / (root or ".booley/build/flow-reports")
     if root == "RUNTIME":
         monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "runtime"))
         report_root = tmp_path / "runtime/flow-reports"
@@ -1554,7 +1553,7 @@ def test_interactive_collection_then_exact_coverage_record_analysis(tmp_path, mo
     from tests.mcp_tools.test_coverage_analyst import Model
 
     _coverage_project(tmp_path, monkeypatch)
-    monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "claude")  # the Sandbox spec hand-off
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")  # the Sandbox spec hand-off
     result = _coverage(tmp_path)
     assert result.exit_code == 0
     coverage_record = next(tmp_path.rglob("targets/sim_0/coverage.json"))
@@ -1887,32 +1886,6 @@ def test_coverage_next_stage_keeps_returned_target_and_coverage_flag(tmp_path: P
     assert final["detail"]["first"]["grade"] == "pass"
 
 
-def test_image_alias_coverage_flow_publishes_authenticated_references(tmp_path, monkeypatch):
-    from booley.flows.sim.coverage_analysis_input import read_coverage_record
-    from tests.conftest import require_symlinks, symlink_or_skip
-    from tests.runtime.test_sandbox_layout import configure_project_alias
-
-    require_symlinks(tmp_path)
-    data = _coverage_project(tmp_path, monkeypatch, '[sim_0]\ntests=["reset", "wrap"]\n')
-    alias = tmp_path / "booley"
-    symlink_or_skip(alias, data, target_is_directory=True)
-    configure_project_alias(monkeypatch, alias, data)
-    result = _coverage(tmp_path, report_dir=alias / "reports")
-    assert result.exit_code == 0, result.outcome.report_text
-    path = data / "reports/sim/1/targets/sim_0/coverage.json"
-    loaded = read_coverage_record(alias / path.relative_to(data))
-    assert loaded.coverage_record.target.selector == "sim_0"
-    projection = json.loads(path.with_name("simulation.json").read_text())
-    assert (
-        result.outcome.detail["targets"]["sim_0"]["coverage_record"]["path_base"]
-        == "report_invocation"
-    )
-    assert "simulation_record_manifest" not in projection
-    (data / "linked").symlink_to(data / "reports", target_is_directory=True)
-    with pytest.raises(ValueError, match=r"link|traversal"):
-        read_coverage_record(alias / "linked/sim/1/targets/sim_0/coverage.json")
-
-
 def test_job_report_coverage_metrics_match_coverage_record(tmp_path, monkeypatch):
     _coverage_project(
         tmp_path,
@@ -2005,7 +1978,7 @@ def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
     # Private seam: both Targets of the test Project always plan.
     def preview_or_fail(self, handle, *args):
         if handle.selector == failing:
-            raise fusesoc_registry.FuseSocError("broken")
+            raise FuseSocError("broken")
         return preview(self, handle, *args)
 
     monkeypatch.setattr(  # boundary: the test Project's Targets always plan, so planning cannot fail otherwise

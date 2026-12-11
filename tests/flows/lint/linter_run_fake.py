@@ -12,16 +12,15 @@ import pytest
 
 from booley.flows.base import FlowMechanics, SubprocessResult
 from booley.flows.lint.flow import LintFlow
-from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.stealth_cores import stealth_cores_enabled
+from booley.fusesoc import target_setup
 from booley.runtime.endpoint_execution import ExecutionResult
 from tests.canned_process_support import canned_command
 from tests.subprocess_budget import run_bounded_child
 
 LintRun = Callable[..., tuple[ExecutionResult, list[list[str]]]]
 # Captured before any test replaces them.
-_REAL_RESOLVE = fusesoc_registry.resolve_target_handle
-_REAL_SETUP_COMMAND = fusesoc_registry.setup_command_for_handle
+_REAL_RESOLVE = target_setup.resolve_target_handle
+_REAL_SETUP_COMMAND = target_setup.setup_command_for_handle
 
 
 def stub_resolved(
@@ -35,15 +34,14 @@ def stub_resolved(
     An empty toplevel skips the toplevel check. ``files`` declares linted
     SystemVerilog sources (EDAM ``name``s).
     """
-    return fusesoc_registry.ResolvedTarget(
+    return target_setup.ResolvedTarget(
         name="stub",
         vlnv="::stub_demo:0",
         toplevel=toplevel,
         eda_tool=eda_tool,
         configured_eda_tool=eda_tool,
         files=tuple(
-            fusesoc_registry.ResolvedFile(name=name, file_type="systemVerilogSource")
-            for name in files
+            target_setup.ResolvedFile(name=name, file_type="systemVerilogSource") for name in files
         ),
         parameters={},
         build_root=build_root,
@@ -92,7 +90,7 @@ def install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> LintRun:
         if resolved is not None:
             # FuseSoC setup is a command too: a test names what it resolved.
             monkeypatch.setattr(
-                fusesoc_registry,
+                target_setup,
                 "resolve_target_handle",
                 lambda handle, build_root, **_kwargs: resolved(handle, build_root),
             )
@@ -100,6 +98,21 @@ def install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> LintRun:
         return LintFlow().execute_cli(argv), commands
 
     return run
+
+
+# Runs FuseSoC through the launcher. The caller appends the launcher's leading options after
+# --config, so the script moves them first. Importing booley.fusesoc installs the simplesat
+# compat (#7146).
+_LAUNCH = (
+    "import booley.fusesoc, sys; from booley.fusesoc import launcher; "
+    "lead = [a for a in sys.argv[1:] if a.startswith(launcher._LEADING)]; "
+    "launcher.main([*lead, *(a for a in sys.argv[1:] if a not in lead)])"
+)
+
+
+def launched_fusesoc() -> list[str]:
+    """A FuseSoC command through Booley's launcher, accepting its options after ``--config``."""
+    return [sys.executable, "-c", _LAUNCH]
 
 
 def isolated_verible_fusesoc(root: Path, spelling: str) -> list[str]:
@@ -117,7 +130,7 @@ def isolated_verible_fusesoc(root: Path, spelling: str) -> list[str]:
         "from edalize.flows.lint import Lint; "
         f"options = Lint.get_tool_options({{'tool': {spelling!r}}}); "
         "assert 'rules' in options and 'ruleset' in options; "
-        "from fusesoc.main import main; main()"
+        f"{_LAUNCH}"
     )
     return [sys.executable, "-c", script]
 
@@ -125,7 +138,7 @@ def isolated_verible_fusesoc(root: Path, spelling: str) -> list[str]:
 def real_fusesoc_setup(monkeypatch: pytest.MonkeyPatch, command: list[str], root: Path) -> None:
     """Run the real FuseSoC setup as *command*, isolated from the host's FuseSoC configuration."""
     real_resolve = _REAL_RESOLVE
-    monkeypatch.setattr(fusesoc_registry, "setup_command_for_handle", _REAL_SETUP_COMMAND)
+    monkeypatch.setattr(target_setup, "setup_command_for_handle", _REAL_SETUP_COMMAND)
     config = root / "isolated-fusesoc.conf"
     config.write_text("[main]\n", encoding="utf-8")
     command = [*command, "--config", str(config)]
@@ -142,14 +155,12 @@ def real_fusesoc_setup(monkeypatch: pytest.MonkeyPatch, command: list[str], root
             "text",
         }  # the helper captures text itself
         assert kwargs["env"] == env
-        if "--config" in args[0]:  # a Stealth Project's launcher command has its own config
-            assert args[0][args[0].index("--config") + 1] == str(config)
+        assert args[0][args[0].index("--config") + 1] == str(config)
         return run_bounded_child(args[0], cwd=kwargs.get("cwd"), env=kwargs["env"])
 
     def resolve(handle, **kwargs):
-        # A plain FuseSoC rejects the launcher options of a Stealth Project.
-        if not stealth_cores_enabled(handle.project_root):
-            kwargs["fusesoc_cmd"] = command
-        return real_resolve(handle, **{**kwargs, "runner": bounded_runner, "env": env})
+        return real_resolve(
+            handle, **{**kwargs, "fusesoc_cmd": command, "runner": bounded_runner, "env": env}
+        )
 
-    monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", resolve)
+    monkeypatch.setattr(target_setup, "resolve_target_handle", resolve)

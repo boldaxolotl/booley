@@ -63,15 +63,11 @@ from booley.flows.sim.live_progress import observe_stage
 from booley.flows.target_test_plan_loading import simulation_adapter_kind
 from booley.flows.terminal_progress import announce_unit
 from booley.flows.test_runs import TestRun
-from booley.fusesoc.fusesoc_registry import (
-    FuseSocError,
-    canonical_project_path,
-    core_target_coverage_errors,
-    coverage_target_metadata_errors,
-)
+from booley.fusesoc.core_schema import core_target_coverage_errors, coverage_target_metadata_errors
+from booley.fusesoc.target_sources import canonical_project_path
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.targets.catalog import TargetCatalog, TargetCompileSurface
-from booley.targets.domain import TargetHandle, TargetInput, TargetInspection
+from booley.targets.domain import FuseSocError, TargetHandle, TargetInput, TargetInspection
 
 from .coverage_record import SimulationVerdict
 from .verilator_coverage import (

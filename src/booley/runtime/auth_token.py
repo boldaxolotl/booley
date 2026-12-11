@@ -38,6 +38,7 @@ from booley.core.user_paths import config_dir
 
 APP_CLAUDE = "claude"
 APP_CODEX = "codex"
+AGENT_CLI_LABELS = {APP_CLAUDE: "Claude Code", APP_CODEX: "Codex"}
 
 
 @dataclass(frozen=True)
@@ -268,6 +269,23 @@ def login_credential(
 def cli_logged_in(app: str, policy: str = "subscription", *, home: Path | None = None) -> bool:
     """Whether *app* has a login its agents could use under *policy*."""
     return login_credential(app, policy, home=home) is not None
+
+
+def usable_bearer(app: str, policy: str) -> str | None:
+    """The bearer-token variable *policy* lets *app* use and the environment sets, else ``None``.
+
+    ``visitor`` leaves the CLI its own precedence, so an inherited bearer token counts.
+    """
+    allowed = SCRUB_ONLY_ENV_KEYS & allowed_credential_keys(app, policy)
+    return next((key for key in sorted(allowed) if (os.environ.get(key) or "").strip()), None)
+
+
+def credential_usable(app: str, policy: str) -> bool:
+    """Whether *app* has a credential under *policy*: a sign-in, token or key.
+
+    The one usability rule of a Specialist launch and of Doctor.
+    """
+    return usable_bearer(app, policy) is not None or cli_logged_in(app, policy)
 
 
 def _native_credential(
@@ -517,7 +535,7 @@ class CredentialPlan:
         if self.policy == GATEWAY_AUTH and self.selected is None:
             if self.app != APP_CODEX:
                 raise ValueError(
-                    f"auth '{GATEWAY_AUTH}' routes Codex only; set [agent] default = 'codex'"
+                    f"auth '{GATEWAY_AUTH}' routes Codex only; set it for Codex under [agent.auth]"
                 )
             gateway_settings_from_env()  # raises GatewayConfigError naming the variable
         if not defers_to_cli(self.policy) and self.selected is None:
@@ -631,7 +649,15 @@ def link_codex_auth(source: Path, destination: Path, policy: str = "subscription
 
 
 def missing_credential_fix(cli: str, policy: str) -> str:
-    """The sign-in that *policy* accepts for *cli* (see ``allowed_credential_keys``)."""
+    """The sign-in that *policy* accepts for *cli* (see ``allowed_credential_keys``).
+
+    Under ``gateway`` it is the incomplete gateway setting, since no sign-in serves it.
+    """
+    if policy == GATEWAY_AUTH:
+        try:
+            gateway_settings_from_env()
+        except GatewayConfigError as exc:
+            return str(exc)
     if policy == "subscription":
         from booley.runtime.t3code_policy import signin_action_name
 

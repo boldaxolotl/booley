@@ -17,7 +17,7 @@ jobs:
   # A tag is not publication evidence by itself. Re-run the same required
   # source workflow against the exact tagged commit before any registry write.
   source-validation:
-    uses: ./.github/workflows/test.yml
+    uses: ./.github/workflows/test.yml # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
     permissions:
       actions: read
       contents: read
@@ -31,6 +31,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Release jobs restore no cache; see .github/ci/README.md#release-jobs-restore-no-cache.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -43,14 +45,20 @@ jobs:
           test "$GITHUB_REF" = "refs/tags/v$(cat VERSION)"
           python .github/scripts/release_changelog.py validate --target "$(cat VERSION)"
 
+      - name: Install hash-verified packaging tools
+        id: packaging
+        uses: ./.github/actions/packaging-tools # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+
       - name: Build sdist and wheel
+        env:
+          PACKAGING_PYTHON: ${{ steps.packaging.outputs.python }}
+          PACKAGING_WHEELS: ${{ steps.packaging.outputs.wheels }}
         run: |
-          pip install -r .github/ci/requirements-build.txt
           PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.OFFICIAL_RELEASE)'
           trap 'rm -f src/booley/_build_commit.py' EXIT
           rm -rf build/
-          python -m build
-          twine check dist/*
+          PIP_NO_INDEX=1 PIP_FIND_LINKS="${PACKAGING_WHEELS}" "${PACKAGING_PYTHON}" -m build
+          "${PACKAGING_PYTHON}" -m twine check dist/*
 
       - name: Reject redistributed native and Nangate payloads
         run: bash .github/scripts/validate_distribution_payloads.sh dist
@@ -67,6 +75,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Release jobs restore no cache; see .github/ci/README.md#release-jobs-restore-no-cache.
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -142,9 +152,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      # Only the packaging-tools action and its lock: the smoke builds from the
+      # sdist, never from the source tree.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            .github/actions/packaging-tools/
+            .github/ci/requirements-build.lock
+
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
+
+      - name: Install hash-verified packaging tools
+        id: packaging
+        uses: ./.github/actions/packaging-tools # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -153,9 +177,11 @@ jobs:
 
       - name: Build and install from the exact source distribution
         shell: bash
+        env:
+          PACKAGING_WHEELS: ${{ steps.packaging.outputs.wheels }}
         run: |
           mkdir -p "${RUNNER_TEMP}/sdist-wheel"
-          python -m pip wheel --no-deps --wheel-dir "${RUNNER_TEMP}/sdist-wheel" dist/*.tar.gz
+          PIP_NO_INDEX=1 PIP_FIND_LINKS="${PACKAGING_WHEELS}" python -m pip wheel --no-deps --wheel-dir "${RUNNER_TEMP}/sdist-wheel" dist/*.tar.gz
           python -m venv "${RUNNER_TEMP}/sdist-venv"
           "${RUNNER_TEMP}/sdist-venv/bin/pip" install "${RUNNER_TEMP}"/sdist-wheel/*.whl
           "${RUNNER_TEMP}/sdist-venv/bin/booley" --help
@@ -186,6 +212,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -210,7 +238,7 @@ jobs:
           python .github/scripts/release_changelog.py extract
           --target "$(cat VERSION)" --output "${RUNNER_TEMP}/release-notes.md"
 
-      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5 # zizmor: ignore[superfluous-actions] pinned by commit; moving the release step to gh release is a separate change
         with:
           body_path: ${{ runner.temp }}/release-notes.md
           files: |

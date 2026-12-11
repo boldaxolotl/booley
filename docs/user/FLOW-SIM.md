@@ -254,13 +254,13 @@ Example (Verilator):
 
 ```text
 sim_soc: FAIL (Simulation Record 3f2a9c1e-…)
-  manifest: /work/.booley/flow-reports/sim/12/targets/sim_soc/simulation.json
-  report: /work/.booley/flow-reports/sim/12/report.json
+  manifest: /work/.booley/build/flow-reports/sim/12/targets/sim_soc/simulation.json
+  report: /work/.booley/build/flow-reports/sim/12/report.json
   <end of the failed test's simulator output>
   Test Runs: 3 (2 passed, 1 failed)
     PASS         stress+soak@1804289383
     FAIL         stress+soak@846930886
-      log: /work/.booley/flow-reports/sim/12/targets/sim_soc/record/work-items/0002-…/attempts/0001-…/execution-evidence/run.log
+      log: /work/.booley/build/flow-reports/sim/12/targets/sim_soc/record/work-items/0002-…/attempts/0001-…/execution-evidence/run.log
     PASS         stress+soak@1681692777
   Rerun a failed Test Run with the same seed:
     booley flow sim --target sim_soc --test=stress+soak@846930886
@@ -288,11 +288,11 @@ Example (Verilator):
 
 ```text
 sim_dma: PASS (Simulation Record 7b1c44d0-…)
-  manifest: /work/.booley/flow-reports/sim/12/targets/sim_dma/simulation.json
-  report: /work/.booley/flow-reports/sim/12/report.json
+  manifest: /work/.booley/build/flow-reports/sim/12/targets/sim_dma/simulation.json
+  report: /work/.booley/build/flow-reports/sim/12/report.json
   Test Runs: 1 (1 passed)
     PASS         irq@1
-      waveform: /work/.booley/flow-reports/sim/12/targets/sim_dma/record/work-items/0001-…/attempts/0001-…/execution-evidence/trace.fst
+      waveform: /work/.booley/build/flow-reports/sim/12/targets/sim_dma/record/work-items/0001-…/attempts/0001-…/execution-evidence/trace.fst
 ```
 
 The paths:
@@ -373,9 +373,7 @@ fail_sentinels = ["ERROR!", "TIMEOUT"]
 ```
 
 Your lists replace the defaults. When both a pass and a fail sentinel appear,
-the test fails. `booley doctor` warns when a sim Target's testbench doesn't
-contain the default pass sentinel; a custom one it can't find is only a note,
-because the testbench may build the message at run time.
+the test fails.
 
 <details markdown>
 <summary>With a cocotb testbench</summary>
@@ -688,8 +686,8 @@ don't race on shared build files. Set `pre_sim_concurrency = "per-test"` when
 your commands are safe to overlap across different Tests of the same Target.
 
 To reuse Pre-Sim Command output across attempts without writing into the
-checkout, build shared outputs under `$BOOLEY_DIR/.runtime/pre-sim` (for
-example `$BOOLEY_DIR/.runtime/pre-sim/fw-cache`) and copy or link what the Test
+checkout, build shared outputs under `$BOOLEY_DIR/build/pre-sim` (for
+example `$BOOLEY_DIR/build/pre-sim/fw-cache`) and copy or link what the Test
 reads into `$BOOLEY_RUN_CWD`.
 
 For a setup step that runs per checkout rather than before every test, use
@@ -792,8 +790,8 @@ in the Sandbox, including worktrees. To inspect or empty it, run inside
 the Sandbox:
 
 ```sh
-CCACHE_DIR=/booley/.runtime/compiler-cache/ccache ccache --show-stats
-CCACHE_DIR=/booley/.runtime/compiler-cache/ccache ccache --clear
+CCACHE_DIR=/work/.booley/.runtime/compiler-cache/ccache ccache --show-stats
+CCACHE_DIR=/work/.booley/.runtime/compiler-cache/ccache ccache --clear
 ```
 
 If ccache isn't available, the build prints a warning and compiles without it.

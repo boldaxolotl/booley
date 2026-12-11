@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import sys
 from pathlib import Path
 
 import anyio
@@ -18,7 +17,12 @@ from booley.runtime.runtime_context import RuntimeLocation
 from tests.claude_cli_fake import record_sdk_options
 from tests.codex_cli_fake import codex_report, install_fake_codex, write_codex_login
 from tests.gateway_command_support import write_token_command
-from tests.harness.agent_auth_support import credential_findings, install_agent_clis, pin_venue
+from tests.harness.agent_auth_support import (
+    credential_findings,
+    install_agent_clis,
+    pin_issued,
+    pin_venue,
+)
 from tests.sandbox_venue_fake import place, point_mounts
 
 _URL = "https://gateway.example/v1"
@@ -28,7 +32,7 @@ _BEARER = "SYNTHETIC_ANTHROPIC_BEARER"
 
 @pytest.fixture
 def gateway_env(tmp_path, monkeypatch):
-    """Sandbox-like process with the gateway policy selected and a complete config."""
+    """A hand-written Codex Sandbox with the gateway policy selected and a complete config."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("HOME", str(tmp_path / "userhome"))
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "userhome"))
@@ -44,16 +48,26 @@ def gateway_env(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     pin_venue(monkeypatch, inside=True)
     install_agent_clis(tmp_path / "userhome")
+    monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "gateway")
     monkeypatch.setenv("BOOLEY_GATEWAY_URL", _URL)
     monkeypatch.setenv("BOOLEY_GATEWAY_TOKEN", _TOKEN)
     return tmp_path
 
 
-def _doctor_findings(root, provider="codex"):
-    """Run the agent credential checks for a Project and return its findings."""
+def _doctor_findings(root, *, host=False):
+    """Doctor's Codex credential findings for a Project whose Reviewer runs on Codex.
+
+    Claude's findings, where the Sandbox offers Claude or on the host, are left out.
+    """
     (root / ".booley").mkdir(parents=True, exist_ok=True)
-    return credential_findings(root, {"agent": {"provider": provider, "auth": "subscription"}})
+    findings = credential_findings(
+        root, {"agent": {"auth": "subscription"}, "models": {"reviewer": "gpt-5"}}, host=host
+    )
+    return [
+        f for f in findings if f.subject != "claude" and not f.message.startswith("Claude Code")
+    ]
 
 
 def _auth_status(root, capsys, app="codex"):
@@ -80,7 +94,6 @@ def test_doctor_grades_the_gateway_config(gateway_env, monkeypatch, unset):
         assert unset in findings[0].message
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="gateway mode is container-only")
 def test_doctor_gateway_failing_token_command_fails_quoting_stderr(gateway_env, monkeypatch):
     instruction = "your gateway login expired: run `gateway-login --device`"
     command, _ = write_token_command(
@@ -100,9 +113,9 @@ def test_doctor_gateway_failing_token_command_fails_quoting_stderr(gateway_env, 
     assert findings[0].fix == "get the gateway token its command reads"
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="gateway mode is container-only")
-def test_doctor_gateway_auto_fallback_without_token_warns(gateway_env, monkeypatch):
-    """Under BOOLEY_AGENT_APP=auto the gateway is a fallback: no token yet is a warning."""
+def test_doctor_gateway_auto_fallback_without_token_fails(gateway_env, monkeypatch):
+    """Under BOOLEY_AGENT_APP=auto with only the gateway Codex offered, no token yet leaves no
+    Agent CLI usable: a FAIL whose fix also offers signing in (ADR 0110)."""
     from booley.config import agent_app
 
     command, _ = write_token_command(gateway_env, [], stderr="no token yet\n", exit_code=1)
@@ -116,12 +129,12 @@ def test_doctor_gateway_auto_fallback_without_token_warns(gateway_env, monkeypat
     findings = _doctor_findings(gateway_env)
 
     assert [(f.severity.value, f.check_id) for f in findings if f.severity.value != "pass"] == [
-        ("warn", "agent.credential-missing")
+        ("fail", "agent.credential-missing")
     ]
     assert "BOOLEY_GATEWAY_TOKEN_COMMAND exited 1" in str(findings[-1].message)
+    assert "sign in to Claude Code or Codex" in findings[-1].fix
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="gateway mode is container-only")
 def test_doctor_gateway_working_token_command_passes(gateway_env, monkeypatch):
     command, _ = write_token_command(gateway_env, [_TOKEN])
     monkeypatch.delenv("BOOLEY_GATEWAY_TOKEN")
@@ -134,13 +147,15 @@ def test_doctor_gateway_working_token_command_passes(gateway_env, monkeypatch):
     assert _TOKEN not in findings[0].message
 
 
-def test_gateway_handoff_ignored_on_host_with_doctor_warning(gateway_env, monkeypatch):
+@pytest.mark.parametrize("host", [True, False], ids=["host-doctor", "doctor"])
+def test_gateway_handoff_ignored_on_host_with_doctor_warning(gateway_env, monkeypatch, host):
+    """Only `booley host doctor` warns that a host-exported gateway hand-off changes nothing."""
     pin_venue(monkeypatch, inside=False)
 
-    findings = _doctor_findings(gateway_env)
+    findings = _doctor_findings(gateway_env, host=host)
 
     warned = [f for f in findings if f.check_id == "agent.credential-policy"]
-    assert [f.severity.value for f in warned] == ["warn"]
+    assert [f.severity.value for f in warned] == (["warn"] if host else [])
     assert "gateway" not in " ".join(f.message for f in findings if f.severity.value == "pass")
 
 
@@ -159,23 +174,31 @@ def test_auth_status_states_the_policy_in_words_with_one_glyph_per_line(
     assert lines[:3] == [
         "",
         "Agent auth status",
-        "  \u00b7  auth policy 'gateway'; credentials come from the environment this command inherited",
+        "  \u00b7  codex: auth policy 'gateway'; credentials come from the environment this "
+        "command inherited",
     ]
     assert lines[3].startswith(f"  \u2713  codex: agents run on the gateway at {_URL}")
 
 
-def test_gateway_with_claude_provider_fails_doctor_and_status(gateway_env, capsys):
-    findings = _doctor_findings(gateway_env, provider="claude")
-    (gateway_env / ".booley" / "booley.toml").write_text(
-        '[agent]\nprovider = "claude"\n', encoding="utf-8"
-    )
-    code, _ = _auth_status(gateway_env, capsys, app=None)
+def test_gateway_handoff_grades_claude_under_its_own_policy(gateway_env, monkeypatch, capsys):
+    """The gateway hand-off routes Codex only: Claude keeps its own policy (ADR 0110)."""
+    pin_issued(monkeypatch, _RECORD)
+    (gateway_env / ".booley").mkdir(parents=True, exist_ok=True)
+    findings = credential_findings(gateway_env, {"agent": {"auth": "subscription"}})
+    _write_toml(gateway_env, '[agent]\nauth = "subscription"\n')
+    code, captured = _auth_status(gateway_env, capsys, app=None)
 
-    assert [(f.severity.value, f.check_id) for f in findings] == [
-        ("fail", "agent.credential-missing")
-    ]
-    assert "routes Codex only" in findings[0].message
-    assert code == 1
+    # Claude is graded under `subscription`: it is not signed in inside this Sandbox, and
+    # warns because Codex is usable on the gateway.
+    missing = [f for f in findings if f.severity.value != "pass"]
+    assert [(f.severity.value, f.subject) for f in missing] == [("warn", "claude")]
+    assert "not signed in inside the Sandbox" in missing[0].message
+    assert any(f.message.startswith(f"Codex auth: the gateway at {_URL}") for f in findings)
+    output = captured.out + captured.err
+    assert "routes Codex only" not in output
+    assert "claude: auth policy 'subscription'" in output
+    assert f"codex: agents run on the gateway at {_URL}" in output
+    assert code == 0
 
 
 def test_auth_status_gateway_missing_token_exits_one_naming_it(gateway_env, monkeypatch, capsys):
@@ -241,6 +264,7 @@ _GATEWAY_KEYS = (
 @pytest.fixture
 def claude_session(gateway_env, monkeypatch):
     """An issued ``codex=gateway`` Sandbox seen from a Claude session: values blank, marker set."""
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
     monkeypatch.setenv("BOOLEY_AGENT_CLIS", _RECORD)
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "subscription")
     for key in _GATEWAY_KEYS:
@@ -307,11 +331,14 @@ def _deep_probe_failure(project, monkeypatch):
 
 
 def test_doctor_deep_in_claude_session_skips_gateway_developer_probe(claude_session, monkeypatch):
-    _write_toml(claude_session, '[agent]\ndefault = "codex"\nclis = ["claude", "codex"]\n')
+    # The internal model runs on the first offered CLI: Codex where the record lists it alone.
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
+    monkeypatch.setenv("BOOLEY_AGENT_CLIS", "codex=gateway")
+    _write_toml(claude_session, "[agent]\n")
     project = doctor.ProjectAudit(
         project_root=claude_session,
         booley_dir=claude_session / ".booley",
-        booley_toml={"agent": {"default": "codex", "clis": ["claude", "codex"]}},
+        booley_toml={"agent": {}},
         first_target="",
     )
 
@@ -326,7 +353,7 @@ def test_doctor_deep_in_claude_session_skips_gateway_developer_probe(claude_sess
 
     # The internal model on Claude is not the gateway's: the failure stays a FAIL.
     monkeypatch.setenv("BOOLEY_HIDDEN_GATEWAY", "1")
-    _write_toml(claude_session, '[agent]\ndefault = "claude"\nclis = ["claude", "codex"]\n')
+    monkeypatch.setenv("BOOLEY_AGENT_CLIS", _RECORD)
     assert [kind for kind, _ in _deep_probe_failure(project, monkeypatch)] == ["fail"]
 
     # An unreadable Project config is graded by its own check, not hidden behind the note.
@@ -339,11 +366,7 @@ def test_doctor_deep_in_claude_session_skips_gateway_developer_probe(claude_sess
 
 def test_auth_status_for_claude_ignores_codex_gateway(claude_session, monkeypatch, capsys):
     monkeypatch.delenv("BOOLEY_HIDDEN_GATEWAY")
-    _write_toml(
-        claude_session,
-        '[agent]\ndefault = "claude"\nclis = ["claude", "codex"]\n'
-        '[agent.auth]\nclaude = "subscription"\ncodex = "gateway"\n',
-    )
+    _write_toml(claude_session, '[agent.auth]\nclaude = "subscription"\ncodex = "gateway"\n')
 
     _code, captured = _auth_status(claude_session, capsys, app="claude")
 
@@ -361,10 +384,7 @@ def test_auth_status_on_host_reads_declared_gateway_as_subscription(
     login = Path.home() / ".codex" / "auth.json"
     login.parent.mkdir(exist_ok=True)
     login.write_bytes(b'{"tokens": {"access_token": "SYNTHETIC"}}')
-    _write_toml(
-        gateway_env,
-        '[agent]\ndefault = "codex"\nclis = ["claude", "codex"]\n[agent.auth]\ncodex = "gateway"\n',
-    )
+    _write_toml(gateway_env, '[agent.auth]\ncodex = "gateway"\n')
 
     code, captured = _auth_status(gateway_env, capsys)
 
@@ -378,19 +398,17 @@ def test_auth_status_on_host_reads_declared_gateway_as_subscription(
 def test_auth_status_in_handwritten_sandbox_reports_declared_gateway(
     gateway_env, monkeypatch, capsys
 ):
-    """No record and no hand-off: a declared `codex = "gateway"` is still the gateway."""
+    """No record and no hand-off: a declared `codex = "gateway"` is still the gateway, and
+    this hand-written Codex Sandbox offers no Claude to report."""
     monkeypatch.delenv("BOOLEY_PRIMARY_AUTH")
-    _write_toml(
-        gateway_env,
-        '[agent]\ndefault = "codex"\nclis = ["claude", "codex"]\n[agent.auth]\ncodex = "gateway"\n',
-    )
+    _write_toml(gateway_env, '[agent.auth]\ncodex = "gateway"\n')
 
     code, captured = _auth_status(gateway_env, capsys, app=None)
 
     output = captured.out + captured.err
     assert code == 0
     assert "agents run on the gateway at" in output
-    assert "claude: auth policy 'subscription'" in output
+    assert "claude:" not in output
     assert "applies inside a Sandbox only" not in output
 
 
@@ -406,17 +424,12 @@ def test_auth_readers_follow_the_sandbox_classification(
     for name in ("BOOLEY_PRIMARY_AUTH", "BOOLEY_AGENT_APP"):
         monkeypatch.delenv(name, raising=False)
 
-    # No provider is named anywhere: an error in a Sandbox, the default on a host.
-    if in_sandbox:
-        with pytest.raises(agent_config.BackendConfigError, match="provider unresolved"):
-            agent_config.settings_from_data({}, lazy=True)
-    else:
-        assert agent_config.settings_from_data({}, lazy=True).default_cli == "claude"
+    # No provider is named anywhere: the launch picks one, Claude as the placeholder.
+    unnamed = agent_config.settings_from_data({}, lazy=True)
+    assert (unnamed.default_cli, unnamed.default_picked_at_launch) == ("claude", True)
 
-    _write_toml(
-        gateway_env,
-        '[agent]\ndefault = "codex"\nclis = ["claude", "codex"]\n[agent.auth]\ncodex = "gateway"\n',
-    )
+    _write_toml(gateway_env, '[agent.auth]\ncodex = "gateway"\n')
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")  # a hand-written Codex spec
     _code, captured = _auth_status(gateway_env, capsys, app=None)
     output = captured.out + captured.err
     assert ("agents run on the gateway at" in output) is in_sandbox

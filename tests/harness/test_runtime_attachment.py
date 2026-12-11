@@ -36,7 +36,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker)
     docker.containers["session-name"] = {"Image": "sha256:session"}
     root = tmp_path / "project"
     (root / ".booley").mkdir(parents=True)
-    monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley"))  # the Sandbox's `/booley`
+    monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley"))  # the Sandbox's Booley Directory
     return root
 
 

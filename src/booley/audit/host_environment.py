@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import email.utils
-import getpass
-import os
 import shutil
 import urllib.error
 import urllib.request
@@ -13,9 +11,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-
-from booley.audit.contracts import CommandRunner
-from booley.core.host_probes import ProbeState, probe_docker
 
 CLOCK_SKEW_WARN_SECONDS = 120
 CLOCK_REFERENCE_URLS = ("https://www.google.com", "https://one.one.one.one")
@@ -38,14 +33,6 @@ class EnvironmentFinding:
     message: str
     fix: str = ""
     check_id: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ContainerRuntimeAudit:
-    """Container executable when healthy, plus its single probe finding."""
-
-    executable: str | None
-    finding: EnvironmentFinding
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,82 +155,3 @@ def _clock_skew_finding(url: str, skew: float) -> EnvironmentFinding:
         "elevated `w32tm /resync` (Windows) or enable NTP time sync",
         check_id="host.clock-skew",
     )
-
-
-def probe_container_runtime(
-    container_cli: str,
-    *,
-    inside_session_runtime: bool,
-    which: Callable[[str], str | None] = shutil.which,
-    run: CommandRunner,
-) -> ContainerRuntimeAudit:
-    """Discover and probe the host container runtime."""
-    if inside_session_runtime:
-        finding = EnvironmentFinding(
-            EnvironmentSeverity.SKIP,
-            "container runtime check skipped (inside Sandbox; Booley Flows run here)",
-        )
-        return ContainerRuntimeAudit(None, finding)
-    executable = which(container_cli)
-    if not executable:
-        finding = EnvironmentFinding(
-            EnvironmentSeverity.FAIL,
-            "container runtime not on PATH",
-            "install a supported container runtime",
-        )
-        return ContainerRuntimeAudit(None, finding)
-    return _run_container_probe(executable, run)
-
-
-def _run_container_probe(executable: str, run: CommandRunner) -> ContainerRuntimeAudit:
-    observation = probe_docker(executable=executable, which=lambda _name: executable, run=run)
-    if observation.state is ProbeState.TIMEOUT:
-        finding = EnvironmentFinding(
-            EnvironmentSeverity.FAIL,
-            "container runtime probe timed out",
-            "start the container runtime service",
-        )
-        return ContainerRuntimeAudit(None, finding)
-    if observation.state is ProbeState.HEALTHY:
-        finding = EnvironmentFinding(EnvironmentSeverity.PASS, "container runtime running")
-        return ContainerRuntimeAudit(executable, finding)
-    if observation.state is ProbeState.PERMISSION:
-        return ContainerRuntimeAudit(
-            None,
-            EnvironmentFinding(
-                EnvironmentSeverity.FAIL,
-                "container runtime permission denied",
-                docker_permission_denied_fix(),
-            ),
-        )
-    return ContainerRuntimeAudit(
-        None,
-        EnvironmentFinding(
-            EnvironmentSeverity.FAIL,
-            "container runtime not running",
-            "start the container runtime service",
-        ),
-    )
-
-
-def docker_permission_denied_fix() -> str:
-    """Tailor the runtime permission remedy to the user's group state."""
-    try:
-        import grp
-
-        group = grp.getgrnam("docker")
-    except (ImportError, KeyError):
-        return "add your user to the 'docker' group (sudo usermod -aG docker $USER) and log out/in"
-    in_group_static = getpass.getuser() in group.gr_mem
-    try:
-        in_group_live = group.gr_gid in os.getgroups()
-    except (AttributeError, OSError):
-        in_group_live = False
-    if in_group_static and not in_group_live:
-        return (
-            "you are in the 'docker' group but this shell predates it; "
-            "log out/in, or run via: sg docker -c '<command>'"
-        )
-    if not in_group_static:
-        return "add your user to the 'docker' group (sudo usermod -aG docker $USER) and log out/in"
-    return "ensure the docker daemon is running and the socket is accessible"

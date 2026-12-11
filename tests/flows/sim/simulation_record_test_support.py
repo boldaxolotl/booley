@@ -1893,7 +1893,7 @@ def _retained_invocation(
     (source / ".booley").mkdir()
     source_store = _completed(source).store
     project_data = tmp_path / "project-data"
-    reports = reports or project_data / ".runtime" / "flow-reports"
+    reports = reports or project_data / "build" / "flow-reports"
     target = reports / "sim" / "1" / "targets" / "sim"
     target.mkdir(parents=True)
     shutil.move(str(source_store.root), target / "record")

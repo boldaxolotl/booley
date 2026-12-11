@@ -19,8 +19,6 @@ from booley.measurement.base import (
     config_edits,
     is_config_or_waiver,
     resolve_base,
-    resolve_rules_base,
-    waiver_prefix_for,
 )
 from booley.runtime.pinned_history import FileCommitError, commit_file
 from tests.runtime.test_commit_export import (
@@ -76,56 +74,6 @@ def test_default_base_falls_back_to_local_main_without_origin_head(tmp_path: Pat
     base = resolve_base(repo, head)
 
     assert (base.commit, base.choice) == (fork, BaseChoice.LOCAL_MAIN)
-
-
-def test_rules_base_prefers_local_main_only_when_it_holds_unpushed_commits(tmp_path: Path) -> None:
-    def build(name: str, origin: str) -> tuple[Path, dict[str, str]]:
-        """A repository with ``c1 <- c2`` on main and ``origin`` at c1, c2, a later c3, or absent."""
-        repo = new_repository(tmp_path / name / "repo")
-        commits: dict[str, str] = {}
-        for label in ("c1", "c2"):
-            write(repo / f"{label}.v", f"{label}\n")
-            commits[label] = commit_all(repo, label)
-        if origin != "none":
-            if origin == "ahead":
-                write(repo / "c3.v", "c3\n")
-                commits["c3"] = commit_all(repo, "c3")
-                git(repo, "reset", "-q", "--hard", commits["c2"])
-            push = {"behind": "c1", "equal": "c2", "ahead": "c3"}[origin]
-            with_origin(repo)
-            git(repo, "push", "-q", "-f", "origin", f"{commits[push]}:refs/heads/main")
-            git(repo, "fetch", "-q", "origin")
-            git(repo, "remote", "set-head", "origin", "main")
-        return repo, commits
-
-    for origin, choice, expected in (
-        ("behind", BaseChoice.LOCAL_MAIN, "c2"),
-        ("equal", BaseChoice.REMOTE_DEFAULT, "c2"),
-        ("ahead", BaseChoice.REMOTE_DEFAULT, "c2"),
-        ("none", BaseChoice.LOCAL_MAIN, "c2"),
-    ):
-        repo, commits = build(origin, origin)
-        head = branch_commit(repo, "feature", "main", "f.v")
-        base = resolve_rules_base(repo, head)
-        assert (base.commit, base.choice, base.requested, base.no_base) == (
-            commits[expected],
-            choice,
-            None,
-            None,
-        ), origin
-    # The RTL Base keeps ``origin/HEAD`` first even when local main is ahead.
-    repo, commits = build("rtl", "behind")
-    head = branch_commit(repo, "feature", "main", "f.v")
-    assert resolve_base(repo, head).commit == commits["c1"]
-    assert resolve_base(repo, head).choice is BaseChoice.REMOTE_DEFAULT
-
-    # Diverged: both sides hold commits the other lacks; local main's rules count.
-    repo, commits = build("diverged", "ahead")
-    git(repo, "commit", "-q", "--allow-empty", "-m", "local only")
-    local = git(repo, "rev-parse", "HEAD")
-    head = branch_commit(repo, "feature", "main", "f.v")
-    base = resolve_rules_base(repo, head)
-    assert (base.commit, base.choice) == (local, BaseChoice.LOCAL_MAIN)
 
 
 def _on_the_default_branch(repo: Path) -> str:
@@ -301,43 +249,81 @@ def test_submodule_without_objects_has_an_unknown_count(tmp_path: Path) -> None:
 
 
 def test_config_edits_match_booley_config_and_waiver_files() -> None:
+    from booley.measurement.base import ProtectedPaths
+
     changed = ChangedFiles(
         tuple(
             ChangedFile(name, "M", constraint=False)
             for name in (
                 "booley.toml",
                 ".booley/metrics.toml",
+                ".booley/config/metrics.toml",
+                ".booley/config/waivers/sim.toml",
                 "coverage-waivers/top.toml",
                 "rtl.v",
             )
         ),
         (),
     )
+    protected = ProtectedPaths("coverage-waivers/", (".booley", ".booley/config"))
 
-    assert is_config_or_waiver("booley.toml")
-    assert is_config_or_waiver(".booley/metrics.toml")
-    assert is_config_or_waiver(".booley/waivers/sim.toml")
-    assert not is_config_or_waiver("metrics.toml")
-    assert is_config_or_waiver("metrics.toml", versioned_booley=True)
-    edits = config_edits(changed, waiver_prefix="coverage-waivers/")
-    assert edits == ("booley.toml", ".booley/metrics.toml", "coverage-waivers/top.toml")
-    assert amber_reasons(edits, (), repo_waiver_prefix="coverage-waivers/") == [
-        "metrics.toml changed",
-        "coverage waivers changed",
-    ]
+    old_layout = ProtectedPaths()
+    assert is_config_or_waiver("booley.toml", old_layout)
+    assert is_config_or_waiver(".booley/metrics.toml", old_layout)
+    assert is_config_or_waiver(".booley/waivers/sim.toml", old_layout)
+    assert not is_config_or_waiver(".booley/config/metrics.toml", old_layout)
+    assert not is_config_or_waiver("metrics.toml", old_layout)
+    edits = config_edits(changed, protected)
+    assert edits == (
+        "booley.toml",
+        ".booley/metrics.toml",
+        ".booley/config/metrics.toml",
+        ".booley/config/waivers/sim.toml",
+        "coverage-waivers/top.toml",
+    )
+    assert amber_reasons(edits, protected) == ["metrics.toml changed", "coverage waivers changed"]
 
 
-def test_waiver_prefix_for_reads_custom_directory_and_commit_file_rejects_tree(
-    tmp_path: Path,
+@pytest.mark.parametrize("config_dir", [".booley", ".booley/config"])
+def test_protected_paths_read_the_waiver_directory_of_either_layout(
+    tmp_path: Path, config_dir: str
 ) -> None:
+    from booley.measurement.base import ProtectedPaths, protected_paths
+
     repo = new_repository(tmp_path / "repo")
     write(
-        repo / ".booley" / "booley.toml",
+        repo / config_dir / "booley.toml",
         '[project]\n[coverage.waivers]\nanchor = "rtl_repository"\ndirectory = "coverage-waivers"\n',
     )
     write(repo / "coverage-waivers" / "top.toml", "# waiver\n")
     head = commit_all(repo, "custom waivers")
 
-    assert waiver_prefix_for(repo, head, versioned_booley=False) == "coverage-waivers/"
+    assert protected_paths(repo, head, None) == ProtectedPaths("coverage-waivers/", (config_dir,))
     with pytest.raises(FileCommitError, match="not a file"):
         commit_file(repo, head, "coverage-waivers")
+
+
+@pytest.mark.parametrize(
+    ("base_dir", "commit_dir", "expected"),
+    [
+        (None, ".booley", (".booley",)),
+        (None, ".booley/config", (".booley", ".booley/config")),
+        (".booley/config", ".booley", (".booley", ".booley/config")),
+    ],
+    ids=["pre-booley-base", "pre-booley-base-moved", "moved-back"],
+)
+def test_protected_paths_hold_the_config_folder_of_both_sides(
+    tmp_path: Path, base_dir: str | None, commit_dir: str, expected: tuple[str, ...]
+) -> None:
+    from booley.measurement.base import protected_paths
+
+    repo = new_repository(tmp_path / "repo")
+    write(repo / "top.v", "top\n")
+    if base_dir is not None:
+        write(repo / base_dir / "booley.toml", "[project]\n")
+    base = commit_all(repo, "base")
+    git(repo, "rm", "-rq", "--ignore-unmatch", ".booley")
+    write(repo / commit_dir / "booley.toml", "[project]\n")
+    head = commit_all(repo, "head")
+
+    assert protected_paths(repo, head, base).config_dirs == expected

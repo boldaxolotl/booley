@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from booley.core import booley_dir_parts
 from booley.core.atomic_files import keep_unreadable
 from booley.core.boundary import (
     as_dict,
@@ -38,19 +39,19 @@ MAX_KEY_AGE = timedelta(days=90)
 # Set by Doctor on every Flow run it starts; such runs write no records.
 DOCTOR_RUN_ENV = "BOOLEY_INTERNAL_DOCTOR_RUN"
 
-_GroupKey = tuple[str | None, str, str, str, str]
+_GroupKey = tuple[str, str, str, str]
 
 _INSERT_RECORD_SQL = """
 INSERT INTO resource_history (
-    specialist, target, phase, flags_json, test_run, job_id,
+    target, phase, flags_json, test_run, job_id,
     finished_at, finished_epoch, peak_memory_mb, peak_swap_mb,
     container_peak_delta_mb, wall_s, solo, record_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 
 def history_path(booley_dir: Path) -> Path:
-    return booley_dir / "runtime" / "resources" / "history.json"
+    return booley_dir_parts.RESOURCE_HISTORY.under(booley_dir) / "history.json"
 
 
 class HistoryKey(NamedTuple):
@@ -68,19 +69,15 @@ def history_key(record: dict[str, Any]) -> HistoryKey:
     return HistoryKey(key["target"], key["phase"], tuple(key["flags"]), key["test_run"])
 
 
-def specialist_name(record: dict[str, Any]) -> str | None:
-    """The Specialist a record measures; ``None`` for a Target record.
-
-    A Specialist record keeps the four Target key fields (an empty Target and the
-    phase ``specialist:<name>``) so releases that read every key as a Target key
-    still load it; this field is what tells the two kinds apart.
-    """
-    return record["key"].get("specialist")
-
-
-def _group(record: dict[str, Any]) -> tuple[str | None, HistoryKey]:
-    """What a record is retained and summarized under: never shared across kinds."""
-    return specialist_name(record), history_key(record)
+def _is_legacy_specialist_record(record: dict[str, Any]) -> bool:
+    """True for a Specialist row written by v0.5.1 ``history.json``."""
+    key = record.get("key")
+    if not isinstance(key, dict):
+        return False
+    if key.get("specialist") is not None:
+        return True
+    phase = key.get("phase")
+    return isinstance(phase, str) and phase.startswith("specialist:")
 
 
 def _parse_history_revision(meta: dict[str, str], db_path: Path) -> int:
@@ -121,7 +118,8 @@ def _load_legacy_records(path: Path) -> list[dict[str, Any]]:
     records = document.get("records")
     if not isinstance(records, list):
         raise ValueError(f"{path}: records must be a list")
-    return [require_dict(item, field="record") for item in records]
+    parsed = [require_dict(item, field="record") for item in records]
+    return [item for item in parsed if not _is_legacy_specialist_record(item)]
 
 
 def _decode_record_json(raw: Any, db_path: Path) -> dict[str, Any]:
@@ -151,7 +149,7 @@ def load_records(booley_dir: Path) -> list[dict[str, Any]]:
 
 
 def _job(record: dict[str, Any], position: int) -> object:
-    """The Job a record belongs to; a record without one (older release, Specialist) is its own."""
+    """The Job a record belongs to; a record without one (older release) is its own."""
     return record.get("job", position)
 
 
@@ -179,12 +177,6 @@ def _row_for_record(record: dict[str, Any]) -> tuple[Any, ...]:
     if not is_str_list(flags):
         raise ValueError(f"record.key.flags must be a list of strings, got {flags!r}")
     flags_json = json.dumps(list(flags), separators=(",", ":"))
-    raw_specialist = key.get("specialist")
-    specialist = (
-        None
-        if raw_specialist is None
-        else require_str_value(raw_specialist, field="record.key.specialist")
-    )
     raw_job = rec.get("job")
     job_id = None if raw_job is None else require_str_value(raw_job, field="record.job")
     finished_at = require_str_value(rec.get("finished_at"), field="record.finished_at")
@@ -192,7 +184,6 @@ def _row_for_record(record: dict[str, Any]) -> tuple[Any, ...]:
     raw_solo = rec.get("solo")
     solo = None if raw_solo is None else int(require_bool_value(raw_solo, field="record.solo"))
     return (
-        specialist,
         target,
         phase,
         flags_json,
@@ -227,15 +218,15 @@ def _import_legacy_if_needed(conn: Any, booley_dir: Path, meta: dict[str, str]) 
     conn.execute(
         "INSERT OR REPLACE INTO store_meta (key, value) VALUES ('legacy_history_imported', '1')"
     )
-    return {(row[0], row[1], row[2], row[3], row[4]) for row in rows}
+    return {(row[0], row[1], row[2], row[3]) for row in rows}
 
 
 def _expire_stale_keys(conn: Any, cutoff_epoch: float) -> None:
     expired = conn.execute(
         """
-        SELECT specialist, target, phase, flags_json, test_run
+        SELECT target, phase, flags_json, test_run
         FROM resource_history
-        GROUP BY specialist, target, phase, flags_json, test_run
+        GROUP BY target, phase, flags_json, test_run
         HAVING MAX(finished_epoch) < ?
         """,
         (cutoff_epoch,),
@@ -244,7 +235,7 @@ def _expire_stale_keys(conn: Any, cutoff_epoch: float) -> None:
         conn.executemany(
             """
             DELETE FROM resource_history
-            WHERE specialist IS ? AND target = ? AND phase = ? AND flags_json = ? AND test_run = ?
+            WHERE target = ? AND phase = ? AND flags_json = ? AND test_run = ?
             """,
             expired,
         )
@@ -254,7 +245,7 @@ def _prune_group(conn: Any, group: _GroupKey) -> None:
     rows = conn.execute(
         """
         SELECT id, job_id FROM resource_history
-        WHERE specialist IS ? AND target = ? AND phase = ? AND flags_json = ? AND test_run = ?
+        WHERE target = ? AND phase = ? AND flags_json = ? AND test_run = ?
         ORDER BY id ASC
         """,
         group,
@@ -282,7 +273,7 @@ def append_records(booley_dir: Path, records: list[dict[str, Any]]) -> None:
         touched = _import_legacy_if_needed(conn, booley_dir, meta)
         if new_rows:
             conn.executemany(_INSERT_RECORD_SQL, new_rows)
-            touched.update((row[0], row[1], row[2], row[3], row[4]) for row in new_rows)
+            touched.update((row[0], row[1], row[2], row[3]) for row in new_rows)
         _expire_stale_keys(conn, (datetime.now(UTC) - MAX_KEY_AGE).timestamp())
         for group in touched:
             _prune_group(conn, group)
@@ -307,22 +298,15 @@ def _spread(values: list[float | None]) -> dict[str, float | None] | None:
     }
 
 
-def _summary_order(
-    item: tuple[tuple[str | None, HistoryKey], Any],
-) -> tuple[bool, str, HistoryKey]:
-    (specialist, key), _ = item
-    return specialist is not None, specialist or "", key
-
-
 def summarize(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Statistics per history key: Target keys in key order, then Specialists by name."""
-    groups: dict[tuple[str | None, HistoryKey], list[dict[str, Any]]] = {}
+    """Statistics per history key, sorted in key order."""
+    groups: dict[HistoryKey, list[dict[str, Any]]] = {}
     jobs: dict[int, object] = {}
     for position, record in enumerate(records):
-        groups.setdefault(_group(record), []).append(record)
+        groups.setdefault(history_key(record), []).append(record)
         jobs[id(record)] = _job(record, position)
     summaries = []
-    for _, group in sorted(groups.items(), key=_summary_order):
+    for _, group in sorted(groups.items()):
         solo = [
             r
             for r in group
@@ -353,12 +337,9 @@ def summarize(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _line(summary: dict[str, Any]) -> str:
     key = summary["key"]
     runs = f"{summary['runs']} run{'' if summary['runs'] == 1 else 's'}"
-    if key.get("specialist") is not None:
-        head = f"Specialist {key['specialist']}: {runs}"
-    else:
-        flags = f" [{','.join(key['flags'])}]" if key["flags"] else ""
-        tests = f" tests={key['test_run']}" if key["test_run"] else ""
-        head = f"{key['target'] or '(no Target)'} {key['phase']}{flags}{tests}: {runs}"
+    flags = f" [{','.join(key['flags'])}]" if key["flags"] else ""
+    tests = f" tests={key['test_run']}" if key["test_run"] else ""
+    head = f"{key['target'] or '(no Target)'} {key['phase']}{flags}{tests}: {runs}"
     parts = [head]
     for label, field, unit in (
         ("peak memory", "peak_memory_mb", "MiB"),

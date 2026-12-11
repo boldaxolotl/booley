@@ -611,6 +611,7 @@ def test_renovate_change_selects_validation_not_full_ci(path: str) -> None:
 
 _CI_REQUIREMENT_FILES = (
     ".github/ci/requirements-build.txt",
+    ".github/ci/requirements-build.lock",
     ".github/ci/requirements-lint.txt",
     ".github/ci/requirements-runners-release.txt",
     ".github/ci/requirements-runners.txt",
@@ -627,6 +628,7 @@ def test_ci_requirements_file_selects_ci_tooling_not_full() -> None:
         assert categories == {"ci_tooling"}, path
         assert {
             "release-semantic",
+            "build-dist",
             "package-artifacts",
             "sidecar-smoke",
             "bwave-smoke",
@@ -829,11 +831,11 @@ def test_rename_classifies_both_old_and_new_paths(tmp_path: Path) -> None:
             # RISC-V candidate composes, so they must run the full lane.
             ".github/scripts/riscv_tooling.py",
             ".github/workflows/riscv-tooling-publish.yml",
-            "src/booley/dev_support/dockerfile_syntax.py",
+            ".github/scripts/dockerfile_syntax.py",
             ".github/actions/prepare-picorv32-demo/action.yml",
             "demo/picorv32.core",
             # The demo evidence input needs no git to select the RISC-V validation.
-            "src/booley/evidence/acceptance.py",
+            "src/booley/evidence/measurement_runs.py",
         }
     ),
 )
@@ -892,7 +894,7 @@ def test_release_regression_paths_request_focused_image_smoke(path: str, riscv: 
                 "src/booley/data/docker/Dockerfile.reaper",
                 "src/booley/docker/egress_proxy.py",
                 "src/booley/eda/provisioning/licensing/relay.py",
-                "src/booley/dev_support/dockerfile_syntax.py",
+                ".github/scripts/dockerfile_syntax.py",
                 "tests/docker/test_sidecar_image_helpers.py",
                 "tests/sidecar_image_helpers.py",
                 "tests/docker/test_egress_proxy.py",
@@ -957,7 +959,6 @@ def test_nightly_manual_and_release_runs_keep_every_job(
     assert _required(outputs) == set(ALL_JOBS) - {STRESS_JOB, "riscv-image"}
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Win32 rejects newlines in path components")
 def test_rust_fixture_and_nul_unsafe_filename_are_not_lost(tmp_path: Path) -> None:
     repo, base = _repository(tmp_path)
     _write(repo, "crates/bwave/tests/fixtures/trace.fst")
@@ -1019,8 +1020,8 @@ def _merged_source_change(tmp_path: Path) -> tuple[Path, str, str]:
 _TODAYS_LINUX_FULL_COMMAND = (
     "python .github/scripts/ci_pytest_rerun.py"
     ' --junitxml "${{ runner.temp }}/junit.xml" --basetemp "${{ runner.temp }}/pytest"'
-    " pytest tests/ -q --tb=short -n 4 --dist=loadscope"
-    ' -m "${{ env.TEST_MARK_EXPRESSION }}"'
+    ' pytest tests/ -q --tb=short -n 4 --dist="loadscope"'
+    ' -m "${TEST_MARK_EXPRESSION}"'
     " --timeout=60 ${{ runner.os == 'Windows' && '"
     "--timeout-headroom-warn=0.5' || '' }}"
     " --durations=30 -p ci_pytest_shard"
@@ -1093,9 +1094,9 @@ def test_default_linux_inputs_shard_ubuntu_in_three_and_keep_linux_command(tmp_p
             windows_shard_count=10,
             linux_options=None if event == "push" else default_opts,
         )
-        rendered = full_step["run"].replace(
-            "${{ needs.changes.outputs.linux_scheduler }}", outputs["linux_scheduler"]
-        )
+        expression = "${{ needs.changes.outputs.linux_scheduler }}"
+        assert full_step["env"]["LINUX_SCHEDULER"] == expression
+        rendered = full_step["run"].replace("${LINUX_SCHEDULER}", outputs["linux_scheduler"])
 
         assert json.loads(outputs["test_matrix"]) == todays_matrix
         assert (outputs["linux_shard_count"], outputs["linux_scheduler"]) == ("3", "loadscope")

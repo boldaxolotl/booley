@@ -340,7 +340,7 @@ targets:
 
 
 def test_category_refuses_no_core_but_diagnostic_snapshot_remains_usable(tmp_path):
-    from booley.fusesoc.fusesoc_registry import FuseSocError
+    from booley.targets.domain import FuseSocError
 
     repo = _repo(tmp_path)
     params = AgentCallParams(prompt="review", model="test", cwd=repo)
@@ -374,7 +374,7 @@ def test_snapshot_sanitizes_resolved_copy_roots_and_unregistered_scope(
     roots = [
         data / "selftest/sim/bad-overlay",
         data / "worktrees/case",
-        data / ".runtime/mutation/campaign/variants",
+        data / "build/mutation/campaign/variants",
         repo / "custom-logs/reverted",
         repo / "custom-runtime",
         repo / "custom-output",
@@ -568,10 +568,7 @@ def _cpp_review_project(tmp_path, monkeypatch, layout="flat"):
         repo.mkdir()
     data = repo / ".booley"
     data.mkdir()
-    config = '[project]\nname="snapshot"\n'
-    if layout == "nested-stealth":
-        config += "[stealth]\nenabled=true\n"
-    (data / "booley.toml").write_text(config)
+    (data / "booley.toml").write_text('[project]\nname="snapshot"\n')
     monkeypatch.setenv("BOOLEY_DIR", str(data))
     monkeypatch.delenv("BOOLEY_LOGS_DIR", raising=False)
     monkeypatch.chdir(repo)
@@ -589,9 +586,7 @@ def _cpp_review_project(tmp_path, monkeypatch, layout="flat"):
         path = repo / name
         path.parent.mkdir(exist_ok=True)
         path.write_text("// authored source\n")
-    core_base = data / "cores" if layout == "nested-stealth" else repo
-    core_base.mkdir(exist_ok=True)
-    core_path = core_base / "design.core"
+    core_path = repo / "design.core"
     core_path.write_text(_CPP_REVIEW_CORE)
     _git(["add", "--force", str(core_path.relative_to(repo))], repo)
     _git(["add", "shared/main.cpp", "shared/dut.sv", "shared/rtl.c"], repo)
@@ -649,7 +644,7 @@ def _cpp_review_result(root: Path, category: str, finding_path: str) -> dict[str
 
 
 @pytest.mark.parametrize("category", ["tb", "rtl"])
-@pytest.mark.parametrize("layout", ["flat", "nested", "nested-stealth"])
+@pytest.mark.parametrize("layout", ["flat", "nested"])
 def test_interactive_cpp_review_uses_real_snapshot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

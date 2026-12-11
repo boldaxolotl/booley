@@ -15,9 +15,9 @@ in the wrong place stops and prints how to run it in the right one.
 
 | Location | Public commands, in order |
 |---|---|
-| Sandbox | `dashboard`, `flow`, `measure`, `specialist`, `worktree` |
-| Either | `cheat`, `coverage`, `doctor`, `help`, `init`, `resources`, `targets` |
-| Host-only | `auth`, `bootstrap`, `eda`, `projects` |
+| Sandbox | `dashboard`, `doctor`, `flow`, `measure`, `specialist`, `worktree` |
+| Either | `cheat`, `coverage`, `help`, `init`, `resources`, `targets` |
+| Host-only | `auth`, `bootstrap`, `eda`, `host`, `projects` |
 
 `booley flow` and `booley specialist` run and list only in the Sandbox, but
 `booley flow <name> --help` and `booley specialist <name> --help` also work on
@@ -44,7 +44,11 @@ booley init                       # set up the Project in the current directory
 booley auth --cli codex           # save an OpenAI API key for Codex
 booley auth --cli codex --clear   # remove the saved Codex API key
 booley auth --status              # show auth status (run in Sandbox for subscription)
+booley host doctor                # check the host's readiness; change nothing
 ```
+
+Inside a Project, `booley host doctor` also runs before Host Bootstrap
+([Check the host only](DOCTOR.md#check-the-host-only)).
 
 Host Bootstrap is described in [INSTALL.md](INSTALL.md#host-bootstrap);
 `init` and its options in [SETUP.md](SETUP.md); logins and billing in
@@ -54,6 +58,10 @@ Host Bootstrap is described in [INSTALL.md](INSTALL.md#host-bootstrap);
 
 ```bash
 booley dashboard                  # serve each worktree's Dashboard page and JSON (--port PORT, default 8090)
+booley doctor                     # check setup and environment health
+booley doctor --concise           # show only problems
+booley doctor --deep              # also run short real simulations, lints, syntheses, and FPGA implementations
+booley doctor --deep --skip-agent-checks   # skip the agent login and provider checks
 booley measure                    # measure HEAD against its committed metrics.toml and store the run
 booley measure <sha> --base <sha> # measure another commit; compare with another Base
 booley measure --all --json       # evaluate every table after a failure; print the report as JSON
@@ -94,7 +102,8 @@ booley measure --validate         # check .booley/metrics.toml; measures nothing
 
 Sessions and parallel work are explained in
 [Several agents at once](USAGE.md#several-agents-at-once), and measuring in
-[Metric-Driven Development](METRIC-DRIVEN-DEVELOPMENT.md).
+[Metric-Driven Development](METRIC-DRIVEN-DEVELOPMENT.md). Doctor also runs by
+itself at certain points; see [Doctor](DOCTOR.md).
 
 ### Worktrees
 
@@ -133,18 +142,13 @@ booley coverage uncovered <coverage.json>   # uncovered points of a coverage run
 booley coverage uncovered <coverage.json> --metric branch --source rtl/fifo.sv
 booley coverage uncovered <coverage.json> --waiver-entries  # pasteable waiver entries
 booley coverage convert-waivers   # convert v1 approval-record waiver files to v2 entries
-booley doctor                     # check setup and environment health
-booley doctor --concise           # show only problems
-booley doctor --deep              # also run short real simulations, lints, syntheses, and FPGA implementations
-booley doctor --deep --skip-agent-checks   # skip the agent login and provider checks
 booley targets                    # list Targets
 booley targets --for sim          # only Targets a Flow can use
 booley targets <name>             # one Target in detail (Sandbox)
-booley resources                  # peak memory and run time per Target and Job phase, and per Specialist
+booley resources                  # peak memory and run time per Target and Job phase
 booley resources --json           # the same, machine-readable
 ```
 
-Doctor also runs by itself at certain points; see [Doctor](DOCTOR.md).
 Targets are explained in [TARGETS.md](TARGETS.md), resource history in
 [Job resource history](CONFIG.md#job-resource-history), and the coverage
 listing in [Finding uncovered points](COVERAGE.md#finding-uncovered-points).

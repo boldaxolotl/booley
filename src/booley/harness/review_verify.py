@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.timefmt import rfc3339_from_datetime
 from booley.evidence.review_vocabulary import OPEN_STATUSES, STATUS_WAIVED
@@ -85,7 +86,7 @@ def _runs_of(main: Path, commit: str) -> list[tuple[Path, dict[str, Any]]]:
 
 def _history(project_root: Path, main: Path, sha: str) -> list[dict[str, Any]]:
     """Every stored run of *sha* or an ancestor, by commit folder."""
-    folder = main / "reviews"
+    folder = booley_dir_parts.REVIEW_RUNS.under(main)
     names = sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
     return [
         document
@@ -262,13 +263,17 @@ def verify_review(project_root: Path, request: ReviewRequest) -> int:
     discovery = _latest_discovery(history, sha, base_commit)
     proposals = _proposals(discovery, request.waive)
     run_id = new_run_id()
-    with exported_commit(project_root, sha, main, run_id) as (checkout, export):
-        keyed = key_of(project_root, sha, export.paired_commit)
+    with exported_commit(project_root, sha, main, run_id) as checkout:
+        keyed = key_of(project_root, sha)
         declared = load_reviews(checkout, None)
         planned = plan_reviews(declared, frozenset(), checkout)
         _refuse_changed_declarations(discovery, planned, sha)
-        rules_changed = review_rules_changes(project_root, keyed, base_commit)
-        path = str(main / "reviews" / discovery["commit"] / f"{discovery['run_id']}.json")
+        rules_changed = review_rules_changes(project_root, sha, base_commit)
+        path = str(
+            booley_dir_parts.REVIEW_RUNS.under(main)
+            / discovery["commit"]
+            / f"{discovery['run_id']}.json"
+        )
         reviews = _verify_all(discovery, path, checkout, proposals)
     between = raw_git(project_root, "rev-list", "--reverse", f"{discovery['commit']}..{sha}")
     facts = VerifyFacts(
@@ -276,7 +281,6 @@ def verify_review(project_root: Path, request: ReviewRequest) -> int:
         rfc3339_from_datetime(started_at),
         rfc3339_from_datetime(datetime.now(UTC)),
         sha,
-        keyed.booley_commit,
         base,
         discovery,
         tuple(between.decode("ascii").split()),

@@ -207,6 +207,7 @@ def _require_only_canonical_sandbox(workspace: Path) -> sr.Sandbox | None:
 def _check_refresh_start(workspace: Path) -> sandbox_up.UpRequest:
     """Prove the reissued spec can start a Sandbox here, before the old one is removed."""
     request = sandbox_up.prepare_up_request(workspace)
+    sandbox_up.require_current_spec(workspace, request.spec, request.issuance)
     # Built and discarded: it checks the gateway export and credential policy with no Docker call.
     session_argv.docker_run_argv_from_spec(request.spec, request.name)
     return request

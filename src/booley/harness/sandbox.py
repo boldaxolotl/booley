@@ -291,26 +291,15 @@ class DockerRunner:
         return ["/bin/sh", "-lc", script, "booley-preflight", *cmd]
 
     def _credential_plans(self) -> tuple[auth_token.CredentialPlan, ...]:
-        """One plan per listed Agent CLI, each under its own ``[agent.auth]`` policy.
-
-        A Project that lists no CLI gets exactly its effective default CLI (the
-        environment's ``BOOLEY_PRIMARY_PROVIDER`` / ``BOOLEY_AGENT_APP``, else Claude).
-        """
-        from booley.config.agent import (
-            BackendConfigError,
-            project_credential_policies,
-            resolve_default_cli,
-        )
-        from booley.config.agent_app import AgentAppError
+        """One plan per Agent CLI, each under its own ``[agent.auth]`` policy."""
+        from booley.config.agent import BackendConfigError, project_credential_policies
         from booley.core.booley_layout import BooleyLayoutError
 
         try:
-            resolved = resolve_default_cli(None)
-        except AgentAppError:  # an ambiguous BOOLEY_AGENT_APP must not stop a shell
-            resolved = None
-        try:
-            found = project_credential_policies(
-                self.worktree, selected=resolved[0] if resolved else None
+            found = project_credential_policies(self.worktree)
+            return tuple(
+                auth_token.credential_plan(cli, policy, include_login_file=False)
+                for cli, policy in found.policies.items()
             )
         except (BackendConfigError, BooleyLayoutError, OSError, ValueError) as exc:
             # Fail closed: an invalid [agent.auth] may be what forbids a key,
@@ -321,10 +310,6 @@ class DockerRunner:
                 file=sys.stderr,
             )
             return ()
-        return tuple(
-            auth_token.credential_plan(cli, found.policies[cli], include_login_file=False)
-            for cli in found.clis
-        )
 
     def _append_api_key_env_file(
         self, docker_cmd: list[str], plans: tuple[auth_token.CredentialPlan, ...] | None = None

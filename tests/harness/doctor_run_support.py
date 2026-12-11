@@ -1,30 +1,57 @@
 """Whole-run helpers for the Doctor tests: a fixture Project, the run, and its findings.
 
-``enter_sandbox`` fakes the Sandbox venue check and the Sandbox image contents; ``set_venue``
-and ``runtime_setup`` place the run on the host or in the Sandbox; ``script_flow`` answers a
-Flow's commands.
+``set_venue`` and ``runtime_setup`` place the run in the Sandbox, ``place_on_host`` places
+`booley host doctor` on the host; ``script_flow`` answers a Flow's commands.
 """
 
 from __future__ import annotations
 
 import argparse
+import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from booley.audit.diagnostic_results import DiagnosticFinding, Severity
+from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
 from booley.config.sandbox import project_image_name
-from booley.harness import doctor, web_isolation
+from booley.core.booley_layout import DOCTOR_TMP_DIR
+from booley.harness import doctor, host_diagnostics
 from booley.runtime import project_gitignore, runtime_context
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_spec import SandboxSpec
-from booley.runtime.session import devcontainer as dc
-from tests.devcontainer_spec_support import build_spec
 from tests.git_command_fake import REAL_RUN
-from tests.harness.doctor_environment_support import patch_doctor_environment
+from tests.harness.doctor_environment_support import (
+    patch_doctor_environment,
+    place_in_hand_written_sandbox,
+)
+from tests.sandbox_spec_support import write_hand_written_devcontainer
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import store_issued_spec
 from tests.subprocess_budget import run_bounded_child
+
+
+def patch_host_doctor_environment(
+    monkeypatch: pytest.MonkeyPatch, root: Path, booley_dir: Path, **kwargs
+) -> list[list[str]]:
+    """The healthy whole-run fixture on the host, where `booley host doctor` runs."""
+    commands = patch_doctor_environment(monkeypatch, root, booley_dir, in_sandbox=False, **kwargs)
+    place_on_host(monkeypatch)
+    return commands
+
+
+def place_on_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Move a whole-run fixture to the host, where `booley host doctor` runs, with Docker
+    installed."""
+    place(monkeypatch, RuntimeLocation.HOST)
+    runtime = "doc" + "ker"
+    monkeypatch.setattr(shutil, "which", lambda name: runtime if name == runtime else None)
+    report = DiagnosticReport((DiagnosticFinding(Severity.PASS, "Host Bootstrap docker: ok"),))
+    monkeypatch.setattr(
+        host_diagnostics,
+        "inspect_host",
+        lambda _root, *, sandbox_root=None: host_diagnostics.HostDiagnosticResult(report, runtime),
+    )
 
 
 def run_doctor(
@@ -43,13 +70,22 @@ def run_doctor(
     return doctor.run_doctor_result(args, root, record_clean=record_clean)
 
 
-def enter_sandbox(
-    monkeypatch: pytest.MonkeyPatch, location: RuntimeLocation = RuntimeLocation.ISSUED_SANDBOX
-) -> None:
-    """Make the host fixtures' Doctor run inside the Sandbox, healthy apart from the test."""
-    place(monkeypatch, location)
-    # The next line stands in for a file the Sandbox Image installs, which a test host lacks.
-    monkeypatch.setattr(web_isolation, "policy_error", lambda: None)
+def run_host_doctor(monkeypatch: pytest.MonkeyPatch, root: Path) -> SimpleNamespace:
+    """Run `booley host doctor` on *root*; return its ``findings`` and ``exit_code``."""
+    from booley.harness import doctor_shared, host_doctor_cmd
+
+    reporters: list[doctor_shared.Reporter] = []
+    create = doctor_shared.create_reporter
+
+    def created(*args, **kwargs) -> doctor_shared.Reporter:
+        reporters.append(create(*args, **kwargs))
+        return reporters[-1]
+
+    # The command returns only its exit code; its reporter holds the findings.
+    monkeypatch.setattr(doctor_shared, "create_reporter", created)
+    code = host_doctor_cmd.run_host_doctor(argparse.Namespace(), root)
+    [reporter] = reporters
+    return SimpleNamespace(findings=tuple(reporter.findings or ()), exit_code=code)
 
 
 def findings(result: doctor.DoctorRunResult, check_id: str) -> list[DiagnosticFinding]:
@@ -126,8 +162,10 @@ auth = "subscription"
 
 def seed_sandbox_files(root: Path) -> None:
     """Seed what a healthy interactive setup has: an issued Sandbox spec, the
-    devcontainer spec init still writes, and the git info/exclude entries."""
-    dc.write_devcontainer(root, build_spec(dc.APP_NONE, image=project_image_name(root)))
+    ``devcontainer.json`` a hand-written Sandbox ships, and the git info/exclude entries."""
+    write_hand_written_devcontainer(
+        root, {"image": project_image_name(root), "remoteEnv": {"BOOLEY_AGENT_APP": "none"}}
+    )
     store_issued_spec(root, SandboxSpec(image=project_image_name(root)))
     info_dir = root / ".git" / "info"
     info_dir.mkdir(parents=True, exist_ok=True)
@@ -178,6 +216,14 @@ def script_flow(monkeypatch, flow, answer):
     return launches
 
 
+def doctor_report_dir(booley_dir: Path, argv: list[str]) -> Path:
+    """Host folder of a launched Flow command's ``--report-dir`` (host or Sandbox spelling)."""
+    value = argv[argv.index("--report-dir") + 1].replace("\\", "/")
+    _head, marker, rel = value.partition(f"{DOCTOR_TMP_DIR.as_posix()}/")
+    assert marker, value
+    return booley_dir / DOCTOR_TMP_DIR / rel
+
+
 def write_bad_overlay(booley_dir: Path) -> None:
     """Add the sim known-bad fixture that arms Doctor's sim self-tests."""
     overlay = booley_dir / "selftest" / "sim" / "bad-overlay" / "firmware.hex"
@@ -189,10 +235,12 @@ def git_init(root: Path) -> None:
     run_bounded_child(["git", "init", "-q", str(root)], check=True)
 
 
-def set_venue(
-    monkeypatch: pytest.MonkeyPatch, inside: bool, sandbox=RuntimeLocation.ISSUED_SANDBOX
-) -> None:
-    place(monkeypatch, sandbox if inside else RuntimeLocation.HOST)
+def set_venue(monkeypatch: pytest.MonkeyPatch, sandbox=RuntimeLocation.ISSUED_SANDBOX) -> None:
+    """Place the run in *sandbox*, as a plain terminal there."""
+    if sandbox is RuntimeLocation.HAND_WRITTEN_SANDBOX:
+        place_in_hand_written_sandbox(monkeypatch)
+    else:
+        place(monkeypatch, sandbox)
     # The suite inherits the shell it runs in, and an agent CLI exports the
     # markers _check_host_agent_session keys off — a run started from Claude
     # Code would otherwise record different events than one from a plain
@@ -220,27 +268,25 @@ def runtime_setup(
     tmp_path,
     monkeypatch,
     *,
-    inside,
     marker=True,
     app=None,
     slots="slots",
     valid=True,
     sandbox=RuntimeLocation.ISSUED_SANDBOX,
 ):
-    """Set up a Project for a Doctor run in or out of the Sandbox; return its recorded commands."""
+    """Set up a Project for a Doctor run in the Sandbox; return its recorded commands."""
     booley_dir = write_project(tmp_path)
     calls = patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     if not valid:
         (booley_dir / "booley.toml").write_text("[project\n", encoding="utf-8")
-    set_venue(monkeypatch, inside, sandbox)
+    set_venue(monkeypatch, sandbox)
     _set_agent_session(monkeypatch, app)
-    if inside:
-        monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")  # keeps the egress check off real DNS
-        monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / slots))
-        if marker:
-            monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-        else:
-            monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
+    monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")  # keeps the egress check off real DNS
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / slots))
+    if marker:
+        monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    else:
+        monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
     return calls
 
 

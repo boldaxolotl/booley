@@ -9,6 +9,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -38,12 +39,14 @@ from booley.flows.fpga.profiles import VIVADO_PROFILES
 from booley.flows.job_estimates import JobRequest
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.target_parameters import ParameterValue
-from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
+from booley.fusesoc import target_setup
+from booley.fusesoc.launcher import launcher_command
+from booley.fusesoc.target_setup import ResolvedFile, ResolvedTarget
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.runtime import resource_history
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle
+from booley.targets.domain import FuseSocError, TargetHandle, TargetResolutionError
+from tests.booley_checkouts_support import assert_booley_dir_classified
 from tests.canned_process_support import canned_command
 from tests.flows.fpga.vivado_fake import FakeVivado, write_fpga_project
 from tests.subprocess_budget import run_bounded_child
@@ -53,8 +56,8 @@ from tests.time_budget import hang_guard_s, scaled
 _REAL_CATALOG_BUILD = TargetCatalog.build
 # Captured before the autouse fixtures patch them, so the real-fusesoc run can
 # restore the genuine resolver and setup command.
-_REAL_RESOLVE_HANDLE = fusesoc_registry.resolve_target_handle
-_REAL_SETUP_HANDLE = fusesoc_registry.setup_command_for_handle
+_REAL_RESOLVE_HANDLE = target_setup.resolve_target_handle
+_REAL_SETUP_HANDLE = target_setup.setup_command_for_handle
 
 
 def _layer_target_handle(project_root: Path | str, selector: str) -> TargetHandle:
@@ -161,7 +164,7 @@ def _exported(resolved: ResolvedTarget) -> ResolvedTarget:
     The cache key covers every file in the build root, so a test of a cache hit
     needs one that run reports do not land in.
     """
-    export = resolved.build_root / ".booley" / ".runtime" / "fake-export"
+    export = resolved.build_root / ".booley" / "build" / "fake-export"
     for item in resolved.rtl_files:  # the fixture writes no testbench file
         copy = export / item.name
         copy.parent.mkdir(parents=True, exist_ok=True)
@@ -213,7 +216,7 @@ def resolution(_adr0039_lenient_selection):
             return resolution.resolve(handle, build_root=build_root, **kwargs)
         return resolution.edit(_fake_fpga_resolved(root, config=handle.selector))
 
-    with patch.object(fusesoc_registry, "resolve_target_handle", side_effect=resolve):
+    with patch.object(target_setup, "resolve_target_handle", side_effect=resolve):
         yield resolution
 
 
@@ -325,6 +328,7 @@ def test_fpga_label_carries_target_source_bytes(tmp_path: Path, vivado: FakeViva
     assert record["key"]["target"] == "default"
     assert record["key"]["phase"] == "fpga_impl"
     assert record["source_bytes"] == 128  # the six fixture files resolved for the Target
+    assert_booley_dir_classified(tmp_path / ".booley")
 
 
 @pytest.mark.parametrize(
@@ -449,7 +453,7 @@ def test_baseline_runs_the_candidate_target_at_the_baseline_revision(
     assert report["baseline_metrics"]["lut_count"] == 1
     assert (
         report["baseline_metrics"]["log_path"]
-        == ".booley/.runtime/edalize/fpga/default-baseline/run.log"
+        == ".booley/build/edalize/fpga/default-baseline/run.log"
     )
     assert (tmp_path / report["baseline_metrics"]["log_path"]).is_file()
     # Resolution saw the candidate Project, then the baseline export's copy.
@@ -475,7 +479,7 @@ def test_baseline_setup_records_keep_their_outcome_when_vivado_fails(
     """Judging a Target's failed Vivado run must not rewrite its successful setups."""
     _commit_project(tmp_path)
     vivado.answer(returncode=1)
-    real_resolve = fusesoc_registry.resolve_target_handle  # the autouse fake
+    real_resolve = target_setup.resolve_target_handle  # the autouse fake
 
     def resolve(handle, **kwargs):
         # The real resolver runs this command as the setup, through the Flow's runner.
@@ -486,7 +490,7 @@ def test_baseline_setup_records_keep_their_outcome_when_vivado_fails(
         )
         return real_resolve(handle, **kwargs)
 
-    with patch.object(fusesoc_registry, "resolve_target_handle", side_effect=resolve):
+    with patch.object(target_setup, "resolve_target_handle", side_effect=resolve):
         outcome = _fpga_flow(tmp_path, "--baseline", "HEAD").execute_prepared().outcome
 
     assert outcome.exit_code == EXIT_ERROR
@@ -599,7 +603,7 @@ def test_source_inspection_fault_stops_dry_and_real_runs(
 ) -> None:
     """Dry-run and dispatch must cross the same source-inspection boundary."""
     _write_project_config(tmp_path)
-    fault = fusesoc_registry.FuseSocError("source inspection rejected")
+    fault = FuseSocError("source inspection rejected")
 
     with patch.object(run_evidence, "capture_flow_source_evidence", side_effect=fault):
         outcome, _ = _run_fpga(tmp_path, *args)
@@ -620,7 +624,7 @@ def test_dry_run_reports_no_target_metadata_when_later_target_setup_fails(
     tmp_path: Path, vivado: FakeVivado, resolution: _Resolution
 ) -> None:
     _write_project_config(tmp_path)
-    resolution.errors["bad"] = fusesoc_registry.FuseSocError("setup rejected bad")
+    resolution.errors["bad"] = FuseSocError("setup rejected bad")
 
     outcome, _ = _run_fpga(tmp_path, "--dry-run", targets="good,bad")
 
@@ -810,6 +814,299 @@ def test_materialization_applies_profile_before_out_of_context(
     assert tcl.index("set_property strategy") < tcl.index("-mode out_of_context")
 
 
+_SYNTH_WAIVERS = b"""
+[[synth_waivers]]
+module = "ro_wrap"
+kind = "comb_loop"
+reason = "ring oscillator"
+
+[[synth_waivers]]
+module = "icg"
+kind = "latch"
+reason = "clock gate"
+
+[[synth_waivers]]
+module = "icg"
+kind = "comb_loop"
+reason = "clock gate feedback"
+"""
+_RECORDED_TRACE = (
+    Path(__file__).resolve().parents[2]
+    / "fixtures"
+    / "vivado_structural"
+    / "booley_structural_findings.txt"
+)
+
+
+def _waive_ro_and_icg(project: Path, *, flag: bool) -> None:
+    """List three Synth Waivers over two modules, with the Feature Flag on or off."""
+    toml = project / ".booley" / "booley.toml"
+    features = b'[features]\nenable = ["synth-waivers"]\n' if flag else b""
+    toml.write_bytes(features + toml.read_bytes() + _SYNTH_WAIVERS)
+
+
+@pytest.mark.parametrize(
+    "flag", [pytest.param(True, id="flag-on"), pytest.param(False, id="flag-off")]
+)
+def test_synth_waiver_trace_follows_the_flag(
+    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution, flag: bool
+) -> None:
+    _write_project_config(tmp_path)
+    _waive_ro_and_icg(tmp_path, flag=flag)
+    resolution.edit = _with_options(out_of_context=True)
+
+    if flag:
+        # A judged run needs a complete trace; an empty one found nothing.
+        vivado.answer(synth={_TRACE_FILE: ""})
+
+    outcome, _ = _run_fpga(tmp_path, "--ppa-profile", "compact")
+
+    assert outcome.exit_code == EXIT_SUCCESS
+    work_root = work_root_for(tmp_path, "fpga", "default")
+    tcl = _project_tcl(tmp_path)
+    xdc = work_root / "booley_synth_waivers.xdc"
+    assert xdc.is_file() is flag
+    if not flag:
+        assert not (work_root / "booley_structural_trace.tcl").exists()
+        assert "booley_structural_trace" not in tcl
+        assert "booley_synth_waivers" not in tcl
+        return
+    kept = re.findall(r"KEEP_HIERARCHY TRUE .*ORIG_REF_NAME == (\w+) ", xdc.read_text("utf-8"))
+    assert kept == ["icg", "ro_wrap"]
+    hook = tcl.index("STEPS.SYNTH_DESIGN.TCL.POST")
+    assert tcl.index("set_property strategy") < hook < tcl.index("-mode out_of_context")
+    assert "add_files -fileset constrs_1 -norecurse $booley_waiver_xdc" in tcl
+
+
+_TRACE_FILE = "booley_structural_findings.txt"
+# An owner the hook could not name: the instance is known, its module is not.
+_UNATTRIBUTED_LATCH = "BOOLEY_STRUCTURAL\tlatch\tu_x/q_reg\tu_x\t"
+
+
+def _recorded_trace(*picks: tuple[str, str]) -> str:
+    """The recorded trace's lines for each ``(kind, latch cell or violation number)``."""
+    lines = _RECORDED_TRACE.read_bytes().decode("utf-8").splitlines()
+    return "".join(f"{line}\n" for line in lines if tuple(line.split("\t")[1:3]) in picks)
+
+
+def _judge_with(project: Path, *waivers: tuple[str, str, str]) -> None:
+    """Turn the synth-waivers flag on and list *waivers* as ``(module, kind, reason)``."""
+    entries = "".join(
+        f'\n[[synth_waivers]]\nmodule = "{module}"\nkind = "{kind}"\nreason = "{reason}"\n'
+        for module, kind, reason in waivers
+    )
+    (project / ".booley" / "booley.toml").write_bytes(
+        (
+            '[features]\nenable = ["synth-waivers"]\n\n[jobs.seats]\nvivado = 1\n\n'
+            f"[flows.fpga]\n{entries}"
+        ).encode()
+    )
+
+
+_ICG_LATCH = ("icg", "latch", "clock gate")
+_RO_LOOP = ("ro_wrap", "comb_loop", "ring oscillator")
+
+
+@pytest.mark.parametrize(
+    ("trace", "waivers", "passed", "rows"),
+    [
+        pytest.param(
+            _recorded_trace(("latch", "u_icg/en_l_reg")),
+            [_ICG_LATCH],
+            True,
+            ["WAIVED -- latch in icg (u_icg): clock gate"],
+            id="waived-icg-latch",
+        ),
+        pytest.param(
+            _recorded_trace(("loop", "5"), ("loop", "6")),
+            [_RO_LOOP],
+            True,
+            [
+                "WAIVED -- comb_loop in ro_wrap (u_mid/u_ro): ring oscillator",
+                "WAIVED -- comb_loop in ro_wrap (u_ro0): ring oscillator",
+            ],
+            id="waived-ring-oscillator",
+        ),
+        pytest.param(
+            _recorded_trace(("latch", "u_ib/q_reg")),
+            [("inc_a", "latch", "incrementer hold")],
+            False,
+            ["CRITICAL -- latch in inc_b (u_ib)", 'module = "inc_b"'],
+            id="unwaived-latch",
+        ),
+        pytest.param(
+            _recorded_trace(("loop", "3")),
+            [],
+            False,
+            ["CRITICAL -- comb_loop in top (top)"],
+            id="unwaived-loop",
+        ),
+        pytest.param(
+            _recorded_trace(("loop", "4")),
+            [("al", "latch", "latch body")],
+            False,
+            ["CRITICAL -- comb_loop in al (u_al)"],
+            id="constraint-allowed-loop",
+        ),
+        pytest.param(
+            _recorded_trace(("loop", "9")),
+            [_RO_LOOP],
+            False,
+            ["CRITICAL -- comb_loop in unattributed"],
+            id="loop-across-instances",
+        ),
+        pytest.param(
+            f"{_UNATTRIBUTED_LATCH}\n",
+            [],
+            False,
+            ["CRITICAL -- latch in unattributed (u_x)"],
+            id="unattributed-latch",
+        ),
+        pytest.param(
+            _recorded_trace(("multi_driven", "1")),
+            [("top", "latch", "top latch"), ("top", "comb_loop", "top loop")],
+            False,
+            ["CRITICAL -- multi_driven in top (top)"],
+            id="multi-driven-net",
+        ),
+        pytest.param(
+            _recorded_trace(("latch", "u_icg/en_l_reg")),
+            [_ICG_LATCH, ("absent", "latch", "gone")],
+            True,
+            [
+                "WAIVED -- latch in icg (u_icg): clock gate",
+                "NOTE -- Synth Waiver absent (latch) is unused",
+            ],
+            id="unused-waiver",
+        ),
+    ],
+)
+def test_synth_waivers_judge_each_fpga_finding(
+    tmp_path: Path,
+    vivado: FakeVivado,
+    trace: str,
+    waivers: list[tuple[str, str, str]],
+    passed: bool,
+    rows: list[str],
+) -> None:
+    """Only the trace can fail a case: the fake's latch and loop counts stay 0."""
+    _write_project_config(tmp_path)
+    _judge_with(tmp_path, *waivers)
+    vivado.answer(synth={_TRACE_FILE: trace})
+
+    outcome, report = _run_fpga(tmp_path)
+
+    assert outcome.exit_code == (EXIT_SUCCESS if passed else EXIT_FAILURE), outcome.report_text
+    assert report["passed"] is passed
+    for row in rows:
+        assert row in outcome.report_text
+    if "multi_driven" in trace:
+        # No Synth Waiver can accept a multi-driven net, so none is offered.
+        assert "[[synth_waivers]]" not in outcome.report_text
+
+
+@_EDALIZE_LEAKS_HANDLE
+@pytest.mark.parametrize(
+    ("trace", "second_waivers", "verdicts", "second_cached", "calls"),
+    [
+        pytest.param(None, [_ICG_LATCH], (False, False), False, 2, id="missing"),
+        pytest.param("", [_ICG_LATCH], (True, True), True, 1, id="clean"),
+        pytest.param(
+            _recorded_trace(("latch", "u_icg/en_l_reg")),
+            [_ICG_LATCH],
+            (True, True),
+            True,
+            1,
+            id="waived",
+        ),
+        pytest.param(
+            _recorded_trace(("latch", "u_icg/en_l_reg")),
+            [("icg", "comb_loop", "clock gate feedback")],
+            (True, False),
+            False,
+            2,
+            id="waiver-kind-changed",
+        ),
+    ],
+)
+def test_judged_fpga_run_needs_its_trace_fresh_and_cached(
+    tmp_path: Path,
+    vivado: FakeVivado,
+    resolution: _Resolution,
+    trace: str | None,
+    second_waivers: list[tuple[str, str, str]],
+    verdicts: tuple[bool, bool],
+    second_cached: bool,
+    calls: int,
+) -> None:
+    """A missing trace fails both runs; an empty one passes and is reused like any other."""
+    resolution.edit = _exported
+    _write_project_config(tmp_path)
+    _judge_with(tmp_path, _ICG_LATCH)
+    vivado.answer(synth={} if trace is None else {_TRACE_FILE: trace})
+
+    first, first_report = _run_fpga(tmp_path)
+    _judge_with(tmp_path, *second_waivers)
+    second, second_report = _run_fpga(tmp_path)
+
+    assert (first_report["passed"], second_report["passed"]) == verdicts
+    assert second_report["cached"] is second_cached
+    assert len(vivado.calls()) == calls
+    if trace is None:
+        for outcome, report in ((first, first_report), (second, second_report)):
+            assert "Synth Waiver netlist trace did not complete" in outcome.report_text
+            reasons = report["implementation"]["status"]["failure_reasons"]
+            assert any("Synth Waiver netlist trace did not complete" in r for r in reasons)
+    if trace and second_cached:
+        assert "WAIVED -- latch in icg (u_icg): clock gate" in second.report_text
+
+
+@pytest.mark.parametrize("key", ["expected_latches", "expected_comb_loops"])
+def test_synth_waivers_refuse_the_fpga_expected_keys(
+    tmp_path: Path, vivado: FakeVivado, key: str
+) -> None:
+    _write_project_config(tmp_path, execution_lines=f"{key} = 1\n")
+    _waive_ro_and_icg(tmp_path, flag=True)
+
+    outcome, _ = _run_fpga(tmp_path)
+
+    assert outcome.exit_code == EXIT_ERROR
+    assert outcome.refused is True
+    assert f"[flows.fpga].{key}" in outcome.report_text
+    assert "[[synth_waivers]]" in outcome.report_text
+    assert vivado.calls() == []
+
+
+def test_invalid_synth_waiver_list_refuses_the_fpga_run(
+    tmp_path: Path, vivado: FakeVivado
+) -> None:
+    _write_project_config(tmp_path)
+    _judge_with(tmp_path, ("icg", "latchy", "clock gate"))
+
+    outcome, _ = _run_fpga(tmp_path)
+
+    assert (outcome.exit_code, outcome.refused) == (EXIT_ERROR, True)
+    assert outcome.report_text.startswith("fpga: booley.toml [[synth_waivers]] entry 1")
+    assert vivado.calls() == []
+
+
+def test_judged_run_fails_on_the_drc_multi_driven_count_alone(
+    tmp_path: Path, vivado: FakeVivado
+) -> None:
+    """The DRC count stays fail-closed when the trace names no multi-driven net."""
+    _write_project_config(tmp_path)
+    _judge_with(tmp_path)
+    vivado.answer(synth={_TRACE_FILE: ""}, metrics={"multi_driven_count": 2})
+
+    outcome, report = _run_fpga(tmp_path)
+
+    assert outcome.exit_code == EXIT_FAILURE, outcome.report_text
+    assert report["passed"] is False
+    assert "critical conditions: 2 multi-driven" in outcome.report_text
+    reasons = report["implementation"]["status"]["failure_reasons"]
+    assert reasons == ["critical structural conditions were detected: 2 multi-driven"]
+
+
 def _without_xdc(resolved: ResolvedTarget) -> ResolvedTarget:
     files = tuple(f for f in resolved.files if f.file_type != "xdc")
     return dataclasses.replace(resolved, files=files)
@@ -839,7 +1136,7 @@ def _refuse_configure(*_args, **_kwargs):
         pytest.param(_without_xdc, None, None, "no FPGA constraints", id="missing-xdc"),
         pytest.param(
             None,
-            fusesoc_registry.TargetResolutionError("no such target"),
+            TargetResolutionError("no such target"),
             None,
             "fpga planning failed",
             id="resolution-error",
@@ -945,10 +1242,9 @@ def test_unlocatable_top_module_does_not_block_the_run(
 def _real_fusesoc_fpga_outcome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Run the Flow on a project whose Target a real `fusesoc run --setup` resolves."""
     pytest.importorskip("fusesoc")
-    import shutil
 
     monkeypatch.setattr(TargetCatalog, "build", _REAL_CATALOG_BUILD)
-    monkeypatch.setattr(fusesoc_registry, "setup_command_for_handle", _REAL_SETUP_HANDLE)
+    monkeypatch.setattr(target_setup, "setup_command_for_handle", _REAL_SETUP_HANDLE)
     project = tmp_path / "proj"
     monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
     sources = {
@@ -964,15 +1260,12 @@ def _real_fusesoc_fpga_outcome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     for name, text in sources.items():
         (project / name).parent.mkdir(parents=True, exist_ok=True)
         (project / name).write_bytes(text.encode())
-    if shutil.which("fusesoc"):
-        fusesoc_cmd = list(fusesoc_registry.DEFAULT_FUSESOC_CMD)
-    else:
-        fusesoc_cmd = [sys.executable, "-c", "from fusesoc.main import main; main()"]
+    fusesoc_cmd = launcher_command()
 
     def resolve(handle, **kwargs):
         return _REAL_RESOLVE_HANDLE(handle, **kwargs, fusesoc_cmd=fusesoc_cmd)
 
-    with patch.object(fusesoc_registry, "resolve_target_handle", side_effect=resolve):
+    with patch.object(target_setup, "resolve_target_handle", side_effect=resolve):
         outcome = _fpga_flow(project, targets="fpga").execute_prepared().outcome
     return project, outcome
 
@@ -1002,7 +1295,7 @@ def test_real_fusesoc_fpga_setup(
     assert "portable FPGA ppa_profile = compact" in tcl
     # The resolved build dir lives under the project and is relocatable: no
     # absolute project path (in either separator form) leaked into the EDAM.
-    edam = next((project / ".booley" / ".runtime").rglob("*.eda.yml"))
+    edam = next((project / ".booley" / "build").rglob("*.eda.yml"))
     edam_text = edam.read_text(encoding="utf-8")
     assert str(project) not in edam_text
     assert project.as_posix() not in edam_text
@@ -1049,7 +1342,7 @@ def test_failed_fusesoc_setup_is_recorded_as_fpga_prepare(
 ) -> None:
     """The FPGA Flow's own setup runner measures the setup, whatever its outcome."""
     monkeypatch.setattr(TargetCatalog, "build", _REAL_CATALOG_BUILD)
-    monkeypatch.setattr(fusesoc_registry, "setup_command_for_handle", _REAL_SETUP_HANDLE)
+    monkeypatch.setattr(target_setup, "setup_command_for_handle", _REAL_SETUP_HANDLE)
     project = tmp_path / "proj"
     monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
     for name, text in {
@@ -1069,7 +1362,7 @@ def test_failed_fusesoc_setup_is_recorded_as_fpga_prepare(
     def resolve(handle, **kwargs):
         return _REAL_RESOLVE_HANDLE(handle, **kwargs, fusesoc_cmd=failing_setup)
 
-    with patch.object(fusesoc_registry, "resolve_target_handle", side_effect=resolve):
+    with patch.object(target_setup, "resolve_target_handle", side_effect=resolve):
         outcome = _fpga_flow(project, targets="fpga").execute_prepared().outcome
 
     assert outcome.exit_code == EXIT_ERROR
@@ -1197,8 +1490,8 @@ def test_route_not_reached_reports_the_failure_and_its_artifacts(
     assert report["metrics"]["artifacts"] == {
         "log": "reports/fpga/1/artifacts/fpga_default/run.log",
         "live_dirs": {
-            "build": ".booley/.runtime/edalize/fpga/default",
-            "impl": ".booley/.runtime/edalize/fpga/default/top.runs/impl_1",
+            "build": ".booley/build/edalize/fpga/default",
+            "impl": ".booley/build/edalize/fpga/default/top.runs/impl_1",
         },
     }
     assert outcome.detail["artifacts"]["default"] == report["metrics"]["artifacts"]
@@ -1503,9 +1796,7 @@ def test_planning_error_lists_each_target_error(
     tmp_path: Path, vivado: FakeVivado, resolution: _Resolution
 ) -> None:
     _write_project_config(tmp_path)
-    resolution.errors["default"] = fusesoc_registry.FuseSocError(
-        "projected core identity mismatch"
-    )
+    resolution.errors["default"] = FuseSocError("projected core identity mismatch")
 
     outcome, _ = _run_fpga(tmp_path)
 
@@ -1574,16 +1865,15 @@ def test_vivado_run_logs_are_the_commands_kill_logs(tmp_path, state_file):
     assert seen == [logs[1:]]
 
 
-@pytest.mark.parametrize("topology", ["standalone", "linked"])
 def test_fpga_baseline_materializes_project_topologies(
-    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution, monkeypatch, topology
+    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution, monkeypatch
 ) -> None:
     from tests.flows.test_baseline_worktree import (
         _assert_topology_baseline,
         _project_topology_checkout,
     )
 
-    root, revision = _project_topology_checkout(tmp_path, monkeypatch, topology)
+    root, revision = _project_topology_checkout(tmp_path, monkeypatch)
     baselines: list[Path] = []
     edit = resolution.edit
 
@@ -1793,7 +2083,7 @@ def test_baseline_summary_rows_notes_and_result(
             (tmp_path / "reports" / f"fpga_{target}.json").read_text(encoding="utf-8")
         )
         assert "artifacts" not in saved["baseline_metrics"]
-        expected_log = f".booley/.runtime/edalize/fpga/{target}-baseline/run.log"
+        expected_log = f".booley/build/edalize/fpga/{target}-baseline/run.log"
         assert saved["baseline_metrics"]["log_path"] == expected_log
         assert snippet in (tmp_path / expected_log).read_text(encoding="utf-8")
 
@@ -1845,8 +2135,7 @@ def test_fpga_output_matches_golden(
     from tests.golden.conftest import assert_matches_golden
 
     @contextmanager
-    def fake_worktree(project_root, ref, *, paired_project):
-        del paired_project
+    def fake_worktree(project_root, ref):
         wt = Path(project_root) / ".booley" / f".baseline-wt-fake-{ref}"
         wt.mkdir(parents=True, exist_ok=True)
         yield wt
@@ -1946,11 +2235,7 @@ def _init_fpga_git_project(tmp_path: Path) -> list[str]:
         ("commit", "-qm", "project"),
     ):
         _git(tmp_path, *git_args)
-    return (
-        list(fusesoc_registry.DEFAULT_FUSESOC_CMD)
-        if shutil.which("fusesoc")
-        else [sys.executable, "-c", "from fusesoc.main import main; main()"]
-    )
+    return launcher_command()
 
 
 def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
@@ -1998,7 +2283,7 @@ def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
     )
 
 
-@pytest.mark.parametrize("topology", ["plain", "stealth-versioned", "non-versioned"])
+@pytest.mark.parametrize("topology", ["plain", "non-versioned"])
 def test_fpga_baseline_commit_export_topologies_and_delta(
     tmp_path: Path, resolution: _Resolution, monkeypatch: pytest.MonkeyPatch, topology: str
 ) -> None:
@@ -2185,6 +2470,7 @@ def test_fpga_baseline_reuses_stored_measurement_run(
         "missing_payload",
         "toolchain_mismatch",
         "corrupt_store",
+        "judged_payload",
     ],
 )
 def test_fpga_baseline_falls_back_to_fresh_worktree(
@@ -2192,7 +2478,11 @@ def test_fpga_baseline_falls_back_to_fresh_worktree(
 ) -> None:
     import shutil
 
-    from tests.flows.baseline_reuse_helpers import baseline_payload_from_report, seed_fallback_case
+    from tests.flows.baseline_reuse_helpers import (
+        baseline_payload_from_report,
+        seed_fallback_case,
+        write_stored_baseline_run,
+    )
 
     temp_root, project, revision, runs = _setup_fpga_reuse_project(
         tmp_path, resolution, monkeypatch
@@ -2200,17 +2490,33 @@ def test_fpga_baseline_falls_back_to_fresh_worktree(
     seed_outcome, seed_report = _run_fpga(project, "--baseline", revision, "--no-cache")
     assert seed_outcome.exit_code == EXIT_SUCCESS, seed_outcome.report_text
     assert seed_report is not None
-    extra = seed_fallback_case(
-        project,
-        tmp_path,
-        monkeypatch,
-        commit=revision,
-        flow="fpga",
-        target="default",
-        identity=seed_report["baseline_target_identity"],
-        payload=baseline_payload_from_report(seed_report, flow="fpga"),
-        reason=reason,
-    )
+    payload = baseline_payload_from_report(seed_report, flow="fpga")
+    identity = seed_report["baseline_target_identity"]
+    extra: list[str] = []
+    if reason == "judged_payload":
+        # Synth Waivers judged it; its counts alone cannot reproduce that verdict.
+        payload["conditions"]["synth_waivers_judged"] = True
+        write_stored_baseline_run(
+            project,
+            revision,
+            flow="fpga",
+            target="default",
+            identity=identity,
+            payload=payload,
+            run_id="mrun-judged",
+        )
+    else:
+        extra = seed_fallback_case(
+            project,
+            tmp_path,
+            monkeypatch,
+            commit=revision,
+            flow="fpga",
+            target="default",
+            identity=identity,
+            payload=payload,
+            reason=reason,
+        )
     shutil.rmtree(work_root_for(project, "fpga", "default"), ignore_errors=True)
     runs.clear()
     outcome, report = _run_fpga(project, "--baseline", revision, *extra)

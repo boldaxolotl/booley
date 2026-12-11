@@ -15,16 +15,18 @@ area 1.
 - Booley: the candidate under test (set by the run skill; not pinned here).
 - Upstream RTL (outer repo): https://github.com/chipsalliance/caliptra-rtl @
   `e379800c5467379386f96a9a51a539bd662b608a`, with submodules.
-- Booley Directory: https://github.com/boldaxolotl/booley-prj-caliptra @
-  `ca574a315dbcd5f297a93020f8b33f78db2b0f1f`,
-  cloned as `.booley` inside the upstream checkout, with its `patches/`
-  applied as its README says.
+- Demo project: https://github.com/boldaxolotl/booley-prj-caliptra @
+  `2ecf180925419acd082d8441687049beb5aafc12`. Its README's Quick start
+  commits its `overlay/` (`.booley/` and the `.core` files) on top of the
+  upstream checkout and applies its `patches/`.
 - Mission fixtures: the Custom Flow `fixtures/mem_hog.py` and the helper
   `fixtures/history_edit.py`.
 - Tools/host: Linux x86-64 with cgroup v2, at least 30 GB of RAM, 16 cores
   and 60 GB of free disk; the `booley-sandbox-riscv` image; Vivado 2025.2 on
   the host for area 10. No agent CLI credentials are needed, except for the
   MCP check in area 3 and for area 8, which are skipped without them.
+  Area 3's Dashboard check needs an operator client with the `preview_*`
+  tools, and is skipped without them.
 - Budget: 8 h for the primary run: 480 area minutes. Area 8 needs agent
   credentials; without them its 20 minutes are contingency.
   Area 12 is an optional follow-up outside this timebox. Areas run in
@@ -52,9 +54,10 @@ area 1.
 ### 1. setup — Stage Caliptra, baselines, budget warning (~60 min)
 Intent: a known Project and a Resource History with real numbers.
 Try:
-- Stage per RUNBOOK.md "Staging". Doctor (host, then deep in the Sandbox)
-  passes; with `[sandbox].memory` removed, Doctor warns `sandbox.memory-unset`
-  and the text says what the budget falls back to. Put it back.
+- Stage per RUNBOOK.md "Staging". `booley host doctor`, then
+  `booley doctor --deep` in the Sandbox, passes; with `[sandbox].memory`
+  removed, Doctor warns `sandbox.memory-unset` and the text says what the
+  budget falls back to. Put it back.
 - Baselines, one at a time: `lint_ecc`, `lint_caliptra`, `sim_ecc` (one
   Variant), `sim_caliptra` (one test), `synth_ecc_top`, `fpga_ecc_top`, and
   `mem_hog --mb 300 --hold 5`. Each passes; note its wall time.
@@ -66,9 +69,10 @@ Look for: a Doctor warning that misstates the fallback, a phase missing from
 ### 2. sched-history — Estimates and their fallbacks (~40 min)
 Intent: estimates come from recorded peaks, as the docs describe.
 Try:
-- Compare `booley resources --json` with `history.json`: per-phase records for
-  sim (`sim_prepare`, `sim_build`, `sim_run`), synth (`yosys`, `openroad`),
-  the Test Run naming (`tests=...`; seeds of one Variant share an entry).
+- Compare `booley resources --json` with `history_edit.py show`: per-phase
+  records for sim (`sim_prepare`, `sim_build`, `sim_run`), synth (`yosys`,
+  `openroad`), the Test Run naming (`tests=...`; seeds of one Variant share an
+  entry).
 - Reservation = largest recorded peak × 1.25: read `reservation_mb` in the
   claim file of a running `sim_caliptra` and check it against its history.
 - Fallback: a `sim_ecc` Variant never run before borrows the Target's
@@ -79,8 +83,11 @@ Try:
 - Retention: 21 quick `mem_hog --mb 32 --hold 0 --ramp 0` runs keep 20
   records for the key. Age one key's `finished_at` past 90 days with
   `history_edit.py`; the next recording Job deletes that key only.
-- `booley doctor --deep` adds no records. A corrupt `history.json` (save,
-  truncate, run, restore) does not stop a Job.
+- `booley doctor --deep` adds no records. A corrupt Resource History row does
+  not stop a Job: after a `history_edit.py set` (which saves the backup), make
+  one `resource_history` row's `record_json` invalid in the admission
+  database, run a Job (it still starts, sized as unknown: the whole history
+  reads as empty until the restore), then run `history_edit.py restore`.
 Look for: an estimate below a recorded peak, an OOM or timeout run that lowers
 an estimate, a key that outlives retention, a Doctor run that records.
 
@@ -98,31 +105,38 @@ Try:
 - A long queue: submit more blocked Jobs than the old queue limit of 8; every
   one waits with its position and none is refused. Nothing is left in the
   `memory/` directory afterwards.
+- Dashboard: pair a tab on the host
+  ([DEVELOPER-CHILD.md](../../shared/DEVELOPER-CHILD.md), "Your browser
+  tab") and open the main checkout's (`/work`) Dashboard as step 5 of the
+  [T3 Code GUI QA runbook](../../shared/t3/RUNBOOK.md) says, before
+  submitting the real mix. While Jobs wait, take a screenshot and save the
+  CLI's `[admission]` lines and the snapshot JSON for `/work` (runbook step
+  8) together: every waiter shows with the CLI's queue position. This needs
+  no agent credentials. Without the `preview_*` tools, log the skip and go
+  on.
 - With agent credentials: submit `lint_caliptra` over MCP while the budget is
-  full; `booley_poll` shows `QUEUED (position N)` with the same reasons. The
-  Dashboard page of the Job's worktree shows its queue position.
+  full; `booley_poll` shows `QUEUED (position N)` with the same reasons, and
+  the Dashboard shows it in the same position.
 Look for: a waiter with no reason, "free" that does not match budget minus
 holders, a Job that starts while it does not fit, a stale claim file, a
 budget change ignored by later Jobs.
 
-### 4. sched-jump — A shorter Job goes first (~45 min)
-Intent: a later Job jumps the queue only when it surely finishes before the
-front Job could start.
+### 4. sched-fifo — A later Job waits its turn (~45 min)
+Intent: queue order is strict priority FIFO. The first Job that cannot start
+holds back every Job behind it in that order, however small or short; no Job
+jumps ahead.
 Try:
-- Holder `synth_ecc_fau` (about 16 min); front waiter `synth_caliptra`, too
-  big to fit beside it; then `lint_ecc` (seconds, own history). A
-  `synth_caliptra` with no `synth` record of its own borrows a smaller
-  Target's estimate and starts at once (booley#4536): then make the front
-  waiter a `mem_hog` whose recorded estimate, set with `history_edit.py`, is
-  above the free budget, and say so in the log. `lint_ecc`
-  starts at once and `synth_caliptra` starts when `synth_ecc_fau` ends. Stop
-  `synth_caliptra` once it has started unless area 12 runs next.
-- The same with a `mem_hog --hold` longer than the holder's remaining time,
-  its `wall_s` set to match with `history_edit.py`: it waits its turn.
-- A small Job whose phase estimate is borrowed (a new `sim_ecc` Variant)
-  never jumps; nor does anything while a holder's finish time is unknown.
-Look for: a jump that delays the front Job, a jump on a borrowed estimate, no
-jump when every condition holds.
+- Holder `synth_ecc_fau` (about 16 min); front waiter a `mem_hog` whose
+  recorded estimate, set with `history_edit.py`, is above the free budget yet
+  leaves room beside it for `lint_ecc` and the `sim_ecc` below; then
+  `lint_ecc` (seconds, own history), which fits now. `lint_ecc` stays queued
+  behind the `mem_hog` and starts only after it starts, when `synth_ecc_fau`
+  ends.
+- Behind the same front and `lint_ecc`, a new `sim_ecc` Variant (borrowed
+  estimate) that also fits now: it starts only after both, in submission
+  order.
+Look for: any later Job starting while an earlier one of the same priority
+waits, a holder displaced or stopped to make room.
 
 ### 5. sched-shrink — Reservations shrink as phases end (~40 min)
 Intent: a running Job gives memory back as its phases finish, and never takes
@@ -179,23 +193,24 @@ Try:
 Look for: items running under the Flow's claim after the build, more items in
 parallel than fit, a Record that stalls with free budget.
 
-### 8. sched-companions — Specialists admitted by memory (~20 min)
-Intent: a Specialist waits for memory like a Flow but never holds a Flow back,
-as ADR 0087 "companion claims" says.
+### 8. sched-specialists — Specialists admitted by fixed memory (~20 min)
+Intent: a Specialist reserves a fixed per-call amount as an ordinary claim,
+participates in ordinary queue ordering, and stays out of Resource History,
+as ADR 0087 says.
 Try:
 - With the budget free: `booley specialist reviewer --category rtl --focus
   bugs --scope src/ecc/rtl/ecc_adder.sv` with a short `--timeout`. Its claim
-  in `memory/` is marked `companion`; `booley resources` then shows one
-  Specialist line after the Targets, and no Target's figures change.
+  reserves `512 MiB` per concurrent guide call (`1024 MiB` for a two-guide
+  review) as an ordinary claim; `booley resources` lists only Target rows and
+  no Target's figures change.
 - `small-budget` that fits `sim_caliptra`'s build and little else: start
   `sim_caliptra` with a forced rebuild, then the Specialist. It waits with a
   queue reason and starts when the build's reservation shrinks or ends.
-- A run-alone Job (a `mem_hog` with its history deleted) submitted while only
-  the Specialist holds starts at once; a Flow that fits submitted behind a
-  waiting Specialist that does not fit starts without waiting for it.
-Look for: a Specialist that starts over the budget, a Flow held back by a
-Specialist, a Specialist requeued or run alone, Specialist runs changing a
-Target's history.
+- A run-alone Job (a `mem_hog` with its history deleted) submitted while the
+  Specialist holds waits until the Specialist releases; a Specialist whose
+  fixed reservation exceeds the budget runs alone with a warning.
+Look for: a Specialist that starts over the budget, a Specialist reading or
+writing Resource History, or a run-alone Job bypassing a holding Specialist.
 
 ### 9. sched-threads — Build threads follow cores and running Jobs (~25 min)
 Intent: Verilator's build parallelism is the Job's share of the cores.
@@ -251,10 +266,11 @@ outside the Sandbox.
 
 ### 13. cleanup — Scheduler cleanup (~20 min)
 Stop every Flow and `mem_hog`, confirm `runtime/jobs/slots/memory/` is empty,
-restore `booley.toml`, `history.json`, forced-rebuild edits and
-`[sandbox].memory`, restart the Session if its limit changed, and release the
-staged Project and its resources in `resources.md`: `booley session down`, then
-`booley projects forget --purge <project>`, then delete the staged directory.
+restore `booley.toml`, the Resource History (`history_edit.py restore`),
+forced-rebuild edits and `[sandbox].memory`, restart the Session if its limit
+changed, and release the staged Project and its resources in `resources.md`:
+`booley session down`, then `booley projects forget --purge <project>`, then
+delete the staged directory.
 
 ## Known traps
 - There is no `booley jobs` command and `booley_status` shows no queue: read
@@ -276,7 +292,5 @@ staged Project and its resources in `resources.md`: `booley session down`, then
 - Until booley#4534 is fixed, every `sim_caliptra` Record item reserves the
   whole build estimate (the Project has Pre-Sim Commands), and the first item
   runs under the Flow's claim. Do not file either again.
-- Stealth Mode is on in this Project: a commit message that contains
-  "booley" is refused.
 - Parallel sub-agents share the host Sandbox cap (`[sandbox] max_sessions`,
   default 4); new Sandbox starts are refused at capacity.

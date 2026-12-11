@@ -25,7 +25,6 @@ from typing import Any, ClassVar
 
 from booley.core.atomic_files import atomic_write_json
 from booley.core.build_paths import work_root_for
-from booley.core.directories import make_directories
 from booley.core.timefmt import format_duration, utc_now_rfc3339
 from booley.flows import eda_parsers
 from booley.flows.cli_help import CliHelp
@@ -62,7 +61,7 @@ from booley.flows.run_log import RUN_LOG_NAME, persist_run_log
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.terminal_progress import ProgressText
 from booley.flows.tool_runs import setup_runner
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_setup
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
     EXIT_FAILURE,
@@ -73,9 +72,11 @@ from booley.runtime.platform_paths import posix_relpath
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import (
     LINT_EDA_TOOL_FAMILIES,
+    FuseSocError,
     MissingTargetToplevelError,
     TargetHandle,
     TargetInspection,
+    TargetResolutionError,
 )
 from booley.targets.flow_names import config_section
 
@@ -265,7 +266,7 @@ class _PreparedLintTarget:
     """One fully resolved lint unit, ready for the first EDA command."""
 
     command: list[str]
-    resolved: fusesoc_registry.ResolvedTarget
+    resolved: target_setup.ResolvedTarget
     result: LintConfigResult
     attempt_token: str = ""
     project_paths: ProjectSourcePaths = field(default_factory=ProjectSourcePaths)
@@ -276,7 +277,7 @@ class _PreparedLintCommand:
     """A lint command plus the authentication data used to interpret it."""
 
     command: list[str]
-    resolved: fusesoc_registry.ResolvedTarget
+    resolved: target_setup.ResolvedTarget
     attempt_token: str
     project_paths: ProjectSourcePaths = field(default_factory=ProjectSourcePaths)
 
@@ -501,7 +502,7 @@ def _require_declared_toplevel(inspection: TargetInspection, project_root: Path)
     hdl_files = [
         resolved
         for resolved in (
-            fusesoc_registry.ResolvedFile(
+            target_setup.ResolvedFile(
                 name=item.path, file_type=item.file_type, is_include=item.is_include
             )
             for item in inspection.setup_inputs
@@ -768,7 +769,7 @@ class LintFlow(BuiltinFlow[LintRequest]):
 
         announce_unit("configure", target=target.selector)
         build_root = work_root_for(self.args.work_dir, "lint", target.selector)
-        resolved = fusesoc_registry.resolve_target_handle(
+        resolved = target_setup.resolve_target_handle(
             target,
             build_root=build_root,
             runner=setup_runner(self.name, target.selector, "lint_prepare"),
@@ -808,18 +809,19 @@ class LintFlow(BuiltinFlow[LintRequest]):
         :meth:`_prepare_lint_command` (which runs ``fusesoc run --setup`` to
         resolve the build dir), dry-run **does not resolve**. It shows the
         ``fusesoc run --setup`` command resolution *would* execute (via
-        :func:`fusesoc_registry.setup_command_for_handle`, a cheap ``.core`` YAML read — no
+        :func:`target_setup.setup_command_for_handle`, a cheap ``.core`` YAML read — no
         subprocess, works on the host with no ``fusesoc`` on PATH) chained to the
         deterministic lint ``make``. The previewed ``make -C`` names the outer
-        build root; resolution nests the Makefile one level deeper, so the
+        build root; resolution nests the Makefile one level deeper and adds the
+        temporary ignored-directories file, so the
         preview shows *what would run*, not a byte-exact runnable command. An
         an unauthored Target yields a clean ``ERROR`` entry, while invalid EDA
         metadata raises for the plan collector to record.
         """
         build_root = work_root_for(self.args.work_dir, "lint", target.selector)
         try:
-            setup_cmd = fusesoc_registry.setup_command_for_handle(target, build_root=build_root)
-        except fusesoc_registry.TargetResolutionError as exc:
+            setup_cmd = target_setup.setup_command_for_handle(target, build_root=build_root)
+        except TargetResolutionError as exc:
             return [f"ERROR: lint dry-run: {exc}"]
         rel = edam_layer.relpath_for_make(build_root, self.args.work_dir)
         family = _lint_eda_tool_family(target.eda_tool)
@@ -844,7 +846,7 @@ class LintFlow(BuiltinFlow[LintRequest]):
         for target in targets:
             try:
                 units.append(self._lint_work_unit(target))
-            except (fusesoc_registry.FuseSocError, OSError, ValueError) as exc:
+            except (FuseSocError, OSError, ValueError) as exc:
                 errors.append(f"{target.selector}: {exc}")
         return FlowPlan(
             flow="lint", mode="lint", work_units=tuple(units), aggregate_errors=tuple(errors)
@@ -888,7 +890,7 @@ class LintFlow(BuiltinFlow[LintRequest]):
         """Inspect a Target, tolerating only the supported legacy no-top shape."""
         try:
             return TargetCatalog.build(target.project_root).inspect(target)
-        except fusesoc_registry.FuseSocError as exc:
+        except FuseSocError as exc:
             if not isinstance(exc, MissingTargetToplevelError) and not target.doctor_private:
                 raise
             return None
@@ -1018,7 +1020,7 @@ class LintFlow(BuiltinFlow[LintRequest]):
         return prepared, errors
 
     def _record_coverage_facts(
-        self, result: LintConfigResult, resolved: fusesoc_registry.ResolvedTarget, family: str
+        self, result: LintConfigResult, resolved: target_setup.ResolvedTarget, family: str
     ) -> bool:
         """Record what the resolution already knows; False = vacuous hard-fail.
 
@@ -1061,7 +1063,7 @@ class LintFlow(BuiltinFlow[LintRequest]):
         """Publish the numbered report, then refresh its flat latest alias."""
         report_dir = self.args.report_dir
         assert report_dir is not None, "every Flow entry resolves a report directory"
-        make_directories(report_dir)
+        self.make_report_dir(report_dir)
 
         warning_details = _build_warning_details(unique_warnings)
         errors = [{"target": cr.target, "message": cr.error} for cr in (errored or [])]

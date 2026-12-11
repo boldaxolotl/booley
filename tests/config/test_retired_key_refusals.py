@@ -40,7 +40,7 @@ from booley.flows.synth.backends.yosys import core as yosys_core
 from booley.flows.synth.ppa_config import resolve_ppa_recipe
 from booley.flows.synth.recipe import resolve_synth_mode
 from booley.flows.synth.timing import SynthMode
-from booley.fusesoc.fusesoc_registry import core_schema_errors
+from booley.fusesoc.core_schema import core_schema_errors
 from booley.mcp.endpoint_config import parse_endpoint_config
 from booley.mcp.endpoint_validation import validate_custom_endpoints
 from booley.mcp.registry import custom_directory
@@ -132,9 +132,12 @@ def _flows_audit(flows: dict) -> Callable[[Env], str]:
 
 
 def _models(raw: dict) -> Callable[[Env], str]:
-    return lambda _env: _raised(
-        lambda: agent_config.parse_models_section(raw, ("claude",), "claude")
-    )
+    return lambda _env: _raised(lambda: agent_config.parse_models_section(raw, "claude"))
+
+
+def _primary_provider_warning(env: Env) -> str:
+    env.mp.setenv("BOOLEY_PRIMARY_PROVIDER", "codex")
+    return _logged(lambda: agent_config.settings_from_data({}, lazy=False))
 
 
 def _sandbox_warning(toml: str) -> Callable[[Env], str]:
@@ -264,9 +267,7 @@ def _doctor_auth_auto(env: Env) -> str:
         "BOOLEY_DIR",
     ):
         env.mp.delenv(name, raising=False)
-    findings = credential_findings(
-        env.tmp, {"agent": {"clis": ["claude"], "default": "claude", "auth": "auto"}}
-    )
+    findings = credential_findings(env.tmp, {"agent": {"auth": "auto"}})
     return "\n".join(f"{item.message}\n{item.fix or ''}" for item in findings)
 
 
@@ -544,8 +545,33 @@ CASES: list[Refusal] = [
         "agent-primary",
         ("src/booley/audit/agent_schema.py::audit_agent_table",),
         "primary",
-        "[agent].clis",
+        "[agent] auth",
         lambda _env: _audit(agent_schema.audit_agent_table({"agent": {"primary": "claude"}})),
+    ),
+    Refusal(
+        "agent-cli-choice",
+        (f"{_AGENT}::retired_cli_keys",),
+        "default",
+        "[models]",
+        lambda _env: _raised(
+            lambda: agent_config.settings_from_data({"agent": {"default": "codex"}}, lazy=False)
+        ),
+    ),
+    Refusal(
+        "agent-cli-keys-ignored",
+        ("src/booley/audit/agent_schema.py::audit_agent_table",),
+        "clis",
+        None,
+        lambda _env: _audit(
+            agent_schema.audit_agent_table({"agent": {"clis": ["claude"], "default": "claude"}})
+        ),
+    ),
+    Refusal(
+        "primary-provider-env",
+        (f"{_AGENT}::settings_from_data",),
+        "BOOLEY_PRIMARY_PROVIDER",
+        None,
+        _primary_provider_warning,
     ),
     Refusal(
         "flows-tools",
@@ -585,16 +611,16 @@ CASES: list[Refusal] = [
     ),
     Refusal(
         "core-doctor-elab",
-        ("src/booley/fusesoc/fusesoc_registry.py::_check_booley_target_metadata",),
+        ("src/booley/fusesoc/core_schema.py::_check_booley_target_metadata",),
         "elab",
         "doctor: [sim]",
         _core_doctor_elab,
     ),
     Refusal(
         "doctor-auth-auto",
-        ("src/booley/harness/doctor.py::_check_auth_recorded",),
+        ("src/booley/harness/doctor_agent_credentials.py::_check_auth_recorded",),
         "'auto'",
-        'auth = "api_key"',
+        'claude = "api_key"',
         _doctor_auth_auto,
     ),
     Refusal(

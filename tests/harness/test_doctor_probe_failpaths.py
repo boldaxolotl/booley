@@ -8,6 +8,7 @@ and that fake execute.
 from __future__ import annotations
 
 import importlib.metadata
+import shutil
 from pathlib import Path
 from typing import ClassVar
 
@@ -20,13 +21,9 @@ from booley.harness import doctor
 from booley.runtime import agents as runtime_agents
 from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
 from tests.diagnostic_helpers import _Rec, _record_environment
+from tests.harness.doctor_environment_support import place_in_hand_written_sandbox
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
-from tests.harness.doctor_run_support import (
-    enter_sandbox,
-    finding_messages,
-    run_doctor,
-    write_project,
-)
+from tests.harness.doctor_run_support import finding_messages, run_doctor, write_project
 from tests.subprocess_budget import run_bounded_child
 
 
@@ -79,12 +76,12 @@ _CODEX_MISSING = (
 )
 def test_backend_health_row(project, monkeypatch, cli, deep, rows):
     root, _calls = project
-    enter_sandbox(monkeypatch)
-    config = root / ".booley" / "booley.toml"
-    # Bytes keep LF on Windows, where Doctor would report a CRLF checkout.
-    config.write_bytes(
-        config.read_bytes().replace(b"[agent]", f'[agent]\ndefault = "{cli}"'.encode())
-    )
+    # This Sandbox lacks the Codex CLI.
+    which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name: None if name == "codex" else which(name))
+    # A hand-written Sandbox offers only its BOOLEY_AGENT_APP, which the backend then serves.
+    place_in_hand_written_sandbox(monkeypatch)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", cli)
 
     result = run_doctor(root, deep=deep)
 

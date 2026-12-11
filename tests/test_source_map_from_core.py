@@ -1,6 +1,6 @@
 """Tests for the .core -> RTL/TB source-map primitives (ADR 0026 follow-through).
 
-Covers ``fusesoc_registry.classified_sources`` and ``source_dirs_from_core`` -
+Covers ``target_sources.classified_sources`` and ``source_dirs_from_core`` -
 the subprocess-free partition of design sources by the ``tags:[tb]`` marker that
 replaced the retired ``[sources.*]`` config as the single source of truth.
 """
@@ -12,7 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from booley.fusesoc.fusesoc_registry import FuseSocError, classified_sources, source_dirs_from_core
+from booley.fusesoc.target_sources import classified_sources, source_dirs_from_core
+from booley.targets.domain import FuseSocError
 from tests.conftest import symlink_or_skip
 
 
@@ -175,11 +176,11 @@ def test_source_dirs_from_core(tmp_path: Path, body: str, expected: tuple[list[s
 
 
 def test_core_source_symlink_normalizes_to_tracked_repo_path(tmp_path: Path):
-    """A core in the Booley Directory may expose repository sources through a symlink."""
+    """A nested core may expose repository sources through a symlink."""
     (tmp_path / "src" / "rtl").mkdir(parents=True)
     (tmp_path / "src" / "rtl" / "dut.sv").write_text("module dut; endmodule\n")
-    core_dir = tmp_path / ".booley" / "cores"
-    core_dir.mkdir(parents=True)
+    core_dir = tmp_path / "hw"
+    core_dir.mkdir()
     symlink_or_skip(core_dir / "src", tmp_path / "src", target_is_directory=True)
     _write_core(
         core_dir / "dut.core",
