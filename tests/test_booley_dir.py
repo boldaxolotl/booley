@@ -6,6 +6,7 @@ import os
 import shutil
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -901,14 +902,16 @@ def test_build_folder_never_recreates_a_booley_directory_removed_while_staging(
     booley.mkdir()
     if existing:
         (booley / name).mkdir()
-        real_check = booley_dir_module._is_self_ignoring  # pyright: ignore[reportPrivateUsage]
+        real_open = os.open
+        removed: list[Path] = []
 
-        def removed_before_repair(gitignore: Path) -> bool:
-            result = real_check(gitignore)
-            shutil.rmtree(booley)
-            return result
+        def removed_before_staging(path: str | Path, *args: Any, **kwargs: Any) -> int:
+            if not removed and Path(path).name.startswith("..gitignore."):
+                removed.append(Path(path))
+                shutil.rmtree(booley)
+            return real_open(path, *args, **kwargs)
 
-        monkeypatch.setattr(booley_dir_module, "_is_self_ignoring", removed_before_repair)
+        monkeypatch.setattr(os, "open", removed_before_staging)
     else:
         real_mkdtemp = booley_dir_module.tempfile.mkdtemp
 
