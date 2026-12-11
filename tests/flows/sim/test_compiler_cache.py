@@ -130,7 +130,9 @@ def test_cache_below_the_mounted_common_folder_makes_it_self_ignoring(
     root, _data = project
     mount = tmp_path / "mount"
     mount.mkdir()
-    monkeypatch.setattr("booley.flows.sim.compiler_cache.PROJECT_DATA_MOUNT_PATH", str(mount))
+    monkeypatch.setattr(  # boundary: the Sandbox mounts the Booley Directory at a fixed path
+        "booley.flows.sim.compiler_cache.PROJECT_DATA_MOUNT_PATH", str(mount)
+    )
     cache = mount / "common" / ".runtime" / "compiler-cache" / "ccache"
     policy = resolve_policy(root, {COMPILER_CACHE_ROOT_ENV: str(cache)})
     environment = {**policy.environment(), "PATH": str(fake_ccache(tmp_path / "tools"))}
