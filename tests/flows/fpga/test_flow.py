@@ -1090,17 +1090,21 @@ def test_invalid_synth_waiver_list_refuses_the_fpga_run(
     assert vivado.calls() == []
 
 
-def test_judged_run_fails_on_the_drc_multi_driven_count_alone() -> None:
+def test_judged_run_fails_on_the_drc_multi_driven_count_alone(
+    tmp_path: Path, vivado: FakeVivado
+) -> None:
     """The DRC count stays fail-closed when the trace names no multi-driven net."""
-    cur = _passing_fpga(synth_waivers=(), structural_findings=(), multi_driven=2)
+    _write_project_config(tmp_path)
+    _judge_with(tmp_path)
+    vivado.answer(synth={_TRACE_FILE: ""}, metrics={"multi_driven_count": 2})
 
-    assert (cur.has_critical, cur.passed) == (True, False)
-    (line,) = FpgaImplFlow._structural_note_lines("cfg", cur)
-    assert "CRITICAL" in line
-    assert line.endswith(" -- 2 multi-driven")
-    assert FpgaImplFlow._format_failure_summary("cfg", cur) == (
-        "cfg: critical conditions: 2 multi-driven"
-    )
+    outcome, report = _run_fpga(tmp_path)
+
+    assert outcome.exit_code == EXIT_FAILURE, outcome.report_text
+    assert report["passed"] is False
+    assert "critical conditions: 2 multi-driven" in outcome.report_text
+    reasons = report["implementation"]["status"]["failure_reasons"]
+    assert reasons == ["critical structural conditions were detected: 2 multi-driven"]
 
 
 def _without_xdc(resolved: ResolvedTarget) -> ResolvedTarget:

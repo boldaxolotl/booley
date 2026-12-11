@@ -676,7 +676,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             work_root, min_mtime=result.dispatched_unix
         )
         metric_dict["exit_code"] = 0 if route_completed else result.returncode
-        metrics = self._metrics_with_allowances(
+        metrics = self._metrics_with_structural_policy(
             metric_dict, result.duration_s, prepared.synth_waivers
         )
         metrics.route_completed = route_completed
@@ -867,7 +867,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             return None
         parsed = fpga_edam.parse_fpga_reports(hit.report_text)
         parsed["exit_code"] = 0
-        metrics = self._metrics_with_allowances(parsed, 0.0, waivers)
+        metrics = self._metrics_with_structural_policy(parsed, 0.0, waivers)
         if structural:
             metrics.structural_findings = fpga_structural.parse_structural_findings(
                 hit.structural_text
@@ -1014,7 +1014,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             dirs.setdefault(role, run_dir)
         return artifacts.artifacts_block(self.args.work_dir, dirs=dirs).get("dirs", {})  # type: ignore[return-value]
 
-    def _metrics_with_allowances(
+    def _metrics_with_structural_policy(
         self,
         raw: dict[str, Any],
         elapsed_s: float,
