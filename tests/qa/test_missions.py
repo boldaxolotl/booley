@@ -2,10 +2,8 @@
 
 import json
 import re
-import sqlite3
 import subprocess
 import sys
-from contextlib import closing
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -16,7 +14,7 @@ from tests.time_budget import hang_guard_s
 from booley.core.timefmt import parse_timestamp
 from booley.flows.job_estimates import ResourceEstimator
 from booley.measurement.metrics_file import parse_metrics_as_written
-from booley.runtime.admission_db import admission_db_path
+from booley.runtime.admission_db import admission_db_path, open_read
 from booley.runtime.paths import skills_dir
 from booley.runtime.qa_skill_selection import QA_SKILL_NAMES
 from booley.runtime.resource_history import (
@@ -177,7 +175,7 @@ def _run_history_helper(*args: str | Path) -> subprocess.CompletedProcess[str]:
 
 
 def _edited_rows(db: Path, phase: str) -> list[tuple[Any, ...]]:
-    with closing(sqlite3.connect(db)) as conn:
+    with open_read(db) as conn:
         assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
         return conn.execute(
             "SELECT peak_memory_mb, peak_swap_mb, finished_at, finished_epoch, record_json "
