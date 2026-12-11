@@ -1126,6 +1126,10 @@ def test_resume_from_simulation_json_locks_finalizes_verifies_and_skips_complete
     assert resumed.result.exit_code == 0, resumed.result.outcome.report_text
     assert resumed.launched == [("sim", ("t1",))]
     assert _read_json(sim_json)["complete"] is True
+    # The origin stays: the resumed run's report names its Record and evidence.
+    origin = validated.origin_invocation
+    assert (origin / ".resumed").is_file()
+    assert SimulateFlow().report_run_kept(origin) is True
 
 
 def _resume_traced_plain_run(plain_root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:

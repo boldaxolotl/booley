@@ -27,6 +27,7 @@ from .record import (
     SimulationRecordPlan,
     SimulationRecordRecoveryStatus,
     ValidatedResumeManifest,
+    mark_resumed,
 )
 from .record.planning import (
     SimulationRecordWorkloadMismatchError,
@@ -410,6 +411,8 @@ class SimulationRecordResumeMixin:
             self.publication_resources.enter_context(
                 SimulationRecord().resume_origin_lock(validated)
             )
+            # Under the origin lock, so the Flow-start cleanup cannot claim the origin first.
+            mark_resumed(validated.origin_invocation)
         except (OSError, ValueError) as exc:
             return EndpointOutcome(
                 exit_code=EXIT_ERROR,

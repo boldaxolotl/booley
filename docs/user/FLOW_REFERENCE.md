@@ -177,10 +177,12 @@ holds an `active` file.
 
 Use `tail -F` for `run.log`, because Booley replaces it as it updates.
 
-Transcripts collect under `build/flow-console/` in the Booley Directory and
-are never cleaned up automatically. Delete finished ones when you need the space,
-but leave any directory that contains an `active` file: that run is still
-going. Quiet runs, dry runs, and `--help` create no transcript.
+Transcripts collect under `build/flow-console/` in the Booley Directory. When
+any Flow starts, Booley deletes the finished ones older than
+`[retention] flow_reports_days`, the same age as reports (see
+[Cleaning up reports](#cleaning-up-reports)). A directory that contains an
+`active` file belongs to a run that is still going and is kept. Quiet runs,
+dry runs, and `--help` create no transcript.
 
 ## Reading results
 
@@ -223,13 +225,28 @@ deletes them:
 | Run started by | Reports | Cleaned up |
 |---|---|---|
 | The Developer Agent | `job_logs/<session>/` in the main checkout's Booley Directory, from any checkout | Not automatically; see below. |
-| You, from the CLI | `build/flow-reports/` in the Booley Directory of the checkout you run in, or `--report-dir` | With the worktree, for a run in a linked worktree. |
+| You, from the CLI | `build/flow-reports/` in the Booley Directory of the checkout you run in, or `--report-dir` | When the same Flow starts again in that checkout, once older than `[retention] flow_reports_days`; and with the worktree, for a run in a linked worktree. A `--report-dir` is never cleaned. |
 
-In the main checkout nothing removes them, and coverage runs in particular
-grow to gigabytes. Delete the run folders under `build/flow-reports/` and the
-sessions under `job_logs/` you don't need, when no run is active. Keep a run
-you may still [resume](FLOW-SIM.md#resuming-an-interrupted-run), and the run a
-resumed run continued from.
+When a Flow starts, Booley deletes that Flow's run folders under
+`build/flow-reports/` in the checkout it runs in once they are older than
+`[retention] flow_reports_days` days: 30 unless you set it (see
+[Old Flow output](CONFIG.md#old-flow-output-retention)). Set it to `0` to keep
+everything. Booley always keeps:
+
+- a run that is still going;
+- a Simulation run you can still
+  [resume](FLOW-SIM.md#resuming-an-interrupted-run), and the run a resumed run
+  continued from;
+- the latest per-Target copies at the top of `build/flow-reports/`, such as
+  `sim.json`.
+
+Each Flow deletes only its own run folders, so a Flow you no longer run keeps
+its old ones until you delete them. A deleted run can leave an empty
+`.pruned-<N>` folder, which stops its number from being given to a new run. A
+folder Booley cannot delete stays and is tried again at the next start.
+
+Agent runs under `job_logs/` are not deleted automatically: delete the
+sessions you don't need when no run is active.
 
 ### Cleaning up Simulation builds
 

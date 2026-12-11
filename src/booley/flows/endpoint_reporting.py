@@ -9,12 +9,13 @@ import subprocess
 import sys
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol
+from typing import IO, TYPE_CHECKING, Any, ClassVar, Protocol
 
 from booley.core.atomic_files import atomic_write_json
 from booley.core.booley_dir import create_build_folder
 from booley.core.directories import make_directories
 from booley.core.timefmt import utc_now_rfc3339
+from booley.flows import state_retention
 from booley.presentation.colors import strip_ansi
 from booley.runtime.endpoint_execution import (
     EXIT_SUCCESS,
@@ -46,13 +47,19 @@ class ReportRootEndpoint(RunRootEndpoint, Protocol):
     def args(self) -> Any: ...
 
 
+class ReportRunEndpoint(Protocol):
+    """Endpoint state holding the run lock of its reserved run folder."""
+
+    _report_run_hold: IO[bytes] | None
+
+
 class ElapsedClockEndpoint(Protocol):
     """Endpoint state needed to track elapsed wall time."""
 
     _start_time: float
 
 
-class ReportingEndpoint(ReportRootEndpoint, ElapsedClockEndpoint, Protocol):
+class ReportingEndpoint(ReportRootEndpoint, ElapsedClockEndpoint, ReportRunEndpoint, Protocol):
     """Endpoint state and hooks consumed by artifact and console reporting."""
 
     endpoint_kind: ClassVar[str]
@@ -286,6 +293,10 @@ def next_invocation_dir(endpoint: ReportingEndpoint, report_dir: Path) -> Path:
             # A concurrent same-endpoint writer claimed this number after our
             # scan. Re-scan and reserve the next one instead of failing.
             continue
+        if endpoint.endpoint_kind == "flow":
+            # The held lock marks the run folder live for the Flow-start cleanup.
+            state_retention.release_report_run(endpoint._report_run_hold)
+            endpoint._report_run_hold = state_retention.hold_report_run(inv_dir)
         return inv_dir
 
 
@@ -339,7 +350,14 @@ def write_report(endpoint: ReportingEndpoint, result: EndpointOutcome) -> Path |
     flat_path = report_dir / f"{endpoint.name}.json"
     atomic_write_json(flat_path, report)
     endpoint._reserved_invocation_dir = None
+    release_report_run(endpoint)
     return inv_path
+
+
+def release_report_run(endpoint: ReportRunEndpoint) -> None:
+    """Release the run lock of the endpoint's run folder, if it holds one."""
+    state_retention.release_report_run(endpoint._report_run_hold)
+    endpoint._report_run_hold = None
 
 
 def _process_resources() -> dict[str, float] | None:

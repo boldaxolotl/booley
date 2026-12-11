@@ -14,7 +14,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import IO, TYPE_CHECKING, Any, ClassVar
 
 from booley.config.flow_enablement import flow_enabled
 from booley.flows import endpoint_admission, endpoint_reporting, endpoint_session
@@ -106,6 +106,8 @@ class EndpointState(ABC):
         self._display_identity = DisplayIdentity.current(invocation_id)
         self._invocation_id = self._display_identity.invocation_id
         self._reserved_invocation_dir: Path | None = None
+        # The run lock held on the reserved run folder of a Flow (``state_retention``).
+        self._report_run_hold: IO[bytes] | None = None
         self._report_build_booley_dir: Path | None = None
         # The checkout and existing Booley Directory a run must not recreate.
         self._run_roots: tuple[Path, Path | None] | None = None
@@ -143,6 +145,10 @@ class EndpointState(ABC):
         target = self._selected_target
         targets = target.split(",") if isinstance(target, str) else target
         self.set_report_targets([item.strip() for item in targets if item.strip()])
+
+    def report_run_kept(self, run: Path) -> bool:  # noqa: ARG002 — hook; Simulation keeps unfinished runs
+        """Whether the Flow-start cleanup must keep this Flow's old run folder *run*."""
+        return False
 
     def refresh_report_detail(self, result: EndpointOutcome) -> None:  # noqa: B027 — optional hook with a no-op default
         """Refresh derived report detail before it is written; most endpoints have none."""

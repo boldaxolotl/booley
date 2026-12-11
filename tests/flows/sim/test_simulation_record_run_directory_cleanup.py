@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -17,6 +18,7 @@ from booley.core.file_lock import LockContentionError, acquire_file_lock
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import run_directory as run_directory_module
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError, canonical_json_bytes
+from booley.flows.sim.record.projection import SIMULATION_PROJECTION_SCHEMA
 from booley.flows.sim.record.run_directory import (
     RunDirectory,
     claimed_run_directory,
@@ -553,6 +555,37 @@ def test_doctor_keeps_an_invocation_whose_run_view_it_cannot_clean(
     assert (leftover / "out.log").read_bytes() == b"partial"
     assert remove_dead_invocation(invocation, tmp_path) is True
     assert not leftover.exists()
+
+
+def test_retention_keeps_an_unfinished_record_and_deletes_a_finished_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reports, manifest, _executions, leftover = _killed_with_leftover(
+        tmp_path, monkeypatch, tmp_path / ".booley/build/flow-reports"
+    )
+    killed = manifest.parents[2]
+    finished = killed.parent / str(int(killed.name) + 1)
+    (finished / "targets" / "sim_0").mkdir(parents=True)
+    (finished / "targets" / "sim_0" / "simulation.json").write_bytes(
+        canonical_json_bytes({"$schema": SIMULATION_PROJECTION_SCHEMA, "complete": True})
+    )
+    (finished / "report.json").write_bytes(b"{}\n")
+    (killed.parent / str(int(killed.name) + 2)).mkdir()
+    now = time.time()
+    for invocation in (killed, finished):
+        for path in (*invocation.iterdir(), invocation):
+            os.utime(path, (now - 40 * 86_400, now - 40 * 86_400))
+
+    from booley.flows.state_retention import clean_checkout_state
+
+    clean_checkout_state(
+        tmp_path, tmp_path / ".booley", flow="sim", keeps=SimulateFlow().report_run_kept, now=now
+    )
+
+    assert manifest.is_file()
+    assert (leftover / "out.log").read_bytes() == b"partial"
+    assert not finished.exists()
+    assert reports.is_dir()
 
 
 def test_doctor_leaves_an_invocation_outside_the_booley_directory(

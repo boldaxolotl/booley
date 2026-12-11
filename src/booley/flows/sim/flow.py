@@ -108,6 +108,7 @@ from .record import (
     SimulationRecordPlan,
     SimulationRecordPolicy,
     ValidatedResumeManifest,
+    simulation_run_kept,
     validate_resume_manifest,
 )
 from .record.coverage_execution import CoverageAggregateError, CoverageAggregateExecutor
@@ -323,6 +324,10 @@ class SimulateFlow(
     def _resolve_job_class(self) -> str:
         """Simulation is a memory-admitted Sandbox workload."""
         return job_slots.CLASS_MEMORY
+
+    def report_run_kept(self, run: Path) -> bool:
+        """Keep an unfinished or resumed Simulation run folder from the Flow-start cleanup."""
+        return simulation_run_kept(run)
 
     def _next_invocation_dir(self, report_dir: Path) -> Path:
         """Acquire the Simulation producer lock before publishing its directory."""

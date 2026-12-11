@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
@@ -95,6 +96,38 @@ def remove_dead_invocation(invocation: Path, project_root: Path) -> bool:
     return True
 
 
+_RESUMED_MARKER = ".resumed"
+
+
+def mark_resumed(invocation: Path) -> None:
+    """Mark *invocation* as the origin a resume continued, so the Flow-start cleanup keeps it.
+
+    The resumed run's report names the origin's Record and evidence, wherever that
+    report lives. Raises ``OSError`` when the marker cannot be written.
+    """
+    (invocation / _RESUMED_MARKER).touch()
+
+
+def simulation_run_kept(invocation: Path) -> bool:
+    """Whether the Flow-start cleanup must keep Simulation run folder *invocation*.
+
+    It is kept when a resume continued it, or when any of its Simulation Records did
+    not finish (a resume can continue it) or cannot be read.
+    """
+    if os.path.lexists(invocation / _RESUMED_MARKER):
+        return True
+    try:
+        checkpoints = sorted((invocation / "targets").glob("*/simulation.json"))
+        for checkpoint in checkpoints:
+            recovery = probe_simulation_checkpoint(checkpoint)
+            if recovery is not None and not recovery.complete:
+                return True
+    except (OSError, ValueError) as exc:  # SimulationRecordIntegrityError is a ValueError
+        logger.info("keeping %s: its Simulation Record cannot be read: %s", invocation, exc)
+        return True
+    return False
+
+
 def _sweep_invocation(invocation: Path, project_data: Path, main_dir: Path) -> bool:
     """Sweep every record of *invocation*; return whether each one's Run Views are gone."""
     swept = True
@@ -140,4 +173,9 @@ def _sweep_record(checkpoint: Path, project_data: Path, main_dir: Path) -> bool:
     return cleaned
 
 
-__all__ = ["remove_dead_invocation", "sweep_dead_run_directories"]
+__all__ = [
+    "mark_resumed",
+    "remove_dead_invocation",
+    "simulation_run_kept",
+    "sweep_dead_run_directories",
+]

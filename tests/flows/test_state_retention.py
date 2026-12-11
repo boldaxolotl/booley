@@ -1,0 +1,500 @@
+"""A Flow start deletes the checkout's old Flow reports and Flow console transcripts (#7254)."""
+
+from __future__ import annotations
+
+import logging
+import os
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
+from types import ModuleType
+from unittest import mock
+
+import pytest
+
+from booley.core import booley_dir_parts
+from booley.core.booley_dir import BooleyPaths
+from booley.flows import endpoint_reporting
+from booley.flows.endpoint_state import EndpointState
+from booley.flows.lint.flow import LintFlow
+from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult
+from booley.runtime.runtime_context import RuntimeLocation
+from tests.conftest import symlink_or_skip
+from tests.flows.invocation_doubles import replace_run
+from tests.sandbox_venue_fake import place
+
+DAY = 86_400.0
+_RETENTION_LOGGER = "booley.flows.state_retention"
+
+
+def _retention() -> ModuleType:
+    """The cleanup module, imported per test so each test fails on its own without it."""
+    from booley.flows import state_retention
+
+    return state_retention
+
+
+def _booley_dir(root: Path, config: str = "") -> Path:
+    (root / ".booley").mkdir(exist_ok=True)
+    (root / ".booley" / "booley.toml").write_text(config, encoding="utf-8", newline="\n")
+    return BooleyPaths.for_checkout(root).checkout_dir
+
+
+def _reports(booley_dir: Path) -> Path:
+    return booley_dir_parts.FLOW_REPORTS.under(booley_dir)
+
+
+def _console(booley_dir: Path) -> Path:
+    return booley_dir_parts.FLOW_CONSOLE.under(booley_dir)
+
+
+def _back_date(path: Path, days: float, now: float) -> None:
+    """Make *path* and its direct entries *days* old, without following links."""
+    when = now - days * DAY
+    entries = [] if path.is_symlink() or not path.is_dir() else list(path.iterdir())
+    for entry in (*entries, path):
+        if entry.is_symlink():
+            if os.utime not in os.supports_follow_symlinks:
+                continue
+            os.utime(entry, (when, when), follow_symlinks=False)
+        else:
+            os.utime(entry, (when, when))
+
+
+def _run_folder(
+    flow_dir: Path, number: int, days: float, now: float, *, report: bool = True
+) -> Path:
+    run = flow_dir / str(number)
+    run.mkdir(parents=True)
+    (run / "tool.log").write_bytes(b"log\n")
+    if report:
+        (run / "report.json").write_bytes(b"{}\n")
+    _back_date(run, days, now)
+    return run
+
+
+def _transcript(
+    console: Path, name: str, days: float, now: float, *, active: bool = False
+) -> Path:
+    directory = console / name
+    directory.mkdir(parents=True)
+    (directory / "tool-output.log").write_bytes(b"output\n")
+    if active:
+        (directory / "active").write_bytes(b"")
+    _back_date(directory, days, now)
+    return directory
+
+
+def _clean(
+    root: Path,
+    booley_dir: Path,
+    now: float,
+    *,
+    flow: str = "lint",
+    keeps: Callable[[Path], bool] = lambda _run: False,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
+    _retention().clean_checkout_state(
+        root, booley_dir, flow=flow, keeps=keeps, now=now, clock=clock
+    )
+
+
+def _start_lint(root: Path, monkeypatch: pytest.MonkeyPatch, *extra: str) -> ExecutionResult:
+    """Start ``booley flow lint`` in *root* with an ordinary run that reports success."""
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
+    flow = LintFlow()
+    replace_run(monkeypatch, flow, lambda: EndpointOutcome(report_text="lint ok"))
+    with mock.patch.object(EndpointState, "admission", return_value=nullcontext(None)):
+        return flow.execute_cli(["--target", "demo", "--work-dir", str(root), *extra])
+
+
+def _files(tree: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(tree).as_posix(): path.read_bytes()
+        for path in sorted(tree.rglob("*"))
+        if path.is_file()
+    }
+
+
+def test_flow_start_deletes_old_report_runs_and_transcripts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    lint = _reports(booley_dir) / "lint"
+    old_run = _run_folder(lint, 1, 40, now)
+    new_run = _run_folder(lint, 2, 1, now)
+    (_reports(booley_dir) / "lint.json").write_bytes(b"{}\n")
+    _back_date(_reports(booley_dir) / "lint.json", 40, now)
+    old_transcript = _transcript(_console(booley_dir), "invocation-old", 40, now)
+    new_transcript = _transcript(_console(booley_dir), "invocation-new", 1, now)
+
+    result = _start_lint(tmp_path, monkeypatch)
+
+    assert result.exit_code == 0, result.outcome.report_text
+    assert not old_run.exists()
+    assert not old_transcript.exists()
+    assert (new_run / "report.json").is_file()
+    assert (new_transcript / "tool-output.log").is_file()
+    assert (_reports(booley_dir) / "lint.json").is_file()
+    assert (lint / "3" / "report.json").is_file()
+
+
+@pytest.mark.parametrize(
+    ("days", "deleted"), [(29, False), (31, True)], ids=["29-days-kept", "31-days-deleted"]
+)
+def test_age_cut_off(tmp_path: Path, days: int, deleted: bool) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path, "[retention]\nflow_reports_days = 30\n")
+    run = _run_folder(_reports(booley_dir) / "lint", 1, days, now)
+    _run_folder(_reports(booley_dir) / "lint", 2, 0, now)
+    transcript = _transcript(_console(booley_dir), "invocation-a", days, now)
+
+    _clean(tmp_path, booley_dir, now)
+
+    assert run.exists() is not deleted
+    assert transcript.exists() is not deleted
+
+
+def test_zero_days_keeps_everything(tmp_path: Path) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path, "[retention]\nflow_reports_days = 0\n")
+    run = _run_folder(_reports(booley_dir) / "lint", 1, 400, now)
+    transcript = _transcript(_console(booley_dir), "invocation-a", 400, now)
+
+    _clean(tmp_path, booley_dir, now)
+
+    assert (run / "report.json").is_file()
+    assert (transcript / "tool-output.log").is_file()
+
+
+@contextmanager
+def _held(run: Path) -> Iterator[None]:
+    handle = _retention().hold_report_run(run)
+    assert handle is not None
+    try:
+        yield
+    finally:
+        _retention().release_report_run(handle)
+
+
+def _top_level_copies(reports: Path, now: float) -> list[Path]:
+    copies = [reports / name for name in ("lint.json", "synth_t.json", "lint_report.json")]
+    (reports / "lint").mkdir(parents=True)
+    for copy in copies:
+        copy.write_bytes(b"{}\n")
+        _back_date(copy, 400, now)
+    errors = reports / ".endpoint-errors"
+    errors.mkdir()
+    (errors / "e.json").write_bytes(b"{}\n")
+    _back_date(errors, 400, now)
+    return [*copies, errors]
+
+
+def _linked_run(lint: Path, outside: Path, now: float) -> list[Path]:
+    lint.mkdir(parents=True)
+    symlink_or_skip(lint / "1", outside, target_is_directory=True)
+    _back_date(lint / "1", 400, now)
+    return [lint / "1", outside]
+
+
+def _linked_flow_dir(lint: Path, outside: Path, now: float) -> list[Path]:
+    (outside / "1").mkdir()
+    (outside / "1" / "report.json").write_bytes(b"{}\n")
+    _back_date(outside / "1", 400, now)
+    lint.parent.mkdir(parents=True)
+    symlink_or_skip(lint, outside, target_is_directory=True)
+    return [lint, outside]
+
+
+def _linked_transcript(console: Path, outside: Path) -> list[Path]:
+    console.mkdir(parents=True)
+    symlink_or_skip(console / "invocation-link", outside, target_is_directory=True)
+    return [console / "invocation-link", outside]
+
+
+def _linked_lock_file(lint: Path, outside: Path, now: float) -> list[Path]:
+    run = _run_folder(lint, 1, 400, now)
+    symlink_or_skip(_retention().invocation_lock_path(run), outside / "report.json")
+    return [run, outside]
+
+
+def _subject(case: str, tmp_path: Path, booley_dir: Path, now: float) -> list[Path]:
+    """Build the 400-day-old item *case* names; return the paths that must survive unchanged."""
+    lint, console = _reports(booley_dir) / "lint", _console(booley_dir)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "report.json").write_bytes(b"outside\n")
+    builders: dict[str, Callable[[], list[Path]]] = {
+        "locked-run": lambda: [_run_folder(lint, 1, 400, now)],
+        "kept-by-flow": lambda: [_run_folder(lint, 1, 400, now)],
+        "no-report-no-lock-file": lambda: [_run_folder(lint, 1, 400, now, report=False)],
+        "active-transcript": lambda: [
+            _transcript(console, "invocation-live", 400, now, active=True)
+        ],
+        "top-level-copies": lambda: _top_level_copies(_reports(booley_dir), now),
+        "linked-run": lambda: _linked_run(lint, outside, now),
+        "linked-flow-dir": lambda: _linked_flow_dir(lint, outside, now),
+        "linked-transcript": lambda: _linked_transcript(console, outside),
+        "linked-lock-file": lambda: _linked_lock_file(lint, outside, now),
+    }
+    return builders[case]()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "locked-run",
+        "no-report-no-lock-file",
+        "active-transcript",
+        "top-level-copies",
+        "kept-by-flow",
+        "linked-run",
+        "linked-flow-dir",
+        "linked-transcript",
+        "linked-lock-file",
+    ],
+)
+def test_never_deletes(tmp_path: Path, case: str) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    kept = _subject(case, tmp_path, booley_dir, now)
+    snapshots = {path: _files(path) if path.is_dir() else path.read_bytes() for path in kept}
+    control = _transcript(_console(booley_dir), "invocation-done", 400, now)
+    control_run = (
+        None
+        if case == "linked-flow-dir"
+        else _run_folder(_reports(booley_dir) / "lint", 5, 400, now)
+    )
+
+    with _held(kept[0]) if case == "locked-run" else nullcontext():
+        _clean(
+            tmp_path, booley_dir, now, keeps=lambda run: case == "kept-by-flow" and run.name == "1"
+        )
+
+    for path in kept:
+        assert os.path.lexists(path), path
+        assert (_files(path) if path.is_dir() else path.read_bytes()) == snapshots[path]
+    assert not control.exists()
+    assert control_run is None or not control_run.exists()
+
+
+def test_dead_run_without_report_is_deleted(tmp_path: Path) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    lint = _reports(booley_dir) / "lint"
+    run = _run_folder(lint, 1, 400, now, report=False)
+    _retention().release_report_run(_retention().hold_report_run(run))
+    lock = _retention().invocation_lock_path(run)
+    assert lock.is_file()
+    _run_folder(lint, 2, 0, now)
+
+    _clean(tmp_path, booley_dir, now)
+
+    assert not run.exists()
+    assert not (lint / ".pruned-1").exists()
+    assert not lock.exists()
+
+
+def _partial_removal_keeps_the_number(root: Path) -> None:
+    """A removal that runs out of budget leaves the highest tombstone for the next start."""
+    now = time.time()
+    booley_dir = _booley_dir(root)
+    lint = _reports(booley_dir) / "lint"
+    _run_folder(lint, 1, 400, now)
+    run = _run_folder(lint, 2, 400, now)
+    (run / "more.log").write_bytes(b"more\n")
+    _back_date(run, 400, now)
+    tombstone = lint / ".pruned-2"
+
+    def clock() -> float:
+        # The budget runs out once the first file of the second run is removed.
+        started = tombstone.exists() and len(list(tombstone.iterdir())) < 3
+        return 100.0 if started else 0.0
+
+    _clean(root, booley_dir, now, clock=clock)
+
+    assert not (lint / "1").exists()
+    assert len(list(tombstone.iterdir())) == 2
+    _clean(root, booley_dir, now)
+    assert sorted(path.name for path in lint.iterdir()) == [".pruned-2"]
+    assert list(tombstone.iterdir()) == []
+
+
+def test_highest_number_stays_reserved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    lint = _reports(booley_dir) / "lint"
+    _run_folder(lint, 1, 400, now)
+    _run_folder(lint, 2, 400, now)
+
+    _clean(tmp_path, booley_dir, now)
+
+    assert sorted(path.name for path in lint.iterdir()) == [".pruned-2"]
+    assert list((lint / ".pruned-2").iterdir()) == []
+    _start_lint(tmp_path, monkeypatch)
+    assert (lint / "3" / "report.json").is_file()
+    partial = tmp_path / "partial"
+    partial.mkdir()
+    _partial_removal_keeps_the_number(partial)
+
+
+def test_custom_report_dir_is_never_cleaned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    custom = tmp_path / "custom"
+    custom_run = _run_folder(custom / "lint", 1, 400, now)
+    _run_folder(custom / "lint", 2, 400, now)
+    default_run = _run_folder(_reports(booley_dir) / "lint", 1, 400, now)
+    _run_folder(_reports(booley_dir) / "lint", 2, 0, now)
+
+    result = _start_lint(tmp_path, monkeypatch, "--report-dir", str(custom))
+
+    assert result.exit_code == 0, result.outcome.report_text
+    assert (custom_run / "report.json").is_file()
+    assert (custom / "lint" / "2" / "report.json").is_file()
+    assert (custom / "lint" / "3" / "report.json").is_file()
+    assert not default_run.exists()
+
+
+def test_disabled_flow_start_deletes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path, "[flows.lint]\nenabled = false\n")
+    run = _run_folder(_reports(booley_dir) / "lint", 1, 400, now)
+    transcript = _transcript(_console(booley_dir), "invocation-a", 400, now)
+
+    _start_lint(tmp_path, monkeypatch)
+
+    assert (run / "report.json").is_file()
+    assert (transcript / "tool-output.log").is_file()
+    _booley_dir(tmp_path, "[flows.lint]\nenabled = true\n")
+    _start_lint(tmp_path, monkeypatch)
+    assert not run.exists()
+    assert not transcript.exists()
+
+
+def test_deletion_error_never_changes_the_flow_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    lint = _reports(booley_dir) / "lint"
+    _run_folder(lint, 1, 400, now)
+    real_unlink = os.unlink
+
+    def failing_unlink(path: str | os.PathLike[str], *args: object, **kwargs: object) -> None:
+        if ".pruned-" in os.fspath(path):
+            raise PermissionError(13, "denied", os.fspath(path))
+        real_unlink(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    with caplog.at_level(logging.WARNING, logger=_RETENTION_LOGGER):
+        monkeypatch.setattr(os, "unlink", failing_unlink)  # boundary: the filesystem refuses
+        result = _start_lint(tmp_path, monkeypatch)
+        monkeypatch.setattr(os, "unlink", real_unlink)
+
+    assert result.exit_code == 0, result.outcome.report_text
+    assert (lint / "2" / "report.json").is_file()
+    assert (lint / ".pruned-1" / "report.json").is_file()
+    assert "cannot delete" in caplog.text and ".pruned-1" in caplog.text
+    _clean(tmp_path, booley_dir, time.time())
+    assert not (lint / ".pruned-1").exists()
+
+
+def test_run_lock_is_released_when_publication_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _booley_dir(tmp_path)
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
+    flow = LintFlow()
+    reserved: list[Path] = []
+
+    def run() -> EndpointOutcome:
+        folder = flow.reserve_invocation_dir()
+        assert folder is not None
+        reserved.append(folder)
+        return EndpointOutcome()
+
+    def refuse(*_args: object) -> None:
+        raise OSError("disk full")
+
+    replace_run(monkeypatch, flow, run)
+    monkeypatch.setattr(
+        endpoint_reporting, "_publish_report", refuse
+    )  # boundary: publication fails
+    with mock.patch.object(EndpointState, "admission", return_value=nullcontext(None)):
+        flow.execute_cli(["--target", "demo", "--work-dir", str(tmp_path)])
+
+    [folder] = reserved
+    assert _retention().invocation_lock_path(folder).is_file()
+    handle = _retention().hold_report_run(folder)
+    assert handle is not None
+    _retention().release_report_run(handle)
+
+
+def test_invalid_age_skips_cleanup_with_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path, "[retention]\nflow_reports_days = -1\n")
+    run = _run_folder(_reports(booley_dir) / "lint", 1, 400, now)
+    transcript = _transcript(_console(booley_dir), "invocation-a", 400, now)
+
+    with caplog.at_level(logging.WARNING, logger=_RETENTION_LOGGER):
+        _clean(tmp_path, booley_dir, now)
+
+    assert (run / "report.json").is_file()
+    assert (transcript / "tool-output.log").is_file()
+    assert "flow_reports_days" in caplog.text
+
+
+def test_budget_leaves_the_rest_for_the_next_start(tmp_path: Path) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    lint = _reports(booley_dir) / "lint"
+    first = _run_folder(lint, 1, 400, now)
+    second = _run_folder(lint, 2, 400, now)
+    _run_folder(lint, 3, 0, now)
+
+    def clock() -> float:
+        # The budget runs out once one run folder is gone.
+        return 100.0 if not os.path.lexists(lint / ".pruned-1") and not first.exists() else 0.0
+
+    _clean(tmp_path, booley_dir, now, clock=clock)
+
+    assert not first.exists()
+    assert (second / "report.json").is_file()
+    _clean(tmp_path, booley_dir, now)
+    assert not second.exists()
+    assert not (lint / ".pruned-2").exists()
+
+
+def test_read_only_file_gets_write_permission_and_is_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    lint = _reports(booley_dir) / "lint"
+    run = _run_folder(lint, 1, 400, now)
+    (run / "tool.log").chmod(0o444)
+    _back_date(run, 400, now)
+    _run_folder(lint, 2, 0, now)
+    real_unlink = os.unlink
+
+    def windows_unlink(path: str | os.PathLike[str], *args: object, **kwargs: object) -> None:
+        if not os.lstat(path).st_mode & 0o200:  # Windows refuses to delete a read-only file
+            raise PermissionError(13, "read-only", os.fspath(path))
+        real_unlink(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "unlink", windows_unlink)  # boundary: the platform's delete rule
+    _clean(tmp_path, booley_dir, now)
+    monkeypatch.setattr(os, "unlink", real_unlink)
+
+    assert not run.exists()
+    assert not (lint / ".pruned-1").exists()
