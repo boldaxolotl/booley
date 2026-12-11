@@ -1,9 +1,9 @@
 """Agent CLI credential checks shared by ``booley doctor`` and ``booley host doctor``.
 
 Grades each Agent CLI a Project allows: the recorded ``[agent] auth``, the
-gateway model and effort pin variables, the credential the policy needs, and
-the stored credential's permissions. On the host they read environment
-variables, stored credential file modes and login files.
+gateway model and effort pin variables and the credential the policy needs.
+``booley host doctor`` also checks the host's gateway hand-off and the stored
+credential's permissions, and defers a subscription sign-in to the Sandbox.
 """
 
 from __future__ import annotations
@@ -59,9 +59,12 @@ def is_sandbox_subscription(project: ProjectAudit | None, cli: str, auth_policy:
 
 
 def run_agent_credential_checks(
-    project: ProjectAudit, reporter: Reporter, *, checkout: Path | None = None
+    project: ProjectAudit, reporter: Reporter, *, checkout: Path | None = None, host: bool = False
 ) -> None:
-    """Run credential checks when the invocation profile includes agents."""
+    """Run credential checks when the invocation profile includes agents.
+
+    *host* is ``booley host doctor``'s run, which adds the host-only checks.
+    """
     if not reporter.agent_check_enabled("agent credential checks"):
         return
     reported, auto_choice = _report_agent_app_choice(reporter)
@@ -70,7 +73,8 @@ def run_agent_credential_checks(
     audit = _agent_audit(project, auto_choice)
     default_cli, allowed = audit.default_cli, audit.allowed
     _check_auth_recorded(project, audit.listed, reporter, checkout=checkout)
-    reporter.diagnostics(host_doctor.inspect_host_gateway_handoff())
+    if host:
+        reporter.diagnostics(host_doctor.inspect_host_gateway_handoff())
     # Pins apply to gateway-routed Codex only, so judge them under Codex's policy when it is listed.
     pin_cli = auth_token.APP_CODEX if auth_token.APP_CODEX in allowed else default_cli
     _check_gateway_model_pin(audit.policy(pin_cli), pin_cli, reporter)
@@ -86,6 +90,7 @@ def run_agent_credential_checks(
             required=cli in required,
             auto_choice=auto_choice,
             auth_policy=audit.policy(cli),
+            host=host,
         )
 
 
@@ -164,13 +169,14 @@ def _check_cli_credentials(
     required: bool,
     auto_choice: AgentAppChoice | None,
     auth_policy: str,
+    host: bool,
 ) -> None:
     """Audit one allowed Agent CLI's credential and policy."""
     if auth_policy == GATEWAY_AUTH:
         _check_gateway_cli(cli, reporter, auto_choice=auto_choice, required=required)
         return
     sandbox_sub = is_sandbox_subscription(project, cli, auth_policy)
-    if sandbox_sub and not runtime_context.inside_session_runtime():
+    if sandbox_sub and host:
         reporter.diagnostics(host_doctor.inspect_host_subscription_note(cli))
         return
     try:
@@ -198,7 +204,8 @@ def _check_cli_credentials(
         is_default=is_default,
         missing_fails=required and not is_default,
     )
-    _check_stored_credential_permissions(cli, auth_policy, reporter)
+    if host:
+        _check_stored_credential_permissions(cli, auth_policy, reporter)
 
 
 def _check_stored_credential_permissions(cli: str, auth_policy: str, reporter: Reporter) -> None:
