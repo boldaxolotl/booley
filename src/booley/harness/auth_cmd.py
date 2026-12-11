@@ -42,6 +42,10 @@ _MODE_DESC = {
 }
 
 
+_LABELS = {APP_CLAUDE: "Claude Code", APP_CODEX: "Codex"}
+_NO_CLI = "this Sandbox offers no Agent CLI"
+
+
 def _policy_note(policy: str, cli: str | None = None) -> None:
     """State the auth policy and where its credentials come from, in words.
 
@@ -130,40 +134,48 @@ def _status_booley_dir(project_root: Path) -> Path:
 
 
 def _report_status(app: str | None = None, project_root: Path | None = None) -> int:
-    """Report the launching process's credentials under the Project's policies.
+    """Report the launching process's credential for each Agent CLI the Sandbox offers.
 
-    In a Project every Agent CLI is reported under its own policy, Claude first; *app*
-    narrows the report to that CLI. The exit code is nonzero only when no
-    reported CLI has a usable credential.
+    Each CLI is reported under its own policy, Claude first; on the host every Agent
+    CLI is. *app* narrows the report to that CLI. The exit code is nonzero when *app*
+    is not offered, or no reported CLI has a usable credential.
     """
     from booley.config import agent_app
-    from booley.config.agent import (
-        DEFAULT_AUTH,
-        VALID_AUTH_MODES,
-        env_auth_handoff,
-        project_cli_policies,
-    )
+    from booley.config.agent import offered_agent_clis, project_cli_policies
 
     banner("Agent auth status")
-    # Under BOOLEY_AGENT_APP=auto the registrar's choice names the app; it also
-    # refuses (AgentAppError) outside a Sandbox.
-    chosen = app or agent_app.resolved_app(None)
+    # Under BOOLEY_AGENT_APP=auto the start's choice is the offered set; it refuses
+    # (AgentAppError) outside a Sandbox and when the registrar recorded none.
+    agent_app.auto_choice()
+    clis = tuple(cli for cli in offered_agent_clis() if app in (None, cli))
+    if not clis:
+        err(f"{app}: this Sandbox does not offer {_LABELS[app]}" if app else _NO_CLI)
+        return 1
     booley_dir = _status_booley_dir(project_root) if project_root is not None else None
     if project_root is None or booley_dir is None or not booley_dir.is_dir():
-        apps = (chosen,) if chosen else tuple(auth_token.CREDENTIALS)
-        handoff = env_auth_handoff()
-        fallback = (
-            handoff if handoff in (*VALID_AUTH_MODES, auth_token.VISITOR_AUTH) else DEFAULT_AUTH
-        )
-        return 0 if _report_policy(apps, fallback, label=None) else 1
+        policies = tuple((cli, _ambient_policy(cli)) for cli in clis)
+    else:
+        found = project_cli_policies(project_root, booley_dir=booley_dir)
+        policies = tuple((cli, policy) for cli, policy in found if cli in clis)
     usable = 0
-    # Only --cli filters a Project's report.
-    for cli, policy in project_cli_policies(project_root, booley_dir=booley_dir, cli=app):
+    for cli, policy in policies:
         try:
             usable += _report_policy((cli,), policy, label=cli)
         except ValueError as exc:  # one CLI's unplannable credential must not hide the others
             err(f"{cli}: {exc}")
     return 0 if usable else 1
+
+
+def _ambient_policy(cli: str) -> str:
+    """*cli*'s policy outside a Project: the Sandbox's record or hand-off, else the default.
+
+    A gateway record or hand-off reads as the default here; ``_report_policy`` still
+    routes Codex through the active gateway hand-off.
+    """
+    from booley.config.agent import DEFAULT_AUTH, VALID_AUTH_MODES, sandbox_cli_policy
+
+    policy = sandbox_cli_policy(cli)
+    return policy if policy in (*VALID_AUTH_MODES, auth_token.VISITOR_AUTH) else DEFAULT_AUTH
 
 
 def _report_policy(apps: tuple[str, ...], policy: str, *, label: str | None) -> int:

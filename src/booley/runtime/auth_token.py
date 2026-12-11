@@ -270,6 +270,23 @@ def cli_logged_in(app: str, policy: str = "subscription", *, home: Path | None =
     return login_credential(app, policy, home=home) is not None
 
 
+def usable_bearer(app: str, policy: str) -> str | None:
+    """The bearer-token variable *policy* lets *app* use and the environment sets, else ``None``.
+
+    ``visitor`` leaves the CLI its own precedence, so an inherited bearer token counts.
+    """
+    allowed = SCRUB_ONLY_ENV_KEYS & allowed_credential_keys(app, policy)
+    return next((key for key in sorted(allowed) if (os.environ.get(key) or "").strip()), None)
+
+
+def credential_usable(app: str, policy: str) -> bool:
+    """Whether *app* has a credential under *policy*: a sign-in, token or key.
+
+    The one usability rule of a Specialist launch and of Doctor.
+    """
+    return usable_bearer(app, policy) is not None or cli_logged_in(app, policy)
+
+
 def _native_credential(
     app: str, policy: str, *, home: Path | None = None, include_login_file: bool = True
 ) -> EffectiveCredential | None:

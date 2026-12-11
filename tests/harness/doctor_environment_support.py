@@ -19,6 +19,7 @@ import pytest
 
 from booley import __version__
 from booley.audit import resource_policy
+from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.agent import SANDBOX_IMAGE
 from booley.core.resources import package_data_dir
 from booley.harness import developer_probe, doctor, web_isolation
@@ -222,8 +223,16 @@ def _place_in_issued_sandbox(monkeypatch, root: Path, booley_dir: Path) -> None:
     # The suite itself may run under an agent CLI (CLAUDECODE, CODEX_HOME, ...);
     # a plain Sandbox shell is the baseline these fixtures model.
     monkeypatch.setattr(runtime_context, "agent_session_app", lambda: None)
+    # An issued spec offers both Agent CLIs and records each one's policy.
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
+    monkeypatch.setenv("BOOLEY_AGENT_CLIS", "claude=subscription,codex=subscription")
     # The fixture Project pins `auth = "subscription"`, which needs a credential to pass.
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-fixture")
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    # Codex signed in inside the Sandbox too, as in a healthy one.
+    codex_login = _write_skills_home(root) / ".codex" / "auth.json"
+    codex_login.parent.mkdir(exist_ok=True)
+    codex_login.write_bytes(b'{"tokens": {"access_token": "a", "refresh_token": "r"}}')
     monkeypatch.setattr(Path, "home", lambda: _write_skills_home(root))
     # Every Sandbox Image tool is on PATH; a test hides the ones it is about.
     monkeypatch.setattr(shutil, "which", lambda name: f"/usr/local/bin/{name}")
@@ -234,6 +243,9 @@ def _place_in_issued_sandbox(monkeypatch, root: Path, booley_dir: Path) -> None:
     # RSS, which a test host cannot. A test about a probe calls use_real_developer_probes and
     # answers the agent call itself (install_agent, raise_child_peak_rss).
     answer_developer_probes(monkeypatch)
+    # The MCP server the start hook serves for the offered CLIs, answered whole; a test
+    # about that check calls use_real_mcp_server_check.
+    monkeypatch.setattr(incontainer_setup, "inspect_http_server", _mcp_server_serving)
     # Job slots live outside the Project, as in an issued Sandbox.
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(root.parent / f"{root.name}-slots"))
     # Proxied egress: the proxy resolves; nothing else touches the network.
@@ -295,6 +307,22 @@ _REAL_DEVELOPER_PROBES = (
     developer_probe.measure_developer_rss,
     developer_probe.probe_model_access,
 )
+
+
+_REAL_MCP_SERVER_CHECK = incontainer_setup.inspect_http_server
+
+
+def _mcp_server_serving(
+    _request: incontainer_setup.HttpServerInspectionRequest,
+) -> DiagnosticReport:
+    findings = Findings()
+    findings.pass_("Sandbox MCP server answers")
+    return findings.report()
+
+
+def use_real_mcp_server_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Undo the answered MCP server check for a test about that check."""
+    monkeypatch.setattr(incontainer_setup, "inspect_http_server", _REAL_MCP_SERVER_CHECK)
 
 
 def use_real_developer_probes(monkeypatch: pytest.MonkeyPatch) -> None:
