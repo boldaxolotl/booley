@@ -1229,6 +1229,20 @@ def _judge_stage_commands(
         commands.judge(False, index)
 
 
+def _planned_commands(
+    stages: Sequence[StageCommand], root: Path, cwd: str
+) -> tuple[CommandPlan, ...]:
+    """The commands a run executes: the structure check follows the ``yosys`` stage."""
+    argvs = [
+        argv
+        for stage in stages
+        for argv in ((stage.argv, STRUCTURE_ARGV) if stage.tool == "yosys" else (stage.argv,))
+    ]
+    return tuple(
+        CommandPlan(normalize_plan_argv(argv, root), cwd=cwd, template=True) for argv in argvs
+    )
+
+
 class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     """Run ASIC synthesis for one or more Targets with optional baseline comparison."""
 
@@ -2323,13 +2337,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             constraints=constraints,
             parameters=resolved.parameters,
             recipe=plan_recipe,
-            commands=tuple(
-                CommandPlan(normalize_plan_argv(argv, root), cwd=cwd, template=True)
-                for stage in stages
-                for argv in (
-                    (stage.argv, STRUCTURE_ARGV) if stage.tool == "yosys" else (stage.argv,)
-                )
-            ),
+            commands=_planned_commands(stages, root, cwd),
             expected_artifacts=(
                 normalize_plan_path(self._target_work_root(target) / "run.log", root),
             ),
