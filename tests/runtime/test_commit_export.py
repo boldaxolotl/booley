@@ -253,6 +253,22 @@ def test_missing_submodule_objects_name_the_path(tmp_path: Path, state: str) -> 
     assert_refused(repo, head, tmp_path / "out", r"submodule objects missing for libs/core")
 
 
+@pytest.mark.parametrize("config_dir", [".booley", ".booley/config"])
+def test_export_reads_the_submodule_selection_of_either_layout(
+    tmp_path: Path, config_dir: str
+) -> None:
+    repo = new_repository(tmp_path / "repo")
+    write(repo / "rtl.v", "rtl\n")
+    write(repo / config_dir / "booley.toml", "[submodules]\npaths = []\n")
+    git(repo, "add", "rtl.v", config_dir)
+    add_gitlink(repo, "unselected")
+    head = commit_all(repo, staged_only=True)
+
+    result = export_commit(repo, head, tmp_path / "out")
+
+    assert listing(result.root) == {"rtl.v", f"{config_dir}/booley.toml"}
+
+
 def make_versioned_booley_directory(tmp_path: Path) -> tuple[Path, Path]:
     """RTL checkout plus a Booley Directory repository holding committed and live edits."""
     main = new_repository(tmp_path / "main")

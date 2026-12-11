@@ -7,6 +7,7 @@ import signal
 import subprocess
 from pathlib import Path
 
+from booley.core.booley_layout import BOOLEY_DIR_NAME
 from booley.runtime import platform_paths
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.git_facts import is_rememberable, run_remembered
@@ -103,3 +104,30 @@ def commit_file(repository: Path, commit: str, path: str) -> bytes | None:
     if kind != b"blob":
         raise FileCommitError(f"{path} is a {kind.decode('utf-8', 'replace')}, not a file")
     return raw_git(repository, "cat-file", "blob", f"{commit}:{path}")
+
+
+# Where a commit may keep its Booley Config, in lookup order (ADR 0111). The markers are
+# bare file names, not the live layout's paths, so a pre-move commit resolves as it always did.
+_COMMIT_CONFIG_DIRS = (BOOLEY_DIR_NAME, f"{BOOLEY_DIR_NAME}/config")
+_CONFIG_MARKERS = ("booley.toml", "pipeline.toml")
+
+
+def _in_tree(repository: Path, commit: str, path: str) -> bool:
+    try:
+        raw_git(repository, "cat-file", "-e", f"{commit}:{path}")
+    except FileCommitError:
+        return False
+    return True
+
+
+def commit_config_dir(repository: Path, commit: str) -> str | None:
+    """Where *commit* keeps its Booley Config, repository-relative, or None without one.
+
+    ``.booley`` when the commit's tree holds ``.booley/booley.toml`` or
+    ``.booley/pipeline.toml``, else ``.booley/config`` when it holds either there
+    (ADR 0111). A commit with both reads ``.booley``, as every earlier release did.
+    """
+    for directory in _COMMIT_CONFIG_DIRS:
+        if any(_in_tree(repository, commit, f"{directory}/{name}") for name in _CONFIG_MARKERS):
+            return directory
+    return None
