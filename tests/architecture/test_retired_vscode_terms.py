@@ -56,7 +56,7 @@ _ALLOWLIST: dict[str, _AllowEntry] = {
         "Calls refuse_devcontainers_containers to block refresh while leftover Dev Containers containers run (#6099).",
     ),
     "src/booley/runtime/session/session_runtime.py": _AllowEntry(
-        10,
+        9,
         "DevContainersContainerError and refuse_devcontainers_containers leftover-container refusal (#6099).",
     ),
 }
