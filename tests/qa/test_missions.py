@@ -6,11 +6,12 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.time_budget import hang_guard_s
 
 from booley.core.timefmt import parse_timestamp
 from booley.flows.job_estimates import ResourceEstimator
@@ -146,10 +147,12 @@ SCHEDULER_HISTORY_HELPER = QA_ROOT / "missions" / "scheduler" / "fixtures" / "hi
 MEM_HOG = HistoryKey("sim_ecc", "mem_hog", (), "")
 
 
-def _history_record(phase: str, job: str, finished_at: str) -> dict[str, Any]:
+def _history_record(
+    phase: str, job: str, finished_at: str, target: str = "sim_ecc"
+) -> dict[str, Any]:
     """A measured record as Booley writes it, plus a field the fixture does not know."""
     return {
-        "key": {"target": "sim_ecc", "phase": phase, "flags": [], "test_run": ""},
+        "key": {"target": target, "phase": phase, "flags": [], "test_run": ""},
         "job": job,
         "finished_at": finished_at,
         "outcome": "ok",
@@ -169,6 +172,7 @@ def _run_history_helper(*args: str | Path) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
         check=False,
+        timeout=hang_guard_s(),
     )
 
 
@@ -193,9 +197,16 @@ def test_scheduler_history_helper_edits_and_restores_the_store(tmp_path: Path) -
     append_records(tmp_path, original)
     db = admission_db_path(tmp_path)
     revision = history_revision(tmp_path)
-    edited_at = (datetime.now(UTC) - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    edited = datetime.now(UTC).replace(microsecond=0) - timedelta(days=3)
+    edited_at = edited.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    edit = ("--memory-mb", "40", "--finished-at", edited_at)
+    # An offset time is stored in Booley's UTC `...Z` form.
+    edit = (
+        "--memory-mb",
+        "40",
+        "--finished-at",
+        edited.astimezone(timezone(timedelta(hours=2))).isoformat(),
+    )
     result = _run_history_helper("set", db, "--phase", "mem_hog", *edit)
     assert result.returncode == 0, result.stderr
     assert history_revision(tmp_path) == revision + 1
@@ -217,12 +228,10 @@ def test_scheduler_history_helper_edits_and_restores_the_store(tmp_path: Path) -
         stored = json.loads(record_json)
         assert (stored["peak_memory_with_swap_mb"], stored["peak_swap_mb"]) == (40.0, 0.0)
 
-    retarget = ("--target", "sim_ecc", "--memory-mb", "50")
-    assert _run_history_helper("set", db, "--phase", "sim_build", *retarget).returncode == 0
     missing = _run_history_helper("set", db, "--phase", "missing", "--memory-mb", "1")
     assert missing.returncode == 1
     assert "no record matches phase=missing" in missing.stderr
-    assert history_revision(tmp_path) == revision + 2
+    assert history_revision(tmp_path) == revision + 1
     shown = _run_history_helper("show", db)
     assert shown.returncode == 0, shown.stderr
     assert f"sim_ecc\tmem_hog\tflags=\ttests=\tmem=40.0 MiB\tok\t{edited_at}" in shown.stdout
@@ -230,8 +239,23 @@ def test_scheduler_history_helper_edits_and_restores_the_store(tmp_path: Path) -
     restored = _run_history_helper("restore", db)
     assert restored.returncode == 0, restored.stderr
     assert load_records(tmp_path) == original
-    assert history_revision(tmp_path) == revision + 3
+    assert history_revision(tmp_path) == revision + 2
     assert not db.with_name(db.name + ".qa-bak").exists()
+
+
+def test_scheduler_history_helper_set_filters_by_target(tmp_path: Path) -> None:
+    """`--target` edits only that Target's rows and leaves unrecorded swap peaks empty."""
+    now = datetime.now(UTC).isoformat()
+    unswapped = _history_record("sim_build", "j2", now, target="other")
+    unswapped.update(peak_swap_mb=None, peak_memory_with_swap_mb=None)
+    append_records(tmp_path, [_history_record("sim_build", "j1", now), unswapped])
+    db = admission_db_path(tmp_path)
+
+    retarget = ("--target", "other", "--memory-mb", "50")
+    assert _run_history_helper("set", db, "--phase", "sim_build", *retarget).returncode == 0
+    (*kept, _), (*retargeted, retargeted_json) = _edited_rows(db, "sim_build")
+    assert (kept[:2], retargeted[:2]) == ([300.0, 10.0], [50.0, None])
+    assert json.loads(retargeted_json)["peak_memory_with_swap_mb"] is None
 
 
 def test_scheduler_history_helper_aged_key_expires_on_next_record(tmp_path: Path) -> None:

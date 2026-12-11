@@ -30,7 +30,7 @@ points. The mission says what to exercise; this file says exactly how.
 | Path | Role |
 |---|---|
 | `<asset>/fixtures/mem_hog.py` | Custom Flow `mem_hog`: allocates and touches `--mb` MiB over `--ramp` seconds, holds it for `--hold` seconds, exits 0. Needs `--target`, as every Custom Flow does; use `--target sim_ecc`, so its history key is `sim_ecc` / `mem_hog` |
-| `<asset>/fixtures/history_edit.py` | Shows, rewrites and restores the Resource History rows (`resource_history` table) in `.booley/runtime/jobs/slots/admission.db` (`show <db>`, `set <db> --phase P [--target T] [--memory-mb N] [--finished-at T]`, `restore <db>`). `--memory-mb` sets the peak admission sizes from. Each edit bumps `history_revision`; the first `set` keeps `<db>.qa-bak`. Run with `python3 -I`, only while no Job runs |
+| `<asset>/fixtures/history_edit.py` | Shows, rewrites and restores the Resource History rows (`resource_history` table) in `.booley/runtime/jobs/slots/admission.db` (`show <db>`, `set <db> --phase P [--target T] [--memory-mb N] [--finished-at RFC3339]`, `restore <db>`). `--memory-mb` sets the peak admission sizes from. Each edit bumps `history_revision`; the first `set` keeps `<db>.qa-bak`. Run with `python3 -I`, only while no Job runs |
 
 ## Reference numbers
 

@@ -84,8 +84,8 @@ Try:
 - `booley doctor --deep` adds no records. A corrupt Resource History row does
   not stop a Job: after a `history_edit.py set` (which saves the backup), make
   one `resource_history` row's `record_json` invalid in the admission
-  database, run a Job (it still starts, sized as unknown), then run
-  `history_edit.py restore`.
+  database, run a Job (it still starts, sized as unknown: the whole history
+  reads as empty until the restore), then run `history_edit.py restore`.
 Look for: an estimate below a recorded peak, an OOM or timeout run that lowers
 an estimate, a key that outlives retention, a Doctor run that records.
 

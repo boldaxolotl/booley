@@ -4,8 +4,8 @@ The scheduler mission forces queueing and expiry by editing the Resource
 History: the `resource_history` table in the admission database
 (`.booley/runtime/jobs/slots/admission.db`). This script does the edit the same
 way every run, keeps a backup, and restores it. Run it only while no Job is
-running: it takes SQLite's write lock for each edit, not Booley's admission
-lock, so a Job recorded between `set` and `restore` is lost on `restore`.
+running: `restore` replaces every row, so a Job recorded between `set` and
+`restore` is lost.
 
     python3 -I history_edit.py show    <admission.db>
     python3 -I history_edit.py set     <admission.db> --phase P [--target T]
@@ -15,9 +15,9 @@ lock, so a Job recorded between `set` and `restore` is lost on `restore`.
 `set` changes every row whose key matches the phase (and the Target, when
 given). `--memory-mb N` sets the peak admission sizes from: the resident peak
 becomes N, a recorded with-swap peak becomes N and a recorded swap peak 0.
-`--finished-at` also moves the time expiry reads. The first `set` saves
-`<admission.db>.qa-bak` with SQLite's backup API; `restore` puts its rows back
-and deletes it. Each `set` and `restore` bumps `history_revision`, so admission
+`--finished-at` is stored in Booley's UTC `...Z` form and also moves the time
+expiry reads. The first `set` saves `<admission.db>.qa-bak` with SQLite's
+backup API; `restore` puts its rows back and deletes it. Each `set` and `restore` bumps `history_revision`, so admission
 rereads the history. Fields the script does not know stay as they are.
 """
 
@@ -45,11 +45,12 @@ def _epoch(finished_at: str) -> float:
 
 
 def _timestamp(value: str) -> str:
+    """The time in the UTC `...Z` form Booley stores (`MACHINE_TIMESTAMP_FORMAT`)."""
     try:
-        _epoch(value)
+        epoch = _epoch(value)
     except ValueError:
         raise argparse.ArgumentTypeError(f"not an RFC 3339 time: {value!r}") from None
-    return value
+    return datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _megabytes(value: str) -> float:
