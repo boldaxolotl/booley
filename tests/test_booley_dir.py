@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 from collections.abc import Callable
 from pathlib import Path
@@ -18,6 +19,7 @@ from booley.runtime.project_discovery import discover_project_root
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import (
     commit_all,
+    committed_linked_worktree,
     init_repo,
     isolate_git,
     main_project,
@@ -879,38 +881,102 @@ def test_build_folder_loses_a_race_to_another_creator_and_refuses_a_non_director
     assert sorted(entry.name for entry in other.iterdir()) == ["build"]
 
 
+# Looked up by name when called, so a missing creator fails the test, not its collection.
+_SELF_IGNORING_FOLDERS = pytest.mark.parametrize(
+    ("creator", "name"),
+    [("create_build_folder", "build"), ("create_t3_worktrees_folder", "t3-worktrees")],
+    ids=["build", "t3-worktrees"],
+)
+
+
+@_SELF_IGNORING_FOLDERS
+@pytest.mark.parametrize("existing", [False, True], ids=["new", "without-gitignore"])
 def test_build_folder_never_recreates_a_booley_directory_removed_while_staging(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, creator: str, name: str, existing: bool
 ) -> None:
-    """A Booley Directory removed after the staging folder appears stays removed."""
+    """A Booley Directory removed after the staging file or folder appears stays removed."""
+    create: Callable[[Path], Path] = getattr(booley_dir_module, creator)
     booley = tmp_path / ".booley"
     booley.mkdir()
-    real_mkdtemp = booley_dir_module.tempfile.mkdtemp
+    if existing:
+        (booley / name).mkdir()
+    staged = "mkstemp" if existing else "mkdtemp"
+    real = getattr(booley_dir_module.tempfile, staged)
 
-    def removed_meanwhile(**kwargs: str) -> str:
-        staging = real_mkdtemp(**kwargs)
+    def removed_meanwhile(**kwargs: str) -> object:
+        if existing:  # mkstemp's open handle would keep Windows from removing the folder
+            shutil.rmtree(booley)
+            return real(**kwargs)
+        staging = real(**kwargs)
         shutil.rmtree(booley)
         return staging
 
-    monkeypatch.setattr(booley_dir_module.tempfile, "mkdtemp", removed_meanwhile)
+    monkeypatch.setattr(booley_dir_module.tempfile, staged, removed_meanwhile)
     with pytest.raises(FileNotFoundError):
-        booley_dir_module.create_build_folder(booley)
+        create(booley)
     assert not booley.exists()
 
 
-def test_build_folder_refuses_a_dangling_link_and_keeps_a_linked_folder(tmp_path: Path) -> None:
-    """A dangling ``build`` link is never replaced; a link to a folder gains the ``.gitignore``."""
+@_SELF_IGNORING_FOLDERS
+def test_build_folder_refuses_a_dangling_link_and_keeps_a_linked_folder(
+    tmp_path: Path, creator: str, name: str
+) -> None:
+    """A dangling link is never replaced; a link to a folder gains the ``.gitignore``."""
+    create: Callable[[Path], Path] = getattr(booley_dir_module, creator)
     booley = tmp_path / ".booley"
     booley.mkdir()
-    symlink_or_skip(booley / "build", tmp_path / "missing", target_is_directory=True)
+    symlink_or_skip(booley / name, tmp_path / "missing", target_is_directory=True)
     with pytest.raises(OSError):
-        booley_dir_module.create_build_folder(booley)
-    assert (booley / "build").is_symlink()
-    assert sorted(entry.name for entry in booley.iterdir()) == ["build"]
+        create(booley)
+    assert (booley / name).is_symlink()
+    assert not (tmp_path / "missing").exists()
+    assert sorted(entry.name for entry in booley.iterdir()) == [name]
 
     target = tmp_path / "elsewhere"
     target.mkdir()
-    (booley / "build").unlink()
-    symlink_or_skip(booley / "build", target, target_is_directory=True)
-    assert booley_dir_module.create_build_folder(booley) == booley / "build"
+    (booley / name).unlink()
+    symlink_or_skip(booley / name, target, target_is_directory=True)
+    assert create(booley) == booley / name
     assert (target / ".gitignore").read_bytes() == b"*\n"
+
+    missing = tmp_path / "absent" / ".booley"
+    with pytest.raises(FileNotFoundError):
+        create(missing)
+    assert not missing.parent.exists()
+
+
+@pytest.mark.parametrize(
+    "gitignore", [None, b"!t1/\n", b"*\n", "link"], ids=["absent", "wrong", "right", "link"]
+)
+def test_t3_worktrees_folder_gets_its_gitignore_and_keeps_registered_worktrees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gitignore: bytes | str | None
+) -> None:
+    """``t3-worktrees/`` ignores itself; its registered worktrees stay intact (ADR 0111)."""
+    isolate_git(tmp_path, monkeypatch)
+    root = tmp_path / "project"
+    folder = root / ".booley" / "t3-worktrees"
+    worktree = committed_linked_worktree(root, folder / "t1", monkeypatch, os.environ["PATH"])
+    outside = tmp_path / "outside-gitignore"
+    outside.write_bytes(b"*")
+    if gitignore == "link":
+        symlink_or_skip(folder / ".gitignore", outside)
+    elif isinstance(gitignore, bytes):
+        (folder / ".gitignore").write_bytes(gitignore)
+
+    assert booley_dir_module.create_t3_worktrees_folder(root / ".booley") == folder
+
+    assert not (folder / ".gitignore").is_symlink()
+    assert (folder / ".gitignore").read_bytes() == b"*\n"
+    assert outside.read_bytes() == b"*"
+    assert git(root, "status", "--porcelain") == ""
+    listed = git(root, "worktree", "list", "--porcelain").splitlines()
+    registered = [
+        Path(line.removeprefix("worktree ")).resolve()
+        for line in listed
+        if line.startswith("worktree ")
+    ]
+    assert worktree.resolve() in registered
+    assert (worktree / "fixture.txt").read_bytes() == b"fixture\n"
+    assert git(worktree, "status", "--porcelain") == ""
+    assert sorted(entry.name for entry in folder.iterdir()) == [".gitignore", "t1"]
+    assert sorted(entry.name for entry in (root / ".booley").iterdir()) == ["t3-worktrees"]

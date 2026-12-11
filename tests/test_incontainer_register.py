@@ -1965,6 +1965,18 @@ def test_dashboard_and_t3_startup_use_booley_paths_and_make_directories(
     assert (project / ".booley" / "build" / "t3-serve.log").is_file()
     assert not (other / ".booley" / "build").exists()
     assert t3.projects[str(project)] == "target"
+    # T3 Code's worktree folder ignores itself before `t3 serve` runs (ADR 0111).
+    worktrees = project / ".booley" / "t3-worktrees"
+    assert (worktrees / ".gitignore").read_bytes() == b"*\n"
+
+    # A file holding the name keeps `t3 serve` from running and is left as is.
+    t3.running = False
+    shutil.rmtree(worktrees)
+    worktrees.write_bytes(b"not a folder")
+    assert reg.ensure_t3_server(project) == "failed"
+    assert len(t3.served) == 1
+    assert worktrees.read_bytes() == b"not a folder"
+    worktrees.unlink()
 
     removed = project / ".booley"
     monkeypatch.setenv("BOOLEY_DIR", str(removed))

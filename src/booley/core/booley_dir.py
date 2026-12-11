@@ -29,8 +29,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISDIR
 
-from booley.core.atomic_files import atomic_write_text
-from booley.core.booley_dir_parts import BUILD, LEFTOVER_GIT, BooleyDirPart, BooleyDirPath
+from booley.core.booley_dir_parts import (
+    BUILD,
+    LEFTOVER_GIT,
+    T3_WORKTREES,
+    BooleyDirPart,
+    BooleyDirPath,
+)
 from booley.core.booley_layout import (
     BOOLEY_DIR_NAME,
     BooleyLayoutError,
@@ -145,48 +150,94 @@ def _prepare_ambient_start(start: Path | None) -> Path:
     return current
 
 
-BUILD_GITIGNORE = "*\n"
-"""The ``.gitignore`` that makes ``build/`` ignore itself and everything below it."""
+SELF_IGNORING_GITIGNORE = "*\n"
+"""The ``.gitignore`` that makes an unversioned folder ignore itself and everything below it."""
+
+_SELF_IGNORING_CONTENTS = (SELF_IGNORING_GITIGNORE.encode(), b"*")
 
 
 def create_build_folder(booley_dir: Path) -> Path:
     """Return the ``build/`` folder of *booley_dir*, created holding a ``.gitignore`` of ``*``.
 
-    A new folder is assembled under a temporary name and renamed into place, so
-    ``build/`` never exists without its ``.gitignore`` (ADR 0111). A folder that
-    lost the file gets it back. *booley_dir* itself is never created. A creator
-    killed before the rename leaves a ``.build.*.tmp`` folder, which is classified
-    as Build Booley State.
+    See :func:`_create_self_ignoring_folder`; a leftover ``.build.*.tmp`` folder is
+    classified as Build Booley State.
+    """
+    return _create_self_ignoring_folder(booley_dir, BUILD)
+
+
+def create_t3_worktrees_folder(booley_dir: Path) -> Path:
+    """Return the ``t3-worktrees/`` folder of *booley_dir*, holding a ``.gitignore`` of ``*``.
+
+    T3 Code creates its thread worktrees there; see :func:`_create_self_ignoring_folder`.
+    A leftover ``.t3-worktrees.*.tmp`` folder is classified as Common Booley State.
+    """
+    return _create_self_ignoring_folder(booley_dir, T3_WORKTREES)
+
+
+def _create_self_ignoring_folder(booley_dir: Path, row: BooleyDirPath) -> Path:
+    """Return *row*'s folder under *booley_dir*, holding a ``.gitignore`` of ``*`` (ADR 0111).
+
+    A new folder is assembled under a temporary name and renamed into place, so it
+    never exists without its ``.gitignore``. In an existing folder only the
+    ``.gitignore`` is written, and only when it is missing, a link, or not ``*``;
+    everything else there (such as registered worktrees) is untouched. A link to a
+    folder is kept and its target gains the file. *booley_dir* itself is never
+    created. A creator killed before the rename leaves a ``.<name>.*.tmp`` folder.
 
     Raises:
         RemovedDirectoryError: *booley_dir* is a run root someone removed.
         FileNotFoundError: *booley_dir* does not exist.
-        OSError: ``build/`` cannot be created, or its name is taken by something
-            that is not a directory.
+        OSError: the folder cannot be created, or its name is taken by something
+            that is not a directory (a dangling link included), which is left as is.
     """
-    build = BUILD.under(booley_dir)
-    if not build.is_dir():
+    folder = row.under(booley_dir)
+    if not folder.is_dir():
         missing_directories(booley_dir)  # a removed run root fails as removed
-        staging = Path(tempfile.mkdtemp(prefix=".build.", suffix=".tmp", dir=booley_dir))
+        prefix = f".{folder.name}."
+        staging = Path(tempfile.mkdtemp(prefix=prefix, suffix=".tmp", dir=booley_dir))
         try:
             _write_staged_gitignore(staging)
-            staging.rename(build)
+            staging.rename(folder)
         except OSError:
             # Another writer won the rename, or the name is taken by a non-directory.
-            if not build.is_dir():
+            if not folder.is_dir():
                 raise
         finally:
             safe_rmtree(staging, protect_git_root=False)
-    gitignore = build / ".gitignore"
-    if not gitignore.is_file():
-        atomic_write_text(gitignore, BUILD_GITIGNORE, mode=None)
-    return build
+    gitignore = folder / ".gitignore"
+    if not _is_self_ignoring(gitignore):
+        _replace_gitignore(folder)
+    return folder
+
+
+def _is_self_ignoring(gitignore: Path) -> bool:
+    # Git reads no in-tree .gitignore through a link, so a link never counts.
+    if gitignore.is_symlink():
+        return False
+    try:
+        return gitignore.read_bytes() in _SELF_IGNORING_CONTENTS
+    except OSError:  # missing, or not a readable file
+        return False
+
+
+def _replace_gitignore(folder: Path) -> None:
+    # Path.replace swaps a link itself, never its target; unlike atomic_write_text,
+    # nothing here recreates a folder or Booley Directory removed meanwhile.
+    descriptor, name = tempfile.mkstemp(prefix=".gitignore.", suffix=".tmp", dir=folder)
+    staged = Path(name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(SELF_IGNORING_GITIGNORE.encode())
+        staged.replace(folder / ".gitignore")
+    finally:
+        with suppress(FileNotFoundError):
+            staged.unlink()
 
 
 def _write_staged_gitignore(staging: Path) -> None:
     # A plain write never creates *staging*'s parents, so a Booley Directory removed
     # after mkdtemp fails here instead of coming back.
-    (staging / ".gitignore").write_bytes(BUILD_GITIGNORE.encode())
+    (staging / ".gitignore").write_bytes(SELF_IGNORING_GITIGNORE.encode())
 
 
 @dataclass(frozen=True, slots=True)
