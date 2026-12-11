@@ -1,4 +1,4 @@
-"""Match structural findings against Synth Waivers (ADR 0109).
+"""Match structural findings against Synth Waivers (ADR 0109) and report the verdict.
 
 Shared by the synth and FPGA Flows. A Synth Waiver covers a finding only when
 the kind and the module definition are equal; it covers every instance of that
@@ -7,6 +7,7 @@ module. A finding whose module Booley could not trace is never waived.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -68,6 +69,72 @@ def match_synth_waivers(
             used.add((waiver.module, waiver.kind.value))
     unused = tuple(w for w in waivers if (w.module, w.kind.value) not in used)
     return SynthWaiverMatch(tuple(waived), tuple(unwaived), unused)
+
+
+def report_rows(match: SynthWaiverMatch) -> tuple[tuple[str, str], ...]:
+    """``(label, text)`` report rows: each waived finding, each failing one, each unused waiver.
+
+    A failing finding a waiver could accept is followed, once per module and kind,
+    by its ready-to-paste entry as indented lines.
+    """
+    rows = [
+        ("WAIVED", f"{describe_finding(finding)}: {waiver.reason}")
+        for finding, waiver in match.waived
+    ]
+    offered: set[tuple[str | None, StructuralFindingKind]] = set()
+    for finding in match.unwaived:
+        text = _failing(finding)
+        entry = waiver_entry(finding)
+        if entry is not None and (finding.module, finding.kind) not in offered:
+            offered.add((finding.module, finding.kind))
+            text += "".join(f"\n    {line}" for line in entry.splitlines())
+        rows.append(("CRITICAL", text))
+    rows.extend(
+        (
+            "NOTE",
+            f"Synth Waiver {waiver.module} ({waiver.kind.value}) is unused in this Target: "
+            "it matched no finding",
+        )
+        for waiver in match.unused
+    )
+    return tuple(rows)
+
+
+def waiver_entry(finding: StructuralFinding) -> str | None:
+    """The ``[[synth_waivers]]`` entry that accepts *finding*; None when no waiver can.
+
+    Its reason is a placeholder the author replaces.
+    """
+    if finding.module is None or finding.kind is StructuralFindingKind.MULTI_DRIVEN:
+        return None
+    reason = f"TODO: why {finding.module} holds this {finding.kind.value} on purpose"
+    # A JSON string is a TOML basic string.
+    fields = {"module": finding.module, "kind": finding.kind.value, "reason": reason}
+    return "\n".join(
+        ["[[synth_waivers]]"]
+        + [f"{key} = {json.dumps(value, ensure_ascii=False)}" for key, value in fields.items()]
+    )
+
+
+def describe_finding(finding: StructuralFinding) -> str:
+    """``<kind> in <module>``, plus a loop's one instance: ``comb_loop in ro_wrap (u_r0)``."""
+    text = f"{finding.kind.value} in {finding.module or 'unattributed'}"
+    return text if finding.instance is None else f"{text} ({finding.instance or 'top'})"
+
+
+def _failing(finding: StructuralFinding) -> str:
+    """A failing finding: its place, then the instances of an unattributed loop or its signal."""
+    place = describe_finding(finding)
+    if finding.module is None and finding.instances:
+        return f"{place}: " + ", ".join(
+            _origin(path, module) for path, module in finding.instances
+        )
+    return place if finding.signal is None else f"{place}: {finding.signal}"
+
+
+def _origin(path: str | None, module: str | None) -> str:
+    name = "untraced" if path is None else path or "top"
+    return name if module is None else f"{name} ({module})"
 
 
 def project_synth_waivers(work_dir: Path) -> tuple[synth_waivers.SynthWaiver, ...] | None:

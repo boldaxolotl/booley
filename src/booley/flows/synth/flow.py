@@ -25,6 +25,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, ClassVar
 
+from booley.config import synth_waivers as waiver_config
 from booley.core.boundary import (
     BoundaryError,
     as_dict,
@@ -454,9 +455,12 @@ class SynthMetrics:
     #: Set only when OpenROAD was reused: ``producer_run_id`` and
     #: ``producer_started_at`` (UTC RFC 3339) of the run that produced its outputs.
     openroad_reuse: dict[str, str] | None = None
-    #: Latches and multi-driven nets per module definition, before optimization;
-    #: None without a complete structure check. No verdict or report reads them yet.
+    #: Latches, loops and multi-driven nets per module definition, before
+    #: optimization; None without a complete structure check.
     structural_findings: tuple[synth_waivers.StructuralFinding, ...] | None = None
+    #: The Project's Synth Waivers; set only for a run they judge (the recipe
+    #: planned the structure check), which then never reads the declared counts.
+    synth_waivers: tuple[waiver_config.SynthWaiver, ...] | None = None
 
     def __post_init__(self) -> None:
         """Normalize string-compatible construction at the metrics interface."""
@@ -546,21 +550,48 @@ class SynthMetrics:
 
     @property
     def unexpected_latches(self) -> int:
-        """Latches beyond the declared intentional count (never negative)."""
-        return max(0, self.latches - self.expected_latches)
+        """Latches beyond the declared intentional count, or unwaived when judged."""
+        return self._unexpected(
+            synth_waivers.StructuralFindingKind.LATCH, self.latches - self.expected_latches
+        )
 
     @property
     def unexpected_comb_loops(self) -> int:
-        """Combinational loops beyond the declared count (never negative)."""
-        return max(0, self.comb_loops - self.expected_comb_loops)
+        """Combinational loops beyond the declared count, or unwaived when judged."""
+        return self._unexpected(
+            synth_waivers.StructuralFindingKind.COMB_LOOP,
+            self.comb_loops - self.expected_comb_loops,
+        )
+
+    def _unexpected(self, kind: synth_waivers.StructuralFindingKind, excess: int) -> int:
+        """A judged run counts its unwaived findings of *kind*; otherwise the excess counts."""
+        match = self.synth_waiver_match
+        if match is None:
+            return max(0, excess)
+        return sum(finding.kind is kind for finding in match.unwaived)
+
+    @property
+    def judged(self) -> bool:
+        """Whether Synth Waivers, not the declared counts, judge latches and loops."""
+        return self.synth_waivers is not None
+
+    @property
+    def synth_waiver_match(self) -> synth_waivers.SynthWaiverMatch | None:
+        """The findings split by the Synth Waivers; None unless judged and checked."""
+        if self.synth_waivers is None or self.structural_findings is None:
+            return None
+        return synth_waivers.match_synth_waivers(self.synth_waivers, self.structural_findings)
 
     @property
     def has_critical(self) -> bool:
+        match = self.synth_waiver_match
+        if self.judged:
+            # Each unwaived finding fails, multi-driven ones included, removed or not.
+            structure = match is not None and bool(match.unwaived)
+        else:
+            structure = self.unexpected_latches > 0 or self.unexpected_comb_loops > 0
         return self.structural_checks_complete and (
-            self.unexpected_latches > 0
-            or self.unexpected_comb_loops > 0
-            or self.multi_driven > 0
-            or self.process_count > 0
+            structure or self.multi_driven > 0 or self.process_count > 0
         )
 
     @property
@@ -592,7 +623,15 @@ class SynthMetrics:
             return f"rc={self.returncode}" + ("" if self.has_metrics else ", no metrics")
         if not self.has_metrics:
             return "no metrics"
-        return "critical conditions" if self.has_critical else "failed"
+        return self._check_reason()
+
+    def _check_reason(self) -> str:
+        """Why a run that produced metrics failed its checks."""
+        if self.has_critical:
+            return "critical conditions"
+        if self.judged and self.structural_findings is None:
+            return "structure check did not complete"
+        return "failed"
 
 
 # ---------------------------------------------------------------------------
@@ -695,11 +734,10 @@ def _latch_diagnostic(metrics: SynthMetrics) -> str:
         if metrics.latch_types is not None
         else "unavailable"
     )
-    return (
-        f"{metrics.latches} latches (actual={metrics.latches}, "
-        f"expected={metrics.expected_latches}, excess={metrics.unexpected_latches}; "
-        f"types: {types or 'none'})"
-    )
+    counts = f"actual={metrics.latches}"
+    if not metrics.judged:
+        counts += f", expected={metrics.expected_latches}, excess={metrics.unexpected_latches}"
+    return f"{metrics.latches} latches ({counts}; types: {types or 'none'})"
 
 
 def _comb_loop_diagnostic(metrics: SynthMetrics) -> str:
@@ -711,13 +749,23 @@ def _comb_loop_diagnostic(metrics: SynthMetrics) -> str:
 
 
 def _critical_diagnostic(metrics: SynthMetrics) -> str:
-    """Name each critical structural count that exceeds its declared allowance."""
+    """Name each unwaived finding, or each count that exceeds its declared allowance."""
+    match = metrics.synth_waiver_match
+    if match is not None and match.unwaived:
+        return _unwaived_diagnostic(match.unwaived)
     parts = []
-    if metrics.unexpected_latches:
+    if metrics.unexpected_latches and not metrics.judged:
         parts.append(_latch_diagnostic(metrics))
-    if metrics.unexpected_comb_loops:
+    if metrics.unexpected_comb_loops and not metrics.judged:
         parts.append(_comb_loop_diagnostic(metrics))
     return "; ".join(parts) or "critical structural conditions"
+
+
+def _unwaived_diagnostic(unwaived: Sequence[synth_waivers.StructuralFinding]) -> str:
+    """``2 unwaived structural findings: latch in plat, comb_loop in unattributed``."""
+    noun = "finding" if len(unwaived) == 1 else "findings"
+    named = ", ".join(synth_waivers.describe_finding(finding) for finding in unwaived)
+    return f"{len(unwaived)} unwaived structural {noun}: {named}"
 
 
 # Header prepended to a design diagnostic when the tool exited 0 but its log
@@ -730,12 +778,16 @@ def _design_failure_reason(metrics: SynthMetrics) -> str:
     if "unmapped generic cell:" in metrics.failure_output:
         reason = "unmapped generic cell"
         return f"{reason}; {_latch_diagnostic(metrics)}" if metrics.latches else reason
-    if metrics.latches or metrics.unexpected_comb_loops:
+    match = metrics.synth_waiver_match
+    if match is not None and match.unwaived:
+        return _unwaived_diagnostic(match.unwaived)
+    loops = metrics.unexpected_comb_loops and not metrics.judged
+    if metrics.latches or loops:
         return "; ".join(
             part
             for part in (
                 _latch_diagnostic(metrics) if metrics.latches else "",
-                _comb_loop_diagnostic(metrics) if metrics.unexpected_comb_loops else "",
+                _comb_loop_diagnostic(metrics) if loops else "",
             )
             if part
         )
@@ -1251,6 +1303,8 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     code_modifying: bool = False
     # ``[flows.synth].timing_report_paths``, latched by ``_run_policy_error``.
     _report_path_count: int | None = None
+    # ``[[synth_waivers]]``, latched by ``_run_policy_error``; None while the flag is off.
+    _synth_waivers: tuple[waiver_config.SynthWaiver, ...] | None = None
     # Candidate selector -> published baseline timing dir (None: publishing failed).
     _baseline_timing: dict[str, str | None]
     # Minimum outer MCP kill budget (seconds).
@@ -1614,7 +1668,10 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         return result
 
     def _record_structure(self, target: str, plan: SynthPlan, progress: _StageProgress) -> None:
-        """Run the unjudged structure check and keep its findings; it changes no verdict.
+        """Run the structure check and keep its findings for the Synth Waiver verdict.
+
+        Its exit is not a judged command: a failed check leaves no findings, so a
+        judged run is incomplete.
 
         All its time is given back to the stage budget: later stages keep their timeouts.
         """
@@ -1885,7 +1942,10 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     def _apply_structural_completion(metrics: SynthMetrics, outcome: Any) -> None:
         """Apply the pre-mapping and final check evidence, once both completed."""
         structural = outcome.diagnostics.structural
-        metrics.structural_checks_complete = structural.complete
+        # A judged run's verdict needs the structure check too; an empty one is clean.
+        metrics.structural_checks_complete = structural.complete and not (
+            metrics.judged and metrics.structural_findings is None
+        )
         if structural.complete:
             metrics.comb_loops = structural.comb_loops
             metrics.multi_driven = structural.multi_driven
@@ -1988,6 +2048,8 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         outcome, output = self._read_boundary_output(plan, run, project_paths)
         metrics = _stage_metrics(outcome.results, elapsed, SynthMode(plan.spec.timing.mode))
         metrics.structural_findings = run.structural_findings
+        if plan.spec.structure_check:
+            metrics.synth_waivers = self._checkout_synth_waivers()
         if producer is not None:
             # At the end: run.log keeps only the tail of very long output.
             output += (
@@ -2184,9 +2246,34 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         try:
             self._timing_violation_is_fatal = _fail_on_timing_violation(self.args.work_dir)
             self._report_path_count = _timing_report_paths(self.args.work_dir)
+            self._synth_waivers = synth_waivers.project_synth_waivers(self.args.work_dir)
         except BoundaryError as exc:
             return f"synth: {exc}"
-        return None
+        except waiver_config.SynthWaiverConfigError as exc:
+            return f"synth: booley.toml {exc}"
+        if self._synth_waivers is None:
+            return None
+        refused = waiver_config.refused_count_keys(_load_flow_config(self.args.work_dir))
+        return (
+            "\n".join(
+                f"synth: {waiver_config.refused_count_key_message('synth', key)}"
+                for key in refused
+            )
+            or None
+        )
+
+    def _checkout_synth_waivers(self) -> tuple[waiver_config.SynthWaiver, ...]:
+        """The Synth Waivers of the checkout this run built.
+
+        A baseline export is judged by its own list, as it is by its own
+        ``booley.toml`` counts with the flag off; a list it cannot load waives nothing.
+        """
+        if getattr(self, "_execution_role", "candidate") != "baseline":
+            return self._synth_waivers or ()
+        try:
+            return synth_waivers.project_synth_waivers(self.args.work_dir) or ()
+        except waiver_config.SynthWaiverConfigError:
+            return ()
 
     def _begin_run(self, targets: list[str], /) -> None:  # noqa: ARG002 — overrides ImplementationFlow._begin_run
         """Reset per-run state so a reused instance never leaks a stale value."""
@@ -2443,8 +2530,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                 )
             )
         lines.extend(self._constraint_note_lines(tgt, cur))
-        if cur.has_critical:
-            lines.append(self._format_critical_line(tgt, cur))
+        lines.extend(self._structural_note_lines(tgt, cur))
         if cur.warning_summary.total_warnings:
             lines.append(self._format_warning_line(tgt, cur))
             lines.extend(self._removed_warning_lines(tgt, cur))
@@ -2761,6 +2847,19 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         if cur.multi_driven:
             parts.append(f"{cur.multi_driven} multi-driven")
         return note_line(tgt, "CRITICAL", ", ".join(parts))
+
+    @classmethod
+    def _structural_note_lines(cls, tgt: str, cur: SynthMetrics) -> list[str]:
+        """The Synth Waiver rows of a judged run, else the counts' CRITICAL line."""
+        if not cur.judged:
+            return [cls._format_critical_line(tgt, cur)] if cur.has_critical else []
+        match = cur.synth_waiver_match
+        if match is None:
+            return []
+        lines = [note_line(tgt, label, text) for label, text in synth_waivers.report_rows(match)]
+        if cur.multi_driven and not match.unwaived:
+            lines.append(note_line(tgt, "CRITICAL", f"{cur.multi_driven} multi-driven"))
+        return lines
 
     @staticmethod
     def _removed_warning_lines(tgt: str, cur: SynthMetrics) -> list[str]:
