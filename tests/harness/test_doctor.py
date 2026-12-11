@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
@@ -102,32 +103,6 @@ pytestmark = pytest.mark.usefixtures("isolated_git_attributes")
 
 project_sandbox_resolution = resolution_fixtures.project_sandbox_resolution
 workspace = resolution_fixtures.workspace
-
-
-def test_doctor_inputs_use_condition_selected_target_sources(tmp_path, monkeypatch):
-    core = _core(
-        "conditional",
-        _target("sim_cond", filesets="sources", top="selected"),
-        "  sources:\n    files:\n"
-        "      - tool_verilator ? (rtl/selected.sv)\n"
-        "      - tool_icarus ? (rtl/inactive.sv)\n"
-        "      - tool_verilator ? (tb/selected.sv): {tags: [tb]}\n"
-        "      - tool_icarus ? (tb/inactive.sv): {tags: [tb]}\n",
-    )
-    _core_project(
-        tmp_path,
-        monkeypatch,
-        {
-            "conditional.core": core,
-            "rtl/selected.sv": "module selected; endmodule\n",
-            "rtl/inactive.sv": "module inactive; endmodule\n",
-            "tb/selected.sv": "module tb_selected; endmodule\n",
-            "tb/inactive.sv": 'module tb_inactive; initial $display("[SIM_RESULT] PASSED"); endmodule\n',
-        },
-    )
-
-    # The Icarus-only testbench carries the sentinel; Doctor must read the Verilator-selected one.
-    assert list(_warnings(run_doctor(tmp_path), "sim.pass-sentinel-missing")) == ["sim_cond"]
 
 
 def _answer_command(
@@ -1396,77 +1371,6 @@ class TestCoreAudit:
             assert "vlogdefine" in fix
         assert _rows(result, Severity.FAIL, "tests.toml invalid")
 
-    def test_sim_verdict_rows_name_the_right_remedy(self, tmp_path, monkeypatch):
-        fs = (
-            _RTL_TB
-            + "  tb_quiet: {files: [tb/quiet.sv], tags: [tb]}\n"
-            + "  tb_py: {files: [tb/test_dut.py], tags: [tb]}\n"
-            # Only the last of these testbench files carries the sentinel; the first is absent.
-            + "  tb_split: {files: [tb/absent.sv, tb/quiet.sv, tb/tb.sv], tags: [tb]}\n"
-        )
-        cocotb = "tool: verilator, cocotb_module: test_dut"
-        design = _core(
-            "design",
-            _target("sim_quiet", filesets="rtl, tb_quiet")
-            # F-8: a Python TB that has not declared its cocotb module yet.
-            + _target("sim_py", filesets="rtl, tb_py", top="dut")
-            + _target("sim_split", filesets="rtl, tb_split")
-            # B2: a cocotb TB gets its verdict from results.xml, never a sentinel.
-            + _target("sim_cocotb", options=cocotb, filesets="rtl, tb_py", top="dut")
-            + _target("lint_dup", flow="lint", filesets="rtl", top="dut"),
-            fs,
-        )
-        # ADR 0030: two distinct cores may declare the same bare Target name.
-        other = _core("other", _target("lint_dup", flow="lint", filesets="rtl", top="dut"))
-        _core_project(
-            tmp_path,
-            monkeypatch,
-            {
-                "design.core": design,
-                "other.core": other,
-                "tb/quiet.sv": "// a testbench with no verdict marker\n",
-                "tb/test_dut.py": "async def test_reset(dut): pass\n",
-            },
-        )
-
-        result = run_doctor(tmp_path)
-
-        missing = _warnings(result, "sim.pass-sentinel-missing")
-        assert set(missing) == {"sim_quiet", "sim_py"}
-        assert "refs/sim_result_sentinel.sv" in missing["sim_quiet"]
-        assert "cocotb_module" not in missing["sim_quiet"]
-        assert "cocotb_module" in missing["sim_py"]
-        assert "refs/sim_result_sentinel.sv" not in missing["sim_py"]
-        assert not [m for m in _rows(result, Severity.PASS, "sim_cocotb") if "sentinel" in m]
-        for name in ("sim_fast", "sim_split"):
-            assert _rows(
-                result, Severity.PASS, f"sim Target '{name}' TB emits a recognized pass sentinel"
-            )
-        # A Verilator lint Target has no testbench to tag, and the duplicate name is no collision.
-        for text in ("lint_fast", "sim_py", "sim_cocotb", "collision"):
-            assert not _rows(result, Severity.FAIL, text)
-        assert _rows(result, Severity.PASS, ".core Targets enumerated: lint_dup,")
-
-    def test_configured_pass_sentinel_replaces_the_builtin_one(self, tmp_path, monkeypatch):
-        design = _core(
-            "design",
-            _target("sim_custom", filesets="rtl, tb_custom"),
-            _RTL_TB + "  tb_custom: {files: [tb/custom.sv], tags: [tb]}\n",
-        )
-        _core_project(
-            tmp_path,
-            monkeypatch,
-            {"design.core": design, "tb/custom.sv": "ALL TESTS PASSED.\n"},
-            sim='pass_sentinels = ["ALL TESTS PASSED."]\n',
-        )
-
-        result = run_doctor(tmp_path)
-
-        assert _rows(
-            result, Severity.PASS, "sim Target 'sim_custom' TB emits a recognized pass sentinel"
-        )
-        assert _rows(result, Severity.NOTE, "uses explicitly configured pass sentinel(s)")
-
     @pytest.mark.parametrize("waived", [False, True], ids=["warn", "waived"])
     def test_selected_native_dependency_reaches_the_report(self, tmp_path, monkeypatch, waived):
         fs = _RTL_TB + "  cpp: {files: [tb/harness.cc], file_type: cppSource}\n"
@@ -1576,9 +1480,11 @@ class TestCoreAudit:
         doctor._run_core_audit(project, rec.p, rec.w, rec.s, rec.f, _diagnostics=rec.d)
 
         assert rec.fails() == []
-        # The core audit reads each root partition once; the native-dependency
+        # The core audit reads no root partition twice; the native-dependency
         # source collection runs last and reads the seed Target (sim) again.
-        assert sorted(calls[:-1]) == ["lint", "sim"]
+        audit_reads = Counter(calls[:-1])
+        assert "sim" in audit_reads
+        assert set(audit_reads.values()) == {1}
         assert calls[-1] == "sim"
 
 
@@ -1589,11 +1495,23 @@ class TestCoreAudit:
 # ---------------------------------------------------------------------------
 
 
-def test_target_metadata_warnings_name_each_offending_target(tmp_path, monkeypatch):
-    fs = _RTL_TB + "  cpp: {files: [sim/main.cpp], file_type: cppSource, tags: [tb]}\n"
+_RETIRED_PRELINT_IDS = {
+    "sim.pass-sentinel-missing",
+    "sim.trace-unavailable",
+    "sim.trace-dump-undeclared",
+    "core.icarus-sv-mode-missing",
+    "core.interface-toplevel",
+}
+
+
+def test_target_metadata_keeps_yosys_arch_without_source_prelints(tmp_path, monkeypatch):
+    fs = _RTL_TB + (
+        "  cpp: {files: [sim/main.cpp], file_type: cppSource, tags: [tb]}\n"
+        "  iface: {files: [rtl/eth_mac.sv]}\n"
+    )
     design = _core(
         "design",
-        # `--main` and `--binary` are Verilator's tracer-less auto main.
+        # Each Target below once tripped a static source pre-lint Doctor no longer runs.
         _target(
             "sim_auto",
             options="tool: verilator, verilator_options: [--main]",
@@ -1606,164 +1524,39 @@ def test_target_metadata_warnings_name_each_offending_target(tmp_path, monkeypat
             filesets="rtl",
             top="dut",
         )
-        # No `--main`: the Target owns a cppSource `--exe` main, so it can trace.
         + _target("sim_exe", filesets="rtl, cpp", top="dut")
-        + _target("sim_ic", options="tool: icarus, iverilog_options: [-g2012]", filesets="rtl, tb")
-        + _target(
-            "lint_main",
-            flow="lint",
-            options="tool: verilator, verilator_options: [--main]",
-            filesets="rtl",
-            top="dut",
-        )
+        + _target("sim_ic", options="tool: icarus", filesets="rtl, tb")
+        + _target("lint_iface", flow="lint", filesets="iface", top="eth_mac")
         + _target(
             "synth_noarch", flow="generic", options="tool: yosys", filesets="rtl", top="dut"
         ),
         fs,
     )
+    main = (
+        '#include "verilated_vcd_c.h"\n'
+        'int main() { VerilatedVcdC* tfp = new VerilatedVcdC; tfp->open("sim.vcd"); }\n'
+    )
+    iface = "module eth_mac (\n    taxi_axis_if.snk s_axis_tx\n);\nendmodule\n"
     _core_project(
         tmp_path,
         monkeypatch,
-        {"design.core": design, "sim/main.cpp": "int main() { return 0; }\n"},
+        {
+            "design.core": design,
+            "sim/main.cpp": main,
+            "rtl/eth_mac.sv": iface,
+            "tb/tb.sv": "module tb; endmodule\n",
+        },
     )
 
     result = run_doctor(tmp_path)
 
-    [trace] = [f for f in result.findings if f.check_id == "sim.trace-unavailable"]
-    assert trace.severity is Severity.WARN
-    assert trace.subject == "sim_auto, sim_bin"
-    assert "inconclusive (exit 1)" in trace.message
-    assert " passes" not in trace.message
-    assert "+trace and +tracefile=<file>" in trace.message
-    assert "[flows.sim].trace_args" in trace.message
-    assert _rows(result, Severity.PASS, "2 Verilator sim Target(s) trace-capable")
+    assert not [f for f in result.findings if f.check_id in _RETIRED_PRELINT_IDS]
     arch = [f for f in result.findings if f.check_id == "core.yosys-arch-missing"]
     assert [f.subject for f in arch] == ["synth_noarch"]
     assert "flow_options.arch" in arch[0].message and "requires" in arch[0].message
     assert _rows(
         result, Severity.PASS, "synth Target 'synth_fast' (yosys) declares flow_options.arch"
     )
-
-
-def test_trace_warning_without_any_trace_capable_target(tmp_path, monkeypatch):
-    core = _core(
-        "design",
-        _target(
-            "sim_auto",
-            options="tool: verilator, verilator_options: [--main]",
-            filesets="missing",
-            top="dut",
-        ),
-        "  missing: {files: [nowhere/dut.sv]}\n",
-    )
-    # No Target owns a main and no referenced file exists, so no trace-capable row appears.
-    _core_project(tmp_path, monkeypatch, {"unit.core": None, "design.core": core})
-
-    result = run_doctor(tmp_path)
-
-    assert list(_warnings(result, "sim.trace-unavailable")) == ["sim_auto"]
-    assert not _rows(result, Severity.PASS, "trace-capable")
-
-
-def test_icarus_sv_language_mode_by_selection_and_flow(tmp_path, monkeypatch):
-    sv = "tool: icarus"
-    fs = _RTL_TB + "  rtl_v: {files: [rtl/dut.v], file_type: verilogSource}\n"
-    design = _core(
-        "design",
-        # A sim Target's verdict source is dead without -g2012, so it fails.
-        _target("sim_ic_bare", options=sv, doctor=True)
-        # A lint Target's SV-mode gate is advisory, so it warns.
-        + _target("lint_ic_bare", flow="lint", options=sv, filesets="rtl", top="dut", doctor=True)
-        + _target("lint_ic_unsel", flow="lint", options=sv, filesets="rtl", top="dut")
-        + _target("sim_ic_2012", options="tool: icarus, iverilog_options: [-g2012]")
-        # -g2005-sv also enables SV, so a working .core is not nagged to churn.
-        + _target("sim_ic_2005sv", options="tool: icarus, iverilog_options: [-g2005-sv]")
-        # A .v-only Icarus Target keeps the right default generation.
-        + _target("sim_ic_v", options=sv, filesets="rtl_v", top="dut"),
-        fs,
-    )
-    _core_project(
-        tmp_path, monkeypatch, {"design.core": design, "rtl/dut.v": "module dut; endmodule\n"}
-    )
-
-    result = run_doctor(tmp_path)
-
-    sv_rows = [
-        f for f in result.findings if "-g2012" in f.message or "SV language flag" in f.message
-    ]
-    names = (
-        "sim_ic_bare",
-        "lint_ic_bare",
-        "lint_ic_unsel",
-        "sim_ic_2012",
-        "sim_ic_2005sv",
-        "sim_ic_v",
-    )
-    assert {n for n in names if any(f"'{n}'" in f.message for f in sv_rows)} == set(names) - {
-        "sim_ic_v"
-    }
-    [fail] = [f for f in sv_rows if f.severity is Severity.FAIL]
-    assert "'sim_ic_bare'" in fail.message and "design.core" in fail.fix and "-g2012" in fail.fix
-    assert [f.subject for f in sv_rows if f.severity is Severity.WARN] == ["lint_ic_bare"]
-    [note] = [f for f in sv_rows if f.severity is Severity.NOTE]
-    assert "'lint_ic_unsel'" in note.message and "not selected" in note.message
-    assert {f.message.split("'")[1] for f in sv_rows if f.severity is Severity.PASS} == {
-        "sim_ic_2012",
-        "sim_ic_2005sv",
-    }
-
-
-def test_toplevel_interface_ports_warn_only_for_non_sim_toplevels(tmp_path, monkeypatch):
-    # F-7: a toplevel with interface ports cannot elaborate standalone; a sim Target's
-    # testbench instantiates the interfaces itself.
-    iface = (
-        "module eth_mac (\n    input wire logic clk,\n"
-        "    taxi_axis_if.snk s_axis_tx,\n    taxi_axis_if.src m_axis_rx\n);\nendmodule\n"
-    )
-    commented = (
-        "module eth_commented (\n    input wire logic clk\n"
-        "    // taxi_axis_if.snk s_axis_tx,   <- supplied by the wrapper below\n);\nendmodule\n"
-    )
-    typed = (
-        "module eth_typed (\n    input wire logic clk,\n"
-        "    input my_cfg_t cfg,\n    output wire logic done\n);\nendmodule\n"
-    )
-    fs = _RTL_TB + "".join(
-        f"  {n}: {{files: [rtl/{n}.sv]}}\n" for n in ("iface", "commented", "typed")
-    )
-    design = _core(
-        "design",
-        _target("lint_iface", flow="lint", filesets="iface", top="eth_mac")
-        + _target("sim_iface", filesets="iface, tb", top="eth_mac")
-        + _target("lint_commented", flow="lint", filesets="commented", top="eth_commented")
-        + _target("lint_typed", flow="lint", filesets="typed", top="eth_typed")
-        + _target("lint_missing", flow="lint", filesets="typed", top="not_in_the_files"),
-        fs,
-    )
-    _core_project(
-        tmp_path,
-        monkeypatch,
-        {
-            "design.core": design,
-            "rtl/iface.sv": iface,
-            "rtl/commented.sv": commented,
-            "rtl/typed.sv": typed,
-        },
-    )
-
-    result = run_doctor(tmp_path)
-
-    assert _warnings(result, "core.interface-toplevel").keys() == {"lint_iface"}
-    message = _warnings(result, "core.interface-toplevel")["lint_iface"]
-    assert "taxi_axis_if.snk s_axis_tx" in message
-    assert "cannot be elaborated standalone" in message
-    # A commented-out interface port and a plain user-typed port are not interfaces.
-    standalone = {
-        f.message.split("'")[1]
-        for f in result.findings
-        if f.severity is Severity.PASS and "elaborates standalone" in f.message
-    }
-    assert standalone == {"lint_fast", "synth_fast", "lint_commented", "lint_typed"}
 
 
 _BAD_DEPEND_CORE = """\
@@ -3087,7 +2880,7 @@ def test_doctor_reuses_one_target_source_inspector(
     # dependency owner's catalogs and inspectors, so the count is not observable there.
     inputs = doctor._CoreAuditInputs(catalog, refs)
     for name in target_names:
-        assert inputs.sources_for(name).rtl_source_files == ("rtl/dut.sv",)
+        assert inputs.inspection_for(name).sources.rtl_source_files == ("rtl/dut.sv",)
 
     assert len(managers) == 1
     assert resolutions == 1
@@ -3113,127 +2906,6 @@ def _committed_repo(root: Path) -> None:
     (root / "README").write_text("x\n", encoding="utf-8")
     run_bounded_child(["git", "add", "README"], cwd=root, check=True)
     _git_commit_all(root)
-
-
-_MAIN = """\
-#include "verilated_vcd_c.h"
-int main(int argc, char** argv) {{
-  VerilatedVcdC* tfp = new VerilatedVcdC;
-  {body}
-}}
-"""
-
-
-def _dump_project(tmp_path, monkeypatch, opens, *, sim):
-    """A Project whose Targets each own the C++ main in *opens*: name to (text, options, tool)."""
-    fs = _RTL_TB
-    targets = ""
-    files = {}
-    for name, (text, options, tool) in opens.items():
-        fs += f"  {name}_cpp: {{files: [sim/{name}.cpp], file_type: cppSource, tags: [tb]}}\n"
-        targets += _target(
-            f"sim_{name}",
-            options=f"tool: {tool}, verilator_options: {options}",
-            filesets=f"rtl, {name}_cpp",
-            top="dut",
-        )
-        files[f"sim/{name}.cpp"] = text
-    files["design.core"] = _core("design", targets, fs)
-    _core_project(tmp_path, monkeypatch, files, sim=sim)
-
-
-def _open(path, options="[--timing, --exe]", tool="verilator"):
-    return (_MAIN.format(body=f'tfp->open("{path}");'), options, tool)
-
-
-@pytest.mark.parametrize(
-    ("sim", "opens", "dumps", "fix"),
-    [
-        pytest.param(
-            'run_cwd = "."\n',
-            {"undeclared": _open("sim.vcd")},
-            "sim_undeclared opens sim.vcd",
-            '["sim.vcd"]',
-            id="unconfigured",
-        ),
-        pytest.param(
-            'run_cwd = "."\ntrace_files = ["declared.vcd", "*.fst", "/unrelated/sim.vcd"]\n',
-            {
-                "undeclared": _open("sim.vcd"),
-                "declared": _open("declared.vcd"),
-                "wave": _open("wave.fst"),
-                # `*` does not cross a directory separator.
-                "nested": _open("nested/deep.fst"),
-                "dynamic": (_MAIN.format(body="tfp->open(dump.c_str());"), "[--exe]", "verilator"),
-                "line_comment": (
-                    _MAIN.format(body='// tfp->open("sim.vcd");'),
-                    "[--exe]",
-                    "verilator",
-                ),
-                "block_comment": (
-                    _MAIN.format(body='/* tfp->open("sim.vcd"); */'),
-                    "[--exe]",
-                    "verilator",
-                ),
-                # `--main` Targets are left to the trace-unavailable check.
-                "auto_main": _open("sim.vcd", options="[--main, --timing]"),
-                "no_tracer": (
-                    'int main() { std::ifstream f; f.open("fixture.vcd"); }\n',
-                    "[--exe]",
-                    "verilator",
-                ),
-                "icarus": _open("sim.vcd", options="[]", tool="icarus"),
-            },
-            "sim_nested opens nested/deep.fst; sim_undeclared opens sim.vcd",
-            # The existing entries stay; the two undeclared literals follow, sorted.
-            '["declared.vcd", "*.fst", "/unrelated/sim.vcd", "nested/deep.fst", "sim.vcd"]',
-            id="literal",
-        ),
-        pytest.param(
-            'run_cwd = "/sim_home"\ntrace_files = ["sim.vcd", "**/*.vcd"]\n',
-            {"absolute": _open("/sim_home/sim.vcd"), "nested": _open("nested/sim.vcd")},
-            None,
-            None,
-            id="absolute-cwd",
-        ),
-        pytest.param(
-            'run_cwd = "runs/{attempt}"\ntrace_files = ["a.vcd", "../b.vcd", "*.fst"]\n',
-            {"a": _open("a.vcd"), "b": _open("b.vcd"), "c": _open("c.fst")},
-            "sim_b opens b.vcd",
-            '["a.vcd", "../b.vcd", "*.fst", "b.vcd"]',
-            id="templated",
-        ),
-        pytest.param(
-            'trace_files = ["declared.vcd", "/unrelated/sim.vcd"]\n',
-            {"undeclared": _open("sim.vcd"), "declared": _open("declared.vcd")},
-            "sim_undeclared opens sim.vcd",
-            '["declared.vcd", "/unrelated/sim.vcd", "sim.vcd"]',
-            id="run-view-default",
-        ),
-        pytest.param(
-            'run_cwd = "tests/work"\ntrace_files = ["sim.vcd"]\n',
-            {"outside": _open("/proj/tests/work/sim.vcd")},
-            "sim_outside opens /proj/tests/work/sim.vcd",
-            '["sim.vcd", "/proj/tests/work/sim.vcd"]',
-            id="run-view-relative-literal",
-        ),
-    ],
-)
-def test_owned_main_dump_declaration(tmp_path, monkeypatch, sim, opens, dumps, fix):
-    _dump_project(tmp_path, monkeypatch, opens, sim=sim)
-
-    result = run_doctor(tmp_path)
-
-    undeclared = [f for f in result.findings if f.check_id == "sim.trace-dump-undeclared"]
-    if dumps is None:
-        assert undeclared == []
-        assert _rows(
-            result, Severity.PASS, "2 Verilator sim Target(s) declare their C++ main's dump"
-        )
-        return
-    [finding] = undeclared
-    assert f"({dumps})" in finding.message
-    assert finding.fix == f"add to [flows.sim] in booley.toml: trace_files = {fix}"
 
 
 def _probed_binaries(monkeypatch, project_root, target, flow_name) -> list[str]:
@@ -3710,10 +3382,11 @@ def test_sim_copyto_collision_check_is_absent(tmp_path, monkeypatch):
 def _stale_output_project(tmp_path, monkeypatch, *, tracked=(), git=True):
     """A Project with simulation outputs and other files at its top level.
 
-    The Target names `boot.hex` and `lut[1].hex` (`copyto`), `wave.ghw` (`trace_files`) and
-    `SIM.VCD` (C++ main). Runs still use `live.vcd` (absolute `trace_files`), `sandbox.vcd`
-    (its Sandbox path), `main.vcd` (absolute in the C++ main) and `back.vcd` (`..` there).
-    `results.xml` is ignored; *tracked* names are committed.
+    The sim Target names `boot.hex` and `lut[1].hex` (`copyto`) and `wave.ghw` (`trace_files`).
+    Runs still use `live.vcd` (absolute `trace_files`), `sandbox.vcd` (its Sandbox path), and
+    three untracked inputs: `stim.vcd` (a sim Target input), `alias.vcd` (reached through the
+    declared symlink `sim/ref.vcd`) and `ref.hex` (a sim `copyto` destination that a lint
+    Target declares as its own input). `results.xml` is ignored; *tracked* names are committed.
     """
     from tests.conftest import require_symlinks
 
@@ -3721,25 +3394,21 @@ def _stale_output_project(tmp_path, monkeypatch, *, tracked=(), git=True):
     if git:
         _committed_repo(tmp_path)
     live = (tmp_path / "live.vcd").as_posix()
-    opens = ["SIM.VCD", (tmp_path / "main.vcd").as_posix(), "sim/../back.vcd"]
-    main = _MAIN.format(body=" ".join(f'tfp->open("{name}");' for name in opens))
     fs = _RTL_TB + (
-        "  cpp: {files: [sim/main.cpp], file_type: cppSource, tags: [tb]}\n"
         "  data: {file_type: user, files: [{sim/boot.bin: {copyto: boot.hex}},"
         " {sim/lut.bin: {copyto: 'lut[1].hex'}}, {sim/log.bin: {copyto: sub/console.log}},"
-        " {sim/note.bin: {copyto: sub/../notes.txt}}]}\n"
+        " {sim/note.bin: {copyto: sub/../notes.txt}}, {sim/ref.bin: {copyto: ref.hex}},"
+        " stim.vcd, sim/ref.vcd]}\n"
+        "  lint_data: {file_type: user, files: [ref.hex]}\n"
     )
-    target = _target(
-        "sim_main",
-        options="tool: verilator, verilator_options: [--exe]",
-        filesets="rtl, cpp, data",
-        top="dut",
+    targets = _target("sim_main", filesets="rtl, data", top="dut") + _target(
+        "lint_data", flow="lint", filesets="rtl, lint_data", top="dut"
     )
-    outputs = "dump.vcd results.xml notes.txt console.log boot.hex wave.ghw SIM.VCD lut[1].hex"
-    outputs += " lut1.hex live.vcd sandbox.vcd main.vcd back.vcd"
-    sources = ["sim/boot.bin", "sim/lut.bin", "sim/log.bin", "sim/note.bin"]
+    outputs = "dump.vcd results.xml notes.txt console.log boot.hex wave.ghw lut[1].hex"
+    outputs += " lut1.hex live.vcd sandbox.vcd stim.vcd alias.vcd ref.hex"
+    sources = ["sim/boot.bin", "sim/lut.bin", "sim/log.bin", "sim/note.bin", "sim/ref.bin"]
     files = dict.fromkeys([*outputs.split(), *sources], "x\n")
-    files |= {"design.core": _core("design", target, fs), "sim/main.cpp": main}
+    files |= {"design.core": _core("design", targets, fs)}
     files[".gitignore"] = "results.xml\n"
     booley_dir = _core_project(
         tmp_path,
@@ -3747,6 +3416,7 @@ def _stale_output_project(tmp_path, monkeypatch, *, tracked=(), git=True):
         files,
         sim=f'trace_files = ["wave.ghw", "{live}", "/work/sandbox.vcd"]\n',
     )
+    (tmp_path / "sim" / "ref.vcd").symlink_to(Path("..") / "alias.vcd")
     for name in tracked:
         run_bounded_child(["git", "add", "-f", name], cwd=tmp_path, check=True)
         _git_commit_all(tmp_path)

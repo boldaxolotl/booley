@@ -379,9 +379,9 @@ script lines) as you go.
   to a struct:
   - **SystemVerilog interface ports** (`my_axis_if.snk s_axis`) — the module
     cannot serve as a standalone lint/synthesis top, so both flows are dead until you add a thin
-    **flat-port wrapper** (one small file, not a blocker; `booley doctor` flags
-    it at setup time). `sim` is unaffected: a cocotb testbench brings its
-    own wrapper. Symptom: lint or synthesis stops on the design's own check,
+    **flat-port wrapper** (one small file, not a blocker). `sim` is
+    unaffected: a cocotb testbench brings its own wrapper. Symptom: lint or
+    synthesis stops on the design's own check,
     such as `Interface DATA_W parameter mismatch`, because unbound interfaces
     take default parameters. The wrapper creates the interfaces with real
     parameters, instantiates the design, and exposes plain ports; point the
