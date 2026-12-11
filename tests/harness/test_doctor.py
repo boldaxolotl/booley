@@ -2093,7 +2093,6 @@ def test_sandbox_swap_skips_without_memory_or_project(tmp_path, monkeypatch):
 def test_sandbox_swap_reads_the_host_inside_the_sandbox(tmp_path, monkeypatch):
     meminfo = tmp_path / "meminfo"
     meminfo.write_text("MemTotal: 8388608 kB\nSwapTotal: 0 kB\n", encoding="utf-8")
-    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.setattr(doctor, "_PROC_MEMINFO", meminfo)
     host, why = doctor._read_host_memory()
     assert why == ""

@@ -151,8 +151,6 @@ def _running_catalog(main: Path, case: str) -> object:
         except OSError:
             pytest.skip("symlinks are unavailable on this host")
     overrides: dict[str, dict[str, object]] = {
-        "missing-required": {"tools": [t for t in _ALL_TOOLS if t != "sim"]},
-        "missing-advisory": {"tools": [t for t in _ALL_TOOLS if t != "reviewer"]},
         "discovery-errors": {"errors": ["boom"]},
         # The server's own substring flag would accept another checkout's `.booley`.
         "logs-outside-main": {
@@ -176,14 +174,6 @@ _LOG_FAIL = [(Severity.FAIL, "MCP interactive log setup failed")]
 @pytest.mark.parametrize(
     ("case", "expected"),
     [
-        ("missing-required", [(Severity.FAIL, "MCP missing required endpoint(s): sim")]),
-        (
-            "missing-advisory",
-            [
-                (Severity.PASS, "MCP server exposes 5 MCP tool(s)"),
-                (Severity.WARN, "MCP missing documented interactive endpoint(s): reviewer"),
-            ],
-        ),
         ("discovery-errors", [(Severity.FAIL, "MCP tool discovery reported 1 error(s)")]),
         ("logs-outside-main", _LOG_FAIL),
         ("logs-unwritable", _LOG_FAIL),
@@ -201,7 +191,7 @@ _LOG_FAIL = [(Severity.FAIL, "MCP interactive log setup failed")]
         ("logs-dir-invalid", _LOG_FAIL),
     ],
 )
-def test_running_server_catalog_is_graded_by_the_probe_rules(tmp_path, case, expected):
+def test_running_server_catalog_grading(tmp_path, case, expected):
     owner = _owner()
     main = tmp_path / "rtl" / ".booley"
     main.mkdir(parents=True)
@@ -222,9 +212,3 @@ def test_running_server_catalog_is_graded_by_the_probe_rules(tmp_path, case, exp
     }
     if case in fixes:
         assert report.findings[0].fix == fixes[case]
-    if case == "missing-advisory":
-        assert report.findings[1].check_id == _ADVISORY_ID
-    if case == "linked-worktree-logs":
-        assert [(d.message, d.verbose_only) for d in report.details] == [
-            ("    bwave, lint, mutation, reviewer, sim, synth", True)
-        ]

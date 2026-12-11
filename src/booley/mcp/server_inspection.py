@@ -63,11 +63,11 @@ def grade_running_mcp_server(
     if payload is None:
         findings.fail(_NO_CATALOG, _NO_CATALOG_FIX)
         return findings.report()
-    log_checks = {
-        "logs_dir_ok": _under_job_logs(payload.get("logs_dir"), request.main_booley_dir),
-        "logs_dir_writable": payload.get("logs_dir_writable") is True,
-    }
-    _grade_payload(request.booley_toml, request.fpga_covered, payload | log_checks, findings)
+    logs_ok = (
+        _under_job_logs(payload.get("logs_dir"), request.main_booley_dir)
+        and payload.get("logs_dir_writable") is True
+    )
+    _grade_payload(request.booley_toml, request.fpga_covered, payload, logs_ok, findings)
     return findings.report()
 
 
@@ -89,7 +89,11 @@ def _under_job_logs(logs_dir: object, main_booley_dir: Path) -> bool:
 
 
 def _grade_payload(
-    booley_toml: Mapping[str, Any], fpga_covered: bool, payload: dict[str, Any], findings: Findings
+    booley_toml: Mapping[str, Any],
+    fpga_covered: bool,
+    payload: dict[str, Any],
+    logs_ok: bool,
+    findings: Findings,
 ) -> None:
     raw_tools = payload.get("tools")
     raw_errors = payload.get("errors", [])
@@ -102,9 +106,7 @@ def _grade_payload(
     if errors:
         findings.fail(f"MCP tool discovery reported {len(errors)} error(s)", errors[0])
         return
-    # Only an explicit false fails: an older image's probe made the directory, so
-    # its payload (without this field) already proves it was writable.
-    if payload.get("logs_dir_ok") is not True or payload.get("logs_dir_writable") is False:
+    if not logs_ok:
         findings.fail("MCP interactive log setup failed", "check .booley mount and permissions")
         return
     missing = _required_tools(booley_toml, fpga_covered) - set(mcp_tools)

@@ -8,7 +8,7 @@ from booley.mcp.server import build_mcp_probe_payload
 
 
 def main() -> int:
-    """Print one validated catalog payload for host Doctor."""
+    """Print one validated catalog payload for the release simulation self-test."""
     print(json.dumps(build_mcp_probe_payload()))
     return 0
 

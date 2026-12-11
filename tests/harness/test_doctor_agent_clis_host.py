@@ -86,10 +86,7 @@ def _linked_worktree_without_features(
     from tests.booley_checkouts_support import commit_all, init_repo, isolate_git, snapshot
 
     isolate_git(tmp_path, monkeypatch)
-    path = tmp_path / ".booley" / "booley.toml"
-    doc = tomlkit.parse(path.read_bytes().decode("utf-8"))
-    doc["agent"] = agent
-    path.write_bytes(tomlkit.dumps(doc).encode("utf-8"))
+    _write_agent(tmp_path, agent)
     init_repo(tmp_path)
     commit_all(tmp_path)
     return snapshot(tmp_path)

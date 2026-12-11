@@ -1425,9 +1425,8 @@ def _check_sandbox_uid(
 
     A VM-backed host (Docker Desktop, Podman machine) shares the Booley Directory
     through a filesystem that remaps ownership, so a mismatch there means nothing
-    and prints no line, as the host probe prints none on such a host. On a native
-    bind mount every mismatch FAILs, as the host probe's does. The fix names the
-    owner's uid: here ``os.getuid()`` is the container user, not the host user.
+    and prints no line. On a native bind mount every mismatch FAILs. The fix names
+    the owner's uid: here ``os.getuid()`` is the container user, not the host user.
     """
     _warn = warning_sink(_warn, "sandbox.uid-probe", subject=image)
     if project is None or not hasattr(os, "getuid"):
@@ -1681,7 +1680,7 @@ def _run_sandbox_payload_checks(
     _check_sandbox_uid(project, image, reporter.pass_, reporter.warn_, reporter.fail_)
     _run_container_tool_checks(
         checkout,
-        _command_check([], verbose, reporter.pass_, reporter.fail_),
+        _command_check(verbose, reporter.pass_, reporter.fail_),
         lambda: _check_current_runtime_web_isolation(reporter.pass_, reporter.fail_),
     )
     # The RISC-V flavor bakes its marker into the image's environment, so it is ours too.
@@ -1693,12 +1692,12 @@ def _run_sandbox_payload_checks(
 ContainerCheck = Callable[..., None]
 
 
-def _command_check(prefix: list[str], verbose: bool, _pass: Check, _fail: Fail) -> ContainerCheck:
-    """Return a check that passes when *prefix* + *cmd* exits zero."""
+def _command_check(verbose: bool, _pass: Check, _fail: Fail) -> ContainerCheck:
+    """Return a check that passes when *cmd* exits zero."""
 
     def _container_check(description: str, cmd: list[str], fix: str = "") -> None:
         try:
-            result = run_captured_bounded([*prefix, *cmd], timeout=30)
+            result = run_captured_bounded(cmd, timeout=30)
             if result.returncode == 0:
                 _pass(description)
                 if verbose and result.stdout.strip():
