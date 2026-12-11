@@ -64,7 +64,7 @@ def _lazy():
 
 
 def _doctor_findings(root, auth="subscription", models=None):
-    """Doctor's credential findings for every CLI but Claude, which it audits too (#7236)."""
+    """Doctor's credential findings for every CLI but Claude, which the Sandbox may offer too."""
     models = {"coverage_analyst": "gpt-6-astra"} if models is None else models
     findings = credential_findings(root, {"agent": {"auth": auth}, "models": models})
     return [
