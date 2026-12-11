@@ -23,7 +23,12 @@ from booley.runtime import auth_token
 from booley.runtime.agents._claude_backend import ClaudeSDKBackend
 from booley.runtime.sandbox_spec import SandboxSpec
 from tests.claude_cli_fake import record_sdk_options
-from tests.harness.agent_auth_support import credential_findings, install_agent_clis, pin_venue
+from tests.harness.agent_auth_support import (
+    credential_findings,
+    install_agent_clis,
+    pin_issued,
+    pin_venue,
+)
 from tests.path_tool_fake import PathToolFake
 from tests.runtime import test_session_issuance as issuance_fixtures
 
@@ -226,6 +231,8 @@ def test_doctor_grades_an_exported_key_under_the_policy(
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-x")
     pin_venue(monkeypatch, inside=inside)
+    if inside:
+        monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")  # a hand-written Claude Sandbox
     install_agent_clis(Path.home())
 
     # Only `booley host doctor` runs on the host: it defers a subscription sign-in.
@@ -249,9 +256,9 @@ def test_unconfigured_policy_is_subscription(clean_env, monkeypatch):
 
     # private: no Doctor entry point passes a missing Project; tests/runtime/test_agent_app_auto.py
     # also pins this fallback.
-    assert doctor_agent_credentials._agent_audit(None, None).policy("claude") == "subscription"
+    assert doctor_agent_credentials._agent_audit(None).policy("claude") == "subscription"
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "api_key")
-    assert doctor_agent_credentials._agent_audit(None, None).policy("claude") == "api_key"
+    assert doctor_agent_credentials._agent_audit(None).policy("claude") == "api_key"
 
 
 def _give_credentials(app, key, stored, login, monkeypatch):
@@ -369,7 +376,7 @@ def test_reporting_policy_matrix(clean_env, monkeypatch, capsys, app, policy, ke
 
     from booley.harness import auth_cmd
 
-    pin_venue(monkeypatch, inside=True)
+    pin_issued(monkeypatch)
     root = clean_env / "project"
     data = root / ".booley"
     data.mkdir(parents=True)
@@ -385,8 +392,8 @@ def test_reporting_policy_matrix(clean_env, monkeypatch, capsys, app, policy, ke
     code = auth_cmd.run_auth(argparse.Namespace(status=True, app=app), root)
     output = capsys.readouterr().out
     install_agent_clis(Path.home())
-    # A [models] pin makes Codex required; Doctor also audits Claude, the default CLI until
-    # set grading (#7236), so only *app*'s findings are graded here.
+    # A [models] pin makes Codex fail when unusable, as Claude does when Codex is too (the
+    # Sandbox offers both); only *app*'s findings are graded here.
     models = {"reviewer": "gpt-6.1-sol"} if app == "codex" else {}
     findings = [
         f
@@ -463,7 +470,10 @@ _DEFERRED_NOTE = (
             None,
             False,
             False,
-            [f"auth policy 'subscription'; {_DEFERRED_NOTE}"],
+            [
+                f"claude: auth policy 'subscription'; {_DEFERRED_NOTE}",
+                f"codex: auth policy 'subscription'; {_DEFERRED_NOTE}",
+            ],
             0,
             id="outside-project",
         ),
@@ -530,6 +540,78 @@ def test_auth_status_requested_cli_is_allowed_when_project_declares_none(
     output = capsys.readouterr().out
     assert code == 0
     assert "auth policy 'api_key'" in output
+
+
+def _row_clis(output: str) -> list[str]:
+    """The Agent CLIs that ``booley auth --status`` rows name, in order, once each."""
+    rows = (line.split("  ", 2)[-1] for line in output.splitlines())
+    named = (row.split(":", 1)[0] for row in rows if ":" in row)
+    return list(dict.fromkeys(cli for cli in named if cli in bc.AGENT_CLIS))
+
+
+@pytest.mark.parametrize(
+    ("venue", "in_project", "app", "clis", "error", "code"),
+    [
+        pytest.param("hand-written", True, None, ["claude"], None, 0, id="hand-written-claude"),
+        pytest.param("auto", False, None, ["claude", "codex"], None, 0, id="auto-both"),
+        pytest.param(
+            "issued-gateway",
+            False,
+            None,
+            ["claude", "codex"],
+            None,
+            0,
+            id="issued-gateway-no-project",
+        ),
+        pytest.param(
+            "hand-written",
+            True,
+            "codex",
+            ["codex"],
+            "codex: this Sandbox does not offer Codex",
+            1,
+            id="cli-not-offered",
+        ),
+    ],
+)
+def test_auth_status_lists_the_clis_the_sandbox_offers(
+    clean_env, monkeypatch, capsys, venue, in_project, app, clis, error, code
+):
+    """`booley auth --status` reports each Agent CLI the Sandbox offers, each on its own
+    rows; `--cli` naming one the Sandbox does not offer is an error."""
+    import argparse
+
+    from booley.config import agent_app
+    from booley.harness import auth_cmd
+
+    _give_credentials("claude", False, False, True, monkeypatch)
+    if venue == "issued-gateway":
+        pin_issued(monkeypatch, "claude=subscription,codex=gateway")
+        monkeypatch.setenv("BOOLEY_GATEWAY_URL", "https://gw.example/v1")
+        monkeypatch.setenv("BOOLEY_GATEWAY_TOKEN", "SYNTHETIC_GW")
+    else:
+        pin_venue(monkeypatch, inside=True)
+        monkeypatch.setenv("BOOLEY_AGENT_APP", "claude" if venue == "hand-written" else "auto")
+    if venue == "auto":
+        choice = agent_app.AgentAppChoice("claude", None, "both signed in", ("claude", "codex"))
+        agent_app.record_path().write_bytes(agent_app.encode(choice))
+    root = clean_env / "project"
+    if in_project:
+        (root / ".booley").mkdir(parents=True)
+        (root / ".booley" / "booley.toml").write_bytes(b'[agent]\nauth = "subscription"\n')
+
+    result = auth_cmd.run_auth(
+        argparse.Namespace(status=True, app=app), root if in_project else None
+    )
+
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert _row_clis(output) == clis
+    assert result == code
+    if error is not None:
+        assert error in output
+    if venue == "issued-gateway":
+        assert "codex: agents run on the gateway at https://gw.example/v1" in output
 
 
 @pytest.mark.asyncio
@@ -801,7 +883,10 @@ def test_auth_status_sandbox_login(
 
     from booley.harness import auth_cmd
 
-    pin_venue(monkeypatch, inside=inside)
+    if inside:
+        pin_issued(monkeypatch)
+    else:
+        pin_venue(monkeypatch, inside=False)
     for app in logins:
         _give_credentials(app, False, False, True, monkeypatch)
     root = clean_env / "project"
@@ -829,7 +914,7 @@ def test_auth_status_in_sandbox_mounted_booley_dir(clean_env, monkeypatch, capsy
 
     from booley.harness import auth_cmd
 
-    pin_venue(monkeypatch, inside=True)
+    pin_issued(monkeypatch)
     root = clean_env / "project"
     (root / ".booley").mkdir(parents=True)
     (root / ".booley" / "booley.toml").write_bytes(b'[agent]\nauth = "api_key"\n')

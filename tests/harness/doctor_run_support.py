@@ -21,7 +21,10 @@ from booley.runtime import project_gitignore, runtime_context
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_spec import SandboxSpec
 from tests.git_command_fake import REAL_RUN
-from tests.harness.doctor_environment_support import patch_doctor_environment
+from tests.harness.doctor_environment_support import (
+    patch_doctor_environment,
+    place_in_hand_written_sandbox,
+)
 from tests.sandbox_spec_support import write_hand_written_devcontainer
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import store_issued_spec
@@ -234,7 +237,10 @@ def git_init(root: Path) -> None:
 
 def set_venue(monkeypatch: pytest.MonkeyPatch, sandbox=RuntimeLocation.ISSUED_SANDBOX) -> None:
     """Place the run in *sandbox*, as a plain terminal there."""
-    place(monkeypatch, sandbox)
+    if sandbox is RuntimeLocation.HAND_WRITTEN_SANDBOX:
+        place_in_hand_written_sandbox(monkeypatch)
+    else:
+        place(monkeypatch, sandbox)
     # The suite inherits the shell it runs in, and an agent CLI exports the
     # markers _check_host_agent_session keys off — a run started from Claude
     # Code would otherwise record different events than one from a plain

@@ -3,10 +3,11 @@
 import pytest
 
 from booley.runtime import handles
-from booley.runtime.runtime_context import RuntimeLocation
-from tests.harness.doctor_environment_support import patch_doctor_environment
+from tests.harness.doctor_environment_support import (
+    patch_doctor_environment,
+    place_in_hand_written_sandbox,
+)
 from tests.harness.doctor_run_support import findings, run_doctor, write_project
-from tests.sandbox_venue_fake import place
 
 THRESHOLD = handles.MAX_MAP_BYTES * 3 // 4
 
@@ -45,7 +46,7 @@ _PREFIX = "restart the Sandbox so its MCP server prunes expired handles at start
 def test_handle_map_fix_names_the_restart_for_each_owner(tmp_path, monkeypatch, owner):
     _project_with_map(tmp_path, monkeypatch, size=THRESHOLD + 1)
     if owner == "inside-hand-written":
-        place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
+        place_in_hand_written_sandbox(monkeypatch)
 
     (finding,) = findings(run_doctor(tmp_path), "handles.map-size")
 

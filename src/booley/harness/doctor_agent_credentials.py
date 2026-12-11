@@ -1,9 +1,11 @@
 """Agent CLI credential checks shared by ``booley doctor`` and ``booley host doctor``.
 
-Grades each Agent CLI a Project allows: the recorded ``[agent] auth``, the
-gateway model and effort pin variables and the credential the policy needs.
-``booley host doctor`` also checks the host's gateway hand-off and the stored
-credential's permissions, and defers a subscription sign-in to the Sandbox.
+Grades each Agent CLI the Sandbox offers, and each CLI a ``[models]`` string pins:
+the recorded ``[agent] auth``, the gateway model and effort pin variables and the
+credential the policy needs. Inside the Sandbox an unusable CLI fails when no offered
+CLI is usable or a ``[models]`` string runs on it, and warns otherwise (ADR 0110).
+Outside it a subscription sign-in is deferred to the Sandbox; ``booley host doctor``
+also checks the host's gateway hand-off and the stored credential's permissions.
 """
 
 from __future__ import annotations
@@ -26,8 +28,9 @@ from booley.config.gateway import (
 )
 from booley.core.boundary import as_dict
 from booley.core.host_shell import quote_arg
+from booley.core.sandbox_detection import inside_session_runtime
 from booley.harness import doctor_shared, host_doctor
-from booley.harness.doctor_shared import Check, Fail, Reporter, Warn, warning_sink
+from booley.harness.doctor_shared import Check, Reporter, warning_sink
 from booley.harness.setup.readiness import ProjectAudit
 from booley.runtime import auth_token, runtime_context
 from booley.runtime.gateway_token import GatewayTokenCommandError, run_token_command
@@ -50,12 +53,19 @@ def gateway_hidden_here() -> bool:
     return os.environ.get(HIDDEN_GATEWAY_ENV) == "1"
 
 
-def is_sandbox_subscription(project: ProjectAudit | None, cli: str, auth_policy: str) -> bool:
-    """Whether *cli* runs under ``subscription`` rather than host/gateway."""
-    return (
-        auth_policy == "subscription"
-        and _recorded_auth(doctor_shared.declared_agent(project), cli) != GATEWAY_AUTH
-    )
+@dataclass(frozen=True)
+class _Missing:
+    """A CLI without a usable credential; :func:`_report_missing` decides its severity."""
+
+    cli: str
+    message: str
+    fix: str
+
+
+_NO_CLI_FIX = (
+    "set BOOLEY_AGENT_APP to claude or codex in the Sandbox spec; for a Booley-issued "
+    "Sandbox, run `booley session refresh` on the host"
+)
 
 
 def run_agent_credential_checks(
@@ -70,30 +80,62 @@ def run_agent_credential_checks(
     reported, auto_choice = _report_agent_app_choice(reporter)
     if not reported:
         return
-    audit = _agent_audit(project, auto_choice)
-    default_cli, allowed = audit.default_cli, audit.allowed
-    _check_auth_recorded(project, audit.listed, reporter, checkout=checkout)
+    audit = _agent_audit(project)
+    _check_auth_recorded(project, audit.graded, reporter, checkout=checkout)
     if host:
         reporter.diagnostics(host_doctor.inspect_host_gateway_handoff())
-    from booley.config.agent import offered_agent_clis, required_agent_clis
-
     # Gateway model pins apply to Codex only where the Sandbox offers it:
     # judge them under Codex's policy then.
-    pin_cli = auth_token.APP_CODEX if auth_token.APP_CODEX in offered_agent_clis() else default_cli
+    codex = auth_token.APP_CODEX
+    pin_cli = codex if codex in audit.offered else auth_token.APP_CLAUDE
     _check_gateway_model_pin(audit.policy(pin_cli), pin_cli, reporter)
+    from booley.config.agent import NO_AGENT_CLI_OFFERED
 
-    required = required_agent_clis(default_cli, project.booley_toml.get("models"))
-    for cli in allowed:
-        _check_cli_credentials(
-            project,
-            cli,
-            reporter,
-            is_default=cli == default_cli,
-            required=cli in required,
-            auto_choice=auto_choice,
-            auth_policy=audit.policy(cli),
-            host=host,
+    inside = inside_session_runtime()
+    if inside and not audit.offered:
+        reporter.fail_(NO_AGENT_CLI_OFFERED, _NO_CLI_FIX, check_id="agent.credential-missing")
+    missing = [
+        found
+        for cli in audit.graded
+        if (
+            found := _check_cli_credentials(
+                project,
+                cli,
+                reporter,
+                auto_choice=auto_choice,
+                auth_policy=audit.policy(cli),
+                host=host,
+                inside=inside,
+            )
         )
+    ]
+    _report_missing(audit, missing, reporter, inside=inside)
+
+
+def _report_missing(
+    audit: _AgentAudit, missing: list[_Missing], reporter: Reporter, *, inside: bool
+) -> None:
+    """Report each CLI without a usable credential, a FAIL or a WARN (ADR 0110).
+
+    A FAIL when a ``[models]`` string runs on the CLI (the message names the entries),
+    or, inside the Sandbox, when it is offered and no offered CLI is usable: unpinned
+    Specialists launch only on an offered CLI. Otherwise a WARN.
+    """
+    unusable = {found.cli for found in missing}
+    none_usable = inside and all(cli in unusable for cli in audit.offered)
+    for found in missing:
+        keys = audit.pins.get(found.cli, ())
+        message = found.message
+        if keys:
+            message += f"; [models] {', '.join(keys)} runs on it"
+        if keys or (none_usable and found.cli in audit.offered):
+            reporter.fail_(
+                message, found.fix, check_id="agent.credential-missing", subject=found.cli
+            )
+        else:
+            reporter.warn_(
+                warning("agent.credential-missing", message, subject=found.cli), found.fix
+            )
 
 
 def _recorded_auth_fix(
@@ -122,22 +164,30 @@ def _check_auth_recorded(
     *,
     checkout: Path | None = None,
 ) -> None:
-    """FAIL each Project CLI whose ``[agent] auth`` is missing, ``auto``, or a stray ``visitor``.
+    """FAIL each graded CLI whose ``[agent] auth`` is ``auto``, a stray ``visitor``, or
+    missing in a Sandbox set up by hand, and each ``[agent.auth]`` entry that is ``auto``
+    or a stray ``visitor`` for a CLI Doctor does not grade.
 
-    ``visitor`` is stray outside a Sandbox set up by hand.
-
-    A Project records its billing choice. The finding names the value ``booley init``
-    would record. ``visitor`` runs only where ``visitor_mode_honoured`` holds.
+    ``visitor`` runs only where ``visitor_mode_honoured`` holds, and only there does a
+    missing ``auth`` differ from ``subscription`` (ADR 0094), so only there must the
+    Project record its billing choice. A launch refuses the whole table over one retired
+    entry, so an entry for an ungraded CLI is checked too. The finding names the value
+    ``booley init`` would record.
     """
-    from booley.config.agent import RETIRED_AUTH, visitor_mode_honoured
+    from booley.config.agent import AGENT_CLIS, RETIRED_AUTH, visitor_mode_honoured
     from booley.harness import init_cmd
 
     declared = doctor_shared.declared_agent(project)
-    for cli in clis:
+    hand_written = visitor_mode_honoured()
+    auth = declared.auth if declared else None
+    tabled = () if auth is None or isinstance(auth, str) else tuple(auth)
+    for cli in (*clis, *(cli for cli in AGENT_CLIS if cli in tabled and cli not in clis)):
         recorded = _recorded_auth(declared, cli)
         if recorded not in (None, RETIRED_AUTH, auth_token.VISITOR_AUTH):
             continue
-        if recorded == auth_token.VISITOR_AUTH and visitor_mode_honoured():
+        if recorded is None and not hand_written:
+            continue
+        if recorded == auth_token.VISITOR_AUTH and hand_written:
             continue
         value = init_cmd.detected_auth_policy(cli)
         state = {None: "is not set", RETIRED_AUTH: f"{RETIRED_AUTH!r} is retired"}.get(
@@ -154,12 +204,17 @@ def _check_auth_recorded(
 
 
 def _check_gateway_cli(
-    cli: str, reporter: Reporter, *, auto_choice: AgentAppChoice | None, required: bool
-) -> None:
+    cli: str, reporter: Reporter, *, auto_choice: AgentAppChoice | None
+) -> _Missing | None:
+    """Grade Codex on the gateway; a Claude session that hides it trusts the record.
+
+    Only an issued record putting Codex on the gateway hides the settings, so the
+    record vouches that Codex is usable there (ADR 0110).
+    """
     if gateway_hidden_here():
         reporter.note_(HIDDEN_GATEWAY_NOTE)
-        return
-    _check_gateway_auth(cli, reporter, chosen_by_auto=auto_choice is not None or not required)
+        return None
+    return _check_gateway_auth(cli, reporter, chosen_by_auto=auto_choice is not None)
 
 
 def _check_cli_credentials(
@@ -167,47 +222,37 @@ def _check_cli_credentials(
     cli: str,
     reporter: Reporter,
     *,
-    is_default: bool,
-    required: bool,
     auto_choice: AgentAppChoice | None,
     auth_policy: str,
     host: bool,
-) -> None:
-    """Audit one allowed Agent CLI's credential and policy."""
+    inside: bool,
+) -> _Missing | None:
+    """Audit one graded Agent CLI's credential and policy; the missing credential, if any.
+
+    Outside the Sandbox a ``subscription`` sign-in is left to the Sandbox's Doctor.
+    """
     if auth_policy == GATEWAY_AUTH:
-        _check_gateway_cli(cli, reporter, auto_choice=auto_choice, required=required)
-        return
-    sandbox_sub = is_sandbox_subscription(project, cli, auth_policy)
-    if sandbox_sub and host:
+        return _check_gateway_cli(cli, reporter, auto_choice=auto_choice)
+    recorded = _recorded_auth(doctor_shared.declared_agent(project), cli)
+    if auth_policy == "subscription" and recorded != GATEWAY_AUTH and not inside:
         reporter.diagnostics(host_doctor.inspect_host_subscription_note(cli))
-        return
+        return None
     try:
         plan = auth_token.credential_plan(cli, auth_policy)
     except ValueError as exc:
         reporter.fail_(str(exc), check_id="agent.credential-policy", subject=cli)
-        return
-    _check_agent_auth_token(
+        return None
+    missing = _check_agent_auth_token(
         cli,
         reporter.pass_,
-        reporter.warn_,
         reporter.skip_,
         policy=auth_policy,
         plan=plan,
-        _fail=(
-            (
-                lambda message, fix="": reporter.fail_(
-                    message, fix, check_id="agent.credential-missing", subject=cli
-                )
-            )
-            if (required or sandbox_sub)
-            else None
-        ),
         missing_fix=auth_token.missing_credential_fix(cli, auth_policy),
-        is_default=is_default,
-        missing_fails=required and not is_default,
     )
     if host:
         _check_stored_credential_permissions(cli, auth_policy, reporter)
+    return missing
 
 
 def _check_stored_credential_permissions(cli: str, auth_policy: str, reporter: Reporter) -> None:
@@ -220,7 +265,7 @@ def _check_stored_credential_permissions(cli: str, auth_policy: str, reporter: R
     path = auth_token.token_path(cli)
     warn = warning_sink(reporter.warn_, "agent.stored-credential-permissions", subject=cli)
     warn(
-        f"{_AGENT_APP_LABELS[cli]}: stored credential is readable by others: {path}",
+        f"{auth_token.AGENT_CLI_LABELS[cli]}: stored credential is readable by others: {path}",
         f"run `chmod 600 {quote_arg(str(path))}`",
     )
 
@@ -240,7 +285,7 @@ def _report_agent_app_choice(reporter: Reporter) -> tuple[bool, AgentAppChoice |
         reporter.fail_(str(exc), check_id="agent.credential-policy", subject="BOOLEY_AGENT_APP")
         return False, None
     if choice is not None:
-        labels = [_AGENT_APP_LABELS[cli] for cli in choice.clis]
+        labels = [auth_token.AGENT_CLI_LABELS[cli] for cli in choice.clis]
         if len(labels) > 1:
             labels[0] += " (default)"
             subject = "Agent CLIs: " + ", ".join(labels)
@@ -275,41 +320,33 @@ def _check_gateway_model_pin(auth_policy: str, provider: str, reporter: Reporter
         )
 
 
-def _check_gateway_auth(provider: str, reporter: Reporter, *, chosen_by_auto: bool) -> None:
-    """Grade Codex's gateway policy: it needs the gateway URL and token.
+def _check_gateway_auth(
+    provider: str, reporter: Reporter, *, chosen_by_auto: bool
+) -> _Missing | None:
+    """Grade Codex's gateway policy: it needs the gateway URL and a working token.
 
     Only Codex reaches it: no resolved policy puts Claude on the gateway. *chosen_by_auto*
     means ``BOOLEY_AGENT_APP=auto`` picked the gateway because it found no Claude or
-    Codex login, or no ``[models]`` string pins Codex (it cannot run yet), so a token
-    command that cannot print a token yet is a warning. Otherwise it stays a FAIL.
+    Codex login, so the fix also offers signing in instead.
     """
     try:
         settings = gateway_settings_from_env()
     except GatewayConfigError as exc:
-        reporter.fail_(str(exc), check_id="agent.credential-missing", subject=provider)
-        return
+        return _Missing(provider, str(exc), "")
     if settings.token_command:
         # A fresh check, not the cache: Doctor reports whether the command works now.
         try:
             run_token_command(settings.token_command)
         except GatewayTokenCommandError as exc:
+            fix = "get the gateway token its command reads"
             if chosen_by_auto:
-                # Like a missing login in the visitor mode: the user has not signed in
-                # yet, which is a warning, not a broken setup.
-                reporter.warn_(
-                    warning("agent.credential-missing", str(exc), subject=provider),
-                    "get the gateway token its command reads, or sign in to Claude Code or "
-                    "Codex and run `python -m booley.harness.incontainer_register`",
+                fix += (
+                    ", or sign in to Claude Code or Codex and run "
+                    "`python -m booley.harness.incontainer_register`"
                 )
-            else:
-                reporter.fail_(
-                    str(exc),
-                    "get the gateway token its command reads",
-                    check_id="agent.credential-missing",
-                    subject=provider,
-                )
-            return
+            return _Missing(provider, str(exc), fix)
     reporter.pass_(f"Codex auth: the gateway at {settings.url} ({settings.token_source})")
+    return None
 
 
 def _recorded_auth(declared: DeclaredAgent | None, cli: str) -> str | None:
@@ -320,13 +357,17 @@ def _recorded_auth(declared: DeclaredAgent | None, cli: str) -> str | None:
 
 @dataclass(frozen=True)
 class _AgentAudit:
-    """The Agent CLIs a Project run may use and the policy each one runs under."""
+    """The Agent CLIs Doctor grades and the policy each one runs under."""
 
-    default_cli: str
-    listed: tuple[str, ...]  # Claude, then each CLI a [models] entry runs on
-    allowed: tuple[str, ...]  # the CLIs to audit: listed, then the auto choice's
+    offered: tuple[str, ...]  # the CLIs the Sandbox offers (every CLI on the host)
+    pins: dict[str, tuple[str, ...]]  # CLI -> the [models] keys whose string runs on it
     policies: dict[str, str]  # CLI -> the resolver's policy
     fallback: str  # the policy of a CLI the resolver gave none
+
+    @property
+    def graded(self) -> tuple[str, ...]:
+        """The offered CLIs, then each pinned CLI the Sandbox does not offer."""
+        return (*self.offered, *(cli for cli in self.pins if cli not in self.offered))
 
     def policy(self, cli: str) -> str:
         """*cli*'s policy; a retired ``auto`` audits as the fallback."""
@@ -352,45 +393,43 @@ def _resolved_policies(project: ProjectAudit | None) -> dict[str, str]:
         return {}
 
 
-def _models_clis(project: ProjectAudit | None) -> set[str]:
-    """Each Agent CLI a ``[models]`` string or list entry runs on, read fail-soft."""
-    from booley.config.agent import cli_for_model
+def _models_pins(project: ProjectAudit | None) -> dict[str, tuple[str, ...]]:
+    """Each Agent CLI a ``[models]`` string runs on, with its keys; read fail-soft.
+
+    A ``[models]`` list pins no CLI: its launch skips an entry it cannot run, and
+    ``booley doctor --deep`` grades it (ADR 0084).
+    """
+    from booley.config.agent import AGENT_CLIS, cli_for_model
 
     models = as_dict(project.booley_toml.get("models")) if project is not None else None
-    entries = (
-        entry
-        for value in (models or {}).values()
-        for entry in (value if isinstance(value, list) else [value])
-    )
-    return {
-        cli
-        for entry in entries
-        if isinstance(entry, str) and (cli := cli_for_model(entry.strip()))
-    }
+    keys: dict[str, list[str]] = {}
+    for key, value in (models or {}).items():
+        if isinstance(value, str) and (cli := cli_for_model(value.strip())):
+            keys.setdefault(cli, []).append(str(key))
+    return {cli: tuple(keys[cli]) for cli in AGENT_CLIS if cli in keys}
 
 
-def _agent_audit(project: ProjectAudit | None, auto_choice: AgentAppChoice | None) -> _AgentAudit:
-    """The CLIs and policies Doctor audits: Claude as the default CLI until set grading
-    (#7236), each CLI a ``[models]`` entry runs on, then the CLIs an ``auto`` start chose.
+def _agent_audit(project: ProjectAudit | None) -> _AgentAudit:
+    """The CLIs and policies Doctor grades: those the Sandbox offers (under ``auto``, the
+    start's choice), then each CLI a ``[models]`` string pins.
 
     Without a Project the ambient ``BOOLEY_PRIMARY_AUTH`` hand-off is the policy.
     """
-    from booley.config.agent import AGENT_CLIS, DEFAULT_AUTH, VALID_AUTH_MODES, env_auth_handoff
+    from booley.config.agent import (
+        DEFAULT_AUTH,
+        VALID_AUTH_MODES,
+        env_auth_handoff,
+        offered_agent_clis,
+    )
 
-    default_cli = auth_token.APP_CLAUDE
-    pinned = _models_clis(project)
-    listed = (default_cli, *(cli for cli in AGENT_CLIS if cli in pinned and cli != default_cli))
-    chosen = auto_choice.clis if auto_choice is not None else ()
-    allowed = (*listed, *(cli for cli in chosen if cli not in listed))
     fallback = DEFAULT_AUTH
     if project is None:
         env_auth = env_auth_handoff() or ""
         if env_auth in (*VALID_AUTH_MODES, auth_token.VISITOR_AUTH):
             fallback = env_auth
-    return _AgentAudit(default_cli, listed, allowed, _resolved_policies(project), fallback)
-
-
-_AGENT_APP_LABELS = {auth_token.APP_CLAUDE: "Claude Code", auth_token.APP_CODEX: "Codex"}
+    return _AgentAudit(
+        offered_agent_clis(), _models_pins(project), _resolved_policies(project), fallback
+    )
 
 
 def _agent_app_installed(provider: str) -> bool:
@@ -401,11 +440,9 @@ def _agent_app_installed(provider: str) -> bool:
     return host_environment.inspect_agent_installation("codex").installed
 
 
-def _provider_not_installed_reason(provider: str, *, is_default: bool = True) -> str:
+def _provider_not_installed_reason(provider: str) -> str:
     """Explain an unchecked auth audit: the selected provider is absent here."""
-    if is_default:
-        return f"the default Agent CLI ({provider}) is not installed on this host"
-    return f"the allowed Agent CLI ({provider}) is not installed on this host"
+    return f"the Agent CLI ({provider}) is not installed here"
 
 
 def _missing_pinned_credential_message(provider: str, policy: str, missing_fix: str) -> str:
@@ -432,40 +469,33 @@ def _missing_cli_credential_message(provider: str, label: str, policy: str) -> s
 def _check_agent_auth_token(
     provider: str,
     _pass: Check,
-    _warn: Warn,
     _skip: Check,
     policy: str = "subscription",
     *,
-    _fail: Fail | None = None,
     plan: auth_token.CredentialPlan | None = None,
     missing_fix: str = "",
-    is_default: bool = True,
-    missing_fails: bool = False,
-) -> None:
-    """ADR 0018: verify the agent's credential where it actually lives (not assumed)."""
-    _warn = warning_sink(_warn, "agent.credential-missing", subject=provider)
-    plan = plan or auth_token.credential_plan(provider, policy)
-    if not auth_token.defers_to_cli(policy) and plan.selected is None:
-        message = _missing_pinned_credential_message(provider, policy, missing_fix)
-        if _fail:
-            _fail(message, missing_fix)
+) -> _Missing | None:
+    """ADR 0018: verify the agent's credential where it actually lives (not assumed).
+
+    Usable is the launch's rule (``auth_token.credential_usable``); an unusable CLI is
+    returned, whether or not it is installed here.
+    """
+    label = auth_token.AGENT_CLI_LABELS[provider]
+    if not auth_token.credential_usable(provider, policy):
+        if auth_token.defers_to_cli(policy):
+            message = _missing_cli_credential_message(provider, label, policy)
         else:
-            _warn(message, missing_fix)
-        return
+            message = _missing_pinned_credential_message(provider, policy, missing_fix)
+        return _Missing(provider, message, missing_fix)
     if not _agent_app_installed(provider):
-        reason = _provider_not_installed_reason(provider, is_default=is_default)
-        _skip(f"agent auth token check skipped - {reason}")
-        return
-    label = _AGENT_APP_LABELS[provider]
-    effective = plan.selected
+        _skip(f"agent auth token check skipped - {_provider_not_installed_reason(provider)}")
+        return None
+    effective = (plan or auth_token.credential_plan(provider, policy)).selected
     if effective is None:
-        message = _missing_cli_credential_message(provider, label, policy)
-        if missing_fails and _fail:
-            _fail(message, missing_fix)
-        else:
-            _warn(message, missing_fix)
-        return
+        _pass(f"{label} auth: {auth_token.usable_bearer(provider, policy)}")
+        return None
     line = f"{label} auth: {effective.source}"
     if effective.overridden:
         line += " — outranks " + ", ".join(effective.overridden)
     _pass(line)
+    return None

@@ -512,7 +512,14 @@ def test_dashboard_status_and_jobs_in_linked_worktree(
     git(world.main, "worktree", "add", "-q", "-b", "no-local", str(no_local), head)
     shutil.rmtree(no_local / ".booley")
     ext.mkdir()
-    _job(world, "ext-1", no_local, session=None, report={"ok": True}, standalone_report_root=ext)
+    _job(
+        world,
+        "ext-1",
+        no_local,
+        session=None,
+        report={"ok": True},
+        standalone_report_root=ext / "build",
+    )
     monkeypatch.setenv("BOOLEY_DIR", str(world.booley))
     _check_status(no_local)
     monkeypatch.setenv("BOOLEY_DIR", str(ext))

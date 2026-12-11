@@ -41,6 +41,17 @@ _COMPLETED_GRADES: frozenset[str] = frozenset({"pass", "warn", "fail"})
 _WARNING_DISPOSITIONS: frozenset[str] = frozenset(
     {"benign", "advisory", "structural", "informational"}
 )
+#: The ``conditions`` key a payload carries when Synth Waivers judged its run.
+SYNTH_WAIVERS_JUDGED = "synth_waivers_judged"
+
+
+def judged_by_synth_waivers(payload: Mapping[str, Any]) -> bool:
+    """Whether Synth Waivers judged the run of a validated baseline *payload*.
+
+    A stored baseline keeps only the counts, without the waivers and the trace,
+    so its counts cannot reproduce a judged verdict.
+    """
+    return SYNTH_WAIVERS_JUDGED in payload["conditions"]
 
 
 def _json_copy(value: Any) -> Any:
@@ -583,6 +594,9 @@ def validate_implementation_baseline(
         require_dict(prov["producer"], field="provenance.producer")
     for key in ("invocation_run_id", "consumer_run_id"):
         require_opt_str(prov, key, field=f"provenance.{key}")
+    if SYNTH_WAIVERS_JUDGED in conditions:
+        field = f"conditions.{SYNTH_WAIVERS_JUDGED}"
+        _require_eq(require_bool_value(conditions[SYNTH_WAIVERS_JUDGED], field=field), True, field)
     if flow == "synth":
         _validate_synth_baseline(status, metrics, conditions)
     else:

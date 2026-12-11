@@ -5044,17 +5044,21 @@ def test_synth_baseline_refuses_git_filter_before_build(
 
 
 def _setup_synth_reuse_project(
-    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, baseline_toml: str = ""
 ) -> tuple[Path, Path, str, list[Path]]:
     from tests.flows.baseline_reuse_helpers import (
         install_stub_tool_versions,
         make_versioned_baseline_project,
     )
-    from tests.flows.test_baseline_worktree import _isolate_tmpdir
+    from tests.flows.test_baseline_worktree import _commit_all, _git, _isolate_tmpdir
 
     temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
     install_stub_tool_versions(tmp_path, monkeypatch, {"yosys": "Yosys 0.45"})
     project, revision, rtl_rel = make_versioned_baseline_project(tmp_path)
+    if baseline_toml:
+        (project / ".booley/booley.toml").write_bytes(baseline_toml.encode("utf-8"))
+        _commit_all(project, "baseline policy")
+        revision = _git(project, "rev-parse", "HEAD")
     synth_cli.project = project
     monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
     runs: list[Path] = []
@@ -5176,3 +5180,54 @@ def test_synth_baseline_falls_back_to_fresh_worktree(
     report = json.loads((project / "check/synth_lite.json").read_text("utf-8"))
     assert report["baseline"]["reused"] is False
     assert report["baseline"]["measurement_run_id"] is None
+
+
+_REUSE_TOML = "[flows.synth]\nenabled = true\n"
+_ICG_WAIVED = _SYNTH_WAIVERS_ON + _waiver("icg_wrap", "latch")
+
+
+@pytest.mark.parametrize(
+    "toml",
+    [
+        pytest.param((_ICG_WAIVED, _ICG_WAIVED + _waiver("spare", "latch")), id="waived"),
+        pytest.param((_ICG_WAIVED, ""), id="unwaived"),
+        pytest.param(("expected_latches = 8\n", _SYNTH_WAIVERS_ON), id="flag-off-baseline"),
+    ],
+)
+def test_stored_synth_baseline_matches_a_fresh_run(
+    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toml: tuple[str, str]
+) -> None:
+    from tests.flows import baseline_reuse_helpers as reuse
+
+    # A judged baseline (8 latches, none declared) runs fresh; its counts cannot re-grade it.
+    (baseline, candidate), fresh = toml, _SYNTH_WAIVERS_ON in toml[0]
+    _, project, revision, runs = _setup_synth_reuse_project(
+        synth_cli, tmp_path, monkeypatch, _REUSE_TOML + baseline
+    )
+    (project / ".booley/booley.toml").write_bytes((_REUSE_TOML + candidate).encode("utf-8"))
+    structure = {"structure_dut.txt": _only_structure(_SV2V_STRUCTURE, "icg_wrap/")}
+
+    def run(argv: list[str]) -> _Run:
+        if argv[-1] == "structure.ys":
+            return _ok(), structure
+        assert synth_cli.flow is not None
+        runs.append(Path(synth_cli.flow.args.work_dir))
+        return _ok(), _yosys_outputs("Chip area for top module dut: 36.176\n  8 - $_DLATCH_P_\n")
+
+    synth_cli.configure_for_real(monkeypatch, tmp_path / "pdk")
+    synth_cli.tool_output = run
+    synth_cli.run("--baseline", revision, "--no-cache", "--report-dir", str(project / "seed"))
+    seed = json.loads((project / "seed/synth_lite.json").read_text("utf-8"))
+    payload = reuse.baseline_payload_from_report(seed, flow="synth")
+    ident = seed["baseline_target_identity"]
+    reuse.write_stored_baseline_run(
+        project, revision, flow="synth", target="lite", identity=ident, payload=payload, run_id="r"
+    )
+    runs.clear()
+    synth_cli.run("--baseline", revision, "--report-dir", str(project / "rerun"))
+    rerun = json.loads((project / "rerun/synth_lite.json").read_text("utf-8"))
+    status = [r["implementation"]["comparison"]["baseline"]["status"] for r in (seed, rerun)]
+    assert [(s["passed"], s["failure_reasons"]) for s in status] == [(True, [])] * 2
+    assert (rerun["baseline"]["reused"], len(runs)) == (not fresh, 2 if fresh else 1)
+    # The stored Measurement Run validated the payload, marker included.
+    assert payload["conditions"].get("synth_waivers_judged") is (True if fresh else None)

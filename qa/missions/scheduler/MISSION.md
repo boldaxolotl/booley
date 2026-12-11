@@ -25,6 +25,8 @@ area 1.
   and 60 GB of free disk; the `booley-sandbox-riscv` image; Vivado 2025.2 on
   the host for area 10. No agent CLI credentials are needed, except for the
   MCP check in area 3 and for area 8, which are skipped without them.
+  Area 3's Dashboard check needs an operator client with the `preview_*`
+  tools, and is skipped without them.
 - Budget: 8 h for the primary run: 480 area minutes. Area 8 needs agent
   credentials; without them its 20 minutes are contingency.
   Area 12 is an optional follow-up outside this timebox. Areas run in
@@ -67,9 +69,10 @@ Look for: a Doctor warning that misstates the fallback, a phase missing from
 ### 2. sched-history — Estimates and their fallbacks (~40 min)
 Intent: estimates come from recorded peaks, as the docs describe.
 Try:
-- Compare `booley resources --json` with `history.json`: per-phase records for
-  sim (`sim_prepare`, `sim_build`, `sim_run`), synth (`yosys`, `openroad`),
-  the Test Run naming (`tests=...`; seeds of one Variant share an entry).
+- Compare `booley resources --json` with `history_edit.py show`: per-phase
+  records for sim (`sim_prepare`, `sim_build`, `sim_run`), synth (`yosys`,
+  `openroad`), the Test Run naming (`tests=...`; seeds of one Variant share an
+  entry).
 - Reservation = largest recorded peak × 1.25: read `reservation_mb` in the
   claim file of a running `sim_caliptra` and check it against its history.
 - Fallback: a `sim_ecc` Variant never run before borrows the Target's
@@ -80,8 +83,11 @@ Try:
 - Retention: 21 quick `mem_hog --mb 32 --hold 0 --ramp 0` runs keep 20
   records for the key. Age one key's `finished_at` past 90 days with
   `history_edit.py`; the next recording Job deletes that key only.
-- `booley doctor --deep` adds no records. A corrupt `history.json` (save,
-  truncate, run, restore) does not stop a Job.
+- `booley doctor --deep` adds no records. A corrupt Resource History row does
+  not stop a Job: after a `history_edit.py set` (which saves the backup), make
+  one `resource_history` row's `record_json` invalid in the admission
+  database, run a Job (it still starts, sized as unknown: the whole history
+  reads as empty until the restore), then run `history_edit.py restore`.
 Look for: an estimate below a recorded peak, an OOM or timeout run that lowers
 an estimate, a key that outlives retention, a Doctor run that records.
 
@@ -99,9 +105,18 @@ Try:
 - A long queue: submit more blocked Jobs than the old queue limit of 8; every
   one waits with its position and none is refused. Nothing is left in the
   `memory/` directory afterwards.
+- Dashboard: pair a tab on the host
+  ([DEVELOPER-CHILD.md](../../shared/DEVELOPER-CHILD.md), "Your browser
+  tab") and open the main checkout's (`/work`) Dashboard as step 5 of the
+  [T3 Code GUI QA runbook](../../shared/t3/RUNBOOK.md) says, before
+  submitting the real mix. While Jobs wait, take a screenshot and save the
+  CLI's `[admission]` lines and the snapshot JSON for `/work` (runbook step
+  8) together: every waiter shows with the CLI's queue position. This needs
+  no agent credentials. Without the `preview_*` tools, log the skip and go
+  on.
 - With agent credentials: submit `lint_caliptra` over MCP while the budget is
-  full; `booley_poll` shows `QUEUED (position N)` with the same reasons. The
-  Dashboard page of the Job's worktree shows its queue position.
+  full; `booley_poll` shows `QUEUED (position N)` with the same reasons, and
+  the Dashboard shows it in the same position.
 Look for: a waiter with no reason, "free" that does not match budget minus
 holders, a Job that starts while it does not fit, a stale claim file, a
 budget change ignored by later Jobs.
@@ -251,10 +266,11 @@ outside the Sandbox.
 
 ### 13. cleanup — Scheduler cleanup (~20 min)
 Stop every Flow and `mem_hog`, confirm `runtime/jobs/slots/memory/` is empty,
-restore `booley.toml`, `history.json`, forced-rebuild edits and
-`[sandbox].memory`, restart the Session if its limit changed, and release the
-staged Project and its resources in `resources.md`: `booley session down`, then
-`booley projects forget --purge <project>`, then delete the staged directory.
+restore `booley.toml`, the Resource History (`history_edit.py restore`),
+forced-rebuild edits and `[sandbox].memory`, restart the Session if its limit
+changed, and release the staged Project and its resources in `resources.md`:
+`booley session down`, then `booley projects forget --purge <project>`, then
+delete the staged directory.
 
 ## Known traps
 - There is no `booley jobs` command and `booley_status` shows no queue: read

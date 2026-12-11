@@ -29,8 +29,8 @@ child rules](../../shared/DEVELOPER-CHILD.md).
   external image with the same Booley build and EDA tools. Optional: a
   run-owned Git server.
 - Hosts: written for Ubuntu and Windows (Docker Desktop WSL2) with Codex and
-  Claude, in T3 Code threads or as CLIs in the Sandbox; rerun on another host
-  or client for coverage.
+  Claude in T3 Code threads (DEVELOPER-CHILD's fallback when the client has
+  no `preview_*` tools); rerun on another host or client for coverage.
   Area 2's CRLF cases are Windows-only.
 - Budget: 8 h for the primary run: 460 area minutes, including 90 for feature
   work and 45 for bounded repair, plus 20 contingency. Areas 12 and 16–19 are
@@ -117,7 +117,8 @@ Try:
   continue in the Sandbox. Plain, deep (`--deep` runs the scaffold counter) and plain Doctor
   again are all clean.
 - Copy `spec/` (never `evaluator/`) into the Project and give an Interactive
-  child `prompts/interactive.md`: `qa_uart` interface plus minimal CTRL
+  child, in a T3 Code thread on the main checkout, `prompts/interactive.md`:
+  `qa_uart` interface plus minimal CTRL
   reset/read/write, an MMIO smoke test, and `sim_uart`, `lint_uart`, `lint_uart_verible`,
   `synth_uart`. Through MCP Flows the smoke sim self-checks and passes, Verilator and Verible
   lint are clean, Yosys gives a fresh netlist and reports, then Doctor is clean.

@@ -41,7 +41,6 @@ from booley.runtime.images import Status as ImageLifecycleStatus
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 
 _CONTAINER_CLI = "doc" + "ker"
-_AGENT_APP_LABELS = {auth_token.APP_CLAUDE: "Claude Code", auth_token.APP_CODEX: "Codex"}
 
 # Both runtime-marker failures share one fix: the marker is baked by
 # the sandbox image build, and the derived-image drift gotcha means the base
@@ -407,7 +406,7 @@ def inspect_host_gateway_handoff() -> DiagnosticReport:
 def inspect_host_subscription_note(cli: str) -> DiagnosticReport:
     """Note on the host that *cli*'s subscription sign-in is graded inside the Sandbox."""
     findings = Findings()
-    label = _AGENT_APP_LABELS[cli]
+    label = auth_token.AGENT_CLI_LABELS[cli]
     findings.note(
         f"{label}: subscription sign-in is checked inside the Sandbox; "
         f"run {sandbox_detection.sandbox_doctor()} to check it"

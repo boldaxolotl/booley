@@ -286,9 +286,6 @@ def test_project_cli_policies_accept_codex_gateway(tmp_path):
         ("claude", "api_key"),
         ("codex", "subscription"),
     )
-    assert bc.project_cli_policies(tmp_path, booley_dir=booley_dir, cli="codex") == (
-        ("codex", "subscription"),
-    )
 
 
 def test_auth_table_may_name_one_cli(tmp_path):
