@@ -552,7 +552,7 @@ def test_default_report_root_uses_project_data(tmp_path: Path, monkeypatch):
         project_data=project_data,
     )
     assert run.result.exit_code == EXIT_SUCCESS, run.result.outcome.report_text
-    invocation = project_data / "flow-reports/sim/1"
+    invocation = project_data / "build/flow-reports/sim/1"
     assert (invocation / "progress.json").is_file()
     assert (invocation / "targets/lite/simulation.json").is_file()
     assert not (rtl / "flow-reports").exists()

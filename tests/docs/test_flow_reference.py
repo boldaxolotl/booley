@@ -152,7 +152,7 @@ def test_flow_reference_documents_the_target_omission_rule() -> None:
     assert "Every run needs `--target`" not in REFERENCE.read_text(encoding="utf-8")
 
 
-_DOC_REPORTS_ROOT = "/work/.booley/flow-reports"
+_DOC_REPORTS_ROOT = "/work/.booley/build/flow-reports"
 _CARD_PATH_LABELS = ("manifest", "report", "Coverage Record")
 
 
@@ -162,7 +162,7 @@ def _text_blocks(page: str) -> list[str]:
 
 
 def _as_documented(lines: list[str], root: Path) -> list[str]:
-    """Show the card's paths as the docs do: rooted at ``/work/.booley/flow-reports``."""
+    """Show the card's paths as the docs do: rooted at ``/work/.booley/build/flow-reports``."""
     shown: list[str] = []
     for line in lines:
         label, _, value = line.strip().partition(": ")
@@ -249,11 +249,11 @@ def test_sim_card_examples_name_the_run_report(tmp_path: Path) -> None:
 
 _CARD_ROW = re.compile(r"^    (PASS|FAIL|ERROR|INCONCLUSIVE)\s")
 _CARD_LOG = re.compile(
-    r"^      log: /work/\.booley/flow-reports/sim/\d+/targets/\w+/record/work-items/"
+    r"^      log: /work/\.booley/build/flow-reports/sim/\d+/targets/\w+/record/work-items/"
     r"\d{4}-[^/\s]+/attempts/\d{4}-[^/\s]+/execution-evidence/run\.log$"
 )
 _CARD_WAVEFORM = re.compile(
-    r"^      waveform: /work/\.booley/flow-reports/sim/\d+/targets/\w+/record/work-items/"
+    r"^      waveform: /work/\.booley/build/flow-reports/sim/\d+/targets/\w+/record/work-items/"
     r"\d{4}-[^/\s]+/attempts/\d{4}-[^/\s]+/execution-evidence/trace\.fst$"
 )
 

@@ -369,7 +369,7 @@ def test_flag_runs_each_attempt_in_its_own_run_directory(
     nested = run_cwd is not None and run_cwd.startswith(".booley")
     base = tmp_path / (run_cwd or ".")
     _write_flag_project(tmp_path, monkeypatch, run_cwd)
-    sim_runs = tmp_path / ".booley" / ".runtime/sim-runs"
+    sim_runs = tmp_path / ".booley" / "build/sim-runs"
     probes = _spy_probe_symlinks(monkeypatch, sim_runs)
     seen: list[tuple[Path, bytes]] = []
 
@@ -480,7 +480,7 @@ def _flagged_run(
         monkeypatch,
         {"sim": list(tests)},
         process or split,  # type: ignore[arg-type]
-        report_dir=tmp_path / ".booley/flow-reports",  # inside the Booley Directory: swept
+        report_dir=tmp_path / ".booley/build/flow-reports",  # inside the Booley Directory: swept
         **({} if "resume_from" in request else {"target": "sim"}),  # type: ignore[arg-type]
         **request,  # type: ignore[arg-type]
     )
@@ -538,13 +538,13 @@ def test_flag_crash_before_publication_keeps_only_the_published_directory(
 
     with inject_faults(crash_at_second_publication), pytest.raises(_Crash):
         _flagged_run(tmp_path, monkeypatch, FAIL_PROCESS, flow=flow)
-    sim_runs = tmp_path / ".booley/.runtime/sim-runs"
-    (result,) = _results(tmp_path / ".booley/flow-reports")
+    sim_runs = tmp_path / ".booley/build/sim-runs"
+    (result,) = _results(tmp_path / ".booley/build/flow-reports")
     published = Path(result["kept_run_directory"])
     (crashed,) = (path for path in _attempt_dirs(sim_runs) if path != published)
     assert (crashed / _KEPT).is_file()  # marked, but its result was never published
 
-    (manifest,) = (tmp_path / ".booley/flow-reports").rglob("simulation.json")
+    (manifest,) = (tmp_path / ".booley/build/flow-reports").rglob("simulation.json")
     request = {"resume_from": manifest} if then == "resume" else {}
     _flagged_run(tmp_path, monkeypatch, FAIL_PROCESS, flow=flow, **request)
 
@@ -561,7 +561,7 @@ def test_flag_cancel_after_the_result_is_published_still_removes_the_directory(
     with inject_faults(interrupt_after_publication), pytest.raises(KeyboardInterrupt):
         _flagged_run(tmp_path, monkeypatch, tests=("t0",))
 
-    assert _attempt_dirs(tmp_path / ".booley/.runtime/sim-runs") == []
+    assert _attempt_dirs(tmp_path / ".booley/build/sim-runs") == []
 
 
 def test_flag_result_with_foreign_identity_leaves_no_run_view(
@@ -579,7 +579,7 @@ def test_flag_result_with_foreign_identity_leaves_no_run_view(
         build_root, {"compile": 0, "durable_reuse": 0, "launch": 0}, disclosures=disclosures
     )
     execute = executor.execute
-    sim_runs = project / ".booley/.runtime/sim-runs"
+    sim_runs = project / ".booley/build/sim-runs"
     claimed: list[Path] = []
 
     def forged(request: WorkExecutionRequest) -> SimulationResult:
@@ -631,9 +631,9 @@ def test_flag_build_failure_publishes_its_result_and_keeps_nothing(
     run = _flagged_run(tmp_path, monkeypatch, build=build)
 
     assert run.result.exit_code != 0 and run.launched == []
-    assert _attempt_dirs(tmp_path / ".booley/.runtime/sim-runs") == []
+    assert _attempt_dirs(tmp_path / ".booley/build/sim-runs") == []
     assert "run directories:" not in run.result.outcome.report_text
-    assert _results(tmp_path / ".booley/flow-reports")
+    assert _results(tmp_path / ".booley/build/flow-reports")
 
 
 def test_flag_report_lists_at_most_eight_run_directories(
@@ -654,7 +654,7 @@ def test_flag_retention_skips_damaged_state_and_foreign_directories(
 ) -> None:
     flow = SimulateFlow()
     one = _run_directories(_flagged_run(tmp_path, monkeypatch, flow=flow))
-    sim_runs = tmp_path / ".booley/.runtime/sim-runs"
+    sim_runs = tmp_path / ".booley/build/sim-runs"
     (sim_runs / ".booley-latest-runs.json").write_bytes(b"[1]")  # not a ledger
     identity = {"simulation_record_id": "rec", "work_item_id": "w", "attempt_id": "a"}
     kept = {**identity, "target": "sim", "failed": False, "invocation": str(tmp_path / "gone")}
@@ -824,7 +824,7 @@ def test_flag_falls_back_to_shared_run_directory_when_symlinks_fail(
 ) -> None:
     announced = announced_attempts(monkeypatch)
     _write_flag_project(tmp_path, monkeypatch, run_cwd, require_links=False)
-    sim_runs = tmp_path / ".booley/.runtime/sim-runs"
+    sim_runs = tmp_path / ".booley/build/sim-runs"
     leftovers, real_unlink = _install_probe_failure(monkeypatch, sim_runs, exc, fail_at)
     seen: list[Path] = []
 
@@ -873,7 +873,7 @@ def test_probe_retries_when_concurrent_probe_removes_sim_runs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write_flag_project(tmp_path, monkeypatch, None)
-    sim_runs = tmp_path / ".booley/.runtime/sim-runs"
+    sim_runs = tmp_path / ".booley/build/sim-runs"
     probes, raced, real_symlink = [], False, os.symlink
 
     def racing_symlink(src: str | Path, dst: str | Path, *args: Any, **kwargs: Any) -> None:
@@ -939,6 +939,7 @@ def test_commit_export_builds_run_view_with_git_refused_on_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marker_location: str
 ) -> None:
     """Clean commit exports (booley measure / baseline) build Run Views without calling git."""
+    from booley.core import booley_dir_parts
     from booley.core.booley_dir import BooleyPaths
     from booley.flows.sim.record.own_run_directory import OwnRunDirectory
     from booley.measurement.environment import write_git_refusal
@@ -948,9 +949,10 @@ def test_commit_export_builds_run_view_with_git_refused_on_path(
     (checkout / ".booley").mkdir(parents=True)
     (checkout / "README.md").write_bytes(b"exported\n")
     if marker_location == "checkout":
-        marker_dir = BooleyPaths.for_checkout(checkout).checkout_runtime_dir
-        marker_dir.mkdir(parents=True, exist_ok=True)
-        (marker_dir / "commit-export").touch(exist_ok=True)
+        marker = BooleyPaths.for_checkout(checkout).build_path(
+            booley_dir_parts.COMMIT_EXPORT_MARKER
+        )
+        marker.touch(exist_ok=True)
     else:
         runtime_dir = tmp_path / "scratch-runtime"
         runtime_dir.mkdir()
@@ -977,7 +979,7 @@ def test_dry_run_surfaces_symlink_fallback_warning(
     _write_flag_project(tmp_path, monkeypatch, None, require_links=False)
     _install_probe_failure(
         monkeypatch,
-        tmp_path / ".booley/.runtime/sim-runs",
+        tmp_path / ".booley/build/sim-runs",
         PermissionError("symlink denied"),
         "symlink",
     )
@@ -1014,7 +1016,7 @@ def _copyto_sim_core() -> str:
 
 def _plant_stale_ledger(booley_dir: Path, run_dir: Path, target_file: Path) -> None:
     """Plant a v2 stale ledger record matching *target_file* inode plus a corrupt JSON file."""
-    ledger_dir = booley_dir / ".runtime" / "staged-runtime-inputs"
+    ledger_dir = booley_dir / "build" / "staged-runtime-inputs"
     ledger_dir.mkdir(parents=True, exist_ok=True)
     st = target_file.lstat()
     record = {
@@ -1060,7 +1062,7 @@ def test_symlink_fallback_stages_copyto_inputs_without_ledger(
     commit_all(tmp_path)
     _install_probe_failure(
         monkeypatch,
-        tmp_path / ".booley/.runtime/sim-runs",
+        tmp_path / ".booley/build/sim-runs",
         PermissionError("symlink denied"),
         "symlink",
     )
@@ -1115,7 +1117,7 @@ def test_stale_ledger_file_from_older_version_does_not_break_sim_run(
     _plant_stale_ledger(tmp_path / ".booley", tmp_path, existing)
     _install_probe_failure(
         monkeypatch,
-        tmp_path / ".booley/.runtime/sim-runs",
+        tmp_path / ".booley/build/sim-runs",
         PermissionError("symlink denied"),
         "symlink",
     )
@@ -1198,7 +1200,7 @@ def test_resume_literal_run_cwd_with_copyto_inputs_cleans_or_refuses_conflict(
     commit_all(tmp_path)
     _install_probe_failure(
         monkeypatch,
-        tmp_path / ".booley/.runtime/sim-runs",
+        tmp_path / ".booley/build/sim-runs",
         PermissionError("symlink denied"),
         "symlink",
     )

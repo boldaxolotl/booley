@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
 from booley.core.boundary import as_str_list
-from booley.core.build_paths import work_root_for
+from booley.core.build_paths import prepare_work_roots, work_root_for
 from booley.fusesoc import target_setup, target_sources
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TARGET_AWARE_FLOWS, FuseSocError, TargetHandle
@@ -368,6 +368,7 @@ def detail_payload(
         return payload
 
     build_root = work_root_for(root, "targets", handle.selector)
+    prepare_work_roots(root)
     try:
         resolved = target_setup.resolve_target_handle(
             handle, build_root=build_root, fusesoc_cmd=fusesoc_cmd, env=env, runner=runner

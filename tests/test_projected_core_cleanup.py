@@ -46,15 +46,15 @@ def test_sweep_deletes_only_what_older_versions_left(tmp_path: Path, stealth: st
     gone = [
         bd / "tmp" / "fusesoc-isolated-cores",
         bd / "tmp" / "core-projection-publication",
-        bd / ".runtime/edalize/lint/demo/core-mirror",
-        bd / ".runtime/edalize/sim/demo/g/0a/core-mirror",
-        bd / ".runtime/edalize/lint/.plan-1/demo/core-mirror",
-        bd / ".runtime/mutation/campaign/builds/baseline/core-mirror",
+        bd / "build/edalize/lint/demo/core-mirror",
+        bd / "build/edalize/sim/demo/g/0a/core-mirror",
+        bd / "build/edalize/lint/.plan-1/demo/core-mirror",
+        bd / "build/mutation/campaign/builds/baseline/core-mirror",
         bd / "job_logs/s1/.runtime/mutation/campaign/builds/baseline/core-mirror",
     ]
-    deeper = bd / ".runtime/edalize/lint/demo/src/x/core-mirror"
+    deeper = bd / "build/edalize/lint/demo/src/x/core-mirror"
     outside = tmp_path / "outside"
-    linked = bd / ".runtime/edalize/synth/linked"
+    linked = bd / "build/edalize/synth/linked"
     for directory in (*gone, deeper, outside / "core-mirror"):
         directory.mkdir(parents=True)
         (directory / "keep.sv").write_bytes(b"x\n")

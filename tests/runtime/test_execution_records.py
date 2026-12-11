@@ -422,9 +422,10 @@ def test_execution_paths_and_runtime_callers_in_linked_worktree(
     sub = worktree / "sub"
     sub.mkdir()
     worktree_runtime = (worktree / ".booley" / ".runtime").resolve()
+    worktree_build = (worktree / ".booley" / "build").resolve()
     for target in (worktree, sub):
         roots = {p.resolve() for p in isolation.owned_copy_roots(target)}
-        assert worktree_runtime in roots
+        assert {worktree_runtime, worktree_build} <= roots
 
     script = (
         "import os, sys\n"

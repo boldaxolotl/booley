@@ -164,7 +164,7 @@ def _exported(resolved: ResolvedTarget) -> ResolvedTarget:
     The cache key covers every file in the build root, so a test of a cache hit
     needs one that run reports do not land in.
     """
-    export = resolved.build_root / ".booley" / ".runtime" / "fake-export"
+    export = resolved.build_root / ".booley" / "build" / "fake-export"
     for item in resolved.rtl_files:  # the fixture writes no testbench file
         copy = export / item.name
         copy.parent.mkdir(parents=True, exist_ok=True)
@@ -453,7 +453,7 @@ def test_baseline_runs_the_candidate_target_at_the_baseline_revision(
     assert report["baseline_metrics"]["lut_count"] == 1
     assert (
         report["baseline_metrics"]["log_path"]
-        == ".booley/.runtime/edalize/fpga/default-baseline/run.log"
+        == ".booley/build/edalize/fpga/default-baseline/run.log"
     )
     assert (tmp_path / report["baseline_metrics"]["log_path"]).is_file()
     # Resolution saw the candidate Project, then the baseline export's copy.
@@ -1088,7 +1088,7 @@ def test_real_fusesoc_fpga_setup(
     assert "portable FPGA ppa_profile = compact" in tcl
     # The resolved build dir lives under the project and is relocatable: no
     # absolute project path (in either separator form) leaked into the EDAM.
-    edam = next((project / ".booley" / ".runtime").rglob("*.eda.yml"))
+    edam = next((project / ".booley" / "build").rglob("*.eda.yml"))
     edam_text = edam.read_text(encoding="utf-8")
     assert str(project) not in edam_text
     assert project.as_posix() not in edam_text
@@ -1283,8 +1283,8 @@ def test_route_not_reached_reports_the_failure_and_its_artifacts(
     assert report["metrics"]["artifacts"] == {
         "log": "reports/fpga/1/artifacts/fpga_default/run.log",
         "live_dirs": {
-            "build": ".booley/.runtime/edalize/fpga/default",
-            "impl": ".booley/.runtime/edalize/fpga/default/top.runs/impl_1",
+            "build": ".booley/build/edalize/fpga/default",
+            "impl": ".booley/build/edalize/fpga/default/top.runs/impl_1",
         },
     }
     assert outcome.detail["artifacts"]["default"] == report["metrics"]["artifacts"]
@@ -1876,7 +1876,7 @@ def test_baseline_summary_rows_notes_and_result(
             (tmp_path / "reports" / f"fpga_{target}.json").read_text(encoding="utf-8")
         )
         assert "artifacts" not in saved["baseline_metrics"]
-        expected_log = f".booley/.runtime/edalize/fpga/{target}-baseline/run.log"
+        expected_log = f".booley/build/edalize/fpga/{target}-baseline/run.log"
         assert saved["baseline_metrics"]["log_path"] == expected_log
         assert snippet in (tmp_path / expected_log).read_text(encoding="utf-8")
 

@@ -22,7 +22,6 @@ BOOLEY_DIR_NAMES = frozenset(
         "main_booley_dir",
         "booley_res",
         "cb_res",
-        "checkout_runtime_dir",
         "common_runtime_dir",
         "project_data",
         "selected",

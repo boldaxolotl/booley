@@ -356,10 +356,11 @@ class FlowMechanics:
         env = {**os.environ, **self._extra_subprocess_env()}
         try:
             paths = BooleyPaths.for_checkout(cwd)
+            cache_root = paths.build_path(booley_dir_parts.PYTHON_ARTIFACTS)
         except (OSError, RuntimeError, ValueError):
             return env, Path(tempfile.gettempdir()) / "booley-python-artifacts"
         env["BOOLEY_DIR"] = str(paths.checkout_dir)
-        return env, paths.path(booley_dir_parts.PYTHON_ARTIFACTS)
+        return env, cache_root
 
     def _execute_local(
         self,
@@ -886,7 +887,7 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
         report_dir = self.args.report_dir
         assert report_dir is not None, "every Flow entry resolves a report directory"
         report_path = Path(report_dir) / self.name / "flow_plan.json"
-        make_directories(report_path.parent)
+        self.make_report_dir(report_path.parent)
         serialized = json.dumps(payload, indent=2) + "\n"
         temporary_path: Path | None = None
         try:

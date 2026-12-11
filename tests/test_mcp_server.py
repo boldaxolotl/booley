@@ -1034,7 +1034,7 @@ class TestBwaveDispatch:
         main = tmp_path / "main"
         worktree = tmp_path / "worktree"
         for checkout, marker in ((main, "main_mark"), (worktree, "tree_mark")):
-            store = checkout / ".booley" / ".runtime" / "bwave"
+            store = checkout / ".booley" / "build" / "bwave"
             store.mkdir(parents=True)
             session = {"dut": {"trace": "trace.fst", "markers": {marker: 7}}}
             (store / "bwave_sessions.json").write_text(json.dumps(session), encoding="utf-8")

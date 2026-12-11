@@ -49,10 +49,10 @@ Example (Verilator):
 [lint] 7 unique in-scope warnings
 [lint]   %Warning-UNUSEDSIGNAL: rtl/fifo.sv:10:5 Signal is not used: 's10'
   …
-[lint]   ... and 2 more (see /work/.booley/flow-reports/lint/3/lint_report.json)
+[lint]   ... and 2 more (see /work/.booley/build/flow-reports/lint/3/lint_report.json)
 
 RESULT: WARN (7 warnings)
-See /work/.booley/flow-reports/lint/3/lint_report.json for the full warning list (rule/file:line/message).
+See /work/.booley/build/flow-reports/lint/3/lint_report.json for the full warning list (rule/file:line/message).
 ```
 
 Example (Verible):
@@ -101,21 +101,21 @@ both lines quote the linter's first error and point at the full log.
 Example (Verilator):
 
 ```text
-[lint] lint_soc     [verilator] ERROR: %Error: rtl/fifo.sv:3:1: Can't find definition of variable: 'zzz' (full log: .booley/flow-reports/lint/4/artifacts/lint_soc/run.log)
+[lint] lint_soc     [verilator] ERROR: %Error: rtl/fifo.sv:3:1: Can't find definition of variable: 'zzz' (full log: .booley/build/flow-reports/lint/4/artifacts/lint_soc/run.log)
 …
-RESULT: FAIL — lint_soc [verilator]: %Error: rtl/fifo.sv:3:1: Can't find definition of variable: 'zzz' (full log: .booley/flow-reports/lint/4/artifacts/lint_soc/run.log)
+RESULT: FAIL — lint_soc [verilator]: %Error: rtl/fifo.sv:3:1: Can't find definition of variable: 'zzz' (full log: .booley/build/flow-reports/lint/4/artifacts/lint_soc/run.log)
 ```
 
 Example (Verible):
 
 ```text
-[lint] lint_style   [verible] ERROR: rtl/fifo.sv:3:1: syntax error at token "endmodule" (full log: .booley/flow-reports/lint/5/artifacts/lint_style/run.log)
+[lint] lint_style   [verible] ERROR: rtl/fifo.sv:3:1: syntax error at token "endmodule" (full log: .booley/build/flow-reports/lint/5/artifacts/lint_style/run.log)
 …
-RESULT: FAIL — lint_style [verible]: rtl/fifo.sv:3:1: syntax error at token "endmodule" (full log: .booley/flow-reports/lint/5/artifacts/lint_style/run.log)
+RESULT: FAIL — lint_style [verible]: rtl/fifo.sv:3:1: syntax error at token "endmodule" (full log: .booley/build/flow-reports/lint/5/artifacts/lint_style/run.log)
 ```
 
 Each run's files are in its numbered run directory (`lint/3/` above), under
-`flow-reports/` in the Booley Directory or `--report-dir`
+`build/flow-reports/` in the Booley Directory or `--report-dir`
 ([Reports](FLOW_REFERENCE.md#reading-results)):
 
 | File | What it holds |

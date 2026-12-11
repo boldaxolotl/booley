@@ -10,7 +10,9 @@ from pathlib import Path
 
 import pytest
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
+from booley.core.directories import safe_rmtree
 from booley.core.file_lock import LockContentionError, acquire_file_lock
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import run_directory as run_directory_module
@@ -25,6 +27,7 @@ from booley.flows.sim.record.run_directory import (
 from booley.flows.sim.record.run_directory_sweep import remove_dead_invocation
 from booley.flows.sim.record_reports import simulation_record_invocation_lock
 from booley.flows.sim.request import SimRequest
+from booley.harness.doctor_check_reports import remove_retired_reports
 from tests.conftest import require_symlinks, symlink_or_skip
 from tests.flows.sim.test_simulation_record_resume_diagnostics import (
     _interrupted_simulation_record,
@@ -84,7 +87,7 @@ def _document(run: RunDirectory, configured: str = TEMPLATE) -> dict[str, object
 
 def _lock_names(root: Path) -> list[str]:
     """Names of the files in the run-lock directory of the checkout under ``root``."""
-    locks = BooleyPaths.for_checkout(root).checkout_runtime_dir / "simulation-run-locks"
+    locks = BooleyPaths.for_checkout(root).path(booley_dir_parts.SIMULATION_RUN_LOCKS)
     return sorted(path.name for path in locks.iterdir()) if locks.is_dir() else []
 
 
@@ -353,10 +356,12 @@ def test_templated_run_locks_do_not_accumulate(tmp_path: Path) -> None:
         for test in ("t1", "t2", "t3"):
             run, identity = _run(tmp_path, simulation_record, test)
             if first:
-                assert not (tmp_path / ".runtime").exists()
+                # Expanding the run directory prepares build/; only the claim makes the lock.
+                assert (tmp_path / "build" / ".gitignore").read_bytes() == b"*\n"
+                assert not (tmp_path / "build" / "simulation-run-locks").exists()
             with claimed_run_directory(run, identity=identity):
                 if first:
-                    assert (tmp_path / ".runtime" / "simulation-run-locks").is_dir()
+                    assert (tmp_path / "build" / "simulation-run-locks").is_dir()
                     first = False
     run, identity = _run(tmp_path, "c3", "t1")
     restored = _restore(run, tmp_path)
@@ -475,7 +480,7 @@ def test_next_run_removes_a_killed_records_owned_directory_and_resume_still_runs
 ) -> None:
     (tmp_path / "tracked.txt").write_bytes(b"tracked")
     reports, manifest, executions, leftover = _killed_with_leftover(
-        tmp_path, monkeypatch, tmp_path / ".booley/flow-reports", booley_toml
+        tmp_path, monkeypatch, tmp_path / ".booley/build/flow-reports", booley_toml
     )
 
     _run_again(tmp_path, reports, executions)
@@ -493,7 +498,7 @@ def test_next_run_removes_a_killed_records_owned_directory_and_resume_still_runs
 def test_doctor_removes_a_killed_invocation_with_its_run_view(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live: bool
 ) -> None:
-    run = tmp_path / ".booley/tmp/doctor/checks/sim.sim_0/0123456789ab/flow-reports"
+    run = tmp_path / ".booley/build/doctor/checks/sim.sim_0/0123456789ab/flow-reports"
     reports, _manifest, _executions, leftover = _killed_with_leftover(tmp_path, monkeypatch, run)
     [invocation] = [path for path in (reports / "sim").iterdir() if path.name.isdigit()]
 
@@ -508,10 +513,29 @@ def test_doctor_removes_a_killed_invocation_with_its_run_view(
     assert leftover.exists() is live
 
 
+def test_doctor_removes_a_killed_retired_invocation_with_its_run_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Earlier Doctors' shared root is still cleaned; recovery recreates build/ with its .gitignore."""
+    retired = tmp_path / ".booley/tmp/doctor/flow-reports"
+    reports, _manifest, _executions, leftover = _killed_with_leftover(
+        tmp_path, monkeypatch, retired
+    )
+    [invocation] = [path for path in (reports / "sim").iterdir() if path.name.isdigit()]
+    build = tmp_path / ".booley" / "build"
+    safe_rmtree(build)  # as left by a version that wrote no build/
+
+    remove_retired_reports(tmp_path / ".booley", tmp_path)
+
+    assert not invocation.exists()
+    assert not leftover.exists()
+    assert (build / ".gitignore").read_bytes() == b"*\n"
+
+
 def test_doctor_keeps_an_invocation_whose_run_view_it_cannot_clean(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    run_root = tmp_path / ".booley/tmp/doctor/checks/sim.sim_0/0123456789ab/flow-reports"
+    run_root = tmp_path / ".booley/build/doctor/checks/sim.sim_0/0123456789ab/flow-reports"
     _reports, manifest, _executions, leftover = _killed_with_leftover(
         tmp_path, monkeypatch, run_root
     )
@@ -548,7 +572,7 @@ def test_sweep_never_follows_a_link_out_of_the_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
 ) -> None:
     reports, _manifest, executions, leftover = _killed_with_leftover(
-        tmp_path, monkeypatch, tmp_path / ".booley/flow-reports"
+        tmp_path, monkeypatch, tmp_path / ".booley/build/flow-reports"
     )
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -573,7 +597,7 @@ def test_sweep_keeps_a_directory_booley_does_not_own(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: str
 ) -> None:
     reports, _manifest, executions, leftover = _killed_with_leftover(
-        tmp_path, monkeypatch, tmp_path / ".booley/flow-reports"
+        tmp_path, monkeypatch, tmp_path / ".booley/build/flow-reports"
     )
     marker = leftover / ATTEMPT_MARKER
     if owner == "unmarked":
@@ -588,7 +612,7 @@ def test_sweep_keeps_a_directory_booley_does_not_own(
 
 def test_sweep_skips_a_running_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reports, _manifest, executions, leftover = _killed_with_leftover(
-        tmp_path, monkeypatch, tmp_path / ".booley/flow-reports"
+        tmp_path, monkeypatch, tmp_path / ".booley/build/flow-reports"
     )
 
     with simulation_record_invocation_lock(reports / "sim/1"):
@@ -601,7 +625,7 @@ def test_sweep_skips_a_busy_run_lock_without_waiting_and_ignores_other_entries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     reports, manifest, executions, leftover = _killed_with_leftover(
-        tmp_path, monkeypatch, tmp_path / ".booley/flow-reports"
+        tmp_path, monkeypatch, tmp_path / ".booley/build/flow-reports"
     )
     document = _interrupted_attempt(manifest)
     data = BooleyPaths.for_checkout(tmp_path).checkout_dir
@@ -670,7 +694,7 @@ def test_sweep_leaves_a_killed_record_with_a_literal_run_cwd_alone(
         tmp_path,
         monkeypatch,
         booley_toml=f"[flows.sim]\nrun_cwd = {json.dumps(str(tmp_path))}\n",
-        report_dir=tmp_path / ".booley/flow-reports",
+        report_dir=tmp_path / ".booley/build/flow-reports",
     )
     (tmp_path / "keep.txt").write_bytes(b"keep")
 
@@ -683,7 +707,7 @@ def _sweep_beside_killed_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Path, Path]:
     reports, _manifest, _executions, leftover = _killed_with_leftover(
-        tmp_path, monkeypatch, tmp_path / ".booley/flow-reports"
+        tmp_path, monkeypatch, tmp_path / ".booley/build/flow-reports"
     )
     current = reports / "sim/2"
     current.mkdir()

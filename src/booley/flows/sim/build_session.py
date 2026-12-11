@@ -23,7 +23,7 @@ from typing import IO, Any
 import yaml
 
 from booley.core.boundary import as_dict
-from booley.core.build_paths import work_root_for
+from booley.core.build_paths import prepare_work_roots, work_root_for
 from booley.core.directories import make_directories
 from booley.core.doctor_selftest import bad_selftest_requested
 from booley.core.file_hash import file_sha256
@@ -521,6 +521,7 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
         self._captured_ns: dict[Path, int] = {}
 
     def __enter__(self) -> SimulationBuildSession:
+        prepare_work_roots(self.handle.project_root)
         self._lease.__enter__()
         self._leased = True
         return self

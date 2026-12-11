@@ -18,6 +18,9 @@ BOOLEY_DIR_NAME = ".booley"
 DOCTOR_TMP_DIR = DOCTOR_TMP.under(Path())
 # Doctor's per-check report folders: ``checks/<key>/<run>/flow-reports``, one per Doctor run.
 DOCTOR_CHECKS_DIR = DOCTOR_TMP_DIR / "checks"
+# The shared report root Doctor versions before #7247 wrote, at its old location
+# (before ``build/``, ADR 0111): Doctor still deletes what they left there.
+RETIRED_DOCTOR_REPORTS_DIR = Path("tmp", "doctor", "flow-reports")
 # Job logs inside the Booley Directory: one subdirectory per MCP session, whose Flow
 # reports live at ``<session>/.runtime/flow-reports``, plus ``standalone/`` for
 # Standalone Job logs.

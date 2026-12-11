@@ -228,7 +228,7 @@ class TestResourceEvidence:
             f"stdout:\n{seen[0].stdout or '(none captured)'}\n"
             f"stderr:\n{seen[0].stderr or '(none captured)'}"
         )
-        runtime = tmp_path / ".runtime" / "python-artifacts"
+        runtime = tmp_path / "build" / "python-artifacts"
         assert any((runtime / "bytecode").rglob("*.pyc"))
         assert any((runtime / "pytest").rglob("*"))
         assert not (tmp_path / "__pycache__").exists()

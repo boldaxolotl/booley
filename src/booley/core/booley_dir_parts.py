@@ -15,9 +15,14 @@ Patterns in :data:`BOOLEY_DIR_PATHS` are ``/``-separated and relative to the
 Booley Directory. A trailing ``/`` covers the directory and everything below it;
 otherwise a pattern names exactly that path. ``*`` matches within one segment.
 The pattern with the most segments wins, so ``runtime/doctor/`` (Common) and
-``runtime/doctor/core-resolve/`` (Source-tied) coexist. Container directories
-(``.runtime``, ``runtime``, ``tmp``) are not state themselves: only their listed
-children are classified, so a new child must be added to the table explicitly.
+the old ``runtime/doctor/core-resolve/`` (Source-tied) coexist. Container
+directories (``.runtime``, ``runtime``, ``tmp``) are not state themselves: only
+their listed children are classified, so a new child must be added to the table
+explicitly.
+
+Build Booley State lives below ``build/`` (ADR 0111). :data:`MOVED_BOOLEY_DIR_PATHS`
+maps each path an older layout kept to the row that replaced it; lookups classify
+an old path as that row.
 
 Stdlib-only.
 """
@@ -101,14 +106,16 @@ MCP_TOOLS = BooleyDirPath("mcp_tools/", _VERSIONED)
 SELFTEST = BooleyDirPath("selftest/", _VERSIONED)
 AGENTS_MD = BooleyDirPath("AGENTS.md", _VERSIONED)
 FUSESOC_IGNORE = BooleyDirPath("FUSESOC_IGNORE", _VERSIONED)
-# Checkout: tied to one checkout's sources.
-DOCTOR_TMP = BooleyDirPath("tmp/doctor/", _SOURCE_TIED)
-DOCTOR_CORE_RESOLVE = BooleyDirPath("runtime/doctor/core-resolve/", _SOURCE_TIED)
-EDALIZE_BUILDS = BooleyDirPath(".runtime/edalize/", _SOURCE_TIED)
-PYTHON_ARTIFACTS = BooleyDirPath(".runtime/python-artifacts/", _SOURCE_TIED)
-FLOW_REPORTS = BooleyDirPath("flow-reports/", _SOURCE_TIED)
-MCP_TOOL_REPORTS = BooleyDirPath("mcp-tool-reports/", _SOURCE_TIED)
-SETUP_TMP = BooleyDirPath("tmp/setup/", _SOURCE_TIED)
+# Checkout: tied to one checkout's sources. Build Booley State lives below ``build/``,
+# which ignores itself through its own ``.gitignore`` (ADR 0111).
+BUILD = BooleyDirPath("build/", _SOURCE_TIED)
+DOCTOR_TMP = BooleyDirPath("build/doctor/", _SOURCE_TIED)
+DOCTOR_CORE_RESOLVE = BooleyDirPath("build/core-resolve/", _SOURCE_TIED)
+EDALIZE_BUILDS = BooleyDirPath("build/edalize/", _SOURCE_TIED)
+PYTHON_ARTIFACTS = BooleyDirPath("build/python-artifacts/", _SOURCE_TIED)
+FLOW_REPORTS = BooleyDirPath("build/flow-reports/", _SOURCE_TIED)
+MCP_TOOL_REPORTS = BooleyDirPath("build/mcp-tool-reports/", _SOURCE_TIED)
+SETUP_TMP = BooleyDirPath("build/setup/", _SOURCE_TIED)
 # Checkout, written by other Booley modules: versioned.
 PIPELINE_TOML = BooleyDirPath("pipeline.toml", _VERSIONED)
 RETIRED_TOOLS = BooleyDirPath("tools/", _VERSIONED)
@@ -124,22 +131,20 @@ MANAGED_HOOK_BUNDLE = BooleyDirPath(".managed/", _VERSIONED)
 # A ``.git`` that older releases left in a Booley Directory stays with its
 # checkout, so a Snapshot never copies it.
 LEFTOVER_GIT = BooleyDirPath(".git/", _SOURCE_TIED)
-SYNTH_RUNTIME = BooleyDirPath(".runtime/syn/", _SOURCE_TIED)
-SIMULATION_RUN_LOCKS = BooleyDirPath(".runtime/simulation-run-locks/", _SOURCE_TIED)
-SIMULATION_RUNS = BooleyDirPath(".runtime/sim-runs/", _SOURCE_TIED)
-PRE_SIM = BooleyDirPath(".runtime/pre-sim/", _SOURCE_TIED)
-COMMIT_EXPORT_MARKER = BooleyDirPath(".runtime/commit-export", _SOURCE_TIED)
-FLOW_CONSOLE = BooleyDirPath(".runtime/flow-console/", _SOURCE_TIED)
-MUTATION_RUNTIME = BooleyDirPath(".runtime/mutation/", _SOURCE_TIED)
-RUNTIME_FLOW_REPORTS = BooleyDirPath(".runtime/flow-reports/", _SOURCE_TIED)
-RUNTIME_MCP_TOOL_REPORTS = BooleyDirPath(".runtime/mcp-tool-reports/", _SOURCE_TIED)
-PROMPTS = BooleyDirPath(".runtime/prompts/", _SOURCE_TIED)
+SYNTH_RUNTIME = BooleyDirPath("build/syn/", _SOURCE_TIED)
+SIMULATION_RUN_LOCKS = BooleyDirPath("build/simulation-run-locks/", _SOURCE_TIED)
+SIMULATION_RUNS = BooleyDirPath("build/sim-runs/", _SOURCE_TIED)
+PRE_SIM = BooleyDirPath("build/pre-sim/", _SOURCE_TIED)
+COMMIT_EXPORT_MARKER = BooleyDirPath("build/commit-export", _SOURCE_TIED)
+FLOW_CONSOLE = BooleyDirPath("build/flow-console/", _SOURCE_TIED)
+MUTATION_RUNTIME = BooleyDirPath("build/mutation/", _SOURCE_TIED)
+PROMPTS = BooleyDirPath("build/prompts/", _SOURCE_TIED)
 # bwave's session store: its sessions name this checkout's traces (#3483).
-BWAVE_SESSIONS = BooleyDirPath(".runtime/bwave/", _SOURCE_TIED)
+BWAVE_SESSIONS = BooleyDirPath("build/bwave/", _SOURCE_TIED)
 # Sandbox server logs, written in whichever Booley Directory the Sandbox start
 # resolves: kept per checkout and never copied.
-DASHBOARD_LOG = BooleyDirPath(".runtime/dashboard.log", _SOURCE_TIED)
-T3_SERVE_LOG = BooleyDirPath(".runtime/t3-serve.log", _SOURCE_TIED)
+DASHBOARD_LOG = BooleyDirPath("build/dashboard.log", _SOURCE_TIED)
+T3_SERVE_LOG = BooleyDirPath("build/t3-serve.log", _SOURCE_TIED)
 # Common: ADR rows.
 JOB_SLOTS = BooleyDirPath("runtime/jobs/", _COMMON)
 JOB_HANDLES = BooleyDirPath("runtime/job-handles/", _COMMON)
@@ -193,6 +198,7 @@ NAMED_BOOLEY_DIR_PATHS: tuple[BooleyDirPath, ...] = (
     SELFTEST,
     AGENTS_MD,
     FUSESOC_IGNORE,
+    BUILD,
     DOCTOR_TMP,
     DOCTOR_CORE_RESOLVE,
     EDALIZE_BUILDS,
@@ -216,8 +222,6 @@ NAMED_BOOLEY_DIR_PATHS: tuple[BooleyDirPath, ...] = (
     COMMIT_EXPORT_MARKER,
     FLOW_CONSOLE,
     MUTATION_RUNTIME,
-    RUNTIME_FLOW_REPORTS,
-    RUNTIME_MCP_TOOL_REPORTS,
     PROMPTS,
     BWAVE_SESSIONS,
     DASHBOARD_LOG,
@@ -269,8 +273,43 @@ LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
 if len(LIVE_BOOLEY_DIR_PATHS) != len(NAMED_BOOLEY_DIR_PATHS):
     raise ValueError("a Booley Directory pattern has more than one named row")
 
-# The rows every lookup reads.
-BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = LIVE_BOOLEY_DIR_PATHS
+# Old→new path map (ADR 0111): each path an older layout kept, and the row that
+# replaced it. Lookups classify an old path as its row, so a leftover is never
+# copied into a Snapshot or reported as unclassified. Later moves append here.
+MOVED_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirPath] = MappingProxyType(
+    {
+        "tmp/doctor/": DOCTOR_TMP,
+        "runtime/doctor/core-resolve/": DOCTOR_CORE_RESOLVE,
+        ".runtime/edalize/": EDALIZE_BUILDS,
+        ".runtime/python-artifacts/": PYTHON_ARTIFACTS,
+        "flow-reports/": FLOW_REPORTS,
+        ".runtime/flow-reports/": FLOW_REPORTS,
+        "mcp-tool-reports/": MCP_TOOL_REPORTS,
+        ".runtime/mcp-tool-reports/": MCP_TOOL_REPORTS,
+        "tmp/setup/": SETUP_TMP,
+        ".runtime/syn/": SYNTH_RUNTIME,
+        ".runtime/simulation-run-locks/": SIMULATION_RUN_LOCKS,
+        ".runtime/sim-runs/": SIMULATION_RUNS,
+        ".runtime/pre-sim/": PRE_SIM,
+        ".runtime/commit-export": COMMIT_EXPORT_MARKER,
+        ".runtime/flow-console/": FLOW_CONSOLE,
+        ".runtime/mutation/": MUTATION_RUNTIME,
+        ".runtime/prompts/": PROMPTS,
+        ".runtime/bwave/": BWAVE_SESSIONS,
+        ".runtime/dashboard.log": DASHBOARD_LOG,
+        ".runtime/t3-serve.log": T3_SERVE_LOG,
+    }
+)
+if any(old in LIVE_BOOLEY_DIR_PATHS for old in MOVED_BOOLEY_DIR_PATHS):
+    raise ValueError("an old Booley Directory path is still a live row")
+
+# The rows every lookup reads: the live rows, and each old path as its new row's class.
+BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
+    {
+        **LIVE_BOOLEY_DIR_PATHS,
+        **{old: new.booley_class for old, new in MOVED_BOOLEY_DIR_PATHS.items()},
+    }
+)
 
 
 def _covering_depth(pattern: str, parts: tuple[str, ...]) -> int | None:

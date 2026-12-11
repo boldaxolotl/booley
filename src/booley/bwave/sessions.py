@@ -24,7 +24,7 @@ to reach names that stay in ``bwave`` — the CLI subcommand tables
 
 Store location (issue #3483): every checkout keeps its own sessions, so
 ``@<target>`` and the default session are that checkout's latest traced run.
-The store is ``<Booley Directory>/.runtime/bwave/bwave_sessions.json`` of the
+The store is ``<Booley Directory>/build/bwave/bwave_sessions.json`` of the
 checkout that registers or reads. Outside any Project (no Git checkout or
 initialized directory above the working directory, or a checkout with no
 Booley Directory of its own) it is ``<temporary directory>/bwave/``, resolved
@@ -49,7 +49,7 @@ from booley.bwave.contract import exit_usage as _exit_usage
 from booley.bwave.waveform_store import ExistingStorePolicy, convert_vcd, inspect_store
 from booley.core import booley_dir_parts
 from booley.core.atomic_files import keep_unreadable
-from booley.core.booley_dir import BooleyPaths
+from booley.core.booley_dir import BooleyPaths, create_build_folder
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.boundary import BoundaryError, as_dict
 from booley.core.checkout_role import SourceCheckoutProjectError
@@ -193,7 +193,10 @@ def _save_sessions(data: dict, store: SessionStore | None = None) -> bool:
     """
     import time as _time
 
-    session_file = (store or current_session_store()).path
+    store = store or current_session_store()
+    session_file = store.path
+    if store.checkout is not None:
+        create_build_folder(BooleyPaths.for_authoritative_root(store.checkout).checkout_dir)
     make_directories(session_file.parent)
     pending = session_file.with_name(f"{session_file.name}.{os.getpid()}.tmp")
     try:

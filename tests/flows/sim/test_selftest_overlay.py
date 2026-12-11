@@ -122,7 +122,7 @@ def test_doctor_shadow_keeps_projected_core_outside_generation(
 ) -> None:
     projected = tmp_path / ".booley-projected-demo.core"
     projected.write_text("generated core\n", encoding="utf-8")
-    generation_parent = bad_booley_dir / ".runtime" / "edalize" / "sim" / "slot" / "g"
+    generation_parent = bad_booley_dir / "build" / "edalize" / "sim" / "slot" / "g"
     generation_parent.mkdir(parents=True)
     generation = generation_parent / "abcd"
     generation.mkdir()
@@ -164,7 +164,7 @@ def _symlinked_booley_dir(tmp_path: Path) -> tuple[Path, Path, str, str]:
     (checkout / ".booley").symlink_to(data, target_is_directory=True)
     return (
         checkout,
-        checkout / ".booley" / ".runtime" / "g",
+        checkout / ".booley" / "build" / "g",
         "a" * 32,
         "generation parent is a symlink",
     )
@@ -419,7 +419,7 @@ def test_managed_runtime_view_validates_slot_against_checkout_root(tmp_path: Pat
     _write_overlay(booley_dir)
     run_cwd = checkout / "runtime-assets"
     run_cwd.mkdir(parents=True)
-    generation_parent = checkout / ".booley" / ".runtime" / "g"
+    generation_parent = checkout / ".booley" / "build" / "g"
     generation_parent.mkdir(parents=True)
 
     with selftest_overlay.managed_runtime_view(
@@ -463,7 +463,7 @@ def test_prepared_group_runtime_view_reads_the_checkouts_selftest(
     other.mkdir()
     run_cwd = tmp_path / "run"
     run_cwd.mkdir()
-    work_root = checkout / ".booley" / ".runtime" / "g" / "work"
+    work_root = checkout / ".booley" / "build" / "g" / "work"
     work_root.mkdir(parents=True)
     # Only the two attributes ``runtime_view`` reads: the Target's root and the work root.
     # private: PreparedOrdinaryGroup internals (_handle, _attempt); building a real group needs a full sim build.

@@ -85,13 +85,18 @@ def standalone_transcript_dir(booley_dir: Path, run_id: str) -> Path:
 
 
 def checkout_report_root(project_root: Path) -> str | None:
-    """The Project's resolved checkout Booley Directory, where this run's reports land."""
+    """The resolved ``build/`` folder of the checkout's Booley Directory, without creating it.
+
+    This run's reports land in its ``flow-reports/`` or ``mcp-tool-reports/``. A record
+    written before ADR 0111 names the Booley Directory itself, where its reports stay.
+    """
     from booley.core.booley_dir import BooleyPaths
+    from booley.core.booley_dir_parts import BUILD
 
     try:
         # Resolved like the common directory the Dashboard scans from so a symlinked
         # workspace matches its canonical scan root.
-        return str(BooleyPaths.for_checkout(project_root).checkout_dir.resolve())
+        return str(BooleyPaths.for_checkout(project_root).path(BUILD).resolve())
     except (OSError, ValueError, RuntimeError):
         return None
 

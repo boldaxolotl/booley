@@ -38,6 +38,15 @@ import pytest
         (".runtime/commit-export", "source-tied"),
         ("reviews/0123abc/run-1.json", "common"),
         ("reviews.toml", "versioned"),
+        # Build Booley State lives below build/, which ignores itself (ADR 0111).
+        ("build/edalize/sim/x", "source-tied"),
+        ("build/flow-reports/sim/1/report.json", "source-tied"),
+        ("build/.gitignore", "source-tied"),
+        (".build.ab12.tmp", "source-tied"),  # create_build_folder's staging folder
+        # Old Build paths an earlier layout left stay classified through the map.
+        ("tmp/doctor/x", "source-tied"),
+        ("tmp/setup/r/notes.md", "source-tied"),
+        (".runtime/flow-reports/x", "source-tied"),
         # Legacy Session Job roots that session_paths.project_job_roots still reads.
         pytest.param(
             "runtime/sessions/s1/.runtime/jobs/j.json",
@@ -67,7 +76,12 @@ def test_every_row_has_one_named_helper() -> None:
     from booley.core.booley_dir_parts import BOOLEY_DIR_PATHS, BooleyDirPart
 
     named = parts.NAMED_BOOLEY_DIR_PATHS
-    assert sorted(entry.pattern for entry in named) == sorted(BOOLEY_DIR_PATHS)
+    moved = parts.MOVED_BOOLEY_DIR_PATHS
+    assert sorted([entry.pattern for entry in named] + list(moved)) == sorted(BOOLEY_DIR_PATHS)
+    for old, entry in moved.items():
+        assert entry in named
+        assert entry.pattern.startswith(parts.BUILD.pattern), old
+        assert BOOLEY_DIR_PATHS[old] is entry.booley_class
     checkout, common = Path("checkout"), Path("common")
     paths = BooleyPaths(project_root=None, checkout_dir=checkout, common_dir=common)
     for entry in named:
@@ -75,7 +89,7 @@ def test_every_row_has_one_named_helper() -> None:
         assert paths.path(entry).is_relative_to(base)
     assert parts.DOCTOR_STAMP.under(checkout) == checkout / "runtime" / "doctor_stamp.json"
     assert paths.path(parts.DOCTOR_STAMP) == common / "runtime" / "doctor_stamp.json"
-    assert paths.path(parts.SETUP_TMP) == checkout / "tmp" / "setup"
+    assert paths.path(parts.SETUP_TMP) == checkout / "build" / "setup"
 
 
 def test_an_entry_resolves_under_any_booley_directory() -> None:
@@ -100,6 +114,7 @@ def test_retired_leftovers_are_removed_from_booley_dir_parts() -> None:
         BOOLEY_DIR_PATHS,
         LINKED_WORKTREE_DIRECTORIES,
         LIVE_BOOLEY_DIR_PATHS,
+        MOVED_BOOLEY_DIR_PATHS,
         UnclassifiedBooleyPathError,
         booley_dir_class,
         in_linked_worktree,
@@ -116,7 +131,8 @@ def test_retired_leftovers_are_removed_from_booley_dir_parts() -> None:
     ):
         assert not hasattr(booley_dir_parts, name), f"{name} still exists"
 
-    assert BOOLEY_DIR_PATHS == LIVE_BOOLEY_DIR_PATHS
+    moved = {old: entry.booley_class for old, entry in MOVED_BOOLEY_DIR_PATHS.items()}
+    assert {**LIVE_BOOLEY_DIR_PATHS, **moved} == BOOLEY_DIR_PATHS
     assert ".baseline-wt-*/" not in LINKED_WORKTREE_DIRECTORIES
     assert not in_linked_worktree(".baseline-wt-1-ab/x")
     assert in_linked_worktree("worktrees/s1/x")
@@ -305,6 +321,12 @@ def test_copy_snapshot_names_unclassified_paths_and_skips_tool_state(tmp_path: P
     source = tmp_path / "data"
     for relative in (
         "eval_tmp/x",
+        # Old Build leftovers (ADR 0111) and the new build/ are never copied nor reported.
+        "flow-reports/sim/1/report.json",
+        ".runtime/edalize/x",
+        "tmp/doctor/x",
+        "runtime/doctor/core-resolve/x",
+        "build/flow-reports/x",
         "cores/ip/x.core",
         "cores/ip/.git/HEAD",
         "cores/ip/rtl.v",
@@ -318,6 +340,7 @@ def test_copy_snapshot_names_unclassified_paths_and_skips_tool_state(tmp_path: P
     assert copy_snapshot(source, destination) == ["eval_tmp"]
 
     copied = sorted(path.relative_to(destination).as_posix() for path in destination.rglob("*"))
+    assert not [path for path in copied if not path.startswith("cores")]
     assert [path for path in copied if path.startswith("cores/ip/")] == [
         "cores/ip/rtl.v",
         "cores/ip/x.core",

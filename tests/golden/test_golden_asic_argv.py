@@ -117,9 +117,7 @@ def test_synth_planned_commands_golden(
     outcome = _synth(tmp_path, monkeypatch, recipe, "--dry-run")
     assert outcome.exit_code == 0, outcome.report_text
     commands = outcome.detail["work_units"][0]["commands"]
-    assert {command["cwd"] for command in commands} == {
-        ".booley/.runtime/edalize/synth/lite/synth"
-    }
+    assert {command["cwd"] for command in commands} == {".booley/build/edalize/synth/lite/synth"}
     text = "\n\n".join("\n".join(command["argv"]) for command in commands)
     assert_matches_golden(f"asic_synthesize/{golden_name}", text)
 
@@ -186,7 +184,7 @@ def _configured(
 ) -> str:
     """Run a logical synthesis and return *file_name* from the configured build dir."""
     _synth(tmp_path, monkeypatch, f", synth_mode: logical{recipe}", *argv, parameters=parameters)
-    build_dir = tmp_path / ".booley" / ".runtime" / "edalize" / "synth" / "lite" / "synth"
+    build_dir = tmp_path / ".booley" / "build" / "edalize" / "synth" / "lite" / "synth"
     return normalize_work_dir((build_dir / file_name).read_text(encoding="utf-8"), tmp_path)
 
 

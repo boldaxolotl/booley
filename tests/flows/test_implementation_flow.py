@@ -352,7 +352,7 @@ def test_base_run_target_leases_and_persists_baseline_log(tmp_path: Path) -> Non
     flow.args.work_dir = worktree
     flow._execution_role = "baseline"
     base_ok = flow._run_target("new", published.append)
-    expected_rel = ".booley/.runtime/edalize/fpga/new-baseline/run.log"
+    expected_rel = ".booley/build/edalize/fpga/new-baseline/run.log"
     assert base_ok.log_path == expected_rel
     assert (tmp_path / expected_rel).read_text(encoding="utf-8") == "tool output\n"
 

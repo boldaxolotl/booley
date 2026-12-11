@@ -1407,7 +1407,8 @@ def test_endpoint_environment_without_project_uses_runtime_fallback(
     prefix = Path(environment["PYTHONPYCACHEPREFIX"])
     assert prefix.parts[-2:] == ("python-artifacts", "bytecode")
     if project:
-        assert runtime.resolve() == (tmp_path / ".runtime").resolve()
+        assert runtime.resolve() == (tmp_path / "build").resolve()
+        assert (tmp_path / "build" / ".gitignore").read_bytes() == b"*\n"
         assert prefix.resolve().is_relative_to(runtime.resolve())
 
 

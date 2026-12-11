@@ -654,7 +654,6 @@ class ElabOnlyMixin:
             "timestamp": utc_now_rfc3339(),
             **self._elab_only_detail(result),
         }
-        make_directories(report_dir)
         invocation_dir = self.reserve_invocation_dir()
         assert invocation_dir is not None
         path = target_report_directory(invocation_dir, result.target) / "simulation.json"

@@ -110,12 +110,11 @@ def _configured_outputs(value: object, table: tuple[str, ...] = ()) -> list[Path
     ]
 
 
-# Rows outside the two runtime containers that hold only disposable copies.
+# Rows outside ``build/`` and the two runtime containers that hold only disposable copies.
 _DISPOSABLE_COPY_ENTRIES = (
     booley_dir_parts.SELFTEST,
     booley_dir_parts.WORKTREES,
     booley_dir_parts.T3_WORKTREES,
-    booley_dir_parts.FLOW_REPORTS,
     booley_dir_parts.LOGS,
     booley_dir_parts.JOB_LOGS,
 )
@@ -124,18 +123,25 @@ _DISPOSABLE_COPY_ENTRIES = (
 def _booley_copy_roots(paths: BooleyPaths) -> list[Path]:
     """Known disposable copies in one authoritative or checkout Booley Directory.
 
-    Both runtime containers stay whole, so a temporary written beside a row in
-    them (such as Doctor's atomic-write stamp temporary) stays excluded too.
+    ``build/`` and both runtime containers stay whole, so a temporary written beside
+    a row in them (such as Doctor's atomic-write stamp temporary) stays excluded too.
+    Each old Build path an earlier layout left (ADR 0111) stays disposable as well.
     """
     from booley.core.booley_layout import BOOLEY_DIR_NAME
 
     directory = paths.checkout_dir
     roots = [
-        paths.checkout_runtime_dir,
+        paths.path(booley_dir_parts.BUILD),
+        # ``.runtime/`` holds Common state and old Build leftovers.
+        booley_dir_parts.EXECUTIONS.under(directory).parent,
         # ``runtime/`` has no row of its own; Doctor's state sits directly in it.
         booley_dir_parts.DOCTOR_STATE.under(directory).parent,
         *(entry.under(directory) for entry in _DISPOSABLE_COPY_ENTRIES),
     ]
+    for old, entry in booley_dir_parts.MOVED_BOOLEY_DIR_PATHS.items():
+        leftover = booley_dir_parts.BooleyDirPath(old, entry.booley_class).under(directory)
+        if not any(leftover.is_relative_to(root) for root in roots):
+            roots.append(leftover)
     if directory.name == BOOLEY_DIR_NAME and directory.is_dir():
         for child in directory.iterdir():
             if not child.is_symlink() and child.is_dir() and (child / ".git").exists():
