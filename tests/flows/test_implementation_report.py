@@ -533,6 +533,14 @@ def test_synth_baseline_payload_round_trips_metrics_and_reports(
     )
 
 
+def test_historical_flag_off_synth_payload_keeps_its_declared_count_verdict() -> None:
+    # Frozen from the writer before #7188: 8 latches against 8 declared, unmarked.
+    fixture = Path(__file__).parent / "fixtures/synth_flag_off_declared_latches_payload.json"
+    payload = json.loads(fixture.read_text(encoding="utf-8"))
+    assert "synth_waivers_judged" not in payload["conditions"]
+    assert synth_impl_report.synth_metrics_from_baseline_payload(payload).passed is True
+
+
 @pytest.mark.parametrize(
     ("wns_ns", "cached"),
     [
@@ -599,6 +607,7 @@ def test_fpga_baseline_payload_round_trips_metrics_and_reports(
         "synth-bad-area-source",
         "synth-bad-warning-summary",
         "synth-bad-warning-group",
+        "judged-marker-not-true",
         "fpga-unrouted",
         "fpga-missing-lut",
         "fpga-infra-error",
@@ -656,5 +665,7 @@ def test_implementation_baseline_payload_rejects_incomplete_or_invalid_inputs(ca
         payload["conditions"]["warning_summary"]["representatives"] = [{"tool": "yosys"}]
     elif case == "non-impl-flow":
         payload["flow"] = "sim"
+    elif case == "judged-marker-not-true":
+        payload["conditions"]["synth_waivers_judged"] = "yes"
     with pytest.raises(ValueError):
         impl_report.validate_implementation_baseline(payload, expected_flow=expected_flow)

@@ -4,9 +4,10 @@ Follows ADR 0092's trust model: a stored ``COMPLETED`` full Measurement Run for
 the baseline commit's ``MeasurementKey`` is eligible when ``--no-cache`` is off,
 no CLI Flow override is set, the ``ToolchainFingerprint`` matches, and every
 requested Target has a valid, non-errored implementation baseline payload matching
-the current Flow checks (including ``synth``'s resolved Liberty library). Any
-mismatch, missing entry, or unreadable store falls back cleanly to a fresh
-baseline commit export.
+the current Flow checks (including ``synth``'s resolved Liberty library). A payload
+Synth Waivers judged is not eligible: its counts cannot reproduce its verdict, so
+that baseline runs fresh under its own commit's waivers. Any mismatch, missing
+entry, or unreadable store falls back cleanly to a fresh baseline commit export.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ from booley.runtime.pinned_history import FileCommitError
 
 from .baseline_worktree import BaselineWorktreeError, git_short_sha, resolve_baseline_commit
 from .implementation_comparison import TargetPairPlan
-from .implementation_report import validate_implementation_baseline
+from .implementation_report import judged_by_synth_waivers, validate_implementation_baseline
 from .request import FlowRequest
 
 logger = logging.getLogger(__name__)
@@ -128,7 +129,11 @@ def _reconstruct_all_targets(
     metrics_by_candidate: dict[str, MetricsT] = {}
     for plan in pairs:
         payload = _stored_baseline_payload(document, plan.baseline.identity, flow)
-        if payload is None or not payload_matches(payload, plan):
+        if (
+            payload is None
+            or judged_by_synth_waivers(payload)
+            or not payload_matches(payload, plan)
+        ):
             return None
         metrics = reconstruct_metrics(payload)
         if metrics is None:

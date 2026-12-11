@@ -1,0 +1,112 @@
+{
+  "cache": null,
+  "conditions": {
+    "comb_loops": 0,
+    "expected_comb_loops": 0,
+    "expected_latches": 8,
+    "has_critical": false,
+    "io_bound_critical": false,
+    "latches": 8,
+    "multi_driven": 0,
+    "process_count": 0,
+    "unexpected_comb_loops": 0,
+    "unexpected_latches": 0,
+    "warning_summary": {
+      "by_category": {
+        "deprecation": 1,
+        "other": 14
+      },
+      "by_disposition": {
+        "advisory": 14,
+        "benign": 1
+      },
+      "by_tool": {
+        "openroad": 1,
+        "yosys": 14
+      },
+      "representatives": [
+        {
+          "category": "other",
+          "code": null,
+          "count": 3,
+          "disposition": "advisory",
+          "message": "Warning: signal unused",
+          "message_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "original_bytes": 22,
+          "rationale": "earlier pass warning",
+          "tool": "yosys",
+          "truncated": false
+        },
+        {
+          "category": "deprecation",
+          "code": "STA-0503",
+          "count": 1,
+          "disposition": "benign",
+          "message": "[WARNING STA-0503] deprecated",
+          "message_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "original_bytes": 29,
+          "rationale": "benign query",
+          "tool": "openroad",
+          "truncated": false
+        }
+      ],
+      "total_warnings": 15,
+      "unique_warnings": 12
+    }
+  },
+  "flow": "synth",
+  "metrics": {
+    "area_kge": 1.5,
+    "area_source": "yosys_mapped",
+    "area_um2": 1200.5,
+    "cell_count": 420,
+    "cell_count_source": "yosys_mapped",
+    "estimated_fmax_mhz": 240.0,
+    "per_clock": {},
+    "reg2reg_fmax_mhz": null,
+    "reg2reg_slack_ns": null,
+    "synth_mode": "logical",
+    "whs_ns": null,
+    "wire_count": 310,
+    "wns_ns": null
+  },
+  "provenance": {
+    "consumer_run_id": null,
+    "invocation_run_id": "run-historical",
+    "producer": {
+      "run_id": "prod-synth-1",
+      "source_revision": "deadbeef"
+    }
+  },
+  "recipe": {
+    "fingerprint": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "snapshot": {
+      "mode": "logical",
+      "target": "asic"
+    }
+  },
+  "schema_version": 1,
+  "status": {
+    "completion": {
+      "ppa": true,
+      "structural_checks": true,
+      "timing": false,
+      "yosys": true
+    },
+    "diagnostic_excerpt": null,
+    "elapsed_s": 12.345,
+    "failure_reasons": [],
+    "grade": "warn",
+    "infra_error": null,
+    "passed": true,
+    "resources": {
+      "peak_rss_mb": 512.5
+    },
+    "termination": "completed",
+    "timed_out": false,
+    "tool_returncode": 0,
+    "warning_reasons": [
+      "14 actionable EDA warning occurrence(s) across 11 unique diagnostic(s)"
+    ]
+  }
+}
