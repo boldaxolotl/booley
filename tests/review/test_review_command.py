@@ -79,7 +79,7 @@ def review(monkeypatch: pytest.MonkeyPatch, project: Path, *arguments: str) -> i
     """Run ``booley -C <project> review <arguments>`` in a Sandbox; return its exit status."""
     place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
     monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")  # no proxy restoration into os.environ
-    monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "claude")  # the Sandbox spec hand-off
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")  # the Sandbox spec hand-off
     monkeypatch.setattr(cli, "_host_install_authority_error", lambda *_: None)
     # The parser reads the ambient Project's Feature Flags; dispatch reads the selected one's.
     monkeypatch.chdir(project)

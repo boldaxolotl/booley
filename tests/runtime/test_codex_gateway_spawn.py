@@ -129,7 +129,7 @@ async def test_fake_codex_text_only_specialist_reaches_gateway_with_pinned_model
     gateway_sandbox, tmp_path, monkeypatch
 ):
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "gateway")
-    monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "codex")
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
     monkeypatch.setenv("BOOLEY_GATEWAY_MODEL", "gw-text-model")
     monkeypatch.setenv("BOOLEY_GATEWAY_EFFORT", "low")
     command, _, _ = _use_token_command(monkeypatch, tmp_path, [_FRESH_TOKEN])

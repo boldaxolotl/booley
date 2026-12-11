@@ -132,9 +132,12 @@ def _flows_audit(flows: dict) -> Callable[[Env], str]:
 
 
 def _models(raw: dict) -> Callable[[Env], str]:
-    return lambda _env: _raised(
-        lambda: agent_config.parse_models_section(raw, ("claude",), "claude")
-    )
+    return lambda _env: _raised(lambda: agent_config.parse_models_section(raw, "claude"))
+
+
+def _primary_provider_warning(env: Env) -> str:
+    env.mp.setenv("BOOLEY_PRIMARY_PROVIDER", "codex")
+    return _logged(lambda: agent_config.settings_from_data({}, lazy=False))
 
 
 def _sandbox_warning(toml: str) -> Callable[[Env], str]:
@@ -264,9 +267,7 @@ def _doctor_auth_auto(env: Env) -> str:
         "BOOLEY_DIR",
     ):
         env.mp.delenv(name, raising=False)
-    findings = credential_findings(
-        env.tmp, {"agent": {"clis": ["claude"], "default": "claude", "auth": "auto"}}
-    )
+    findings = credential_findings(env.tmp, {"agent": {"auth": "auto"}})
     return "\n".join(f"{item.message}\n{item.fix or ''}" for item in findings)
 
 
@@ -544,8 +545,33 @@ CASES: list[Refusal] = [
         "agent-primary",
         ("src/booley/audit/agent_schema.py::audit_agent_table",),
         "primary",
-        "[agent].clis",
+        "[agent] auth",
         lambda _env: _audit(agent_schema.audit_agent_table({"agent": {"primary": "claude"}})),
+    ),
+    Refusal(
+        "agent-cli-choice",
+        (f"{_AGENT}::retired_cli_keys",),
+        "default",
+        "[models]",
+        lambda _env: _raised(
+            lambda: agent_config.settings_from_data({"agent": {"default": "codex"}}, lazy=False)
+        ),
+    ),
+    Refusal(
+        "agent-cli-keys-ignored",
+        ("src/booley/audit/agent_schema.py::audit_agent_table",),
+        "clis",
+        None,
+        lambda _env: _audit(
+            agent_schema.audit_agent_table({"agent": {"clis": ["claude"], "default": "claude"}})
+        ),
+    ),
+    Refusal(
+        "primary-provider-env",
+        (f"{_AGENT}::settings_from_data",),
+        "BOOLEY_PRIMARY_PROVIDER",
+        None,
+        _primary_provider_warning,
     ),
     Refusal(
         "flows-tools",

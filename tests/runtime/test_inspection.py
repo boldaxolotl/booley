@@ -294,13 +294,11 @@ def _configuration(
     spec: SandboxSpec | None,
     *,
     image: str | None = None,
-    declared_provider: str | None = None,
-    declared_clis: tuple[str, ...] | None = None,
     docker_exe: str | None = None,
 ) -> _Rec:
     """Inspect the issued *spec*, with that same spec standing in for what init would issue.
 
-    The preconditions tested here (image, provider, CLI set) run before it is consulted.
+    The preconditions tested here (image, credential policy) run before it is consulted.
     """
     # Isolate from the developer machine's own `booley auth` store, which the
     # credential-policy precondition reads.
@@ -315,8 +313,6 @@ def _configuration(
         root,
         image or SANDBOX_IMAGE,
         docker_exe,
-        declared_provider=declared_provider,
-        **({"declared_clis": declared_clis} if declared_clis else {}),
         expected_spec=lambda _image: sandbox_spec.comparable(
             runtime_spec.load_issued_record(root).spec
         ),
@@ -346,17 +342,14 @@ def test_image_comparison_uses_shared_dispatch(tmp_path, monkeypatch, docker):
 @pytest.mark.parametrize(
     ("spec", "kwargs"),
     [
-        pytest.param(_typed(sandbox_spec.APP_CLAUDE), {}, id="fresh-or-undeclared-provider"),
+        pytest.param(_typed(sandbox_spec.APP_CLAUDE), {}, id="fresh"),
         pytest.param(
             _typed(sandbox_spec.APP_CLAUDE, image=_CUSTOM_IMAGE),
             {"image": _CUSTOM_IMAGE},
             id="matching-custom-image",
         ),
-        pytest.param(
-            _typed(sandbox_spec.APP_CODEX),
-            {"declared_provider": sandbox_spec.APP_CODEX},
-            id="app-matches-declared-provider",
-        ),
+        # booley.toml names no Agent CLI (ADR 0110): a Codex app is current too.
+        pytest.param(_typed(sandbox_spec.APP_CODEX), {}, id="codex-app"),
     ],
 )
 def test_current_spec_passes(tmp_path, monkeypatch, spec, kwargs):
@@ -427,53 +420,11 @@ def test_changed_image_warns_stale(tmp_path, monkeypatch, comparator, image):
     assert any(level == "warn" and "stale" in message for level, message in rec.events), comparator
 
 
-def test_agent_app_drift_fails(tmp_path, monkeypatch):
-    # The picorv32 shape, hit live 2026-07-27: the project switched to
-    # `[agent] provider = "codex"` long after seeding, so the issued spec
-    # still said claude. incontainer_register then wrote the Booley MCP
-    # entry into ~/.claude.json while the Codex session — the only agent
-    # actually running — saw no Booley MCP tools at all.
-    rec = _configuration(
-        tmp_path,
-        monkeypatch,
-        _typed(sandbox_spec.APP_CLAUDE),
-        declared_provider=sandbox_spec.APP_CODEX,
-    )
-    assert rec.fails() and all("BOOLEY_AGENT_APP" in m and "codex" in m for m in rec.fails())
-    assert not any(lvl == "warn" for lvl, _ in rec.events)
-
-
-@pytest.mark.parametrize(
-    ("app", "fragments", "clis"),
-    [
-        pytest.param(
-            sandbox_spec.APP_CLAUDE,
-            ["['claude']", "['claude', 'codex']"],
-            ("claude",),
-            id="other-cli-set",
-        ),
-        pytest.param(sandbox_spec.APP_NONE, ["BOOLEY_AGENT_APP 'none'"], (), id="none-spec"),
-    ],
-)
-def test_cli_record_failures_name_the_problem(tmp_path, monkeypatch, app, fragments, clis):
-    rec = _configuration(
-        tmp_path,
-        monkeypatch,
-        _typed(app, clis=clis),
-        declared_provider="claude",
-        declared_clis=("claude", "codex"),
-    )
-    assert any(all(fragment in m for fragment in fragments) for m in rec.fails())
-    assert not any(lvl == "warn" for lvl, _ in rec.events)
-
-
 def _hand_written_failures(root: Path, monkeypatch, spec: dict) -> list[str]:
     """Configuration failures for *spec* as a Sandbox Booley did not create ships it."""
     place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
     write_hand_written_devcontainer(root, spec)
-    request = inspection.RuntimeInspectionRequest(
-        root, SANDBOX_IMAGE, None, declared_provider="claude"
-    )
+    request = inspection.RuntimeInspectionRequest(root, SANDBOX_IMAGE, None)
     return _messages(inspection.inspect_runtime(request).configuration, "fail")
 
 
@@ -505,15 +456,13 @@ def test_handwritten_spec_primary_auth_auto_is_not_malformed(tmp_path, monkeypat
     assert not [m for m in failures if "malformed" in m]
 
 
-def test_hand_written_sandbox_inspects_only_its_listed_clis(tmp_path, monkeypatch):
+def test_hand_written_sandbox_inspects_only_its_agent_app(tmp_path, monkeypatch):
     # Codex's unusable key does not matter to a Sandbox that seeds Claude only.
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-isolated"))
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "SYNTHETIC OPENAI")
     (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley" / "booley.toml").write_bytes(
-        b'[agent]\nclis = ["claude"]\nauth = "api_key"\n'
-    )
+    (tmp_path / ".booley" / "booley.toml").write_bytes(b'[agent]\nauth = "api_key"\n')
     spec = {
         "image": SANDBOX_IMAGE,
         "remoteEnv": {"BOOLEY_AGENT_APP": "claude", "BOOLEY_AGENT_CLIS": "claude=api_key"},
@@ -522,34 +471,6 @@ def test_hand_written_sandbox_inspects_only_its_listed_clis(tmp_path, monkeypatc
     failures = _hand_written_failures(tmp_path, monkeypatch, spec)
 
     assert not any("credential policy or seed could not be inspected" in m for m in failures)
-
-
-def test_spec_for_allowed_cli_set_raises_no_cli_set_failure(tmp_path, monkeypatch):
-    # Either listed CLI may be the registered one: the Sandbox seeds both. (The
-    # rebuild uses the [agent] default, so a non-default app is drift, not a FAIL.)
-    clis = ("claude", "codex")
-    spec = _typed(sandbox_spec.APP_CODEX, clis=clis)
-    rec = _configuration(
-        tmp_path, monkeypatch, spec, declared_provider="claude", declared_clis=clis
-    )
-    assert rec.fails() == []
-
-
-@pytest.mark.parametrize(
-    ("declared", "fails"),
-    [(("claude",), False), (("claude", "codex"), True)],
-    ids=["as-issued-then", "clis-changed-since"],
-)
-def test_pre_change_one_cli_record_passes_only_while_it_matches_clis(
-    tmp_path, monkeypatch, declared, fails
-):
-    # A record issued before every Sandbox offered both CLIs listed [agent] clis;
-    # its next start reissues it, so Doctor accepts it only while clis still match.
-    spec = _typed(sandbox_spec.APP_CLAUDE, clis=("claude",))
-    rec = _configuration(
-        tmp_path, monkeypatch, spec, declared_provider="claude", declared_clis=declared
-    )
-    assert any("Agent CLIs ['claude']" in m for m in rec.fails()) is fails
 
 
 def test_missing_spec_warns_run_init(tmp_path, monkeypatch):

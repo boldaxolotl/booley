@@ -80,13 +80,10 @@ def _report_gateway_status(app: str | None, label: str | None = None) -> int:
 def _gateway_covers(app: str | None) -> bool:
     """Whether the gateway hand-off in force is the status to report for *app*.
 
-    Codex's gateway is its own policy: a Claude status in a per-CLI Sandbox reports
-    Claude's credential. A hand-written spec's Sandbox-wide hand-off covers every CLI,
-    so a Claude status there keeps the "routes Codex only" refusal.
+    The gateway routes Codex only: a Claude status reports Claude's credential under
+    its own policy, whichever CLI the launch picks (ADR 0110).
     """
-    from booley.config.agent import sandbox_cli_policy
-
-    return app in (None, APP_CODEX) or (bool(app) and sandbox_cli_policy(app) == GATEWAY_AUTH)
+    return app in (None, APP_CODEX)
 
 
 def _host_policy(policy: str, *, handoff: bool) -> str:
@@ -135,8 +132,8 @@ def _status_booley_dir(project_root: Path) -> Path:
 def _report_status(app: str | None = None, project_root: Path | None = None) -> int:
     """Report the launching process's credentials under the Project's policies.
 
-    In a Project every allowed Agent CLI is reported under its own policy, the default
-    first; *app* narrows the report to that CLI. The exit code is nonzero only when no
+    In a Project every Agent CLI is reported under its own policy, Claude first; *app*
+    narrows the report to that CLI. The exit code is nonzero only when no
     reported CLI has a usable credential.
     """
     from booley.config import agent_app
@@ -160,10 +157,8 @@ def _report_status(app: str | None = None, project_root: Path | None = None) -> 
         )
         return 0 if _report_policy(apps, fallback, label=None) else 1
     usable = 0
-    # Only --cli filters; the auto choice only names an undeclared set.
-    for cli, policy in project_cli_policies(
-        project_root, booley_dir=booley_dir, cli=app, selected=chosen
-    ):
+    # Only --cli filters a Project's report.
+    for cli, policy in project_cli_policies(project_root, booley_dir=booley_dir, cli=app):
         try:
             usable += _report_policy((cli,), policy, label=cli)
         except ValueError as exc:  # one CLI's unplannable credential must not hide the others
@@ -425,7 +420,7 @@ def _report_project_use(app: str, project_root: Path) -> bool:
 
     # The source issuance reads, so a trusted BOOLEY_DIR is honored as the Sandbox spec is.
     found = project_credential_policies(
-        project_root, booley_dir=authorized_project_data_source(project_root), selected=app
+        project_root, booley_dir=authorized_project_data_source(project_root)
     )
     using = _STORED_CREDENTIAL_POLICY[app]
     # Every issued Sandbox offers both Agent CLIs, so only the CLI's policy decides.

@@ -123,7 +123,6 @@ def repo(tmp_path: Path, monkeypatch) -> Path:
     monkeypatch.setattr("booley.runtime.host_docker.image_id", lambda _image: "sha256:test-image")
     # private: host-only probes (editor detection, credentials) that the public `run_init`
     # would answer from the host.
-    monkeypatch.setattr(runtime_spec, "_select_agent_app", lambda *_: "none")
     monkeypatch.setattr(
         init_cmd, "_step_auth", lambda ctx, *_a, **_k: ctx.record("auth", "skip", "current")
     )

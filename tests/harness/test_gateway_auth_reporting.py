@@ -49,10 +49,18 @@ def gateway_env(tmp_path, monkeypatch):
     return tmp_path
 
 
-def _doctor_findings(root, provider="codex"):
-    """Run the agent credential checks for a Project and return its findings."""
+def _doctor_findings(root):
+    """Doctor's Codex credential findings for a Project whose Reviewer runs on Codex.
+
+    Doctor audits Claude too (until #7236); its findings are left out here.
+    """
     (root / ".booley").mkdir(parents=True, exist_ok=True)
-    return credential_findings(root, {"agent": {"provider": provider, "auth": "subscription"}})
+    findings = credential_findings(
+        root, {"agent": {"auth": "subscription"}, "models": {"reviewer": "gpt-5"}}
+    )
+    return [
+        f for f in findings if f.subject != "claude" and not f.message.startswith("Claude Code")
+    ]
 
 
 def _auth_status(root, capsys, app="codex"):
@@ -160,18 +168,21 @@ def test_auth_status_states_the_policy_in_words_with_one_glyph_per_line(
     assert lines[3].startswith(f"  \u2713  codex: agents run on the gateway at {_URL}")
 
 
-def test_gateway_with_claude_provider_fails_doctor_and_status(gateway_env, capsys):
-    findings = _doctor_findings(gateway_env, provider="claude")
-    (gateway_env / ".booley" / "booley.toml").write_text(
-        '[agent]\nprovider = "claude"\n', encoding="utf-8"
-    )
-    code, _ = _auth_status(gateway_env, capsys, app=None)
+def test_gateway_handoff_grades_claude_under_its_own_policy(gateway_env, capsys):
+    """The gateway hand-off routes Codex only: Claude keeps its own policy (ADR 0110)."""
+    (gateway_env / ".booley").mkdir(parents=True, exist_ok=True)
+    findings = credential_findings(gateway_env, {"agent": {"auth": "subscription"}})
+    _write_toml(gateway_env, '[agent]\nauth = "subscription"\n')
+    code, captured = _auth_status(gateway_env, capsys, app=None)
 
-    assert [(f.severity.value, f.check_id) for f in findings] == [
-        ("fail", "agent.credential-missing")
-    ]
-    assert "routes Codex only" in findings[0].message
-    assert code == 1
+    # Claude is graded under `subscription`: it is not signed in inside this Sandbox.
+    assert [(f.severity.value, f.subject) for f in findings] == [("fail", "claude")]
+    assert "not signed in inside the Sandbox" in findings[0].message
+    output = captured.out + captured.err
+    assert "routes Codex only" not in output
+    assert "claude: auth policy 'subscription'" in output
+    assert f"codex: agents run on the gateway at {_URL}" in output
+    assert code == 0
 
 
 def test_auth_status_gateway_missing_token_exits_one_naming_it(gateway_env, monkeypatch, capsys):
@@ -303,11 +314,14 @@ def _deep_probe_failure(project, monkeypatch):
 
 
 def test_doctor_deep_in_claude_session_skips_gateway_developer_probe(claude_session, monkeypatch):
-    _write_toml(claude_session, '[agent]\ndefault = "codex"\nclis = ["claude", "codex"]\n')
+    # The internal model runs on the first offered CLI: Codex where the record lists it alone.
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
+    monkeypatch.setenv("BOOLEY_AGENT_CLIS", "codex=gateway")
+    _write_toml(claude_session, "[agent]\n")
     project = doctor.ProjectAudit(
         project_root=claude_session,
         booley_dir=claude_session / ".booley",
-        booley_toml={"agent": {"default": "codex", "clis": ["claude", "codex"]}},
+        booley_toml={"agent": {}},
         first_target="",
     )
 
@@ -322,7 +336,7 @@ def test_doctor_deep_in_claude_session_skips_gateway_developer_probe(claude_sess
 
     # The internal model on Claude is not the gateway's: the failure stays a FAIL.
     monkeypatch.setenv("BOOLEY_HIDDEN_GATEWAY", "1")
-    _write_toml(claude_session, '[agent]\ndefault = "claude"\nclis = ["claude", "codex"]\n')
+    monkeypatch.setenv("BOOLEY_AGENT_CLIS", _RECORD)
     assert [kind for kind, _ in _deep_probe_failure(project, monkeypatch)] == ["fail"]
 
     # An unreadable Project config is graded by its own check, not hidden behind the note.
@@ -335,11 +349,7 @@ def test_doctor_deep_in_claude_session_skips_gateway_developer_probe(claude_sess
 
 def test_auth_status_for_claude_ignores_codex_gateway(claude_session, monkeypatch, capsys):
     monkeypatch.delenv("BOOLEY_HIDDEN_GATEWAY")
-    _write_toml(
-        claude_session,
-        '[agent]\ndefault = "claude"\nclis = ["claude", "codex"]\n'
-        '[agent.auth]\nclaude = "subscription"\ncodex = "gateway"\n',
-    )
+    _write_toml(claude_session, '[agent.auth]\nclaude = "subscription"\ncodex = "gateway"\n')
 
     _code, captured = _auth_status(claude_session, capsys, app="claude")
 
@@ -357,10 +367,7 @@ def test_auth_status_on_host_reads_declared_gateway_as_subscription(
     login = Path.home() / ".codex" / "auth.json"
     login.parent.mkdir(exist_ok=True)
     login.write_bytes(b'{"tokens": {"access_token": "SYNTHETIC"}}')
-    _write_toml(
-        gateway_env,
-        '[agent]\ndefault = "codex"\nclis = ["claude", "codex"]\n[agent.auth]\ncodex = "gateway"\n',
-    )
+    _write_toml(gateway_env, '[agent.auth]\ncodex = "gateway"\n')
 
     code, captured = _auth_status(gateway_env, capsys)
 
@@ -376,10 +383,7 @@ def test_auth_status_in_handwritten_sandbox_reports_declared_gateway(
 ):
     """No record and no hand-off: a declared `codex = "gateway"` is still the gateway."""
     monkeypatch.delenv("BOOLEY_PRIMARY_AUTH")
-    _write_toml(
-        gateway_env,
-        '[agent]\ndefault = "codex"\nclis = ["claude", "codex"]\n[agent.auth]\ncodex = "gateway"\n',
-    )
+    _write_toml(gateway_env, '[agent.auth]\ncodex = "gateway"\n')
 
     code, captured = _auth_status(gateway_env, capsys, app=None)
 
@@ -406,10 +410,7 @@ def test_auth_readers_follow_the_sandbox_classification(
     unnamed = agent_config.settings_from_data({}, lazy=True)
     assert (unnamed.default_cli, unnamed.default_picked_at_launch) == ("claude", True)
 
-    _write_toml(
-        gateway_env,
-        '[agent]\ndefault = "codex"\nclis = ["claude", "codex"]\n[agent.auth]\ncodex = "gateway"\n',
-    )
+    _write_toml(gateway_env, '[agent.auth]\ncodex = "gateway"\n')
     _code, captured = _auth_status(gateway_env, capsys, app=None)
     output = captured.out + captured.err
     assert ("agents run on the gateway at" in output) is in_sandbox

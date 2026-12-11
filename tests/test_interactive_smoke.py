@@ -251,7 +251,11 @@ def project(host: FakeDocker, tmp_path: Path) -> Path:
 
 
 def _sandbox(project: Path, *, check_only: bool = False, **options: Any) -> init_cmd.StepResult:
-    """Run ``booley init``'s Sandbox step once and return what it recorded."""
+    """Run ``booley init``'s Sandbox step once and return what it recorded.
+
+    Full init always passes the selected app; these issue ``none`` unless *options* name one.
+    """
+    options.setdefault("agent_app", "none")
     ctx = init_cmd.InitContext(project_root=project, check_only=check_only, interactive=False)
     # private: `run_init` reaches this step only behind Host Bootstrap, the Sandbox Image
     # and the agent-selection write, reports it only as printed lines, and passes full init's
@@ -505,17 +509,8 @@ def test_seed_without_project_data_fails_closed(
     assert not devcontainer_path(project).exists()
 
 
-@pytest.mark.parametrize("provider", [None, "codex"])
-def test_sandbox_app_is_the_declared_provider_never_an_installed_cli(
-    project, tmp_path, monkeypatch, provider
-):
-    for cli in ("claude", "codex"):
-        PathToolFake.install(tmp_path / "bin", cli, monkeypatch)
-    if provider is not None:
-        (project / ".booley" / "booley.toml").write_text(
-            f'[agent]\nprovider = "{provider}"\nauth = "subscription"\n',
-            encoding="utf-8",
-            newline="\n",
-        )
+def test_an_unnamed_sandbox_app_is_claude_never_an_installed_cli(project, tmp_path, monkeypatch):
+    """booley.toml names no Agent CLI (ADR 0110): an unnamed app is Claude, whatever is installed."""
+    PathToolFake.install(tmp_path / "bin", "codex", monkeypatch)
 
-    assert _sandbox(project).detail == f"app={provider or 'none'}"
+    assert _sandbox(project, agent_app=None).detail == "app=claude"

@@ -517,7 +517,7 @@ class CredentialPlan:
         if self.policy == GATEWAY_AUTH and self.selected is None:
             if self.app != APP_CODEX:
                 raise ValueError(
-                    f"auth '{GATEWAY_AUTH}' routes Codex only; set [agent] default = 'codex'"
+                    f"auth '{GATEWAY_AUTH}' routes Codex only; set it for Codex under [agent.auth]"
                 )
             gateway_settings_from_env()  # raises GatewayConfigError naming the variable
         if not defers_to_cli(self.policy) and self.selected is None:

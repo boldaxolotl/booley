@@ -1828,8 +1828,6 @@ def _inspect_sandbox_runtime_inside(
         sandbox.project_root,
         image,
         docker_exe,
-        declared_provider=doctor_shared.declared_provider(sandbox),
-        declared_clis=doctor_shared.declared_clis(sandbox),
         eda=sandbox.eda,
         fpga_enabled=_flow_enabled(sandbox, "fpga"),
         booley_dir=sandbox.booley_dir,
@@ -1867,8 +1865,6 @@ def _run_mcp_checks(
             sandbox=sandbox,
             docker_exe=docker_exe,
             image=image,
-            declared_provider=doctor_shared.declared_provider(sandbox),
-            declared_clis=doctor_shared.declared_clis(sandbox),
             fpga_enabled=_flow_enabled(sandbox, "fpga"),
         )
         reporter.diagnostics(host_doctor.inspect_host_sandbox_issuance(issuance_request))

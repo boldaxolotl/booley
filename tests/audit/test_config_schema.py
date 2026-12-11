@@ -132,7 +132,7 @@ def test_retired_structural_controls_have_actionable_failures() -> None:
     assert all(not audit.is_valid for audit in audits)
     assert [audit.findings[0].fix for audit in audits] == [
         "delete [sandbox].mode",
-        "delete it and select the runtime with [agent].default",
+        "delete it; every Sandbox offers both Agent CLIs",
     ]
 
 
@@ -148,23 +148,16 @@ def test_retired_project_interactive_policy_names_host_replacement() -> None:
 
 
 def test_agent_audit_uses_authoritative_agent_parser() -> None:
-    valid = agent_schema.audit_agent_table(
-        {"agent": {"clis": ["claude", "codex"], "auth": {"codex": "subscription"}}}
-    )
+    valid = agent_schema.audit_agent_table({"agent": {"auth": {"codex": "subscription"}}})
     retired = agent_schema.audit_agent_table({"agent": {"primary": "claude"}})
 
     assert valid.is_valid
-    assert valid.findings[0].message == (
-        "booley.toml [agent] clis: claude, codex; default: claude; auth: {'codex': 'subscription'}"
-    )
+    assert valid.findings[0].message == "booley.toml [agent] auth: {'codex': 'subscription'}"
     assert not retired.is_valid
     assert "retired key(s): primary" in retired.findings[0].message
 
 
-_RETIRED_AUTO_AGENTS = [
-    {"clis": ["claude"], "auth": "auto"},
-    {"clis": ["claude"], "auth": {"claude": "auto"}},
-]
+_RETIRED_AUTO_AGENTS = [{"auth": "auto"}, {"auth": {"claude": "auto"}}]
 
 
 @pytest.mark.parametrize("agent", _RETIRED_AUTO_AGENTS, ids=["string", "table"])
@@ -175,14 +168,12 @@ def test_doctor_config_audits_read_retired_auto_auth(agent: dict[str, object]) -
     models_audit = agent_schema.audit_models_table(data)
 
     assert agent_audit.is_valid
-    assert not models_audit.is_valid
-    assert "gpt-6-luna" in models_audit.findings[0].message
+    assert models_audit.is_valid
+    assert "reviewer=gpt-6-luna" in models_audit.findings[0].message
 
 
 @pytest.mark.parametrize(
-    "agent",
-    [{"clis": ["codex"], "auth": "bogus"}, {"clis": ["codex"], "auth": {"codex": "bogus"}}],
-    ids=["string", "table"],
+    "agent", [{"auth": "bogus"}, {"auth": {"codex": "bogus"}}], ids=["string", "table"]
 )
 def test_invalid_agent_auth_offers_only_documented_policies(agent: dict[str, object]) -> None:
     audit = agent_schema.audit_agent_table({"agent": agent})
@@ -195,9 +186,7 @@ def test_invalid_agent_auth_offers_only_documented_policies(agent: dict[str, obj
 
 
 def test_models_audit_reports_pins() -> None:
-    audit = agent_schema.audit_models_table(
-        {"agent": {"clis": ["claude", "codex"]}, "models": {"reviewer": "gpt-6-luna"}}
-    )
+    audit = agent_schema.audit_models_table({"models": {"reviewer": "gpt-6-luna"}})
 
     assert audit.is_valid
     assert [item.message for item in audit.findings] == [

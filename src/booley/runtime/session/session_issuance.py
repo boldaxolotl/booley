@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import NoReturn
 
 from booley.audit.resource_policy import memory_swap_limit
-from booley.config.agent import AGENT_CLIS, SandboxConfig, parse_agent_section
+from booley.config.agent import AGENT_CLIS, SandboxConfig
 from booley.config.eda import toml_error_line
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
 from booley.config.gateway import (
@@ -1365,19 +1365,6 @@ def _mask_source_dir() -> Path:
     return config_dir() / "empty-mask"
 
 
-def _select_agent_app(project_root: Path, project_data_source: Path | None = None) -> str:
-    """Return the project's declared agent app, never one inferred from the host."""
-    config_path = resolve_toml(project_data_source or authorized_project_data_source(project_root))
-    if config_path.is_file():
-        with config_path.open("rb") as config_file:
-            config = tomllib.load(config_file)
-        agent = config.get("agent", {})
-        provider = parse_agent_section(agent if isinstance(agent, dict) else {}).default
-        if provider in AGENT_CLIS:
-            return provider
-    return sandbox_spec.APP_NONE
-
-
 def _resolve_host_skills_sources(
     project_root: Path, project_data_source: Path | None = None
 ) -> list[tuple[str, str]]:
@@ -1588,16 +1575,15 @@ def _credential_plans(
 ) -> tuple[auth_token.CredentialPlan, ...]:
     """One plan per Agent CLI, Claude first, each under its own ``[agent.auth]`` policy.
 
-    Every issued Sandbox offers both Agent CLIs, whatever ``[agent] clis`` lists;
-    *clis* plans only those, in that order, to rebuild a spec issued before then.
-    ``none`` gets its single plan under the default policy, which only carries that
-    policy into the spec. A CLI whose host credentials conflict with its policy
+    Every issued Sandbox offers both Agent CLIs; *clis* plans only those, in that order,
+    to rebuild a spec issued before then. ``none`` gets its single plan under Claude's
+    policy, which only carries that policy into the spec. A CLI whose host credentials conflict with its policy
     fails the whole issuance, naming it.
     """
     from booley.config.agent import project_credential_policies
 
-    found = project_credential_policies(project_root, booley_dir=source, selected=app)
-    default_policy = found.policies[found.default]
+    found = project_credential_policies(project_root, booley_dir=source)
+    default_policy = found.policies[sandbox_spec.APP_CLAUDE]
     plans = []
     for cli in clis or found.issued_clis(app):
         policy = found.policies.get(cli, default_policy)
@@ -1619,11 +1605,11 @@ def current_sandbox_spec_sources(
 ) -> SandboxSpecSources:
     """The sources a Sandbox spec is built from today, for one Project Root and image.
 
-    ``agent_app=None`` selects the ``[agent]`` default. ``nangate_pdk_root`` is the
+    ``agent_app=None`` issues the spec for Claude. ``nangate_pdk_root`` is the
     Nangate cache to mount; ``None`` mounts none.
     """
     source = authorized_project_data_source(project_root)
-    app = agent_app or _select_agent_app(project_root, source)
+    app = agent_app or sandbox_spec.APP_CLAUDE
     sandbox = _project_sandbox_config(project_root, source)
     mask_paths, mask_paths_warning = _project_mask_paths(project_root, source)
     memory_swap = ""
@@ -2184,9 +2170,7 @@ def _validate_allowed_cli_policies(
     from booley.config.agent import BackendConfigError, project_credential_policies
 
     try:
-        found = project_credential_policies(
-            project, booley_dir=project_data, selected=spec.agent_app
-        )
+        found = project_credential_policies(project, booley_dir=project_data)
     except BackendConfigError as exc:
         parsed = exc.__cause__
         line = toml_error_line(parsed) if isinstance(parsed, tomllib.TOMLDecodeError) else None

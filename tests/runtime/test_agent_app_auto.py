@@ -210,7 +210,8 @@ def test_auto_choice_reaches_every_consumer(sandbox, monkeypatch, capsys, kind):
     findings = _doctor_findings(_VISITOR_PROJECT)
     assert [f.message for f in findings if f.severity.value == "fail"] == []
     assert [f.subject for f in findings if f.check_id == "agent.credential-policy"] == []
-    assert _audited_clis(findings) == set(clis)
+    # Doctor audits Claude until set grading (#7236), then the start's choice.
+    assert _audited_clis(findings) == {"claude", *clis}
     assert _graded_on_the_gateway(findings) == (policy == "gateway")
 
 
@@ -223,7 +224,10 @@ def test_consumers_keep_the_start_choice_when_a_credential_appears_later(
     _give("claude-login", sandbox.home, monkeypatch)  # appears after the start resolved
 
     findings = _doctor_findings(_VISITOR_PROJECT)
-    assert (_audited_clis(findings), _graded_on_the_gateway(findings)) == ({"codex"}, True)
+    assert (_audited_clis(findings), _graded_on_the_gateway(findings)) == (
+        {"claude", "codex"},
+        True,
+    )
     assert (get_agent_settings().default_cli, get_agent_settings().auth_for("codex")) == (
         "codex",
         "gateway",
@@ -411,7 +415,7 @@ def test_doctor_reports_the_auto_choice_and_accepts_an_unpinned_auto_spec(
     assert ("Claude Code" if app == "claude" else "Codex") in chosen[0]
     assert ("Claude Code (default), Codex" in chosen[0]) == (kind == "both")
     assert ("Claude is the default" in chosen[0]) == (kind == "both")
-    configuration = _auto_spec_report(sandbox, monkeypatch, declared_provider=None)
+    configuration = _auto_spec_report(sandbox, monkeypatch)
     # An unpinned auto spec is accepted: no WARN or FAIL, only the note that it is
     # hand-written and so not compared with what `booley init` would write.
     assert [(f.severity.value, "hand-written" in f.message) for f in configuration.findings] == [
@@ -436,28 +440,14 @@ def test_doctor_fails_only_the_default_cli_without_a_recorded_auth(sandbox, monk
         ]
 
 
-def _auto_spec_report(sandbox, monkeypatch, *, declared_provider):
+def _auto_spec_report(sandbox, monkeypatch):
     """The ``.configuration`` report for a generated spec whose app is ``auto``."""
     monkeypatch.setattr(inspection.idk, "image_id", lambda image: image)
     write_hand_written_devcontainer(
         sandbox.project, {"image": SANDBOX_IMAGE, "remoteEnv": {"BOOLEY_AGENT_APP": "auto"}}
     )
-    request = inspection.RuntimeInspectionRequest(
-        sandbox.project, SANDBOX_IMAGE, None, declared_provider=declared_provider
-    )
+    request = inspection.RuntimeInspectionRequest(sandbox.project, SANDBOX_IMAGE, None)
     return inspection.inspect_runtime(request).configuration
-
-
-def test_auto_spec_with_a_provider_pin_warns_instead_of_failing(sandbox, monkeypatch):
-    report = _auto_spec_report(sandbox, monkeypatch, declared_provider="codex")
-
-    findings = report.findings
-    assert "fail" not in {f.severity.value for f in findings}
-    assert [
-        f
-        for f in findings
-        if f.severity.value == "warn" and "BOOLEY_AGENT_APP 'auto'" in f.message
-    ]
 
 
 @pytest.mark.parametrize(
@@ -558,19 +548,10 @@ def test_failed_resolution_leaves_no_stale_choice(sandbox, monkeypatch, capsys):
 @pytest.mark.parametrize(
     ("agent_toml", "env", "policy"),
     [
-        ('clis = ["claude"]\nauth = "visitor"\n', {}, "visitor"),
-        (
-            'clis = ["codex", "claude"]\ndefault = "codex"\n'
-            '[agent.auth]\ncodex = "subscription"\nclaude = "visitor"\n',
-            {},
-            "visitor",
-        ),
-        ('clis = ["claude"]\n', {}, "subscription"),
-        (
-            'clis = ["claude"]\nauth = "visitor"\n',
-            {"BOOLEY_AGENT_CLIS": "claude=subscription"},
-            "subscription",
-        ),
+        ('auth = "visitor"\n', {}, "visitor"),
+        ('[agent.auth]\ncodex = "subscription"\nclaude = "visitor"\n', {}, "visitor"),
+        ("", {}, "subscription"),
+        ('auth = "visitor"\n', {"BOOLEY_AGENT_CLIS": "claude=subscription"}, "subscription"),
     ],
     ids=["default-visitor", "other-visitor", "missing", "issued-record"],
 )
@@ -736,7 +717,10 @@ def test_a_vanished_codex_key_is_not_mistaken_for_a_login(sandbox, monkeypatch, 
     assert 'model_provider = "booley_gateway"' in _codex_config(sandbox.home)
 
 
-def test_auth_status_follows_the_start_choice_without_a_pin(sandbox, monkeypatch, capsys):
+def test_auth_status_reports_claude_under_its_own_policy_after_a_gateway_start(
+    sandbox, monkeypatch, capsys
+):
+    """Every Agent CLI is reported (ADR 0110); the gateway start routes Codex only."""
     _give("gateway", sandbox.home, monkeypatch)
     _start(capsys)
     capsys.readouterr()
@@ -744,29 +728,26 @@ def test_auth_status_follows_the_start_choice_without_a_pin(sandbox, monkeypatch
     code = auth_cmd.run_auth(argparse.Namespace(status=True, app=None), sandbox.project)
 
     output = capsys.readouterr()
+    text = output.out + output.err
     assert code == 0
-    assert "claude" not in output.out + output.err
+    assert "claude: auth policy 'visitor'" in text
+    assert "routes Codex only" not in text
+    assert "codex: agents run on the gateway at" in text
 
 
-def test_auth_status_in_a_project_reports_every_listed_cli_under_auto(
-    sandbox, monkeypatch, capsys
-):
-    """The start choice only names an undeclared set; a declared `clis` is reported whole."""
+def test_auth_status_in_a_project_reports_every_cli_under_auto(sandbox, monkeypatch, capsys):
+    """The start choice does not narrow the report: every Agent CLI, Claude first."""
     _give("codex-api-key", sandbox.home, monkeypatch)
     _start(capsys)
     capsys.readouterr()
-    _record_auth(
-        sandbox,
-        monkeypatch,
-        b'[agent]\nclis = ["claude", "codex"]\ndefault = "codex"\nauth = "visitor"\n',
-    )
+    _record_auth(sandbox, monkeypatch, b'[agent]\nauth = "visitor"\n')
 
     code = auth_cmd.run_auth(argparse.Namespace(status=True, app=None), sandbox.project)
 
     output = capsys.readouterr()
     text = output.out + output.err
     assert code == 0
-    assert text.index("codex: auth policy") < text.index("claude: auth policy")
+    assert text.index("claude: auth policy") < text.index("codex: auth policy")
 
 
 def test_no_credential_value_reaches_the_record_or_the_status_line(sandbox, monkeypatch, capsys):

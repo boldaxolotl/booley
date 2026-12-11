@@ -288,8 +288,7 @@ def test_core_resolution_requires_and_completes_one_identifier_per_selected_targ
 
 _MODEL_CONFIG = """
 [agent]
-clis = ["claude", "codex"]
-default = "claude"
+auth = "subscription"
 
 [models]
 reviewer = "gpt-6-astra"
@@ -337,6 +336,10 @@ def _model_probe_run(
         "BOOLEY_GATEWAY_EFFORT",
     ):
         monkeypatch.delenv(name, raising=False)
+    # An issued Sandbox: it offers both Agent CLIs, Claude first.
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
+    codex_policy = "gateway" if gateway else "subscription"
+    monkeypatch.setenv("BOOLEY_AGENT_CLIS", f"claude=subscription,codex={codex_policy}")
     if gateway:
         monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "gateway")
         monkeypatch.setenv("BOOLEY_GATEWAY_URL", "https://gateway.example/v1")

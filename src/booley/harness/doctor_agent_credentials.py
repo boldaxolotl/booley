@@ -71,10 +71,12 @@ def run_agent_credential_checks(
     default_cli, allowed = audit.default_cli, audit.allowed
     _check_auth_recorded(project, audit.listed, reporter, checkout=checkout)
     reporter.diagnostics(host_doctor.inspect_host_gateway_handoff())
-    # Pins apply to gateway-routed Codex only, so judge them under Codex's policy when it is listed.
-    pin_cli = auth_token.APP_CODEX if auth_token.APP_CODEX in allowed else default_cli
+    from booley.config.agent import offered_agent_clis, required_agent_clis
+
+    # Pins apply to gateway-routed Codex only where it is offered
+    # (config.agent._gateway_pin): judge them under Codex's policy then.
+    pin_cli = auth_token.APP_CODEX if auth_token.APP_CODEX in offered_agent_clis() else default_cli
     _check_gateway_model_pin(audit.policy(pin_cli), pin_cli, reporter)
-    from booley.config.agent import required_agent_clis
 
     required = required_agent_clis(default_cli, project.booley_toml.get("models"))
     for cli in allowed:
@@ -267,20 +269,13 @@ def _check_gateway_model_pin(auth_policy: str, provider: str, reporter: Reporter
 
 
 def _check_gateway_auth(provider: str, reporter: Reporter, *, chosen_by_auto: bool) -> None:
-    """Grade the env-selected gateway policy: it routes Codex only and needs URL + token.
+    """Grade Codex's gateway policy: it needs the gateway URL and token.
 
-    *chosen_by_auto* means ``BOOLEY_AGENT_APP=auto`` picked the gateway because it
-    found no Claude or Codex login, or because the CLI is not the Project's default
-    (it cannot run yet), so a token command that cannot print a token yet is a
-    warning. With an explicit default app it stays a FAIL.
+    Only Codex reaches it: no resolved policy puts Claude on the gateway. *chosen_by_auto*
+    means ``BOOLEY_AGENT_APP=auto`` picked the gateway because it found no Claude or
+    Codex login, or no ``[models]`` string pins Codex (it cannot run yet), so a token
+    command that cannot print a token yet is a warning. Otherwise it stays a FAIL.
     """
-    if provider != auth_token.APP_CODEX:
-        reporter.fail_(
-            f"auth '{GATEWAY_AUTH}' routes Codex only; set [agent] default = 'codex'",
-            check_id="agent.credential-missing",
-            subject=provider,
-        )
-        return
     try:
         settings = gateway_settings_from_env()
     except GatewayConfigError as exc:
@@ -318,77 +313,70 @@ def _recorded_auth(declared: DeclaredAgent | None, cli: str) -> str | None:
 
 @dataclass(frozen=True)
 class _AgentAudit:
-    """The Agent CLIs a Project run resolves and the policy each one runs under."""
+    """The Agent CLIs a Project run may use and the policy each one runs under."""
 
     default_cli: str
-    listed: tuple[str, ...]  # the Project's Agent CLIs, default first
-    allowed: tuple[str, ...]  # the CLIs to audit, default first
+    listed: tuple[str, ...]  # Claude, then each CLI a [models] entry runs on
+    allowed: tuple[str, ...]  # the CLIs to audit: listed, then the auto choice's
     policies: dict[str, str]  # CLI -> the resolver's policy
     fallback: str  # the policy of a CLI the resolver gave none
 
     def policy(self, cli: str) -> str:
-        """*cli*'s policy; the hand-off audits a sole listed Claude as gateway (it routes Codex only)."""
-        from booley.config.agent import RETIRED_AUTH, gateway_handoff_active
+        """*cli*'s policy; a retired ``auto`` audits as the fallback."""
+        from booley.config.agent import RETIRED_AUTH
 
-        if gateway_handoff_active() and self.listed == (cli,):
-            return GATEWAY_AUTH
         policy = self.policies.get(cli, self.fallback)
         return self.fallback if policy == RETIRED_AUTH else policy
 
 
-def _resolved_agent(
-    project: ProjectAudit | None, clis: tuple[str, ...] = ()
-) -> tuple[str, tuple[str, ...], dict[str, str]] | None:
-    """What the runtime resolves from the Project's ``[agent]``; ``None`` when it refuses it.
+def _resolved_policies(project: ProjectAudit | None) -> dict[str, str]:
+    """Each Agent CLI's policy as the runtime resolves it; empty when ``[agent]`` is refused.
 
-    *clis*, when given, replaces ``[agent] clis``. The config audit FAILs a refused table.
+    The config audit FAILs a refused table.
     """
-    from booley.config.agent import BackendConfigError, resolve_agent_clis
+    from booley.config.agent import BackendConfigError, resolve_cli_policies
 
     if project is None:
-        return None
+        return {}
     agent: dict[str, Any] = as_dict(project.booley_toml.get("agent"), default={}) or {}
-    if clis:
-        agent["clis"] = list(clis)
     try:
-        return resolve_agent_clis({"agent": agent}, lazy=False, keep_retired_auth=True)
+        return resolve_cli_policies({"agent": agent}, lazy=False, keep_retired_auth=True)
     except BackendConfigError:
-        return None
+        return {}
+
+
+def _models_clis(project: ProjectAudit | None) -> set[str]:
+    """Each Agent CLI a ``[models]`` string or list entry runs on, read fail-soft."""
+    from booley.config.agent import cli_for_model
+
+    models = as_dict(project.booley_toml.get("models")) if project is not None else None
+    entries = (
+        entry
+        for value in (models or {}).values()
+        for entry in (value if isinstance(value, list) else [value])
+    )
+    return {cli for entry in entries if isinstance(entry, str) and (cli := cli_for_model(entry))}
 
 
 def _agent_audit(project: ProjectAudit | None, auto_choice: AgentAppChoice | None) -> _AgentAudit:
-    """The default CLI, allowed CLIs and policies Doctor audits, from the runtime resolver.
+    """The CLIs and policies Doctor audits: Claude as the default CLI until set grading
+    (#7236), each CLI a ``[models]`` entry runs on, then the CLIs an ``auto`` start chose.
 
-    A table the resolver refuses audits the default CLI alone. Without a Project the
-    ambient ``BOOLEY_PRIMARY_AUTH`` hand-off is the policy.
+    Without a Project the ambient ``BOOLEY_PRIMARY_AUTH`` hand-off is the policy.
     """
-    from booley.config.agent import (
-        _DEFAULT_PROVIDER,
-        DEFAULT_AUTH,
-        VALID_AUTH_MODES,
-        env_auth_handoff,
-        resolve_default_cli,
-    )
+    from booley.config.agent import AGENT_CLIS, DEFAULT_AUTH, VALID_AUTH_MODES, env_auth_handoff
 
-    resolved = _resolved_agent(project)
-    if resolved is None:
-        found = resolve_default_cli(doctor_shared.declared_agent(project))
-        default_cli, others, policies = (found[0] if found else _DEFAULT_PROVIDER), (), {}
-    else:
-        default_cli, clis, policies = resolved
-        others = tuple(cli for cli in clis if cli != default_cli)
-    listed = (default_cli, *others)
-    allowed = listed
-    if auto_choice is not None:  # the auto set can name a CLI that [agent] clis does not list
-        allowed = (default_cli, *(cli for cli in auto_choice.clis if cli != default_cli))
-        widened = _resolved_agent(project, allowed) if resolved else None
-        policies = widened[2] if widened else policies
+    default_cli = auth_token.APP_CLAUDE
+    pinned = _models_clis(project)
+    listed = (default_cli, *(cli for cli in AGENT_CLIS if cli in pinned and cli != default_cli))
+    chosen = auto_choice.clis if auto_choice is not None else ()
+    allowed = (*listed, *(cli for cli in chosen if cli not in listed))
     fallback = DEFAULT_AUTH
     if project is None:
         env_auth = env_auth_handoff() or ""
         if env_auth in (*VALID_AUTH_MODES, auth_token.VISITOR_AUTH):
             fallback = env_auth
-    return _AgentAudit(default_cli, listed, allowed, policies, fallback)
+    return _AgentAudit(default_cli, listed, allowed, _resolved_policies(project), fallback)
 
 
 _AGENT_APP_LABELS = {auth_token.APP_CLAUDE: "Claude Code", auth_token.APP_CODEX: "Codex"}
@@ -405,7 +393,7 @@ def _agent_app_installed(provider: str) -> bool:
 def _provider_not_installed_reason(provider: str, *, is_default: bool = True) -> str:
     """Explain an unchecked auth audit: the selected provider is absent here."""
     if is_default:
-        return f"the configured [agent] default ({provider}) is not installed on this host"
+        return f"the default Agent CLI ({provider}) is not installed on this host"
     return f"the allowed Agent CLI ({provider}) is not installed on this host"
 
 

@@ -738,9 +738,10 @@ What goes here:
   `firmware/**/*.c` to `firmware/` when compilation writes into `firmware/`.
   Keep existing entries. Entry forms and refusals: `/booley-docs/CONFIG.md` → "Additional
   Protected Inputs".
-- **Agent backend — preserve row 19 exactly.** `booley init` has already written
-  explicit `default` (older Projects: `provider`) and `auth` values. Carry them forward unchanged; for a
-  Project with a missing field, write only the missing field settled during planning. Preserve
+- **Agent backend — preserve row 19 exactly.** `booley init` has already
+  written the `auth` value. Carry it forward unchanged; when it is missing,
+  write only the value settled during planning. Write no other `[agent]` key.
+  Preserve
   an existing `[agent.git]` identity unchanged; it controls the default author
   and committer for Developer Agent checkouts.
 - **MCP tool availability — exactly what the plan decided.** Every installed

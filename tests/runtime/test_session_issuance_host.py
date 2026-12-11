@@ -259,12 +259,15 @@ def test_physical_disjointness_refuses_private_store_and_t3_policy_overlap(
         policy_dir = config_dir() / "t3code-policies"
         in_work_policies = project / ".in-work-policies"
         in_work_policies.mkdir()
+        # The fixture issued for Claude, whose T3 Code policy this directory holds.
+        issued_policies = policy_dir.rename(policy_dir.with_name("t3code-policies.issued"))
         policy_dir.symlink_to(in_work_policies, target_is_directory=True)
         try:
             with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy directory"):
                 runtime_spec.validate_issued(project)
         finally:
             policy_dir.unlink()
+            issued_policies.rename(policy_dir)
 
         # Live Booley Directory symlink check is preserved on validate_issued.
         shutil.copytree(project / ".booley", project / "real-booley")

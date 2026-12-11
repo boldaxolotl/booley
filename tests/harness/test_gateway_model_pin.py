@@ -17,12 +17,9 @@ from tests.agent_call_fake import install_agent
 from tests.harness.agent_auth_support import credential_findings, install_agent_clis, pin_venue
 
 _PIN = "gw-model"
-# A two-CLI Project: Codex is the default, the reviewer is pinned to a Claude model.
+# The fixture's Sandbox offers Codex alone, so Codex is the default; the reviewer is
+# pinned to a Claude model.
 _TOML = """\
-[agent]
-clis = ["codex", "claude"]
-default = "codex"
-
 [models]
 reviewer = "claude-opus-5-5"
 coverage_analyst = "gpt-6-astra"
@@ -35,7 +32,6 @@ def project(tmp_path, monkeypatch):
     for name in (
         "BOOLEY_PRIMARY_AUTH",
         "BOOLEY_PRIMARY_PROVIDER",
-        "BOOLEY_AGENT_APP",
         "BOOLEY_GATEWAY_MODEL",
         "BOOLEY_GATEWAY_EFFORT",
     ):
@@ -44,6 +40,7 @@ def project(tmp_path, monkeypatch):
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "userhome"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "gateway")
     monkeypatch.setenv("BOOLEY_GATEWAY_URL", "https://gateway.example/v1")
     monkeypatch.setenv("BOOLEY_GATEWAY_TOKEN", "SYNTHETIC_GATEWAY_TOKEN")
@@ -66,8 +63,13 @@ def _lazy():
     return agent_config.get_agent_settings()
 
 
-def _doctor_findings(root, auth="subscription", provider="codex"):
-    return credential_findings(root, {"agent": {"provider": provider, "auth": auth}})
+def _doctor_findings(root, auth="subscription", models=None):
+    """Doctor's credential findings for every CLI but Claude, which it audits too (#7236)."""
+    models = {"coverage_analyst": "gpt-6-astra"} if models is None else models
+    findings = credential_findings(root, {"agent": {"auth": auth}, "models": models})
+    return [
+        f for f in findings if f.subject != "claude" and not f.message.startswith("Claude Code")
+    ]
 
 
 def test_gateway_model_pins_codex_specialists_only(project, monkeypatch):
@@ -162,12 +164,13 @@ def test_doctor_notes_gateway_model_vars_ignored_outside_gateway(project, monkey
     assert "secret-model-id" not in findings[0].message
     assert "xhigh" not in findings[0].message
 
-    # The gateway policy with the Claude provider ignores the pin too: note, no pin FAIL.
+    # The gateway policy with nothing on Codex ignores the pin too: note, no pin FAIL.
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "gateway")
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
     monkeypatch.setenv("BOOLEY_GATEWAY_EFFORT", "turbo")
     claude = [
         f
-        for f in _doctor_findings(project, "gateway", "claude")
+        for f in _doctor_findings(project, "gateway", models={})
         if "BOOLEY_GATEWAY_E" in f.message
     ]
     assert [f.severity.value for f in claude] == ["note"]
@@ -186,13 +189,15 @@ def test_gateway_model_vars_ignored_under_other_policies(project, monkeypatch):
     host = _loaded(project)
     for settings in (subscription, host):
         assert settings.model_for_specialist("coverage_analyst") == "gpt-6-astra"
-        assert settings.internal_model() == "gpt-6-luna"
+        assert settings.internal_model() != _PIN
         assert settings.effort_for("codex") == "high"
+    assert subscription.internal_model() == "gpt-6-luna"
 
-    # (c) gateway in a container for a Claude-only Project keeps Claude models and no effort.
+    # (c) gateway in a Claude-only Sandbox keeps Claude models and no effort.
     pin_venue(monkeypatch, inside=True)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
     toml = project / ".booley" / "booley.toml"
-    toml.write_text('[agent]\nprovider = "claude"\n', encoding="utf-8")
+    toml.write_text("[agent]\n", encoding="utf-8")
     claude = _loaded(project)
     assert set(claude.model_settings()) == {"claude-opus-5-5"}
     assert claude.internal_model() == "claude-sonnet-5-5"

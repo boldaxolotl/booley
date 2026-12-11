@@ -754,7 +754,7 @@ def test_specialist_admission_and_run_never_read_or_write_resource_history(
     from tests.memory_budget_support import pin_budget
 
     pin_budget(monkeypatch, 2048)
-    monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "claude")
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
     dut = tmp_path / "rtl" / "dut.sv"
     dut.parent.mkdir(parents=True, exist_ok=True)
     dut.write_text("// authored\n", encoding="utf-8", newline="\n")

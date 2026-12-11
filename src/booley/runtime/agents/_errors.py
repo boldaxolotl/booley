@@ -142,7 +142,7 @@ class ModelUnavailableError(AgentProviderError):
         else:
             fix = (
                 "It is Booley's built-in model for internal calls on that Agent CLI: use an "
-                "account that can run it, or set `[agent] default` to another Agent CLI."
+                "account that can run it."
             )
         message = (
             f"The {provider} provider refused model '{model}': it does not exist or this "
