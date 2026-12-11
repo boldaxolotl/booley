@@ -155,7 +155,8 @@ def _live_roots(endpoint: SessionEndpoint) -> list[Path]:
 def prepare_execution(endpoint: SessionEndpoint) -> PreparedExecution | EndpointOutcome:
     """Adapt CLI arguments into one prepared execution request."""
     start_elapsed_clock(endpoint)
-    release_report_run(endpoint)  # an interrupted earlier run on this endpoint skipped finish
+    # An interrupted earlier run on this endpoint skipped finish.
+    release_report_run(endpoint, invocation_ended=True)
     endpoint.reset_report_metadata()
     endpoint._requeue_cleanup_errors.clear()
     endpoint._stdout_witness = None
@@ -255,6 +256,7 @@ def invoke_endpoint(
     """Run the prepared invocation under the neutral coordinator."""
     witness = StdoutWitness(sys.stdout)
     endpoint._stdout_witness = witness
+    endpoint._holds_report_run = True
     sys.stdout = witness  # type: ignore[assignment]
     try:
         with run_roots(*_live_roots(endpoint)):
@@ -333,5 +335,5 @@ def finish_execution(
         with run_roots(*_live_roots(endpoint)):
             exit_code = endpoint._finish_main(outcome, persist_report=persist_report)
     finally:
-        release_report_run(endpoint)  # also when publishing report.json failed
+        release_report_run(endpoint, invocation_ended=True)  # also when publication failed
     return ExecutionResult(exit_code=exit_code, outcome=outcome)

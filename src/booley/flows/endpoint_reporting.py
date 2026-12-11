@@ -50,6 +50,8 @@ class ReportRootEndpoint(RunRootEndpoint, Protocol):
 class ReportRunEndpoint(Protocol):
     """Endpoint state holding the run lock of its reserved run folder."""
 
+    # Whether the coordinator runs this invocation, so its run folder gets a lock.
+    _holds_report_run: bool
     _report_run_hold: IO[bytes] | None
 
 
@@ -293,7 +295,7 @@ def next_invocation_dir(endpoint: ReportingEndpoint, report_dir: Path) -> Path:
             # A concurrent same-endpoint writer claimed this number after our
             # scan. Re-scan and reserve the next one instead of failing.
             continue
-        if endpoint.endpoint_kind == "flow":
+        if endpoint.endpoint_kind == "flow" and endpoint._holds_report_run:
             # The held lock marks the run folder live for the Flow-start cleanup.
             state_retention.release_report_run(endpoint._report_run_hold)
             endpoint._report_run_hold = state_retention.hold_report_run(inv_dir)
@@ -354,10 +356,16 @@ def write_report(endpoint: ReportingEndpoint, result: EndpointOutcome) -> Path |
     return inv_path
 
 
-def release_report_run(endpoint: ReportRunEndpoint) -> None:
-    """Release the run lock of the endpoint's run folder, if it holds one."""
+def release_report_run(endpoint: ReportRunEndpoint, *, invocation_ended: bool = False) -> None:
+    """Release the run lock of the endpoint's run folder, if it holds one.
+
+    Once the invocation has ended, a later run folder of this endpoint gets no lock
+    until the coordinator runs it again.
+    """
     state_retention.release_report_run(endpoint._report_run_hold)
     endpoint._report_run_hold = None
+    if invocation_ended:
+        endpoint._holds_report_run = False
 
 
 def _process_resources() -> dict[str, float] | None:

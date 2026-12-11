@@ -106,7 +106,8 @@ class EndpointState(ABC):
         self._display_identity = DisplayIdentity.current(invocation_id)
         self._invocation_id = self._display_identity.invocation_id
         self._reserved_invocation_dir: Path | None = None
-        # The run lock held on the reserved run folder of a Flow (``state_retention``).
+        # The run lock held on the reserved run folder of a Flow the coordinator runs.
+        self._holds_report_run = False
         self._report_run_hold: IO[bytes] | None = None
         self._report_build_booley_dir: Path | None = None
         # The checkout and existing Booley Directory a run must not recreate.

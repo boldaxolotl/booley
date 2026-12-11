@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
-from booley.config.settings import _load_booley_toml, parse_retention_config
+from booley.config.settings import load_retention_config
 from booley.core import booley_dir_parts
 from booley.core.file_lock import acquire_file_lock, release_file_lock
 
@@ -111,7 +111,7 @@ def clean_checkout_state(
     for a run folder that must stay. Never raises.
     """
     try:
-        days = parse_retention_config(_load_booley_toml(project_root)).flow_reports_days
+        days = load_retention_config(project_root).flow_reports_days
     except Exception as exc:  # noqa: BLE001 — the Flow-start boundary: an invalid key never stops a Flow
         logger.warning("old Flow output was not deleted: %s", exc)
         return

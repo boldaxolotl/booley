@@ -127,6 +127,11 @@ def parse_retention_config(data: Mapping[str, Any]) -> RetentionConfig:
     return RetentionConfig(flow_reports_days=days)
 
 
+def load_retention_config(project_root: Path) -> RetentionConfig:
+    """Load and strictly validate the Project's ``[retention]`` configuration."""
+    return parse_retention_config(_load_booley_toml(project_root))
+
+
 # --- Host-owned [sandbox] config compatibility exports ---
 
 from .host_config import DEFAULT_IDLE_TIMEOUT_SECONDS as DEFAULT_INTERACTIVE_IDLE_TIMEOUT_S  # noqa: F401 - compatibility re-export
