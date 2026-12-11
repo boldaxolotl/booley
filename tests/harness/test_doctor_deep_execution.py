@@ -19,6 +19,7 @@ from booley.core import doctor_selftest
 from booley.core.models import AgentResult
 from booley.harness import doctor, doctor_shared
 from booley.harness import doctor_deep as deep
+from booley.harness.doctor_check_reports import DoctorReportFolders
 from booley.runtime import auth_token, health
 from booley.runtime.agents import UsageLimitError, model_unavailable_error
 from booley.runtime.runtime_context import RuntimeLocation
@@ -58,9 +59,9 @@ _RELATIVE_WORKTREES = "worktree.useRelativePaths"
 
 
 # The test below runs a real Simulation Flow in-process for each Doctor Flow command, at
-# the `_run_flow_audit` seam with `_DoctorFlowRuntime`: a whole Doctor run would also launch
-# lint, synth, core resolution and the agent probes, which have no in-process stand-in.
-def _doctor_sim_project(flow_project, monkeypatch, sim=""):
+# the `_run_flow_audit` seam: a whole Doctor run would also launch lint, synth, core
+# resolution and the agent probes, which have no in-process stand-in.
+def _doctor_sim_project(flow_project, sim=""):
     import tomllib
 
     from booley.harness.setup.readiness import ProjectAudit
@@ -79,12 +80,7 @@ def _doctor_sim_project(flow_project, monkeypatch, sim=""):
     )
     git_init(flow_project)
     git_init(data)
-    audit = ProjectAudit(flow_project, data, tomllib.loads(config.read_text()), "sim")
-    monkeypatch.setattr(doctor._DoctorFlowRuntime, "inside", property(lambda _self: True))
-    monkeypatch.setattr(
-        doctor._DoctorFlowRuntime, "command", lambda _self, inner, *, env=None: inner
-    )
-    return audit
+    return ProjectAudit(flow_project, data, tomllib.loads(config.read_text()), "sim")
 
 
 def _real_simulation_transport(monkeypatch, flow_project, data):
@@ -101,7 +97,7 @@ def _real_simulation_transport(monkeypatch, flow_project, data):
         values = list(argv[argv.index("booley.flows.sim") + 1 :])
         emitted = Path(values[values.index("--report-dir") + 1])
         assert emitted.is_relative_to(data)
-        values[values.index("--work-dir") + 1] = str(flow_project)
+        assert values[values.index("--work-dir") + 1] == str(flow_project)
         with monkeypatch.context() as scoped:
             for name, value in dict(kwargs.get("env", {})).items():
                 scoped.setenv(name, value)
@@ -120,15 +116,15 @@ def test_plain_doctor_sim_dry_run_checks_literal_run_cwd(
     from booley.presentation import colors
 
     configured = "runs/{attempt}" if run_cwd == "templated" else "run"
-    audit = _doctor_sim_project(flow_project, monkeypatch, sim=f'run_cwd = "{configured}"\n')
+    audit = _doctor_sim_project(flow_project, sim=f'run_cwd = "{configured}"\n')
     if run_cwd == "existing-literal":
         (flow_project / "run").mkdir()
     _real_simulation_transport(monkeypatch, flow_project, flow_project / ".booley")
     reporter = doctor_shared.Reporter.create()
-    flow_runtime = doctor._DoctorFlowRuntime(flow_project, "docker")
+    folders = DoctorReportFolders(flow_project / ".booley", flow_project)
     doctor._run_flow_audit(
         audit,
-        flow_runtime,
+        folders,
         reporter.pass_,
         reporter.note_,
         reporter.warn_,
@@ -136,7 +132,7 @@ def test_plain_doctor_sim_dry_run_checks_literal_run_cwd(
         reporter.fail_,
         _diagnostics=reporter.diagnostics,
     )
-    flow_runtime.close()
+    folders.close()
     output = colors.strip_ansi(capsys.readouterr().out)
     if run_cwd == "missing":
         assert "✗  sim dry-run [sim] failed with exit 2" in output
@@ -576,7 +572,7 @@ def _qualification_project(tmp_path, monkeypatch, policy, missing, health_failur
     # the outcome then reflects only the deep checks under test.
     monkeypatch.setattr(doctor, "_run_project_phase", lambda *_args, **_kw: audit)
 
-    def health(_project, _runtime, reporter, _progress):
+    def health(_project, _folders, reporter, _progress):
         if health_failure:
             reporter.fail_("unrelated project health failed", "repair project")
 

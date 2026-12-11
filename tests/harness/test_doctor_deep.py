@@ -82,7 +82,7 @@ def attempt(monkeypatch):
     def project_phase(root, _reporter):
         return readiness.ProjectAudit(root, BooleyPaths.for_checkout(root).checkout_dir, {}, "")
 
-    def flow_phase(_project, _flow_runtime, reporter, _progress):
+    def flow_phase(_project, _folders, reporter, _progress):
         for finding in plan.findings:
             if finding.severity is Severity.FAIL:
                 reporter.fail_(finding.message, check_id=finding.check_id)
@@ -443,10 +443,6 @@ def test_host_currency_reads_identity_inside_the_selected_sandbox(
     assert all(options["stdin"] is subprocess.DEVNULL for _command, options in probes)
     if selected is SELECTED and container is None:
         assert resolved_roots == [tmp_path]
-        resolved_roots.clear()
-        owner = tmp_path / "owner"
-        assert _codes(deep.observe_deep_status(tmp_path, sandbox_root=owner)) == codes
-        assert resolved_roots == [owner]
 
 
 @pytest.mark.parametrize(

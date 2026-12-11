@@ -194,9 +194,14 @@ default = "claude"           # the one used unless you pick another
   [`[models]`](#model-selection-models) entry needs the other CLI. Without it,
   the first entry of `clis` is the default.
 - **`clis`**: listing a second CLI lets a `[models]` entry run a Specialist on
-  it. Without `clis`, Specialists use only `default`. For the CLIs in the
-  Sandbox, see
+  it. With `clis` or `default` set, Specialists use only `default` and the
+  CLIs in `clis`. For the CLIs in the Sandbox, see
   [Agent CLI logins in the Sandbox](SANDBOX.md#agent-cli-logins-in-the-sandbox).
+
+With neither `default` nor `clis`, a Specialist without a `[models]` entry
+runs on the first Agent CLI that is signed in (or has its API key, under
+`auth = "api_key"`), Claude Code before Codex. With none signed in, the
+Specialist fails and names what each CLI needs.
 
 `booley init` asks for the default CLI (Enter picks `claude`) and keeps your
 answer on re-runs. `booley init --provider codex` skips the prompt.
@@ -271,7 +276,8 @@ in the Sandbox warns when Git would use another identity, and names the fix.
 
 Each Specialist has its own `[models]` key. The model you name decides which
 Agent CLI runs that Specialist: `claude-*` models run on Claude Code and
-`gpt-*` models on Codex. That CLI must be listed in [`[agent] clis`](#agent-clis-agent):
+`gpt-*` models on Codex. When [`[agent]`](#agent-clis-agent) sets `default`
+or `clis`, that CLI must be listed in `clis`:
 
 ```toml
 [agent]
@@ -283,14 +289,15 @@ reviewer = "gpt-6-astra"   # runs on Codex
 ```
 
 The `[models]` keys are `reviewer` and `coverage_analyst`. Any other key, a
-model that is neither `claude-*` nor `gpt-*`, or a model whose CLI isn't in
-`clis` stops Booley from loading the config, and `booley doctor` names the
-entry. `[models]` chooses Specialist models only: you choose a thread's model
-in Booley UI, and a Developer Agent outside it uses your Agent CLI's own model
-setting.
+model that is neither `claude-*` nor `gpt-*`, or a model whose CLI your
+`default` or `clis` leaves out stops Booley from loading the config, and
+`booley doctor` names the entry. A Specialist whose `[models]` CLI isn't signed
+in fails, naming the entry. `[models]` chooses Specialist models only: you
+choose a thread's model in Booley UI, and a Developer Agent outside it uses
+your Agent CLI's own model setting.
 
-A Specialist without an entry uses the default CLI's built-in model, so most
-Projects need no `[models]` at all:
+A Specialist without an entry uses the built-in model of the CLI it runs on, so
+most Projects need no `[models]` at all:
 
 | Used by | Claude Code | Codex |
 |---|---|---|

@@ -16,7 +16,7 @@ import pytest
 
 from booley.runtime import health
 from booley.runtime.images import project_image
-from booley.runtime.session import issuance_invalidation, session_argv, t3_relay
+from booley.runtime.session import session_argv, t3_relay
 from booley.runtime.session import session_runtime as sr
 from booley.runtime.session.session_refresh import RefreshImage
 from tests.fake_docker_executable import FakeDocker
@@ -78,25 +78,6 @@ def test_session_up_waits_for_lifecycle_lock(
             result.result(timeout=hang_guard_s())
 
     assert "host Docker lifecycle is busy" in caplog.text
-
-
-def test_doctor_start_checks_recovery_after_taking_lifecycle_lock(
-    workspace: Path,  # noqa: F811 -- shared fixture keeps its required name
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    lock_path = tmp_path / "host-config" / "locks" / "docker-lifecycle.lock"
-    waiting = observe_lifecycle_contention(monkeypatch)
-
-    with held_lifecycle_lock(lock_path) as holder, ThreadPoolExecutor(max_workers=1) as executor:
-        result = executor.submit(sr.up_without_recovery, workspace)
-        assert waiting.wait(hang_guard_s())
-        issuance_invalidation.prepare(str(tmp_path / "another-project"))
-        holder.release()
-        with pytest.raises(sr.RecoveryPendingError):
-            result.result(timeout=hang_guard_s())
-
-    assert issuance_invalidation.pending_invalidations() == (str(tmp_path / "another-project"),)
 
 
 class TestContainerName:

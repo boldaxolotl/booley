@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from booley.config.feature_flags import readable_features
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import is_str_list, require_finite_number_value, require_int
 from booley.flows.metric_declarations import FlowSetting, MetricDeclaration, MetricKind
@@ -48,7 +49,7 @@ from booley.measurement.flow_metrics import (
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError
 
-METRICS_FILE = "metrics.toml"
+METRICS_FILE = booley_dir_parts.METRICS_TOML.pattern
 SIM_METRICS = "sim_metrics"  # the top-level key that declares custom simulation metrics
 TABLE_FLOWS = flows_with_metric_declarations()
 
@@ -812,7 +813,7 @@ def load_metrics_rules(checkout: Path) -> MetricsRules:
     every load error, and ``OSError`` when the file exists but cannot be read.
     The Feature Flags of that ``booley.toml`` apply; none when it cannot be read.
     """
-    path = BooleyPaths.for_checkout(checkout).checkout_dir / METRICS_FILE
+    path = BooleyPaths.for_checkout(checkout).path(booley_dir_parts.METRICS_TOML)
     try:
         raw = path.read_bytes()
     except FileNotFoundError:

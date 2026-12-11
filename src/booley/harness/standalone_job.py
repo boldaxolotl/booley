@@ -28,8 +28,8 @@ from pathlib import Path
 from types import FrameType
 from typing import Any, BinaryIO, TextIO
 
+from booley.core import booley_dir_parts
 from booley.core.atomic_files import atomic_replace_bytes
-from booley.core.booley_layout import JOB_LOGS_DIR_NAME
 from booley.core.timefmt import compact_utc_now, utc_now_rfc3339
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
 from booley.flows.progress_lifecycle import abort_open_progress, after_progress_publication
@@ -61,7 +61,7 @@ _SignalHandler = signal.Handlers | int | Callable[[int, FrameType | None], objec
 
 def standalone_log_root(booley_dir: Path) -> Path:
     """Human-facing log root of every Standalone Job."""
-    return booley_dir / JOB_LOGS_DIR_NAME / _STANDALONE_DIR
+    return booley_dir_parts.JOB_LOGS.under(booley_dir) / _STANDALONE_DIR
 
 
 def standalone_jobs_dir(booley_dir: Path) -> Path:

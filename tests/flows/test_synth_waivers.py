@@ -28,14 +28,32 @@ def test_matcher_waives_only_equal_kind_and_module():
     untraced = StructuralFinding(loop_kind, None)
     # No waiver kind names multiple drivers, so a waived module never covers them.
     multi_driven = StructuralFinding(StructuralFindingKind.MULTI_DRIVEN, "icg_wrap", "u_icg0")
+    driven = StructuralFinding(StructuralFindingKind.MULTI_DRIVEN, "icg_wrap", signal="en_l")
 
     result = match_synth_waivers(
         [icg, ro],
-        [first, other_kind, second, other_module, loop, other_case, untraced, multi_driven],
+        [
+            first,
+            other_kind,
+            second,
+            other_module,
+            loop,
+            other_case,
+            untraced,
+            multi_driven,
+            driven,
+        ],
     )
 
     assert result.waived == ((first, icg), (second, icg), (loop, ro))
-    assert result.unwaived == (other_kind, other_module, other_case, untraced, multi_driven)
+    assert result.unwaived == (
+        other_kind,
+        other_module,
+        other_case,
+        untraced,
+        multi_driven,
+        driven,
+    )
     assert result.unused == ()
 
 

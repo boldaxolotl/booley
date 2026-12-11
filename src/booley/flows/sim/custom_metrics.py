@@ -11,6 +11,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, cast
 
+from booley.core import booley_dir_parts
 from booley.core.boundary import BoundaryError, require_finite_number_value
 from booley.flows.metric_declarations import (
     Better,
@@ -209,7 +210,7 @@ def load_custom_sim_metrics(project_root: Path) -> tuple[CustomSimMetric, ...]:
     booley_dir = simulation_booley_dir(project_root)
     if booley_dir is None:
         return ()
-    metrics_path = booley_dir / "metrics.toml"
+    metrics_path = booley_dir_parts.METRICS_TOML.under(booley_dir)
     try:
         raw_text = metrics_path.read_text(encoding="utf-8")
     except FileNotFoundError:

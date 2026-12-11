@@ -21,7 +21,7 @@ from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.agent import env_auth_handoff, gateway_handoff_active
 from booley.config.gateway import GATEWAY_AUTH
 from booley.config.sandbox import project_image_name
-from booley.core import docker_cli, sandbox_detection
+from booley.core import booley_dir_parts, docker_cli, sandbox_detection
 from booley.core.boundary import require_list, require_str_value
 from booley.harness import host_diagnostics, image_lifecycle
 from booley.harness.setup import readiness
@@ -287,7 +287,7 @@ def _check_custom_image_freshness(
         return
     if image == DOCKER_IMAGE or image == project_image_name(project.project_root):
         return
-    dockerfile = project.common_booley_dir / "docker" / "Dockerfile"
+    dockerfile = booley_dir_parts.PROJECT_DOCKER.under(project.common_booley_dir) / "Dockerfile"
     if not dockerfile.is_file():
         return
     created = image_created_epoch(docker_exe, image)

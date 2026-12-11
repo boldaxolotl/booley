@@ -27,13 +27,14 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, Literal, cast, get_args
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import is_str_list
 from booley.measurement.metrics_file import table_header
-from booley.runtime.pinned_history import FileCommitError, commit_file, raw_git
+from booley.runtime.pinned_history import FileCommitError, commit_config_dir, commit_file, raw_git
 from booley.specialists.reviewer import RTL_FOCUSES, TB_FOCUS_CATEGORIES
 
-REVIEWS_FILE = "reviews.toml"
+REVIEWS_FILE = booley_dir_parts.REVIEWS_TOML.pattern
 
 Role = Literal["rtl", "tb"]
 Resolve = Literal["critical", "major", "minor"]
@@ -317,13 +318,15 @@ def parse_reviews_as_written(raw: bytes) -> tuple[TargetReviews, ...]:
 def declared_reviews_at(repository: Path, commit: str) -> tuple[TargetReviews, ...]:
     """The effective Declared Reviews of *commit*, read from Git objects.
 
-    Reads ``reviews.toml`` from the commit's tree at its Booley Directory. A missing
-    file declares nothing. No review runs and no checkout is made.
+    Reads ``reviews.toml`` from the folder where the commit keeps its Booley Config
+    (``.booley`` when it holds none). A missing file declares nothing. No review runs
+    and no checkout is made.
 
     Raises:
         ReviewsFileError: the file has load errors.
     """
-    path = (PurePosixPath(BOOLEY_DIR_NAME) / REVIEWS_FILE).as_posix()
+    config_dir = commit_config_dir(repository, commit) or BOOLEY_DIR_NAME
+    path = (PurePosixPath(config_dir) / REVIEWS_FILE).as_posix()
     raw = _resolved_file(repository, commit, path)
     return () if raw is None else parse_reviews_as_written(raw)
 

@@ -7,6 +7,7 @@ import re
 import tomllib
 from pathlib import Path
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import as_dict
 
@@ -31,7 +32,7 @@ def project_sandbox_image(project_root: Path) -> str:
         booley_dir = BooleyPaths.for_checkout(project_root).checkout_dir
     except FileNotFoundError:
         return project_image_name(project_root)
-    toml_path = booley_dir / "booley.toml"
+    toml_path = booley_dir_parts.BOOLEY_TOML.under(booley_dir)
     if not toml_path.is_file():
         return project_image_name(project_root)
     try:

@@ -160,8 +160,12 @@ def _conditioned_target_names(value: Any) -> set[str]:
 class _TargetSourceInspector:
     """Inspect and cache Target sources through one Project library view."""
 
-    def __init__(self, project_root: Path | str) -> None:
+    def __init__(
+        self, project_root: Path | str, authored_cores: core_discovery.CoreDocuments
+    ) -> None:
+        """Inspect *project_root* from *authored_cores*, its catalog's one core read."""
         self.root = Path(project_root).resolve()
+        self._authored_cores = authored_cores
         self._prepared_state: tuple[core_discovery.CoreLibraryPlan, CoreManager] | None = None
         self._startup_error: FuseSocError | None = None
         self._documents: dict[Path, dict[str, Any]] = {}
@@ -185,9 +189,11 @@ class _TargetSourceInspector:
                 manager.add_library(
                     Library(f"project-{index}", str(library_root)), ignored_dirs=set(ignored_dirs)
                 )
+            if self._authored_cores.failures:
+                raise self._authored_cores.failures[0]
             documents = {
-                core_file.resolve(): core_discovery.read_core(core_file)
-                for core_file in core_discovery.discover_cores(self.root)
+                core_file.resolve(): document
+                for core_file, document in self._authored_cores.documents.items()
             }
             conditioned_targets: set[str] = set()
             for document in documents.values():
@@ -280,7 +286,10 @@ class _TargetSourceInspector:
             lint_flow_eda_tool_missing=handle.lint_flow_eda_tool_missing,
         )
         tb_paths = target_sources.target_source_files_for_ref(
-            self.root, source_ref, include_dependencies=True
+            self.root,
+            source_ref,
+            include_dependencies=True,
+            documents=self._authored_cores.documents,
         ).tb_files
         cores = self._cores(
             identity=handle.identity, vlnv=handle.vlnv, core_file=handle.core_file, flags=flags

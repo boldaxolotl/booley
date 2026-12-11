@@ -60,7 +60,6 @@ from tests.booley_checkouts_support import commit_all, init_repo, isolate_git, l
 from tests.diagnostic_helpers import _Rec
 from tests.docker_cli_guard import docker_cli_answers, route_docker_helper_through_subprocess_run
 from tests.docker_host_support import fake_sandbox_meminfo
-from tests.git_command_fake import REAL_RUN
 from tests.harness import test_session_runtime as resolution_fixtures
 from tests.harness.doctor_environment_support import (
     BROWSER_RECORDS,
@@ -3237,26 +3236,23 @@ def test_owned_main_dump_declaration(tmp_path, monkeypatch, sim, opens, dumps, f
     assert finding.fix == f"add to [flows.sim] in booley.toml: trace_files = {fix}"
 
 
-def _probed_binaries(project_root, target, flow_name) -> list[str]:
-    """Return the binaries the Flow runtime owner probes for *target* (host path, all present)."""
+def _probed_binaries(monkeypatch, project_root, target, flow_name) -> list[str]:
+    """Return the binaries the Flow runtime owner probes for *target*.
+
+    It drops the Doctor run's fakes, whose ``shutil.which`` finds every name, and
+    looks on an empty ``PATH``, so each probed binary is one FAIL that names it.
+    """
+    monkeypatch.undo()
+    empty = project_root / "empty-path"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
     owner = importlib.import_module("booley.flows.runtime_reality")
-    probed: list[list[str]] = []
-
-    def sandbox_command(argv):
-        probed.append(argv)
-        return ["true"]
-
     request = owner.FlowRuntimeInspectionRequest(
-        flow_name=flow_name,
-        targets=(target,),
-        project_root=project_root,
-        sandbox_root=project_root,
-        runtime_available=True,
-        inside_sandbox=False,
-        sandbox_command=sandbox_command,
+        flow_name=flow_name, targets=(target,), project_root=project_root
     )
-    owner.inspect_flow_runtime_reality(request)
-    return [argv[-1].removeprefix("command -v ") for argv in probed]
+    report = owner.inspect_flow_runtime_reality(request)
+    assert {f.severity for f in report.findings} <= {Severity.FAIL}
+    return [f.message.split("'")[1] for f in report.findings]
 
 
 @pytest.mark.parametrize(
@@ -4454,9 +4450,7 @@ def test_authored_lint_doctor_eda_tool_policy(
     assert (not _rows(result, Severity.FAIL, incompatible)) is compatible
     assert bool(_rows(result, Severity.PASS, _VERIBLE_CONTAINER_ROW)) is verible
     if binary is not None:
-        # The probe owner answers for the Project Root; the Doctor run's fake is not its Sandbox.
-        monkeypatch.setattr(doctor.subprocess, "run", REAL_RUN)
-        assert _probed_binaries(tmp_path, "lint_style", "lint") == [binary]
+        assert _probed_binaries(monkeypatch, tmp_path, "lint_style", "lint") == [binary]
 
 
 def test_unmarked_verible_lint_target_still_gets_the_container_row(tmp_path, monkeypatch):

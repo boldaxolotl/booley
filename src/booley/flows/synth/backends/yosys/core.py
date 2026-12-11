@@ -28,6 +28,12 @@ from booley.flows.synth.backends.yosys.discovery import (
     resolve_liberty,
 )
 from booley.flows.synth.backends.yosys.parsing import NAND2_AREA_UM2, area_to_kge
+from booley.flows.synth.backends.yosys.structure import (
+    LATCH_CELLS_SECTION,
+    LATCH_SIGNALS_SECTION,
+    TRISTATE_PORTS_SECTION,
+    structure_report_name,
+)
 from booley.flows.synth.backends.yosys.tristate import (
     TRISTATE_MERGE,
     TRISTATE_RESOLVE,
@@ -72,6 +78,7 @@ __all__ = [
     "StaTimingConfig",
     "adds_slang_keep_hierarchy",
     "area_to_kge",
+    "build_structure_script",
     "build_yosys_script",
     "detect_clock_port",
     "effective_params_filename",
@@ -258,12 +265,13 @@ def adds_slang_keep_hierarchy(spec: SynthSpec) -> bool:
     alone keeps no hierarchy. A hierarchy option already in the Target's
     ``slang_options`` wins: read_slang rejects a repeated option.
     """
-    return (
-        spec.frontend == "slang"
-        and not spec.flatten
-        and not any(
-            option.split("=", 1)[0] in _SLANG_HIERARCHY_OPTIONS for option in spec.slang_options
-        )
+    return not spec.flatten and _slang_hierarchy_unset(spec)
+
+
+def _slang_hierarchy_unset(spec: SynthSpec) -> bool:
+    """Whether *spec* reads with slang and its Target sets no hierarchy option."""
+    return spec.frontend == "slang" and not any(
+        option.split("=", 1)[0] in _SLANG_HIERARCHY_OPTIONS for option in spec.slang_options
     )
 
 
@@ -517,6 +525,40 @@ def build_yosys_script(
         f"{hls}; {parameter_guard}; {merge}; {synth}; {resolve}; {premap_check}; "
         f"{dfflibmap}; {tristate_map}; {abc}; {final_check}; {wout}"
     )
+
+
+# Every latch cell Yosys can hold before and after ``proc``.
+_LATCH_CELLS = "t:$dlatch t:$adlatch %u t:$dlatchsr %u t:$_DLATCH_* %u t:$_DLATCHSR_* %u"
+
+
+def build_structure_script(spec: SynthSpec, *, sources: list[Path], inc_dirs: list[Path]) -> str:
+    """Build the Yosys script that lists latches and runs ``check`` per module.
+
+    It reads the RTL as :func:`build_yosys_script` does, never flattens, and
+    stops before ``synth`` optimizes anything away. Tristates merge per module,
+    so it lists the tristate-driven ports a flattened run merges into a bus.
+    """
+    hls = _rtl_frontend_commands(
+        sources,
+        spec.design_name,
+        frontend=spec.frontend,
+        inc_dirs=inc_dirs,
+        defines=list(spec.defines),
+        params=spec.params,
+        slang_options=list(spec.slang_options),
+        keep_hierarchy=_slang_hierarchy_unset(spec),
+    )
+    report = _quote_yosys_path(structure_report_name(spec.design_name))
+    listings = (
+        f"tee -q -o {report} log {LATCH_CELLS_SECTION}",
+        f"tee -q -a {report} select -list {_LATCH_CELLS}",
+        f"tee -q -a {report} log {LATCH_SIGNALS_SECTION}",
+        f"tee -q -a {report} select -list {_LATCH_CELLS} %co {_LATCH_CELLS} %d",
+        f"tee -q -a {report} log {TRISTATE_PORTS_SECTION}",
+        f"tee -q -a {report} select -list t:$tribuf %co o:* %i",
+        f"tee -q -a {report} check",
+    )
+    return "; ".join((hls, *TRISTATE_MERGE, *listings))
 
 
 def _build_abc_command(

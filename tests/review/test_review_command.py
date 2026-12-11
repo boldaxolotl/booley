@@ -18,6 +18,7 @@ import pytest
 
 from booley.harness import booley as cli
 from booley.measurement import base as base_module
+from booley.runtime import auth_token
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.specialists.review_change import ReviewChangeError
 from tests.conftest import FeatureFlagHelper
@@ -62,6 +63,15 @@ def _environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
 
 @pytest.fixture
 def agent(monkeypatch: pytest.MonkeyPatch) -> ScriptedAgent:
+    """The scripted Reviewer model, with every Agent CLI counted as signed in.
+
+    The scripted agent stands in for the provider, and a Reviewer launch with no named
+    default checks for a signed-in CLI before its first call, so host sign-ins may not
+    decide these tests.
+    """
+    monkeypatch.setattr(  # boundary: the host's Agent CLI sign-ins
+        auth_token, "cli_logged_in", lambda *_a, **_kw: True
+    )
     return install_agent(monkeypatch, snapshot=True)
 
 

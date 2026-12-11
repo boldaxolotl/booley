@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import math
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -31,8 +30,6 @@ import pytest
 
 from booley.audit.diagnostic_results import Findings
 from booley.eda.provisioning.licensing.flexnet_docker import resources_for_session
-from booley.flows import runtime_reality
-from booley.flows.fpga import vivado_startup
 from booley.harness import (
     bootstrap,
     doctor,
@@ -56,7 +53,6 @@ from tests.time_budget import scaled
 
 _IMAGE_ID = "sha256:" + "a" * 64
 _OUTCOMES = ("ok", "nonzero", "missing", "timeout")
-_MARKER_PATTERN = re.compile(r"BOOLEY_VIVADO_STARTUP_[0-9a-f]{32}")
 
 
 @dataclass(frozen=True)
@@ -130,34 +126,6 @@ def _build_cache_messages() -> list[str]:
     messages: list[str] = []
     build_execution._report_build_cache(reporter=ImageBuildReporter(info=messages.append))
     return messages
-
-
-def _marker_stdout(argv: list[str]) -> str:
-    found = _MARKER_PATTERN.search(" ".join(argv))
-    return (found.group(0) if found else "") + "\n"
-
-
-def _first_finding(report: Any) -> tuple[str, str]:
-    finding = report.findings[0]
-    return finding.severity.value, finding.message.partition(" (")[0].partition(": ")[0]
-
-
-def _runtime_request(root: Path, flow: str) -> runtime_reality.FlowRuntimeInspectionRequest:
-    return runtime_reality.FlowRuntimeInspectionRequest(
-        flow_name=flow,
-        targets=(),
-        project_root=root,
-        sandbox_root=root,
-        runtime_available=True,
-        inside_sandbox=False,
-        sandbox_command=lambda inner: ["docker", "exec", "c", *inner],
-    )
-
-
-def _session_binary_finding(root: Path) -> tuple[str, str]:
-    findings = Findings()
-    runtime_reality._check_session_binary(_runtime_request(root, "sim"), "verilator", findings)
-    return _first_finding(findings.report())
 
 
 def _runtime_marker_events() -> list[tuple[str, str]]:
@@ -352,36 +320,6 @@ def _sites() -> list[_Site]:
             ),
             "git version 2.40.1\n",
             {"ok": "returned:(2, 40, 1)"} | _same("returned:None"),
-        ),
-        _Site(
-            "vivado startup",
-            vivado_startup,
-            ["docker", "exec", "c", "sh", "-c"],
-            30,
-            lambda root: _first_finding(
-                vivado_startup.inspect_vivado_startup(_runtime_request(root, "fpga"))
-            ),
-            _marker_stdout,
-            {
-                "ok": "returned:('pass', 'fpga')",
-                "nonzero": "returned:('fail', 'fpga')",
-                "missing": "returned:('fail', 'fpga')",
-                "timeout": "returned:('fail', 'fpga')",
-            },
-        ),
-        _Site(
-            "runtime reality session binary",
-            runtime_reality,
-            ["docker", "exec", "c", "sh", "-c"],
-            30,
-            _session_binary_finding,
-            "/usr/bin/verilator\n",
-            {
-                "ok": "returned:('pass', 'sim')",
-                "nonzero": "returned:('fail', 'sim')",
-                "missing": "returned:('fail', 'sim')",
-                "timeout": "returned:('fail', 'sim')",
-            },
         ),
         _Site(
             "agent_readiness docker daemon",

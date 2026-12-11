@@ -39,6 +39,7 @@ from booley.config.feature_flags import (
     readable_features,
 )
 from booley.config.retired import RetiredConfigError, refuse_retired_config
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.core.egress_modes import EGRESS_MODES
 from booley.harness import cheatsheet, coverage_cli, resources_cli, upgrade_cli
@@ -1538,7 +1539,7 @@ def _cmd_shell(args: argparse.Namespace, project_root: Path) -> int:
         )
         return 2
 
-    from booley.config.settings import get_agent_settings, load_agent_settings
+    from booley.config.agent import get_agent_settings, load_agent_settings
     from booley.harness.sandbox import DockerRunner, DockerSandboxConfig
 
     # Load the project's booley.toml ([sandbox].image, memory, ...) — without
@@ -1608,9 +1609,9 @@ def _discover_project_mcp_tools(project_root: Path) -> list[McpToolInfo]:
     from booley.mcp.registry import discover_mcp_tools
 
     return discover_mcp_tools(
-        project_mcp_tools_dir=Path(os.path.normpath(project_root.absolute()))
-        / BOOLEY_DIR_NAME
-        / "mcp_tools"
+        project_mcp_tools_dir=booley_dir_parts.MCP_TOOLS.under(
+            Path(os.path.normpath(project_root.absolute())) / BOOLEY_DIR_NAME
+        )
     )
 
 
@@ -1798,7 +1799,7 @@ def _cmd_specialist(args: argparse.Namespace, project_root: Path) -> int:
 
     config, flows = get_endpoint_config(project_root)
     try:
-        project_tools = BooleyPaths.for_checkout(project_root).checkout_dir / "mcp_tools"
+        project_tools = BooleyPaths.for_checkout(project_root).path(booley_dir_parts.MCP_TOOLS)
     except FileNotFoundError:
         project_tools = None
     endpoints = discover_mcp_tools(
@@ -2253,7 +2254,7 @@ def _optional_project_root(args: argparse.Namespace) -> Path | None:
         root = require_project_checkout(root)
         booley_dir = BooleyPaths.for_checkout(root).checkout_dir
         require_project_checkout(booley_dir)
-        require_project_checkout(booley_dir / "mcp_tools")
+        require_project_checkout(booley_dir_parts.MCP_TOOLS.under(booley_dir))
         return root
     except (
         ProjectRootDiscoveryError,
@@ -2284,7 +2285,7 @@ def _auth_project_root(args: argparse.Namespace) -> Path | None:
     if root is None:
         return None
     for candidate in (root, *root.parents):
-        own_state = (candidate / ".booley").is_dir() or (candidate / "booley.toml").is_file()
+        own_state = (candidate / BOOLEY_DIR_NAME).is_dir() or (candidate / "booley.toml").is_file()
         if own_state and BooleyPaths.for_authoritative_root(candidate).checkout_dir.is_dir():
             return candidate
         if (candidate / ".git").exists():

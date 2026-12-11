@@ -176,15 +176,19 @@ def test_retired_model_keys_fail_with_migration_entries(tmp_path, body, expected
 @pytest.mark.parametrize(
     ("env", "body", "expected"),
     [
-        (
+        pytest.param(
             {"BOOLEY_PRIMARY_PROVIDER": "codex"},
             '[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\n',
             "codex",
+            id="provider-env",
         ),
-        ({"BOOLEY_AGENT_APP": "codex"}, "", "codex"),
-        ({"BOOLEY_AGENT_APP": "none"}, "", "claude"),
-        ({}, '[agent]\ndefault = "codex"\n', "codex"),
-        ({}, '[agent]\nclis = ["codex", "claude"]\n', "codex"),
+        # BOOLEY_AGENT_APP no longer names the CLI: the launch picks it (placeholder Claude).
+        pytest.param({"BOOLEY_AGENT_APP": "codex"}, "", "claude", id="agent-app-codex"),
+        pytest.param({"BOOLEY_AGENT_APP": "none"}, "", "claude", id="agent-app-none"),
+        pytest.param({}, '[agent]\ndefault = "codex"\n', "codex", id="agent-default"),
+        pytest.param({}, '[agent]\nclis = ["codex", "claude"]\n', "codex", id="agent-clis"),
+        # With no CLI named, a [models] string of either prefix loads.
+        pytest.param({}, '[models]\nreviewer = "gpt-6.1-sol"\n', "claude", id="models-only-gpt"),
     ],
 )
 def test_eager_and_lazy_resolve_the_same_default_cli(tmp_path, monkeypatch, env, body, expected):
@@ -193,12 +197,17 @@ def test_eager_and_lazy_resolve_the_same_default_cli(tmp_path, monkeypatch, env,
         monkeypatch.setenv(name, value)
     _write_toml(tmp_path, body)
 
-    eager = load_agent_settings(tmp_path).default_cli
+    eager = load_agent_settings(tmp_path)
     bc.set_agent_settings(None)
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
-    lazy = bc.get_agent_settings().default_cli
+    lazy = bc.get_agent_settings()
 
-    assert (eager, lazy) == (expected, expected)
+    assert (eager.default_cli, lazy.default_cli) == (expected, expected)
+    named = "[agent]" in body or "BOOLEY_PRIMARY_PROVIDER" in env
+    for settings in (eager, lazy):
+        assert settings.default_picked_at_launch is not named
+        if "[models]" in body:
+            assert settings.cli_for_specialist("reviewer") == "codex"
 
 
 def test_model_settings_maps_each_model_to_its_keys():

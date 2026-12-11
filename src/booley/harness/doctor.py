@@ -42,6 +42,7 @@ from booley.config.flow_enablement import flow_enabled_from_config
 from booley.config.gateway import GATEWAY_AUTH
 from booley.config.jobs import SeatCapError, parse_seat_caps, seat_cap_fix
 from booley.config.project_config import lookup_target_section, normalize_tests_toml
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, contains, is_main_checkout
 from booley.core.boundary import (
     BoundaryError,
@@ -58,7 +59,6 @@ from booley.core.sandbox_layout import (
     CHROME_VERSION_RECORD,
     PROJECT_DATA_MOUNT_PATH,
     T3_BROWSER_VERSION_RECORD,
-    WORK_DIR,
 )
 from booley.core.timefmt import format_duration
 from booley.flows import runtime_reality, target_test_plan_inspection
@@ -127,11 +127,9 @@ from booley.runtime import host_docker as idk
 from booley.runtime.agents import ModelUnavailableError
 from booley.runtime.images import NativeDependencyRequest, inspect_native_dependencies
 from booley.runtime.platform_paths import run_captured_bounded
-from booley.runtime.project_discovery import sandbox_mount_path
 from booley.runtime.project_gitignore import is_common_state_pattern, missing_gitignore_patterns
 from booley.runtime.resource_history import DOCTOR_RUN_ENV
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
-from booley.runtime.session import exec_argv
 from booley.runtime.worktrees import unclassified_paths, untracked_common_paths
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import (
@@ -222,106 +220,8 @@ _TOOL_EXIT_DESIGN_FAIL = 1
 # HDL source suffixes used by Doctor's interface-port scan. Design sizing owns its own
 # source classification in :mod:`booley.audit.design_size`.
 _HDL_SUFFIXES = frozenset({".v", ".sv", ".vh", ".svh"})
-_CONTAINER_CLI = "doc" + "ker"
 FailWithId = Callable[..., None]
 Diagnostics = Callable[[DiagnosticReport], None]
-
-
-@dataclass(frozen=True)
-class _SandboxVenue:
-    """Which Sandbox serves a checkout on the host, and where the checkout is inside it."""
-
-    sandbox_root: Path
-    work_dir: str | None
-    booley_dir: str | None
-    skip: str | None
-
-
-def _sandbox_venue(checkout: Path) -> _SandboxVenue:
-    """Place *checkout* in the Sandbox that serves it, or say why its checks skip."""
-    main = runtime_context.linked_worktree_owner(checkout)
-    if main is None:
-        return _SandboxVenue(checkout, WORK_DIR, PROJECT_DATA_MOUNT_PATH, None)
-    local = BooleyPaths.for_checkout(checkout).checkout_dir.resolve()
-    if not local.is_relative_to(checkout.resolve()):
-        reason = (
-            f"linked worktree {checkout} has no Booley Directory of its own; "
-            "run `booley worktree prepare` in it"
-        )
-        return _SandboxVenue(main, None, None, reason)
-    work_dir = sandbox_mount_path(main.resolve(), checkout.resolve())
-    booley_dir = sandbox_mount_path(main.resolve(), local)
-    if work_dir is None or booley_dir is None:
-        reason = (
-            f"linked worktree {checkout} is outside the issued Sandbox mounts; "
-            f"run {runtime_context.sandbox_doctor()} on the main checkout {main}"
-        )
-        return _SandboxVenue(main, None, None, reason)
-    return _SandboxVenue(main, work_dir, booley_dir, None)
-
-
-@dataclass
-class _DoctorFlowRuntime:
-    """Lazy, reusable entry into the issued Sandbox that serves this checkout."""
-
-    project_root: Path
-    docker_exe: str | None
-    container_name: str | None = None
-    startup_error: session.SessionError | None = None
-    report_folders: DoctorReportFolders | None = None
-
-    def folders(self, project: ProjectAudit) -> DoctorReportFolders:
-        """This Doctor run's Flow report folders, created on first use."""
-        if self.report_folders is None:
-            self.report_folders = DoctorReportFolders(project.booley_dir, project.project_root)
-        return self.report_folders
-
-    def close(self) -> None:
-        """Release what this Doctor run holds on its report folders."""
-        if self.report_folders is not None:
-            self.report_folders.close()
-
-    @property
-    def inside(self) -> bool:
-        return runtime_context.inside_session_runtime()
-
-    @property
-    def available(self) -> bool:
-        return self.inside or self.docker_exe is not None
-
-    @functools.cached_property
-    def venue(self) -> _SandboxVenue:
-        return _sandbox_venue(self.project_root)
-
-    @property
-    def sandbox_root(self) -> Path:
-        """The Project Root whose Sandbox this run observes and repairs."""
-        return self.project_root if self.inside else self.venue.sandbox_root
-
-    def host_paths(self) -> tuple[str, str]:
-        """Return the checkout's and its Booley Directory's paths inside the Sandbox."""
-        venue = self.venue
-        if venue.work_dir is None or venue.booley_dir is None:
-            raise session.SandboxEntrySkippedError(venue.skip)
-        return venue.work_dir, venue.booley_dir
-
-    def command(self, inner: list[str], *, env: Mapping[str, str] | None = None) -> list[str]:
-        if self.inside:
-            return inner
-        if self.docker_exe is None:
-            raise session.SessionError("Docker is not available on this host")
-        if self.startup_error is not None:
-            raise self.startup_error
-        work_dir, _booley_dir = self.host_paths()
-        if self.container_name is None:
-            try:
-                self.container_name = session.up_without_recovery(self.sandbox_root)
-            except session.SessionError as exc:
-                self.startup_error = exc
-                raise
-        argv = exec_argv(self.container_name, inner, tty=False, env=env, cwd=work_dir)
-        argv[0] = self.docker_exe
-        return argv
 
 
 class _CoreAuditInputs:
@@ -428,26 +328,26 @@ def run_doctor_result(
     report_progress = progress or (lambda _message: None)
     report_progress("host/project checks")
     project = _run_project_phase(project_root, reporter)
-    flow_runtime = _DoctorFlowRuntime(project_root, None) if project is not None else None
+    folders = (
+        DoctorReportFolders(project.booley_dir, project.project_root)
+        if project is not None
+        else None
+    )
     try:
         _run_runtime_phase(project, verbose, reporter, report_progress)
-        _run_flow_and_core_phase(project, flow_runtime, reporter, report_progress)
-        summary = _run_deep_phase(project, flow_runtime, reporter) if deep else None
+        _run_flow_and_core_phase(project, folders, reporter, report_progress)
+        summary = _run_deep_phase(project, folders, reporter) if deep else None
         result = reporter.result(reporter.finish())
     finally:
-        if flow_runtime is not None:
-            flow_runtime.close()
+        if folders is not None:
+            folders.close()
     if project is not None and result.clean and result.health_evidence and record_clean:
         doctor_stamp.record_clean_run(project.common_booley_dir, project_root, deep=deep)
-    sandbox_root = project_root if flow_runtime is None else flow_runtime.sandbox_root
-    return _report_deep_currency(
-        project_root, sandbox_root, project, result, summary, record_clean
-    )
+    return _report_deep_currency(project_root, project, result, summary, record_clean)
 
 
 def _report_deep_currency(
     project_root: Path,
-    sandbox_root: Path,
     project: ProjectAudit | None,
     result: DoctorRunResult,
     summary: doctor_deep.DeepAttemptSummary | None,
@@ -491,7 +391,7 @@ def _report_deep_currency(
     if summary is not None and not persist:
         # The status line below is the Project's record, not this run's.
         info("deep result was not saved: only a run in the main checkout records it")
-    status = doctor_deep.observe_deep_status(project_root, sandbox_root=sandbox_root)
+    status = doctor_deep.observe_deep_status(project_root)
     info(status.render())
     return replace(result, deep_status=status)
 
@@ -656,7 +556,7 @@ def _run_t3_code_checks(
 
 def _run_flow_and_core_phase(
     project: ProjectAudit | None,
-    flow_runtime: _DoctorFlowRuntime | None,
+    folders: DoctorReportFolders | None,
     reporter: Reporter,
     progress: Check,
 ) -> None:
@@ -666,11 +566,11 @@ def _run_flow_and_core_phase(
     if project is None:
         reporter.skip_("Flow dry-runs skipped - project config invalid")
     else:
-        assert flow_runtime is not None
+        assert folders is not None
         remove_retired_reports(project.booley_dir, project.project_root)
         _run_flow_audit(
             project,
-            flow_runtime,
+            folders,
             reporter.pass_,
             reporter.note_,
             reporter.warn_,
@@ -695,21 +595,19 @@ def _run_flow_and_core_phase(
 
 
 def _run_deep_phase(
-    project: ProjectAudit | None, flow_runtime: _DoctorFlowRuntime | None, reporter: Reporter
+    project: ProjectAudit | None, folders: DoctorReportFolders | None, reporter: Reporter
 ) -> doctor_deep.DeepAttemptSummary:
     doctor_shared.section("Deep checks")
     if project is None:
         reporter.skip_("deep checks skipped - project config invalid")
         return doctor_deep.DeepAttemptSummary(("project-config",))
-    assert flow_runtime is not None
+    assert folders is not None
     tracker = doctor_deep.DeepCheckTracker()
-    image_id, sandbox_version = doctor_deep.observe_sandbox_identity(
-        flow_runtime.sandbox_root, flow_runtime.container_name
-    )
+    image_id, sandbox_version = doctor_deep.observe_sandbox_identity(project.project_root)
     _track_developer_probe(project, reporter, tracker)
     _run_deep_checks(
         project,
-        flow_runtime,
+        folders,
         reporter.pass_,
         reporter.warn_,
         reporter.skip_,
@@ -717,7 +615,7 @@ def _run_deep_phase(
         _diagnostics=reporter.diagnostics,
         completeness=tracker,
     )
-    _run_core_resolution(project, flow_runtime, reporter, tracker)
+    _run_core_resolution(project, reporter, tracker)
     issues = _deep_identity_reasons(image_id, sandbox_version)
     if not reporter.profile.records_health_evidence:
         tracker.require("agent-checks")
@@ -725,10 +623,7 @@ def _run_deep_phase(
 
 
 def _run_core_resolution(
-    project: ProjectAudit,
-    flow_runtime: _DoctorFlowRuntime,
-    reporter: Reporter,
-    tracker: doctor_deep.DeepCheckTracker,
+    project: ProjectAudit, reporter: Reporter, tracker: doctor_deep.DeepCheckTracker
 ) -> None:
     """Deep: resolve each Doctor-selected Target in the Sandbox; track completion.
 
@@ -745,9 +640,7 @@ def _run_core_resolution(
     for identifier in identifiers.values():
         tracker.require(identifier)
     result = core_resolution.inspect_core_resolution(
-        core_resolution.CoreResolutionRequest(
-            project.project_root, tuple(selected), flow_runtime.available, flow_runtime.command
-        )
+        core_resolution.CoreResolutionRequest(project.project_root, tuple(selected))
     )
     reporter.diagnostics(result.report)
     for selector in result.completed:
@@ -859,7 +752,7 @@ def _check_worktree_core_shadow_guard(
     from booley.runtime.worktrees import worktree_state_dir
 
     _warn = warning_sink(_warn, "fusesoc.worktree-core-shadow")
-    marker = booley_dir / "FUSESOC_IGNORE"
+    marker = booley_dir_parts.FUSESOC_IGNORE.under(booley_dir)
     if marker.is_file():
         _pass(
             "FUSESOC_IGNORE present (worktree .core copies can't shadow source at the "
@@ -870,7 +763,9 @@ def _check_worktree_core_shadow_guard(
     init = runtime_context.booley_init_hint(
         code=True, checkout=runtime_context.booley_dir_init_checkout(booley_dir, project_root)
     )
-    worktrees = worktree_state_dir(project_root, booley_dir=booley_dir) / "worktrees"
+    worktrees = booley_dir_parts.WORKTREES.under(
+        worktree_state_dir(project_root, booley_dir=booley_dir)
+    )
     shadow_cores = [
         p for sub in (worktrees, booley_dir) if sub.is_dir() for p in sub.rglob("*.core")
     ]
@@ -1937,7 +1832,7 @@ def _check_project_gitignore(
             checkout=runtime_context.booley_dir_init_checkout(booley_dir, checkout)
         )
     )
-    gitignore = booley_dir / ".gitignore"
+    gitignore = booley_dir_parts.GITIGNORE.under(booley_dir)
     if not gitignore.is_file():
         _warn(".booley/.gitignore missing; transient Booley state may be tracked", fix)
         return
@@ -2124,7 +2019,9 @@ def _check_disabled_endpoints(project: ProjectAudit, _note: Check) -> None:
 
     try:
         specialists, flows = parse_endpoint_config(project.booley_toml)
-        inventory = discover_mcp_inventory(project_mcp_tools_dir=project.booley_dir / "mcp_tools")
+        inventory = discover_mcp_inventory(
+            project_mcp_tools_dir=booley_dir_parts.MCP_TOOLS.under(project.booley_dir)
+        )
         enabled = filter_mcp_tools(inventory, specialist_config=specialists, flow_config=flows)
     except EndpointConfigError:
         return
@@ -2217,7 +2114,7 @@ def _check_design_size(project: ProjectAudit, _pass: Check, _note: Check) -> Non
 
 def _run_flow_audit(
     project: ProjectAudit,
-    flow_runtime: _DoctorFlowRuntime,
+    folders: DoctorReportFolders,
     _pass: Check,
     _note: Check,
     _warn: Check,
@@ -2259,9 +2156,7 @@ def _run_flow_audit(
         )
         if not targets:
             continue
-        _run_flow_runtime_inspection(
-            project, flow_name, targets, flow_runtime=flow_runtime, _diagnostics=_diagnostics
-        )
+        _run_flow_runtime_inspection(project, flow_name, targets, _diagnostics=_diagnostics)
         for target in targets:
             rejected_core = core_tree_inspection.rejected_target_core(
                 project.project_root, target, rejected_cores
@@ -2277,7 +2172,7 @@ def _run_flow_audit(
                 flow_name,
                 target=target,
                 dry_run=True,
-                flow_runtime=flow_runtime,
+                folders=folders,
                 # The fusesoc roots scan alone can exceed 60s on large repos.
                 timeout_s=_configured_timeout_s(project, flow_name, _DRY_RUN_TIMEOUT_S),
             )
@@ -2285,22 +2180,11 @@ def _run_flow_audit(
 
 
 def _run_flow_runtime_inspection(
-    project: ProjectAudit,
-    flow_name: str,
-    targets: list[str],
-    *,
-    flow_runtime: _DoctorFlowRuntime,
-    _diagnostics: Diagnostics,
+    project: ProjectAudit, flow_name: str, targets: list[str], *, _diagnostics: Diagnostics
 ) -> None:
     """Render the Flow's runtime probe: Vivado startup for FPGA, else per-binary checks."""
     request = runtime_reality.FlowRuntimeInspectionRequest(
-        flow_name=flow_name,
-        targets=tuple(targets),
-        project_root=project.project_root,
-        sandbox_root=flow_runtime.sandbox_root,
-        runtime_available=flow_runtime.available,
-        inside_sandbox=flow_runtime.inside,
-        sandbox_command=flow_runtime.command,
+        flow_name=flow_name, targets=tuple(targets), project_root=project.project_root
     )
     if flow_name == "fpga":
         _diagnostics(vivado_startup.inspect_vivado_startup(request))
@@ -3190,7 +3074,7 @@ def _load_tests_toml_normalized(project: ProjectAudit) -> dict[str, dict]:
     Invalidity is reported by ``target_test_plan_inspection``, not this reader — the
     cocotb owner's request just degrades to the no-tests view.
     """
-    tests_path = project.booley_dir / "tests.toml"
+    tests_path = booley_dir_parts.TESTS_TOML.under(project.booley_dir)
     if not tests_path.exists():
         return {}
     try:
@@ -3227,13 +3111,13 @@ def _native_dependency_request(project: ProjectAudit) -> NativeDependencyRequest
     return NativeDependencyRequest(
         project_root=project.project_root,
         sources=tuple(_native_dependency_sources(project)),
-        dockerfile=project.common_booley_dir / "docker" / "Dockerfile",
+        dockerfile=booley_dir_parts.PROJECT_DOCKER.under(project.common_booley_dir) / "Dockerfile",
     )
 
 
 def _run_deep_checks(
     project: ProjectAudit,
-    flow_runtime: _DoctorFlowRuntime,
+    folders: DoctorReportFolders,
     _pass: Check,
     _warn: Check,
     _skip: Check,
@@ -3268,12 +3152,12 @@ def _run_deep_checks(
                 flow_name,
                 target=target,
                 dry_run=False,
-                flow_runtime=flow_runtime,
+                folders=folders,
                 timeout_s=timeout_s,
             )
             _diagnostics(outcome.report)
             tracker.completed(identifier, outcome.completed)
-    _run_selftest_checks(project, flow_runtime, _pass, _warn, _skip, _fail, completeness=tracker)
+    _run_selftest_checks(project, folders, _pass, _warn, _fail, completeness=tracker)
 
 
 @dataclass(frozen=True)
@@ -3351,10 +3235,9 @@ def _selftest_plan(project: ProjectAudit, flow_name: str, _warn: Check) -> _Self
 
 def _run_selftest_checks(
     project: ProjectAudit,
-    flow_runtime: _DoctorFlowRuntime,
+    folders: DoctorReportFolders,
     _pass: Check,
     _warn: Check,
-    _skip: Check,
     _fail: Fail,
     *,
     completeness: doctor_deep.DeepCheckTracker | None = None,
@@ -3381,10 +3264,9 @@ def _run_selftest_checks(
             flow_name,
             plan.good,
             expect_pass=True,
-            flow_runtime=flow_runtime,
+            folders=folders,
             _pass=_pass,
             _warn=_warn,
-            _skip=_skip,
             _fail=_fail,
         )
         tracker.completed(f"{flow_name}.selftest.good", completed)
@@ -3393,10 +3275,9 @@ def _run_selftest_checks(
             flow_name,
             plan.bad,
             expect_pass=False,
-            flow_runtime=flow_runtime,
+            folders=folders,
             _pass=_pass,
             _warn=_warn,
-            _skip=_skip,
             _fail=_fail,
         )
 
@@ -3404,46 +3285,17 @@ def _run_selftest_checks(
 
 
 def _prepare_selftest_invocation(
-    project: ProjectAudit,
-    flow_name: str,
-    case: _SelftestCase,
-    label: str,
-    kind: str,
-    *,
-    flow_runtime: _DoctorFlowRuntime,
-    report_rel: Path,
-    _skip: Check,
-    _fail: Fail,
-) -> tuple[list[str], dict[str, str], int] | None:
-    """Resolve the Flow configuration and build the argv for one self-test case.
-
-    Returns ``None`` after reporting why the Sandbox cannot be entered.
-    """
-    if not flow_runtime.available:
-        _skip(f"{label} skipped - '{_CONTAINER_CLI}' runtime not available")
-        return None
-    try:
-        cmd = _flow_command(
-            project,
-            flow_name,
-            case.target,
-            dry_run=False,
-            flow_runtime=flow_runtime,
-            report_rel=report_rel,
-            test_override=case.test,
-            doctor_selftest_kind=kind,
-        )
-    except session.SandboxEntrySkippedError as exc:
-        _skip(f"{label} skipped - {exc}")
-        return None
-    except session.SessionError as exc:
-        _fail(
-            f"{label} could not enter the Sandbox: {exc}",
-            session.sandbox_entry_remedy(
-                flow_runtime.sandbox_root, exc, checkout=flow_runtime.project_root
-            ),
-        )
-        return None
+    project: ProjectAudit, flow_name: str, case: _SelftestCase, kind: str, *, report_rel: Path
+) -> tuple[list[str], dict[str, str], int]:
+    """Resolve the Flow configuration and build the argv for one self-test case."""
+    cmd = _flow_command(
+        project,
+        flow_name,
+        case.target,
+        dry_run=False,
+        report_rel=report_rel,
+        test_override=case.test,
+    )
     env = _doctor_subprocess_env(project)
     env[INTERNAL_KIND_ENV] = kind
     timeout_s = _deep_timeout_s(project, flow_name)
@@ -3632,36 +3484,24 @@ def _run_one_selftest(
     case: _SelftestCase,
     *,
     expect_pass: bool,
-    flow_runtime: _DoctorFlowRuntime,
+    folders: DoctorReportFolders,
     _pass: Check,
     _warn: Check,
-    _skip: Check,
     _fail: Fail,
 ) -> bool:
     kind = "good" if expect_pass else "bad"
     label = f"{flow_name} self-test {kind} case '{case.display}'"
     key = check_key(flow_name, case.target, kind)
-    prepared = _prepare_selftest_invocation(
-        project,
-        flow_name,
-        case,
-        label,
-        kind,
-        flow_runtime=flow_runtime,
-        report_rel=flow_runtime.folders(project).report_rel(key),
-        _skip=_skip,
-        _fail=_fail,
+    cmd, env, timeout_s = _prepare_selftest_invocation(
+        project, flow_name, case, kind, report_rel=folders.report_rel(key)
     )
-    if prepared is None:
-        return False
-    check = flow_runtime.folders(project).begin(key, flow_name)
+    check = folders.begin(key, flow_name)
     failures: list[str] = []
 
     def fail(message: str, fix: str) -> None:
         failures.append(message)
         _fail(message, f"{fix}; see {_display_report_dir(project, check.root)}")
 
-    cmd, env, timeout_s = prepared
     _announce_long_check(label, f"real EDA run; timeout {format_duration(timeout_s)}")
     result = _execute_selftest(project, cmd, env, timeout_s, label, flow_name, _fail=fail)
     if result is None:
@@ -3893,14 +3733,10 @@ def _is_lint_findings_exit(flow_name: str, result: subprocess.CompletedProcess[s
 
 
 def _prepare_flow_report_dir(
-    project: ProjectAudit,
-    flow_runtime: _DoctorFlowRuntime,
-    flow_name: str,
-    target: str,
-    dry_run: bool,
+    folders: DoctorReportFolders, flow_name: str, target: str, dry_run: bool
 ) -> CheckReports:
     """Begin this check's report folder and remove stale synth evidence."""
-    reports = flow_runtime.folders(project).begin(check_key(flow_name, target), flow_name)
+    reports = folders.begin(check_key(flow_name, target), flow_name)
     if flow_name != "synth" or dry_run:
         return reports
     from booley.flows.implementation_publication import target_report_path
@@ -3908,42 +3744,6 @@ def _prepare_flow_report_dir(
     with contextlib.suppress(OSError):
         target_report_path("synth", target, reports.root).unlink(missing_ok=True)
     return reports
-
-
-def _doctor_flow_command(
-    project: ProjectAudit,
-    flow_runtime: _DoctorFlowRuntime,
-    flow_name: str,
-    target: str,
-    dry_run: bool,
-    label: str,
-    findings: Findings,
-) -> list[str] | None:
-    """Build a Flow command or record why the issued Sandbox cannot run it."""
-    if not flow_runtime.available:
-        findings.skip(f"{label} skipped - '{_CONTAINER_CLI}' runtime not available")
-        return None
-    report_rel = flow_runtime.folders(project).report_rel(check_key(flow_name, target))
-    try:
-        return _flow_command(
-            project,
-            flow_name,
-            target,
-            dry_run=dry_run,
-            flow_runtime=flow_runtime,
-            report_rel=report_rel,
-        )
-    except session.SandboxEntrySkippedError as exc:
-        findings.skip(f"{label} skipped - {exc}")
-        return None
-    except session.SessionError as exc:
-        findings.fail(
-            f"{label} could not enter the Sandbox: {exc}",
-            session.sandbox_entry_remedy(
-                flow_runtime.sandbox_root, exc, checkout=flow_runtime.project_root
-            ),
-        )
-        return None
 
 
 def _is_synth_warning_verdict(
@@ -3976,16 +3776,20 @@ def _run_flow_check(
     *,
     target: str,
     dry_run: bool,
-    flow_runtime: _DoctorFlowRuntime,
+    folders: DoctorReportFolders,
     timeout_s: int,
 ) -> _FlowCheckOutcome:
     """Run one Flow smoke check and return its graded report."""
     findings = Findings()
     label = f"{flow_name} {'dry-run' if dry_run else 'deep check'} [{target}]"
-    cmd = _doctor_flow_command(project, flow_runtime, flow_name, target, dry_run, label, findings)
-    if cmd is None:
-        return _FlowCheckOutcome(findings.report(), None, completed=False)
-    reports = _prepare_flow_report_dir(project, flow_runtime, flow_name, target, dry_run)
+    cmd = _flow_command(
+        project,
+        flow_name,
+        target,
+        dry_run=dry_run,
+        report_rel=folders.report_rel(check_key(flow_name, target)),
+    )
+    reports = _prepare_flow_report_dir(folders, flow_name, target, dry_run)
     result = _run_flow_check_subprocess(
         project, cmd, timeout_s=timeout_s, label=label, report_dir=reports.root, findings=findings
     )
@@ -4110,7 +3914,7 @@ def _first_smoke_test(project: ProjectAudit, target: str) -> str | None:
     self-test grading compares with. Without an entry, return None (no --test:
     the Target's single/default run).
     """
-    tests_path = project.booley_dir / "tests.toml"
+    tests_path = booley_dir_parts.TESTS_TOML.under(project.booley_dir)
     if tests_path.is_file():
         try:
             with tests_path.open("rb") as f:
@@ -4141,17 +3945,17 @@ def _flow_argv(
     target: str,
     *,
     dry_run: bool,
-    flow_runtime: _DoctorFlowRuntime,
     report_rel: Path,
     test_override: str | None = None,
 ) -> list[str]:
-    if flow_runtime.inside:
-        work_dir = str(project.project_root)
-        report_dir = str(project.booley_dir / report_rel)
-    else:
-        work_dir, booley_dir = flow_runtime.host_paths()
-        report_dir = f"{booley_dir}/{report_rel.as_posix()}"
-    argv = ["--work-dir", work_dir, "--report-dir", report_dir, "--target", target]
+    argv = [
+        "--work-dir",
+        str(project.project_root),
+        "--report-dir",
+        str(project.booley_dir / report_rel),
+        "--target",
+        target,
+    ]
     if dry_run:
         argv.extend(["--dry-run", "--timeout-ms", "30000"])
     if flow_name == "fpga" and not dry_run:
@@ -4174,38 +3978,21 @@ def _flow_command(
     target: str,
     *,
     dry_run: bool,
-    flow_runtime: _DoctorFlowRuntime,
     report_rel: Path,
     test_override: str | None = None,
-    doctor_selftest_kind: str | None = None,
 ) -> list[str]:
-    host_entry = not flow_runtime.inside
     argv = _flow_argv(
         project,
         flow_name,
         target,
         dry_run=dry_run,
-        flow_runtime=flow_runtime,
         report_rel=report_rel,
         test_override=test_override,
     )
 
     from booley.targets.flow_names import implementation_module
 
-    inner = [
-        "python3" if host_entry else sys.executable,
-        "-m",
-        f"booley.flows.{implementation_module(flow_name)}",
-        *argv,
-    ]
-    from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
-
-    command_env = dict.fromkeys(_PROJECT_CONTEXT_ENV, "")
-    command_env[INVOCATION_ORIGIN_ENV] = "transport"
-    command_env[DOCTOR_RUN_ENV] = "1"
-    if doctor_selftest_kind is not None:
-        command_env[INTERNAL_KIND_ENV] = doctor_selftest_kind
-    return flow_runtime.command(inner, env=command_env)
+    return [sys.executable, "-m", f"booley.flows.{implementation_module(flow_name)}", *argv]
 
 
 def _print_text_excerpt(text: str, max_lines: int = 8) -> None:

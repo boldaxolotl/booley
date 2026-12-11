@@ -51,11 +51,7 @@ from booley.runtime.session._session_ops import (
     verify_refreshed_session,
 )
 from booley.runtime.session.session_admission import Sandbox
-from booley.runtime.session_errors import (
-    RecoveryPendingError,
-    SandboxEntrySkippedError,
-    SessionError,
-)
+from booley.runtime.session_errors import SandboxEntrySkippedError, SessionError
 
 if TYPE_CHECKING:
     from booley.eda.provisioning.licensing.flexnet_docker import RelayResources
@@ -321,21 +317,6 @@ def recovery_pending() -> bool:
         return issuance_invalidation.shared_recovery_blocks_command(read_only=True)
     except issuance_invalidation.InvalidationError as exc:
         raise SessionError(str(exc)) from exc
-
-
-def up_without_recovery(workspace: Path) -> str:
-    """Create or start the Project's Sandbox, refusing instead of completing pending recovery.
-
-    The check runs under the lifecycle lock, so an invalidation journaled after
-    a caller's own check is refused, never completed.
-    """
-    from booley.runtime.lifecycle_lock import host_lifecycle_lock
-
-    with host_lifecycle_lock("Doctor Sandbox start"):
-        if recovery_pending():
-            raise RecoveryPendingError
-        refuse_devcontainers_containers(workspace)
-        return _up_unlocked(workspace)
 
 
 def validate(workspace: Path) -> str:
@@ -810,16 +791,3 @@ SANDBOX_HOST_INSPECTION_REMEDY = (
     "on the host run `booley host doctor` to inspect Sandbox ownership and issuance, "
     "follow its reported repair workflow, then rerun `booley doctor` here"
 )
-
-
-def sandbox_entry_remedy(workspace: Path, exc: Exception, *, checkout: Path | None = None) -> str:
-    """Advise on a failure to enter the Project's Sandbox for a diagnostic probe.
-
-    A capacity refusal is cleared by freeing capacity. Anything else (a running
-    Sandbox on an older issuance, a Docker failure) needs the Sandbox recreated:
-    ``booley init --seed`` alone reissues the spec but never replaces that
-    container, so the retry would fail the same way.
-    """
-    if isinstance(exc, SessionError) and str(exc).startswith("Sandbox start refused:"):
-        return "free Sandbox capacity using the command in the refusal, then retry"
-    return f"{sandbox_remedy(workspace, checkout=checkout)}, then retry"

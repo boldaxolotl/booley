@@ -31,12 +31,13 @@ from typing import Any
 from booley.measurement.base import (
     Base,
     ChangedFiles,
+    ProtectedPaths,
     amber_reasons,
     changed_files,
     config_edits,
     is_config_or_waiver,
+    protected_paths,
     resolve_base,
-    waiver_prefix_for,
 )
 from booley.measurement.base_run import base_run_view
 from booley.measurement.run_document import RunStatus, Verdict
@@ -91,7 +92,7 @@ def _commit_block(
 
 
 def _changed_block(
-    changed: ChangedFiles | None, *, waiver_prefix: str | None = None
+    changed: ChangedFiles | None, protected: ProtectedPaths
 ) -> dict[str, Any] | None:
     """What the commit changed since the Base; None without a Base commit."""
     if changed is None:
@@ -101,7 +102,7 @@ def _changed_block(
             {
                 "path": file.path,
                 "status": file.status,
-                "protected": is_config_or_waiver(file.path, waiver_prefix=waiver_prefix),
+                "protected": is_config_or_waiver(file.path, protected),
                 "constraint": file.constraint,
             }
             for file in changed.files
@@ -210,13 +211,13 @@ def _base_run_block(
 
 def _repo_edits(
     repository: Path, commit: str, resolved: Base
-) -> tuple[ChangedFiles | None, tuple[str, ...], str | None]:
-    waivers = waiver_prefix_for(repository, commit)
+) -> tuple[ChangedFiles | None, tuple[str, ...], ProtectedPaths]:
+    protected = protected_paths(repository, commit, resolved.commit)
     changed = (
         None if resolved.commit is None else changed_files(repository, resolved.commit, commit)
     )
-    edits = () if changed is None else config_edits(changed, waiver_prefix=waivers)
-    return changed, edits, waivers
+    edits = () if changed is None else config_edits(changed, protected)
+    return changed, edits, protected
 
 
 def _view(
@@ -231,16 +232,16 @@ def _view(
     tree = _check_tree(repository, commit, run)
     message = _commit_message(repository, commit)
     resolved = resolve_base(repository, commit, base)
-    changed, repo_edits, repo_waivers = _repo_edits(repository, commit, resolved)
+    changed, repo_edits, protected = _repo_edits(repository, commit, resolved)
     tabled = {rules["identity"] for rules in document["rules"]}
     return {
         "commit": _commit_block(commit, tree, message, document),
         "base": asdict(resolved),
         # ``rules_base`` and ``booley_directory`` stay empty: stored 0.5.x views fill them.
         "rules_base": None,
-        "changed": _changed_block(changed, waiver_prefix=repo_waivers),
+        "changed": _changed_block(changed, protected),
         "protected_edits": {"repository": list(repo_edits), "booley_directory": []},
-        "amber": amber_reasons(repo_edits, waiver_prefix=repo_waivers),
+        "amber": amber_reasons(repo_edits, protected),
         "base_run": _base_run_block(repository, store, document, resolved),
         "excerpts": _excerpts(document),
         "target": target,

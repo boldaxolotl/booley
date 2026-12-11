@@ -13,6 +13,7 @@ import stat
 from pathlib import Path
 from typing import Any
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import as_dict
 
@@ -22,11 +23,11 @@ _MARKER_PREFIX = "# Booley stealth core projection: "
 _PENDING = "pending.json"
 
 _LEFTOVER_MIRROR_GLOBS = (
-    ".runtime/edalize/*/*/core-mirror",
-    ".runtime/edalize/sim/*/g/*/core-mirror",
-    ".runtime/edalize/*/.plan-*/*/core-mirror",
-    ".runtime/mutation/campaign/builds/*/core-mirror",
-    "job_logs/*/.runtime/mutation/campaign/builds/*/core-mirror",
+    (booley_dir_parts.EDALIZE_BUILDS, "*/*/core-mirror"),
+    (booley_dir_parts.EDALIZE_BUILDS, "sim/*/g/*/core-mirror"),
+    (booley_dir_parts.EDALIZE_BUILDS, "*/.plan-*/*/core-mirror"),
+    (booley_dir_parts.MUTATION_RUNTIME, "campaign/builds/*/core-mirror"),
+    (booley_dir_parts.JOB_LOGS, "*/.runtime/mutation/campaign/builds/*/core-mirror"),
 )
 
 
@@ -41,8 +42,8 @@ def leftover_paths(project_root: Path | str) -> tuple[Path, ...]:
     booley_dir = root / BOOLEY_DIR_NAME
     found = [path for path in root.glob(PROJECTED_CORE_GLOB) if _is_owned_projection(path)]
     candidates = [booley_dir / "tmp" / "fusesoc-isolated-cores", _publication_state(booley_dir)]
-    for pattern in _LEFTOVER_MIRROR_GLOBS:
-        candidates.extend(booley_dir.glob(pattern))
+    for entry, pattern in _LEFTOVER_MIRROR_GLOBS:
+        candidates.extend(entry.under(booley_dir).glob(pattern))
     state = _publication_state(booley_dir)
     found.extend(
         path

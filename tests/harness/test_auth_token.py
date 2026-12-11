@@ -197,25 +197,36 @@ class TestInjection:
         assert f"OPENAI_API_KEY={_API_KEY}" in body
 
 
+_HOST = RuntimeLocation.HOST
+_HAND_WRITTEN = RuntimeLocation.HAND_WRITTEN_SANDBOX
+
+
 @pytest.mark.parametrize(
-    ("primary", "app_env", "section", "configured", "declared"),
+    ("primary", "app_env", "section", "location", "configured", "declared"),
     [
-        ("codex", None, {"provider": "claude"}, "codex", "claude"),  # run env wins
-        (None, "codex", {}, "codex", None),  # the devcontainer's app beats the default
-        (None, "codex", {"provider": "claude"}, "claude", "claude"),  # toml beats it
-        ("claude", "claude", {"provider": "codex"}, "claude", "codex"),
-        (None, None, {"provider": "bogus"}, "claude", None),  # invalid [agent] degrades softly
-        (None, None, {"clis": ["codex"], "default": "claude"}, "claude", "claude"),  # outside clis
+        ("codex", None, {"provider": "claude"}, _HOST, "codex", "claude"),  # run env wins
+        # A hand-written Sandbox's app beats the default; on the host it names none.
+        (None, "codex", {}, _HAND_WRITTEN, "codex", None),
+        (None, "codex", {}, _HOST, "claude", None),
+        # The toml beats it.
+        (None, "codex", {"provider": "claude"}, _HAND_WRITTEN, "claude", "claude"),
+        ("claude", "claude", {"provider": "codex"}, _HOST, "claude", "codex"),
+        # An invalid [agent] degrades softly.
+        (None, None, {"provider": "bogus"}, _HOST, "claude", None),
+        # Outside clis.
+        (None, None, {"clis": ["codex"], "default": "claude"}, _HOST, "claude", "claude"),
     ],
 )
 def test_doctor_provider_answers(
-    tmp_path, monkeypatch, primary, app_env, section, configured, declared
+    tmp_path, monkeypatch, primary, app_env, section, location, configured, declared
 ):
     """The configured provider follows the runtime's order: BOOLEY_PRIMARY_PROVIDER, booley.toml,
-    BOOLEY_AGENT_APP. The declared one backs the spec drift check, so it is booley.toml only:
-    env vars steer which backend runs, never what `booley init --seed` writes."""
+    then the first CLI the Sandbox offers (a hand-written spec's BOOLEY_AGENT_APP), else Claude.
+    The declared one backs the spec drift check, so it is booley.toml only: env vars steer which
+    backend runs, never what `booley init --seed` writes."""
     from booley.harness import doctor, doctor_agent_credentials, doctor_shared
 
+    place(monkeypatch, location)
     for name, value in (("BOOLEY_PRIMARY_PROVIDER", primary), ("BOOLEY_AGENT_APP", app_env)):
         if value:
             monkeypatch.setenv(name, value)

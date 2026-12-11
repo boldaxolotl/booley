@@ -406,12 +406,9 @@ def test_auth_readers_follow_the_sandbox_classification(
     for name in ("BOOLEY_PRIMARY_AUTH", "BOOLEY_AGENT_APP"):
         monkeypatch.delenv(name, raising=False)
 
-    # No provider is named anywhere: an error in a Sandbox, the default on a host.
-    if in_sandbox:
-        with pytest.raises(agent_config.BackendConfigError, match="provider unresolved"):
-            agent_config.settings_from_data({}, lazy=True)
-    else:
-        assert agent_config.settings_from_data({}, lazy=True).default_cli == "claude"
+    # No provider is named anywhere: the launch picks one, Claude as the placeholder.
+    unnamed = agent_config.settings_from_data({}, lazy=True)
+    assert (unnamed.default_cli, unnamed.default_picked_at_launch) == ("claude", True)
 
     _write_toml(
         gateway_env,
