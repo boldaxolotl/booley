@@ -52,7 +52,7 @@ the run; Step 7 performs bounded cleanup. These steps do not block the gate (see
 ## The plan file
 
 `SETUP-PLAN.md` (template: `SETUP_PLAN_TEMPLATE.md`, written to
-`.booley/`) is the skill's single state file; every section below
+`.booley/common/`) is the skill's single state file; every section below
 refers to its parts:
 
 - **`status:`** — `draft` → `approved` | `auto-approved` → `executing` →
@@ -328,8 +328,8 @@ wants you to break these; it doesn't.
 
 - **Stay out of the repo (minimal footprint).** All of Booley's operational
   state lives under `.booley/` — config, hooks, the project
-  `docker/` image, logs, and `SETUP-PLAN.md`. Do **not** add or commit
-  Booley-generated files elsewhere in the target repo's tracked tree: no
+  `common/docker/` image, logs, and `common/SETUP-PLAN.md`. Do **not** add or
+  commit Booley-generated files elsewhere in the target repo's tracked tree: no
   `README.booley.md` / integration notes, no logs, no generated artifacts
   explaining the onboarding. **This includes Step 6's own output** — the
   setup report `SETUP-REPORT.md` lives in `.booley/`; a report about the setup

@@ -138,13 +138,14 @@ def _old_common_path() -> re.Pattern[str]:
     bare = "|".join(re.escape(old) for old in _DISTINCTIVE_OLD_COMMON)
     return re.compile(
         rf"(?:\.booley/|\$BOOLEY_DIR/)(?:{prefixed})(?![\w.-])"
+        rf"|(?<=`)(?:{prefixed})/"
         rf"|(?<!common/)(?<![\w.-])(?:{bare})(?![\w-])"
     )
 
 
 def test_user_facing_text_names_no_old_common_path() -> None:
     """User docs, Booley skills and QA runbooks name Common state below ``common/`` (#7354)."""
-    scope = "docs/user/*.md website/docs/docs/*.md src/booley/data/*.md src/booley/data/**/*.md"
+    scope = "docs/user/*.md website/docs/docs/**/*.md src/booley/data/*.md src/booley/data/**/*.md"
     old = _old_common_path()
     hits = [
         f"{path.relative_to(ROOT).as_posix()}:{number}: {line.strip()}"

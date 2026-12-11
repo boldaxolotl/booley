@@ -265,12 +265,12 @@ Look for: a Job admitted over the budget, a stalled queue, host swap or OOM
 outside the Sandbox.
 
 ### 13. cleanup — Scheduler cleanup (~20 min)
-Stop every Flow and `mem_hog`, confirm `common/runtime/jobs/slots/memory/` is empty,
-restore `booley.toml`, the Resource History (`history_edit.py restore`),
-forced-rebuild edits and `[sandbox].memory`, restart the Session if its limit
-changed, and release the staged Project and its resources in `resources.md`:
-`booley session down`, then `booley projects forget --purge <project>`, then
-delete the staged directory.
+Stop every Flow and `mem_hog`, confirm `common/runtime/jobs/slots/memory/`
+is empty, restore `booley.toml`, the Resource History
+(`history_edit.py restore`), forced-rebuild edits and `[sandbox].memory`,
+restart the Session if its limit changed, and release the staged Project and
+its resources in `resources.md`: `booley session down`, then
+`booley projects forget --purge <project>`, then delete the staged directory.
 
 ## Known traps
 - There is no `booley jobs` command and `booley_status` shows no queue: read

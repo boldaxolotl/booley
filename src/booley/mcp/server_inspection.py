@@ -55,7 +55,7 @@ def grade_running_mcp_server(
     """Grade the payload a running server reported on its catalog route, or its absence.
 
     The server's own log-location flag is replaced by Doctor's rule: the reported
-    directory must lie under ``<Main Booley Directory>/job_logs``. The log directory
+    directory must lie under ``<Main Booley Directory>/common/job_logs``. The log directory
     passes only when the server reported it writable.
     """
     findings = Findings()

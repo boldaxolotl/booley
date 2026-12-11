@@ -1,6 +1,6 @@
 """The Measurement Run store in Common Booley State (ADR 0092, #3045).
 
-Layout: ``<Main Booley Directory>/measurements/<project_tree>/<run_id>.json``, and a
+Layout: ``<Main Booley Directory>/common/measurements/<project_tree>/<run_id>.json``, and a
 run's text reports under ``.../<run_id>/<n>-<flow>/<name>`` (``n`` is the table's
 index, which keeps ``:`` and ``#`` of a VLNV out of Windows paths).
 

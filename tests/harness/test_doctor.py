@@ -4953,6 +4953,21 @@ def test_layout_steps_never_move_common_state_over_state_already_there(
     assert _booley_dir_files(booley_dir) == before
 
 
+def test_layout_steps_never_delete_state_reached_through_a_link(tmp_path, monkeypatch):
+    """A new path linking back to the old one is the same state: no step deletes it."""
+    booley_dir = write_project(tmp_path)
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    (booley_dir / "measurements" / "a").mkdir(parents=True)
+    symlink_or_skip(booley_dir / "common", booley_dir, target_is_directory=True)
+
+    finding = _only_layout_failure(run_doctor(tmp_path))
+
+    assert not _MERGE_STEP.findall(finding.fix)
+    assert "delete nothing" in finding.fix
+    assert "deleting" in finding.fix
+    assert (booley_dir / "measurements" / "a").is_dir()
+
+
 @pytest.mark.parametrize("case", ["home-from-subdir", "worktree-and-main", "selected-worktree"])
 def test_doctor_reports_every_old_directory_the_refusal_reaches(tmp_path, monkeypatch, case):
     """Doctor finds every old directory the refusal reaches and reports them in one FAIL."""

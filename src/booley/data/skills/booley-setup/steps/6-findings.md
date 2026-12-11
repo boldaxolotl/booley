@@ -74,7 +74,7 @@ Keep the report inside `.booley/`. **Do not** put it in the RTL repo's tracked
 tree; that is the footprint guardrail. The enclosing maintainer dogfood flow
 (`booley-port-ip`) may explicitly instruct this step to write `SETUP-REPORT.md`
 at the repository root instead of `.booley/common/SETUP-REPORT.md`; on a real
-project, always write inside `.booley/`.
+project, always write inside `.booley/common/`.
 
 This step stays non-blocking. A missing or ambiguous report produces an
 unverified row, never a success inferred from the requested configuration. The

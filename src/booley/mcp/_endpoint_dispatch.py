@@ -56,7 +56,7 @@ def resolve_transcript_dir(
     """Build a per-invocation transcript directory for an agent capability.
 
     Raw path: $BOOLEY_RUNTIME_DIR/transcripts/<mcp_tool_name>/<N>/
-    Rendered Markdown sidecars are written under human-logs/transcripts.
+    Rendered Markdown sidecars are written under common/human-logs/transcripts.
     where N is the 1-based invocation counter for that Specialist.
     Falls back to a tempdir if BOOLEY_LOGS_DIR is not set (with a warning).
     """

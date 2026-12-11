@@ -538,9 +538,17 @@ def _common_steps(error: OldBooleyLayoutError) -> list[str]:
         )
     for old in error.collisions:
         new = booley_dir_parts.MOVED_BOOLEY_DIR_PATHS[old].under(directory)
+        source = directory / old
+        if not source.is_symlink() and new.resolve().is_relative_to(source.resolve()):
+            steps.append(
+                f"`{new}` reaches `{source}` through a link, so both hold the same Common "
+                f"Booley State and deleting `{source}` would delete it: delete nothing, remove "
+                f"the link on the way to `{new}`, then move `{source}` to `{new}`."
+            )
+            continue
         steps.append(
-            f"Both `{directory / old}` and `{new}` hold Common Booley State: merge them by "
-            f"hand, keeping every Measurement Run and Review Run, then delete `{directory / old}`."
+            f"Both `{source}` and `{new}` hold Common Booley State: merge them by "
+            f"hand, keeping every Measurement Run and Review Run, then delete `{source}`."
         )
     return steps
 

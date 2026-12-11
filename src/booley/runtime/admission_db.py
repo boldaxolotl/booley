@@ -15,7 +15,6 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from booley.core import booley_dir_parts
-from booley.core.booley_dir import common_path
 from booley.core.directories import make_directories
 
 DB_FILENAME = "admission.db"
@@ -139,8 +138,8 @@ def slots_db_path(slots_root: Path) -> Path:
 
 
 def admission_db_path(booley_dir: Path) -> Path:
-    """Path to the shared SQLite WAL database under *booley_dir*."""
-    return slots_db_path(common_path(booley_dir, booley_dir_parts.JOB_SLOTS) / "slots")
+    """Path to the shared SQLite WAL database under *booley_dir*; creates nothing."""
+    return slots_db_path(booley_dir_parts.JOB_SLOTS.under(booley_dir) / "slots")
 
 
 def _primary_error_code(exc: sqlite3.Error) -> int | None:

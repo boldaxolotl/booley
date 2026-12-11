@@ -2,7 +2,7 @@
 
 A run typed in a Sandbox shell is foreground and in-process, so it used to leave
 no Job record. :class:`StandaloneJob` gives it one: a Job record with no session
-under ``<common Booley Directory>/job_logs/standalone/.runtime/jobs`` (a
+under ``<Main Booley Directory>/common/job_logs/standalone/.runtime/jobs`` (a
 root the Dashboard already scans) and a ``job.log`` copy of the run's output next
 to it. A command that builds its own report, such as ``measure``, keeps it as
 ``<run_id>/report.json`` beside the record for the Dashboard to link. The terminal output

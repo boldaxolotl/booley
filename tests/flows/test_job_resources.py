@@ -1224,7 +1224,7 @@ def test_history_counts_and_keeps_jobs_not_records(tmp_path):
     assert counted[resource_history.HistoryKey("core", "synth", (), "")] == 1
 
 
-_ADMISSION_DB_REL = Path("runtime/jobs/slots/admission.db")
+_ADMISSION_DB_REL = Path("common/runtime/jobs/slots/admission.db")
 
 
 def _admission_db_file(booley_dir: Path) -> Path:

@@ -216,7 +216,7 @@ the design sources they describe.
 | `AGENTS.md` | Project instructions, ownership, and gotchas | Developer Agent and Specialists |
 | `rtl_style_guide.md` | Project RTL style overrides | `reviewer` RTL code-style focus |
 | `tb_style_guide.md` | Project testbench style overrides | `reviewer` TB quality focus |
-| `docker/Dockerfile` | Project image build steps and dependencies | Flows/Specialists in the Sandbox |
+| `common/docker/Dockerfile` | Project image build steps and dependencies | Flows/Specialists in the Sandbox |
 | `<requirements>.txt` | Python dependency pins selected by `booley.toml` | Flows/Specialists in the Sandbox |
 | `hooks/post-setup.*` | Per-checkout setup commands | Worktree setup, Sandbox start |
 

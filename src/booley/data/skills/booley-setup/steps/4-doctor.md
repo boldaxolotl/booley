@@ -221,11 +221,10 @@ versions them. Do this once, at the end, when the config has stopped moving.
   moves into `.gitignore`; the point is to track the directory.
 - Run `git add .booley`, then `git ls-files --stage .booley` and require
   regular-file entries: mode `160000` is an embedded-repository gitlink. Check
-  with `git ls-files .booley | head` that `build/`, `.runtime/`, `worktrees/`,
-  and the logs and locks stayed out: `build/` ignores itself through its own
-  `.gitignore` of `*`, and the inner `.gitignore` covers the rest. If transient
-  state slipped in, unstage it and fix the ignore file that missed it, because
-  a committed `build/` or `.runtime/` churns every run.
+  with `git ls-files .booley | head` that `build/` and `common/` stayed out:
+  each ignores itself through its own `.gitignore` of `*`. If transient state
+  slipped in, unstage it and fix the ignore file that missed it, because a
+  committed `build/` or `common/` churns every run.
 - Commit, then rerun Doctor.
 
 ## Setup captures

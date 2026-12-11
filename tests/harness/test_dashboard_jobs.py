@@ -663,7 +663,7 @@ def test_job_reader_discovers_log_and_transcript_dir(layout):
     tr_proj = TRANSCRIPTS.under(layout.control) / "debug" / "2"
     # A Job recorded before Common Booley State moved into common/ (ADR 0111)
     # names its transcripts at the old path; the reader finds them where they moved.
-    tr_old = layout.control / "common" / ".runtime" / "transcripts" / "debug" / "3"
+    tr_old = layout.control / ".runtime" / "transcripts" / "debug" / "3"
     tr_moved = layout.control / "common" / ".runtime" / "transcripts" / "debug" / "3"
     for run_id, tr_path, tr_found in (
         ("mcp-sess", tr_sess, tr_sess),
