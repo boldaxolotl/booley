@@ -27,7 +27,7 @@ from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from stat import S_ISDIR
+from stat import S_ISDIR, S_ISREG
 
 from booley.core.booley_dir_parts import (
     BUILD,
@@ -50,6 +50,7 @@ from booley.core.booley_layout import (
 )
 from booley.core.checkout_role import require_project_checkout
 from booley.core.directories import missing_directories, safe_rmtree
+from booley.core.sharing_retry import replace_file
 
 logger = logging.getLogger(__name__)
 
@@ -211,24 +212,25 @@ def _create_self_ignoring_folder(booley_dir: Path, row: BooleyDirPath) -> Path:
 
 
 def _is_self_ignoring(gitignore: Path) -> bool:
-    # Git reads no in-tree .gitignore through a link, so a link never counts.
-    if gitignore.is_symlink():
-        return False
+    # Git reads no in-tree .gitignore through a link, and a pipe would block the read,
+    # so only a regular file counts.
     try:
+        if not S_ISREG(gitignore.lstat().st_mode):
+            return False
         return gitignore.read_bytes() in _SELF_IGNORING_CONTENTS
     except OSError:  # missing, or not a readable file
         return False
 
 
 def _replace_gitignore(folder: Path) -> None:
-    # Path.replace swaps a link itself, never its target; unlike atomic_write_text,
+    # replace_file swaps a link itself, never its target; unlike atomic_write_text,
     # nothing here recreates a folder or Booley Directory removed meanwhile.
     descriptor, name = tempfile.mkstemp(prefix=".gitignore.", suffix=".tmp", dir=folder)
     staged = Path(name)
     try:
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(SELF_IGNORING_GITIGNORE.encode())
-        staged.replace(folder / ".gitignore")
+        replace_file(staged, folder / ".gitignore")
     finally:
         with suppress(FileNotFoundError):
             staged.unlink()

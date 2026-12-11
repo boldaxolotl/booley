@@ -29,6 +29,7 @@ from tests.booley_checkouts_support import (
 from tests.conftest import symlink_or_skip
 from tests.project_runtime_git_support import git
 from tests.sandbox_venue_fake import place
+from tests.sharing_error_support import no_retry_delay, sharing_error
 
 
 @pytest.fixture(autouse=True)
@@ -980,3 +981,51 @@ def test_t3_worktrees_folder_gets_its_gitignore_and_keeps_registered_worktrees(
     assert git(worktree, "status", "--porcelain") == ""
     assert sorted(entry.name for entry in folder.iterdir()) == [".gitignore", "t1"]
     assert sorted(entry.name for entry in (root / ".booley").iterdir()) == ["t3-worktrees"]
+
+
+@_SELF_IGNORING_FOLDERS
+def test_self_ignoring_folder_keeps_a_gitignore_without_a_newline_and_replaces_a_pipe(
+    tmp_path: Path, creator: str, name: str
+) -> None:
+    """A regular ``*`` file is already right; a pipe is replaced and never read."""
+    create: Callable[[Path], Path] = getattr(booley_dir_module, creator)
+    booley = tmp_path / ".booley"
+    gitignore = booley / name / ".gitignore"
+    gitignore.parent.mkdir(parents=True)
+    gitignore.write_bytes(b"*")
+    create(booley)
+    assert gitignore.read_bytes() == b"*"
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("needs a FIFO")
+    gitignore.unlink()
+    os.mkfifo(gitignore)
+    create(booley)
+    assert gitignore.read_bytes() == b"*\n"
+
+
+@_SELF_IGNORING_FOLDERS
+def test_self_ignoring_folder_repairs_a_gitignore_a_reader_holds_open_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, creator: str, name: str
+) -> None:
+    """A transient Windows sharing violation while replacing ``.gitignore`` is retried."""
+    create: Callable[[Path], Path] = getattr(booley_dir_module, creator)
+    booley = tmp_path / ".booley"
+    gitignore = booley / name / ".gitignore"
+    gitignore.parent.mkdir(parents=True)
+    gitignore.write_bytes(b"!wrong\n")
+    no_retry_delay(monkeypatch)
+    real_replace = Path.replace
+    refused: list[Path] = []
+
+    def held_once(self: Path, target: Path) -> Path:
+        if not refused:
+            refused.append(self)
+            raise sharing_error()
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", held_once)
+    create(booley)
+    assert len(refused) == 1
+    assert gitignore.read_bytes() == b"*\n"
+    assert sorted(entry.name for entry in gitignore.parent.iterdir()) == [".gitignore"]
