@@ -225,7 +225,7 @@ deletes them:
 | Run started by | Reports | Cleaned up |
 |---|---|---|
 | The Developer Agent | `job_logs/<session>/` in the main checkout's Booley Directory, from any checkout | Not automatically; see below. |
-| You, from the CLI | `build/flow-reports/` in the Booley Directory of the checkout you run in, or `--report-dir` | When the same Flow starts again in that checkout, once older than `[retention] flow_reports_days`; and with the worktree, for a run in a linked worktree. A `--report-dir` is never cleaned. |
+| You, from the CLI | `build/flow-reports/` in the Booley Directory of the checkout you run in, or `--report-dir` | When the same Flow starts again in that checkout, once old (see below); and with the worktree, for a run in a linked worktree. A `--report-dir` is never cleaned. |
 
 When a Flow starts, Booley deletes that Flow's run folders under
 `build/flow-reports/` in the checkout it runs in once they are older than
@@ -238,12 +238,10 @@ everything. Booley always keeps:
   [resume](FLOW-SIM.md#resuming-an-interrupted-run), and the run a resumed run
   continued from;
 - the latest report copies at the top of `build/flow-reports/`, such as
-  `sim.json` or `synth_<Target>.json`.
+  `sim.json` or `synth_<target>.json`.
 
 Each Flow deletes only its own run folders, so a Flow you no longer run keeps
-its old ones until you delete them. A deleted run can leave an empty
-`.pruned-<N>` folder, which stops its number from being given to a new run. A
-folder Booley cannot delete stays and is tried again at the next start.
+its old ones until you delete them.
 
 Agent runs under `job_logs/` are not deleted automatically: delete the
 sessions you don't need when no run is active.

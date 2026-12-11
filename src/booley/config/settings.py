@@ -7,12 +7,13 @@ Submodules own their concerns; this facade re-exports for backward compat:
 from __future__ import annotations
 
 import logging
+import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from booley.core.boundary import BoundaryError, is_str_list, require_dict
+from booley.core.boundary import BoundaryError, is_str_list, require_dict, require_int
 from booley.core.config_paths import resolve_booley_toml
 
 logger = logging.getLogger(__name__)
@@ -120,16 +121,32 @@ def parse_retention_config(data: Mapping[str, Any]) -> RetentionConfig:
     if unknown:
         raise RetentionConfigError(f"[retention] has unknown key(s): {', '.join(unknown)}")
     days = section.get("flow_reports_days", RetentionConfig.flow_reports_days)
-    if isinstance(days, bool) or not isinstance(days, int) or days < 0:
-        raise RetentionConfigError(
-            f"[retention].flow_reports_days must be a whole number of days, 0 or more; got {days!r}"
-        )
+    message = (
+        f"[retention].flow_reports_days must be a whole number of days, 0 or more; got {days!r}"
+    )
+    try:
+        days = require_int(days, field="[retention].flow_reports_days")
+    except BoundaryError as exc:
+        raise RetentionConfigError(message) from exc
+    if days < 0:
+        raise RetentionConfigError(message)
     return RetentionConfig(flow_reports_days=days)
 
 
 def load_retention_config(project_root: Path) -> RetentionConfig:
-    """Load and strictly validate the Project's ``[retention]`` configuration."""
-    return parse_retention_config(_load_booley_toml(project_root))
+    """Load and strictly validate the Project's ``[retention]`` configuration.
+
+    A ``booley.toml`` that cannot be read or parsed raises: its age is never guessed.
+    """
+    toml_path = resolve_booley_toml(project_root)
+    if not toml_path.exists():
+        return RetentionConfig()
+    try:
+        with toml_path.open("rb") as file:
+            data = tomllib.load(file)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise RetentionConfigError(f"cannot read {toml_path}: {exc}") from exc
+    return parse_retention_config(data)
 
 
 # --- Host-owned [sandbox] config compatibility exports ---

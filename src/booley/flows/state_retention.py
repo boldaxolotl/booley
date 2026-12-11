@@ -16,6 +16,7 @@ is logged and left for a later start; a Flow's outcome never depends on the clea
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import stat
@@ -39,6 +40,9 @@ _TOMBSTONE = ".pruned-"
 _TRANSCRIPT_PREFIX = "invocation-"
 _ACTIVE_TRANSCRIPT = "active"
 _FINISHED_RUN = "report.json"
+_DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+# What os.open raises for a directory replaced by a link (O_NOFOLLOW) or a file.
+_NOT_A_DIRECTORY = frozenset({errno.ELOOP, errno.EMLINK, errno.ENOTDIR})
 
 
 def invocation_lock_path(run: Path) -> Path:
@@ -73,7 +77,7 @@ def hold_report_run(run: Path) -> IO[bytes] | None:
 
 def release_report_run(handle: IO[bytes] | None) -> None:
     """Release a lock :func:`hold_report_run` took; a released or absent one is ignored."""
-    if handle is None or handle.closed:
+    if handle is None:
         return
     try:
         release_file_lock(handle)
@@ -101,6 +105,7 @@ def clean_checkout_state(
     *,
     flow: str,
     keeps: Callable[[Path], bool],
+    report_dir: Path | None = None,
     now: float | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> None:
@@ -108,32 +113,42 @@ def clean_checkout_state(
 
     The age comes from ``[retention] flow_reports_days`` in *project_root*'s
     ``booley.toml``; ``0`` deletes nothing. *keeps* is the starting Flow's own rule
-    for a run folder that must stay. Never raises.
+    for a run folder that must stay. A *report_dir* chosen inside the cleaned roots
+    turns the cleanup off for this start. Never raises.
     """
+    reports = booley_dir_parts.FLOW_REPORTS.under(booley_dir)
+    console = booley_dir_parts.FLOW_CONSOLE.under(booley_dir)
     try:
         days = load_retention_config(project_root).flow_reports_days
+        if days == 0 or _custom_root_inside(report_dir, reports, console):
+            return
     except Exception as exc:  # noqa: BLE001 — the Flow-start boundary: an invalid key never stops a Flow
         logger.warning("old Flow output was not deleted: %s", exc)
-        return
-    if days == 0:
         return
     sweep = _Sweep(
         cutoff=(time.time() if now is None else now) - days * _DAY_S,
         deadline=clock() + _BUDGET_S,
         clock=clock,
     )
-    reports = booley_dir_parts.FLOW_REPORTS.under(booley_dir)
     kinds: tuple[Callable[[], None], ...] = (
         lambda: _clean_report_runs(booley_dir, reports, flow, keeps, sweep),
-        lambda: _clean_transcripts(
-            booley_dir, booley_dir_parts.FLOW_CONSOLE.under(booley_dir), sweep
-        ),
+        lambda: _clean_transcripts(booley_dir, console, sweep),
     )
     for kind in kinds:
         try:
             kind()
         except Exception as exc:  # noqa: BLE001 — the Flow-start boundary: cleanup never fails a Flow
             logger.warning("old Flow output was not deleted: %s", exc)
+
+
+def _custom_root_inside(report_dir: Path | None, reports: Path, console: Path) -> bool:
+    """Whether a custom report root lies inside a root the cleanup deletes from."""
+    if report_dir is None:
+        return False
+    chosen = report_dir.resolve()
+    return chosen != reports.resolve() and any(
+        chosen.is_relative_to(root.resolve()) for root in (reports, console)
+    )
 
 
 def _clean_report_runs(
@@ -172,16 +187,18 @@ def _prune_run(run: Path, keeps: Callable[[Path], bool], sweep: _Sweep) -> None:
             run.rename(tombstone)
         except FileNotFoundError:  # a concurrent cleanup claimed it
             return
-    with suppress(FileNotFoundError):
-        lock.unlink()
-    _settle(tombstone, sweep)
+    _attempt(tombstone, lambda path: _settle(path, sweep))
 
 
 def _settle(tombstone: Path, sweep: _Sweep) -> None:
-    """Empty *tombstone*; remove it only when a higher number keeps the numbering."""
-    if _is_link(tombstone) or not _empty_within(tombstone, sweep):
+    """Drop the lock file and empty *tombstone*; remove it only when a higher number keeps the numbering."""
+    if sweep.spent() or _is_link(tombstone):
         return
     number = int(tombstone.name.removeprefix(_TOMBSTONE))
+    with suppress(FileNotFoundError):
+        invocation_lock_path(tombstone.with_name(str(number))).unlink()
+    if not _empty_within(tombstone, sweep) or sweep.spent():
+        return
     names = _names(tombstone.parent)
     if (
         max(_numbers(names, prefix=""), default=0) > number
@@ -217,12 +234,12 @@ def _prune_transcript(directory: Path, sweep: _Sweep) -> None:
         directory.rename(tombstone)
     except FileNotFoundError:  # a concurrent cleanup claimed it
         return
-    _drop(tombstone, sweep)
+    _attempt(tombstone, lambda path: _drop(path, sweep))
 
 
 def _drop(tombstone: Path, sweep: _Sweep) -> None:
     """Empty and remove a transcript tombstone."""
-    if not _is_link(tombstone) and _empty_within(tombstone, sweep):
+    if not _is_link(tombstone) and _empty_within(tombstone, sweep) and not sweep.spent():
         with suppress(FileNotFoundError):
             tombstone.rmdir()
 
@@ -275,8 +292,49 @@ def _lock_regular_file(handle: IO[bytes]) -> bool:
 def _empty_within(tree: Path, sweep: _Sweep) -> bool:
     """Remove *tree*'s contents until the deadline; return whether it is empty.
 
-    Links and reparse points are removed, never entered. *tree* itself stays.
+    Links and reparse points are removed, never entered. *tree* itself stays. Where the
+    platform can, the walk goes through directory descriptors, so a directory replaced
+    by a link during the walk is removed, not followed.
     """
+    if {os.open, os.unlink, os.rmdir} <= os.supports_dir_fd and os.scandir in os.supports_fd:
+        descriptor = os.open(tree, _DIRECTORY_FLAGS)
+        try:
+            return _empty_descriptor(descriptor, sweep)
+        finally:
+            os.close(descriptor)
+    return _empty_by_path(tree, sweep)
+
+
+def _empty_descriptor(directory: int, sweep: _Sweep) -> bool:
+    """Remove the contents of open *directory* until the deadline; return whether it is empty."""
+    with os.scandir(directory) as scan:
+        entries = list(scan)
+    for entry in entries:
+        if sweep.spent():
+            return False
+        try:
+            child = os.open(entry.name, _DIRECTORY_FLAGS, dir_fd=directory)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if exc.errno not in _NOT_A_DIRECTORY:
+                raise
+            with suppress(FileNotFoundError):
+                os.unlink(entry.name, dir_fd=directory)
+            continue
+        try:
+            emptied = _empty_descriptor(child, sweep)
+        finally:
+            os.close(child)
+        if not emptied or sweep.spent():
+            return False
+        with suppress(FileNotFoundError):
+            os.rmdir(entry.name, dir_fd=directory)
+    return True
+
+
+def _empty_by_path(tree: Path, sweep: _Sweep) -> bool:
+    """:func:`_empty_within` where the platform has no directory descriptors (Windows)."""
     stack, directories = [tree], list[Path]()
     while stack:
         with os.scandir(stack.pop()) as scan:

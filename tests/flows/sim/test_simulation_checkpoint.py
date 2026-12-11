@@ -1128,7 +1128,9 @@ def test_resume_from_simulation_json_locks_finalizes_verifies_and_skips_complete
     assert _read_json(sim_json)["complete"] is True
     # The origin stays: the resumed run's report names its Record and evidence.
     origin = validated.origin_invocation
-    assert (origin / ".resumed").is_file()
+    assert SimulateFlow().report_run_kept(origin) is True
+    # A resume made before the marker existed is found from the Record itself.
+    (origin / ".resumed").unlink()
     assert SimulateFlow().report_run_kept(origin) is True
 
 

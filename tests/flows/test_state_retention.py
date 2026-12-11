@@ -91,9 +91,10 @@ def _clean(
     flow: str = "lint",
     keeps: Callable[[Path], bool] = lambda _run: False,
     clock: Callable[[], float] = time.monotonic,
+    report_dir: Path | None = None,
 ) -> None:
     _retention().clean_checkout_state(
-        root, booley_dir, flow=flow, keeps=keeps, now=now, clock=clock
+        root, booley_dir, flow=flow, keeps=keeps, report_dir=report_dir, now=now, clock=clock
     )
 
 
@@ -357,6 +358,19 @@ def test_custom_report_dir_is_never_cleaned(
     assert not default_run.exists()
 
 
+def test_report_dir_inside_the_cleaned_root_is_never_cleaned(tmp_path: Path) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    run = _run_folder(_reports(booley_dir) / "lint", 1, 400, now)
+    _run_folder(_reports(booley_dir) / "lint", 2, 0, now)
+
+    _clean(tmp_path, booley_dir, now, report_dir=run / "custom")
+
+    assert (run / "report.json").is_file()
+    _clean(tmp_path, booley_dir, now, report_dir=_reports(booley_dir))
+    assert not run.exists()
+
+
 def test_disabled_flow_start_deletes_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -414,6 +428,7 @@ def test_run_lock_is_released_when_publication_fails(
     def run() -> EndpointOutcome:
         folder = flow.reserve_invocation_dir()
         assert folder is not None
+        assert _retention().hold_report_run(folder) is None  # the live run holds it
         reserved.append(folder)
         (folder / "report.json").mkdir()  # both report.json publication attempts fail
         return EndpointOutcome()
@@ -429,11 +444,19 @@ def test_run_lock_is_released_when_publication_fails(
     _retention().release_report_run(handle)
 
 
+@pytest.mark.parametrize(
+    ("config", "logged"),
+    [
+        ("[retention]\nflow_reports_days = -1\n", "flow_reports_days"),
+        ("[retention]\nflow_reports_days = 0\n[broken\n", "cannot read"),
+    ],
+    ids=["negative", "unparsable-file"],
+)
 def test_invalid_age_skips_cleanup_with_a_warning(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, config: str, logged: str
 ) -> None:
     now = time.time()
-    booley_dir = _booley_dir(tmp_path, "[retention]\nflow_reports_days = -1\n")
+    booley_dir = _booley_dir(tmp_path, config)
     run = _run_folder(_reports(booley_dir) / "lint", 1, 400, now)
     transcript = _transcript(_console(booley_dir), "invocation-a", 400, now)
 
@@ -442,7 +465,7 @@ def test_invalid_age_skips_cleanup_with_a_warning(
 
     assert (run / "report.json").is_file()
     assert (transcript / "tool-output.log").is_file()
-    assert "flow_reports_days" in caplog.text
+    assert logged in caplog.text
 
 
 def test_budget_leaves_the_rest_for_the_next_start(tmp_path: Path) -> None:
@@ -489,3 +512,34 @@ def test_read_only_file_gets_write_permission_and_is_deleted(
 
     assert not run.exists()
     assert not (lint / ".pruned-1").exists()
+
+
+def test_directory_replaced_by_a_link_during_removal_is_not_followed(tmp_path: Path) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    lint = _reports(booley_dir) / "lint"
+    run = _run_folder(lint, 1, 400, now)
+    (run / "sub").mkdir()
+    (run / "sub" / "a.log").write_bytes(b"a\n")
+    _back_date(run, 400, now)
+    _run_folder(lint, 2, 0, now)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_bytes(b"keep\n")
+    sub = lint / ".pruned-1" / "sub"
+    calls: list[None] = []
+
+    def clock() -> float:
+        if sub.parent.exists():
+            calls.append(None)
+            if len(calls) == 2:  # the tombstone is listed; its "sub" is not entered yet
+                (sub / "a.log").unlink()
+                sub.rmdir()
+                symlink_or_skip(sub, outside, target_is_directory=True)
+        return 0.0
+
+    _clean(tmp_path, booley_dir, now, clock=clock)
+
+    assert len(calls) >= 2
+    assert (outside / "keep.txt").read_bytes() == b"keep\n"
+    assert not os.path.lexists(lint / ".pruned-1")

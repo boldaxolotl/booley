@@ -298,11 +298,16 @@ def _clean_checkout_state(endpoint: SessionEndpoint, prepared: PreparedExecution
         or prepared.non_persisting_dry_run
         or checkout is None
         or booley_dir is None
-        or not endpoint._flow_enabled()  # an invalid value is refused before the run starts
+        or not endpoint._flow_enabled()
     ):
         return
+    report_dir = endpoint.args.report_dir
     state_retention.clean_checkout_state(
-        checkout, booley_dir, flow=endpoint.name, keeps=endpoint.report_run_kept
+        checkout,
+        booley_dir,
+        flow=endpoint.name,
+        keeps=endpoint.report_run_kept,
+        report_dir=None if report_dir is None else Path(report_dir),
     )
 
 

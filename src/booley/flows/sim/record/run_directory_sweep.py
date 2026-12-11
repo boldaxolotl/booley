@@ -27,7 +27,7 @@ from booley.flows.sim.record_reports import (
     simulation_record_invocation_lock,
 )
 
-from .checkpoint import checkpoint_manifest, probe_simulation_checkpoint
+from .checkpoint import CheckpointRecovery, checkpoint_manifest, probe_simulation_checkpoint
 from .child_protocol import interrupted_run_directories, recover_interrupted_lanes
 from .run_directory import cleanup_interrupted_run_directory
 
@@ -116,16 +116,34 @@ def simulation_run_kept(invocation: Path) -> bool:
     """
     if os.path.lexists(invocation / _RESUMED_MARKER):
         return True
+    targets = invocation / "targets"
     try:
-        checkpoints = sorted((invocation / "targets").glob("*/simulation.json"))
-        for checkpoint in checkpoints:
-            recovery = probe_simulation_checkpoint(checkpoint)
-            if recovery is not None and not recovery.complete:
+        if not os.path.lexists(targets):
+            return False
+        with os.scandir(targets) as scan:
+            names = sorted(entry.name for entry in scan)
+        for name in names:
+            recovery = probe_simulation_checkpoint(targets / name / "simulation.json")
+            if recovery is not None and (not recovery.complete or _continued(recovery)):
                 return True
     except (OSError, ValueError) as exc:  # SimulationRecordIntegrityError is a ValueError
         logger.info("keeping %s: its Simulation Record cannot be read: %s", invocation, exc)
         return True
     return False
+
+
+def _continued(recovery: CheckpointRecovery) -> bool:
+    """Whether another invocation produced a work item: a resume made before ``.resumed`` existed."""
+    origin = recovery.document.get("origin")
+    origin_id = (
+        cast(Mapping[str, object], origin).get("invocation_id")
+        if isinstance(origin, Mapping)
+        else None
+    )
+    return any(
+        item.result is not None and item.result.get("producer_invocation_id") != origin_id
+        for item in recovery.items
+    )
 
 
 def _sweep_invocation(invocation: Path, project_data: Path, main_dir: Path) -> bool:
