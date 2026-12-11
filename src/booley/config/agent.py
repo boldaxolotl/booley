@@ -536,20 +536,23 @@ def _declared_policies(declared: DeclaredAgent) -> dict[str, str]:
 
 
 def _auth_policies(declared: DeclaredAgent, *, lazy: bool) -> dict[str, str]:
-    """One policy per Agent CLI: the declared one, then the environment hand-off.
+    """One policy per Agent CLI: the declared one, then the issued record or the hand-off.
 
     A hand-written spec's hand-off applies to every Agent CLI, so whichever CLI the
-    launch picks bills under it.
+    launch picks bills under it. Inside a Sandbox every path reads the environment, so
+    Booley's own calls bill as a Specialist launch does; on the host only *lazy* does.
     """
     policies = _declared_policies(declared)
-    if lazy and (recorded := _recorded_cli_policies()):  # an issued spec: the record rules
+    inside = inside_session_runtime()
+    from_env = lazy or inside
+    if from_env and (recorded := _recorded_cli_policies()):  # an issued spec: the record rules
         policies.update(recorded)
     elif gateway_handoff_active():
         policies["codex"] = GATEWAY_AUTH
-    elif lazy and env_auth_handoff() is not None:
+    elif from_env and env_auth_handoff() is not None:
         # A hand-written spec without the CLI record.
         policies.update(dict.fromkeys(AGENT_CLIS, _env_auth()))
-    if not inside_session_runtime():  # the gateway is honored in a Sandbox only
+    if not inside:  # the gateway is honored in a Sandbox only
         policies = {cli: DEFAULT_AUTH if p == GATEWAY_AUTH else p for cli, p in policies.items()}
     return policies
 
@@ -648,7 +651,7 @@ def parse_models_section(
 def resolve_cli_policies(
     data: Mapping[str, Any], *, lazy: bool, keep_retired_auth: bool = False
 ) -> dict[str, str]:
-    """Each Agent CLI's auth policy: ``[agent] auth``, then the environment hand-off.
+    """Each Agent CLI's auth policy: ``[agent] auth``, then the environment.
 
     The ``[agent]`` half of :func:`settings_from_data` (same arguments, same
     ``BackendConfigError`` for a malformed ``[agent]``), without the retired-key check,
@@ -666,8 +669,11 @@ def settings_from_data(
 ) -> AgentSettings:
     """Build and validate settings from a parsed booley.toml, shared by every loader.
 
-    *lazy* is the Specialist-subprocess path: it honors every ``BOOLEY_PRIMARY_AUTH``
-    hand-off. *keep_retired_auth* is :func:`parse_agent_section`'s flag, for Doctor's
+    *lazy* is the Specialist-subprocess path. Inside a Sandbox both paths apply the issued
+    spec's ``BOOLEY_AGENT_CLIS`` record, else the ``BOOLEY_PRIMARY_AUTH`` hand-off, so
+    Booley's own calls (Doctor, the MCP server) bill as a Specialist launch does. On the
+    host only *lazy* reads them; the eager path uses ``[agent] auth`` alone.
+    *keep_retired_auth* is :func:`parse_agent_section`'s flag, for Doctor's
     audits. No source names the default CLI: the launch picks the first usable offered
     CLI, and a ``[models]`` string of either prefix loads. Retired ``[agent]`` CLI keys
     are ignored or refused (:func:`retired_cli_keys`), as is ``BOOLEY_PRIMARY_PROVIDER``.

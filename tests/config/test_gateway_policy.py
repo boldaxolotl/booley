@@ -147,24 +147,25 @@ def test_record_policies_apply_per_cli_over_the_handoff(gateway_container):
     """With a record, ``_auth_policies`` applies it per CLI; the hand-off does not widen it."""
     gateway_container.setenv("BOOLEY_PRIMARY_AUTH", "subscription")
     gateway_container.setenv("BOOLEY_AGENT_CLIS", "claude=subscription,codex=gateway")
-    data = {"agent": {"clis": ["claude", "codex"], "default": "claude"}}
+    data = {"agent": {"auth": "api_key"}}
 
     settings = agent_config.settings_from_data(data, lazy=True)
 
     assert dict(settings.auth) == {"claude": "subscription", "codex": "gateway"}
-    # The toml-only loader (not lazy) still routes Codex, whichever CLI is the default.
-    assert agent_config.settings_from_data(data, lazy=False).auth_for("codex") == "gateway"
+    # Booley's own calls (not lazy) bill in a Sandbox as a Specialist launch does (#7297).
+    assert agent_config.settings_from_data(data, lazy=False).auth == settings.auth
 
 
 def test_gateway_policy_is_not_honored_outside_a_sandbox(gateway_container, tmp_path):
     pin_venue(gateway_container, inside=False)
-    gateway_container.setenv("BOOLEY_AGENT_CLIS", "claude=subscription,codex=gateway")
+    gateway_container.setenv("BOOLEY_AGENT_CLIS", "claude=api_key,codex=gateway")
+    gateway_container.setenv("BOOLEY_PRIMARY_AUTH", "api_key")
     project = tmp_path / "project"
     (project / ".booley").mkdir(parents=True)
-    (project / ".booley" / "booley.toml").write_bytes(
-        b'[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\n'
-    )
+    (project / ".booley" / "booley.toml").write_bytes(b"[agent]\n")
 
-    assert agent_config.load_agent_settings(project).auth_for("codex") == "subscription"
+    # The host reads neither the record nor the hand-off from its own environment.
+    settings = agent_config.load_agent_settings(project)
+    assert dict(settings.auth) == {"claude": "subscription", "codex": "subscription"}
     assert not agent_config.issued_codex_gateway()
     assert not agent_config.gateway_handoff_active()

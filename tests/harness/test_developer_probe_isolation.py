@@ -115,3 +115,29 @@ def test_probe_scratch_failure_is_a_probe_error(sandbox, monkeypatch):
     monkeypatch.setattr(developer_probe, "owned_tempdir", refuse)
     with pytest.raises(developer_probe.ProbeError, match="read-only temp"):
         developer_probe.measure_developer_rss(sandbox)
+
+
+def test_probe_bills_a_hand_written_handoff(sandbox, monkeypatch):
+    """The issue's example (#7297): the probe's Codex backend runs under the hand-off."""
+    (sandbox / ".booley").mkdir(parents=True)
+    (sandbox / ".booley" / "booley.toml").write_bytes(b"")
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
+    monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "api_key")
+    monkeypatch.setenv("OPENAI_API_KEY", "SYNTHETIC_OPENAI_KEY")
+    seen = {}
+
+    def answer(params):
+        config = backend_config.get_backend_config()
+        seen["backend"] = config.backend_for(params.agent_cli)
+        seen["auth"] = dict(config.settings.auth)
+        return AgentResult(output="OK")
+
+    install_agent(monkeypatch, answer)
+    developer_probe.measure_developer_rss(
+        sandbox, getrusage=lambda _who: SimpleNamespace(ru_maxrss=1)
+    )
+
+    assert isinstance(seen["backend"], _codex_backend.CodexBackend)
+    # Eager (Doctor's load) and lazy (a Specialist launch) agree in a Sandbox.
+    assert seen["auth"] == dict(agent_config.settings_from_data({}, lazy=True).auth)
+    assert seen["auth"]["codex"] == "api_key"
