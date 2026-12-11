@@ -749,12 +749,17 @@ def test_specialist_admission_and_run_never_read_or_write_resource_history(
 ) -> None:
     """Specialists reserve fixed memory without reading or writing Resource History (AC2)."""
     from booley.flows import memory_admission
+    from booley.runtime import auth_token
     from booley.specialists.reviewer import ReviewerSpecialist
     from tests.mcp_tools.reviewer_support import install_agent
     from tests.memory_budget_support import pin_budget
 
     pin_budget(monkeypatch, 2048)
     monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
+    # The scripted agent stands in for the provider; the launch still checks for a sign-in.
+    monkeypatch.setattr(  # boundary: the host's Agent CLI sign-ins
+        auth_token, "cli_logged_in", lambda *_a, **_kw: True
+    )
     dut = tmp_path / "rtl" / "dut.sv"
     dut.parent.mkdir(parents=True, exist_ok=True)
     dut.write_text("// authored\n", encoding="utf-8", newline="\n")
