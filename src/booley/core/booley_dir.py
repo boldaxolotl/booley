@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 
+from booley.core.atomic_files import Durability, atomic_replace_bytes
 from booley.core.booley_dir_parts import (
     BUILD,
     LEFTOVER_GIT,
@@ -50,7 +51,6 @@ from booley.core.booley_layout import (
 )
 from booley.core.checkout_role import require_project_checkout
 from booley.core.directories import missing_directories, safe_rmtree
-from booley.core.sharing_retry import replace_file
 
 logger = logging.getLogger(__name__)
 
@@ -223,17 +223,14 @@ def _is_self_ignoring(gitignore: Path) -> bool:
 
 
 def _replace_gitignore(folder: Path) -> None:
-    # replace_file swaps a link itself, never its target; unlike atomic_write_text,
-    # nothing here recreates a folder or Booley Directory removed meanwhile.
-    descriptor, name = tempfile.mkstemp(prefix=".gitignore.", suffix=".tmp", dir=folder)
-    staged = Path(name)
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(SELF_IGNORING_GITIGNORE.encode())
-        replace_file(staged, folder / ".gitignore")
-    finally:
-        with suppress(FileNotFoundError):
-            staged.unlink()
+    # The replace swaps a link itself, never its target; create_parent=False keeps a
+    # folder or Booley Directory removed meanwhile removed.
+    atomic_replace_bytes(
+        folder / ".gitignore",
+        SELF_IGNORING_GITIGNORE.encode(),
+        durability=Durability.NONE,
+        create_parent=False,
+    )
 
 
 def _write_staged_gitignore(staging: Path) -> None:

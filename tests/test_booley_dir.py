@@ -901,18 +901,23 @@ def test_build_folder_never_recreates_a_booley_directory_removed_while_staging(
     booley.mkdir()
     if existing:
         (booley / name).mkdir()
-    staged = "mkstemp" if existing else "mkdtemp"
-    real = getattr(booley_dir_module.tempfile, staged)
+        real_check = booley_dir_module._is_self_ignoring  # pyright: ignore[reportPrivateUsage]
 
-    def removed_meanwhile(**kwargs: str) -> object:
-        if existing:  # mkstemp's open handle would keep Windows from removing the folder
+        def removed_before_repair(gitignore: Path) -> bool:
+            result = real_check(gitignore)
             shutil.rmtree(booley)
-            return real(**kwargs)
-        staging = real(**kwargs)
-        shutil.rmtree(booley)
-        return staging
+            return result
 
-    monkeypatch.setattr(booley_dir_module.tempfile, staged, removed_meanwhile)
+        monkeypatch.setattr(booley_dir_module, "_is_self_ignoring", removed_before_repair)
+    else:
+        real_mkdtemp = booley_dir_module.tempfile.mkdtemp
+
+        def removed_after_staging(**kwargs: str) -> str:
+            staging = real_mkdtemp(**kwargs)
+            shutil.rmtree(booley)
+            return staging
+
+        monkeypatch.setattr(booley_dir_module.tempfile, "mkdtemp", removed_after_staging)
     with pytest.raises(FileNotFoundError):
         create(booley)
     assert not booley.exists()
