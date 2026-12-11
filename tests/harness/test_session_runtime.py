@@ -722,6 +722,29 @@ class TestUp:
         # The hook's output and warning reach the `session up` terminal only uncaptured.
         assert capfd.readouterr().out.count("hook output") == len(setup)
         assert "superseded" not in caplog.text
+        # T3 Code's worktree folder ignores itself before the Sandbox can serve it.
+        assert (workspace / ".booley" / "t3-worktrees" / ".gitignore").read_bytes() == b"*\n"
+
+    @pytest.mark.parametrize("rebuild", [False, True], ids=["reuse", "rebuild"])
+    def test_up_repairs_t3_worktrees_and_refuses_one_that_is_not_a_folder(
+        self, workspace: Path, attached: SimpleNamespace, rebuild: bool
+    ) -> None:
+        docker = attached.docker
+        _running_headless(docker, workspace)
+        worktrees = workspace / ".booley" / "t3-worktrees"
+        if not rebuild:
+            worktrees.mkdir()
+            sr.ensure(workspace, ui=False)
+            assert (worktrees / ".gitignore").read_bytes() == b"*\n"
+            shutil.rmtree(worktrees)
+        worktrees.write_bytes(b"not a folder")
+        docker.forget_calls()
+
+        with pytest.raises(sr.SessionError, match="t3-worktrees"):
+            sr.ensure(workspace, rebuild=rebuild, ui=False)
+
+        assert worktrees.read_bytes() == b"not a folder"
+        assert not any(call[0] in {"stop", "rm", "run"} for call in _changes(docker))
 
     def test_a_sandbox_recreated_after_down_keeps_its_t3_code_state(
         self, workspace: Path, started: FakeDocker
@@ -2943,6 +2966,7 @@ def project_sandbox_resolution(workspace, monkeypatch, fake_docker):
 
     # The host issuance store and its stamp lie outside these entry points.
     monkeypatch.setattr(runtime_spec, "validate_issued", _validate_issued)
+    (workspace / ".booley").mkdir(exist_ok=True)  # the issuance's bind source
     return fixture
 
 
