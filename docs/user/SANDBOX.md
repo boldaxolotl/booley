@@ -388,9 +388,7 @@ variables or first run `booley auth --cli codex`,
 again.
 
 Booley's tools and skills work in both CLIs, so a plain `claude` or `codex` in
-a container terminal has them. A Specialist runs on the CLI its
-[`[models]`](CONFIG.md#model-selection-models) entry names, else on the first
-CLI with a usable sign-in or key, Claude Code first.
+a container terminal has them.
 
 After changing `auth`,
 [apply the change](#after-changing-sandbox-settings). Changing `auth` changes

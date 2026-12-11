@@ -158,8 +158,8 @@ runs as a T3 Code thread, which can have its own worktree
 
 The MCP surface is the same for every Agent CLI. Every Sandbox offers both
 Claude Code and Codex; a Specialist without a `[models]` entry runs on the
-first usable one, Claude Code first. Configuration is under
-[`[agent]`](../user/CONFIG.md#agent-clis-agent) and
+first usable one, Claude Code first. Billing is under
+[`[agent]`](../user/CONFIG.md#agent-clis-agent), Specialist models under
 [`[models]`](../user/CONFIG.md#model-selection-models); sign-in and billing
 are in [SETUP.md](../user/SETUP.md#sign-in-and-billing).
 

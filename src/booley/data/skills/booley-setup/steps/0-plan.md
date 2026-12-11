@@ -822,7 +822,7 @@ Refine the decision sheet with concrete options and their tradeoffs:
   decision that depends on it. The current **frontier** is every unresolved
   decision whose prerequisites are already settled. High-impact choices such
   as flow routing, TB flavor, image/toolchain, and the **agent backend** (row
-  19, `claude` vs `codex`) naturally sit near the roots because reversing one
+  19, the billing policy) naturally sit near the roots because reversing one
   late would invalidate much of the sheet.
 - **Ask the whole frontier in one round**, then wait for the user's answers.
   Every question carries a recommended answer, the evidence behind it, and the

@@ -346,6 +346,20 @@ def test_codex_on_the_gateway_never_gateways_claude(tmp_path, monkeypatch):
     assert audit.policy("claude") == "subscription"
 
 
+@pytest.mark.parametrize(
+    "models",
+    [{"reviewer": " gpt-6.1-sol "}, {"reviewer": [" gpt-6.1-sol "]}],
+    ids=["string", "list"],
+)
+def test_padded_models_entry_audits_its_cli(tmp_path, models):
+    """A padded ``[models]`` entry loads stripped, so Doctor audits the CLI it runs on."""
+    from booley.harness import doctor, doctor_agent_credentials
+
+    project = doctor.ProjectAudit(tmp_path, tmp_path / ".booley", {"models": models}, "")
+
+    assert doctor_agent_credentials._agent_audit(project, None).allowed == ("claude", "codex")
+
+
 def test_auto_choice_does_not_undo_a_refused_agent_table(tmp_path, monkeypatch):
     from booley.config.agent_app import AgentAppChoice
     from booley.harness import doctor_agent_credentials

@@ -108,9 +108,9 @@ Teams settle on different Agent CLIs, and per-token API billing adds up in
 a token-hungry workflow like RTL development. Booley works with either
 Agent CLI: **Codex CLI** (OpenAI) or **Claude Code** (Anthropic). Every
 Sandbox offers both, and you pick the one a thread runs on in Booley UI
-([details](CONFIG.md#agent-clis-agent)). Each platform brings its own agentic
-runtime, MCP tool integration, and execution model, which Booley drives
-through a unified interface.
+([setup](SETUP.md#open-the-project-in-booley-ui--host)). Each platform
+brings its own agentic runtime, MCP tool integration, and execution model,
+which Booley drives through a unified interface.
 
 Supporting both also lets one vendor's model check the other's work. A model
 reviewing code that the same model wrote tends to share its blind spots; a

@@ -77,8 +77,8 @@ def run_agent_credential_checks(
         reporter.diagnostics(host_doctor.inspect_host_gateway_handoff())
     from booley.config.agent import offered_agent_clis, required_agent_clis
 
-    # Pins apply to gateway-routed Codex only where it is offered
-    # (config.agent._gateway_pin): judge them under Codex's policy then.
+    # Gateway model pins apply to Codex only where the Sandbox offers it:
+    # judge them under Codex's policy then.
     pin_cli = auth_token.APP_CODEX if auth_token.APP_CODEX in offered_agent_clis() else default_cli
     _check_gateway_model_pin(audit.policy(pin_cli), pin_cli, reporter)
 
@@ -362,7 +362,11 @@ def _models_clis(project: ProjectAudit | None) -> set[str]:
         for value in (models or {}).values()
         for entry in (value if isinstance(value, list) else [value])
     )
-    return {cli for entry in entries if isinstance(entry, str) and (cli := cli_for_model(entry))}
+    return {
+        cli
+        for entry in entries
+        if isinstance(entry, str) and (cli := cli_for_model(entry.strip()))
+    }
 
 
 def _agent_audit(project: ProjectAudit | None, auto_choice: AgentAppChoice | None) -> _AgentAudit:
