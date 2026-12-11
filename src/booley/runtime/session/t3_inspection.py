@@ -15,6 +15,7 @@ from booley.core.sandbox_layout import DASHBOARD_PORT
 from booley.runtime import platform_paths, runtime_context
 from booley.runtime.session import incontainer_setup, session_runtime
 from booley.runtime.session.incontainer_setup import T3_PORT
+from booley.runtime.session_errors import RecoveryPendingError
 
 _VERSION_TIMEOUT_S = 30
 _SERVER = f"127.0.0.1:{T3_PORT} in the Sandbox"
@@ -86,7 +87,7 @@ def inspect_ui(project_root: Path) -> DiagnosticReport:
     try:
         # Doctor skips what needs the Sandbox until a lifecycle command recovers it.
         if session_runtime.recovery_pending():
-            raise session_runtime.RecoveryPendingError
+            raise RecoveryPendingError
         state = session_runtime.ui_state(project_root)
     except session_runtime.SessionError as exc:
         findings.skip(f"T3 Code server and relay checks could not run: {exc}")

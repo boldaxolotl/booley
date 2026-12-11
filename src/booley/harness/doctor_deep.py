@@ -241,12 +241,10 @@ def observe_sandbox_identity(
     )
 
 
-def observe_deep_status(
-    project_root: Path, *, container: str | None = None, sandbox_root: Path | None = None
-) -> DeepStatus:
+def observe_deep_status(project_root: Path, *, container: str | None = None) -> DeepStatus:
     """Read and report currency without starting checks or modifying evidence."""
     record = None
     with contextlib.suppress(FileNotFoundError, OSError):
         record = load_deep_record(BooleyPaths.from_ambient(project_root).common_dir)
-    image_id, version = observe_sandbox_identity(sandbox_root or project_root, container)
+    image_id, version = observe_sandbox_identity(project_root, container)
     return evaluate_deep_status(record, version=version, image_id=image_id)

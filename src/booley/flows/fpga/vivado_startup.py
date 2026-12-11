@@ -4,11 +4,10 @@ Takes the Flow runtime request shared with ``booley.flows.runtime_reality`` and
 returns a :class:`DiagnosticReport`; the caller (Doctor) only renders it. The
 owner knows nothing of Doctor, CLI orchestration or rendering.
 
-Permitted effects: one bounded ``sh -c`` through the request's Sandbox command
-builder (which may start the Project's Sandbox) that starts ``vivado -mode
-batch`` on a Tcl script and requires this attempt's marker. The outer timeout is
-30 s; the inner ``timeout`` is 27 s plus a 2 s kill-after and kills the tool's
-whole process group. The Tcl script and Vivado's side files live in a
+Permitted effects: one bounded ``sh -c``, run in place in the current Sandbox,
+that starts ``vivado -mode batch`` on a Tcl script and requires this attempt's
+marker. The outer timeout is 30 s; the inner ``timeout`` is 27 s plus a 2 s
+kill-after and kills the tool's whole process group. The Tcl script and Vivado's side files live in a
 Sandbox-local temporary directory the script removes on exit. Never raises on a
 failed probe.
 """
@@ -21,8 +20,8 @@ import subprocess
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.flows.runtime_reality import FlowRuntimeInspectionRequest
-from booley.runtime import session
 from booley.runtime.platform_paths import run_captured_bounded
+from booley.runtime.sandbox_apply import in_sandbox_steps
 
 __all__ = ["inspect_vivado_startup"]
 
@@ -30,28 +29,19 @@ __all__ = ["inspect_vivado_startup"]
 def inspect_vivado_startup(request: FlowRuntimeInspectionRequest) -> DiagnosticReport:
     """Require this attempt's Tcl marker from a bounded actual batch startup."""
     findings = Findings()
-    label = "fpga: Vivado batch startup"
-    if not request.runtime_available:
-        findings.skip(f"{label} - container runtime unavailable")
-        return findings.report()
+    label = f"{request.flow_name}: Vivado batch startup"
     marker = "BOOLEY_VIVADO_STARTUP_" + secrets.token_hex(16)
     try:
-        result = run_captured_bounded(
-            request.sandbox_command(_startup_command(marker)), timeout=30
-        )
+        result = run_captured_bounded(_startup_command(marker), timeout=30)
     except subprocess.TimeoutExpired:
         findings.fail(
             f"{label}: runtime did not complete within 30s",
             "check Sandbox transport and Vivado startup",
         )
         return findings.report()
-    except session.SandboxEntrySkippedError as exc:
-        findings.skip(f"{label} skipped - {exc}")
-        return findings.report()
-    except (session.SessionError, subprocess.SubprocessError, OSError) as exc:
+    except (subprocess.SubprocessError, OSError) as exc:
         findings.fail(
-            f"{label}: runtime/probe error: {str(exc)[:500]}",
-            session.sandbox_entry_remedy(request.sandbox_root, exc, checkout=request.project_root),
+            f"{label}: runtime/probe error: {str(exc)[:500]}", f"{in_sandbox_steps()}, then retry"
         )
         return findings.report()
     if result.returncode == 0 and marker in result.stdout.splitlines():
