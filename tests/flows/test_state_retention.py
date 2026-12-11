@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import os
-import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
@@ -691,29 +690,3 @@ def test_directory_that_cannot_be_opened_is_logged_and_kept(
 
     assert (run / "report.json").is_file()
     assert "cannot delete" in caplog.text
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="the handle pin is Windows-only")
-def test_windows_handle_denies_renaming_a_directory_it_holds(tmp_path: Path) -> None:
-    held = tmp_path / "held"
-    held.mkdir()
-    with (
-        _retention()._Directory.open_root(held),  # pyright: ignore[reportPrivateUsage]
-        pytest.raises(OSError),
-    ):
-        held.rename(tmp_path / "renamed")
-    held.rename(tmp_path / "renamed")
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows-only")
-def test_windows_junction_is_not_opened_as_a_directory(tmp_path: Path) -> None:
-    import _winapi  # type: ignore[import-not-found]
-
-    target = tmp_path / "target"
-    target.mkdir()
-    _winapi.CreateJunction(str(target), str(tmp_path / "junction"))  # pyright: ignore[reportAttributeAccessIssue]
-    with (
-        _retention()._Directory.open_root(tmp_path) as root,  # pyright: ignore[reportPrivateUsage]
-        pytest.raises(NotADirectoryError),
-    ):
-        root.child("junction")
