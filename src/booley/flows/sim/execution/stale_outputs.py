@@ -71,17 +71,16 @@ def _covers(pattern: str, path: str) -> bool:
     return _segments_match(pattern_parts, PurePosixPath(posixpath.normpath(path)).parts)
 
 
-def _declared_input_paths(root: Path, declared_inputs: Iterable[TargetInput]) -> list[str]:
-    """Return each declared input's Project path and, inside *root*, its resolved path."""
+def _project_spellings(root: Path, path: Path) -> list[str]:
+    """Spell *path* as given and, when it resolves inside *root*, as resolved there.
+
+    Every link of a symlink chain shares the resolved spelling of its end.
+    """
     resolved_root = root.resolve()
-    paths: list[str] = []
-    for item in declared_inputs:
-        lexical = Path(item.path)
-        paths.append(lexical.as_posix())
-        resolved = (root / lexical).resolve()
-        if resolved.is_relative_to(resolved_root):
-            paths.append(resolved.relative_to(resolved_root).as_posix())
-    return paths
+    resolved = (root / path).resolve()
+    if resolved.is_relative_to(resolved_root):
+        return [path.as_posix(), resolved.relative_to(resolved_root).as_posix()]
+    return [path.as_posix()]
 
 
 def _stale_output_patterns(
@@ -102,7 +101,11 @@ def _stale_output_patterns(
     # A destination is literal; a path with a directory matches no top-level name.
     stale += [glob.escape(name) for name in _copyto_output_names(sim_target_inputs)]
     fixed = [Path(entry).as_posix() for entry in declared if _is_fixed_location(entry)]
-    fixed += [glob.escape(path) for path in _declared_input_paths(root, declared_inputs)]
+    fixed += [
+        glob.escape(spelling)
+        for item in declared_inputs
+        for spelling in _project_spellings(root, Path(item.path))
+    ]
     return stale, [_fixed_location_glob(root, pattern) for pattern in fixed]
 
 
@@ -114,12 +117,12 @@ def stale_top_level_outputs(
     """Return the untracked top-level files of *root* that are stale simulation outputs.
 
     *sim_target_inputs* holds the inputs of each sim Target, whose ``copyto`` destinations
-    are outputs; *declared_inputs* holds the inputs of every Target. A declared input and a
-    fixed ``trace_files`` entry are never named. Empty, with neither iterable read, unless
-    runs use their own run directory.
+    are outputs; *declared_inputs* holds the inputs of every Target. A declared input, a
+    link that leads to one, and a fixed ``trace_files`` entry are never named. Empty, with
+    neither iterable read, unless runs use Run Views.
 
     Raises:
-        RuntimeError: Git cannot list the untracked files.
+        RuntimeError: Git cannot list the untracked files, or an iterable cannot be read.
     """
     # Imported here: ``booley.flows.sim.record`` imports this package.
     from booley.flows.sim.record.own_run_directory import probe_run_view_symlinks, untracked_files
@@ -132,6 +135,10 @@ def stale_top_level_outputs(
         for entry in root.iterdir()
         if not entry.is_dir()
         and any(_covers(pattern, entry.name) for pattern in stale)
-        and not any(_covers(pattern, entry.as_posix()) for pattern in live)
+        and not any(
+            _covers(pattern, (root / spelling).as_posix())
+            for spelling in _project_spellings(root, Path(entry.name))
+            for pattern in live
+        )
     ]
     return untracked_files(root, names)

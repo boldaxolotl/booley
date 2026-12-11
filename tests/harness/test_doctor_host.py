@@ -32,13 +32,16 @@ from tests.harness.doctor_run_support import (
 from tests.harness.test_doctor import (
     _LF_FILE,
     _answer_command,
+    _core,
     _docker_helper_uses_subprocess_run,  # noqa: F401  autouse fixture
     _findings,
     _inspect_line_endings,
     _line_endings_repo,
     _recheckout,
+    _rows,
     _stale_findings,
     _stale_output_project,
+    _target,
     doctor_project,
     prepared_worktree,
 )
@@ -754,6 +757,48 @@ def test_stale_top_level_sim_outputs_are_named_for_deletion(tmp_path, monkeypatc
     # Declared Target inputs, fixed trace_files entries, and tracked files stay out of the advice.
     live = {"stim.vcd", "alias.vcd", "ref.hex", "live.vcd", "sandbox.vcd", *tracked}
     assert not live & set(finding.message.rsplit(": ", 1)[1].split(", "))
+
+
+def test_stale_outputs_spare_the_inputs_of_a_target_that_shares_a_name(tmp_path, monkeypatch):
+    _stale_output_project(tmp_path, monkeypatch)
+    # Its lint_data sorts after design's, so the by-name Target enumeration keeps design's.
+    filesets = "  rtl: {files: [rtl/dut.sv]}\n  extra: {file_type: user, files: [shared.vcd]}\n"
+    targets = _target("lint_data", flow="lint", filesets="rtl, extra", top="dut")
+    (tmp_path / "other.core").write_text(
+        _core("other", targets, filesets), encoding="utf-8", newline="\n"
+    )
+    (tmp_path / "shared.vcd").write_text("x\n", encoding="utf-8", newline="\n")
+
+    [finding] = _stale_findings(run_doctor(tmp_path))
+
+    assert finding.message.endswith(": boot.hex, dump.vcd, lut[1].hex, results.xml, wave.ghw")
+
+
+def test_stale_outputs_spare_each_link_that_leads_to_a_declared_input(tmp_path, monkeypatch):
+    _stale_output_project(tmp_path, monkeypatch)
+    # The declared sim/ref.vcd -> ../alias.vcd now continues -> sim/ref.bin.
+    (tmp_path / "alias.vcd").unlink()
+    (tmp_path / "alias.vcd").symlink_to(Path("sim") / "ref.bin")
+
+    [finding] = _stale_findings(run_doctor(tmp_path))
+
+    assert finding.message.endswith(": boot.hex, dump.vcd, lut[1].hex, results.xml, wave.ghw")
+
+
+def test_stale_output_check_skips_when_a_target_cannot_be_inspected(tmp_path, monkeypatch):
+    _stale_output_project(tmp_path, monkeypatch)
+    # No toplevel: inspecting lint_broken fails, so the files it reads are unknown.
+    filesets = "  rtl: {files: [rtl/dut.sv]}\n  extra: {file_type: user, files: [broken.vcd]}\n"
+    targets = "  lint_broken:\n    flow: lint\n    filesets: [rtl, extra]\n"
+    (tmp_path / "broken.core").write_text(
+        _core("broken", targets, filesets), encoding="utf-8", newline="\n"
+    )
+    (tmp_path / "broken.vcd").write_text("x\n", encoding="utf-8", newline="\n")
+
+    result = run_doctor(tmp_path)
+
+    assert _rows(result, Severity.SKIP, "Target 'lint_broken' cannot be inspected")
+    assert not _stale_findings(result)
 
 
 def test_stale_sim_output_finding_needs_run_views_and_a_stale_file(tmp_path, monkeypatch):

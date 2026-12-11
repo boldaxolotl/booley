@@ -223,10 +223,14 @@ class _CoreAuditInputs:
         self._inspections: dict[str, TargetInspection] = {}
 
     def inspection_for(self, name: str) -> TargetInspection:
+        """Return the inspection of the Target enumerated as *name*."""
+        return self.inspection_of(self.refs[name])
+
+    def inspection_of(self, handle: TargetHandle) -> TargetInspection:
         """Return one Target inspection, reading it once per audit."""
-        if name not in self._inspections:
-            self._inspections[name] = self.catalog.inspect(self.refs[name])
-        return self._inspections[name]
+        if handle.identity not in self._inspections:
+            self._inspections[handle.identity] = self.catalog.inspect(handle)
+        return self._inspections[handle.identity]
 
 
 def _announce_long_check(label: str, expectation: str) -> None:
@@ -2368,15 +2372,18 @@ def _sim_target_inputs(
             continue  # Source diagnostics own unavailable inspections.
 
 
-def _declared_target_inputs(
-    refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
-) -> Iterator[TargetInput]:
-    """Yield the declared inputs of every Target Doctor can inspect."""
-    for name in sorted(refs):
+def _declared_target_inputs(inputs: _CoreAuditInputs) -> Iterator[TargetInput]:
+    """Yield the declared inputs of every Target, those that share a name included.
+
+    Raises:
+        RuntimeError: a Target cannot be inspected, so the files it reads are unknown.
+    """
+    for handle in inputs.catalog.list():
         try:
-            yield from inputs.inspection_for(name).inputs
-        except (FuseSocError, OSError):
-            continue  # Source diagnostics own unavailable inspections.
+            inspection = inputs.inspection_of(handle)
+        except (FuseSocError, OSError) as exc:
+            raise RuntimeError(f"Target '{handle.selector}' cannot be inspected: {exc}") from exc
+        yield from inspection.inputs
 
 
 def _check_stale_sim_outputs(
@@ -2390,7 +2397,7 @@ def _check_stale_sim_outputs(
 
     try:
         stale = stale_top_level_outputs(
-            audit.root, _sim_target_inputs(refs, inputs), _declared_target_inputs(refs, inputs)
+            audit.root, _sim_target_inputs(refs, inputs), _declared_target_inputs(inputs)
         )
     except RuntimeError as exc:
         audit.skip(f"stale simulation output check skipped - {exc}")

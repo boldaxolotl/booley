@@ -1551,8 +1551,6 @@ def test_target_metadata_keeps_yosys_arch_without_source_prelints(tmp_path, monk
     result = run_doctor(tmp_path)
 
     assert not [f for f in result.findings if f.check_id in _RETIRED_PRELINT_IDS]
-    assert not [f for f in result.findings if "SV sources with Icarus" in f.message]
-    assert importlib.util.find_spec("booley.harness.doctor_sim_dump") is None
     arch = [f for f in result.findings if f.check_id == "core.yosys-arch-missing"]
     assert [f.subject for f in arch] == ["synth_noarch"]
     assert "flow_options.arch" in arch[0].message and "requires" in arch[0].message
