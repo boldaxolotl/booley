@@ -98,7 +98,7 @@ def _initialize(
         project_root=root, check_only=check_only, interactive=False, show_step_banners=False
     )
     request = init_cmd.ProjectInitialization(
-        None,
+        init_cmd.AgentSelection({"claude": "subscription", "codex": "subscription"}),
         root / ".booley" / "booley.toml",
         lambda: init_cmd.ProjectFacts(sandbox),
         reconcile_interactive_files=False,

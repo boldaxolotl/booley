@@ -1,6 +1,6 @@
 # Greenfield setup choices
 
-Set up this new UART IP. Run plain `booley init` with the provider I picked, then
+Set up this new UART IP. Run plain `booley init`, then
 `/booley-setup new` on the host; it runs `booley init --scaffold` with Verilator for
 simulation and lint, a SystemVerilog testbench and ASIC support, and then continues
 inside the Sandbox. My choices are already made, so you don't need to ask:

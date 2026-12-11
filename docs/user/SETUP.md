@@ -95,20 +95,18 @@ booley init
 For a new IP, start from an empty repo (`mkdir my_ip && cd my_ip && git init`).
 When init finds no RTL, its closing advice points you at `/booley-setup new`.
 
-Init asks which default Agent CLI (`claude` or `codex`) this project uses;
-press Enter to accept `claude`. It records the auth policy (`subscription` or
-`api_key`) itself from the credentials it finds for each CLI; see
-[Sign-in and billing](#sign-in-and-billing). Pass either choice as a flag to
-skip the detection or the question:
+Every Sandbox offers both Claude Code and Codex, and each bills your
+subscription unless you say otherwise; see
+[Sign-in and billing](#sign-in-and-billing). To bill every Agent CLI through
+its API key, pass the policy as a flag:
 
 ```bash
-booley init --provider codex --auth subscription
+booley init --auth api-key
 ```
 
-The choice is recorded in the `[agent]` table of `.booley/booley.toml`, as
-`default` and `auth`. The flag spells the policy `api-key`; the file spells it
-`api_key`. Re-running init keeps an explicit value; to
-change it later, edit that table (see [CONFIG.md](CONFIG.md)).
+The flag spells the policy `api-key`; `.booley/booley.toml` spells it
+`api_key`. Re-running init keeps an explicit value; to change it later, edit
+the `[agent]` table (see [CONFIG.md](CONFIG.md)).
 
 `booley init` is safe to re-run. It never overwrites a hand-edited
 `.booley/docker/{Dockerfile,requirements.txt}` (one missing its
@@ -116,8 +114,8 @@ change it later, edit that table (see [CONFIG.md](CONFIG.md)).
 Initialization walks through:
 
 1. Creates `.booley/` with starter config files
-2. Records your default Agent CLI and auth policy
-3. Checks credentials for each Agent CLI the Project allows
+2. Records the auth policy when you pass `--auth api-key`
+3. Checks the API key of each Agent CLI billed by API key
 4. Prepares the Project's Sandbox Image: the Docker image your agent and EDA
    tools run in, built on top of Booley's base image
 5. Sets the repository's Git options for line endings and worktrees
@@ -126,34 +124,24 @@ Initialization walks through:
 `booley init --check-only` reports what init would change and changes nothing.
 It exits 0 when everything is current, 1 when work is pending or a required
 `api_key` CLI has no key, and 2 when the check cannot finish or the
-environment is invalid. A required Agent CLI is the default, or one a
-`[models]` entry runs a Specialist on; another `api_key` CLI in `clis` without
-a key gets a warning only. `subscription` sign-in is checked inside the
-Sandbox, not on the host.
+environment is invalid. A required Agent CLI is one a `[models]` entry runs a
+Specialist on; any other `api_key` CLI without a key gets a warning only.
+`subscription` sign-in is checked inside the Sandbox, not on the host.
 
 ### Sign-in and billing
 
-The Developer Agent runs on an Agent CLI, Claude Code (the default) or Codex,
-and Booley bills it through a **subscription** or an **API key**. Init
-detects which one each CLI has and records it in `.booley/booley.toml`:
+The Developer Agent runs on an Agent CLI, Claude Code or Codex, and Booley
+bills it through a **subscription** or an **API key**. A missing `auth` bills
+the subscription, and an exported API key is ignored. `booley init --auth
+api-key` records the API key as the payer in `.booley/booley.toml`:
 
 ```toml
 [agent]
-default = "claude"      # or "codex"
-auth = "subscription"   # or "api_key"
+auth = "api_key"
 ```
 
-Init records `subscription` for a CLI that has only a login and `api_key` for
-one that has only a key (a Claude OAuth token counts as a login, a Codex
-`booley auth` token as a key). When a CLI has both, it asks (Enter picks
-`subscription`); without a terminal it records `subscription` and says so.
-With neither, it records `subscription` and prints how to sign in.
-
-Init records the choice so `booley doctor` can check it. A missing `auth` bills
-the subscription, and an exported API key is ignored. A Project that runs a
-Specialist on a second Agent CLI can bill each CLI differently. All values and
-Doctor grading rules are in
-[CONFIG.md](CONFIG.md#pinning-what-bills-agent-auth).
+A Project can bill each CLI differently. All values and Doctor grading rules
+are in [CONFIG.md](CONFIG.md#pinning-what-bills-agent-auth).
 
 To see which login each Agent CLI the Sandbox offers would use, run
 `booley auth --status` in a container terminal inside the Sandbox (or from a
@@ -224,8 +212,8 @@ What lands, wired together and ready to run:
 - `.booley/booley.toml` and [`tests.toml`](TESTS.md), populated rather than
   skeletons
 
-The starter follows a completed plain `booley init`. It keeps the `[agent]`
-table init wrote and doesn't ask for the provider or auth again.
+The starter follows a completed plain `booley init`. It keeps what init
+recorded.
 
 The scaffold refuses to run in a repo that already contains `.core` or RTL
 files, or any configuration beyond what plain init wrote. That's a porting

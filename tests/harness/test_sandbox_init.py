@@ -57,7 +57,9 @@ def _publish(publisher: Path) -> None:
     (publisher / ".gitignore").write_bytes(b"/.booley\n")
     ctx = InitContext(project_root=publisher, interactive=False, show_step_banners=False)
     config_path = booley_dir / "booley.toml"
-    selection = init_cmd.AgentSelection("claude", "subscription", auth_record="subscription")
+    selection = init_cmd.AgentSelection(
+        {"claude": "subscription", "codex": "subscription"}, auth_record="subscription"
+    )
     request = init_cmd.ProjectInitialization(
         selection,
         config_path,
@@ -205,20 +207,36 @@ def test_sandbox_init_keeps_agent_settings_or_replaces_visitor(
     assert kept or b'auth = "subscription"' in text
 
 
-def test_sandbox_init_fills_missing_default_cli_from_agent_app(
-    project: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("app", "handoff_auth", "recorded"),
+    [
+        pytest.param("claude", None, True, id="claude"),
+        pytest.param("codex", None, True, id="codex"),
+        # `auto` resolves per start, after onCreateCommand, so init cannot name the CLI.
+        pytest.param("auto", "subscription", False, id="auto"),
+        pytest.param("gemini", None, False, id="unknown-app"),
+        pytest.param(None, None, False, id="no-app"),
+    ],
+)
+def test_sandbox_init_writes_no_default_cli(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    app: str | None,
+    handoff_auth: str | None,
+    recorded: bool,
 ) -> None:
-    booley_dir = project / ".booley"
-    for app in ("claude", "codex"):
-        original = _set_booley_toml(project, '[sandbox]\nmemory = "8g"\n')
+    """A spec hand-off names no default CLI (ADR 0110); it only decides who needs an `auth`."""
+    original = _set_booley_toml(project, '[sandbox]\nmemory = "8g"\n')
+    if app is not None:
         monkeypatch.setenv("BOOLEY_AGENT_APP", app)
+    if handoff_auth is not None:
+        monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", handoff_auth)
+    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
 
-        assert _booley_init(project, monkeypatch) == 0, app
+    assert _booley_init(project, monkeypatch) == 0
 
-        assert booley_dir.joinpath("booley.toml").read_bytes() == (
-            original + f'\n[agent]\ndefault = "{app}"\nauth = "subscription"\n'.encode()
-        )
-        assert _git(booley_dir, "status", "--porcelain") == " M booley.toml\n"
+    expected = original + (b'\n[agent]\nauth = "subscription"\n' if recorded else b"")
+    assert (project / ".booley" / "booley.toml").read_bytes() == expected
 
 
 def test_sandbox_init_records_detected_auth(
@@ -226,6 +244,8 @@ def test_sandbox_init_records_detected_auth(
 ) -> None:
     config = project / ".booley" / "booley.toml"
     seed = tmp_path / "absent" / "HOME" / auth_token.TOKEN_SEED_BASENAME["codex"]
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
+    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
     for token, expected in ((None, "subscription"), ("sk-test-key", "api_key")):
         _set_booley_toml(project, '[agent]\ndefault = "codex"\n')
         seed.parent.mkdir(parents=True, exist_ok=True)
@@ -236,22 +256,6 @@ def test_sandbox_init_records_detected_auth(
         assert _booley_init(project, monkeypatch) == 0, expected
 
         assert config.read_bytes() == f'[agent]\ndefault = "codex"\nauth = "{expected}"\n'.encode()
-
-
-def test_sandbox_init_leaves_default_cli_unset_without_a_source(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    for app in (None, "auto", "none", "gemini"):
-        original = _set_booley_toml(project, '[sandbox]\nmemory = "8g"\n')
-        monkeypatch.delenv("BOOLEY_AGENT_APP", raising=False)
-        if app is not None:
-            monkeypatch.setenv("BOOLEY_AGENT_APP", app)
-        capsys.readouterr()
-
-        assert _booley_init(project, monkeypatch) == 0, app
-
-        assert (project / ".booley" / "booley.toml").read_bytes() == original
-        assert "left unset" in capsys.readouterr().out
 
 
 def test_sandbox_init_worktree_policy_follows_local_git(
@@ -269,14 +273,7 @@ def test_sandbox_init_worktree_policy_follows_local_git(
 
 
 @pytest.mark.parametrize(
-    "options",
-    [
-        ["--seed"],
-        ["--force"],
-        ["--scaffold", "uart"],
-        ["--provider", "claude"],
-        ["--auth", "subscription"],
-    ],
+    "options", [["--seed"], ["--force"], ["--scaffold", "uart"], ["--auth", "subscription"]]
 )
 def test_sandbox_init_refuses_host_only_options(
     project: Path,

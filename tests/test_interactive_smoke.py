@@ -251,11 +251,7 @@ def project(host: FakeDocker, tmp_path: Path) -> Path:
 
 
 def _sandbox(project: Path, *, check_only: bool = False, **options: Any) -> init_cmd.StepResult:
-    """Run ``booley init``'s Sandbox step once and return what it recorded.
-
-    Full init always passes the selected app; these issue ``none`` unless *options* name one.
-    """
-    options.setdefault("agent_app", "none")
+    """Run ``booley init``'s Sandbox step once and return what it recorded."""
     ctx = init_cmd.InitContext(project_root=project, check_only=check_only, interactive=False)
     # private: `run_init` reaches this step only behind Host Bootstrap, the Sandbox Image
     # and the agent-selection write, reports it only as printed lines, and passes full init's
@@ -293,7 +289,7 @@ def test_sandbox_writes_no_spec_file_and_excludes_claude(project: Path, monkeypa
 
     result = _sandbox(project)
 
-    assert (result.status, result.detail) == ("ok", "app=none")
+    assert (result.status, result.detail) == ("ok", "app=claude")
     assert _spec(project).remote_user == "agent"
     assert not (project / ".devcontainer").exists()
     assert not (project / ".gitignore").exists()
@@ -404,12 +400,26 @@ def _orphaned_relay(project: Path, docker: FakeDocker) -> None:
 
 
 def _mutations(calls: list[list[str]]) -> list[list[str]]:
-    """Calls that would change Docker state: tags, removals, stops and new containers."""
+    """Calls that would change Docker state: tags, removals, stops and new containers.
+
+    The Claude spec's image-contract probe creates an inert container and removes it in
+    the same inspection; that pair leaves nothing behind.
+    """
     changing = {"tag", "rm", "stop", "kill", "create", "start", "connect"}
+
+    def is_create(args: list[str]) -> bool:
+        return args[:2] == ["container", "create"] and "/bin/false" in args
+
+    def is_remove(args: list[str]) -> bool:
+        return args[:4] == ["container", "rm", "-f", "-v"]
+
+    # Exempt the probe only when every creation has its removal.
+    paired = sum(map(is_create, calls)) == sum(map(is_remove, calls))
     return [
         args
         for args in calls
-        if changing & set(args[:2]) or (args[0] == "run" and "--rm" not in args)
+        if (changing & set(args[:2]) or (args[0] == "run" and "--rm" not in args))
+        and not (paired and (is_create(args) or is_remove(args)))
     ]
 
 
@@ -439,11 +449,13 @@ def test_rerun_reports_pending_work_and_check_only_does_none_of_it(
         os.utime(path, ns=(1_000_000_000, 1_000_000_000))
     host.forget_calls()
     before = _tree(tmp_path)
+    containers = dict(host.containers)
 
     result = _sandbox(project, check_only=check_only)
 
     assert result.status == status and detail in result.detail
     assert _tree(tmp_path) == before
+    assert dict(host.containers) == containers
     assert _mutations(host.calls) == []
 
 
@@ -480,7 +492,7 @@ def test_init_on_a_fresh_checkout_writes_nothing(
     if image is not None:
         stub_host_images(monkeypatch, _current_image(project) if image else None)
 
-    assert seed_init(project, seed=seed, check_only=not seed, provider="codex") == rc
+    assert seed_init(project, seed=seed, check_only=not seed) == rc
 
     assert [path.name for path in project.iterdir()] == [".git"]
     out = capsys.readouterr().out
@@ -502,7 +514,7 @@ def test_seed_without_project_data_fails_closed(
     monkeypatch.setattr(init_cmd.nangate_pdk, "cache_root", lambda: tmp_path / "pdk")
     stub_host_images(monkeypatch, _current_image(project))
 
-    assert seed_init(project, check_only=check_only, provider="codex") == 2
+    assert seed_init(project, check_only=check_only, auth="api_key") == 2
     failed = "interactive — " if check_only else "agent_config — Booley Directory missing"
     assert f"✗  {failed}" in capsys.readouterr().out
     assert not booley_dir.exists()
@@ -513,4 +525,4 @@ def test_an_unnamed_sandbox_app_is_claude_never_an_installed_cli(project, tmp_pa
     """booley.toml names no Agent CLI (ADR 0110): an unnamed app is Claude, whatever is installed."""
     PathToolFake.install(tmp_path / "bin", "codex", monkeypatch)
 
-    assert _sandbox(project, agent_app=None).detail == "app=claude"
+    assert _sandbox(project).detail == "app=claude"

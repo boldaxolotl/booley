@@ -59,9 +59,9 @@ def test_seed_retains_ancestor_project_resolution(tmp_path, monkeypatch):
     child.mkdir()
     stub_host_images(monkeypatch)
 
-    seed_init(child)
+    seed_init(child, auth="api_key")
 
-    assert parent_config.read_bytes() == b'[agent]\nprovider = "codex"\nauth = "subscription"\n'
+    assert parent_config.read_bytes() == b'[agent]\nprovider = "codex"\nauth = "api_key"\n'
     assert not (child / ".booley").exists()
 
 
@@ -73,7 +73,7 @@ def test_seed_ignores_other_project(tmp_path, monkeypatch):
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.chdir(tmp_path / "other")
 
-    rc = init_cmd.run_init(argparse.Namespace(seed=True, provider=None, auth=None), uninit)
+    rc = init_cmd.run_init(argparse.Namespace(seed=True, auth=None), uninit)
 
     assert rc == 2
     assert other_config.read_bytes() == b'[agent]\nprovider = "codex"\n'
@@ -100,15 +100,12 @@ def test_nested_child_run_init_isolates_every_project_write(tmp_path, monkeypatc
 
     sandbox_calls, docker_calls = _stub_nested_init_services(tmp_path, monkeypatch)
 
-    args = argparse.Namespace(
-        seed=False, provider="codex", auth="subscription", skip_credentials=True
-    )
+    args = argparse.Namespace(seed=False, auth="api_key", skip_credentials=True)
     assert init_cmd.run_init(args, child) == 0
 
     child_config = child / ".booley" / "booley.toml"
     content = child_config.read_text(encoding="utf-8")
-    assert 'default = "codex"' in content
-    assert 'auth = "subscription"' in content
+    assert 'auth = "api_key"' in content
     assert not (child_config.parent / "tickets").exists()
     assert parent_config.read_text(encoding="utf-8") == original
     assert set(parent_booley_dir.iterdir()) == parent_entries
@@ -124,7 +121,6 @@ def test_nested_child_run_init_isolates_every_project_write(tmp_path, monkeypatc
     assert sandbox_calls == [
         {
             "nangate_pdk_root": tmp_path / "pdk",
-            "agent_app": "codex",
             "runtime_image_id": _SANDBOX_IMAGE,
             "init_will_create_booley_dir": True,
         }
@@ -160,9 +156,7 @@ def test_full_init_without_a_verified_image_probes_no_git_version(tmp_path, monk
         "booley-sandbox-riscv", _SANDBOX_IMAGE, init_cmd.ImageLifecycleStatus.STALE
     )
     sandbox_calls, docker_calls = _stub_nested_init_services(tmp_path, monkeypatch, stale)
-    args = argparse.Namespace(
-        seed=False, provider="claude", auth="subscription", skip_credentials=True
-    )
+    args = argparse.Namespace(seed=False, auth="subscription", skip_credentials=True)
 
     init_cmd.run_init(args, tmp_path)
 
@@ -209,7 +203,7 @@ def test_check_only_predicts_the_link_policy_only_from_a_known_git(
     # Private seam: the host Git version is the real `git --version`; no run_init input sets it.
     monkeypatch.setattr(git_repo_policy, "_host_git_version", lambda: host_git)
     args = argparse.Namespace(
-        seed=False, check_only=True, provider="claude", auth="subscription", skip_credentials=True
+        seed=False, check_only=True, auth="subscription", skip_credentials=True
     )
 
     assert init_cmd.run_init(args, tmp_path) == 1
@@ -255,75 +249,82 @@ _TABLE_COMMENTS = (
     b'[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\n\n'
     b'[agent.auth]\n# billing\nclaude = "api_key"  # keep\ncodex = "auto"\n\n[flows]\nx = 1\n'
 )
+_AUTH_TABLE = b'[agent.auth]\nclaude = "subscription"\ncodex = "api_key"\n'
+_API_KEY = {"auth": "api_key"}
 
 
 @pytest.mark.parametrize(
     ("before", "flags", "after"),
     [
-        pytest.param(
-            None, {}, b'[agent]\ndefault = "claude"\nauth = "subscription"\n', id="missing-file"
-        ),
+        pytest.param(None, {}, None, id="missing-file"),
+        pytest.param(None, _API_KEY, b'[agent]\nauth = "api_key"\n', id="auth-flag-fresh"),
         pytest.param(
             b"# c\n[flows.sim]\nenabled = false\n",
-            {},
-            b"# c\n[flows.sim]\nenabled = false\n"
-            b'\n[agent]\ndefault = "claude"\nauth = "subscription"\n',
+            _API_KEY,
+            b'# c\n[flows.sim]\nenabled = false\n\n[agent]\nauth = "api_key"\n',
             id="no-agent-table",
         ),
         pytest.param(
             b'[agent]\nprovider = "claude"\n',
-            {},
-            b'[agent]\nprovider = "claude"\nauth = "subscription"\n',
+            _API_KEY,
+            b'[agent]\nprovider = "claude"\nauth = "api_key"\n',
             id="provider-only",
         ),
         pytest.param(
             b'[agent]\nauth = "subscription"\n',
             {},
-            b'[agent]\nauth = "subscription"\ndefault = "claude"\n',
-            id="auth-without-default",
+            b'[agent]\nauth = "subscription"\n',
+            id="auth-kept",
         ),
         pytest.param(
+            b"[sandbox]\nenabled = true\n",
+            {"auth": "subscription"},
+            b"[sandbox]\nenabled = true\n",
+            id="subscription-flag-writes-nothing",
+        ),
+        pytest.param(_AUTH_TABLE, {}, _AUTH_TABLE, id="auth-table-kept"),
+        pytest.param(
             b'[agent]\nprovider = "codex"\n\n[sandbox]\nenabled = true\n',
-            {},
-            b'[agent]\nprovider = "codex"\nauth = "subscription"\n\n[sandbox]\nenabled = true\n',
+            _API_KEY,
+            b'[agent]\nprovider = "codex"\nauth = "api_key"\n\n[sandbox]\nenabled = true\n',
             id="trailing-blank",
         ),
         pytest.param(
             b'[agent]\nprovider = "codex"\n[sandbox]\nenabled = true\n',
-            {},
-            b'[agent]\nprovider = "codex"\nauth = "subscription"\n[sandbox]\nenabled = true\n',
+            _API_KEY,
+            b'[agent]\nprovider = "codex"\nauth = "api_key"\n[sandbox]\nenabled = true\n',
             id="no-blank",
         ),
         pytest.param(
             b'[sandbox]\nenabled = true\n\n[agent]\nprovider = "codex"\n\n',
-            {},
-            b'[sandbox]\nenabled = true\n\n[agent]\nprovider = "codex"\nauth = "subscription"\n\n',
+            _API_KEY,
+            b'[sandbox]\nenabled = true\n\n[agent]\nprovider = "codex"\nauth = "api_key"\n\n',
             id="last-table",
         ),
         pytest.param(
             b'[agent]\nprovider = "codex"\nnotes = [\n  ["a", "b"],\n]\n\n[sandbox]\n',
-            {},
+            _API_KEY,
             b'[agent]\nprovider = "codex"\nnotes = [\n  ["a", "b"],\n]\n'
-            b'auth = "subscription"\n\n[sandbox]\n',
+            b'auth = "api_key"\n\n[sandbox]\n',
             id="nested-array",
         ),
         pytest.param(
             b'[agent]\nprovider = "codex"\n\n# sandbox settings\n[sandbox]\nenabled = true\n',
-            {},
-            b'[agent]\nprovider = "codex"\n\n# sandbox settings\nauth = "subscription"\n'
+            _API_KEY,
+            b'[agent]\nprovider = "codex"\n\n# sandbox settings\nauth = "api_key"\n'
             b"[sandbox]\nenabled = true\n",
             id="comment-before-header",
         ),
         pytest.param(
             b'[agent.git]\nname = "E"\n',
-            {},
-            b'[agent]\ndefault = "claude"\nauth = "subscription"\n\n[agent.git]\nname = "E"\n',
+            _API_KEY,
+            b'[agent]\nauth = "api_key"\n\n[agent.git]\nname = "E"\n',
             id="agent-git-only",
         ),
         pytest.param(
             _AGENT_GIT,
-            {},
-            _AGENT_GIT.replace(b'"claude"\n\n', b'"claude"\nauth = "subscription"\n\n', 1),
+            _API_KEY,
+            _AGENT_GIT.replace(b'"claude"\n\n', b'"claude"\nauth = "api_key"\n\n', 1),
             id="agent-git-identity",
         ),
         pytest.param(
@@ -340,48 +341,30 @@ _TABLE_COMMENTS = (
         ),
         pytest.param(
             b'[agent]\ndefault = "claude"\n',
-            {"auth": "api_key"},
+            _API_KEY,
             b'[agent]\ndefault = "claude"\nauth = "api_key"\n',
             id="auth-flag",
         ),
     ],
 )
 def test_init_records_missing_agent_keys(tmp_path, monkeypatch, before, flags, after):
-    """Init adds only the missing ``[agent]`` keys and leaves every other byte alone.
+    """Init writes ``auth`` only for ``--auth api-key`` or a retired ``auto``; every other byte stays.
 
-    New keys land after the table's last non-blank line (40e468e49); the current key
-    ``default`` is written, never the older ``provider`` (#3227); the file keeps LF
-    line endings (#609); a retired ``auto`` is replaced in place, keeping its comment.
+    A new key lands after the table's last non-blank line (40e468e49); a missing or explicit
+    policy is never written, so a recorded ``[agent.auth]`` table is kept as is (ADR 0110); the
+    file keeps LF line endings (#609); a retired ``auto`` is replaced in place, keeping its comment.
     """
     config = project_config(tmp_path, before)
     stub_host_images(monkeypatch)
 
     seed_init(tmp_path, **flags)
 
-    assert config.read_bytes() == after
+    assert (config.read_bytes() if config.exists() else None) == after
 
 
 @pytest.mark.parametrize(
     ("declared", "flags", "message"),
     [
-        pytest.param(
-            b'[agent]\ndefault = "codex"\n',
-            {"provider": "claude"},
-            "--provider=claude conflicts with booley.toml [agent] default='codex'",
-            id="default",
-        ),
-        pytest.param(
-            b'[agent]\nprovider = "codex"\n',
-            {"provider": "claude"},
-            "--provider=claude conflicts with booley.toml [agent] default='codex'",
-            id="provider-alias",
-        ),
-        pytest.param(
-            b'[agent]\nclis = ["codex"]\n',
-            {"provider": "claude"},
-            "--provider=claude conflicts with booley.toml [agent] default='codex'",
-            id="clis",
-        ),
         pytest.param(
             b'[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\n\n'
             b'[agent.auth]\nclaude = "api_key"\ncodex = "auto"\n',
@@ -389,27 +372,29 @@ def test_init_records_missing_agent_keys(tmp_path, monkeypatch, before, flags, a
             "--auth=subscription conflicts with booley.toml [agent] auth=",
             id="auth-table",
         ),
+        pytest.param(
+            b'[agent]\nauth = "api_key"\n',
+            {"auth": "subscription"},
+            "--auth=subscription conflicts with booley.toml [agent] auth='api_key'",
+            id="auth-string",
+        ),
     ],
 )
 def test_conflicting_flag_is_refused(tmp_path, monkeypatch, capsys, declared, flags, message):
-    """The conflict error names the config key `[agent] default`, whichever spelling declared it."""
+    """The conflict error names the config key `[agent] auth` and leaves the file alone."""
     config = project_config(tmp_path, declared)
     reached = stub_host_images(monkeypatch)
 
     seed_init(tmp_path, **flags)
 
     captured = capsys.readouterr()
-    output = captured.out + captured.err
-    assert message in output
-    assert "[agent] provider" not in output
+    assert message in captured.out + captured.err
     assert config.read_bytes() == declared
     assert reached == []
 
 
 @pytest.mark.parametrize("check_only", [False, True], ids=["write", "check-only"])
-def test_seed_hands_the_resolved_provider_to_the_sandbox_step(
-    tmp_path, monkeypatch, capsys, check_only
-):
+def test_seed_reaches_the_sandbox_step(tmp_path, monkeypatch, capsys, check_only):
     from booley.presentation import colors
 
     monkeypatch.setattr(colors, "COLORS_ENABLED", False)
@@ -417,25 +402,21 @@ def test_seed_hands_the_resolved_provider_to_the_sandbox_step(
     stub_host_images(monkeypatch, _CURRENT)
     if not check_only:
         project_config(tmp_path)
-    handed = []
+    reached = []
 
-    def sandbox_step(_ctx, **kwargs):
-        config = tmp_path / ".booley" / "booley.toml"
-        handed.append((kwargs["agent_app"], config.read_bytes() if config.exists() else None))
+    def sandbox_step(_ctx, **_kwargs):
+        reached.append((tmp_path / ".booley" / "booley.toml").exists())
 
     # private: Sandbox Issuance needs Docker.
     monkeypatch.setattr(init_cmd, "_step_sandbox", sandbox_step)
 
-    seed_init(tmp_path, provider="codex", check_only=check_only)
+    seed_init(tmp_path, check_only=check_only)
 
     out = capsys.readouterr().out
-    if check_only:
-        assert handed == [("codex", None)]
-        assert not (tmp_path / ".booley").exists()
-        assert "would record [agent] codex/subscription" in out
-    else:
-        assert handed == [("codex", b'[agent]\ndefault = "codex"\nauth = "subscription"\n')]
-        assert f"Seeding the Sandbox for {tmp_path}\n" in out
+    assert reached == [False]  # nothing to record, so no config is created
+    assert not check_only or not (tmp_path / ".booley").exists()
+    assert "no [agent] auth to record" in out
+    assert check_only or f"Seeding the Sandbox for {tmp_path}\n" in out
 
 
 @pytest.mark.parametrize("inspection", ["fails", "passes"])
@@ -453,7 +434,7 @@ def test_seed_stops_when_existing_guidance_cannot_be_inspected(
         # No portable file state makes the guidance inspection raise.
         monkeypatch.setattr(init_cmd, "plan_guidance_links", unreadable)
 
-    seed_init(tmp_path)
+    seed_init(tmp_path, auth="api_key")
 
     config = (booley_dir / "booley.toml").read_bytes()
     if inspection == "fails":
@@ -461,42 +442,46 @@ def test_seed_stops_when_existing_guidance_cannot_be_inspected(
         assert config == b'[agent]\ndefault = "claude"\n'
         assert reached == []
     else:
-        assert config == b'[agent]\ndefault = "claude"\nauth = "subscription"\n'
+        assert config == b'[agent]\ndefault = "claude"\nauth = "api_key"\n'
         assert reached == [tmp_path]
 
 
-def _select_at_terminal(root, monkeypatch, capsys, *answers):
+_AUTO_CLAUDE = b'[agent.auth]\nclaude = "auto"\n'
+
+
+def _select_at_terminal(root, monkeypatch, capsys, *answers, body=_AUTO_CLAUDE):
     """Run ``booley init --seed`` at a terminal holding *answers*; return its output."""
     use_terminal_stdin(monkeypatch, *answers)
-    project_config(root)
+    project_config(root, body)
     stub_host_images(monkeypatch)
     seed_init(root)
     return capsys.readouterr().out
 
 
-_DEFAULT_CLAUDE = b'[agent]\ndefault = "claude"\nauth = "%s"\n'
+def _claude_auth(policy: str) -> bytes:
+    return b'[agent.auth]\nclaude = "%s"\n' % policy.encode()
 
 
 @pytest.mark.parametrize(
     ("credentials", "answers", "prompts", "written"),
     [
-        pytest.param((), ("",), 1, _DEFAULT_CLAUDE % b"subscription", id="provider-default"),
-        pytest.param((), ("other", "still-other", "nope"), 3, None, id="three-invalid-answers"),
+        pytest.param(("login", "key"), ("",), 1, _claude_auth("subscription"), id="auth-default"),
         pytest.param(
-            ("login", "key"), ("", ""), 2, _DEFAULT_CLAUDE % b"subscription", id="auth-default"
+            ("login", "key"), ("api-key",), 1, _claude_auth("api_key"), id="auth-api-key"
         ),
+        pytest.param(("login", "key"), (), 1, None, id="auth-aborted"),
         pytest.param(
-            ("login", "key"), ("", "api-key"), 2, _DEFAULT_CLAUDE % b"api_key", id="auth-api-key"
+            ("login", "key"), ("other", "still-other", "nope"), 3, None, id="three-invalid-answers"
         ),
-        pytest.param(("login", "key"), ("",), 2, None, id="auth-aborted"),
         pytest.param(
             ("login", "key"),
-            ("", "visitor", ""),
-            3,
-            _DEFAULT_CLAUDE % b"subscription",
+            ("visitor", ""),
+            2,
+            _claude_auth("subscription"),
             id="auth-visitor-refused",
         ),
-        pytest.param(("key",), ("",), 1, _DEFAULT_CLAUDE % b"api_key", id="single-credential"),
+        pytest.param(("key",), (), 0, _claude_auth("api_key"), id="single-credential"),
+        pytest.param((), (), 0, _claude_auth("subscription"), id="no-credential"),
     ],
 )
 def test_terminal_prompts_resolve_or_abort(
@@ -511,17 +496,16 @@ def test_terminal_prompts_resolve_or_abort(
     asked = re.findall(r"Select agent [^\]]*\]", output)
 
     assert len(asked) == prompts
-    if len(asked) == 2:
-        assert "auth for claude" in asked[1]
+    assert all("auth for claude" in prompt for prompt in asked)
     assert not [prompt for prompt in asked if "visitor" in prompt]
     config = tmp_path / ".booley" / "booley.toml"
     if written is None:
         assert "agent_config — agent selection aborted" in output
-        assert not config.exists()
+        assert config.read_bytes() == _AUTO_CLAUDE
     else:
         assert config.read_bytes() == written
     if written is None and len(answers) == 3:
-        assert "agent provider selection aborted after 3 invalid answers" in output
+        assert "agent auth for claude selection aborted after 3 invalid answers" in output
 
 
 @pytest.mark.parametrize(
@@ -530,21 +514,21 @@ def test_terminal_prompts_resolve_or_abort(
         pytest.param(
             b'[agent]\nprovider = "codex"\nauth = "subscription"\n',
             (),
-            "codex/subscription",
-            id="provider-alias",
+            "claude=subscription,codex=subscription",
+            id="retired-key-and-string",
         ),
         pytest.param(
             b'[agent]\nclis = ["claude", "codex"]\ndefault = "codex"\n\n'
             b'[agent.auth]\nclaude = "api_key"\ncodex = "subscription"\n',
             (),
-            "codex/subscription",
+            "claude=api_key,codex=subscription",
             id="per-cli-table",
         ),
         pytest.param(
             b'[agent]\ndefault = "claude"\nauth = "subscription"\n',
             ("key",),
-            "claude/subscription",
-            id="default-auth-with-key",
+            "claude=subscription,codex=subscription",
+            id="auth-with-key",
         ),
     ],
 )
@@ -554,9 +538,9 @@ def test_recorded_selection_is_kept_without_prompting(
     """A prompt would abort: the recorded selection is authoritative and not rewritten."""
     if "key" in credentials:
         api_key(monkeypatch, "claude")
-    config = project_config(tmp_path, body)
+    config = tmp_path / ".booley" / "booley.toml"
 
-    output = _select_at_terminal(tmp_path, monkeypatch, capsys)
+    output = _select_at_terminal(tmp_path, monkeypatch, capsys, body=body)
 
     assert f"agent_config — {label}" in output
     assert config.read_bytes() == body

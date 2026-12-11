@@ -616,7 +616,7 @@ def _initialize(root: Path, ctx: InitContext) -> None:
     (an offline init returns before excluding anything).
     """
     request = init_cmd.ProjectInitialization(
-        None,
+        init_cmd.AgentSelection({"claude": "subscription", "codex": "subscription"}),
         root / ".booley" / "booley.toml",
         lambda: init_cmd.ProjectFacts((2, 53, 0)),
         reconcile_interactive_files=False,

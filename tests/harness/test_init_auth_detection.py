@@ -9,6 +9,7 @@ import pytest
 
 from booley.harness import init_cmd
 from booley.runtime import auth_token
+from tests.conftest import use_terminal_stdin
 from tests.harness.init_agent_support import (
     api_key,
     empty_host,
@@ -66,7 +67,7 @@ def _credential(home: Path, monkeypatch: pytest.MonkeyPatch, cli: str, state: st
         pytest.param("codex", "booley-auth-token", id="codex-booley-auth-token"),
     ],
 )
-def test_fresh_init_records_detected_auth(
+def test_retired_auto_takes_the_detected_auth(
     tmp_path: Path,
     home: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -75,13 +76,13 @@ def test_fresh_init_records_detected_auth(
     state: str,
 ) -> None:
     expected = _credential(home, monkeypatch, cli, state)
-    config = project_config(tmp_path)
+    config = project_config(tmp_path, f'[agent.auth]\n{cli} = "auto"\n'.encode())
 
-    seed_init(tmp_path, provider=cli)
+    seed_init(tmp_path)
 
-    assert _agent(config) == {"default": cli, "auth": expected}
+    assert _agent(config) == {"auth": {cli: expected}}
     output = capsys.readouterr().out
-    assert f"{cli}/{expected}" in output
+    assert f"{cli}={expected}" in output
     if state == "both":
         assert f"{cli}: found a subscription login and an API key" in output
         assert f'{cli} = "api_key" under [agent.auth]' in output
@@ -92,6 +93,23 @@ def test_fresh_init_records_detected_auth(
             "codex": "run 'Sign in to Codex' in T3 Code",
         }[cli]
         assert f"{cli}: no credential found; sign in: {fix}" in output
+
+
+@pytest.mark.parametrize("state", ["neither", "both"])
+@pytest.mark.parametrize("cli", ["claude", "codex"])
+def test_fresh_init_writes_no_agent_keys(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch, cli: str, state: str
+) -> None:
+    """No CLI question and no recorded policy: Doctor's config checks stay green (ADR 0110)."""
+    _credential(home, monkeypatch, cli, state)
+    config = project_config(tmp_path)
+    # Answers a prompt would take: the old selection and auth questions.
+    use_terminal_stdin(monkeypatch, "codex", "api-key")
+
+    seed_init(tmp_path)
+
+    data = tomllib.loads(config.read_text(encoding="utf-8")) if config.is_file() else {}
+    assert "agent" not in data
 
 
 _BOTH = b'[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\n'
@@ -118,7 +136,7 @@ def test_multi_cli_detection_record(
         login(home, cli)
     for cli in keys:
         api_key(monkeypatch, cli)
-    config = project_config(tmp_path, _BOTH)
+    config = project_config(tmp_path, _BOTH + b'auth = "auto"\n')
 
     seed_init(tmp_path)
 
@@ -136,7 +154,7 @@ _RERUN_BASE = _BOTH
             b'[agent]\ndefault = "claude"\nauth = "auto"\n',
             (),
             ("claude",),
-            "api_key",
+            {"claude": "api_key", "codex": "subscription"},
             id="string",
         ),
         pytest.param(
@@ -150,7 +168,7 @@ _RERUN_BASE = _BOTH
             _RERUN_BASE + b'\n[agent.auth]\nclaude = "auto"\ncodex = "auto"\n',
             ("claude", "codex"),
             (),
-            "subscription",
+            {"claude": "subscription", "codex": "subscription"},
             id="all-auto-table",
         ),
         pytest.param(
@@ -171,7 +189,7 @@ _RERUN_BASE = _BOTH
             b'[agent]\ndefault = "claude"\nauth = "visitor"\n',
             (),
             ("claude",),
-            "api_key",
+            {"claude": "api_key", "codex": "subscription"},
             id="visitor-string",
         ),
         pytest.param(
@@ -212,9 +230,10 @@ def test_preserved_tracked_config_reports_the_pending_table(
 ) -> None:
     login(home, "claude")
     api_key(monkeypatch, "codex")
-    config = project_config(tmp_path, _RERUN_BASE)
+    body = _RERUN_BASE + b'auth = "auto"\n'
+    config = project_config(tmp_path, body)
 
     init_cmd.reinitialize_project(tmp_path, init_cmd.ProjectFacts(None))
 
     assert "claude=subscription,codex=api_key" in capsys.readouterr().out
-    assert config.read_bytes() == _RERUN_BASE
+    assert config.read_bytes() == body
