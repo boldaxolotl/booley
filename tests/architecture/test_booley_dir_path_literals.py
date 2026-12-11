@@ -2,7 +2,7 @@
 
 A name heuristic: a join is flagged when its left operand is called like a
 Booley Directory and its right operand is a string literal. The harness (#7266)
-and runtime (#7304) packages are audited; #7268 widens the audit to every package.
+and runtime (#7304) audit now spans every module except the path helpers (#7268).
 """
 
 from __future__ import annotations
@@ -10,10 +10,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-import pytest
-
 SOURCE = Path(__file__).resolve().parents[2] / "src" / "booley"
-AUDITED = ("harness", "runtime")
+PATH_HELPERS = frozenset({"core/booley_dir.py", "core/booley_dir_parts.py"})
 # Names that hold a Booley Directory in the audited modules.
 BOOLEY_DIR_NAMES = frozenset(
     {
@@ -41,6 +39,8 @@ def _is_literal(node: ast.expr) -> bool:
 
 
 def _is_booley_dir(node: ast.expr) -> bool:
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        return node.func.attr in {"resolve", "absolute"} and _is_booley_dir(node.func.value)
     if isinstance(node, ast.Name):
         return node.id in BOOLEY_DIR_NAMES
     if isinstance(node, ast.Attribute):
@@ -80,13 +80,19 @@ def _literal_joins(tree: ast.AST) -> list[int]:
     return sorted(lines)
 
 
-@pytest.mark.parametrize("package", AUDITED)
-def test_package_joins_no_path_literal_onto_a_booley_directory(package: str) -> None:
-    modules = sorted((SOURCE / package).rglob("*.py"))
-    assert modules, f"no module found under {SOURCE / package}"
+def test_no_module_joins_a_path_literal_onto_a_booley_directory() -> None:
+    assert all((SOURCE / helper).is_file() for helper in PATH_HELPERS), "stale PATH_HELPERS entry"
     found: list[str] = []
-    for module in modules:
+    for module in sorted(SOURCE.rglob("*.py")):
         rel = module.relative_to(SOURCE).as_posix()
+        if rel in PATH_HELPERS:
+            continue
         tree = ast.parse(module.read_text(encoding="utf-8"))
         found += [f"{rel}:{line}" for line in _literal_joins(tree)]
-    assert found == [], "Resolve a named BooleyDirPath row instead:\n" + "\n".join(found)
+    assert found == [], "Use BooleyPaths.path or BooleyDirPath.under:\n" + "\n".join(found)
+
+
+def test_an_injected_inline_join_is_reported() -> None:
+    snippet = 'runtime_dir / "flow-reports"\nmain_booley_dir.resolve() / "tmp"\n'
+    snippet += 'checkout_dir.joinpath("x")\nroot / BOOLEY_DIR_NAME / "y"\n'
+    assert _literal_joins(ast.parse(snippet)) == [2, 3, 4]
