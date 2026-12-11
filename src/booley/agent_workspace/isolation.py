@@ -132,6 +132,7 @@ def _booley_copy_roots(paths: BooleyPaths) -> list[Path]:
     directory = paths.checkout_dir
     roots = [
         paths.checkout_runtime_dir,
+        # ``runtime/`` has no row of its own; Doctor's state sits directly in it.
         booley_dir_parts.DOCTOR_STATE.under(directory).parent,
         *(entry.under(directory) for entry in _DISPOSABLE_COPY_ENTRIES),
     ]

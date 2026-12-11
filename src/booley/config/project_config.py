@@ -27,10 +27,6 @@ from booley.config.tests_toml_rules import (
     validate_seed_template,
     validate_test_or_variant_name,
 )
-
-# ---------------------------------------------------------------------------
-# Load booley.toml (Booley Directory first, fallback to .booley/ root)
-# ---------------------------------------------------------------------------
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import as_dict, as_str, is_str_list

@@ -2466,10 +2466,9 @@ def _trace_candidates_clause(
     work_dir = Path(attempt.work.work_dir or attempt.work.build_dir)
     work_dir = (work_dir if work_dir.is_absolute() else root / work_dir).resolve()
     owned = attempt.adapter.owned_trace_paths(work_dir, trace_policy.run_cwd)
-    ignored = {BooleyPaths.for_authoritative_root(root).checkout_runtime_dir.resolve()}
-    ignored.add(BooleyPaths.for_checkout(root).checkout_runtime_dir.resolve())
+    ignored = (BooleyPaths.for_checkout(root).checkout_runtime_dir.resolve(),)
     listed, omitted = trace_policy.fresh_candidates(
-        owned=owned, ignored_dirs=tuple(sorted(ignored)), limit=_MAX_TRACE_CANDIDATES
+        owned=owned, ignored_dirs=ignored, limit=_MAX_TRACE_CANDIDATES
     )
     if not listed:
         return ""
