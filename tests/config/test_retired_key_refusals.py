@@ -34,6 +34,7 @@ from booley.config.host_config import (
 )
 from booley.config.jobs import RETIRED_JOBS_KEYS
 from booley.config.retired import refuse_retired_config
+from booley.config.synth_waivers import RETIRED_COUNT_KEYS
 from booley.core import booley_layout
 from booley.flows.sim.config import parse_run_cwd_template
 from booley.flows.synth.backends.yosys import core as yosys_core
@@ -289,6 +290,7 @@ _RETIRED_MODELS = f"{_AGENT}::_retired_models_error"
 _UNKNOWN_MODELS = f"{_AGENT}::unknown_models_key_message"
 _RETIRED_OPTION = f"{_RECIPE}::retired_option_message"
 _YOSYS_TIMING = f"{_YOSYS}::load_timing_config"
+_SYNTH_WAIVERS_COUNT = "src/booley/config/synth_waivers.py::refused_count_key_message"
 
 # A new member of one of these production mappings gets a case with no edit to the cases
 # below, and a new member with no entry here fails with ``KeyError``.
@@ -338,6 +340,17 @@ def _mapping_cases() -> Iterator[Refusal]:
             _TABLE_FIX[table],
             lambda _env, table=table: _audit(project_schema.audit_known_tables({table: {}})),
         )
+    for key in RETIRED_COUNT_KEYS:
+        for flow in ("synth", "fpga"):
+            yield Refusal(
+                f"synth-waivers-{flow}-{key}",
+                (_SYNTH_WAIVERS_COUNT,),
+                key,
+                None,
+                lambda _env, flow=flow, key=key: _audit(
+                    project_schema.audit_synth_waivers_table({"flows": {flow: {key: 1}}})
+                ),
+            )
     # private: no public name lists the migrated keys; iterating it gives a new key its case
     for key in sorted(yosys_core._MIGRATED_CONSTRAINT_KEYS):
         yield Refusal(
