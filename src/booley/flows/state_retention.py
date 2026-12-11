@@ -176,7 +176,7 @@ def _clean_report_runs(
 def _prune_run(run: Path, keeps: Callable[[Path], bool], sweep: _Sweep) -> None:
     """Claim *run* under its lock when it is old, over and not kept; then remove it."""
     lock = invocation_lock_path(run)
-    if _is_link(run) or _is_link(lock) or not run.is_dir() or _age(run) >= sweep.cutoff:
+    if _is_link(run) or _is_link(lock) or not run.is_dir() or _newest_mtime(run) >= sweep.cutoff:
         return
     finished = os.path.lexists(run / _FINISHED_RUN)
     tombstone = run.with_name(f"{_TOMBSTONE}{run.name}")
@@ -226,7 +226,7 @@ def _prune_transcript(directory: Path, sweep: _Sweep) -> None:
         _is_link(directory)
         or not directory.is_dir()
         or os.path.lexists(directory / _ACTIVE_TRANSCRIPT)
-        or _age(directory) >= sweep.cutoff
+        or _newest_mtime(directory) >= sweep.cutoff
     ):
         return
     tombstone = directory.with_name(f"{_TOMBSTONE}{directory.name}")
@@ -399,7 +399,7 @@ def _numbers(names: list[str], *, prefix: str) -> list[int]:
     ]
 
 
-def _age(directory: Path) -> float:
+def _newest_mtime(directory: Path) -> float:
     """The newest modification time of *directory* and its direct entries."""
     newest = directory.lstat().st_mtime
     with os.scandir(directory) as scan:

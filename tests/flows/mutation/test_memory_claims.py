@@ -20,6 +20,7 @@ import pytest
 
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.endpoint_admission import AdmissionContext
+from booley.flows.endpoint_reporting import release_report_run
 from booley.flows.job_estimates import JobRequest
 from booley.flows.memory_admission import MemorySizing
 from booley.flows.mutation.memory_claims import CampaignClaims
@@ -337,7 +338,11 @@ def test_an_item_that_ran_alone_over_budget_warns_in_the_campaign_result(
     )
     invocation = endpoint.prepare_endpoint_invocation()
 
-    outcome = endpoint.invoke_endpoint(PreparedExecution(False, invocation), admission=context)
+    try:
+        outcome = endpoint.invoke_endpoint(PreparedExecution(False, invocation), admission=context)
+    finally:
+        # Nothing here publishes the report, so the run lock the invocation took stays held.
+        release_report_run(endpoint, invocation_ended=True)
 
     assert "exceeds the Memory Budget of 1000 MiB; this Job ran alone." in outcome.report_text
     assert "memory_admission_warning" in outcome.detail
