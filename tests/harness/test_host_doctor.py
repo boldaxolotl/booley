@@ -36,12 +36,7 @@ from tests.harness.doctor_run_support import (
     runtime_setup,
     write_project,
 )
-from tests.harness.test_doctor import (
-    _answer_command,
-    doctor_project,
-    issue_claude_spec,
-    prepared_worktree,
-)
+from tests.harness.test_doctor import _answer_command, doctor_project, prepared_worktree
 from tests.runtime.test_sandbox_remedy_workflows import HEADLESS_REFRESH
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import SANDBOX_IMAGE_ID, store_issued_spec
@@ -325,8 +320,6 @@ def test_host_doctor_prerequisites_recovery_runtime_and_issuance(
         sandbox=project,
         docker_exe="docker",
         image=project_image_name(tmp_path),
-        declared_provider=None,
-        declared_clis=None,
         fpga_enabled=False,
     )
     issuance = host_doctor.inspect_host_sandbox_issuance(req)
@@ -765,7 +758,9 @@ def test_host_doctor_stops_where_the_project_cannot_be_read(
 
 
 _FIXTURE_AGENT = b'[agent]\nauth = "subscription"\n'
-_CODEX_API_KEY = b'[agent]\nclis = ["codex"]\ndefault = "codex"\nauth = "api_key"\n'
+# Claude's subscription sign-in is checked inside the Sandbox; the Reviewer pins Codex.
+_CODEX_AUTH = b'[agent.auth]\nclaude = "subscription"\ncodex = "api_key"\n'
+_CODEX_API_KEY = _CODEX_AUTH + b'[models]\nreviewer = "gpt-5"\n'
 _CODEX_KEY_MISSING = "codex: no usable credential under auth = 'api_key'"
 _AUTH_ROW = "claude: booley.toml [agent] auth {}; detected: subscription"
 _CODEX_KEY_FIX = "export OPENAI_API_KEY, or on the host: booley auth --cli codex"
@@ -791,8 +786,7 @@ _HOST_CREDENTIAL_CASES = {
         1,
     ),
     "optional-key-missing": (
-        b'[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\n'
-        b'[agent.auth]\nclaude = "subscription"\ncodex = "api_key"\n',
+        _CODEX_AUTH + b'[models]\nreviewer = ["claude-opus-5-5", "gpt-5"]\n',
         "!",
         _CODEX_KEY_MISSING,
         "agent.credential-missing:codex",
@@ -849,14 +843,11 @@ def _host_credentials_project(
         monkeypatch.delenv(name, raising=False)
     config = booley_dir / "booley.toml"
     config.write_bytes(config.read_bytes().replace(_FIXTURE_AGENT, agent_table))
-    # The issued record seeds the CLIs the table lists, so issuance itself stays current.
+    # The issued record seeds both CLIs under the table's policies, so issuance stays current.
     if b"codex" in agent_table:
-        policies = {"codex": "api_key"}
-        if b"claude" in agent_table:
-            policies = {"claude": "subscription", **policies}
-        app = next(iter(policies))
+        policies = {"claude": "subscription", "codex": "api_key"}
         store_issued_spec(
-            tmp_path, SandboxSpec(image="unit-image", agent_app=app, cli_policies=policies)
+            tmp_path, SandboxSpec(image="unit-image", agent_app="claude", cli_policies=policies)
         )
 
 
@@ -927,31 +918,3 @@ def test_host_doctor_checks_the_main_checkouts_sandbox_spec_from_a_linked_worktr
     # The drift remedy recreates the main checkout's Sandbox via `booley session refresh`.
     assert HEADLESS_REFRESH in " ".join(out.split())
     assert "VS Code" not in out
-
-
-def test_host_doctor_fails_on_agent_app_drift(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    booley_dir = write_project(tmp_path)
-    toml_path = booley_dir / "booley.toml"
-    toml_path.write_text(
-        toml_path.read_text(encoding="utf-8")
-        .replace("[agent]\n", '[agent]\nprovider = "codex"\n')
-        .replace('"subscription"', '"api_key"'),
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-fixture")
-    issue_claude_spec(tmp_path)
-    _patch_host_environment(monkeypatch, tmp_path, booley_dir)
-    monkeypatch.chdir(tmp_path)
-
-    rc = run_booley(monkeypatch, "host", "doctor")
-
-    output = colors.strip_ansi(capsys.readouterr().out)
-    assert rc == 1
-    assert (
-        "  ✗  issued Sandbox spec Agent CLIs ['claude', 'codex'] (BOOLEY_AGENT_APP 'claude')"
-        in output
-    )
-    assert re.search(r"^  ✗ failed +1$", output, re.M)
-    assert "[agent] clis ['codex']" in output

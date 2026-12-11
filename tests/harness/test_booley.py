@@ -1157,12 +1157,12 @@ def test_auth_selects_only_the_owning_project(
 @pytest.mark.parametrize(
     ("in_project", "app", "expected_apps", "expected_rc"),
     # A string ``api_key`` bills Claude too, and no Anthropic key is exported: rc 1.
-    [(False, None, (), 0), (True, None, ("codex",), 0), (True, "claude", ("claude",), 1)],
+    [(False, None, (), 0), (True, None, ("claude", "codex"), 0), (True, "claude", ("claude",), 1)],
 )
 def test_auth_status_reports_the_selected_clis(
     auth_main, tmp_path, monkeypatch, capsys, in_project, app, expected_apps, expected_rc
 ):
-    """An omitted selection reports every CLI the Project allows (#1551)."""
+    """An omitted selection reports every Agent CLI (#1551)."""
     ancestor = tmp_path / "ancestor"
     (ancestor / ".booley").mkdir(parents=True)
     project = _checkout(ancestor / "project")
@@ -1171,9 +1171,7 @@ def test_auth_status_reports_the_selected_clis(
     argv = ["--status"]
     if in_project:
         (project / ".booley").mkdir()
-        (project / ".booley" / "booley.toml").write_text(
-            '[agent]\nprovider="codex"\nauth="api_key"\n'
-        )
+        (project / ".booley" / "booley.toml").write_text('[agent]\nauth="api_key"\n')
         argv += ["--project", str(project)]
     if app:
         argv += ["--cli", app]

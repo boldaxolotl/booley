@@ -1656,8 +1656,6 @@ def _inspect_sandbox_runtime_inside(
         sandbox.project_root,
         image,
         None,
-        declared_provider=doctor_shared.declared_provider(sandbox),
-        declared_clis=doctor_shared.declared_clis(sandbox),
         eda=sandbox.eda,
         fpga_enabled=_flow_enabled(sandbox, "fpga"),
         booley_dir=sandbox.booley_dir,

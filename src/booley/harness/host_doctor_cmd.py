@@ -93,8 +93,6 @@ def _check_sandbox_setup(
         sandbox,
         docker_exe,
         doctor_shared.sandbox_image(sandbox),
-        doctor_shared.declared_provider(sandbox),
-        doctor_shared.declared_clis(sandbox),
         flow_enabled_from_config("fpga", sandbox.booley_toml),
     )
     reporter.diagnostics(host_doctor.inspect_host_sandbox_issuance(request))

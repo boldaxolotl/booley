@@ -58,8 +58,8 @@ _Avoid_: coding agent, host agent, main agent, outer agent
 
 **Agent CLI**:
 The coding-agent program an agent runs on: Claude Code (`claude`) or Codex
-(`codex`). A Project lists the Agent CLIs it may use and names a default; each
-**Specialist** runs on the Agent CLI its model implies.
+(`codex`). Every **Sandbox** offers both. A **Specialist** runs on the Agent CLI
+its model implies, else on the first usable one, Claude Code first.
 _Avoid_: agent app, provider (in user-facing text)
 
 **Visitor mode**:

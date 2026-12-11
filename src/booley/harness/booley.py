@@ -1549,7 +1549,7 @@ def _cmd_shell(args: argparse.Namespace, project_root: Path) -> int:
     try:
         load_agent_settings(project_root)
     except (OSError, ValueError, RuntimeError) as exc:
-        # RuntimeError covers BackendConfigError (invalid [agent] default /
+        # RuntimeError covers BackendConfigError (invalid [agent] or [models] /
         # sandbox mode) — mirror doctor, which warns-and-defaults rather than
         # tracebacking a `booley shell` on a fixable toml typo.
         print(

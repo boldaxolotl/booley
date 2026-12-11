@@ -689,7 +689,7 @@ def _setup_admitted_reviewer(
     from tests.sandbox_venue_fake import place
 
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
-    monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "claude")
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
     for env_name in ("BOOLEY_SLOTS_DIR", "BOOLEY_RUNTIME_DIR", job_slots.INHERITED_SLOT_ENV):
         monkeypatch.delenv(env_name, raising=False)
     monkeypatch.chdir(project)

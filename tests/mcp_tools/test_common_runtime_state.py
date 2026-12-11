@@ -114,7 +114,7 @@ def test_reviewer_writes_evidence_to_main_and_no_review_state(
     }
     argv = ["--scope", "rtl/dut.sv", "--category", "rtl", "--focus", "bugs"]
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
-    monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "claude")  # the Sandbox spec hand-off
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")  # the Sandbox spec hand-off
     agent = install_agent(monkeypatch)
     agent.answer({"issues": [issue]})
     if env_dir is None:

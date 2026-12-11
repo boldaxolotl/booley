@@ -302,7 +302,8 @@ def test_doctor_names_the_value_for_a_retired_auto_auth(tmp_path, monkeypatch, a
     toml_path.write_text(
         toml_path.read_text(encoding="utf-8").replace(
             '[agent]\nauth = "subscription"\n',
-            '[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\n' + auth_toml,
+            # The Reviewer's fallback entry has Doctor audit Codex too.
+            "[agent]\n" + auth_toml + '[models]\nreviewer = ["claude-opus-5-5", "gpt-5"]\n',
         ),
         encoding="utf-8",
     )
@@ -2966,7 +2967,12 @@ def _probed_binaries(monkeypatch, project_root, target, flow_name) -> list[str]:
             "FAIL",
         ),
         ('[feedback]\nmode = "off"\n', "[feedback]", "delete [feedback] from booley.toml", "WARN"),
-        ('[interactive]\napp = "codex"\n', "[interactive].app", "[agent].default", "FAIL"),
+        (
+            '[interactive]\napp = "codex"\n',
+            "[interactive].app",
+            "every Sandbox offers both Agent CLIs",
+            "FAIL",
+        ),
     ],
 )
 def test_doctor_renders_removed_documentation_item_with_fix(

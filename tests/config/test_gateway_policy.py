@@ -92,7 +92,7 @@ def test_gateway_policy_rejects_invalid_config_without_echoing_secrets(environ, 
 @pytest.mark.parametrize(
     "toml",
     [
-        b'[agent]\nprovider = "codex"\nauth = "subscription"\n',
+        b'[agent]\nauth = "subscription"\n',
         b'[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\n',
     ],
 )
@@ -113,7 +113,7 @@ def test_gateway_handoff_reaches_loaded_agent_settings(gateway_container, tmp_pa
 
 def test_gateway_handoff_with_surrounding_whitespace_is_one_policy_everywhere(gateway_container):
     gateway_container.setenv("BOOLEY_PRIMARY_AUTH", "gateway \n")
-    gateway_container.setenv("BOOLEY_PRIMARY_PROVIDER", "codex")
+    gateway_container.setenv("BOOLEY_AGENT_APP", "codex")
 
     assert agent_config.env_auth_handoff() == "gateway"
     assert agent_config.get_agent_settings().auth_for("codex") == "gateway"

@@ -210,7 +210,7 @@ def test_model_call_timeout_is_raised_to_the_minimum(
     """A below-minimum ``--timeout-ms`` is raised to the Specialist's minimum; above it is kept."""
     from booley.config.agent import AgentSettings
 
-    _built, calls = per_cli_backends(AgentSettings(default_cli="claude", clis=("claude",)))
+    _built, calls = per_cli_backends(AgentSettings(default_cli="claude"))
 
     _launch(_named("reviewer"), tmp_path, "--timeout-ms", str(asked_ms))
 
@@ -219,10 +219,10 @@ def test_model_call_timeout_is_raised_to_the_minimum(
 
 def _picked_at_launch(monkeypatch, venue=RuntimeLocation.HOST, **fields: Any):
     """Settings that name no default CLI, at *venue* (the host offers every Agent CLI)."""
-    from booley.config.agent import AGENT_CLIS, AgentSettings
+    from booley.config.agent import AgentSettings
 
     place(monkeypatch, venue)
-    return AgentSettings(default_picked_at_launch=True, clis=AGENT_CLIS, **fields)
+    return AgentSettings(default_picked_at_launch=True, **fields)
 
 
 @pytest.mark.parametrize("default", ["named", "picked-at-launch"])
@@ -237,7 +237,7 @@ def test_specialist_launch_runs_on_its_models_cli(
         "specialist_models": {"reviewer": "gpt-6-luna"},
     }
     built, calls = per_cli_backends(
-        AgentSettings(default_cli="claude", clis=("claude", "codex"), **fields)
+        AgentSettings(default_cli="claude", **fields)
         if default == "named"
         else _picked_at_launch(monkeypatch, **fields)
     )
@@ -378,9 +378,7 @@ def test_refused_model_raises_refusal_and_tries_no_other_model(
         )
 
     _built, calls = per_cli_backends(
-        AgentSettings(
-            default_cli="codex", clis=("codex",), specialist_models={"reviewer": "gpt-6-luna"}
-        ),
+        AgentSettings(default_cli="codex", specialist_models={"reviewer": "gpt-6-luna"}),
         respond=refuse,
     )
 
@@ -395,7 +393,7 @@ def test_refused_model_raises_refusal_and_tries_no_other_model(
         assert "`[models] reviewer`" in report
         assert "Protected Input" in report
     else:
-        assert "`[agent] default`" in report
+        assert "use an account that can run it." in report
     assert "model_not_found" not in report
     assert (
         "booley.toml is a Protected Input, so change it before the next measurement. Diagnostic: "
@@ -426,9 +424,11 @@ def _refusal_memory() -> dict:
 
 @pytest.fixture
 def logins(monkeypatch):
-    """Set which Agent CLIs have a login; the process refusal memory starts empty."""
+    """Set which Agent CLIs have a login, on the host (which offers every Agent CLI); the
+    process refusal memory starts empty."""
     from booley.runtime import auth_token
 
+    place(monkeypatch, RuntimeLocation.HOST)
     logged_in: set[str] = set()
     monkeypatch.setattr(
         auth_token, "cli_logged_in", lambda cli, *_a, **_kw: cli in logged_in, raising=False
@@ -439,12 +439,10 @@ def logins(monkeypatch):
     refused.clear()
 
 
-def _list_settings(models=_OPUS_THEN_LUNA, *, clis=("claude", "codex"), default="claude"):
+def _list_settings(models=_OPUS_THEN_LUNA):
     from booley.config.agent import AgentSettings
 
     return AgentSettings(
-        default_cli=default,
-        clis=clis,
         auth={"claude": "subscription", "codex": "api_key"},
         specialist_models={"reviewer": tuple(models)},
     )
@@ -465,17 +463,32 @@ def _refuse_model(refused: str):
 
 
 @pytest.mark.parametrize(
-    ("logged_in", "clis", "default"),
+    ("logged_in", "venue", "reason"),
     [
-        ({"codex"}, ("claude", "codex"), "claude"),  # Claude has no login
-        ({"claude", "codex"}, ("codex",), "codex"),  # Claude is not in [agent] clis
+        pytest.param(
+            {"codex"},
+            RuntimeLocation.HOST,
+            "Agent CLI claude is not logged in",
+            id="claude-not-logged-in",
+        ),
+        pytest.param(
+            {"claude", "codex"},
+            RuntimeLocation.HAND_WRITTEN_SANDBOX,
+            "this Sandbox does not offer Agent CLI claude",
+            id="claude-not-offered",
+        ),
     ],
 )
 def test_model_list_skips_entry_whose_cli_cannot_run(
-    tmp_path: Path, per_cli_backends, logins, logged_in, clis, default
+    tmp_path: Path, monkeypatch, per_cli_backends, logins, logged_in, venue, reason
 ) -> None:
+    """A list entry is skipped without a model call when its CLI has no login, or when
+    the Sandbox does not offer it (a hand-written spec offers only BOOLEY_AGENT_APP)."""
     logins.update(logged_in)
-    _built, calls = per_cli_backends(_list_settings(clis=clis, default=default))
+    place(monkeypatch, venue)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
+    monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
+    _built, calls = per_cli_backends(_list_settings())
 
     result = _launch(_named("reviewer"), tmp_path)
 
@@ -487,6 +500,7 @@ def test_model_list_skips_entry_whose_cli_cannot_run(
     note = result.detail["specialist_model"]
     assert note["model"] == "gpt-6-luna"
     assert note["fallback"]["first_choice"] == "claude-opus-5-5"
+    assert note["fallback"]["skipped"] == [{"model": "claude-opus-5-5", "reason": reason}]
 
 
 def test_model_list_fallback_keeps_the_session_of_the_model_that_ran(
@@ -608,11 +622,7 @@ def test_single_model_value_ignores_list_memory_and_never_falls_back(
     # ... yet a string pin for Luna still calls it once, and its refusal tries nothing else.
     earlier = len(list_calls)  # the fixture's call log is shared across installs
     _built, calls = per_cli_backends(
-        AgentSettings(
-            default_cli="claude",
-            clis=("claude", "codex"),
-            specialist_models={"reviewer": "gpt-6-luna"},
-        ),
+        AgentSettings(default_cli="claude", specialist_models={"reviewer": "gpt-6-luna"}),
         respond=_refuse_model("gpt-6-luna"),
     )
     result = _launch(_named("reviewer"), tmp_path)

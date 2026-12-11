@@ -182,29 +182,16 @@ unknown and run alone.
 ## Agent CLIs (`[agent]`)
 
 Booley runs the Developer Agent and the Specialists on an **Agent CLI**:
-Claude Code (`claude`) or Codex (`codex`).
+Claude Code (`claude`) or Codex (`codex`). Every Sandbox offers both; see
+[Agent CLI logins in the Sandbox](SANDBOX.md#agent-cli-logins-in-the-sandbox).
 
-```toml
-[agent]
-clis = ["claude", "codex"]   # the Agent CLIs Specialists may run on
-default = "claude"           # the one used unless you pick another
-```
-
-- **`default`** runs Specialists unless a
-  [`[models]`](#model-selection-models) entry needs the other CLI. Without it,
-  the first entry of `clis` is the default.
-- **`clis`**: listing a second CLI lets a `[models]` entry run a Specialist on
-  it. With `clis` or `default` set, Specialists use only `default` and the
-  CLIs in `clis`. For the CLIs in the Sandbox, see
-  [Agent CLI logins in the Sandbox](SANDBOX.md#agent-cli-logins-in-the-sandbox).
-
-With neither `default` nor `clis`, a Specialist without a `[models]` entry
-runs on the first Agent CLI that is signed in (or has its API key, under
+A Specialist without a [`[models]`](#model-selection-models) entry runs on the
+first Agent CLI that is signed in (or has its API key, under
 `auth = "api_key"`), Claude Code before Codex. With none signed in, the
-Specialist fails and names what each CLI needs.
+Specialist fails and names what each CLI needs. To run a Specialist on a
+particular CLI, give it a `[models]` entry.
 
-`booley init` asks for the default CLI (Enter picks `claude`) and keeps your
-answer on re-runs. `booley init --provider codex` skips the prompt.
+`[agent]` sets what bills each CLI and who commits in the Sandbox.
 
 ### Pinning what bills (`[agent] auth`)
 
@@ -213,7 +200,6 @@ pays:
 
 ```toml
 [agent]
-default = "claude"
 auth = "subscription"   # "subscription" or "api_key"
 ```
 
@@ -225,32 +211,27 @@ Leave `auth` out and the subscription pays, whatever API key is exported.
 `booley doctor` still fails on a missing `auth`, so the choice is on record.
 
 A single value applies to both CLIs. To bill each CLI differently, use a
-table with one entry per CLI; `booley doctor` fails for a CLI in `clis` you
-leave out:
+table with one entry per CLI:
 
 ```toml
-[agent]
-clis = ["claude", "codex"]
-
 [agent.auth]
 claude = "subscription"
 codex = "api_key"
 ```
 
-`booley doctor` checks that the credential you picked exists, so Booley never
-quietly bills the other one:
+`booley doctor` checks Claude Code and every CLI a `[models]` entry runs a
+Specialist on, so Booley never quietly bills the credential you did not pick:
 
-- **Any CLI in `clis`** whose `auth` is missing: fails, naming the value
+- **A checked CLI** whose `auth` is missing: fails, naming the value
   `booley init` would record (`subscription` with a login, `api_key` with only
   a key). Set it under `[agent]` or `[agent.auth]`, or re-run `booley init`.
-- **`subscription`**: inside the Sandbox, every listed CLI fails if it is not
+- **`subscription`**: inside the Sandbox, a checked CLI fails if it is not
   signed in. On the host, Doctor defers `subscription` sign-in checks to the
   Sandbox.
-- **`api_key`**: the default CLI (or any CLI a `[models]` entry runs a
-  Specialist on) fails without a key; another CLI in `clis` warns.
+- **`api_key`**: a checked CLI fails without a key.
 
-`booley init` records the policy it detects for each CLI in `clis`: one string
-when they agree, an `[agent.auth]` table when they differ. It keeps an explicit
+`booley init` records the policy it detects: one string when the CLIs agree,
+an `[agent.auth]` table when they differ. It keeps an explicit
 value; `booley init --auth api-key` (with a hyphen) records
 `api_key` without detection. Why to pick one:
 [Sign-in and billing](SETUP.md#sign-in-and-billing).
@@ -276,27 +257,22 @@ in the Sandbox warns when Git would use another identity, and names the fix.
 
 Each Specialist has its own `[models]` key. The model you name decides which
 Agent CLI runs that Specialist: `claude-*` models run on Claude Code and
-`gpt-*` models on Codex. When [`[agent]`](#agent-clis-agent) sets `default`
-or `clis`, that CLI must be listed in `clis`:
+`gpt-*` models on Codex:
 
 ```toml
-[agent]
-clis = ["claude", "codex"]
-default = "claude"
-
 [models]
 reviewer = "gpt-6-astra"   # runs on Codex
 ```
 
-The `[models]` keys are `reviewer` and `coverage_analyst`. Any other key, a
-model that is neither `claude-*` nor `gpt-*`, or a model whose CLI your
-`default` or `clis` leaves out stops Booley from loading the config, and
-`booley doctor` names the entry. A Specialist whose `[models]` CLI isn't signed
-in fails, naming the entry. `[models]` chooses Specialist models only: you
-choose a thread's model in Booley UI, and a Developer Agent outside it uses
-your Agent CLI's own model setting.
+The `[models]` keys are `reviewer` and `coverage_analyst`. Any other key, or a
+model that is neither `claude-*` nor `gpt-*`, stops Booley from loading the
+config, and `booley doctor` names the entry. A Specialist whose `[models]` CLI
+isn't signed in fails, naming the entry. `[models]` chooses Specialist models
+only: you choose a thread's model in Booley UI, and a Developer Agent outside
+it uses your Agent CLI's own model setting.
 
-A Specialist without an entry uses the built-in model of the CLI it runs on, so
+A Specialist without an entry runs on the
+[first usable Agent CLI](#agent-clis-agent) with that CLI's built-in model, so
 most Projects need no `[models]` at all:
 
 | Used by | Claude Code | Codex |

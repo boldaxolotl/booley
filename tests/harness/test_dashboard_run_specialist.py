@@ -15,10 +15,9 @@ from tests.sandbox_venue_fake import place
 
 @pytest.fixture
 def empty_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """No credential in the environment or on disk; the Claude Agent CLI is the default.
+    """No credential in the environment or on disk.
 
-    The check child inherits this environment. ``BOOLEY_PRIMARY_PROVIDER`` keeps the
-    settings loader from refusing an unresolved provider when the suite runs in a Sandbox.
+    The check child inherits this environment.
     """
     home = tmp_path / "home"
     home.mkdir()
@@ -33,14 +32,12 @@ def empty_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         "BOOLEY_AGENT_CLIS",
     ):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "claude")
     return home
 
 
 @pytest.mark.parametrize("usable", ["claude", "codex"])
 def test_form_note_names_the_cli_the_launch_picks(empty_home, tmp_path, monkeypatch, usable):
     """With no default named, the form's note shows the first usable CLI, as the run will."""
-    monkeypatch.delenv("BOOLEY_PRIMARY_PROVIDER")
     place(monkeypatch, RuntimeLocation.HOST)
     monkeypatch.setattr(  # boundary: the host's Agent CLI sign-ins
         auth_token, "cli_logged_in", lambda cli, *_a, **_kw: cli == usable

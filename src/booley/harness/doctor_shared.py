@@ -553,24 +553,3 @@ def declared_agent(project: ProjectAudit | None) -> DeclaredAgent | None:
         return parse_agent_section(agent_section, keep_retired_auth=True)
     except BackendConfigError:
         return None
-
-
-def declared_provider(project: ProjectAudit | None) -> str | None:
-    """The project's *explicitly declared* default Agent CLI, else ``None``.
-
-    Deliberately NOT env-aware: this exists to drift-check the on-disk devcontainer
-    spec, so it must mirror exactly what re-seeding would decide --
-    ``session_issuance._select_agent_app`` consults booley.toml and nothing else.
-    An undeclared default means the seeder falls back to host detection, which no
-    on-disk value can be compared against, so the caller skips the check.
-    """
-    declared = declared_agent(project)
-    return declared.default if declared else None
-
-
-def declared_clis(project: ProjectAudit | None) -> tuple[str, ...] | None:
-    """The Agent CLIs ``[agent]`` explicitly allows (declared ``clis``, else the default)."""
-    declared = declared_agent(project)
-    if declared is None:
-        return None
-    return declared.clis or ((declared.default,) if declared.default else None)

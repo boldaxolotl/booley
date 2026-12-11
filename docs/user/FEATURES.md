@@ -106,17 +106,17 @@ direction is Booley as a **standalone ADE**.
 
 Teams settle on different Agent CLIs, and per-token API billing adds up in
 a token-hungry workflow like RTL development. Booley works with either
-Agent CLI: **Codex CLI** (OpenAI) or **Claude Code** (Anthropic).
-`booley.toml [agent] default` picks the one the Developer Agent runs on
-([details](CONFIG.md#agent-clis-agent)). Each platform brings its own agentic
-runtime, MCP tool integration, and execution model, which Booley drives
-through a unified interface.
+Agent CLI: **Codex CLI** (OpenAI) or **Claude Code** (Anthropic). Every
+Sandbox offers both, and you pick the one a thread runs on in Booley UI
+([setup](SETUP.md#open-the-project-in-booley-ui--host)). Each platform
+brings its own agentic runtime, MCP tool integration, and execution model,
+which Booley drives through a unified interface.
 
 Supporting both also lets one vendor's model check the other's work. A model
 reviewing code that the same model wrote tends to share its blind spots; a
 model from another vendor misses different things, so it catches more of what
-the author missed. List both CLIs in `[agent] clis` and name the other
-vendor's model for a Specialist in `[models]`: with the Developer Agent on
+the author missed. Name the other vendor's model for a Specialist in
+`[models]`: with the Developer Agent on
 Claude Code, one line runs the Reviewer on Codex
 ([details](CONFIG.md#model-selection-models)). Nothing else changes. You ask
 for a review the same way, and Booley starts the Reviewer on the other CLI.

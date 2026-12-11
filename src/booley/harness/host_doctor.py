@@ -75,8 +75,6 @@ class HostSandboxIssuanceRequest:
     sandbox: ProjectAudit
     docker_exe: str | None
     image: str
-    declared_provider: str | None
-    declared_clis: tuple[str, ...] | None
     fpga_enabled: bool
 
 
@@ -368,8 +366,6 @@ def inspect_host_sandbox_issuance(request: HostSandboxIssuanceRequest) -> Diagno
         request.sandbox.project_root,
         request.image,
         request.docker_exe,
-        declared_provider=request.declared_provider,
-        declared_clis=request.declared_clis,
         eda=request.sandbox.eda,
         fpga_enabled=request.fpga_enabled,
         booley_dir=request.sandbox.booley_dir,

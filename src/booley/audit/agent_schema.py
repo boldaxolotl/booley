@@ -11,12 +11,15 @@ from booley.audit.config_common import (
     fail_finding,
     failure,
     pass_finding,
+    warn_finding,
 )
 from booley.config.agent import (
     RETIRED_MODEL_KEYS,
     SPECIALISTS,
     BackendConfigError,
+    DeclaredAgent,
     parse_agent_section,
+    retired_cli_keys,
     settings_from_data,
     unknown_models_key_message,
 )
@@ -25,7 +28,7 @@ from booley.core.boundary import as_dict
 
 
 def audit_agent_table(data: Mapping[str, Any], *, init: str = "booley init") -> ConfigTableAudit:
-    """Audit the Agent CLI set, default, and authentication selection.
+    """Audit ``[agent]``: the authentication selection and the retired CLI keys.
 
     *init* is the init command the caller's checkout needs.
     """
@@ -39,29 +42,54 @@ def audit_agent_table(data: Mapping[str, Any], *, init: str = "booley init") -> 
     if retired:
         return failure(
             f"booley.toml [agent] uses retired key(s): {', '.join(retired)}",
-            "use only [agent].clis/default/auth",
+            "use only [agent] auth",
         )
+    parsed = _parsed_agent(agent, data, init)
+    if isinstance(parsed, ConfigTableAudit):
+        return parsed
+    declared, ignored = parsed
+    findings: list[ConfigFinding] = []
+    if ignored:
+        keys = ", ".join(ignored)
+        findings.append(
+            warn_finding(
+                f"booley.toml uses retired [agent] {keys}, which Booley ignores: every "
+                "Sandbox offers both Agent CLIs",
+                "config.ignored-key",
+                subject="agent",
+                fix=f"delete [agent] {keys}",
+            )
+        )
+    if declared.auth is not None:
+        findings.append(pass_finding(f"booley.toml [agent] auth: {declared.auth}"))
+    return ConfigTableAudit(tuple(findings))
+
+
+def _parsed_agent(
+    agent: dict[str, Any], data: Mapping[str, Any], init: str
+) -> tuple[DeclaredAgent, tuple[str, ...]] | ConfigTableAudit:
+    """``[agent]`` and its ignored retired CLI keys, or the failed audit that refuses it."""
+    fix = (
+        'set [agent] auth to "subscription" or "api_key", alone or per CLI in '
+        f"[agent.auth], or re-run {init}"
+    )
     try:
         declared = parse_agent_section(agent, keep_retired_auth=True)
+    except BackendConfigError as exc:
+        return failure(str(exc), fix)
+    try:
+        ignored = retired_cli_keys(data)
+    except BackendConfigError as exc:
+        return failure(str(exc), "add the [models] lines above and delete the keys")
+    try:
         settings_from_data(
             {k: v for k, v in data.items() if k != "models"}, lazy=False, keep_retired_auth=True
         )
     except GatewayConfigError:
         pass  # the credential-policy check reports the bad gateway variable
     except BackendConfigError as exc:
-        return failure(
-            str(exc),
-            'set [agent] clis/default to "claude" or "codex"; auth to "subscription", '
-            '"api_key", alone or per CLI in [agent.auth], '
-            f"or re-run {init}",
-        )
-    if declared.default is None and declared.auth is None:
-        return ConfigTableAudit()
-    clis = f"clis: {', '.join(declared.clis)}; " if declared.clis else ""
-    detail = f"; auth: {declared.auth}" if declared.auth else ""
-    return ConfigTableAudit(
-        (pass_finding(f"booley.toml [agent] {clis}default: {declared.default}{detail}"),)
-    )
+        return failure(str(exc), fix)
+    return declared, ignored
 
 
 def _models_table_problem(models: dict[str, Any] | None) -> ConfigTableAudit | None:
@@ -78,7 +106,7 @@ def _models_table_problem(models: dict[str, Any] | None) -> ConfigTableAudit | N
 
 
 def audit_models_table(data: Mapping[str, Any]) -> ConfigTableAudit:
-    """Audit the per-Specialist model pins against the configured Agent CLIs."""
+    """Audit the per-Specialist model pins."""
     raw_models = data.get("models")
     if raw_models is None:
         return ConfigTableAudit()
@@ -93,13 +121,7 @@ def audit_models_table(data: Mapping[str, Any]) -> ConfigTableAudit:
         if "agent" in data and _agent_section_fails(data):
             return ConfigTableAudit()  # the [agent] audit reports it
         return ConfigTableAudit(
-            (
-                fail_finding(
-                    str(exc),
-                    "pin each Specialist with a claude-* or gpt-* model ID, and list its "
-                    "Agent CLI in [agent] clis",
-                ),
-            )
+            (fail_finding(str(exc), "pin each Specialist with a claude-* or gpt-* model ID"),)
         )
     findings: list[ConfigFinding] = []
     if settings.specialist_models:
@@ -112,7 +134,7 @@ def audit_models_table(data: Mapping[str, Any]) -> ConfigTableAudit:
 
 
 def _agent_section_fails(data: Mapping[str, Any]) -> bool:
-    """Whether the Project's Agent CLI selection is invalid even without ``[models]``."""
+    """Whether ``[agent]`` is invalid even without ``[models]``."""
     try:
         settings_from_data(
             {k: v for k, v in data.items() if k != "models"}, lazy=False, keep_retired_auth=True

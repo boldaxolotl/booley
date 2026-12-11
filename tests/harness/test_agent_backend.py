@@ -852,7 +852,7 @@ def test_agent_configuration_follows_the_sandbox_classification(
 
     assert config_agent.gateway_handoff_active() is in_sandbox
     assert config_agent.visitor_mode_honoured() is in_sandbox
-    settings = config_agent.settings_from_data({"agent": {"default": "codex"}}, lazy=True)
+    settings = config_agent.settings_from_data({}, lazy=True)
     assert (settings.auth_for("codex") == "gateway") is in_sandbox
 
     monkeypatch.setenv("BOOLEY_AGENT_APP", "auto")
@@ -903,11 +903,9 @@ def _write_toml(directory: Path, name: str, text: str) -> None:
 
 
 def test_backend_for_builds_other_cli_once_with_its_auth():
-    """The default CLI uses the active backend; another listed CLI gets its own, cached."""
+    """The default CLI uses the active backend; the other CLI gets its own, cached."""
     active = MagicMock()
-    settings = AgentSettings(
-        default_cli="claude", clis=("claude", "codex"), auth={"codex": "api_key"}
-    )
+    settings = AgentSettings(default_cli="claude", auth={"codex": "api_key"})
     cfg = BackendConfig(settings=settings, active_backend=active)
 
     codex = cfg.backend_for("codex")
@@ -919,8 +917,8 @@ def test_backend_for_builds_other_cli_once_with_its_auth():
     assert cfg.backend_for("codex") is codex
 
 
-# No CLI is named: every CLI is allowed and the launch picks Claude, the placeholder.
-_NO_TOML = ("claude", ("claude", "codex"), "subscription")
+# No CLI is named: the launch picks Claude, the placeholder.
+_NO_TOML = ("claude", "subscription")
 
 
 @pytest.mark.parametrize(
@@ -932,8 +930,8 @@ _NO_TOML = ("claude", ("claude", "codex"), "subscription")
         ),
         pytest.param(
             {"booley.toml": '[agent]\nprovider = "claude"\n'},
-            ("claude", ("claude",), "subscription"),
-            id="claude-provider",
+            _NO_TOML,
+            id="retired-claude-provider",
         ),
         pytest.param(
             {"booley.toml": '[agent]\nprimary = "codex"\nsecondary = false\n'},
@@ -941,9 +939,7 @@ _NO_TOML = ("claude", ("claude", "codex"), "subscription")
             id="retired-primary-alias",
         ),
         pytest.param(
-            {"booley.toml": '[agent]\nauth = "api_key"\n'},
-            ("claude", ("claude", "codex"), "api_key"),
-            id="auth",
+            {"booley.toml": '[agent]\nauth = "api_key"\n'}, ("claude", "api_key"), id="auth"
         ),
         pytest.param(
             {"pipeline.toml": '[agent]\nprimary_auth = "api_key"\n'},
@@ -955,7 +951,7 @@ _NO_TOML = ("claude", ("claude", "codex"), "subscription")
                 "pipeline.toml": '[agent]\nauth = "subscription"\n',
                 "booley.toml": '[agent]\nauth = "api_key"\n',
             },
-            ("claude", ("claude", "codex"), "api_key"),
+            ("claude", "api_key"),
             id="booley-toml-before-pipeline-toml",
         ),
     ],
@@ -969,7 +965,7 @@ def test_project_toml_selects_cli_and_auth(sandbox, tmp_path, files, expected):
     cfg = get_backend_config()
     assert isinstance(cfg.active_backend, ClaudeSDKBackend)
     settings = cfg.settings
-    assert (settings.default_cli, settings.clis, settings.auth_for("claude")) == expected
+    assert (settings.default_cli, settings.auth_for("claude")) == expected
 
 
 def test_invalid_provider_raises(sandbox, tmp_path):
@@ -981,14 +977,11 @@ def test_invalid_provider_raises(sandbox, tmp_path):
 
 
 def test_models_pin_on_second_cli(sandbox, tmp_path):
-    """A [models] pin on a listed non-default CLI selects that CLI for the Specialist."""
+    """A [models] pin on the non-default CLI selects that CLI for the Specialist."""
     _write_toml(
         tmp_path / ".booley",
         "booley.toml",
         """\
-        [agent]
-        clis = ["claude", "codex"]
-
         [agent.auth]
         codex = "api_key"
 
@@ -1036,25 +1029,16 @@ def test_unnamed_default_cli_is_the_first_usable(
     assert config_agent.get_agent_settings() is cfg.settings
 
 
-@pytest.mark.parametrize(
-    ("agent", "expected"),
-    [
-        pytest.param({}, ("api_key", "api_key"), id="unnamed"),
-        pytest.param({"default": "codex"}, ("subscription", "api_key"), id="named"),
-    ],
-)
-def test_hand_written_auth_handoff_bills_whichever_cli_the_launch_picks(
-    sandbox, monkeypatch, agent, expected
-):
-    """With no CLI named, a hand-written spec's hand-off covers every CLI; else the named one."""
+def test_hand_written_auth_handoff_bills_whichever_cli_the_launch_picks(sandbox, monkeypatch):
+    """A hand-written spec's hand-off covers every CLI, whatever a retired key names."""
     sandbox(inside=True)
     monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
     monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "api_key")
 
-    settings = config_agent.settings_from_data({"agent": agent}, lazy=True)
+    settings = config_agent.settings_from_data({"agent": {"default": "claude"}}, lazy=True)
 
-    assert (settings.auth_for("claude"), settings.auth_for("codex")) == expected
+    assert (settings.auth_for("claude"), settings.auth_for("codex")) == ("api_key", "api_key")
 
 
 _BOTH_RECORDED = config_agent.encode_cli_policies(
@@ -1092,12 +1076,16 @@ def test_launch_picks_from_the_offered_clis_claude_first(
     assert get_backend_config().settings.default_cli == offered[0]
 
 
-def test_direct_settings_reload_refreshes_runtime_backend(sandbox, tmp_path):
+def test_direct_settings_reload_refreshes_runtime_backend(sandbox, monkeypatch, tmp_path):
     """Runtime notices a Config reload performed by a config-only caller."""
     from booley.config.agent import load_agent_settings
+    from booley.runtime import auth_token
 
     assert isinstance(get_backend_config().active_backend, ClaudeSDKBackend)
-    _write_toml(tmp_path / ".booley", "booley.toml", '[agent]\nprovider = "codex"\n')
+    monkeypatch.setattr(  # boundary: the host's Agent CLI sign-ins; only Codex now
+        auth_token, "cli_logged_in", lambda app, *_a, **_kw: app == "codex"
+    )
+    _write_toml(tmp_path / ".booley", "booley.toml", '[agent]\nauth = "subscription"\n')
 
     load_agent_settings(tmp_path)
 
@@ -1113,27 +1101,6 @@ _CLAUDE = ("claude", None)
     ("inside", "env", "toml", "expected"),
     [
         pytest.param(False, {}, None, _CLAUDE, id="host-nothing"),
-        pytest.param(
-            False,
-            {},
-            '[agent]\nprovider = "codex"\nauth = "api_key"\n',
-            ("codex", "api_key"),
-            id="project-toml",
-        ),
-        pytest.param(
-            False,
-            {"BOOLEY_PRIMARY_PROVIDER": "codex"},
-            '[agent]\nprovider = "claude"\nauth = "api_key"\n',
-            ("codex", "api_key"),
-            id="handoff-keeps-project-auth",
-        ),
-        pytest.param(
-            False,
-            {"BOOLEY_PRIMARY_PROVIDER": "claude", "BOOLEY_AGENT_APP": "codex"},
-            None,
-            _CLAUDE,
-            id="provider-env-beats-agent-app",
-        ),
         # Nothing names a CLI and none is signed in: the placeholder, the first offered CLI.
         pytest.param(True, {}, None, _CLAUDE, id="container-nothing"),
         pytest.param(True, {"BOOLEY_AGENT_APP": "codex"}, None, ("codex", None), id="agent-app"),

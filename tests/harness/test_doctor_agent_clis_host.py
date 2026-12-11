@@ -13,35 +13,47 @@ from tests.harness.agent_auth_support import pin_venue
 from tests.harness.doctor_run_support import place_on_host, run_host_doctor
 from tests.harness.test_doctor_agent_clis import (
     _BOTH,
+    _LISTED_CODEX,
+    _PINNED_CODEX,
     _findings,
     _login,
     _with_id,
     home,  # noqa: F401  (fixture)
 )
 
-_CODEX_GATEWAY = {"clis": ["codex"], "auth": {"codex": "gateway"}}
+_CODEX_GATEWAY = {"auth": {"codex": "gateway"}}
 
 
 @pytest.mark.parametrize(
-    ("agent", "inside", "handoff", "codex_policy"),
+    ("agent", "models", "inside", "handoff", "codex_policy"),
     [
-        pytest.param({"default": "codex"}, False, None, "subscription", id="declared-default"),
-        pytest.param({"clis": _BOTH, "default": "codex"}, False, None, "subscription", id="clis"),
+        pytest.param({}, None, False, None, None, id="claude-only"),
         pytest.param(
-            {"clis": _BOTH, "auth": {"claude": "api_key", "codex": "api_key"}},
+            {"clis": _BOTH, "default": "claude"}, None, False, None, None, id="retired-keys"
+        ),
+        pytest.param({}, _PINNED_CODEX, False, None, "subscription", id="models-pin"),
+        pytest.param(
+            {"auth": {"claude": "api_key", "codex": "api_key"}},
+            _LISTED_CODEX,
             False,
             None,
             "api_key",
             id="auth-table",
         ),
-        pytest.param(_CODEX_GATEWAY, False, None, "subscription", id="gateway-on-host"),
-        pytest.param(_CODEX_GATEWAY, True, None, "gateway", id="gateway-in-sandbox"),
-        pytest.param({"clis": _BOTH}, True, "gateway", "gateway", id="gateway-handoff"),
+        pytest.param(
+            _CODEX_GATEWAY, _PINNED_CODEX, False, None, "subscription", id="gateway-on-host"
+        ),
+        pytest.param(
+            _CODEX_GATEWAY, _PINNED_CODEX, True, None, "gateway", id="gateway-in-sandbox"
+        ),
+        pytest.param({}, _PINNED_CODEX, True, "gateway", "gateway", id="gateway-handoff"),
     ],
 )
 def test_doctor_audits_what_the_runtime_resolves(
-    tmp_path, monkeypatch, agent, inside, handoff, codex_policy
+    tmp_path, monkeypatch, agent, models, inside, handoff, codex_policy
 ):
+    """Doctor audits Claude, then each CLI a [models] entry runs on, each under the policy
+    the runtime resolves for it."""
     from booley.config.agent import settings_from_data
     from booley.harness import doctor, doctor_agent_credentials
 
@@ -51,42 +63,39 @@ def test_doctor_audits_what_the_runtime_resolves(
     if handoff:
         monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", handoff)
     pin_venue(monkeypatch, inside=inside)
-    project = doctor.ProjectAudit(tmp_path, tmp_path / ".booley", {"agent": agent}, "")
+    data = {"agent": agent, **({"models": models} if models else {})}
+    project = doctor.ProjectAudit(tmp_path, tmp_path / ".booley", data, "")
 
     # private: a whole run shows the audit only through each CLI's rows.
     audit = doctor_agent_credentials._agent_audit(project, None)
 
-    runtime = settings_from_data({"agent": agent}, lazy=False, keep_retired_auth=True)
-    assert (
-        audit.default_cli,
-        sorted(audit.allowed),
-        {c: audit.policy(c) for c in audit.allowed},
-    ) == (
-        runtime.default_cli,
-        sorted(runtime.clis),
-        # The runtime holds a policy for every Agent CLI; Doctor audits the listed ones.
-        {c: runtime.auth_for(c) for c in runtime.clis},
-    )
-    assert audit.allowed[0] == runtime.default_cli
-    if "codex" in audit.allowed:
+    runtime = settings_from_data(data, lazy=False, keep_retired_auth=True)
+    expected = ("claude",) if codex_policy is None else ("claude", "codex")
+    assert (audit.default_cli, audit.allowed) == ("claude", expected)
+    # The runtime holds a policy for every Agent CLI; Doctor audits the ones it uses.
+    assert {c: audit.policy(c) for c in audit.allowed} == {
+        c: runtime.auth_for(c) for c in audit.allowed
+    }
+    if codex_policy is not None:
         assert audit.policy("codex") == codex_policy
 
 
-def _write_agent(root: Path, agent: dict[str, object]) -> None:
-    """Set the Project's ``[agent]`` table to *agent*."""
+def _write_agent(root: Path, agent: dict[str, object], models: object) -> None:
+    """Set the Project's ``[agent]`` table to *agent* and its ``[models]`` to *models*."""
     path = root / ".booley" / "booley.toml"
     document = tomlkit.parse(path.read_bytes().decode("utf-8"))
     document["agent"] = agent
+    document["models"] = models
     path.write_bytes(tomlkit.dumps(document).encode("utf-8"))
 
 
 def _linked_worktree_without_features(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent: dict[str, object]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent: dict[str, object], models: object
 ) -> Path:
     from tests.booley_checkouts_support import commit_all, init_repo, isolate_git, snapshot
 
     isolate_git(tmp_path, monkeypatch)
-    _write_agent(tmp_path, agent)
+    _write_agent(tmp_path, agent, models)
     init_repo(tmp_path)
     commit_all(tmp_path)
     return snapshot(tmp_path)
@@ -111,7 +120,7 @@ def test_sandbox_login_on_host_defers_subscription_without_host_login_or_rotatio
 ):
     """AC2: host Doctor defers subscription CLIs to the Sandbox without host-login or rotation findings."""
     target = tmp_path
-    agent: dict[str, object] = {"clis": _BOTH, "default": "claude", "auth": "subscription"}
+    agent: dict[str, object] = {"auth": "subscription"}
     if case == "host-signed-in":
         _login(home, "claude")
         _login(home, "codex")
@@ -123,14 +132,12 @@ def test_sandbox_login_on_host_defers_subscription_without_host_login_or_rotatio
     elif case == "external-booley-dir":
         ext = tmp_path.parent / f"{tmp_path.name}-ext-booley"
         ext.mkdir(exist_ok=True)
-        (ext / "booley.toml").write_bytes(
-            b'[agent]\nclis = ["claude"]\ndefault = "claude"\nauth = "subscription"\n'
-        )
+        (ext / "booley.toml").write_bytes(b'[agent]\nauth = "subscription"\n')
         monkeypatch.setenv("BOOLEY_DIR", str(ext))
     elif case == "linked-worktree":
-        target = _linked_worktree_without_features(tmp_path, monkeypatch, agent)
+        target = _linked_worktree_without_features(tmp_path, monkeypatch, agent, _LISTED_CODEX)
     if case != "linked-worktree":
-        _write_agent(target, agent)
+        _write_agent(target, agent, _LISTED_CODEX)
     place_on_host(monkeypatch)
     findings = list(run_host_doctor(monkeypatch, target).findings)
     notes = [f.message for f in findings if f.severity is Severity.NOTE]
@@ -161,8 +168,7 @@ def test_doctor_leaves_stored_credential_permissions_to_host_doctor(home, tmp_pa
     if os.name == "nt":
         monkeypatch.setattr(auth_token, "stored_token_mode", lambda _app: 0o644)
         monkeypatch.setattr(auth_token, "stored_token_is_private", lambda _app: False)
-    agent = {"clis": ["codex"], "default": "codex", "auth": "api_key"}
-    findings = _findings(tmp_path, **agent)
+    findings = _findings(tmp_path, models=_PINNED_CODEX, auth="api_key")
     assert not [f for f in findings if f.check_id == "agent.stored-credential-permissions"]
 
     place_on_host(monkeypatch)

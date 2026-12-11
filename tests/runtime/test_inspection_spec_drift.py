@@ -120,8 +120,7 @@ def _seed(
     force: bool = True,
 ) -> SandboxSpec:
     """Seed the spec the way full init and ``--seed`` do; return it as issued."""
-    auth_line = "" if auth is None else f'auth = "{auth}"\n'
-    toml = "" if app == sandbox_spec.APP_NONE else f'[agent]\nprovider = "{app}"\n{auth_line}'
+    toml = "" if auth is None else f'[agent]\nauth = "{auth}"\n'
     if memory:
         toml += f'[sandbox]\nmemory = "{memory}"\n'
     toml += extra_toml
@@ -156,7 +155,6 @@ def _inspect(
     monkeypatch: pytest.MonkeyPatch,
     *,
     expected_spec: Callable[[str | None], SandboxSpec] | None,
-    declared_provider: str | None = None,
 ) -> tuple[DiagnosticFinding, ...]:
     """Doctor's drift findings for *root*; image currency is not what is tested here."""
     monkeypatch.setattr(
@@ -165,11 +163,7 @@ def _inspect(
         lambda *_a, **_kw: image_identity.Comparison(image_identity.Status.MATCH),
     )
     request = inspection.RuntimeInspectionRequest(
-        root,
-        "booley-sandbox",
-        None,
-        declared_provider=declared_provider,
-        expected_spec=expected_spec,
+        root, "booley-sandbox", None, expected_spec=expected_spec
     )
     return inspection.inspect_runtime(request).configuration.findings
 
@@ -189,13 +183,24 @@ def _drift(findings: tuple[DiagnosticFinding, ...]) -> DiagnosticFinding:
 def test_freshly_seeded_spec_has_no_drift(
     project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Every supported agent app under both egress modes, each reseeded over the last."""
+    """Both egress modes, each reseeded over the last."""
     for egress in ("proxy", "unproxied"):
-        for app in (sandbox_spec.APP_CLAUDE, sandbox_spec.APP_CODEX, sandbox_spec.APP_NONE):
-            _assert_fresh_spec_has_no_drift(project, monkeypatch, app, egress)
-            output = capsys.readouterr().out
-            assert f"issued Sandbox spec (app={app})" in output
-            assert "wrote .devcontainer" not in output
+        _assert_fresh_spec_has_no_drift(project, monkeypatch, sandbox_spec.APP_CLAUDE, egress)
+        output = capsys.readouterr().out
+        assert f"issued Sandbox spec (app={sandbox_spec.APP_CLAUDE})" in output
+        assert "wrote .devcontainer" not in output
+
+
+@pytest.mark.parametrize("app", [sandbox_spec.APP_CODEX, sandbox_spec.APP_NONE])
+def test_spec_issued_for_another_app_drifts_to_claude(
+    project: Path, monkeypatch: pytest.MonkeyPatch, app: str
+) -> None:
+    """booley.toml names no Agent CLI (ADR 0110): a refreshed spec names Claude."""
+    _seed(project, app)
+
+    findings = _inspect(project, monkeypatch, expected_spec=_host(project))
+
+    assert f'-agent_app: "{app}"\n  +agent_app: "claude"' in _drift(findings).message
 
 
 def _assert_fresh_spec_has_no_drift(
@@ -275,17 +280,17 @@ def test_hand_written_sandbox_with_a_tracked_spec_keeps_compatibility_checks(
 
 
 @pytest.mark.parametrize(
-    ("app", "policy"),
+    ("cli", "policy"),
     [(sandbox_spec.APP_CLAUDE, "api_key"), (sandbox_spec.APP_CODEX, "subscription")],
 )
 def test_freshly_seeded_spec_with_non_default_credential_policy_has_no_drift(
-    project: Path, monkeypatch: pytest.MonkeyPatch, app: str, policy: str
+    project: Path, monkeypatch: pytest.MonkeyPatch, cli: str, policy: str
 ) -> None:
     """A policy that deliberately omits the stored token's seed mount is not drift."""
-    if app == sandbox_spec.APP_CODEX:
-        auth_token.store_token("SYNTHETIC", app)
+    if cli == sandbox_spec.APP_CODEX:
+        auth_token.store_token("SYNTHETIC", cli)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
-    _seed(project, app, auth=policy)
+    _seed(project, sandbox_spec.APP_CLAUDE, extra_toml=f'[agent.auth]\n{cli} = "{policy}"\n')
 
     findings = _inspect(project, monkeypatch, expected_spec=_host(project))
 
@@ -302,7 +307,7 @@ def _assert_seeded_swap_limit(
     """With memory 12g and no swap, the Sandbox may swap 3 GiB, or the host's swap if lower."""
     images = fake_docker_host(monkeypatch, swap_gib=host_swap_gib)
 
-    seeded = _seed(project, sandbox_spec.APP_NONE, memory="12g")
+    seeded = _seed(project, sandbox_spec.APP_CLAUDE, memory="12g")
 
     assert images[:1] == [_IMAGE_A]
     assert (seeded.memory, seeded.memory_swap) == ("12g", expected)
@@ -605,15 +610,15 @@ def test_hand_written_sandbox_keeps_compatibility_checks(
 ) -> None:
     _seed(project, sandbox_spec.APP_CLAUDE)
     spec = _built_spec(sandbox_spec.APP_CLAUDE)
-    spec["remoteEnv"]["BOOLEY_AGENT_APP"] = "auto"
+    spec["remoteEnv"]["BOOLEY_AGENT_CLIS"] = "claude=subscription,bogus=subscription"
     _write(project, spec)
     place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
 
-    findings = _inspect(
-        project, monkeypatch, expected_spec=None, declared_provider=sandbox_spec.APP_CODEX
-    )
+    findings = _inspect(project, monkeypatch, expected_spec=None)
 
-    assert _drift(findings).message.endswith(sandbox_apply.HAND_WRITTEN_SANDBOX_STEPS)
+    (failure,) = [f for f in findings if f.severity.value == "fail"]
+    assert "Agent CLI record is malformed" in failure.message
+    assert failure.fix == sandbox_apply.HAND_WRITTEN_SANDBOX_STEPS
 
 
 def test_current_interactive_spec_reports_build_failures_as_spec_errors(
