@@ -56,8 +56,8 @@ team identical tool versions.
 Run several agents at once. Booley gives each one a separate git worktree and
 branch, so they work independently and never overwrite each other. A built-in
 scheduler learns how much memory each simulation or synthesis run needs and
-starts as many together as your machine can hold, so small runs don't wait
-behind big ones and nothing runs out of memory.
+starts as many together as your machine can hold, so nothing runs out of
+memory.
 
 Agent chats and terminals sit in Booley UI, a web interface in your browser
 built on open-source [T3 Code](https://github.com/pingdotgg/t3code), and a
