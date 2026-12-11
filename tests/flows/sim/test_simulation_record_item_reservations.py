@@ -798,7 +798,7 @@ def test_stepped_front_run_item_starts_before_a_later_job(
             scenario.project / ".booley",
             lambda item: flow_claim.item_claim(record_store.root, manifest, item),
         )
-        # No wall-clock estimate: the later Job never jumps ahead of a waiting item.
+        # Strict queue order: the later Job never starts ahead of a waiting item.
         _foreign_job(machine, later, MemoryClaim(budget_mb=BUDGET_MIB, reservation_mb=100.0))
         _step(machine, lambda: _waiting(scenario) == 1)
 

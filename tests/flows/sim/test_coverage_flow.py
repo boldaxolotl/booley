@@ -22,8 +22,8 @@ from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import encode_simulation_record_document
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import SimulationRunResult
-from booley.fusesoc import fusesoc_registry
 from booley.mcp.flow_adapter import flow_schema
+from booley.targets.domain import FuseSocError
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.simulation_record_test_support import (
     committed_results,
@@ -1978,7 +1978,7 @@ def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
     # Private seam: both Targets of the test Project always plan.
     def preview_or_fail(self, handle, *args):
         if handle.selector == failing:
-            raise fusesoc_registry.FuseSocError("broken")
+            raise FuseSocError("broken")
         return preview(self, handle, *args)
 
     monkeypatch.setattr(  # boundary: the test Project's Targets always plan, so planning cannot fail otherwise

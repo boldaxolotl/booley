@@ -11,7 +11,7 @@ import pytest
 from booley.core.build_paths import work_root_for
 from booley.flows.fpga.backends.vivado import cache as fpga_cache
 from booley.flows.fpga.flow import FpgaImplFlow
-from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
+from booley.fusesoc.target_setup import ResolvedFile, ResolvedTarget
 from booley.mcp.base import EXIT_ERROR, EXIT_SUCCESS
 from tests.flows.fpga.vivado_fake import (
     EDALIZE_LEAKS_HANDLE,
@@ -64,7 +64,7 @@ def _resolved(root: Path) -> ResolvedTarget:
     )
 
 
-@pytest.mark.parametrize("change", ["source", "parameter", "recipe"])
+@pytest.mark.parametrize("change", ["source", "parameter", "recipe", "synth-waivers"])
 def test_input_fingerprint_changes_with_each_input(tmp_path: Path, change: str) -> None:
     resolved = _resolved(tmp_path)
     edam = {"name": "fpga_demo", "toplevel": "top", "tool_options": {"part": "p"}}
@@ -75,10 +75,34 @@ def test_input_fingerprint_changes_with_each_input(tmp_path: Path, change: str) 
     if change == "parameter":
         width = {"datatype": "int", "paramtype": "vlogparam", "default": 16}
         resolved = replace(resolved, parameters={"WIDTH": width})
-    after = fpga_cache.input_fingerprint(
-        resolved, edam, out_of_context=False, recipe_sha256=recipe
-    )
-    assert after != before
+    # The flag off (None), on without waivers, and on keeping one module all differ.
+    traces = [(), ("ro",)] if change == "synth-waivers" else [None]
+    after = {
+        fpga_cache.input_fingerprint(
+            resolved, edam, out_of_context=False, recipe_sha256=recipe, synth_waiver_modules=trace
+        )
+        for trace in traces
+    }
+    assert len(after) == len(traces)
+    assert before not in after
+
+
+def test_structural_cache_carries_the_trace(tmp_path: Path) -> None:
+    _artifacts(tmp_path)
+    evidence = _run_evidence()
+    store = {"require_bitstream": True, "producer_evidence": evidence, "structural": True}
+    assert not fpga_cache.store(tmp_path, "a" * 64, **store)
+
+    synth = tmp_path / "demo.runs" / "synth_1"
+    synth.mkdir()
+    (synth / "booley_structural_findings.txt").write_bytes(b"BOOLEY_STRUCTURAL\tlatch\n")
+    assert fpga_cache.store(tmp_path, "a" * 64, **store)
+    hit = fpga_cache.load(tmp_path, "a" * 64, require_bitstream=True, structural=True)
+
+    assert hit is not None
+    assert hit.structural_text == "BOOLEY_STRUCTURAL\tlatch\n"
+    assert "BOOLEY_STRUCTURAL" not in hit.report_text
+    assert fpga_cache.load(tmp_path, "a" * 64, require_bitstream=True) is None
 
 
 def test_cache_hit_requires_exact_artifact_bytes(tmp_path: Path) -> None:

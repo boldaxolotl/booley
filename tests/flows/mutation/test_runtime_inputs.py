@@ -26,7 +26,7 @@ from booley.flows.mutation.flow import run_tool
 from booley.flows.mutation.memory_claims import CampaignClaims
 from booley.flows.sim.backends import cocotb_results as cr
 from booley.flows.sim.execution import engine
-from booley.fusesoc.fusesoc_registry import ResolvedFile
+from booley.fusesoc.target_setup import ResolvedFile
 from booley.runtime.endpoint_execution import EXIT_ERROR, EXIT_SUCCESS, EndpointOutcome
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.flows.mutation.test_flow import (

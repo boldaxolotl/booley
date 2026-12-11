@@ -9,17 +9,31 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
 
 from booley.config import synth_waivers
+from booley.config.feature_flags import FeatureConfigError, feature_enabled, parse_enabled_features
+
+
+class StructuralFindingKind(StrEnum):
+    """What a Flow found. ``multi_driven`` is a finding, never a waiver kind."""
+
+    LATCH = "latch"
+    COMB_LOOP = "comb_loop"
+    MULTI_DRIVEN = "multi_driven"
 
 
 @dataclass(frozen=True)
 class StructuralFinding:
-    """A latch or combinational loop a Flow found, traced to a module definition."""
+    """A latch, combinational loop or multi-driven net, traced to a module definition."""
 
-    kind: synth_waivers.SynthWaiverKind
+    kind: StructuralFindingKind
     module: str | None  # None when the module definition could not be traced
+    # The instance path, "" for the top module; None when the finding spans instances.
     instance: str | None = None
+    # The latched signal or conflicting net; None for an internal net (two such are two findings).
+    signal: str | None = None
 
 
 @dataclass(frozen=True)
@@ -35,16 +49,37 @@ def match_synth_waivers(
     waivers: Sequence[synth_waivers.SynthWaiver], findings: Iterable[StructuralFinding]
 ) -> SynthWaiverMatch:
     """Pair each finding with the waiver of equal kind and module, in input order."""
-    index = {(waiver.module, waiver.kind): waiver for waiver in waivers}
+    index = {(waiver.module, waiver.kind.value): waiver for waiver in waivers}
     waived: list[tuple[StructuralFinding, synth_waivers.SynthWaiver]] = []
     unwaived: list[StructuralFinding] = []
-    used: set[tuple[str, synth_waivers.SynthWaiverKind]] = set()
+    used: set[tuple[str, str]] = set()
     for finding in findings:
-        waiver = None if finding.module is None else index.get((finding.module, finding.kind))
+        waiver = (
+            None if finding.module is None else index.get((finding.module, finding.kind.value))
+        )
         if waiver is None:
             unwaived.append(finding)
         else:
             waived.append((finding, waiver))
-            used.add((waiver.module, waiver.kind))
-    unused = tuple(w for w in waivers if (w.module, w.kind) not in used)
+            used.add((waiver.module, waiver.kind.value))
+    unused = tuple(w for w in waivers if (w.module, w.kind.value) not in used)
     return SynthWaiverMatch(tuple(waived), tuple(unwaived), unused)
+
+
+def project_synth_waivers(work_dir: Path) -> tuple[synth_waivers.SynthWaiver, ...] | None:
+    """The Project's Synth Waivers; ``None`` while the ``synth-waivers`` flag is off.
+
+    An invalid ``[features]`` table counts as off, so a Project without the flag
+    never fails here. An invalid ``[[synth_waivers]]`` list raises
+    :class:`~booley.config.synth_waivers.SynthWaiverConfigError`.
+    """
+    from booley.runtime.shared_infra import load_rtl_config
+
+    data = load_rtl_config(work_dir) or {}
+    try:
+        enabled = parse_enabled_features(data)
+    except FeatureConfigError:
+        return None
+    if not feature_enabled(synth_waivers.SYNTH_WAIVERS_FLAG, enabled):
+        return None
+    return synth_waivers.parse_synth_waivers(data, enabled)

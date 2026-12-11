@@ -22,13 +22,13 @@ from booley.flows.sim.execution import SimulationExecution
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.watchdog_sizing import resolve_simulation_record_work_units
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.fusesoc.fusesoc_registry import FuseSocError
 from booley.mcp import _endpoint_dispatch, _job_dispatch, _protocol_handlers, server
 from booley.mcp.application import McpDispatchResult
 from booley.mcp.flow_adapter import flow_schema
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.targets.catalog import PreparedTargetSelection, TargetCatalog
+from booley.targets.domain import FuseSocError
 from tests import mcp_runner_fake
 from tests.memory_budget_support import fail_budget, pin_budget
 from tests.sandbox_venue_fake import place

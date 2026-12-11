@@ -16,6 +16,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import IO, Any
 
+from booley.core import booley_dir_parts
 from booley.core.atomic_files import Durability, atomic_write_text
 from booley.core.boundary import BoundaryError, as_str, require_dict, require_opt_str, require_str
 from booley.core.file_lock import LockContentionError, acquire_file_lock, release_file_lock
@@ -26,8 +27,6 @@ from booley.runtime.changelog import ChangelogError, StableVersion, parse_releas
 from booley.runtime.paths import changelog_path
 
 STATE_SCHEMA = 1
-STATE_FILENAME = "upgrade_review.json"
-LOCK_FILENAME = "upgrade_review.lock"
 _LOCK_TIMEOUT_S = 2.0
 _LOCK_RETRY_S = 0.02
 
@@ -102,11 +101,11 @@ class ReviewStatus:
 
 def state_path(booley_dir: Path) -> Path:
     """Return the project-local upgrade review state path."""
-    return booley_dir / "runtime" / STATE_FILENAME
+    return booley_dir_parts.UPGRADE_REVIEW.under(booley_dir)
 
 
 def _lock_path(booley_dir: Path) -> Path:
-    return booley_dir / "runtime" / LOCK_FILENAME
+    return booley_dir_parts.UPGRADE_REVIEW_LOCK.under(booley_dir)
 
 
 def _running_version(value: str | None) -> str:

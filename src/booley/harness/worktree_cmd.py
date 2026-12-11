@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.booley_layout import BooleyLayoutError
 from booley.runtime.project_prepare import find_post_setup_hook, prepare_project
@@ -76,7 +77,7 @@ def run_post_setup(booley_dir: Path, worktree: Path, name: str) -> None:
     hook = find_post_setup_hook(worktree)
     if hook is None:
         return
-    log = booley_dir / "worktrees" / ".logs" / f"{name}.log"
+    log = booley_dir_parts.WORKTREES.under(booley_dir) / ".logs" / f"{name}.log"
     shown = os.path.relpath(hook, worktree)
     print(f"Running post-setup hook {shown} (log: {log})...", file=sys.stderr)
     try:
@@ -126,10 +127,10 @@ def _prepare(path: Path) -> int:
 def _link_root_guidance(main: Path, worktree: Path, booley_dir: Path) -> None:
     """Create or repair the root guidance links, as init does; a failure only warns."""
     from booley.core.worktree_lock import worktree_mutation_lock
-    from booley.harness.setup.guidance_links import CANON_NAME, ensure_guidance_links
+    from booley.harness.setup.guidance_links import ensure_guidance_links
     from booley.runtime.init_plan import InitPreconditionError
 
-    if not (booley_dir / CANON_NAME).is_file():
+    if not booley_dir_parts.AGENTS_MD.under(booley_dir).is_file():
         return
     try:
         with worktree_mutation_lock(main):  # concurrent prepares share info/exclude

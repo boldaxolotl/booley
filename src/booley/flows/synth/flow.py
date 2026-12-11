@@ -44,6 +44,7 @@ from booley.evidence.timing import (
     per_clock_to_json,
     worst_clock,
 )
+from booley.flows import synth_waivers
 from booley.flows.cli_help import CliHelp
 from booley.flows.eda_failures import (
     EdaFailure,
@@ -111,6 +112,12 @@ from booley.flows.synth.backends.yosys.core import (
     resolve_frontend,
 )
 from booley.flows.synth.backends.yosys.discovery import resolve_liberty_lenient
+from booley.flows.synth.backends.yosys.structure import (
+    STRUCTURE_ARGV,
+    STRUCTURE_LOG,
+    parse_structure_report,
+    structure_report_name,
+)
 from booley.flows.synth.cli import SynthArguments
 from booley.flows.synth.mode import SynthMode
 from booley.flows.synth.request import SynthRequest
@@ -123,12 +130,12 @@ from booley.flows.terminal_progress import (
     observe_source_names,
 )
 from booley.flows.tool_runs import setup_runner
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_setup
 from booley.presentation.terminal_table import render_table
 from booley.runtime.endpoint_execution import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.runtime.platform_paths import posix_relpath
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle
+from booley.targets.domain import FuseSocError, TargetHandle
 from booley.targets.flow_names import config_section
 
 from .. import artifacts
@@ -191,6 +198,8 @@ class _SynthRun:
     #: Set on a fresh OpenROAD run with a provable pre-run key: store under it.
     key: str | None = None
     identity: tuple[tuple[str, str], ...] | None = None
+    #: What a complete structure check found; None when none completed.
+    structural_findings: tuple[synth_waivers.StructuralFinding, ...] | None = None
 
 
 @dataclass
@@ -206,6 +215,7 @@ class _StageProgress:
     spawned: bool = False
     results: list[SubprocessResult] = field(default_factory=list[SubprocessResult])
     started: list[tuple[str, int]] = field(default_factory=list[tuple[str, int]])
+    structural_findings: tuple[synth_waivers.StructuralFinding, ...] | None = None
 
     def budget(self) -> int:
         """The next command's timeout: the whole budget, then what is left of it."""
@@ -227,9 +237,10 @@ class _StageProgress:
         result = _fold_stage_results(self.results, self.started_unix)
         if failure is not None:
             result = replace(result, returncode=2)
-        return _SynthRun(
+        run = _SynthRun(
             result, stage, failure, tuple(self.started), producer, key=key, identity=identity
         )
+        return replace(run, structural_findings=self.structural_findings)
 
 
 def _fold_stage_results(
@@ -442,6 +453,9 @@ class SynthMetrics:
     #: Set only when OpenROAD was reused: ``producer_run_id`` and
     #: ``producer_started_at`` (UTC RFC 3339) of the run that produced its outputs.
     openroad_reuse: dict[str, str] | None = None
+    #: Latches and multi-driven nets per module definition, before optimization;
+    #: None without a complete structure check. No verdict or report reads them yet.
+    structural_findings: tuple[synth_waivers.StructuralFinding, ...] | None = None
 
     def __post_init__(self) -> None:
         """Normalize string-compatible construction at the metrics interface."""
@@ -1248,7 +1262,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
 
     def _check_sta_constraints(
         self,
-        resolved: fusesoc_registry.ResolvedTarget,
+        resolved: target_setup.ResolvedTarget,
         target: str,
         work_dir: Path,
         synth_mode: SynthMode,
@@ -1282,7 +1296,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             )
 
     def _warn_if_simulation_target(
-        self, resolved: fusesoc_registry.ResolvedTarget, target: str
+        self, resolved: target_setup.ResolvedTarget, target: str
     ) -> None:
         """Warn early when the Target looks aimed at simulation.
 
@@ -1294,7 +1308,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
 
     def _resolve_synth_target(
         self, target: str, *, build_root: Path | None = None
-    ) -> fusesoc_registry.ResolvedTarget:
+    ) -> target_setup.ResolvedTarget:
         """Clean and resolve one FuseSoC Target into its isolated build root."""
         selected_root = build_root or self._target_work_root(target)
         shutil.rmtree(selected_root, ignore_errors=True)
@@ -1305,9 +1319,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             return resolve_target_execution_ref(
                 handle, ref, build_root=selected_root, runner=runner
             )
-        return fusesoc_registry.resolve_target_handle(
-            handle, build_root=selected_root, runner=runner
-        )
+        return target_setup.resolve_target_handle(handle, build_root=selected_root, runner=runner)
 
     def _record_recipe_evidence(self, target: str, resolved: Any) -> None:
         """Freeze the normalized recipe and run evidence for one Target."""
@@ -1446,7 +1458,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             frontend = (
                 resolve_frontend(dict(options), override=self.args.frontend) or DEFAULT_FRONTEND
             )
-        except (BoundaryError, fusesoc_registry.FuseSocError, OSError, ValueError):
+        except (BoundaryError, FuseSocError, OSError, ValueError):
             return ()  # the run reports the same error
         return tool_phases(mode, frontend)
 
@@ -1474,7 +1486,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         # whole _run.
         try:
             planned = self._resolve_synth_recipe(target)
-        except fusesoc_registry.FuseSocError as exc:
+        except FuseSocError as exc:
             logger.warning("Synth %s: FuseSoC resolution failed: %s", target, exc)
             return _infra_metrics(str(exc)), str(exc)
         except (BoundaryError, OSError, ValueError) as exc:
@@ -1554,6 +1566,8 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                 stopped = self._run_stage(target, plan, command, progress)
                 if stopped is not None:
                     return stopped
+                if command.tool == "yosys" and plan.spec.structure_check:
+                    self._record_structure(target, plan, progress)
                 if all(later.tool in planned for later in stages[position + 1 :]):
                     # Yosys also ends a planned sv2v that its slang frontend skips.
                     skipped = ("sv2v",) if command.tool == "yosys" else ()
@@ -1597,6 +1611,32 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         if result.returncode == -1:
             progress.results.append(result)
         return result
+
+    def _record_structure(self, target: str, plan: SynthPlan, progress: _StageProgress) -> None:
+        """Run the unjudged structure check and keep its findings; it changes no verdict.
+
+        All its time is given back to the stage budget: later stages keep their timeouts.
+        """
+        role = getattr(self, "_execution_role", "candidate")
+        announce_unit(f"{role}: structure check", target=target)
+        env = {"TMPDIR": progress.yosys_tmp.as_posix()}
+        child = ChildIo(plan.build_dir, plan.build_dir / STRUCTURE_LOG, env)
+        start = time.monotonic()
+        with unjudged_commands():
+            result = self._execute_boundary(
+                list(STRUCTURE_ARGV), timeout=progress.budget(), child=child
+            )
+        report = plan.build_dir / structure_report_name(plan.spec.design_name)
+        # A missing report is stale too; a timed-out run exits -1.
+        stale = self._is_stale_artifact(report, result.dispatched_unix or None)
+        if result.returncode == 0 and not stale:
+            progress.structural_findings = parse_structure_report(
+                report.read_text(encoding="utf-8", errors="replace"),
+                frontend=plan.spec.frontend,
+                top=plan.spec.design_name,
+                flatten=plan.spec.flatten,
+            )
+        progress.start += time.monotonic() - start
 
     def _spawn_stage(
         self, target: str, plan: SynthPlan, command: StageCommand, progress: _StageProgress
@@ -1945,6 +1985,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         proc_result, producer = run.result, run.producer
         outcome, output = self._read_boundary_output(plan, run, project_paths)
         metrics = _stage_metrics(outcome.results, elapsed, SynthMode(plan.spec.timing.mode))
+        metrics.structural_findings = run.structural_findings
         if producer is not None:
             # At the end: run.log keeps only the tail of very long output.
             output += (
@@ -2258,7 +2299,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         for target in targets:
             try:
                 candidate_units.append(self._plan_candidate_unit(target, candidate_revision))
-            except (BoundaryError, fusesoc_registry.FuseSocError, OSError, ValueError) as exc:
+            except (BoundaryError, FuseSocError, OSError, ValueError) as exc:
                 errors.append(f"candidate {target}: {exc}")
 
         baseline_ref = self.args.baseline
@@ -2324,12 +2365,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                                 target, planned, role="baseline", revision=revision
                             )
                         )
-                    except (
-                        BoundaryError,
-                        fusesoc_registry.FuseSocError,
-                        OSError,
-                        ValueError,
-                    ) as exc:
+                    except (BoundaryError, FuseSocError, OSError, ValueError) as exc:
                         errors.append(f"baseline {target}: {exc}")
         except (BaselineWorktreeError, ImplementationComparisonError) as exc:
             errors.append(f"baseline: {exc}")

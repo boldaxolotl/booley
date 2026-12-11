@@ -7,13 +7,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import as_int
 from booley.core.timefmt import format_duration
 from booley.harness.dashboard.jobs import JobView, job_elapsed_seconds
 from booley.measurement.base import BaseError, resolve_base
 from booley.measurement.mcp_job import MEASURE_ENDPOINT, read_progress
-from booley.measurement.metrics_file import METRICS_FILE, SIM_METRICS
+from booley.measurement.metrics_file import SIM_METRICS
 from booley.measurement.run_key import MeasurementKey
 from booley.measurement.run_store import MeasurementStore, MeasurementStoreError, StoredRun
 from booley.runtime.pinned_history import FileCommitError, raw_git
@@ -58,7 +59,7 @@ def _resolve_head(worktree: Path) -> tuple[str, BooleyPaths] | None:
     """``(HEAD, paths)`` when *worktree* declares ``metrics.toml`` tables and Git can read HEAD."""
     try:
         paths = BooleyPaths.for_checkout(worktree)
-        raw = (paths.checkout_dir / METRICS_FILE).read_bytes()
+        raw = paths.path(booley_dir_parts.METRICS_TOML).read_bytes()
         data = tomllib.loads(raw.decode("utf-8"))
         if not any(
             isinstance(tables, dict) and any(isinstance(tbl, dict) for tbl in tables.values())

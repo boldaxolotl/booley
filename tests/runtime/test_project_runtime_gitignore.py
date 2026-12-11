@@ -45,6 +45,7 @@ RUNTIME_PATHS = (
     "logs/diagnostic.log",
     "hooks/__pycache__/hook.pyc",
     "SETUP-REPORT.md",
+    "SETUP-PLAN.md",
 )
 AUTHORED_PATHS = (
     "booley.toml",
@@ -52,7 +53,6 @@ AUTHORED_PATHS = (
     "criteria.toml",
     "AGENTS.md",
     "FUSESOC_IGNORE",
-    "SETUP-PLAN.md",
     "doctor-waivers.toml",
     "cores/top.core",
     "selftest/sim/fixture.sv",

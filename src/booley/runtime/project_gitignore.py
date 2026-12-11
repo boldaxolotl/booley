@@ -58,6 +58,13 @@ PROJECT_GITIGNORE_PATTERNS = (
     "/handoffs/",
     # T3 Code's worktrees (Common Booley State): nested checkouts, never committed.
     "/t3-worktrees/",
+    # Common Booley State exists once, in the main checkout: Git never tracks it.
+    "/result-cache/",
+    "/docker/",
+    "/reviews/",
+    "/SETUP-PLAN.md",
+    "/parity/",
+    "/human-logs/",
 )
 
 PROJECT_GITIGNORE = "# Transient Booley state — do not commit.\n" + "".join(

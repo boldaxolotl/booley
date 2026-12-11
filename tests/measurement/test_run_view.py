@@ -122,6 +122,24 @@ def test_runs_under_another_rules_tree_are_base_runs_whose_rules_differ(tmp_path
     assert view["protected_edits"]["booley_directory"] == []
 
 
+def test_moved_config_is_protected_in_the_view(tmp_path: Path) -> None:
+    repo, _ = in_tree_repository(tmp_path / "repo")
+    git(repo, "checkout", "-q", "-b", "feature")
+    (repo / ".booley" / "config").mkdir()
+    git(repo, "mv", ".booley/booley.toml", ".booley/config/booley.toml")
+    head = commit_all(repo, "move the config")
+    store = MeasurementStore(repo / ".booley")
+    stored = store.write(make_run(key_of(repo, head), "r1", flow="synth"), [])
+
+    view = view_of(repo, store, stored, head)["view"]
+
+    assert view["protected_edits"]["repository"] == [
+        ".booley/booley.toml",
+        ".booley/config/booley.toml",
+    ]
+    assert all(file["protected"] for file in view["changed"]["files"])
+
+
 def test_commit_with_another_tree_is_refused(tmp_path: Path) -> None:
     repo, base, head = feature_repo(tmp_path)
     store = MeasurementStore(repo / ".booley")

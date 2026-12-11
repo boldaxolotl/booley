@@ -142,3 +142,17 @@ def committed_linked_worktree(
         commit_all(root)
         git(root, "worktree", "add", "-q", "--detach", str(location))
     return location
+
+
+def assert_booley_dir_classified(booley_dir: Path, *, checkout_only: bool = False) -> None:
+    """Assert the classification table covers every entry of *booley_dir*.
+
+    With *checkout_only* (a linked worktree's own directory), also assert it holds
+    no Common Booley State.
+    """
+    from booley.core.booley_dir_parts import BooleyDirClass, iter_booley_dir
+
+    entries = dict(iter_booley_dir(booley_dir))
+    assert [path for path, owner in entries.items() if owner is None] == []
+    if checkout_only:
+        assert [path for path, owner in entries.items() if owner is BooleyDirClass.COMMON] == []

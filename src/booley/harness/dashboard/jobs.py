@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
+from booley.core import booley_dir_parts
 from booley.core.booley_layout import BOOLEY_DIR_NAME, JOB_LOGS_DIR_NAME
 from booley.core.boundary import as_dict, as_float
 from booley.core.timefmt import parse_timestamp
@@ -119,7 +120,7 @@ def retained_job_roots(booley_dir: Path, *, interactive_root: Path | None = None
     """
     roots = [] if interactive_root is None else [interactive_root]
     sessions = []
-    for path in booley_dir.glob(f"{JOB_LOGS_DIR_NAME}/*/.runtime/jobs"):
+    for path in booley_dir_parts.JOB_LOGS.under(booley_dir).glob("*/.runtime/jobs"):
         try:
             sessions.append((path.stat().st_mtime_ns, path))
         except OSError:
@@ -295,7 +296,7 @@ def _discover_log_path(job: JobObservation, booley_dir: Path, standalone: Path) 
     if not safe_segment(run_id):
         return ""
     if job.root == standalone:
-        rel = Path(JOB_LOGS_DIR_NAME) / "standalone" / run_id / standalone_job.JOB_LOG_NAME
+        rel = standalone_job.standalone_log_path(booley_dir, run_id).relative_to(booley_dir)
         ok = _is_non_symlink_dir(booley_dir) and verify_no_symlink_components(
             booley_dir, rel, directory=False
         )
@@ -354,7 +355,7 @@ def _discover_mcp_transcript_dir(job: JobObservation, booley_dir: Path) -> str:
     if not raw or "\x00" in raw or not Path(raw).is_absolute() or ".." in Path(raw).parts:
         return ""
     candidate = Path(raw)
-    for rt_root in (job.root.parent, booley_dir / ".runtime"):
+    for rt_root in (job.root.parent, booley_dir_parts.TRANSCRIPTS.under(booley_dir).parent):
         if (matched := match_root_relative(candidate, rt_root)) is None:
             continue
         base, rel = matched
@@ -379,7 +380,7 @@ def _discover_transcript_dir(
     argv, run_id = job.record.argv, job.record.run_id
     if len(argv) < 2 or argv[:2] != ["booley", "specialist"]:
         return ""
-    det_rel = Path(JOB_LOGS_DIR_NAME) / "standalone" / run_id / "transcripts"
+    det_rel = standalone_job.standalone_transcript_dir(booley_dir, run_id).relative_to(booley_dir)
     if (
         safe_segment(run_id)
         and booley_dir.is_dir()

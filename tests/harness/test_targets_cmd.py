@@ -12,10 +12,11 @@ from unittest import mock
 
 import pytest
 
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_setup
 from booley.harness import booley as tlr
 from booley.presentation import colors
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.targets.domain import TargetResolutionError
 from tests.fusesoc_test_support import INHERITED_CORE_TEXT
 from tests.sandbox_venue_fake import place
 
@@ -314,11 +315,11 @@ class TestTargetsDetail:
     @pytest.fixture
     def fusesoc_fails(self, monkeypatch):
         def failing_resolve(*args, **kwargs):
-            raise fusesoc_registry.TargetResolutionError("no fusesoc")
+            raise TargetResolutionError("no fusesoc")
 
         place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
         # `booley targets <name>` takes no injected runner, so FuseSoC fails here.
-        monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", failing_resolve)
+        monkeypatch.setattr(target_setup, "resolve_target_handle", failing_resolve)
 
     def test_detail_renders_cheap_half_when_fusesoc_missing(
         self, project: Path, capsys, fusesoc_fails
@@ -352,7 +353,7 @@ class TestTargetsDetail:
         assert colors.green("✓ sim") in capsys.readouterr().out
 
     def test_detail_resolved_section_is_styled(self, project: Path, capsys, monkeypatch):
-        resolved = fusesoc_registry.ResolvedTarget(
+        resolved = target_setup.ResolvedTarget(
             name="sim",
             vlnv="acme:ip:alpha:1.0",
             toplevel="tb_alpha",
@@ -365,7 +366,7 @@ class TestTargetsDetail:
         )
         monkeypatch.setattr(colors, "COLORS_ENABLED", True)
         place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
-        monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", lambda *_a, **_k: resolved)
+        monkeypatch.setattr(target_setup, "resolve_target_handle", lambda *_a, **_k: resolved)
 
         assert _run(project, "sim") == 0
         out = capsys.readouterr().out
@@ -379,7 +380,7 @@ class TestTargetsDetail:
             raise AssertionError("host detail must not invoke fusesoc")
 
         place(monkeypatch, RuntimeLocation.HOST)
-        monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", unexpected_resolve)
+        monkeypatch.setattr(target_setup, "resolve_target_handle", unexpected_resolve)
 
         assert _run(project, "sim", "--json") == 0
         payload = json.loads(capsys.readouterr().out)
