@@ -78,6 +78,7 @@ from starlette.staticfiles import StaticFiles
 
 from booley.bwave import view_url
 from booley.config.feature_flags import enabled_features, feature_enabled
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths, resolve_main_checkout_root
 from booley.core.booley_layout import BooleyLayoutError, git_common_directory
 from booley.core.boundary import require_dict
@@ -189,7 +190,7 @@ def _selectable_worktrees(
 ) -> list[tuple[Path, str | None]]:
     """The main checkout, then each T3 Code worktree whose directory exists, with branches."""
     first, *linked = registrations
-    t3_worktrees = (booley_dir / "t3-worktrees").resolve()
+    t3_worktrees = booley_dir_parts.T3_WORKTREES.under(booley_dir).resolve()
     chosen: list[tuple[Path, str | None]] = [(first.path.resolve(), _branch_name(first))]
     for entry in linked:
         try:

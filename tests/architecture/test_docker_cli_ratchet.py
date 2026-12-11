@@ -27,17 +27,21 @@ def _is_text(node: ast.AST, text: str) -> bool:
     return isinstance(node, ast.Constant) and node.value == text
 
 
+# Modules whose import marks the importer as one that runs Docker.
+_DOCKER_MODULES = frozenset({"booley.core.docker_cli", "booley.runtime.host_docker"})
+
+
 def _runs_docker(tree: ast.Module) -> bool:
-    """Whether the module names the ``docker`` executable or imports the shared module."""
+    """Whether the module names the ``docker`` executable or imports a Docker module."""
     for node in ast.walk(tree):
         if _is_text(node, "docker"):
             return True
         if isinstance(node, ast.ImportFrom):
             names = {f"{node.module}.{alias.name}" for alias in node.names}
-            if node.module == "booley.core.docker_cli" or "booley.core.docker_cli" in names:
+            if node.module in _DOCKER_MODULES or names & _DOCKER_MODULES:
                 return True
         if isinstance(node, ast.Import) and any(
-            alias.name == "booley.core.docker_cli" for alias in node.names
+            alias.name in _DOCKER_MODULES for alias in node.names
         ):
             return True
     return False
@@ -98,6 +102,7 @@ def test_docker_cli_plumbing_stays_at_its_ceiling(pattern: str) -> None:
 
 
 _IMPORT = "from booley.core import docker_cli\n"
+_HOST_IMPORT = "from booley.runtime import host_docker as idk\n"
 
 
 @pytest.mark.parametrize(
@@ -107,6 +112,7 @@ _IMPORT = "from booley.core import docker_cli\n"
         ('MODE = "inspect"\n', "inspect", 0),
         ('shutil.which("docker")\nd = r.stderr or r.stdout\n', "fallback", 1),
         (_IMPORT + "d = r.stderr.strip() or r.stdout.strip()\n", "fallback", 1),
+        (_HOST_IMPORT + "d = r.stderr or r.stdout\n", "fallback", 1),
         ("d = r.stderr or r.stdout\n", "fallback", 0),
         (_IMPORT + 'd = (r.stderr or "").strip() or "git failed"\n', "fallback", 0),
         ('x = "booley.role"\n', "label", 1),
@@ -121,6 +127,7 @@ _IMPORT = "from booley.core import docker_cli\n"
         "inspect-word",
         "docker-word",
         "docker-import",
+        "host-docker-import",
         "no-docker",
         "no-stdout",
         "label",

@@ -24,6 +24,7 @@ from booley.audit.doctor_waivers import (
     load_doctor_waivers,
     warning,
 )
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.harness import terminal_status as ts
 from booley.harness.setup import readiness
@@ -462,7 +463,9 @@ def _load_waivers(project_root: Path) -> tuple[DoctorWaivers, str | None]:
     try:
         return load_doctor_waivers(booley_dir), None
     except DoctorWaiverError as exc:
-        return DoctorWaivers.empty(booley_dir / WAIVER_FILENAME), str(exc)
+        return DoctorWaivers.empty(booley_dir_parts.DOCTOR_WAIVERS_TOML.under(booley_dir)), str(
+            exc
+        )
 
 
 def create_reporter(
@@ -490,7 +493,7 @@ def booley_dir_link_failure(
     if not entry.is_symlink():
         return None
     exc = SymlinkedBooleyDirError(entry)
-    waivers = DoctorWaivers.empty(entry / WAIVER_FILENAME)
+    waivers = DoctorWaivers.empty(booley_dir_parts.DOCTOR_WAIVERS_TOML.under(entry))
     reporter = Reporter.create(waivers, profile=profile, verbose=verbose, concise=concise)
     reporter.fail_(exc.detail, exc.remedy, check_id="project.booley-dir-link")
     return reporter.result(reporter.finish())

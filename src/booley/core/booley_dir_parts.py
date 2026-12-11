@@ -8,7 +8,8 @@ these terms.
 
 Each row is one named :class:`BooleyDirPath` constant; callers resolve it with
 ``BooleyPaths.path`` (Common from the Main Booley Directory, Checkout from the
-active checkout) instead of spelling the pattern again.
+active checkout), or with ``BooleyDirPath.under`` in a Booley Directory the
+caller already chose, instead of spelling the pattern again.
 
 Patterns in :data:`BOOLEY_DIR_PATHS` are ``/``-separated and relative to the
 Booley Directory. A trailing ``/`` covers the directory and everything below it;
@@ -64,7 +65,7 @@ _SOURCE_TIED = BooleyDirClass.SOURCE_TIED
 
 @dataclass(frozen=True, slots=True)
 class BooleyDirPath:
-    """One classified Booley Directory path: resolve it with ``BooleyPaths.path``."""
+    """One classified Booley Directory path: resolve it with ``BooleyPaths.path`` or ``under``."""
 
     pattern: str
     booley_class: BooleyDirClass
@@ -73,6 +74,10 @@ class BooleyDirPath:
     def part(self) -> BooleyDirPart:
         """Return the part of Booley state this path belongs to."""
         return self.booley_class.part
+
+    def under(self, booley_dir: Path) -> Path:
+        """Return this path in *booley_dir*, without creating directories."""
+        return booley_dir.joinpath(*self.pattern.rstrip("/").split("/"))
 
 
 # Every Checkout row says whether it is versioned with the RTL (copied into a
