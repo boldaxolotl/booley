@@ -67,6 +67,7 @@ from booley.config.agent import (
 )
 from booley.config.feature_flags import directory_features, feature_enabled
 from booley.config.host_config import retired_project_policy_message
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import (
     BOOLEY_DIR_NAME,
     BooleyPaths,
@@ -253,14 +254,14 @@ def _backfill_config_skeletons(
     """Create missing config skeletons without guessing project-specific values."""
     # Create-only configuration preserves Project-authored content.
     skeletons = {
-        "booley.toml": content,
-        "tests.toml": TESTS_TOML_SKELETON,
-        "metrics.toml": _metrics_skeleton(booley_dir),
+        booley_dir_parts.BOOLEY_TOML: content,
+        booley_dir_parts.TESTS_TOML: TESTS_TOML_SKELETON,
+        booley_dir_parts.METRICS_TOML: _metrics_skeleton(booley_dir),
     }
     added = [
-        name
-        for name, body in skeletons.items()
-        if guarded_write(booley_dir / name, body, dry_run=ctx.check_only, newline="\n")
+        entry.pattern
+        for entry, body in skeletons.items()
+        if guarded_write(entry.under(booley_dir), body, dry_run=ctx.check_only, newline="\n")
         is WriteOutcome.WRITTEN
     ]
     if not added:
@@ -289,7 +290,7 @@ def _backfill_project_gitignore(booley_dir: Path, ctx: InitContext) -> None:
     on an old project repairs a stale ignore list instead of silently leaving a
     multi-GB ``.runtime/`` tree stage-able.
     """
-    gitignore = booley_dir / ".gitignore"
+    gitignore = booley_dir_parts.GITIGNORE.under(booley_dir)
 
     if gitignore.is_symlink():
         warn(f"refusing symlinked {gitignore}; ignore patterns not reconciled")
@@ -345,13 +346,13 @@ def _backfill_fusesoc_ignore(booley_dir: Path, ctx: InitContext) -> None:
     """Ensure ``.booley/FUSESOC_IGNORE`` exists.
 
     Protects FuseSoC runs started by hand from worktree ``.core`` copies: Booley's own
-    :func:`~booley.fusesoc.fusesoc_registry.discover_cores` skips ``.booley/``
+    :func:`~booley.fusesoc.core_discovery.discover_cores` skips ``.booley/``
     structurally and its setup hands the ignored directories to the launcher, but
     a hand-started FuseSoC reads only this on-disk marker. Idempotent and
     self-healing so re-running ``booley init`` repairs a project that predates
     the fix (or one whose marker a user deleted).
     """
-    marker = booley_dir / "FUSESOC_IGNORE"
+    marker = booley_dir_parts.FUSESOC_IGNORE.under(booley_dir)
     outcome = guarded_write(marker, FUSESOC_IGNORE_BODY, dry_run=ctx.check_only, newline="\n")
     if outcome is WriteOutcome.REFUSED:
         # Without the marker FuseSoC would scan worktree .core copies and could build stale RTL.
@@ -414,7 +415,7 @@ def _step_booley_dir(ctx: InitContext) -> None:
     if os.name != "nt":
         target.chmod(0o700)
 
-    gitignore = target / ".gitignore"
+    gitignore = booley_dir_parts.GITIGNORE.under(target)
     guarded_write(gitignore, PROJECT_GITIGNORE, newline="\n")
 
     # booley.toml + tests.toml + metrics.toml skeletons (idempotent, never overwrites).
@@ -485,12 +486,12 @@ class AgentSelection:
 def _agent_config_path(project_root: Path, *, seed: bool) -> Path:
     """Select the config path for full initialization or checkout-aware seeding."""
     if not seed:
-        return BooleyPaths.for_init(project_root).checkout_dir / "booley.toml"
+        return BooleyPaths.for_init(project_root).path(booley_dir_parts.BOOLEY_TOML)
     try:
         booley_dir = BooleyPaths.for_checkout(project_root).checkout_dir
     except FileNotFoundError:
         booley_dir = BooleyPaths.for_init(project_root).checkout_dir
-    return booley_dir / "booley.toml"
+    return booley_dir_parts.BOOLEY_TOML.under(booley_dir)
 
 
 def _read_agent_selection(path: Path) -> tuple[DeclaredAgent, object]:
@@ -1244,7 +1245,7 @@ def _setup_step_done(key: str, project_root: Path, data: dict) -> bool:
         name = project.get("name", "") if isinstance(project, dict) else ""
         return bool(str(name).strip())
     if key == "agents":
-        return (project_root / ".booley" / "AGENTS.md").is_file()
+        return booley_dir_parts.AGENTS_MD.under(project_root / BOOLEY_DIR_NAME).is_file()
     raw_flows = data.get("flows")
     flows = raw_flows if isinstance(raw_flows, dict) else {}
     from booley.targets.flow_names import LEGACY_TO_CANONICAL, config_section
@@ -1277,7 +1278,7 @@ def _outstanding_setup_steps(project_root: Path) -> list[str]:
         if not (
             key == "agents"
             and read_project_origin(
-                BooleyPaths.for_init(project_root).checkout_dir / "booley.toml"
+                BooleyPaths.for_init(project_root).path(booley_dir_parts.BOOLEY_TOML)
             )
             == "scaffold"
         )
@@ -1294,7 +1295,9 @@ def _print_configured_advisory(ctx: InitContext) -> None:
     happened recently, so say which.
     """
     if (
-        read_project_origin(BooleyPaths.for_init(ctx.project_root).checkout_dir / "booley.toml")
+        read_project_origin(
+            BooleyPaths.for_init(ctx.project_root).path(booley_dir_parts.BOOLEY_TOML)
+        )
         == "scaffold"
     ):
         info("This scaffold Project is already configured; every enabled Flow is wired.")
@@ -1414,7 +1417,7 @@ def _published_config_unchanged(booley_dir: Path) -> bool:
     if published is None:
         return False
     try:
-        current = (booley_dir / "booley.toml").read_text(encoding="utf-8")
+        current = booley_dir_parts.BOOLEY_TOML.under(booley_dir).read_text(encoding="utf-8")
         return _without_agent_table(current) == _without_agent_table(published)
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         # Unreadable config is the ordinary send-off's problem to report.
@@ -1514,7 +1517,7 @@ def _print_success_advisory(ctx: InitContext, *, published: bool, scaffolded: bo
         _print_published_advisory(ctx)
         return "published"
     origin = read_project_origin(
-        BooleyPaths.for_init(ctx.project_root).checkout_dir / "booley.toml"
+        BooleyPaths.for_init(ctx.project_root).path(booley_dir_parts.BOOLEY_TOML)
     )
     outstanding = _outstanding_setup_steps(ctx.project_root)
     if scaffolded or (origin == "scaffold" and outstanding):
@@ -1738,7 +1741,7 @@ def _step_guidance_links(ctx: InitContext, planned: InitPlan | None = None) -> N
     ctx.step_banner("guidance links")
 
     booley_dir = BooleyPaths.for_init(ctx.project_root).checkout_dir
-    if not (booley_dir / "AGENTS.md").is_file():
+    if not booley_dir_parts.AGENTS_MD.under(booley_dir).is_file():
         skip("no AGENTS.md yet — run the booley-setup skill (Step 3, guidance)")
         ctx.record("guidance_links", "skip", "no guidance file")
         return
@@ -1777,7 +1780,7 @@ def _step_guidance_links(ctx: InitContext, planned: InitPlan | None = None) -> N
         ctx.record("guidance_links", "warn", "link failed")
         return
 
-    ok(f"root guidance links point at {booley_dir / 'AGENTS.md'}")
+    ok(f"root guidance links point at {booley_dir_parts.AGENTS_MD.under(booley_dir)}")
     for link in links:
         info(f"  {link.name}")
     ctx.record("guidance_links", "ok", f"{len(links)} link(s)")
@@ -1879,7 +1882,7 @@ def _release_guidance_for_line_endings(
     """
     if ctx.check_only or booley_dir is None:
         return _GuidanceRelease(False)
-    canon = booley_dir / "AGENTS.md"
+    canon = booley_dir_parts.AGENTS_MD.under(booley_dir)
     try:
         if not canon.is_file() or canon.stat().st_nlink < 2:
             return _GuidanceRelease(False)
@@ -1944,7 +1947,7 @@ def _step_line_endings_and_guidance(
 def _plan_existing_guidance(ctx: InitContext) -> tuple[InitPlan | None, bool]:
     """Inspect existing guidance links and report whether init may proceed."""
     booley_dir = BooleyPaths.for_init(ctx.project_root).checkout_dir
-    if not (booley_dir / "AGENTS.md").is_file():
+    if not booley_dir_parts.AGENTS_MD.under(booley_dir).is_file():
         return None, True
     try:
         guidance_plan = plan_guidance_links(ctx.project_root, booley_dir)

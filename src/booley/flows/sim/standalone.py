@@ -19,9 +19,8 @@ from booley.core.hdl import declared_module_names, strip_comments
 from booley.core.timefmt import format_duration
 from booley.flows.eda_parsers import extract_error_gist
 from booley.flows.sim.live_progress import attempt_scope, observe_stage
-from booley.fusesoc import fusesoc_registry
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetInspection
+from booley.targets.domain import FuseSocError, TargetInspection
 
 from .. import output_budget
 from .mode import SimulationMode
@@ -587,7 +586,7 @@ class StandaloneMixin:
         """Resolve the complete standalone scope without opening logs or running tools."""
         try:
             coverage = self._standalone_rtl_scope(targets)
-        except (fusesoc_registry.FuseSocError, OSError) as exc:
+        except (FuseSocError, OSError) as exc:
             logger.debug("standalone: RTL scope resolution failed", exc_info=True)
             raise ValueError(f"could not resolve RTL source scope: {exc}") from exc
         modules, shared = self._scan_standalone_scope(list(coverage))

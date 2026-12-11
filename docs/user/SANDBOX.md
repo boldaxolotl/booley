@@ -215,8 +215,9 @@ imports succeed but simulation hangs. See
 ## Custom sandbox image
 
 To add tools that must exist in every container before anything runs, such
-as an extra EDA tool, write a Dockerfile at `.booley/docker/Dockerfile` and
-[apply the change](#after-changing-sandbox-settings):
+as an extra EDA tool, write a Dockerfile at `.booley/docker/Dockerfile` in the
+main checkout and [apply the change](#after-changing-sandbox-settings). Every
+worktree uses that one copy, and it is not committed:
 
 ```dockerfile
 FROM booley-sandbox
@@ -374,25 +375,27 @@ preview the change.
 
 ## Agent CLI logins in the Sandbox
 
-The Sandbox allows only the Agent CLIs listed in
-[`[agent] clis`](CONFIG.md#agent-clis-agent). Under `subscription`, the Sandbox
-never reads or copies host logins; sign each listed CLI in inside Booley UI
-(**Sign in to Claude** / **Sign in to Codex**), and the login and session
-history stay across restarts and rebuilds. Under `api_key`, keys come from your
-shell environment or, for Codex, from `booley auth --cli codex`. After you
-export a different set of credential variables or first run
-`booley auth --cli codex`, [apply the change](#after-changing-sandbox-settings)
-before the Sandbox starts again.
+Every Sandbox offers both Agent CLIs, Claude Code and Codex, whatever
+[`[agent] clis`](CONFIG.md#agent-clis-agent) lists. Each one bills under its
+own [`auth`](CONFIG.md#pinning-what-bills-agent-auth). Under `subscription`,
+the Sandbox never reads or copies host logins; sign each CLI in once per
+Sandbox inside Booley UI (**Sign in to Claude** / **Sign in to Codex**), and
+the login and session history stay across restarts and rebuilds. Under
+`api_key`, keys come from your shell environment or, for Codex, from
+`booley auth --cli codex`. After you export a different set of credential
+variables or first run `booley auth --cli codex`,
+[apply the change](#after-changing-sandbox-settings) before the Sandbox starts
+again.
 
-Booley's tools and skills work in every listed CLI, so a plain `claude` or
-`codex` in a container terminal has them. Specialists use the `default` CLI
-unless their model needs another listed one.
+Booley's tools and skills work in both CLIs, so a plain `claude` or `codex` in
+a container terminal has them. Specialists use the `default` CLI unless their
+model needs another CLI in `[agent] clis`.
 
-After changing `clis`, `auth`, or `default`,
-[apply the change](#after-changing-sandbox-settings). Changing `clis` or `auth`
-changes which Agent CLIs Booley UI offers and which API keys the Sandbox
-receives, and the agent inside can edit `booley.toml`, so review `[agent]`
-edits before you apply them.
+After changing `auth` or `default`,
+[apply the change](#after-changing-sandbox-settings). Changing `auth` changes
+which API keys the Sandbox receives and which sign-in actions Booley UI offers,
+and the agent inside can edit `booley.toml`, so review `[agent]` edits before
+you apply them.
 
 ## Git credential helpers in the Sandbox
 
@@ -430,8 +433,8 @@ taken the relay's port.
 Booley UI runs under a managed policy:
 
 - Telemetry, remote connections and update checks are off.
-- Threads run only with Claude or Codex, and only with those listed in
-  [`[agent] clis`](#agent-cli-logins-in-the-sandbox).
+- Threads run only with
+  [Claude or Codex](#agent-cli-logins-in-the-sandbox).
 - A thread's runtime mode is capped at `auto`, below **Full access**. In Codex
   threads, the Sandbox itself provides filesystem and network isolation instead
   of Codex's nested sandbox, while approval checks remain active.

@@ -19,14 +19,16 @@ from booley.core import doctor_selftest
 from booley.core.models import AgentResult
 from booley.harness import doctor, doctor_shared
 from booley.harness import doctor_deep as deep
+from booley.harness.doctor_check_reports import DoctorReportFolders
 from booley.runtime import auth_token, health
 from booley.runtime.agents import UsageLimitError, model_unavailable_error
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.session import issuance_invalidation, session_runtime
+from booley.runtime.session import SANDBOX_IMAGE_ID_ENV, session_runtime
 from tests.agent_call_fake import install_agent
 from tests.booley_checkouts_support import LAYOUTS, linked_worktree
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
 from tests.flows.sim.test_verilator_build_reuse_record import flow_project
+from tests.harness.doctor_environment_support import use_real_developer_probes
 from tests.harness.doctor_host_support import (
     answer_doctor_commands,
     raise_child_peak_rss,
@@ -57,9 +59,9 @@ _RELATIVE_WORKTREES = "worktree.useRelativePaths"
 
 
 # The test below runs a real Simulation Flow in-process for each Doctor Flow command, at
-# the `_run_flow_audit` seam with `_DoctorFlowRuntime`: a whole Doctor run would also launch
-# lint, synth, core resolution and the agent probes, which have no in-process stand-in.
-def _doctor_sim_project(flow_project, monkeypatch, sim=""):
+# the `_run_flow_audit` seam: a whole Doctor run would also launch lint, synth, core
+# resolution and the agent probes, which have no in-process stand-in.
+def _doctor_sim_project(flow_project, sim=""):
     import tomllib
 
     from booley.harness.setup.readiness import ProjectAudit
@@ -78,12 +80,7 @@ def _doctor_sim_project(flow_project, monkeypatch, sim=""):
     )
     git_init(flow_project)
     git_init(data)
-    audit = ProjectAudit(flow_project, data, tomllib.loads(config.read_text()), "sim")
-    monkeypatch.setattr(doctor._DoctorFlowRuntime, "inside", property(lambda _self: True))
-    monkeypatch.setattr(
-        doctor._DoctorFlowRuntime, "command", lambda _self, inner, *, env=None: inner
-    )
-    return audit
+    return ProjectAudit(flow_project, data, tomllib.loads(config.read_text()), "sim")
 
 
 def _real_simulation_transport(monkeypatch, flow_project, data):
@@ -100,7 +97,7 @@ def _real_simulation_transport(monkeypatch, flow_project, data):
         values = list(argv[argv.index("booley.flows.sim") + 1 :])
         emitted = Path(values[values.index("--report-dir") + 1])
         assert emitted.is_relative_to(data)
-        values[values.index("--work-dir") + 1] = str(flow_project)
+        assert values[values.index("--work-dir") + 1] == str(flow_project)
         with monkeypatch.context() as scoped:
             for name, value in dict(kwargs.get("env", {})).items():
                 scoped.setenv(name, value)
@@ -119,15 +116,15 @@ def test_plain_doctor_sim_dry_run_checks_literal_run_cwd(
     from booley.presentation import colors
 
     configured = "runs/{attempt}" if run_cwd == "templated" else "run"
-    audit = _doctor_sim_project(flow_project, monkeypatch, sim=f'run_cwd = "{configured}"\n')
+    audit = _doctor_sim_project(flow_project, sim=f'run_cwd = "{configured}"\n')
     if run_cwd == "existing-literal":
         (flow_project / "run").mkdir()
     _real_simulation_transport(monkeypatch, flow_project, flow_project / ".booley")
     reporter = doctor_shared.Reporter.create()
-    flow_runtime = doctor._DoctorFlowRuntime(flow_project, "docker")
+    folders = DoctorReportFolders(flow_project / ".booley", flow_project)
     doctor._run_flow_audit(
         audit,
-        flow_runtime,
+        folders,
         reporter.pass_,
         reporter.note_,
         reporter.warn_,
@@ -135,7 +132,7 @@ def test_plain_doctor_sim_dry_run_checks_literal_run_cwd(
         reporter.fail_,
         _diagnostics=reporter.diagnostics,
     )
-    flow_runtime.close()
+    folders.close()
     output = colors.strip_ansi(capsys.readouterr().out)
     if run_cwd == "missing":
         assert "✗  sim dry-run [sim] failed with exit 2" in output
@@ -156,8 +153,8 @@ def _project(root):
     )
 
 
-def _host_project(root, monkeypatch, build=None):
-    """A Project (from *build*) in a real Git repository, on a host that answers as healthy."""
+def _sandbox_project(root, monkeypatch, build=None):
+    """A Project (from *build*) in a real Git repository, in a Sandbox that answers as healthy."""
     git_init(root)
     project = (build or _project)(root)
     seed_sandbox_files(root)
@@ -174,7 +171,7 @@ def _deep_run(project, *, skip_agents=False):
 
 
 def test_missing_targets_are_incomplete_even_without_health_warning(tmp_path, monkeypatch):
-    project = _host_project(tmp_path, monkeypatch)
+    project = _sandbox_project(tmp_path, monkeypatch)
     # No Target carries a `doctor:` marker, and the optional FPGA Flow is configured.
     core = tmp_path / "unit.core"
     core.write_bytes(re.sub(rb", booley: \{[^}]*\}", b"", core.read_bytes()))
@@ -199,29 +196,26 @@ def test_missing_targets_are_incomplete_even_without_health_warning(tmp_path, mo
 
 
 @pytest.mark.parametrize(
-    ("identity", "skip_agents", "reasons"),
+    ("image", "skip_agents", "reasons"),
     [
-        (f"{IMAGE}\nother\n", False, {"booley-version-mismatch"}),
-        (f"\n{booley.__version__}\n", False, {"image-identity-unavailable"}),
-        (f"{IMAGE}\nnot a version!\n", False, {"sandbox-version-unavailable"}),
-        (f"{IMAGE}\n{booley.__version__}\n", False, set()),
-        (f"{IMAGE}\n{booley.__version__}\n", True, {"agent-checks"}),
+        ("", False, {"image-identity-unavailable"}),
+        ("not-an-image-id", False, {"image-identity-unavailable"}),
+        (IMAGE, False, set()),
+        (IMAGE, True, {"agent-checks"}),
     ],
-    ids=["version-mismatch", "no-image", "bad-version", "clean", "agents-skipped"],
+    ids=["no-image", "bad-image", "clean", "agents-skipped"],
 )
 def test_deep_attempt_names_what_it_could_not_qualify(
-    tmp_path, monkeypatch, identity, skip_agents, reasons
+    tmp_path, monkeypatch, image, skip_agents, reasons
 ):
-    """The Sandbox identity probe and the omitted agent checks decide what a run qualifies."""
-    project = _host_project(tmp_path, monkeypatch)
+    """The Sandbox's own image identity and the omitted agent checks decide what a run qualifies.
 
-    def answer(argv, _env):
-        # Only the probe that enters the Sandbox container reports its identity.
-        if "booley-session-test" in argv and argv[-4:-1] == ["python3", "-I", "-c"]:
-            return subprocess.CompletedProcess(argv, 0, identity, "")
-        return None
+    Inside the Sandbox the image ID comes from its environment and the Booley version is
+    this interpreter's, so a version mismatch cannot arise.
+    """
+    project = _sandbox_project(tmp_path, monkeypatch)
+    monkeypatch.setenv(SANDBOX_IMAGE_ID_ENV, image)
 
-    answer_doctor_commands(monkeypatch, answer)
     _result, record = _deep_run(project, skip_agents=skip_agents)
 
     named = {
@@ -231,9 +225,9 @@ def test_deep_attempt_names_what_it_could_not_qualify(
         "agent-checks",
     }
     assert named & set(record.reasons) == reasons
-    # A host run makes no developer probe, so it can never qualify.
-    assert "developer-probe" in record.reasons
-    assert record.image_id == (IMAGE if identity.startswith(IMAGE) else None)
+    assert ("developer-probe" in record.reasons) is skip_agents
+    assert record.image_id == (IMAGE if image == IMAGE else None)
+    assert record.booley_version == booley.__version__
 
 
 # sha256(selector)[:16], the stable completeness identifier Doctor requires per Target.
@@ -261,15 +255,11 @@ def _core_resolution_project(root):
     return project
 
 
-@pytest.mark.parametrize("runtime", ["available", "recovery-pending"])
 def test_core_resolution_requires_and_completes_one_identifier_per_selected_target(
-    tmp_path, monkeypatch, runtime
+    tmp_path, monkeypatch
 ):
     """Deep completeness names exactly the selected Targets and completes each verdict."""
-    project = _host_project(tmp_path, monkeypatch, _core_resolution_project)
-    if runtime == "recovery-pending":
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-        issuance_invalidation.prepare(str(tmp_path.resolve()))
+    project = _sandbox_project(tmp_path, monkeypatch, _core_resolution_project)
     payloads = []
 
     def answer(argv, _env):
@@ -288,19 +278,12 @@ def test_core_resolution_requires_and_completes_one_identifier_per_selected_targ
     result, record = _deep_run(project)
 
     rows = {(f.severity.value, f.message) for f in result.findings if ".core" in f.message}
-    identifiers = {_SIM_OK_ID, _SIM_BAD_ID}
-    if runtime == "available":
-        assert payloads == [["sim_bad", "sim_ok"]], "the unselected Target is never resolved"
-        assert {
-            ("pass", ".core Target 'sim_ok' resolves"),
-            ("fail", ".core Target 'sim_bad' fails to resolve"),
-        } <= rows
-        assert identifiers.isdisjoint(record.reasons)
-    else:
-        assert payloads == [], "an unavailable runtime dispatches nothing"
-        skip = ("skip", ".core resolvability skipped - Sandbox recovery is pending on this host")
-        assert skip in rows
-        assert identifiers <= set(record.reasons)
+    assert payloads == [["sim_bad", "sim_ok"]], "the unselected Target is never resolved"
+    assert {
+        ("pass", ".core Target 'sim_ok' resolves"),
+        ("fail", ".core Target 'sim_bad' fails to resolve"),
+    } <= rows
+    assert {_SIM_OK_ID, _SIM_BAD_ID}.isdisjoint(record.reasons)
 
 
 _MODEL_CONFIG = """
@@ -370,6 +353,7 @@ def _model_probe_run(
             raise RuntimeError("boom")
         return _ACCEPTED
 
+    use_real_developer_probes(monkeypatch)
     calls = install_agent(monkeypatch, answer).calls
     raise_child_peak_rss(monkeypatch)
     result, record = _deep_run(SimpleNamespace(project_root=tmp_path, booley_dir=booley_dir))
@@ -588,7 +572,7 @@ def _qualification_project(tmp_path, monkeypatch, policy, missing, health_failur
     # the outcome then reflects only the deep checks under test.
     monkeypatch.setattr(doctor, "_run_project_phase", lambda *_args, **_kw: (None, audit))
 
-    def health(_project, _runtime, reporter, _progress):
+    def health(_project, _folders, reporter, _progress):
         if health_failure:
             reporter.fail_("unrelated project health failed", "repair project")
 
@@ -757,7 +741,7 @@ def test_real_qualification_applies_warning_waiver_without_inventing_execution(
 
 
 def _run_core_resolve_snippet(worktree, monkeypatch) -> list:
-    from booley.fusesoc import fusesoc_registry
+    from booley.fusesoc import target_setup
     from booley.runtime import core_resolution
     from booley.targets.catalog import TargetCatalog
 
@@ -767,7 +751,7 @@ def _run_core_resolve_snippet(worktree, monkeypatch) -> list:
         TargetCatalog, "build", staticmethod(lambda _root: SimpleNamespace(select=lambda s: s))
     )
     monkeypatch.setattr(
-        fusesoc_registry,
+        target_setup,
         "resolve_target_handle",
         lambda _handle, *, build_root: build_roots.append(build_root),
     )

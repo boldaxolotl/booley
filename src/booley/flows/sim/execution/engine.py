@@ -26,7 +26,7 @@ from booley.config.tests_toml_rules import (
     option_key,
     validate_env_table,
 )
-from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
+from booley.core.booley_dir import BooleyPaths
 from booley.core.doctor_selftest import bad_selftest_requested
 from booley.flows import edam as edam_layer
 from booley.flows import source_paths
@@ -112,9 +112,10 @@ from booley.flows.target_test_plan import TargetTestPlan, TestRunLaunch, batch_t
 from booley.flows.target_test_plan_loading import load_target_test_plan, plusarg_parameter_names
 from booley.flows.terminal_progress import announce_unit, observe_source_names
 from booley.flows.test_runs import TestRun
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_setup
+from booley.fusesoc.launcher import OptionPatch
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle
+from booley.targets.domain import FuseSocError, TargetHandle
 
 from .artifacts import CompatibilityArtifactPolicy, TraceArtifactPolicy
 from .attempt import (
@@ -220,7 +221,7 @@ def _source_declarations(handle: TargetHandle) -> tuple[_SourceDeclaration, ...]
 
 
 def _declared_source_path(
-    item: fusesoc_registry.ResolvedFile, declarations: tuple[_SourceDeclaration, ...]
+    item: target_setup.ResolvedFile, declarations: tuple[_SourceDeclaration, ...]
 ) -> str | None:
     name = os.path.normpath(item.name).replace("\\", "/")
     matches = [
@@ -961,7 +962,7 @@ class SimulationExecution:
                     handle, build_root=build_root, lane_kind="unreserved"
                 )
                 adapter = _select_adapter(prepared)
-            except (SimulationBuildPreparationError, fusesoc_registry.FuseSocError) as exc:
+            except (SimulationBuildPreparationError, FuseSocError) as exc:
                 failed = BuildOutcome(
                     ran=False, verdict=None, failure_kind="infrastructure", reason=str(exc)
                 )
@@ -1520,7 +1521,7 @@ def _build_variant(trace: bool) -> str:
 
 def _build_patch(
     handle: TargetHandle, coverage: CoverageBuildVariant | None, *, trace: bool
-) -> tuple[fusesoc_registry.OptionPatch | None, TraceMode]:
+) -> tuple[OptionPatch | None, TraceMode]:
     """The launcher patch the build applies to the authored Target, and the trace mode."""
     if coverage is not None:
         patch = coverage_option_patch(
@@ -2465,10 +2466,9 @@ def _trace_candidates_clause(
     work_dir = Path(attempt.work.work_dir or attempt.work.build_dir)
     work_dir = (work_dir if work_dir.is_absolute() else root / work_dir).resolve()
     owned = attempt.adapter.owned_trace_paths(work_dir, trace_policy.run_cwd)
-    ignored = {(root / BOOLEY_DIR_NAME / ".runtime").resolve()}
-    ignored.add(BooleyPaths.for_checkout(root).checkout_runtime_dir.resolve())
+    ignored = (BooleyPaths.for_checkout(root).checkout_runtime_dir.resolve(),)
     listed, omitted = trace_policy.fresh_candidates(
-        owned=owned, ignored_dirs=tuple(sorted(ignored)), limit=_MAX_TRACE_CANDIDATES
+        owned=owned, ignored_dirs=ignored, limit=_MAX_TRACE_CANDIDATES
     )
     if not listed:
         return ""

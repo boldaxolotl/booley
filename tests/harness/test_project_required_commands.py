@@ -267,12 +267,33 @@ def cli_project(tmp_path, monkeypatch):
     return project
 
 
+_ISSUED, _HAND_WRITTEN = RuntimeLocation.ISSUED_SANDBOX, RuntimeLocation.HAND_WRITTEN_SANDBOX
+
+
 @pytest.mark.parametrize(
-    ("command", "inside"), [("cheat", False), ("cheat", True), ("doctor", False), ("doctor", True)]
+    ("command", "venue", "setting"),
+    [
+        ("cheat", RuntimeLocation.HOST, None),
+        ("cheat", _ISSUED, None),
+        ("doctor", _ISSUED, None),
+        ("doctor", _HAND_WRITTEN, "visitor"),
+        ("doctor", _HAND_WRITTEN, "unproxied"),
+    ],
+    ids=[
+        "cheat-host",
+        "cheat-sandbox",
+        "doctor-issued",
+        "doctor-hand-written-visitor",
+        "doctor-unproxied",
+    ],
 )
-def test_canonical_replacements_dispatch(command, inside, cli_project, monkeypatch):
+def test_canonical_replacements_dispatch(command, venue, setting, cli_project, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["booley", command])
-    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX if inside else RuntimeLocation.HOST)
+    place(monkeypatch, venue)
+    if setting == "visitor":  # Visitor mode: a hand-written Sandbox with no agent sign-in
+        (cli_project / ".booley" / "booley.toml").write_bytes(b'[agent]\nauth = "visitor"\n')
+    if setting == "unproxied":  # an Unproxied Sandbox
+        monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")
     calls = []
     # Private on purpose: the handler records how the command was routed; the real
     # Doctor and cheatsheet would test themselves, not this dispatch.
@@ -284,16 +305,25 @@ def test_canonical_replacements_dispatch(command, inside, cli_project, monkeypat
     assert calls == [(command, expected_root)]
 
 
-@pytest.mark.parametrize("command", ["dashboard"])
-def test_explicit_sandbox_commands_still_refuse_host(command, cli_project, monkeypatch, capsys):
+@pytest.mark.parametrize(
+    ("command", "container_host"),
+    [("dashboard", False), ("doctor", False), ("doctor", True)],
+    ids=["dashboard", "doctor-host", "doctor-container-host"],
+)
+def test_explicit_sandbox_commands_still_refuse_host(
+    command, container_host, cli_project, monkeypatch, capsys
+):
     monkeypatch.setattr(sys, "argv", ["booley", command])
-    place(monkeypatch, RuntimeLocation.HOST)
-    # Private on purpose: without the refusal the real dashboard would start its server.
+    place(monkeypatch, RuntimeLocation.HOST, container_host=container_host)
+    # Private on purpose: without the refusal the real dashboard would start its server
+    # and the real Doctor would run its checks.
     monkeypatch.setitem(cli._EARLY_COMMANDS, command, _unexpected_runtime_work)
     with pytest.raises(SystemExit) as error:
         cli.main()
     assert error.value.code == 2
-    assert "runs inside the Booley Sandbox" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "runs inside the Booley Sandbox" in err
+    assert f"booley session enter -- booley {command}" in err
 
 
 @pytest.mark.parametrize("location", ["plain", "orphan-worktree"])
@@ -320,11 +350,19 @@ def test_session_without_owner_requires_project_root(tmp_path, monkeypatch, caps
     "placement", ["outside", "outside-unprojected-main", "outside-unreadable-main", "under-root"]
 )
 def test_linked_worktree_names_its_project_root(placement, command, tmp_path, monkeypatch, capsys):
-    place(monkeypatch, RuntimeLocation.HOST)
+    # Each command in its venue: `booley doctor` runs only in the Sandbox.
+    place(
+        monkeypatch,
+        RuntimeLocation.ISSUED_SANDBOX if command == "doctor" else RuntimeLocation.HOST,
+    )
     root, _ = _linked_project(tmp_path, monkeypatch, external=placement.startswith("outside"))
     main = root.resolve()
     hint = f"ERROR: this is a linked worktree of {main}; run from the Project Root {main}.\n"
-    expected = {"outside": (2, hint), "under-root": (0, "")}.get(placement, (2, _NO_PROJECT))
+    # In the Sandbox, the refusal sends `booley init` to the host.
+    no_project = (
+        _NO_PROJECT.replace("`.", "` on the host.") if command == "doctor" else _NO_PROJECT
+    )
+    expected = {"outside": (2, hint), "under-root": (0, "")}.get(placement, (2, no_project))
     if placement == "outside-unprojected-main":
         (root / ".booley").rmdir()
     elif placement == "outside-unreadable-main":

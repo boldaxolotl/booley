@@ -14,12 +14,12 @@ import pytest
 from booley.core import doctor_selftest
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.flows.synth.recipe import synth_target_tools
-from booley.fusesoc import fusesoc_registry
 from booley.harness import targets_view
 from booley.targets import target_surface
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import (
     AmbiguousTargetError,
+    FuseSocError,
     IncompatibleTargetError,
     TargetHandle,
     TargetRef,
@@ -221,7 +221,7 @@ class TestTargetInterface:
         )
         handle = select_target(tmp_path, "good_target")
 
-        with pytest.raises(fusesoc_registry.FuseSocError) as excinfo:
+        with pytest.raises(FuseSocError) as excinfo:
             inspect_target(tmp_path, handle)
 
         message = str(excinfo.value)
@@ -278,7 +278,7 @@ class TestTargetInterface:
         )
         symlink_or_skip(tmp_path / "shadow-alias", hidden_root, target_is_directory=True)
 
-        with pytest.raises(fusesoc_registry.FuseSocError, match="could not inspect Target"):
+        with pytest.raises(FuseSocError, match="could not inspect Target"):
             inspect_target(tmp_path, select_target(tmp_path, "lint"))
 
     def test_inspection_keeps_a_foreign_root_file(self, tmp_path: Path):
@@ -356,7 +356,7 @@ class TestTargetInterface:
         broken = catalog.select("lint_broken")
         healthy = catalog.select("lint_healthy")
 
-        with pytest.raises(fusesoc_registry.FuseSocError, match="lint_broken"):
+        with pytest.raises(FuseSocError, match="lint_broken"):
             catalog.inspect(broken)
 
         assert catalog.inspect(healthy).rtl_files == ("rtl/healthy.sv",)
@@ -384,7 +384,7 @@ class TestTargetInterface:
         other = tmp_path / "other"
         other.mkdir()
 
-        with pytest.raises(fusesoc_registry.FuseSocError, match="selected for Project"):
+        with pytest.raises(FuseSocError, match="selected for Project"):
             inspect_target(other, selected)
 
     def test_handle_has_no_public_dataclass_constructor(self) -> None:

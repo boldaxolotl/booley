@@ -1,4 +1,4 @@
-"""A healthy host for a whole Doctor run on a Project that has no Git repository.
+"""A healthy issued Sandbox for a whole Doctor run on a Project that has no Git repository.
 
 Git is answered by ``GitCommandFake`` rules; every command no rule matches is answered here.
 """
@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tomllib
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -17,16 +18,17 @@ from pathlib import Path
 import pytest
 
 from booley import __version__
+from booley.audit import resource_policy
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
 from booley.config.agent import SANDBOX_IMAGE
 from booley.core.resources import package_data_dir
-from booley.harness import doctor, host_diagnostics
+from booley.harness import developer_probe, doctor, host_diagnostics, web_isolation
 from booley.harness import image_lifecycle as harness_lifecycle
-from booley.runtime import runtime_context, sandbox_spec
+from booley.runtime import incontainer_git_identity, runtime_context, sandbox_spec
 from booley.runtime.images import image_identity, image_inspection
 from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.session import incontainer_setup, session_issuance, session_runtime
+from booley.runtime.session import incontainer_setup, inspection, session_issuance
 from tests.diagnostic_helpers import _issued_runtime_state
 from tests.docker_cli_guard import (
     route_bounded_captures_through_subprocess_run,
@@ -34,6 +36,7 @@ from tests.docker_cli_guard import (
 )
 from tests.docker_host_support import fake_docker_host
 from tests.git_command_fake import GitCommandFake
+from tests.harness.network_fake import NetworkFake
 from tests.sandbox_venue_fake import place
 
 _MCP_TOOLS = ["synth", "bwave", "coverage_analyst", "lint", "mutation", "reviewer", "sim"]
@@ -63,9 +66,15 @@ def patch_doctor_environment(
     runtime_booley_version: str = __version__,
     image_exists: bool = True,
     bakes_mismatch_detail: str | None = None,
+    bakes_unknown: bool = False,
     rebuilt_memory: str = "",
+    in_sandbox: bool = True,
 ) -> list[list[str]]:
-    """Answer a whole Doctor run's host and Sandbox as healthy; return every command it ran."""
+    """Answer a whole Doctor run's host and Sandbox as healthy; return every command it ran.
+
+    With ``in_sandbox=False`` the caller places the run (``place_on_host``) and the Sandbox's
+    own answers are left out.
+    """
     route_bounded_captures_through_subprocess_run(monkeypatch)
     # Modules that import this helper lack test_doctor's autouse routing; without
     # it Doctor's container checks start real `docker run`s that can each wait 30 s.
@@ -74,9 +83,10 @@ def patch_doctor_environment(
     # Never probe this machine's own T3 Code port.
     monkeypatch.setattr(incontainer_setup, "t3_state", lambda: "off")
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
-    # Doctor tests exercise the host-side orchestration path deterministically,
+    # Doctor runs only in the Sandbox; place every run in a healthy issued one,
     # whatever machine the suite itself runs on.
-    _patch_host_environment(monkeypatch, root)
+    if in_sandbox:
+        _place_in_issued_sandbox(monkeypatch, root, booley_dir)
     monkeypatch.setattr(doctor.idk, "image_exists", lambda *_a, **_kw: image_exists)
     monkeypatch.setattr(doctor.idk, "image_id", lambda image: image)
     # A whole run cannot supply a host Sandbox Image graph; the provenance tests override the CHECK.
@@ -105,14 +115,13 @@ def patch_doctor_environment(
     )
     monkeypatch.setattr(session_issuance, "validate_issued", lambda _root, **_kw: issued)
     monkeypatch.setattr(session_issuance, "requested_license", lambda _root: None)
-    monkeypatch.setattr(
-        session_runtime, "up_without_recovery", lambda _root: "booley-session-test"
-    )
     comparison = (
         image_identity.Comparison(image_identity.Status.MATCH)
         if bakes_mismatch_detail is None
         else image_identity.Comparison(image_identity.Status.MISMATCH, bakes_mismatch_detail)
     )
+    if bakes_unknown:
+        comparison = image_identity.Comparison(image_identity.Status.UNKNOWN)
     monkeypatch.setattr(
         image_inspection, "compare_issued_build", lambda *_args, **_kwargs: comparison
     )
@@ -126,14 +135,21 @@ def patch_doctor_environment(
     # (``booley.mcp.server_inspection``).
     fake = GitCommandFake.install(monkeypatch)
     fake.others = lambda cmd, **_kw: _other_command(cmd, payload, runtime_booley_version)
-    _answer_git(fake, root)
+    _answer_git(fake, root, _issued_git_identity(booley_dir))
     return fake.commands
 
 
-def _answer_git(fake: GitCommandFake, root: Path) -> None:
-    """Answer Git as a repository at *root* that tracks nothing; rules match in order."""
+def _answer_git(
+    fake: GitCommandFake, root: Path, identity: incontainer_git_identity.GitIdentity | None
+) -> None:
+    """Answer Git as a repository at *root* that tracks nothing; rules match in order.
+
+    Git's identity is *identity*, set in command scope as an issued Sandbox sets it.
+    """
     answer = partial(fake.answer, returncode=0, stderr=b"")
     top, git_dir = f"{root}\n".encode(), os.fsencode(root / ".git")
+    for key, value in ({} if identity is None else _identity_config(identity)).items():
+        answer("-C", "--get", key, stdout=f"command\0command line:\0{value}\0".encode())
     answer("-C", "--show-toplevel", stdout=top)
     answer("-C", "config", "core.autocrlf", stdout=b"false\n")
     answer("-C", "ls-files", "--eol")
@@ -215,23 +231,115 @@ def answer_image_check(
     return intents
 
 
-def _patch_host_environment(monkeypatch, root: Path) -> None:
-    place(monkeypatch, RuntimeLocation.HOST)
+def _place_in_issued_sandbox(monkeypatch, root: Path, booley_dir: Path) -> None:
+    """Place the run in an issued Sandbox and answer what a healthy one gives Doctor."""
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    # The next line stands in for a file the Sandbox Image installs, which a test host lacks.
+    monkeypatch.setattr(web_isolation, "policy_error", lambda: None)
     # The suite itself may run under an agent CLI (CLAUDECODE, CODEX_HOME, ...);
-    # a plain host shell is the baseline these fixtures model.
+    # a plain Sandbox shell is the baseline these fixtures model.
     monkeypatch.setattr(runtime_context, "agent_session_app", lambda: None)
     # The fixture Project pins `auth = "subscription"`, which needs a credential to pass.
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-fixture")
     monkeypatch.setattr(Path, "home", lambda: _write_skills_home(root))
-    runtime = "doc" + "ker"
-    monkeypatch.setattr(shutil, "which", lambda name: runtime if name == runtime else None)
-    report = DiagnosticReport((DiagnosticFinding(Severity.PASS, "Host Bootstrap docker: ok"),))
+    # Every Sandbox Image tool is on PATH; a test hides the ones it is about.
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/local/bin/{name}")
+    # A Sandbox inspects its host with no container CLI, so whole runs use the
+    # running-server MCP check rather than a fresh-container probe.
+    report = DiagnosticReport((DiagnosticFinding(Severity.PASS, "Host Bootstrap: ok"),))
     monkeypatch.setattr(
         host_diagnostics,
         "inspect_host",
-        lambda _root, *, sandbox_root=None: host_diagnostics.HostDiagnosticResult(
-            report, "docker"
-        ),
+        lambda _root, *, sandbox_root=None: host_diagnostics.HostDiagnosticResult(report, None),
+    )
+    config = _project_config(booley_dir)
+    _answer_sandbox_limits(monkeypatch, root, config)
+    _issue_git_identity(monkeypatch, booley_dir)
+    # Booley's own probes, answered whole: they start the Project's Agent CLI and read child
+    # RSS, which a test host cannot. A test about a probe calls use_real_developer_probes and
+    # answers the agent call itself (install_agent, raise_child_peak_rss).
+    answer_developer_probes(monkeypatch)
+    # Job slots live outside the Project, as in an issued Sandbox.
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(root.parent / f"{root.name}-slots"))
+    # Proxied egress: the proxy resolves; nothing else touches the network.
+    for var in ("BOOLEY_EGRESS", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.delenv(var, raising=False)
+    NetworkFake().install(monkeypatch).resolve = {"booley-proxy": ["127.0.0.1"]}
+    # The test host's own Docker socket is not this Sandbox's host authority.
+    monkeypatch.setattr(
+        inspection, "_runtime_path_exposed", lambda _path: False
+    )  # boundary: host paths
+
+
+def _project_config(booley_dir: Path) -> dict[str, object]:
+    """The Project's ``booley.toml`` as the Sandbox was issued for it; empty when unreadable."""
+    try:
+        return tomllib.loads((booley_dir / "booley.toml").read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+
+
+def _answer_sandbox_limits(monkeypatch, root: Path, config: dict[str, object]) -> None:
+    """The Sandbox's cgroup holds the Project's ``[sandbox].memory``; meminfo is readable."""
+    configured = resource_policy.configured_sandbox_memory(config)
+    limit = resource_policy.parse_memory_limit(configured) if configured else None
+    cgroup = root.parent / f"{root.name}-cgroup" / "memory.max"
+    cgroup.parent.mkdir(parents=True, exist_ok=True)
+    cgroup.write_bytes(f"{limit or 'max'}\n".encode())
+    monkeypatch.setattr(resource_policy, "CGROUP_MEMORY_LIMIT_PATHS", (cgroup,))
+    meminfo = cgroup.parent / "meminfo"
+    meminfo.write_bytes(b"MemTotal:       67108864 kB\nSwapTotal:      16777216 kB\n")
+    monkeypatch.setattr(doctor, "_PROC_MEMINFO", meminfo)
+
+
+def _issued_git_identity(booley_dir: Path) -> incontainer_git_identity.GitIdentity | None:
+    """The ``[agent.git]`` identity an issued Sandbox sets, or None when the table is invalid."""
+    try:
+        return incontainer_git_identity.load_git_identity(booley_dir)
+    except incontainer_git_identity.GitIdentityError:
+        return None  # Doctor reports the invalid table; there is no identity to issue
+
+
+def _identity_config(identity: incontainer_git_identity.GitIdentity) -> dict[str, str]:
+    return {"user.name": identity.name, "user.email": identity.email}
+
+
+def _issue_git_identity(monkeypatch, booley_dir: Path) -> None:
+    """Set the command-scope Git identity an issued Sandbox sets, for real Git."""
+    identity = _issued_git_identity(booley_dir)
+    if identity is None:
+        return
+    pairs = _identity_config(identity).items()
+    monkeypatch.setenv("GIT_CONFIG_COUNT", str(len(pairs)))
+    for index, (key, value) in enumerate(pairs):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{index}", key)
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{index}", value)
+
+
+_REAL_DEVELOPER_PROBES = (
+    developer_probe.measure_developer_rss,
+    developer_probe.probe_model_access,
+)
+
+
+def use_real_developer_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Undo ``answer_developer_probes`` for a test that answers the agent calls themselves."""
+    measure, probe = _REAL_DEVELOPER_PROBES
+    monkeypatch.setattr(developer_probe, "measure_developer_rss", measure)
+    monkeypatch.setattr(developer_probe, "probe_model_access", probe)
+
+
+def answer_developer_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Healthy provider-backed probes; a test installs its own after this."""
+    healthy = developer_probe.ProbeMeasurement(
+        resource_policy.GIB_BYTES, True, developer_probe.ProbeUsage(1, 0, 1, 0.0)
+    )
+    monkeypatch.setattr(developer_probe, "measure_developer_rss", lambda *_a, **_kw: healthy)
+    monkeypatch.setattr(
+        developer_probe,
+        "probe_model_access",
+        lambda *_args, **_kw: developer_probe.ProbeUsage(100, 0, 5, 0.001),
+        raising=False,
     )
 
 

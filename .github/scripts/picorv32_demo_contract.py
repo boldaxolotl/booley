@@ -23,7 +23,7 @@ for _entry in (str(_SCRIPTS_DIR), str(_CHECKOUT / "src")):
 from demo_contract_codec import DemoContract, DemoContractError, GeneratedInput, load_contract
 
 from booley.config.flow_enablement import flow_enabled
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_setup
 from booley.runtime.project_prepare import prepare_project
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError
@@ -49,7 +49,7 @@ def _target_inputs(catalog: TargetCatalog, target: str) -> tuple[Any, ...]:
 
 def _resolve_catalog_target(catalog: TargetCatalog, target: str, build_root: Path) -> Any:
     """Resolve one already-selected demo Target."""
-    return fusesoc_registry.resolve_target_handle(catalog.select(target), build_root=build_root)
+    return target_setup.resolve_target_handle(catalog.select(target), build_root=build_root)
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:

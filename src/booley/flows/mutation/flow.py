@@ -113,7 +113,7 @@ from booley.flows.target_test_suite import (
     require_runnable_target_test_suite,
 )
 from booley.flows.tool_runs import oom_kill_of
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_setup, target_sources
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
@@ -124,7 +124,7 @@ from booley.runtime.endpoint_execution import (
 from booley.runtime.platform_paths import posix_relpath
 from booley.runtime.python_artifacts import python_artifact_root, relocate_python_artifacts
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle, TargetInspection
+from booley.targets.domain import FuseSocError, TargetHandle, TargetInspection
 from booley.targets.selection import TargetSectionConflictError
 
 logger = logging.getLogger(__name__)
@@ -920,7 +920,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     #: Each prepared build of this run, by build directory, as launches take it.
     _builds: dict[Path, SimulationBuildHandle]
     #: The Target handle and resolved Target of the baseline build this run prepared.
-    _baseline_sources: tuple[TargetHandle, fusesoc_registry.ResolvedTarget] | None = None
+    _baseline_sources: tuple[TargetHandle, target_setup.ResolvedTarget] | None = None
 
     # ------------------------------------------------------------------
     # Scope / DUT helpers
@@ -932,7 +932,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         assert scope is not None, "_apply_campaign_defaults sets the scope first"
         return list(
             dict.fromkeys(
-                fusesoc_registry.canonical_project_path(self.args.work_dir, raw)
+                target_sources.canonical_project_path(self.args.work_dir, raw)
                 for value in scope.split(",")
                 if (raw := value.strip())
             )
@@ -991,13 +991,13 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         try:
             catalog = TargetCatalog.build(self.args.work_dir)
             inspection = catalog.inspect(catalog.select(self.args.target, for_flow="sim"))
-        except fusesoc_registry.FuseSocError as exc:
+        except FuseSocError as exc:
             return str(exc)
         inputs = inspection.inputs
-        unmutable = fusesoc_registry.files_tagged(self.args.work_dir, _UNMUTATED_FILE_TAGS)
+        unmutable = target_sources.files_tagged(self.args.work_dir, _UNMUTATED_FILE_TAGS)
         scope: dict[str, None] = {}  # ordered set
         for item in inputs:
-            path = fusesoc_registry.canonical_project_path(self.args.work_dir, item.path)
+            path = target_sources.canonical_project_path(self.args.work_dir, item.path)
             if (
                 item.file_type.startswith(_HDL_FILE_TYPES)
                 and not item.is_include
@@ -1031,11 +1031,11 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             inspection = catalog.inspect(catalog.select(target))
             resolved = list(inspection.rtl_files)
             resolved_set = {
-                fusesoc_registry.canonical_project_path(self.args.work_dir, path)
+                target_sources.canonical_project_path(self.args.work_dir, path)
                 for path in resolved
             }
             testbench_set = {
-                fusesoc_registry.canonical_project_path(self.args.work_dir, item.path)
+                target_sources.canonical_project_path(self.args.work_dir, item.path)
                 for item in inspection.inputs
                 if "tb" in item.tags
             }
@@ -1271,7 +1271,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             return problem
         try:
             tb_top = tb_top_for_target(target, work_dir)
-        except (OSError, fusesoc_registry.FuseSocError) as exc:
+        except (OSError, FuseSocError) as exc:
             return f"could not derive Target toplevel: {exc}"
         if not tb_top:
             return "selected Target does not declare a toplevel"
@@ -1370,7 +1370,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         try:
             catalog = TargetCatalog.build(self.args.work_dir)
             return catalog.inspect(catalog.select(self.args.target))
-        except fusesoc_registry.FuseSocError:
+        except FuseSocError:
             return None
 
     def _generator_inputs(self) -> tuple[dict[str, str], list[str], TargetDesign | None]:
@@ -1411,7 +1411,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         for item in inspection.inputs:
             if not item.is_include or testbench not in (None, "tb" in item.tags):
                 continue
-            path = fusesoc_registry.canonical_project_path(self.args.work_dir, item.path)
+            path = target_sources.canonical_project_path(self.args.work_dir, item.path)
             if not Path(path).is_absolute():
                 directories.append(PurePosixPath(path).parent.as_posix())
         return directories
@@ -1426,9 +1426,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         files: dict[str, None] = {}  # ordered set
         for item in inspection.inputs:
             if item.file_type.startswith(_HDL_FILE_TYPES) and not item.is_include:
-                files[fusesoc_registry.canonical_project_path(self.args.work_dir, item.path)] = (
-                    None
-                )
+                files[target_sources.canonical_project_path(self.args.work_dir, item.path)] = None
         parameters = {
             name: sv_byte_string_literal(value.value) if value.is_string else value.value
             for name, value in vlogparam_specs(inspection.parameters).items()
@@ -1711,7 +1709,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         """What one build runs (FuseSoC setup and ``make``); ``None`` when the Target is unknown."""
         try:
             handle = TargetCatalog.build(work_dir).select(target, for_flow="sim")
-        except (fusesoc_registry.FuseSocError, OSError, ValueError):
+        except (FuseSocError, OSError, ValueError):
             return None
         return JobRequest("sim", handle.selector, test_runs=())
 
@@ -1845,7 +1843,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         """
         try:
             handle = TargetCatalog.build(work_dir).select(target, for_flow="sim")
-        except fusesoc_registry.FuseSocError as exc:
+        except FuseSocError as exc:
             raise UnsupportedSimTargetError(
                 f"mutation: cannot select Simulation Target {target!r}: {exc}"
             ) from exc
@@ -1882,7 +1880,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         """Return the selected Target's supported declared simulator."""
         try:
             declared = TargetCatalog.build(work_dir).select(target, for_flow="sim").eda_tool
-        except fusesoc_registry.FuseSocError as exc:
+        except FuseSocError as exc:
             raise UnsupportedSimTargetError(
                 f"mutation: cannot select Simulation Target {target!r}: {exc}"
             ) from exc
@@ -1927,7 +1925,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         """The identity (``vlnv#name``) of *target* in the checkout this run mutates."""
         try:
             return TargetCatalog.build(self.args.work_dir).select(target, for_flow="sim").identity
-        except fusesoc_registry.FuseSocError as exc:
+        except FuseSocError as exc:
             raise UnsupportedSimTargetError(f"mutation: {exc}") from exc
 
     def _registered_tests(self, target: str) -> dict[str, Any]:
@@ -1967,7 +1965,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             return target_test_plan(
                 handle, adapter, parameters, eda_tool=inspection.eda_tool
             ), parameters
-        except (fusesoc_registry.FuseSocError, ValueError) as exc:
+        except (FuseSocError, ValueError) as exc:
             raise UnsupportedSimTargetError(f"mutation: {exc}") from exc
 
     def _cocotb_suite_batches(

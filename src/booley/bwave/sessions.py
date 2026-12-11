@@ -47,6 +47,7 @@ from pathlib import Path
 from booley.bwave.contract import decode_list_metadata
 from booley.bwave.contract import exit_usage as _exit_usage
 from booley.bwave.waveform_store import ExistingStorePolicy, convert_vcd, inspect_store
+from booley.core import booley_dir_parts
 from booley.core.atomic_files import keep_unreadable
 from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_layout import BooleyLayoutError
@@ -134,7 +135,7 @@ def session_store(checkout: Path | None) -> SessionStore:
         root = checkout.resolve()
     except _NO_STORE_ERRORS:
         return _temporary_store()
-    return SessionStore(paths.checkout_runtime_dir / "bwave" / "bwave_sessions.json", root)
+    return SessionStore(paths.path(booley_dir_parts.BWAVE_SESSIONS) / "bwave_sessions.json", root)
 
 
 def current_session_store() -> SessionStore:

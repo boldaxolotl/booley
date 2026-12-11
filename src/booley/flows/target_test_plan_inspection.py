@@ -26,6 +26,7 @@ from booley.config.project_config import (
     normalize_tests_toml,
 )
 from booley.config.tests_toml_rules import TEST_NAME_RULES
+from booley.core import booley_dir_parts
 from booley.flows.simulator_family import normalize_eda_tool
 from booley.flows.target_test_plan import TargetTestPlan, build_target_test_plan
 from booley.flows.target_test_plan_loading import plusarg_parameter_names
@@ -60,7 +61,7 @@ class TargetTestPlanInspectionRequest:
 def inspect_target_test_plans(request: TargetTestPlanInspectionRequest) -> DiagnosticReport:
     """Validate ``tests.toml`` and check each sim Target can apply what it declares."""
     findings = Findings()
-    tests_path = request.booley_dir / "tests.toml"
+    tests_path = booley_dir_parts.TESTS_TOML.under(request.booley_dir)
     if not tests_path.exists():
         findings.skip("tests.toml not present (each sim Target runs its testbench's default test)")
         return findings.report()

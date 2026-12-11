@@ -364,15 +364,26 @@ _LOW_LEVEL_TARGET_MECHANICS = frozenset(
     }
 )
 
+# The FuseSoC adapter split into strict downward layers (#6982): name -> layer index.
+_FUSESOC_ADAPTER_LAYERS = {
+    "booley.fusesoc.core_discovery": 0,
+    "booley.fusesoc.core_schema": 1,
+    "booley.fusesoc.target_enumeration": 1,
+    "booley.fusesoc.target_sources": 2,
+    "booley.fusesoc.target_setup": 3,
+}
 _LOW_LEVEL_MODULES = frozenset(
-    {
-        "booley.fusesoc.fusesoc_registry",
-        "booley.fusesoc.target_inspection",
-        "booley.targets.selection",
-    }
+    {*_FUSESOC_ADAPTER_LAYERS, "booley.fusesoc.target_inspection", "booley.targets.selection"}
 )
 _TARGET_ADAPTER_PATHS = frozenset(
-    {"fusesoc/fusesoc_registry.py", "fusesoc/target_inspection.py", "targets/catalog.py"}
+    {
+        *(
+            f"{name.removeprefix('booley.').replace('.', '/')}.py"
+            for name in _FUSESOC_ADAPTER_LAYERS
+        ),
+        "fusesoc/target_inspection.py",
+        "targets/catalog.py",
+    }
 )
 
 
@@ -443,29 +454,74 @@ def test_only_target_adapters_use_low_level_target_mechanics(
 @pytest.mark.parametrize(
     "source",
     [
-        "import booley.fusesoc.fusesoc_registry as registry\nregistry.resolve_ref('.', 'sim')\n",
-        "import booley.fusesoc.fusesoc_registry\n"
-        "booley.fusesoc.fusesoc_registry.resolve_ref('.', 'sim')\n",
-        "from booley.fusesoc import fusesoc_registry as registry\nregistry.resolve_ref('.', 'sim')\n",
-        "from booley.fusesoc.fusesoc_registry import resolve_ref as choose\nchoose('.', 'sim')\n",
+        "import booley.fusesoc.target_enumeration as registry\nregistry.resolve_ref('.', 'sim')\n",
+        "import booley.fusesoc.target_enumeration\n"
+        "booley.fusesoc.target_enumeration.resolve_ref('.', 'sim')\n",
+        "from booley.fusesoc import target_enumeration as registry\n"
+        "registry.resolve_ref('.', 'sim')\n",
+        "from booley.fusesoc.target_enumeration import resolve_ref as choose\nchoose('.', 'sim')\n",
         "from booley.fusesoc.target_inspection import TargetSourceInspector\n"
         "TargetSourceInspector('.')\n",
-        "from booley.fusesoc.fusesoc_registry import _resolve_ref as choose\nchoose('.', 'sim')\n",
+        "from booley.fusesoc.target_enumeration import _resolve_ref as choose\nchoose('.', 'sim')\n",
         "from booley.fusesoc.target_inspection import _TargetSourceInspector\n"
         "_TargetSourceInspector('.')\n",
-        "from booley.fusesoc import fusesoc_registry as registry\n"
+        "from booley.fusesoc import target_enumeration as registry\n"
         "registry._target_declarations('.')\n",
-        "from booley.fusesoc.fusesoc_registry import _enumerate_all as enumerate_all\n"
+        "from booley.fusesoc.target_enumeration import _enumerate_all as enumerate_all\n"
         "enumerate_all('.')\n",
-        "from booley.fusesoc.fusesoc_registry import _selectable_core_closure_for_refs\n"
+        "from booley.fusesoc.target_sources import _selectable_core_closure_for_refs\n"
         "_selectable_core_closure_for_refs('.', [])\n",
-        "from booley.fusesoc.fusesoc_registry import _index_core_documents\n"
+        "from booley.fusesoc.target_sources import _index_core_documents\n"
         "_index_core_documents('.')\n",
         "from booley.targets.selection import resolve as choose\nchoose({}, 'sim')\n",
     ],
 )
 def test_low_level_target_gate_resolves_import_aliases(source: str) -> None:
     assert _target_mechanics_violations(ast.parse(source), "consumer.py")
+
+
+@pytest.mark.parametrize(
+    "module", sorted(_FUSESOC_ADAPTER_LAYERS), ids=lambda name: name.rsplit(".", 1)[-1]
+)
+def test_low_level_target_gate_flags_the_split_fusesoc_modules(module: str) -> None:
+    """A consumer reaching Target mechanics through any split adapter module is caught."""
+    short = module.rsplit(".", 1)[-1]
+    source = f"from booley.fusesoc import {short} as owner\nowner._target_declarations('.')\n"
+
+    assert _target_mechanics_violations(ast.parse(source), "consumer.py") == [
+        "consumer.py:2: _target_declarations"
+    ]
+
+
+def test_fusesoc_adapter_modules_form_acyclic_layers(
+    production_source: SourceTreeAnalysis,
+) -> None:
+    """The split FuseSoC adapter modules form strict downward acyclic layers (#6982)."""
+    layers = _FUSESOC_ADAPTER_LAYERS
+    present = {module.name for module in production_source.modules}
+    missing = sorted(set(layers) - present)
+    assert not missing, f"Missing FuseSoC adapter modules: {missing}"
+    assert "booley.fusesoc.fusesoc_registry" not in present
+    upward = sorted(
+        (edge.source, edge.target)
+        for edge in production_source.dependencies
+        if edge.source in layers
+        and edge.target in layers
+        and layers[edge.source] <= layers[edge.target]
+    )
+    assert not upward, f"Non-downward FuseSoC adapter module edges: {upward}"
+    cyclic = [
+        scc
+        for scc in import_graph.module_sccs(production_source.dependencies)
+        if len(scc) > 1 and (set(scc) & set(layers))
+    ]
+    assert not cyclic, f"FuseSoC adapter modules participate in cycles: {cyclic}"
+    private = sorted(
+        (user, line, name, owner)
+        for user, line, name, owner in test_private_name_ratchet._source_sites()
+        if user in layers and owner in layers
+    )
+    assert not private, f"Private names cross the FuseSoC adapter modules: {private}"
 
 
 def test_shared_health_has_no_transitive_command_or_sdk_dependency(
@@ -1558,8 +1614,6 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "docker_cli_guard.py",
         "eda/test_cli.py",
         "fake_docker_executable.py",
-        "flows/fpga/test_vivado_startup.py",
-        "flows/test_runtime_reality.py",
         "harness/doctor_environment_support.py",
         "harness/session_support.py",
         "harness/setup/test_interactive.py",
@@ -1574,11 +1628,7 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "harness/test_doctor.py",
         "harness/test_doctor_deep.py",
         "harness/test_doctor_deep_execution.py",
-        "harness/test_doctor_diagnostic_results.py",
-        "harness/test_doctor_handle_maps.py",
-        "harness/test_doctor_host.py",
         "harness/test_doctor_pending_recovery.py",
-        "harness/test_doctor_selftest_builtin.py",
         "harness/test_eda_grants.py",
         "harness/test_host_diagnostics.py",
         "harness/test_host_diagnostics_host.py",
@@ -1601,7 +1651,6 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "runtime/test_agent_app_auto.py",
         "runtime/test_bounded_docker_calls.py",
         "runtime/test_codex_gateway_per_cli.py",
-        "runtime/test_core_resolution.py",
         "runtime/test_credential_policy_transport.py",
         "runtime/test_image_keepers.py",
         "runtime/test_incontainer_gateway_provider.py",

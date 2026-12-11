@@ -13,7 +13,8 @@ from booley.agent_workspace.isolation import (
     hide_opposite_sources,
     remove_shadow_package,
 )
-from booley.fusesoc.fusesoc_registry import FuseSocError, classified_sources
+from booley.fusesoc.target_sources import classified_sources
+from booley.targets.domain import FuseSocError
 
 
 def _write_core(
@@ -150,3 +151,18 @@ def test_undeclared_files_stay_visible_unless_hdl_named(tmp_path, category, name
     )
     assert (copy / name).is_file() is visible
     assert (live / name).is_file()
+
+
+def test_owned_copy_roots_keep_every_disposable_booley_directory_copy(tmp_path, monkeypatch):
+    """Both runtime containers stay whole, so atomic-write temporaries stay excluded."""
+    from booley.agent_workspace.isolation import owned_copy_roots
+
+    (tmp_path / ".git").mkdir()
+    booley = tmp_path / ".booley"
+    booley.mkdir()
+    (booley / "booley.toml").write_text('[project]\nname = "p"\n', encoding="utf-8")
+    for name in ("BOOLEY_DIR", "BOOLEY_RUNTIME_DIR", "BOOLEY_LOGS_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    names = (".runtime", "runtime", "selftest", "worktrees", "t3-worktrees")
+    names += ("flow-reports", "logs", "job_logs")
+    assert {booley / name for name in names} <= set(owned_copy_roots(tmp_path))

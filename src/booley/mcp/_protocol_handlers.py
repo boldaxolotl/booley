@@ -135,8 +135,8 @@ def dispatch_targets(arguments: dict[str, Any]) -> list[TextContent]:
     import json as _json
 
     from booley.flows.synth.recipe import synth_target_tools
-    from booley.fusesoc import fusesoc_registry
     from booley.targets import target_surface
+    from booley.targets.domain import FuseSocError
 
     work_dir_error = _endpoint_dispatch.validate_work_dir(arguments.get("work_dir"))
     if work_dir_error is not None:
@@ -148,7 +148,7 @@ def dispatch_targets(arguments: dict[str, Any]) -> list[TextContent]:
         surface = target_surface.filter_surface(
             surface, for_flow=arguments.get("for_flow"), glob=arguments.get("glob")
         )
-    except (fusesoc_registry.FuseSocError, ValueError) as exc:
+    except (FuseSocError, ValueError) as exc:
         return [TextContent(type="text", text=f"ERROR: {exc}")]
 
     payload = target_surface.surface_payload(surface, project_root, synth_tools=synth_target_tools)

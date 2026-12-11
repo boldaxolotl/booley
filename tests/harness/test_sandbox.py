@@ -214,11 +214,12 @@ _CREDENTIAL_CASES = {
         absent=[".credentials.json", ".codex", "--env-file"],
         warns=True,
     ),
+    # An [agent.auth] entry for an unlisted CLI is valid (ADR 0110), yet the shell still
+    # seeds only the listed CLIs, and Claude's subscription forwards no API key.
     "unlisted-auth-key": SimpleNamespace(
         toml='[agent]\nclis = ["claude"]\n[agent.auth]\ncodex = "subscription"\n',
-        env={"ANTHROPIC_API_KEY": "SYNTHETIC_KEY"},
-        absent=[".credentials.json", ".codex", "--env-file"],
-        warns=True,
+        env={"ANTHROPIC_API_KEY": "SYNTHETIC_KEY", "OPENAI_API_KEY": "SYNTHETIC_OPENAI"},
+        absent=[".credentials.json", ".codex", "--env-file", "SYNTHETIC"],
     ),
     # An unresolvable BOOLEY_AGENT_APP falls back instead of stopping the shell (acc1f7bad).
     "ambiguous-agent-app": SimpleNamespace(

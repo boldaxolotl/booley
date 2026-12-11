@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.audit import project_schema
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.config_paths import resolve_toml
 from booley.core.sandbox_detection import sandbox_doctor
@@ -208,7 +209,7 @@ def _legacy_action(path: Path) -> _Action | None:
 
 def _legacy_actions(booley_dir: Path) -> list[_Action]:
     """Return pending retired-hook migration changes: legacy files, bytecode, cache dir."""
-    hooks = booley_dir / "hooks"
+    hooks = booley_dir_parts.HOOKS.under(booley_dir)
     legacy = (_legacy_action(hooks / name) for name in _LEGACY_MANAGED_HOOKS)
     actions = [action for action in legacy if action is not None]
     cache = hooks / "__pycache__"
@@ -353,7 +354,10 @@ def inspect_hook_retirement(project_root: Path) -> HookRetirement | None:
     if directories is None:
         return None
     common, hooks_dir = directories
-    bundle = BooleyPaths.from_ambient(project_root).checkout_dir / ".managed" / BUNDLE_NAME
+    bundle = (
+        BooleyPaths.from_ambient(project_root).path(booley_dir_parts.MANAGED_HOOK_BUNDLE)
+        / BUNDLE_NAME
+    )
     shims = (
         _build_commit_msg_hook_body(project_root, bundle),
         _build_pre_push_hook_body(project_root, bundle),

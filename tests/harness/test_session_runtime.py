@@ -66,7 +66,7 @@ from tests.harness.session_support import (
 )
 from tests.sandbox_spec_support import build_spec
 from tests.sandbox_venue_fake import place
-from tests.session_issuance_support import issue_project, sandbox_image
+from tests.session_issuance_support import issue_project, rewrite_stamp, sandbox_image
 from tests.subprocess_budget import run_bounded_child
 from tests.t3code_fake import TOKEN, echo_listener, serve_t3_code
 from tests.time_budget import hang_guard_s
@@ -666,26 +666,18 @@ class TestUp:
         assert _changes(started) == []
 
     @pytest.mark.parametrize("own", [True, False], ids=["own", "other"])
-    def test_doctor_start_refuses_pending_recovery_that_up_completes(
+    def test_up_completes_pending_recovery(
         self, workspace: Path, started: FakeDocker, own: bool
     ) -> None:
         identity = str(workspace.resolve() if own else workspace / "other")
         _place(started, sr.session_container_name(workspace), _sandbox_state(workspace))
         issuance_invalidation.prepare(identity)
-        stamps = runtime_spec.stamp_store()
-        stamps.write(identity, "{}")
+        runtime_spec.stamp_store().write(identity, "{}")
 
-        with pytest.raises(sr.RecoveryPendingError):
-            sr.up_without_recovery(workspace)
-
-        assert issuance_invalidation.pending_invalidations() == (identity,)
-        assert stamps.path(identity).read_bytes() == b"{}"
-        assert _changes(started) == []
         with pytest.raises(sr.SessionError, match="recovered interrupted Sandbox host state"):
             sr.up(workspace)
         assert issuance_invalidation.pending_invalidations() == ()
 
-    @pytest.mark.parametrize("entry", ["up", "up_without_recovery"])
     @pytest.mark.parametrize(
         ("state", "verbs", "hooks"),
         [
@@ -707,7 +699,6 @@ class TestUp:
         state: bool | None,
         verbs: list[str],
         hooks: list[str],
-        entry: str,
         hooked: bool,
     ) -> None:
         name = sr.session_container_name(workspace)
@@ -719,7 +710,7 @@ class TestUp:
         started.answer("exec -lc", hook, stdout="hook output\n")
         spec = _ISSUED_SPECS[workspace.resolve()]
 
-        assert getattr(sr, entry)(workspace) == name
+        assert sr.up(workspace) == name
 
         assert [call[0] for call in started.calls if call[0] in {"run", "start"}] == verbs
         # Before the lifecycle commands, whose registrar launches the Automatic Doctor.
@@ -4034,6 +4025,203 @@ def test_runtime_creation_and_resume_admission_parity(
             _assert_resume_refused(project, stamp.image_id, docker, name)
     else:
         _check_wrong_container_id_case(project, stamp.image_id, docker, name)
+
+
+def _start_as_before_both_clis(
+    project: Path, clis: tuple[str, ...]
+) -> tuple[sandbox_spec.SandboxSpec, str]:
+    """Issue and start *project* as Booley did before every Sandbox offered both CLIs.
+
+    The record lists *clis* only. Returns the issued spec and the running Sandbox's name.
+    """
+    from booley.runtime import auth_token
+
+    plans = tuple(
+        auth_token.credential_plan(cli, "subscription", include_login_file=False) for cli in clis
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        # No entry point issues a record narrower than both CLIs any more.
+        mp.setattr(runtime_spec, "_credential_plans", lambda *_args: plans)
+        spec, _stamp = issue_project(project)
+        return spec, sr.up(project)
+
+
+def _stop(docker: FakeDocker, name: str) -> None:
+    docker.containers[name] = docker.containers[name] | {"Running": False}
+
+
+def _runs(docker: FakeDocker) -> int:
+    return sum(1 for call in docker.calls if call[:1] == ["run"])
+
+
+_BOTH_SUBSCRIPTION = {"claude": "subscription", "codex": "subscription"}
+
+
+@pytest.mark.parametrize(
+    ("toml", "old_clis", "start"),
+    [
+        pytest.param(
+            '[agent]\ndefault = "claude"\n',
+            ("claude",),
+            lambda project: sr.ensure(project, ui=False),
+            id="one-cli-up",
+        ),
+        pytest.param(
+            '[agent]\ndefault = "claude"\n',
+            ("claude",),
+            lambda project: sr.ensure(project, ui=False, rebuild=True),
+            id="one-cli-rebuild",
+        ),
+        pytest.param(
+            '[agent]\nclis = ["codex", "claude"]\n',
+            ("codex", "claude"),
+            lambda project: sr.enter(project, ["true"], tty=False),
+            id="codex-first-enter",
+        ),
+    ],
+)
+def test_an_old_sandbox_is_reissued_for_both_clis_when_it_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, toml, old_clis, start
+) -> None:
+    project, docker = _real_issued_project(tmp_path, monkeypatch, toml=toml)
+    old, name = _start_as_before_both_clis(project, old_clis)
+    stamp = runtime_spec.stamp_path(project)
+    sr.validate(project)  # a running old Sandbox stays usable
+    assert not sr.ensure(project, ui=False).started
+    assert list(runtime_spec.load_issued_record(project).spec.cli_policies) == list(old_clis)
+
+    _stop(docker, name)
+    runs = _runs(docker)
+    capsys.readouterr()
+    start(project)
+
+    assert capsys.readouterr().err.count("Reissued the Sandbox spec") == 1
+    new = runtime_spec.load_issued_record(project).spec
+    assert list(new.cli_policies.items()) == list(_BOTH_SUBSCRIPTION.items())
+    assert new.agent_app == old.agent_app
+    assert set(old.volume_mounts) <= set(new.volume_mounts)  # each login volume is kept
+    assert _runs(docker) == runs + 1
+    reissued = stamp.read_bytes()
+    _stop(docker, name)
+    start(project)
+    assert stamp.read_bytes() == reissued
+    assert "Reissued" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        pytest.param(
+            lambda project: rewrite_stamp(
+                project, lambda doc: doc.__setitem__("spec_sha256", "f" * 64)
+            ),
+            id="stale-spec-digest",
+        ),
+        # An ``[agent]`` edit is refused as for any Sandbox, never carried into the reissue.
+        pytest.param(
+            lambda project: (project / ".booley" / "booley.toml").write_bytes(
+                b'[agent]\ndefault = "claude"\nauth = "api_key"\n'
+            ),
+            id="changed-auth",
+        ),
+        # Drift beyond the CLIs is refused as for any start, never resealed by the reissue.
+        pytest.param(
+            lambda project: (project / ".booley" / "booley.toml").write_bytes(
+                b'[agent]\ndefault = "claude"\n[agent.git]\nname = "Changed Agent"\n'
+            ),
+            id="other-drift",
+        ),
+    ],
+)
+def test_an_old_sandbox_that_fails_validation_is_refused_not_reissued(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage
+) -> None:
+    project, docker = _real_issued_project(
+        tmp_path, monkeypatch, toml='[agent]\ndefault = "claude"\n'
+    )
+    _old, name = _start_as_before_both_clis(project, ("claude",))
+    _stop(docker, name)
+    damage(project)
+    old = runtime_spec.stamp_path(project).read_bytes()
+
+    with pytest.raises(sr.SessionError, match="refusing Sandbox startup"):
+        sr.ensure(project, ui=False)
+
+    assert runtime_spec.stamp_path(project).read_bytes() == old
+    assert name in docker.containers
+
+
+def test_an_interrupted_reissue_completes_at_the_next_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    toml = '[agent]\ndefault = "claude"\n'
+    project, docker = _real_issued_project(tmp_path, monkeypatch, toml=toml)
+    _old, name = _start_as_before_both_clis(project, ("claude",))
+    _stop(docker, name)
+    old = runtime_spec.stamp_path(project).read_bytes()
+    errors: list[BaseException] = []
+
+    def start() -> None:
+        try:
+            sr.ensure(project, ui=False)
+        except sr.SessionError as exc:
+            errors.append(exc)
+
+    # Hold the start once the old container is gone, and change what issuance reads.
+    docker.pause_after("rm", "-f", docker.containers[name].get("Id", name))
+    worker = threading.Thread(target=start)
+    worker.start()
+    try:
+        docker.wait_until_paused()
+        (project / ".booley" / "booley.toml").write_bytes(
+            (toml + '[agent.auth]\ncodex = "api_key"\n').encode()
+        )
+    finally:
+        docker.resume()
+        worker.join(hang_guard_s())
+
+    [error] = errors
+    assert "cannot reissue the Sandbox spec for both Agent CLIs" in str(error)
+    assert "booley session refresh" in str(error)
+    assert runtime_spec.stamp_path(project).read_bytes() == old
+    assert name not in docker.containers
+    (project / ".booley" / "booley.toml").write_bytes(toml.encode())
+    assert sr.ensure(project, ui=False).started
+    spec = runtime_spec.load_issued_record(project).spec
+    assert list(spec.cli_policies.items()) == list(_BOTH_SUBSCRIPTION.items())
+
+
+def test_drift_made_before_an_old_sandbox_stops_is_refused_not_reissued(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    toml = '[agent]\ndefault = "claude"\n'
+    project, _docker = _real_issued_project(tmp_path, monkeypatch, toml=toml)
+    _start_as_before_both_clis(project, ("claude",))
+    old = runtime_spec.stamp_path(project).read_bytes()
+
+    def edit(_sandbox: object) -> None:  # its agent edits booley.toml until it stops
+        changed = toml + '[agent.git]\nname = "Changed Agent"\n'
+        (project / ".booley" / "booley.toml").write_bytes(changed.encode())
+
+    with pytest.raises(sr.SessionError, match=r"refusing Sandbox startup.*out of date"):
+        sr.ensure(project, ui=False, rebuild=True, before_stop=edit)
+    assert runtime_spec.stamp_path(project).read_bytes() == old
+
+
+def test_a_rebuild_of_an_old_sandbox_under_another_name_is_refused_before_it_reissues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, docker = _real_issued_project(
+        tmp_path, monkeypatch, toml='[agent]\ndefault = "claude"\n'
+    )
+    _old, name = _start_as_before_both_clis(project, ("claude",))
+    docker.containers["renamed"] = docker.containers.pop(name)
+    old = runtime_spec.stamp_path(project).read_bytes()
+
+    with pytest.raises(sr.SessionError, match="unexpected name"):
+        sr.ensure(project, ui=False, rebuild=True)
+    assert runtime_spec.stamp_path(project).read_bytes() == old
+    assert "renamed" in docker.containers
 
 
 @pytest.fixture

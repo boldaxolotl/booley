@@ -40,7 +40,7 @@ from booley.flows.mutation.memory_claims import CampaignClaims
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.build import PreparedSimulationBuild, SimulationBuildPreparationError
 from booley.flows.target_test_suite import NoRunnableTestsError
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import core_discovery, target_sources
 from booley.runtime import resource_history
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
@@ -2383,7 +2383,7 @@ def test_scope_accepts_canonical_rtl_through_symlink(
         assert (tmp_path / "lib/self").is_dir()
         assert (tmp_path / "lib/self").resolve() == tmp_path.resolve()
         expected = "lib/self/rtl/counter.sv"
-        original_plan = fusesoc_registry.prepare_core_library_plan
+        original_plan = core_discovery.prepare_core_library_plan
 
         def with_alias_library(project_root):
             plan = original_plan(project_root)
@@ -2394,7 +2394,7 @@ def test_scope_accepts_canonical_rtl_through_symlink(
             )
 
         # Real duplicate-core discovery, independent of platform traversal order.
-        monkeypatch.setattr(fusesoc_registry, "prepare_core_library_plan", with_alias_library)
+        monkeypatch.setattr(core_discovery, "prepare_core_library_plan", with_alias_library)
     else:
         symlink_or_skip(tmp_path / "design", "rtl", target_is_directory=True)
         core = tmp_path / "design.core"
@@ -2438,9 +2438,7 @@ def test_scope_refuses_when_identity_resolution_fails(tmp_path: Path) -> None:
     inspection = catalog.inspect(catalog.select("sim"))
     with (
         patch.object(TargetCatalog, "inspect", return_value=inspection),
-        patch.object(
-            fusesoc_registry, "canonical_project_path", side_effect=OSError("unreadable")
-        ),
+        patch.object(target_sources, "canonical_project_path", side_effect=OSError("unreadable")),
     ):
         problem = endpoint._validate_scope_against_target(["rtl/counter.sv"])
         assert problem is not None

@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Protocol
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.directories import run_roots
 from booley.flows.endpoint_admission import AdmissionContext
@@ -73,8 +74,12 @@ def apply_pre_state_gate(endpoint: SessionEndpoint) -> EndpointOutcome | None:
 
 
 def _booley_dir_report_root(endpoint_kind: str, work_dir: Path) -> Path:
-    leaf = "flow-reports" if endpoint_kind == "flow" else "mcp-tool-reports"
-    return BooleyPaths.for_checkout(work_dir).checkout_dir / leaf
+    entry = (
+        booley_dir_parts.FLOW_REPORTS
+        if endpoint_kind == "flow"
+        else booley_dir_parts.MCP_TOOL_REPORTS
+    )
+    return BooleyPaths.for_checkout(work_dir).path(entry)
 
 
 def default_report_root(endpoint_kind: str, work_dir: Path) -> Path:

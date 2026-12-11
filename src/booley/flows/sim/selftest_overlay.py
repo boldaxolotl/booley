@@ -16,6 +16,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from booley.core import booley_dir_parts
+
 _BAD_OVERLAY_DIR = "bad-overlay"
 BAD_RUN_CWD_DIR = ".booley-doctor-run-cwd"
 _ATTEMPT_TOKEN_RE = re.compile(r"[0-9a-f]{32}")
@@ -64,7 +66,7 @@ def doctor_runtime_view_path(
 
 def bad_overlay_dir(booley_dir: Path, flow_name: str) -> Path:
     """Return the conventional bad-fixture overlay directory for *flow_name*."""
-    return booley_dir / "selftest" / flow_name / _BAD_OVERLAY_DIR
+    return booley_dir_parts.SELFTEST.under(booley_dir) / flow_name / _BAD_OVERLAY_DIR
 
 
 def has_bad_overlay(booley_dir: Path, flow_name: str) -> bool:

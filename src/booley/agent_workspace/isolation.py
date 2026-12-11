@@ -9,9 +9,14 @@ import shutil
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+from booley.core import booley_dir_parts
 from booley.core.config_paths import main_repository_root
 from booley.flows.endpoint_diff import read_source_dirs_from_toml
+
+if TYPE_CHECKING:
+    from booley.core.booley_dir import BooleyPaths
 
 logger = logging.getLogger(__name__)
 
@@ -105,22 +110,31 @@ def _configured_outputs(value: object, table: tuple[str, ...] = ()) -> list[Path
     ]
 
 
-def _booley_copy_roots(directory: Path) -> list[Path]:
-    """Known disposable copies in one authoritative or checkout Booley Directory."""
-    from booley.core.booley_layout import BOOLEY_DIR_NAME, JOB_LOGS_DIR_NAME
+# Rows outside the two runtime containers that hold only disposable copies.
+_DISPOSABLE_COPY_ENTRIES = (
+    booley_dir_parts.SELFTEST,
+    booley_dir_parts.WORKTREES,
+    booley_dir_parts.T3_WORKTREES,
+    booley_dir_parts.FLOW_REPORTS,
+    booley_dir_parts.LOGS,
+    booley_dir_parts.JOB_LOGS,
+)
 
+
+def _booley_copy_roots(paths: BooleyPaths) -> list[Path]:
+    """Known disposable copies in one authoritative or checkout Booley Directory.
+
+    Both runtime containers stay whole, so a temporary written beside a row in
+    them (such as Doctor's atomic-write stamp temporary) stays excluded too.
+    """
+    from booley.core.booley_layout import BOOLEY_DIR_NAME
+
+    directory = paths.checkout_dir
     roots = [
-        directory / name
-        for name in (
-            ".runtime",
-            "runtime",
-            "selftest",
-            "worktrees",
-            "t3-worktrees",
-            "flow-reports",
-            "logs",
-            JOB_LOGS_DIR_NAME,
-        )
+        paths.checkout_runtime_dir,
+        # ``runtime/`` has no row of its own; Doctor's state sits directly in it.
+        booley_dir_parts.DOCTOR_STATE.under(directory).parent,
+        *(entry.under(directory) for entry in _DISPOSABLE_COPY_ENTRIES),
     ]
     if directory.name == BOOLEY_DIR_NAME and directory.is_dir():
         for child in directory.iterdir():
@@ -139,15 +153,16 @@ def owned_copy_roots(real_root: Path) -> tuple[Path, ...]:
         for key in ("BOOLEY_RUNTIME_DIR", "BOOLEY_LOGS_DIR")
         if (value := os.environ.get(key))
     ]
-    directories: set[Path] = set()
+    booley_paths: dict[Path, BooleyPaths] = {}
     for resolve_paths in (BooleyPaths.from_ambient, BooleyPaths.for_checkout):
         try:
-            directories.add(resolve_paths(real_root).checkout_dir)
+            paths = resolve_paths(real_root)
         except FileNotFoundError:
             continue
-    for directory in directories:
-        roots.extend(_booley_copy_roots(directory))
-    for config in (resolve_toml(path) for path in (*directories, real_root)):
+        booley_paths.setdefault(paths.checkout_dir, paths)
+    for paths in booley_paths.values():
+        roots.extend(_booley_copy_roots(paths))
+    for config in (resolve_toml(path) for path in (*booley_paths, real_root)):
         if config.is_file():
             roots.extend(_configured_outputs(tomllib.loads(config.read_text(encoding="utf-8"))))
     return tuple(path if path.is_absolute() else real_root / path for path in roots)

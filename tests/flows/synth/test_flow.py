@@ -19,7 +19,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Event
-from typing import TYPE_CHECKING, Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import patch
 
 import pytest
@@ -41,11 +42,11 @@ from booley.flows.synth.recipe import (
 )
 from booley.flows.synth.request import SynthRequest
 from booley.flows.synth.timing import StaTimingConfig
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_setup
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle
+from booley.targets.domain import TargetHandle, TargetResolutionError
 from tests.canned_process_support import canned_command
 from tests.conftest import symlink_or_skip
 from tests.flows.synth.captured_yosys import load_capture
@@ -189,7 +190,7 @@ targets:
 
 def _fake_synth_resolved(
     work_dir: Path, *, config: str = "lite", toplevel: str = "dut"
-) -> fusesoc_registry.ResolvedTarget:
+) -> target_setup.ResolvedTarget:
     """A ResolvedTarget shaped like a real synth EDAM, under asic_synthesize's work root."""
     build_root = (
         Path(work_dir)
@@ -211,22 +212,22 @@ def _fake_synth_resolved(
         staged.parent.mkdir(parents=True, exist_ok=True)
         staged.write_bytes(body)
     files = (
-        fusesoc_registry.ResolvedFile(
+        target_setup.ResolvedFile(
             name="src/syn_demo_0/rtl/include/defs.svh",
             file_type="systemVerilogSource",
             is_include=True,
         ),
-        fusesoc_registry.ResolvedFile(
+        target_setup.ResolvedFile(
             name="src/syn_demo_0/rtl/pkg.sv", file_type="systemVerilogSource"
         ),
-        fusesoc_registry.ResolvedFile(
+        target_setup.ResolvedFile(
             name="src/syn_demo_0/rtl/dut.sv", file_type="systemVerilogSource"
         ),
         # A file_type:SDC fileset is the post-ADR-0029 norm for a synth Target
         # and (ADR 0031) the thing whose absence is now a hard error — so the
         # default fake carries one, exercising the timing SDC path.
-        fusesoc_registry.ResolvedFile(name="src/syn_demo_0/constraints/dut.sdc", file_type="SDC"),
-        fusesoc_registry.ResolvedFile(
+        target_setup.ResolvedFile(name="src/syn_demo_0/constraints/dut.sdc", file_type="SDC"),
+        target_setup.ResolvedFile(
             name="src/syn_demo_0/tb/tb_dut.sv", file_type="systemVerilogSource", tags=("tb",)
         ),
     )
@@ -259,7 +260,7 @@ def _fake_synth_resolved(
         ):
             if key in flow_cfg:
                 recipe[key] = flow_cfg[key]
-    return fusesoc_registry.ResolvedTarget(
+    return target_setup.ResolvedTarget(
         name=config,
         vlnv="::syn_demo:0",
         toplevel=toplevel,
@@ -273,8 +274,8 @@ def _fake_synth_resolved(
 
 
 def _with_synth_mode(
-    resolved: fusesoc_registry.ResolvedTarget, mode: str
-) -> fusesoc_registry.ResolvedTarget:
+    resolved: target_setup.ResolvedTarget, mode: str
+) -> target_setup.ResolvedTarget:
     """Return a fake Target with an explicit synthesis mode."""
     return dataclasses.replace(
         resolved, flow_options={**resolved.flow_options, "synth_mode": mode}
@@ -302,8 +303,8 @@ def _write_syn_demo_project(work_dir: Path) -> None:
 
 # The Target-handle entry points that fixtures here replace per test; the AC4
 # test needs the genuine ones.
-_REAL_RESOLVE_HANDLE = fusesoc_registry.resolve_target_handle
-_REAL_SETUP_HANDLE = fusesoc_registry.setup_command_for_handle
+_REAL_RESOLVE_HANDLE = target_setup.resolve_target_handle
+_REAL_SETUP_HANDLE = target_setup.setup_command_for_handle
 
 
 def _real_resolve_handle(handle, **kwargs):
@@ -315,7 +316,7 @@ def _real_resolve_handle(handle, **kwargs):
 class _Resolution:
     """The FuseSoC resolver the autouse fake delegates to; a test swaps ``resolve``."""
 
-    resolve: Callable[..., fusesoc_registry.ResolvedTarget]
+    resolve: Callable[..., target_setup.ResolvedTarget]
 
 
 @pytest.fixture(autouse=True)
@@ -336,7 +337,7 @@ def _stub_fusesoc_resolution(tmp_path: Path):
         return resolution.resolve(*args, **kwargs)  # a test may have replaced it
 
     # Same seam as `_REAL_RESOLVE_HANDLE`: no FuseSoC run or `.core` exists on a test host.
-    with patch.object(fusesoc_registry, "resolve_target_handle", side_effect=resolve):
+    with patch.object(target_setup, "resolve_target_handle", side_effect=resolve):
         yield resolution
 
 
@@ -493,6 +494,10 @@ class SynthCli:
     flow: AsicSynthesizeFlow | None = None
     #: Cleared by a test whose sv2v stage ``tool_output`` answers.
     silent_sv2v: bool = True
+    #: Each command's timeout.
+    timeouts: list[int | None] = dataclasses.field(default_factory=list)
+    #: The Flow class to run; a subclass may observe a Target's metrics.
+    flow_type: type[AsicSynthesizeFlow] = AsicSynthesizeFlow
 
     @property
     def child(self) -> ChildIo:
@@ -531,11 +536,12 @@ class SynthCli:
 
     def _drive(self, invoke: Callable[[AsicSynthesizeFlow], ExecutionResult]) -> EndpointOutcome:
         def execute(
-            _flow: AsicSynthesizeFlow, cmd: list[str], *, child: ChildIo, **_kwargs
+            _flow: AsicSynthesizeFlow, cmd: list[str], *, child: ChildIo, **kwargs: Any
         ) -> SubprocessResult:
             """Answer sv2v with a silent success (unless cleared) and the rest from the test."""
             self.commands.append(list(cmd))
             self.children.append(child)
+            self.timeouts.append(kwargs.get("timeout"))
             if cmd[0] == "sv2v" and self.silent_sv2v:
                 result = SubprocessResult(returncode=0)
             else:
@@ -546,7 +552,7 @@ class SynthCli:
                 self._leave_outputs(cmd[0], child.directory)
             return result
 
-        self.flow = AsicSynthesizeFlow()
+        self.flow = self.flow_type()
         # No EDA tool runs on test hosts, so the Sandbox subprocess boundary is
         # the one faked seam.
         with patch.object(AsicSynthesizeFlow, "_execute", execute):
@@ -619,8 +625,8 @@ def _has_tokens(argv: list[str], *tokens: str) -> bool:
 
 
 def _staged(
-    resolved: fusesoc_registry.ResolvedTarget, data: bytes | None = None
-) -> fusesoc_registry.ResolvedTarget:
+    resolved: target_setup.ResolvedTarget, data: bytes | None = None
+) -> target_setup.ResolvedTarget:
     """Write the resolved files under the build root, as a FuseSoC setup does.
 
     Files that already exist keep their content unless *data* is given.
@@ -633,7 +639,7 @@ def _staged(
     return resolved
 
 
-def _resolving(make: Callable[[Path], fusesoc_registry.ResolvedTarget]):
+def _resolving(make: Callable[[Path], target_setup.ResolvedTarget]):
     """A resolver that builds and stages its Target for the checkout it is asked about."""
 
     def resolve(handle, **_kwargs):
@@ -759,10 +765,8 @@ def test_synth_plan_identity_matches_in_booley_worktree(
     def plans(checkout: Path):
         synth_cli.project = checkout
         with (
-            patch.object(
-                fusesoc_registry, "resolve_target_handle", side_effect=_real_resolve_handle
-            ),
-            patch.object(fusesoc_registry, "setup_command_for_handle", _REAL_SETUP_HANDLE),
+            patch.object(target_setup, "resolve_target_handle", side_effect=_real_resolve_handle),
+            patch.object(target_setup, "setup_command_for_handle", _REAL_SETUP_HANDLE),
         ):
             dry = synth_cli.plan(target="syn")
             synth_cli.run(target="syn")
@@ -987,7 +991,7 @@ def _physical_target_without_usable_sdc(case: str, project: Path):
         outside = project.parent / "outside.sdc"
         outside.write_text("create_clock -period 4 [get_ports clk]\n", encoding="utf-8")
         return dataclasses.replace(
-            resolved, files=(fusesoc_registry.ResolvedFile(name=str(outside), file_type="SDC"),)
+            resolved, files=(target_setup.ResolvedFile(name=str(outside), file_type="SDC"),)
         )
     if case == "missing":
         resolved.sdc_files[0].absolute(resolved.build_root).unlink()
@@ -1260,7 +1264,7 @@ def test_execution_stale_catalog_error_surfaces_as_infra_error(
 
 def test_resolution_failure_is_an_infrastructure_error(synth_cli: SynthCli) -> None:
     def fail(*_args, **_kwargs):
-        raise fusesoc_registry.TargetResolutionError("no such target")
+        raise TargetResolutionError("no such target")
 
     synth_cli.resolution.resolve = fail
 
@@ -1479,7 +1483,7 @@ def test_failed_fusesoc_setup_is_recorded_as_synth_prepare(
     work_dir = tmp_path / "proj"
     _write_syn_demo_project(work_dir)
     monkeypatch.setattr(TargetCatalog, "build", _REAL_CATALOG_BUILD)
-    monkeypatch.setattr(fusesoc_registry, "setup_command_for_handle", _REAL_SETUP_HANDLE)
+    monkeypatch.setattr(target_setup, "setup_command_for_handle", _REAL_SETUP_HANDLE)
     failing_setup = canned_command(SubprocessResult(returncode=1, stderr="setup broke"))
     synth_cli.project = work_dir
     synth_cli.resolution.resolve = lambda handle, **kwargs: _REAL_RESOLVE_HANDLE(
@@ -1517,7 +1521,7 @@ def test_recipe_identity_ignores_isolated_checkout_path(tmp_path: Path) -> None:
     left = dataclasses.replace(
         left,
         files=(
-            fusesoc_registry.ResolvedFile(
+            target_setup.ResolvedFile(
                 name=str(left_root / constraint), file_type="SDC", core="::syn_demo:0"
             ),
         ),
@@ -1525,7 +1529,7 @@ def test_recipe_identity_ignores_isolated_checkout_path(tmp_path: Path) -> None:
     right = dataclasses.replace(
         right,
         files=(
-            fusesoc_registry.ResolvedFile(
+            target_setup.ResolvedFile(
                 name=str(right_root / constraint), file_type="SDC", core="::syn_demo:0"
             ),
         ),
@@ -1652,13 +1656,15 @@ def _synthesize(
     stale: Collection[str] = (),
     plan: dict[str, Any] | None = None,
     at: str = "",
+    structure: _Run | Callable[[], _Run] | None = None,
     **process: Any,
 ) -> tuple[EndpointOutcome, dict[str, Any]]:
     """Run the Flow once; the fake command leaves *files* under the build dir.
 
     Names in *stale* get an mtime older than the dispatch. *process* shapes the fake
     result for the stage *at* (the last one by default); the other stages succeed.
-    A *plan* dict replaces those fields of the configured plan's spec.
+    A *plan* dict replaces those fields of the configured plan's spec. *structure*
+    answers the structure check.
     """
     synth_cli.config(f'synth_mode = "{mode}"\n{toml}')
     build = synth_cli.project / _SYNTH_ROOT / "synth"
@@ -1677,6 +1683,8 @@ def _synthesize(
             path.write_bytes(text.encode("utf-8"))
             stamp = 0 if name in stale else fresh
             os.utime(path, (stamp, stamp))
+        if structure is not None and argv[-1] == "structure.ys":
+            return structure() if callable(structure) else structure
         return SubprocessResult(**process) if argv[0] == at else SubprocessResult(returncode=0)
 
     synth_cli.tool_output = tool_output
@@ -3176,7 +3184,7 @@ class TestBaselineFlow:
             ):
                 baseline_calls[handle.selector] = baseline_calls.get(handle.selector, 0) + 1
                 if baseline_calls[handle.selector] > 1:
-                    raise fusesoc_registry.TargetResolutionError(message)
+                    raise TargetResolutionError(message)
             return resolve(handle, **kwargs)
 
         synth_cli.resolution.resolve = failing_baseline_execution
@@ -3686,7 +3694,8 @@ def _run_latch_case(
         mode=case.get("mode", "logical"),
         toml=f"expected_latches = {case.get('expected', 0)}\n" + case.get("extra_toml", ""),
         stale=stale,
-        plan={"frontend": case.get("frontend", "sv2v")},
+        plan={"frontend": case.get("frontend", "sv2v"), **case.get("plan", {})},
+        structure=case.get("structure"),
         **case.get("process", {}),
     )
 
@@ -4403,6 +4412,127 @@ def test_captured_tristate_cases_reach_verdict(
         assert area_kge > 0
         if area_um2 is not None:
             assert area_kge == pytest.approx(yosys_parsing.area_to_kge(area_um2), rel=1e-3)
+
+
+class _RecordingSynthFlow(AsicSynthesizeFlow):
+    """The ASIC Synthesis Flow, keeping each Target's metrics for the test to read.
+
+    Structural findings stay in memory until #7185 reports them, so no public
+    entry point shows them yet.
+    """
+
+    recorded: ClassVar[list[SynthMetrics]] = []
+
+    def _execute_target(self, target: str, /) -> tuple[SynthMetrics, str]:
+        metrics, output = super()._execute_target(target)
+        self.recorded.append(metrics)
+        return metrics, output
+
+
+_SYNTH_WAIVERS_ON = '\n[features]\nenable = ["synth-waivers"]\n'
+
+
+def _structure_case(synth_cli: SynthCli, case: str) -> tuple[EndpointOutcome, dict[str, Any]]:
+    """The captured multi-driven design, with the structure check *case* (off, on, on-failed)."""
+    report = load_capture("structure_sv2v_yosys_0_71.txt")["structure_dut.txt"]
+    answer = (_ok(), {"structure_dut.txt": report})
+    synth_cli.flow_type = _RecordingSynthFlow
+    _RecordingSynthFlow.recorded = []
+    return _run_latch_case(
+        synth_cli,
+        {
+            "cell": "NAND2",
+            "artifacts": load_capture("tristate_short_sv2v_yosys_0_71.txt"),
+            "extra_toml": "" if case == "off" else _SYNTH_WAIVERS_ON,
+            "plan": {"structure_check": case != "off"},
+            # A failed check's complete report is not read.
+            "structure": (SubprocessResult(returncode=1), answer[1])
+            if case == "on-failed"
+            else answer,
+        },
+    )
+
+
+def _stable_report(report: Any) -> Any:
+    """*report* without what differs between any two runs: times and run identity."""
+    if isinstance(report, dict):
+        varying = {"elapsed_s", "run_id", "timestamp"}
+        return {k: _stable_report(v) for k, v in report.items() if k not in varying}
+    if isinstance(report, list):
+        return [_stable_report(v) for v in report]
+    return report
+
+
+def _stable_text(outcome: EndpointOutcome, project: Path) -> str:
+    """The report text with the Project path and run times masked."""
+    text = outcome.report_text.replace(str(project), "<P>")
+    return re.sub(r"\b\d+\.\ds\b", "<T>", text)
+
+
+@pytest.mark.parametrize("case", ["off", "on", "on-failed"])
+def test_structure_check_leaves_counts_verdicts_and_report_unchanged(
+    synth_cli: SynthCli, tmp_path_factory: pytest.TempPathFactory, case: str
+) -> None:
+    # Real Yosys 0.71 output: a design failing with 4 multi-driven nets, then
+    # the structure check of the captured structure RTL.
+    reference = SynthCli(tmp_path_factory.mktemp("off"), synth_cli.resolution, synth_cli.configure)
+    expected, expected_report = _structure_case(reference, "off")
+
+    result, report = _structure_case(synth_cli, case)
+
+    assert result.exit_code == expected.exit_code == EXIT_FAILURE
+    assert _stable_text(result, synth_cli.project) == _stable_text(expected, reference.project)
+    assert _stable_report(report) == _stable_report(expected_report)
+    assert report["implementation"]["conditions"]["multi_driven"] == 4
+    structure_runs = [argv for argv in synth_cli.commands if argv[-1] == "structure.ys"]
+    assert structure_runs == ([] if case == "off" else [["yosys", "-s", "structure.ys"]])
+    (metrics,) = _RecordingSynthFlow.recorded
+    if case == "on":
+        findings = metrics.structural_findings
+        assert findings is not None and len(findings) == 11
+        rows = {(f.kind.value, f.module, f.signal) for f in findings}
+        # The flattened sv2v design: the tristate bus merges, the short stays.
+        assert {("latch", "icg_wrap", "en_l"), ("multi_driven", "dut", "sh")} <= rows
+        assert ("multi_driven", "dut", "bus") not in rows
+    else:
+        assert metrics.structural_findings is None
+
+
+def test_structure_check_leaves_later_stages_their_time(
+    synth_cli: SynthCli, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The check's time is not charged to OpenROAD: a check that took most of
+    # the budget leaves OpenROAD the timeout it gets without the check.
+    from booley.flows.synth import flow as synth_flow
+    from booley.flows.synth.backends.yosys.structure import STRUCTURE_ARGV
+
+    skew = [0.0]
+    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + skew[0], time=time.time)
+    monkeypatch.setattr(synth_flow, "time", clock)
+    timeouts: dict[str, int | None] = {}
+    for case in ("off", "on"):
+        cli = SynthCli(tmp_path_factory.mktemp(case), synth_cli.resolution, synth_cli.configure)
+
+        def structure_takes_long(cli: SynthCli = cli) -> _Run:
+            budget = cli.timeouts[0]  # sv2v's: the whole budget
+            assert budget is not None
+            skew[0] += 0.9 * budget
+            return _ok()
+
+        _synthesize(
+            cli,
+            _physical_files(""),
+            mode="physical",
+            plan={"structure_check": case == "on"},
+            structure=structure_takes_long,
+        )
+        (index,) = [i for i, argv in enumerate(cli.commands) if argv[0] == "openroad"]
+        timeouts[case] = cli.timeouts[index]
+        checks = [argv for argv in cli.commands if tuple(argv) == STRUCTURE_ARGV]
+        assert len(checks) == (case == "on")
+
+    assert timeouts["off"] is not None and timeouts["on"] is not None
+    assert abs(timeouts["on"] - timeouts["off"]) <= 1
 
 
 @pytest.mark.parametrize("listing", ["dut/pad\ndut/y\n", ""], ids=["ports", "empty-listing"])

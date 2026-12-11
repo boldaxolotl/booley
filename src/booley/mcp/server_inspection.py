@@ -37,7 +37,7 @@ from typing import Any, cast
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.audit.output_excerpt import output_excerpt_lines
 from booley.config.flow_enablement import flow_enabled_from_config
-from booley.core.booley_layout import JOB_LOGS_DIR_NAME
+from booley.core import booley_dir_parts
 from booley.core.boundary import as_dict, as_str, is_str_list
 from booley.core.sandbox_layout import PROJECT_DATA_MOUNT_PATH
 from booley.runtime.mcp_config import DEVELOPER_AGENT_ENV
@@ -120,7 +120,7 @@ def _under_job_logs(logs_dir: object, main_booley_dir: Path) -> bool:
     path = as_str(logs_dir)
     if not path:
         return False
-    root = main_booley_dir.resolve() / JOB_LOGS_DIR_NAME
+    root = booley_dir_parts.JOB_LOGS.under(main_booley_dir.resolve())
     try:
         resolved = Path(path).resolve()
     except ValueError:  # an embedded NUL in a malformed reply

@@ -9,7 +9,9 @@ boundary, resolving afresh on every call:
 
 Each instance separates Checkout Booley State (``checkout_dir``) from Common
 Booley State (``common_dir``, the Main Booley Directory shared by every
-checkout of the Project per ADR 0082) and exposes pure ``.runtime`` paths.
+checkout of the Project per ADR 0082). :meth:`BooleyPaths.path` resolves one
+named Booley Directory path from the part that owns it; ``.runtime`` paths stay
+available as pure properties.
 
 :func:`init_booley_dir_scope` pins ``$BOOLEY_DIR`` for the duration of full
 initialization.
@@ -25,6 +27,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISDIR
 
+from booley.core.booley_dir_parts import (
+    BOOLEY_TOML,
+    LEFTOVER_GIT,
+    PIPELINE_TOML,
+    BooleyDirPart,
+    BooleyDirPath,
+)
 from booley.core.booley_layout import (
     BOOLEY_DIR_NAME,
     BooleyLayoutError,
@@ -66,7 +75,7 @@ def init_booley_dir_scope(project_root: Path) -> Generator[Path]:
 def _is_non_project_home_entry(candidate: Path) -> bool:
     """Whether *candidate* is a user-home ``~/.booley`` state directory without Project config."""
     return candidate == Path.home() / BOOLEY_DIR_NAME and not any(
-        (candidate / name).is_file() for name in ("booley.toml", "pipeline.toml")
+        entry.under(candidate).is_file() for entry in (BOOLEY_TOML, PIPELINE_TOML)
     )
 
 
@@ -192,6 +201,15 @@ class BooleyPaths:
         checkout_dir = root / BOOLEY_DIR_NAME
         return _paths_from_selected(checkout_dir, project_root=root, validate_checkout=False)
 
+    def path(self, entry: BooleyDirPath) -> Path:
+        """Return *entry* in the part that owns it, without creating directories.
+
+        A Common entry resolves under ``common_dir``, a Checkout entry under
+        ``checkout_dir``.
+        """
+        base = self.common_dir if entry.part is BooleyDirPart.COMMON else self.checkout_dir
+        return entry.under(base)
+
     @property
     def checkout_runtime_dir(self) -> Path:
         """Return the checkout-local ``.runtime`` path without creating directories."""
@@ -234,7 +252,7 @@ def is_leftover_booley_dir_repository(project_root: Path, booley_dir: Path) -> b
     The Project's Booley Directory is the one at *project_root* or at its main
     checkout, matched by file identity so that two spellings of one directory match.
     """
-    if not os.path.lexists(booley_dir / ".git"):
+    if not os.path.lexists(LEFTOVER_GIT.under(booley_dir)):
         return False
     roots = [project_root]
     with suppress(BooleyLayoutError):

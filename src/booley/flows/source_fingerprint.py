@@ -18,16 +18,13 @@ import tomllib
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from booley.core import boundary
+from booley.core import booley_dir_parts, boundary
 from booley.core.booley_dir import BooleyPaths
-from booley.fusesoc.fusesoc_registry import (
-    FuseSocError,
-    classified_sources,
-    discover_cores,
-    source_dirs_from_core,
-)
+from booley.fusesoc.core_discovery import discover_cores
+from booley.fusesoc.target_sources import classified_sources, source_dirs_from_core
 from booley.targets.catalog import TargetCatalog
 from booley.targets.declared_inputs import project_config_program_paths
+from booley.targets.domain import FuseSocError
 
 logger = logging.getLogger(__name__)
 
@@ -119,7 +116,7 @@ def _source_group_files(work_dir: Path, source_dirs: list[str]) -> list[str]:
 def _declared_program_files(root: Path) -> list[str]:
     """Return committed programs directly referenced by Project configuration."""
     try:
-        config_path = BooleyPaths.for_checkout(root).checkout_dir / "booley.toml"
+        config_path = BooleyPaths.for_checkout(root).path(booley_dir_parts.BOOLEY_TOML)
     except FileNotFoundError:
         return []
     if not config_path.is_file():
@@ -151,7 +148,7 @@ def _campaign_files(root: Path, target: str | None) -> list[tuple[str, Path]]:
         if path.is_file()
     ]
     try:
-        tests_toml = BooleyPaths.for_checkout(root).checkout_dir / "tests.toml"
+        tests_toml = BooleyPaths.for_checkout(root).path(booley_dir_parts.TESTS_TOML)
     except FileNotFoundError:
         return files
     if tests_toml.is_file():

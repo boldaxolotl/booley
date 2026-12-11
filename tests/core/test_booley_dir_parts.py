@@ -38,6 +38,12 @@ import pytest
         (".runtime/commit-export", "source-tied"),
         ("reviews/0123abc/run-1.json", "common"),
         ("reviews.toml", "versioned"),
+        # Legacy Session Job roots that session_paths.project_job_roots still reads.
+        pytest.param(
+            "runtime/sessions/s1/.runtime/jobs/j.json",
+            "common",
+            id="runtime/sessions/s1/.runtime/jobs/j.json",
+        ),
     ],
 )
 def test_paths_are_classified(path: str | PurePath, expected: str) -> None:
@@ -52,6 +58,40 @@ def test_paths_are_classified(path: str | PurePath, expected: str) -> None:
     assert booley_dir_class(path) is BooleyDirClass(expected)
     part = BooleyDirPart.COMMON if expected == "common" else BooleyDirPart.CHECKOUT
     assert booley_dir_part(path) is part
+
+
+def test_every_row_has_one_named_helper() -> None:
+    """Each row has one named constant, resolved from its own part (ADR 0111)."""
+    from booley.core import booley_dir_parts as parts
+    from booley.core.booley_dir import BooleyPaths
+    from booley.core.booley_dir_parts import BOOLEY_DIR_PATHS, BooleyDirPart
+
+    named = parts.NAMED_BOOLEY_DIR_PATHS
+    assert sorted(entry.pattern for entry in named) == sorted(BOOLEY_DIR_PATHS)
+    checkout, common = Path("checkout"), Path("common")
+    paths = BooleyPaths(project_root=None, checkout_dir=checkout, common_dir=common)
+    for entry in named:
+        base = common if entry.part is BooleyDirPart.COMMON else checkout
+        assert paths.path(entry).is_relative_to(base)
+    assert parts.DOCTOR_STAMP.under(checkout) == checkout / "runtime" / "doctor_stamp.json"
+    assert paths.path(parts.DOCTOR_STAMP) == common / "runtime" / "doctor_stamp.json"
+    assert paths.path(parts.SETUP_TMP) == checkout / "tmp" / "setup"
+
+
+def test_an_entry_resolves_under_any_booley_directory() -> None:
+    """`under` places a row below the given directory and keeps its path type."""
+    from pathlib import PurePosixPath
+
+    from booley.core import booley_dir_parts as parts
+
+    main = Path("main")
+    assert parts.JOB_SLOTS.under(main) == main / "runtime" / "jobs"
+    assert parts.BOOLEY_TOML.under(main) == main / "booley.toml"
+    # A pure path keeps its flavor, so a container mount path stays POSIX.
+    mount = PurePosixPath("/work/.booley")
+    resolved = parts.COMPILER_CACHE.under(mount)
+    assert type(resolved) is PurePosixPath
+    assert resolved == mount / ".runtime" / "compiler-cache"
 
 
 def test_retired_leftovers_are_removed_from_booley_dir_parts() -> None:
@@ -141,7 +181,7 @@ def test_project_with_tracked_retired_histories_and_old_nested_checkout_stays_cl
 
     from booley.core.booley_dir import BooleyPaths
     from booley.core.booley_dir_parts import BooleyDirClass, iter_booley_dir
-    from booley.fusesoc.fusesoc_registry import discover_cores
+    from booley.fusesoc.core_discovery import discover_cores
     from booley.runtime.worktrees import copy_snapshot, unclassified_paths, untracked_common_paths
 
     isolate_git(tmp_path, monkeypatch)

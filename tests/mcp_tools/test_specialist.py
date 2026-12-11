@@ -7,6 +7,7 @@ import contextlib
 import dataclasses
 import os
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -19,8 +20,11 @@ from booley.runtime.agents import (
     TransientAPIError,
     UsageLimitError,
 )
+from booley.runtime.runtime_context import RuntimeLocation
 from booley.specialists.specialist import Specialist
+from tests.booley_checkouts_support import assert_booley_dir_classified, enter_worktree
 from tests.runtime.test_execution_ports import FAR_RESET_MESSAGE
+from tests.sandbox_venue_fake import place
 
 
 def _env_with_state(state_file: Path, slug: str = "test") -> dict[str, str]:
@@ -213,16 +217,29 @@ def test_model_call_timeout_is_raised_to_the_minimum(
     assert [params.timeout_seconds for _cli, params in calls] == [expected_s]
 
 
-def test_specialist_launch_runs_on_its_models_cli(tmp_path: Path, per_cli_backends) -> None:
+def _picked_at_launch(monkeypatch, venue=RuntimeLocation.HOST, **fields: Any):
+    """Settings that name no default CLI, at *venue* (the host offers every Agent CLI)."""
+    from booley.config.agent import AGENT_CLIS, AgentSettings
+
+    place(monkeypatch, venue)
+    return AgentSettings(default_picked_at_launch=True, clis=AGENT_CLIS, **fields)
+
+
+@pytest.mark.parametrize("default", ["named", "picked-at-launch"])
+def test_specialist_launch_runs_on_its_models_cli(
+    tmp_path: Path, monkeypatch, per_cli_backends, logins, default: str
+) -> None:
     from booley.config.agent import AgentSettings
 
+    logins.update({"claude", "codex"})
+    fields: dict[str, Any] = {
+        "auth": {"claude": "subscription", "codex": "api_key"},
+        "specialist_models": {"reviewer": "gpt-6-luna"},
+    }
     built, calls = per_cli_backends(
-        AgentSettings(
-            default_cli="claude",
-            clis=("claude", "codex"),
-            auth={"claude": "subscription", "codex": "api_key"},
-            specialist_models={"reviewer": "gpt-6-luna"},
-        )
+        AgentSettings(default_cli="claude", clis=("claude", "codex"), **fields)
+        if default == "named"
+        else _picked_at_launch(monkeypatch, **fields)
     )
 
     assert _launch(_named("reviewer"), tmp_path).exit_code == EXIT_SUCCESS
@@ -241,6 +258,108 @@ def test_specialist_launch_runs_on_its_models_cli(tmp_path: Path, per_cli_backen
     )
     # The default CLI's backend is built up front; codex's once, on first use, with its auth.
     assert built == [("claude", "subscription"), ("codex", "api_key")]
+
+
+@pytest.mark.parametrize(
+    ("logged_in", "cli", "model", "effort"),
+    [
+        pytest.param({"claude", "codex"}, "claude", "claude-opus-5-5", None, id="both"),
+        pytest.param({"codex"}, "codex", "gpt-6.1-sol", "high", id="codex-only"),
+    ],
+)
+def test_unpinned_specialist_runs_on_the_first_usable_cli(
+    tmp_path: Path, monkeypatch, per_cli_backends, logins, logged_in, cli, model, effort
+) -> None:
+    """No ``[models]`` entry and no named default: the first signed-in CLI, Claude first."""
+    logins.update(logged_in)
+    _built, calls = per_cli_backends(_picked_at_launch(monkeypatch))
+
+    result = _launch(_named("reviewer"), tmp_path)
+
+    assert result.exit_code == EXIT_SUCCESS
+    assert [(c, p.model, p.reasoning_effort) for c, p in calls] == [(cli, model, effort)]
+    assert result.detail["specialist_model"] == {"model": model, "agent_cli": cli}
+
+
+@pytest.mark.parametrize(
+    ("pin", "logged_in", "venue"),
+    [
+        pytest.param("gpt-6.1-sol", {"claude"}, RuntimeLocation.HOST, id="pinned-codex-unusable"),
+        pytest.param(None, set(), RuntimeLocation.HOST, id="nothing-usable"),
+        # A hand-written Sandbox with no BOOLEY_AGENT_APP offers no Agent CLI.
+        pytest.param(None, {"claude"}, RuntimeLocation.HAND_WRITTEN_SANDBOX, id="nothing-offered"),
+    ],
+)
+def test_unusable_cli_fails_the_launch_before_any_call(
+    tmp_path: Path, monkeypatch, per_cli_backends, logins, pin, logged_in, venue
+) -> None:
+    from booley.runtime import auth_token
+
+    logins.update(logged_in)
+    models = {"reviewer": pin} if pin else {}
+    for name in ("BOOLEY_AGENT_APP", "BOOLEY_AGENT_CLIS", "BOOLEY_PRIMARY_AUTH"):
+        monkeypatch.delenv(name, raising=False)
+    settings = _picked_at_launch(monkeypatch, venue, specialist_models=models)
+    _built, calls = per_cli_backends(settings)
+
+    result = _launch(_named("reviewer"), tmp_path)
+
+    assert calls == []
+    assert result.exit_code == 2
+    report = result.report_text
+    assert report.startswith("reviewer failed: AgentAuthError: ")
+    codex_fix = auth_token.missing_credential_fix("codex", "subscription")
+    if pin:
+        assert "`[models] reviewer`" in report and codex_fix in report
+    elif venue is RuntimeLocation.HOST:
+        assert auth_token.missing_credential_fix("claude", "subscription") in report
+        assert codex_fix in report
+    else:
+        assert "this Sandbox offers no Agent CLI" in report
+
+
+@pytest.mark.parametrize(
+    ("policy", "pin", "runs"),
+    [
+        pytest.param("visitor", None, True, id="visitor-unpinned"),
+        pytest.param("visitor", "claude-opus-5-5", True, id="visitor-pinned"),
+        pytest.param("subscription", None, False, id="subscription-ignores-it"),
+    ],
+)
+def test_visitor_bearer_token_makes_claude_usable(
+    tmp_path: Path, monkeypatch, per_cli_backends, logins, policy, pin, runs
+) -> None:
+    """``visitor`` leaves Claude its own precedence, an inherited bearer token included."""
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "bearer")
+    models = {"reviewer": pin} if pin else {}
+    settings = _picked_at_launch(monkeypatch, auth={"claude": policy}, specialist_models=models)
+    _built, calls = per_cli_backends(settings)
+
+    result = _launch(_named("reviewer"), tmp_path)
+
+    assert result.exit_code == (EXIT_SUCCESS if runs else 2)
+    assert [cli for cli, _params in calls] == (["claude"] if runs else [])
+
+
+def test_gateway_pin_without_gateway_settings_names_the_missing_setting(
+    tmp_path: Path, monkeypatch, per_cli_backends, logins
+) -> None:
+    """No sign-in serves the gateway, so the failure names the gateway setting instead."""
+    from booley.config.gateway import GATEWAY_FORWARDED_ENV
+
+    for name in GATEWAY_FORWARDED_ENV:
+        monkeypatch.delenv(name, raising=False)
+    settings = _picked_at_launch(
+        monkeypatch, auth={"codex": "gateway"}, specialist_models={"reviewer": "gpt-6.1-sol"}
+    )
+    _built, calls = per_cli_backends(settings)
+
+    result = _launch(_named("reviewer"), tmp_path)
+
+    assert (calls, result.exit_code) == ([], 2)
+    assert "`[models] reviewer`" in result.report_text
+    assert "BOOLEY_GATEWAY_URL" in result.report_text
+    assert "codex login" not in result.report_text
 
 
 @pytest.mark.parametrize("pinned", [True, False], ids=["pinned", "built_in"])
@@ -542,7 +661,8 @@ def test_transcript_path_exists_only_when_a_directory_is_given(tmp_path: Path, w
 
 
 @pytest.mark.parametrize(
-    "where", ["logs_dir", "project_runtime", "no_project", "no_session", "env_project"]
+    "where",
+    ["logs_dir", "project_runtime", "no_project", "no_session", "env_project", "linked_worktree"],
 )
 def test_session_id_persists_where_resume_can_find_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
@@ -555,6 +675,17 @@ def test_session_id_persists_where_resume_can_find_it(
         monkeypatch.setenv("BOOLEY_LOGS_DIR", str(logs))
     else:
         monkeypatch.delenv("BOOLEY_LOGS_DIR", raising=False)
+    if where == "linked_worktree":
+        # Session records are Common Booley State: every checkout resumes from main's.
+        main, worktree = enter_worktree(tmp_path, monkeypatch)
+        endpoint = ReviewSpecialist()
+        endpoint._last_session_id = "sess-abc-123"
+        endpoint._persist_session_id("k")
+        expected = main / ".runtime" / "sessions" / "k.session_id"
+        assert expected.is_file() and expected.read_text(encoding="utf-8") == "sess-abc-123"
+        assert_booley_dir_classified(worktree / ".booley", checkout_only=True)
+        assert_booley_dir_classified(main)
+        return
     if where == "env_project":
         active = tmp_path / "active" / ".booley"
         active.mkdir(parents=True)

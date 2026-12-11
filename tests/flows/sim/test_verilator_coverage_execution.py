@@ -49,7 +49,7 @@ from booley.flows.sim.verilator_coverage_execution import (
     prepare_coverage_collection,
 )
 from booley.flows.target_test_plan_loading import load_target_test_plan
-from booley.fusesoc.fusesoc_registry import ResolvedFile
+from booley.fusesoc.target_setup import ResolvedFile
 from booley.runtime import resource_history
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.targets.catalog import TargetCatalog
