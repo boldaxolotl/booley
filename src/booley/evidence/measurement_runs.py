@@ -26,7 +26,7 @@ from booley.runtime.execution_identity import (
     booley_build_identity,
     booley_source_identity,
 )
-from booley.runtime.pinned_history import FileCommitError, raw_git, validate_pin
+from booley.runtime.pinned_history import commit_config_dir, raw_git, validate_pin
 
 SANDBOX_IMAGE_ID_ENV = "BOOLEY_SANDBOX_IMAGE_ID"
 MEASUREMENT_RUN_SCHEMA = 1
@@ -92,20 +92,11 @@ def _text(repository: Path, *args: str) -> str:
     return raw_git(repository, *args).decode("utf-8", "replace").strip()
 
 
-def _in_tree(repository: Path, commit: str, path: str) -> bool:
-    try:
-        raw_git(repository, "cat-file", "-e", f"{commit}:{path}")
-    except FileCommitError:
-        return False
-    return True
-
-
 def _require_rules_in_commit(repository: Path, commit: str) -> None:
-    """Fail unless the commit's own tree holds the Project's ``booley.toml``."""
-    names = (f"{BOOLEY_DIR_NAME}/booley.toml", f"{BOOLEY_DIR_NAME}/pipeline.toml")
-    if not any(_in_tree(repository, commit, name) for name in names):
+    """Fail unless the commit's own tree holds the Project's Booley Config, in either layout."""
+    if commit_config_dir(repository, commit) is None:
         raise RulesNotVersionedError(
-            f"rules must be versioned: {names[0]} is not in commit {commit[:12]}"
+            f"rules must be versioned: {BOOLEY_DIR_NAME}/booley.toml is not in commit {commit[:12]}"
         )
 
 

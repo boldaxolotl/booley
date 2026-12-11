@@ -24,7 +24,12 @@ from booley.measurement.run_document import (
     TableRun,
     Verdict,
 )
-from booley.measurement.run_key import KeyedCommit, RulesNotVersionedError, resolve_measurement_key
+from booley.measurement.run_key import (
+    KeyedCommit,
+    MeasurementKey,
+    RulesNotVersionedError,
+    resolve_measurement_key,
+)
 from booley.measurement.run_store import FlowReport, MeasurementStore, MeasurementStoreError
 from booley.measurement.toolchain import ToolchainFingerprint
 from booley.runtime.commit_export import CommitExportError
@@ -215,8 +220,32 @@ def _gitignored_booley_directory(tmp_path: Path) -> tuple[Path, str]:
 def test_unversioned_rules_fail_with_rules_must_be_versioned(tmp_path: Path) -> None:
     repo, head = _gitignored_booley_directory(tmp_path / "ignored")
 
-    with pytest.raises(RulesNotVersionedError, match="rules must be versioned"):
+    with pytest.raises(
+        RulesNotVersionedError,
+        match=r"rules must be versioned: \.booley/booley\.toml is not in commit [0-9a-f]{12}$",
+    ):
         key_of(repo, head)
+
+
+def test_moving_the_config_keeps_the_earlier_key_and_measures_the_moved_commit(
+    tmp_path: Path,
+) -> None:
+    repo, before = in_tree_repository(tmp_path / "repo")
+    store = MeasurementStore(repo / ".booley")
+    first = key_of(repo, before)
+    store.write(make_run(first, "r1"), [])
+    (repo / ".booley" / "config").mkdir()
+    git(repo, "mv", ".booley/booley.toml", ".booley/config/booley.toml")
+    moved = commit_all(repo, "move the config")
+
+    earlier = key_of(repo, before)
+    assert earlier == first
+    assert earlier.key == MeasurementKey(git(repo, "rev-parse", f"{before}^{{tree}}"), None)
+    found = store.measured(earlier.key)
+    assert found is not None and found.run_id == "r1"
+    assert key_of(repo, moved).key == MeasurementKey(
+        git(repo, "rev-parse", f"{moved}^{{tree}}"), None
+    )
 
 
 def test_reports_beyond_the_cap_are_dropped_and_named(
