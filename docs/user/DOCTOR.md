@@ -96,12 +96,6 @@ To fix a problem yourself, follow the `→` hint under it.
 |---|---|---|
 | `project.booley-dir-link` | `✗` | `.booley` at the Project Root is a symlink, so Doctor stops immediately. On the host, remove the link, move its target to `.booley` at the Project Root, rerun `booley init`, then recreate a running Sandbox. |
 
-### Old Booley Directory layout
-
-| Check ID | Level | Meaning and fix |
-|---|---|---|
-| `project.layout` | `✗` | `.booley` still holds Build Booley State, such as reports and build trees, at the paths an earlier Booley used. Every other Booley command refuses and Doctor stops immediately. On the host, run `booley host doctor` and follow its numbered steps: make sure no Job is running, delete each path it lists, then rerun Doctor. A half-moved `.booley`, which already has `build/`, lists only the paths left. |
-
 ## Automatic checks
 
 Booley runs plain Doctor in the background when the Sandbox starts, if the

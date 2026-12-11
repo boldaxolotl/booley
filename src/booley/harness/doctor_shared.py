@@ -524,7 +524,7 @@ def _layout_steps(errors: list[OldBooleyLayoutError]) -> str:
     """
     steps = [
         "Make sure no Job of this Project is running: if the Project's Sandbox still runs, "
-        "stop it (`docker ps` on the host lists it)."
+        "stop it with `docker stop <container>` (`docker ps` on the host lists it)."
     ]
     for error in errors:
         steps.extend(

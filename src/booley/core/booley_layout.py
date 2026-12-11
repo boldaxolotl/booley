@@ -61,10 +61,6 @@ class Layout(StrEnum):
 
     ABSENT = "absent"
     CURRENT = "current"
-    # Build Booley State still at the paths an earlier Booley used, nothing moved yet.
-    OLD = "old"
-    # Old paths left beside a folder the move created (ADR 0111).
-    HALF_MOVED = "half-moved"
 
 
 # The top folders the move creates: the first segment of every new row.
@@ -86,12 +82,11 @@ class OldBooleyLayoutError(BooleyLayoutError):
         self.booley_dir = booley_dir
         self.remaining = remaining
         self.moved = moved
-        self.layout = Layout.HALF_MOVED if moved else Layout.OLD
         state = "has a half-moved" if moved else "has the old"
         super().__init__(
             f"{booley_dir} {state} Booley Directory layout: Build Booley State remains at "
             f"{len(remaining)} path(s) an earlier Booley used ({', '.join(remaining)}); "
-            "every command except Doctor refuses until they are deleted. Run "
+            "every command on this Project except Doctor refuses until they are deleted. Run "
             "`booley host doctor` on the host, or `booley doctor` in the Sandbox, for the steps"
         )
 
@@ -102,9 +97,25 @@ def _present(path: Path) -> bool:
 
 def is_non_project_home_entry(candidate: Path) -> bool:
     """Whether *candidate* is a user-home ``~/.booley`` state directory without Project config."""
-    return candidate == Path.home() / BOOLEY_DIR_NAME and not any(
+    lexical = Path(os.path.normpath(candidate.absolute()))
+    return lexical == Path.home() / BOOLEY_DIR_NAME and not any(
         entry.under(candidate).is_file() for entry in (BOOLEY_TOML, PIPELINE_TOML)
     )
+
+
+def _present_inside(booley_dir: Path, old: str) -> bool:
+    """Whether *old* is present in *booley_dir* without passing through a link.
+
+    A folder linked elsewhere is not the Booley Directory's to report: a step to
+    delete through it could reach files Booley does not own.
+    """
+    *folders, leaf = Path(old).parts
+    path = booley_dir
+    for folder in folders:
+        path /= folder
+        if path.is_symlink() or not path.is_dir():
+            return False
+    return _present(path / leaf)
 
 
 def old_layout_error(booley_dir: Path) -> OldBooleyLayoutError | None:
@@ -115,7 +126,7 @@ def old_layout_error(booley_dir: Path) -> OldBooleyLayoutError | None:
     """
     if not booley_dir.is_dir() or booley_dir.is_symlink() or is_non_project_home_entry(booley_dir):
         return None
-    remaining = tuple(old for old in MOVED_BOOLEY_DIR_PATHS if _present(booley_dir / old))
+    remaining = tuple(old for old in MOVED_BOOLEY_DIR_PATHS if _present_inside(booley_dir, old))
     if not remaining:
         return None
     moved = tuple(folder for folder in _MOVED_TO_FOLDERS if _present(booley_dir / folder))
@@ -192,7 +203,8 @@ def validate_selection(path: Path) -> None:
     if path.name == BOOLEY_DIR_NAME:
         require_current_layout(path.parent)
     else:
-        _require_moved_layout(path)
+        # Resolved: a selection may be a link to a Project's Booley Directory.
+        _require_moved_layout(path.resolve())
     reject_project_dir_key(BOOLEY_TOML.under(path))
 
 

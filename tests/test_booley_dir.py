@@ -472,10 +472,14 @@ def _old_layout_start(
         (booley / "flow-reports").mkdir()
         old.append("flow-reports/")
         start = home / "src"
-    elif case == "booley-dir-selection":
+    elif case in ("booley-dir-selection", "booley-dir-link"):
         booley = tmp_path / "state"
         write_config(booley, "")
-        monkeypatch.setenv("BOOLEY_DIR", str(booley))
+        selection = booley
+        if case == "booley-dir-link":
+            selection = tmp_path / "state-link"
+            symlink_or_skip(selection, booley, target_is_directory=True)
+        monkeypatch.setenv("BOOLEY_DIR", str(selection))
         start = None
     else:
         project = tmp_path / "project"
@@ -492,6 +496,7 @@ def _old_layout_start(
         "checkout",
         "home-project",
         "booley-dir-selection",
+        "booley-dir-link",
         "linked-worktree-main",
         "project-dir-key",
     ],
@@ -515,7 +520,7 @@ def test_old_build_paths_refuse_every_selection(
 def test_layout_classification_ignores_home_state_and_fresh_checkouts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Non-Project home state, a fresh layout and Common paths never trip old-layout refusal."""
+    """Home state however spelled, fresh layouts, Common paths and linked folders never refuse."""
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     home = tmp_path / "user"
     (home / ".booley" / ".runtime" / "sim-runs").mkdir(parents=True)
@@ -523,12 +528,22 @@ def test_layout_classification_ignores_home_state_and_fresh_checkouts(
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     with pytest.raises(FileNotFoundError):
         BooleyPaths.from_ambient(home / "src")
+    monkeypatch.chdir(home / "src")
+    monkeypatch.setenv("BOOLEY_DIR", "../.booley")  # the same home state, spelled relative
+    booley_dir_module.require_supported_layout(home / "src")
+    monkeypatch.delenv("BOOLEY_DIR")
 
     project = tmp_path / "project"
     booley = project / ".booley"
     write_config(booley, "")
     booley_dir_module.create_build_folder(booley)
     (booley / ".runtime" / "compiler-cache").mkdir(parents=True)
+    assert BooleyPaths.from_ambient(project).checkout_dir == booley.resolve()
+    # A folder linked elsewhere is not the Booley Directory's: its old-named
+    # content is never reported, so no step can delete through the link.
+    outside = tmp_path / "outside"
+    (outside / "setup").mkdir(parents=True)
+    symlink_or_skip(booley / "tmp", outside, target_is_directory=True)
     assert BooleyPaths.from_ambient(project).checkout_dir == booley.resolve()
 
 
@@ -553,10 +568,9 @@ def test_half_moved_layout_names_the_paths_left(
     message = str(raised.value)
     assert "half-moved" in message and "booley doctor" in message
     assert "tmp/doctor/" in message and ".runtime/t3-serve.log" in message
-    assert raised.value.layout is booley_layout.Layout.HALF_MOVED
     shutil.rmtree(booley / "build")
     error = booley_layout.old_layout_error(booley)
-    assert error is not None and error.layout is booley_layout.Layout.OLD
+    assert error is not None and "half-moved" not in str(error)
 
 
 def test_embedded_booley_source_checkout_is_refused(

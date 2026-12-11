@@ -4776,17 +4776,15 @@ def _only_layout_failure(result: doctor.DoctorRunResult) -> DiagnosticFinding:
     return finding
 
 
-def _assert_layout_steps(fix: str, booley_dir: Path, old: list[str]) -> None:
+def _assert_layout_steps(fix: str, booley_dir: Path, old: dict[str, str]) -> None:
     """Steps: no Job running first, one Delete per old path naming its build/ row, rerun last."""
-    from booley.core.booley_dir_parts import MOVED_BOOLEY_DIR_PATHS
-
     lines = fix.splitlines()
-    assert lines[0].startswith("1. ") and "Job" in lines[0] and "docker ps" in lines[0]
+    assert lines[0].startswith("1. ") and "Job" in lines[0] and "docker stop" in lines[0]
     assert lines[-1].endswith("Rerun Doctor.")
     deleted = _LAYOUT_STEP.findall(fix)
     assert [Path(path) for path in deleted] == [booley_dir.resolve() / path for path in old]
-    for path in old:
-        assert MOVED_BOOLEY_DIR_PATHS[path].pattern in fix
+    for path, destination in old.items():
+        assert any(path.rstrip("/") in line and destination in line for line in lines)
 
 
 def test_doctor_reports_old_layout_steps_and_stops(tmp_path, monkeypatch, capsys):
@@ -4803,7 +4801,11 @@ def test_doctor_reports_old_layout_steps_and_stops(tmp_path, monkeypatch, capsys
     (booley_dir / ".runtime" / "sim-runs" / "x").write_bytes(b"run\n")
     (booley_dir / "flow-reports").mkdir()
     (booley_dir / "runtime" / "doctor" / "core-resolve").mkdir(parents=True)
-    old = ["runtime/doctor/core-resolve/", "flow-reports/", ".runtime/sim-runs/"]
+    old = {
+        "runtime/doctor/core-resolve/": "build/core-resolve/",
+        "flow-reports/": "build/flow-reports/",
+        ".runtime/sim-runs/": "build/sim-runs/",
+    }
     before = _booley_dir_files(booley_dir)
 
     finding = _only_layout_failure(run_doctor(root))
@@ -4846,7 +4848,7 @@ def test_following_layout_steps_makes_doctor_pass(tmp_path, monkeypatch):
     create_build_folder(booley_dir)
     (booley_dir / ".runtime" / "flow-reports").mkdir(parents=True)
     (booley_dir / "tmp" / "setup").mkdir(parents=True)
-    old = [".runtime/flow-reports/", "tmp/setup/"]
+    old = {".runtime/flow-reports/": "build/flow-reports/", "tmp/setup/": "build/setup/"}
 
     finding = _only_layout_failure(run_doctor(tmp_path))
     assert "half-moved" in finding.message
@@ -4860,9 +4862,10 @@ def test_following_layout_steps_makes_doctor_pass(tmp_path, monkeypatch):
     assert [f for f in result.findings if f.severity is Severity.FAIL] == []
 
 
-@pytest.mark.parametrize("case", ["home-from-subdir", "worktree-and-main"])
+@pytest.mark.parametrize("case", ["home-from-subdir", "worktree-and-main", "selected-worktree"])
 def test_doctor_reports_every_old_directory_the_refusal_reaches(tmp_path, monkeypatch, case):
     """Doctor finds every old directory the refusal reaches and reports them in one FAIL."""
+    selection = None
     if case == "home-from-subdir":
         home = tmp_path / "user"
         home.mkdir()
@@ -4885,7 +4888,14 @@ def test_doctor_reports_every_old_directory_the_refusal_reaches(tmp_path, monkey
         shutil.copytree(main_dir, start / ".booley")
         patch_doctor_environment(monkeypatch, start, start / ".booley")
         olds = {start / ".booley": ["flow-reports/"], main_dir: [".runtime/sim-runs/"]}
+        if case == "selected-worktree":
+            # Doctor runs outside the Project with the worktree selected; only main is old.
+            selection, olds = start / ".booley", {main_dir: [".runtime/sim-runs/"]}
+            start = tmp_path / "elsewhere"
+            start.mkdir()
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    if selection is not None:
+        monkeypatch.setenv("BOOLEY_DIR", str(selection))
     for directory, paths in olds.items():
         for path in paths:
             (directory / path).mkdir(parents=True)

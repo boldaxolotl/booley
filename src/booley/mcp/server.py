@@ -294,11 +294,11 @@ async def _call_application_tool(
     context: ServerRequestContext | None = None,
 ) -> CallToolResult | InputRequiredResult:
     """Translate one application result or failure into MCP SDK types."""
+    caller = await _caller_checkout(context, params)
+    if caller is not None and caller.refusal is not None:
+        return _tool_refusal(caller.refusal)
+    request = await _request_context(context, params, caller)
     try:
-        caller = await _caller_checkout(context, params)
-        if caller is not None and caller.refusal is not None:
-            return _tool_refusal(caller.refusal)
-        request = await _request_context(context, params, caller)
         if context is None:
             payload = await application.call_tool(params.name, params.arguments or {})
         else:

@@ -12,6 +12,7 @@ import pytest
 
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
+from booley.core.directories import safe_rmtree
 from booley.core.file_lock import LockContentionError, acquire_file_lock
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import run_directory as run_directory_module
@@ -509,6 +510,23 @@ def test_doctor_removes_a_killed_invocation_with_its_run_view(
     assert removed is not live
     assert invocation.exists() is live
     assert leftover.exists() is live
+
+
+def test_removing_a_killed_job_invocation_recreates_build_for_its_run_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Job's report root lives outside build/: cleanup still recreates build/ with its .gitignore."""
+    run = tmp_path / ".booley/job_logs/session-1/.runtime/flow-reports"
+    reports, _manifest, _executions, leftover = _killed_with_leftover(tmp_path, monkeypatch, run)
+    [invocation] = [path for path in (reports / "sim").iterdir() if path.name.isdigit()]
+    build = tmp_path / ".booley" / "build"
+    safe_rmtree(build)  # build/ is disposable: a user may delete it at any time
+
+    assert remove_dead_invocation(invocation, tmp_path) is True
+
+    assert not invocation.exists()
+    assert not leftover.exists()
+    assert (build / ".gitignore").read_bytes() == b"*\n"
 
 
 def test_doctor_keeps_an_invocation_whose_run_view_it_cannot_clean(

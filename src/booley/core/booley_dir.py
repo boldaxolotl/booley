@@ -373,13 +373,19 @@ def old_layout_errors(project_root: Path) -> list[OldBooleyLayoutError]:
     """The old-layout refusal of each Booley Directory a command at *project_root* reads.
 
     Those are the ``BOOLEY_DIR`` selection, the nearest Project ``.booley`` at or
-    above *project_root*, and the Main Booley Directory of that checkout's
-    repository, each inspected once, resolved.
+    above *project_root*, and the Main Booley Directory of the repository of each
+    checkout they belong to, each inspected once, resolved.
     """
     root = project_root.resolve()
     candidates: list[Path] = []
+    checkouts: list[Path] = []
     if selection := os.environ.get("BOOLEY_DIR"):
-        candidates.append(Path(selection))
+        selected = Path(selection).resolve()
+        candidates.append(selected)
+        owner = owning_checkout(selected)
+        # Only a checkout's own Booley Directory reaches its Main one, as in resolution.
+        if owner is not None and selected == owner.resolve() / BOOLEY_DIR_NAME:
+            checkouts.append(owner)
     checkout = root
     for parent in (root, *root.parents):
         entry = parent / BOOLEY_DIR_NAME
@@ -387,9 +393,10 @@ def old_layout_errors(project_root: Path) -> list[OldBooleyLayoutError]:
             candidates.append(entry)
             checkout = parent
             break
-    with suppress(BooleyLayoutError):
-        # A malformed .git marker is the rest of Doctor's to report.
-        candidates.append(resolve_main_checkout_root(checkout) / BOOLEY_DIR_NAME)
+    for each in (*checkouts, checkout):
+        with suppress(BooleyLayoutError):
+            # A malformed .git marker is the rest of Doctor's to report.
+            candidates.append(resolve_main_checkout_root(each) / BOOLEY_DIR_NAME)
     resolved = dict.fromkeys(candidate.resolve() for candidate in candidates)
     errors = (old_layout_error(directory) for directory in resolved)
     return [error for error in errors if error is not None]
