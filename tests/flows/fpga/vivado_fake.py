@@ -62,7 +62,14 @@ _UTILIZATION_ROWS = {
     "dsp_count": "DSPs",
     "latch_count": "Register as Latch",
 }
-_METRIC_KEYS = {*_UTILIZATION_ROWS, "wns_ns", "whs_ns", "comb_loop_count", "per_clock"}
+_METRIC_KEYS = {
+    *_UTILIZATION_ROWS,
+    "wns_ns",
+    "whs_ns",
+    "comb_loop_count",
+    "multi_driven_count",
+    "per_clock",
+}
 _ANSWER_KEYS = {"stdout", "stderr", "returncode", "route", "metrics", "broken_report", "synth"}
 
 
@@ -85,11 +92,15 @@ def _routed_files(metrics: dict) -> dict[str, str]:
         "Intra Clock Table",
         *(f"{name} {clock['wns_ns']} 0 0 0 {clock['whs_ns']}" for name, clock in clocks.items()),
     ]
+    drc = "".join(
+        f"MDRV-1#{n} Critical Warning Multiple Driver Nets\n"
+        for n in range(1, given.get("multi_driven_count", 0) + 1)
+    )
     return {
         "runme.log": "route_design completed successfully\n",
         "top_utilization_placed.rpt": "\n".join(["Utilization", *rows]) + "\n",
         "top_timing_summary_routed.rpt": "\n".join(timing) + "\n",
-        "top_drc_routed.rpt": "No violations found.\n",
+        "top_drc_routed.rpt": drc or "No violations found.\n",
         "top.bit": "bitstream",
     }
 

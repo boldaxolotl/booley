@@ -35,7 +35,8 @@ def tb_top_for_target(target: str, work_dir: Path | None = None) -> str:
         return ""
 
 
-def _load_flow_config(flow_name: str, work_dir: Path) -> dict[str, Any]:
+def flow_section(flow_name: str, work_dir: Path) -> dict[str, Any]:
+    """The Project's ``[flows.<flow_name>]`` table; empty when it cannot be read."""
     try:
         from booley.runtime.shared_infra import load_rtl_config
 
@@ -60,7 +61,7 @@ def expected_count(flow_name: str, work_dir: Path, key: str) -> int:
     is not a mute: the raw count is always reported and one more than declared
     still fails. Multi-driven nets have no allowance.
     """
-    raw = _load_flow_config(flow_name, work_dir).get(key, 0)
+    raw = flow_section(flow_name, work_dir).get(key, 0)
     if isinstance(raw, bool) or not isinstance(raw, int):
         return 0
     return max(0, raw)

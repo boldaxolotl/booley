@@ -135,37 +135,47 @@ def test_malformed_synth_waiver_is_an_error_naming_the_entry(entries, fragment):
         parse_synth_waivers({"synth_waivers": entries}, ON)
 
 
-@pytest.mark.parametrize("key", ["expected_latches", "expected_comb_loops"])
-def test_doctor_refuses_synth_expected_keys_with_the_flag(
-    tmp_path, monkeypatch, feature_flags, key
+_EXPECTED_KEYS = [
+    (flow, key)
+    for flow in ("synth", "fpga")
+    for key in ("expected_latches", "expected_comb_loops")
+]
+
+
+def _declare_expected_key(booley_dir, flow: str, key: str) -> None:
+    """Set ``[flows.<flow>].<key> = 1``; the fixture project has no ``[flows.fpga]`` table."""
+    toml = booley_dir / "booley.toml"
+    text = toml.read_bytes().decode("utf-8")
+    if flow == "synth":
+        text = text.replace("[flows.synth]\n", f"[flows.synth]\n{key} = 1\n")
+    else:
+        text += f"\n[flows.fpga]\n{key} = 1\n"
+    assert f"{key} = 1" in text
+    toml.write_bytes(text.encode())
+
+
+@pytest.mark.parametrize(("flow", "key"), _EXPECTED_KEYS)
+def test_doctor_refuses_expected_keys_with_the_flag(
+    tmp_path, monkeypatch, feature_flags, flow, key
 ):
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     booley_dir = write_project(tmp_path)
-    toml = booley_dir / "booley.toml"
-    text = (
-        toml.read_bytes().decode("utf-8").replace("[flows.synth]\n", f"[flows.synth]\n{key} = 1\n")
-    )
-    toml.write_bytes(text.encode())
+    _declare_expected_key(booley_dir, flow, key)
     feature_flags.enable(booley_dir, "synth-waivers")
 
     findings = readiness.load_project(tmp_path).report.findings
 
     failed = [f for f in findings if f.severity == "fail" and key in f.message]
     assert len(failed) == 1
-    assert f"[flows.synth].{key}" in failed[0].message
+    assert f"[flows.{flow}].{key}" in failed[0].message
     assert "[[synth_waivers]]" in failed[0].message
 
 
-@pytest.mark.parametrize("key", ["expected_latches", "expected_comb_loops"])
-def test_doctor_accepts_synth_expected_keys_without_the_flag(tmp_path, monkeypatch, key):
+@pytest.mark.parametrize(("flow", "key"), _EXPECTED_KEYS)
+def test_doctor_accepts_expected_keys_without_the_flag(tmp_path, monkeypatch, flow, key):
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     booley_dir = write_project(tmp_path)
-    toml = booley_dir / "booley.toml"
-    text = (
-        toml.read_bytes().decode("utf-8").replace("[flows.synth]\n", f"[flows.synth]\n{key} = 1\n")
-    )
-    assert f"{key} = 1" in text
-    toml.write_bytes(text.encode())
+    _declare_expected_key(booley_dir, flow, key)
 
     findings = readiness.load_project(tmp_path).report.findings
 
