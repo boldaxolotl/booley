@@ -1,4 +1,4 @@
-"""Typed containerized EDA environment probes."""
+"""Typed EDA environment probes of the Sandbox Image this Sandbox runs."""
 
 from __future__ import annotations
 
@@ -64,33 +64,18 @@ def riscv_probe_specs() -> tuple[ContainerProbe, ...]:
     )
 
 
-def audit_riscv_toolchain(
-    docker_exe: str, image: str, flavor: str | None, *, run: CommandRunner
-) -> tuple[EdaEnvironmentFinding, ...]:
-    """Probe RISC-V image promises when its baked flavor marker opts in."""
-    return _audit_riscv([docker_exe, "run", "--rm", image], flavor, run)
-
-
 def audit_riscv_toolchain_in_place(
     flavor: str | None, *, run: CommandRunner
 ) -> tuple[EdaEnvironmentFinding, ...]:
     """Probe this Sandbox's own RISC-V promises when its flavor marker opts in."""
-    return _audit_riscv([], flavor, run)
-
-
-def _audit_riscv(
-    prefix: list[str], flavor: str | None, run: CommandRunner
-) -> tuple[EdaEnvironmentFinding, ...]:
     if flavor != "riscv":
         return ()
-    return tuple(_run_probe(prefix, probe, run) for probe in riscv_probe_specs())
+    return tuple(_run_probe(probe, run) for probe in riscv_probe_specs())
 
 
-def _run_probe(
-    prefix: list[str], probe: ContainerProbe, run: CommandRunner
-) -> EdaEnvironmentFinding:
+def _run_probe(probe: ContainerProbe, run: CommandRunner) -> EdaEnvironmentFinding:
     try:
-        result = run([*prefix, *probe.command], timeout=30)
+        result = run(list(probe.command), timeout=30)
     except (subprocess.SubprocessError, OSError):
         return EdaEnvironmentFinding(
             EdaFindingSeverity.FAIL, f"{probe.description} (timeout/error)", RISCV_IMAGE_FIX

@@ -1,7 +1,7 @@
 """Shared set-up for the harness tests of the Agent CLI credential policy.
 
 ``pin_venue`` fakes the Sandbox venue check, choosing host or Sandbox, ``install_agent_clis`` makes Doctor see both
-Agent CLIs, and ``credential_findings`` runs Doctor's agent credential section alone.
+Agent CLIs, and ``credential_findings`` runs the agent credential section alone.
 """
 
 from __future__ import annotations
@@ -28,11 +28,16 @@ def install_agent_clis(home: Path) -> None:
         (home / name).mkdir(parents=True, exist_ok=True)
 
 
-def credential_findings(root: Path, booley_toml: dict[str, Any]) -> list[DiagnosticFinding]:
-    """Run Doctor's agent credential checks for a Project and return its findings."""
+def credential_findings(
+    root: Path, booley_toml: dict[str, Any], *, host: bool = False
+) -> list[DiagnosticFinding]:
+    """Run the agent credential checks for a Project and return its findings.
+
+    *host* runs them as `booley host doctor` does; otherwise as Doctor does.
+    """
     audit = doctor.ProjectAudit(
         project_root=root, booley_dir=root / ".booley", booley_toml=booley_toml, first_target=""
     )
     reporter = doctor_shared.Reporter.create()
-    doctor_agent_credentials.run_agent_credential_checks(audit, reporter)
+    doctor_agent_credentials.run_agent_credential_checks(audit, reporter, host=host)
     return reporter.findings or []
