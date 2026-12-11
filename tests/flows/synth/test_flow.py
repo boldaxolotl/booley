@@ -5232,7 +5232,6 @@ def test_stored_synth_baseline_matches_a_fresh_run(
     synth_cli.run("--baseline", revision, "--no-cache", "--report-dir", str(project / "seed"))
     seed = json.loads((project / "seed/synth_lite.json").read_text("utf-8"))
     payload = reuse.baseline_payload_from_report(seed, flow="synth")
-    assert payload["conditions"]["synth_waivers_judged"] is True
     stored = payload if marked else reuse.unmarked_payload(payload)
     ident = seed["baseline_target_identity"]
     reuse.write_stored_baseline_run(

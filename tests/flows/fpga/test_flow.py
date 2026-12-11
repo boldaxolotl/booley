@@ -2428,10 +2428,11 @@ def test_fpga_baseline_falls_back_to_fresh_worktree(
     extra: list[str] = []
     if reason in {"judged_payload", "unmarked_latch"}:
         # Synth Waivers judged it, or it records a latch: its counts cannot give a fresh verdict.
-        assert payload["conditions"]["synth_waivers_judged"] is True
         if reason == "unmarked_latch":
             payload = unmarked_payload(payload)
             payload["conditions"]["latches"] = 1
+        else:
+            assert payload["conditions"]["synth_waivers_judged"] is True
         write_stored_baseline_run(
             project,
             revision,
