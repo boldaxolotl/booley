@@ -1012,16 +1012,11 @@ def _seed_sim_card_jobs(world, tmp_path: Path) -> tuple[Path, Path, Path, Path]:
     )
     _seed_sim_trace(world, "run-none", world.wt, "uart", [{"name": "t0", "trace": None}])
 
+    build = world.wt / ".booley" / "build"
     web_tests._job(
-        world,
-        "run-standalone",
-        world.wt,
-        session=None,
-        report={},
-        standalone_report_root=world.wt / ".booley",
+        world, "run-standalone", world.wt, session=None, report={}, standalone_report_root=build
     )
-    # A record from before Build Booley State keeps naming the Booley Directory itself.
-    st_dir = world.wt / ".booley" / "flow-reports" / "sim" / "run-standalone" / "targets" / "uart"
+    st_dir = build / "flow-reports" / "sim" / "run-standalone" / "targets" / "uart"
     st_first, st_second = tmp_path / "st1.fst", tmp_path / "st2.fst"
     st_first.write_bytes(MINIMAL_FST_BYTES)
     st_second.write_bytes(MINIMAL_FST_BYTES)

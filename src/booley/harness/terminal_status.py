@@ -99,8 +99,12 @@ def status_line(status: LineStatus, message: str, *, check_id: str = "") -> str:
 
 
 def hint_line(text: str) -> str:
-    """A hint hanging under a row's message, led by an arrow."""
-    return f"{' ' * _MESSAGE_COLUMN}→ {text}"
+    """A hint hanging under a row's message, led by an arrow.
+
+    A multi-line hint keeps its later lines at the column of its first.
+    """
+    indent = " " * _MESSAGE_COLUMN
+    return f"{indent}→ " + text.replace("\n", f"\n{indent}  ")
 
 
 def section_header(title: str) -> str:
