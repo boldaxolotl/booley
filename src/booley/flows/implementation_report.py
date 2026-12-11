@@ -55,13 +55,16 @@ def counts_reproduce_verdict(payload: Mapping[str, Any]) -> bool:
     A payload Synth Waivers judged keeps only counts, without the waivers and
     findings. An unmarked one, stored before every run was judged, matches a
     fresh run only when it records no latch, no loop and no loop or
-    multi-driven warning: the waivers then have nothing to decide.
+    multi-driven warning: the waivers then have nothing to decide. An FPGA
+    payload records no warnings; its validation leaves ``warning_summary``
+    unchecked, so only a synth payload's summary is read.
     """
     conditions = payload["conditions"]
     if SYNTH_WAIVERS_JUDGED in conditions or conditions["latches"] or conditions["comb_loops"]:
         return False
-    categories = conditions.get("warning_summary", {}).get("by_category", {})
-    return not _WAIVER_WARNING_CATEGORIES & categories.keys()
+    if payload["flow"] != "synth":
+        return True
+    return not _WAIVER_WARNING_CATEGORIES & conditions["warning_summary"]["by_category"].keys()
 
 
 def _json_copy(value: Any) -> Any:

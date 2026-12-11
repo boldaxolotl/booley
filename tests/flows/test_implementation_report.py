@@ -540,8 +540,11 @@ def _declared_latches_payload(variant: str) -> dict[str, Any]:
         conditions["latches"] = conditions["unexpected_latches"] = 0
     if variant == "judged":
         conditions["synth_waivers_judged"] = True
-    if variant == "loop-warning":
-        conditions["warning_summary"]["by_category"]["combinational_loop"] = 1
+    if variant == "loop-count":
+        conditions["comb_loops"] = 1
+    if variant in {"loop-warning", "multi-driver-warning"}:
+        category = "combinational_loop" if variant == "loop-warning" else "multi_driver"
+        conditions["warning_summary"]["by_category"][category] = 1
     return raw
 
 
@@ -551,7 +554,9 @@ def _declared_latches_payload(variant: str) -> dict[str, Any]:
         pytest.param("declared-latches", False, id="declared-latches"),
         pytest.param("clean", True, id="clean"),
         pytest.param("judged", False, id="judged"),
+        pytest.param("loop-count", False, id="loop-count"),
         pytest.param("loop-warning", False, id="loop-warning"),
+        pytest.param("multi-driver-warning", False, id="multi-driver-warning"),
     ],
 )
 def test_stored_payload_counts_reproduce_its_verdict(variant: str, reproduces: bool) -> None:
@@ -559,6 +564,14 @@ def test_stored_payload_counts_reproduce_its_verdict(variant: str, reproduces: b
         _declared_latches_payload(variant), expected_flow="synth"
     )
     assert impl_report.counts_reproduce_verdict(payload) is reproduces
+
+
+def test_fpga_payload_with_a_stray_warning_summary_still_reproduces_its_verdict() -> None:
+    # FPGA validation leaves `warning_summary` unchecked; a malformed one must not crash reuse.
+    raw = fpga_impl_report.fpga_baseline_payload(_sample_fpga_metrics())
+    raw["conditions"]["warning_summary"] = None
+    payload = impl_report.validate_implementation_baseline(raw, expected_flow="fpga")
+    assert impl_report.counts_reproduce_verdict(payload) is True
 
 
 @pytest.mark.parametrize(

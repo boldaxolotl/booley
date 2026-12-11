@@ -80,7 +80,7 @@ With `--baseline`, a `baseline: <commit> (reused from Measurement Run <id>)` or
 `baseline: <commit> (fresh)` line comes first and a second row under each Target
 shows the LUT, FF, BRAM and DSP changes, such as `Δ -3.7%`.
 Notes under the table list what the
-[Synth Waivers](#synth-waivers-in-fpga-builds) decided (`WAIVED`, `CRITICAL`
+[Synth Waivers](FLOW-SYNTH.md#synth-waivers) decided (`WAIVED`, `CRITICAL`
 and `NOTE` rows), for a passing Target too; when Vivado fails, they also hold
 the end of its output.
 

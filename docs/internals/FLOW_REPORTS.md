@@ -217,10 +217,9 @@ per-Target report. Its `artifacts.live_dirs` are mutable work directories that
 the next run overwrites; read the numbered copies of the STA reports
 (`artifacts/synth_<slug>/timing/`) instead.
 
-Actionable warnings (disposition `advisory`; `structural` in reports from
-earlier releases) set `implementation.status.grade` to `warn` but keep
-`passed: true`. Located frontend warnings are counted too and never set
-`warn`.
+Actionable warnings (disposition `advisory`) set
+`implementation.status.grade` to `warn` but keep `passed: true`. Located
+frontend warnings are counted too and never set `warn`.
 
 Loop and multi-driven warnings are `informational`: the structure check
 fails each multi-driven net and each latch or loop no Synth Waiver accepts.
