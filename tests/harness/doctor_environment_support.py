@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -245,7 +246,7 @@ def _place_in_issued_sandbox(monkeypatch, root: Path, booley_dir: Path) -> None:
     answer_developer_probes(monkeypatch)
     # The MCP server the start hook serves for the offered CLIs, answered whole; a test
     # about that check calls use_real_mcp_server_check.
-    monkeypatch.setattr(incontainer_setup, "inspect_http_server", _mcp_server_serving)
+    answer_mcp_server_check(monkeypatch, _mcp_server_serving)
     # Job slots live outside the Project, as in an issued Sandbox.
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(root.parent / f"{root.name}-slots"))
     # Proxied egress: the proxy resolves; nothing else touches the network.
@@ -320,9 +321,22 @@ def _mcp_server_serving(
     return findings.report()
 
 
+def answer_mcp_server_check(
+    monkeypatch: pytest.MonkeyPatch,
+    inspect: Callable[[incontainer_setup.HttpServerInspectionRequest], DiagnosticReport],
+) -> None:
+    """Answer Doctor's Sandbox MCP server check with *inspect*.
+
+    McpServerLaunchFake serves a real port only while its context is open, which a
+    whole-Doctor fixture cannot hold for a test's life; the check itself is covered in
+    tests/runtime/test_incontainer_http_server_inspection.py.
+    """
+    monkeypatch.setattr(incontainer_setup, "inspect_http_server", inspect)
+
+
 def use_real_mcp_server_check(monkeypatch: pytest.MonkeyPatch) -> None:
     """Undo the answered MCP server check for a test about that check."""
-    monkeypatch.setattr(incontainer_setup, "inspect_http_server", _REAL_MCP_SERVER_CHECK)
+    answer_mcp_server_check(monkeypatch, _REAL_MCP_SERVER_CHECK)
 
 
 def use_real_developer_probes(monkeypatch: pytest.MonkeyPatch) -> None:

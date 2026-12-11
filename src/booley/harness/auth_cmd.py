@@ -42,10 +42,6 @@ _MODE_DESC = {
 }
 
 
-_LABELS = {APP_CLAUDE: "Claude Code", APP_CODEX: "Codex"}
-_NO_CLI = "this Sandbox offers no Agent CLI"
-
-
 def _policy_note(policy: str, cli: str | None = None) -> None:
     """State the auth policy and where its credentials come from, in words.
 
@@ -141,7 +137,7 @@ def _report_status(app: str | None = None, project_root: Path | None = None) -> 
     is not offered, or no reported CLI has a usable credential.
     """
     from booley.config import agent_app
-    from booley.config.agent import offered_agent_clis, project_cli_policies
+    from booley.config.agent import NO_AGENT_CLI_OFFERED, offered_agent_clis, project_cli_policies
 
     banner("Agent auth status")
     # Under BOOLEY_AGENT_APP=auto the start's choice is the offered set; it refuses
@@ -149,7 +145,8 @@ def _report_status(app: str | None = None, project_root: Path | None = None) -> 
     agent_app.auto_choice()
     clis = tuple(cli for cli in offered_agent_clis() if app in (None, cli))
     if not clis:
-        err(f"{app}: this Sandbox does not offer {_LABELS[app]}" if app else _NO_CLI)
+        label = auth_token.AGENT_CLI_LABELS.get(app or "")
+        err(f"{app}: this Sandbox does not offer {label}" if label else NO_AGENT_CLI_OFFERED)
         return 1
     booley_dir = _status_booley_dir(project_root) if project_root is not None else None
     if project_root is None or booley_dir is None or not booley_dir.is_dir():

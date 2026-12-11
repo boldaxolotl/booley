@@ -52,7 +52,7 @@ host without changing anything: the Booley install, Docker, the Project
 configuration, the Sandbox Image, the Sandbox's setup, the credential setup of
 each Agent CLI, and Booley UI's relay. The credential checks flag a stored
 credential others can read, a missing API key, and `[agent] auth` set to
-`visitor` or the retired `auto`. They note `BOOLEY_GATEWAY_MODEL` or
+`visitor`. They note `BOOLEY_GATEWAY_MODEL` or
 `BOOLEY_GATEWAY_EFFORT` set on the host, where neither applies. It
 never starts the Sandbox and saves no health record. It also runs before
 `booley bootstrap` and reports a missing or mismatched install.

@@ -67,6 +67,7 @@ from tests.harness.doctor_environment_support import (
     BROWSER_RECORDS,
     answer_developer_probes,
     answer_image_check,
+    answer_mcp_server_check,
     patch_doctor_environment,
     t3_pin,
     use_real_developer_probes,
@@ -618,8 +619,6 @@ def test_doctor_backend_hint_matches_mode(tmp_path, monkeypatch, capsys, deep):
 
 @pytest.mark.parametrize("row", ["inside", "invalid-config", "unresolved"])
 def test_sandbox_mcp_server_check_runs_only_inside_sandbox(row, tmp_path, monkeypatch, capsys):
-    from booley.runtime.session import incontainer_setup
-
     runtime_setup(tmp_path, monkeypatch, valid=row != "invalid-config")
     monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
     # `auto` with no published record is the unresolved choice.
@@ -634,7 +633,7 @@ def test_sandbox_mcp_server_check_runs_only_inside_sandbox(row, tmp_path, monkey
         findings.detail("    log tail line", verbose_only=False)
         return findings.report()
 
-    monkeypatch.setattr(incontainer_setup, "inspect_http_server", inspect)
+    answer_mcp_server_check(monkeypatch, inspect)
 
     result = run_doctor(tmp_path)
 

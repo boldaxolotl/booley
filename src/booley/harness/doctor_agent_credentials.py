@@ -89,11 +89,11 @@ def run_agent_credential_checks(
     codex = auth_token.APP_CODEX
     pin_cli = codex if codex in audit.offered else auth_token.APP_CLAUDE
     _check_gateway_model_pin(audit.policy(pin_cli), pin_cli, reporter)
+    from booley.config.agent import NO_AGENT_CLI_OFFERED
+
     inside = inside_session_runtime()
     if inside and not audit.offered:
-        reporter.fail_(
-            "this Sandbox offers no Agent CLI", _NO_CLI_FIX, check_id="agent.credential-missing"
-        )
+        reporter.fail_(NO_AGENT_CLI_OFFERED, _NO_CLI_FIX, check_id="agent.credential-missing")
     missing = [
         found
         for cli in audit.graded
@@ -105,6 +105,7 @@ def run_agent_credential_checks(
                 auto_choice=auto_choice,
                 auth_policy=audit.policy(cli),
                 host=host,
+                inside=inside,
             )
         )
     ]
@@ -164,19 +165,23 @@ def _check_auth_recorded(
     checkout: Path | None = None,
 ) -> None:
     """FAIL each graded CLI whose ``[agent] auth`` is ``auto``, a stray ``visitor``, or
-    missing in a Sandbox set up by hand.
+    missing in a Sandbox set up by hand, and each ``[agent.auth]`` entry that is ``auto``
+    or a stray ``visitor`` for a CLI Doctor does not grade.
 
     ``visitor`` runs only where ``visitor_mode_honoured`` holds, and only there does a
     missing ``auth`` differ from ``subscription`` (ADR 0094), so only there must the
-    Project record its billing choice. The finding names the value ``booley init`` would
-    record.
+    Project record its billing choice. A launch refuses the whole table over one retired
+    entry, so an entry for an ungraded CLI is checked too. The finding names the value
+    ``booley init`` would record.
     """
-    from booley.config.agent import RETIRED_AUTH, visitor_mode_honoured
+    from booley.config.agent import AGENT_CLIS, RETIRED_AUTH, visitor_mode_honoured
     from booley.harness import init_cmd
 
     declared = doctor_shared.declared_agent(project)
     hand_written = visitor_mode_honoured()
-    for cli in clis:
+    auth = declared.auth if declared else None
+    tabled = () if auth is None or isinstance(auth, str) else tuple(auth)
+    for cli in (*clis, *(cli for cli in AGENT_CLIS if cli in tabled and cli not in clis)):
         recorded = _recorded_auth(declared, cli)
         if recorded not in (None, RETIRED_AUTH, auth_token.VISITOR_AUTH):
             continue
@@ -220,6 +225,7 @@ def _check_cli_credentials(
     auto_choice: AgentAppChoice | None,
     auth_policy: str,
     host: bool,
+    inside: bool,
 ) -> _Missing | None:
     """Audit one graded Agent CLI's credential and policy; the missing credential, if any.
 
@@ -228,7 +234,7 @@ def _check_cli_credentials(
     if auth_policy == GATEWAY_AUTH:
         return _check_gateway_cli(cli, reporter, auto_choice=auto_choice)
     recorded = _recorded_auth(doctor_shared.declared_agent(project), cli)
-    if auth_policy == "subscription" and recorded != GATEWAY_AUTH and not inside_session_runtime():
+    if auth_policy == "subscription" and recorded != GATEWAY_AUTH and not inside:
         reporter.diagnostics(host_doctor.inspect_host_subscription_note(cli))
         return None
     try:
@@ -259,7 +265,7 @@ def _check_stored_credential_permissions(cli: str, auth_policy: str, reporter: R
     path = auth_token.token_path(cli)
     warn = warning_sink(reporter.warn_, "agent.stored-credential-permissions", subject=cli)
     warn(
-        f"{_AGENT_APP_LABELS[cli]}: stored credential is readable by others: {path}",
+        f"{auth_token.AGENT_CLI_LABELS[cli]}: stored credential is readable by others: {path}",
         f"run `chmod 600 {quote_arg(str(path))}`",
     )
 
@@ -279,7 +285,7 @@ def _report_agent_app_choice(reporter: Reporter) -> tuple[bool, AgentAppChoice |
         reporter.fail_(str(exc), check_id="agent.credential-policy", subject="BOOLEY_AGENT_APP")
         return False, None
     if choice is not None:
-        labels = [_AGENT_APP_LABELS[cli] for cli in choice.clis]
+        labels = [auth_token.AGENT_CLI_LABELS[cli] for cli in choice.clis]
         if len(labels) > 1:
             labels[0] += " (default)"
             subject = "Agent CLIs: " + ", ".join(labels)
@@ -426,9 +432,6 @@ def _agent_audit(project: ProjectAudit | None) -> _AgentAudit:
     )
 
 
-_AGENT_APP_LABELS = {auth_token.APP_CLAUDE: "Claude Code", auth_token.APP_CODEX: "Codex"}
-
-
 def _agent_app_installed(provider: str) -> bool:
     """Whether *provider*'s CLI is on this host (indirection keeps both
     detectors monkeypatchable as module globals)."""
@@ -477,7 +480,7 @@ def _check_agent_auth_token(
     Usable is the launch's rule (``auth_token.credential_usable``); an unusable CLI is
     returned, whether or not it is installed here.
     """
-    label = _AGENT_APP_LABELS[provider]
+    label = auth_token.AGENT_CLI_LABELS[provider]
     if not auth_token.credential_usable(provider, policy):
         if auth_token.defers_to_cli(policy):
             message = _missing_cli_credential_message(provider, label, policy)

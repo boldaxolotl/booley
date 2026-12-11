@@ -219,24 +219,17 @@ codex = "api_key"
 ```
 
 `booley doctor` checks each Agent CLI the Sandbox offers, and each CLI a
-`[models]` string runs a Specialist on. A CLI is usable when it has the
+`[models]` entry runs a Specialist on. A CLI is usable when it has the
 credential its `auth` accepts: a sign-in, a token, an API key, or the gateway.
 
 - **No usable CLI**: Doctor fails when no offered CLI is usable.
-- **A `[models]` string's CLI** that is not usable fails, naming the entry.
+- **A `[models]` entry's CLI** that is not usable fails, naming the entry.
 - **Any other CLI** that is not usable warns, naming how to sign in or which
   key to export.
-- **A `[models]` list** is checked by `booley doctor --deep`.
-- **Codex on the gateway** counts as usable in a Claude session, which cannot
-  see the gateway settings.
-- **A missing `auth`** fails only in a Sandbox you set up by hand, naming the
-  value `booley init` would record (`subscription` with a login, `api_key`
-  with only a key). Set it under `[agent]` or `[agent.auth]`, or re-run
-  `booley init`.
 
 On the host, `booley host doctor` leaves `subscription` sign-in to the
 Sandbox. It fails an `api_key` CLI without its key only when a `[models]`
-string runs on that CLI, and warns otherwise.
+entry runs on that CLI, and warns otherwise.
 
 `booley init` records the policy it detects: one string when the CLIs agree,
 an `[agent.auth]` table when they differ. It keeps an explicit

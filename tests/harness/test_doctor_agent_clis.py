@@ -243,8 +243,24 @@ _TABLE = "with an [agent.auth] table that "
             {},
             [("codex", _RETIRED, "subscription", 'set codex = "subscription" under [agent.auth]')],
         ),
+        # A launch refuses the whole table, so a retired entry fails for an unoffered CLI.
+        (
+            "codex",
+            {"auth": {"claude": "auto", "codex": "subscription"}},
+            None,
+            ["codex"],
+            {},
+            [
+                (
+                    "claude",
+                    _RETIRED,
+                    "subscription",
+                    'set claude = "subscription" under [agent.auth]',
+                )
+            ],
+        ),
     ],
-    ids=["missing-string", "auto-string", "missing-table", "auto-table"],
+    ids=["missing-string", "auto-string", "missing-table", "auto-table", "auto-table-unoffered"],
 )
 def test_unrecorded_auth_fails_with_detected_value(
     home, tmp_path, monkeypatch, app, agent, models, logins, env, expected
@@ -484,7 +500,9 @@ def test_sandbox_grades_the_offered_cli_set(
     if record is None and not env:
         # Claude Code is not installed: an unusable CLI is graded whatever its installation.
         shutil.rmtree(home / ".claude")
-        monkeypatch.setattr(shutil, "which", lambda _name: None)  # boundary: no CLI on PATH
+        empty = tmp_path / "empty-path"
+        empty.mkdir()
+        monkeypatch.setenv("PATH", str(empty))
 
     findings = _findings(tmp_path, models=models, **agent)
 

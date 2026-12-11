@@ -583,9 +583,7 @@ def test_auth_status_lists_the_clis_the_sandbox_offers(
 
     from booley.config import agent_app
     from booley.harness import auth_cmd
-    from booley.presentation import colors
 
-    monkeypatch.setattr(colors, "COLORS_ENABLED", False)
     _give_credentials("claude", False, False, True, monkeypatch)
     if venue == "issued-gateway":
         pin_issued(monkeypatch, "claude=subscription,codex=gateway")

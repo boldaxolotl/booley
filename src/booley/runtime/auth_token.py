@@ -38,6 +38,7 @@ from booley.core.user_paths import config_dir
 
 APP_CLAUDE = "claude"
 APP_CODEX = "codex"
+AGENT_CLI_LABELS = {APP_CLAUDE: "Claude Code", APP_CODEX: "Codex"}
 
 
 @dataclass(frozen=True)
