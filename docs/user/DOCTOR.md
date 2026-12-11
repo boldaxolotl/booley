@@ -72,7 +72,7 @@ Each line starts with a glyph:
 | `·` | Note or skipped check; read it, usually no action needed |
 
 A problem line is followed by a `→` line with the suggested fix. Warnings
-also print an ID such as `sim.trace-unavailable:sim_fast`; you need it only to
+also print an ID such as `flow.fail-path-unvalidated:lint`; you need it only to
 write a waiver. The **Summary** at the end lists every open failure and warning.
 
 The exit code is 1 when anything failed and 0 otherwise, so a run with only
@@ -164,22 +164,22 @@ Doctor, and marks the review done. It asks you to run any step it can't reach.
 
 ## Doctor waivers (`doctor-waivers.toml`)
 
-Some warnings describe a deliberate choice, such as a testbench that can't
-write traces. Record that choice in `.booley/doctor-waivers.toml`. Waived
-warnings still show, marked `~` with your reason, but don't count as
-problems. Failures can't be waived.
+Some warnings describe a deliberate choice, such as a Flow with no known-bad
+self-test fixture yet. Record that choice in
+`.booley/doctor-waivers.toml`. Waived warnings still show, marked `~` with
+your reason, but don't count as problems. Failures can't be waived.
 
 Copy the `check` and `subject` from the warning's ID: in
-`sim.trace-unavailable:sim_fast`, the check is `sim.trace-unavailable` and the
-subject is `sim_fast`.
+`flow.fail-path-unvalidated:lint`, the check is `flow.fail-path-unvalidated`
+and the subject is `lint`.
 
 ```toml
 version = 1
 
 [[waiver]]
-check = "sim.trace-unavailable"
-subject = "sim_fast"
-reason = "The upstream C++ harness has no trace switch; functional simulation is sufficient."
+check = "flow.fail-path-unvalidated"
+subject = "lint"
+reason = "The lint fail path was proven by hand; the self-test fixture lands next sprint."
 expires = 2026-12-01
 
 [[waiver]]

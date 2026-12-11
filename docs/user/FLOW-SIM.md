@@ -373,9 +373,7 @@ fail_sentinels = ["ERROR!", "TIMEOUT"]
 ```
 
 Your lists replace the defaults. When both a pass and a fail sentinel appear,
-the test fails. `booley doctor` warns when a sim Target's testbench doesn't
-contain the default pass sentinel; a custom one it can't find is only a note,
-because the testbench may build the message at run time.
+the test fails.
 
 <details markdown>
 <summary>With a cocotb testbench</summary>

@@ -570,11 +570,7 @@ FuseSoC .core checks
   ✓  .core Targets enumerated: lint_fast, sim_bad, sim_fast, sim_sec, synth_fast
   ✓  Doctor Target matrix valid: 5 Target/Flow pair(s)
   ✓  synth Target 'synth_fast' (yosys) declares flow_options.arch
-  ✓  3 Verilator sim Target(s) trace-capable (own a --exe main)
   ✓  sim Target 'sim_fast' TB fileset tagged
-  ✓  sim Target 'sim_fast' TB emits a recognized pass sentinel
-  ✓  lint Target 'lint_fast' toplevel 'dut' elaborates standalone
-  ✓  generic Target 'synth_fast' toplevel 'dut' elaborates standalone
   !  2 .core-referenced file(s) exist on disk but are untracked by git (rtl/dut.sv, tb/tb.sv) — if gitignored (vendored firmware / build artifact), force-add with `git add -f <file>` and verify with `git ls-files <file>`; a fresh clone or CI checkout will lack them  project.core-file-untracked:rtl/dut.sv,tb/tb.sv
   ✗  .core security [expr_param] sec.core: parameter 'width' declares datatype 'expression', which is not a CAPI2 literal (bool/file/int/real/str). An HDL expression cannot be a faithful -G vlogparam and Booley ships no evaluator.
      → give parameter 'width' a literal datatype (bool, file, int, real or str) and the literal value as its default
@@ -661,11 +657,7 @@ FuseSoC .core checks
   ✓  .core Targets enumerated: lint_fast, sim_fast, synth_fast
   ✓  Doctor Target matrix valid: 3 Target/Flow pair(s)
   ✓  synth Target 'synth_fast' (yosys) declares flow_options.arch
-  ✓  1 Verilator sim Target(s) trace-capable (own a --exe main)
   ✓  sim Target 'sim_fast' TB fileset tagged
-  ✓  sim Target 'sim_fast' TB emits a recognized pass sentinel
-  ✓  lint Target 'lint_fast' toplevel 'dut' elaborates standalone
-  ✓  generic Target 'synth_fast' toplevel 'dut' elaborates standalone
   !  1 .core-referenced file(s) exist on disk but are untracked by git (tb/tb.sv) — if gitignored (vendored firmware / build artifact), force-add with `git add -f <file>` and verify with `git ls-files <file>`; a fresh clone or CI checkout will lack them  project.core-file-untracked:tb/tb.sv
   !  1 $readmemh/$readmemb memory image(s) exist on disk but are untracked by git (fw/boot.vmem) — if gitignored (vendored firmware / build output), force-add with `git add -f <file>`; a fresh clone or CI checkout will lack them and the sim boots uninitialized RAM  project.memory-image-untracked:fw/boot.vmem
   !  1 committed artifact(s) look built from in-repo source (firmware/firmware.hex) — ship the toolchain in the sandbox image and rebuild on demand (project Dockerfile + post-setup hook) instead of committing a frozen blob (booley-setup SKILL.md)  project.committed-build-artifact:firmware/firmware.hex
@@ -727,9 +719,7 @@ def test_core_audit_stops_when_targets_cannot_be_enumerated(tmp_path, monkeypatc
     rec = _Rec()
     reports = []
 
-    doctor._run_core_audit(
-        project, rec.p, rec.w, rec.s, rec.f, _note=rec.n, _diagnostics=reports.append
-    )
+    doctor._run_core_audit(project, rec.p, rec.w, rec.s, rec.f, _diagnostics=reports.append)
 
     failure = "project has no .core" if case == "no-core" else ".core enumeration failed"
     assert any(failure in message for level, message in rec.events if level == "fail")

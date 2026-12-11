@@ -14,7 +14,6 @@ import hashlib
 import json
 import mmap
 import os
-import re
 import socket
 import subprocess
 import sys
@@ -69,13 +68,9 @@ from booley.flows.sim import selftest_overlay
 from booley.flows.sim.backends import cocotb_target_checks
 from booley.flows.sim.config import (
     LITERAL_RUN_CWD_REMEDY,
-    own_run_cwd,
     parse_run_cwd_template,
-    resolve_run_cwd,
     resolve_sim_build_timeout_ms,
     resolve_sim_timeout_ms,
-    resolve_trace_files,
-    shared_literal_run_cwd,
 )
 from booley.flows.target_test_plan_inspection import TargetTestPlanInspectionRequest
 from booley.flows.test_runs import parse_test_selector
@@ -90,7 +85,6 @@ from booley.harness import (
     upgrade_cli,
     upgrade_review,
 )
-from booley.harness import doctor_sim_dump as sim_dump
 from booley.harness import terminal_status as ts
 from booley.harness.doctor_agent_credentials import HIDDEN_GATEWAY_NOTE
 from booley.harness.doctor_check_reports import (
@@ -138,7 +132,6 @@ from booley.targets.domain import (
     FuseSocError,
     TargetHandle,
     TargetInspection,
-    TargetRef,
     flow_can_drive,
 )
 from booley.targets.flow_names import config_section
@@ -217,9 +210,6 @@ _SELFTEST_FOOTPRINT_NOTE = {
 # 0 = pass, 1 = graded design failure (fail/elab_error), 2 = infra/contract error.
 _TOOL_EXIT_PASS = 0
 _TOOL_EXIT_DESIGN_FAIL = 1
-# HDL source suffixes used by Doctor's interface-port scan. Design sizing owns its own
-# source classification in :mod:`booley.audit.design_size`.
-_HDL_SUFFIXES = frozenset({".v", ".sv", ".vh", ".svh"})
 FailWithId = Callable[..., None]
 Diagnostics = Callable[[DiagnosticReport], None]
 
@@ -233,14 +223,14 @@ class _CoreAuditInputs:
         self._inspections: dict[str, TargetInspection] = {}
 
     def inspection_for(self, name: str) -> TargetInspection:
-        """Return one Target inspection, reading it once per audit."""
-        if name not in self._inspections:
-            self._inspections[name] = self.catalog.inspect(self.refs[name])
-        return self._inspections[name]
+        """Return the inspection of the Target enumerated as *name*."""
+        return self.inspection_of(self.refs[name])
 
-    def sources_for(self, name: str) -> CoreSources:
-        """Return one Target partition, reading it once per audit."""
-        return self.inspection_for(name).sources
+    def inspection_of(self, handle: TargetHandle) -> TargetInspection:
+        """Return one Target inspection, reading it once per audit."""
+        if handle.identity not in self._inspections:
+            self._inspections[handle.identity] = self.catalog.inspect(handle)
+        return self._inspections[handle.identity]
 
 
 def _announce_long_check(label: str, expectation: str) -> None:
@@ -590,7 +580,6 @@ def _run_flow_and_core_phase(
             reporter.skip_,
             reporter.fail_,
             _diagnostics=reporter.diagnostics,
-            _note=reporter.note_,
         )
 
 
@@ -2223,25 +2212,20 @@ def _check_doctor_target_compatibility(root: Path, _pass: Check, _fail: Fail) ->
 
 
 def _check_sim_target_setup(
-    project: ProjectAudit,
-    inputs: _CoreAuditInputs,
-    _pass: Check,
-    _warn: Check,
-    _fail: Fail,
-    note_sink: Check,
+    project: ProjectAudit, inputs: _CoreAuditInputs, _pass: Check, _warn: Check, _fail: Fail
 ) -> None:
     """Run source-backed setup checks for every simulation Target."""
     for name, ref in sorted(inputs.refs.items()):
         if not flow_can_drive("sim", ref):
             continue
         try:
-            sources = inputs.sources_for(name)
+            inspection = inputs.inspection_for(name)
         except FuseSocError:
             continue  # malformed CAPI2 is already reported by the schema audit
         explicit = target_sources.explicit_target_sources(project.project_root, ref)
         inferred = sorted(
             item.path
-            for item in inputs.inspection_for(name).inputs
+            for item in inspection.inputs
             if item.file_type.lower() in {"cppsource", "csource"}
             and "tb" in item.tags
             and target_sources.canonical_project_path(project.project_root, item.path)
@@ -2254,16 +2238,6 @@ def _check_sim_target_setup(
         if ref.flow != "sim":
             continue  # preserve legacy setup auditing while still warning on inferred roles
         _check_sim_target_tb_staging(name, explicit, _pass, _fail)
-        _check_sim_verdict_setup(
-            project,
-            project.project_root,
-            name,
-            ref,
-            _pass,
-            _warn,
-            sources=sources,
-            _note=note_sink,
-        )
 
 
 def _enumerate_core_audit_targets(
@@ -2301,7 +2275,6 @@ class _CoreAuditContext:
     warn: Check
     skip: Check
     fail: Fail
-    note: Check
 
     @property
     def root(self) -> Path:
@@ -2317,7 +2290,6 @@ def _check_target_metadata(
     _check_synth_recipe_migrations(refs, audit.warn)
     _check_target_flow_option_defines(audit.root, audit.fail)
     _check_yosys_targets_have_arch(refs, audit.pass_, audit.warn)
-    _check_sim_traceable(refs, audit.pass_, audit.warn)
     diagnostics(
         cocotb_target_checks.inspect_cocotb_targets(
             cocotb_target_checks.CocotbTargetRequest(
@@ -2383,18 +2355,7 @@ def _check_target_sources(
     audit: _CoreAuditContext, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
 ) -> None:
     """Run Target checks that share source partitions."""
-    _check_sim_target_setup(audit.project, inputs, audit.pass_, audit.warn, audit.fail, audit.note)
-    _check_icarus_sv_language_mode(
-        refs,
-        audit.pass_,
-        audit.warn,
-        audit.fail,
-        _note=audit.note,
-        selected_targets=set(_project_target_matrix(audit.project).seed_targets) or None,
-        inputs=inputs,
-    )
-    _check_toplevel_interface_ports(audit.root, refs, audit.pass_, audit.warn, inputs=inputs)
-    _check_sim_dump_declared(audit.root, refs, audit.pass_, audit.warn, inputs=inputs)
+    _check_sim_target_setup(audit.project, inputs, audit.pass_, audit.warn, audit.fail)
     _check_stale_sim_outputs(audit, refs, inputs)
 
 
@@ -2411,15 +2372,18 @@ def _sim_target_inputs(
             continue  # Source diagnostics own unavailable inspections.
 
 
-def _main_dump_names(
-    root: Path, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
-) -> Iterator[str]:
-    """Yield the dump names the owned Verilator C++ mains open."""
-    for name, _ref in _owned_main_verilator_sims(refs):
+def _declared_target_inputs(inputs: _CoreAuditInputs) -> Iterator[TargetInput]:
+    """Yield the declared inputs of every Target, those that share a name included.
+
+    Raises:
+        RuntimeError: a Target cannot be inspected, so the files it reads are unknown.
+    """
+    for handle in inputs.catalog.list():
         try:
-            yield from sim_dump.owned_main_dump_literals(root, inputs.inspection_for(name))
-        except (FuseSocError, OSError):
-            continue  # Source diagnostics own unavailable inspections.
+            inspection = inputs.inspection_of(handle)
+        except (FuseSocError, OSError) as exc:
+            raise RuntimeError(f"Target '{handle.selector}' cannot be inspected: {exc}") from exc
+        yield from inspection.inputs
 
 
 def _check_stale_sim_outputs(
@@ -2433,10 +2397,7 @@ def _check_stale_sim_outputs(
 
     try:
         stale = stale_top_level_outputs(
-            audit.root,
-            _sim_target_inputs(refs, inputs),
-            _main_dump_names(audit.root, refs, inputs),
-            sim_dump.glob_covers,
+            audit.root, _sim_target_inputs(refs, inputs), _declared_target_inputs(inputs)
         )
     except RuntimeError as exc:
         audit.skip(f"stale simulation output check skipped - {exc}")
@@ -2462,10 +2423,9 @@ def _run_core_audit(
     _fail: Fail,
     *,
     _diagnostics: Diagnostics,
-    _note: Check | None = None,
 ) -> None:
     """Coordinate the structural, security, and metadata core audits."""
-    audit = _CoreAuditContext(project, _pass, _warn, _skip, _fail, _note or _pass)
+    audit = _CoreAuditContext(project, _pass, _warn, _skip, _fail)
     _diagnostics(
         core_tree_inspection.inspect_core_tree(
             core_tree_inspection.CoreTreeInspectionRequest(
@@ -2532,79 +2492,6 @@ def _check_sim_target_tb_staging(
         _pass(f"sim Target '{name}' TB fileset tagged")
 
 
-def _sim_pass_sentinels(project: ProjectAudit) -> tuple[list[str], bool]:
-    """Return configured verdict sentinels and whether they were explicit."""
-    flows = project.booley_toml.get("flows", {})
-    sim_cfg = flows.get("sim", {}) if isinstance(flows, dict) else {}
-    sentinels = [str(s) for s in (sim_cfg.get("pass_sentinels") or [])] or ["[SIM_RESULT] PASSED"]
-    configured = isinstance(sim_cfg, dict) and bool(sim_cfg.get("pass_sentinels"))
-    return sentinels, configured
-
-
-def _tb_emits_sentinel(root: Path, tb_files: tuple[str, ...], sentinels: list[str]) -> bool:
-    """Return whether any readable TB source contains a verdict sentinel."""
-    for rel in tb_files:
-        try:
-            text = (root / rel).read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        if any(sentinel in text for sentinel in sentinels):
-            return True
-    return False
-
-
-def _warn_missing_sim_sentinel(
-    name: str, tb_files: tuple[str, ...], shown: str, _warn: Check
-) -> None:
-    """Explain the correct sentinel remedy for HDL and Python testbenches."""
-    emit = warning_sink(_warn, "sim.pass-sentinel-missing", subject=name)
-    if any(Path(rel).suffix == ".py" for rel in tb_files):
-        emit(
-            f"sim Target '{name}' TB emits no configured pass sentinel ({shown}) "
-            "and its TB fileset is Python — for a cocotb TB declare "
-            "flow_options.cocotb_module on the Target so the verdict "
-            "comes from results.xml; $display sentinels only apply to SV TBs"
-        )
-        return
-    emit(
-        f"sim Target '{name}' TB emits no configured pass sentinel ({shown}) "
-        "— a passing run will read as INCONCLUSIVE; add a $display sentinel "
-        "(refs/sim_result_sentinel.sv) or set [flows.sim].pass_sentinels"
-    )
-
-
-def _check_sim_verdict_setup(
-    project: ProjectAudit,
-    root: Path,
-    name: str,
-    ref: TargetRef | TargetHandle,
-    _pass: Check,
-    _warn: Check,
-    *,
-    sources: CoreSources,
-    _note: Check | None = None,
-) -> None:
-    """Check that a non-cocotb simulation TB can emit a pass verdict."""
-    if ref.cocotb_module:
-        return
-    sentinels, configured = _sim_pass_sentinels(project)
-    tb_files = sources.tb_files
-    if not tb_files:
-        return  # the untagged-TB check already covered "sim Target has no TB"
-    if _tb_emits_sentinel(root, tb_files, sentinels):
-        _pass(f"sim Target '{name}' TB emits a recognized pass sentinel")
-        return
-    shown = ", ".join(repr(sentinel) for sentinel in sentinels)
-    if configured:
-        (_note or _pass)(
-            f"sim Target '{name}' uses explicitly configured pass sentinel(s) ({shown}); "
-            "none appears literally in its tagged TB sources, so validate the runtime "
-            "producer with this Target's simulation"
-        )
-        return
-    _warn_missing_sim_sentinel(name, tb_files, shown, _warn)
-
-
 def _check_yosys_targets_have_arch(refs: dict, _pass: Check, _warn: Check) -> None:
     """Warn when a Yosys synth Target omits the mandatory ``flow_options.arch``.
 
@@ -2637,370 +2524,6 @@ def _check_yosys_targets_have_arch(refs: dict, _pass: Check, _warn: Check) -> No
                 "fail with \"yosys requires tool option 'arch'\"; add e.g. "
                 "flow_options: {tool: yosys, arch: xilinx}"
             )
-
-
-# iverilog language-generation flags that enable SystemVerilog parsing.
-# iverilog's DEFAULT generation is IEEE1364-2005 (plain Verilog), so a .sv
-# fileset compiled without one of these dies on the first `logic`/`always_ff`
-# with a bare syntax error that reads like a design bug — a staging defect
-# that has manufactured whole benchmark failures. -g2012 is the one Booley
-# recommends; the older SV-enabling spellings are accepted so a working .core
-# is not nagged into churn.
-_ICARUS_SV_FLAGS = frozenset({"-g2005-sv", "-g2009", "-g2012"})
-
-
-def _icarus_sv_flag_state(
-    name: str, ref: TargetRef | TargetHandle, sources: CoreSources
-) -> bool | None:
-    """Return SV-flag presence, or ``None`` when the check does not apply."""
-    has_sv = any(
-        str(path).lower().endswith(".sv")
-        for path in (*sources.rtl_source_files, *sources.tb_files)
-    )
-    if not has_sv:
-        return None
-    try:
-        doc = core_discovery.read_core(ref.core_file)
-    except FuseSocError:
-        return None
-    options = core_discovery.core_target_flow_option(doc, name, "iverilog_options")
-    flags = {str(option) for option in options} if isinstance(options, list) else set()
-    return bool(flags & _ICARUS_SV_FLAGS)
-
-
-def _report_missing_icarus_sv_flag(
-    name: str,
-    ref: TargetRef | TargetHandle,
-    selected_targets: set[str] | None,
-    _note: Check,
-    _warn: Check,
-    _fail: Fail,
-) -> None:
-    """Report a missing Icarus SV flag at Target-appropriate severity."""
-    message = (
-        f"Target '{name}': SV sources with Icarus but iverilog_options "
-        "missing -g2012 — iverilog defaults to Verilog-2005 and rejects "
-        "SystemVerilog syntax (`logic`, `always_ff`) at compile"
-    )
-    fix = f"add iverilog_options: [-g2012] to the Target's flow_options in {ref.core_file.name}"
-    qualified = f"{ref.vlnv}#{name}"
-    selected = (
-        selected_targets is None or name in selected_targets or qualified in selected_targets
-    )
-    if not selected:
-        _note(
-            f"{message} — this Target is not selected by the project, so modernizing it is optional"
-        )
-    elif ref.flow == "sim":
-        _fail(message, fix)
-    else:
-        warning_sink(_warn, "core.icarus-sv-mode-missing", subject=name)(f"{message}; fix: {fix}")
-
-
-def _check_icarus_sv_language_mode(
-    refs: dict,
-    _pass: Check,
-    _warn: Check,
-    _fail: Fail,
-    *,
-    _note: Check | None = None,
-    selected_targets: set[str] | None = None,
-    inputs: _CoreAuditInputs,
-) -> None:
-    """Flag Icarus Targets whose SystemVerilog sources lack an SV flag."""
-    icarus_targets = [
-        (name, ref)
-        for name, ref in sorted(refs.items())
-        if (ref.eda_tool or "").lower() == "icarus"
-    ]
-    if not icarus_targets:
-        return
-    for name, ref in icarus_targets:
-        try:
-            sources = inputs.sources_for(name)
-        except FuseSocError:
-            continue  # an unresolvable Target is enumeration's to report
-        flag_state = _icarus_sv_flag_state(name, ref, sources)
-        if flag_state is None:
-            continue
-        if flag_state:
-            _pass(f"Target '{name}' (icarus) declares an SV language flag for its .sv sources")
-            continue
-        _report_missing_icarus_sv_flag(name, ref, selected_targets, _note or _pass, _warn, _fail)
-
-
-# Verilator's own build-a-binary entry points: both generate the vanilla auto
-# main (`traceEverOn(true)` but no tracer object), so `sim --trace` has
-# nothing to hook. A trace-capable Verilator sim Target instead ships a cppSource
-# `--exe` main that opens the VCD or FST tracer matching its authored options —
-# so the presence of either flag is the definitive "cannot trace" signal.
-_VERILATOR_AUTO_MAIN_FLAGS = frozenset({"--main", "--binary"})
-
-
-def _check_sim_traceable(refs: dict, _pass: Check, _warn: Check) -> None:
-    """Warn when a Verilator sim Target cannot produce a waveform under --trace.
-
-    Booley traces a Verilator Target through a launcher option patch. It
-    preserves an authored VCD/FST recipe, or injects VCD tracing when no format
-    is authored, and never *synthesises* a tracer. A Target built with Verilator's
-    auto ``--main`` (or ``--binary``) has no C++ main to construct a
-    ``VerilatedVcdC`` or ``VerilatedFstC``, so the trace option hooks into nothing: the
-    run produces no usable waveform (typically a bare ~443-byte FST header with
-    **0 signals**), and a run that would otherwise pass is reported inconclusive
-    (exit 1; an Error, exit 2, if the trace pipeline stalls) — a trap that
-    otherwise surfaces only on the first trace run. The
-    remedy is the convention traceable sim Targets already follow: a committed
-    ``cppSource`` ``--exe`` main that opens the matching tracer and honors
-    ``+trace``/``+tracefile=<file>`` (or the project's declared
-    ``[flows.sim].trace_args``), and drop ``--main``/``--binary``.
-
-    Verilator-only by design: for Icarus/Xcelium/VCS the traced build
-    *auto-supplies* the ``booley_vcd_dump`` module from Booley's ``refs/`` when
-    the design lacks it (:func:`booley.flows.sim.trace_patch.trace_option_patch`),
-    so those EDA tools self-heal — a pre-flight check earns nothing there. The
-    findings are aggregated into a single WARN: a project with many untraced unit
-    TBs (each independently fixable) should not spray one WARN per Target and
-    train the reader to ignore the tier.
-    """
-    verilator_sims = [
-        (name, ref)
-        for name, ref in sorted(refs.items())
-        if ref.flow == "sim" and (ref.eda_tool or "").lower() == "verilator"
-    ]
-    if not verilator_sims:
-        return
-    non_traceable: list[str] = []
-    traceable = 0
-    for name, ref in verilator_sims:
-        try:
-            doc = core_discovery.read_core(ref.core_file)
-        except FuseSocError:
-            continue  # a malformed .core is the .core-schema check's to report
-        opts = core_discovery.core_target_flow_option(doc, name, "verilator_options") or []
-        if {str(o) for o in opts} & _VERILATOR_AUTO_MAIN_FLAGS:
-            non_traceable.append(name)
-        else:
-            traceable += 1
-    if traceable:
-        _pass(f"{traceable} Verilator sim Target(s) trace-capable (own a --exe main)")
-    if non_traceable:
-        offending = ", ".join(sorted(non_traceable))
-        warning_sink(_warn, "sim.trace-unavailable", subject=offending)(
-            f"Verilator sim Target(s) cannot trace: {offending} — they build with "
-            "Verilator's auto --main/--binary, which has no tracer for "
-            "`sim --trace` to hook, so a traced run produces no usable waveform: "
-            "one that would otherwise pass ends inconclusive (exit 1), or as an "
-            "Error (exit 2) if the trace pipeline stalls. Give each "
-            "a cppSource --exe main that opens the matching VCD/FST tracer and "
-            "handles Booley's +trace and +tracefile=<file> arguments (or declare "
-            "[flows.sim].trace_args for the options your main accepts), and drop "
-            "--main/--binary from verilator_options (mirror a traceable sim Target's "
-            "tb_cpp fileset)."
-        )
-
-
-def _owned_main_verilator_sims(refs: dict) -> list[tuple[str, TargetHandle]]:
-    """Verilator sim Targets that own their C++ ``main()`` (no auto ``--main``)."""
-    owned: list[tuple[str, TargetHandle]] = []
-    for name, ref in sorted(refs.items()):
-        if ref.flow != "sim" or (ref.eda_tool or "").lower() != "verilator":
-            continue
-        try:
-            doc = core_discovery.read_core(ref.core_file)
-        except FuseSocError:
-            continue  # a malformed .core is the .core-schema check's to report
-        opts = core_discovery.core_target_flow_option(doc, name, "verilator_options") or []
-        if not {str(o) for o in opts} & _VERILATOR_AUTO_MAIN_FLAGS:
-            owned.append((name, ref))
-    return owned
-
-
-def _effective_dump_run_cwd(root: Path) -> str:
-    """Return the effective run working directory for trace-dump declaration checks."""
-    configured = resolve_run_cwd(root)
-    has_fields = bool(_safe_run_cwd_fields(configured))
-    if shared_literal_run_cwd(root) is not None:
-        return "." if has_fields else configured
-    own = own_run_cwd(root)
-    if own is not None:
-        return own if has_fields or configured == "." else f"{own}/{configured}"
-    return configured
-
-
-def _check_sim_dump_declared(
-    root: Path, refs: dict, _pass: Check, _warn: Check, *, inputs: _CoreAuditInputs
-) -> None:
-    """Warn when an owned C++ main's hardcoded dump is not in ``trace_files``.
-
-    ``sim --trace`` adopts a Verilator owned-main dump only when
-    ``[flows.sim].trace_files`` declares it (the trace patch adds no dump module for
-    Verilator), so an undeclared ``tfp->open("sim.vcd")`` makes every traced run
-    inconclusive. The C++ sources are scanned textually
-    (:mod:`booley.harness.doctor_sim_dump`): a non-literal open, a macro or a
-    generated source yields silence, never a false WARN. Targets built with
-    ``--main``/``--binary`` own no ``main()`` and are the ``sim.trace-unavailable``
-    check's business. A file that mentions a Verilator tracer *and* unrelatedly
-    ``.open("x.vcd")``s something is an accepted false positive.
-    """
-    candidates = _owned_main_verilator_sims(refs)
-    if not candidates:
-        return
-    patterns = resolve_trace_files(root)
-    run_cwd = _effective_dump_run_cwd(root)
-    is_template = bool(_safe_run_cwd_fields(run_cwd))
-    undeclared: dict[str, list[str]] = {}
-    scanned = 0
-    for name, _ref in candidates:
-        try:
-            literals = sim_dump.owned_main_dump_literals(root, inputs.inspection_for(name))
-        except (FuseSocError, OSError):
-            continue
-        if not literals:
-            continue
-        scanned += 1
-        missing = [
-            literal
-            for literal in literals
-            if not sim_dump.literal_is_declared(
-                literal,
-                patterns,
-                project_root=root,
-                run_cwd=run_cwd,
-                run_cwd_is_template=is_template,
-            )
-        ]
-        if missing:
-            undeclared[name] = missing
-    if undeclared:
-        _warn_undeclared_dumps(_warn, undeclared, patterns)
-    elif scanned:
-        _pass(
-            f"{scanned} Verilator sim Target(s) declare their C++ main's dump "
-            "in [flows.sim].trace_files"
-        )
-
-
-def _safe_run_cwd_fields(run_cwd: str) -> tuple[str, ...]:
-    """Return ``run_cwd`` placeholders; an invalid template counts as none."""
-    try:
-        return parse_run_cwd_template(run_cwd)
-    except ValueError:
-        return ()
-
-
-def _warn_undeclared_dumps(
-    warn_sink: Check, undeclared: dict[str, list[str]], patterns: list[str]
-) -> None:
-    """Emit the single aggregated ``sim.trace-dump-undeclared`` WARN."""
-    detail = "; ".join(
-        f"{name} opens {', '.join(lits)}" for name, lits in sorted(undeclared.items())
-    )
-    literals = sorted({lit for lits in undeclared.values() for lit in lits})
-    warning_sink(warn_sink, "sim.trace-dump-undeclared", subject=", ".join(sorted(undeclared)))(
-        f"Verilator sim Target(s) write a waveform that [flows.sim].trace_files does "
-        f"not declare ({detail}) — `sim --trace` cannot adopt it, so traced runs "
-        "come back inconclusive",
-        sim_dump.trace_files_fix(patterns, literals),
-    )
-
-
-# A SystemVerilog interface port on a module's port list, e.g.
-#     taxi_axis_if.snk  s_axis_tx,
-# The `<type>.<modport> <name>` shape is unambiguous — no other port syntax has
-# a dot in the type position — so matching it is safe. A *bare* interface port
-# (`taxi_axis_if s_axis_tx`) is deliberately NOT matched: it is textually
-# identical to an ordinary user-defined-type port (`my_pkg_t cfg`), and a check
-# that cried wolf on every typed port would be worse than no check.
-_IFACE_PORT_RE = re.compile(
-    r"^\s*(?P<iface>[A-Za-z_]\w*)\.(?P<modport>[A-Za-z_]\w*)\s+(?P<port>[A-Za-z_]\w*)\s*(?:,|\)|$)",
-    re.MULTILINE,
-)
-
-# Line comments are stripped before the header scan so a commented-out example
-# port (or a `// foo.bar baz` note) cannot fabricate a finding.
-_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
-
-
-def _module_header(text: str, module: str) -> str:
-    """The ``module <module> ... ;`` header (params + port list), or ``""``.
-
-    Everything from the module keyword to the first ``;`` — which, for a module
-    declaration, is exactly the end of the ANSI port list.
-    """
-    stripped = _LINE_COMMENT_RE.sub("", text)
-    m = re.search(rf"\bmodule\s+{re.escape(module)}\b", stripped)
-    if not m:
-        return ""
-    end = stripped.find(";", m.end())
-    return stripped[m.start() : end if end != -1 else len(stripped)]
-
-
-def _interface_ports(root: Path, sources: CoreSources, toplevel: str) -> list[str] | None:
-    """Interface ports on *toplevel*, or ``None`` if its source can't be read.
-
-    ``None`` (source not found / unreadable) and ``[]`` (found, no interface
-    ports) are deliberately distinct: only the latter is worth a PASS.
-    """
-    for rel in sources.rtl_source_files:
-        path = root / rel
-        if path.suffix.lower() not in _HDL_SUFFIXES:
-            continue
-        try:
-            header = _module_header(path.read_text(encoding="utf-8", errors="replace"), toplevel)
-        except OSError:
-            continue
-        if not header:
-            continue  # this file doesn't declare the toplevel
-        return [
-            f"{m.group('iface')}.{m.group('modport')} {m.group('port')}"
-            for m in _IFACE_PORT_RE.finditer(header)
-        ]
-    return None
-
-
-def _target_interface_ports(
-    root: Path, inputs: _CoreAuditInputs, name: str, ref: TargetRef | TargetHandle
-) -> tuple[str, list[str]] | None:
-    """Return an auditable Target's toplevel and interface ports."""
-    try:
-        doc = core_discovery.read_core(ref.core_file)
-    except FuseSocError:
-        return None
-    toplevel = core_discovery.core_target_toplevel(doc, name)
-    if not toplevel:
-        return None
-    try:
-        sources = inputs.sources_for(name)
-    except (FuseSocError, OSError):
-        return None
-    ports = _interface_ports(root, sources, toplevel)
-    return None if ports is None else (toplevel, ports)
-
-
-def _check_toplevel_interface_ports(
-    root: Path, refs: dict, _pass: Check, _warn: Check, *, inputs: _CoreAuditInputs
-) -> None:
-    """Warn when a lint/synth toplevel cannot elaborate without interfaces."""
-    for name, ref in sorted(refs.items()):
-        if ref.flow == "sim":
-            continue
-        target_ports = _target_interface_ports(root, inputs, name, ref)
-        if target_ports is None:
-            continue
-        toplevel, ports = target_ports
-        if not ports:
-            _pass(f"{ref.flow} Target '{name}' toplevel '{toplevel}' elaborates standalone")
-            continue
-        shown = ", ".join(ports[:3]) + (f", +{len(ports) - 3} more" if len(ports) > 3 else "")
-        warning_sink(_warn, "core.interface-toplevel", subject=name)(
-            f"{ref.flow} Target '{name}' toplevel '{toplevel}' has SystemVerilog "
-            f"interface ports ({shown}) — it cannot be elaborated standalone, so "
-            f"{ref.flow} will fail on an interface parameter mismatch, not on a "
-            "real defect in the RTL",
-            "point this Target at a flat-port wrapper: a thin module that "
-            "instantiates the interfaces with real parameters, instantiates the "
-            "toplevel, and exposes plain signal ports of its own",
-        )
 
 
 def _git_output(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str] | None:

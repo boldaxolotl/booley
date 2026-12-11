@@ -160,16 +160,16 @@ Fix those. A waiver is for a warning whose risk is understood and deliberately
 accepted by this project.
 
 Every warning ends with a dimmed, stable identity such as
-`sim.trace-unavailable:sim_fast`. Copy the check ID and, when shown, the exact
+`flow.fail-path-unvalidated:lint`. Copy the check ID and, when shown, the exact
 subject into one `[[waiver]]` entry:
 
 ```toml
 version = 1
 
 [[waiver]]
-check = "sim.trace-unavailable"
-subject = "sim_fast"
-reason = "This target uses an upstream C++ harness with no trace switch."
+check = "flow.fail-path-unvalidated"
+subject = "lint"
+reason = "The lint fail path was proven by hand; the self-test fixture lands next sprint."
 expires = 2026-11-01
 ```
 
