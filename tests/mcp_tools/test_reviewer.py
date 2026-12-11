@@ -1535,6 +1535,7 @@ def test_unbound_done_findings_do_not_claim_goal_approval(
     (directory / "booley.toml").write_text("[project]\n", encoding="utf-8")
     monkeypatch.setenv("BOOLEY_DIR", str(directory))
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")  # an issued spec names its app
     agent.answer({"issues": [finding(severity="CRITICAL")]})
     argv = ["--work-dir", str(tmp_path), *BUGS]
     for _ in range(2):

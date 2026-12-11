@@ -1539,7 +1539,7 @@ def _cmd_shell(args: argparse.Namespace, project_root: Path) -> int:
         )
         return 2
 
-    from booley.config.settings import get_agent_settings, load_agent_settings
+    from booley.config.agent import get_agent_settings, load_agent_settings
     from booley.harness.sandbox import DockerRunner, DockerSandboxConfig
 
     # Load the project's booley.toml ([sandbox].image, memory, ...) — without

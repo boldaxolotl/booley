@@ -296,6 +296,7 @@ class DockerRunner:
         A Project that lists no CLI gets exactly its effective default CLI (the
         environment's ``BOOLEY_PRIMARY_PROVIDER`` / ``BOOLEY_AGENT_APP``, else Claude).
         """
+        from booley.config import agent_app
         from booley.config.agent import (
             BackendConfigError,
             project_credential_policies,
@@ -304,14 +305,14 @@ class DockerRunner:
         from booley.config.agent_app import AgentAppError
         from booley.core.booley_layout import BooleyLayoutError
 
+        resolved = resolve_default_cli(None)
         try:
-            resolved = resolve_default_cli(None)
+            app = (os.environ.get(agent_app.AGENT_APP_ENV) or "").strip()
+            selected = resolved[0] if resolved else agent_app.resolved_app(app)
         except AgentAppError:  # an ambiguous BOOLEY_AGENT_APP must not stop a shell
-            resolved = None
+            selected = None
         try:
-            found = project_credential_policies(
-                self.worktree, selected=resolved[0] if resolved else None
-            )
+            found = project_credential_policies(self.worktree, selected=selected)
         except (BackendConfigError, BooleyLayoutError, OSError, ValueError) as exc:
             # Fail closed: an invalid [agent.auth] may be what forbids a key,
             # and the shell's job is EDA tools, so it starts without Agent CLI logins or keys.

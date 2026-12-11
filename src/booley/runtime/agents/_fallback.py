@@ -24,10 +24,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-from booley.config.agent import AgentSettings
+from booley.config.agent import AgentSettings, offered_agent_clis
 from booley.runtime import auth_token
 
-from ._errors import ModelUnavailableError
+from ._config import cli_usable
+from ._errors import AgentAuthError, ModelUnavailableError
 
 logger = logging.getLogger(__name__)
 
@@ -91,18 +92,48 @@ def entry_skip_reason(
     return None
 
 
+def _check_usable(settings: AgentSettings, name: str, model: str, cli: str) -> None:
+    """Raise ``AgentAuthError`` when the string pin or launch-picked CLI of *name* cannot run."""
+    if name in settings.specialist_models:
+        if not cli_usable(settings, cli):
+            fix = auth_token.missing_credential_fix(cli, settings.auth_for(cli))
+            raise AgentAuthError(
+                f"`[models] {name}` = {model!r} needs the {cli} Agent CLI, which has no usable "
+                f"credential: {fix}.",
+                cli,
+            )
+        return
+    if not settings.default_picked_at_launch:
+        return
+    offered = offered_agent_clis()
+    if cli in offered and cli_usable(settings, cli):
+        return
+    if not offered:
+        raise AgentAuthError(
+            f"No Agent CLI can run {name}: this Sandbox offers no Agent CLI.", cli
+        )
+    fixes = "; ".join(
+        f"{each}: {auth_token.missing_credential_fix(each, settings.auth_for(each))}"
+        for each in offered
+    )
+    raise AgentAuthError(f"No Agent CLI is signed in to run {name}: {fixes}.", cli)
+
+
 def call_with_fallback(
     settings: AgentSettings, name: str, call: Callable[[str, str], T]
 ) -> tuple[T, ModelRun]:
     """Run ``call(model, cli)`` for Specialist *name* on the first usable model.
 
     A string pin (or none) calls once on the resolved model and lets every error
-    propagate: a refusal is the #2753 error and nothing else is tried. A list walks its
+    propagate: a refusal is the #2753 error and nothing else is tried. Before that call,
+    a string pin whose CLI is unusable, or a launch-picked default with no usable offered
+    CLI, raises ``AgentAuthError``; a named default is not checked. A list walks its
     entries as the module docstring describes. Bounded by the list length.
     """
     candidates = settings.model_candidates(name)
     if candidates is None:
         model, cli = settings.model_for_specialist(name), settings.cli_for_specialist(name)
+        _check_usable(settings, name, model, cli)
         return call(model, cli), ModelRun(model=model, cli=cli, first_choice=model)
 
     skipped: list[tuple[str, str]] = []
