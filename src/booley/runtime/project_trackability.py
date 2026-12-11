@@ -7,15 +7,31 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.runtime import platform_paths, runtime_context
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.project_gitignore import project_transient_pattern
 from booley.runtime.project_repositories import is_git_worktree_root, run_git
 
-_SEEDS = (".gitignore", "booley.toml", "tests.toml", "FUSESOC_IGNORE")
-_OPTIONAL = ("AGENTS.md", "doctor-waivers.toml", "pipeline.toml")
-_INPUT_TREES = ("cores", "selftest", "hooks", "generators", "mcp_tools")
+_SEEDS = (
+    booley_dir_parts.GITIGNORE,
+    booley_dir_parts.BOOLEY_TOML,
+    booley_dir_parts.TESTS_TOML,
+    booley_dir_parts.FUSESOC_IGNORE,
+)
+_OPTIONAL = (
+    booley_dir_parts.AGENTS_MD,
+    booley_dir_parts.DOCTOR_WAIVERS_TOML,
+    booley_dir_parts.PIPELINE_TOML,
+)
+_INPUT_TREES = (
+    booley_dir_parts.CORES,
+    booley_dir_parts.SELFTEST,
+    booley_dir_parts.HOOKS,
+    booley_dir_parts.GENERATORS,
+    booley_dir_parts.MCP_TOOLS,
+)
 
 
 def fix(checkout: Path | None = None) -> str:
@@ -33,7 +49,9 @@ def fix(checkout: Path | None = None) -> str:
     else:
         rerun = f"{runtime_context.booley_init_hint(checkout=checkout)} or booley doctor"
     first = ""
-    if checkout is not None and os.path.lexists(checkout / BOOLEY_DIR_NAME / ".git"):
+    if checkout is not None and os.path.lexists(
+        booley_dir_parts.LEFTOVER_GIT.under(checkout / BOOLEY_DIR_NAME)
+    ):
         # Un-ignoring a repository would commit it as an embedded gitlink.
         first = f"once {BOOLEY_DIR_NAME}/ is no longer its own repository, "
     return (
@@ -221,14 +239,14 @@ def _discover_owner(directory: Path, owners: set[Path], errors: list[str]) -> bo
 
 
 def _candidates(selected: Path, owners: set[Path], errors: list[str]) -> list[Path]:
-    paths = [selected / name for name in _SEEDS]
+    paths = [entry.under(selected) for entry in _SEEDS]
     paths.extend(
-        selected / name
-        for name in _OPTIONAL
-        if (selected / name).is_file() or (selected / name).is_symlink()
+        path
+        for path in (entry.under(selected) for entry in _OPTIONAL)
+        if path.is_file() or path.is_symlink()
     )
-    for name in _INPUT_TREES:
-        directory = selected / name
+    for entry in _INPUT_TREES:
+        directory = entry.under(selected)
         if directory.is_symlink():
             paths.append(directory)
         elif directory.is_dir() and _discover_owner(directory, owners, errors):
@@ -277,7 +295,7 @@ def _inspect_owner(
 ) -> tuple[IgnoreMatch, ...]:
     links = _gitlinks(owner)
     for link in links:
-        if not any(link.is_relative_to(selected / name) for name in _INPUT_TREES):
+        if not any(link.is_relative_to(entry.under(selected)) for entry in _INPUT_TREES):
             continue
         relative = link.relative_to(selected).as_posix()
         if not project_transient_pattern(relative + "/probe") and not is_git_worktree_root(link):

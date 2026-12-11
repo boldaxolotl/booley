@@ -1,8 +1,8 @@
-"""Harness code reaches Booley Directory paths through their named rows (ADR 0111, #7266).
+"""Audited packages reach Booley Directory paths through named rows (ADR 0111).
 
 A name heuristic: a join is flagged when its left operand is called like a
-Booley Directory and its right operand is a string literal. #7268 widens the
-audit beyond the harness.
+Booley Directory and its right operand is a string literal. The harness (#7266)
+and runtime (#7304) packages are audited; #7268 widens the audit to every package.
 """
 
 from __future__ import annotations
@@ -10,8 +10,10 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+import pytest
+
 SOURCE = Path(__file__).resolve().parents[2] / "src" / "booley"
-AUDITED = ("harness",)
+AUDITED = ("harness", "runtime")
 # Names that hold a Booley Directory in the audited modules.
 BOOLEY_DIR_NAMES = frozenset(
     {
@@ -22,6 +24,11 @@ BOOLEY_DIR_NAMES = frozenset(
         "main_booley_dir",
         "booley_res",
         "cb_res",
+        "checkout_runtime_dir",
+        "common_runtime_dir",
+        "project_data",
+        "selected",
+        "state_dir",
     }
 )
 BOOLEY_DIR_LITERAL = ".booley"
@@ -73,9 +80,10 @@ def _literal_joins(tree: ast.AST) -> list[int]:
     return sorted(lines)
 
 
-def test_harness_joins_no_path_literal_onto_a_booley_directory() -> None:
-    modules = sorted(module for entry in AUDITED for module in (SOURCE / entry).rglob("*.py"))
-    assert modules, f"no module found under {SOURCE}"
+@pytest.mark.parametrize("package", AUDITED)
+def test_package_joins_no_path_literal_onto_a_booley_directory(package: str) -> None:
+    modules = sorted((SOURCE / package).rglob("*.py"))
+    assert modules, f"no module found under {SOURCE / package}"
     found: list[str] = []
     for module in modules:
         rel = module.relative_to(SOURCE).as_posix()

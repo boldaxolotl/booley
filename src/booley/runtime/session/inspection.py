@@ -20,13 +20,13 @@ import stat
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config import agent_app
 from booley.config.agent import AGENT_CLIS, RetiredAuthError
 from booley.config.eda import EdaConfig
-from booley.core import docker_cli, sandbox_layout
+from booley.core import booley_dir_parts, docker_cli, sandbox_layout
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import require_dict
 from booley.core.sandbox_layout import devcontainer_path
@@ -861,7 +861,10 @@ def _check_job_logs_tracked(booley_dir: Path, report: Findings) -> None:
     """
     try:
         result = platform_paths.run_captured_bounded(
-            ["git", "ls-files", "--", "job_logs"], timeout=10, cwd=booley_dir, errors="strict"
+            ["git", "ls-files", "--", booley_dir_parts.JOB_LOGS.under(PurePosixPath()).as_posix()],
+            timeout=10,
+            cwd=booley_dir,
+            errors="strict",
         )
     except (FileNotFoundError, subprocess.SubprocessError):
         return

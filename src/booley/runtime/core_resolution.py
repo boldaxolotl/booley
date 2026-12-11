@@ -24,10 +24,11 @@ import json
 import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.audit.output_excerpt import output_excerpt_lines
+from booley.core.booley_dir_parts import DOCTOR_CORE_RESOLVE
 from booley.core.boundary import (
     BoundaryError,
     require_bool,
@@ -173,7 +174,10 @@ def _grade(
 
 # Sandbox-side resolver: resolve the Doctor-selected Targets in one command and
 # emit a machine-readable JSON verdict line the owner parses back into checks.
-# Kept as a module constant so the quoting is auditable in one place.
+# Kept as a module constant so the quoting is auditable in one place. The row's
+# relative path is formatted in, so the snippet imports no row that an older
+# Booley installed for ``python3`` lacks.
+_CORE_RESOLVE_RELATIVE = DOCTOR_CORE_RESOLVE.under(PurePosixPath()).as_posix()
 _CORE_RESOLVE_SNIPPET = (
     "import json, os, sys\n"
     "from pathlib import Path\n"
@@ -187,7 +191,9 @@ _CORE_RESOLVE_SNIPPET = (
     "out = []\n"
     "for target in targets:\n"
     "    selector = target['selector']\n"
-    "    br = BooleyPaths.for_checkout(Path(root)).checkout_dir / 'runtime/doctor/core-resolve' / target['build_key']\n"
+    "    br = BooleyPaths.for_checkout(Path(root)).checkout_dir / "
+    + repr(_CORE_RESOLVE_RELATIVE)
+    + " / target['build_key']\n"
     "    try:\n"
     "        target_setup.resolve_target_handle(catalog.select(selector), build_root=br)\n"
     "        out.append({'selector': selector, 'ok': True})\n"

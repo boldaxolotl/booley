@@ -45,6 +45,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import as_int, as_positive_int, require_finite_number
 from booley.core.timefmt import rfc3339_from_epoch
@@ -593,7 +594,7 @@ class SlotToken:
 
 def project_slots_dir(booley_dir: Path) -> Path:
     """The slot store of the Project whose Booley Directory is *booley_dir*, with no override."""
-    return booley_dir / "runtime" / "jobs" / "slots"
+    return booley_dir_parts.JOB_SLOTS.under(booley_dir) / "slots"
 
 
 def slots_dir(booley_dir: Path | None = None) -> Path | None:

@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 from typing import overload
 
-from booley.core.booley_layout import JOB_LOGS_DIR_NAME
+from booley.core import booley_dir_parts
 
 RUNTIME_DIR = ".runtime"
 JOBS_DIR = "jobs"
@@ -54,12 +54,12 @@ def session_jobs_dir(root: Path | None = None) -> Path | None:
 
 def project_job_roots(booley_dir: Path) -> tuple[Path, ...]:
     """Every directory that may hold a Project's Job records, across all layouts."""
-    roots = {booley_dir / ".runtime/jobs"}
-    for pattern in (
-        "logs/*/.runtime/jobs",
-        "logs/.runtime/jobs",
-        f"{JOB_LOGS_DIR_NAME}/*/.runtime/jobs",
-        "runtime/sessions/*/.runtime/jobs",
+    roots = {booley_dir_parts.RUNTIME_JOBS.under(booley_dir)}
+    for entry, pattern in (
+        (booley_dir_parts.LOGS, "*/.runtime/jobs"),
+        (booley_dir_parts.LOGS, ".runtime/jobs"),
+        (booley_dir_parts.JOB_LOGS, "*/.runtime/jobs"),
+        (booley_dir_parts.LEGACY_SESSION_JOBS, "*/.runtime/jobs"),
     ):
-        roots.update(booley_dir.glob(pattern))
+        roots.update(entry.under(booley_dir).glob(pattern))
     return tuple(sorted(roots))

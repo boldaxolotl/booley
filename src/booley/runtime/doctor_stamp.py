@@ -35,8 +35,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from booley.audit.doctor_waivers import WAIVER_FILENAME
 from booley.audit.health import HEALTHY_MAX_AGE_DAYS
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import resolve_main_checkout_root
 from booley.core.boundary import as_str
 from booley.core.differences import format_differences
@@ -45,8 +45,6 @@ from booley.core.sandbox_detection import sandbox_doctor
 from booley.core.sharing_retry import is_transient_read_error, read_file_bytes, replace_file
 from booley.core.timefmt import format_age, format_human_date, parse_timestamp, utc_now_rfc3339
 from booley.runtime import runtime_context, sandbox_spec
-
-STAMP_FILENAME = "doctor_stamp.json"
 
 # A clean doctor run older than this is considered stale. One week matches
 # the cadence at which sandbox images and agent CLIs realistically drift.
@@ -69,7 +67,7 @@ def stamp_path(booley_dir: Path) -> Path:
     (``runtime/jobs/slots``) -- container-lifetime bookkeeping that both
     contexts reach through the Booley Directory bind mount.
     """
-    return booley_dir / "runtime" / STAMP_FILENAME
+    return booley_dir_parts.DOCTOR_STAMP.under(booley_dir)
 
 
 def compute_fingerprint(booley_dir: Path, project_root: Path) -> dict[str, str | None]:
@@ -80,8 +78,10 @@ def compute_fingerprint(booley_dir: Path, project_root: Path) -> dict[str, str |
     spec is the main checkout's, never a linked worktree's.
     """
     return {
-        "booley_toml_sha256": file_sha256_or_none(booley_dir / "booley.toml"),
-        "doctor_waivers_sha256": file_sha256_or_none(booley_dir / WAIVER_FILENAME),
+        "booley_toml_sha256": file_sha256_or_none(booley_dir_parts.BOOLEY_TOML.under(booley_dir)),
+        "doctor_waivers_sha256": file_sha256_or_none(
+            booley_dir_parts.DOCTOR_WAIVERS_TOML.under(booley_dir)
+        ),
         "sandbox_spec_sha256": _sandbox_spec_sha256(project_root),
     }
 

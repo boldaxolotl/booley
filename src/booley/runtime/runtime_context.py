@@ -12,6 +12,7 @@ import os
 from enum import Enum
 from pathlib import Path
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, linked_worktree_main
 from booley.core.egress_modes import EGRESS_MODES
 from booley.core.host_shell import quote_arg
@@ -64,7 +65,9 @@ def in_hand_written_sandbox() -> bool:
     return runtime_location() is RuntimeLocation.HAND_WRITTEN_SANDBOX
 
 
-def located_worktree_owner(checkout: Path, directories: tuple[str, ...]) -> Path | None:
+def located_worktree_owner(
+    checkout: Path, directories: tuple[booley_dir_parts.BooleyDirPath, ...]
+) -> Path | None:
     """Return the Project whose Booley Directory holds *checkout* in one of *directories*.
 
     Location alone proves it, so unreadable ``/work/...`` Git pointers do not matter.
@@ -72,7 +75,7 @@ def located_worktree_owner(checkout: Path, directories: tuple[str, ...]) -> Path
     for candidate in checkout.parents:
         own = Path(os.path.normpath(candidate.absolute())) / BOOLEY_DIR_NAME
         if (
-            any(checkout.parent == (own / name).resolve() for name in directories)
+            any(checkout.parent == entry.under(own).resolve() for entry in directories)
             and BooleyPaths.for_authoritative_root(candidate).checkout_dir.is_dir()
         ):
             return candidate
@@ -88,7 +91,9 @@ def linked_worktree_owner(checkout: Path) -> Path | None:
     main = linked_worktree_main(checkout)
     if main is not None or not (checkout / ".git").is_file():
         return main
-    return located_worktree_owner(checkout.resolve(), ("worktrees", "t3-worktrees"))
+    return located_worktree_owner(
+        checkout.resolve(), (booley_dir_parts.WORKTREES, booley_dir_parts.T3_WORKTREES)
+    )
 
 
 def booley_init_command(
