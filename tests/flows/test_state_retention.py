@@ -511,7 +511,9 @@ def test_read_only_file_gets_write_permission_and_is_deleted(
             raise PermissionError(13, "read-only", os.fspath(path))
         real_unlink(path, *args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(_retention(), "_BY_DESCRIPTOR", False)  # Windows reaches entries by path
+    monkeypatch.setattr(
+        _retention(), "_BY_DESCRIPTOR", False
+    )  # boundary: Windows has no directory descriptors
     monkeypatch.setattr(os, "unlink", windows_unlink)  # boundary: the platform's delete rule
     _clean(tmp_path, booley_dir, now)
     monkeypatch.setattr(os, "unlink", real_unlink)
@@ -630,9 +632,13 @@ def test_path_walk_without_descriptors_deletes_what_the_descriptor_walk_deletes(
     _back_date(run, 400, now)
     transcript = _transcript(_console(booley_dir), "invocation-a", 400, now)
     _run_folder(lint, 2, 0, now)
-    monkeypatch.setattr(_retention(), "_BY_DESCRIPTOR", False)
+    monkeypatch.setattr(
+        _retention(), "_BY_DESCRIPTOR", False
+    )  # boundary: Windows has no directory descriptors
     if pin == "links-as-themselves":
-        monkeypatch.setattr(_retention(), "_pin", _opens_a_link_itself)
+        monkeypatch.setattr(
+            _retention(), "_pin", _opens_a_link_itself
+        )  # boundary: the Windows handle open
 
     _clean(tmp_path, booley_dir, now)
 
@@ -653,7 +659,7 @@ def test_cleanup_that_cannot_open_the_booley_directory_warns_and_deletes_nothing
     def refuse(path: Path, *, follow: bool = False) -> int:
         raise PermissionError(13, "denied", str(path))
 
-    monkeypatch.setattr(_retention(), "_pin", refuse)
+    monkeypatch.setattr(_retention(), "_pin", refuse)  # boundary: the filesystem refuses the open
     with caplog.at_level(logging.WARNING, logger=_RETENTION_LOGGER):
         _clean(tmp_path, booley_dir, now)
 
