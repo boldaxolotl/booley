@@ -237,8 +237,8 @@ everything. Booley always keeps:
 - a Simulation run you can still
   [resume](FLOW-SIM.md#resuming-an-interrupted-run), and the run a resumed run
   continued from;
-- the latest per-Target copies at the top of `build/flow-reports/`, such as
-  `sim.json`.
+- the latest report copies at the top of `build/flow-reports/`, such as
+  `sim.json` or `synth_<Target>.json`.
 
 Each Flow deletes only its own run folders, so a Flow you no longer run keeps
 its old ones until you delete them. A deleted run can leave an empty
