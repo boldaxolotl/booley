@@ -111,6 +111,19 @@ def _final_path(fd: int, path: Path) -> Path:
     return path if _BY_DESCRIPTOR else windows_directory_path(fd)
 
 
+def _descriptor_path(fd: int) -> Path:
+    """The path directory *fd* is at now, every link resolved; ``OSError`` when the host cannot say."""
+    import fcntl
+
+    try:
+        return Path(f"/proc/self/fd/{fd}").readlink()
+    except OSError:
+        get_path = getattr(fcntl, "F_GETPATH", None)  # macOS has no /proc
+        if get_path is None:
+            raise
+    return Path(os.fsdecode(fcntl.fcntl(fd, get_path, b"\0" * 1024)).split("\0", 1)[0])
+
+
 class _Directory:
     """A directory the cleanup holds open: every deletion goes through it.
 
@@ -170,6 +183,23 @@ class _Directory:
     def names(self) -> list[str]:
         with self._scan() as scan:
             return [entry.name for entry in scan]
+
+    def held_path(self, name: str) -> Path | None:
+        """A path that reads child *name* of this held directory; ``None`` when that cannot be shown.
+
+        Where entries are reached by descriptor, ``self.path`` may run through a link
+        that has since moved, so the path is read back from the descriptor and must
+        name the very entry the descriptor holds.
+        """
+        if not _BY_DESCRIPTOR:
+            return self.path / name  # the final path, below handles that deny renaming
+        try:
+            candidate = _descriptor_path(self._fd) / name
+            held = self.lstat(name)
+            seen = candidate.lstat()
+        except OSError:
+            return None
+        return candidate if (held.st_dev, held.st_ino) == (seen.st_dev, seen.st_ino) else None
 
     def lstat(self, name: str) -> os.stat_result:
         if _BY_DESCRIPTOR:
@@ -402,7 +432,12 @@ def _prune_run(
         return
     tombstone = f"{_TOMBSTONE}{name}"
     with _taken(flow_dir, lock, required=not finished) as taken:
-        if not taken or keeps(flow_dir.path / name):
+        if not taken:
+            return
+        inspected = flow_dir.held_path(
+            name
+        )  # the folder the rename below moves, not a path that may lead elsewhere
+        if inspected is None or keeps(inspected):  # identity unproven: keep it
             return
         try:
             flow_dir.rename(name, tombstone)

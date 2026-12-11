@@ -743,6 +743,111 @@ def test_cleanup_stays_on_the_directory_it_pinned_when_a_link_above_it_moves(
     assert (lints[1] / "1" / "report.json").is_file()
 
 
+@pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="reads a descriptor's path")
+@pytest.mark.parametrize("linked", ["root", "upper"])
+def test_keep_rule_reads_the_tree_it_pinned_when_a_link_above_it_moves(
+    tmp_path: Path, linked: str
+) -> None:
+    from booley.flows.sim.record.run_directory_sweep import mark_resumed, simulation_run_kept
+
+    now = time.time()
+    project = tmp_path / "project"
+    project.mkdir()
+    _booley_dir(project)
+    resumed: list[Path] = []
+    for base in (tmp_path / "first", tmp_path / "second"):
+        (base / "data").mkdir(parents=True)
+        lint = _reports(base / "data") / "lint"
+        old = _run_folder(lint, 1, 400, now)
+        if base.name == "first":
+            mark_resumed(old)  # only the pinned tree holds the run a resume continued
+            _back_date(old, 400, now)
+        resumed.append(old)
+        _run_folder(lint, 2, 0, now)
+    link = tmp_path / "link"
+
+    def point_at(base: Path) -> None:
+        symlink_or_skip(
+            link, base / "data" if linked == "root" else base, target_is_directory=True
+        )
+
+    point_at(tmp_path / "first")
+    calls = 0
+
+    def clock() -> float:  # the start (1) and the first check after the root is held (2)
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            link.unlink()
+            point_at(tmp_path / "second")
+        return 0.0
+
+    _clean(
+        project,
+        link if linked == "root" else link / "data",
+        now,
+        keeps=simulation_run_kept,
+        clock=clock,
+    )
+
+    assert calls > 1
+    assert (resumed[0] / "tool.log").is_file()
+    assert (resumed[1] / "tool.log").is_file()  # the other tree was never the cleanup's
+
+
+def test_run_is_kept_when_its_pinned_path_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not hasattr(os, "O_DIRECTORY"):
+        pytest.skip("reads a descriptor's path")
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    run = _run_folder(_reports(booley_dir) / "lint", 1, 400, now)
+    inspected: list[Path] = []
+
+    def refuse(_self: Path) -> Path:
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(Path, "readlink", refuse)  # boundary: the host does not name descriptors
+    _clean(tmp_path, booley_dir, now, keeps=lambda path: inspected.append(path) or False)
+
+    assert (run / "report.json").is_file()
+    assert not inspected
+
+
+def test_descriptor_path_comes_from_fcntl_where_there_is_no_proc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not hasattr(os, "O_DIRECTORY"):
+        pytest.skip("reads a descriptor's path")
+    import fcntl
+
+    if not Path("/proc/self/fd").is_dir():
+        pytest.skip("the fake answers F_GETPATH from /proc")
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    lint = _reports(booley_dir) / "lint"
+    run = _run_folder(lint, 1, 400, now)
+    _run_folder(lint, 2, 0, now)
+    asked: list[Path] = []
+
+    def refuse(_self: Path) -> Path:
+        raise FileNotFoundError(2, "no /proc")
+
+    real_readlink = Path.readlink
+    monkeypatch.setattr(Path, "readlink", refuse)  # boundary: the host has no /proc
+    monkeypatch.setattr(fcntl, "F_GETPATH", 50, raising=False)  # boundary: macOS only
+    monkeypatch.setattr(
+        fcntl,
+        "fcntl",
+        lambda *args: os.fsencode(real_readlink(Path(f"/proc/self/fd/{args[0]}"))) + b"\0",
+    )  # boundary: macOS answers F_GETPATH
+    _clean(tmp_path, booley_dir, now, keeps=lambda path: asked.append(path) or False)
+
+    assert not run.exists()
+    assert [path.name for path in asked] == ["1"]
+
+
 def _track_descriptors(patch: pytest.MonkeyPatch) -> tuple[list[int], list[int]]:
     """Record every descriptor ``os.open`` returns and every one ``os.close`` closes."""
     opened: list[int] = []
