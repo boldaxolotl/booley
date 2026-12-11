@@ -319,15 +319,18 @@ script lines) as you go.
   the incomplete mapping and mark every affected synthesis Target Yellow;
   Project Setup does not claim completion. Existing Project-authored
   post-inference latch maps are migration evidence only. Do not create a new
-  post-inference mapping as a fallback. Reconcile `[flows.synth].expected_latches`
-  with the evidenced intentional-latch remainder after replacement: it is an
-  allowance, not evidence that replacement occurred.
-- **Structural allowances.** In the plan, record the intentional latches and
-  intentional combinational loops the RTL evidence supports for each of `synth`
-  and `fpga` (`expected_latches` and `expected_comb_loops`); record none where
-  the evidence shows none. Each Flow counts its own way, so confirm a count
-  against that Flow's reported count. Record an `fpga` allowance only when the
-  Project has an FPGA Target: a `[flows.fpga]` table makes Doctor require one.
+  post-inference mapping as a fallback. Record a Synth Waiver only for an
+  intentional latch the evidence shows remains after replacement: a waiver is
+  not evidence that replacement occurred.
+- **Synth Waivers.** In the plan, list each module definition whose RTL
+  holds an intentional latch or combinational loop, as the
+  `[[synth_waivers]]` entry Step 2 writes: the module, its kind (`latch` or
+  `comb_loop`) and the reason the RTL evidence gives; list none where the
+  evidence shows none. One list serves the synth and FPGA Flows. Where an
+  intentional latch or loop shares a module with other logic, propose moving
+  it into a wrapper module that holds nothing else, and waive the wrapper:
+  a waiver accepts every latch or loop of its kind in its module. A
+  multi-driven net is never waivable; record it as an RTL defect.
 - **Testbench style.** Booley scores a simulation by matching a stdout
   sentinel. A self-checking SV/Verilog testbench that prints a clear pass/fail
   line is green: its wording becomes config in Step 2. UVM is fine as long as

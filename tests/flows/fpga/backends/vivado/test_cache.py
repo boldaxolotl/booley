@@ -21,9 +21,13 @@ from tests.flows.fpga.vivado_fake import (
 )
 
 
-def _artifacts(root: Path, *, bitstream: bool = True) -> None:
+def _artifacts(root: Path, *, bitstream: bool = True, trace: bool = True) -> None:
     impl = root / "demo.runs" / "impl_1"
     impl.mkdir(parents=True)
+    if trace:
+        synth = root / "demo.runs" / "synth_1"
+        synth.mkdir()
+        (synth / "booley_structural_findings.txt").write_bytes(b"")
     for name, text in (
         ("top_utilization_placed.rpt", "util"),
         ("top_timing_summary_routed.rpt", "timing"),
@@ -64,19 +68,21 @@ def _resolved(root: Path) -> ResolvedTarget:
     )
 
 
-@pytest.mark.parametrize("change", ["source", "parameter", "recipe", "synth-waivers"])
+@pytest.mark.parametrize("change", ["source", "parameter", "recipe", "waived-modules"])
 def test_input_fingerprint_changes_with_each_input(tmp_path: Path, change: str) -> None:
     resolved = _resolved(tmp_path)
     edam = {"name": "fpga_demo", "toplevel": "top", "tool_options": {"part": "p"}}
-    before = fpga_cache.input_fingerprint(resolved, edam, out_of_context=False, recipe_sha256="a")
+    before = fpga_cache.input_fingerprint(
+        resolved, edam, out_of_context=False, recipe_sha256="a", synth_waiver_modules=()
+    )
     recipe = "b" if change == "recipe" else "a"
     if change == "source":
         (tmp_path / "rtl.sv").write_text("module top; wire changed; endmodule\n", encoding="utf-8")
     if change == "parameter":
         width = {"datatype": "int", "paramtype": "vlogparam", "default": 16}
         resolved = replace(resolved, parameters={"WIDTH": width})
-    # The flag off (None), on without waivers, and on keeping one module all differ.
-    traces = [(), ("ro",)] if change == "synth-waivers" else [None]
+    # No waived module and one kept module differ.
+    traces = [("ro",), ("ro", "icg")] if change == "waived-modules" else [()]
     after = {
         fpga_cache.input_fingerprint(
             resolved, edam, out_of_context=False, recipe_sha256=recipe, synth_waiver_modules=trace
@@ -88,20 +94,22 @@ def test_input_fingerprint_changes_with_each_input(tmp_path: Path, change: str) 
 
 
 def test_structural_cache_carries_the_trace(tmp_path: Path) -> None:
-    _artifacts(tmp_path)
+    _artifacts(tmp_path, trace=False)
     evidence = _run_evidence()
-    store = {"require_bitstream": True, "producer_evidence": evidence, "structural": True}
+    store = {"require_bitstream": True, "producer_evidence": evidence}
     assert not fpga_cache.store(tmp_path, "a" * 64, **store)
 
     synth = tmp_path / "demo.runs" / "synth_1"
     synth.mkdir()
-    (synth / "booley_structural_findings.txt").write_bytes(b"BOOLEY_STRUCTURAL\tlatch\n")
+    trace = synth / "booley_structural_findings.txt"
+    trace.write_bytes(b"BOOLEY_STRUCTURAL\tlatch\n")
     assert fpga_cache.store(tmp_path, "a" * 64, **store)
-    hit = fpga_cache.load(tmp_path, "a" * 64, require_bitstream=True, structural=True)
+    hit = fpga_cache.load(tmp_path, "a" * 64, require_bitstream=True)
 
     assert hit is not None
     assert hit.structural_text == "BOOLEY_STRUCTURAL\tlatch\n"
     assert "BOOLEY_STRUCTURAL" not in hit.report_text
+    trace.unlink()
     assert fpga_cache.load(tmp_path, "a" * 64, require_bitstream=True) is None
 
 
@@ -296,12 +304,18 @@ def test_default_payload_has_no_reachable_files(
         # Private: the hashed payload is not observable, so only the walk's absence
         # shows that a Project without reachable folders keeps its earlier cache key.
         guard.setattr(fpga_cache, "_reachable_file_evidence", _forbidden_walk)
-        plain = fpga_cache.input_fingerprint(resolved, {}, out_of_context=False)
+        plain = fpga_cache.input_fingerprint(
+            resolved, {}, out_of_context=False, synth_waiver_modules=()
+        )
         assert plain == fpga_cache.input_fingerprint(
-            resolved, {}, out_of_context=False, reachable_dirs=()
+            resolved, {}, out_of_context=False, reachable_dirs=(), synth_waiver_modules=()
         )
     assert plain != fpga_cache.input_fingerprint(
-        resolved, {}, out_of_context=False, reachable_dirs=(resolved.build_root / "src" / "inc",)
+        resolved,
+        {},
+        out_of_context=False,
+        reachable_dirs=(resolved.build_root / "src" / "inc",),
+        synth_waiver_modules=(),
     )
 
 
@@ -317,7 +331,11 @@ def test_reachable_files_walk_is_bounded_outside_build_root(tmp_path: Path) -> N
 
     def key() -> str:
         return fpga_cache.input_fingerprint(
-            resolved, {}, out_of_context=False, reachable_dirs=(inside, user)
+            resolved,
+            {},
+            out_of_context=False,
+            reachable_dirs=(inside, user),
+            synth_waiver_modules=(),
         )
 
     base = key()
@@ -337,8 +355,10 @@ def test_reachable_files_tolerate_missing_user_folder(tmp_path: Path) -> None:
     empty.mkdir()
     gone = tmp_path / "does-not-exist"
     assert fpga_cache.input_fingerprint(
-        resolved, {}, out_of_context=False, reachable_dirs=(gone,)
-    ) == fpga_cache.input_fingerprint(resolved, {}, out_of_context=False, reachable_dirs=(empty,))
+        resolved, {}, out_of_context=False, reachable_dirs=(gone,), synth_waiver_modules=()
+    ) == fpga_cache.input_fingerprint(
+        resolved, {}, out_of_context=False, reachable_dirs=(empty,), synth_waiver_modules=()
+    )
 
 
 def test_reachable_file_unreadable_is_keyed_as_missing(
@@ -352,10 +372,10 @@ def test_reachable_file_unreadable_is_keyed_as_missing(
     empty = tmp_path / "empty"
     empty.mkdir()
     readable = fpga_cache.input_fingerprint(
-        resolved, {}, out_of_context=False, reachable_dirs=(user,)
+        resolved, {}, out_of_context=False, reachable_dirs=(user,), synth_waiver_modules=()
     )
     without_file = fpga_cache.input_fingerprint(
-        resolved, {}, out_of_context=False, reachable_dirs=(empty,)
+        resolved, {}, out_of_context=False, reachable_dirs=(empty,), synth_waiver_modules=()
     )
     # No portable file is listed as a regular file yet fails to open
     # (root and Windows ignore a chmod 000), so the one hashing call is replaced.
@@ -368,7 +388,7 @@ def test_reachable_file_unreadable_is_keyed_as_missing(
 
     monkeypatch.setattr(fpga_cache, "file_sha256_and_size", _locked_only)
     with_locked = fpga_cache.input_fingerprint(
-        resolved, {}, out_of_context=False, reachable_dirs=(user,)
+        resolved, {}, out_of_context=False, reachable_dirs=(user,), synth_waiver_modules=()
     )
     assert with_locked != without_file  # the unreadable file is still in the key
     assert with_locked != readable  # and its entry differs from the readable one

@@ -371,7 +371,8 @@ class TestBoundaryOutput:
         assert outcome.diagnostics.structural.complete is True
         assert outcome.diagnostics.structural.comb_loops == 0
         assert outcome.diagnostics.structural.multi_driven == 1
-        assert outcome.diagnostics.warnings.advisory_warnings == 2
+        # Synth Waivers judge the loop and the net: only OpenROAD's warning is advisory.
+        assert outcome.diagnostics.warnings.advisory_warnings == 1
         loop = next(
             group
             for group in outcome.diagnostics.warnings.representatives
@@ -707,7 +708,7 @@ def test_stage_checks_are_classified_from_python(tmp_path, monkeypatch, case):
     expected = {
         "missing_tool": [],
         "missing_liberty": ["sv2v"],
-        "missing_pdk": ["sv2v", "yosys"],
+        "missing_pdk": ["sv2v", "yosys", "yosys"],  # synthesis, then the structure check
         "missing_read_slang": ["probe"],
         "missing_output": ["sv2v"],
         "abnormal_termination": ["sv2v", "yosys"],
@@ -803,7 +804,7 @@ def test_generated_fake_generic_master_latch_design_failure(tmp_path, monkeypatc
     assert metrics.infra_error == ""
     assert metrics.latches == metrics.unexpected_latches == 8
     assert "$_DLATCH_P_" in metrics.failure_output
-    assert "actual=8, expected=0, excess=8" in metrics.failure_output
+    assert "8 latches (actual=8; types: $_DLATCH_P_=8)" in metrics.failure_output
     assert metrics.yosys_complete is True
     assert metrics.timing_complete is False
     assert metrics.ppa_complete is False

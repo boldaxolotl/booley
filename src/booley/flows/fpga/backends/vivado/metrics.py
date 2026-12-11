@@ -124,12 +124,6 @@ class FpgaMetrics:
     latches: int = 0
     comb_loops: int = 0
     multi_driven: int = 0
-    #: Latches / combinational loops the design is declared to contain on
-    #: purpose (``[flows.fpga].expected_latches`` / ``expected_comb_loops``).
-    #: Raw counts are always reported; only the excess is critical. A judged run
-    #: leaves both at 0 and never reads them.
-    expected_latches: int = 0
-    expected_comb_loops: int = 0
     returncode: int = 0
     route_completed: bool = False
     timed_out: bool = False
@@ -152,12 +146,12 @@ class FpgaMetrics:
     run_evidence: dict[str, Any] = field(default_factory=dict)
     #: Current run consuming a prior producer's cached artifacts.
     cache_consumer_run_id: str = ""
-    #: Latch cells and loop or multiple-driver alerts traced to modules while the
-    #: ``synth-waivers`` Feature Flag is on (ADR 0109). ``None`` means no complete
-    #: trace (flag off, or synthesis wrote no fresh trace file); ``()`` means a
-    #: trace that found nothing.
+    #: Latch cells and loop or multiple-driver alerts traced to modules (ADR 0109).
+    #: ``None`` means no complete trace (synthesis wrote no fresh trace file);
+    #: ``()`` means a trace that found nothing.
     structural_findings: tuple[synth_waivers.StructuralFinding, ...] | None = None
-    #: The checkout's Synth Waivers; set only while its ``synth-waivers`` flag is on.
+    #: The checkout's Synth Waivers; None only for metrics rebuilt from an unjudged
+    #: stored baseline, which raw counts judge.
     synth_waivers: tuple[waiver_config.SynthWaiver, ...] | None = None
 
     def flow_metrics(self) -> FlowMetricValues:
@@ -192,29 +186,24 @@ class FpgaMetrics:
 
     @property
     def unexpected_latches(self) -> int:
-        """Latches beyond the declared intentional count, or unwaived when judged."""
-        return self._unexpected(
-            synth_waivers.StructuralFindingKind.LATCH, self.latches - self.expected_latches
-        )
+        """Latches no Synth Waiver accepts; every latch of an unjudged stored baseline."""
+        return self._unexpected(synth_waivers.StructuralFindingKind.LATCH, self.latches)
 
     @property
     def unexpected_comb_loops(self) -> int:
-        """Combinational loops beyond the declared count, or unwaived when judged."""
-        return self._unexpected(
-            synth_waivers.StructuralFindingKind.COMB_LOOP,
-            self.comb_loops - self.expected_comb_loops,
-        )
+        """Combinational loops no Synth Waiver accepts; every loop of an unjudged baseline."""
+        return self._unexpected(synth_waivers.StructuralFindingKind.COMB_LOOP, self.comb_loops)
 
-    def _unexpected(self, kind: synth_waivers.StructuralFindingKind, excess: int) -> int:
+    def _unexpected(self, kind: synth_waivers.StructuralFindingKind, raw: int) -> int:
         """A judged run counts its unwaived findings of *kind* (none without a trace)."""
         if not self.judged:
-            return max(0, excess)
+            return max(0, raw)
         match = self.synth_waiver_match
         return 0 if match is None else sum(finding.kind is kind for finding in match.unwaived)
 
     @property
     def judged(self) -> bool:
-        """Whether Synth Waivers, not the declared counts, judge latches and loops."""
+        """Whether Synth Waivers judge latches and loops; false only for an old stored baseline."""
         return self.synth_waivers is not None
 
     @property
@@ -241,20 +230,14 @@ class FpgaMetrics:
         )
 
     def critical_summary(self) -> str:
-        """Name each unwaived finding, or each critical count with its actual, expected, excess."""
+        """Name each unwaived finding, or each critical count of an unjudged stored baseline."""
         if self.judged:
             return self._judged_critical_summary()
         parts = []
-        if self.unexpected_latches:
-            parts.append(
-                f"{self.latches} latches (actual={self.latches}, "
-                f"expected={self.expected_latches}, excess={self.unexpected_latches})"
-            )
-        if self.unexpected_comb_loops:
-            parts.append(
-                f"{self.comb_loops} comb loops (actual={self.comb_loops}, "
-                f"expected={self.expected_comb_loops}, excess={self.unexpected_comb_loops})"
-            )
+        if self.latches:
+            parts.append(f"{self.latches} latches")
+        if self.comb_loops:
+            parts.append(f"{self.comb_loops} comb loops")
         if self.multi_driven:
             parts.append(f"{self.multi_driven} multi-driven")
         return ", ".join(parts)

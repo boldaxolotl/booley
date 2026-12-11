@@ -501,10 +501,8 @@ def _validate_baseline_per_clock(raw: Any) -> dict[str, dict[str, float | None]]
 
 _STRUCTURAL_KEYS = (
     "latches",
-    "expected_latches",
     "unexpected_latches",
     "comb_loops",
-    "expected_comb_loops",
     "unexpected_comb_loops",
     "multi_driven",
 )

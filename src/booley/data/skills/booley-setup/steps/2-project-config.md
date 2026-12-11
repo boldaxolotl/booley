@@ -423,10 +423,8 @@ Step 4's final gate:
 
 Implement only the approved Project-wide mapping from Step 0. The Target owns
 its filesets, defines, parameters, and top; the synthesis Flow owns its current
-reference Liberty/LEF selection; and `booley.toml` owns the existing
-structural allowances (`expected_latches` and `expected_comb_loops` under
-`[flows.synth]` and `[flows.fpga]`). Neither gains Tech Cell Replacement
-configuration.
+reference Liberty/LEF selection; and `booley.toml` owns the Synth Waivers
+(`[[synth_waivers]]`). Neither gains Tech Cell Replacement configuration.
 
 - Preserve a semantically valid direct library-cell instantiation or existing
   Project mechanism when the plan selected it. Configure documented
@@ -444,9 +442,8 @@ configuration.
   separate from synthesis-only declarations in appropriately scoped filesets.
 - Treat an existing Project-authored post-inference latch map as migration
   evidence only. Do not author or recommend a new post-inference latch-map
-  fallback. Set `[flows.synth].expected_latches` only to the evidenced
-  intentional-latch remainder after replacement; a passing allowance is not
-  replacement evidence.
+  fallback. Write a Synth Waiver only for an evidenced intentional latch that
+  remains after replacement; a passing waiver is not replacement evidence.
 
 If the approved plan records an incomplete mechanism or Yellow Target, leave
 that status visible and preserve vendored/upstream RTL. Do not silently edit
@@ -721,12 +718,12 @@ run. Full rules: `/booley-docs/TESTS.md`.
 
 What goes here:
 
-- **Structural allowances — only evidenced counts.** `[flows.synth]` and
-  `[flows.fpga]` each accept `expected_latches` and `expected_comb_loops`. Write
-  a value only from the intentional counts the plan recorded from RTL evidence;
-  leave a key unset when the plan records none, and never raise an allowance to
-  make a run pass: the count is a claim about the design, and one more than
-  declared still fails.
+- **Synth Waivers — only evidenced entries.** Write one top-level
+  `[[synth_waivers]]` entry (`module`, `kind` = `latch` or `comb_loop`,
+  `reason`) for each module and kind the plan recorded from RTL evidence,
+  and none when the plan records none. Never add a waiver to make a run
+  pass: a failing run prints a ready-to-paste entry, but each entry is a
+  claim about the design that review approves.
 - **Additional Protected Inputs — write only what the human agreed to.**
   `[project].protected_inputs` lists the tracked recipe file a hook or generator
   invokes and the stimulus sources that recipe consumes. A Measurement reports

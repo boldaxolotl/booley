@@ -221,11 +221,11 @@ Actionable warnings (dispositions `advisory` and `structural`) set
 `implementation.status.grade` to `warn` but keep `passed: true`. Located
 frontend warnings are counted too and never set `warn`.
 
-A loop or multi-driven warning from an earlier pass that the completed
-structural checks no longer find carries a `rationale` and is `advisory`:
-optimization removed the structure, which is not a review of the RTL.
-A loop warning is `informational` instead while the run's count of them is
-within `[flows.synth].expected_comb_loops`; multi-driven has no allowance.
+Loop and multi-driven warnings are `informational`: Synth Waivers decide
+each latch, loop and multi-driven net from the structure check. One from an
+earlier pass that the completed structural checks no longer find also
+carries a `rationale`: optimization removed the structure, and the waivers
+judge the design before optimization.
 
 ## `fpga`
 

@@ -279,27 +279,6 @@ def test_cache_hit_omits_unauthenticated_shared_flow_log(
 
 
 @_EDALIZE_LEAKS_HANDLE
-def test_cached_route_reused_only_within_latch_allowance(
-    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution
-) -> None:
-    """A cached route with one latch is reused only while the allowance covers it."""
-    resolution.edit = _exported
-    _write_project_config(tmp_path, execution_lines="expected_latches = 1\n")
-    vivado.answer(metrics={"latch_count": 1})
-    first, _ = _run_fpga(tmp_path)
-    second, report = _run_fpga(tmp_path)
-    assert (first.exit_code, second.exit_code, report["cached"]) == (EXIT_SUCCESS,) * 2 + (True,)
-    assert len(vivado.calls()) == 1
-
-    (tmp_path / ".booley" / "booley.toml").write_bytes(b"[jobs.seats]\nvivado = 1\n[flows.fpga]\n")
-    third, report = _run_fpga(tmp_path)
-
-    assert third.exit_code == EXIT_FAILURE
-    assert report["cached"] is False
-    assert len(vivado.calls()) == 2
-
-
-@_EDALIZE_LEAKS_HANDLE
 def test_numbered_log_publication_failure_does_not_skip_cache_store(
     tmp_path: Path, vivado: FakeVivado, resolution: _Resolution
 ) -> None:
@@ -635,43 +614,6 @@ def test_dry_run_reports_no_target_metadata_when_later_target_setup_fails(
     assert list(work_root_for(tmp_path, "fpga", "default").parent.glob(".plan-*")) == []
 
 
-@pytest.mark.parametrize(
-    ("noun", "actual", "declared", "allowed", "excess"),
-    [
-        pytest.param("latch", 2, "2", 2, 0, id="latch-within"),
-        pytest.param("latch", 3, "2", 2, 1, id="latch-excess"),
-        pytest.param("loop", 2, "2", 2, 0, id="loop-within"),
-        pytest.param("loop", 3, "2", 2, 1, id="loop-excess"),
-        pytest.param("latch", 1, None, 0, 1, id="unset-latch"),
-        pytest.param("loop", 1, None, 0, 1, id="unset-loop"),
-        pytest.param("latch", 1, "true", 0, 1, id="malformed"),
-    ],
-)
-def test_structural_allowance_gates_latches_and_loops(
-    tmp_path: Path, vivado: FakeVivado, noun, actual, declared, allowed, excess
-) -> None:
-    """Pass at the declared count, fail above it, and stay strict when it is unset or malformed."""
-    plural = {"latch": "latches", "loop": "comb_loops"}[noun]
-    count_key = {"latch": "latch_count", "loop": "comb_loop_count"}[noun]
-    knob = f"expected_{plural}"
-    _write_project_config(tmp_path, execution_lines=f"{knob} = {declared}\n" if declared else "")
-    vivado.answer(metrics={count_key: actual})
-
-    result, report = _run_fpga(tmp_path)
-
-    assert result.exit_code == (EXIT_FAILURE if excess else EXIT_SUCCESS)
-    conditions = report["implementation"]["conditions"]
-    assert conditions[knob] == allowed
-    assert conditions[f"unexpected_{plural}"] == excess
-    assert conditions["has_critical"] is bool(excess)
-    assert report["passed"] is not bool(excess)
-    if excess:
-        detail = f"actual={actual}, expected={allowed}, excess={excess}"
-        assert detail in result.report_text
-        reasons = report["implementation"]["status"]["failure_reasons"]
-        assert any(detail in reason for reason in reasons)
-
-
 def test_profile_patch_precedes_out_of_context_and_is_idempotent(tmp_path: Path) -> None:
     """Each Tcl patch lands once however often it is applied, the profile first."""
     tcl = tmp_path / "fpga_t.tcl"
@@ -756,6 +698,8 @@ def test_resolution_forwards_sources_top_and_defines(
         f"set_property include_dirs [list {up}rtl/include .] [get_filesets sources_1]",
         "set_property top dut_top [current_fileset]",
         "set_property source_mgmt_mode None [current_project]",
+        "set_property STEPS.SYNTH_DESIGN.TCL.POST [file normalize [file join [file dirname "
+        "[info script]] booley_structural_trace.tcl]] [get_runs synth_1]",
     ]
 
 
@@ -838,26 +782,18 @@ _RECORDED_TRACE = (
 )
 
 
-def _waive_ro_and_icg(project: Path, *, flag: bool) -> None:
-    """List three Synth Waivers over two modules, with the Feature Flag on or off."""
+def _waive_ro_and_icg(project: Path) -> None:
+    """List three Synth Waivers over two modules."""
     toml = project / ".booley" / "booley.toml"
-    features = b'[features]\nenable = ["synth-waivers"]\n' if flag else b""
-    toml.write_bytes(features + toml.read_bytes() + _SYNTH_WAIVERS)
+    toml.write_bytes(toml.read_bytes() + _SYNTH_WAIVERS)
 
 
-@pytest.mark.parametrize(
-    "flag", [pytest.param(True, id="flag-on"), pytest.param(False, id="flag-off")]
-)
-def test_synth_waiver_trace_follows_the_flag(
-    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution, flag: bool
+def test_synth_waiver_trace_is_always_added(
+    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution
 ) -> None:
     _write_project_config(tmp_path)
-    _waive_ro_and_icg(tmp_path, flag=flag)
+    _waive_ro_and_icg(tmp_path)
     resolution.edit = _with_options(out_of_context=True)
-
-    if flag:
-        # A judged run needs a complete trace; an empty one found nothing.
-        vivado.answer(synth={_TRACE_FILE: ""})
 
     outcome, _ = _run_fpga(tmp_path, "--ppa-profile", "compact")
 
@@ -865,12 +801,6 @@ def test_synth_waiver_trace_follows_the_flag(
     work_root = work_root_for(tmp_path, "fpga", "default")
     tcl = _project_tcl(tmp_path)
     xdc = work_root / "booley_synth_waivers.xdc"
-    assert xdc.is_file() is flag
-    if not flag:
-        assert not (work_root / "booley_structural_trace.tcl").exists()
-        assert "booley_structural_trace" not in tcl
-        assert "booley_synth_waivers" not in tcl
-        return
     kept = re.findall(r"KEEP_HIERARCHY TRUE .*ORIG_REF_NAME == (\w+) ", xdc.read_text("utf-8"))
     assert kept == ["icg", "ro_wrap"]
     hook = tcl.index("STEPS.SYNTH_DESIGN.TCL.POST")
@@ -890,16 +820,13 @@ def _recorded_trace(*picks: tuple[str, str]) -> str:
 
 
 def _judge_with(project: Path, *waivers: tuple[str, str, str]) -> None:
-    """Turn the synth-waivers flag on and list *waivers* as ``(module, kind, reason)``."""
+    """List *waivers* as ``(module, kind, reason)``."""
     entries = "".join(
         f'\n[[synth_waivers]]\nmodule = "{module}"\nkind = "{kind}"\nreason = "{reason}"\n'
         for module, kind, reason in waivers
     )
     (project / ".booley" / "booley.toml").write_bytes(
-        (
-            '[features]\nenable = ["synth-waivers"]\n\n[jobs.seats]\nvivado = 1\n\n'
-            f"[flows.fpga]\n{entries}"
-        ).encode()
+        (f"[jobs.seats]\nvivado = 1\n\n[flows.fpga]\n{entries}").encode()
     )
 
 
@@ -1066,7 +993,7 @@ def test_synth_waivers_refuse_the_fpga_expected_keys(
     tmp_path: Path, vivado: FakeVivado, key: str
 ) -> None:
     _write_project_config(tmp_path, execution_lines=f"{key} = 1\n")
-    _waive_ro_and_icg(tmp_path, flag=True)
+    _waive_ro_and_icg(tmp_path)
 
     outcome, _ = _run_fpga(tmp_path)
 
@@ -1474,6 +1401,7 @@ def test_route_not_reached_reports_the_failure_and_its_artifacts(
         returncode=1,
         stdout="make: Entering directory\n| Slice LUTs | 10 |\nmake: Leaving directory",
         stderr="ERROR: no rule to make target. Stop.\n",
+        synth={},
     )
 
     outcome, report = _run_fpga(tmp_path)
@@ -2025,6 +1953,8 @@ def test_baseline_summary_rows_notes_and_result(
             },
             {},
         ],
+        synth=[{_TRACE_FILE: ""}] * 4
+        + [{_TRACE_FILE: _recorded_trace(("latch", "u_ib/q_reg"))}, {_TRACE_FILE: ""}],
     )
 
     outcome, _ = _run_fpga(tmp_path, "--baseline", "HEAD", targets="default,tight,design")
@@ -2395,6 +2325,12 @@ def _setup_fpga_reuse_project(
     return temp_root, project, revision, runs
 
 
+def _unjudged_payload(payload: dict) -> dict:
+    """A payload stored before Synth Waivers judged FPGA runs: its counts give its verdict."""
+    payload["conditions"].pop("synth_waivers_judged")
+    return payload
+
+
 @pytest.mark.parametrize("verdict", ["met", "unmet"])
 def test_fpga_baseline_reuses_stored_measurement_run(
     tmp_path: Path, resolution: _Resolution, monkeypatch: pytest.MonkeyPatch, verdict: str
@@ -2424,7 +2360,7 @@ def test_fpga_baseline_reuses_stored_measurement_run(
         flow="fpga",
         target="default",
         identity=fresh_report["baseline_target_identity"],
-        payload=baseline_payload_from_report(fresh_report, flow="fpga"),
+        payload=_unjudged_payload(baseline_payload_from_report(fresh_report, flow="fpga")),
         run_id=run_id,
         verdict=Verdict.MET if verdict == "met" else Verdict.UNMET,
     )
@@ -2495,7 +2431,7 @@ def test_fpga_baseline_falls_back_to_fresh_worktree(
     extra: list[str] = []
     if reason == "judged_payload":
         # Synth Waivers judged it; its counts alone cannot reproduce that verdict.
-        payload["conditions"]["synth_waivers_judged"] = True
+        assert payload["conditions"]["synth_waivers_judged"] is True
         write_stored_baseline_run(
             project,
             revision,
@@ -2514,7 +2450,7 @@ def test_fpga_baseline_falls_back_to_fresh_worktree(
             flow="fpga",
             target="default",
             identity=identity,
-            payload=payload,
+            payload=_unjudged_payload(payload),
             reason=reason,
         )
     shutil.rmtree(work_root_for(project, "fpga", "default"), ignore_errors=True)

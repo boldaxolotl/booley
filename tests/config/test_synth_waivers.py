@@ -1,4 +1,4 @@
-"""Synth Waiver list: parsed from ``[[synth_waivers]]`` only behind the ``synth-waivers`` flag."""
+"""Synth Waiver list: parsed from ``[[synth_waivers]]`` in ``booley.toml``."""
 
 from __future__ import annotations
 
@@ -10,8 +10,6 @@ from tests.harness.doctor_run_support import write_project
 
 from booley.harness.setup import readiness
 
-ON = frozenset({"synth-waivers"})
-
 
 def _entry(**overrides: Any) -> dict[str, Any]:
     entry: dict[str, Any] = {"module": "icg_wrap", "kind": "latch", "reason": "clock gate"}
@@ -19,20 +17,12 @@ def _entry(**overrides: Any) -> dict[str, Any]:
     return entry
 
 
-@pytest.mark.parametrize(
-    ("flag", "kind"),
-    [("off", "latchy"), ("on", "latchy"), ("on", "latch")],
-    ids=["off", "on", "on-valid"],
-)
-def test_doctor_reads_synth_waivers_only_with_the_flag(
-    tmp_path, monkeypatch, feature_flags, flag, kind
-):
+@pytest.mark.parametrize("kind", ["latchy", "latch"])
+def test_doctor_validates_synth_waivers(tmp_path, monkeypatch, kind):
     from booley.config.synth_waivers import SynthWaiver, SynthWaiverKind, parse_synth_waivers
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     booley_dir = write_project(tmp_path)
-    if flag == "on":
-        feature_flags.enable(booley_dir, "synth-waivers")
     toml = booley_dir / "booley.toml"
     waivers = f'\n[[synth_waivers]]\nmodule = "icg"\nkind = "{kind}"\nreason = "why"\n'
     toml.write_bytes((toml.read_bytes().decode("utf-8") + waivers).encode())
@@ -42,24 +32,14 @@ def test_doctor_reads_synth_waivers_only_with_the_flag(
     unknown = [f for f in findings if f.check_id == "config.unknown-table"]
     failed = [f for f in findings if f.severity == "fail" and "synth_waivers" in f.message]
     data = tomllib.loads(toml.read_text("utf-8"))
-    if flag == "off":
-        assert parse_synth_waivers(data, frozenset()) == ()
-        assert [(f.subject, f.severity) for f in unknown] == [("synth_waivers", "warn")]
-        assert failed == []
-    elif kind == "latch":
+    if kind == "latch":
         assert (unknown, failed) == ([], [])
-        assert parse_synth_waivers(data, ON) == (SynthWaiver("icg", SynthWaiverKind.LATCH, "why"),)
+        assert parse_synth_waivers(data) == (SynthWaiver("icg", SynthWaiverKind.LATCH, "why"),)
     else:
         assert unknown == []
         assert len(failed) == 1
         assert "[[synth_waivers]] entry 1" in failed[0].message
         assert "latchy" in failed[0].message
-
-
-def test_synth_waivers_flag_off_reads_nothing():
-    from booley.config.synth_waivers import parse_synth_waivers
-
-    assert parse_synth_waivers({"synth_waivers": "garbage"}, frozenset()) == ()
 
 
 def test_valid_synth_waivers_load_in_order():
@@ -73,12 +53,12 @@ def test_valid_synth_waivers_load_in_order():
         ]
     }
 
-    assert parse_synth_waivers(data, ON) == (
+    assert parse_synth_waivers(data) == (
         SynthWaiver("icg_wrap", SynthWaiverKind.LATCH, "clock gate"),
         SynthWaiver("ro", SynthWaiverKind.COMB_LOOP, "ring oscillator"),
         SynthWaiver("icg_wrap", SynthWaiverKind.COMB_LOOP, "same module, other kind"),
     )
-    assert parse_synth_waivers({}, ON) == ()
+    assert parse_synth_waivers({}) == ()
 
 
 @pytest.mark.parametrize(
@@ -132,7 +112,7 @@ def test_malformed_synth_waiver_is_an_error_naming_the_entry(entries, fragment):
     from booley.config.synth_waivers import SynthWaiverConfigError, parse_synth_waivers
 
     with pytest.raises(SynthWaiverConfigError, match=fragment):
-        parse_synth_waivers({"synth_waivers": entries}, ON)
+        parse_synth_waivers({"synth_waivers": entries})
 
 
 _EXPECTED_KEYS = [
@@ -155,13 +135,10 @@ def _declare_expected_key(booley_dir, flow: str, key: str) -> None:
 
 
 @pytest.mark.parametrize(("flow", "key"), _EXPECTED_KEYS)
-def test_doctor_refuses_expected_keys_with_the_flag(
-    tmp_path, monkeypatch, feature_flags, flow, key
-):
+def test_doctor_refuses_expected_keys(tmp_path, monkeypatch, flow, key):
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     booley_dir = write_project(tmp_path)
     _declare_expected_key(booley_dir, flow, key)
-    feature_flags.enable(booley_dir, "synth-waivers")
 
     findings = readiness.load_project(tmp_path).report.findings
 
@@ -169,14 +146,3 @@ def test_doctor_refuses_expected_keys_with_the_flag(
     assert len(failed) == 1
     assert f"[flows.{flow}].{key}" in failed[0].message
     assert "[[synth_waivers]]" in failed[0].message
-
-
-@pytest.mark.parametrize(("flow", "key"), _EXPECTED_KEYS)
-def test_doctor_accepts_expected_keys_without_the_flag(tmp_path, monkeypatch, flow, key):
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    booley_dir = write_project(tmp_path)
-    _declare_expected_key(booley_dir, flow, key)
-
-    findings = readiness.load_project(tmp_path).report.findings
-
-    assert [f for f in findings if f.severity == "fail" and key in f.message] == []

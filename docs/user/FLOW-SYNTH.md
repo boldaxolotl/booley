@@ -117,7 +117,7 @@ sanitized file name with a hash suffix.
 |---|---|---:|
 | `PASS` | Synthesis finished, the netlist is clean, timing is met. | `0` |
 | `WARN` | Timing is violated or the EDA tools reported actionable warnings. | `0` |
-| `FAIL` | The design cannot be synthesized, or the final netlist has latches beyond `expected_latches`, combinational loops beyond `expected_comb_loops`, multi-driven nets, logic that never became cells, or a tristate port with no tristate buffer in the cell library; or timing is violated while `fail_on_timing_violation = true`. | `1` |
+| `FAIL` | The design cannot be synthesized; it has a latch or combinational loop that no [Synth Waiver](#synth-waivers) accepts, or a multi-driven net; the final netlist has logic that never became cells, or a tristate port with no tristate buffer in the cell library; or timing is violated while `fail_on_timing_violation = true`. | `1` |
 | `ERROR` | No verdict: missing constraints, bad configuration, timeout, out of memory, or a crash. | `2` |
 
 A timing violation is `WARN` by default, unlike an
@@ -126,18 +126,10 @@ timing is an estimate, and early constraints are often placeholders. Set
 [`fail_on_timing_violation`](#configuration-flowssynth) to make it `FAIL`.
 
 Warnings known to be harmless, and warnings Yosys reports against your own
-source lines, are counted but don't cause `WARN`. A loop or multi-driven
-warning is still checked and can fail the run. A loop within
-`expected_comb_loops` doesn't fail the run, but Yosys still prints its
-warning, so the run ends `WARN` rather than `PASS`.
-
-Optimization can remove a combinational loop or a multi-driven net before the
-final netlist. Its warning still ends the run `WARN`: the tool dropped the
-logic, and nobody has checked that the RTL means what was kept. Review the RTL
-the warning names and fix it. For a removed loop you accept, declare its
-warnings with
-[`expected_comb_loops`](#configuration-flowssynth): they are then listed as
-notes and don't cause `WARN`.
+source lines, are counted but don't cause `WARN`. Loop and multi-driven
+warnings don't cause `WARN` either: [Synth Waivers](#synth-waivers) decide
+each latch, loop and multi-driven net, and a warning about one that
+optimization removed says so.
 
 ### Tristate buses
 
@@ -165,6 +157,57 @@ After a physical synthesis run, ask the Developer Agent to use OpenROAD and the
 run's register-to-register timing report to trace the logic feeding the most
 timing-critical endpoints. Ask for the cell count and area of each fan-in cone,
 and keep hierarchy if you want to identify the modules involved.
+
+## Synth Waivers
+
+A latch or a combinational loop fails the run unless a Synth Waiver accepts
+it. Most are mistakes, such as a signal an `always_comb` block assigns in
+only some branches. A few are on purpose, such as the latch in a clock gate
+or the loop of a ring oscillator. A Synth Waiver lets one module hold them,
+with the reason, in `.booley/booley.toml`; it is reviewed and merged like
+any other change:
+
+```toml
+[[synth_waivers]]
+module = "icg_wrap"   # the module name in the RTL, not an instance name
+kind = "latch"        # latch or comb_loop
+reason = "Clock gate: the latch holds the enable while the clock is high"
+
+[[synth_waivers]]
+module = "ring_osc"
+kind = "comb_loop"
+reason = "Ring oscillator for the entropy source"
+```
+
+Each entry needs all three fields, and a module takes at most one entry per
+kind. `booley doctor` and every synthesis and FPGA run refuse a list with a
+mistake and name the entry.
+
+A waiver accepts every latch, or every loop, in every instance of its module,
+in every Target, in synthesis and in
+[FPGA builds](FLOW-FPGA.md#synth-waivers-in-fpga-builds). It never accepts:
+
+- A loop whose cells are not all in one instance of a waived module, such as
+  a loop through two instances, even when both modules are waived.
+- A latch or loop Booley cannot trace to a module.
+- A multi-driven net. Fix its drivers.
+
+Put each intentional latch or loop in a small wrapper module that holds
+nothing else, and waive that module. A waiver also accepts a second,
+accidental latch or loop in the same module; a module that holds nothing
+else is small enough to check by eye.
+
+Synthesis judges the RTL as you wrote it, before optimization: a latch or
+loop that optimization later removes still fails unless a waiver accepts it.
+
+Under the Target's row, the run lists what the waivers decided:
+
+- `WAIVED`: an accepted latch or loop, with the waiver's reason.
+- `CRITICAL`: a latch, loop or multi-driven net that fails. When a waiver
+  could accept it, a ready-to-paste `[[synth_waivers]]` entry follows. Add it
+  only if the structure is intended, and replace its `TODO` reason.
+- `NOTE`: a waiver that matched nothing in this Target. It does not change
+  the result.
 
 ## Synthesis Target
 
@@ -404,27 +447,17 @@ the synthesis Target anyway; it keeps the frontend's work small.
 ## Configuration (`[flows.synth]`)
 
 Besides the shared `enabled` and `timeout_ms` (default `1800000`, 30 minutes
-per Target), synthesis has four settings:
+per Target), synthesis has two settings:
 
 ```toml
 [flows.synth]
 timeout_ms = 5400000
-expected_latches = 0               # intentional latches allowed before FAIL
-expected_comb_loops = 0            # intentional combinational loops allowed before FAIL
 fail_on_timing_violation = false   # true: timing violations are FAIL (exit 1)
 timing_report_paths = 10           # worst setup paths listed per timing report
 ```
 
-`expected_latches` and `expected_comb_loops` (integers, default `0`) declare
-structures the design contains on purpose, such as the latch inside a
-standard-cell clock gater. The run reports the actual count and fails only on
-the excess, so one more than declared still fails. A negative, boolean, or
-non-integer value counts as `0`. Multi-driven nets have no allowance.
-
-`expected_comb_loops` also covers the warnings for loops that optimization
-removed. When the final netlist has no loop, the run compares the number of
-those warnings, which the report prints (`this run N`), with the declared
-count: within it they are notes, and one more ends the run `WARN` again.
+Intentional latches and loops are not set here: list them as
+[Synth Waivers](#synth-waivers).
 
 Keep `fail_on_timing_violation = false` while the constraints are
 placeholders. Turn it on once they are real, so a CI step that reads only the

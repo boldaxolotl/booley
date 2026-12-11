@@ -53,7 +53,6 @@ from booley.flows.eda_failures import (
     first_tool_diagnostic,
     strip_failure_markers,
 )
-from booley.flows.flow_config import expected_count
 from booley.flows.job_estimates import JobRequest
 from booley.flows.job_resources import (
     SYNTH_PHASES,
@@ -406,19 +405,7 @@ class SynthMetrics:
     elapsed_s: float = 0.0
     latches: int = 0
     latch_types: dict[str, int] | None = None
-    expected_latches: int = 0
-    """Latches the design is declared to contain on purpose
-    (``[flows.synth].expected_latches``). Not every latch is an
-    accident: a standard-cell library's integrated clock gater is built from
-    a deliberate ``always_latch``, and lowRISC's generic
-    ``prim_clock_gating`` ships exactly one. Treating every latch as an
-    unwaivable error made a correct design unsynthesizable (F-19). Latches
-    are always reported; only the count above this is a critical condition."""
     comb_loops: int = 0
-    expected_comb_loops: int = 0
-    """Combinational loops the design is declared to contain on purpose
-    (``[flows.synth].expected_comb_loops``). Loops are always reported; only
-    the count above this is a critical condition."""
     multi_driven: int = 0
     warning_summary: WarningSummary = field(default_factory=WarningSummary)
     returncode: int = 0
@@ -458,8 +445,8 @@ class SynthMetrics:
     #: Latches, loops and multi-driven nets per module definition, before
     #: optimization; None without a complete structure check.
     structural_findings: tuple[synth_waivers.StructuralFinding, ...] | None = None
-    #: The Project's Synth Waivers; set only for a run they judge (the recipe
-    #: planned the structure check), which then never reads the declared counts.
+    #: The Project's Synth Waivers; None only for metrics rebuilt from a stored
+    #: baseline, which raw counts judge (#7336).
     synth_waivers: tuple[waiver_config.SynthWaiver, ...] | None = None
 
     def __post_init__(self) -> None:
@@ -521,10 +508,8 @@ class SynthMetrics:
         return {
             "has_critical": self.has_critical,
             "latches": self.latches,
-            "expected_latches": self.expected_latches,
             "unexpected_latches": self.unexpected_latches,
             "comb_loops": self.comb_loops,
-            "expected_comb_loops": self.expected_comb_loops,
             "unexpected_comb_loops": self.unexpected_comb_loops,
             "multi_driven": self.multi_driven,
             "warning_summary": self.warning_summary.to_detail(),
@@ -550,29 +535,24 @@ class SynthMetrics:
 
     @property
     def unexpected_latches(self) -> int:
-        """Latches beyond the declared intentional count, or unwaived when judged."""
-        return self._unexpected(
-            synth_waivers.StructuralFindingKind.LATCH, self.latches - self.expected_latches
-        )
+        """Latches no Synth Waiver accepts; every latch without a waiver match."""
+        return self._unexpected(synth_waivers.StructuralFindingKind.LATCH, self.latches)
 
     @property
     def unexpected_comb_loops(self) -> int:
-        """Combinational loops beyond the declared count, or unwaived when judged."""
-        return self._unexpected(
-            synth_waivers.StructuralFindingKind.COMB_LOOP,
-            self.comb_loops - self.expected_comb_loops,
-        )
+        """Combinational loops no Synth Waiver accepts; every loop without a waiver match."""
+        return self._unexpected(synth_waivers.StructuralFindingKind.COMB_LOOP, self.comb_loops)
 
-    def _unexpected(self, kind: synth_waivers.StructuralFindingKind, excess: int) -> int:
-        """A judged run counts its unwaived findings of *kind*; otherwise the excess counts."""
+    def _unexpected(self, kind: synth_waivers.StructuralFindingKind, raw: int) -> int:
+        """The unwaived findings of *kind*; the raw count when nothing was matched."""
         match = self.synth_waiver_match
         if match is None:
-            return max(0, excess)
+            return max(0, raw)
         return sum(finding.kind is kind for finding in match.unwaived)
 
     @property
     def judged(self) -> bool:
-        """Whether Synth Waivers, not the declared counts, judge latches and loops."""
+        """Whether Synth Waivers judge latches and loops; false only for a stored baseline."""
         return self.synth_waivers is not None
 
     @property
@@ -734,22 +714,16 @@ def _latch_diagnostic(metrics: SynthMetrics) -> str:
         if metrics.latch_types is not None
         else "unavailable"
     )
-    counts = f"actual={metrics.latches}"
-    if not metrics.judged:
-        counts += f", expected={metrics.expected_latches}, excess={metrics.unexpected_latches}"
-    return f"{metrics.latches} latches ({counts}; types: {types or 'none'})"
+    return f"{metrics.latches} latches (actual={metrics.latches}; types: {types or 'none'})"
 
 
 def _comb_loop_diagnostic(metrics: SynthMetrics) -> str:
-    """Actual, expected, and excess combinational loops for console and excerpts."""
-    return (
-        f"{metrics.comb_loops} comb loops (actual={metrics.comb_loops}, "
-        f"expected={metrics.expected_comb_loops}, excess={metrics.unexpected_comb_loops})"
-    )
+    """The combinational loop count for console and excerpts."""
+    return f"{metrics.comb_loops} comb loops"
 
 
 def _critical_diagnostic(metrics: SynthMetrics) -> str:
-    """Name each unwaived finding, or each count that exceeds its declared allowance."""
+    """Name each unwaived finding, or each raw count of an unjudged stored baseline."""
     match = metrics.synth_waiver_match
     if match is not None and match.unwaived:
         return synth_waivers.unwaived_summary(match.unwaived)
@@ -1280,8 +1254,8 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         "Per-call flags can override ppa_profile, flatten, frontend, and expert "
         "backend settings; synth_mode remains Target-owned. [flows.synth] in "
         "booley.toml is only for enablement, verdict, and report "
-        "policy such as enabled, timeout_ms, expected_latches, "
-        "expected_comb_loops, fail_on_timing_violation, and timing_report_paths."
+        "policy such as enabled, timeout_ms, fail_on_timing_violation, and "
+        "timing_report_paths."
     )
     cli_help: ClassVar[CliHelp | None] = CliHelp(
         summary=(
@@ -1296,8 +1270,8 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     code_modifying: bool = False
     # ``[flows.synth].timing_report_paths``, latched by ``_run_policy_error``.
     _report_path_count: int | None = None
-    # ``[[synth_waivers]]``, latched by ``_run_policy_error``; None while the flag is off.
-    _synth_waivers: tuple[waiver_config.SynthWaiver, ...] | None = None
+    # ``[[synth_waivers]]``, latched by ``_run_policy_error``.
+    _synth_waivers: tuple[waiver_config.SynthWaiver, ...] = ()
     # Candidate selector -> published baseline timing dir (None: publishing failed).
     _baseline_timing: dict[str, str | None]
     # Minimum outer MCP kill budget (seconds).
@@ -1614,7 +1588,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                 stopped = self._run_stage(target, plan, command, progress)
                 if stopped is not None:
                     return stopped
-                if command.tool == "yosys" and plan.spec.structure_check:
+                if command.tool == "yosys":
                     self._record_structure(target, plan, progress)
                 if all(later.tool in planned for later in stages[position + 1 :]):
                     # Yosys also ends a planned sv2v that its slang frontend skips.
@@ -1800,7 +1774,6 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             result.returncode,
             stage=run.stage,
             is_stale=lambda p: self._is_stale_artifact(p, result.dispatched_unix or None),
-            expected_comb_loops=expected_count("synth", self.args.work_dir, "expected_comb_loops"),
             project_paths=project_paths,
         )
         output = "\n".join(
@@ -1812,10 +1785,6 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         self, metrics: SynthMetrics, outcome: Any, result: SubprocessResult, output: str
     ) -> EdaFailure | None:
         """Apply terminal and mode-specific completeness policy; return the failure it read."""
-        metrics.expected_latches = expected_count("synth", self.args.work_dir, "expected_latches")
-        metrics.expected_comb_loops = expected_count(
-            "synth", self.args.work_dir, "expected_comb_loops"
-        )
         metrics.warning_summary = outcome.diagnostics.warnings
         metrics.returncode = result.returncode
         metrics.timed_out = result.timed_out
@@ -2041,8 +2010,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         outcome, output = self._read_boundary_output(plan, run, project_paths)
         metrics = _stage_metrics(outcome.results, elapsed, SynthMode(plan.spec.timing.mode))
         metrics.structural_findings = run.structural_findings
-        if plan.spec.structure_check:
-            metrics.synth_waivers = self._checkout_synth_waivers()
+        metrics.synth_waivers = self._checkout_synth_waivers()
         if producer is not None:
             # At the end: run.log keeps only the tail of very long output.
             output += (
@@ -2244,8 +2212,6 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             return f"synth: {exc}"
         except waiver_config.SynthWaiverConfigError as exc:
             return f"synth: booley.toml {exc}"
-        if self._synth_waivers is None:
-            return None
         refused = waiver_config.refused_count_keys(_load_flow_config(self.args.work_dir))
         return (
             "\n".join(
@@ -2258,13 +2224,13 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     def _checkout_synth_waivers(self) -> tuple[waiver_config.SynthWaiver, ...]:
         """The Synth Waivers of the checkout this run built.
 
-        A baseline export is judged by its own list, as it is by its own
-        ``booley.toml`` counts with the flag off; a list it cannot load waives nothing.
+        A baseline export is judged by its own list; a list it cannot load
+        waives nothing.
         """
         if getattr(self, "_execution_role", "candidate") != "baseline":
-            return self._synth_waivers or ()
+            return self._synth_waivers
         try:
-            return synth_waivers.project_synth_waivers(self.args.work_dir) or ()
+            return synth_waivers.project_synth_waivers(self.args.work_dir)
         except waiver_config.SynthWaiverConfigError:
             return ()
 
