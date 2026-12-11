@@ -118,6 +118,12 @@ class AdmissionContext:
         label = token.job if isinstance(token, job_slots.SlotToken) else None
         return None if label is None else label.for_work_item(target, tests)
 
+    @contextmanager
+    def holding(self, token: job_slots.SlotToken) -> Iterator[None]:
+        """Make *token* the claim the running work item holds, for its OOM lower bound."""
+        with held_claim(token):
+            yield
+
 
 @dataclass(frozen=True, slots=True)
 class _Claim:
