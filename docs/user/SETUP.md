@@ -155,11 +155,7 @@ Specialist on a second Agent CLI can bill each CLI differently. All values and
 Doctor grading rules are in
 [CONFIG.md](CONFIG.md#pinning-what-bills-agent-auth).
 
-`booley doctor` fails for each listed CLI whose `auth` is missing, naming the
-value init would record. Set it in `booley.toml`, or re-run `booley init` to
-record it for you.
-
-To see which login each Agent CLI your Project allows would use, run
+To see which login each Agent CLI the Sandbox offers would use, run
 `booley auth --status` in a container terminal inside the Sandbox (or from a
 host shell: `booley session enter -- booley auth --status`); add `--cli <name>`
 to see one. On the host, `booley auth --status` checks `api_key` CLIs and

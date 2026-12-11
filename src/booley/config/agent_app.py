@@ -100,9 +100,3 @@ def auto_choice() -> AgentAppChoice | None:
     if choice.clis[:1] != (choice.app,) or not all(cli in agent.AGENT_CLIS for cli in choice.clis):
         raise AgentAppError(unresolved)
     return choice
-
-
-def resolved_app(fallback: str | None) -> str | None:
-    """The start's app under ``auto``; otherwise *fallback* (the explicit value)."""
-    choice = auto_choice()
-    return choice.app if choice else fallback

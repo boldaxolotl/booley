@@ -160,6 +160,7 @@ class TestAuthStatusReport:
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-x")
         # The visitor mode needs a hand-written Sandbox.
         place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
+        monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
         monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "auto")
 
         _rc, lines = self._status(monkeypatch, capsys)
@@ -201,34 +202,38 @@ _HOST = RuntimeLocation.HOST
 _HAND_WRITTEN = RuntimeLocation.HAND_WRITTEN_SANDBOX
 
 
+_CLAUDE_APP = {"BOOLEY_AGENT_APP": "claude"}
+
+
 @pytest.mark.parametrize(
-    ("env", "data", "location", "listed"),
+    ("env", "data", "location", "graded"),
     [
-        ({}, {}, _HOST, ("claude",)),
-        # A [models] string or list entry adds the CLI it runs on.
-        ({}, {"models": {"reviewer": "gpt-6-luna"}}, _HOST, ("claude", "codex")),
+        # The host offers every Agent CLI.
+        ({}, {}, _HOST, ("claude", "codex")),
+        # A [models] string adds the CLI it runs on; a list entry adds nothing.
+        (_CLAUDE_APP, {"models": {"reviewer": "gpt-6-luna"}}, _HAND_WRITTEN, ("claude", "codex")),
         (
-            {},
+            _CLAUDE_APP,
             {"models": {"reviewer": ["claude-opus-5-5", "gpt-6-luna"]}},
-            _HOST,
-            ("claude", "codex"),
-        ),
-        # Neither the environment nor a retired key moves the audit off Claude.
-        (
-            {"BOOLEY_PRIMARY_PROVIDER": "codex", "BOOLEY_AGENT_APP": "codex"},
-            {"agent": {"provider": "codex"}},
             _HAND_WRITTEN,
             ("claude",),
         ),
+        # A hand-written spec offers the CLI BOOLEY_AGENT_APP names; a retired key adds none.
+        (
+            {"BOOLEY_PRIMARY_PROVIDER": "codex", "BOOLEY_AGENT_APP": "codex"},
+            {"agent": {"provider": "claude"}},
+            _HAND_WRITTEN,
+            ("codex",),
+        ),
         # An invalid [agent] degrades softly.
-        ({}, {"agent": {"provider": "bogus"}}, _HOST, ("claude",)),
+        ({}, {"agent": {"provider": "bogus"}}, _HOST, ("claude", "codex")),
     ],
 )
-def test_doctor_audits_claude_then_each_models_cli(
-    tmp_path, monkeypatch, env, data, location, listed
+def test_doctor_grades_the_offered_clis_and_string_pins(
+    tmp_path, monkeypatch, env, data, location, graded
 ):
-    """Until set grading (#7236) Doctor audits Claude as the default CLI, then each CLI a
-    ``[models]`` entry runs on."""
+    """Doctor grades the Agent CLIs the Sandbox offers, then each CLI a ``[models]`` string
+    pins."""
     from booley.harness import doctor, doctor_agent_credentials
 
     place(monkeypatch, location)
@@ -239,8 +244,7 @@ def test_doctor_audits_claude_then_each_models_cli(
     audit = doctor.ProjectAudit(tmp_path, tmp_path / ".booley", data, "")
 
     # run_doctor_result reaches this only through its Docker and image phases.
-    resolved = doctor_agent_credentials._agent_audit(audit, None)
-    assert (resolved.default_cli, resolved.listed, resolved.allowed) == ("claude", listed, listed)
+    assert doctor_agent_credentials._agent_audit(audit).graded == graded
 
 
 class TestCodexAuthStore:
