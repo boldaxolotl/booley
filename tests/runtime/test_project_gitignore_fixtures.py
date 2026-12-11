@@ -144,22 +144,7 @@ def _old_policy_checkouts(tmp_path, paired):
     return root, directory, worktree, selected_dir
 
 
-@pytest.fixture
-def _uncached_agent_settings():
-    """Resolve agent settings from this test's environment.
-
-    Settings are loaded once per process, so a host-side ``booley doctor`` an earlier
-    test ran would otherwise decide this Sandbox-side Reviewer's Agent CLI.
-    """
-    from booley.runtime.agents import set_backend_config
-
-    set_backend_config(None)
-    yield
-    set_backend_config(None)
-
-
 @pytest.mark.parametrize("paired", [False, True])
-@pytest.mark.usefixtures("_uncached_agent_settings")
 def test_reconciled_checkout_stays_clean_after_real_reviewer(tmp_path, monkeypatch, paired):
     from tests.agent_call_fake import install_agent
     from tests.git_support import git

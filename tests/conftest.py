@@ -644,6 +644,22 @@ def _isolate_host_config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.fixture(autouse=True)
+def _fresh_agent_settings() -> Iterator[None]:
+    """Start and end each test with no agent settings or Runtime backend installed.
+
+    Both are cached once per process, and a launch-picked default CLI is checked for
+    a usable credential before a Specialist's first call. Without this, settings an
+    earlier test in the same worker installed (a host-side ``booley doctor`` loads
+    them) would decide a later test's Agent CLI.
+    """
+    from booley.runtime.agents import set_backend_config
+
+    set_backend_config(None)
+    yield
+    set_backend_config(None)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_host_lifecycle_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep host-global mutation locks local to each test process."""
     from booley.runtime import lifecycle_lock
