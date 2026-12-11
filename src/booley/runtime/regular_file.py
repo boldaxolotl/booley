@@ -63,11 +63,14 @@ def pin_directory_windows(path: Path, *, follow: bool) -> int:  # pragma: no cov
     close = kernel32.CloseHandle
     close.restype = wintypes.BOOL
     close.argtypes = [ctypes.c_void_p]
-    read_attributes, share_read_write, open_existing = 0x80, 0x1 | 0x2, 3
+    # Windows skips share-mode checks for a handle that asks only for attribute access,
+    # so listing the directory is what makes the missing FILE_SHARE_DELETE deny a rename.
+    list_directory, read_attributes = 0x1, 0x80
+    share_read_write, open_existing = 0x1 | 0x2, 3
     backup_semantics, open_reparse_point = 0x02000000, 0x00200000
     handle = create(
         str(path),
-        read_attributes,
+        list_directory | read_attributes,
         share_read_write,
         None,
         open_existing,
