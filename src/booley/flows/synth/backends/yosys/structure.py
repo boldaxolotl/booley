@@ -93,7 +93,7 @@ def parse_structure_report(
     module elaborating it, so instances never multiply a finding. With *flatten*,
     a conflict driven only by tristate instance ports is a bus. Each loop of the
     flattened copy follows, traced to the instances of its cells; with *traced*
-    False, or outside the top module, it names no instance or module.
+    False it names no instance or module.
     """
     sections = _split_report(text.splitlines())
     if not all(
@@ -112,7 +112,7 @@ def parse_structure_report(
     for module, kind, _identity, signal in found:
         copies[module][(kind, signal)] += 1
     scopes = _scopes(sections[SCOPES_SECTION], frontend=frontend, top=top)
-    loops = _loop_findings(sections[LOOPS_SECTION], scopes, top=top, traced=traced)
+    loops = _loop_findings(sections[LOOPS_SECTION], scopes, traced=traced)
     return _definition_findings(copies, frontend=frontend, top=top) + loops
 
 
@@ -234,7 +234,7 @@ def _scopes(lines: Sequence[str], *, frontend: str, top: str) -> dict[str, str |
 
 
 def _loop_findings(
-    check: Sequence[str], scopes: Mapping[str, str | None], *, top: str, traced: bool
+    check: Sequence[str], scopes: Mapping[str, str | None], *, traced: bool
 ) -> tuple[_Finding, ...]:
     """One ``comb_loop`` per loop of the flattened ``check``, by the instances of its cells.
 
@@ -243,14 +243,14 @@ def _loop_findings(
     ``check`` found.
     """
     loops: dict[frozenset[str], frozenset[_Origin]] = {}
-    for module, header, body in _warnings(check):
+    for _module, header, body in _warnings(check):
         if not header.startswith(_LOOP):
             continue
         cells = frozenset(match.group("name") for match in map(_CELL_RE.match, body) if match)
         origins = frozenset(_cell_origin(cell, scopes) for cell in cells)
         if _is_hold_loop(body) and len(origins) == 1:
             continue
-        loops[cells] = origins if traced and module == top and origins else _UNTRACED
+        loops[cells] = origins if traced and origins else _UNTRACED
     findings = [_loop_finding(origins) for origins in loops.values()]
     return tuple(sorted(findings, key=lambda f: [str(part) for part in f.instances]))
 
