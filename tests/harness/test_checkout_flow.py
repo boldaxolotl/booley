@@ -642,9 +642,12 @@ def test_checkout_flow_keeps_shared_state_in_main(
     # Main gained the Flow's Resource History record and its Job record.
     assert [row["flow"] for row in load_records(world.main)] == [FLOW]
     assert record_of(world, result).status == "done"
-    # The checkout gained nothing: no shared state, no build cache, no bytecode.
+    # The checkout gained nothing but the ignored build/ the persisting Flow run
+    # prepares before it runs (ADR 0111): no shared state, no build cache, no bytecode.
     added = {path.relative_to(world.checkout) for path in world.checkout.rglob("*")} - before
-    assert added == set()
+    build = Path(".booley", "build")
+    assert added == {build, build / ".gitignore"}
+    assert (world.checkout / build / ".gitignore").read_bytes() == b"*\n"
 
 
 @linux_only

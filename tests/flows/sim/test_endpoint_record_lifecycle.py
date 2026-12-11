@@ -182,6 +182,8 @@ def _report_endpoint(flow, invocation, eda_tool):
         refresh_report_detail=flow.refresh_report_detail,
         name="sim",
         endpoint_kind="flow",
+        # ``report_dir`` is explicit: no default report root selected a ``build/`` to create.
+        _report_build_booley_dir=None,
         _reserved_invocation_dir=invocation,
         _start_time=time.monotonic(),
         _selected_target="sim",
@@ -1433,8 +1435,11 @@ def test_invoke_endpoint_hands_the_admission_only_to_an_invocation_that_borrows_
             return EndpointOutcome(report_text="ok")
 
     admission, invocation = object(), Invocation()
-    endpoint = SimpleNamespace(name="sim", _run_roots=None, _finalize_result=lambda _outcome: None)
-    invoke_endpoint(endpoint, SimpleNamespace(invocation=invocation), admission=admission)  # type: ignore[arg-type]
+    endpoint = SimpleNamespace(
+        name="sim", endpoint_kind="flow", _run_roots=None, _finalize_result=lambda _outcome: None
+    )
+    prepared = SimpleNamespace(non_persisting_dry_run=False, invocation=invocation)
+    invoke_endpoint(endpoint, prepared, admission=admission)  # type: ignore[arg-type]
 
     assert invocation.received is (admission if borrows else None)
 

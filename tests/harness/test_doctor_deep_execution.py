@@ -770,7 +770,7 @@ def test_core_resolve_snippet_builds_in_the_checkout_from_a_worktree(
     """The in-Sandbox snippet keeps per-checkout build roots even when ``BOOLEY_DIR`` names main."""
     _main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime="sandbox")
     build_roots = _run_core_resolve_snippet(worktree, monkeypatch)
-    assert build_roots == [worktree / ".booley" / "runtime/doctor/core-resolve" / "key"]
+    assert build_roots == [worktree / ".booley" / "build/core-resolve" / "key"]
 
 
 def test_core_resolve_snippet_uses_the_env_selected_booley_dir(tmp_path, monkeypatch):
@@ -781,6 +781,4 @@ def test_core_resolve_snippet_uses_the_env_selected_booley_dir(tmp_path, monkeyp
     monkeypatch.setenv("BOOLEY_DIR", str(external / ".booley"))
 
     build_roots = _run_core_resolve_snippet(worktree, monkeypatch)
-    assert build_roots == [
-        (external / ".booley").resolve() / "runtime/doctor/core-resolve" / "key"
-    ]
+    assert build_roots == [(external / ".booley").resolve() / "build/core-resolve" / "key"]
