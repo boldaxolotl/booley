@@ -1,13 +1,15 @@
 """Container-side paths fixed by Session Issuance.
 
-Leaf module with no Booley imports, so policy code (for example the
-Simulation Flow's compiler cache) can name Sandbox locations without
-importing the devcontainer renderer.
+Leaf module that imports only the stdlib-only Booley Directory table, so
+policy code (for example the Simulation Flow's compiler cache) can name
+Sandbox locations without importing the devcontainer renderer.
 """
 
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+from booley.core.booley_dir_parts import T3_WORKTREES
 
 WORK_DIR = "/work"
 # The one in-Sandbox spelling of the Booley Directory (ADR 0073): ``.booley`` mounts
@@ -16,7 +18,7 @@ WORK_DIR = "/work"
 # from one place.
 PROJECT_DATA_MOUNT_PATH = "/work/.booley"
 # T3 Code's worktrees live in the Booley Directory; the issued policy locks it here.
-T3_WORKTREES_DIR = f"{PROJECT_DATA_MOUNT_PATH}/t3-worktrees"
+T3_WORKTREES_DIR = T3_WORKTREES.under(PurePosixPath(PROJECT_DATA_MOUNT_PATH)).as_posix()
 
 # The web Dashboard's loopback port in the Sandbox. The preview URL of T3 Code's locked
 # button (``data/docker/t3code-policy.json``) names it.

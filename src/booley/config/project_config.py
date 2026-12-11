@@ -6,9 +6,6 @@ change should happen in booley.toml and tests.toml in the Booley Directory.
 
 from __future__ import annotations
 
-# ---------------------------------------------------------------------------
-# Load booley.toml (Booley Directory first, fallback to .booley/ root)
-# ---------------------------------------------------------------------------
 import logging as _logging
 import tomllib
 from collections.abc import Iterable, Mapping
@@ -30,6 +27,7 @@ from booley.config.tests_toml_rules import (
     validate_seed_template,
     validate_test_or_variant_name,
 )
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import as_dict, as_str, is_str_list
 from booley.core.checkout_role import SourceCheckoutProjectError
@@ -101,7 +99,7 @@ def _load_config() -> dict[str, Any]:
         booley_dir = None
 
     if booley_dir is not None:
-        tests_toml_path = booley_dir / "tests.toml"
+        tests_toml_path = booley_dir_parts.TESTS_TOML.under(booley_dir)
         if tests_toml_path.exists():
             with tests_toml_path.open("rb") as f:
                 tests_toml = tomllib.load(f)
@@ -340,7 +338,7 @@ def load_test_configuration(work_dir: Path | str) -> dict[str, dict[str, Any]]:
     """
     try:
         booley_dir = BooleyPaths.for_checkout(Path(work_dir)).checkout_dir
-        with (booley_dir / "tests.toml").open("rb") as stream:
+        with booley_dir_parts.TESTS_TOML.under(booley_dir).open("rb") as stream:
             return normalize_tests_toml(tomllib.load(stream))
     except FileNotFoundError:
         return {}
