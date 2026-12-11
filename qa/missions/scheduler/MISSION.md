@@ -25,6 +25,8 @@ area 1.
   and 60 GB of free disk; the `booley-sandbox-riscv` image; Vivado 2025.2 on
   the host for area 10. No agent CLI credentials are needed, except for the
   MCP check in area 3 and for area 8, which are skipped without them.
+  Area 3's Dashboard check needs an operator client with the `preview_*`
+  tools, and is skipped without them.
 - Budget: 8 h for the primary run: 480 area minutes. Area 8 needs agent
   credentials; without them its 20 minutes are contingency.
   Area 12 is an optional follow-up outside this timebox. Areas run in
@@ -99,9 +101,18 @@ Try:
 - A long queue: submit more blocked Jobs than the old queue limit of 8; every
   one waits with its position and none is refused. Nothing is left in the
   `memory/` directory afterwards.
+- Dashboard: pair a tab on the host
+  ([DEVELOPER-CHILD.md](../../shared/DEVELOPER-CHILD.md), "Your browser
+  tab") and open the main checkout's (`/work`) Dashboard as step 5 of the
+  [T3 Code GUI QA runbook](../../shared/t3/RUNBOOK.md) says, before
+  submitting the real mix. While Jobs wait, take a screenshot and save the
+  CLI's `[admission]` lines and the snapshot JSON for `/work` (runbook step
+  8) together: every waiter shows with the CLI's queue position. This needs
+  no agent credentials. Without the `preview_*` tools, log the skip and go
+  on.
 - With agent credentials: submit `lint_caliptra` over MCP while the budget is
-  full; `booley_poll` shows `QUEUED (position N)` with the same reasons. The
-  Dashboard page of the Job's worktree shows its queue position.
+  full; `booley_poll` shows `QUEUED (position N)` with the same reasons, and
+  the Dashboard shows it in the same position.
 Look for: a waiter with no reason, "free" that does not match budget minus
 holders, a Job that starts while it does not fit, a stale claim file, a
 budget change ignored by later Jobs.
