@@ -119,7 +119,7 @@ def _readable_flags(data: Mapping[str, Any]) -> frozenset[str]:
 
 
 def audit_synth_waivers_table(data: Mapping[str, Any]) -> ConfigTableAudit:
-    """Validate ``[[synth_waivers]]`` and refuse the synth counts while the flag is on."""
+    """Validate ``[[synth_waivers]]`` and refuse the synth and FPGA counts while the flag is on."""
     enabled = _readable_flags(data)
     findings: list[ConfigFinding] = []
     try:
@@ -133,13 +133,14 @@ def audit_synth_waivers_table(data: Mapping[str, Any]) -> ConfigTableAudit:
             )
         )
     if feature_enabled(synth_waivers.SYNTH_WAIVERS_FLAG, enabled):
-        section = config_section(as_dict(data.get("flows")) or {}, "synth")
+        flows = as_dict(data.get("flows")) or {}
         findings.extend(
             fail_finding(
-                synth_waivers.refused_count_key_message("synth", key),
-                f"delete [flows.synth].{key} and add [[synth_waivers]] entries",
+                synth_waivers.refused_count_key_message(flow, key),
+                f"delete [flows.{flow}].{key} and add [[synth_waivers]] entries",
             )
-            for key in synth_waivers.refused_count_keys(section)
+            for flow in ("synth", "fpga")
+            for key in synth_waivers.refused_count_keys(config_section(flows, flow))
         )
     return ConfigTableAudit(tuple(findings))
 

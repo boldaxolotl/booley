@@ -15,6 +15,7 @@ from pathlib import Path
 
 from booley.config import synth_waivers
 from booley.config.feature_flags import FeatureConfigError, feature_enabled, parse_enabled_features
+from booley.flows.flow_config import flow_section
 
 
 class StructuralFindingKind(StrEnum):
@@ -116,6 +117,13 @@ def waiver_entry(finding: StructuralFinding) -> str | None:
     )
 
 
+def unwaived_summary(unwaived: Sequence[StructuralFinding]) -> str:
+    """``2 unwaived structural findings: latch in plat, comb_loop in unattributed``."""
+    noun = "finding" if len(unwaived) == 1 else "findings"
+    named = ", ".join(describe_finding(finding) for finding in unwaived)
+    return f"{len(unwaived)} unwaived structural {noun}: {named}"
+
+
 def describe_finding(finding: StructuralFinding) -> str:
     """``<kind> in <module>``, plus a loop's one instance: ``comb_loop in ro_wrap (u_r0)``."""
     text = f"{finding.kind.value} in {finding.module or 'unattributed'}"
@@ -154,3 +162,8 @@ def project_synth_waivers(work_dir: Path) -> tuple[synth_waivers.SynthWaiver, ..
     if not feature_enabled(synth_waivers.SYNTH_WAIVERS_FLAG, enabled):
         return None
     return synth_waivers.parse_synth_waivers(data, enabled)
+
+
+def project_refused_count_keys(flow: str, work_dir: Path) -> tuple[str, ...]:
+    """The retired counts the Project's ``[flows.<flow>]`` table sets; refused while the flag is on."""
+    return synth_waivers.refused_count_keys(flow_section(flow, work_dir))

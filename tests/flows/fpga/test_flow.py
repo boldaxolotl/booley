@@ -855,6 +855,10 @@ def test_synth_waiver_trace_follows_the_flag(
     _waive_ro_and_icg(tmp_path, flag=flag)
     resolution.edit = _with_options(out_of_context=True)
 
+    if flag:
+        # A judged run needs a complete trace; an empty one found nothing.
+        vivado.answer(synth={_TRACE_FILE: ""})
+
     outcome, _ = _run_fpga(tmp_path, "--ppa-profile", "compact")
 
     assert outcome.exit_code == EXIT_SUCCESS
@@ -874,30 +878,229 @@ def test_synth_waiver_trace_follows_the_flag(
     assert "add_files -fileset constrs_1 -norecurse $booley_waiver_xdc" in tcl
 
 
-@_EDALIZE_LEAKS_HANDLE
-def test_flag_on_run_records_findings_fresh_and_cached(
-    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution
+_TRACE_FILE = "booley_structural_findings.txt"
+# An owner the hook could not name: the instance is known, its module is not.
+_UNATTRIBUTED_LATCH = "BOOLEY_STRUCTURAL\tlatch\tu_x/q_reg\tu_x\t"
+
+
+def _recorded_trace(*picks: tuple[str, str]) -> str:
+    """The recorded trace's lines for each ``(kind, latch cell or violation number)``."""
+    lines = _RECORDED_TRACE.read_bytes().decode("utf-8").splitlines()
+    return "".join(f"{line}\n" for line in lines if tuple(line.split("\t")[1:3]) in picks)
+
+
+def _judge_with(project: Path, *waivers: tuple[str, str, str]) -> None:
+    """Turn the synth-waivers flag on and list *waivers* as ``(module, kind, reason)``."""
+    entries = "".join(
+        f'\n[[synth_waivers]]\nmodule = "{module}"\nkind = "{kind}"\nreason = "{reason}"\n'
+        for module, kind, reason in waivers
+    )
+    (project / ".booley" / "booley.toml").write_bytes(
+        (
+            '[features]\nenable = ["synth-waivers"]\n\n[jobs.seats]\nvivado = 1\n\n'
+            f"[flows.fpga]\n{entries}"
+        ).encode()
+    )
+
+
+_ICG_LATCH = ("icg", "latch", "clock gate")
+_RO_LOOP = ("ro_wrap", "comb_loop", "ring oscillator")
+
+
+@pytest.mark.parametrize(
+    ("trace", "waivers", "passed", "rows"),
+    [
+        pytest.param(
+            _recorded_trace(("latch", "u_icg/en_l_reg")),
+            [_ICG_LATCH],
+            True,
+            ["WAIVED -- latch in icg (u_icg): clock gate"],
+            id="waived-icg-latch",
+        ),
+        pytest.param(
+            _recorded_trace(("loop", "5"), ("loop", "6")),
+            [_RO_LOOP],
+            True,
+            [
+                "WAIVED -- comb_loop in ro_wrap (u_mid/u_ro): ring oscillator",
+                "WAIVED -- comb_loop in ro_wrap (u_ro0): ring oscillator",
+            ],
+            id="waived-ring-oscillator",
+        ),
+        pytest.param(
+            _recorded_trace(("latch", "u_ib/q_reg")),
+            [("inc_a", "latch", "incrementer hold")],
+            False,
+            ["CRITICAL -- latch in inc_b (u_ib)", 'module = "inc_b"'],
+            id="unwaived-latch",
+        ),
+        pytest.param(
+            _recorded_trace(("loop", "3")),
+            [],
+            False,
+            ["CRITICAL -- comb_loop in top (top)"],
+            id="unwaived-loop",
+        ),
+        pytest.param(
+            _recorded_trace(("loop", "4")),
+            [("al", "latch", "latch body")],
+            False,
+            ["CRITICAL -- comb_loop in al (u_al)"],
+            id="constraint-allowed-loop",
+        ),
+        pytest.param(
+            _recorded_trace(("loop", "9")),
+            [_RO_LOOP],
+            False,
+            ["CRITICAL -- comb_loop in unattributed"],
+            id="loop-across-instances",
+        ),
+        pytest.param(
+            f"{_UNATTRIBUTED_LATCH}\n",
+            [],
+            False,
+            ["CRITICAL -- latch in unattributed (u_x)"],
+            id="unattributed-latch",
+        ),
+        pytest.param(
+            _recorded_trace(("multi_driven", "1")),
+            [("top", "latch", "top latch"), ("top", "comb_loop", "top loop")],
+            False,
+            ["CRITICAL -- multi_driven in top (top)"],
+            id="multi-driven-net",
+        ),
+        pytest.param(
+            _recorded_trace(("latch", "u_icg/en_l_reg")),
+            [_ICG_LATCH, ("absent", "latch", "gone")],
+            True,
+            [
+                "WAIVED -- latch in icg (u_icg): clock gate",
+                "NOTE -- Synth Waiver absent (latch) is unused",
+            ],
+            id="unused-waiver",
+        ),
+    ],
+)
+def test_synth_waivers_judge_each_fpga_finding(
+    tmp_path: Path,
+    vivado: FakeVivado,
+    trace: str,
+    waivers: list[tuple[str, str, str]],
+    passed: bool,
+    rows: list[str],
 ) -> None:
+    """Only the trace can fail a case: the fake's latch and loop counts stay 0."""
+    _write_project_config(tmp_path)
+    _judge_with(tmp_path, *waivers)
+    vivado.answer(synth={_TRACE_FILE: trace})
+
+    outcome, report = _run_fpga(tmp_path)
+
+    assert outcome.exit_code == (EXIT_SUCCESS if passed else EXIT_FAILURE), outcome.report_text
+    assert report["passed"] is passed
+    for row in rows:
+        assert row in outcome.report_text
+    if "multi_driven" in trace:
+        # No Synth Waiver can accept a multi-driven net, so none is offered.
+        assert "[[synth_waivers]]" not in outcome.report_text
+
+
+@_EDALIZE_LEAKS_HANDLE
+@pytest.mark.parametrize(
+    ("trace", "second_waivers", "verdicts", "second_cached", "calls"),
+    [
+        pytest.param(None, [_ICG_LATCH], (False, False), False, 2, id="missing"),
+        pytest.param("", [_ICG_LATCH], (True, True), True, 1, id="clean"),
+        pytest.param(
+            _recorded_trace(("latch", "u_icg/en_l_reg")),
+            [_ICG_LATCH],
+            (True, True),
+            True,
+            1,
+            id="waived",
+        ),
+        pytest.param(
+            _recorded_trace(("latch", "u_icg/en_l_reg")),
+            [("icg", "comb_loop", "clock gate feedback")],
+            (True, False),
+            False,
+            2,
+            id="waiver-kind-changed",
+        ),
+    ],
+)
+def test_judged_fpga_run_needs_its_trace_fresh_and_cached(
+    tmp_path: Path,
+    vivado: FakeVivado,
+    resolution: _Resolution,
+    trace: str | None,
+    second_waivers: list[tuple[str, str, str]],
+    verdicts: tuple[bool, bool],
+    second_cached: bool,
+    calls: int,
+) -> None:
+    """A missing trace fails both runs; an empty one passes and is reused like any other."""
     resolution.edit = _exported
     _write_project_config(tmp_path)
+    _judge_with(tmp_path, _ICG_LATCH)
+    vivado.answer(synth={} if trace is None else {_TRACE_FILE: trace})
+
+    first, first_report = _run_fpga(tmp_path)
+    _judge_with(tmp_path, *second_waivers)
+    second, second_report = _run_fpga(tmp_path)
+
+    assert (first_report["passed"], second_report["passed"]) == verdicts
+    assert second_report["cached"] is second_cached
+    assert len(vivado.calls()) == calls
+    if trace is None:
+        for outcome, report in ((first, first_report), (second, second_report)):
+            assert "Synth Waiver netlist trace did not complete" in outcome.report_text
+            reasons = report["implementation"]["status"]["failure_reasons"]
+            assert any("Synth Waiver netlist trace did not complete" in r for r in reasons)
+    if trace and second_cached:
+        assert "WAIVED -- latch in icg (u_icg): clock gate" in second.report_text
+
+
+@pytest.mark.parametrize("key", ["expected_latches", "expected_comb_loops"])
+def test_synth_waivers_refuse_the_fpga_expected_keys(
+    tmp_path: Path, vivado: FakeVivado, key: str
+) -> None:
+    _write_project_config(tmp_path, execution_lines=f"{key} = 1\n")
     _waive_ro_and_icg(tmp_path, flag=True)
-    trace = _RECORDED_TRACE.read_bytes().decode()
-    vivado.answer(synth={"booley_structural_findings.txt": trace})
 
-    # Private: no report carries the findings until #7187 applies verdicts, so only a
-    # Target's own run shows them.
-    fresh, _ = _fpga_flow(tmp_path)._execute_target("default")
-    cached, _ = _fpga_flow(tmp_path)._execute_target("default")
+    outcome, _ = _run_fpga(tmp_path)
 
-    assert (fresh.cached, cached.cached) == (False, True)
-    findings = fresh.structural_findings
-    from booley.flows.synth_waivers import StructuralFinding, StructuralFindingKind
+    assert outcome.exit_code == EXIT_ERROR
+    assert outcome.refused is True
+    assert f"[flows.fpga].{key}" in outcome.report_text
+    assert "[[synth_waivers]]" in outcome.report_text
+    assert vivado.calls() == []
 
-    ro_loop = StructuralFinding(StructuralFindingKind.COMB_LOOP, "ro_wrap", "u_ro0")
-    icg_latch = StructuralFinding(StructuralFindingKind.LATCH, "icg", "u_icg")
-    assert {ro_loop, icg_latch} <= set(findings)
-    assert cached.structural_findings == findings
-    assert len(vivado.calls()) == 1
+
+def test_invalid_synth_waiver_list_refuses_the_fpga_run(
+    tmp_path: Path, vivado: FakeVivado
+) -> None:
+    _write_project_config(tmp_path)
+    _judge_with(tmp_path, ("icg", "latchy", "clock gate"))
+
+    outcome, _ = _run_fpga(tmp_path)
+
+    assert (outcome.exit_code, outcome.refused) == (EXIT_ERROR, True)
+    assert outcome.report_text.startswith("fpga: booley.toml [[synth_waivers]] entry 1")
+    assert vivado.calls() == []
+
+
+def test_judged_run_fails_on_the_drc_multi_driven_count_alone() -> None:
+    """The DRC count stays fail-closed when the trace names no multi-driven net."""
+    cur = _passing_fpga(synth_waivers=(), structural_findings=(), multi_driven=2)
+
+    assert (cur.has_critical, cur.passed) == (True, False)
+    (line,) = FpgaImplFlow._structural_note_lines("cfg", cur)
+    assert "CRITICAL" in line
+    assert line.endswith(" -- 2 multi-driven")
+    assert FpgaImplFlow._format_failure_summary("cfg", cur) == (
+        "cfg: critical conditions: 2 multi-driven"
+    )
 
 
 def _without_xdc(resolved: ResolvedTarget) -> ResolvedTarget:
@@ -2263,6 +2466,7 @@ def test_fpga_baseline_reuses_stored_measurement_run(
         "missing_payload",
         "toolchain_mismatch",
         "corrupt_store",
+        "judged_payload",
     ],
 )
 def test_fpga_baseline_falls_back_to_fresh_worktree(
@@ -2270,7 +2474,11 @@ def test_fpga_baseline_falls_back_to_fresh_worktree(
 ) -> None:
     import shutil
 
-    from tests.flows.baseline_reuse_helpers import baseline_payload_from_report, seed_fallback_case
+    from tests.flows.baseline_reuse_helpers import (
+        baseline_payload_from_report,
+        seed_fallback_case,
+        write_stored_baseline_run,
+    )
 
     temp_root, project, revision, runs = _setup_fpga_reuse_project(
         tmp_path, resolution, monkeypatch
@@ -2278,17 +2486,33 @@ def test_fpga_baseline_falls_back_to_fresh_worktree(
     seed_outcome, seed_report = _run_fpga(project, "--baseline", revision, "--no-cache")
     assert seed_outcome.exit_code == EXIT_SUCCESS, seed_outcome.report_text
     assert seed_report is not None
-    extra = seed_fallback_case(
-        project,
-        tmp_path,
-        monkeypatch,
-        commit=revision,
-        flow="fpga",
-        target="default",
-        identity=seed_report["baseline_target_identity"],
-        payload=baseline_payload_from_report(seed_report, flow="fpga"),
-        reason=reason,
-    )
+    payload = baseline_payload_from_report(seed_report, flow="fpga")
+    identity = seed_report["baseline_target_identity"]
+    extra: list[str] = []
+    if reason == "judged_payload":
+        # Synth Waivers judged it; its counts alone cannot reproduce that verdict.
+        payload["conditions"]["synth_waivers_judged"] = True
+        write_stored_baseline_run(
+            project,
+            revision,
+            flow="fpga",
+            target="default",
+            identity=identity,
+            payload=payload,
+            run_id="mrun-judged",
+        )
+    else:
+        extra = seed_fallback_case(
+            project,
+            tmp_path,
+            monkeypatch,
+            commit=revision,
+            flow="fpga",
+            target="default",
+            identity=identity,
+            payload=payload,
+            reason=reason,
+        )
     shutil.rmtree(work_root_for(project, "fpga", "default"), ignore_errors=True)
     runs.clear()
     outcome, report = _run_fpga(project, "--baseline", revision, *extra)

@@ -32,6 +32,8 @@ def _failure_reasons(metrics: FpgaMetrics) -> tuple[str, ...]:
         reasons.append(
             f"critical structural conditions were detected: {metrics.critical_summary()}"
         )
+    if not metrics.structural_trace_complete:
+        reasons.append("the Synth Waiver netlist trace did not complete")
     return tuple(reasons)
 
 
@@ -62,6 +64,8 @@ def _run(metrics: FpgaMetrics) -> ImplementationRun:
             "expected_comb_loops": metrics.expected_comb_loops,
             "unexpected_comb_loops": metrics.unexpected_comb_loops,
             "multi_driven": metrics.multi_driven,
+            # A stored baseline keeps only the counts, which cannot reproduce this verdict.
+            **({"synth_waivers_judged": True} if metrics.judged else {}),
         },
         completion={
             "primary_metrics": metrics.has_primary_metrics,

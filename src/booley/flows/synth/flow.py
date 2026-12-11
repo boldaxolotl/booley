@@ -752,20 +752,13 @@ def _critical_diagnostic(metrics: SynthMetrics) -> str:
     """Name each unwaived finding, or each count that exceeds its declared allowance."""
     match = metrics.synth_waiver_match
     if match is not None and match.unwaived:
-        return _unwaived_diagnostic(match.unwaived)
+        return synth_waivers.unwaived_summary(match.unwaived)
     parts = []
     if metrics.unexpected_latches and not metrics.judged:
         parts.append(_latch_diagnostic(metrics))
     if metrics.unexpected_comb_loops and not metrics.judged:
         parts.append(_comb_loop_diagnostic(metrics))
     return "; ".join(parts) or "critical structural conditions"
-
-
-def _unwaived_diagnostic(unwaived: Sequence[synth_waivers.StructuralFinding]) -> str:
-    """``2 unwaived structural findings: latch in plat, comb_loop in unattributed``."""
-    noun = "finding" if len(unwaived) == 1 else "findings"
-    named = ", ".join(synth_waivers.describe_finding(finding) for finding in unwaived)
-    return f"{len(unwaived)} unwaived structural {noun}: {named}"
 
 
 # Header prepended to a design diagnostic when the tool exited 0 but its log
@@ -780,7 +773,7 @@ def _design_failure_reason(metrics: SynthMetrics) -> str:
         return f"{reason}; {_latch_diagnostic(metrics)}" if metrics.latches else reason
     match = metrics.synth_waiver_match
     if match is not None and match.unwaived:
-        return _unwaived_diagnostic(match.unwaived)
+        return synth_waivers.unwaived_summary(match.unwaived)
     loops = metrics.unexpected_comb_loops and not metrics.judged
     if metrics.latches or loops:
         return "; ".join(

@@ -29,7 +29,8 @@ from typing import Any, ClassVar
 
 from fusesoc.vlnv import Vlnv
 
-from booley.core.boundary import as_float, as_int, as_str, require_bool
+from booley.config import synth_waivers as waiver_config
+from booley.core.boundary import as_dict, as_float, as_int, as_str, require_bool
 from booley.core.build_paths import work_root_for
 from booley.core.timefmt import format_duration, utc_now_rfc3339
 from booley.evidence.timing import per_clock_from_json, worst_clock
@@ -129,8 +130,13 @@ class _PreparedFpgaCommand:
     ppa_profile: VivadoProfile = VIVADO_PROFILES["balanced"]
     console_logs: tuple[Path, ...] = ()
     project_paths: ProjectSourcePaths = field(default_factory=ProjectSourcePaths)
-    # Modules the structural trace keeps; None while the synth-waivers flag is off.
-    synth_waiver_modules: tuple[str, ...] | None = None
+    # The checkout's Synth Waivers; None while its synth-waivers flag is off.
+    synth_waivers: tuple[waiver_config.SynthWaiver, ...] | None = None
+
+    @property
+    def synth_waiver_modules(self) -> tuple[str, ...] | None:
+        """Modules the structural trace keeps; None while the synth-waivers flag is off."""
+        return None if self.synth_waivers is None else tuple(w.module for w in self.synth_waivers)
 
     @property
     def kill_logs(self) -> tuple[Path, ...]:
@@ -319,7 +325,31 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
     def _baseline_payload_matches(
         self, payload: Mapping[str, Any], _plan: TargetPairPlan, /
     ) -> bool:
-        return isinstance(payload.get("recipe", {}).get("snapshot"), Mapping)
+        """Reuse a stored baseline only when its counts alone reproduce its verdict.
+
+        A payload Synth Waivers judged lacks the waivers and the trace, so the
+        baseline runs fresh instead of being re-graded from its counts.
+        """
+        conditions = as_dict(payload.get("conditions"), default={}) or {}
+        judged = conditions.get("synth_waivers_judged") is True
+        return isinstance(payload.get("recipe", {}).get("snapshot"), Mapping) and not judged
+
+    def _run_policy_error(self) -> str | None:
+        """Refuse an invalid Synth Waiver list, or a retired count while the flag is on."""
+        work_dir = Path(self.args.work_dir)
+        try:
+            waivers = synth_waivers.project_synth_waivers(work_dir)
+        except waiver_config.SynthWaiverConfigError as exc:
+            return f"fpga: booley.toml {exc}"
+        if waivers is None:
+            return None
+        refused = synth_waivers.project_refused_count_keys("fpga", work_dir)
+        return (
+            "\n".join(
+                f"fpga: {waiver_config.refused_count_key_message('fpga', key)}" for key in refused
+            )
+            or None
+        )
 
     def _plan_fpga_baselines(self, baseline_ref: str) -> tuple[list[WorkUnitPlan], list[str]]:
         """Resolve each unique baseline Target in a disposable commit export."""
@@ -485,7 +515,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             project_paths=ProjectSourcePaths.for_target(
                 self._target_handle(target), recipe.resolved
             ).spelled_from(recipe.resolved.build_root, work_root),
-            synth_waiver_modules=waiver_modules,
+            synth_waivers=waivers,
         )
 
     def _materialize_fpga_project(
@@ -599,15 +629,8 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             return FpgaMetrics(returncode=2, infra_error=msg), msg
 
         fingerprint = getattr(prepared, "fingerprint", "")
-        require_bitstream = getattr(prepared, "require_bitstream", False)
         if fingerprint and not getattr(self.args, "no_cache", False):
-            cached = self._load_cached_metrics(
-                target,
-                work_root,
-                fingerprint,
-                require_bitstream=require_bitstream,
-                structural=prepared.synth_waiver_modules is not None,
-            )
+            cached = self._load_cached_metrics(target, prepared)
             if cached is not None:
                 return self._attach_recipe_evidence(cached, prepared), ""
 
@@ -653,7 +676,9 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             work_root, min_mtime=result.dispatched_unix
         )
         metric_dict["exit_code"] = 0 if route_completed else result.returncode
-        metrics = self._metrics_with_allowances(metric_dict, result.duration_s)
+        metrics = self._metrics_with_allowances(
+            metric_dict, result.duration_s, prepared.synth_waivers
+        )
         metrics.route_completed = route_completed
         metrics.cache_fingerprint = fingerprint
         self._apply_route_report_error(metrics, report_error)
@@ -696,17 +721,20 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
 
     def _structural_findings(
         self, work_root: Path, *, min_mtime: float | None
-    ) -> tuple[synth_waivers.StructuralFinding, ...]:
-        """Parse the synthesis run's fresh structural trace; none when synthesis wrote none.
+    ) -> tuple[synth_waivers.StructuralFinding, ...] | None:
+        """Parse the synthesis run's fresh structural trace; None when synthesis wrote none.
 
-        The trace stays out of the run log and the report text, so counts and
-        failure tails are the same as without it.
+        An empty trace file is a complete trace that found nothing. The trace
+        stays out of the run log and the report text, so counts and failure
+        tails are the same as without it.
         """
         parts: list[str] = []
         for trace in sorted(work_root.glob(f"*.runs/synth_1/{fpga_structural.FINDINGS_FILE}")):
             if not self._is_stale_artifact(trace, min_mtime):
                 with suppress(OSError):
                     parts.append(trace.read_text(encoding="utf-8", errors="replace"))
+        if not parts:
+            return None
         return fpga_structural.parse_structural_findings("\n".join(parts))
 
     @staticmethod
@@ -817,17 +845,20 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         return False, ""
 
     def _load_cached_metrics(
-        self,
-        target: str,
-        work_root: Path,
-        fingerprint: str,
-        *,
-        require_bitstream: bool,
-        structural: bool,
+        self, target: str, prepared: _PreparedFpgaCommand
     ) -> FpgaMetrics | None:
-        """Re-parse a byte-validated hit so current verdict logic still applies."""
+        """Re-parse a byte-validated hit so current verdict logic still applies.
+
+        A judged hit always holds its stored trace (the cache misses without it),
+        and is reused only while the current Synth Waivers cover its findings.
+        """
+        work_root, waivers = prepared.work_root, prepared.synth_waivers
+        structural = waivers is not None
         hit = fpga_cache.load(
-            work_root, fingerprint, require_bitstream=require_bitstream, structural=structural
+            work_root,
+            prepared.fingerprint,
+            require_bitstream=prepared.require_bitstream,
+            structural=structural,
         )
         if hit is None:
             return None
@@ -836,7 +867,11 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             return None
         parsed = fpga_edam.parse_fpga_reports(hit.report_text)
         parsed["exit_code"] = 0
-        metrics = self._metrics_with_allowances(parsed, 0.0)
+        metrics = self._metrics_with_allowances(parsed, 0.0, waivers)
+        if structural:
+            metrics.structural_findings = fpga_structural.parse_structural_findings(
+                hit.structural_text
+            )
         if not metrics.passed:
             return None
         metrics.route_completed = True
@@ -844,10 +879,6 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         metrics.cache_fingerprint = hit.fingerprint
         metrics.run_evidence = hit.producer_evidence
         metrics.dirs = self._artifact_dirs(work_root)
-        if structural:
-            metrics.structural_findings = fpga_structural.parse_structural_findings(
-                hit.structural_text
-            )
         from booley.flows.terminal_progress import announce_unit
 
         announce_unit("verified build reuse", target=target)
@@ -983,13 +1014,22 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             dirs.setdefault(role, run_dir)
         return artifacts.artifacts_block(self.args.work_dir, dirs=dirs).get("dirs", {})  # type: ignore[return-value]
 
-    def _metrics_with_allowances(self, raw: dict[str, Any], elapsed_s: float) -> FpgaMetrics:
-        """Parse *raw* reports and attach the declared ``[flows.fpga]`` allowances.
+    def _metrics_with_allowances(
+        self,
+        raw: dict[str, Any],
+        elapsed_s: float,
+        waivers: tuple[waiver_config.SynthWaiver, ...] | None,
+    ) -> FpgaMetrics:
+        """Parse *raw* reports and attach the checkout's Synth Waivers or count allowances.
 
         Used before the cache-store decision and on every cache reload, so a
-        cached route is reused only while it passes under the current allowance.
+        cached route is reused only while it passes under the current waivers or
+        allowance. A judged run (the flag is on) never reads the declared counts.
         """
         metrics = self._metrics_from_parsed_reports(raw, elapsed_s)
+        if waivers is not None:
+            metrics.synth_waivers = waivers
+            return metrics
         metrics.expected_latches = expected_count("fpga", self.args.work_dir, "expected_latches")
         metrics.expected_comb_loops = expected_count(
             "fpga", self.args.work_dir, "expected_comb_loops"
@@ -1034,8 +1074,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         """Append every Target's notes to *lines* and its failure summary to *failures*."""
         for cfg in configs:
             cur = current_results[cfg]
-            if cur.has_critical:
-                lines.append(self._format_critical_line(cfg, cur))
+            lines.extend(self._structural_note_lines(cfg, cur))
             if cur.failure_output:
                 lines.append(self._format_failure_output(cfg, cur))
             if cur.log_path:
@@ -1189,6 +1228,17 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
     def _format_critical_line(cfg: str, cur: FpgaMetrics) -> str:
         return note_line(cfg, "CRITICAL", cur.critical_summary())
 
+    @classmethod
+    def _structural_note_lines(cls, cfg: str, cur: FpgaMetrics) -> list[str]:
+        """The Synth Waiver rows of a judged run with a trace, else the counts' CRITICAL line."""
+        match = cur.synth_waiver_match
+        if match is None:
+            return [cls._format_critical_line(cfg, cur)] if cur.has_critical else []
+        lines = [note_line(cfg, label, text) for label, text in synth_waivers.report_rows(match)]
+        if cur.multi_driven and not match.unwaived:
+            lines.append(note_line(cfg, "CRITICAL", f"{cur.multi_driven} multi-driven"))
+        return lines
+
     @staticmethod
     def _format_failure_output(cfg: str, cur: FpgaMetrics) -> str:
         """Render the captured log/stderr tail under the config line."""
@@ -1197,17 +1247,17 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
 
     @staticmethod
     def _format_failure_summary(cfg: str, cur: FpgaMetrics) -> str:
+        """The first reason a Target failed, in the order a reader fixes them."""
         if cur.infra_error:
             return f"{cfg}: infrastructure error: {cur.infra_error}"
-        if cur.timed_out:
-            return f"{cfg}: timeout"
-        if not cur.has_primary_metrics:
-            return f"{cfg}: missing LUT/FF metrics"
-        if not cur.timing_met:
-            return f"{cfg}: timing not met"
-        if cur.has_critical:
-            return f"{cfg}: critical conditions: {cur.critical_summary()}"
-        return f"{cfg}: failed"
+        reasons = (
+            (cur.timed_out, "timeout"),
+            (not cur.has_primary_metrics, "missing LUT/FF metrics"),
+            (not cur.timing_met, "timing not met"),
+            (cur.has_critical, f"critical conditions: {cur.critical_summary()}"),
+            (not cur.structural_trace_complete, "Synth Waiver netlist trace did not complete"),
+        )
+        return f"{cfg}: " + next((text for failed, text in reasons if failed), "failed")
 
     def _build_implementation_report(
         self, context: ImplementationContext, current: FpgaMetrics, baseline: FpgaMetrics | None
