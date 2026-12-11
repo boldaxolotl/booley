@@ -1,6 +1,6 @@
 """Marker-guarded removal of one Project Setup run root.
 
-``prepare`` stamps ``.booley/tmp/setup/<run-id>/``; ``apply`` removes only a stamped root,
+``prepare`` stamps ``.booley/build/setup/<run-id>/``; ``apply`` removes only a stamped root,
 deleting the marker last so failures stay retryable.
 """
 
@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from booley.core import booley_dir_parts
-from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, create_build_folder
 
 MARKER = ".booley-setup-run"
 
@@ -58,7 +58,8 @@ def _locate(project_root: Path, run_id: str) -> tuple[Path, Path]:
 def prepare(project_root: Path, run_id: str | None = None) -> dict[str, Any]:
     """Create a fresh, marked run root (``run_id`` defaults to a random token)."""
     run_id = run_id or uuid.uuid4().hex
-    _, run_root = _locate(project_root, run_id)
+    booley_dir, run_root = _locate(project_root, run_id)
+    create_build_folder(booley_dir)
     run_root.parent.mkdir(parents=True, exist_ok=True)
     try:
         run_root.mkdir()

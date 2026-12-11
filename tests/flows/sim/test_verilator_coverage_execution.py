@@ -367,7 +367,7 @@ def test_coverage_runs_pre_sim_commands_before_the_adapter(tmp_path: Path, monke
         assert lines[4:] == ["unset"]
         run_cwd = Path(lines[3]).resolve()
         assert run_cwd == tmp_path.resolve() or run_cwd.is_relative_to(
-            (tmp_path / ".booley" / ".runtime" / "sim-runs").resolve()
+            (tmp_path / ".booley" / "build" / "sim-runs").resolve()
         )
         assert captured["staged_values"] == ["wrap"]
         assert "run_script" in captured

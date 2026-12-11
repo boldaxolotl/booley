@@ -188,7 +188,7 @@ def _build_edam(root: Path, **recipe_overrides) -> dict:
         _recipe(**(recipe_fields | recipe_overrides)),
         name="fpga_cfgA",
         workspace_root=root,
-        work_root=root / ".booley" / ".runtime" / "edalize" / "fpga" / "cfgA",
+        work_root=root / ".booley" / "build" / "edalize" / "fpga" / "cfgA",
         extra_eda_tool_options=extra,
     )
 
@@ -237,12 +237,12 @@ def test_build_fpga_edam_rejects_unsafe_input(tmp_path: Path, overrides: dict) -
 
 
 def test_make_command_relative_to_work_dir(tmp_path: Path) -> None:
-    work_root = tmp_path / ".booley" / ".runtime" / "edalize" / "fpga" / "cfgA"
+    work_root = tmp_path / ".booley" / "build" / "edalize" / "fpga" / "cfgA"
     # Relative so it stays independent of the Runtime workspace location.
     assert fpga_edam.fpga_run_command(work_root, tmp_path)[:3] == [
         "make",
         "-C",
-        ".booley/.runtime/edalize/fpga/cfgA",
+        ".booley/build/edalize/fpga/cfgA",
     ]
 
 
@@ -254,7 +254,7 @@ def test_configure_writes_project_files(tmp_path: Path):
     (root / "rtl" / "a.sv").write_text("module dut_top; endmodule\n")
     (root / "constr").mkdir()
     (root / "constr" / "pins.xdc").write_text("# constraints\n")
-    work_root = root / ".booley" / ".runtime" / "edalize" / "fpga" / "cfgA"
+    work_root = root / ".booley" / "build" / "edalize" / "fpga" / "cfgA"
     edam = fpga_edam.build_fpga_edam(
         _recipe(
             top="dut_top",

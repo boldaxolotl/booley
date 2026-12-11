@@ -52,7 +52,7 @@ def test_write_and_load_view_record_round_trips_short_url_and_enforces_256_row_l
     assert not vr.trace_changed(loaded, trace.resolve())
     assert trace.resolve() in vr.named_traces(worktree)
 
-    views_dir = worktree / ".booley" / ".runtime" / "bwave" / "views"
+    views_dir = worktree / ".booley" / "build" / "bwave" / "views"
     assert [p.name for p in views_dir.iterdir()] == [f"{record.record_id}.json"]
 
     # Trace mtime and size changes are detected.
@@ -96,7 +96,7 @@ def test_view_record_refuses_invalid_inputs_and_corrupt_files(tmp_path: Path) ->
         with pytest.raises(vr.ViewRecordError):
             vr.write_view_record(worktree, bad_sel)
 
-    views_dir = worktree / ".booley" / ".runtime" / "bwave" / "views"
+    views_dir = worktree / ".booley" / "build" / "bwave" / "views"
     views_dir.mkdir(parents=True, exist_ok=True)
     for bad_id in ("../escape", "NOTHEX" * 5 + "AA", "0" * 32):
         with pytest.raises(vr.ViewRecordNotFoundError):
@@ -156,7 +156,7 @@ def test_writing_a_view_record_prunes_only_records_whose_trace_is_gone(
     # Modify live_trace, delete gone_trace, and plant a NUL-trace corrupt record.
     live_trace.write_bytes(MINIMAL_FST_BYTES + b"x")
     gone_trace.unlink()
-    views_dir = worktree / ".booley" / ".runtime" / "bwave" / "views"
+    views_dir = worktree / ".booley" / "build" / "bwave" / "views"
     corrupt_file = views_dir / f"{'b' * 32}.json"
     corrupt_file.write_bytes(json.dumps({"trace": "bad\u0000path.fst"}).encode("utf-8"))
 
@@ -207,7 +207,7 @@ def test_build_view_link_handles_inline_spillover_force_record_and_row_limit(
     from booley.bwave import view_records as vr
 
     wt, trace = _init_worktree(tmp_path)
-    origin, views = "http://127.0.0.1:8090", wt / ".booley" / ".runtime" / "bwave" / "views"
+    origin, views = "http://127.0.0.1:8090", wt / ".booley" / "build" / "bwave" / "views"
     short = _selection(wt, trace, row_count=2)
     assert vr.parse_selection(vr.selection_payload(short)) == short
 

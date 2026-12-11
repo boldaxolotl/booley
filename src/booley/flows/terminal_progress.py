@@ -491,7 +491,9 @@ class TerminalProgress:
         if self.log is not None or self.log_failed:
             return
         try:
-            root = BooleyPaths.from_ambient(self.work_dir).path(booley_dir_parts.FLOW_CONSOLE)
+            root = BooleyPaths.from_ambient(self.work_dir).build_path(
+                booley_dir_parts.FLOW_CONSOLE
+            )
             make_directories(root)
             self.directory = Path(tempfile.mkdtemp(prefix="invocation-", dir=root))
             (self.directory / "active").touch()

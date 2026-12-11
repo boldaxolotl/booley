@@ -794,7 +794,7 @@ def test_deep_check_outcomes_are_graded_per_target(tmp_path, monkeypatch, capsys
 
 
 # Doctor's per-check report folders in the Booley Directory.
-_CHECKS_DIR = Path("tmp", "doctor", "checks")
+_CHECKS_DIR = Path("build", "doctor", "checks")
 
 
 def _run_folders(booley_dir: Path, key: str) -> dict[str, list[str]]:
@@ -3608,7 +3608,7 @@ def test_doctor_ignores_files_older_versions_left(
     if case != "foreign":
         leftover.write_bytes(owned)
         (booley_dir / "tmp" / "fusesoc-isolated-cores").mkdir(parents=True)
-        (booley_dir / ".runtime" / "edalize" / "lint" / "x" / "core-mirror").mkdir(parents=True)
+        (booley_dir / "build" / "edalize" / "lint" / "x" / "core-mirror").mkdir(parents=True)
     if case == "foreign":
         leftover = tmp_path / ".booley-projected-b.core"
         leftover.write_bytes(b"CAPI=2:\nname: ::b:0\n")

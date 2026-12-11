@@ -221,10 +221,11 @@ versions them. Do this once, at the end, when the config has stopped moving.
   moves into `.gitignore`; the point is to track the directory.
 - Run `git add .booley`, then `git ls-files --stage .booley` and require
   regular-file entries: mode `160000` is an embedded-repository gitlink. Check
-  with `git ls-files .booley | head` that the inner `.gitignore` kept `tmp/`,
-  `.runtime/`, `worktrees/`, and the logs and locks out; if transient state
-  slipped in, unstage it and fix the inner `.gitignore`, because a committed
-  `.runtime/` churns every run.
+  with `git ls-files .booley | head` that `build/`, `.runtime/`, `worktrees/`,
+  and the logs and locks stayed out: `build/` ignores itself through its own
+  `.gitignore` of `*`, and the inner `.gitignore` covers the rest. If transient
+  state slipped in, unstage it and fix the ignore file that missed it, because
+  a committed `build/` or `.runtime/` churns every run.
 - Commit, then rerun Doctor.
 
 ## Setup captures
@@ -233,7 +234,7 @@ The Doctor command owns its Flow output locations, so do not redirect them with
 invented environment variables. Write only setup-authored command captures and
 exit-code sidecars beneath the run's scratch root; nothing is registered. Flow
 output, Job state, clean stamps, worktrees, and reusable
-`.runtime/edalize` slots stay where Doctor writes them and are never removed by
+`build/edalize` slots stay where Doctor writes them and are never removed by
 Step 7.
 
 ## Final Report

@@ -1,7 +1,7 @@
 """Doctor's Flow report folders: one per checked Flow and Target, per Doctor run (#7247).
 
 Each Doctor run picks a random run name. A check of one Flow on one Target passes
-``tmp/doctor/checks/<key>/<run>/flow-reports`` to the Flow as ``--report-dir`` and
+``build/doctor/checks/<key>/<run>/flow-reports`` to the Flow as ``--report-dir`` and
 holds ``<key>/<run>.lock`` until the Doctor run ends, so a concurrent Doctor sees that
 folder as live and leaves it alone. When a check starts, it deletes the folders that
 ended Doctor runs left under its key; when it passes, warns, or is skipped, it deletes
@@ -20,13 +20,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TextIO
 
-from booley.core.booley_layout import DOCTOR_CHECKS_DIR, DOCTOR_TMP_DIR
+from booley.core.booley_dir import create_build_folder
+from booley.core.booley_layout import DOCTOR_CHECKS_DIR, RETIRED_DOCTOR_REPORTS_DIR
 from booley.core.directories import safe_rmtree
 from booley.core.file_lock import acquire_file_lock, nonblocking_file_lock, release_file_lock
 from booley.flows.sim.record import remove_dead_invocation
 
-# Where Doctor versions before #7247 wrote every check's reports.
-RETIRED_REPORTS_DIR = DOCTOR_TMP_DIR / "flow-reports"
 _RUN_NAME = re.compile(r"[0-9a-f]{12}")
 
 
@@ -59,6 +58,7 @@ class DoctorReportFolders:
 
     def begin(self, key: str, flow_name: str) -> CheckReports:
         """Delete ended runs' folders of *key*, then create this run's and note its contents."""
+        create_build_folder(self.booley_dir)
         key_dir = self.booley_dir / DOCTOR_CHECKS_DIR / key
         owned = self._claim(key, key_dir)
         if owned:
@@ -130,7 +130,7 @@ class CheckReports:
 
 def remove_retired_reports(booley_dir: Path, project_root: Path) -> None:
     """Delete the shared report root earlier Doctor versions wrote, best effort."""
-    root = booley_dir / RETIRED_REPORTS_DIR
+    root = booley_dir / RETIRED_DOCTOR_REPORTS_DIR
     if os.path.lexists(root) and not _linked_below(booley_dir, root):
         _remove_tree(root, root / "sim", project_root)
 

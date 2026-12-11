@@ -592,7 +592,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         report_dir = self.args.report_dir
         if report_dir is None:
             return implementation
-        make_directories(report_dir)
+        self.make_report_dir(report_dir)
         report_path = target_report_path(self.name, target, report_dir)
         report = self._target_report_payload(target, current, baseline, baseline_ref, report_path)
         report["passed"] = implementation.passed

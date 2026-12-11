@@ -58,7 +58,7 @@ The first cut covers **simulation only**, at the cheapest useful strength:
    build dir); `booley flow sim` stdout carries just a truncated summary
    tail. That `run.log` is at a fixed path, so the next run of the same Target
    overwrites it — copy it aside beneath the run's scratch root
-   (`.booley/tmp/setup/<run-id>/`) right after the run you are comparing,
+   (`.booley/build/setup/<run-id>/`) right after the run you are comparing,
    before running anything else against that Target.
 2. **Quarantine the golden.** Write it to
    `.booley/setup-evidence/parity/sim-<target>.golden` — **never** the RTL

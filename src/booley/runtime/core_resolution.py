@@ -36,6 +36,7 @@ from booley.core.boundary import (
     require_list,
     require_str,
 )
+from booley.core.build_paths import prepare_work_roots
 from booley.fusesoc.target_sources import unprovided_dependency_hint
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle
@@ -118,6 +119,8 @@ def _execute(
     """Run the resolver once in the Sandbox and grade what it printed."""
     payload = json.dumps(_payload(refs), separators=(",", ":"))
     try:
+        # The snippet's FuseSoC trees go below ``build/``: create it holding its ``.gitignore``.
+        prepare_work_roots(request.project_root)
         proc = subprocess.run(
             ["python3", "-c", _CORE_RESOLVE_SNIPPET, payload],
             cwd=request.project_root,

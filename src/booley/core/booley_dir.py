@@ -10,8 +10,9 @@ boundary, resolving afresh on every call:
 Each instance separates Checkout Booley State (``checkout_dir``) from Common
 Booley State (``common_dir``, the Main Booley Directory shared by every
 checkout of the Project per ADR 0082). :meth:`BooleyPaths.path` resolves one
-named Booley Directory path from the part that owns it; ``.runtime`` paths stay
-available as pure properties.
+named Booley Directory path from the part that owns it, without creating
+anything; :meth:`BooleyPaths.build_path` also prepares ``build/`` for a writer of
+Build Booley State (:func:`create_build_folder`).
 
 :func:`init_booley_dir_scope` pins ``$BOOLEY_DIR`` for the duration of full
 initialization.
@@ -21,14 +22,17 @@ from __future__ import annotations
 
 import logging
 import os
+import tempfile
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISDIR
 
+from booley.core.atomic_files import atomic_write_text
 from booley.core.booley_dir_parts import (
     BOOLEY_TOML,
+    BUILD,
     LEFTOVER_GIT,
     PIPELINE_TOML,
     BooleyDirPart,
@@ -44,6 +48,7 @@ from booley.core.booley_layout import (
     validate_selection,
 )
 from booley.core.checkout_role import require_project_checkout
+from booley.core.directories import missing_directories, safe_rmtree
 
 logger = logging.getLogger(__name__)
 
@@ -151,6 +156,42 @@ def _prepare_ambient_start(start: Path | None) -> Path:
     return current
 
 
+BUILD_GITIGNORE = "*\n"
+"""The ``.gitignore`` that makes ``build/`` ignore itself and everything below it."""
+
+
+def create_build_folder(booley_dir: Path) -> Path:
+    """Return the ``build/`` folder of *booley_dir*, created holding a ``.gitignore`` of ``*``.
+
+    A new folder is assembled under a temporary name and renamed into place, so
+    ``build/`` never exists without its ``.gitignore`` (ADR 0111). A folder that
+    lost the file gets it back. *booley_dir* itself is never created.
+
+    Raises:
+        RemovedDirectoryError: *booley_dir* is a run root someone removed.
+        FileNotFoundError: *booley_dir* does not exist.
+        OSError: ``build/`` cannot be created, or its name is taken by something
+            that is not a directory.
+    """
+    build = BUILD.under(booley_dir)
+    if not build.is_dir():
+        missing_directories(booley_dir)  # a removed run root fails as removed
+        staging = Path(tempfile.mkdtemp(prefix=".build.", suffix=".tmp", dir=booley_dir))
+        try:
+            atomic_write_text(staging / ".gitignore", BUILD_GITIGNORE, mode=None)
+            staging.rename(build)
+        except OSError:
+            # Another writer won the rename, or the name is taken by a non-directory.
+            if not build.is_dir():
+                raise
+        finally:
+            safe_rmtree(staging, protect_git_root=False)
+    gitignore = build / ".gitignore"
+    if not gitignore.is_file():
+        atomic_write_text(gitignore, BUILD_GITIGNORE, mode=None)
+    return build
+
+
 @dataclass(frozen=True, slots=True)
 class BooleyPaths:
     """Resolved Booley Directory paths for one explicit authority boundary.
@@ -210,10 +251,19 @@ class BooleyPaths:
         base = self.common_dir if entry.part is BooleyDirPart.COMMON else self.checkout_dir
         return entry.under(base)
 
-    @property
-    def checkout_runtime_dir(self) -> Path:
-        """Return the checkout-local ``.runtime`` path without creating directories."""
-        return self.checkout_dir / ".runtime"
+    def build_path(self, entry: BooleyDirPath) -> Path:
+        """Return *entry* below the checkout's ``build/``, created holding its ``.gitignore``.
+
+        Only ``build/`` itself is created (:func:`create_build_folder`); *entry*
+        and its parents are left to the writer.
+
+        Raises:
+            ValueError: *entry* is not Build Booley State below ``build/``.
+        """
+        if not entry.pattern.startswith(BUILD.pattern) or entry is BUILD:
+            raise ValueError(f"not Build Booley State below {BUILD.pattern}: {entry.pattern}")
+        create_build_folder(self.checkout_dir)
+        return self.path(entry)
 
     @property
     def common_runtime_dir(self) -> Path:

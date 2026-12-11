@@ -32,7 +32,7 @@ _FIXTURES = Path(__file__).parents[1] / "fixtures"
 def reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """The report root of a Project whose Booley Directory is empty, inside the Sandbox."""
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    root = tmp_path / ".booley" / ".runtime" / "flow-reports"
+    root = tmp_path / ".booley" / "build" / "flow-reports"
     root.mkdir(parents=True)
     return root
 

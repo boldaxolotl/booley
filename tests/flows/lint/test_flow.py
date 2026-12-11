@@ -226,7 +226,7 @@ def test_lint_rejects_an_unusable_linter_before_running_it(
 
 def test_lint_runs_make_over_the_resolved_build_root(run_lint: LintRun, tmp_path: Path) -> None:
     """Booley resolves the Target through FuseSoC, then `make -C <relpath>`."""
-    resolved_build = tmp_path / ".booley/.runtime/edalize/lint/lite/lint_demo_0/lite"
+    resolved_build = tmp_path / ".booley/build/edalize/lint/lite/lint_demo_0/lite"
     resolver_calls: list[tuple[str, Path]] = []
 
     def resolved(handle: TargetHandle, build_root: Path) -> object:
@@ -237,13 +237,13 @@ def test_lint_runs_make_over_the_resolved_build_root(run_lint: LintRun, tmp_path
 
     assert result.exit_code == EXIT_SUCCESS
     # The resolver gets the per-(EDA tool, config) Edalize dir, not the dir make runs in.
-    assert resolver_calls == [("lite", tmp_path / ".booley/.runtime/edalize/lint/lite")]
+    assert resolver_calls == [("lite", tmp_path / ".booley/build/edalize/lint/lite")]
     (command,) = commands
     assert command[:2] == ["sh", "-c"]
     # The authenticated preflight names the linter before make can turn a child 127 into exit 2.
     assert "command -v verilator" in command[2]
     assert re.search(r"BOOLEY_EDA_FAILURE token=[0-9a-f]{32}", command[2])
-    assert "make -C .booley/.runtime/edalize/lint/lite/lint_demo_0/lite" in command[2]
+    assert "make -C .booley/build/edalize/lint/lite/lint_demo_0/lite" in command[2]
 
 
 _LEGACY_LINT_CORE_TEXT = """\
@@ -414,7 +414,7 @@ def test_selected_doctor_target_keeps_its_core_and_parser(
     result, _ = run_lint(_process(stdout=finding), target="doctor#lint", resolved=resolved)
 
     assert resolver_calls == [
-        ("acme:ip:doctor:1.0", tmp_path / ".booley/.runtime/edalize/lint/doctor_lint")
+        ("acme:ip:doctor:1.0", tmp_path / ".booley/build/edalize/lint/doctor_lint")
     ]
     assert result.exit_code == EXIT_FAILURE
     assert result.outcome.detail["total_warnings"] == 1
@@ -942,7 +942,7 @@ def test_linter_outcome_grades_the_run(
 
     assert result.exit_code == exit_code
     assert report_fragment in result.outcome.report_text
-    run_log = (tmp_path / ".booley/.runtime/edalize/lint/lite/run.log").read_text(encoding="utf-8")
+    run_log = (tmp_path / ".booley/build/edalize/lint/lite/run.log").read_text(encoding="utf-8")
     assert process.stdout in run_log
     assert process.stderr in run_log
     # A hand run records no Criterion and writes no state file.
@@ -992,7 +992,7 @@ def test_previous_runs_log_is_erased_before_the_run(run_lint: LintRun, tmp_path:
     """F-26: lint's run.log is only written at the END of a run, so it is
     claimed (truncated to a run header) at the start — a tail during the
     run must never show the previous run's findings."""
-    live_log = tmp_path / ".booley/.runtime/edalize/lint/lite/run.log"
+    live_log = tmp_path / ".booley/build/edalize/lint/lite/run.log"
     live_log.parent.mkdir(parents=True)
     live_log.write_text("%Warning: stale finding from an older run\n", encoding="utf-8")
     seen: list[str] = []
@@ -1257,7 +1257,7 @@ def test_unmatched_scope_is_an_error(
     absent: list[str],
 ) -> None:
     """A --scope entry that matches no linted file is an ERROR, not a PASS (#2801)."""
-    build_root = tmp_path / ".booley/.runtime/edalize/lint/lite"
+    build_root = tmp_path / ".booley/build/edalize/lint/lite"
 
     result, _ = run_lint(
         process,
@@ -1700,7 +1700,7 @@ def test_job_report_lists_warnings_then_errors_by_target(
     listed = detail["findings"]
     assert len(listed) == min(20, total)
     assert {f["target"] for f in listed[:warning_count]} == {"first"}
-    log = "(full log: flow-reports/lint/1/artifacts/{}/run.log)"
+    log = "(full log: build/flow-reports/lint/1/artifacts/{}/run.log)"
     errors = [(f["severity"], f["target"], f["message"]) for f in listed[warning_count:]]
     assert (
         errors
@@ -1850,7 +1850,7 @@ _VERIBLE_FINDINGS = (
             "verilator",
             _process(3, stdout="boom\n"),
             {
-                "unavailable": "lint eda_tool exited 3 (full log: flow-reports/lint/1/artifacts/lite/run.log)"
+                "unavailable": "lint eda_tool exited 3 (full log: build/flow-reports/lint/1/artifacts/lite/run.log)"
             },
             id="rejected-without-readable-error",
         ),

@@ -521,7 +521,7 @@ def test_cli_installs_only_at_human_adapter_boundary(tmp_path, monkeypatch, mode
         execute_cli(LintFlow(), args)
     assert (observed[0] is not None) == (mode == "human")
     assert current_progress() is None
-    assert not (tmp_path / ".runtime" / "flow-console").exists()
+    assert not (tmp_path / "build" / "flow-console").exists()
 
 
 @pytest.mark.parametrize("flow_type", BUILTINS)
@@ -1183,7 +1183,7 @@ REDIRECTED_GOLDEN = "\n".join(
     [
         f"{_RECORD} stage=simulation elapsed=0s ",
         f"{_RECORD} stage=simulation elapsed=0s "
-        "transcript=<ROOT>/.runtime/flow-console/invocation-ID/tool-output.log",
+        "transcript=<ROOT>/build/flow-console/invocation-ID/tool-output.log",
         f"{_RECORD} stage=simulation elapsed=0s command started",
         f"{_RECORD} stage=simulation elapsed=5s heartbeat (elapsed time; process health unknown)",
         f"{_RECORD} stage=simulation elapsed=5s output: serial one",
@@ -1195,7 +1195,7 @@ REDIRECTED_GOLDEN = "\n".join(
         f"{_RECORD} stage={_RESET_STAGE} elapsed=10s ",
         f"{_RECORD} stage={_RESET_STAGE} elapsed=10s log=<ROOT>/run.log",
         f"{_RECORD} stage={_RESET_STAGE} elapsed=10s "
-        "transcript=<ROOT>/.runtime/flow-console/invocation-ID/tool-output.log",
+        "transcript=<ROOT>/build/flow-console/invocation-ID/tool-output.log",
         f"{_RECORD} stage={_RESET_STAGE} elapsed=10s log=<ROOT>/run.log",
         "",
     ]
@@ -1436,7 +1436,7 @@ def test_tty_lane_keeps_its_first_failing_status(tmp_path):
 
 def test_tty_transcript_failure_prints_one_plain_line(tmp_path):
     sink = observer(tmp_path, tty=True)
-    (tmp_path / ".runtime").write_bytes(b"")
+    (tmp_path / "build").write_bytes(b"")
     with sink.installed():
         sink.begin_command()
         sink.end_command()
@@ -1538,12 +1538,12 @@ def test_checkout_runtime_and_per_checkout_config(
         sink.begin_command()
         sink.end_command()
     sink.close()
-    wt_runtime = (wt / ".booley" / ".runtime").resolve()
+    wt_build = (wt / ".booley" / "build").resolve()
     assert sink.log_path is not None and sink.log_path.resolve().is_relative_to(
-        wt_runtime / "flow-console"
+        wt_build / "flow-console"
     )
-    assert mutation_dir() == wt_runtime / "mutation"
+    assert mutation_dir() == wt_build / "mutation"
     plain = tmp_path / "plain"
     plain.mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(wt / ".booley"))
-    assert sim_runs_root(plain).resolve() == wt_runtime / "sim-runs"
+    assert sim_runs_root(plain).resolve() == wt_build / "sim-runs"

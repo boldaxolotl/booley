@@ -137,7 +137,7 @@ def _find_violations(py_file: Path) -> list[str]:
             f"{rel}: argparse arg {arg!r} defaults to cwd (Path.cwd()/os.getcwd()). "
             "This makes an omitted flag write output into the launch directory "
             "(often the repository root). Leave default=None and resolve lazily under "
-            "the worktree --work-dir or BooleyPaths(...).checkout_runtime_dir instead."
+            "the worktree --work-dir or BooleyPaths(...).build_path instead."
         )
     return violations
 

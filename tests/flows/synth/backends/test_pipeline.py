@@ -70,7 +70,7 @@ def _spec(
 
 
 def _build_dir(tmp_path: Path) -> Path:
-    return tmp_path / ".booley" / ".runtime" / "edalize" / "synth" / "s" / "synth"
+    return tmp_path / ".booley" / "build" / "edalize" / "synth" / "s" / "synth"
 
 
 def _stage_argv(plan: syn_make.SynthPlan) -> dict[str, tuple[str, ...]]:
@@ -235,7 +235,7 @@ class TestConfigureSynthesis:
         source = work / "rtl" / "dut.v"
         source.parent.mkdir()
         source.write_text("module dut; endmodule\n", encoding="utf-8")
-        build_dir = work / ".booley" / ".runtime" / "edalize" / "synth" / "t" / "synth"
+        build_dir = work / ".booley" / "build" / "edalize" / "synth" / "t" / "synth"
         build_dir.mkdir(parents=True)
 
         spec = dataclasses.replace(_spec(tmp_path, mode="logical"), sources=(source,))

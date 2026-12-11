@@ -330,7 +330,7 @@ def test_real_public_and_module_execution_preserve_reports(
 
     invoke_mcp(tmp_path, verdict)
     assert [params.timeout_seconds for params in calls] == [9, 9, 9]
-    reports = list((project_data / "mcp-tool-reports").rglob("report.json"))
+    reports = list((project_data / "build" / "mcp-tool-reports").rglob("report.json"))
     assert len(reports) == 3
     payloads = [json.loads(path.read_text()) for path in reports]
     assert all(payload["exit_code"] == verdict for payload in payloads)

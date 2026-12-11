@@ -16,7 +16,7 @@ from typing import IO
 
 from booley.core import booley_dir_parts
 from booley.core.atomic_files import Durability, atomic_replace_bytes
-from booley.core.booley_dir import BooleyPaths
+from booley.core.booley_dir import BooleyPaths, create_build_folder
 from booley.core.directories import make_directories
 from booley.core.file_lock import (
     LockContentionError,
@@ -137,7 +137,7 @@ def expand_run_directory(
         path=resolved,
         collision_key=collision_key,
         owned=rendered != configured,
-        lock_path=BooleyPaths.for_checkout(project_root).path(
+        lock_path=BooleyPaths.for_checkout(project_root).build_path(
             booley_dir_parts.SIMULATION_RUN_LOCKS
         )
         / lock_name,
@@ -398,7 +398,11 @@ def _remove_unmarked_attempt(run: RunDirectory, expected: bytes) -> bool:
 def restore_run_directory_from_project_data(
     document: Mapping[str, object], *, project_data: Path
 ) -> RunDirectory:
-    """Reconstruct a persisted run directory from resolved Booley Directory."""
+    """Reconstruct a persisted run directory from resolved Booley Directory.
+
+    Recovery takes the run's lock next, so ``build/`` is prepared here.
+    """
+    create_build_folder(project_data)
     return _restore_run_directory(
         document, booley_dir_parts.SIMULATION_RUN_LOCKS.under(project_data)
     )

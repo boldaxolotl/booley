@@ -67,7 +67,7 @@ Example (Vivado):
   ────────   ──────   ─────   ────   ───   ────────   ────────   ───────────────────   ───────   ──────
   fpga_soc   12,034   8,100   4      2     0.312 ns   0.045 ns   114.1 MHz [clk_sys]   1843.2s   PASS
 
-  fpga_soc: log: .booley/flow-reports/fpga/3/artifacts/fpga_fpga_soc/run.log
+  fpga_soc: log: .booley/build/flow-reports/fpga/3/artifacts/fpga_fpga_soc/run.log
 
 RESULT: PASS
 ```
@@ -82,17 +82,17 @@ shows the LUT, FF, BRAM and DSP changes, such as `Δ -3.7%`.
 A failing Target also gets notes under the table: the latch, combinational-loop
 and multi-driven counts, or the end of Vivado's output.
 
-The run's files are under `flow-reports/` in the Booley Directory (or
+The run's files are under `build/flow-reports/` in the Booley Directory (or
 `--report-dir`), in the numbered run directory (`fpga/3/` above):
 
 | File | What it holds |
 |---|---|
-| `fpga/<N>/targets/<target>.json` | Per Target: `passed`, and under `metrics` the `lut_count`, `ff_count`, `bram_count` and `dsp_count`; `per_clock`, each clock's `period_ns`, `wns_ns`, `whs_ns`, `critical_path_ps` and `fmax_mhz`; and `latches`, `comb_loops` and `multi_driven`. On an `ERROR`, `infra_error` says why and `metrics.failure_output` holds Vivado's last output. With `--baseline`, `baseline_reused` and `baseline_measurement_run_id` record whether a stored Measurement Run was reused, `baseline_metrics` has the baseline's numbers, and on a fresh baseline run `baseline_metrics.log_path` points to the baseline run log at `.booley/.runtime/edalize/fpga/<target>-baseline/run.log`. A copy of the newest run's file is kept as `fpga_<target>.json` at the top of `flow-reports/`. |
+| `fpga/<N>/targets/<target>.json` | Per Target: `passed`, and under `metrics` the `lut_count`, `ff_count`, `bram_count` and `dsp_count`; `per_clock`, each clock's `period_ns`, `wns_ns`, `whs_ns`, `critical_path_ps` and `fmax_mhz`; and `latches`, `comb_loops` and `multi_driven`. On an `ERROR`, `infra_error` says why and `metrics.failure_output` holds Vivado's last output. With `--baseline`, `baseline_reused` and `baseline_measurement_run_id` record whether a stored Measurement Run was reused, `baseline_metrics` has the baseline's numbers, and on a fresh baseline run `baseline_metrics.log_path` points to the baseline run log at `.booley/build/edalize/fpga/<target>-baseline/run.log`. A copy of the newest run's file is kept as `fpga_<target>.json` at the top of `flow-reports/`. |
 | `fpga/<N>/artifacts/fpga_<target>/run.log` | The build's output, followed by Vivado's placed utilization report and its routed timing-summary and DRC reports. |
 
 For the rest of Vivado's output, such as the full timing paths or
 checkpoints to open in the Vivado GUI, go to the build directory in your
-checkout, `.booley/.runtime/edalize/fpga/<target>/`. It holds the Vivado
+checkout, `.booley/build/edalize/fpga/<target>/`. It holds the Vivado
 project, with each stage's reports, logs and checkpoints under
 `fpga_<target>.runs/synth_1/` and `fpga_<target>.runs/impl_1/`; the JSON
 report lists these directories under `metrics.artifacts.live_dirs`. The next

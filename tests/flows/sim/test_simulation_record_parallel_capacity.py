@@ -769,7 +769,7 @@ def test_own_run_directories_let_two_items_launch_together(
 
     assert outcome.complete is True
     if cwd is None:
-        kept = list((project / ".booley/.runtime/sim-runs").rglob(".booley-simulation-kept.json"))
+        kept = list((project / ".booley/build/sim-runs").rglob(".booley-simulation-kept.json"))
         assert len(kept) == 2
     else:
-        assert not any((project / ".booley/.runtime/sim-runs").rglob("*"))
+        assert not any((project / ".booley/build/sim-runs").rglob("*"))

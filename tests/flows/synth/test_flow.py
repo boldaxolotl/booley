@@ -193,14 +193,7 @@ def _fake_synth_resolved(
 ) -> target_setup.ResolvedTarget:
     """A ResolvedTarget shaped like a real synth EDAM, under asic_synthesize's work root."""
     build_root = (
-        Path(work_dir)
-        / ".booley"
-        / ".runtime"
-        / "edalize"
-        / "synth"
-        / config
-        / "syn_demo_0"
-        / "syn"
+        Path(work_dir) / ".booley" / "build" / "edalize" / "synth" / config / "syn_demo_0" / "syn"
     )
     for rel, body in (
         ("rtl/include/defs.svh", b"`define WIDTH 8\n"),
@@ -345,7 +338,7 @@ def _stub_plan(
     work_dir: Path, target: str, *, mode: str = "logical", design: str = "dut"
 ) -> syn_make.SynthPlan:
     """A minimal configured SynthPlan under *target*'s real build dir."""
-    build_dir = Path(work_dir) / ".booley" / ".runtime" / "edalize" / "synth" / target / "synth"
+    build_dir = Path(work_dir) / ".booley" / "build" / "edalize" / "synth" / target / "synth"
     build_dir.mkdir(parents=True, exist_ok=True)
     spec = syn_make.SynthSpec(
         design_name=design,
@@ -469,7 +462,7 @@ def _ok(**process: Any) -> SubprocessResult:
 
 
 _PASS_OUTPUT: _Run = (_ok(), _stat_files(6400.0, 100))
-_SYNTH_ROOT = ".booley/.runtime/edalize/synth/lite"
+_SYNTH_ROOT = ".booley/build/edalize/synth/lite"
 _STAGED_SRC = f"{_SYNTH_ROOT}/syn_demo_0/syn/src/syn_demo_0"
 
 
@@ -589,7 +582,7 @@ class SynthCli:
 
     def report(self, target: str = "lite") -> dict:
         """The per-Target JSON report the last run wrote."""
-        path = self.project / ".booley" / "flow-reports" / f"synth_{target}.json"
+        path = self.project / ".booley" / "build" / "flow-reports" / f"synth_{target}.json"
         return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -1378,7 +1371,7 @@ def test_real_fusesoc_synth_setup(
     assert spec.defines == ("SYNTHESIS",)
     assert spec.params == {"WIDTH": "8"}
     # Resolved build dir lives under the worktree and is relocatable.
-    edam = next((work_dir / ".booley" / ".runtime").rglob("*.eda.yml"))
+    edam = next((work_dir / ".booley" / "build").rglob("*.eda.yml"))
     assert str(work_dir) not in edam.read_text(encoding="utf-8")
 
 
@@ -1466,9 +1459,9 @@ def test_4996_synthesis_output_names_project_paths(
     for fragment in failure:
         assert fragment in failure_text
     assert "syn_demo_0/rtl/dut.sv" not in failure_text + outcome.report_text
-    run_log = (
-        work_dir / ".booley" / ".runtime" / "edalize" / "synth" / "syn" / "run.log"
-    ).read_text(encoding="utf-8")
+    run_log = (work_dir / ".booley" / "build" / "edalize" / "synth" / "syn" / "run.log").read_text(
+        encoding="utf-8"
+    )
     assert warning in run_log
     for line in provenance:
         assert line in run_log
@@ -2551,7 +2544,7 @@ def test_run_publishes_report_log_and_build_dir(synth_cli: SynthCli, case: str) 
         {"timing"} if case == "physical" else set()
     )
     assert ("timing" in published["live_dirs"]) is (case == "physical")
-    assert published["report"] == ".booley/flow-reports/synth/1/targets/lite.json"
+    assert published["report"] == ".booley/build/flow-reports/synth/1/targets/lite.json"
     assert published["live_dirs"]["build"].endswith("synth/lite/synth")
     assert not published["live_dirs"]["build"].startswith("/")
     if case != "physical":
@@ -2608,7 +2601,7 @@ def test_timing_snapshot_failure_cleans_partial_evidence(synth_cli: SynthCli) ->
 
     assert timing_calls == 2
     assert "timing" not in report["artifacts"]
-    published = synth_cli.project / ".booley/flow-reports/synth/1/artifacts/synth_lite"
+    published = synth_cli.project / ".booley/build/flow-reports/synth/1/artifacts/synth_lite"
     assert not (published / "timing").exists()
 
 
@@ -4710,7 +4703,7 @@ class TestSummaryTable:
             assert len(name_cell) <= 40 and name_cell.endswith("…")
         # The invocation report records the EDA tool, or the tool of each Target.
         invocation = json.loads(
-            (synth_cli.project / "flow-reports/synth.json").read_text(encoding="utf-8")
+            (synth_cli.project / "build/flow-reports/synth.json").read_text(encoding="utf-8")
         )
         expected = (
             {"eda_tool": "yosys"}
@@ -4765,7 +4758,7 @@ class TestSummaryTable:
             )
         ]
         assert any("latched: CRITICAL --" in line for line in notes)
-        pointer = "flow-reports/synth/1/artifacts/synth_latched/run.log"
+        pointer = "build/flow-reports/synth/1/artifacts/synth_latched/run.log"
         assert any(line.strip() == f"latched: log: {pointer}" for line in notes)
 
     @pytest.mark.parametrize(
