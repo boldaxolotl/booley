@@ -3990,7 +3990,7 @@ def test_runtime_creation_and_resume_admission_parity(
     if case == "unexpected-writable-mount":
         toml = '[sandbox]\nmask_paths = ["private"]\n'  # a read-only bind to remount
     if case == "mismatched-exported-env":
-        toml = '[agent]\nprovider = "claude"\n'  # `init` writes the default it issues with
+        toml = '[agent]\nauth = "subscription"\n'  # an [agent] table, as init records one
     project, docker = _real_issued_project(tmp_path, monkeypatch, toml=toml)
     if case == "mismatched-exported-env":
         monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_OLD")

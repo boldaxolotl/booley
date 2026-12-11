@@ -49,19 +49,12 @@ from tests.session_issuance_support import SHIPPED_T3_POLICY
 from tests.subprocess_budget import run_bounded_child
 
 
-def _init_args() -> argparse.Namespace:
-    return argparse.Namespace(
-        seed=False,
-        check_only=False,
-        force=False,
-        verbose=False,
-        provider="claude",
-        auth="subscription",
-    )
+def _init_args(auth: str | None = None) -> argparse.Namespace:
+    return argparse.Namespace(seed=False, check_only=False, force=False, verbose=False, auth=auth)
 
 
-def _run_full_init(root: Path) -> int:
-    return init_cmd.run_init(_init_args(), root)
+def _run_full_init(root: Path, auth: str | None = None) -> int:
+    return init_cmd.run_init(_init_args(auth), root)
 
 
 def _filesystem_snapshot(root: Path) -> dict[Path, tuple[bytes, int]]:
@@ -606,9 +599,8 @@ def _exclude_lines(repo: Path) -> list[str]:
 
 
 def _after_init_scaffold_args(**overrides):
-    """Scaffold args as `/booley-setup new` passes them: no provider or auth."""
+    """Scaffold args as `/booley-setup new` passes them: no auth."""
     args = _scaffold_args()
-    args.provider = None
     args.auth = None
     for name, value in overrides.items():
         setattr(args, name, value)
@@ -659,7 +651,7 @@ def test_scaffold_after_plain_init_opens_hidden_layout(repo, monkeypatch, capsys
     add_git_excludes(repo, [".booley"])
     assert "/.booley" in _exclude_lines(repo)
     config = repo / ".booley/booley.toml"
-    assert "[agent]" in config.read_text(encoding="utf-8")
+    assert "agent" not in tomllib.loads(config.read_text(encoding="utf-8"))
     _never_prompt(monkeypatch)
     capsys.readouterr()
 
@@ -676,7 +668,7 @@ def test_scaffold_after_plain_init_opens_hidden_layout(repo, monkeypatch, capsys
 
     text = config.read_text(encoding="utf-8")
     parsed = tomllib.loads(text)
-    assert parsed["agent"] == {"default": "claude", "auth": "subscription"}, "[agent] kept"
+    assert "agent" not in parsed
     assert "stealth" not in parsed
     assert "[stealth]" not in text
     assert "# booley-init-origin: scaffold" in text
@@ -877,7 +869,7 @@ EXPECTED_FRESH_INIT = (
     [
         "Host Bootstrap",
         "Booley Directory",
-        "agent provider and authentication policy",
+        "agent authentication policy",
         "Booley Git excludes",
         "Sandbox Image lifecycle",
         "Project Git-hook retirement",
@@ -892,7 +884,7 @@ EXPECTED_FRESH_INIT = (
     ],
     [
         ("booley_dir", "current"),
-        ("agent_config", "ok"),
+        ("agent_config", "skip"),
         ("stealth_excludes", "ok"),
         ("auth", "skip"),
         ("docker_image", "current"),
@@ -912,7 +904,7 @@ EXPECTED_RERUN_INIT = (
     [
         "Host Bootstrap",
         "Booley Directory",
-        "agent provider and authentication policy",
+        "agent authentication policy",
         "Booley Git excludes",
         "Sandbox Image lifecycle",
         "Project Git-hook retirement",

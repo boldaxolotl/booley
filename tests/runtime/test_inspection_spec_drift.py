@@ -1,6 +1,7 @@
 """Doctor's Sandbox spec drift check: diff the issued spec against what init would issue.
 
-Specs are seeded through init's real entry point (``init_cmd._step_sandbox``) against
+Specs are seeded through init's real entry point (``init_cmd._step_sandbox``, or a direct
+issuance for the apps init no longer issues) against
 a disposable host home with Claude and Codex logins, then the issued record is edited to
 produce each kind of drift. Doctor's side uses ``init_cmd.current_interactive_spec``, the same
 rebuild ``booley doctor`` injects on the host.
@@ -31,7 +32,7 @@ from booley.eda.provisioning import authority
 from booley.eda.provisioning.licensing import flexnet_docker
 from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
-from booley.runtime import auth_token, sandbox_apply, sandbox_spec
+from booley.runtime import auth_token, sandbox_apply, sandbox_spec, session
 from booley.runtime.images import image_identity, image_inspection, project_image
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_spec import SandboxSpec
@@ -126,12 +127,19 @@ def _seed(
     toml += extra_toml
     (root / ".booley" / "booley.toml").write_text(toml, encoding="utf-8")
     _set_host_egress(egress)
-    init_cmd._step_sandbox(
-        InitContext(project_root=root, force=force, verbose=False),
-        nangate_pdk_root=nangate if nangate is not None else init_cmd.NANGATE_PDK_NOT_REQUESTED,
-        agent_app=app,
-        runtime_image_id=image_id,
-    )
+    if app == sandbox_spec.APP_CLAUDE:
+        init_cmd._step_sandbox(
+            InitContext(project_root=root, force=force, verbose=False),
+            nangate_pdk_root=nangate
+            if nangate is not None
+            else init_cmd.NANGATE_PDK_NOT_REQUESTED,
+            runtime_image_id=image_id,
+        )
+    else:
+        # Init issues Claude's spec (ADR 0110); a Project issued under an older release
+        # holds another app's, which only a direct issuance reproduces.
+        request = session.IssuanceRequest(root, image_id, nangate_pdk_root=nangate, agent_app=app)
+        session.issue(request, force=force)
     return runtime_spec.load_issued_record(root).spec
 
 
@@ -642,7 +650,7 @@ def test_current_interactive_spec_reports_build_failures_as_spec_errors(
         init_cmd.current_interactive_spec(project, _IMAGE_A)
     # Project Initialization's Sandbox step obtains its sources from the same operation.
     ctx = InitContext(project_root=project, force=True, verbose=False)
-    init_cmd._step_sandbox(ctx, agent_app=sandbox_spec.APP_CLAUDE, runtime_image_id=_IMAGE_A)
+    init_cmd._step_sandbox(ctx, runtime_image_id=_IMAGE_A)
     result = ctx.results[-1]
     assert (result.name, result.status, result.detail) == (
         "interactive",
@@ -680,7 +688,7 @@ def test_doctor_and_init_check_write_nothing(
     ctx = InitContext(project_root=project, check_only=True, verbose=False)
 
     _host(project)(_IMAGE_A)
-    init_cmd._step_sandbox(ctx, agent_app=sandbox_spec.APP_CLAUDE, runtime_image_id=_IMAGE_A)
+    init_cmd._step_sandbox(ctx, runtime_image_id=_IMAGE_A)
     _inspect(project, monkeypatch, expected_spec=_host(project))
 
     assert _tree(project, config_dir()) == before

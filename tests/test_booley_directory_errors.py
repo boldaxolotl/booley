@@ -57,7 +57,7 @@ def test_missing_booley_directory_prevents_agent_selection_write(tmp_path, monke
     empty_host(tmp_path, monkeypatch)
     stub_host_images(monkeypatch)
 
-    assert seed_init(root, provider="claude") == 2
+    assert seed_init(root, auth="api_key") == 2
 
     out = capsys.readouterr().out
     assert "cannot persist agent selection: Booley Directory is missing" in out
