@@ -56,6 +56,7 @@ from hypothesis.stateful import (
     run_state_machine_as_test,
 )
 
+from booley.core import booley_dir_parts
 from booley.core.atomic_files import atomic_write_json
 from booley.core.sharing_retry import read_file_bytes
 from booley.flows import endpoint_admission
@@ -718,6 +719,7 @@ class LaneStepMachine(JobSlotStepMachine):
         # The scope watcher only polls ``cancelled``; no scenario registers a process in a run.
         self.scheduler.unstepped_prefixes = ("booley-record-process-cancellation",)
         self.booley_real = Path(self._temporary.name) / "booley"
+        self.booley_real.mkdir()
         self.booley_dir = stepped_root(self.booley_real, self.scheduler)
         self._record_registry = ChildExecutionRegistry.from_project_data(
             _manifest(), self.booley_dir
@@ -1112,7 +1114,7 @@ class LaneStepMachine(JobSlotStepMachine):
         return self._read_once("records", self._read_records)
 
     def _read_records(self) -> dict[str, dict[str, Any] | None]:
-        root = self.booley_real / ".runtime" / "executions"
+        root = booley_dir_parts.EXECUTIONS.under(self.booley_real)
         directories = sorted(root.iterdir()) if root.is_dir() else []
         return {path.name: self.read_payload(path / "record.json") for path in directories}
 
@@ -1822,6 +1824,7 @@ def test_resume_keeps_run_directories_of_an_unrecoverable_lane(
         )
         runs.append(directory)
     other = tmp_path / "other"  # holds no lanes
+    other.mkdir()
     main_dir, checkout = (machine.booley_real, other)
     if lanes_in == "checkout":
         main_dir, checkout = checkout, main_dir

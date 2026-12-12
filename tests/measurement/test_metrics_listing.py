@@ -247,7 +247,7 @@ def test_a_project_without_a_runnable_target_says_so(tmp_path: Path) -> None:
 
 def test_damaged_stored_run_falls_back_to_the_unprefixed_key(tmp_path: Path) -> None:
     project = write_listing_project(tmp_path)
-    run_dir = project / ".booley" / "measurements" / "damaged"
+    run_dir = project / ".booley" / "common" / "measurements" / "damaged"
     run_dir.mkdir(parents=True)
     (run_dir / "run.json").write_bytes(b"{}")
 

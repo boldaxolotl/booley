@@ -403,7 +403,9 @@ class Specialist(McpTool):
         if logs_dir and Path(logs_dir).is_dir():
             return Path(logs_dir) / f"{key}.session_id"
         try:
-            return BooleyPaths.from_ambient().path(SPECIALIST_SESSIONS) / f"{key}.session_id"
+            return (
+                BooleyPaths.from_ambient().common_path(SPECIALIST_SESSIONS) / f"{key}.session_id"
+            )
         except (FileNotFoundError, OSError):
             logger.debug("No project runtime dir for session persistence (key=%s)", key)
             return None

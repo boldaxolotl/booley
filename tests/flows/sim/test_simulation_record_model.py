@@ -214,6 +214,7 @@ def test_record_persistence_and_child_protocol_publish_atomically_without_fsync(
     manifest = _manifest_for(("alpha",))
     item_id = manifest.document["work_items"][0]["work_item_id"]
     attempt_id = "550e8400-e29b-41d4-a716-446655440000"
+    (tmp_path / ".booley").mkdir()
     prepared = ChildExecutionRegistry.from_project_data(manifest, tmp_path / ".booley").prepare(
         ExecutionId("1" * 32),
         work_item_id=item_id,

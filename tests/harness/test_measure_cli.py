@@ -394,7 +394,7 @@ def job_dir(project: Path) -> Path:
 
 
 def stored_runs(project: Path) -> list[Path]:
-    return sorted((project / ".booley" / "measurements").glob("*/*.json"))
+    return sorted((project / ".booley" / "common" / "measurements").glob("*/*.json"))
 
 
 def key_of(project: Path):
@@ -404,7 +404,7 @@ def key_of(project: Path):
 
 def dashboard_session(monkeypatch: pytest.MonkeyPatch, project: Path) -> None:
     """Keep this session's Job records where the Project's web Dashboard scans them."""
-    logs = project / ".booley" / "job_logs" / "sess"
+    logs = project / ".booley" / "common" / "job_logs" / "sess"
     monkeypatch.setenv("BOOLEY_LOGS_DIR", str(logs))
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(logs / ".runtime"))
 
@@ -497,7 +497,7 @@ def test_a_refused_measurement_exits_two_and_stores_nothing(
     *_, refusal, rule = capsys.readouterr().err.rstrip().splitlines()
     assert said in refusal and rule == ERROR_RULE
     assert steps == []
-    assert not (project / ".booley" / "measurements").exists()
+    assert not (project / ".booley" / "common" / "measurements").exists()
     assert not (job_dir(project) / "measurements").exists()
     assert (job_record(project).status, job_record(project).exit_code) == ("failed", 2)
     assert dashboard_results(project, "measure") == [("ERROR", None)]
@@ -516,7 +516,7 @@ def test_a_load_error_in_the_checkout_exits_two_and_stores_nothing(
     err = capsys.readouterr().err
     assert "[nope.lint]" in err and "metrics.toml has 1 load error" in err
     assert steps == []
-    assert not (project / ".booley" / "measurements").exists()
+    assert not (project / ".booley" / "common" / "measurements").exists()
     record = job_record(project)
     assert (record.status, record.exit_code) == ("failed", 2)
     assert "[nope.lint]" in job_log(project)
@@ -536,7 +536,7 @@ def test_a_preflight_refusal_exits_two_and_stores_nothing(
 
     assert "checkout run refused: unsafe path" in capsys.readouterr().err
     assert steps == ["prepare"]
-    assert not (project / ".booley" / "measurements").exists()
+    assert not (project / ".booley" / "common" / "measurements").exists()
     assert (job_record(project).status, job_record(project).exit_code) == ("failed", 2)
     assert "checkout run refused: unsafe path" in job_log(project)
 
@@ -559,7 +559,7 @@ def test_a_failing_post_setup_hook_refuses_with_its_log(
     assert f"post-setup hook failed (rc=3); log: {log}" in err
     assert "hook-output" in log.read_text(encoding="utf-8")
     assert steps == []
-    assert not (project / ".booley" / "measurements").exists()
+    assert not (project / ".booley" / "common" / "measurements").exists()
     assert (job_record(project).status, job_record(project).exit_code) == ("failed", 2)
 
 
@@ -588,7 +588,7 @@ def test_children_that_fail_to_run_exit_two_and_store_nothing(
 
     assert run_command(monkeypatch, project) == 2
     assert said in capsys.readouterr().err
-    assert not (project / ".booley" / "measurements").exists()
+    assert not (project / ".booley" / "common" / "measurements").exists()
     assert not list(_measuring_environment.iterdir())  # the scratch checkout is gone
 
 
@@ -637,7 +637,7 @@ def test_a_stored_run_whose_markdown_report_fails_is_linked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project = committed_project(tmp_path, ONE_LINT_TABLE)
-    tree = project / ".booley" / "measurements" / key_of(project).project_tree
+    tree = project / ".booley" / "common" / "measurements" / key_of(project).project_tree
 
     def run(tables: Sequence[TableRules], _cancelled: Callable[[], bool]) -> ChildrenOutcome:
         # A directory where the Markdown report goes: the real write of it fails.
@@ -746,7 +746,8 @@ def test_an_unwritable_store_exits_two_with_the_error_in_the_job_log(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     project = committed_project(tmp_path, ONE_LINT_TABLE)
-    (project / ".booley" / "measurements").write_bytes(b"a file, not a directory")
+    (project / ".booley" / "common").mkdir(exist_ok=True)
+    (project / ".booley" / "common" / "measurements").write_bytes(b"a file, not a directory")
     script_children(monkeypatch, lambda tables, _c: outcome_of(tables, [0]))
 
     assert run_command(monkeypatch, project) == 2
@@ -1055,7 +1056,7 @@ def test_cancelled_before_any_child_finished_stores_nothing(
     err = capsys.readouterr().err
     assert "nothing stored" in err  # a cancelled run prints no rule
     assert UNMET_RULE not in err and ERROR_RULE not in err
-    assert not (project / ".booley" / "measurements").exists()
+    assert not (project / ".booley" / "common" / "measurements").exists()
     record = job_record(project)
     assert (record.status, record.exit_code) == ("cancelled", 130)
 
@@ -1128,7 +1129,7 @@ def test_a_signal_before_the_children_aborts_at_once_and_stores_nothing(
 
     assert time.monotonic() - started < DEADLINE_S
     assert steps == ["prepare"]
-    assert not (project / ".booley" / "measurements").exists()
+    assert not (project / ".booley" / "common" / "measurements").exists()
     assert not list(_measuring_environment.iterdir())
     record = job_record(project)
     assert (record.status, record.exit_code) == ("cancelled", 130)
@@ -1378,9 +1379,9 @@ def test_a_target_run_is_kept_with_its_job_and_stores_nothing(
 
     captured = capsys.readouterr()
     assert stored_runs(project) == []
-    assert not (project / ".booley" / "measurements").exists()
+    assert not (project / ".booley" / "common" / "measurements").exists()
     run_id = job_record(project).run_id
-    (document,) = (job_dir(project) / "measurements").glob(f"*/{run_id}.json")
+    (document,) = (job_dir(project) / "common" / "measurements").glob(f"*/{run_id}.json")
     assert document.with_suffix(".md").is_file()
     tables = json.loads(document.read_text())["tables"]
     assert [table["identity"].split("#")[1] for table in tables] == ["sim_two"]
@@ -1565,7 +1566,7 @@ def test_measure_in_linked_worktree_stores_in_main(
     )
     assert run_measure(linked, MeasureRequest(commit, None, False, False, False, ())) == 0
     assert seen == [3] and len(stored_runs(main)) == 1
-    assert not (linked / ".booley" / "measurements").exists()
+    assert not (linked / ".booley" / "common" / "measurements").exists()
     shutil.rmtree(linked / ".booley")
     monkeypatch.setenv("BOOLEY_DIR", str(main / ".booley"))
     assert run_measure(linked, MeasureRequest(commit, None, False, True, False, ())) == 0

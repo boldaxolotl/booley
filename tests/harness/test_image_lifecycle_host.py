@@ -25,8 +25,8 @@ def test_recipe_write_never_follows_a_planted_link(
     planned = docker_builds.refresh_plan(root)
     destination = tmp_path / "outside-recipe"
     destination.write_text("user file", encoding="utf-8")
-    (root / ".booley" / "docker").mkdir()
-    recipe = root / ".booley" / "docker" / "Dockerfile"
+    (root / ".booley" / "common" / "docker").mkdir(parents=True)
+    recipe = root / ".booley" / "common" / "docker" / "Dockerfile"
     symlink_or_skip(recipe, destination)
     planted_target = recipe.readlink()
     # Model the race: the link appears after the ownership check has passed.

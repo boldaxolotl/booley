@@ -77,9 +77,9 @@ def test_common_state_in_worktree_warns_on_planted_path(tmp_path, monkeypatch, l
         external = tmp_path / "external-wt-booley"
         (worktree / ".booley").rename(external)
         symlink_or_skip(worktree / ".booley", external, target_is_directory=True)
-    planted = worktree / ".booley" / "runtime" / "job-handles" / "a"
+    planted = worktree / ".booley" / "common" / "runtime" / "job-handles" / "a"
     _plant(planted)
-    _plant(worktree / ".booley" / "measurements" / ("a" * 40) / "r.json")
+    _plant(worktree / ".booley" / "common" / "measurements" / ("a" * 40) / "r.json")
     leftovers = [
         worktree / ".booley" / ".baseline-wt-1-ab" / "rtl.sv",
         worktree / ".booley" / "goals" / "G1" / "record.json",
@@ -88,15 +88,14 @@ def test_common_state_in_worktree_warns_on_planted_path(tmp_path, monkeypatch, l
     for leftover in leftovers:
         _plant(leftover)
     # A main checkout full of Common state is where that state belongs.
-    _plant(root / ".booley" / "runtime" / "job-handles" / "main")
+    _plant(root / ".booley" / "common" / "runtime" / "job-handles" / "main")
     _plant(root / ".booley" / "findings.jsonl")
 
     result = _doctor(monkeypatch, root)
 
     [warning] = _warnings(result, "project-data.common-state-in-worktree")
     assert warning.subject == str(worktree / ".booley")
-    assert "runtime/job-handles" in warning.message
-    assert "measurements" in warning.message
+    assert "common" in warning.message
     assert "findings.jsonl" not in warning.message
     # Retired pre-0.5 leftovers are no longer classified as Common Booley State.
     assert ".baseline-wt-1-ab" not in warning.message
@@ -149,8 +148,8 @@ def test_common_state_in_worktree_reports_state_only_a_leftover_tracks(tmp_path,
 
 def test_common_state_the_project_repository_tracks_is_not_reported(tmp_path, monkeypatch):
     worktree = _linked_worktree(tmp_path, versioned=False, paired=False)
-    _plant(worktree / ".booley" / "plans" / "p.md")
-    _git(worktree, "add", "-f", ".booley/plans/p.md")
+    _plant(worktree / ".booley" / "common" / "plans" / "p.md")
+    _git(worktree, "add", "-f", ".booley/common/plans/p.md")
     _git(worktree, "commit", "-m", "tracked plan")
     _git(worktree / ".booley", "init")  # Leftover metadata made after the Project tracked it.
 
@@ -247,7 +246,7 @@ def test_unlistable_booley_directory_skips_the_classification_check(tmp_path, mo
 
 
 def test_tracked_paths_lookup_raises_with_git_stderr_on_failure(tmp_path: Path):
-    (tmp_path / ".booley" / "runtime" / "jobs").mkdir(parents=True)
+    (tmp_path / ".booley" / "common" / "runtime" / "jobs").mkdir(parents=True)
     with pytest.raises(subprocess.CalledProcessError) as raised:
         untracked_common_paths(tmp_path, tmp_path / ".booley")
 

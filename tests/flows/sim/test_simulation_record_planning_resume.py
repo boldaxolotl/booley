@@ -70,7 +70,7 @@ def test_pre_sim_build_access_is_strict(tmp_path: Path) -> None:
 
 def _child_parent_ids(project: Path) -> set[str]:
     """Parent execution IDs named by the lane context sidecars under the Booley Directory."""
-    contexts = (project / ".booley/.runtime/executions").glob("*/context.json")
+    contexts = (project / ".booley/common/.runtime/executions").glob("*/context.json")
     return {json.loads(path.read_text())["parent_execution_id"] for path in contexts}
 
 

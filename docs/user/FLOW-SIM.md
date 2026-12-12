@@ -790,8 +790,8 @@ in the Sandbox, including worktrees. To inspect or empty it, run inside
 the Sandbox:
 
 ```sh
-CCACHE_DIR=/work/.booley/.runtime/compiler-cache/ccache ccache --show-stats
-CCACHE_DIR=/work/.booley/.runtime/compiler-cache/ccache ccache --clear
+CCACHE_DIR=/work/.booley/common/.runtime/compiler-cache/ccache ccache --show-stats
+CCACHE_DIR=/work/.booley/common/.runtime/compiler-cache/ccache ccache --clear
 ```
 
 If ccache isn't available, the build prints a warning and compiles without it.

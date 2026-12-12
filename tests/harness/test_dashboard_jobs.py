@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from booley.core.booley_dir_parts import JOB_LOGS, TRANSCRIPTS, WORKTREES
 from booley.harness.dashboard.jobs import JobReader, JobView
 from booley.harness.dashboard.resources import Resources, ResourceSampler
 from booley.harness.standalone_job import (
@@ -36,7 +37,7 @@ def layout(tmp_path, monkeypatch):
     git(main, "commit", "-q", "-m", "base")
     (main / ".git" / "info" / "exclude").write_text("/.booley\n", encoding="utf-8")
     control = main / ".booley"
-    worktree = control / "worktrees" / "wt"
+    worktree = WORKTREES.under(control) / "wt"
     control.mkdir()
     git(main, "worktree", "add", "-q", "-b", "work", str(worktree))
     for booley_dir in (control, worktree / ".booley"):
@@ -126,11 +127,11 @@ def test_missing_cgroup_and_root_leave_every_resource_unavailable(tmp_path):
 def test_server_job_lifecycle_does_not_include_other_interactive_roots(tmp_path, monkeypatch):
     from booley.mcp import _job_dispatch
 
-    (tmp_path / "job_logs/historic/.runtime/jobs").mkdir(parents=True)
+    (tmp_path / "common/job_logs/historic/.runtime/jobs").mkdir(parents=True)
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))
-    monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "job_logs/current"))
+    monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "common/job_logs/current"))
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
-    assert _job_dispatch.job_roots() == (tmp_path / "job_logs/current/.runtime/jobs",)
+    assert _job_dispatch.job_roots() == (tmp_path / "common/job_logs/current/.runtime/jobs",)
 
 
 def test_sandbox_capacity_follows_the_cpuset(tmp_path, monkeypatch):
@@ -153,7 +154,7 @@ def test_dashboard_artifacts_are_indexed_once_and_reparsed_only_when_changed(
 ):
     from booley.flows.progress_lifecycle import progress_document
 
-    root = tmp_path / "job_logs/current/.runtime/jobs"
+    root = tmp_path / "common/job_logs/current/.runtime/jobs"
     paths = []
     for run in ("one", "two"):
         job_records.write_record(rec(run, status="done"), root)
@@ -203,7 +204,8 @@ def test_historical_interactive_roots_keep_only_newest_bounded_set(tmp_path):
 
     current = tmp_path / "current/.runtime/jobs"
     sessions = [
-        tmp_path / f"job_logs/{index}/.runtime/jobs" for index in range(MAX_INTERACTIVE_ROOTS + 2)
+        tmp_path / f"common/job_logs/{index}/.runtime/jobs"
+        for index in range(MAX_INTERACTIVE_ROOTS + 2)
     ]
     for index, root in enumerate(sessions):
         root.mkdir(parents=True)
@@ -334,7 +336,7 @@ def test_target_arg_reads_both_spellings(argv, expected):
 def _old_session_jobs_world(tmp_path):
     """65 recent session roots; the oldest holds every kind of record."""
 
-    logs = tmp_path / "job_logs"
+    logs = tmp_path / "common" / "job_logs"
     for index in range(65):
         (logs / f"new{index}/.runtime/jobs").mkdir(parents=True)
         os.utime(logs / f"new{index}/.runtime/jobs", (2_000_000_000, 2_000_000_000))
@@ -446,7 +448,8 @@ def test_refresh_skips_records_of_unchanged_old_sessions(tmp_path):
     from booley.harness.dashboard.jobs import MAX_INTERACTIVE_ROOTS
 
     roots = [
-        tmp_path / f"job_logs/{index}/.runtime/jobs" for index in range(MAX_INTERACTIVE_ROOTS + 1)
+        tmp_path / f"common/job_logs/{index}/.runtime/jobs"
+        for index in range(MAX_INTERACTIVE_ROOTS + 1)
     ]
     for index, root in enumerate(roots):
         job_records.write_record(rec(f"r{index}", status="done"), root)
@@ -528,7 +531,7 @@ def test_job_view_enrichment_records_tools_resources_and_rejects_invalid(tmp_pat
         b"CAPI=2:\nname: demo:ip:top:1.0\ntargets:\n"
         b"  uart:\n    flow: sim\n    flow_options:\n      tool: verilator\n    toplevel: top\n"
     )
-    root = tmp_path / "job_logs/sess1/.runtime/jobs"
+    root = tmp_path / "common/job_logs/sess1/.runtime/jobs"
     job_records.write_record(
         rec("live-explicit", status="running", argv=["--target", "uart"], work_dir=str(checkout)),
         root,
@@ -588,7 +591,7 @@ def test_job_view_enrichment_records_tools_resources_and_rejects_invalid(tmp_pat
 
 def test_job_reader_discovers_log_and_transcript_dir(layout):
     s_root = standalone_jobs_dir(layout.control)
-    m_root = layout.control / "job_logs" / "sess1" / ".runtime" / "jobs"
+    m_root = JOB_LOGS.under(layout.control) / "sess1" / ".runtime" / "jobs"
     cases = []
 
     def add_job(root, run_id, endpoint, argv, work_dir):
@@ -657,9 +660,17 @@ def test_job_reader_discovers_log_and_transcript_dir(layout):
 
     # MCP Specialist: session runtime root and project .runtime root
     tr_sess = m_root.parent / "transcripts" / "debug" / "1"
-    tr_proj = layout.control / ".runtime" / "transcripts" / "debug" / "2"
-    for run_id, tr_path in (("mcp-sess", tr_sess), ("mcp-proj", tr_proj)):
-        tr_path.mkdir(parents=True, exist_ok=True)
+    tr_proj = TRANSCRIPTS.under(layout.control) / "debug" / "2"
+    # A Job recorded before Common Booley State moved into common/ (ADR 0111)
+    # names its transcripts at the old path; the reader finds them where they moved.
+    tr_old = layout.control / ".runtime" / "transcripts" / "debug" / "3"
+    tr_moved = layout.control / "common" / ".runtime" / "transcripts" / "debug" / "3"
+    for run_id, tr_path, tr_found in (
+        ("mcp-sess", tr_sess, tr_sess),
+        ("mcp-proj", tr_proj, tr_proj),
+        ("mcp-moved", tr_old, tr_moved),
+    ):
+        tr_found.mkdir(parents=True, exist_ok=True)
         lp = job_records.job_log_path(run_id, m_root)
         lp.parent.mkdir(parents=True, exist_ok=True)
         lp.write_bytes(b"mcp\n")
@@ -670,7 +681,7 @@ def test_job_reader_discovers_log_and_transcript_dir(layout):
             ["booley", "specialist", "debug", "--transcript-dir", str(tr_path)],
             layout.main,
         )
-        cases.append((run_id, str(lp), str(tr_path)))
+        cases.append((run_id, str(lp), str(tr_found)))
 
     by_id = {j.record.run_id: j for j in snapshot_jobs(layout.control).jobs}
     for run_id, want_log, want_tr in cases:
@@ -680,7 +691,7 @@ def test_job_reader_discovers_log_and_transcript_dir(layout):
 
 def _setup_unsafe_job_case(layout, tmp_path, case, run_id):
     s_root = standalone_jobs_dir(layout.control)
-    m_root = layout.control / "job_logs" / "sess1" / ".runtime" / "jobs"
+    m_root = JOB_LOGS.under(layout.control) / "sess1" / ".runtime" / "jobs"
     outside = tmp_path / "outside"
     outside.mkdir(exist_ok=True)
     secret = outside / "secret.log"

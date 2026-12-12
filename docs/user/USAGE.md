@@ -255,9 +255,9 @@ doesn't replace your own review.
 > container.
 
 Logs of the Flow and Specialist calls made through Booley's tool server are
-saved under `job_logs/` in the Main Booley Directory (`.booley/job_logs/` in
-the main checkout), for threads on a worktree too. Chat transcripts live in
-the Developer Agent CLI's own session storage.
+saved under `common/job_logs/` in the Main Booley Directory
+(`.booley/common/job_logs/` in the main checkout), for threads on a worktree
+too. Chat transcripts live in the Developer Agent CLI's own session storage.
 
 ### Editing Project instructions
 

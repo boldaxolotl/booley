@@ -57,7 +57,7 @@ def test_probe_entrypoint_builds_real_interactive_catalog(tmp_path: Path, writab
     assert "bwave" in payload["tools"]
     assert payload["logs_dir_ok"] is True
     assert payload["logs_dir_writable"] is writable
-    assert Path(payload["logs_dir"]).parent == booley_dir / "job_logs"
+    assert Path(payload["logs_dir"]).parent == booley_dir / "common" / "job_logs"
 
 
 @pytest.mark.parametrize(

@@ -50,7 +50,7 @@ def test_sweep_deletes_only_what_older_versions_left(tmp_path: Path, stealth: st
         bd / "build/edalize/sim/demo/g/0a/core-mirror",
         bd / "build/edalize/lint/.plan-1/demo/core-mirror",
         bd / "build/mutation/campaign/builds/baseline/core-mirror",
-        bd / "job_logs/s1/.runtime/mutation/campaign/builds/baseline/core-mirror",
+        bd / "common/job_logs/s1/.runtime/mutation/campaign/builds/baseline/core-mirror",
     ]
     deeper = bd / "build/edalize/lint/demo/src/x/core-mirror"
     outside = tmp_path / "outside"

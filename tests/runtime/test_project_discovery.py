@@ -73,7 +73,7 @@ def test_ticket_design_worktree_inside_data_keeps_checkout(tmp_path, monkeypatch
         "-m",
         "initial",
     )
-    worktree = data / "worktrees/ticket"
+    worktree = data / "common/worktrees/ticket"
     _git("-C", str(outer), "worktree", "add", "--detach", str(worktree))
     snapshot = worktree / ".booley"
     snapshot.mkdir()

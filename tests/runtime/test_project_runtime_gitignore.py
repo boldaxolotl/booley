@@ -134,7 +134,7 @@ def _publish_bookkeeping(root, data, repo):
     stamp = record_clean_run(data, root, deep=False)
     assert stamp is not None and stamp.is_file()
     assert_clean(repo)
-    jobs = data / "runtime/jobs"
+    jobs = data / "common/runtime/jobs"
     jobs.mkdir(parents=True, exist_ok=True)
     write_record(JobRecord("run", "sim", "2026-10-10T00:00:00Z", 10), jobs)
     assert (jobs / "run.json").is_file()
@@ -154,7 +154,7 @@ def _publish_logs_and_cache(root, data, repo):
 
     runtime = BooleyPaths.from_ambient(root).build_path(booley_dir_parts.MUTATION_RUNTIME).parent
     outputs = []
-    for directory in (runtime / "build", data / "logs", data / "job_logs"):
+    for directory in (runtime / "build", data / "common" / "logs", data / "common" / "job_logs"):
         directory.mkdir(parents=True, exist_ok=True)
         outputs.append(write_run_log(directory, "actual diagnostic publication\n"))
         assert outputs[-1].is_file()
@@ -197,7 +197,7 @@ def test_audited_storage_families_keep_project_clean(versioned_project):
         assert_clean(repo)
     # Git worktrees are themselves a runtime storage family. The real Git
     # command publishes administrative state and a checkout under its owner.
-    linked = data / "worktrees/audit"
+    linked = data / "common/worktrees/audit"
     git(repo, "worktree", "add", "-q", "--detach", str(linked))
     assert (linked / ".git").is_file()
     assert_clean(repo)
@@ -343,12 +343,12 @@ def test_job_slot_publication_keeps_project_clean(versioned_project):
     from booley.runtime.job_slots import CLASS_MEMORY, MemoryClaim, SlotStore
 
     _root, data, repo = versioned_project
-    store = SlotStore(data / "runtime/jobs/slots", now=lambda: 100.0)
+    store = SlotStore(data / "common/runtime/jobs/slots", now=lambda: 100.0)
     token = store.submit(
         CLASS_MEMORY, pid=1, argv=["fixture"], memory=MemoryClaim(budget_mb=1024, run_alone=True)
     )
     try:
-        assert (data / "runtime/jobs/slots/admission.db").is_file()
+        assert (data / "common/runtime/jobs/slots/admission.db").is_file()
         assert_clean(repo)
     finally:
         store.release(token)

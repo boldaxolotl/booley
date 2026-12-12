@@ -444,8 +444,8 @@ def test_submit_starts_a_standalone_job_listed_under_now_as_yours(
     write_config(world.wt, '[agent]\nauth = "api_key"\n')
     _queued_world(world)  # the memory class is busy and one Job waits: nothing refuses a launch
     if handles == "malformed":
-        (world.booley / "runtime" / "job-handles").mkdir(parents=True)
-        (world.booley / "runtime" / "job-handles" / "map.json").write_bytes(b"not json")
+        (world.booley / "common" / "runtime" / "job-handles").mkdir(parents=True)
+        (world.booley / "common" / "runtime" / "job-handles" / "map.json").write_bytes(b"not json")
     with _client(world) as client:
         answer = _post(client, "submit", world.wt, body)
         listed = client.get("/api/snapshot", params={"worktree": str(world.wt)}).json()["now"]

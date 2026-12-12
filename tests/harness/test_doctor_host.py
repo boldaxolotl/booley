@@ -106,7 +106,7 @@ def test_worktree_core_shadow_guard(row, tmp_path, monkeypatch):
     """A .core under .booley/ can shadow the root source unless FUSESOC_IGNORE is set."""
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    core_dirs = {"stale-core": "worktrees/scalar_1bfe1733", "left-in-cores": "cores"}
+    core_dirs = {"stale-core": "common/worktrees/scalar_1bfe1733", "left-in-cores": "cores"}
     if row == "marker":
         (booley_dir / "FUSESOC_IGNORE").write_text("", encoding="utf-8")
     if row in core_dirs:
@@ -203,7 +203,9 @@ class TestWorktreePortability:
     ):
         """The worktree registry is Common Booley State: a worktree sees main's."""
         main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime=runtime)
-        registered = {main / ".booley" / "worktrees" / ("s1" if layout == "snapshot" else "p1")}
+        registered = {
+            main / ".booley" / "common" / "worktrees" / ("s1" if layout == "snapshot" else "p1")
+        }
         project = readiness.ProjectAudit(
             project_root=worktree,
             booley_dir=BooleyPaths.for_checkout(worktree).checkout_dir,
@@ -515,7 +517,7 @@ class TestWorktreePortability:
         monkeypatch.delenv("BOOLEY_DIR", raising=False)
         # Git's registry decides what is a worktree, wherever T3 Code put it.
         outer = tmp_path / "t3" / "ticket"
-        (project.booley_dir / "worktrees" / "not-a-worktree").mkdir(parents=True)
+        (project.booley_dir / "common" / "worktrees" / "not-a-worktree").mkdir(parents=True)
         administration = repo / ".git" / "worktrees" / "ticket"
         _register_worktree(outer, administration, absolute=row == "absolute")
         if row == "unreadable":

@@ -38,11 +38,13 @@ def test_managed_patterns_classify_through_the_booley_directory_table() -> None:
     for name in ("board", "state", "waiver-candidates", "logs", "locks"):
         assert not is_project_transient_path(f"tickets/{name}/entry")
     assert "tickets/" not in PROJECT_GITIGNORE
-    # Every Common row is ignored, so Git never tracks Common Booley State.
+    # Every Common row is ignored, so Git never tracks Common Booley State: ``common/`` holds
+    # its own ``.gitignore`` of ``*``, and only the rows outside it need a managed pattern.
     uncovered = [
         row
         for row, owner in BOOLEY_DIR_PATHS.items()
         if owner is BooleyDirClass.COMMON
+        and not row.startswith("common/")
         and not is_project_transient_path(row + "probe" if row.endswith("/") else row)
     ]
     assert uncovered == []
