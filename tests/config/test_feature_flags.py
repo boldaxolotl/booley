@@ -102,14 +102,15 @@ def test_registered_flags_are_well_formed() -> None:
     assert {flag.name: flag.issue for flag in flags.FEATURE_FLAGS}[
         "coverage-test-metrics-removal"
     ] == 4387
-    # Contract of #5939 (ADR 0095): #5939 tracks this flag. Delete with the flag.
-    assert {flag.name: flag.issue for flag in flags.FEATURE_FLAGS}["egress-probes"] == 5939
     # Contract of #6633 (ADR 0095): #4373 tracks this flag. Delete with the flag.
     assert {flag.name: flag.issue for flag in flags.FEATURE_FLAGS}[
         "waveform-hierarchy-picker"
     ] == 4373
     with pytest.raises(flags.FeatureConfigError, match="sandbox-login"):
         flags.parse_enabled_features({"features": {"enable": ["sandbox-login"]}})
+    assert "egress-probes" not in names
+    with pytest.raises(flags.FeatureConfigError, match="egress-probes"):
+        flags.parse_enabled_features({"features": {"enable": ["egress-probes"]}})
     assert "synth-waivers" not in names
     with pytest.raises(flags.FeatureConfigError, match="synth-waivers"):
         flags.parse_enabled_features({"features": {"enable": ["synth-waivers"]}})
