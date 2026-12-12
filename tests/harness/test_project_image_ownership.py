@@ -302,6 +302,10 @@ def test_failed_commit_untags_references_without_prior_image(tmp_path, monkeypat
     ]
     assert all(docker.image_id(ref) is None for ref in project_references)
     assert docker.image_id(lifecycle.STABLE_RUNTIME_BASE_IMAGE) == base_id
+    assert [
+        m[1] for m in docker.mutations if m[0] == "remove_tag" and m[1] in project_references
+    ] == (project_references[-2::-1])
+    assert not [ref for ref in docker.images if ref.startswith(("booley-lifecycle-", "sha256:"))]
 
 
 def test_stale_base_requires_bootstrap_and_is_never_repaired(tmp_path, monkeypatch):
