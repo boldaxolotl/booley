@@ -308,7 +308,9 @@ _BUILD_TREE_CORE = (
 
 
 @pytest.mark.parametrize(
-    ("flow_name", "selects"), [("sim", "sim"), ("mutation", "sim"), ("synth", "synth")]
+    ("flow_name", "selects"),
+    [("sim", "sim"), ("mutation", "sim"), ("synth", "synth")],
+    ids=["sim", "mutation", "synth"],
 )
 def test_flow_start_keeps_its_own_trees(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flow_name: str, selects: str
