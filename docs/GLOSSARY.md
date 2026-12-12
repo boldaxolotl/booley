@@ -142,9 +142,10 @@ Booley Dashboard. It is admitted against the Memory Budget like any other Job.
 _Avoid_: human run, dashboard job, manual job
 
 **Job admission**:
-How a Job starts: it reserves its estimated peak memory and runs while the
-reservations fit the Memory Budget, the Sandbox's memory limit less a reserve
-for the agents ([ADR
+How a Job starts: it reserves its estimated peak memory, and Jobs start in
+arrival order, each once its reservation fits the Memory Budget, the
+Sandbox's memory limit less a reserve for the agents. The first Job that cannot
+start holds back every later one ([ADR
 0087](adr/0087-admit-jobs-against-a-measured-memory-budget.md)).
 _Avoid_: Job class, Job type, Job kind, queue
 
