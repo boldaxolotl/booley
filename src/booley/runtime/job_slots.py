@@ -27,9 +27,7 @@ coordinator or a shrunk holder) holds without blocking other Jobs or
 ``run_alone`` claims. A waiter's
 owner may replace its claim in place before an admission check
 (``acquire(replan=...)``). A holder may lower its own reservation as its
-phases finish (``shrink_reservation``), never raise it. A claim may take over
-a holder's reservation and queue place (``submit(succeeds=...)``) in one
-atomic write transaction.
+phases finish (``shrink_reservation``), never raise it.
 """
 
 from __future__ import annotations
@@ -528,13 +526,6 @@ class TokenState:
     position: int | None = None  # 0-based queue position when QUEUED
 
 
-@dataclass(frozen=True)
-class LeaseHealth:
-    """Token-scoped signal that renewal no longer protects a holder."""
-
-    lost: threading.Event
-
-
 @dataclass
 class SlotToken:
     """Handle for one admission request — one SQLite ``claims`` row, owned by one PID.
@@ -566,7 +557,6 @@ class SlotToken:
     lease_generation: int = 0
     owner_identity: ProcessIdentity | None = None
     owner_kind: str = "process"
-    lease_health: LeaseHealth = field(default_factory=lambda: LeaseHealth(threading.Event()))
     memory: MemoryClaim | None = None  # set exactly for memory-class entries
     job: JobLabel | None = None  # who the entry belongs to, for queue reports only
     # Memory-class holders only: the admission ordinal, one more than the
@@ -936,7 +926,6 @@ class SlotStore:
         execution_id: str | ExecutionId | None = None,
         memory: MemoryClaim | None = None,
         job: JobLabel | None = None,
-        succeeds: SlotToken | None = None,
     ) -> SlotToken:
         """Join *job_class* admission; the claim waits in queue order until admitted or withdrawn."""
         if memory is None or job_class != CLASS_MEMORY:
@@ -948,7 +937,7 @@ class SlotStore:
         base_priority = _ROLE_PRIORITY.get(role, _ROLE_PRIORITY[ROLE_BACKGROUND])
         lease_id = uuid.uuid4().hex
         entry_n = int(lease_id[:15], 16)
-        token, shrunk = self._submit_in_tx(
+        return self._submit_in_tx(
             job_class=job_class,
             base_priority=base_priority,
             pid=pid,
@@ -962,11 +951,7 @@ class SlotStore:
             owner_identity=owner_identity,
             memory=memory,
             job=job,
-            succeeds=succeeds,
         )
-        if shrunk and succeeds is not None and succeeds.memory is not None:
-            succeeds.memory = replace(succeeds.memory, reservation_mb=0.0, run_alone=False)
-        return token
 
     def _submit_in_tx(
         self,
@@ -984,19 +969,15 @@ class SlotStore:
         owner_identity: ProcessIdentity | None,
         memory: MemoryClaim,
         job: JobLabel | None,
-        succeeds: SlotToken | None,
-    ) -> tuple[SlotToken, bool]:
-        shrunk = False
+    ) -> SlotToken:
         with admission_db.open_write(self._db_path) as conn:
             admission_db.ensure_claims_schema(conn, self._db_path)
-            priority, seq, shrunk = self._resolve_submit_place(
-                conn, job_class, base_priority, succeeds
-            )
-            path = self.root / job_class / _entry_name(_WAITER, priority, seq, pid, entry_n)
+            seq = _next_seq(conn, job_class)
+            path = self.root / job_class / _entry_name(_WAITER, base_priority, seq, pid, entry_n)
             token = SlotToken(
                 job_class=job_class,
                 role=role,
-                priority=priority,
+                priority=base_priority,
                 seq=seq,
                 pid=pid,
                 n=entry_n,
@@ -1013,29 +994,7 @@ class SlotStore:
                 job=job,
             )
             _insert_claim_row(conn, token)
-        return token, shrunk
-
-    @staticmethod
-    def _resolve_submit_place(
-        conn: Any, job_class: str, base_priority: int, succeeds: SlotToken | None
-    ) -> tuple[int, int, bool]:
-        if succeeds is None or succeeds.memory is None or not succeeds.memory.reserves:
-            return base_priority, _next_seq(conn, job_class), False
-        row = conn.execute(
-            "SELECT state, lease_state, priority, seq, run_alone, reservation_mb "
-            "FROM claims WHERE lease_id = ?",
-            (succeeds.lease_id,),
-        ).fetchone()
-        if row is None or row[0] != "holding" or row[1] != LEASE_ACTIVE:
-            raise ClaimLostError(f"the claim it succeeds is no longer held: {succeeds.path.name}")
-        if int(row[4]) == 0 and row[5] == 0.0:
-            return base_priority, _next_seq(conn, job_class), False
-        conn.execute(
-            "UPDATE claims SET reservation_mb = 0.0, run_alone = 0 "
-            "WHERE lease_id = ? AND state = 'holding' AND lease_state = 'active'",
-            (succeeds.lease_id,),
-        )
-        return int(row[2]), int(row[3]), True
+        return token
 
     def _linked_execution(
         self, execution_id: str | ExecutionId | None, pid: int
@@ -1119,7 +1078,6 @@ class SlotStore:
         on_submitted: Callable[[SlotToken], None] | None = None,
         memory: MemoryClaim | None = None,
         job: JobLabel | None = None,
-        succeeds: SlotToken | None = None,
         replan: Callable[[MemoryClaim], MemoryClaim] | None = None,
     ) -> SlotToken:
         """Submit and wait for a holder, withdrawing on cancellation or failure."""
@@ -1132,7 +1090,6 @@ class SlotStore:
             execution_id=execution_id,
             memory=memory,
             job=job,
-            succeeds=succeeds,
         )
         if on_submitted is not None:
             on_submitted(token)
@@ -1294,34 +1251,6 @@ class SlotStore:
         terminal.wait()
         self.release(token)
 
-    def renew(self, token: SlotToken) -> bool:
-        """Confirm active holder state in SQLite without time-based lease expiry."""
-        try:
-            if not self._require_existing_db():
-                token.lease_health.lost.set()
-                return False
-            with admission_db.open_write(self._db_path) as conn:
-                if not _claims_table_ready(conn, self._db_path):
-                    token.lease_health.lost.set()
-                    return False
-                cur = conn.execute(
-                    "UPDATE claims SET lease_generation = lease_generation + 1 "
-                    "WHERE lease_id = ? AND state = 'holding' AND lease_state = 'active'",
-                    (token.lease_id,),
-                )
-                if cur.rowcount != 1:
-                    token.lease_health.lost.set()
-                    return False
-                row = conn.execute(
-                    "SELECT lease_generation FROM claims WHERE lease_id = ?", (token.lease_id,)
-                ).fetchone()
-                generation = int(row[0]) if row is not None else token.lease_generation + 1
-        except (OSError, ValueError):
-            token.lease_health.lost.set()
-            return False
-        token.lease_generation = generation
-        return True
-
     def shrink_reservation(self, token: SlotToken, reservation_mb: float) -> bool:
         """Lower an active holder's Memory Reservation; never raise it (ADR 0087)."""
         try:
@@ -1451,7 +1380,6 @@ class SlotStore:
         owner_kind, execution_id, generation, newly_transitioned = result
         token.lease_state = LEASE_CANCELLING
         token.lease_generation = generation
-        token.lease_health.lost.set()
         if newly_transitioned and owner_kind == "execution" and execution_id is not None:
             self._recovery.cancel_execution(execution_id)
         return True
