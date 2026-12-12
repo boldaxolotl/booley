@@ -824,8 +824,10 @@ class LaneStepMachine(JobSlotStepMachine):
         record.cancelled = True
 
         def work() -> None:
-            with contextlib.suppress(*_OUTCOMES):
+            try:
                 capacity.cancel_waiters("machine cancel")
+            except _OUTCOMES:
+                return  # the checks judge the state the pass leaves
 
         record.supervisor = self.scheduler.start(record, "supervise-cancel", work)
         return record.supervisor
