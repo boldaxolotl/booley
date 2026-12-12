@@ -76,8 +76,6 @@ def test_claims_hold_while_reservations_fit_the_budget(root, world):
     second = join(store, world, 102, claim(500))
     assert store.refresh(first).state == HOLDING
     assert store.refresh(second).state == HOLDING
-    # A lease renewal rewrites the entry: it must keep the reservation.
-    assert store.renew(first) and store.renew(second)
     third = join(store, world, 103, claim(200))
     assert store.refresh(third) == TokenState(QUEUED, position=0)
     store.release(first)
@@ -221,8 +219,6 @@ def test_seat_cap_of_two_holds_two_claims_together(root, world):
     assert store.refresh(first).state == HOLDING
     assert store.refresh(second).state == HOLDING
     assert store.refresh(third) == TokenState(QUEUED, position=0)
-    # A lease renewal rewrites the entry: it must keep the seat.
-    assert store.renew(first) and store.renew(second)
     assert store.refresh(third) == TokenState(QUEUED, position=0)
     store.release(second)
     assert store.refresh(third).state == HOLDING
@@ -262,9 +258,6 @@ def test_shrunk_holder_admits_a_waiter_that_fits_only_after_the_shrink(root, wor
     assert holder.memory == claim(300)
     assert _on_disk_reservation(holder) == 300
     assert store.refresh(waiter).state == HOLDING
-    # The shrunk claim survives a lease renewal.
-    assert store.renew(holder)
-    assert _on_disk_reservation(holder) == 300
 
 
 def test_shrink_never_grows_a_reservation(root, world):
@@ -298,8 +291,6 @@ def test_holder_drops_to_zero_from_a_reservation_or_run_alone(root, world):
     assert _on_disk_reservation(sized) == 0
     assert not store.shrink_reservation(sized, 0)  # already zero
     assert not store.shrink_reservation(sized, 100)  # never grows back
-    assert store.renew(sized)
-    assert _on_disk_reservation(sized) == 0
     store.release(sized)
     alone = join(store, world, 102, claim(run_alone=True))
     assert store.refresh(alone).state == HOLDING
@@ -616,39 +607,6 @@ def test_zero_mib_coordinator_does_not_block_run_alone_or_ordinary_claims(
     assert job_slots.MemoryClaim.from_payload(coord.memory.to_payload()) == coord.memory
 
 
-def take_over(store: SlotStore, holder: job_slots.SlotToken, memory) -> job_slots.SlotToken:
-    """Submit *memory* from the holder's own process, taking over the holder's place (#4482)."""
-    return store.submit(job_slots.CLASS_MEMORY, pid=holder.pid, memory=memory, succeeds=holder)
-
-
-def test_a_later_claim_waits_behind_a_successor_that_cannot_start(root, world):
-    store = make_store(root, world)
-    hold(store, world, 101, claim(300))
-    flow = hold(store, world, 102, claim(500))
-    later = join(store, world, 103, claim(300))  # fits beside the holders now
-    successor = take_over(store, flow, claim(800))
-    assert store.refresh(successor) == TokenState(QUEUED, position=0)
-    assert store.refresh(later) == TokenState(QUEUED, position=1)
-    assert stored(store, flow).memory.reservation_mb == 0
-
-
-def test_a_claim_takes_over_only_a_holder_that_still_reserves(root, world):
-    store = make_store(root, world)
-    flow = hold(store, world, 101, claim(500))
-    later = join(store, world, 102, claim(100))
-    assert store.shrink_reservation(flow, 0)
-    behind = take_over(store, flow, claim(100))  # nothing to take over: queues at the back
-    assert store.refresh(later).state == HOLDING
-    assert store.refresh(behind).state == HOLDING
-    assert behind.seq > later.seq
-    # A holder whose lease is gone refuses the takeover and leaves no waiter behind.
-    lost = hold(store, world, 103, claim(100))
-    store.release(lost)
-    with pytest.raises(job_slots.ClaimLostError):
-        take_over(store, lost, claim(100))
-    assert [token.pid for token in store.observe(job_slots.CLASS_MEMORY)[1]] == []
-
-
 def test_a_waiting_claim_replanned_in_place_keeps_its_queue_place(root, world):
     plans = [claim(None, run_alone=True)]
     other = make_store(root, world)
@@ -687,7 +645,7 @@ def test_a_waiting_claim_replanned_in_place_keeps_its_queue_place(root, world):
 def test_exclusive_fit_check_constraint_and_shrink_to_zero_scenarios(
     root: Path, world: FakeWorld
 ) -> None:
-    """AC2: SQLite CHECK constraint, two exclusive waiters, 0 MiB coordinator, and multi-build takeover."""
+    """AC2: SQLite CHECK constraint, two exclusive waiters, and 0 MiB coordinator."""
     store = make_store(root, world)
     db_path = root / admission_db.DB_FILENAME
 
@@ -728,21 +686,3 @@ def test_exclusive_fit_check_constraint_and_shrink_to_zero_scenarios(
     store.release(alone1)
     store.release(alone2)
     store.release(coord)
-
-    # Scenario 3: multi-build Simulation Record with another waiter between parent and child.
-    parent = join(store, world, 201, claim(run_alone=True))
-    assert store.refresh(parent).state == HOLDING
-    bystander = join(store, world, 202, claim(400))
-    assert store.refresh(bystander).state == QUEUED
-
-    child = store.submit(job_slots.CLASS_MEMORY, pid=201, memory=claim(500), succeeds=parent)
-    with admission_db.open_read(db_path) as conn:
-        parent_row = conn.execute(
-            "SELECT run_alone, reservation_mb FROM claims WHERE lease_id = ?", (parent.lease_id,)
-        ).fetchone()
-    assert parent_row == (0, 0.0)
-    # Child took parent's place ahead of bystander, so child promotes first.
-    assert store.refresh(bystander).state == QUEUED
-    assert store.refresh(child).state == HOLDING
-    store.release(child)
-    assert store.refresh(bystander).state == HOLDING

@@ -2,9 +2,8 @@
 
 The Flow reserves memory for preparation, the shared builds and any item that
 runs before the running Simulation Record's last build is settled. Then it drops to zero, keeping its claim
-for its lease and cancellation, and each later item takes a claim of its own. The first item
-that takes a claim of its own while the Flow still reserves takes over its reservation and
-queue place (#4482): a Job submitted after the Record does not start before that item.
+for its lease and cancellation, and each later item takes a claim of its own. The claim is
+submitted after the drop, so a Job queued behind the Flow starts before it.
 """
 
 from __future__ import annotations
@@ -20,7 +19,7 @@ from booley.flows.memory_admission import MemorySizing
 from booley.flows.test_runs import TestRun
 from booley.runtime.job_slots import SlotToken
 
-from .capacity import PlannedMemory
+from .capacity import PlannedMemory, SimulationRecordCapacityError
 from .model import SimulationRecordManifest, frozen_resource_flags
 from .test_run_binding import work_item_test_runs
 
@@ -105,13 +104,17 @@ class FlowClaim:
         a coverage aggregate, or a shared build nobody expected. One with Pre-Sim
         Commands reserves their estimate (the Target's build estimate until
         they are measured).
-        While the Flow still reserves, the returned claim takes over its reservation
-        and queue place (``SimulationRecordCapacity.child_permit``), so the Flow counts as dropped.
+        Once no build is unsettled the Flow drops its reservation first, so the claim queues
+        in submission order. A refused drop fails the record: the item's claim would wait
+        behind the Flow's own.
         """
         if not self._dropped:
             if self._unsettled.get(store_root):
                 return None
-            self._dropped = True
+            if not self.release(store_root):
+                raise SimulationRecordCapacityError(
+                    "the Flow could not drop its Memory Reservation before the item's claim"
+                )
         document = manifest.document
         workload = cast(Mapping[str, object], document["workload"])
         recipe = cast(Mapping[str, object], workload["source_recipe"])

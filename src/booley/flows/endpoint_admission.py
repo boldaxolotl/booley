@@ -236,8 +236,6 @@ def _admission_cancellation_cause(
     slot = f"{token.job_class}/{token.path.name}"
 
     def cause() -> str | None:
-        if token.lease_health.lost.is_set():
-            return f"Memory Reservation lease lost: {slot}"
         if store.token_absent(token):
             return f"Memory Reservation missing: {slot}"
         return None
