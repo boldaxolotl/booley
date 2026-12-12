@@ -3,9 +3,9 @@
 This capability reads and stores diagnostics; it never executes Doctor. Consumers
 render a single typed HealthSnapshot without acquiring command/SDK dependencies.
 
-Two records, two purposes: `runtime/doctor/last.json` is the last observation (automatic runs and
+Two records, two purposes: `common/runtime/doctor/last.json` is the last observation (automatic runs and
 complete manual in-Sandbox runs in the main checkout publish it, healthy or not; a partial manual
-profile never replaces it), while `runtime/doctor_stamp.json` (`runtime.doctor_stamp`) is the last clean run.
+profile never replaces it), while `common/runtime/doctor_stamp.json` (`runtime.doctor_stamp`) is the last clean run.
 Deep status is metadata beside the findings: it changes neither the active counts nor the
 announcement identity, because a design that correctly fails lint or simulation is a healthy
 machine reporting an unhealthy design.
@@ -27,7 +27,7 @@ from booley.audit.diagnostic_results import DiagnosticReport, Severity
 from booley.audit.health import HealthSnapshot
 from booley.core import booley_dir_parts
 from booley.core.atomic_files import atomic_write_text
-from booley.core.booley_dir import BooleyPaths, contains, resolve_main_checkout_root
+from booley.core.booley_dir import BooleyPaths, common_path, contains, resolve_main_checkout_root
 from booley.core.boundary import as_dict
 from booley.core.file_hash import file_sha256_or_none
 from booley.core.file_lock import try_file_lock
@@ -58,8 +58,13 @@ _INPUT_LABELS = {
 
 
 def state_dir(booley_dir: Path) -> Path:
-    """Return the automatic Doctor runtime directory."""
+    """Return the automatic Doctor runtime directory; creates nothing."""
     return booley_dir_parts.DOCTOR_STATE.under(booley_dir)
+
+
+def writable_state_dir(booley_dir: Path) -> Path:
+    """Return the automatic Doctor runtime directory, with ``common/`` created for a write."""
+    return common_path(booley_dir, booley_dir_parts.DOCTOR_STATE)
 
 
 def report_path(booley_dir: Path) -> Path:
@@ -288,6 +293,7 @@ def publish_result(
         "deep_status": deep_status,
         "finding_hash": _finding_hash(diagnostics),
     }
+    writable_state_dir(booley_dir)
     atomic_write_text(transcript_path(booley_dir), transcript, mode=_SHARED_MODE)
     atomic_write_text(
         report_path(booley_dir), json.dumps(payload, indent=2) + "\n", mode=_SHARED_MODE
@@ -313,7 +319,9 @@ def invalidate(project_root: Path, *, reason: str) -> None:
     booley_dir = BooleyPaths.from_ambient(project_root).common_dir
     document = {"at": run_start_stamp(), "reason": reason}
     atomic_write_text(
-        state_dir(booley_dir) / _INVALIDATION_NAME, json.dumps(document) + "\n", mode=_SHARED_MODE
+        writable_state_dir(booley_dir) / _INVALIDATION_NAME,
+        json.dumps(document) + "\n",
+        mode=_SHARED_MODE,
     )
 
 
@@ -342,7 +350,7 @@ def consume_changed_snapshot(
     if snapshot is None or snapshot.due is not None or (issues_only and snapshot.assessment.clean):
         return None
     try:
-        directory = state_dir(booley_dir)
+        directory = writable_state_dir(booley_dir)
         announcements_path = directory / _ANNOUNCEMENTS_NAME
         with try_state_lock(directory / _ANNOUNCE_LOCK_NAME) as acquired:
             if not acquired:

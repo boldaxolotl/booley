@@ -58,6 +58,7 @@ from booley.runtime.session import incontainer_setup, session_issuance
 from booley.targets.catalog import TargetCatalog
 from tests.agent_call_fake import install_agent
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git, linked_worktree
+from tests.conftest import symlink_or_skip
 from tests.diagnostic_helpers import _Rec
 from tests.docker_cli_guard import docker_cli_answers, route_docker_helper_through_subprocess_run
 from tests.docker_host_support import fake_sandbox_meminfo
@@ -375,7 +376,7 @@ def _serving_mcp(
     monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
     with McpServerLaunchFake.installed(monkeypatch) as server:
         if tools is not None:
-            logs = str(booley_dir / "job_logs" / "session")
+            logs = str(booley_dir / "common" / "job_logs" / "session")
             catalog = {"tools": tools, "errors": [], "logs_dir": logs, "logs_dir_writable": True}
             server.serve(catalog=catalog)
         yield server
@@ -647,7 +648,10 @@ def test_sandbox_mcp_server_check_runs_only_inside_sandbox(row, tmp_path, monkey
         assert request.grade_catalog is not None
         tools = ["bwave", "fpga", "lint", "mutation", "reviewer", "sim", "synth"]
         catalog = {"tools": tools, "errors": [], "logs_dir_writable": True}
-        inside_main = {**catalog, "logs_dir": str(tmp_path / ".booley" / "job_logs" / "x")}
+        inside_main = {
+            **catalog,
+            "logs_dir": str(tmp_path / ".booley" / "common" / "job_logs" / "x"),
+        }
         elsewhere = {**catalog, "logs_dir": str(tmp_path / "elsewhere" / "job_logs" / "x")}
         assert [f.severity for f in request.grade_catalog(inside_main).findings] == [Severity.PASS]
         assert [(f.severity, f.message) for f in request.grade_catalog(elsewhere).findings] == [
@@ -1179,8 +1183,10 @@ def test_doctor_fails_when_job_logs_tracked(tmp_path, monkeypatch, capsys):
     base_run = doctor.subprocess.run
 
     def run_with_tracked_logs(cmd, **kwargs):
-        if cmd[:4] == ["git", "ls-files", "--", "job_logs"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="job_logs/session/a0f4\n", stderr="")
+        if cmd[:4] == ["git", "ls-files", "--", "common/job_logs"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="common/job_logs/session/a0f4\n", stderr=""
+            )
         return base_run(cmd, **kwargs)
 
     monkeypatch.setattr(doctor.subprocess, "run", run_with_tracked_logs)
@@ -1189,8 +1195,8 @@ def test_doctor_fails_when_job_logs_tracked(tmp_path, monkeypatch, capsys):
 
     output = capsys.readouterr().out
     assert rc == 1
-    assert "job_logs/ has 1 tracked file(s)" in output
-    assert "git rm -r --cached job_logs" in output
+    assert "common/job_logs/ has 1 tracked file(s)" in output
+    assert "git rm -r --cached common/job_logs" in output
 
 
 def test_doctor_sim_dry_run_follows_tb_top_resolution(tmp_path, monkeypatch):
@@ -1600,12 +1606,12 @@ targets:
 
 
 # ---------------------------------------------------------------------------
-# Custom [sandbox].image freshness vs .booley/docker/Dockerfile (item 5)
+# Custom [sandbox].image freshness vs .booley/common/docker/Dockerfile (item 5)
 # ---------------------------------------------------------------------------
 
 
 def _write_project_dockerfile(proj: Path, mtime: float) -> Path:
-    docker_dir = proj / ".booley" / "docker"
+    docker_dir = proj / ".booley" / "common" / "docker"
     docker_dir.mkdir(parents=True, exist_ok=True)
     dockerfile = docker_dir / "Dockerfile"
     dockerfile.write_text("FROM booley-sandbox\n", encoding="utf-8")
@@ -4766,6 +4772,9 @@ def test_doctor_fails_on_symlinked_booley_dir(tmp_path, monkeypatch, capsys):
 
 
 _LAYOUT_STEP = re.compile(r"^\d+\. Delete `([^`]+)`", re.MULTILINE)
+_MOVE_STEP = re.compile(r"^\d+\. Move `([^`]+)` to `([^`]+)`", re.MULTILINE)
+_CREATE_STEP = re.compile(r"^\d+\. Create `([^`]+)` holding a file `\.gitignore`", re.MULTILINE)
+_MERGE_STEP = re.compile(r"^\d+\. Both `([^`]+)` and `([^`]+)` hold Common", re.MULTILINE)
 
 
 def _booley_dir_files(booley_dir: Path) -> list[str]:
@@ -4780,8 +4789,12 @@ def _only_layout_failure(result: doctor.DoctorRunResult) -> DiagnosticFinding:
     return finding
 
 
-def _assert_layout_steps(fix: str, booley_dir: Path, old: dict[str, str]) -> None:
-    """Steps: no Job running first, one Delete per old path naming its build/ row, rerun last."""
+def _assert_layout_steps(
+    fix: str, booley_dir: Path, old: dict[str, str], moved: dict[str, str] | None = None
+) -> None:
+    """Steps: no Job running first, one Delete per old Build path naming its build/ row,
+    the Git worktree and ``common/`` steps before one Move per old Common path, rerun last.
+    """
     lines = fix.splitlines()
     assert lines[0].startswith("1. ") and "Job" in lines[0] and "docker stop" in lines[0]
     assert lines[-1].endswith("Rerun Doctor.")
@@ -4789,6 +4802,15 @@ def _assert_layout_steps(fix: str, booley_dir: Path, old: dict[str, str]) -> Non
     assert [Path(path) for path in deleted] == [booley_dir.resolve() / path for path in old]
     for path, destination in old.items():
         assert any(path.rstrip("/") in line and destination in line for line in lines)
+    moves = sorted((Path(source), Path(target)) for source, target in _MOVE_STEP.findall(fix))
+    resolved = booley_dir.resolve()
+    expected = sorted((resolved / path, resolved / new) for path, new in (moved or {}).items())
+    assert moves == expected
+    if moved:
+        first_move = next(n for n, line in enumerate(lines) if _MOVE_STEP.match(line))
+        worktree_step = next(n for n, line in enumerate(lines) if "git worktree" in line)
+        assert worktree_step < first_move
+        assert [Path(path) for path in _CREATE_STEP.findall(fix)] == [resolved / "common"]
 
 
 def test_doctor_reports_old_layout_steps_and_stops(tmp_path, monkeypatch, capsys):
@@ -4805,17 +4827,25 @@ def test_doctor_reports_old_layout_steps_and_stops(tmp_path, monkeypatch, capsys
     (booley_dir / ".runtime" / "sim-runs" / "x").write_bytes(b"run\n")
     (booley_dir / "flow-reports").mkdir()
     (booley_dir / "runtime" / "doctor" / "core-resolve").mkdir(parents=True)
+    for folder in ("measurements/m", "worktrees"):
+        (booley_dir / folder).mkdir(parents=True)
     old = {
         "runtime/doctor/core-resolve/": "build/core-resolve/",
         "flow-reports/": "build/flow-reports/",
         ".runtime/sim-runs/": "build/sim-runs/",
     }
+    moved = {
+        "measurements/": "common/measurements/",
+        "worktrees/": "common/worktrees/",
+        "runtime/doctor/": "common/runtime/doctor/",
+    }
     before = _booley_dir_files(booley_dir)
 
     finding = _only_layout_failure(run_doctor(root))
     assert str(booley_dir.resolve()) in finding.message and "old" in finding.message
-    _assert_layout_steps(finding.fix, booley_dir, old)
+    _assert_layout_steps(finding.fix, booley_dir, old, moved)
     assert _booley_dir_files(booley_dir) == before and not (booley_dir / "build").exists()
+    assert not (booley_dir / "common").exists()
 
     def run_cli(*argv: str) -> tuple[int, str, str]:
         monkeypatch.chdir(root)
@@ -4844,26 +4874,98 @@ def test_doctor_reports_old_layout_steps_and_stops(tmp_path, monkeypatch, capsys
 
 
 def test_following_layout_steps_makes_doctor_pass(tmp_path, monkeypatch):
-    """A half-moved layout names the paths left; deleting what the steps list makes Doctor pass."""
+    """A half-moved layout names the paths left; following the steps makes Doctor pass.
+
+    Common Booley State is moved, never deleted: its Measurement and Review Runs still load.
+    """
     from booley.core.booley_dir import create_build_folder
+    from booley.review.review_run import SCHEMA_VERSION, load_review_runs
 
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     create_build_folder(booley_dir)
     (booley_dir / ".runtime" / "flow-reports").mkdir(parents=True)
     (booley_dir / "tmp" / "setup").mkdir(parents=True)
+    measurement = Path("measurements", "tree", "r1.json")
+    review = Path("reviews", "abc", "run-1.json")
+    for path, content in (
+        (measurement, b'{"run_id": "r1"}\n'),
+        (review, json.dumps({"schema_version": SCHEMA_VERSION}).encode()),
+    ):
+        (booley_dir / path).parent.mkdir(parents=True)
+        (booley_dir / path).write_bytes(content)
     old = {".runtime/flow-reports/": "build/flow-reports/", "tmp/setup/": "build/setup/"}
+    moved = {"measurements/": "common/measurements/", "reviews/": "common/reviews/"}
 
     finding = _only_layout_failure(run_doctor(tmp_path))
     assert "half-moved" in finding.message
-    assert all(path in finding.message for path in old)
-    _assert_layout_steps(finding.fix, booley_dir, old)
+    assert all(path in finding.message for path in (*old, *moved))
+    _assert_layout_steps(finding.fix, booley_dir, old, moved)
 
     for path in _LAYOUT_STEP.findall(finding.fix):
         shutil.rmtree(path)
+    for folder in _CREATE_STEP.findall(finding.fix):
+        Path(folder).mkdir()
+        (Path(folder) / ".gitignore").write_bytes(b"*\n")
+    for source, target in _MOVE_STEP.findall(finding.fix):
+        Path(target).parent.mkdir(parents=True, exist_ok=True)
+        Path(source).rename(target)
     result = run_doctor(tmp_path)
     assert result.exit_code == 0
     assert [f for f in result.findings if f.severity is Severity.FAIL] == []
+    common = booley_dir / "common"
+    assert (common / ".gitignore").read_bytes() == b"*\n"
+    assert (common / measurement).read_bytes() == b'{"run_id": "r1"}\n'
+    [(stored, _document)] = load_review_runs(booley_dir, "abc")
+    assert stored == common / review
+
+
+@pytest.mark.parametrize("taken", ["populated", "empty", "link"])
+def test_layout_steps_never_move_common_state_over_state_already_there(
+    tmp_path, monkeypatch, taken
+):
+    """An old Common path whose place in common/ is taken gets one merge step, never a move."""
+    booley_dir = write_project(tmp_path)
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    (booley_dir / "measurements" / "a").mkdir(parents=True)
+    new = booley_dir / "common" / "measurements"
+    if taken == "link":
+        new.parent.mkdir()
+        symlink_or_skip(new, tmp_path / "elsewhere", target_is_directory=True)
+    else:
+        new.mkdir(parents=True)
+        if taken == "populated":
+            (new / "b").mkdir()
+    (booley_dir / "reviews").mkdir()
+    before = _booley_dir_files(booley_dir)
+
+    finding = _only_layout_failure(run_doctor(tmp_path))
+
+    resolved = booley_dir.resolve()
+    lines = finding.fix.splitlines()
+    assert [(Path(old), Path(new)) for old, new in _MERGE_STEP.findall(finding.fix)] == [
+        (resolved / "measurements", resolved / "common" / "measurements")
+    ]
+    moves = [Path(source) for source, _target in _MOVE_STEP.findall(finding.fix)]
+    assert moves == [resolved / "reviews"]
+    merge = next(n for n, line in enumerate(lines) if _MERGE_STEP.match(line))
+    assert next(n for n, line in enumerate(lines) if "git worktree" in line) < merge
+    assert _booley_dir_files(booley_dir) == before
+
+
+def test_layout_steps_never_delete_state_reached_through_a_link(tmp_path, monkeypatch):
+    """A new path linking back to the old one is the same state: no step deletes it."""
+    booley_dir = write_project(tmp_path)
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    (booley_dir / "measurements" / "a").mkdir(parents=True)
+    symlink_or_skip(booley_dir / "common", booley_dir, target_is_directory=True)
+
+    finding = _only_layout_failure(run_doctor(tmp_path))
+
+    assert not _MERGE_STEP.findall(finding.fix)
+    assert "delete nothing" in finding.fix
+    assert "deleting" in finding.fix
+    assert (booley_dir / "measurements" / "a").is_dir()
 
 
 @pytest.mark.parametrize("case", ["home-from-subdir", "worktree-and-main", "selected-worktree"])

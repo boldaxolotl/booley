@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from booley.core import booley_dir_parts
-from booley.core.booley_layout import BOOLEY_DIR_NAME, JOB_LOGS_DIR_NAME
+from booley.core.booley_layout import BOOLEY_DIR_NAME
 from booley.core.boundary import as_dict, as_float
 from booley.core.timefmt import parse_timestamp
 from booley.harness import standalone_job
@@ -33,7 +33,7 @@ _FORBIDDEN_TRANSCRIPT_SUBDIRS = frozenset(
         ".runtime",
         booley_dir_parts.BUILD.under(Path()).name,
         "runtime",
-        JOB_LOGS_DIR_NAME,
+        booley_dir_parts.COMMON_FOLDER.under(Path()).name,
         "logs",
         ".managed",
         "worktrees",
@@ -356,6 +356,9 @@ def _discover_mcp_transcript_dir(job: JobObservation, booley_dir: Path) -> str:
     if not raw or "\x00" in raw or not Path(raw).is_absolute() or ".." in Path(raw).parts:
         return ""
     candidate = Path(raw)
+    if (inside := match_root_relative(candidate, booley_dir)) is not None:
+        # A Job recorded before Common Booley State moved names its transcripts where they were.
+        candidate = inside[0] / booley_dir_parts.current_relative_path(inside[1])
     for rt_root in (job.root.parent, booley_dir_parts.TRANSCRIPTS.under(booley_dir).parent):
         if (matched := match_root_relative(candidate, rt_root)) is None:
             continue

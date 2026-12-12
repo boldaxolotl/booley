@@ -206,7 +206,7 @@ def _environment(tmp_path: Path) -> dict[str, str]:
     return {
         "PYTHONPATH": str(SOURCE_ROOT),
         "BOOLEY_RUNTIME_DIR": str(tmp_path / "runtime"),
-        "BOOLEY_LOGS_DIR": str(tmp_path / "logs"),
+        "BOOLEY_LOGS_DIR": str(tmp_path / "common" / "logs"),
         "BOOLEY_SLOTS_DIR": str(tmp_path / "runtime/jobs/slots"),
     }
 
@@ -247,7 +247,9 @@ async def test_public_job_cancel_preserves_dirty_scope(
     for key, value in overrides.items():
         monkeypatch.setenv(key, value)
     runtime = tmp_path / "runtime"
-    context = CallContext(dirty_worktree, runtime / "jobs", tmp_path / "logs", runtime, overrides)
+    context = CallContext(
+        dirty_worktree, runtime / "jobs", tmp_path / "common" / "logs", runtime, overrides
+    )
     before = _snapshot(dirty_worktree)
     jobs = JobLifecycle()
     with _readiness_pipe(tmp_path) as (fifo, descriptor):

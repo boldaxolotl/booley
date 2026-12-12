@@ -107,7 +107,7 @@ change to the Project's configuration or the Booley version.
 It never blocks work. New problems show up in the output of
 `booley session up` and at the top of the next Flow result the agent
 receives. The full output of the last saved run is in
-`.booley/runtime/doctor/last.log`.
+`.booley/common/runtime/doctor/last.log`.
 
 ## Deep checks
 

@@ -110,6 +110,52 @@ def test_user_facing_text_names_no_stealth_layout() -> None:
     assert not hits, hits
 
 
+# Common Booley State paths distinctive enough to flag without a ``.booley/`` prefix.
+_DISTINCTIVE_OLD_COMMON = (
+    "job_logs",
+    "runtime/jobs",
+    "runtime/resources",
+    "runtime/doctor",
+    ".runtime/compiler-cache",
+    ".runtime/transcripts",
+    "setup-evidence",
+    "reviewer-evidence",
+    "reviewer-state",
+    "result-cache",
+)
+
+
+def _old_common_path() -> re.Pattern[str]:
+    """Match a Common Booley State path at its location before ``common/`` (ADR 0111)."""
+    from booley.core.booley_dir_parts import MOVED_BOOLEY_DIR_PATHS, BooleyDirPart
+
+    moved = [
+        old.rstrip("/")
+        for old, new in MOVED_BOOLEY_DIR_PATHS.items()
+        if new.part is BooleyDirPart.COMMON
+    ]
+    prefixed = "|".join(re.escape(old) for old in moved) or "(?!)"
+    bare = "|".join(re.escape(old) for old in _DISTINCTIVE_OLD_COMMON)
+    return re.compile(
+        rf"(?:\.booley/|\$BOOLEY_DIR/)(?:{prefixed})(?![\w.-])"
+        rf"|(?<=`)(?:{prefixed})/"
+        rf"|(?<!common/)(?<![\w.-])(?:{bare})(?![\w-])"
+    )
+
+
+def test_user_facing_text_names_no_old_common_path() -> None:
+    """User docs, Booley skills and QA runbooks name Common state below ``common/`` (#7354)."""
+    scope = "docs/user/*.md website/docs/docs/**/*.md src/booley/data/*.md src/booley/data/**/*.md"
+    old = _old_common_path()
+    hits = [
+        f"{path.relative_to(ROOT).as_posix()}:{number}: {line.strip()}"
+        for path in source_checkout_files(ROOT, *scope.split(), "qa/*.md", "qa/**/*.md")
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if old.search(line)
+    ]
+    assert not hits, "\n".join(hits)
+
+
 _DOCTOR_TEXT = sorted(
     {
         *(ROOT / "docs/user").glob("*.md"),

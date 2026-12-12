@@ -132,13 +132,13 @@ def test_no_new_output_without_left_out_lines(
         root = _project(tmp_path, LEFT_OUT_REQUIREMENTS, image="example/custom")
     elif shape == "hand-edited-requirements":
         root = _project(tmp_path, LEFT_OUT_REQUIREMENTS)
-        docker_dir = root / ".booley" / "docker"
-        docker_dir.mkdir()
+        docker_dir = root / ".booley" / "common" / "docker"
+        docker_dir.mkdir(parents=True)
         (docker_dir / "requirements.txt").write_text("numpy\n", encoding="utf-8")
     else:
         root = _project(tmp_path, LEFT_OUT_REQUIREMENTS)
-        docker_dir = root / ".booley" / "docker"
-        docker_dir.mkdir()
+        docker_dir = root / ".booley" / "common" / "docker"
+        docker_dir.mkdir(parents=True)
         (docker_dir / "Dockerfile").write_text("FROM booley-sandbox\n", encoding="utf-8")
     monkeypatch.setattr(
         init_cmd.image_lifecycle, "reconcile_planned", lambda *a, **k: _current_result()

@@ -346,7 +346,7 @@ def _scenario(
     # argument sets the core count.
     monkeypatch.setattr("booley.runtime.cpu_budget._affinity_cpu_count", lambda: cores)
     monkeypatch.setattr("booley.runtime.cpu_budget._cgroup_cpu_count", lambda _read_text: None)
-    path = booley_dir / "runtime" / "resources" / "history.json"
+    path = booley_dir / "common" / "runtime" / "resources" / "history.json"
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({"$schema": SCHEMA, "records": list(history)}), encoding="utf-8")
     monkeypatch.setattr(

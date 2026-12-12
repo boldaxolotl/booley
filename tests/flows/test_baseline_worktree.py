@@ -366,12 +366,12 @@ def test_link_into_the_state_dir_follows_the_live_tree(tmp_path: Path) -> None:
     frozen checkout). ``.booley/`` is git-excluded, so no checkout has
     one — the link must keep naming the LIVE Booley Directory instead of dangling."""
     _init_repo(tmp_path)
-    frozen = tmp_path / ".booley" / "worktrees" / "pinned"
+    frozen = tmp_path / ".booley" / "common" / "worktrees" / "pinned"
     frozen.mkdir(parents=True)
     (frozen / "top.v").write_text("frozen\n", encoding="utf-8")
     core_dir = tmp_path / ".booley" / "cores" / "ip"
     core_dir.mkdir(parents=True)
-    (core_dir / "worktrees").symlink_to("../../worktrees")
+    (core_dir / "worktrees").symlink_to("../../common/worktrees")
 
     with baseline_worktree(tmp_path, "HEAD") as wt:
         copied = wt / ".booley" / "cores" / "ip" / "worktrees"
@@ -388,18 +388,18 @@ def test_stealth_core_inputs_elsewhere_in_booley_directory_are_mirrored(tmp_path
     (project / "tools").mkdir()
     (project / "tools" / "top.sdc").write_text("create_clock\n", encoding="utf-8")
     (project / "cores" / "tools").symlink_to("../tools")
-    (project / "worktrees" / "other").mkdir(parents=True)
-    (project / "worktrees" / "other" / "big.v").write_text("x\n", encoding="utf-8")
-    (project / "runtime").mkdir()
-    (project / "runtime" / "state.json").write_text("{}\n", encoding="utf-8")
+    (project / "common" / "worktrees" / "other").mkdir(parents=True)
+    (project / "common" / "worktrees" / "other" / "big.v").write_text("x\n", encoding="utf-8")
+    (project / "common" / "runtime").mkdir(parents=True)
+    (project / "common" / "runtime" / "state.json").write_text("{}\n", encoding="utf-8")
 
     with baseline_worktree(tmp_path, "HEAD") as wt:
         mirrored = wt / ".booley"
         assert (mirrored / "tools" / "top.sdc").read_text(encoding="utf-8") == "create_clock\n"
         # A link to a mirrored directory names the copy, not the live tree.
         assert (mirrored / "cores" / "tools").readlink() == Path("../tools")
-        assert not (mirrored / "worktrees").exists()
-        assert not (mirrored / "runtime").exists()
+        assert not (mirrored / "common").exists()
+        assert not (mirrored / "common").exists()
         assert not list(mirrored.glob(".baseline-wt-*"))
 
 
@@ -420,8 +420,8 @@ def test_baseline_snapshot_and_booley_directory_repository_refusal(
         _commit_all(project, "cores")
     (project / "unclassified").mkdir()
     (project / "unclassified" / "note.txt").write_text("skip\n", encoding="utf-8")
-    (project / "runtime").mkdir()
-    (project / "runtime" / "state.json").write_text("{}\n", encoding="utf-8")
+    (project / "common" / "runtime").mkdir(parents=True)
+    (project / "common" / "runtime" / "state.json").write_text("{}\n", encoding="utf-8")
 
     if repository:
         refs, index = _git(project, "for-each-ref"), (project / ".git/index").read_bytes()
@@ -439,7 +439,7 @@ def test_baseline_snapshot_and_booley_directory_repository_refusal(
         mirrored = wt / ".booley"
         assert (mirrored / "cores" / "top.core").is_file()
         assert not (mirrored / "unclassified").exists()
-        assert not (mirrored / "runtime").exists()
+        assert not (mirrored / "common").exists()
         assert not (mirrored / ".git").exists()
 
 
@@ -803,10 +803,12 @@ def test_transient_booley_target_uses_booley_dir_class(
     (outer / ".git/info/exclude").write_text("/.booley\n", encoding="utf-8")
     (project / "cores/ip").mkdir(parents=True)
     symlink_or_skip(
-        project / "cores/ip/cache", Path("../../result-cache/entry"), target_is_directory=True
+        project / "cores/ip/cache",
+        Path("../../common/result-cache/entry"),
+        target_is_directory=True,
     )
-    (project / "result-cache/entry").mkdir(parents=True)
-    (project / "result-cache/entry/data.txt").write_text("live-cache\n", encoding="utf-8")
+    (project / "common/result-cache/entry").mkdir(parents=True)
+    (project / "common/result-cache/entry/data.txt").write_text("live-cache\n", encoding="utf-8")
     _isolate_tmpdir(tmp_path, monkeypatch)
 
     with baseline_worktree(outer, "HEAD") as wt:

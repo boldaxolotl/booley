@@ -59,7 +59,7 @@ def _write_raw_job(
     ended: str | None = "2026-10-08T10:00:15Z",
     location: str = "flow-reports",
 ) -> Path:
-    root = world_obj.booley / "job_logs" / "sess1" / ".runtime" / "jobs"
+    root = world_obj.booley / "common" / "job_logs" / "sess1" / ".runtime" / "jobs"
     job_records.write_record(
         job_records.JobRecord(
             run_id,
@@ -2038,7 +2038,7 @@ def test_report_page_renders_measurement_reports(world, monkeypatch):
 
 
 def test_report_page_renders_review_reports(world, monkeypatch):
-    sentinel = world.booley / "reviews" / ("a" * 40) / "20261008T100000-rev1.json"
+    sentinel = world.booley / "common" / "reviews" / ("a" * 40) / "20261008T100000-rev1.json"
     sentinel.parent.mkdir(parents=True, exist_ok=True)
     sentinel.write_text('{"sentinel": "DISCOVERY-SENTINEL-DO-NOT-READ"}', encoding="utf-8")
 

@@ -111,7 +111,7 @@ class TestDiscovery:
             (("vendored", "vendored/nested"), "vendored"),
             # Linked / leftover baseline worktrees under .booley/ carry stale VLNV-colliding
             # copies that would shadow the Project Root's cores and drop its Targets.
-            ((".booley/worktrees/scalar_1bfe1733", ".booley/.baseline-wt-123-abc"), None),
+            ((".booley/common/worktrees/scalar_1bfe1733", ".booley/.baseline-wt-123-abc"), None),
         ],
         ids=["build-and-runtime", "git-internals", "fusesoc-ignore", "booley-state"],
     )

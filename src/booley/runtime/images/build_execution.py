@@ -636,7 +636,7 @@ class _IncrementalBuildAdapter:
 
     def _project_docker_dir(self) -> Path:
         assert self.project_root is not None, "only a Project build reads its Docker directory"
-        return BooleyPaths.for_checkout(self.project_root).path(PROJECT_DOCKER)
+        return BooleyPaths.for_checkout(self.project_root).common_path(PROJECT_DOCKER)
 
     def _materialize_managed_project_recipe(self, node: ImageNode) -> None:
         if node.role not in {ImageRole.PROJECT_SUBSTRATE, ImageRole.PROJECT_OVERLAY}:

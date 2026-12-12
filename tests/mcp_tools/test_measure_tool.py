@@ -230,7 +230,7 @@ def test_a_poll_shows_flows_finished_of_total_and_the_running_flow(
     assert "RUNNING" in by_run_id or "still in progress" in by_run_id
     assert "Still running" in argument_free
     # The process is the Job: it wrote no Standalone record of its own.
-    assert not (project / ".booley" / "job_logs" / "standalone" / ".runtime").exists()
+    assert not (project / ".booley" / "common" / "job_logs" / "standalone" / ".runtime").exists()
 
 
 def measure_child(

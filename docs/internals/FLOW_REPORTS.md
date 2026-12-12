@@ -19,7 +19,7 @@ Booley picks the report root in this order:
 2. `$BOOLEY_RUNTIME_DIR/flow-reports`, when that variable is set. Every MCP
    endpoint subprocess sets it: a Developer Agent call uses the server's
    session runtime
-   (`job_logs/<session>/.runtime` in the Booley Directory).
+   (`common/job_logs/<session>/.runtime` in the Booley Directory).
 3. Otherwise, `build/flow-reports/` in the Booley Directory of the checkout.
 
 Each run reserves the next number `N` under `<report-root>/<flow>/`. Every Flow

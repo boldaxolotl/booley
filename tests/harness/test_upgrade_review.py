@@ -19,7 +19,7 @@ _NOW = "2026-08-31T12:00:00Z"
 
 def _project(tmp_path: Path) -> Path:
     booley_dir = tmp_path / ".booley"
-    (booley_dir / "runtime").mkdir(parents=True)
+    (booley_dir / "common" / "runtime").mkdir(parents=True)
     return booley_dir
 
 
@@ -107,8 +107,8 @@ def test_unsupported_version_does_not_guess_or_write_state(tmp_path: Path) -> No
 
 def test_unwritable_runtime_shape_is_reported_fail_soft(tmp_path: Path) -> None:
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    (booley_dir / "runtime").write_text("not a directory", encoding="utf-8")
+    (booley_dir / "common").mkdir(parents=True)
+    (booley_dir / "common" / "runtime").write_text("not a directory", encoding="utf-8")
 
     status = upgrade_review.observe(booley_dir, current_version="2.0.0", now=_NOW)
 
@@ -271,7 +271,7 @@ def test_review_survives_transient_sharing_errors_and_reports_lasting_ones(
         upgrade_review.observe(booley_dir, current_version="1.2.3", now=_NOW)
         path = upgrade_review.state_path(booley_dir)
     else:  # an old Doctor stamp bootstraps the review before any state exists
-        path = booley_dir / "runtime" / "doctor_stamp.json"
+        path = booley_dir / "common" / "runtime" / "doctor_stamp.json"
         path.write_text(json.dumps({"booley_version": "1.2.3"}), encoding="utf-8")
     before = path.read_bytes()
     attempts = hold_opens(monkeypatch, {path: holds})

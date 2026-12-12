@@ -68,7 +68,7 @@ def _named(checkout: Path, name: str = "sim/trace.fst", *, write: bool = True) -
 
 def _target_directory(world, name: str = "uart") -> Path:
     """The directory of one Target in the invocation of ``_recorded``'s Job."""
-    reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports"
+    reports = world.booley / "common" / "job_logs" / "sess1" / ".runtime" / "flow-reports"
     return reports / "sim" / "run-1" / "targets" / name
 
 
@@ -386,7 +386,7 @@ def test_waveform_routes_refuse_a_trace_no_session_or_job_of_the_worktree_names(
 
 def test_trace_info_reads_a_job_that_finished_after_a_refusal(world, tmp_path, monkeypatch):
     _engine(tmp_path, monkeypatch)
-    reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports"
+    reports = world.booley / "common" / "job_logs" / "sess1" / ".runtime" / "flow-reports"
     trace = reports / "sim" / "run-1" / "targets" / "uart" / "trace.fst"
 
     with _client(world) as client:
@@ -943,7 +943,7 @@ def _seed_sim_trace(
     *,
     target_name: str | None = None,
 ) -> Path:
-    reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
+    reports = world.booley / "common" / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
     web_tests._job(world, run_id, checkout, report={})
     tdir = reports / run_id / "targets" / target
     _write_sim_projection(tdir, rows, target_name=target_name)
@@ -955,7 +955,7 @@ def _seed_sim_trace(
 
 
 def _seed_sim_card_jobs(world, tmp_path: Path) -> tuple[Path, Path, Path, Path]:
-    reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
+    reports = world.booley / "common" / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
     single_dir = _seed_sim_trace(
         world,
         "run-single",
@@ -1152,7 +1152,7 @@ def test_sim_result_cards_render_waveform_link_and_unbuilt_note_by_default(
     world, tmp_path, monkeypatch
 ):
     _engine(tmp_path, monkeypatch)
-    reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
+    reports = world.booley / "common" / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
     for run_id, fname, payload in (
         ("run-built", "trace.fst", MINIMAL_FST_BYTES),
         ("run-vcd", "raw.vcd", b"$timescale 1ns $end\n"),
@@ -1180,7 +1180,7 @@ def test_waveform_open_returns_json_errors_on_bad_listing_empty_trace_and_write_
     world, tmp_path, monkeypatch
 ):
     fake = _engine(tmp_path, monkeypatch)
-    reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
+    reports = world.booley / "common" / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
     web_tests._job(world, "run-err", world.wt, report={})
     tdir = reports / "run-err" / "targets" / "uart"
     trace = tdir / "trace.fst"

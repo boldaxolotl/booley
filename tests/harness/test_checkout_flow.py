@@ -600,7 +600,7 @@ def test_checkout_flow_queues_behind_live_flow_in_main_slot_store(
     # The caller's own slot and store must not be inherited by the child.
     monkeypatch.setenv("BOOLEY_INHERITED_SLOT", "caller-slot")
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(world.live / "elsewhere"))
-    slots_root = world.main / "runtime" / "jobs" / "slots"
+    slots_root = world.main / "common" / "runtime" / "jobs" / "slots"
     store = job_slots.SlotStore(slots_root)
     # A Flow of the session's own checkout runs alone in Main's memory class.
     holder = store.acquire(

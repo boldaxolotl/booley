@@ -55,7 +55,7 @@ def grade_running_mcp_server(
     """Grade the payload a running server reported on its catalog route, or its absence.
 
     The server's own log-location flag is replaced by Doctor's rule: the reported
-    directory must lie under ``<Main Booley Directory>/job_logs``. The log directory
+    directory must lie under ``<Main Booley Directory>/common/job_logs``. The log directory
     passes only when the server reported it writable.
     """
     findings = Findings()
@@ -72,10 +72,10 @@ def grade_running_mcp_server(
 
 
 def _under_job_logs(logs_dir: object, main_booley_dir: Path) -> bool:
-    """Whether *logs_dir* resolves strictly under the Main Booley Directory's ``job_logs``.
+    """Whether *logs_dir* resolves strictly under the Main Booley Directory's ``common/job_logs``.
 
-    Only the Main Booley Directory is resolved before ``job_logs`` is joined, so a
-    ``job_logs`` link that leads elsewhere fails.
+    Only the Main Booley Directory is resolved before ``common/job_logs`` is joined, so a
+    ``common/job_logs`` link that leads elsewhere fails.
     """
     path = as_str(logs_dir)
     if not path:
