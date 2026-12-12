@@ -1228,17 +1228,6 @@ SCOPE_CHILD = {
 _ORIGIN = "http://127.0.0.1:8090"
 
 
-def _picker_client(world) -> TestClient:
-    app = _web().create_app(
-        world.main,
-        world.booley,
-        proc_root=world.proc,
-        cgroup=world.cgroup,
-        features=frozenset({"waveform-hierarchy-picker"}),
-    )
-    return TestClient(app, base_url=_ORIGIN)
-
-
 def _scope(client, wt, trace, *, scope=None, **headers):
     params = {
         k: v
@@ -1283,7 +1272,7 @@ def test_scope_route_lists_top_level_and_nested_children_for_named_traces(
     fake.answer("list", "--children", stdout=json.dumps(SCOPE_TOP))
     wt = world.main if which == "main" else world.wt
     trace = name(world, wt)
-    with _picker_client(world) as c:
+    with _client(world) as c:
         top = _scope(c, wt, trace)
         nested = _scope(c, wt, trace, scope="tb.dut")
         dash = _scope(c, wt, trace, scope="-weird")
@@ -1316,7 +1305,7 @@ def test_scope_route_refuses_unnamed_traces_foreign_host_unbuilt_store_and_bad_i
     unbuilt = world.wt / "sim" / "unbuilt.fst"
     unbuilt.write_bytes(b"not-an-fst")
     sessions.register_trace(unbuilt, "b", store=sessions.session_store(world.wt))
-    with _picker_client(world) as c:
+    with _client(world) as c:
         assert _scope(c, world.wt, trace, host="evil.example:8090").status_code == 403
         assert _scope(c, world.wt, trace, host="localhost:8090").status_code == 200
         before = len(fake.calls())
@@ -1349,7 +1338,7 @@ def test_link_route_builds_inline_and_spillover_links_without_altering_existing_
 
     trace = name(world, world.wt)
     views = world.wt / ".booley" / "build" / "bwave" / "views"
-    with _picker_client(world) as c:
+    with _client(world) as c:
         short = _link(
             c,
             world.wt,
@@ -1411,7 +1400,7 @@ def test_link_route_refuses_unnamed_traces_unbuilt_stores_and_invalid_selections
         {"cursor": "-5"},
         {"rows": [{"name": "tb.a\0b", "radix": "h", "color": None}]},
     ]
-    with _picker_client(world) as c:
+    with _client(world) as c:
         assert _link(c, world.wt, _sel_body(world.wt, unnamed)).status_code == 404
         assert _link(c, world.wt, _sel_body(world.wt, unbuilt)).status_code == 409
         for kw in bad:
@@ -1467,7 +1456,7 @@ def test_link_route_enforces_post_guard_before_git_or_disk_reads(
     git_fake.answer("worktree", returncode=128)
     views = world.wt / ".booley" / "build" / "bwave" / "views"
     hdrs = {"content-type": "application/json", **headers}
-    with _picker_client(world) as c:
+    with _client(world) as c:
         resp = c.post(
             "/api/waveform/link", params={"worktree": str(world.wt)}, content=content, headers=hdrs
         )
@@ -1475,27 +1464,15 @@ def test_link_route_enforces_post_guard_before_git_or_disk_reads(
     assert git_fake.commands == [] and (not views.exists() or list(views.glob("*.json")) == [])
 
 
-def test_hierarchy_picker_routes_are_absent_when_flag_is_off(world, tmp_path, monkeypatch):
+def test_hierarchy_picker_routes_serve_without_a_features_entry(world, tmp_path, monkeypatch):
     fake = fake_native_binary(tmp_path / "engine", monkeypatch)
     fake.answer("list", "--children", stdout=json.dumps(SCOPE_TOP))
     trace = _named(world.wt)
     body = _sel_body(world.wt, trace)
-    with _client(world) as c:
-        page = c.get("/waveform")
-        assert page.status_code == 200 and "data-hierarchy-picker" not in page.text
-        assert page.headers["content-security-policy"] == "default-src 'self'"
-        _assert_waveform_assets(c, page.text)
-        for hdrs in ({}, {"host": "evil.example:8090"}):
-            assert _scope(c, world.wt, trace, **hdrs).status_code == 404
-            assert _link(c, world.wt, body, **hdrs).status_code == 404
     served = capture_serving(monkeypatch)
-    for toml_bytes, expected, has_attr in (
-        (b'[project]\nname = "demo"\n', 404, False),
-        (
-            b'[project]\nname = "demo"\n\n[features]\nenable = ["waveform-hierarchy-picker"]\n',
-            200,
-            True,
-        ),
+    for toml_bytes in (
+        b'[project]\nname = "demo"\n',
+        b'[project]\nname = "demo"\n\n[features]\nenable = ["waveform-hierarchy-picker"]\n',
     ):
         (world.booley / "booley.toml").write_bytes(toml_bytes)
         assert _web().serve(world.main, 0) == 0
@@ -1503,9 +1480,8 @@ def test_hierarchy_picker_routes_are_absent_when_flag_is_off(world, tmp_path, mo
         assert isinstance(app, Starlette)
         with TestClient(app, base_url=_ORIGIN) as c:
             page = c.get("/waveform")
-            assert page.status_code == 200
+            assert page.status_code == 200 and "data-hierarchy-picker" not in page.text
             assert page.headers["content-security-policy"] == "default-src 'self'"
-            assert ('data-hierarchy-picker="1"' in page.text) is has_attr
             _assert_waveform_assets(c, page.text)
-            assert _scope(c, world.wt, trace).status_code == expected
-            assert _link(c, world.wt, body).status_code == expected
+            assert _scope(c, world.wt, trace).status_code == 200
+            assert _link(c, world.wt, body).status_code == 200

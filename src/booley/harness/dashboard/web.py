@@ -46,10 +46,10 @@ waveform routes accept at most 256 rows, and window/point routes cap engine outp
 process of that kind. The Host of these routes must be ``127.0.0.1`` or ``localhost``, as for the
 POST routes; errors are 400, 403, 404, 409 (no built store, or a superseded request), 413 (output
 over 16 MiB), 429 (too many engine processes running), 500 and 503 (no native B-Wave binary, or an
-engine process past its deadline). When the ``waveform-hierarchy-picker`` Feature Flag is enabled, ``GET /waveform`` enables the
-hierarchy browser and offered-link UI, ``GET /api/waveform/scope`` lists one scope's direct
-children with the same Host, named-trace, and load limits, and ``POST /api/waveform/link`` builds
-an inline or view-record URL behind the POST guard.
+engine process past its deadline). ``GET /waveform`` also offers a hierarchy browser and an updated-link bar:
+``GET /api/waveform/scope`` lists one scope's direct children with the same Host, named-trace, and
+load limits, and ``POST /api/waveform/link`` builds an inline or view-record URL behind the POST
+guard.
 """
 
 from __future__ import annotations
@@ -77,7 +77,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from booley.bwave import view_url
-from booley.config.feature_flags import enabled_features, feature_enabled
+from booley.config.feature_flags import enabled_features
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths, resolve_main_checkout_root
 from booley.core.booley_layout import BooleyLayoutError, git_common_directory
@@ -464,11 +464,7 @@ def _waveform_picker_routes(
     queries: web_waveform.EngineQueries,
     recorded: web_waveform.RecordedTraces,
     served: Callable[[Callable[[Path, QueryParams], Response]], Callable[[Request], Response]],
-    *,
-    picker_on: bool,
 ) -> list[Route]:
-    if not picker_on:
-        return []
     return [
         Route(
             "/api/waveform/scope",
@@ -482,19 +478,8 @@ def _waveform_picker_routes(
     ]
 
 
-def _waveform_page_response(assets: Path, *, picker_on: bool) -> Response:
-    page = assets / "waveform.html"
-    if not picker_on:
-        return FileResponse(page, headers=_PAGE_HEADERS)
-    raw = page.read_text(encoding="utf-8")
-    marker = '<html lang="en">'
-    assert marker in raw, 'waveform.html must contain <html lang="en">'
-    rendered = raw.replace(marker, '<html lang="en" data-hierarchy-picker="1">', 1)
-    return HTMLResponse(rendered, headers=_PAGE_HEADERS)
-
-
 def _waveform_routes(
-    main: Path, booley_dir: Path, slots: Path | None, proc_root: Path, features: frozenset[str]
+    main: Path, booley_dir: Path, slots: Path | None, proc_root: Path
 ) -> list[Route]:
     """``GET /waveform``, ``/waveform/open``, and ``/api/waveform/*`` routes."""
     assets = package_data_dir() / "dashboard_web"
@@ -502,10 +487,9 @@ def _waveform_routes(
     recorded = web_waveform.RecordedTraces(
         JobReader(booley_dir, main=main, slots_root=slots, proc_root=proc_root)
     )
-    picker_on = feature_enabled("waveform-hierarchy-picker", features)
 
     def waveform_page(_request: Request) -> Response:
-        return _waveform_page_response(assets, picker_on=picker_on)
+        return FileResponse(assets / "waveform.html", headers=_PAGE_HEADERS)
 
     def served(read: Callable[[Path, QueryParams], Response]) -> Callable[[Request], Response]:
         def route(request: Request) -> Response:
@@ -541,7 +525,7 @@ def _waveform_routes(
             "/api/waveform/point",
             served(lambda wt, q: JSONResponse(web_waveform.point(queries, recorded, wt, q))),
         ),
-        *_waveform_picker_routes(main, queries, recorded, served, picker_on=picker_on),
+        *_waveform_picker_routes(main, queries, recorded, served),
     ]
 
 
@@ -811,7 +795,7 @@ def create_app(
             Route("/api/snapshot", snapshot),
             *_view_routes(main, booley_dir, reader, lock),
             *_run_routes(main, booley_dir, reader, lock),
-            *_waveform_routes(main, booley_dir, slots, proc_root, features),
+            *_waveform_routes(main, booley_dir, slots, proc_root),
         ],
         exception_handlers={_RefusalError: _refuse},
     )

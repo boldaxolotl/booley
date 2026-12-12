@@ -611,15 +611,14 @@ function boot() {
   const showNotices = (ms) => { noticeEl.hidden = !ms.length; noticeEl.replaceChildren(...ms.map((m) => Object.assign(document.createElement('p'), { textContent: m }))); };
   const clearTransientError = () => { errorEl.textContent = ''; errorEl.hidden = true; };
   const showTransientError = (err) => { errorEl.textContent = errorMessage(err); errorEl.hidden = false; };
-  const picker = document.documentElement?.dataset?.hierarchyPicker === '1'
-    ? createHierarchyPicker({
-      mainEl: document.querySelector?.('.wave-main') || null, viewEl, controlsEl: document.querySelector?.('.wave-controls') || null,
-      getSelection: () => selection, isFatal: () => fatal, onToggleSignal: (name) => handleToggleSignal(name),
-      onToggleVisibility: () => { if (isReady() && currentWidth() !== requestedWidth) fetchWindow(currentWidth()); },
-    }) : null;
+  const picker = createHierarchyPicker({
+    mainEl: document.querySelector?.('.wave-main') || null, viewEl, controlsEl: document.querySelector?.('.wave-controls') || null,
+    getSelection: () => selection, isFatal: () => fatal, onToggleSignal: (name) => handleToggleSignal(name),
+    onToggleVisibility: () => { if (isReady() && currentWidth() !== requestedWidth) fetchWindow(currentWidth()); },
+  });
   const showError = (message) => {
     fatal = true; statusEl.hidden = true; viewEl.hidden = true; headerEl.hidden = true; noticeEl.hidden = true;
-    if (picker) picker.hideAll();
+    picker.hideAll();
     namesEl.replaceChildren(); valuesEl.replaceChildren(); errorEl.textContent = message; errorEl.hidden = false;
   };
   function rollbackPendingSelection() {
@@ -635,7 +634,8 @@ function boot() {
       if (cursorWindowSelSeq === oldCommittedSeq) cursorWindowSelSeq = selSeq;
       committed = { ...committed, seq: selSeq };
     }
-    if (picker) { picker.renderLink(committed?.link || null); picker.refresh(); }
+    picker.renderLink(committed?.link || null);
+    picker.refresh();
     redraw();
   }
   const populateValues = (drawnRows) => {
@@ -761,7 +761,7 @@ function boot() {
         const fullUrl = new URL(data.url, location.href).href;
         offeredLink = { url: data.url, fullUrl, record: data.record || null };
         offeredLinkSelSeq = targetSelSeq;
-        if (picker) picker.renderLink(offeredLink);
+        picker.renderLink(offeredLink);
         if (pendingRecordForSeq === targetSelSeq) {
           pendingRecordForSeq = null; activeRecordId = data.record || null;
           fetchWindow(currentWidth());
@@ -779,13 +779,13 @@ function boot() {
           rollbackPendingSelection(); showTransientError(err);
         } else {
           offeredLink = null; offeredLinkSelSeq = 0;
-          if (picker) picker.renderLinkError(err);
+          picker.renderLinkError(err);
         }
       })
       .finally(() => { if (linkController === ctrl) linkController = null; });
   }
   function handleToggleSignal(signalName) {
-    if (!isReady() || !picker) return;
+    if (!isReady()) return;
     const res = toggleSignalInSelection(selection, signalName);
     if (!res.ok) { picker.showMsg(res.reason); return; }
     picker.showMsg('');
@@ -820,7 +820,7 @@ function boot() {
     viewStart = BigInt(selection.start); viewEnd = BigInt(selection.end);
     showNotices(parseNotices); namesEl.replaceChildren(...labelElements(selection, null));
     populateValues(null);
-    if (picker) picker.start(selection);
+    picker.start(selection);
     const initialWidth = currentWidth();
     fetch(buildRequests(selection, initialWidth, viewId, null, activeRecordId).infoUrl, { cache: 'no-store' })
       .then((res) => readResponse(res, parseWindowJson))
