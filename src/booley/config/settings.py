@@ -98,14 +98,28 @@ class RetentionConfigError(ValueError):
     """The Project's ``[retention]`` configuration is invalid."""
 
 
-_RETENTION_KEYS = frozenset({"flow_reports_days"})
+_RETENTION_KEYS = frozenset({"flow_reports_days", "build_trees_days"})
+
+
+def _retention_days(section: Mapping[str, Any], key: str, default: int) -> int:
+    """The whole number of days *key* holds in ``[retention]``, 0 or more."""
+    days = section.get(key, default)
+    message = f"[retention].{key} must be a whole number of days, 0 or more; got {days!r}"
+    try:
+        days = require_int(days, field=f"[retention].{key}")
+    except BoundaryError as exc:
+        raise RetentionConfigError(message) from exc
+    if days < 0:
+        raise RetentionConfigError(message)
+    return days
 
 
 @dataclass(frozen=True)
 class RetentionConfig:
-    """How many days old Flow output is kept; ``0`` keeps it forever."""
+    """How many days old Flow output and unused build trees are kept; ``0`` keeps them forever."""
 
     flow_reports_days: int = 30
+    build_trees_days: int = 14
 
     @classmethod
     def parse(cls, data: Mapping[str, Any]) -> RetentionConfig:
@@ -120,15 +134,10 @@ class RetentionConfig:
         unknown = sorted(str(key) for key in section if key not in _RETENTION_KEYS)
         if unknown:
             raise RetentionConfigError(f"[retention] has unknown key(s): {', '.join(unknown)}")
-        days = section.get("flow_reports_days", cls.flow_reports_days)
-        message = f"[retention].flow_reports_days must be a whole number of days, 0 or more; got {days!r}"
-        try:
-            days = require_int(days, field="[retention].flow_reports_days")
-        except BoundaryError as exc:
-            raise RetentionConfigError(message) from exc
-        if days < 0:
-            raise RetentionConfigError(message)
-        return cls(flow_reports_days=days)
+        return cls(
+            flow_reports_days=_retention_days(section, "flow_reports_days", cls.flow_reports_days),
+            build_trees_days=_retention_days(section, "build_trees_days", cls.build_trees_days),
+        )
 
     @classmethod
     def load(cls, project_root: Path) -> RetentionConfig:

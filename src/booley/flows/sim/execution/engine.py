@@ -1522,6 +1522,18 @@ def _build_variant(trace: bool) -> str:
     return "-".join(variants)
 
 
+def simulation_target_slots(handle: TargetHandle) -> frozenset[Path]:
+    """Every build slot a Simulation run of *handle* can lease, whichever options it takes."""
+    from booley.flows.sim.verilator_coverage import SimulationBuildVariant  # imports this package
+
+    names = {
+        SimulationBuildVariant(trace=trace, coverage=coverage).name
+        for trace in (False, True)
+        for coverage in (False, True)
+    } | {_build_variant(trace) for trace in (False, True)}
+    return frozenset(simulation_build_slot(handle, name) for name in names)
+
+
 def _build_patch(
     handle: TargetHandle, coverage: CoverageBuildVariant | None, *, trace: bool
 ) -> tuple[OptionPatch | None, TraceMode]:
