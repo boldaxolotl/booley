@@ -4968,7 +4968,7 @@ def test_following_layout_steps_makes_doctor_pass(tmp_path, monkeypatch, owners,
 
     root = _layout_project(tmp_path, monkeypatch, "worktrees/w1")
     booley_dir = root / ".booley"
-    patch_doctor_environment(monkeypatch, root, booley_dir)
+    patch_doctor_environment(monkeypatch, root, booley_dir, real_worktrees=True)
     (booley_dir / ".runtime" / "flow-reports").mkdir(parents=True)
     (booley_dir / "tmp" / "setup").mkdir(parents=True)
     measurement = Path("measurements", "tree", "r1.json")

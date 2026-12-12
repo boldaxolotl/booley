@@ -66,11 +66,13 @@ def patch_doctor_environment(
     bakes_unknown: bool = False,
     rebuilt_memory: str = "",
     in_sandbox: bool = True,
+    real_worktrees: bool = False,
 ) -> list[list[str]]:
     """Answer a whole Doctor run's host and Sandbox as healthy; return every command it ran.
 
     With ``in_sandbox=False`` the caller places the run (``place_on_host``) and the Sandbox's
-    own answers are left out.
+    own answers are left out; with ``real_worktrees`` `git worktree list` runs for real in a
+    Git repository at *root*.
     """
     route_bounded_captures_through_subprocess_run(monkeypatch)
     # Modules that import this helper lack test_doctor's autouse routing; without
@@ -124,20 +126,15 @@ def patch_doctor_environment(
     )
     fake = GitCommandFake.install(monkeypatch)
     fake.others = lambda cmd, **_kw: _other_command(cmd, runtime_booley_version)
-    _answer_git(fake, root, _issued_git_identity(booley_dir))
+    _answer_git(fake, root, _issued_git_identity(booley_dir), real_worktrees)
     return fake.commands
 
 
-def _listing_or_ok(result, options):
-    """Real Git's worktree listing; where Git finds no repository, the `ok` every `git -C` gets."""
-    if result.returncode == 0:
-        return result
-    ok = "ok\n" if options.get("text") else b"ok\n"
-    return subprocess.CompletedProcess(result.args, 0, ok, result.stderr)
-
-
 def _answer_git(
-    fake: GitCommandFake, root: Path, identity: incontainer_git_identity.GitIdentity | None
+    fake: GitCommandFake,
+    root: Path,
+    identity: incontainer_git_identity.GitIdentity | None,
+    real_worktrees: bool,
 ) -> None:
     """Answer Git as a repository at *root* that tracks nothing; rules match in order.
 
@@ -155,9 +152,8 @@ def _answer_git(
     answer("config", "gc.worktreePruneExpire", stdout=b"never\n")
     answer("config", "worktree.useRelativePaths", stdout=b"true\n")
     answer("config", "extensions.relativeWorktrees", returncode=1)
-    fake.rewrite(
-        "-C", "worktree", "list", edit=lambda result, _kw: result
-    )  # Doctor lists for real
+    if real_worktrees:
+        fake.rewrite("-C", "worktree", "list", edit=lambda result, _kw: result)
     answer("-C", stdout=b"ok\n")  # every other `git -C` command, as the default answers
     answer("rev-parse", "--is-inside-work-tree", stdout=b"true\n")
     answer("rev-parse", "--show-toplevel", stdout=top)
