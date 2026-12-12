@@ -73,8 +73,6 @@ def test_slot_store_operations_with_missing_or_history_only_db(tmp_path: Path) -
         ],
     )
     assert db_path.exists()
-    assert store.renew(token) is False
-    assert token.lease_health.lost.is_set()
     assert store.shrink_reservation(token, 100.0) is False
     store.release(token)
     assert store.execution_token_absent(job_slots.CLASS_MEMORY, "exec-1") is True
@@ -109,30 +107,11 @@ def test_slot_store_operations_handle_corrupt_admission_db(
     _remove_db_files(db_path)
     db_path.write_bytes(b"corrupt-sqlite-bytes")
 
-    assert store.renew(token) is False
-    assert token.lease_health.lost.is_set()
     assert store.shrink_reservation(token, 100.0) is False
     assert store.execution_token_absent(job_slots.CLASS_MEMORY, exec_id) is False
     assert store.token_absent(token) is False
     store.release(token)
     assert "Could not release Memory Reservation" in caplog.text
-
-
-def test_submit_succeeding_already_shrunk_parent_allocates_new_sequence(tmp_path: Path) -> None:
-    store = job_slots.SlotStore(tmp_path / "slots")
-    parent_claim = job_slots.MemoryClaim(budget_mb=2048.0, reservation_mb=1024.0)
-    parent = store.acquire(job_slots.CLASS_MEMORY, pid=os.getpid(), memory=parent_claim)
-    stale_parent = replace(parent, memory=parent_claim)
-    assert store.shrink_reservation(parent, 0.0) is True
-
-    child_claim = job_slots.MemoryClaim(budget_mb=2048.0, reservation_mb=512.0)
-    child = store.acquire(
-        job_slots.CLASS_MEMORY, pid=os.getpid(), memory=child_claim, succeeds=stale_parent
-    )
-
-    assert child.seq > parent.seq
-    store.release(child)
-    store.release(parent)
 
 
 def test_waiter_replan_exits_cleanly_when_waiter_is_withdrawn(tmp_path: Path) -> None:

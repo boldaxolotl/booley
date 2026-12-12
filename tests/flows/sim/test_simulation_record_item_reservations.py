@@ -26,7 +26,6 @@ from typing import Any
 
 import pytest
 
-from booley.core.file_lock import acquire_file_lock
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows import endpoint_admission, memory_admission
 from booley.flows.endpoint_admission import AdmissionContext, AdmissionGate
@@ -34,16 +33,11 @@ from booley.flows.endpoint_session import _attach_memory_warning
 from booley.flows.job_estimates import JobRequest
 from booley.flows.memory_admission import MemorySizing, job_thread_count, measure_memory_claim
 from booley.flows.sim import build_session
-from booley.flows.sim.build_session import (
-    SimulationBuildLeaseStoppedError,
-    SimulationBuildLeaseTimeoutError,
-    SimulationBuildSession,
-    simulation_build_slot,
-)
+from booley.flows.sim.build_session import SimulationBuildLeaseTimeoutError
 from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.record import capacity, coordinator
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
-from booley.flows.sim.record.capacity import LeaseLostError, SimulationRecordCapacity
+from booley.flows.sim.record.capacity import SimulationRecordCapacity
 from booley.flows.sim.record.checkpoint import SimulationCheckpointWriter
 from booley.flows.sim.record.codec import canonical_json_bytes
 from booley.flows.sim.record.coordinator import (
@@ -102,7 +96,6 @@ from tests.test_job_slot_lane_step_machine import (
     _waits,
     build_machine,  # noqa: F401 -- a fixture
 )
-from tests.time_budget import hang_guard_s
 
 NAMES = ("alpha", "beta", "gamma")
 BUDGET_MIB = 1000.0
@@ -228,7 +221,6 @@ class _Scenario:
     idle: dict[str, tuple[Worker, Any]] = field(default_factory=dict)
     cancelled: list[str] = field(default_factory=list)
     outcomes: list[Any] = field(default_factory=list)
-    item_tokens: dict[str, job_slots.SlotToken] = field(default_factory=dict)
     # Lane threads ``pause_admitted`` held before they counted threads, in admission order.
     admitted: list[Worker] = field(default_factory=list)
     pause_admitted: bool = False
@@ -376,10 +368,10 @@ def _scenario(
         scenario = _Scenario(tmp_path, project, state, admission, machine.record.store)
         scenario.attempts = announced_attempts(monkeypatch)
         state.observe, state.running = scenario.observe, scenario.running
-        _remember_item_tokens(monkeypatch, scenario, machine)
+        _pause_admitted_lanes(monkeypatch, scenario, machine)
         yield scenario
         return
-    # A lease clock that never moves: no lease expires and no renewal thread starts.
+    # A lease clock that never moves: no lease expires.
     clocked = functools.partial(job_slots.SlotStore, now=FakeProcessWorld().now)
     monkeypatch.setattr(job_slots, "SlotStore", clocked)  # boundary: the slot stores' clock
     store = job_slots.SlotStore(job_slots.slots_dir(booley_dir))
@@ -437,17 +429,16 @@ def _machine_admission(
     )
 
 
-def _remember_item_tokens(
+def _pause_admitted_lanes(
     monkeypatch: pytest.MonkeyPatch, scenario: _Scenario, machine: LaneStepMachine
 ) -> None:
-    """Keep each lane's token (R runs no renewal thread, so a scenario renews it itself) and, for
-    ``pause_admitted``, hold the lane before it counts threads: no public entry point stops there.
+    """For ``pause_admitted``, hold each lane before it counts threads: no public entry point
+    stops there.
     """
     acquire = scenario.store.acquire
 
     def remember(*args: Any, **kwargs: Any) -> job_slots.SlotToken:
         token = acquire(*args, **kwargs)
-        scenario.item_tokens[str(kwargs.get("execution_id"))] = token
         if scenario.pause_admitted:
             scenario.admitted.append(machine.scheduler.current_worker())
             machine.scheduler.await_command()
@@ -618,8 +609,8 @@ def test_items_after_the_shared_build_hold_their_own_reservations(
         _attach_memory_warning(result, scenario.admission)
 
     assert outcome.complete is True
-    # The first item builds under the Flow. Once its build is ready it takes over the Flow's
-    # reservation as its own run estimate (no build); the others hold theirs, or run alone
+    # The first item builds under the Flow. Once its build is ready the Flow drops its
+    # reservation and the item takes its own run estimate (no build); the others hold theirs, or run alone
     # when the history cannot size them.
     assert scenario.seen["alpha"] == {"flow": [0], "items": alpha}
     assert scenario.seen["beta"] == {"flow": [0], "items": beta}
@@ -789,35 +780,41 @@ def _flow_claim(scenario: _Scenario):
     return FlowClaim(scenario.admission, scenario.admission.memory_sizing, _sizer)
 
 
-@pytest.mark.parametrize("case", ["coverage-record", "private-build", "shared-build"])
-def test_stepped_front_run_item_starts_before_a_later_job(
+@pytest.mark.parametrize(
+    "case", ["coverage-record", "private-build", "shared-build", "two-builds"]
+)
+def test_stepped_later_job_starts_once_the_flow_drops_its_reservation(
     machine: LaneStepMachine, stepped: _Stepped, tmp_path: Path, case: str
 ) -> None:
-    """A Job submitted after the Record does not start before the Record's first building item (#4482).
+    """The Flow keeps its reservation until the last shared build settles.
 
-    With a shared build the first item takes its own claim when the build settles: it keeps
-    the Flow's queue place, so the Job does not start before the item runs (#4846).
+    A Job queued behind it starts then, in submission order: before the item's own claim.
     """
     manifest = {
         "coverage-record": _coverage_manifest,
         "private-build": _private_manifest,
         "shared-build": lambda: _manifest_for(NAMES),
+        "two-builds": lambda: _manifest_for(NAMES),
     }[case]()
+    items = [
+        dict(item) for item in manifest.document["work_items"][: 2 if case == "two-builds" else 1]
+    ]
+    if case == "two-builds":
+        items[1]["build_variant_id"] = "variant:" + "1" * 64
     record_store = SimulatorBundleStore(tmp_path / "record-store")
     publish_record(record_store.root, manifest, tmp_path)
     later = machine.actors[0]
-    started_before_item: list[bool] = []
+    seen: list[tuple[str, object]] = []
     holders: list[object] = []
     with stepped(flow_requests=None) as scenario:
         flow_claim = _flow_claim(scenario)
-        flow_claim.expect(record_store.root, manifest, manifest.document["work_items"])
+        flow_claim.expect(record_store.root, manifest, items)
         lanes = SimulationRecordCapacity(
             scenario.admission,
             manifest,
             scenario.project / ".booley",
             lambda item: flow_claim.item_claim(record_store.root, manifest, item),
         )
-        # Strict queue order: the later Job never starts ahead of a waiting item.
         _foreign_job(machine, later, MemoryClaim(budget_mb=BUDGET_MIB, reservation_mb=100.0))
         _step(machine, lambda: _waiting(scenario) == 1)
 
@@ -826,24 +823,36 @@ def test_stepped_front_run_item_starts_before_a_later_job(
                 # What the coordinator does when the shared build is ready.
                 flow_claim.settle(record_store.root, attempt.item)
                 attempt.build_settled()
-            if not started_before_item:
-                started_before_item.append(_holds(later))
-                holders.extend(_held(token) for token in scenario.store.observe(CLASS_MEMORY)[0])
+            tokens = scenario.store.observe(CLASS_MEMORY)[0]
+            flow = next(t for t in tokens if t.lease_id == scenario.flow_token.lease_id)
+            seen.append(("queued" if later.tokens else "ran", _held(flow)))
+            holders[:] = [_held(token) for token in tokens]
 
         pool = coordinator.BoundedSimulationRecordScheduler(
             lanes, allocate=lambda item: _scheduled_attempt(record_store, item), execute=execute
         )
         run = ScheduledRun(record_store)
-        run.worker = machine.scheduler.start(
-            machine.record, "schedule", lambda: pool.run(manifest.document["work_items"][:1])
-        )
+        run.worker = machine.scheduler.start(machine.record, "schedule", lambda: pool.run(items))
         _step(machine, lambda: _holds(later))
         _release(machine, later)
         _finish(machine, run)
 
-    assert started_before_item == [False], "the later Job started before the Record's first item"
-    # The item ran alone: the Flow reserves nothing and no other claim holds memory.
+    first = [("queued", "alone")] if case == "two-builds" else []
+    assert seen == [*first, ("ran", 0.0)]
+    # The last item ran alone: the Flow reserves nothing and no other claim holds memory.
     assert set(holders) == {0.0, "alone"} and len(holders) == 2
+
+
+def test_an_item_claim_fails_the_record_when_the_flow_cannot_drop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = _private_manifest()
+    with _scenario(tmp_path, monkeypatch, flow_requests=None) as scenario:
+        claim = _flow_claim(scenario)
+        claim.expect(tmp_path, manifest, manifest.document["work_items"])
+        scenario.store.release(scenario.flow_token)
+        with pytest.raises(capacity.SimulationRecordCapacityError, match="could not drop"):
+            claim.item_claim(tmp_path, manifest, manifest.document["work_items"][0])
 
 
 def test_flow_claim_waits_only_for_the_running_simulation_records_builds(
@@ -1071,101 +1080,54 @@ def test_stepped_items_run_in_parallel_each_on_their_own_reservation(
     assert max(len(seen["items"]) for seen in scenario.seen.values()) == parties
 
 
-def _inject_item_fault(
-    machine: LaneStepMachine, scenario: _Scenario, lost: str, fault: str
-) -> list[tuple[Worker, Any]]:
-    """Set up item *lost*'s *fault*; returns its thread and scope once it waits for the slot."""
-    at_slot: list[tuple[Worker, Any]] = []
-
-    def wait_for_the_slot() -> None:
-        at_slot.append((machine.scheduler.current_worker(), current_supervised_execution()))
-        _wait_for_busy_slot(scenario.state.handle)
-
-    def time_out() -> None:
-        _idle_until_closed(machine, scenario, lost)()
-        raise SimulationBuildLeaseTimeoutError("Simulation slot busy for 1s (#4843)")
-
-    if fault == "lease-lost-while-waiting":
-        scenario.hooks[lost] = wait_for_the_slot
-    elif fault == "lease-timeout":
-        scenario.hooks[lost] = time_out
-    return at_slot
-
-
-def _lose_item_lease(
-    machine: LaneStepMachine, scenario: _Scenario, run: ScheduledRun, scope: Any
-) -> None:
-    """Reap the item's entry, then let its renewal and the supervisor find the lease lost."""
-    token = scenario.item_tokens[str(scope.execution_id)]
-    scenario.store.release(token)
-    # One tick of R's renewal thread, which the machine does not run.
-    tick = machine.scheduler.start(machine.record, "tick", lambda: scenario.store.renew(token))
-    machine.scheduler.finish(tick)
-    machine.supervise(run)
-    _step(machine, scope.cancelled)
-
-
 @pytest.mark.parametrize("siblings", [False, True], ids=["one-lane", "other-lanes-run"])
-@pytest.mark.parametrize("fault", ["lost-lease", "lease-timeout", "lease-lost-while-waiting"])
-def test_stepped_lost_item_lease_stops_only_that_item(
-    machine: LaneStepMachine, stepped: _Stepped, siblings: bool, fault: str
+def test_stepped_build_lease_timeout_stops_only_that_item(
+    machine: LaneStepMachine, stepped: _Stepped, siblings: bool
 ) -> None:
     names = _names(6) if siblings else NAMES
     options = _sized(names, 100.0, CORES) if siblings else {"history": _history("sim")}
     lost = "t02" if siblings else "beta"
-    expected = SimulationBuildLeaseTimeoutError if fault == "lease-timeout" else LeaseLostError
     held = ["t01", lost] if siblings else [lost]  # a sibling lane runs while this item fails
     with stepped(**options) as scenario:
         for name in held:
             scenario.hooks[name] = _idle_until_closed(machine, scenario, name)
-        at_slot = _inject_item_fault(machine, scenario, lost, fault)
+
+        def time_out() -> None:
+            _idle_until_closed(machine, scenario, lost)()
+            raise SimulationBuildLeaseTimeoutError("Simulation slot busy for 1s (#4843)")
+
+        scenario.hooks[lost] = time_out
         run = _start_record(machine, scenario, [_manifest_for(names)])
         assert run.worker is not None
         worker = run.worker
 
         def lost_item_is_there() -> bool:
-            there = lost in scenario.idle or any(
-                w.pending == ("lock_wait", "") for w, _ in at_slot
-            )
             siblings_idle = not siblings or "t01" in scenario.idle
-            return there and siblings_idle and worker.pending == ("lock_wait", "event")
+            return (
+                lost in scenario.idle
+                and siblings_idle
+                and worker.pending == ("lock_wait", "event")
+            )
 
         _step(machine, lost_item_is_there)
-        if fault != "lease-timeout":
-            _worker, scope = at_slot[0] if at_slot else scenario.idle[lost]
-            _lose_item_lease(machine, scenario, run, scope)
-        if lost in scenario.idle:
-            _close(machine, scenario, lost)
+        _close(machine, scenario, lost)
         if siblings:
             _step_past_waits(machine)  # the failure takes effect while the sibling still runs
             _close(machine, scenario, "t01")
         _finish(machine, run)
         assert scenario.admission.cancellation_cause() is None
 
-    assert isinstance(run.error, expected), run.error
-    assert scenario.cancelled == ([lost] if fault == "lost-lease" else [])
-    # Every other item ran and finished; the failed one published no result. A lease wait
-    # that timed out raised before its simulator ran, so it never completes.
-    finished = [name for name in names if name != lost] if fault == "lease-timeout" else names
-    assert sorted(scenario.state.completion_order) == sorted(finished)
+    assert isinstance(run.error, SimulationBuildLeaseTimeoutError), run.error
+    assert scenario.cancelled == []
+    # Every other item ran and finished; the lease wait that timed out raised before its
+    # simulator ran, so it never completes and publishes no result.
+    assert sorted(scenario.state.completion_order) == sorted(n for n in names if n != lost)
     assert len(committed_results(scenario.record())) == len(names) - 1
-    if fault == "lease-timeout":
-        # The item is left interrupted, so a later resume runs it.
-        manifest = recorded_manifest(scenario.record())
-        (interrupted,) = recovery_of(scenario.record()).interrupted
-        (item,) = (i for i in manifest.document["work_items"] if i["work_item_id"] == interrupted)
-        assert list(item["selection"]["names"]) == [lost]
-
-
-def _wait_for_busy_slot(handle: Any) -> None:
-    """Wait for the Target slot lease while another handle holds it, until cancelled."""
-    slot = simulation_build_slot(handle)
-    slot.mkdir(parents=True, exist_ok=True)
-    with (slot / "lease.lock").open("a+", encoding="utf-8") as holder:
-        acquire_file_lock(holder)
-        # The wait ends at the cancellation, well before the guard.
-        with pytest.raises(SimulationBuildLeaseStoppedError):
-            SimulationBuildSession(handle, wait_s=hang_guard_s()).__enter__()
+    # The item is left interrupted, so a later resume runs it.
+    manifest = recorded_manifest(scenario.record())
+    (interrupted,) = recovery_of(scenario.record()).interrupted
+    (item,) = (i for i in manifest.document["work_items"] if i["work_item_id"] == interrupted)
+    assert list(item["selection"]["names"]) == [lost]
 
 
 @pytest.mark.parametrize("parallel", [False, True], ids=["one-lane", "running-lanes"])
@@ -1218,7 +1180,9 @@ def test_stepped_lost_flow_lease_cancels_lanes_and_withdraws_the_queued_claim(
     assert sorted(scenario.cancelled) == list(running)
     started = names[:3] if parallel else names[:1]
     assert set(scenario.state.completion_order) <= set(started)
-    assert names[0] in scenario.state.completion_order
+    # One lane: the foreign Job starts when the Flow drops, so the first item's own claim
+    # waits behind it and is withdrawn with the Flow.
+    assert (names[0] in scenario.state.completion_order) is parallel
 
 
 def test_stepped_record_queues_one_item_claim_at_a_time(

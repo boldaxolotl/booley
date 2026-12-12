@@ -1,4 +1,4 @@
-"""Bounded parallel execution, capacity, cancellation and lease loss of Simulation Records."""
+"""Bounded parallel execution, capacity and cancellation of Simulation Records."""
 
 from __future__ import annotations
 
@@ -25,7 +25,6 @@ from booley.flows.sim.execution.contract import SimulationPreview
 from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.capacity import (
-    LeaseLostError,
     SimulationRecordCapacity,
     SimulationRecordCapacityError,
 )
@@ -82,7 +81,6 @@ from tests.flows.sim.simulation_record_test_support import (
     _outer_claim,
     _parallel_environment,
     _ParallelExecution,
-    _remove_slot_entry,
     _scheduled_attempt,
     _three_item_manifest,
     _two_item_manifest,
@@ -246,7 +244,7 @@ def test_process_registration_closes_constructor_cancellation_race(
     assert killed == [process]
 
 
-def test_real_child_process_is_terminated_immediately_on_lease_loss(
+def test_real_child_process_is_terminated_immediately_on_record_cancellation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed_capacity
 ) -> None:
     project_data, _child_id, registry, _prepared, flow = _prepared_child(tmp_path, monkeypatch)
@@ -262,19 +260,19 @@ def test_real_child_process_is_terminated_immediately_on_lease_loss(
     # A spy: no public hook tells the test when the lane's child is registered.
     monkeypatch.setattr(SupervisedProcessSet, "register", register_and_signal)
     with (
-        pytest.raises(SimulationRecordCapacityError, match="lease lost"),
+        pytest.raises(ClaimAbortedError, match="cancellation"),
         capacity.outer_permit(),
         _child_permit(capacity) as permit,
     ):
         lane_ids.append(permit.child_execution_id)
         record_path = execution_paths(permit.child_execution_id, booley_dir=project_data).record
 
-        def lose_lease() -> None:
+        def cancel_record() -> None:
             assert child_registered.wait(timeout=hang_guard_s())
             assert (read_json(record_path) or {}).get("state") == "running"
-            permit.lease_health.lost.set()
+            capacity.cancel_waiters("test cancellation")
 
-        killer = threading.Thread(target=lose_lease)
+        killer = threading.Thread(target=cancel_record)
         killer.start()
         with supervised_execution_scope(permit.scope):
             result = flow._execute_local(
@@ -282,23 +280,8 @@ def test_real_child_process_is_terminated_immediately_on_lease_loss(
                 timeout=hang_guard_s(),
             )
         killer.join(timeout=hang_guard_s())
-        assert not result.timed_out  # the lease loss killed the child, not the hang guard
+        assert not result.timed_out  # the cancel killed the child, not the hang guard
     assert registry.is_terminal(lane_ids[0])
-
-
-@pytest.mark.parametrize("cancel_after", [False, True])
-def test_child_permit_checks_lease_loss_before_return(
-    managed_capacity, cancel_after: bool
-) -> None:
-    store, capacity = managed_capacity
-    with (
-        capacity.outer_permit(),
-        pytest.raises(LeaseLostError, match="lease lost"),
-        _child_permit(capacity) as permit,
-    ):
-        _remove_slot_entry(store, permit.token)  # lost to a reaper, not to the cancel
-        if cancel_after:
-            capacity.cancel_waiters("test cancellation")
 
 
 def test_a_cancelled_lane_whose_claim_is_reaped_still_aborts(tmp_path: Path) -> None:
@@ -324,14 +307,10 @@ def test_a_cancelled_lane_whose_claim_is_reaped_still_aborts(tmp_path: Path) -> 
         store.release(outer)
 
 
-@pytest.mark.parametrize("lost_first", [False, True])
 def test_a_waiter_promoted_after_the_cancel_snapshot_still_aborts(
-    blocked_capacity, monkeypatch: pytest.MonkeyPatch, lost_first: bool
+    blocked_capacity, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A claim promoted between the cancel's snapshot and its withdrawal aborts.
-
-    One an independent recovery already took (``lost_first``) stays a lost lease.
-    """
+    """A claim promoted between the cancel's snapshot and its withdrawal aborts."""
     store, capacity, blocker = blocked_capacity
     refresh, withdraw = store.refresh, store.cancel_waiter_token
     queued: list[SlotToken] = []
@@ -347,55 +326,35 @@ def test_a_waiter_promoted_after_the_cancel_snapshot_still_aborts(
     def promote_then_withdraw(token: SlotToken) -> bool:
         store.release(blocker)
         states.append(refresh(token).state)  # the owner promotes the token first
-        if lost_first:
-            store.begin_token_recovery(token)  # another cause, before the cancel's recovery
         return withdraw(token)
 
     monkeypatch.setattr(store, "refresh", cancel_on_first_poll)
     monkeypatch.setattr(store, "cancel_waiter_token", promote_then_withdraw)
     started: list[bool] = []
-    with (
-        capacity.outer_permit(),
-        pytest.raises(LeaseLostError if lost_first else ClaimAbortedError),
-        _child_permit(capacity),
-    ):
+    with capacity.outer_permit(), pytest.raises(ClaimAbortedError), _child_permit(capacity):
         started.append(True)
     assert started == []
     assert states == [HOLDING]
-    assert queued[0].lease_health.lost.is_set()
     _assert_only_the_outer_claim_remains(store)
 
 
-@pytest.mark.parametrize("lost_first", [False, True])
-def test_a_claim_granted_before_its_item_starts_aborts_unless_a_recovery_took_it_first(
-    managed_capacity, monkeypatch: pytest.MonkeyPatch, lost_first: bool
+def test_a_claim_granted_as_the_record_is_cancelled_never_starts_its_item(
+    managed_capacity, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A claim granted as the record is cancelled never starts its item (#3846).
-    A recovery the cancel did not start (``lost_first``) is a lost lease, not an abort (#4492)."""
+    """A claim granted as the record is cancelled never starts its item (#3846)."""
     store, capacity = managed_capacity
-    acquire = store.acquire
-
-    def acquire_then_recover(*args, **kwargs):
-        token = acquire(*args, **kwargs)
-        if lost_first:
-            store.begin_token_recovery(token)  # another cause, before the cancel
-        return token
 
     def threads_then_cancel(*args, **kwargs):
         capacity.cancel_waiters("test cancellation")  # the claim is already granted
         return job_threads_at_start(*args, **kwargs)
 
-    monkeypatch.setattr(store, "acquire", acquire_then_recover)
     monkeypatch.setattr(
         "booley.flows.sim.record.capacity.job_threads_at_start", threads_then_cancel
     )
     started: list[bool] = []
     with (
         capacity.outer_permit(),
-        pytest.raises(
-            LeaseLostError if lost_first else ClaimAbortedError,
-            match="lease lost" if lost_first else "cancellation",
-        ),
+        pytest.raises(ClaimAbortedError, match="cancellation"),
         _child_permit(capacity),
     ):
         started.append(True)
