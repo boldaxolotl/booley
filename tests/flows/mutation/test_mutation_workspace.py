@@ -33,7 +33,7 @@ class TestDirectoryResolution:
     def test_runtime_dir_env_wins_over_logs_dir_env(self, tmp_path: Path, monkeypatch):
         runtime = tmp_path / "runtime"
         monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(runtime))
-        monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "logs"))
+        monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "common" / "logs"))
         assert ws.mutation_dir() == runtime / "mutation"
         assert ws.workspace_dir() == runtime / "mutation" / "campaign"
 
@@ -44,7 +44,7 @@ class TestDirectoryResolution:
 
     def test_explicit_logs_dir_wins_over_env(self, tmp_path: Path, monkeypatch):
         monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "runtime"))
-        monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "logs"))
+        monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "common" / "logs"))
         explicit = tmp_path / "explicit"
         assert ws.workspace_dir(explicit) == (explicit / "mutation" / "campaign")
 

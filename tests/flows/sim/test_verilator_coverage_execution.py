@@ -1014,6 +1014,7 @@ def test_coverage_record_outcomes_follow_the_flow(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     """A coverage build or Test Run records the Flow's verdict, not the exit alone (#4964)."""
+    (tmp_path / ".booley").mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
     flow = measured_flow(tmp_path)

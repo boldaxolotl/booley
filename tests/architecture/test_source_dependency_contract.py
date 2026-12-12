@@ -1340,6 +1340,10 @@ _RETIRED_RECORD_STORE_PATTERN = re.compile(
     r"|DurableSimulationRecordResults"
     r"|SimulationRecordResultsReader"
     r"|SimulationRecordBusyError"
+    r"|booley\.simulation-record-manifest"
+    r"|decode_simulation_record_manifest"
+    r"|checkpoint_manifest"
+    r"|MANIFEST_SCHEMA"
     r")\b"
 )
 
@@ -1355,6 +1359,8 @@ def test_retired_simulation_record_store_and_readers_are_deleted() -> None:
         "decode_simulation_result",
         "encode_simulation_record_manifest",
         "SUMMARY_MAX_BYTES",
+        "decode_simulation_record_manifest",
+        "MANIFEST_SCHEMA",
     ):
         assert not hasattr(codec, name), name
     assert not hasattr(model.SimulationRecordDocument, "canonical_bytes")
@@ -1362,6 +1368,8 @@ def test_retired_simulation_record_store_and_readers_are_deleted() -> None:
         "authenticate_work_item",
         "encode_simulation_record_manifest",
         "SimulationRecordWorkItemError",
+        "checkpoint_manifest",
+        "decode_simulation_record_manifest",
     }
     assert importlib.util.find_spec("booley.flows.simulation_record_results") is None
     assert not (_SOURCE_ROOT / "flows" / "simulation_record_results.py").exists()

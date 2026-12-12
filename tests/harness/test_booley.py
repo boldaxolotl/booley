@@ -491,7 +491,7 @@ def test_session_up_does_not_repeat_doctor_for_unchanged_mount_view(
 
     assert session_up() == 0
     capsys.readouterr()
-    upgrade_before = (directory / "runtime" / "upgrade_review.json").read_bytes()
+    upgrade_before = (directory / "common" / "runtime" / "upgrade_review.json").read_bytes()
     paths = (health.report_path(directory), health.transcript_path(directory))
     before = [(path.read_bytes(), path.stat().st_mtime_ns) for path in paths]
     assert session_up() == 0
@@ -501,7 +501,9 @@ def test_session_up_does_not_repeat_doctor_for_unchanged_mount_view(
     assert calls == ["probe"]
     assert starts == [True, False]
     assert [(path.read_bytes(), path.stat().st_mtime_ns) for path in paths] == before
-    assert (directory / "runtime" / "upgrade_review.json").read_bytes() == upgrade_before
+    assert (
+        directory / "common" / "runtime" / "upgrade_review.json"
+    ).read_bytes() == upgrade_before
     assert run("adapter-current") is None
     assert calls == ["probe"]
     for view in (host, sandbox):

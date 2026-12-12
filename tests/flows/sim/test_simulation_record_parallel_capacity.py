@@ -588,7 +588,9 @@ def test_managed_simulation_record_publishes_lane_results_in_plan_order_and_clea
         for lane in lanes:  # Job status and cancel take the default location
             assert SlotRecovery().execution_is_terminal(lane.root.name)
             SlotRecovery().cancel_execution(lane.root.name)
-            assert (common / ".runtime" / "executions" / lane.root.name / "cancel.json").is_file()
+            assert (
+                common / "common" / ".runtime" / "executions" / lane.root.name / "cancel.json"
+            ).is_file()
         assert untracked_common_paths(project, project / ".booley") == []
 
 

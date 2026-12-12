@@ -209,10 +209,10 @@ def test_coverage_owner_refuses_malformed_result_evidence(tmp_path: Path) -> Non
 
     manifest = _manifest_for(("smoke",))
     cp = _build_payload(manifest, tmp_path)
-    cp["work_items"][0]["state"] = "complete"
-    cp["work_items"][0]["attempt_count"] = 1
-    cp["work_items"][0]["result"] = {"evidence": [{"kind": "coverage_record_manifest"}]}
-    wid = cp["work_items"][0]["work_item_id"]
+    cp["work_item_states"][0]["state"] = "complete"
+    cp["work_item_states"][0]["attempt_count"] = 1
+    cp["work_item_states"][0]["result"] = {"evidence": [{"kind": "coverage_record_manifest"}]}
+    wid = cp["work_item_states"][0]["work_item_id"]
     (tmp_path / "simulation.json").write_bytes(
         canonical_json_bytes(
             {"$schema": SIMULATION_PROJECTION_SCHEMA, "complete": False, "checkpoint": cp}
@@ -240,17 +240,17 @@ def test_coverage_owner_refuses_malformed_coverage_reference_and_target(tmp_path
     from booley.flows.sim import coverage_reference_owner
     from booley.flows.sim.coverage_reference import CoverageRecordReferenceError
     from booley.flows.sim.record.checkpoint import _build_payload
-    from booley.flows.sim.record.codec import decode_simulation_record_manifest
+    from booley.flows.sim.record.model import SimulationRecordManifest
     from booley.flows.sim.record.planning import manifest_digest
     from booley.flows.sim.record.projection import SIMULATION_PROJECTION_SCHEMA
     from tests.flows.sim.simulation_record_test_support import _manifest_for
 
     manifest = _manifest_for(("smoke",))
     cp = _build_payload(manifest, tmp_path)
-    cp["work_items"][0]["state"] = "complete"
-    cp["work_items"][0]["attempt_count"] = 1
-    cp["work_items"][0]["result"] = {"evidence": []}
-    wid = cp["work_items"][0]["work_item_id"]
+    cp["work_item_states"][0]["state"] = "complete"
+    cp["work_item_states"][0]["attempt_count"] = 1
+    cp["work_item_states"][0]["result"] = {"evidence": []}
+    wid = cp["work_item_states"][0]["work_item_id"]
     resolved = SimpleNamespace(
         reference=SimpleNamespace(
             document={
@@ -292,11 +292,11 @@ def test_coverage_owner_refuses_malformed_coverage_reference_and_target(tmp_path
 
     # Malformed checkpoint.target ({}) with matching digest -> CoverageRecordReferenceError.
     bad_target_doc = dict(manifest.document, target={})
-    bad_target_manifest = decode_simulation_record_manifest(canonical_json_bytes(bad_target_doc))
+    bad_target_manifest = SimulationRecordManifest(bad_target_doc)
     bad_target_cp = _build_payload(bad_target_manifest, tmp_path)
-    bad_target_cp["work_items"][0]["state"] = "complete"
-    bad_target_cp["work_items"][0]["attempt_count"] = 1
-    bad_target_cp["work_items"][0]["result"] = {"evidence": []}
+    bad_target_cp["work_item_states"][0]["state"] = "complete"
+    bad_target_cp["work_item_states"][0]["attempt_count"] = 1
+    bad_target_cp["work_item_states"][0]["result"] = {"evidence": []}
     (tmp_path / "simulation.json").write_bytes(
         canonical_json_bytes(
             {

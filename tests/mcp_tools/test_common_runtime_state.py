@@ -82,7 +82,7 @@ def test_servers_of_different_checkouts_keep_separate_logs(worktree, tmp_path, m
     _configure_server_logs()
     main_logs = Path(os.environ["BOOLEY_LOGS_DIR"])
     # Both servers share the host's name, yet neither sees the other's Jobs or sessions.
-    assert worktree_logs.parent == main_logs.parent == main / "job_logs"
+    assert worktree_logs.parent == main_logs.parent == main / "common" / "job_logs"
     assert worktree_logs != main_logs
 
     proj_b = tmp_path / "project-b"
@@ -90,7 +90,7 @@ def test_servers_of_different_checkouts_keep_separate_logs(worktree, tmp_path, m
     monkeypatch.setenv("BOOLEY_LOGS_DIR", "")
     monkeypatch.chdir(proj_b)
     _configure_server_logs()
-    assert Path(os.environ["BOOLEY_LOGS_DIR"]).parent == proj_b / ".booley" / "job_logs"
+    assert Path(os.environ["BOOLEY_LOGS_DIR"]).parent == proj_b / ".booley" / "common" / "job_logs"
 
 
 @pytest.mark.parametrize("sandbox_like", [False, True], ids=["host", "sandbox"])
@@ -127,7 +127,7 @@ def test_reviewer_writes_evidence_to_main_and_no_review_state(
         result = ReviewerSpecialist().execute_cli(argv)
         assert result.exit_code == 0, result.outcome.report_text
         assert "RESULT: REVIEWED WITH FINDINGS" in result.outcome.report_text
-    evidence = sorted((main / "reviewer-evidence").glob("*.json"))
+    evidence = sorted((main / "common" / "reviewer-evidence").glob("*.json"))
     assert len(evidence) == 2
     fid = result.outcome.detail["issue_list"][0]["finding_id"]
     verdict = {
@@ -137,8 +137,10 @@ def test_reviewer_writes_evidence_to_main_and_no_review_state(
     }
     agent.answer([{"verdicts": [verdict]}])
     assert ReviewerSpecialist().execute_cli(["--recheck", str(evidence[0])]).exit_code == 0
-    assert len(sorted((main / "reviewer-evidence").glob("*.json"))) == 3
+    assert len(sorted((main / "common" / "reviewer-evidence").glob("*.json"))) == 3
+    assert not (main / "common" / "reviewer-state").exists()
     assert not (main / "reviewer-state").exists()
+    assert not (tree / ".booley" / "common").exists()
 
 
 def test_unbound_job_handle_registers_in_main(worktree, monkeypatch):
@@ -160,8 +162,9 @@ def test_job_slot_store_is_in_main(worktree, tmp_path, monkeypatch):
     unrelated = tmp_path / "unrelated" / ".booley"
     unrelated.mkdir(parents=True)
 
-    root = main / "runtime" / "jobs" / "slots"
+    root = main / "common" / "runtime" / "jobs" / "slots"
     assert job_slots.slots_dir() == root
+    assert (main / "common" / ".gitignore").read_bytes() == b"*\n"
     # Private: the public claim path verifies an inherited execution against a live
     # supervisor's recorded process identity, which no test fake provides.
     verifier = job_slots._default_inherited_execution_verifier
@@ -170,7 +173,7 @@ def test_job_slot_store_is_in_main(worktree, tmp_path, monkeypatch):
         job_slots, "verify_inherited_execution_id", lambda *_a, booley_dir, **_kw: booley_dir
     )
     assert verifier("anything", root, 1) == main
-    assert verifier("anything", tree / ".booley/runtime/jobs/slots", 1) is None
+    assert verifier("anything", tree / ".booley/common/runtime/jobs/slots", 1) is None
 
     term_id = "0" * 32
     cancel_id = "1" * 32
@@ -191,6 +194,7 @@ def test_job_slot_store_is_in_main(worktree, tmp_path, monkeypatch):
     recovery.cancel_execution(cancel_id)
     assert execution_records.execution_paths(cancel_id, booley_dir=main).cancel.exists()
     assert not execution_records.execution_paths(cancel_id, booley_dir=unrelated).cancel.exists()
+    assert not (tree / ".booley" / "common").exists()
 
 
 def _assert_project_b_isolated(
@@ -224,12 +228,13 @@ def _assert_project_b_isolated(
     assert child["BOOLEY_RUNTIME_DIR"] == str(booley_dir_parts.BUILD.under(b_dir))
     assert (b_dir / "build" / ".gitignore").read_bytes() == b"*\n"
     assert not (b_dir / ".runtime").exists()
-    with run_roots(b_dir / ".runtime"), pytest.raises(RemovedDirectoryError):
+    with run_roots(b_dir / "common" / ".runtime"), pytest.raises(RemovedDirectoryError):
         _endpoint_dispatch.resolve_transcript_dir("advisor", {"advisor": 0})
     b_transcript = _endpoint_dispatch.resolve_transcript_dir("advisor", {"advisor": 0})
-    assert b_transcript == b_dir / ".runtime" / "transcripts" / "advisor" / "1"
+    assert b_transcript == b_dir / "common" / ".runtime" / "transcripts" / "advisor" / "1"
     assert b_transcript.is_dir()
-    assert not (main_a / ".booley" / ".runtime" / "transcripts" / "advisor").exists()
+    assert (b_dir / "common" / ".gitignore").read_bytes() == b"*\n"
+    assert not (main_a / ".booley" / "common" / ".runtime" / "transcripts" / "advisor").exists()
 
     register_job(b_dir, "sim-20200101T000000Z-1", "sim")
     thread = handle_pruning.prune_at_start()
@@ -261,11 +266,13 @@ def test_long_lived_mcp_server_isolates_projects_and_worktree_routing(tmp_path, 
     assert caller_checkout.routable_checkout(wt_a, server_cwd=main_a) == wt_a
     assert endpoint_config.get_endpoint_config(wt_a) == ({}, {"lint": {"enabled": False}})
     monkeypatch.chdir(wt_a)
-    assert job_slots.slots_dir() == main_a / ".booley" / "runtime" / "jobs" / "slots"
+    main_common = main_a / ".booley" / "common"
+    assert job_slots.slots_dir() == main_common / "runtime" / "jobs" / "slots"
 
     counts = {"reviewer": 0}
     tdir = _endpoint_dispatch.resolve_transcript_dir("reviewer", counts)
-    assert tdir == main_a / ".booley" / ".runtime" / "transcripts" / "reviewer" / "1"
+    assert tdir == main_common / ".runtime" / "transcripts" / "reviewer" / "1"
+    assert not (wt_a / ".booley" / "common").exists()
     assert untracked_common_paths(wt_a, wt_a / ".booley") == []
 
     removed = tmp_path / "removed-runtime"

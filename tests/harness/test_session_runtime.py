@@ -3302,7 +3302,7 @@ def _linked_project(tmp_path, monkeypatch, *, external=False, sandbox_pointer=Fa
         ],
     ):
         run_bounded_child(argv, check=True)
-    linked = tmp_path / "linked" if external else data / "worktrees" / "goal"
+    linked = tmp_path / "linked" if external else data / "common" / "worktrees" / "goal"
     run_bounded_child(
         ["git", "-C", str(root), "worktree", "add", "--detach", str(linked)], check=True
     )
@@ -3310,7 +3310,7 @@ def _linked_project(tmp_path, monkeypatch, *, external=False, sandbox_pointer=Fa
         # A Sandbox-created worktree records both Git pointers as container paths.
         admin = Path((linked / ".git").read_text().removeprefix("gitdir:").strip())
         _replace_file(linked / ".git", "gitdir: /work/.git/worktrees/goal\n")
-        _replace_file(admin / "gitdir", "/work/.booley/worktrees/goal/.git\n")
+        _replace_file(admin / "gitdir", "/work/.booley/common/worktrees/goal/.git\n")
     for key in ("BOOLEY_DIR", "RTL_PROJECT_ROOT", "BOOLEY_CONTAINER"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))

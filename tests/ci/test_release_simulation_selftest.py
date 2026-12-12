@@ -23,7 +23,7 @@ _EDA_TOOLS = ("verilator", "yosys", "iverilog", "sv2v")
 _VALID_MCP_PAYLOAD = {
     "tools": ["bwave", "lint", "sim"],
     "errors": [],
-    "logs_dir": "/work/.booley/job_logs/test",
+    "logs_dir": "/work/.booley/common/job_logs/test",
     "logs_dir_ok": True,
     "logs_dir_writable": True,
 }

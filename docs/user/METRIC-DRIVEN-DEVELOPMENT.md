@@ -82,9 +82,9 @@ Start with no metrics and add them as the design settles. A Project with no
     range (see [Write `metrics.toml`](#write-metricstoml)).
 
 The `booley-setup` skill asks "Enable metrics now or later?" during
-[Project Setup](SETUP.md). `booley init` itself writes only the two default
-lines (`[defaults.sim]` and `[defaults.coverage]`, each with
-`tests_failed_max = 0`) and no table, so nothing is measured until you add one.
+[Project Setup](SETUP.md). `booley init` itself writes only one default line,
+`[defaults.sim]` with `tests_failed_max = 0`, and no table, so nothing is
+measured until you add one.
 
 ## Write `metrics.toml`
 
@@ -110,6 +110,8 @@ Inside a table:
   `track = ["smoke.ipc"]`. `[defaults.sim]` and `coverage` tables can't name
   one. Its `better` decides when a Measurement Report warns that it is worse
   than the base.
+- A `coverage` table names coverage metrics only. Bound or track test counts
+  (`tests_failed`, `tests_total`) in the Target's `sim` table.
 - A `mutation` table also sets how many Mutants and which sample; see
   [Measuring the mutation score](FLOW-MUTATION.md#measuring-the-mutation-score).
 - `track = ["cell_count"]` reports a metric in every measurement without a
@@ -126,9 +128,6 @@ A table needs at least one metric the Flow reports, as a bound or in `track`.
 
 ```toml
 [defaults.sim]
-tests_failed_max = 0
-
-[defaults.coverage]
 tests_failed_max = 0
 
 [synth_core.synth]
@@ -168,11 +167,12 @@ Bound values are absolute numbers: `tests_failed_max = 0`, never `"+10%"`. A
 percentage value is an error that says so.
 
 Where Booley can give a corrected line, it prints it as a `write instead:`
-line. Three kinds of entry get one: an unquoted prefixed key, a relative-bound
+line. Four kinds of entry get one: an unquoted prefixed key, a relative-bound
 key name, `<metric>_increase_at_most`, `<metric>_increase_at_least`,
-`<metric>_reduce_at_most` or `<metric>_reduce_at_least`, and a bound outside
-its metric's valid range, which gets the nearest edge of the range. An unknown
-metric lists the metrics of its Flow instead.
+`<metric>_reduce_at_most` or `<metric>_reduce_at_least`, a bound outside its
+metric's valid range, which gets the nearest edge of the range, and a test
+metric in a `coverage` table, which gets the `sim` table header and the entry
+to move there. An unknown metric lists the metrics of its Flow instead.
 
 ```text
 [sim_core.sim] smoke: a table holds bounds at its top level, and an unquoted dotted key is a nested table; quote the key
@@ -240,7 +240,7 @@ stopped or cancelled is measured again without `--again`.
 | `--base <sha>` | Compare with this commit, or with its merge-base with the measured commit when it is not an ancestor. See [Base runs](#base-runs). |
 | `--all` | Evaluate every table. Without it, the first unmet or errored table stops the run and the later tables are "not evaluated". |
 | `--again` | Measure a commit that is already Measured again and store a second run. |
-| `--target <name>` | Measure only this Target's tables. The run is never stored and never makes the commit Measured; its reports stay in the `measure` Job's directory under `job_logs/standalone/<run_id>/`. |
+| `--target <name>` | Measure only this Target's tables. The run is never stored and never makes the commit Measured; its reports stay in the `measure` Job's directory under `common/job_logs/standalone/<run_id>/`. |
 | `--json` | Print the report as JSON. |
 
 | Exit status | Meaning |

@@ -71,7 +71,7 @@ def discovered(
 def with_older_field(root: Path, commit: str, run: dict[str, Any]) -> dict[str, Any]:
     """Rewrite the stored *run* with the separate Booley Directory commit it once recorded."""
     older = {**run, "booley_commit": "c" * 40}
-    path = root / ".booley" / "reviews" / commit / f"{run['run_id']}.json"
+    path = root / ".booley" / "common" / "reviews" / commit / f"{run['run_id']}.json"
     path.write_bytes(json.dumps(older).encode())
     return older
 
@@ -107,7 +107,7 @@ def commit_source(root: Path, text: str, message: str) -> str:
 
 def stored_markdown(root: Path, commit: str, run: dict[str, Any]) -> str:
     """The Markdown report stored beside the JSON of *run*."""
-    path = root / ".booley" / "reviews" / commit / f"{run['run_id']}.md"
+    path = root / ".booley" / "common" / "reviews" / commit / f"{run['run_id']}.md"
     return path.read_text(encoding="utf-8")
 
 
@@ -376,7 +376,9 @@ def test_the_latest_verify_run_decides_and_a_bad_run_is_an_error(
     assert "latest verify Review Run" in capsys.readouterr().out
     assert [item["kind"] for item in stored_runs(root, first)] == ["discovery", "verify", "verify"]
 
-    (root / ".booley" / "reviews" / first / "0-broken.json").write_text("{", encoding="utf-8")
+    (root / ".booley" / "common" / "reviews" / first / "0-broken.json").write_text(
+        "{", encoding="utf-8"
+    )
 
     assert review(monkeypatch, root, "--status", first) == 2
     assert "0-broken.json cannot be read" in capsys.readouterr().err
@@ -436,7 +438,7 @@ def test_review_and_verify_store_in_main(
     assert run_review(linked, ReviewRequest(commit, None, None, False)) == 1
     (disc,) = stored_runs(root, commit)
     assert disc["reviews"][0]["resolve"] == "minor"
-    assert not (linked / ".booley" / "reviews").exists()
+    assert not (linked / ".booley" / "common" / "reviews").exists()
 
     shutil.rmtree(linked / ".booley")
     fid = ids_of(disc)[RESET]

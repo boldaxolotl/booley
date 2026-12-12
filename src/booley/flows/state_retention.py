@@ -1,10 +1,14 @@
-"""Delete a checkout's old Flow output when a Flow starts (#7254, #7255).
+"""Delete a Project's old Flow output when a Flow starts (#7254, #7255, #7248).
 
-``clean_checkout_state`` is the one entry point: each kind of Build Booley State it
-knows is deleted once it is older than its ``[retention]`` age. Today the kinds are
+``clean_flow_start_state`` is the one entry point: each kind of Build or Common Booley
+State it knows is deleted once it is older than its ``[retention]`` age. The kinds are
 the starting Flow's report run folders (``build/flow-reports/<flow>/<N>``), every
-Flow console transcript (``build/flow-console/invocation-*``) and the build trees
-under ``build/edalize/``.
+Flow console transcript (``build/flow-console/invocation-*``), the build trees under
+``build/edalize/`` and, in Common Booley State, the session folders ``common/job_logs/<session>``
+whose newest file is old and that hold no running or queued Job and no stored
+Measurement Run (a ``measure --target`` run). Only the last kind is shared by every
+checkout, so it runs under ``JOB_LOGS_RETENTION_LOCK``, taken without waiting: a start
+that finds it held skips that kind.
 
 A run folder is deleted only when its run is shown to be over: a Flow holds
 ``.invocation-<N>.lock`` beside the folder from reservation until the invocation ends
@@ -44,8 +48,13 @@ from typing import IO, Protocol
 from booley.config.settings import RetentionConfig
 from booley.core import booley_dir_parts
 from booley.core.atomic_files import Durability, atomic_write_text
-from booley.core.file_lock import acquire_file_lock, release_file_lock
+from booley.core.booley_dir import BooleyPaths
+from booley.core.directories import make_directories
+from booley.core.file_lock import acquire_file_lock, release_file_lock, try_file_lock
+from booley.core.process_identity import ProcessIdentity
 from booley.core.timefmt import parse_timestamp, rfc3339_from_epoch, utc_now_rfc3339
+from booley.runtime.job_records import STATUS_RUNNING, JobRecord, derive_status, parse_record
+from booley.runtime.pid import DEAD_PROCESS_STATES, observe_process
 from booley.runtime.regular_file import pin_directory_windows, windows_directory_path
 
 logger = logging.getLogger(__name__)
@@ -57,6 +66,7 @@ _MAX_DAYS = 1_000_000  # about 2,700 years: older than any file, and small enoug
 _TOMBSTONE = ".pruned-"
 _TRANSCRIPT_PREFIX = "invocation-"
 _ACTIVE_TRANSCRIPT = "active"
+_RECORD_LIMIT = 1 << 20
 _FINISHED_RUN = "report.json"
 # A build tree's stamp: inside a Simulation slot, beside the lock of a work root.
 SLOT_STAMP = "last-used"
@@ -323,9 +333,13 @@ class _Directory:
                 raise refused from None
             path.unlink()
 
+    def modified(self) -> float:
+        """This directory's own modification time."""
+        return os.fstat(self._fd).st_mtime
+
     def newest_mtime(self) -> float:
         """The newest modification time of this directory and its direct entries."""
-        newest = os.fstat(self._fd).st_mtime
+        newest = self.modified()
         with self._scan() as scan:
             for entry in scan:
                 newest = max(newest, entry.stat(follow_symlinks=False).st_mtime)
@@ -385,22 +399,23 @@ def _parts(row: booley_dir_parts.BooleyDirPath) -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class _Sweep:
-    """One cleanup's age cut-off and shared deadline."""
+    """One kind's age cut-off, the Flow start's time and the deadline all kinds share."""
 
     cutoff: float
+    now: float
     deadline: float
     clock: Callable[[], float]
 
     @classmethod
     def of(cls, started: float, days: int, deadline: float, clock: Callable[[], float]) -> _Sweep:
         """The sweep that spares what was used within *days* of *started*; a huge age never overflows."""
-        return cls(started - min(days, _MAX_DAYS) * _DAY_S, deadline, clock)
+        return cls(started - min(days, _MAX_DAYS) * _DAY_S, started, deadline, clock)
 
     def spent(self) -> bool:
         return self.clock() >= self.deadline
 
 
-def clean_checkout_state(
+def clean_flow_start_state(
     project_root: Path,
     booley_dir: Path,
     *,
@@ -411,15 +426,16 @@ def clean_checkout_state(
     now: float | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> None:
-    """Delete *flow*'s old report run folders, every old transcript and the unused build trees.
+    """Delete *flow*'s old report run folders, every old transcript, the unused build trees and old ``job_logs`` sessions.
 
     The ages come from ``[retention]`` in *project_root*'s ``booley.toml``
-    (``flow_reports_days``, ``build_trees_days``); ``0`` turns that kind off. *keeps* is
-    the starting Flow's own rule for a run folder that must stay; it reads the folder
-    only through the descriptor the cleanup holds on it. A *report_dir* chosen inside the
-    cleaned roots turns the report kinds off for this start. *own_build_trees* are the
-    trees the starting Flow leases, which stay; ``None`` (the Flow could not name them)
-    turns the build tree kind off for this start. Never raises.
+    (``flow_reports_days``, ``build_trees_days``, ``job_logs_days``); ``0`` turns that
+    kind off. *keeps* is the starting Flow's own rule for a run folder that must stay; it
+    reads the folder only through the descriptor the cleanup holds on it. A *report_dir*
+    chosen inside the cleaned roots turns the report kinds off for this start.
+    *own_build_trees* are the trees the starting Flow leases, which stay; ``None`` (the
+    Flow could not name them) turns the build tree kind off for this start. The
+    ``job_logs`` sessions are the Project's Common Booley State. Never raises.
     """
     reports = booley_dir_parts.FLOW_REPORTS.under(booley_dir)
     console = booley_dir_parts.FLOW_CONSOLE.under(booley_dir)
@@ -432,32 +448,62 @@ def clean_checkout_state(
     except Exception as exc:  # noqa: BLE001 — the Flow-start boundary: an invalid key never stops a Flow
         logger.warning("old Flow output was not deleted: %s", exc)
         return
-    if report_days == 0 and tree_days == 0:
-        return
     started = time.time() if now is None else now
     deadline = clock() + _BUDGET_S
+
+    def sweep(days: int) -> _Sweep | None:
+        return _Sweep.of(started, days, deadline, clock) if days else None
+
+    report_sweep, tree_sweep = sweep(report_days), sweep(tree_days)
+    if report_sweep is not None or tree_sweep is not None:
+        _guarded(
+            lambda: _clean_checkout_kinds(
+                booley_dir, flow, keeps, report_sweep, tree_sweep, own_build_trees, started
+            ),
+            "old Flow output was not deleted",
+        )
+    logs_sweep = sweep(config.job_logs_days)
+    if logs_sweep is not None:
+        _guarded(
+            lambda: _clean_job_logs(project_root, logs_sweep),
+            "old job_logs sessions were not deleted",
+        )
+
+
+def _guarded(kind: Callable[[], None], failure: str) -> None:
+    """Run one kind of cleanup; a failure is logged as *failure* and never raised."""
+    try:
+        kind()
+    except Exception as exc:  # noqa: BLE001 — the Flow-start boundary: cleanup never fails a Flow
+        logger.warning("%s: %s", failure, exc)
+
+
+def _clean_checkout_kinds(
+    booley_dir: Path,
+    flow: str,
+    keeps: Callable[[HeldRun], bool],
+    report_sweep: _Sweep | None,
+    tree_sweep: _Sweep | None,
+    own_build_trees: frozenset[Path] | None,
+    started: float,
+) -> None:
+    """Clean the checkout's own Build Booley State: report runs, transcripts and build trees."""
     try:
         root = _Directory.open_root(booley_dir)
     except (FileNotFoundError, NotADirectoryError):
-        return
-    except OSError as exc:
-        logger.warning("old Flow output was not deleted: %s", exc)
         return
     kinds = _kinds(
         root,
         flow,
         keeps,
-        report_sweep=_Sweep.of(started, report_days, deadline, clock) if report_days else None,
-        tree_sweep=_Sweep.of(started, tree_days, deadline, clock) if tree_days else None,
+        report_sweep=report_sweep,
+        tree_sweep=tree_sweep,
         own_build_trees=own_build_trees,
         started=started,
     )
     with root:
         for kind in kinds:
-            try:
-                kind()
-            except Exception as exc:  # noqa: BLE001 — the Flow-start boundary: cleanup never fails a Flow
-                logger.warning("old Flow output was not deleted: %s", exc)
+            _guarded(kind, "old Flow output was not deleted")
 
 
 def _kinds(
@@ -609,10 +655,158 @@ def _prune_transcript(console: _Directory, name: str, sweep: _Sweep) -> None:
 
 
 def _drop(console: _Directory, name: str, sweep: _Sweep) -> None:
-    """Empty and remove a transcript tombstone."""
+    """Empty and remove a tombstone."""
     if console.clear(name, sweep) and not sweep.spent():
         with suppress(FileNotFoundError):
             console.rmdir(name)
+
+
+def _clean_job_logs(project_root: Path, sweep: _Sweep) -> None:
+    """Delete the Project's old ``job_logs`` sessions, unless another Flow start is doing it.
+
+    The sessions are Common Booley State, so every checkout of the Project cleans the
+    same folder. The lock is taken without waiting: a start that finds it held skips
+    this kind and is never delayed.
+    """
+    common = BooleyPaths.for_checkout(project_root).common_dir
+    if not booley_dir_parts.JOB_LOGS.under(common).is_dir():
+        return  # no Job ever logged here: leave no lock file behind
+    lock = booley_dir_parts.JOB_LOGS_RETENTION_LOCK.under(common)
+    make_directories(lock.parent)
+    with lock.open("a+b") as handle, try_file_lock(handle) as taken:
+        if not taken:
+            logger.info(
+                "old job_logs sessions were not deleted: another Flow start is cleaning them"
+            )
+            return
+        with _Directory.open_root(common) as root, ExitStack() as stack:
+            logs = _open_below(stack, root, _parts(booley_dir_parts.JOB_LOGS))
+            if logs is not None:
+                _prune_sessions(logs, sweep)
+
+
+def _prune_sessions(logs: _Directory, sweep: _Sweep) -> None:
+    """Remove leftover session tombstones, then each old session no Job needs."""
+    names = sorted(logs.names())
+    for name in names:
+        if name.startswith(_TOMBSTONE) and not sweep.spent():
+            _attempt(logs, name, lambda dead: _drop(logs, dead, sweep))
+    for name in names:
+        if not name.startswith(".") and not sweep.spent():
+            _attempt(logs, name, lambda session: _prune_session(logs, session, sweep))
+
+
+def _prune_session(logs: _Directory, name: str, sweep: _Sweep) -> None:
+    """Move session *name* to a tombstone when it is old and no Job needs it; then remove it."""
+    try:
+        with logs.child(name) as session:  # closed again before the rename (Windows)
+            if _in_use(session, sweep) or not logs.holds(name, session):
+                return  # a session another process put in its place is not the one inspected
+    except NotADirectoryError:  # a link, a reparse point or a file
+        return
+    tombstone = f"{_TOMBSTONE}{name}"
+    try:
+        logs.rename(name, tombstone)
+    except FileNotFoundError:  # a concurrent cleanup claimed it
+        return
+    _attempt(logs, tombstone, lambda dead: _drop(logs, dead, sweep))
+
+
+def _in_use(session: _Directory, sweep: _Sweep) -> bool:
+    """Whether *session* stays: a Job may still run, it holds a Measurement Run, a file is newer than the age, or time ran out."""
+    with ExitStack() as stack:
+        jobs = _open_below(stack, session, (".runtime", "jobs"))  # the session's own runtime root
+        if jobs is not None and _jobs_in_use(jobs, sweep):
+            return True
+    return _holds_measurement(session, sweep) or _newest_file_is_recent(session, sweep)
+
+
+def _holds_measurement(session: _Directory, sweep: _Sweep) -> bool:
+    """Whether a Job folder below *session* keeps a Measurement Run, or the budget ends first.
+
+    A ``booley measure --target`` run is stored beside its Job's log, not in the Main Booley
+    Directory (:mod:`booley.harness.measure_command`), and a Measurement Run is never deleted.
+    """
+    for name in session.names():
+        if sweep.spent():
+            return True
+        try:
+            with ExitStack() as stack, session.child(name) as job:
+                if _open_below(stack, job, _parts(booley_dir_parts.MEASUREMENTS)) is not None:
+                    return True
+        except (FileNotFoundError, NotADirectoryError):  # a file, a link or a vanished entry
+            continue
+    return False
+
+
+def _jobs_in_use(jobs: _Directory, sweep: _Sweep) -> bool:
+    """Whether a Job record shows a Job that may still run, or the budget ends before they are read.
+
+    A record file newer than the age keeps the session unread. An older one is read
+    through the held directory (regular files only, bounded size), so a pipe or a huge
+    file cannot stall a Flow start; an unreadable record raises ``OSError`` and the
+    session stays. A malformed record is no Job.
+    """
+    for name in sorted(jobs.names()):
+        if sweep.spent():
+            return True
+        if not name.endswith(".json"):
+            continue
+        if jobs.lstat(name).st_mtime >= sweep.cutoff:
+            return True
+        record = parse_record(jobs.read_file(name, _RECORD_LIMIT))
+        if record is not None and _job_unfinished(record, sweep.now):
+            return True
+    return False
+
+
+def _job_unfinished(record: JobRecord, now: float) -> bool:
+    """Whether *record* is a Job that is running or queued, or whose process still lives here.
+
+    Inside its time budget a ``running`` record counts whatever its PID says: the Job
+    may run in another Sandbox's PID namespace. Past it, the recorded process identity
+    decides (the start time makes a recycled PID read as dead), so a Standalone Job
+    that outlives its placeholder timeout keeps its session.
+    """
+    if record.status != STATUS_RUNNING:
+        return False
+    within_budget = derive_status(
+        record, lambda _pid: True, now=now, read_cmdline=lambda _pid: None
+    )
+    if within_budget == STATUS_RUNNING:
+        return True
+    identity = ProcessIdentity.from_payload(record.process_identity)
+    return identity is not None and observe_process(identity).state not in DEAD_PROCESS_STATES
+
+
+def _newest_file_is_recent(session: _Directory, sweep: _Sweep) -> bool:
+    """Whether a file below *session* is newer than the age, or the budget ended the walk.
+
+    Directory times are ignored, so removing a file from an old session does not keep
+    it. A session without any file is judged by its own folder.
+    """
+    found = False
+    for mtime in _file_mtimes(session, sweep):
+        found = True
+        if mtime >= sweep.cutoff:
+            return True
+    if sweep.spent():
+        return True
+    return not found and session.modified() >= sweep.cutoff
+
+
+def _file_mtimes(directory: _Directory, sweep: _Sweep) -> Iterator[float]:
+    """The modification time of every non-directory entry below *directory*; links are not entered."""
+    for name in directory.names():
+        if sweep.spent():
+            return
+        try:
+            child = directory.child(name)
+        except NotADirectoryError:  # a file, a link or a reparse point
+            yield directory.lstat(name).st_mtime
+            continue
+        with child:
+            yield from _file_mtimes(child, sweep)
 
 
 def _clean_build_trees(root: _Directory, own: frozenset[Path], sweep: _Sweep, now: float) -> None:

@@ -502,7 +502,7 @@ def _seed_records(booley_dir: Path, *peaks: tuple[str, str, float]) -> None:
         }
         for target, phase, peak in peaks
     ]
-    path = booley_dir / "runtime" / "resources" / "history.json"
+    path = booley_dir / "common" / "runtime" / "resources" / "history.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"$schema": SCHEMA, "records": records}), encoding="utf-8")
 

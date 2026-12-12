@@ -250,11 +250,23 @@ def read_record(run_id: str, root: Path | None) -> JobRecord | None:
     except FileNotFoundError:
         return None
     try:
-        data = require_dict(json.loads(raw.decode("utf-8")), field="Job record")
-        return JobRecord.from_dict(data)
+        return _decode_record(raw)
     except (json.JSONDecodeError, TypeError, ValueError):
         logger.warning("Malformed job record at %s", path, exc_info=True)
         return None
+
+
+def parse_record(raw: bytes) -> JobRecord | None:
+    """Parse one record file's bytes; ``None`` when they are not a well-formed record."""
+    try:
+        return _decode_record(raw)
+    except (json.JSONDecodeError, JobRecordError, TypeError, ValueError):
+        return None
+
+
+def _decode_record(raw: bytes) -> JobRecord:
+    data = require_dict(json.loads(raw.decode("utf-8")), field="Job record")
+    return JobRecord.from_dict(data)
 
 
 def delete_record(run_id: str, root: Path | None) -> None:

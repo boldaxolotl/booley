@@ -33,7 +33,7 @@ class TestRecordAndLoad:
 
         path = doctor_stamp.record_clean_run(booley_dir, tmp_path, deep=True)
 
-        assert path == booley_dir / "runtime" / "doctor_stamp.json"
+        assert path == booley_dir / "common" / "runtime" / "doctor_stamp.json"
         stamp = doctor_stamp.load_stamp(booley_dir)
         assert stamp is not None
         assert stamp["deep"] is True
@@ -45,7 +45,8 @@ class TestRecordAndLoad:
     def test_record_is_fail_soft_when_state_dir_unwritable(self, tmp_path):
         booley_dir = _write_project(tmp_path)
         # A regular file where the runtime dir should be makes mkdir raise.
-        (booley_dir / "runtime").write_text("", encoding="utf-8")
+        (booley_dir / "common").mkdir()
+        (booley_dir / "common" / "runtime").write_text("", encoding="utf-8")
 
         assert doctor_stamp.record_clean_run(booley_dir, tmp_path, deep=False) is None
 

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from booley.core import booley_dir_parts
 from booley.core.atomic_files import atomic_replace_bytes
+from booley.core.booley_dir import create_common_folder
 from booley.core.boundary import require_dict, require_int, require_str_value
 from booley.core.file_lock import release_file_lock, wait_for_file_lock
 from booley.core.sharing_retry import open_with_sharing_retry
@@ -109,6 +110,7 @@ class HandleStore:
     """Atomic Job map I/O. Writes are serialized by a lock; readers never create files."""
 
     def __init__(self, booley_dir: Path) -> None:
+        self._booley_dir = booley_dir
         self.root = booley_dir_parts.JOB_HANDLES.under(booley_dir)
         self.path = self.root / "map.json"
 
@@ -137,10 +139,11 @@ class HandleStore:
         payload = (json.dumps({"schema": 1, **handles.stored()}, sort_keys=True) + "\n").encode()
         if len(payload) > MAX_MAP_BYTES:
             raise ValueError("handle map exceeds 16 MiB")
+        create_common_folder(self._booley_dir)
         atomic_replace_bytes(self.path, payload)
 
     def reserve(self, key: str, prefix: str) -> str:
-        with _writer(self.root, wait_s=WRITER_WAIT_SECONDS):
+        with _writer(self._booley_dir, self.root, wait_s=WRITER_WAIT_SECONDS):
             handles = self.load()
             before = json.dumps(handles.stored(), sort_keys=True)
             label = handles.reserve(key, prefix)
@@ -154,7 +157,7 @@ class HandleStore:
         A map that cannot be loaded raises and stays untouched: corrupt maps are
         refused, never reset.
         """
-        with _writer(self.root, wait_s=wait_s):
+        with _writer(self._booley_dir, self.root, wait_s=wait_s):
             handles = self.load()
             expired = select(handles) & handles.entries.keys()
             if expired:
@@ -171,9 +174,10 @@ class HandleStore:
 
 
 @contextmanager
-def _writer(root: Path, *, wait_s: float) -> Iterator[None]:
+def _writer(booley_dir: Path, root: Path, *, wait_s: float) -> Iterator[None]:
     lock = root / ".lock"
     refuse_symlinks(lock)
+    create_common_folder(booley_dir)
     root.mkdir(parents=True, exist_ok=True)
     with lock.open("a+", encoding="utf-8", newline="") as handle:
         wait_for_file_lock(handle, timeout_s=wait_s)

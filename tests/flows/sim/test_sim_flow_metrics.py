@@ -426,7 +426,7 @@ def test_a_stored_coverage_record_keeps_its_old_failure_wording(tmp_path: Path) 
     store = SimulatorBundleStore(invocation / "targets/sim_0/record")
     sim_json = invocation / "targets/sim_0/simulation.json"
     cp_doc = json.loads(sim_json.read_text(encoding="utf-8"))
-    cp_obs = cp_doc["checkpoint"]["work_items"][0]["result"]["observations"][1]["detail"]
+    cp_obs = cp_doc["checkpoint"]["work_item_states"][0]["result"]["observations"][1]["detail"]
     cp_obs["reason"] = "coverage simulation timeout"
     cp_obs["retired_member"] = {"kept": True}
     sim_json.write_bytes(canonical_json_bytes(cp_doc))
@@ -485,7 +485,7 @@ def test_coverage_metrics_authenticate_against_completed_sibling_simulation_json
 
     # Rejects tampered checkpoint evidence in sibling simulation.json.
     tampered = json.loads(sim_raw)
-    tampered["checkpoint"]["work_items"][0]["result"]["evidence"][0]["sha256"] = (
+    tampered["checkpoint"]["work_item_states"][0]["result"]["evidence"][0]["sha256"] = (
         "sha256:" + "0" * 64
     )
     sim_json.write_bytes(canonical_json_bytes(tampered))

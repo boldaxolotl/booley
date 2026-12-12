@@ -112,8 +112,8 @@ def _make_endpoint(
     state_path = tmp_path / "state.json"
     if state_file:
         state_path.write_bytes(b'{"opaque": true}\n')
-    logs_dir = tmp_path / "logs"
-    logs_dir.mkdir(exist_ok=True)
+    logs_dir = tmp_path / "common" / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
     report_dir = tmp_path / "reports"
     argv = ["--work-dir", str(tmp_path), "--report-dir", str(report_dir), "--target", target]
     if scope is not None:
@@ -1150,7 +1150,7 @@ def test_leftover_lock_file_is_ignored(tmp_path: Path, monkeypatch) -> None:
 
     _prepare_scope_files(tmp_path, [_SCOPE])
     digest = "sha256:" + hashlib.sha256((tmp_path / _SCOPE).read_bytes()).hexdigest()
-    lock_dir = tmp_path / "logs" / ".runtime" / "mutation_tester" / "lock"
+    lock_dir = tmp_path / "common" / "logs" / ".runtime" / "mutation_tester" / "lock"
     lock_dir.mkdir(parents=True)
     legacy_mutations = [
         {
@@ -1190,7 +1190,7 @@ def test_a_smaller_count_drops_what_an_earlier_larger_run_left(
     tmp_path: Path, monkeypatch
 ) -> None:
     _campaign(tmp_path, monkeypatch, count=3, min_detected=0)
-    campaign = tmp_path / "logs" / ".runtime" / "mutation" / "campaign"
+    campaign = tmp_path / "common" / "logs" / ".runtime" / "mutation" / "campaign"
     logs = campaign / "mutant_logs"
     assert sorted(path.name for path in logs.iterdir()) == [f"mutant_{i}.log" for i in (1, 2, 3)]
     stale = campaign / "builds" / "mutant_9"

@@ -204,8 +204,8 @@ versions them. Do this once, at the end, when the config has stopped moving.
 
 - `SETUP-PLAN.md`, the setup audit trail, stays in the main checkout's
   `.booley/` and is not committed: the inner `.gitignore` ignores it, and if an
-  earlier commit tracked it, run `git rm --cached .booley/SETUP-PLAN.md`. Say
-  so in the report, so nobody looks for it in the tracked tree.
+  earlier commit tracked it, run `git rm --cached .booley/common/SETUP-PLAN.md`.
+  Say so in the report, so nobody looks for it in the tracked tree.
 - **A leftover `.booley/.git` is the user's to resolve; never delete
   it.** Inspect it with
   `git -C .booley rev-list --all --count`, `git -C .booley remote -v`, and
@@ -221,11 +221,10 @@ versions them. Do this once, at the end, when the config has stopped moving.
   moves into `.gitignore`; the point is to track the directory.
 - Run `git add .booley`, then `git ls-files --stage .booley` and require
   regular-file entries: mode `160000` is an embedded-repository gitlink. Check
-  with `git ls-files .booley | head` that `build/`, `.runtime/`, `worktrees/`,
-  and the logs and locks stayed out: `build/` ignores itself through its own
-  `.gitignore` of `*`, and the inner `.gitignore` covers the rest. If transient
-  state slipped in, unstage it and fix the ignore file that missed it, because
-  a committed `build/` or `.runtime/` churns every run.
+  with `git ls-files .booley | head` that `build/` and `common/` stayed out:
+  each ignores itself through its own `.gitignore` of `*`. If transient state
+  slipped in, unstage it and fix the ignore file that missed it, because a
+  committed `build/` or `common/` churns every run.
 - Commit, then rerun Doctor.
 
 ## Setup captures

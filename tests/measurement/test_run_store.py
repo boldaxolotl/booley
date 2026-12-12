@@ -158,7 +158,8 @@ def test_linked_worktree_finds_the_main_checkouts_run_and_git_status_is_clean(
 
     found = linked_store.measured(keyed.key)
     assert found is not None and found.run_id == "r1"
-    assert found.path.is_relative_to(repo / ".booley" / "measurements")
+    assert found.path.is_relative_to(repo / ".booley" / "common" / "measurements")
+    assert (repo / ".booley" / "common" / ".gitignore").read_bytes() == b"*\n"
     for checkout in (repo, linked):
         assert git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
 
@@ -357,13 +358,13 @@ def test_write_rejects_a_run_whose_results_do_not_cover_its_rules(
     with pytest.raises(ValueError):
         store.write(run, [])
 
-    assert not (repo / ".booley" / "measurements").exists()
+    assert not (repo / ".booley" / "common" / "measurements").exists()
 
 
 def test_unreadable_document_fails_the_lookup(tmp_path: Path) -> None:
     repo, store, keyed = store_world(tmp_path)
     store.write(make_run(keyed, "r1", minute=1), [])
-    broken = repo / ".booley" / "measurements" / keyed.key.project_tree / "r2.json"
+    broken = repo / ".booley" / "common" / "measurements" / keyed.key.project_tree / "r2.json"
     broken.write_bytes(b'{"schema": 2}\n')
 
     with pytest.raises(MeasurementStoreError, match=r"r2\.json"):
@@ -393,7 +394,7 @@ def test_reported_clocks_union_every_run_and_skip_damaged_clock_data(tmp_path: P
     store.write(make_run(keyed, "b", minute=2, clocks=("clk_b",)), [])
     store.write(make_run(keyed, "c", minute=3), [])
     store.write(make_run(keyed, "d", minute=4), [])
-    runs = repo / ".booley" / "measurements" / keyed.key.project_tree
+    runs = repo / ".booley" / "common" / "measurements" / keyed.key.project_tree
     damaged = json.loads((runs / "c.json").read_text(encoding="utf-8"))
     damaged["tables"][0]["values"] = {"clocks": [123, "clk_c"], "per_clock": {"m": 5, "n": [1]}}
     (runs / "c.json").write_bytes(json.dumps(damaged).encode())
@@ -443,7 +444,9 @@ def test_failed_publication_leaves_no_report_copies(
     with pytest.raises(OSError, match="disk full"):
         store.write(make_run(keyed, "r1"), [report])
 
-    assert not (repo / ".booley" / "measurements" / keyed.key.project_tree / "r1").exists()
+    assert not (
+        repo / ".booley" / "common" / "measurements" / keyed.key.project_tree / "r1"
+    ).exists()
 
 
 def test_lost_publication_race_keeps_the_winners_report_copies(
@@ -460,7 +463,7 @@ def test_lost_publication_race_keeps_the_winners_report_copies(
     with pytest.raises(WriteOnceConflictError):
         store.write(make_run(keyed, "r1"), [report])
 
-    assert (repo / ".booley" / "measurements" / keyed.key.project_tree / "r1").is_dir()
+    assert (repo / ".booley" / "common" / "measurements" / keyed.key.project_tree / "r1").is_dir()
 
 
 def test_report_of_no_rules_table_is_refused(tmp_path: Path) -> None:

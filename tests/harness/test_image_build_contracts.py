@@ -323,7 +323,7 @@ sys.addaudithook(audit)
 from booley.harness import upgrade_review
 
 booley_dir = Path(sys.argv[1])
-(booley_dir / "runtime").mkdir(parents=True)
+(booley_dir / "common" / "runtime").mkdir(parents=True)
 upgrade_review.observe(booley_dir, current_version="0.5.1")
 upgrade_review.observe(booley_dir, current_version="99.0.0")
 print(upgrade_review.acknowledge(booley_dir, "99.0.0", current_version="99.0.0").condition.value)

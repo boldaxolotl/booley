@@ -23,7 +23,6 @@ from booley.flows.sim.record_reports import report_link_ancestor
 from .checkpoint import (
     CheckpointRecovery,
     CheckpointWorkItemRecovery,
-    checkpoint_manifest,
     recover_simulation_checkpoint,
 )
 from .codec import (
@@ -56,7 +55,6 @@ def _report_firings(report: Path) -> list[PreSimFiring]:
         raise SimulationRecordIntegrityError("expected a Target's simulation.json")
     refuse_older_target_directory(report.parent)
     recovery = recover_simulation_checkpoint(report)
-    checkpoint_manifest(recovery)  # the embedded manifest must match manifest_sha256
     return [
         firing
         for item in recovery.items

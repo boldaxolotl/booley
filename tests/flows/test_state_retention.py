@@ -167,7 +167,7 @@ def _clean(
 ) -> None:
     """Run the cleanup; *own* names the starting Flow's build trees (none when left out)."""
     named = {} if own is None else {"own_build_trees": own}
-    _retention().clean_checkout_state(
+    _retention().clean_flow_start_state(
         root,
         booley_dir,
         flow=flow,

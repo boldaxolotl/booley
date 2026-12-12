@@ -331,8 +331,8 @@ def test_upgrade_review_fingerprint_survives_transient_sharing_error(project, mo
     from tests.sharing_error_support import hold_opens
 
     root, directory = project
-    review = directory / "runtime" / "upgrade_review.json"
-    review.parent.mkdir(exist_ok=True)
+    review = directory / "common" / "runtime" / "upgrade_review.json"
+    review.parent.mkdir(parents=True, exist_ok=True)
     review.write_text('{"schema": 1, "reviewed_through": "1.0.0"}', encoding="utf-8")
     _write(root, directory, _result(Severity.WARN))
     attempts = hold_opens(monkeypatch, {review: 1})

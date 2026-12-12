@@ -49,10 +49,10 @@ Intent: reach a warning-free Project using only docs, packaged skills, cheat she
 Try:
 - Record `booley --version` and import origin; `booley bootstrap --check-only` reports ready.
 - Run `booley init`, then give one Setup agent `prompts/setup.md`; no second approval request
-  (`SETUP-PLAN.md` is a record, not a gate). Save `.booley/SETUP-PLAN.md` under `evidence/setup/`.
-  Expect Targets `sim_mac_10g`, `lint_mac_10g`, `lint_mac_10g_verible`, `synth_mac_10g`,
-  `synth_mac_10g_physical`; a derived image from the
-  pinned `tox.ini` stack with cocotb at 2.1.0;
+  (`SETUP-PLAN.md` is a record, not a gate). Save `.booley/common/SETUP-PLAN.md`
+  under `evidence/setup/`. Expect Targets `sim_mac_10g`, `lint_mac_10g`,
+  `lint_mac_10g_verible`, `synth_mac_10g`, `synth_mac_10g_physical`; a derived
+  image from the pinned `tox.ini` stack with cocotb at 2.1.0;
   the prompt's inlined SDC as
   Project-owned config, byte-identical to `fixtures/taxi_mac_10g.sdc`.
 - Copy the full text of `prompts/setup.md` into outer `docs/taxi-contract.md`
@@ -238,7 +238,7 @@ Try:
   Run, green header, exit 0.
   Again: the stored run, no Flow, exit 0. `--again` stores a second run;
   `--again --target synth_mac_10g` is never stored or Measured (reports under
-  `job_logs/standalone/<run_id>/`); `--json` matches the Markdown
+  `common/job_logs/standalone/<run_id>/`); `--json` matches the Markdown
   report.
 - Turn the physical tracked numbers into bounds with slack outside the observed
   values, per-clock keys quoted and only for clocks the report lists; commit;

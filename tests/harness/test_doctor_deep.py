@@ -249,7 +249,7 @@ def _schema1_document():
 )
 def test_invalid_or_legacy_state_is_not_a_record(tmp_path, content):
     path = deep.deep_stamp_path(tmp_path)
-    path.parent.mkdir()
+    path.parent.mkdir(parents=True)
     path.write_text(content, encoding="utf-8")
     assert deep.load_deep_record(tmp_path) is None
 

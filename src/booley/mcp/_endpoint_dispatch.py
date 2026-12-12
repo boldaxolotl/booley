@@ -11,6 +11,7 @@ from typing import Any
 
 from mcp.types import TextContent
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.directories import make_directories
@@ -28,9 +29,9 @@ logger = logging.getLogger(__name__)
 
 
 def _fallback_transcript_runtime_dir() -> Path:
-    """Resolve Common Booley State ``.runtime`` for transcripts, else a tempdir."""
+    """Resolve Common Booley State ``common/.runtime`` for transcripts, else a tempdir."""
     try:
-        runtime_dir = BooleyPaths.from_ambient().common_runtime_dir
+        runtime_dir = BooleyPaths.from_ambient().common_path(booley_dir_parts.TRANSCRIPTS).parent
         logger.info(
             "BOOLEY_LOGS_DIR not set — persisting agent transcripts under "
             "the project runtime dir %s",
@@ -55,7 +56,7 @@ def resolve_transcript_dir(
     """Build a per-invocation transcript directory for an agent capability.
 
     Raw path: $BOOLEY_RUNTIME_DIR/transcripts/<mcp_tool_name>/<N>/
-    Rendered Markdown sidecars are written under human-logs/transcripts.
+    Rendered Markdown sidecars are written under common/human-logs/transcripts.
     where N is the 1-based invocation counter for that Specialist.
     Falls back to a tempdir if BOOLEY_LOGS_DIR is not set (with a warning).
     """

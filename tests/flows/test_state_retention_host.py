@@ -15,7 +15,7 @@ from booley.core import booley_dir_parts
 from booley.flows.state_retention import (
     HeldRun,
     _Directory,  # pyright: ignore[reportPrivateUsage]
-    clean_checkout_state,
+    clean_flow_start_state,
 )
 from booley.runtime.regular_file import pin_directory_windows
 
@@ -59,7 +59,7 @@ def _clean(
         hook()
         return False
 
-    clean_checkout_state(project, booley_dir, flow="lint", keeps=keeps, now=now)
+    clean_flow_start_state(project, booley_dir, flow="lint", keeps=keeps, now=now)
 
 
 def test_handle_denies_renaming_a_directory_it_holds(tmp_path: Path) -> None:

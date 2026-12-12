@@ -130,7 +130,7 @@ def test_inline_call_forwards_arguments_and_exit_status(monkeypatch, tmp_path, e
     ("work_dir", "refusal"),
     [
         pytest.param("{root}", None, id="session-workspace"),
-        pytest.param("main/.booley/worktrees/s1", None, id="relative-linked-worktree"),
+        pytest.param("main/.booley/common/worktrees/s1", None, id="relative-linked-worktree"),
         pytest.param("{root}/missing", "does not exist", id="missing"),
         pytest.param("{root}/main/.booley", "not the root of a linked git worktree", id="plain"),
         pytest.param("{root}/main", "not the root of a linked git worktree", id="main-clone"),

@@ -1154,7 +1154,9 @@ def test_issuance_ignores_the_image_booley_entry(
     assert [bind for bind in spec.bind_mounts if bind.target.startswith("/booley")] == []
     assert [bind for bind in spec.bind_mounts if bind.target == "/work/.booley"] == [booley_dir]
     assert spec.env["BOOLEY_DIR"] == "/work/.booley"
-    assert spec.env["BOOLEY_COMPILER_CACHE_ROOT"] == "/work/.booley/.runtime/compiler-cache/ccache"
+    assert spec.env["BOOLEY_COMPILER_CACHE_ROOT"] == (
+        "/work/.booley/common/.runtime/compiler-cache/ccache"
+    )
     settings = json.loads(_issued_t3_policy_file(spec).read_bytes())["settings"]
     assert settings["worktreesDirectory"] == {
         "value": "/work/.booley/t3-worktrees",

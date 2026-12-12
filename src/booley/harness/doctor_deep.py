@@ -20,7 +20,7 @@ from pathlib import Path
 import booley
 from booley.core import booley_dir_parts
 from booley.core.atomic_files import atomic_replace_bytes
-from booley.core.booley_dir import BooleyPaths
+from booley.core.booley_dir import BooleyPaths, common_path
 from booley.core.boundary import require_dict, require_list
 from booley.core.timefmt import format_human_date, parse_timestamp, utc_now_rfc3339
 from booley.runtime import runtime_context, session
@@ -167,7 +167,8 @@ def record_deep_attempt(booley_dir: Path, record: DeepRecord) -> bool:
     """Atomically replace the record; ``False`` when it could not be saved."""
     document = {"schema_version": _SCHEMA_VERSION, **asdict(record)}
     try:
-        atomic_replace_bytes(deep_stamp_path(booley_dir), (json.dumps(document) + "\n").encode())
+        path = common_path(booley_dir, booley_dir_parts.DOCTOR_DEEP_STAMP)
+        atomic_replace_bytes(path, (json.dumps(document) + "\n").encode())
     except OSError:
         return False
     return True
