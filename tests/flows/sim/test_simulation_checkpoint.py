@@ -1126,6 +1126,21 @@ def test_resume_from_simulation_json_locks_finalizes_verifies_and_skips_complete
     assert resumed.result.exit_code == 0, resumed.result.outcome.report_text
     assert resumed.launched == [("sim", ("t1",))]
     assert _read_json(sim_json)["complete"] is True
+    # The origin stays: the resumed run's report names its Record and evidence.
+    origin = validated.origin_invocation
+    assert _run_kept(origin) is True
+    # A resume made before the marker existed is found from the Record itself.
+    (origin / ".resumed").unlink()
+    assert _run_kept(origin) is True
+
+
+def _run_kept(run: Path) -> bool:
+    """Whether the Flow-start cleanup keeps *run*, read through the folder it holds open."""
+    from booley.flows.sim.flow import SimulateFlow
+    from booley.flows.state_retention import _Directory  # pyright: ignore[reportPrivateUsage]
+
+    with _Directory.open_root(run) as held:
+        return SimulateFlow().report_run_kept(held)
 
 
 def _resume_traced_plain_run(plain_root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:

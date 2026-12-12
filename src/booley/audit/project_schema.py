@@ -38,6 +38,7 @@ KNOWN_BOOLEY_TOML_TABLES = frozenset(
         "eda",
         "submodules",
         "worktree",
+        "retention",
     }
 )
 
@@ -391,6 +392,20 @@ def audit_jobs_table(data: Mapping[str, Any]) -> ConfigTableAudit:
             ).findings
         )
     return ConfigTableAudit(tuple(findings))
+
+
+def audit_retention_table(data: Mapping[str, Any]) -> ConfigTableAudit:
+    """Validate ``[retention]``; an invalid value turns the Flow-start cleanup off."""
+    from booley.config.settings import RetentionConfig
+
+    try:
+        RetentionConfig.parse(data)
+    except ValueError as exc:  # RetentionConfigError
+        return failure(
+            f"booley.toml {exc}; old Flow output is not deleted",
+            "correct [retention] in booley.toml: flow_reports_days = <days>, 0 keeps everything",
+        )
+    return ConfigTableAudit()
 
 
 def audit_retired_jobs_keys(path: Path) -> ConfigTableAudit:

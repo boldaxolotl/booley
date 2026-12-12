@@ -197,6 +197,8 @@ def _report_endpoint(flow, invocation, eda_tool):
         _automatic_target_notice_published=False,
         _console_publication_requested=True,
         _stdout_witness=None,
+        _holds_report_run=False,
+        _report_run_hold=None,
     )
 
 

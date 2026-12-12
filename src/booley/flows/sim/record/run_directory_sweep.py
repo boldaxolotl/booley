@@ -19,6 +19,8 @@ from typing import cast
 from booley.core.booley_dir import BooleyPaths
 from booley.core.directories import safe_rmtree
 from booley.core.file_lock import LockContentionError
+from booley.flows import state_retention
+from booley.flows.sim.record_files import parse_json_object
 from booley.flows.sim.record_reports import (
     invocation_booley_dir,
     invocation_lock_path,
@@ -26,8 +28,15 @@ from booley.flows.sim.record_reports import (
     simulation_record_invocation_lock,
 )
 
-from .checkpoint import checkpoint_manifest, probe_simulation_checkpoint
+from .checkpoint import (
+    CHECKPOINT_MAX_BYTES,
+    CheckpointRecovery,
+    checkpoint_manifest,
+    probe_checkpoint_envelope,
+    probe_simulation_checkpoint,
+)
 from .child_protocol import interrupted_run_directories, recover_interrupted_lanes
+from .codec import SimulationRecordIntegrityError
 from .run_directory import cleanup_interrupted_run_directory
 
 logger = logging.getLogger(__name__)
@@ -95,6 +104,75 @@ def remove_dead_invocation(invocation: Path, project_root: Path) -> bool:
     return True
 
 
+_RESUMED_MARKER = ".resumed"
+_CHECKPOINT = "simulation.json"
+
+
+def mark_resumed(invocation: Path) -> None:
+    """Mark *invocation* as the origin a resume continued, so the Flow-start cleanup keeps it.
+
+    The resumed run's report names the origin's Record and evidence, wherever that
+    report lives. Raises ``OSError`` when the marker cannot be written.
+    """
+    (invocation / _RESUMED_MARKER).touch()
+
+
+def simulation_run_kept(run: state_retention.HeldRun) -> bool:
+    """Whether the Flow-start cleanup must keep Simulation run folder *run*.
+
+    It is kept when a resume continued it, or when any of its Simulation Records did
+    not finish (a resume can continue it) or cannot be read. Every read goes through
+    the held folder, so no path swapped meanwhile can change what is read.
+    """
+    if run.exists(_RESUMED_MARKER):
+        return True
+    try:
+        if not run.exists("targets"):
+            return False
+        with run.child("targets") as targets:
+            for name in sorted(targets.names()):
+                recovery = _probe_held_record(targets, name)
+                if recovery is not None and (not recovery.complete or _continued(recovery)):
+                    return True
+    except (OSError, ValueError) as exc:  # SimulationRecordIntegrityError is a ValueError
+        logger.info("keeping %s: its Simulation Record cannot be read: %s", run.path, exc)
+        return True
+    return False
+
+
+def _probe_held_record(targets: state_retention.HeldRun, name: str) -> CheckpointRecovery | None:
+    """:func:`probe_simulation_checkpoint` of ``targets/<name>/simulation.json``, read through *targets*."""
+    if targets.is_link(name):
+        raise SimulationRecordIntegrityError(
+            f"simulation.json path must not contain links: {name}"
+        )
+    try:
+        with targets.child(name) as target:
+            if target.is_link(_CHECKPOINT):
+                raise SimulationRecordIntegrityError(f"{_CHECKPOINT} must not be a link: {name}")
+            if not target.exists(_CHECKPOINT):
+                return None
+            raw = target.read_file(_CHECKPOINT, CHECKPOINT_MAX_BYTES)
+    except (FileNotFoundError, NotADirectoryError):  # a stray file, or a record gone meanwhile
+        return None
+    envelope = parse_json_object(raw, error=SimulationRecordIntegrityError)
+    return probe_checkpoint_envelope(envelope)
+
+
+def _continued(recovery: CheckpointRecovery) -> bool:
+    """Whether another invocation produced a work item: a resume made before ``.resumed`` existed."""
+    origin = recovery.document.get("origin")
+    origin_id = (
+        cast(Mapping[str, object], origin).get("invocation_id")
+        if isinstance(origin, Mapping)
+        else None
+    )
+    return any(
+        item.result is not None and item.result.get("producer_invocation_id") != origin_id
+        for item in recovery.items
+    )
+
+
 def _sweep_invocation(invocation: Path, project_data: Path, main_dir: Path) -> bool:
     """Sweep every record of *invocation*; return whether each one's Run Views are gone."""
     swept = True
@@ -140,4 +218,9 @@ def _sweep_record(checkpoint: Path, project_data: Path, main_dir: Path) -> bool:
     return cleaned
 
 
-__all__ = ["remove_dead_invocation", "sweep_dead_run_directories"]
+__all__ = [
+    "mark_resumed",
+    "remove_dead_invocation",
+    "simulation_run_kept",
+    "sweep_dead_run_directories",
+]
