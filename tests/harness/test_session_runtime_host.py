@@ -17,7 +17,6 @@ from typing import Any
 
 import pytest
 
-from booley.core.booley_dir import BooleyPaths
 from booley.runtime import execution_records, health
 from booley.runtime.images import project_image
 from booley.runtime.session import runtime_attachment, session_argv, t3_relay
@@ -482,10 +481,9 @@ class TestT3CodeRelay:
 
 _TRANSPORT_CHILD = """
 import json, os, sys
-execution_id, booley_dir = sys.argv[1], sys.argv[2]
-root = os.path.join(booley_dir, ".runtime", "executions", execution_id)
+root = sys.argv[1]
 record = {
-    "schema_version": int(sys.argv[3]),
+    "schema_version": int(sys.argv[2]),
     "state": "terminal",
     "exit_code": 3,
     "tree_terminal": True,
@@ -504,15 +502,15 @@ def test_host_attachment_supervises_a_transport_child_on_windows(
     root = tmp_path / "project"
     (root / ".booley").mkdir(parents=True)
     monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley"))
-    booley_dir = BooleyPaths.for_checkout(root).checkout_dir
 
     def transport(
         _container: str, _supervisor: list[str], *, env: Mapping[str, str], **_kwargs: object
     ) -> list[str]:
         """A real child in place of `docker exec`: no Docker runs on the Windows runners."""
         execution_id = env[execution_records.RUNTIME_EXECUTION_ENV]
+        execution_root = execution_records.execution_paths(execution_id).root
         version = str(execution_records.PROTOCOL_VERSION)
-        return [sys.executable, "-c", _TRANSPORT_CHILD, execution_id, str(booley_dir), version]
+        return [sys.executable, "-c", _TRANSPORT_CHILD, str(execution_root), version]
 
     monkeypatch.setattr(  # boundary: the `docker exec` argv; Windows runners have no Docker
         runtime_attachment, "exec_argv", transport
