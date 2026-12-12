@@ -77,7 +77,10 @@ def test_rejects_a_blank_refusal_diagnostic(tmp_path: Path) -> None:
 
 def test_rejects_an_archived_record_without_a_terminal_result(tmp_path: Path) -> None:
     archived, restored, rejection = _evidence(tmp_path, "refused")
-    rewrite(archived, lambda document: document["checkpoint"]["work_items"][0].update(result=None))
+    rewrite(
+        archived,
+        lambda document: document["checkpoint"]["work_item_states"][0].update(result=None),
+    )
     restored.write_bytes(archived.read_bytes())
 
     with pytest.raises(ValueError, match=r"archived simulation\.json has no terminal result"):
@@ -130,14 +133,21 @@ def test_aggregate_accepts_an_interrupted_record(tmp_path: Path) -> None:
 def _item(**fields: object) -> Callable[[Path, Path], None]:
     def mutate(simulation: Path, _rejection: Path) -> None:
         rewrite(
-            simulation, lambda document: document["checkpoint"]["work_items"][0].update(fields)
+            simulation,
+            lambda document: document["checkpoint"]["work_item_states"][0].update(fields),
         )
 
     return mutate
 
 
 def _second_item(simulation: Path, _rejection: Path) -> None:
-    items = json.loads(simulation.read_bytes())["checkpoint"]["work_items"]
+    checkpoint = json.loads(simulation.read_bytes())["checkpoint"]
+    items = [
+        plan | state
+        for plan, state in zip(
+            checkpoint["work_items"], checkpoint["work_item_states"], strict=True
+        )
+    ]
     write_simulation_json(simulation.parent, [*items, work_item(1, "other")], complete=False)
 
 

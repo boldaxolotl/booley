@@ -19,10 +19,7 @@ from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import SimulationCheckpointWriter
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.child_protocol import ChildExecutionRegistry
-from booley.flows.sim.record.codec import (
-    SimulationRecordIntegrityError,
-    encode_simulation_record_document,
-)
+from booley.flows.sim.record.codec import SimulationRecordIntegrityError, canonical_json_bytes
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
     SimulationRecord,
@@ -206,7 +203,7 @@ def test_resume_endpoint_refreshes_recovery_after_failure(
     def fail_after_attempts(_executor: object, _request: object) -> None:
         # Every still-pending item gets an interrupted attempt before the run fails.
         doc = json.loads(sim_json.read_text(encoding="utf-8"))
-        for entry in doc["checkpoint"]["work_items"]:
+        for entry in doc["checkpoint"]["work_item_states"]:
             if entry["state"] == "pending":
                 store.allocate_attempt_directory(entry["work_item_id"], "interrupted")
                 entry["state"] = "running"
@@ -241,7 +238,7 @@ def test_a_new_run_request_continues_the_record_it_names(tmp_path: Path, via_bat
     store = SimulatorBundleStore(tmp_path / "reports/sim/1/targets/sim/record")
     publish_record(store.root, _manifest_for(("a", "b", "c")), project)
     _seed_authenticated_states(store, project, _NoEdaExecutor())  # complete, interrupted
-    manifest_bytes = encode_simulation_record_document(recorded_manifest(store))
+    manifest_bytes = canonical_json_bytes(recorded_manifest(store).document)
     document = json.loads(manifest_bytes)
     del document["fingerprints"]
     # What a re-planned new run of the same workload differs in.
@@ -276,7 +273,7 @@ def test_a_new_run_request_continues_the_record_it_names(tmp_path: Path, via_bat
         assert outcome.recovery.manifest_path == store.root.parent / "simulation.json"
         assert len(outcome.recovery.completed) == 3
 
-    assert encode_simulation_record_document(recorded_manifest(store)) == manifest_bytes
+    assert canonical_json_bytes(recorded_manifest(store).document) == manifest_bytes
     continued = json.loads(simulation.read_bytes())
     assert continued["$schema"] == "booley.simulation-projection/v5"
     assert "simulation_record_manifest" not in continued
