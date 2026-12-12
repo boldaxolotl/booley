@@ -21,6 +21,7 @@ from booley.core.file_lock import acquire_file_lock, release_file_lock
 from booley.flows.base import BuiltinFlow
 from booley.flows.edam import work_root_lease
 from booley.flows.lint.flow import LintFlow
+from booley.flows.mutation.flow import MutationFlow
 from booley.flows.sim.build_session import TargetBuildLease, simulation_build_slot
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.synth.flow import AsicSynthesizeFlow
@@ -306,19 +307,21 @@ _BUILD_TREE_CORE = (
 )
 
 
-@pytest.mark.parametrize("flow_name", ["sim", "synth"])
+@pytest.mark.parametrize(
+    ("flow_name", "selects"), [("sim", "sim"), ("mutation", "sim"), ("synth", "synth")]
+)
 def test_flow_start_keeps_its_own_trees(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flow_name: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flow_name: str, selects: str
 ) -> None:
     now = time.time()
     (tmp_path / "demo.core").write_bytes(_BUILD_TREE_CORE.encode("utf-8"))
     _booley_dir(tmp_path)
-    (own,) = PreparedTargetSelection.resolve(tmp_path, flow_name, for_flow=flow_name).handles
+    (own,) = PreparedTargetSelection.resolve(tmp_path, selects, for_flow=selects).handles
     (other,) = PreparedTargetSelection.resolve(
-        tmp_path, f"other_{flow_name}", for_flow=flow_name
+        tmp_path, f"other_{selects}", for_flow=selects
     ).handles
-    if flow_name == "sim":
-        flow: BuiltinFlow = SimulateFlow()
+    if selects == "sim":
+        flow: BuiltinFlow = SimulateFlow() if flow_name == "sim" else MutationFlow()
         kept = [
             _slot_at(simulation_build_slot(own, variant), 400, now)
             for variant in ("", "trace", "coverage", "trace-coverage")
@@ -330,11 +333,34 @@ def test_flow_start_keeps_its_own_trees(
         kept = [root, root.with_name(f"{root.name}-fusesoc")]
         stale = _work_root_at(work_root_for(tmp_path, "synth", other.selector), 400, now)
 
-    result = _start(flow, tmp_path, monkeypatch, flow_name)
+    result = _start(flow, tmp_path, monkeypatch, selects)
 
     assert result.exit_code == 0, result.outcome.report_text
     assert all(_alive(tree) for tree in kept), "a Flow's own build tree was deleted"
     assert not _alive(stale), "a build tree of another Target was kept"
+
+
+class _Unresolvable(type(Path())):
+    """A path whose resolution fails, as a symbolic link loop does on older Pythons."""
+
+    def resolve(self, strict: bool = False) -> Path:
+        raise RuntimeError(f"Symlink loop from {self}")
+
+
+def test_own_tree_that_cannot_be_resolved_never_fails_the_start(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    run = _run_folder(_reports(booley_dir) / "lint", 1, 400, now)
+    slot = _slot(booley_dir, "a", 400, now)
+
+    with caplog.at_level(logging.WARNING, logger=_RETENTION_LOGGER):
+        _clean(tmp_path, booley_dir, now, own=frozenset({_Unresolvable(tmp_path / "loop")}))
+
+    assert not run.exists(), "the report kind stopped with the build tree kind"
+    assert _alive(slot), "a build tree was retired without knowing the Flow's own trees"
+    assert "Symlink loop" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -428,6 +454,16 @@ def _linked_lock_file(lint: Path, outside: Path, now: float) -> list[Path]:
     return [run, outside]
 
 
+def _linked_work_root(synth: Path, outside: Path, now: float) -> list[Path]:
+    """A relocated work root: the lease follows the link, so the stamp and lock named by its name are stale."""
+    locks = synth / ".locks"
+    locks.mkdir(parents=True)
+    (locks / "alpha.lock").write_bytes(b"")
+    _stamp(locks / "alpha.last-used", 400, now)
+    symlink_or_skip(synth / "alpha", outside, target_is_directory=True)
+    return [synth / "alpha", outside, locks]
+
+
 def _subject(case: str, tmp_path: Path, booley_dir: Path, now: float) -> list[Path]:
     """Build the 400-day-old item *case* names; return the paths that must survive unchanged."""
     lint, console = _reports(booley_dir) / "lint", _console(booley_dir)
@@ -451,6 +487,9 @@ def _subject(case: str, tmp_path: Path, booley_dir: Path, now: float) -> list[Pa
             _work_root(booley_dir, "synth", "alpha", 400, now),
             booley_dir_parts.EDALIZE_BUILDS.under(booley_dir) / "synth" / ".locks",
         ],
+        "linked-work-root": lambda: _linked_work_root(
+            booley_dir_parts.EDALIZE_BUILDS.under(booley_dir) / "synth", outside, now
+        ),
         "own-build-tree": lambda: [_slot(booley_dir, "a", 400, now)],
         "unstamped-build-tree": lambda: [_slot(booley_dir, "a", None, now)],
     }
@@ -483,6 +522,7 @@ def _holding(case: str, kept: list[Path]) -> Iterator[None]:
         "linked-lock-file",
         "held-slot-lease",
         "held-work-root-lease",
+        "linked-work-root",
         "own-build-tree",
         "unstamped-build-tree",
     ],

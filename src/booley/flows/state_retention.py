@@ -446,8 +446,12 @@ def clean_checkout_state(
         ]
     if tree_days and own_build_trees is not None:
         trees = _Sweep(started - tree_days * _DAY_S, deadline, clock)
-        own = frozenset(path.resolve() for path in own_build_trees)
-        kinds.append(lambda: _clean_build_trees(root, own, trees, started))
+        named = own_build_trees
+        kinds.append(
+            lambda: _clean_build_trees(
+                root, frozenset(path.resolve() for path in named), trees, started
+            )
+        )
     with root:
         for kind in kinds:
             try:
@@ -681,7 +685,13 @@ def _used_since(stamps: _Directory, name: str, sweep: _Sweep) -> bool:
 
 
 def _retire_work_root(flow_dir: _Directory, leaf: str, sweep: _Sweep, now: float) -> None:
-    """Retire work root *leaf* and its ``<leaf>-*`` siblings when its stamp is old and its lease is free."""
+    """Retire work root *leaf* and its ``<leaf>-*`` siblings when its stamp is old and its lease is free.
+
+    A *leaf* that is a link is a relocated root: its lessees lock the link's target, so the
+    lock and stamp named *leaf* say nothing about use, and the root is kept.
+    """
+    if flow_dir.is_link(leaf):
+        return
     try:
         locks = flow_dir.child(_WORK_ROOT_LOCKS)
     except (FileNotFoundError, NotADirectoryError):

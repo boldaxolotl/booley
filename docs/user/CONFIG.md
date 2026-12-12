@@ -353,7 +353,7 @@ keeps every report and transcript.
 [Cleaning up reports](FLOW_REFERENCE.md#cleaning-up-reports) says what is
 always kept. `build_trees_days` is how many days a build folder may go unused,
 a whole number, `14` by default; `0` keeps every build folder.
-[Cleaning up Simulation builds](FLOW_REFERENCE.md#cleaning-up-simulation-builds)
+[Cleaning up build folders](FLOW_REFERENCE.md#cleaning-up-build-folders)
 says what is always kept. An invalid value turns the whole cleanup off, and
 `booley doctor` names it.
 
