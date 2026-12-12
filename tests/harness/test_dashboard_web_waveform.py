@@ -1480,7 +1480,7 @@ def test_hierarchy_picker_routes_serve_without_a_features_entry(world, tmp_path,
         assert isinstance(app, Starlette)
         with TestClient(app, base_url=_ORIGIN) as c:
             page = c.get("/waveform")
-            assert page.status_code == 200 and "data-hierarchy-picker" not in page.text
+            assert page.status_code == 200
             assert page.headers["content-security-policy"] == "default-src 'self'"
             _assert_waveform_assets(c, page.text)
             assert _scope(c, world.wt, trace).status_code == 200

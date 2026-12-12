@@ -293,10 +293,8 @@ Inside the Waveform Viewer:
   (hold `Shift` for a larger step), `Home`, and `End`.
 - **Inspect values:** click on the waveform to place the cursor and read exact
   values at that time.
-- **Add or remove signals:** the **Signals** panel beside the waveform lists
-  the trace's hierarchy; click a signal to add or remove it, and click
-  **Signals** to hide or show the panel. After a change, the **Updated link**
-  bar shows a link to the new view; **Copy link** copies it.
+- **Add or remove signals:** click a signal in the **Signals** panel. **Copy
+  link** shares the changed view.
 
 The underlying trace is a standard FST file, so you can also open it in an
 external viewer such as GTKWave or Surfer.
