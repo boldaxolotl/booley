@@ -325,22 +325,20 @@ def test_zero_holder_blocks_no_claim(root, world):
     assert store.token_absent(holder) is False  # the zero holder keeps its lease
 
 
-def test_a_requeued_claim_queues_behind_a_long_queue(root, world):
+def test_a_run_alone_claim_queues_behind_a_long_queue(root, world):
     store = make_store(root, world)
     holder = join(store, world, 101, claim(run_alone=True))
     assert store.refresh(holder).state == HOLDING
     blocked = [join(store, world, 110 + n, claim(run_alone=True)) for n in range(12)]
     spawn(world, 102)
-    requeued = store.submit(
-        job_slots.CLASS_MEMORY, pid=102, memory=claim(run_alone=True), queue_reason=REQUEUE_REASON
-    )
-    assert store.state_for_pid(102) == TokenState(QUEUED, position=12, reason=REQUEUE_REASON)
+    last = store.submit(job_slots.CLASS_MEMORY, pid=102, memory=claim(run_alone=True))
+    assert store.state_for_pid(102) == TokenState(QUEUED, position=12)
     store.release(holder)
     for token in blocked:
         assert store.refresh(token).state == HOLDING
         store.release(token)
-    assert store.refresh(requeued).state == HOLDING
-    assert store.state_for_pid(102) == TokenState(HOLDING, reason=REQUEUE_REASON)
+    assert store.refresh(last).state == HOLDING
+    assert store.state_for_pid(102) == TokenState(HOLDING)
 
 
 def test_shrink_keeps_the_claims_seats(root, world):
@@ -382,61 +380,6 @@ def test_front_starts_under_its_own_budget_before_a_later_claim(root, world):
     later = join(store, world, 103, claim(50, budget_mb=800.0))
     assert store.refresh(later).state == QUEUED  # the front starts first, not later
     assert store.refresh(front).state == HOLDING
-
-
-REQUEUE_REASON = "requeued after out-of-memory"
-
-
-def test_requeued_claim_reports_its_queue_reason(root, world):
-    store = make_store(root, world)
-    holder = join(store, world, 101, claim(800))
-    spawn(world, 102)
-    waiter = store.submit(
-        job_slots.CLASS_MEMORY,
-        pid=102,
-        memory=claim(400),
-        role=ROLE_INTERACTIVE,
-        queue_reason=REQUEUE_REASON,
-    )
-    # Queued: the reason is readable from the store that wrote it and from a fresh one.
-    assert store.refresh(holder).state == HOLDING
-    expected = TokenState(QUEUED, position=0, reason=REQUEUE_REASON)
-    assert store.state_for_pid(102) == expected
-    assert make_store(root, world).state_for_pid(102) == expected
-    # The reason lives in the SQLite row itself.
-    assert stored(store, waiter).queue_reason == REQUEUE_REASON
-
-    # Promoted: the holder entry keeps carrying the reason.
-    store.release(holder)
-    assert store.refresh(waiter).state == HOLDING
-    held = TokenState(HOLDING, reason=REQUEUE_REASON)
-    assert store.state_for_pid(102) == held
-    assert make_store(root, world).state_for_pid(102) == held
-    store.release(waiter)
-
-    # A first claim stores NULL and reads no reason.
-    plain = join(store, world, 103, claim(100))
-    assert stored(store, plain).queue_reason is None
-    state = store.state_for_pid(103)
-    assert state is not None and state.reason is None
-
-
-def test_reason_of_a_later_holder_entry_of_one_pid_is_reported(root, world):
-    store = make_store(root, world)
-    spawn(world, 101)
-    # A Simulation Record's work-item claims share one PID; only the later one is a requeue.
-    first = store.submit(job_slots.CLASS_MEMORY, pid=101, memory=claim(100), role=ROLE_INTERACTIVE)
-    second = store.submit(
-        job_slots.CLASS_MEMORY,
-        pid=101,
-        memory=claim(100),
-        role=ROLE_INTERACTIVE,
-        queue_reason=REQUEUE_REASON,
-    )
-    # Promotion happens on refresh; both reservations fit the budget.
-    assert store.refresh(first).state == HOLDING
-    assert store.refresh(second).state == HOLDING
-    assert store.state_for_pid(101) == TokenState(HOLDING, reason=REQUEUE_REASON)
 
 
 # --- queue reports: what a queued claim waits for (#3245) ----------------------------
@@ -516,23 +459,11 @@ def test_queued_run_alone_claim_says_it_waits_to_run_alone(root, world):
     assert store.refresh(holder).state == HOLDING
     assert store.refresh(alone).state == QUEUED and store.refresh(unsized).state == QUEUED
     assert store.refresh(unmeasured).state == QUEUED
-    spawn(world, 105)
-    requeued = store.submit(
-        job_slots.CLASS_MEMORY,
-        pid=105,
-        memory=claim(run_alone=True),
-        role=ROLE_INTERACTIVE,
-        queue_reason=REQUEUE_REASON,
-    )
-    assert store.refresh(requeued).state == QUEUED
-
     wait = store.memory_wait(102)
     no_budget = store.memory_wait(103)
     no_measurement = store.memory_wait(104)
-    oom_requeue = store.memory_wait(105)
 
     assert wait is not None and no_budget is not None and no_measurement is not None
-    assert oom_requeue is not None
     assert no_measurement.describe() == (
         "waits to run alone (no memory measurement yet for synth on Target chip); "
         "waits in queue order behind pid 102; largest holders: run-1 (sim, a) 500 MiB"
@@ -543,10 +474,6 @@ def test_queued_run_alone_claim_says_it_waits_to_run_alone(root, world):
     )
     assert no_budget.describe() == (
         "waits to run alone (Memory Budget unavailable); "
-        "waits in queue order behind pid 102; largest holders: run-1 (sim, a) 500 MiB"
-    )
-    assert oom_requeue.describe() == (
-        "waits to run alone (requeued after out-of-memory); "
         "waits in queue order behind pid 102; largest holders: run-1 (sim, a) 500 MiB"
     )
 

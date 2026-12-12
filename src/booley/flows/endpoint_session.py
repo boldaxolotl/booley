@@ -26,12 +26,7 @@ from booley.flows.endpoint_reporting import (
 )
 from booley.flows.prepared_invocation import PreparedExecution
 from booley.flows.run_root_watchdog import RunRootWatchdog
-from booley.runtime.endpoint_execution import (
-    EXIT_ERROR,
-    EndpointOutcome,
-    ExecutionResult,
-    normalize_completion_error,
-)
+from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome, ExecutionResult
 from booley.runtime.exception_diagnostics import (
     exception_report_text,
     print_exception_diagnostic,
@@ -51,7 +46,6 @@ class SessionEndpoint(ReportRootEndpoint, ElapsedClockEndpoint, ReportRunEndpoin
     endpoint_kind: ClassVar[str]
     name: str
     _invocation_id: str
-    _requeue_cleanup_errors: list[Exception]
     _stdout_witness: StdoutWitness | None
 
     def reset_report_metadata(self) -> None: ...
@@ -159,7 +153,6 @@ def prepare_execution(endpoint: SessionEndpoint) -> PreparedExecution | Endpoint
     # An interrupted earlier run on this endpoint skipped finish.
     release_report_run(endpoint, invocation_ended=True)
     endpoint.reset_report_metadata()
-    endpoint._requeue_cleanup_errors.clear()
     endpoint._stdout_witness = None
     if (early_outcome := endpoint._apply_pre_state_gate()) is not None:
         return early_outcome
@@ -262,7 +255,7 @@ def invoke_endpoint(
     try:
         with run_roots(*_live_roots(endpoint)):
             _prepare_build_folder(endpoint, prepared)
-            _clean_checkout_state(endpoint, prepared)
+            _clean_flow_start_state(endpoint, prepared)
             result = _run_watched(endpoint, prepared, admission)
     finally:
         sys.stdout = witness.wrapped
@@ -286,11 +279,13 @@ def _prepare_build_folder(endpoint: SessionEndpoint, prepared: PreparedExecution
         create_build_folder(booley_dir)
 
 
-def _clean_checkout_state(endpoint: SessionEndpoint, prepared: PreparedExecution) -> None:
-    """Delete this checkout's old Flow output as an enabled Flow starts (#7254, #7255).
+def _clean_flow_start_state(endpoint: SessionEndpoint, prepared: PreparedExecution) -> None:
+    """Delete the Project's old Flow output as an enabled Flow starts (#7254, #7255, #7248).
 
-    Only the recorded Booley Directory's own roots are cleaned, never a custom
-    ``--report-dir``; a refused, disabled or non-persisting dry run deletes nothing.
+    The checkout's report runs and transcripts under the recorded Booley Directory's
+    own roots are cleaned, never a custom ``--report-dir``, and so are the Project's
+    old ``job_logs`` sessions; a refused, disabled or non-persisting dry run deletes
+    nothing.
     The cleanup never raises and never changes the run's outcome.
     """
     checkout, booley_dir = endpoint._run_roots or (None, None)
@@ -303,7 +298,7 @@ def _clean_checkout_state(endpoint: SessionEndpoint, prepared: PreparedExecution
     ):
         return
     report_dir = endpoint.args.report_dir
-    state_retention.clean_checkout_state(
+    state_retention.clean_flow_start_state(
         checkout,
         booley_dir,
         flow=endpoint.name,
@@ -330,9 +325,6 @@ def finish_execution(
     endpoint: SessionEndpoint, prepared: PreparedExecution, outcome: EndpointOutcome
 ) -> ExecutionResult:
     """Publish completion: refresh the report, then the console report."""
-    for cleanup_error in endpoint._requeue_cleanup_errors:
-        normalize_completion_error(outcome, cleanup_error, "retire the killed attempt's progress")
-    endpoint._requeue_cleanup_errors.clear()
     removed = removed_root(endpoint)
     if removed is not None:
         outcome.exit_code = EXIT_ERROR

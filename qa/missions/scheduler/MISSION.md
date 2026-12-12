@@ -153,8 +153,8 @@ Try:
 Look for: a reservation that grows, a shrink that never lets a waiter in, a
 shrink on a Flow that should hold.
 
-### 6. sched-oom — Kernel OOM kills and the single requeue (~60 min)
-Intent: an OOM-killed Job runs again once, alone; a second kill fails it.
+### 6. sched-oom — Kernel OOM kills (~60 min)
+Intent: an OOM-killed Job runs once and fails with a result led by the kill.
 Try:
 - `sandbox-oom` (RUNBOOK.md): restart the Session with a 12 GB limit. Lower
   the `sim_build` estimates of `sim_caliptra` and `sim_ecc` with
@@ -162,18 +162,18 @@ Try:
   they build, read `oom_score_adj`: EDA subprocesses have `500`, while
   coordinators, the MCP server, `t3 serve`, and any Developer Agent stay at `0`.
 - The kernel kills whichever EDA subprocess uses the most memory. That Job's
-  output says it was requeued after an out-of-memory kill; it waits to run
-  alone, then builds. Its result says it is from the second attempt. The other
-  Job continues untouched. History records `oom_kill`, which raises the
-  estimate.
+  result leads with a line naming the kill and the Sandbox's limit, and the
+  Job fails; it is not run again. The other Job continues untouched. History
+  records `oom_kill`, which raises the next run's estimate.
 - Exactly controlled: `mem_hog --mb` above the container limit is killed
-  twice and fails with an out-of-memory reason; it is not requeued again.
+  once and fails with that out-of-memory line; it runs once.
 - Compare with `docs/user/CONFIG.md` "Jobs and concurrency".
 Look for: EDA subprocesses without `500`, coordinators, Developer Agents,
 the MCP server, or `t3 serve` raised above `0`, a Developer Agent or the MCP
 server killed while it used less than half (`50%`) of the limit more than an
-EDA process, a second requeue, a compiler kill reported as a compile error, a
-result that hides the first attempt, a kill not recorded in history.
+EDA process, a second run after the kill, a compiler kill reported as a
+compile error, a result that does not lead with the kill, a kill not recorded
+in history.
 
 ### 7. sched-records — Each Simulation Record item is admitted (~50 min)
 Intent: a Simulation Record runs its items in parallel only while their

@@ -15,7 +15,7 @@ from pathlib import Path
 
 from booley.flows.sim.build_session import SimulationBuildLeaseTimeoutError
 from booley.flows.terminal_progress import progress_lane
-from booley.runtime.endpoint_execution import OOM_REQUEUE_REASON, job_attempt
+from booley.runtime.endpoint_execution import job_attempt
 from booley.runtime.job_slots import short_test_list
 from booley.runtime.supervised_execution import supervised_execution_scope
 
@@ -124,9 +124,7 @@ class BoundedSimulationRecordScheduler:
     is admitted, so the claims decide how many items run at once.
 
     An item with a claim of its own runs as its own Job attempt: an out-of-memory
-    kill of its commands stops only that item. When its executor reports the
-    attempt as unpublished (``True``), the item goes to the back of the queue and
-    runs once more, alone and unarmed (ADR 0087).
+    kill of its commands fails only that item, which is not run again (ADR 0087).
 
     An item whose wait for the Target slot lease times out also ends alone and
     without a result, so a later resume runs it; its lane takes the next item.
@@ -142,7 +140,7 @@ class BoundedSimulationRecordScheduler:
         capacity: SimulationRecordCapacity,
         *,
         allocate: Callable[[Mapping[str, object]], ScheduledAttempt],
-        execute: Callable[[ScheduledAttempt, str | None], bool | None],
+        execute: Callable[[ScheduledAttempt, str | None], None],
         prepare_child: Callable[[ScheduledAttempt, str], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         event: Callable[[], threading.Event] = threading.Event,
@@ -168,9 +166,6 @@ class BoundedSimulationRecordScheduler:
         # Terminal progress is lane-scoped only while items really overlap.
         self._lanes_concurrent = False
         self._turn: _StartTurn | None = None
-        # Work item IDs already requeued after an out-of-memory kill: never requeued again.
-        self._requeued: set[str] = set()
-        self._requeued_gate = threading.Lock()
 
     def _stopped(self) -> bool:
         return self._stop.is_set() or self._capacity.shutdown_requested
@@ -300,7 +295,7 @@ class BoundedSimulationRecordScheduler:
                     item = ready.get_nowait()
                 except queue.Empty:
                     return
-                if not self._run_lane_item(item, outer, ready):
+                if not self._run_lane_item(item, outer):
                     return
         finally:
             self._lane_exited()
@@ -321,29 +316,20 @@ class BoundedSimulationRecordScheduler:
                 item = ready.get_nowait()
             except queue.Empty:
                 return False
-            return self._run_lane_item(item, outer, ready, hold)
+            return self._run_lane_item(item, outer, hold)
         finally:
             hold.pass_on()
 
     def _run_lane_item(
-        self,
-        item: Mapping[str, object],
-        outer: bool,
-        ready: queue.Queue[Mapping[str, object]],
-        hold: _TurnHold | None = None,
+        self, item: Mapping[str, object], outer: bool, hold: _TurnHold | None = None
     ) -> bool:
         """Run one item; ``False`` retires the lane because the item failed.
 
         A lost lease ends only its item. The outer lane takes the next item (its
-        permit is a fresh claim, or the Flow's own); a child lane retires. An item
-        killed by the out-of-memory killer goes to the back of *ready*, so this
-        lane goes on even when every other lane already left.
+        permit is a fresh claim, or the Flow's own); a child lane retires.
         """
         try:
-            if self._run_item(item, hold):
-                with self._requeued_gate:
-                    self._requeued.add(str(item["work_item_id"]))
-                ready.put(item)
+            self._run_item(item, hold)
         except LeaseLostError as exc:
             if self._capacity.shutdown_requested:
                 self._fail_simulation_record(exc)
@@ -367,45 +353,30 @@ class BoundedSimulationRecordScheduler:
         self._capacity.cancel_waiters(_worker_failure_cause(exc))
         self._stop.set()
 
-    def _run_item(self, item: Mapping[str, object], hold: _TurnHold | None = None) -> bool:
-        """Run one item; ``True`` when its attempt was OOM-killed and must run again.
+    def _run_item(self, item: Mapping[str, object], hold: _TurnHold | None = None) -> None:
+        """Run one item.
 
         Under memory admission (*hold* is the start turn) the item's claim is
         admitted before the turn passes on.
         """
-        with self._requeued_gate:
-            requeued = item.get("work_item_id") in self._requeued
         with self._allocation_gate:
             attempt = self._allocate(item)
         with self._collision_permit(attempt.collision_key), self._lane_scope(attempt):
             # An item with no claim of its own runs under the Flow's claim.
-            memory = self._capacity.work_item_claim(item, alone=requeued)
+            memory = self._capacity.work_item_claim(item)
             if memory is None and hold is None:
                 with supervised_execution_scope(self._capacity.outer_scope(self._stop.is_set)):
                     self._execute(attempt, None)
-                return False
-            if memory is None:
+            elif memory is None:
                 assert hold is not None
-                killed = self._run_under_flow_claim(attempt, hold)
+                self._run_under_flow_claim(attempt, hold)
             else:
-                killed = self._run_own_claim(attempt, memory, hold, requeued=requeued)
-        if killed:
-            # The claim is released: the item queues again and takes the whole budget.
-            print(
-                f"[requeue] {_lane_label(attempt)}: {OOM_REQUEUE_REASON}; it runs again alone",
-                flush=True,
-            )
-        return killed
+                self._run_own_claim(attempt, memory, hold)
 
     def _run_own_claim(
-        self,
-        attempt: ScheduledAttempt,
-        memory: PlannedMemory,
-        hold: _TurnHold | None,
-        *,
-        requeued: bool,
-    ) -> bool:
-        """Run an item on a claim of its own; ``True`` when it was OOM-killed."""
+        self, attempt: ScheduledAttempt, memory: PlannedMemory, hold: _TurnHold | None
+    ) -> None:
+        """Run an item on a claim of its own, as its own Job attempt."""
         with (
             self._capacity.child_permit(
                 str(attempt.item["work_item_id"]),
@@ -414,27 +385,25 @@ class BoundedSimulationRecordScheduler:
                 attempt_directory=attempt.directory,
                 publish=lambda child: self._prepare_child(attempt, str(child)),
                 memory=memory,
-                queue_reason=OOM_REQUEUE_REASON if requeued else None,
                 tests=_item_tests(attempt.item),
             ) as permit,
             supervised_execution_scope(permit.scope),
-            self._own_job_attempt(requeued=requeued),
+            job_attempt(work_item=True),
         ):
             if hold is not None:
                 hold.pass_on()
             with self._failure_stops_record(permit.lease_health.lost.is_set):
-                return bool(self._execute(attempt, str(permit.child_execution_id)))
+                self._execute(attempt, str(permit.child_execution_id))
 
-    def _run_under_flow_claim(self, attempt: ScheduledAttempt, hold: _TurnHold) -> bool:
-        """Run an item on the Flow's claim until its shared build settles; ``True`` when killed.
+    def _run_under_flow_claim(self, attempt: ScheduledAttempt, hold: _TurnHold) -> None:
+        """Run an item on the Flow's claim until its shared build settles.
 
         The item's lane is prepared before the build, so its attempt names it. When the
         build settles, the executor calls ``build_settled``: the item takes a claim of its
         own that takes over the Flow's reservation and queue place, passes the turn on and
         runs as its own Job attempt. Those contexts live in *own*, which stays open until the
-        attempt returns: the coordinator decides on a requeue after the executor
-        returns, and it reads the item's own Job attempt. A kill during the build is the
-        Flow's and is not reported here.
+        attempt returns: the coordinator names a kill after the executor returns, and it
+        reads the item's own Job attempt. A kill during the build is the Flow's.
         """
         work_item_id = str(attempt.item["work_item_id"])
         taken: list[ChildPermit] = []
@@ -453,10 +422,7 @@ class BoundedSimulationRecordScheduler:
             with self._failure_stops_record(
                 lambda: any(permit.lease_health.lost.is_set() for permit in taken)
             ):
-                killed = self._execute(
-                    replace(attempt, build_settled=settled), str(lane.execution_id)
-                )
-        return bool(killed) and bool(taken)
+                self._execute(replace(attempt, build_settled=settled), str(lane.execution_id))
 
     def _take_own_claim(
         self,
@@ -483,8 +449,7 @@ class BoundedSimulationRecordScheduler:
         own.enter_context(supervised_execution_scope(permit.scope))
         taken.append(permit)
         hold.pass_on()
-        # An item under the Flow's claim was never killed under its own claim: it is armed.
-        own.enter_context(self._own_job_attempt(requeued=False))
+        own.enter_context(job_attempt(work_item=True))
 
     @contextmanager
     def _failure_stops_record(self, lease_lost: Callable[[], bool]):
@@ -499,17 +464,6 @@ class BoundedSimulationRecordScheduler:
             if _ends_record(exc, lease_lost()):
                 self._fail_simulation_record(exc)
             raise
-
-    @staticmethod
-    @contextmanager
-    def _own_job_attempt(*, requeued: bool):
-        """Run an item holding its own claim as its own Job attempt.
-
-        The first attempt is armed: a kill stops only this item. The requeued
-        attempt is the last one and never armed.
-        """
-        with job_attempt(stop_on_oom=not requeued, work_item=True):
-            yield
 
     def _lane_scope(self, attempt: ScheduledAttempt) -> AbstractContextManager[None]:
         """Scope terminal progress to this attempt when lanes run concurrently."""

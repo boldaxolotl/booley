@@ -64,7 +64,6 @@ from booley.flows.sim.verilator_coverage import (
     collect_test_run,
     not_run_test_run,
 )
-from booley.runtime.endpoint_execution import work_item_attempt_requeues
 
 from .bundle import BundleVerificationCache
 from .checkpoint import recover_simulation_checkpoint
@@ -369,9 +368,7 @@ class CoverageAggregateExecutor(SerialWorkExecutor):
         shared = self._shared.get(request.bundle_store.root)
         if shared is None:
             shared = self._build_shared(request)
-            # An OOM-killed build is built again when its item runs again (ADR 0087).
-            if not work_item_attempt_requeues(passed=shared.failure is None):
-                self._shared[request.bundle_store.root] = shared
+            self._shared[request.bundle_store.root] = shared
         return shared
 
     def _build_shared(self, request: WorkExecutionRequest) -> _SharedBuild:
@@ -449,7 +446,7 @@ class CoverageAggregateExecutor(SerialWorkExecutor):
             observations=[],
             elapsed=time.monotonic() - started,
             evidence=_coverage_evidence(request, outcome),
-            # The Test Runs carry the verdicts; the merge's grade only drives its OOM requeue.
+            # The Test Runs carry the verdicts; the merge's grade is the aggregate of theirs.
             grade=aggregate_grade(grades, complete=True),
         )
 

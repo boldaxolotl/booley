@@ -28,7 +28,6 @@ from booley.measurement.metrics_file import Bound, TableRules, TrackedMetric
 from booley.measurement.run_document import RunStatus, Verdict
 from booley.measurement.verdicts import measure_exit_code
 from booley.runtime import job_slots
-from booley.runtime.endpoint_execution import OOM_REQUEUE_REASON
 from tests.conftest import require_symlinks
 from tests.test_job_slots import FakeWorld, make_store, spawn
 
@@ -505,60 +504,6 @@ def test_close_settles_every_child_even_when_one_settlement_fails(
     assert fleet.child("b").settles == 1 and fleet.child("c").settles == 1
     assert "could not settle" in caplog.text
     assert fleet.live() == []
-
-
-def test_requeued_children_are_not_refused_and_report_their_final_attempt(
-    root_dir: Path, world: FakeWorld
-):
-    budget = 1000.0
-    fleet = Fleet(root_dir, world, slots=1)
-    store = fleet.store
-    names = list("abcdefghi")
-
-    def first_attempt(store: job_slots.SlotStore, pid: int) -> job_slots.SlotToken:
-        claim = job_slots.MemoryClaim(budget_mb=budget, reservation_mb=400)
-        return store.submit(job_slots.CLASS_MEMORY, pid=pid, memory=claim)
-
-    scheduler = fleet.scheduler(names, first_attempt)
-    scheduler.step(cancel=False)
-    assert fleet.started == names  # all nine started; seven of them wait
-    first, second = fleet.child("a"), fleet.child("b")
-    assert first.token is not None and second.token is not None
-    for child in (first, second):
-        assert store.refresh(child.token).state == job_slots.HOLDING  # type: ignore[arg-type]
-
-    # Both are killed for memory and claim again, alone: neither is refused behind the queue.
-    requeued: dict[str, job_slots.SlotToken] = {}
-    for child in (first, second):
-        store.release(child.token)  # type: ignore[arg-type]
-        claim = job_slots.MemoryClaim(budget_mb=budget, run_alone=True)
-        requeued[child.target] = store.submit(
-            job_slots.CLASS_MEMORY, pid=child.pid, memory=claim, queue_reason=OOM_REQUEUE_REASON
-        )
-    scheduler.step(cancel=False)
-    assert first.settles == 0 and second.settles == 0  # neither is finished while it waits
-    assert store.refresh(requeued["a"]).state == job_slots.QUEUED
-
-    # The waiting children run in queue order; then each final attempt runs alone.
-    for name in names[2:]:
-        child = fleet.child(name)
-        assert store.refresh(child.token).state == job_slots.HOLDING  # type: ignore[arg-type]
-        child.finish()
-        store.release(child.token)  # type: ignore[arg-type]
-    assert store.refresh(requeued["a"]).state == job_slots.HOLDING
-    first.finish(result(2, elapsed_s=7.0))  # the verdicts come from the final attempt
-    store.release(requeued["a"])
-    assert store.refresh(requeued["b"]).state == job_slots.HOLDING
-    second.finish(result(3, elapsed_s=9.0))
-    assert not scheduler.step(cancel=False)
-    outcome = scheduler.outcome()
-
-    assert outcome.status is RunStatus.COMPLETED
-    assert by_target(outcome) == dict.fromkeys(names, (Verdict.MET,))
-    walls = per_target(outcome, lambda measured: measured.run.wall_time_s)
-    assert walls["a"] == 7.0 and walls["b"] == 9.0
-    values = [run.run.values for run in outcome.tables]
-    assert [v.plain["warnings"] for v in values if v is not None] == [2, 3, *[0] * 7]
 
 
 def test_a_running_flow_waiting_for_a_work_item_claim_is_not_withdrawn(

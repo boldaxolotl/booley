@@ -944,47 +944,6 @@ def test_warm_bundle_cache_refuses_mutations_and_rehashes_metadata(
         verify_bundle_in_place(bundle, result, directory, cache)
 
 
-def _run_failed_shared_build_simulation_record(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, work_item_attempt: bool
-) -> dict[str, int]:
-    """Run two items sharing a failing build, its compiler OOM-killed inside one attempt."""
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    from booley.runtime.endpoint_execution import job_attempt, note_job_oom_kill
-
-    # Publish the results as the Simulation Record would for an item that took no claim of its own.
-    monkeypatch.setattr(
-        "booley.flows.sim.record.coordinator.work_item_attempt_requeues", lambda **_: False
-    )
-    counters = {"compile": 0, "launch": 0}
-    # An OOM-killed compiler is an infrastructure failure, which recovery never settles.
-    executor = _failed_shared_executor(
-        tmp_path / "engine-build", counters, note_job_oom_kill, infrastructure=True
-    )
-
-    with job_attempt(stop_on_oom=True, work_item=work_item_attempt):
-        _run_new_simulation_record(
-            tmp_path, monkeypatch, _named_manifest(("tail", "quick")), executor
-        )
-    return counters
-
-
-def test_requeued_attempt_rebuilds_the_shared_build_its_kill_failed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # The build was an OOM-killed work item attempt's own: a failure the item runs again
-    # for must not be cached, so each attempt compiles the variant itself.
-    item = _run_failed_shared_build_simulation_record(
-        tmp_path / "item", monkeypatch, work_item_attempt=True
-    )
-    # A build killed under the Flow's own attempt is cached as before: it compiles once.
-    flow = _run_failed_shared_build_simulation_record(
-        tmp_path / "flow", monkeypatch, work_item_attempt=False
-    )
-
-    assert item["compile"] == 2
-    assert flow["compile"] == 1
-
-
 def test_forty_test_runs_configure_their_shared_build_once(tmp_path: Path, monkeypatch) -> None:
     """Every lane after the first launches from the retained preparation (#4843)."""
     names = [f"t{index:02d}" for index in range(40)]

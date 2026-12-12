@@ -373,7 +373,7 @@ class MutationTestRun:
     #: The signal that killed the run when nobody in Booley sent it (the out-of-memory
     #: killer's SIGKILL); such a run says nothing about the Mutant. ``""`` for none.
     killed_by: str = ""
-    #: Why the out-of-memory kill that ended the final run is not retried; ``""`` for none.
+    #: Why the out-of-memory kill that ended the run says nothing about the Mutant; ``""`` for none.
     oom_kill: str = ""
 
 
@@ -1687,27 +1687,20 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         build_path: Path,
         mutation: tuple[MutationVariantPlan, int] | None = None,
     ) -> tuple[_Elaboration, str]:
-        """Build pristine source or one replacement in a fresh *build_path*; why a kill is final too.
+        """Build pristine source or one replacement in a fresh *build_path*; why a kill ended it.
 
         The build holds a Memory Reservation sized from the Target's history.
-        An OOM kill at the Sandbox's limit builds once more, alone, from scratch.
         """
 
-        def build(alone: bool) -> _Elaboration:
+        def build() -> _Elaboration:
             shutil.rmtree(build_path, ignore_errors=True)
             make_directories(build_path)
             with self._claims.hold(
-                lambda: self._build_job_request(target, work_dir),
-                build=True,
-                target=target,
-                alone=alone,
+                lambda: self._build_job_request(target, work_dir), build=True, target=target
             ):
                 return self._build_elab(target, work_dir, build_path, mutation)
 
-        name = f"{target} build" if mutation is None else f"{target} Mutant {mutation[1]} build"
-        return self._claims.run_retrying_oom(
-            build, lambda elab: oom_kill_of(elab.process), name=name
-        )
+        return self._claims.run_once(build, lambda elab: oom_kill_of(elab.process))
 
     @staticmethod
     def _build_job_request(target: str, work_dir: Path) -> JobRequest | None:
@@ -2129,21 +2122,17 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         request: JobRequest | None,
         launch: Callable[[CampaignUnit, ResourceLabel], MutationTestRun],
     ) -> MutationTestRun:
-        """Run one campaign unit on its own claim, once more alone after a kill at the Sandbox's limit."""
+        """Run one campaign unit on its own claim; a kill ends it, naming the kill."""
 
-        def attempt(alone: bool) -> MutationTestRun:
+        def attempt() -> MutationTestRun:
             # The wait for memory comes first, so it never counts in a duration or time limit.
-            with self._claims.hold(
-                lambda: request, build=False, target=target, tests=unit.tests, alone=alone
-            ):
+            with self._claims.hold(lambda: request, build=False, target=target, tests=unit.tests):
                 started = _monotonic()
                 run = launch(unit, _sim_run_label(target, request))
                 run.duration_s = _monotonic() - started
                 return run
 
-        run, oom_kill = self._claims.run_retrying_oom(
-            attempt, lambda run: oom_kill_of(run.process), name=f"{target} {unit.display_name}"
-        )
+        run, oom_kill = self._claims.run_once(attempt, lambda run: oom_kill_of(run.process))
         return replace(run, oom_kill=oom_kill)
 
     def _unit_job_request(

@@ -33,7 +33,6 @@ from booley.flows.sim.coverage_invocation import (
 )
 from booley.flows.sim.execution.contract import (
     SimulationArtifactEvidence,
-    SimulationInfrastructureFailure,
     SimulationPreview,
     SimulationTargetOutcome,
     SimulationTestOutcome,
@@ -513,11 +512,7 @@ def _handle(project: Path) -> SimpleNamespace:
 
 
 def _failed_shared_executor(
-    build_root: Path,
-    counters: dict[str, int],
-    on_compile: Callable[[], None] | None = None,
-    *,
-    infrastructure: bool = False,
+    build_root: Path, counters: dict[str, int]
 ) -> SimulationRecordExecutor:
     build_root.mkdir()
 
@@ -532,20 +527,10 @@ def _failed_shared_executor(
 
         def compile(self):
             counters["compile"] += 1
-            if on_compile is not None:
-                on_compile()
             return SimpleNamespace(passed=False)
 
         def finish_build_failure(self):
-            outcome = _failed_shared_outcome()
-            if not infrastructure:
-                return outcome
-            return replace(
-                outcome,
-                infrastructure_failure=SimulationInfrastructureFailure(
-                    "spawn", "the compiler was killed"
-                ),
-            )
+            return _failed_shared_outcome()
 
         def launch_bundle(self, *_args, **_kwargs):
             counters["launch"] += 1
@@ -1376,7 +1361,7 @@ def _interrupted_simulation_record(tmp_path, monkeypatch, runtime_execution_id):
     monkeypatch.setattr(
         endpoint_admission,
         "_acquire_memory_reservation",
-        lambda endpoint, _prepared, requeued=False: endpoint._claim_slot(),
+        lambda endpoint, _prepared: endpoint._claim_slot(),
     )
     _set_runtime_execution_id(monkeypatch, runtime_execution_id)
     monkeypatch.setenv("BOOLEY_RUN_ID", _SimulationRecordAdmissionEndpoint._invocation_id)
