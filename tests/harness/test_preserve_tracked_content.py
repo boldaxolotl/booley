@@ -50,14 +50,15 @@ def test_refresh_reports_pending_rewrites_without_writing(root: Path) -> None:
     gitignore = root / ".booley" / ".gitignore"
     config = root / ".booley" / "booley.toml"
     gitignore.write_bytes(b"custom/\n")
-    config.write_bytes(b"[project]\nname = 'x'\n")
+    pending = b"[project]\nname = 'x'\n\n[agent]\nauth = \"auto\"\n"
+    config.write_bytes(pending)
 
     statuses = _statuses(root)
 
     assert ("booley_dir", "warn") in statuses
     assert ("agent_config", "warn") in statuses
     assert gitignore.read_bytes() == b"custom/\n"
-    assert config.read_bytes() == b"[project]\nname = 'x'\n"
+    assert config.read_bytes() == pending
 
 
 def test_refresh_creates_missing_files_once(root: Path) -> None:

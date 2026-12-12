@@ -89,11 +89,11 @@ Try:
 - `booley bootstrap --check-only` reports `pending` and exits 1. Plain `booley
   init` before Bootstrap refuses, names `booley bootstrap`, and changes nothing.
   Run `booley bootstrap`; check-only now reports clean. Then run plain `booley
-  init` and choose the provider. Run `booley init --scaffold qa_uart` with flags
-  for Verilator sim and lint, a SystemVerilog TB and ASIC support: it asks
-  nothing, keeps `[agent]`, and reports its defaults. The scaffold's
-  `metrics.toml` holds only the two `[defaults.*]` lines and no table; `booley
-  measure` exits 2 with "nothing to measure".
+  init`: it asks nothing about Agent CLIs. Run `booley init --scaffold qa_uart`
+  with flags for Verilator sim and lint, a SystemVerilog TB and ASIC support: it
+  asks nothing, keeps what init recorded, and reports its defaults. The
+  scaffold's `metrics.toml` holds only the two `[defaults.*]` lines and no
+  table; `booley measure` exits 2 with "nothing to measure".
 - Repeat `init` and Bootstrap: source, config, generated state, images and skills must not
   drift. A repeated scaffold must keep authored files and Target names. Inspect the core,
   counter, skills and image.
@@ -101,7 +101,7 @@ Try:
   nothing; `--force` restores owned generated state and keeps a user sentinel
   file; `--seed` issues only this folder's Sandbox spec and writes nothing under
   `.devcontainer`; `--skip-credentials` touches no credentials; the
-  `--provider`/`--auth` choice matches the issued auth and client policy. `init`
+  `--auth` choice matches the issued auth and client policy. `init`
   inside a Booley-issued Sandbox gets an actionable refusal.
 - Break a run-owned managed resource and force-repair it: caches and sentinel survive, then
   check-only reports ready. Windows CRLF fixture: automatic LF reconciliation, the

@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from booley.config.sandbox import project_sandbox_image
-from booley.core import docker_cli
+from booley.core import booley_dir_parts, docker_cli
+from booley.core.booley_dir import create_t3_worktrees_folder
 from booley.core.boundary import BoundaryError
 from booley.core.project_identity import project_label_id
 from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
@@ -330,6 +331,7 @@ def prepare_up_request(workspace: Path) -> UpRequest:
     issued = validate_up_spec(workspace)
     profile = ops.requested_issued_license(workspace, issued.issuance)
     _preflight(issued.spec, license_required=profile is not None)
+    _prepare_t3_worktrees(issued.issuance)
     _warn_on_stale_sandbox_image(issued.spec, workspace)
     return UpRequest(
         issued.spec,
@@ -339,6 +341,19 @@ def prepare_up_request(workspace: Path) -> UpRequest:
         runtime_spec.labels(issued.issuance),
         license_relay.resources(workspace),
     )
+
+
+def _prepare_t3_worktrees(issuance: runtime_spec.Issuance) -> None:
+    """Give the Sandbox's bound Booley Directory a self-ignoring ``t3-worktrees/``."""
+    # validate_up_spec refuses a stamp whose bind source is absent or not canonical.
+    assert issuance.project_data_source is not None
+    booley_dir = Path(issuance.project_data_source)
+    try:
+        create_t3_worktrees_folder(booley_dir)
+    except OSError as exc:
+        raise SessionError(
+            f"cannot prepare {booley_dir_parts.T3_WORKTREES.under(booley_dir)}: {exc}"
+        ) from exc
 
 
 def _create_or_resume_session(workspace: Path, request: UpRequest, *, exists: bool) -> bool:

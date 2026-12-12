@@ -17,7 +17,6 @@ from booley.runtime import auth_token
 from tests.harness.git_support import git_stdout as _git
 from tests.subprocess_budget import run_bounded_child
 
-CLAUDE = init_cmd.AgentSelection("claude", "subscription")
 CORE_TEXT = "CAPI=2:\nname: example:lib:cpu:1.0\n"
 HOST_PRIVATE_ENVIRONMENT = (
     "HOME",
@@ -48,14 +47,13 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     yield root
 
 
-def _initialize(
-    root: Path, *, check_only: bool = False, agent: init_cmd.AgentSelection | None = None
-) -> list[StepResult]:
+def _initialize(root: Path, *, check_only: bool = False) -> list[StepResult]:
     """One Project Initialization run with fixed Sandbox Git facts; returns its records."""
     ctx = InitContext(
         project_root=root, interactive=False, show_step_banners=False, check_only=check_only
     )
     config = root / ".booley" / "booley.toml"
+    agent = init_cmd.AgentSelection({"claude": "subscription", "codex": "subscription"})
     request = init_cmd.ProjectInitialization(
         agent, config, lambda: init_cmd.ProjectFacts((2, 50, 0))
     )
@@ -82,9 +80,9 @@ def _repository_state(root: Path) -> dict[str, object]:
 
 
 def test_second_project_initialization_changes_nothing(project: Path) -> None:
-    first = _initialize(project, agent=CLAUDE)
+    first = _initialize(project)
     after_first = _repository_state(project)
-    second = _initialize(project, agent=CLAUDE)
+    second = _initialize(project)
 
     assert any(result.status == "ok" for result in first)  # the first run really did work
     assert _repository_state(project) == after_first
@@ -135,7 +133,7 @@ def test_project_initialization_runs_without_docker_or_host_private_state(
     assert [check_id for check_id, _fix in before] == ["guidance.links-unhealthy"]
     assert all("booley init" in fix for _check_id, fix in before)
 
-    results = _initialize(project, agent=CLAUDE)
+    results = _initialize(project)
 
     assert readiness_findings() == []  # the named command cleared the finding
     assert [result for result in results if result.status == "err"] == []

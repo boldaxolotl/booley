@@ -12,8 +12,8 @@ The parts outside it are installation and Host Bootstrap in
 the install guide at https://booley.dev/docs/install/ (host doc, not shipped),
 followed by Project Initialization with `booley init` in SETUP.md (host doc,
 not shipped). Host
-Bootstrap deploys this skill; Project Initialization records the Project's
-agent authentication policy before this design-aware work begins.
+Bootstrap deploys this skill; Project Initialization prepares the Project
+before this design-aware work begins.
 
 The model is **plan-first**: Step 0 gathers feasibility evidence and every
 decision the later steps need, refines them in a grilling session, and writes

@@ -63,7 +63,7 @@ Try:
 - Compare config/cores/guidance with the plan (every deviation stated). Run the Setup findings
   handoff and native-parity comparison; compare documented selector lists with real ones.
 - The `src/eth/lib/taxi -> ../../../` symlink is unchanged; sources resolve without a working host
-  symlink (Windows). Rerun plain `booley init`: no drift. Another run with the other provider:
+  symlink (Windows). Rerun plain `booley init`: no drift. Another run with `--auth api-key`:
   issued auth/client policy follows.
 - Image faults: changed dependency pin → stale image rebuilt; bounded
   post-setup hook in a new worktree prepared with `booley worktree prepare`

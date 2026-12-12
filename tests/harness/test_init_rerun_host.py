@@ -87,7 +87,7 @@ def _check_only(root: Path) -> int:
 _GUIDANCE = b"# Guidance\n\nUse LF.\n"
 
 
-_AGENT_TABLE = b'[agent]\ndefault = "claude"\nauth = "subscription"\n'
+_AGENT_TABLE = b'[agent]\nauth = "api_key"\n'
 
 
 _CONFIG_WITHOUT_AGENT = b"# user config\n[flows.sim]\nenabled = true\n"
@@ -103,7 +103,7 @@ def test_agent_selection_write_does_not_block_line_ending_repair(
         booley_dir, {"AGENTS.md": _GUIDANCE, "booley.toml": _CONFIG_WITHOUT_AGENT}
     )
 
-    assert _run_full_init(repo) == 0
+    assert _run_full_init(repo, auth="api_key") == 0
     assert "refusing to normalize" not in capsys.readouterr().out
 
     config = (booley_dir / "booley.toml").read_bytes()
@@ -240,7 +240,7 @@ class TestWindowsProjectDataLineEndings:
             booley_dir, {"AGENTS.md": _GUIDANCE, "booley.toml": _CONFIG_WITHOUT_AGENT}
         )
 
-        assert _run_full_init(repo) == 0
+        assert _run_full_init(repo, auth="api_key") == 0
         assert "refusing to normalize" not in capsys.readouterr().out
         assert (booley_dir / "booley.toml").read_bytes().endswith(_AGENT_TABLE)
         self._assert_safe_and_linked(repo, hardlink=force_hardlink_fallback)

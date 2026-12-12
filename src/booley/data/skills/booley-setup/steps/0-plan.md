@@ -761,12 +761,13 @@ separate columns (see "How a row resolves"). The standard checklist:
     Unattended: take the default, **`sim`, not `none`** for that identical-tool
     case, otherwise `none`; record `inferred` with confidence, **no star**
     (or `evidence-forced` where no tool matches).
-19. **Agent backend (billing)** — preserve the auth policy that `booley init`
-    already recorded in `[agent]`. Record the row as `pre-set` with that table
-    as evidence; the setup plan does not re-litigate it. Booley offers both
-    Agent CLIs and picks the first usable one, so the plan chooses no CLI.
-    When `auth` is missing, ask only for it and record it explicitly: the
-    codebase cannot reveal which account the user intends to bill.
+19. **Agent backend (billing)** — preserve any `auth` policy recorded in
+    `[agent]`; `booley init` records one only for `--auth api-key`. Record the
+    row as `pre-set` with that table as evidence; the setup plan does not
+    re-litigate it. Booley offers both Agent CLIs and picks the first usable
+    one, so the plan chooses no CLI. When `auth` is missing, ask only for it
+    and record it explicitly: the codebase cannot reveal which account the
+    user intends to bill.
 23. **Tech Cell Replacement** — one Project-wide mapping shared by all enabled
     synthesis Targets, with each Target recording only the subset it reaches.
     Record the Flow-supplied physical-library family and verified Liberty/LEF

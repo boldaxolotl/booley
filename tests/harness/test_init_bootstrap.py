@@ -37,7 +37,6 @@ def _args(**overrides: object) -> argparse.Namespace:
         "check_only": False,
         "force": False,
         "verbose": False,
-        "provider": None,
         "auth": None,
         "skip_credentials": True,
     }
@@ -242,7 +241,7 @@ def test_pending_bootstrap_stops_seed_but_not_its_check(
         assert reached == []
         return
     assert reached == [tmp_path]
-    assert "would record [agent] claude/subscription" in output
+    assert "no [agent] auth to record" in output
     # A pending finding is a warning row: an `err` row would turn the check into a failure.
     row = next(line for line in output.splitlines() if "bootstrap.resource" in line)
     assert "pending" in row and "!" in row and "✗" not in row
