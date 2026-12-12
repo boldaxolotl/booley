@@ -1,6 +1,7 @@
 """Project image transactions may only mutate their own descendants."""
 
 import os
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -555,6 +556,14 @@ def test_kept_manual_recipe_and_sibling_survive_convergence(tmp_path, monkeypatc
     assert lifecycle.planned_result(repeated, docker).status is lifecycle.Status.CURRENT
 
 
+def _pip_step(recipe: str) -> tuple[str, list[str]]:
+    joined = recipe.replace("\\\n", " ")
+    mount = re.search(r"^RUN (--mount=type=cache\S+)", joined, re.MULTILINE)
+    flags = re.search(r"pip install (.*?)-r ", joined)
+    assert mount and flags, f"no pip step with a type=cache mount in:\n{recipe}"
+    return mount[1], flags[1].split()
+
+
 def test_release_overlay_preserves_lone_user_requirements(tmp_path, monkeypatch):
     root = _project(tmp_path)
     docker = FakeDocker({})
@@ -578,6 +587,11 @@ def test_release_overlay_preserves_lone_user_requirements(tmp_path, monkeypatch)
     scope = lifecycle.ProjectImageScope(root)
     planned = lifecycle.plan(scope, docker=docker, artifact_policy=policy)
     assert not (directory / "Dockerfile").exists()
+    packaged = planned.nodes[-1].recipe
+    assert packaged.name == "Dockerfile.project-overlay"
+    # The packaged recipe and the generator must run the same cached pip step.
+    packaged_step = _pip_step(packaged.read_text(encoding="utf-8"))
+    assert packaged_step == _pip_step(lifecycle.project_image._dockerfile_body())
     prepared = lifecycle.prepare(
         planned, docker=docker, builder=_PreservingDependencyBuilder(root, docker)
     )
