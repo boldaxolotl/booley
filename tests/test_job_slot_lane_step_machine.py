@@ -5,8 +5,8 @@ the shared SQLite ``SlotStore`` and a stepped Booley Directory: a lane's
 execution record, its execution-owned claim, and every recovery are scheduling
 points that can fail as sharing violations. R has up to two lanes, each one
 thread that opens ``child_permit`` and takes commands (register or unregister a
-fake supervised process, shrink, renew, close), and a supervisor that runs one
-``recover_lost_children`` or ``cancel_waiters`` pass per operation. The
+fake supervised process, shrink, close), and a supervisor that runs one
+``cancel_waiters`` pass per operation. The
 standalone claimants' ``reap`` is the independent reaper, recovering with the
 real ``recover_execution`` (its ``/proc`` scan finds no process with a fresh
 marker, so it proves every lane tree empty).
@@ -60,7 +60,6 @@ from booley.core.atomic_files import atomic_write_json
 from booley.core.sharing_retry import read_file_bytes
 from booley.flows import endpoint_admission
 from booley.flows.endpoint_admission import AdmissionContext
-from booley.flows.sim.execution.contract import PreSimScopeStoppedError
 from booley.flows.sim.record import SimulationCheckpointWriter, coordinator
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.capacity import (
@@ -145,7 +144,7 @@ EXPLORATORY_SETTINGS = settings(
 _SLOTS = 2
 _CLAIM = MemoryClaim(budget_mb=2, reservation_mb=1)
 _ROLES = (job_slots.ROLE_INTERACTIVE, job_slots.ROLE_BACKGROUND)
-_OPERATIONS = ("submit", "refresh", "refresh", "renew", "renew", "release", "cancel", "reap")
+_OPERATIONS = ("submit", "refresh", "refresh", "release", "cancel", "reap")
 _MAX_TOKENS = 2
 _ADVANCES = ("step", "fault", "fault", "run", "run", "finish")
 _ACTORS = 3
@@ -256,15 +255,11 @@ class JobSlotStepMachine(RuleBasedStateMachine):
         return True
 
     def start_operation(self, actor: Actor, op: str, role: str, pick: int) -> Worker:
-        holders = [token for token in actor.tokens if token.is_holder]
-        if op == "renew" and not holders:
-            op = "refresh"
         if op in ("refresh", "release") and not actor.tokens:
             op = "submit"
         if op == "submit" and len(actor.tokens) >= _MAX_TOKENS:
             op = "release"
-        pool = holders if op == "renew" else actor.tokens
-        token = pool[pick % len(pool)] if pool else None
+        token = actor.tokens[pick % len(actor.tokens)] if actor.tokens else None
         operation = self._operation(actor, op, role, pick, token)
         worker = self.scheduler.start(actor, op, operation)
         if token is not None and op == "release":
@@ -297,7 +292,6 @@ class JobSlotStepMachine(RuleBasedStateMachine):
         operations: dict[str, Callable[[], Any]] = {
             "submit": submit,
             "refresh": refresh,
-            "renew": lambda: store.renew(token) if token is not None else False,
             "release": release,
             "cancel": lambda: store.cancel_waiter(self._cancel_target(pick)),
             "reap": lambda: store.reap(job_slots.CLASS_MEMORY),
@@ -515,7 +509,7 @@ _PARENT_EXECUTION = ExecutionId("a" * 32)
 _MAX_LANES = 2
 _MAX_REGISTERED = 2
 _SETTLE_STEPS = 400
-_COMMANDS = ("register", "register", "unregister", "unregister", "shrink", "renew", "close")
+_COMMANDS = ("register", "register", "unregister", "unregister", "shrink", "close")
 # Most rule picks do nothing special: a cancellation or a crash ends what the others build on.
 _RARE = 10
 # What a lane or the supervisor may end with: the checks judge the state it leaves.
@@ -810,8 +804,6 @@ class LaneStepMachine(JobSlotStepMachine):
         elif name == "shrink":
             lane.shrinks += 1
             record.store.shrink_reservation(permit.token, 0.5 if lane.shrinks == 1 else 0)
-        elif name == "renew":
-            record.store.renew(permit.token)
 
     def command_lane(self, lane: Lane, name: str) -> None:
         """Give an idle lane a command: ``unregister`` with nothing registered becomes ``register``,
@@ -825,23 +817,17 @@ class LaneStepMachine(JobSlotStepMachine):
             name = "unregister"
         self.scheduler.command(lane.worker, name)
 
-    def start_supervisor(self, which: str) -> Worker:
-        """One supervisor pass of R: it parks at its first filesystem or lock step."""
+    def start_supervisor(self) -> Worker:
+        """One cancellation pass of R: it parks at its first filesystem or lock step."""
         record = self.record
         capacity = record.capacity
-        if which == "cancel":
-            record.cancelled = True
+        record.cancelled = True
 
         def work() -> None:
-            try:
-                if which == "cancel":
-                    capacity.cancel_waiters("machine cancel")
-                else:
-                    capacity.recover_lost_children()
-            except _OUTCOMES:
-                pass
+            with contextlib.suppress(*_OUTCOMES):
+                capacity.cancel_waiters("machine cancel")
 
-        record.supervisor = self.scheduler.start(record, f"supervise-{which}", work)
+        record.supervisor = self.scheduler.start(record, "supervise-cancel", work)
         return record.supervisor
 
     # ------------------------------------------------------- lane scheduler
@@ -953,13 +939,6 @@ class LaneStepMachine(JobSlotStepMachine):
     def _registering_lanes(self) -> list[Lane]:
         return [lane for lane in self._idle_lanes() if len(lane.registered) == 1]
 
-    def _lost_lanes(self) -> list[Lane]:
-        return [
-            lane
-            for lane in self.record.lanes
-            if not lane.ended and lane.permit and lane.permit.lease_health.lost.is_set()
-        ]
-
     def _supervisor_free(self) -> bool:
         supervisor = self.record.supervisor
         return self._record_alive() and (supervisor is None or supervisor.state == "done")
@@ -1005,18 +984,12 @@ class LaneStepMachine(JobSlotStepMachine):
                 return
             self.scheduler.grant(worker)
 
-    @precondition(lambda self: self._supervisor_free() and bool(self._lost_lanes()))
-    @rule()
-    def recover_lost_children(self) -> None:
-        """The supervisor's recovery pass, once a lane's lease is lost."""
-        self.start_supervisor("recover")
-
     @precondition(lambda self: self._supervisor_free() and not self.record.cancelled)
     @rule(pick=st.integers(0, _RARE))
     def cancel_record(self, pick: int) -> None:
         """The supervisor's cancellation pass (rare: it ends admission for good)."""
         if pick == 0:
-            self.start_supervisor("cancel")
+            self.start_supervisor()
 
     @rule(seconds=st.integers(1, 61), pick=st.integers(0, 2 * _RARE))
     def advance_clock(self, seconds: int, pick: int) -> None:
@@ -1027,7 +1000,7 @@ class LaneStepMachine(JobSlotStepMachine):
     @precondition(lambda self: bool(self._registering_lanes()) or self._can_open_lane())
     @rule(which=st.integers(0, 99), lapse=st.booleans(), lead=st.integers(0, 2))
     def contend_record(self, which: int, lapse: bool, lead: int) -> None:
-        """A lane unregisters its last process, while every reaper and the supervisor recover it.
+        """A lane unregisters its last process, while every reaper recovers it.
 
         With *lapse* the lane's lease has run out. The lane takes *lead* steps, then the
         recoveries run to their ends: the lane's record write meets a recovery that began
@@ -1048,8 +1021,6 @@ class LaneStepMachine(JobSlotStepMachine):
             self.start_operation(actor, "reap", job_slots.ROLE_INTERACTIVE, 0)
             for actor in self._idle()
         ]
-        if self._supervisor_free():
-            recoveries.append(self.start_supervisor("recover"))
         for worker in recoveries:
             self.settled(worker)
 
@@ -1178,7 +1149,7 @@ class LaneStepMachine(JobSlotStepMachine):
         """Cancel the record, close its lanes, drain, then judge S and S2."""
         if self._record_alive():
             # First: a lane still waiting for admission stops only once the record is cancelled.
-            self.start_supervisor("cancel")
+            self.start_supervisor()
             self._close_lanes()
         super()._wind_down()
         self._check_executions_recovered()
@@ -1356,33 +1327,12 @@ def test_execution_record_checks_run_after_every_step(
         machine.teardown()
 
 
-def test_lock_waiters_let_the_holder_run(build_machine: Callable[[], LaneStepMachine]) -> None:
-    machine = build_machine()
-    lane = machine.start_lane()
-    assert lane.worker is not None
-    _run_lane_to_idle(machine, lane)
-    assert lane.permit is not None
-    # A lost lease keeps the lane from confirming it, so the supervisor may recover it.
-    lane.permit.lease_health.lost.set()
-    machine.scheduler.command(lane.worker, "close")
-    _step_until(machine, lane.worker, "open_write", "record.lock")  # inside mark_terminal's lock
-    supervisor = machine.start_supervisor("recover")
-    for _ in range(50):
-        machine._run_to_visible(supervisor)
-        if supervisor.pending is not None and supervisor.pending[0] == "wait":
-            break
-    assert supervisor.pending is not None and supervisor.pending[0] == "wait"
-    machine.scheduler.drain()
-    assert lane.ended
-    assert supervisor.state == "done"
-
-
 def test_a_cancel_withdraws_a_queued_lane_claim(
     build_machine: Callable[[], LaneStepMachine],
 ) -> None:
     machine = build_machine()
     lane, worker = _queue_lane(machine)
-    machine.scheduler.finish(machine.start_supervisor("cancel"))
+    machine.scheduler.finish(machine.start_supervisor())
     machine.scheduler.finish(worker)
     assert lane.permit is None and isinstance(lane.outcome, ClaimLostError)
     assert not [name for name in machine.read_entries() if name.startswith("w-")]
@@ -1397,11 +1347,10 @@ def test_a_cancel_after_a_waiting_lane_is_promoted_retires_it_as_an_abort(
     machine.scheduler.finish(release)
     machine.scheduler.finish(worker)  # promoted, it runs to its first command
     assert lane.idle and lane.permit is not None
-    machine.scheduler.finish(machine.start_supervisor("cancel"))
-    machine.command_lane(lane, "close")  # then the lane confirms its lease
+    machine.scheduler.finish(machine.start_supervisor())
+    machine.command_lane(lane, "close")
     machine.scheduler.finish(worker)
     assert isinstance(lane.outcome, ClaimAbortedError) and "cancellation" in str(lane.outcome)
-    assert not lane.permit.lease_health.lost.is_set()
     assert _lane_record(machine, lane)["terminal_cause"] == "orphan_recovered"
     assert [claim["execution_id"] for claim in _execution_claims(machine)] == [_PARENT_EXECUTION]
 
@@ -1464,37 +1413,7 @@ def test_a_lane_past_the_cancel_deadline_holds_the_outer_slot_within_lanes(
     assert machine.read_entries() == {}
 
 
-def test_a_failed_recovery_pass_still_holds_the_outer_slot_until_lanes_exit(
-    build_machine: Callable[[], LaneStepMachine], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    machine = build_machine()
-    machine.record.open_capacity(timeout=1.0)
-    run, _ = machine.start_idle(2)
-
-    def failing_recovery() -> None:
-        # The owner loop must survive a recovery error (for example a file error). Patched:
-        # no public entry point makes a lost child's recovery write fail.
-        raise OSError("recovery write failed")
-
-    monkeypatch.setattr(machine.record.capacity, "recover_lost_children", failing_recovery)
-    machine.supervise(run)
-    machine.world.advance(1.0)
-    machine.supervise(run)
-    assert isinstance(run.error, SimulationRecordSchedulingError)
-    assert "bounded shutdown" in str(run.error)
-    assert _flow_holds(machine)  # past the endpoint's release
-    machine._close_lanes()
-    assert machine.read_entries() == {}
-
-
-@pytest.mark.parametrize(
-    ("scenario", "reason"),
-    [("lease_lost", "lease lost"), ("token_missing", "Memory Reservation missing")],
-    ids=["lease_lost", "token_missing"],
-)
-def test_the_outer_lane_names_the_lost_slot(
-    build_machine: Callable[[], LaneStepMachine], scenario: str, reason: str
-) -> None:
+def test_the_outer_lane_names_the_lost_slot(build_machine: Callable[[], LaneStepMachine]) -> None:
     machine = build_machine()
     token = machine.record.flow_token
     assert token is not None
@@ -1512,16 +1431,14 @@ def test_the_outer_lane_names_the_lost_slot(
 
     items = machine.record.manifest.document["work_items"][:1]
     run, (item,) = machine.start_idle(1, items=items, finish=publish)
-    if scenario == "lease_lost":
-        token.lease_health.lost.set()
-    else:
-        job_slots.SlotStore(machine._slots_real).release(token)  # as a reaper would
+    job_slots.SlotStore(machine._slots_real).release(token)  # as a reaper would
     machine.supervise(run)  # its argument-less cancel_waiters must not mask the cause
     machine.close_item(run, item)
     (message,) = messages
-    assert "outer lane" in message and reason in message and token.path.name in message
+    assert "outer lane" in message and "Memory Reservation missing" in message
+    assert token.path.name in message
     machine.scheduler.drain()
-    assert scenario == "lease_lost" or job_slots.SlotStore(machine._slots_real).token_absent(token)
+    assert job_slots.SlotStore(machine._slots_real).token_absent(token)
 
 
 def test_normal_work_runtime_does_not_consume_the_shutdown_budget(
@@ -1541,15 +1458,6 @@ def _end_run(machine: LaneStepMachine, run: ScheduledRun) -> None:
     """Run what is left of *run*, its supervisor included, to the end."""
     machine.scheduler.drain(until_idle=True)
     assert run.worker is not None and run.worker.state == "done"
-
-
-def _tick(machine: LaneStepMachine, lane: Lane) -> None:
-    """One renewal tick of the lane's lease, which finds its entry gone."""
-    assert lane.permit is not None
-    record, token = machine.record, lane.permit.token
-    tick = machine.scheduler.start(record, "tick", lambda: record.store.renew(token))
-    machine.scheduler.finish(tick)
-    assert token.lease_health.lost.is_set()
 
 
 def test_equal_collision_keys_never_run_together(
@@ -1596,41 +1504,9 @@ def test_overlapping_lanes_finish_in_the_chosen_order_and_leave_no_child_claim(
     assert machine.read_entries() == {}
 
 
-def _execute_pre_cancelled_coverage(tmp_path):
-    from booley.flows.sim.record.coverage_execution import CoverageAggregateExecutor
-    from tests.flows.sim.simulation_record_test_support import (
-        _maximum_hook_selection_plan,
-        _request,
-    )
-
-    plan, _ = _maximum_hook_selection_plan(("alpha",))
-    store = SimulatorBundleStore(tmp_path / "coverage-cancel")
-    publish_record(store.root, plan.manifest, tmp_path)
-    request = _request(
-        store, plan.manifest, plan.manifest.document["work_items"][0], tmp_path, invocation=1
-    )
-
-    def must_not_spawn(*_args):
-        pytest.fail("pre-cancelled coverage must not construct or spawn execution")
-
-    executor = CoverageAggregateExecutor(plans={}, execution_factory=must_not_spawn)
-    executor.prepare_attempt(request)
-    try:
-        executor.execute(request)
-    except PreSimScopeStoppedError:
-        assert not list(store.root.glob("**/pre-sim/*.json"))
-        raise
-    pytest.fail("actual coverage scope gate must raise PreSimScopeStoppedError")
-
-
-@pytest.mark.parametrize("case", ["record_error", "coverage_scope_stop"])
-def test_a_lane_that_lost_its_lease_keeps_its_own_terminal_cause(
-    build_machine: Callable[[], LaneStepMachine],
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    case: str,
+def test_a_lane_whose_claim_was_reaped_keeps_its_own_terminal_cause(
+    build_machine: Callable[[], LaneStepMachine], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))  # for the coverage executor
     machine = build_machine()
     # Recovery never completes, so the terminal cause comes from the lane itself. Patched:
     # no public entry point makes a child's recovery fail.
@@ -1640,26 +1516,19 @@ def test_a_lane_that_lost_its_lease_keeps_its_own_terminal_cause(
     def finish(lane: Lane) -> None:
         if lane not in losers:
             return
-        if case == "coverage_scope_stop":
-            try:
-                _execute_pre_cancelled_coverage(tmp_path)
-            except PreSimScopeStoppedError as exc:
-                raise SimulationRecordCapacityError("scope stopped") from exc
         raise SimulationRecordCapacityError("unrelated publication failure")
 
     run, (lost, other) = machine.start_idle(2, finish=finish)
     losers.append(lost)
     assert lost.permit is not None and other.worker is not None
     job_slots.SlotStore(machine._slots_real).release(lost.permit.token)  # as a reaper would
-    _tick(machine, lost)
     machine.supervise(run)
     machine.close_item(run, lost)
     machine.command_lane(other, "close")
     machine.run_lanes(run, lambda: other.ended)
     _end_run(machine, run)
     assert isinstance(run.error, SimulationRecordCapacityError)
-    cause = "lease_lost" if case == "coverage_scope_stop" else "record_error"
-    assert _lane_record(machine, lost)["terminal_cause"] == cause
+    assert _lane_record(machine, lost)["terminal_cause"] == "record_error"
     assert _lane_record(machine, other)["terminal_cause"] == "completed"
     assert machine.read_entries() == {}
 
@@ -1680,7 +1549,7 @@ def test_a_child_token_left_after_terminal_proof_fails_the_record(
 
 
 @pytest.mark.parametrize("reaper", ["record", "other-process"])
-def test_reaping_a_terminal_lane_token_is_not_a_lost_lease(
+def test_reaping_a_terminal_lane_token_leaves_its_cause_completed(
     build_machine: Callable[[], LaneStepMachine], reaper: str
 ) -> None:
     machine = build_machine()
@@ -1697,12 +1566,6 @@ def test_reaping_a_terminal_lane_token_is_not_a_lost_lease(
         reap = machine.start_operation(machine.actors[0], "reap", ROLE_INTERACTIVE, 0)
     machine.scheduler.finish(reap)
     assert [c["execution_id"] for c in _execution_claims(machine)] == [_PARENT_EXECUTION]
-    _tick(machine, lane)
-    supervisor = run.worker
-    assert supervisor is not None
-    machine.scheduler.grant(supervisor)  # one pass, up to its end or a lock the lane holds
-    while supervisor.pending is not None and supervisor.pending[0] not in LOCK_WAIT_KINDS:
-        machine.scheduler.grant(supervisor)
     machine.run_lanes(run, lambda: lane.ended)
     _end_run(machine, run)
     assert run.error is None
