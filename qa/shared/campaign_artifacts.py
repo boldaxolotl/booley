@@ -100,6 +100,15 @@ def load_simulation_json(path: Path) -> tuple[dict[str, object], dict[str, objec
             isinstance(items, list) and all(isinstance(item, dict) for item in items),
             f"{path}: checkpoint work items are invalid",
         )
+    planned_ids = [
+        item.get("work_item_id")
+        for item in cast("list[dict[str, object]]", checkpoint["work_items"])
+    ]
+    state_ids = [
+        item.get("work_item_id")
+        for item in cast("list[dict[str, object]]", checkpoint["work_item_states"])
+    ]
+    _need(planned_ids == state_ids, f"{path}: checkpoint work item states disagree with the plan")
     record_id = projection.get("simulation_record_id")
     _need(
         isinstance(record_id, str) and bool(record_id),

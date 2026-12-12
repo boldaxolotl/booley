@@ -209,7 +209,7 @@ def _validate_coarse_inputs(
 def _manifest_document(
     invocation_id, execution_id, target, workload, suite, variant, planning_disclosures, work_items
 ):
-    # v4: every work item records its concrete Test Runs (ADR 0072).
+    # Every work item records its concrete Test Runs (ADR 0072).
     return finalize_manifest(
         {
             "$schema": SIMULATION_CHECKPOINT_SCHEMA,
