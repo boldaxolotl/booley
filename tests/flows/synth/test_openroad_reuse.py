@@ -35,6 +35,7 @@ from booley.mcp.base import EXIT_SUCCESS
 from booley.mcp.flow_adapter import flow_schema
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
+from tests.adapter_call_support import adapter_call
 from tests.canned_process_support import canned_command
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
 
@@ -204,7 +205,7 @@ class Bench:
     def run(self, *argv: str, target: str = TARGET) -> tuple[object, dict]:
         """One fresh ``booley flow synth`` invocation; returns (outcome, Target report)."""
         flow = self.flow = AsicSynthesizeFlow()
-        flow.parse_args(
+        adapter_call(flow).parse_args(
             [
                 "--target",
                 target,
@@ -714,7 +715,7 @@ def test_reservation_follows_the_synthesis_phases(
     bench.frontend = "slang" if scenario == "slang" else "sv2v"
     bench.run_fresh()  # core's OpenROAD slot now matches a rerun
     flow = AsicSynthesizeFlow()
-    flow.parse_args(
+    adapter_call(flow).parse_args(
         [
             "--target",
             f"{TARGET},core2",

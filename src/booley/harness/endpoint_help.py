@@ -56,9 +56,7 @@ class _HelpProbeParser(argparse.ArgumentParser):
                 return argparse.SUPPRESS
             raise _HelpRequestedError(self)
         if self.selections is not None and isinstance(action, EndpointProjectAction):
-            self.selections.append(
-                ProjectSelection(arg_strings[0], legacy="--work-dir" in action.option_strings)
-            )
+            self.selections.append(ProjectSelection(arg_strings[0]))
         if self.inert and not isinstance(action, argparse._SubParsersAction):
             return argparse.SUPPRESS
         return super()._get_values(action, arg_strings)

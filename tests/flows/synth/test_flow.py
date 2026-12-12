@@ -48,6 +48,7 @@ from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetResolutionError
+from tests.adapter_call_support import adapter_call
 from tests.canned_process_support import canned_command
 from tests.conftest import symlink_or_skip
 from tests.flows.synth.captured_yosys import load_capture
@@ -129,7 +130,7 @@ def state_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def flow_and_state(state_file: Path, tmp_path: Path):
     """Return (Flow, state_file) with common args parsed and state loaded."""
     flow = AsicSynthesizeFlow()
-    flow.parse_args(
+    adapter_call(flow).parse_args(
         [
             "--target",
             "lite",
@@ -511,11 +512,12 @@ class SynthCli:
         """Write ``[flows.synth]`` plus *body* into the Project's ``booley.toml``."""
         _write_execution_config(self.project, body)
 
-    def run(self, *argv: str, target: str = "lite") -> EndpointOutcome:
-        """Run the Flow on *target* through its CLI."""
+    def run(self, *argv: str, target: str = "lite", human: bool = False) -> EndpointOutcome:
+        """Run the Flow on *target* through its CLI; *human* runs it as a terminal user."""
+        directory = ["-C"] if human else ["--work-dir"]
         return self._drive(
-            lambda flow: flow.execute_cli(
-                ["--target", target, "--work-dir", str(self.project), *argv]
+            lambda flow: (flow if human else adapter_call(flow)).execute_cli(
+                ["--target", target, *directory, str(self.project), *argv]
             )
         )
 
@@ -1620,7 +1622,7 @@ def test_config_error_surfaces_as_infra_error(synth_cli: SynthCli) -> None:
     """
     synth_cli.config("synth_mode = true\n")
     flow = AsicSynthesizeFlow()
-    flow.parse_args(["--target", "lite", "--work-dir", str(synth_cli.project)])
+    adapter_call(flow).parse_args(["--target", "lite", "--work-dir", str(synth_cli.project)])
 
     metrics, output = flow._execute_target("lite")
 
@@ -1634,7 +1636,7 @@ def test_empty_selection_is_an_error(tmp_path: Path) -> None:
     (and the lenient test catalog has no ``list``), so only ``_run`` reaches the
     ``no Target selected`` refusal in ``ImplementationFlow._run``."""
     flow = AsicSynthesizeFlow()
-    flow.parse_args(["--target", "", "--work-dir", str(tmp_path)])
+    adapter_call(flow).parse_args(["--target", "", "--work-dir", str(tmp_path)])
 
     assert flow._run().exit_code == EXIT_ERROR
 
@@ -2664,7 +2666,7 @@ class TestSingleConfigRun:
             running = pool.submit(synth_cli.run)
             assert started.wait(hang_guard_s())
             try:
-                preview = dry_run.execute_cli(
+                preview = adapter_call(dry_run).execute_cli(
                     ["--target", "lite", "--work-dir", str(synth_cli.project), "--dry-run"]
                 )
                 assert marker.read_text(encoding="utf-8") == "live\n"
@@ -2790,7 +2792,7 @@ def test_timed_out_synthesis_returns_no_values_and_names_the_timeout_on_every_ro
     monkeypatch.setenv("BOOLEY_RUN_ID", RUN_ID)
     outer = synth_cli.project / "out"
     flow = AsicSynthesizeFlow()
-    flow.parse_args(["--target", "lite", "--work-dir", str(synth_cli.project)])
+    adapter_call(flow).parse_args(["--target", "lite", "--work-dir", str(synth_cli.project)])
     flow.begin_invocation()
     flow.args.report_dir = outer / "flow-reports"
     timed_out = SubprocessResult(
@@ -3111,7 +3113,13 @@ class TestBaselineFlow:
     export — never the caller's tree — so it works in both Ticket and
     a Developer Agent session (see also test_interactive_smoke)."""
 
-    def test_baseline_dual_run(self, synth_cli: SynthCli, capsys: pytest.CaptureFixture[str]):
+    def test_baseline_dual_run(
+        self,
+        synth_cli: SynthCli,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.delenv("BOOLEY_DIR")
         sha = _git_project(synth_cli.project)
         synth_cli.config('synth_mode = "physical"\n')
         synth_cli.resolution.resolve = _resolving(
@@ -3141,7 +3149,7 @@ class TestBaselineFlow:
         )
 
         outcome = synth_cli.run(
-            "--baseline", "HEAD", "--report-dir", "reports", target="lite,full"
+            "--baseline", "HEAD", "--report-dir", "reports", target="lite,full", human=True
         )
 
         assert outcome.exit_code == EXIT_SUCCESS
@@ -3537,7 +3545,7 @@ class TestIncompleteResourceResults:
         # it needs the baseline pass to fail after planning succeeded, and a real
         # checkout cannot make the second export creation fail after the first.
         flow = AsicSynthesizeFlow()
-        flow.parse_args(
+        adapter_call(flow).parse_args(
             [
                 "--work-dir",
                 str(tmp_path),
@@ -4944,7 +4952,7 @@ def test_synth_output_matches_golden(
     args += ["--report-dir", str(tmp_path / "reports")]
     if case == "baseline":
         args += ["--baseline", "v1.0"]
-    flow.parse_args(args)
+    adapter_call(flow).parse_args(args)
     baseline = SynthMetrics(area_kge=12.0, cells=100, wns_ns=0.5, elapsed_s=3.0)
     current = SynthMetrics(area_kge=12.3, cells=110, wns_ns=0.4, elapsed_s=4.0)
 

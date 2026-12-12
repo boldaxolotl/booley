@@ -17,6 +17,7 @@ import pytest
 
 from booley.core.models import AgentCallParams, AgentResult
 from booley.runtime.endpoint_execution import EndpointOutcome
+from tests.adapter_call_support import adapter_call
 from tests.mcp_tools.reviewer_support import (
     ScriptedAgent,
     guide_of,
@@ -708,7 +709,7 @@ def test_reviewer_executor_concurrency_matches_admitted_guide_fanout(
     from booley.specialists.reviewer import ReviewerSpecialist
 
     store = _setup_admitted_reviewer(project, monkeypatch, 2048)
-    reviewer = ReviewerSpecialist()
+    reviewer = adapter_call(ReviewerSpecialist())
 
     barrier = threading.Barrier(2, timeout=hang_guard_s())
     lock = threading.Lock()
@@ -760,7 +761,7 @@ def test_reviewer_executor_caps_workers_below_group_count_and_preserves_multifoc
     from booley.specialists.reviewer import ReviewerSpecialist
 
     store = _setup_admitted_reviewer(project, monkeypatch, 2048)
-    reviewer = ReviewerSpecialist()
+    reviewer = adapter_call(ReviewerSpecialist())
 
     # Multi-focus input: _primary_focus picks "bugs" deterministically at both admission and execution.
     observed: list[float | None] = []

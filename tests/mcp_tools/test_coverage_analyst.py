@@ -15,6 +15,7 @@ except ModuleNotFoundError:
 
 
 from booley.core.models import AgentResult
+from booley.flows.cli_selection import CliInvocation
 from booley.flows.sim.coverage_record import DurableTargetIdentity
 from booley.flows.sim.coverage_record_store import publish_coverage_record
 from booley.runtime.agents import (
@@ -37,6 +38,13 @@ from tests.flows.sim.test_coverage_record import _valid_document
 def sandbox_execution(monkeypatch):
     monkeypatch.setattr(
         "booley.runtime.runtime_context.container_only_error", lambda _command: None
+    )
+
+
+@pytest.fixture(autouse=True)
+def adapter_calls(monkeypatch):
+    monkeypatch.setattr(
+        CoverageAnalystSpecialist, "_cli_invocation", CliInvocation(transport=True)
     )
 
 

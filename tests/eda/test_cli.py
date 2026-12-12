@@ -121,34 +121,19 @@ def test_installation_grant_lifecycle_output(
     assert out == "Removed EDA installation 'vivado'.\n"
 
 
-def test_legacy_grant_list_is_hidden_and_warns(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_grant_list_is_an_unknown_command(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as help_exit:
         _eda(capsys, "grant", "--help")
     assert help_exit.value.code == 0
     assert "list" not in capsys.readouterr().out
 
-    project = _project(tmp_path / "project")
-    eda_grant_support.register_license()
-    eda_grant_support.add_grant(project, license_profile="registered")
-
-    code, out, err = _eda(capsys, "grant", "list")
-
-    assert code == 0
-    assert json.loads(out) == [
-        {
-            "installation": None,
-            "kind": "vivado",
-            "license_profile": "registered",
-            "project_root": str(project.resolve()),
-        }
-    ]
-    assert "deprecated" in err.lower()
-    assert "booley projects" in err
+    with pytest.raises(SystemExit) as unknown:
+        _eda(capsys, "grant", "list")
+    assert unknown.value.code == 2
+    assert "invalid choice: 'list'" in capsys.readouterr().err
 
 
-def test_pending_recovery_blocks_grant_list_and_completes_before_revoke(
+def test_pending_recovery_completes_before_revoke(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     project = _project(tmp_path / "project")
@@ -156,10 +141,6 @@ def test_pending_recovery_blocks_grant_list_and_completes_before_revoke(
     eda_grant_support.register_license()
     eda_grant_support.add_grant(project, license_profile="registered")
     issuance_invalidation.prepare(str(other.resolve()))
-
-    code, _, err = _eda(capsys, "grant", "list")
-    assert code == 2
-    assert "recovery is pending" in err
 
     assert _eda(capsys, "grant", "revoke", str(project), "--kind", "vivado")[0] == 0
     assert authority.load_state().grants == ()

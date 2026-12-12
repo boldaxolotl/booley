@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import logging
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +13,6 @@ from booley.flows.test_runs import MAX_SEED, TestRunNameError, parse_seed_reques
 
 from .mode import SimulationMode, parse_simulation_mode
 
-logger = logging.getLogger(__name__)
 # Feature Flag (ADR 0095, #5735); deleting the flag deletes the branch it gates.
 _VERBOSE_REMOVAL = "sim-verbose-removal"
 
@@ -45,8 +43,6 @@ class SimArguments(BuiltinArguments):
                     "mode",
                     "When omitted, use simulate for new Simulation Records; on resume omission is required because the manifest owns the workload.",
                 ),
-                HelpOption("_legacy_elab_only", ""),
-                HelpOption("_legacy_standalone", ""),
                 HelpOption(
                     "test",
                     "When omitted, use the configured suite and skip policy; on resume the manifest owns test selection. Cannot combine with --tests-file or --resume-from.",
@@ -140,7 +136,7 @@ class SimArguments(BuiltinArguments):
 
     @staticmethod
     def _add_elaboration_args(parser: Any) -> None:
-        """Add the canonical mode plus CLI-only compatibility aliases."""
+        """Add the canonical execution mode."""
         parser.add_argument(
             "--mode",
             type=parse_simulation_mode,
@@ -150,40 +146,6 @@ class SimArguments(BuiltinArguments):
             help="Execution mode: run tests, elaborate only, or elaborate then "
             "perform the standalone module sweep",
         )
-        parser.add_argument(
-            "--elab-only",
-            "--build-only",
-            dest="_legacy_elab_only",
-            action="store_true",
-            help=argparse.SUPPRESS,
-        )
-        parser.add_argument(
-            "--standalone", dest="_legacy_standalone", action="store_true", help=argparse.SUPPRESS
-        )
-
-    @staticmethod
-    def normalize(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-        """Normalize legacy mode flags into the single canonical selector.
-
-        Selection rules are checked once, by ``SimRequest``.
-        """
-        BuiltinArguments.normalize(args, parser)
-        legacy_requested = args._legacy_elab_only or args._legacy_standalone
-        if args.mode is not None and legacy_requested:
-            parser.error("--mode cannot be combined with legacy mode flags")
-        args._legacy_standalone_without_elab = (
-            args._legacy_standalone and not args._legacy_elab_only
-        )
-        if legacy_requested:
-            logger.warning(
-                "--elab-only, --build-only, and --standalone are deprecated; use --mode"
-            )
-        if args._legacy_elab_only and args._legacy_standalone:
-            args.mode = SimulationMode.ELAB_ONLY_STANDALONE
-        elif args._legacy_elab_only:
-            args.mode = SimulationMode.ELAB_ONLY
-        vars(args).pop("_legacy_elab_only")
-        vars(args).pop("_legacy_standalone")
 
     @staticmethod
     def _add_run_control_args(parser: Any) -> None:

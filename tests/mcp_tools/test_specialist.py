@@ -22,6 +22,7 @@ from booley.runtime.agents import (
 )
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.specialists.specialist import Specialist
+from tests.adapter_call_support import adapter_call
 from tests.booley_checkouts_support import assert_booley_dir_classified, enter_worktree
 from tests.runtime.test_execution_ports import FAR_RESET_MESSAGE
 from tests.sandbox_venue_fake import place
@@ -83,7 +84,7 @@ def test_reviewer_model_calls_use_the_raised_minimum():
     """The reviewer overrides ``_run`` without the base clamp, so every model call is raised here."""
     from booley.specialists.reviewer import ReviewerSpecialist
 
-    reviewer = ReviewerSpecialist()
+    reviewer = adapter_call(ReviewerSpecialist())
     reviewer.parse_args(["--timeout-ms", "300000"])
     assert reviewer.model_call_timeout_ms(300_000) == 600_000
     assert reviewer.timeout_seconds() == 600  # asked for 5m
@@ -108,7 +109,7 @@ def test_provider_exception_preserves_report_and_persists_traceback(
         # A provider failure cannot be provoked through the public path without a backend.
         patch.object(endpoint, "_invoke_agent", side_effect=RuntimeError(message)),
     ):
-        result = endpoint.execute_cli(
+        result = adapter_call(endpoint).execute_cli(
             [
                 "--work-dir",
                 str(tmp_path),
@@ -190,17 +191,21 @@ def _launch(endpoint: Specialist, tmp_path: Path, *extra: str) -> McpToolResult:
     state_file = tmp_path / "state.json"
     state_file.write_text("{}")
     with patch.dict(os.environ, _env_with_state(state_file)):
-        return endpoint.execute_cli(
-            [
-                "--work-dir",
-                str(tmp_path),
-                "--report-dir",
-                str(tmp_path / "reports"),
-                "--transcript-dir",
-                str(tmp_path / "transcripts"),
-                *extra,
-            ]
-        ).outcome
+        return (
+            adapter_call(endpoint)
+            .execute_cli(
+                [
+                    "--work-dir",
+                    str(tmp_path),
+                    "--report-dir",
+                    str(tmp_path / "reports"),
+                    "--transcript-dir",
+                    str(tmp_path / "transcripts"),
+                    *extra,
+                ]
+            )
+            .outcome
+        )
 
 
 @pytest.mark.parametrize(("asked_ms", "expected_s"), [(300_000, 600), (3_600_000, 3600)])

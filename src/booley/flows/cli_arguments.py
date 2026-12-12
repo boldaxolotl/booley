@@ -5,12 +5,7 @@ from pathlib import Path
 
 from booley.core.boundary import parse_positive_int_arg
 from booley.flows.cli_help import HelpGroup
-from booley.flows.cli_selection import (
-    EndpointProjectAction,
-    SelectionAction,
-    TimeoutAction,
-    parse_duration,
-)
+from booley.flows.cli_selection import EndpointProjectAction, TimeoutAction, parse_duration
 
 _TIMEOUT_HELP = (
     "Active-time budget in milliseconds for each Flow work unit. "
@@ -22,28 +17,12 @@ class HumanParser(argparse.ArgumentParser):
     """A person-facing endpoint parser; shared controls choose human actions for it."""
 
 
-def add_project_root_alias(
-    parser: argparse.ArgumentParser, dest: str, *, short: bool = False
-) -> None:
-    """Declare the hidden ``--project-root`` alias with its route-owned destination."""
-    parser.add_argument(
-        "--project-root",
-        *(("-p",) if short else ()),
-        dest=dest,
-        type=str,
-        action=SelectionAction,
-        default=argparse.SUPPRESS,
-        help=argparse.SUPPRESS,
-    )
-
-
 def add_project_args(parser: argparse.ArgumentParser, *, human: bool = False) -> None:
+    if human:
+        parser.set_defaults(work_dir=Path.cwd())
+        return
     parser.add_argument(
-        "--work-dir",
-        type=Path,
-        default=Path.cwd(),
-        action=EndpointProjectAction if human else "store",
-        help=argparse.SUPPRESS if human else "Working directory (worktree root)",
+        "--work-dir", type=Path, default=Path.cwd(), help="Working directory (worktree root)"
     )
 
 
@@ -66,12 +45,11 @@ def add_timeout_args(
     default: int | None = None,
     help_text: str = _TIMEOUT_HELP,
 ) -> None:
+    if human:
+        parser.set_defaults(timeout_ms=default)
+        return
     parser.add_argument(
-        "--timeout-ms",
-        type=parse_positive_int_arg,
-        default=default,
-        action=TimeoutAction if human else "store",
-        help=argparse.SUPPRESS if human else help_text,
+        "--timeout-ms", type=parse_positive_int_arg, default=default, help=help_text
     )
 
 
@@ -111,7 +89,3 @@ class BuiltinArguments:
             help="Resolve and validate the requested work without executing EDA tools",
         )
         add_timeout_args(parser, human=human)
-
-    @staticmethod
-    def normalize(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-        """Hook for concrete adapters with compatibility normalization."""

@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from tests.adapter_call_support import adapter_call
 from tests.flows.test_flow_base import EchoFlow, _flow_env
 from tests.oom_events_support import rising_oom_events
 
@@ -310,7 +311,7 @@ def _run_command_job(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str, *, limit_reached: bool
 ) -> tuple[list[str], ExecutionResult]:
     """A Job that runs *first*, then a plain command, while the container's OOM-kill count rises."""
-    flow = EchoFlow()
+    flow = adapter_call(EchoFlow())
     with patch.dict(os.environ, _flow_env()):
         flow.parse_args(["--target", "test", "--work-dir", str(tmp_path)])
     rising_oom_events(monkeypatch, limit_reached=limit_reached)

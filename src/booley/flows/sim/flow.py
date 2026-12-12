@@ -1555,15 +1555,7 @@ class SimulateFlow(
         return format_flow_display_label(self._requested_targets(), tests=cast(list[str], tests))
 
     def _validate_mode_args(self) -> EndpointOutcome | None:
-        """Refuse bare ``--standalone`` and run-stage arguments meaningless in elab-only mode."""
-        if self.args._legacy_standalone_without_elab:
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text=(
-                    "sim: --standalone alone is invalid; use --mode elab-only-standalone"
-                ),
-                refused=True,
-            )
+        """Refuse run-stage arguments meaningless in elab-only mode."""
         if not self._mode.elaborates_only:
             return None
         conflicts = (

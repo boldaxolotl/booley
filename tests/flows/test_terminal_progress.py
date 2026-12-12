@@ -32,6 +32,7 @@ from booley.flows.terminal_progress import (
     progress_lane,
 )
 from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult
+from tests.adapter_call_support import adapter_call
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.time_budget import hang_guard_s, scaled
 
@@ -209,12 +210,13 @@ def lint_pair(tmp_path, monkeypatch):
     return build
 
 
-def test_two_target_lint_progress_log_ownership(tmp_path, lint_pair, capsys):
+def test_two_target_lint_progress_log_ownership(tmp_path, monkeypatch, lint_pair, capsys):
     from booley.core.build_paths import work_root_for
     from booley.flows.base import SubprocessResult
 
     flow = lint_pair(lambda _: SubprocessResult(0))
-    result = execute_cli(flow, ["--work-dir", str(tmp_path), "--target", "lint_a,lint_b"])
+    monkeypatch.chdir(tmp_path)
+    result = execute_cli(flow, ["--target", "lint_a,lint_b"])
     assert result.exit_code == 0, result.outcome.report_text
     records = progress_logs(capsys.readouterr().err)
     expected = {
@@ -500,13 +502,14 @@ def test_cli_flags_do_not_change_shared_schema(flow_type):
 def test_cli_installs_only_at_human_adapter_boundary(tmp_path, monkeypatch, mode):
     from booley.flows.base import BuiltinFlow
 
+    monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
     monkeypatch.delenv(INVOCATION_ORIGIN_ENV, raising=False)
     if mode == "runtime":
         monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path))
     if mode == "transport":
         monkeypatch.setenv(INVOCATION_ORIGIN_ENV, "transport")
-    args = ["--target", "demo", "--work-dir", str(tmp_path)]
+    args = ["--target", "demo"]
     if mode == "quiet":
         args.append("-q")
     if mode == "dry-run":
@@ -527,7 +530,7 @@ def test_cli_installs_only_at_human_adapter_boundary(tmp_path, monkeypatch, mode
 @pytest.mark.parametrize("flow_type", BUILTINS)
 def test_all_builtin_boundary_commands_are_actually_observed(tmp_path, flow_type):
     flow = flow_type()
-    flow.parse_args(["--work-dir", str(tmp_path), "--target", "demo"])
+    adapter_call(flow).parse_args(["--work-dir", str(tmp_path), "--target", "demo"])
     sink = observer(tmp_path, flow=flow.name, tool_output=True)
     with sink.installed():
         result = boundary(
@@ -619,7 +622,7 @@ def prepare_synth_unit(flow, tmp_path, monkeypatch):
 
     from booley.flows.synth.backends.pipeline import StageCommand
 
-    flow.parse_args(["--work-dir", str(tmp_path), "--target", "demo"])
+    adapter_call(flow).parse_args(["--work-dir", str(tmp_path), "--target", "demo"])
     flow.begin_invocation()
     build = tmp_path / "synth"
     build.mkdir()
@@ -656,7 +659,7 @@ def prepare_fpga_unit(flow, tmp_path, monkeypatch):
     # Private seam: same as prepare_synth_unit, for Vivado.
     from booley.flows.fpga.flow import _PreparedFpgaCommand
 
-    flow.parse_args(["--work-dir", str(tmp_path), "--target", "demo"])
+    adapter_call(flow).parse_args(["--work-dir", str(tmp_path), "--target", "demo"])
     log = tmp_path / "demo.runs" / "impl_1" / "runme.log"
     script = (
         f"import pathlib; p=pathlib.Path({str(log)!r}); p.parent.mkdir(parents=True);"
@@ -752,7 +755,7 @@ def test_keyboard_interrupt_reaps_and_preserves_original_exception(tmp_path, mon
 
 def test_missing_executable_records_no_command_start(tmp_path):
     flow = LintFlow()
-    flow.parse_args(["--work-dir", str(tmp_path), "--target", "demo"])
+    adapter_call(flow).parse_args(["--work-dir", str(tmp_path), "--target", "demo"])
     sink = observer(tmp_path, flow="lint", tool_output=True)
     with sink.installed():
         assert boundary(flow, [str(tmp_path / "missing-tool")]).returncode == -1
@@ -1335,7 +1338,8 @@ def test_tty_two_target_lint_leaves_compact_output(tmp_path, monkeypatch, lint_p
     screen = Screen(tty=True)  # the Flow's stdout verdict and the observer share one terminal
     monkeypatch.setattr(sys, "stderr", screen)
     monkeypatch.setattr(sys, "stdout", screen)
-    result = execute_cli(flow, ["--work-dir", str(tmp_path), "--target", "lint_a,lint_b"])
+    monkeypatch.chdir(tmp_path)
+    result = execute_cli(flow, ["--target", "lint_a,lint_b"])
     assert result.exit_code == 0, result.outcome.report_text
     assert "[booley-progress]" not in screen.getvalue()
     logs = ", ".join(str(work_root_for(tmp_path, "lint", t) / "run.log") for t in LINT_TARGETS)

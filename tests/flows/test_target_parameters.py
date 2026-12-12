@@ -6,6 +6,7 @@ import pytest
 
 from booley.flows import target_parameters as parameters
 from booley.runtime.runtime_context import RuntimeLocation
+from tests.adapter_call_support import adapter_call
 from tests.sandbox_venue_fake import place
 
 
@@ -69,7 +70,7 @@ def test_synthesis_flow_plans_declared_parameter_types(tmp_path, monkeypatch, ca
     )
     (tmp_path / "demo.core").write_bytes(core.encode())
     args = ["--work-dir", str(tmp_path), "--target", "synth", "--dry-run"]
-    assert AsicSynthesizeFlow().execute_cli(args).exit_code == 0
+    assert adapter_call(AsicSynthesizeFlow()).execute_cli(args).exit_code == 0
     plan, _ = json.JSONDecoder().raw_decode(capsys.readouterr().out)
     (unit,) = plan["work_units"]
     assert {

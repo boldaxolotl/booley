@@ -28,6 +28,7 @@ from booley.flows.synth.backends import pipeline as syn_make
 from booley.flows.synth.backends.yosys import core as syn_core
 from booley.flows.synth.timing import StaTimingConfig
 from booley.flows.target_parameters import ParameterValue
+from tests.adapter_call_support import adapter_call
 from tests.conftest import symlink_or_skip
 
 
@@ -657,7 +658,7 @@ def _run_fake_tools(tmp_path: Path, monkeypatch, spec, scripts: dict[str, str], 
         dataclasses.replace(spec, liberty=pdk / "cells.lib"), _build_dir(tmp_path)
     )
     flow = AsicSynthesizeFlow()
-    flow.parse_args(["--target", "dut", "--work-dir", str(tmp_path)])
+    adapter_call(flow).parse_args(["--target", "dut", "--work-dir", str(tmp_path)])
     flow.begin_invocation()
     # Private seam: the public entry point resolves a FuseSoC Target before it runs
     # the stages; these tests start from a configured plan.

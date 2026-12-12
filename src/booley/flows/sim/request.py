@@ -45,7 +45,6 @@ class SimRequest(FlowRequest):
     # Raw coverage: apply no approved waivers (requires ``coverage``).
     no_waivers: bool = False
     no_kill: bool = False
-    _legacy_standalone_without_elab: bool = False
 
     def __post_init__(self) -> None:
         super().__post_init__()

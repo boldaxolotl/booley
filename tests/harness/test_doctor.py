@@ -56,6 +56,7 @@ from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.runtime.sandbox_spec import SandboxSpec
 from booley.runtime.session import incontainer_setup, session_issuance
 from booley.targets.catalog import TargetCatalog
+from tests.adapter_call_support import adapter_call
 from tests.agent_call_fake import install_agent
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git, linked_worktree
 from tests.conftest import symlink_or_skip
@@ -190,7 +191,7 @@ def test_plain_doctor_lint_dry_run_judges_the_toplevel(
             scoped.setenv("BOOLEY_CONTAINER", "1")
             scoped.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "logs"))
             place(scoped, RuntimeLocation.ISSUED_SANDBOX)
-            outcome = LintFlow().execute_cli(values).outcome
+            outcome = adapter_call(LintFlow()).execute_cli(values).outcome
         return subprocess.CompletedProcess(cmd, outcome.exit_code, outcome.report_text, "")
 
     monkeypatch.setattr(doctor.subprocess, "run", run)
@@ -2709,7 +2710,11 @@ def test_doctor_fails_synth_configure_errors(tmp_path, monkeypatch, utilization,
         if "booley.flows.synth" not in cmd or "--dry-run" not in cmd:
             return real_run(cmd, **kwargs)
         a = [str(tmp_path) if "/" in c else c for c in cmd]
-        out = AsicSynthesizeFlow().execute_cli(a[a.index("booley.flows.synth") + 1 :]).outcome
+        out = (
+            adapter_call(AsicSynthesizeFlow())
+            .execute_cli(a[a.index("booley.flows.synth") + 1 :])
+            .outcome
+        )
         return subprocess.CompletedProcess(cmd, out.exit_code, "", out.report_text)
 
     monkeypatch.setattr(doctor.subprocess, "run", run)

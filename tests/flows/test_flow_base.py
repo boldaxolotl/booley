@@ -24,6 +24,7 @@ from booley.flows.base import BooleyFlow, SubprocessResult
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS, McpToolResult
 from booley.runtime.endpoint_execution import ExecutionResult
 from booley.runtime.runtime_context import RuntimeLocation
+from tests.adapter_call_support import adapter_call
 from tests.memory_budget_support import fail_budget
 from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import STALL_DUMP_S
@@ -73,7 +74,7 @@ def test_child_io_runs_in_its_directory_with_one_log(tmp_path: Path) -> None:
         "print(os.environ['STAGE_VALUE'], flush=True)\n"
     )
     flow = EchoFlow()
-    flow.parse_args(["--target", "test", "--work-dir", str(tmp_path)])
+    adapter_call(flow).parse_args(["--target", "test", "--work-dir", str(tmp_path)])
     child = ChildIo(directory=build, log=build / "stage.log", env={"STAGE_VALUE": "from-env"})
 
     result = flow._execute([sys.executable, "-c", script], child=child)
@@ -118,7 +119,7 @@ def _run_command(
         monkeypatch.setenv("BOOLEY_DIR", str(root))
     flow = CommandFlow()
     flow.command = command
-    result = flow.execute_cli(
+    result = adapter_call(flow).execute_cli(
         ["--work-dir", str(root), "--target", "t", "--report-dir", str(root / "reports")]
     )
     return result, flow.seen
@@ -132,7 +133,7 @@ class TestBooleyFlowExecution:
         place(monkeypatch, RuntimeLocation.HOST)
         flow = CommandFlow()
         flow.command = ["false"]
-        exit_code = flow.main(["--target", "test", "--work-dir", str(tmp_path)])
+        exit_code = adapter_call(flow).main(["--target", "test", "--work-dir", str(tmp_path)])
 
         assert exit_code == EXIT_ERROR
         assert flow.seen == []
@@ -177,9 +178,9 @@ class TestBooleyFlowExecution:
         args = ["--work-dir", str(session_runtime), "--target", "t"]
         args += ["--report-dir", str(session_runtime / "reports")]
 
-        flow.execute_cli(args)
+        adapter_call(flow).execute_cli(args)
         report_clock(1000.0)
-        flow.execute_cli(args)
+        adapter_call(flow).execute_cli(args)
 
         report = json.loads((session_runtime / "reports" / "command_tool.json").read_text())
         assert report["elapsed_s"] == 0.0
@@ -272,7 +273,7 @@ class TestOpenRunLog:
         log_dir = tmp_path / "not" / "there" / "yet"
         flow = EchoFlow()
         with patch.dict(os.environ, _flow_env()):
-            flow.parse_args(["--target", "test", "--work-dir", str(tmp_path)])
+            adapter_call(flow).parse_args(["--target", "test", "--work-dir", str(tmp_path)])
 
         # Private seam: the Flows open the log inside their own run, after Target
         # resolution and a toolchain build, so only a direct call controls the
@@ -361,7 +362,7 @@ class TestTimeoutKillsTheWholeTree:
 
         flow = HangFlow()
         with patch.dict(os.environ, _flow_env()):
-            flow.parse_args(["--target", "test", "--work-dir", str(tmp_path)])
+            adapter_call(flow).parse_args(["--target", "test", "--work-dir", str(tmp_path)])
         return flow
 
     @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")

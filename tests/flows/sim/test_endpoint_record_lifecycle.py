@@ -9,8 +9,6 @@ from typing import Any
 
 import pytest
 
-_WORK_DIR_NOTICE = "booley: --work-dir is deprecated; use --project instead (removal after one compatibility release)\n"
-
 from booley.flows.sim.adapter_transport import (
     AdapterResult,
     AdapterTestResult,
@@ -23,6 +21,7 @@ from booley.flows.sim.record import collect_pre_sim_firings
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.runtime.runtime_context import RuntimeLocation
+from tests.adapter_call_support import adapter_call
 from tests.conftest import symlink_or_skip
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.launched_work import launched_work
@@ -399,7 +398,7 @@ def test_cli_discloses_committed_manifest_before_executor(
             observed.append(manifest)
         return NativeExecution()
 
-    flow = SimulateFlow(coverage_execution=execution)
+    flow = adapter_call(SimulateFlow(coverage_execution=execution))
     result = flow.execute_cli(argv)
     assert result.exit_code == 0
     output = capsys.readouterr()
@@ -455,7 +454,7 @@ def test_cli_recovery_paths_survive_failures(
         if boundary == failure:
             raise KeyboardInterrupt()
 
-    flow = SimulateFlow(coverage_execution=execution)
+    flow = adapter_call(SimulateFlow(coverage_execution=execution))
     with inject_faults(checkpoint):
         if failure in {"before:manifest_commit", "after:manifest_commit", "interrupt"}:
             with pytest.raises(KeyboardInterrupt):
@@ -500,7 +499,7 @@ def test_same_flow_second_failure_does_not_reuse_manifest(
         if armed and boundary == "before:manifest_commit":
             raise OSError("publication failed")
 
-    flow = SimulateFlow(coverage_execution=lambda *_args: NativeExecution())
+    flow = adapter_call(SimulateFlow(coverage_execution=lambda *_args: NativeExecution()))
     with inject_faults(fail):
         first = flow.execute_cli(argv)
         manifest_line = next(
@@ -551,7 +550,7 @@ def test_ordinary_cli_manifest_and_card_paths(
 ) -> None:
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     plan = _plan(tmp_path, kind="cocotb_batch", cocotb=True)
-    flow = SimulateFlow()
+    flow = adapter_call(SimulateFlow())
     # Private seam: the cocotb card execution has no public Project fixture.
     monkeypatch.setattr(flow, "_ordinary_simulation_record_plan", lambda *_args, **_kwargs: plan)
     seen: list[Path] = []
@@ -650,16 +649,13 @@ def test_cli_manifest_is_flushed_before_execution(
 
     def execution(*_args):
         assert stream.pending == ""
-        manifest = Path(
-            stream.getvalue()
-            .removeprefix(_WORK_DIR_NOTICE)
-            .strip()
-            .removeprefix("Simulation Record manifest: ")
-        )
+        manifest = Path(stream.getvalue().strip().removeprefix("Simulation Record manifest: "))
         assert manifest.is_absolute() and manifest.is_file()
         return NativeExecution()
 
-    result = SimulateFlow(coverage_execution=execution).execute_cli(["--quiet", *argv])
+    result = adapter_call(SimulateFlow(coverage_execution=execution)).execute_cli(
+        ["--quiet", *argv]
+    )
     assert result.exit_code == 0
 
 
@@ -680,7 +676,7 @@ def test_partial_publication_discloses_only_committed_target(
         raise AssertionError("work must wait for every manifest")
 
     with inject_faults(checkpoint):
-        result = SimulateFlow(coverage_execution=executor).execute_cli(argv)
+        result = adapter_call(SimulateFlow(coverage_execution=executor)).execute_cli(argv)
     output = capsys.readouterr()
     assert result.exit_code == 2
     assert output.err.count("Simulation Record manifest: ") == 1
@@ -846,7 +842,7 @@ def test_public_cycle_metadata_survives_publication_faults(tmp_path, monkeypatch
     flow = _public_cycle_flow(simulation_record, monkeypatch)
     writes = _cycle_publication_fault(flow, monkeypatch, failure)
     reports = tmp_path / "reports"
-    result = flow.execute_cli(
+    result = adapter_call(flow).execute_cli(
         ["--target", "sim", "--work-dir", str(tmp_path), "--report-dir", str(reports)]
     )
     report = json.loads((reports / "sim.json").read_text())
@@ -1181,7 +1177,7 @@ def _ordinary_public_hook_fixture(tmp_path, monkeypatch):
     (project / ".booley/tests.toml").write_text('[sim_a]\ntests = ["a", "b"]\n')
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    flow = SimulateFlow()
+    flow = adapter_call(SimulateFlow())
     # Publication tests must allow for Git for Windows shell startup under CI load.
     execution = SimulationExecution(
         invoke=_subprocess_invoker(project),

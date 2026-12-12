@@ -3448,7 +3448,7 @@ def test_session_owner_selection_routes(tmp_path, monkeypatch, capsys, route):
     elif route == "global-long":
         argv = ["--project", str(linked), *argv]
     else:
-        flag = "-p" if route == "leaf-short" else "--project-root"
+        flag = "-C" if route == "leaf-short" else "--project"
         argv = ["session", "down", flag, str(linked)]
     assert run_cli(monkeypatch, argv) == 0
     if "validate" in argv:

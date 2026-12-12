@@ -17,6 +17,7 @@ import pytest
 from booley.core.models import AgentCallParams, AgentResult
 from booley.specialists.reviewer import ReviewerSpecialist
 from booley.specialists.specialist_workspace import isolated_agent_workspace, restore_result_paths
+from tests.adapter_call_support import adapter_call
 from tests.mcp_tools.reviewer_support import (
     ScriptedAgent,
     guide_of,
@@ -872,7 +873,7 @@ def test_the_callers_event_callback_reaches_the_agent_call_unchanged(
 ) -> None:
     """A caller's callback, or none, reaches the agent call as given."""
     agent = install_agent(monkeypatch)
-    endpoint = ReviewerSpecialist()
+    endpoint = adapter_call(ReviewerSpecialist())
     endpoint.parse_args(_review_argv(tmp_path, "rtl", "bugs", "rtl/dut.sv"))
     params = endpoint._single_review_params("bugs", None)
 

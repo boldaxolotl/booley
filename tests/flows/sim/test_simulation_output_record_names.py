@@ -33,6 +33,7 @@ from booley.runtime import owned_scratch
 from booley.runtime.pid import capture_process_identity
 from booley.specialists import coverage_analyst as coverage_analyst_module
 from booley.specialists.coverage_analyst import CoverageAnalystSpecialist
+from tests.adapter_call_support import adapter_call
 from tests.flows.sim.simulation_record_boundary import run_simulation_record_sim
 from tests.flows.sim.simulation_record_test_support import coverage_invocation
 from tests.flows.sim.test_flow import PASS_PROCESS
@@ -129,7 +130,7 @@ def test_coverage_analyst_takes_the_record_argument_parameter_and_environment(
 
     record = tmp_path / "coverage.json"
     analyst = CoverageAnalystSpecialist()
-    analyst.parse_args(["--work-dir", str(tmp_path), "--record", str(record)])
+    adapter_call(analyst).parse_args(["--work-dir", str(tmp_path), "--record", str(record)])
     assert analyst.args.record == record
 
     schema = flow_schema(CoverageAnalystSpecialist())

@@ -139,12 +139,12 @@ def _flow_argv(container: str, *, timeout_ms: int) -> list[str]:
         "booley.flows.fpga",
         "--target",
         "fpga",
-        "--work-dir",
+        "-C",
         "/work",
         "--report-dir",
         "/work/report",
-        "--timeout-ms",
-        str(timeout_ms),
+        "--timeout",
+        f"{timeout_ms // 1000}s",
     ]
 
 

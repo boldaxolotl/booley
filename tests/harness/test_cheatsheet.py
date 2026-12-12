@@ -18,6 +18,7 @@ from booley.runtime.paths import cheatsheet_path, skills_dir
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.sandbox_venue_fake import place
 
+SECTION_FLAGS = tuple(cheatsheet.section_flags(slug)[0] for slug in cheatsheet.section_slugs())
 SAMPLE = """## Booley: Quick Reference
 
 preamble line
@@ -173,8 +174,7 @@ class TestCheatCommand:
         monkeypatch.setattr(colors, "COLORS_ENABLED", color)
 
     @pytest.mark.parametrize(
-        "section",
-        [pytest.param(name, id=f"{name}-tty80") for name in (*cheatsheet.section_slugs(), "all")],
+        "section", [pytest.param(name, id=f"{name}-tty80") for name in (*SECTION_FLAGS, "all")]
     )
     def test_every_section_fits_the_width_budget(self, cheat, monkeypatch, section):
         budget = 80
@@ -186,7 +186,7 @@ class TestCheatCommand:
         widest = max(colors.len_visible(line) for line in lines)
         assert widest <= budget, f"--{section} has a {widest}-column line (budget {budget})"
 
-    @pytest.mark.parametrize("section", (*cheatsheet.section_slugs(), "all"))
+    @pytest.mark.parametrize("section", (*SECTION_FLAGS, "all"))
     def test_no_trailing_whitespace_or_blank_runs(self, cheat, monkeypatch, section):
         self._stub_terminal(monkeypatch, tty=False)
 
@@ -221,7 +221,7 @@ class TestCheatCommand:
 
         assert "`" not in raw
         assert colors.accent("booley targets") in raw
-        flags = [cheatsheet.section_flags(slug)[0] for slug in cheatsheet.section_slugs()]
+        flags = list(SECTION_FLAGS)
         column = 2 + len("--") + max(map(len, flags)) + 2
         rows = [i for i, line in enumerate(lines) if line.startswith("  --")]
         assert len(rows) == len(flags)
@@ -239,7 +239,7 @@ class TestCheatCommand:
             assert continuation and lines[sandbox + 1][column] != " "
 
     def test_project_files_separate_basic_and_custom_inputs(self, cheat):
-        out = cheat("--project").out
+        out = cheat("--project-files").out
         basic, custom = out.split("Custom tool files", maxsplit=1)
         for path in ("booley.toml", "tests.toml", "doctor-waivers.toml", "AGENTS.md"):
             assert path in basic

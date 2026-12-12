@@ -16,6 +16,7 @@ from booley.core.models import AgentCallParams
 from booley.evidence.review_vocabulary import ORIGIN_PRE_EXISTING
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.specialists.reviewer import ReviewerSpecialist
+from tests.adapter_call_support import adapter_call
 from tests.agent_call_fake import Script, ScriptedAgent, play
 from tests.agent_call_fake import install_agent as install_scripted
 
@@ -85,6 +86,6 @@ def run_review(
     argv: Sequence[str], endpoint: ReviewerSpecialist | None = None
 ) -> tuple[EndpointOutcome, ReviewerSpecialist]:
     """``parse_args`` then the public run of a Reviewer (a new one unless given)."""
-    endpoint = endpoint or ReviewerSpecialist()
+    endpoint = adapter_call(endpoint or ReviewerSpecialist())
     endpoint.parse_args(list(argv))
     return endpoint.prepare_endpoint_invocation().run(None), endpoint

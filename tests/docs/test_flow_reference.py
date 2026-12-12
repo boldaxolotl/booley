@@ -51,8 +51,7 @@ def _shared_section() -> str:
 @pytest.mark.parametrize("flow_type", FLOW_TYPES, ids=lambda flow_type: flow_type.name)
 def test_flow_reference_lists_every_long_cli_option(flow_type: type[Any]) -> None:
     flow = flow_type()
-    # Read the person-facing parser: its hidden (help=SUPPRESS) compatibility
-    # aliases, such as --timeout-ms and --work-dir, are deliberately undocumented.
+    # Read the person-facing parser.
     parser_options = {
         option
         for action in build_parser(flow, human=True)._actions

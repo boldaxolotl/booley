@@ -127,10 +127,6 @@ def _tests_file(tmp_path: Path, text: str) -> list[str]:
     [
         (["--test", "a", "--tests-file", "f.txt"], "--test and --tests-file are mutually"),
         (["--resume-from", "m.json", "--mode", "elab-only"], "--resume-from cannot be combined"),
-        (
-            ["--resume-from", "m.json", "--elab-only"],
-            "--resume-from cannot be combined with --mode",
-        ),
         (["--no-waivers"], "--no-waivers requires --coverage"),
         (
             ["--resume-from", "m.json", "--seed", "3", "--mode", "elab-only"],

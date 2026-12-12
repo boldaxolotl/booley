@@ -14,6 +14,7 @@ from booley.flows.base import FlowMechanics, SubprocessResult
 from booley.flows.lint.flow import LintFlow
 from booley.fusesoc import target_setup
 from booley.runtime.endpoint_execution import ExecutionResult
+from tests.adapter_call_support import adapter_call
 from tests.canned_process_support import canned_command
 from tests.subprocess_budget import run_bounded_child
 
@@ -95,7 +96,7 @@ def install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> LintRun:
                 lambda handle, build_root, **_kwargs: resolved(handle, build_root),
             )
         argv = ["--target", target, "--work-dir", str(work_dir or tmp_path), *args]
-        return LintFlow().execute_cli(argv), commands
+        return adapter_call(LintFlow()).execute_cli(argv), commands
 
     return run
 

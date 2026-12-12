@@ -14,6 +14,7 @@ from booley.harness import booley as booley_cli
 from booley.mcp import catalog
 from booley.mcp.registry import discover_mcp_tools
 from booley.runtime.runtime_context import RuntimeLocation
+from tests.adapter_call_support import adapter_call
 from tests.sandbox_venue_fake import place
 
 
@@ -21,7 +22,7 @@ def test_cli_parses_every_mutation_flag(tmp_path) -> None:
     from booley.flows.mutation.flow import MutationFlow
     from booley.flows.mutation.request import MutationRequest
 
-    request = MutationFlow().parse_args(
+    request = adapter_call(MutationFlow()).parse_args(
         [
             "--work-dir",
             str(tmp_path),
@@ -51,7 +52,9 @@ def test_cli_parses_every_mutation_flag(tmp_path) -> None:
 def test_cli_defaults_leave_count_scope_and_threshold_to_the_run(tmp_path) -> None:
     from booley.flows.mutation.flow import MutationFlow
 
-    request = MutationFlow().parse_args(["--work-dir", str(tmp_path), "--target", "sim_soc"])
+    request = adapter_call(MutationFlow()).parse_args(
+        ["--work-dir", str(tmp_path), "--target", "sim_soc"]
+    )
 
     assert (request.scope, request.count, request.min_detected, request.seed) == (
         None,
@@ -66,7 +69,7 @@ def test_count_rejects_text_that_is_not_auto_or_an_integer(tmp_path, capsys) -> 
 
     for bad_count in ("abc", "many", "0", "-3", "1.5"):
         with pytest.raises(SystemExit) as exit_info:
-            MutationFlow().parse_args(
+            adapter_call(MutationFlow()).parse_args(
                 ["--work-dir", str(tmp_path), "--target", "sim_soc", "--count", bad_count]
             )
         stderr = capsys.readouterr().err

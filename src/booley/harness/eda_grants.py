@@ -11,12 +11,6 @@ from booley.runtime import lifecycle_lock, session
 class GrantCoordinator:
     """Serialize grant changes with durable Runtime invalidation."""
 
-    def recovery_pending(self) -> bool:
-        try:
-            return session.shared_recovery_blocks_command(read_only=True)
-        except RuntimeError as exc:
-            raise authority.AuthorityError(str(exc)) from exc
-
     def add(
         self, project: Path, kind: str, *, installation: str | None, license_profile: str | None
     ) -> authority.ProjectGrant:

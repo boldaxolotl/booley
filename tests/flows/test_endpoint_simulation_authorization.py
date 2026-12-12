@@ -11,6 +11,7 @@ import pytest
 from booley.flows.sim.flow import SimulateFlow, SimulationMode
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.targets.domain import TargetHandle
+from tests.adapter_call_support import adapter_call
 from tests.flows.invocation_doubles import prepare_as
 
 
@@ -40,7 +41,6 @@ def test_refusal_precedes_build_timeout(
         mode=SimulationMode.SIMULATE,
         work_dir=tmp_path,
         resume_from=None if resume is None else tmp_path / "manifest.json",
-        _legacy_standalone_without_elab=False,
     )
     monkeypatch.setattr(  # boundary: skips Target resolution; this test drives authorization only
         flow, "_selected_target_handles", lambda: (handle,)
@@ -87,7 +87,6 @@ def test_invalid_pre_run_commands_refuse_in_preflight(
         work_dir=tmp_path,
         coverage=False,
         resume_from=None,
-        _legacy_standalone_without_elab=False,
     )
     monkeypatch.setattr(  # boundary: skips Target resolution; this test drives authorization only
         flow, "_selected_target_handles", lambda: (handle,)
@@ -116,7 +115,7 @@ def test_state_backed_simulation_preflight_rejection_reaches_stderr(
         EndpointOutcome(exit_code=2, report_text="Simulation preflight rejected"),
     )
 
-    execution = flow.execute_cli(
+    execution = adapter_call(flow).execute_cli(
         [
             "--target",
             "demo",

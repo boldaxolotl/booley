@@ -38,6 +38,7 @@ from booley.runtime.supervised_execution import (
     SupervisedExecutionScope,
     supervised_execution_scope,
 )
+from tests.adapter_call_support import adapter_call
 from tests.flows.test_flow_base import EchoFlow, _flow_env
 from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import run_bounded_child
@@ -81,7 +82,7 @@ def flow(tmp_path: Path) -> EchoFlow:
 
     echo = EchoFlow()
     with patch.dict(os.environ, _flow_env()):
-        echo.parse_args(["--target", "test", "--work-dir", str(tmp_path)])
+        adapter_call(echo).parse_args(["--target", "test", "--work-dir", str(tmp_path)])
     return echo
 
 
@@ -108,7 +109,7 @@ def run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     def run_command(command: list[str]) -> SubprocessResult:
         command_flow = CommandFlow()
         command_flow.command = command
-        command_flow.execute_cli(["--target", "test", "--work-dir", str(tmp_path)])
+        adapter_call(command_flow).execute_cli(["--target", "test", "--work-dir", str(tmp_path)])
         assert command_flow.result is not None
         return command_flow.result
 
@@ -304,7 +305,7 @@ def test_synth_history_threads_equal_the_openroad_thread_count(tmp_path, monkeyp
 
     synth = AsicSynthesizeFlow()
     with patch.dict(os.environ, _flow_env()):
-        synth.parse_args(["--target", "core", "--work-dir", str(tmp_path)])
+        adapter_call(synth).parse_args(["--target", "core", "--work-dir", str(tmp_path)])
     synth.begin_invocation()
     synth._execution_role = "baseline"  # no reuse slot
     argv_log = tmp_path / "tools.argv"
@@ -326,7 +327,7 @@ def test_synth_history_threads_equal_the_openroad_thread_count(tmp_path, monkeyp
 def test_synth_kill_line_in_a_stage_log_is_an_own_kill(tmp_path, monkeypatch):
     synth = AsicSynthesizeFlow()
     with patch.dict(os.environ, _flow_env()):
-        synth.parse_args(["--target", "core", "--work-dir", str(tmp_path)])
+        adapter_call(synth).parse_args(["--target", "core", "--work-dir", str(tmp_path)])
     synth.begin_invocation()
     synth._execution_role = "baseline"  # no reuse slot
     plan = _synth_tool_fakes(tmp_path, monkeypatch, tmp_path / "tools.argv")

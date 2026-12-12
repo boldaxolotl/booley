@@ -35,6 +35,7 @@ from booley.runtime.platform_paths import docker_mount_path
 from booley.runtime.sandbox_spec import SandboxSpec
 from booley.runtime.session import session_issuance, session_runtime
 from booley.targets.catalog import TargetCatalog
+from tests.adapter_call_support import adapter_call
 from tests.docker_cli_guard import docker_cli_absent
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.git_support import git, repository
@@ -182,7 +183,7 @@ def test_baseline_uses_worktree_and_leaves_tree_untouched(tmp_path: Path) -> Non
     marker.write_text("// uncommitted edits — MUST survive\n", encoding="utf-8", newline="\n")
     before = marker.read_text(encoding="utf-8")
 
-    tool = AsicSynthesizeFlow()
+    tool = adapter_call(AsicSynthesizeFlow())
     tool.parse_args(["--work-dir", str(repo), "--target", "synth_default", "--baseline", "HEAD~1"])
     seen_work_dirs: list[Path] = []
 

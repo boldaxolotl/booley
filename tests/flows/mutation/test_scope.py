@@ -16,6 +16,7 @@ import pytest
 from booley.flows.mutation.flow import MutationFlow
 from booley.runtime.endpoint_execution import EXIT_ERROR, EXIT_SUCCESS, EndpointOutcome
 from booley.runtime.runtime_context import RuntimeLocation
+from tests.adapter_call_support import adapter_call
 from tests.flows.mutation.test_flow import (
     _DEFAULT_SCOPE_CORE,
     _SCOPE,
@@ -87,7 +88,7 @@ def _main(
     # Private seam: the fake build stages only `rtl/*.sv`, so a faked campaign cannot
     # materialize the vendored and generated scope entries the passing cases name.
     with patch.object(MutationFlow, "_generate", side_effect=_reach):
-        code = MutationFlow().main(
+        code = adapter_call(MutationFlow()).main(
             ["--work-dir", str(root), "--report-dir", str(reports), "--target", target, *args]
         )
     captured = capsys.readouterr()
@@ -289,7 +290,7 @@ def test_only_mutation_enablement_turns_mutation_off(
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     argv = ["--work-dir", str(root), "--report-dir", str(tmp_path / "reports")]
 
-    outcome = MutationFlow().execute_cli([*argv, "--target", "sim", *args]).outcome
+    outcome = adapter_call(MutationFlow()).execute_cli([*argv, "--target", "sim", *args]).outcome
 
     assert outcome.report_text == "mutation is disabled ([flows.mutation].enabled = false)."
     assert (outcome.exit_code, outcome.refused) == (EXIT_ERROR, True)

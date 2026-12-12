@@ -91,23 +91,22 @@ def test_invalid_duration(value):
         parse_duration(value)
 
 
+REMOVED = {"--project-root", "-p", "--work-dir", "--timeout-ms"}
+
+
 def option_actions(parser):
     return {option: action for action in actions(parser) for option in action.option_strings}
 
 
-def assert_controls(parser, *, timeout=False):
+def assert_controls(parser, *, timeout=False, retained=frozenset()):
     controls = option_actions(parser)
     assert not {"--directory", "--time-limit"} & controls.keys()
     assert {"-C", "--project"} <= controls.keys()
-    for option in ("--project-root", "--work-dir", "--timeout-ms"):
-        if option in controls:
-            assert controls[option].help == argparse.SUPPRESS
-        assert option not in parser.format_help()
+    assert controls.keys() & REMOVED == retained
     # A shared destination must not acquire another visible spelling.
     shared = {controls["--project"].dest, "timeout_ms", "dry_run", "verbose", "json"}
-    approved = {"-C", "--project", "--project-root", "-p", "--work-dir"} | {
+    approved = {"-C", "--project", *retained} | {
         "--timeout",
-        "--timeout-ms",
         "--dry-run",
         "-v",
         "--verbose",
@@ -130,7 +129,11 @@ def test_recursive_command_inventory():
         if route and (cli.COMMAND_PROJECT_BINDINGS[route[0]] is cli.ProjectBinding.INDEPENDENT):
             assert "--project" not in option_actions(parser)
         else:
-            assert_controls(parser)
+            # `session prepare --project-root` stays: an earlier issued spec passes it.
+            assert_controls(
+                parser,
+                retained={"--project-root"} if route == ("session", "prepare") else frozenset(),
+            )
     # New nested routes require an explicit ownership/compatibility decision.
     nested = {
         "session": {"up", "enter", "pair", "down", "status", "validate", "prepare", "refresh"},
@@ -165,10 +168,10 @@ SELECTORS = "multiple Project selectors are not supported"
     [
         (["-C", ".", "targets", "-C", "../b"], SELECTORS),
         (["targets", "-C", ".", "-C", "../b"], SELECTORS),
-        (["session", "-C", ".", "down", "-p", "../b"], SELECTORS),
-        (["doctor", "--project-root", ".", "--project", "../b"], SELECTORS),
+        (["session", "-C", ".", "down", "--project", "../b"], SELECTORS),
+        (["doctor", "-C", ".", "--project", "../b"], SELECTORS),
         (["flow", "-C", ".", "lint", "-C", "../b"], SELECTORS),
-        (["flow", "lint", "--project=.", "--work-dir", "../b"], SELECTORS),
+        (["flow", "lint", "--project=.", "-C", "../b"], SELECTORS),
         (["-C", ".", "bootstrap"], "--project is unsupported for bootstrap"),
         (["-C", ".", "run"], "`booley run` is not available"),
         (["-C", ".", "board"], "`booley board` is not available"),
@@ -179,11 +182,44 @@ def test_project_conflicts_and_exclusions(projects, argv, diagnostic, monkeypatc
     assert diagnostic in capsys.readouterr().err
 
 
-def test_discovery_precedence_and_literal_aliases(projects, monkeypatch):
+@pytest.mark.parametrize(
+    "argv, message",
+    [
+        pytest.param(
+            ["doctor", "--project-root", "../b"], "--project-root", id="doctor-project-root"
+        ),
+        pytest.param(["host", "doctor", "-p", "../b"], "-p", id="host-doctor-p"),
+        pytest.param(
+            ["cleanup", "--project-root=../b", "preview", "--run-id", "r"],
+            "--project-root=../b",
+            id="cleanup-project-root",
+        ),
+        pytest.param(["cheat", "--project", "--flows"], None, id="cheat-bare-project"),
+    ],
+)
+def test_removed_root_spellings_are_usage_errors(projects, monkeypatch, capsys, argv, message):
+    place(monkeypatch, RuntimeLocation.HOST)
+    calls = record_dispatch(monkeypatch, "doctor", "host", "cleanup", "cheat")
+    assert run_booley(monkeypatch, *argv) == 2
+    expected = (
+        f"unrecognized arguments: {message}" if message else "--project: expected one argument"
+    )
+    assert expected in capsys.readouterr().err
+    assert calls == []
+
+
+@pytest.mark.parametrize("option", ["--work-dir", "--timeout-ms"])
+def test_removed_flow_spellings_are_usage_errors(projects, capsys, option):
+    with pytest.raises(SystemExit) as error:
+        parse_request(LintFlow(), ["--target", "demo", option, "1"])
+    assert error.value.code == 2
+    assert f"unrecognized arguments: {option}" in capsys.readouterr().err
+
+
+def test_discovery_precedence(projects, monkeypatch):
     a, b = projects
     monkeypatch.setenv("RTL_PROJECT_ROOT", str(a))
     assert BooleyPaths.from_ambient(resolve_selection(b / "rtl")).checkout_dir == b / ".booley"
-    assert resolve_selection(b / "rtl", legacy=True) == b / "rtl"
     assert discover_project_root(b / "rtl") == a
 
 
@@ -230,24 +266,23 @@ def test_real_handlers_run_in_the_selected_checkout(projects, monkeypatch, capsy
 
 
 @pytest.mark.parametrize(
-    "argv, selected, notices",
+    "argv, selected",
     [
-        (["-C../b", "session", "status"], 1, 0),
-        (["session", "status", "--project=../b"], 1, 0),
-        (["session", "down", "--project-root", "../b"], 1, 1),
-        (["doctor", "--project-r", "../b"], 1, 1),
-        (["cleanup", "preview", "--run-id", "r", "-C", "../b/rtl"], 1, 0),
-        (["upgrade", "status", "-C", "../b"], 1, 0),
-        (["init", "-C", "../b/rtl"], 1, 0),
-        (["auth", "--status", "-C", "../b/rtl"], 1, 0),
-        (["cheat", "--project=../b", "--project-files"], 1, 0),
-        (["cheat", "--project", "--project", "--flows"], 0, 1),
-        (["session", "enter", "--", "git", "-C", "x", "status"], 0, 0),
-        (["shell", "--", "tool", "--project", "x"], 0, 0),
+        (["-C../b", "session", "status"], 1),
+        (["session", "status", "--project=../b"], 1),
+        (["session", "down", "--project", "../b"], 1),
+        (["doctor", "--project", "../b"], 1),
+        (["cleanup", "preview", "--run-id", "r", "-C", "../b/rtl"], 1),
+        (["upgrade", "status", "-C", "../b"], 1),
+        (["init", "-C", "../b/rtl"], 1),
+        (["auth", "--status", "-C", "../b/rtl"], 1),
+        (["cheat", "--project=../b", "--project-files"], 1),
+        (["session", "enter", "--", "git", "-C", "x", "status"], 0),
+        (["shell", "--", "tool", "--project", "x"], 0),
     ],
 )
 def test_dispatch_hands_the_selected_checkout_to_the_handler(
-    projects, monkeypatch, capsys, argv, selected, notices
+    projects, monkeypatch, argv, selected
 ):
     # `booley doctor` runs in the Sandbox; the other commands here run on the host.
     sandbox = argv[0] == "doctor"
@@ -257,7 +292,6 @@ def test_dispatch_hands_the_selected_checkout_to_the_handler(
     )
     assert run_booley(monkeypatch, *argv) == 0
     assert [root for _, root in calls] == [projects[selected]]
-    assert capsys.readouterr().err.count("is deprecated") == notices
     if "--" in argv:  # The payload is opaque: its selector-like words reach the handler.
         args = calls[0][0]
         field = "shell_cmd" if args.command == "shell" else "exec_cmd"
@@ -270,10 +304,10 @@ def test_tail_selection_matches_endpoint_parse(projects):
     def parser():
         return build_cli_parser(LintFlow(), CliInvocation())
 
-    for tail in [*SELECTED_TAILS, ["--work-dir", "../b", "--target", "demo"]]:
+    for tail in SELECTED_TAILS:
         found = tail_project_selections(parser(), tail)
         real = parser().parse_args(tail[1:] if tail[:1] == ["--"] else tail).work_dir
-        assert [resolve_selection(i.value, legacy=i.legacy) for i in found] == [real], tail
+        assert [resolve_selection(i.value) for i in found] == [real], tail
     for tail in (["--target", "demo", "-C"], ["--target", "demo", "--", "-C", "../b"]):
         assert tail_project_selections(parser(), tail) == []
 
@@ -293,14 +327,12 @@ def test_tail_selection_ignores_payload_text():
     "options, expected",
     [
         (["--timeout", "5s"], 5000),
-        (["--timeout-ms", "5000"], 5000),
-        (["--timeout-ms", "1"], 1),
         ([], None),
         (["--timeout", "5s", "-q"], 5000),
         (["--timeout", "5s", "--quiet"], 5000),
     ],
 )
-def test_builtin_control_matrix(projects, options, expected, capsys):
+def test_builtin_control_matrix(projects, options, expected):
     flow = LintFlow()
     before = flow_schema(flow)
     request = parse_request(flow, ["--project", "../b", "--target", "demo", *options])
@@ -308,20 +340,11 @@ def test_builtin_control_matrix(projects, options, expected, capsys):
     assert flow_schema(flow) == before
     assert request.timeout_ms == expected
     assert not any(key.startswith(("_cli_", "_console")) for key in vars(request))
-    assert bool(capsys.readouterr().err) == ("--timeout-ms" in options)
 
 
-@pytest.mark.parametrize(
-    "options",
-    [
-        ["--timeout", "5s", "--timeout-ms", "5000"],
-        ["--timeout", "5s", "--timeout", "6s"],
-        ["--timeout-ms", "1", "--timeout-ms", "2"],
-    ],
-)
-def test_duplicate_timeout(options):
+def test_duplicate_timeout():
     with pytest.raises(SystemExit):
-        parse_request(LintFlow(), ["--target", "demo", *options])
+        parse_request(LintFlow(), ["--target", "demo", "--timeout", "5s", "--timeout", "6s"])
 
 
 def test_transport_schema_and_cli_remain_unchanged(projects, monkeypatch, capsys):
@@ -359,8 +382,6 @@ def test_plugin_controls(projects):
             refuses(["-C", str(projects[1])])
     normalize_endpoint_args(args)
     projected = human_endpoint_parser(endpoint, project=projects[1])
-    with pytest.raises(SystemExit):
-        projected.parse_args(["--work-dir", str(projects[0])])
     assert projected.parse_args(["--project", "short"]).work_dir == projects[1]
     assert human_endpoint_parser(endpoint).parse_args([]).work_dir == projects[0]
 
@@ -471,9 +492,6 @@ def test_inherited_marker_and_explicit_transport_origin(projects, monkeypatch, c
         assert "Unknown target 'nope'" in capsys.readouterr().err
     assert (b / ".booley/build/flow-reports/lint").is_dir()
     assert not (a / ".booley/build/flow-reports").exists()
-    record_dispatch(monkeypatch, "doctor")
-    assert run_booley(monkeypatch, "doctor", "--project-root", str(b)) == 0
-    assert "--project-root is deprecated" in capsys.readouterr().err
     # Outside the human dispatch the marker, or an explicit origin without it, is transport.
     for explicit in (False, True):
         flow = LintFlow()

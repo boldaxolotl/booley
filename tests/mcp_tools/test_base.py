@@ -18,6 +18,7 @@ from booley.flows.source_fingerprint import as_str_list
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS, McpTool, McpToolResult
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import HOST_OOM_KILL_NOTE, OOM_KILL_NOTE, EndpointOutcome
+from tests.adapter_call_support import adapter_call
 from tests.flows.report_headline import assert_paired_headline
 
 
@@ -412,7 +413,7 @@ def test_code_modifying_tool_resets_nothing_and_keeps_change_statistics(tmp_path
     env = os.environ.copy()
     env["BOOLEY_LOGS_DIR"] = str(tmp_path / "logs")
     env["BOOLEY_RUNTIME_DIR"] = str(tmp_path / "runtime")
-    endpoint = CommittingTool(code_modifying=True)
+    endpoint = adapter_call(CommittingTool(code_modifying=True))
     with mock.patch.dict(os.environ, env):
         result = endpoint.execute_cli(["--work-dir", str(repo)])
 
@@ -756,7 +757,7 @@ class MemoryMcpTool(ConcreteMcpTool):
 
 def test_unclassed_endpoint_skips_slot_store(tmp_path: Path, slots: Path) -> None:
     """JOB_CLASS=None (the default) means no admission and no claim files."""
-    assert ConcreteMcpTool().main(["--work-dir", str(tmp_path)]) == EXIT_SUCCESS
+    assert adapter_call(ConcreteMcpTool()).main(["--work-dir", str(tmp_path)]) == EXIT_SUCCESS
     assert not slots.exists()
 
 
@@ -771,7 +772,7 @@ def test_no_runtime_skips_slot_store(monkeypatch, tmp_path: Path):
     # slots_dir() returns None.
     monkeypatch.chdir(tmp_path)
 
-    endpoint = MemoryMcpTool()
+    endpoint = adapter_call(MemoryMcpTool())
     assert endpoint.main(["--work-dir", str(tmp_path)]) == EXIT_SUCCESS
 
 
@@ -900,14 +901,16 @@ def test_no_report_dir_warning(
     capsys: pytest.CaptureFixture[str],
     caplog: pytest.LogCaptureFixture,
     human_env: None,
+    monkeypatch: pytest.MonkeyPatch,
     with_report_dir: bool,
 ) -> None:
     """A run that persists no verdict says so once, on one channel."""
     reports = tmp_path / "reports"
     argv = ["--report-dir", str(reports)] if with_report_dir else []
     caplog.set_level("WARNING")
+    monkeypatch.chdir(tmp_path)
 
-    assert ConcreteMcpTool().main([*argv, "--work-dir", str(tmp_path)]) == EXIT_SUCCESS
+    assert ConcreteMcpTool().main(argv) == EXIT_SUCCESS
 
     warnings = [line for line in capsys.readouterr().err.splitlines() if "no --report-dir" in line]
     assert len(warnings) == int(not with_report_dir)
@@ -922,7 +925,7 @@ def test_custom_endpoint_report_and_completion_carry_no_criterion(tmp_path):
             self.set_criterion("actual", True)
             return McpToolResult(exit_code=EXIT_SUCCESS)
 
-    tool = EvaluatingTool()
+    tool = adapter_call(EvaluatingTool())
     reports = tmp_path / "reports"
     result = tool.execute_cli(["--work-dir", str(tmp_path), "--report-dir", str(reports)])
     assert result.exit_code == 0
@@ -952,7 +955,7 @@ def test_report_schema_follows_endpoint_kind(tmp_path: Path) -> None:
     }
     documents = {}
     for key, (endpoint, argv) in cases.items():
-        endpoint.parse_args(
+        adapter_call(endpoint).parse_args(
             [*argv, "--work-dir", str(tmp_path), "--report-dir", str(tmp_path / key)]
         )
         path = endpoint.write_report(McpToolResult())

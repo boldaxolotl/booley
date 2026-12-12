@@ -19,9 +19,8 @@ from booley.harness.dashboard import launch, run_form
 from tests.flows.test_cli_help import FLOWS
 
 FLOW_NAMES = sorted(flow.name for flow in FLOWS)
-# Never offered: the help action, the Project selector, hidden compatibility aliases.
+# Never offered: the help action and the Project selector.
 NEVER_OFFERED = {"-h", "--help", "-C", "--project"}
-HIDDEN_ALIASES = {"--work-dir", "--timeout-ms", "--elab-only", "--build-only", "--standalone"}
 
 
 def parser_for(flow: str) -> argparse.ArgumentParser:
@@ -47,7 +46,7 @@ def test_every_offered_option_is_placed(flow):
         for spelling in action.option_strings
     }
     assert form.placed() == visible - NEVER_OFFERED
-    assert form.placed().isdisjoint(HIDDEN_ALIASES | NEVER_OFFERED)
+    assert form.placed().isdisjoint(NEVER_OFFERED)
     for field in form.fields:
         for value in field.choices:
             assert parser.parse_args([field.flag, value]) is not None

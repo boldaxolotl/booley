@@ -35,10 +35,10 @@ from booley.fusesoc.target_setup import ResolvedFile
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.mcp.flow_adapter import flow_schema
 from booley.targets.catalog import TargetCatalog
+from tests.adapter_call_support import adapter_call
 from tests.memory_budget_support import fail_budget
 from tests.subprocess_budget import run_bounded_child
 
-_DEPRECATION = "--elab-only, --build-only, and --standalone are deprecated; use --mode"
 _SOURCES = {"dut.sv": b"module dut; endmodule\n", "tb.sv": b"module tb; endmodule\n"}
 _BUILD_TOKEN = re.compile(r"token=([0-9a-f]+)")
 BuildLog = list[tuple[list[str], float, "job_resources.ResourceLabel | None"]]
@@ -81,6 +81,7 @@ def elab_cli(
     files: dict[str, str] | None = None,
     mode: str | None = "elab-only",
     on_build: Callable[[list[str]], None] | None = None,
+    human: bool = False,
 ) -> tuple[Any, BuildLog]:
     """Run ``SimulateFlow.execute_cli`` over one Target per key of *builds*.
 
@@ -150,9 +151,9 @@ def elab_cli(
     monkeypatch.setattr(SimulateFlow, "_execute_boundary", boundary)
     monkeypatch.setattr("booley.flows.sim.elab_only.prepare_simulation_build", prepare)
     job_resources.clear_label()
+    monkeypatch.chdir(tmp_path)
     argv_all = [
-        "--work-dir",
-        str(tmp_path),
+        *([] if human else ["--work-dir", str(tmp_path)]),
         "--report-dir",
         str(tmp_path / "reports"),
         "--target",
@@ -161,7 +162,9 @@ def elab_cli(
         *argv,
     ]
     try:
-        return SimulateFlow().execute_cli(argv_all), seen
+        return (SimulateFlow() if human else adapter_call(SimulateFlow())).execute_cli(
+            argv_all
+        ), seen
     finally:
         job_resources.clear_label()
 
@@ -185,7 +188,7 @@ def _report(tmp_path: Path) -> Path:
 
 def _flow_with_state(tmp_path: Path, targets: list[str]) -> SimulateFlow:
     _write_core(tmp_path, targets)
-    flow = SimulateFlow()
+    flow = adapter_call(SimulateFlow())
     with patch.dict(os.environ, {"BOOLEY_SLUG": "elab-only-test"}):
         flow.parse_args(
             [
@@ -212,7 +215,7 @@ def _flow_with_state(tmp_path: Path, targets: list[str]) -> SimulateFlow:
     ],
 )
 def test_mode_spellings(tmp_path: Path, spelling: str, expected: SimulationMode | None) -> None:
-    flow = SimulateFlow()
+    flow = adapter_call(SimulateFlow())
     argv = ["--work-dir", str(tmp_path), "--target", "sim_dut", "--mode", spelling]
 
     if expected is None:
@@ -223,23 +226,16 @@ def test_mode_spellings(tmp_path: Path, spelling: str, expected: SimulationMode 
         assert flow.args.mode is expected
 
 
-@pytest.mark.parametrize(
-    ("flags", "mode"),
-    [
-        (["--elab-only"], SimulationMode.ELAB_ONLY),
-        (["--build-only"], SimulationMode.ELAB_ONLY),
-        (["--elab-only", "--standalone"], SimulationMode.ELAB_ONLY_STANDALONE),
-        (["--build-only", "--standalone"], SimulationMode.ELAB_ONLY_STANDALONE),
-    ],
-)
-def test_legacy_elaboration_aliases_normalize(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, flags: list[str], mode: SimulationMode
+@pytest.mark.parametrize("flag", ["--elab-only", "--build-only", "--standalone"])
+def test_removed_elaboration_flags_are_usage_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], flag: str
 ) -> None:
-    flow = SimulateFlow()
-    flow.parse_args(["--work-dir", str(tmp_path), "--target", "sim_dut", *flags])
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as error:
+        SimulateFlow().parse_args(["--target", "sim_dut", flag])
 
-    assert flow.args.mode is mode
-    assert caplog.messages == [_DEPRECATION]
+    assert error.value.code == 2
+    assert f"unrecognized arguments: {flag}" in capsys.readouterr().err
 
 
 def test_mcp_schema_exposes_only_canonical_property_and_description() -> None:
@@ -254,8 +250,6 @@ def test_mcp_schema_exposes_only_canonical_property_and_description() -> None:
             "perform the standalone module sweep"
         ),
     }
-    assert "_legacy_elab_only" not in schema["properties"]
-    assert "_legacy_standalone" not in schema["properties"]
     assert "mode=elab_only" in flow.description
     assert "mode=elab_only_standalone" in flow.description
 
@@ -275,17 +269,6 @@ def test_elab_only_rejects_run_stage_arguments(
     assert result.outcome.detail["mode"] == mode.replace("-", "_")
     assert argument in result.outcome.report_text
     assert "use --mode simulate" in result.outcome.report_text
-    assert "memory_admission_warning" not in result.outcome.detail
-
-
-def test_standalone_requires_elab_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fail_budget(monkeypatch)
-    result, _seen = elab_cli(tmp_path, monkeypatch, {"sim_dut": _PASS}, "--standalone", mode=None)
-
-    assert result.exit_code == EXIT_ERROR
-    assert result.outcome.detail["mode"] == "simulate"
-    assert "--standalone alone is invalid" in result.outcome.report_text
-    assert "--mode elab-only-standalone" in result.outcome.report_text
     assert "memory_admission_warning" not in result.outcome.detail
 
 
@@ -324,7 +307,7 @@ def test_early_elab_error_names_available_report_destination(
 
 
 def test_elab_only_empty_selection_refusal_keeps_mode(tmp_path: Path) -> None:
-    flow = SimulateFlow()
+    flow = adapter_call(SimulateFlow())
     flow.parse_args(["--work-dir", str(tmp_path), "--target", ",", "--mode", "elab-only"])
 
     with flow.publication_resources:
@@ -332,21 +315,6 @@ def test_elab_only_empty_selection_refusal_keeps_mode(tmp_path: Path) -> None:
 
     assert result.exit_code == EXIT_ERROR
     assert result.detail["mode"] == "elab_only"
-
-
-def test_explicit_mode_conflicts_with_legacy_flags(tmp_path: Path) -> None:
-    with pytest.raises(SystemExit):
-        SimulateFlow().parse_args(
-            [
-                "--work-dir",
-                str(tmp_path),
-                "--target",
-                "sim_dut",
-                "--mode",
-                "elab-only",
-                "--standalone",
-            ]
-        )
 
 
 # A Target with one RTL module, so the standalone sweep has something to probe.
@@ -522,7 +490,7 @@ def test_simulation_record_exit_precedence(
 def test_missing_executable_is_typed_in_elab_only_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    result, _seen = elab_cli(tmp_path, monkeypatch, {"sim_dut": _MISSING_VERILATOR})
+    result, _seen = elab_cli(tmp_path, monkeypatch, {"sim_dut": _MISSING_VERILATOR}, human=True)
 
     outcome = result.outcome
     relayed = capsys.readouterr().err
