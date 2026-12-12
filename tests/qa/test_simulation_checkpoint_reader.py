@@ -179,6 +179,11 @@ def _set_checkpoint(**fields: object) -> Callable[[dict[str, object]], object]:
             id="work-items",
         ),
         pytest.param(
+            _set_checkpoint(work_item_states=[]),
+            "work item states disagree with the plan",
+            id="states-shorter-than-plan",
+        ),
+        pytest.param(
             lambda document: document.update({"$schema": "booley.simulation-projection/v9"}),
             "not a Booley 0.6 simulation.json",
             id="unknown-schema",

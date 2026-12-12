@@ -12,13 +12,11 @@ import pytest
 from booley.flows.builtin_cli import parse_request
 from booley.flows.sim.execution import SimulationExecution
 from booley.flows.sim.flow import SimulateFlow
-from booley.flows.sim.record import checkpoint_manifest, recover_simulation_checkpoint
-from booley.flows.sim.record.codec import (
-    canonical_json_bytes,
-    decode_simulation_record_manifest,
-    encode_simulation_record_document,
-)
+from booley.flows.sim.record import recover_simulation_checkpoint
+from booley.flows.sim.record.codec import canonical_json_bytes
+from booley.flows.sim.record.model import SimulationRecordManifest
 from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
+from booley.flows.sim.record.projection import SIMULATION_CHECKPOINT_SCHEMA
 from booley.flows.sim.request import SimRequest
 from booley.targets.domain import FuseSocError
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
@@ -303,38 +301,17 @@ def test_resume_refuses_a_planning_failure_before_its_dry_run(tmp_path, monkeypa
 
 
 def _planned_manifest(sim_json: Path) -> bytes:
-    manifest = checkpoint_manifest(recover_simulation_checkpoint(sim_json))
-    return encode_simulation_record_document(manifest)
+    return canonical_json_bytes(recover_simulation_checkpoint(sim_json).plan.document)
 
 
 def _rewrite_manifest(sim_json: Path, edit):
-    """Rewrite the checkpoint's planned manifest through *edit* and re-bind its digest."""
+    """Rewrite the checkpoint's plan fields through *edit* and re-bind its digest."""
     document = json.loads(_planned_manifest(sim_json))
     document.pop("fingerprints")
     edit(document)
     rewritten = finalize_manifest(document)
-    digest = manifest_digest(rewritten)
     envelope = json.loads(sim_json.read_bytes())
-    old_cp = envelope["checkpoint"]
-    old_by_id = {item["work_item_id"]: item for item in old_cp["work_items"]}
-    new_cp = {
-        **json.loads(encode_simulation_record_document(rewritten)),
-        "$schema": old_cp["$schema"],
-    }
-    new_cp["manifest_sha256"] = digest
-    new_cp["checkout_root"] = old_cp["checkout_root"]
-    new_cp["coverage_reference"] = old_cp["coverage_reference"]
-    new_cp["work_items"] = [
-        item
-        | {
-            k: old_by_id.get(item["work_item_id"], {}).get(
-                k, "pending" if k == "state" else (0 if k == "attempt_count" else None)
-            )
-            for k in ("state", "attempt_count", "active_attempt", "result")
-        }
-        for item in new_cp["work_items"]
-    ]
-    envelope["checkpoint"] = new_cp
+    envelope["checkpoint"] |= rewritten.document | {"manifest_sha256": manifest_digest(rewritten)}
     sim_json.write_bytes(canonical_json_bytes(envelope))
 
 
@@ -353,7 +330,7 @@ def test_legacy_interrupted_simulation_record_new_source_mapping_refuses_before_
 
     _rewrite_manifest(manifest, as_older_planner)
     document = json.loads(_planned_manifest(manifest))
-    assert document["$schema"] == "booley.simulation-record-manifest/v1"
+    assert document["$schema"] == SIMULATION_CHECKPOINT_SCHEMA
     assert "source_path" not in document["planning_disclosures"][0]["generated_files"][0]
     before = _snapshot(manifest.parent)
     result = SimulateFlow().execute(
@@ -365,43 +342,10 @@ def test_legacy_interrupted_simulation_record_new_source_mapping_refuses_before_
     assert _snapshot(manifest.parent) == before
 
 
-@pytest.mark.parametrize(
-    ("case", "areas"),
-    [
-        ("registered-unchanged", None),
-        ("registered-comment", ["test suite"]),
-        ("unnamed-tests-added", ["test suite"]),
-    ],
-)
-def test_legacy_record_resumes_only_against_an_unchanged_suite(tmp_path, monkeypatch, case, areas):
-    unnamed = case == "unnamed-tests-added"
-    reports, manifest, executions = _interrupted_simulation_record(
-        tmp_path, monkeypatch, **({"tests_toml": "# no Tests for sim_0\n"} if unnamed else {})
-    )
-    _rewrite_manifest(manifest, lambda document: document["required_suite"].pop("target_tests"))
-    path = tmp_path / ".booley/tests.toml"
-    if unnamed:
-        path.write_text('[sim_0]\ntests=["reset"]\n', newline="\n")
-    elif case == "registered-comment":
-        path.write_text(path.read_text() + "# comment\n", newline="\n")
-    before = _snapshot(manifest.parent)
-    _resume_until_execution(monkeypatch)
-    request = SimRequest(resume_from=manifest, work_dir=tmp_path, report_dir=reports)
-    if areas is None:
-        with pytest.raises(KeyboardInterrupt, match="resume reached execution"):
-            SimulateFlow().execute(request)
-        return
-    result = SimulateFlow().execute(request)
-    assert result.exit_code == 2
-    assert result.outcome.detail["mismatches"] == areas
-    assert len(executions) == 1
-    assert _snapshot(manifest.parent) == before
-
-
 def test_a_manifest_with_prerequisites_is_refused(tmp_path, monkeypatch):
     reports, manifest, executions = _interrupted_simulation_record(tmp_path, monkeypatch)
     raw = _planned_manifest(manifest)
-    stored = decode_simulation_record_manifest(raw)
+    stored = SimulationRecordManifest(json.loads(raw))
     linked = Path("targets/sim_0@baseline/record/manifest.json")
     (reports / "sim/1" / linked).parent.mkdir(parents=True)
     (reports / "sim/1" / linked).write_bytes(raw)

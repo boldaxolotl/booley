@@ -16,11 +16,7 @@ from pathlib import Path
 import pytest
 
 from booley.flows.sim.record import codec
-from booley.flows.sim.record.codec import (
-    canonical_json_bytes,
-    decode_simulation_record_manifest,
-    decode_simulator_bundle,
-)
+from booley.flows.sim.record.codec import canonical_json_bytes, decode_simulator_bundle
 from tests.flows.sim.test_simulation_record_manifest_codec import _manifest
 
 _MANIFEST = "booley.simulation-campaign-manifest/"
@@ -92,7 +88,7 @@ def test_a_0_3_0_manifest_is_refused_naming_an_older_booley(version: str) -> Non
     raw = _as_030_manifest(canonical_json_bytes(_manifest()), version)
 
     with pytest.raises(ValueError) as excinfo:
-        decode_simulation_record_manifest(raw)
+        codec.refuse_retired_document(raw)
 
     _assert_unsupported_type(excinfo.value)
     _assert_refused(str(excinfo.value), _MANIFEST + version, None)

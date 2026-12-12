@@ -26,7 +26,7 @@ from tests.time_budget import hang_guard_s
 
 from booley.core.file_hash import file_sha256
 from booley.flows.sim.flow import SimulateFlow
-from booley.flows.sim.record.checkpoint import checkpoint_manifest, recover_simulation_checkpoint
+from booley.flows.sim.record.checkpoint import recover_simulation_checkpoint
 from booley.flows.sim.request import SimRequest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -120,7 +120,7 @@ def _assert_shared_simulation_record(
     assert compiler_log.read_text(encoding="utf-8").splitlines() == [compiler]
     checkpoint = recover_simulation_checkpoint(simulation_record.parent / "simulation.json")
     assert checkpoint.complete
-    manifest = checkpoint_manifest(checkpoint).document
+    manifest = checkpoint.plan.document
     assert [item["selection"]["names"] for item in manifest["work_items"]] == [
         (name,) for name in tests
     ]
@@ -255,7 +255,7 @@ def _second_build(build: Path) -> None:
 
 def _swap_observations(simulation: Path) -> None:
     def mutate(document: dict[str, Any]) -> None:
-        first, second = (item["result"] for item in document["checkpoint"]["work_items"])
+        first, second = (item["result"] for item in document["checkpoint"]["work_item_states"])
         first["observations"], second["observations"] = (
             second["observations"],
             first["observations"],
@@ -268,14 +268,14 @@ def _drop_bundle_identity(simulation: Path, build: Path) -> None:
     rewrite(build, lambda document: document["bundle"].pop("bundle_id"))
 
     def mutate(document: dict[str, Any]) -> None:
-        for item in document["checkpoint"]["work_items"]:
+        for item in document["checkpoint"]["work_item_states"]:
             item["result"].pop("bundle_id")
 
     rewrite(simulation, mutate)
 
 
 def _item(index: int) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    return lambda document: document["checkpoint"]["work_items"][index]
+    return lambda document: document["checkpoint"]["work_item_states"][index]
 
 
 @pytest.mark.parametrize(
@@ -319,7 +319,10 @@ def _item(index: int) -> Callable[[dict[str, Any]], dict[str, Any]]:
         ),
         pytest.param(
             lambda sim, _build: rewrite(
-                sim, lambda d: _item(1)(d).update(build_variant_id="variant:" + "d" * 64)
+                sim,
+                lambda d: d["checkpoint"]["work_items"][1].update(
+                    build_variant_id="variant:" + "d" * 64
+                ),
             ),
             ["first", "second"],
             "one build variant",
@@ -450,7 +453,7 @@ def _write_build(directory: Path, bundle_id: str, sharing: str) -> None:
 
 
 def _uart_items(document: dict[str, Any]) -> list[dict[str, Any]]:
-    return document["checkpoint"]["work_items"]
+    return document["checkpoint"]["work_item_states"]
 
 
 def _share_one_bundle(document: dict[str, Any]) -> None:
@@ -495,6 +498,8 @@ def _set_beta(key: str, value: object, *, in_result: bool = True) -> Callable[[P
     def mutate(simulation: Path) -> None:
         def change(document: dict[str, Any]) -> None:
             beta = _uart_items(document)[1]
+            if not in_result and key != "state":
+                beta = document["checkpoint"]["work_items"][1]
             (beta["result"] if in_result else beta)[key] = value
 
         rewrite(simulation, change)
@@ -618,7 +623,10 @@ def _drop_alpha_result(simulation: Path) -> None:
 
 
 def _rename_alpha(simulation: Path) -> None:
-    rewrite(simulation, lambda document: _uart_items(document)[0]["selection"].update(names=["a"]))
+    rewrite(
+        simulation,
+        lambda document: document["checkpoint"]["work_items"][0]["selection"].update(names=["a"]),
+    )
 
 
 def _drop_workload(simulation: Path) -> None:

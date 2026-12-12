@@ -20,15 +20,14 @@ from booley.flows.sim.record import (
     store_records,
 )
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
-from booley.flows.sim.record.codec import (
-    MANIFEST_SCHEMA,
-    SimulationRecordIntegrityError,
-    canonical_json_bytes,
-    decode_simulation_record_manifest,
-    encode_simulation_record_document,
+from booley.flows.sim.record.codec import SimulationRecordIntegrityError
+from booley.flows.sim.record.model import (
+    SimulationRecordManifest,
+    SimulationRecordPlan,
+    create_simulation_record_plan,
 )
-from booley.flows.sim.record.model import SimulationRecordPlan, create_simulation_record_plan
-from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
+from booley.flows.sim.record.planning import finalize_manifest
+from booley.flows.sim.record.projection import SIMULATION_CHECKPOINT_SCHEMA
 from booley.flows.sim.record.resume import (
     ValidatedManifestNode,
     ValidatedResumeManifest,
@@ -66,7 +65,7 @@ def _manifest() -> dict[str, object]:
     target, source_recipe, build_recipe, workload, suite = _manifest_components()
     variants, items = _manifest_work(target, source_recipe, build_recipe, workload)
     manifest = {
-        "$schema": MANIFEST_SCHEMA,
+        "$schema": SIMULATION_CHECKPOINT_SCHEMA,
         "simulation_record_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
         "created_at": "2026-09-21T10:00:00Z",
         "origin": {"execution_id": "", "invocation_id": 1},
@@ -83,6 +82,13 @@ def _manifest() -> dict[str, object]:
         manifest, target, source_recipe, build_recipe, variants, items, suite
     )
     return manifest
+
+
+# The shape the planner writes for a Target with no test section.
+_TARGET_TESTS = {
+    "tests": [],
+    "settings": {"select": None, "env": None, "seed": None, "default_seed": None},
+}
 
 
 def _manifest_components():
@@ -118,6 +124,7 @@ def _manifest_components():
     suite = {
         "names": [],
         "default_invocation": True,
+        "target_tests": _TARGET_TESTS,
         "source_path": "",
         "source_bytes": 0,
         "source_sha256": "sha256:" + hashlib.sha256(b"").hexdigest(),
@@ -239,7 +246,7 @@ def test_finalize_manifest_accepts_immutable_nested_planning_input() -> None:
 
 
 def test_simulation_record_plan_is_derived_only_from_a_validated_manifest() -> None:
-    manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
+    manifest = SimulationRecordManifest(_manifest())
     plan = create_simulation_record_plan(manifest)
     assert plan.work_item_ids == (manifest.document["work_items"][0]["work_item_id"],)  # type: ignore[index]
     with pytest.raises(TypeError, match="create_simulation_record_plan"):
@@ -277,7 +284,7 @@ def _publish_checkpoint(store: SimulatorBundleStore, manifest, checkout_root: Pa
 def test_resume_rejects_linked_manifest_paths_without_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str
 ) -> None:
-    manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
+    manifest = SimulationRecordManifest(_manifest())
     real = SimulatorBundleStore(tmp_path / "real/000001/targets/sim/record")
     real_sim = _publish_checkpoint(real, manifest, tmp_path / "source")
     view = tmp_path / "view/000001/targets/sim"
@@ -301,7 +308,7 @@ def test_resume_validation_discards_a_staged_link_of_the_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A kill between link and unlink leaves simulation.json whole with a second link."""
-    manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
+    manifest = SimulationRecordManifest(_manifest())
     published = SimulatorBundleStore(tmp_path / "reports/000001/targets/sim/record")
     sim_json = _publish_checkpoint(published, manifest, tmp_path)
     staged = sim_json.with_name(".simulation.json.x.booley-staged")
@@ -317,7 +324,7 @@ def test_resume_validation_discards_a_staged_link_of_the_manifest(
 def test_validated_resume_manifest_names_its_record_origin_and_report_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
+    manifest = SimulationRecordManifest(_manifest())
     record = tmp_path / "reports/sim/7/targets/sim/record"
     published = SimulatorBundleStore(record)
     sim_json = _publish_checkpoint(published, manifest, tmp_path)
@@ -597,6 +604,12 @@ _SOURCE_AREAS = ("Target recipe", "source closures", "work items")
             _SOURCE_AREAS,
             id="typed-parameter",
         ),
+        pytest.param(
+            {},
+            lambda d: d["required_suite"]["target_tests"]["settings"].update(seed=1),
+            ("test suite",),
+            id="target-tests",
+        ),
         pytest.param({}, lambda d: None, (), id="unchanged"),
         # No named area's members differ, so the catch-all must still name something.
         pytest.param(
@@ -621,54 +634,16 @@ def test_workload_mismatch_names_each_changed_area(kwargs, mutate, areas):
     assert planning.workload_diagnostic(left, right).areas == areas
 
 
-def test_manifest_with_recorded_flow_option_defines_still_decodes_and_compares():
-    """A Simulation Record stored with `source_recipe.defines` stays readable; resume refuses."""
-    legacy_doc = _diagnostic_document()
-    legacy_doc["workload"]["source_recipe"]["defines"] = ["LEGACY=1"]
-
-    stored = _finalize_diagnostic_document(legacy_doc)
-    encoded = encode_simulation_record_document(stored)
-    assert encode_simulation_record_document(decode_simulation_record_manifest(encoded)) == (
-        encoded
-    )
-    planning.verify_workload(stored, stored)
-
-    current = _finalize_diagnostic_document(_diagnostic_document())
-    with pytest.raises(planning.SimulationRecordWorkloadMismatchError) as exc:
-        planning.verify_workload(stored, current)
-    assert exc.value.diagnostic.areas == _SOURCE_AREAS
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        json.loads(line)
-        for line in (Path(__file__).parent / "fixtures/v4_manifest_pairs.jsonl")
-        .read_text(encoding="utf-8")
-        .splitlines()
-    ],
-    ids=lambda case: case["id"],
-)
-def test_prepared_manifest_pair_corpus(case):
-    left, right = [
-        decode_simulation_record_manifest(canonical_json_bytes(case[key]))
-        for key in ("expected", "current")
-    ]
-    assert [manifest_digest(left), manifest_digest(right)] == case["digests"]
-    diagnostic = planning.workload_diagnostic(left, right)
-    assert diagnostic.areas == tuple(case["areas"])
-    if case["outcome"] == "accept":
-        planning.verify_workload(left, right)
-    else:
-        with pytest.raises(planning.SimulationRecordWorkloadMismatchError) as exc:
-            planning.verify_workload(left, right)
-        assert exc.value.diagnostic == diagnostic
-
-
 def test_finalize_manifest_writes_the_planned_fingerprints() -> None:
     """Planning computes the same seven fingerprints an independent helper does."""
     document = _manifest()
     document.pop("fingerprints")
-    assert encode_simulation_record_document(finalize_manifest(document)) == canonical_json_bytes(
-        _manifest()
-    )
+    assert finalize_manifest(document).document == SimulationRecordManifest(_manifest()).document
+
+
+def test_finalize_manifest_refuses_a_plan_over_the_size_ceiling(monkeypatch) -> None:
+    document = _manifest()
+    document.pop("fingerprints")
+    monkeypatch.setattr(planning, "MANIFEST_MAX_BYTES", 10)  # boundary: real ceiling is 16 MiB
+    with pytest.raises(SimulationRecordIntegrityError, match="size ceiling"):
+        finalize_manifest(document)

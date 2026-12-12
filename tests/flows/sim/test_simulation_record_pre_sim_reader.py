@@ -128,7 +128,7 @@ def test_pre_sim_reader_trusts_the_fields_booley_wrote(pre_sim_record):
 def _damage_result_binding(report: Path, defect: str) -> None:
     """Break how the checkpoint at *report* binds its one work item's attempt."""
     document = json.loads(report.read_bytes())
-    item = document["checkpoint"]["work_items"][0]
+    item = document["checkpoint"]["work_item_states"][0]
     if defect == "result-binding":
         del item["result"]["attempt_id"]
     elif defect == "uncounted-binding":
