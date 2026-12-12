@@ -1621,8 +1621,8 @@ def _revalidate_image(
     node: ImageNode, image: PreparedImage, realized: dict[str, PreparedImage], docker: DockerPort
 ) -> None:
     source = image.source_reference
-    pinned = source == node.reference or _is_transaction_tag(source)
-    if (pinned or node.role is ImageRole.EXTERNAL) and docker.image_id(source) != image.image_id:
+    # A bare image ID cannot be retagged; its disappearance is reported by the verification below.
+    if not is_local_image_id(source) and docker.image_id(source) != image.image_id:
         raise ImageLifecycleError(f"{source} now names another image; nothing was adopted")
     if node.role is ImageRole.EXTERNAL:
         return

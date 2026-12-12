@@ -842,7 +842,13 @@ def test_commit_refuses_drift_found_before_downtime(
     before[refs[0]] = docker.image_id(refs[0])
     mutations = len(docker.mutations)
 
-    with pytest.raises(lifecycle.ImageLifecycleError):
+    named = {
+        "edited-context": "image inputs changed",
+        "retagged-parent": "image inputs changed",
+        "drifted-reused-ancestor": f"{refs[0]} now names another image",
+        "vanished-staged": f"{overlay}: staged image .* disappeared",
+    }[drift]
+    with pytest.raises(lifecycle.ImageLifecycleError, match=named):
         lifecycle.commit(prepared, docker=docker)
 
     assert {ref: docker.image_id(ref) for ref in refs[:-1]} == {
@@ -2552,6 +2558,15 @@ def test_installed_release_overlay_rebuilds_revalidates_and_adopts_without_a_che
     assert docker.image_id(prepared.plan.selected_reference) is None
 
     requirements.write_text("cocotb\n", encoding="utf-8")
+    prepared = build_execution.prepare_convergence(
+        lifecycle.plan(scope, docker=docker, artifact_policy=policy)
+    )
+    docker.images[release] = ("sha256:" + "9" * 64, {})  # the pulled release is retagged
+    with pytest.raises(lifecycle.ImageLifecycleError, match=f"{release} now names another image"):
+        lifecycle.commit(prepared, docker=docker)
+    assert docker.image_id(prepared.plan.selected_reference) is None
+
+    docker.images.pop(release)
     prepared = build_execution.prepare_convergence(
         lifecycle.plan(scope, docker=docker, artifact_policy=policy)
     )

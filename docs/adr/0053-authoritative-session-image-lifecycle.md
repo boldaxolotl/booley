@@ -48,14 +48,13 @@ schema are stale. Live callers temporarily remain on schema v3 until Wave 5a
 
 Builds stage untagged via `docker build --iidfile` and are verified by image
 ID. Reuse pins an existing image by ID, and a release pull keeps only its
-registry tag, so neither creates a tag. BuildKit cannot read an untagged image
-as a build parent, and removing an image's last tag deletes it. So a staged
-layer that a later build in the same run uses as its parent gets one transient
-tag, held until the run adopts or discards that layer. The tag is recorded
-first, so the next run releases it after a crash. Before downtime, Booley
-re-runs the currency check on every staged and reused layer: edited recipes or
-contexts, retagged parents, drifted reused ancestors, and vanished staged
-images stop the run before any live tag moves. Adoption applies
+registry tag, so neither gets a transient tag. BuildKit cannot read an untagged
+image as a build parent, and removing an image's last tag deletes it. So a
+staged layer that a later build in the same run uses as its parent gets one
+transient tag, held until the run adopts or discards that layer. Before the
+Sandbox is replaced, Booley re-checks every staged and reused layer. Edited
+recipes or contexts, retagged parents, drifted reused ancestors, and vanished
+staged images stop the run before any live tag moves. Adoption applies
 `docker tag <iid> <managed-tag>` parent-before-child; on failure, Booley
 restores prior tag IDs and removes new tags in reverse order.
 
@@ -72,8 +71,9 @@ volumes. Unattributable dangling images are left to `docker image prune`.
 - **Separate freshness rules** across **Host Bootstrap**, **Sandbox Issuance**,
   and **Doctor**: rejected because callers disagree about ancestry and
   staleness.
-- **Candidate-tag staging**: rejected because interrupted builds leak temporary
-  tags and need extra cleanup.
+- **Candidate tag on every staged image**: rejected because interrupted builds
+  leak temporary tags and need extra cleanup. Only a layer that a later build
+  uses as its parent gets a transient tag.
 - **Host JSON ownership store**: rejected because daemon state drifts from host
   files and cannot safely attribute shared or dangling layers.
 - **Restore-on-failure Sandbox rollback**: rejected because it needs a journal,
