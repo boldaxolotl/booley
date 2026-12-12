@@ -26,6 +26,7 @@ from booley.core.boundary import (
     require_str_value,
 )
 from booley.core.differences import format_differences
+from booley.core.file_hash import file_sha256
 from booley.core.private_store import PrivateStore
 from booley.core.sharing_retry import unlink_file
 from booley.core.user_paths import config_dir
@@ -41,9 +42,22 @@ from booley.runtime.images.image_build_contracts import (
     expected_image_build_contracts,
 )
 from booley.runtime.images.image_contract import (
+    IMAGE_SCHEMA,
+    LABEL_IMAGE_PARENT_ID,
+    LABEL_IMAGE_SCHEMA,
+    ImageContractError,
+    ImageContractMetadata,
+    ImageLayer,
+    LayerInputs,
     OwnershipKind,
+    ParentIdKind,
     SandboxFlavor,
     classify_configured_image,
+    collect_context_digests,
+    compute_input_hash,
+    decode_image_contract,
+    packaged_layer_inputs,
+    repo_layer_inputs,
 )
 from booley.runtime.images.image_identity import (
     ImageMetadata,
@@ -65,7 +79,6 @@ from booley.runtime.images.image_provenance import (
     LABEL_WHEEL_SHA256,
     LABEL_WHEEL_SOURCE_FINGERPRINT,
     PARENT_ARTIFACT_LOCAL_IMAGE_ID,
-    PARENT_ARTIFACT_REGISTRY_DIGEST,
     PROVENANCE_SCHEMA,
     is_local_image_id,
     normalize_registry_digest,
@@ -98,30 +111,12 @@ class Intent(StrEnum):
     REFRESH = "refresh"
 
 
-class ArtifactSource(StrEnum):
-    """Authorized source for one managed Sandbox Image mutation."""
-
-    LOCAL_BUILD = "local-build"
-    VERIFIED_RELEASE_PULL = "verified-release-pull"
-
-
 class ArtifactPolicy(StrEnum):
     """Ordered acquisition policy for Booley-shipped Sandbox Images."""
 
     LOCAL_ONLY = "local-only"
     VERIFIED_RELEASE_ONLY = "verified-release-only"
     VERIFIED_RELEASE_THEN_LOCAL = "verified-release-then-local"
-
-    @property
-    def sources(self) -> tuple[ArtifactSource, ...]:
-        return {
-            ArtifactPolicy.LOCAL_ONLY: (ArtifactSource.LOCAL_BUILD,),
-            ArtifactPolicy.VERIFIED_RELEASE_ONLY: (ArtifactSource.VERIFIED_RELEASE_PULL,),
-            ArtifactPolicy.VERIFIED_RELEASE_THEN_LOCAL: (
-                ArtifactSource.VERIFIED_RELEASE_PULL,
-                ArtifactSource.LOCAL_BUILD,
-            ),
-        }[self]
 
 
 class Status(StrEnum):
@@ -324,6 +319,8 @@ class ImageNode:
     published_reference: str | None = None
     manual_parent: str | None = None
     generated_files: tuple[tuple[str, str], ...] = ()
+    flavor: SandboxFlavor = SandboxFlavor.STANDARD
+    context: Path | None = None  # the Project Docker directory, for Project layers
 
 
 class DockerPort(Protocol):
@@ -346,6 +343,8 @@ class DockerPort(Protocol):
 
 class TransactionBuildPort(Protocol):
     """Role-aware builder which never writes a managed image tag directly."""
+
+    source_root: Path | None
 
     def prepare(
         self, node: ImageNode, *, candidate_reference: str, parent_reference: str | None
@@ -753,6 +752,7 @@ def _graph_node(
             image_build_contracts.standard_substrate if image_build_contracts is not None else None
         ),
         acquisition_policy=policy,
+        flavor=parent.flavor if parent else SandboxFlavor.STANDARD,
     )
 
 
@@ -840,6 +840,7 @@ def _manual_overlay(project_root, selected, parent, observed):
     return replace(
         node,
         manual_parent=observed,
+        context=_project_docker_dir(project_root),
         runtime_base_contract=parent.runtime_base_contract,
         standard_substrate_contract=parent.standard_substrate_contract,
     )
@@ -892,13 +893,14 @@ def _source_graph_base(
 
 
 def _source_graph_riscv(standard: ImageNode, docker_dir: Path) -> ImageNode:
-    return _graph_node(
+    node = _graph_node(
         reference=RISCV_SUBSTRATE_IMAGE,
         role=ImageRole.RISCV_SUBSTRATE,
         recipe=docker_dir / "Dockerfile.riscv",
         effective_inputs=resolve_recipe_fingerprint((docker_dir / "Dockerfile.riscv",)),
         parent=standard,
     )
+    return replace(node, flavor=SandboxFlavor.RISCV)
 
 
 def _source_graph_project(project_root: Path, selected: str, substrate: ImageNode) -> ImageNode:
@@ -920,7 +922,7 @@ def _source_graph_project(project_root: Path, selected: str, substrate: ImageNod
         parent=substrate,
         recipe_fingerprint=hashlib.sha256(generated_recipe.encode()).hexdigest(),
     )
-    return replace(node, generated_files=files)
+    return replace(node, generated_files=files, context=dockerfile.parent)
 
 
 def _complete_release_node(selected: str, contracts: ImageBuildContracts) -> ImageNode:
@@ -944,7 +946,8 @@ def _complete_release_node(selected: str, contracts: ImageBuildContracts) -> Ima
         image_build_contracts=contracts,
     )
     fingerprint = _release_selection_fingerprint(selected, contracts)
-    return replace(node, logical_selection_fingerprint=fingerprint)
+    flavor = SandboxFlavor.RISCV if selected in FLAVOR_MARKERS else SandboxFlavor.STANDARD
+    return replace(node, logical_selection_fingerprint=fingerprint, flavor=flavor)
 
 
 def _release_selection_fingerprint(selected: str, contracts: ImageBuildContracts) -> str:
@@ -990,6 +993,7 @@ def _release_project_overlay(project_root: Path, selected: str, parent: ImageNod
     return replace(
         node,
         generated_files=files,
+        context=_project_docker_dir(project_root),
         payload=parent.payload,
         runtime_base_contract=parent.runtime_base_contract,
         standard_substrate_contract=parent.standard_substrate_contract,
@@ -1039,55 +1043,175 @@ def _planned_reason(
         return Diagnostic("missing", "managed artifact is missing")
     if parent_invalid:
         return Diagnostic("parent-changed", "a selected ancestor must be replaced")
-    provenance = _node_provenance_reason(node, metadata)
-    if provenance is not None:
-        return provenance
-    return _node_ancestry_reason(node, metadata, docker)
+    parent = docker.inspect(node.parent) if node.parent is not None else None
+    return _contract_reason(node, metadata, parent, source_root=_planning_source_root())
 
 
-def _node_provenance_reason(  # noqa: PLR0911 -- ordered provenance mismatches
-    node: ImageNode, metadata: ImageMetadata
+def _planning_source_root() -> Path | None:
+    import booley
+
+    return booley.version_attribution.source_root
+
+
+def _contract_reason(
+    node: ImageNode,
+    metadata: ImageMetadata,
+    parent: ImageMetadata | None,
+    *,
+    source_root: Path | None,
 ) -> Diagnostic | None:
-    if metadata.label(LABEL_SCHEMA) != PROVENANCE_SCHEMA:
-        return Diagnostic("legacy-migration", "artifact uses an older image topology")
-    if metadata.label(LABEL_ARTIFACT_ROLE) != (node.role.value if node.role else None):
-        return Diagnostic("topology-changed", "selected image layer role changed")
-    if metadata.label(LABEL_EFFECTIVE_INPUTS) != node.effective_inputs or any(
-        metadata.label(name) != expected for name, expected in _image_contract_labels(node).items()
-    ):
-        return Diagnostic("inputs-changed", "node-owned compatibility inputs changed")
-    if metadata.label(LABEL_RECIPE_FINGERPRINT) != node.build.recipe_fingerprint:
-        return Diagnostic("recipe-changed", "the node build recipe changed")
+    """Decide currency from schema ``"1"``, the input hash, the parent ID, and retained metadata."""
+    if metadata.label(LABEL_IMAGE_SCHEMA) != IMAGE_SCHEMA:
+        return Diagnostic(
+            "legacy-migration",
+            "image predates the schema-1 Sandbox Image contract (older provenance labels); "
+            "it will be rebuilt",
+        )
+    assert node.role is not None
+    try:
+        decoded = decode_image_contract(metadata, layer=ImageLayer(node.role.value))
+    except ImageContractError as exc:
+        return Diagnostic("inputs-changed", f"invalid schema-1 contract: {exc}")
+    return (
+        _parent_id_reason(node, decoded, parent)
+        or _flavor_reason(node, metadata, decoded)
+        or _input_hash_reason(node, decoded, parent, source_root)
+        or _retained_reason(node, decoded)
+        or _descent_reason(parent, metadata)
+    )
+
+
+def _parent_id_reason(
+    node: ImageNode, decoded: ImageContractMetadata, parent: ImageMetadata | None
+) -> Diagnostic | None:
+    recorded = decoded.parent
+    if node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
+        if recorded is None or recorded.kind is not ParentIdKind.REGISTRY_DIGEST:
+            return Diagnostic("parent-changed", "release ancestry is not digest-qualified")
+        return None
+    if node.parent is None:
+        return None
+    if parent is None:
+        return Diagnostic("parent-changed", "reusable parent artifact is missing")
+    if recorded is None or recorded.canonical != parent.image_id:
+        return Diagnostic("parent-changed", "recorded immutable parent differs")
+    return None
+
+
+def _flavor_reason(
+    node: ImageNode, metadata: ImageMetadata, decoded: ImageContractMetadata
+) -> Diagnostic | None:
+    found = decoded.retained.sandbox_flavor
+    if found is node.flavor:
+        return None
+    mismatch = _release_flavor_mismatch(node, metadata)
+    return Diagnostic(
+        "inputs-changed", mismatch or f"image flavor is {found.value}, not {node.flavor.value}"
+    )
+
+
+def _input_hash_reason(
+    node: ImageNode,
+    decoded: ImageContractMetadata,
+    parent: ImageMetadata | None,
+    source_root: Path | None,
+) -> Diagnostic | None:
+    expected = expected_layer_inputs(
+        node, parent.image_id if parent is not None else None, source_root=source_root
+    )
+    if expected is not None and decoded.input_hash != compute_input_hash(expected):
+        return Diagnostic("inputs-changed", "layer build inputs changed")
+    return None
+
+
+def _retained_reason(node: ImageNode, decoded: ImageContractMetadata) -> Diagnostic | None:
+    retained = decoded.retained
     if (
         node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY
-        and metadata.label(LABEL_VERSION) != node.payload.version
+        and retained.version != node.payload.version
     ):
         return Diagnostic("version-changed", "the published release version differs")
-    identity_reason = _node_identity_reason(node, metadata)
-    if identity_reason is not None:
-        return identity_reason
-    if _node_artifact_source(metadata) not in node.acquisition_policy.sources:
-        return Diagnostic("wrong-origin", "artifact source violates acquisition policy")
-    return None
-
-
-def _node_identity_reason(node: ImageNode, metadata: ImageMetadata) -> Diagnostic | None:
     if node.wheel_source_fingerprint is not None and (
-        metadata.label(LABEL_WHEEL_SOURCE_FINGERPRINT) != node.wheel_source_fingerprint
-        or not metadata.label(LABEL_WHEEL_SHA256)
+        retained.wheel_source_fingerprint != node.wheel_source_fingerprint
+        or not retained.wheel_sha256
     ):
         return Diagnostic("inputs-changed", "wheel identity differs or is incomplete")
-    recorded_selection = metadata.label(LABEL_LOGICAL_SELECTION_FINGERPRINT)
     if (
-        node.logical_selection_fingerprint is not None
-        and recorded_selection is not None
-        and recorded_selection != node.logical_selection_fingerprint
+        node.runtime_base_contract is not None
+        and retained.runtime_base_contract != node.runtime_base_contract
+    ) or (
+        node.standard_substrate_contract is not None
+        and retained.standard_substrate_contract != node.standard_substrate_contract
     ):
-        return Diagnostic("inputs-changed", "logical Sandbox Image selection changed")
-    flavor_mismatch = _release_flavor_mismatch(node, metadata)
-    if flavor_mismatch is not None:
-        return Diagnostic("inputs-changed", flavor_mismatch)
+        return Diagnostic("inputs-changed", "node-owned compatibility inputs changed")
     return None
+
+
+def _descent_reason(parent: ImageMetadata | None, metadata: ImageMetadata) -> Diagnostic | None:
+    if parent is not None and not descends_from(parent, metadata):
+        return Diagnostic(
+            "parent-changed", "filesystem layers do not descend from the verified parent"
+        )
+    return None
+
+
+def expected_layer_inputs(
+    node: ImageNode, parent_id: str | None, *, source_root: Path | None
+) -> LayerInputs | None:
+    """The schema-1 build inputs of *node*, or ``None`` when none can be computed.
+
+    The build labels with this and the currency check compares against it, so they cannot
+    drift. A runtime base or wheel overlay needs a source checkout; a verified release image
+    has none; the shipped substrates hash the installed package data they are built from.
+    """
+    role = node.role
+    assert role is not None, "a managed image node has a role"
+    try:
+        if role in {ImageRole.STANDARD_SUBSTRATE, ImageRole.RISCV_SUBSTRATE}:
+            layer = ImageLayer(role.value)
+            inputs = packaged_layer_inputs(
+                docker_data_dir().parent, layer, parent_id=parent_id or ""
+            )
+        elif role in {ImageRole.PROJECT_SUBSTRATE, ImageRole.PROJECT_OVERLAY}:
+            inputs = _project_layer_inputs(node, parent_id)
+            compute_input_hash(inputs)
+        elif role is ImageRole.RUNTIME_BASE and source_root is not None:
+            inputs = repo_layer_inputs(source_root, ImageLayer.RUNTIME_BASE)
+        elif (
+            role is ImageRole.WHEEL_OVERLAY
+            and source_root is not None
+            and node.acquisition_policy is not ArtifactPolicy.VERIFIED_RELEASE_ONLY
+        ):
+            inputs = repo_layer_inputs(
+                source_root,
+                ImageLayer.WHEEL_OVERLAY,
+                flavor=node.flavor,
+                parent_id=parent_id,
+                wheel_source_fingerprint=node.wheel_source_fingerprint,
+            )
+        else:
+            return None
+    except ImageContractError as exc:
+        raise ImageLifecycleError(f"{node.reference} build inputs rejected: {exc}") from exc
+    return inputs
+
+
+def _project_layer_inputs(node: ImageNode, parent_id: str | None) -> LayerInputs:
+    assert node.context is not None and node.role is not None
+    overrides = {name: body.encode() for name, body in node.generated_files}
+    digests = collect_context_digests(node.context, overrides=overrides)
+    return LayerInputs(
+        layer=ImageLayer(node.role.value),
+        flavor=node.flavor,
+        dockerfile_sha256=(
+            digests["Dockerfile"]
+            if node.role is ImageRole.PROJECT_SUBSTRATE
+            else file_sha256(node.recipe)
+        ),
+        context_file_digests=digests,
+        parent_id=parent_id,
+        requirements_sha256=digests["requirements.txt"] if node.generated_files else None,
+    )
 
 
 def _release_flavor_mismatch(node: ImageNode, metadata: ImageMetadata) -> str | None:
@@ -1105,37 +1229,6 @@ def _release_flavor_mismatch(node: ImageNode, metadata: ImageMetadata) -> str | 
         f"configured Sandbox Image is {configured} but the image is "
         f"{image or f'{ENV_SANDBOX_FLAVOR}={found}'}"
     )
-
-
-def _node_ancestry_reason(
-    node: ImageNode, metadata: ImageMetadata, docker: DockerPort
-) -> Diagnostic | None:
-    if node.role is ImageRole.RUNTIME_BASE and metadata.label(LABEL_PARENT_ARTIFACT):
-        return Diagnostic(
-            "parent-changed", "runtime base cannot declare a logical runtime-base parent"
-        )
-    if node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
-        recorded = metadata.label(LABEL_PARENT_ARTIFACT)
-        if (
-            metadata.label(LABEL_PARENT_ARTIFACT_KIND) != PARENT_ARTIFACT_REGISTRY_DIGEST
-            or recorded is None
-            or normalize_registry_digest(recorded) is None
-        ):
-            return Diagnostic("parent-changed", "release ancestry is not digest-qualified")
-    if node.parent is not None:
-        parent = docker.inspect(node.parent)
-        if parent is None:
-            return Diagnostic("parent-changed", "reusable parent artifact is missing")
-        if (
-            metadata.label(LABEL_PARENT_ARTIFACT_KIND) != (PARENT_ARTIFACT_LOCAL_IMAGE_ID)
-            or metadata.label(LABEL_PARENT_ARTIFACT) != parent.image_id
-        ):
-            return Diagnostic("parent-changed", "recorded immutable parent differs")
-        if not descends_from(parent, metadata):
-            return Diagnostic(
-                "parent-changed", "filesystem layers do not descend from the verified parent"
-            )
-    return None
 
 
 def plan(
@@ -1308,37 +1401,27 @@ def _candidate_reference(transaction_id: str, node: ImageNode) -> str:
 
 
 def _verify_prepared_image(
-    node: ImageNode, reference: str, parent_artifact: str | None, docker: DockerPort
+    node: ImageNode,
+    reference: str,
+    parent_artifact: str | None,
+    docker: DockerPort,
+    *,
+    source_root: Path | None,
 ) -> PreparedImage:
     metadata = docker.inspect(reference)
     if metadata is None:
         raise ImageLifecycleError(f"prepared candidate {reference!r} disappeared")
-    required = _prepared_provenance(node, parent_artifact)
-    if parent_artifact is None and node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
-        parent_artifact = _verify_release_parent(reference, metadata)
-    mismatched = [
-        name for name, expected in required.items() if (metadata.label(name) or "") != expected
-    ]
-    if mismatched:
-        raise ImageLifecycleError(
-            f"prepared candidate {reference!r} has invalid provenance: " + ", ".join(mismatched)
-        )
-    flavor_mismatch = _release_flavor_mismatch(node, metadata)
-    if flavor_mismatch is not None:
-        raise ImageLifecycleError(
-            f"prepared candidate {reference!r} is the wrong image: {flavor_mismatch}"
-        )
-    if (
-        parent_artifact is not None
-        and node.parent is not None
-        and not descends_from(docker.inspect(parent_artifact), metadata)
-    ):
-        raise ImageLifecycleError(
-            f"prepared candidate {reference!r} does not descend from its verified immutable parent"
-        )
     wheel_sha256 = metadata.label(LABEL_WHEEL_SHA256)
     if node.role in {ImageRole.WHEEL_OVERLAY, ImageRole.PROJECT_OVERLAY} and not wheel_sha256:
         raise ImageLifecycleError(f"prepared wheel overlay {reference!r} has no wheel SHA-256")
+    parent = docker.inspect(parent_artifact) if parent_artifact is not None else None
+    reason = _contract_reason(node, metadata, parent, source_root=source_root)
+    if reason is not None:
+        wrong = reason.message == _release_flavor_mismatch(node, metadata)
+        kind = "is the wrong image" if wrong else "has invalid provenance"
+        raise ImageLifecycleError(f"prepared candidate {reference!r} {kind}: {reason.message}")
+    if node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
+        parent_artifact = metadata.label(LABEL_IMAGE_PARENT_ID)
     return PreparedImage(
         node.reference, reference, metadata.image_id, parent_artifact, wheel_sha256
     )
@@ -1382,17 +1465,6 @@ def _image_contract_labels(node: ImageNode) -> dict[str, str]:
     if node.standard_substrate_contract is not None:
         labels[LABEL_STANDARD_SUBSTRATE_CONTRACT] = node.standard_substrate_contract
     return labels
-
-
-def _verify_release_parent(reference: str, metadata: ImageMetadata) -> str:
-    recorded = metadata.label(LABEL_PARENT_ARTIFACT)
-    if (
-        metadata.label(LABEL_PARENT_ARTIFACT_KIND) != PARENT_ARTIFACT_REGISTRY_DIGEST
-        or recorded is None
-        or normalize_registry_digest(recorded) is None
-    ):
-        raise ImageLifecycleError(f"prepared release {reference!r} has invalid registry ancestry")
-    return recorded
 
 
 def prepare(
@@ -1466,6 +1538,8 @@ def _prepare_node(
     builder: TransactionBuildPort,
     owned: OwnedImages,
 ) -> tuple[PreparedImage, tuple[str, ...]]:
+    # A reused image was judged current by planning, so verify it by the same inputs.
+    root = builder.source_root if step.action is PlanAction.BUILD else _planning_source_root()
     parent = realized.get(node.parent or "")
     parent_reference = parent.candidate_reference if parent else node.parent
     parent_artifact = (
@@ -1478,7 +1552,7 @@ def _prepare_node(
             if identity is None:
                 raise ImageLifecycleError("selected external image disappeared before preparation")
             return PreparedImage(node.reference, source, identity, None), ()
-        verified = _verify_prepared_image(node, source, parent_artifact, docker)
+        verified = _verify_prepared_image(node, source, parent_artifact, docker, source_root=root)
         if source != node.reference:
             candidate = _candidate_reference(transaction_id, node)
             docker.tag(verified.image_id, candidate)
@@ -1499,7 +1573,8 @@ def _prepare_node(
         if identity := docker.image_id(built):
             expected[built] = identity
         owned.acquire(docker, before, candidates)
-        return _verify_prepared_image(node, built, parent_artifact, docker), tuple(candidates)
+        verified = _verify_prepared_image(node, built, parent_artifact, docker, source_root=root)
+        return verified, tuple(candidates)
     except BaseException:
         owned.acquire(docker, before, candidates)  # idempotent; records a failed build's refs
         _discard_candidate_references(candidates, docker, {**expected, **owned.refs})
@@ -1595,15 +1670,6 @@ def commit(prepared: PreparedConvergence, *, docker: DockerPort | None = None) -
             result, _reconcile_release_tag_cleanup(BASE_IMAGE, Intent.ENSURE, resolved_docker)
         )
     return result
-
-
-def _node_artifact_source(metadata: ImageMetadata) -> ArtifactSource | None:
-    origin = metadata.label(LABEL_BUILD_ORIGIN)
-    if origin == "local":
-        return ArtifactSource.LOCAL_BUILD
-    if origin == "registry":
-        return ArtifactSource.VERIFIED_RELEASE_PULL
-    return None
 
 
 def _restore_prior_tags(priors: Sequence[tuple[str, str | None]], docker: DockerPort) -> list[str]:

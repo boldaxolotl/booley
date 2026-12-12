@@ -698,6 +698,7 @@ _WHEEL_OVERLAY_CONTEXT_PATHS = (
     "crates/bwave/docs",
     "crates/bwave/vendor",
 )
+_PACKAGE_DATA_PREFIX = "src/booley/data/"
 _SHIPPED_LAYER_RECIPES: Mapping[ImageLayer, tuple[str, SandboxFlavor, tuple[str, ...]]] = {
     ImageLayer.RUNTIME_BASE: (
         "src/booley/data/docker/Dockerfile.base",
@@ -808,6 +809,38 @@ def _validate_shipped_tooling_pins(
     return dict(sorted(tooling_pins.items()))
 
 
+def _resolved_repo(repo: Path) -> Path:
+    try:
+        st = repo.lstat()
+        _check(not _is_link_or_junction(st) and stat.S_ISDIR(st.st_mode), f"invalid repo: {repo}")
+        return repo.resolve(strict=True)
+    except OSError as exc:
+        raise ImageContractError(f"invalid repo path {repo}: {exc}") from exc
+
+
+def packaged_layer_inputs(data_dir: Path, layer: ImageLayer, *, parent_id: str) -> LayerInputs:
+    """Build the inputs of a shipped substrate from installed package data.
+
+    *data_dir* is the ``booley/data`` directory. Context digests are keyed by repository
+    path, so the hash equals ``repo_layer_inputs`` on a checkout of the same bytes.
+    """
+    if layer not in {ImageLayer.STANDARD_SUBSTRATE, ImageLayer.RISCV_SUBSTRATE}:
+        raise ImageContractError(f"unsupported packaged layer: {layer.value}")
+    resolved = _resolved_repo(data_dir)
+    dockerfile_rel, flavor, context_paths = _SHIPPED_LAYER_RECIPES[layer]
+    strip = len(_PACKAGE_DATA_PREFIX)
+    found = _repo_path_digests(data_dir, resolved, [path[strip:] for path in context_paths])
+    inputs = LayerInputs(
+        layer=layer,
+        flavor=flavor,
+        dockerfile_sha256=_repo_file_digest(data_dir, resolved, dockerfile_rel[strip:]),
+        context_file_digests={_PACKAGE_DATA_PREFIX + key: digest for key, digest in found.items()},
+        parent_id=parent_id,
+    )
+    compute_input_hash(inputs)
+    return inputs
+
+
 def repo_layer_inputs(
     repo: Path,
     layer: ImageLayer,
@@ -818,12 +851,7 @@ def repo_layer_inputs(
     tooling_pins: Mapping[str, str] | None = None,
 ) -> LayerInputs:
     """Build canonical schema-1 ``LayerInputs`` for one shipped Sandbox Image layer."""
-    try:
-        st = repo.lstat()
-        _check(not _is_link_or_junction(st) and stat.S_ISDIR(st.st_mode), f"invalid repo: {repo}")
-        resolved_root = repo.resolve(strict=True)
-    except OSError as exc:
-        raise ImageContractError(f"invalid repo path {repo}: {exc}") from exc
+    resolved_root = _resolved_repo(repo)
     spec = _SHIPPED_LAYER_RECIPES.get(layer)
     if spec is None:
         raise ImageContractError(f"unsupported shipped layer: {layer.value}")
