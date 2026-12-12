@@ -143,7 +143,7 @@ _Avoid_: human run, dashboard job, manual job
 
 **Job admission**:
 How a Job starts: it reserves its estimated peak memory, and Jobs start in
-submission order, each once its reservation fits the Memory Budget, the
+arrival order, each once its reservation fits the Memory Budget, the
 Sandbox's memory limit less a reserve for the agents. The first Job that cannot
 start holds back every later one ([ADR
 0087](adr/0087-admit-jobs-against-a-measured-memory-budget.md)).

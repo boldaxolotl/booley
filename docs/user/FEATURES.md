@@ -208,7 +208,7 @@ served, each once its estimated memory fits what the budget has left.
   hoc command line would have no history to go on. `booley resources` shows
   those peaks.
 - **Waits its turn instead of failing.** A Job that doesn't fit waits until
-  memory frees up, and every Job submitted after it waits too. So a small
+  memory frees up, and every Job that arrives after it waits too. So a small
   Job can wait behind a larger earlier one even when memory looks free; in
   exchange, a large Job is never held back forever by smaller ones. A
   running Job is never interrupted to make room.
@@ -221,8 +221,8 @@ served, each once its estimated memory fits what the budget has left.
 <summary>With host-installed licensed tools</summary>
 
 `[jobs.seats]` caps how many licensed seats of a commercial EDA tool, such as
-Vivado, Booley uses at once. A Job waiting for a seat holds its place in the
-order like one waiting for memory. See [Commercial
+Vivado, Booley uses at once. A Job waiting for a seat holds back later Jobs,
+like one waiting for memory. See [Commercial
 EDA](SANDBOX.md#commercial-eda-provisioning).
 
 </details>

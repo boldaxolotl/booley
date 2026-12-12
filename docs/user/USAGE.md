@@ -193,8 +193,8 @@ was wrong or what evidence you want next.
 Every Flow or Specialist run is a **Job**. The agent starts it and waits for the
 result, which can take seconds for lint and much longer for big simulations or
 synthesis. Runs start first come, first served, each once its estimated memory
-fits the Memory Budget. Until then a run waits in a queue, and so does every
-later run, so a small run can wait behind a larger one even when memory looks
+fits the Memory Budget. Until then a run waits, and so does every later
+run, so a small run can wait behind a larger one even when memory looks
 free. A run that seems stuck may just be waiting its turn. To size the budget,
 see [Jobs & concurrency](CONFIG.md#jobs--concurrency-jobs).
 

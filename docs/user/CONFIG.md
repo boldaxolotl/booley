@@ -92,14 +92,12 @@ To choose a Specialist's model, see [`[models]`](#model-selection-models).
 
 Every Flow or Specialist run is a **Job**. Every Job is admitted against a
 **Memory Budget**. Jobs start first come, first served, each once its memory
-reservation fits in what the budget has left; until then it waits in a queue
-instead of failing. The first Job that cannot start, for memory, a licensed
-seat or because it must run alone, holds back every Job submitted after it. So
-a small Job can wait behind a larger earlier one even when memory looks free;
-in exchange, a large Job is never held back forever by smaller ones. The
-Dashboard shows what a waiting Job waits for, including the earlier Job it
-waits behind. The queue has no limit: a Job waits until it runs or you cancel
-it. Running Jobs are never interrupted. For example:
+reservation fits in what the budget has left; until then it waits instead of
+failing. The first Job that cannot start holds back every Job that arrives
+after it. So a small Job can wait behind a larger earlier one even when memory
+looks free; in exchange, a large Job is never held back forever by smaller
+ones. There is no limit on waiting Jobs: a Job waits until it runs or you
+cancel it. Running Jobs are never interrupted. For example:
 
 ```toml
 [sandbox]
