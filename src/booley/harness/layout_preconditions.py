@@ -20,9 +20,12 @@ from collections.abc import Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import resolve_main_checkout_root
+from booley.core.boundary import as_dict
+from booley.core.host_shell import quote_arg
 from booley.core.process_identity import ProcessIdentity
 from booley.runtime import runtime_context, session
 from booley.runtime.job_slots import JobLabel, job_name
@@ -47,16 +50,26 @@ class RunningJobs:
     stop: str
 
 
-def _claims(slots: Path) -> Iterable[tuple[int, JobLabel | None, ProcessIdentity | None]]:
-    """Each released-format claim under *slots*: owner PID, Job label, owner identity."""
+class _Claim(NamedTuple):
+    """A released-format claim file: its owner's PID, the Job label and the owner identity."""
+
+    path: Path
+    pid: int
+    label: JobLabel | None
+    identity: ProcessIdentity | None
+
+
+def _claims(slots: Path) -> Iterable[_Claim]:
+    """Each released-format claim file under *slots*."""
     for path in sorted(slots.glob("*/*.json")):
         if (named := _CLAIM_NAME.fullmatch(path.name)) is None:
             continue
         payload: object = None
         with suppress(OSError, ValueError):
             payload = json.loads(path.read_text(encoding="utf-8"))
-        fields = payload if isinstance(payload, dict) else {}
-        yield (
+        fields = as_dict(payload) or {}
+        yield _Claim(
+            path,
             int(named.group(1)),
             JobLabel.from_payload(fields.get("job")),
             ProcessIdentity.from_payload(fields.get("owner_identity")),
@@ -98,23 +111,34 @@ def running_jobs(slot_roots: Sequence[Path], project_root: Path) -> RunningJobs:
     """The released-version Jobs with a claim under any of *slot_roots* that may still run."""
     claims = [claim for root in slot_roots for claim in _claims(root)]
     if runtime_context.inside_session_runtime():
-        live = [claim for claim in claims if _owner_runs(claim[0], claim[2])]
+        live = [claim for claim in claims if _owner_runs(claim.pid, claim.identity)]
         stop = f"Wait for them to finish, or stop the Project's Sandbox on the host with {_DOCKER_STOP}."
     else:
         any_live, stop = _sandbox_stop(project_root, bool(claims))
         live = claims if any_live else []
+        if live:
+            # Booley no longer writes these files, so nothing else removes them.
+            files = ", ".join(f"`{claim.path}`" for claim in claims)
+            stop += f" Then delete {files}, or Doctor fails again whenever the Sandbox runs."
     # A Job's own claim names it; its work items' claims collapse into that entry.
-    ordered = sorted(live, key=lambda claim: claim[1] is not None and claim[1].work_item)
+    ordered = sorted(live, key=lambda claim: claim.label is not None and claim.label.work_item)
     names: dict[str, str] = {}
-    for pid, label, _identity in ordered:
-        key = label.run_id if label is not None and label.run_id else f"pid {pid}"
-        names.setdefault(key, job_name(label, pid))
+    for claim in ordered:
+        label = claim.label
+        key = label.run_id if label is not None and label.run_id else f"pid {claim.pid}"
+        names.setdefault(key, job_name(label, claim.pid))
     return RunningJobs(tuple(names.values()), stop)
 
 
 def moving_worktrees(booley_dir: Path, olds: Iterable[str]) -> tuple[WorktreeEntry, ...]:
-    """The worktrees registered under *booley_dir*'s *olds* paths; Git errors propagate."""
-    inside = [(booley_dir / old).resolve() for old in olds]
+    """The worktrees registered under *booley_dir*'s *olds* paths.
+
+    A worktree folder reached through a link is registered at its real path, which a
+    move of the link leaves as it is, so it is not one. A failing `git worktree list`
+    finds none (Doctor's Git checks report Git); an unrunnable Git raises ``OSError``
+    or ``subprocess.TimeoutExpired``.
+    """
+    inside = [booley_dir.resolve() / old for old in olds]
     try:
         entries = list_worktrees(booley_dir)[1:]
     except subprocess.CalledProcessError:
@@ -138,22 +162,23 @@ def worktree_steps(
     root = booley_dir.resolve()
     for entry in entries:
         path = entry.path
-        unlock = f"`git worktree unlock {path}`, then " if entry.locked is not None else ""
+        quoted = quote_arg(str(path))
+        unlock = f"`git worktree unlock {quoted}`, then " if entry.locked is not None else ""
         new = root / booley_dir_parts.current_relative_path(path.resolve().relative_to(root))
         if moved and new.exists():
             steps.append(
                 f"`{path}` is registered but its folder moved to `{new}`: "
-                f"run `git worktree repair {new}`."
+                f"run `git worktree repair {quote_arg(str(new))}`."
             )
         elif not path.exists():
             steps.append(
                 f"`{path}` is a registered Git worktree whose folder is gone: {unlock}"
-                f"`git worktree remove {path}` (do not prune: that drops every missing registration)."
+                f"`git worktree remove {quoted}` (do not prune: that drops every missing registration)."
             )
         else:
             steps.append(
                 f"`{path}` is a Git worktree inside a path a step below moves: {unlock}remove it "
-                f"with `git worktree remove {path}`, or move it out of that path with "
-                f"`git worktree move {path} <new path>`."
+                f"with `git worktree remove {quoted}`, or move it out of that path with "
+                f"`git worktree move {quoted} <new path>`."
             )
     return steps
