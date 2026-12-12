@@ -103,7 +103,7 @@ _RETENTION_KEYS = frozenset({"flow_reports_days", "job_logs_days"})
 
 @dataclass(frozen=True)
 class RetentionConfig:
-    """How many days old Flow output and Agent sessions are kept; ``0`` keeps them forever."""
+    """How many days old Flow output and job_logs sessions are kept; ``0`` keeps them forever."""
 
     flow_reports_days: int = 30
     job_logs_days: int = 30

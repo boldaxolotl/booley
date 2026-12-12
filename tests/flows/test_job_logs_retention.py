@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import sys
 import time
 from pathlib import Path
 from types import ModuleType
@@ -29,6 +28,10 @@ DAY = 86_400.0
 _RETENTION_LOGGER = "booley.flows.state_retention"
 # Above the kernel's PID limit: no process has it, and the record's deadline decides alone.
 _NO_PROCESS = 4_194_305
+_IDENTITY = capture_process_identity(os.getpid())
+needs_identity = pytest.mark.skipif(
+    _IDENTITY is None, reason="the platform cannot identify a process"
+)
 
 
 def _retention() -> ModuleType:
@@ -51,7 +54,11 @@ def _age(tree: Path, days: float, now: float, *, directories: bool = True) -> No
     when = now - days * DAY
     for directory, names, files in os.walk(tree):
         for name in files if not directories else (*names, *files):
-            os.utime(Path(directory, name), (when, when), follow_symlinks=False)
+            entry = Path(directory, name)
+            if not entry.is_symlink():
+                os.utime(entry, (when, when))
+            elif os.utime in os.supports_follow_symlinks:
+                os.utime(entry, (when, when), follow_symlinks=False)
     if directories:
         os.utime(tree, (when, when))
 
@@ -174,14 +181,22 @@ def test_zero_days_keeps_every_session(tmp_path: Path, monkeypatch: pytest.Monke
     assert not run.exists()
 
 
+@pytest.mark.parametrize("where", ["main", "linked-worktree"])
 def test_job_logs_days_is_read_from_the_checkout_config(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
 ) -> None:
     now = time.time()
-    booley_dir = _project(tmp_path, "[retention]\njob_logs_days = 5\n")
-    session = _session(booley_dir, "session", 6, now)
+    config = "[retention]\njob_logs_days = 5\n"
+    if where == "main":
+        root = tmp_path
+        common = _project(root, config)
+    else:
+        main, root = linked_worktree(tmp_path, monkeypatch, layout="snapshot", runtime="sandbox")
+        _project(root, config)  # only the checkout that runs the Flow says 5 days
+        common = main / ".booley"
+    session = _session(common, "session", 6, now)
 
-    _start_lint(tmp_path, monkeypatch)
+    _start_lint(root, monkeypatch)
 
     assert not session.exists()
 
@@ -241,16 +256,15 @@ def test_session_whose_job_ended_or_expired_is_deleted(
     assert not session.exists()
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="identity capture reads /proc")
+@needs_identity
 def test_live_job_past_its_deadline_keeps_its_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     now = time.time()
     booley_dir = _project(tmp_path)
-    identity = capture_process_identity(os.getpid())
-    assert identity is not None
+    assert _IDENTITY is not None
     live = _record(
-        "lint-1", now, timeout_days=7, pid=os.getpid(), process_identity=identity.to_payload()
+        "lint-1", now, timeout_days=7, pid=os.getpid(), process_identity=_IDENTITY.to_payload()
     )
     busy = _session(booley_dir, "busy", 40, now, record=live)
     idle = _session(booley_dir, "idle", 40, now)
@@ -261,15 +275,14 @@ def test_live_job_past_its_deadline_keeps_its_session(
     assert not idle.exists()
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="identity capture reads /proc")
+@needs_identity
 def test_recycled_process_does_not_keep_its_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     now = time.time()
     booley_dir = _project(tmp_path)
-    identity = capture_process_identity(os.getpid())
-    assert identity is not None
-    foreign = {**identity.to_payload(), "start_token": identity.start_token + 1}
+    assert _IDENTITY is not None
+    foreign = {**_IDENTITY.to_payload(), "start_token": _IDENTITY.start_token + 1}
     record = _record("lint-1", now, timeout_days=7, pid=os.getpid(), process_identity=foreign)
     session = _session(booley_dir, "recycled", 40, now, record=record)
 
@@ -402,6 +415,34 @@ def test_entries_that_are_not_plain_sessions_are_left_alone(
     assert (logs / "notes.txt").is_file()
     assert (logs / ".hidden").is_dir()
     assert (outside / "keep").is_dir()
+
+
+@pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="checks a descriptor's directory entry")
+def test_session_replaced_while_it_is_inspected_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = time.time()
+    booley_dir = _project(tmp_path)
+    old = _session(booley_dir, "old-session", 40, now)
+    logs = old.parent
+    real_scandir = os.scandir
+    listings = 0
+
+    def scandir(path: int) -> object:  # another process takes the name while the files are listed
+        nonlocal listings
+        listings += 1
+        if listings == 2:  # the first listing is the sessions themselves
+            old.rename(logs / "elsewhere")
+            (logs / "old-session").mkdir()
+            (logs / "old-session" / "live.log").write_bytes(b"x\n")
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)  # boundary: the swap races the listing
+    _clean(tmp_path, booley_dir, now)
+
+    assert (logs / "old-session" / "live.log").is_file()
+    assert not (logs / ".pruned-old-session").exists()
+    assert (logs / "elsewhere").is_dir()
 
 
 def test_budget_spent_deletes_no_session(tmp_path: Path) -> None:

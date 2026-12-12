@@ -1,11 +1,11 @@
 """Delete a Project's old Flow output when a Flow starts (#7254, #7248).
 
-``clean_flow_start_state`` is the one entry point: each kind of Booley State it knows
-is deleted once it is older than its ``[retention]`` age. The kinds are the starting
-Flow's report run folders (``build/flow-reports/<flow>/<N>``), every Flow console
+``clean_flow_start_state`` is the one entry point: each kind of Build or Common Booley
+State it knows is deleted once it is older than its ``[retention]`` age. The kinds are
+the starting Flow's report run folders (``build/flow-reports/<flow>/<N>``), every Flow console
 transcript (``build/flow-console/invocation-*``) and, in Common Booley State, the
-Agent session folders ``job_logs/<session>`` whose newest file is old and that hold
-no running or queued Job. Only the last kind is shared by every checkout, so it runs
+session folders ``job_logs/<session>`` whose newest file is old and that hold no
+running or queued Job. Only the last kind is shared by every checkout, so it runs
 under ``JOB_LOGS_RETENTION_LOCK``, taken without waiting: a start that finds it held
 skips that kind.
 
@@ -36,6 +36,7 @@ from typing import IO, Protocol
 from booley.config.settings import RetentionConfig
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
+from booley.core.directories import make_directories
 from booley.core.file_lock import acquire_file_lock, release_file_lock, try_file_lock
 from booley.core.process_identity import ProcessIdentity
 from booley.runtime.job_records import STATUS_RUNNING, JobRecord, derive_status, parse_record
@@ -576,9 +577,9 @@ def _clean_job_logs(project_root: Path, sweep: _Sweep) -> None:
     """
     common = BooleyPaths.for_checkout(project_root).common_dir
     if not booley_dir_parts.JOB_LOGS.under(common).is_dir():
-        return  # no Agent session ever ran here: leave no lock file behind
+        return  # no Job ever logged here: leave no lock file behind
     lock = booley_dir_parts.JOB_LOGS_RETENTION_LOCK.under(common)
-    lock.parent.mkdir(parents=True, exist_ok=True)
+    make_directories(lock.parent)
     with lock.open("a+b") as handle, try_file_lock(handle) as taken:
         if not taken:
             logger.info(
@@ -606,8 +607,8 @@ def _prune_session(logs: _Directory, name: str, sweep: _Sweep) -> None:
     """Move session *name* to a tombstone when it is old and no Job needs it; then remove it."""
     try:
         with logs.child(name) as session:  # closed again before the rename (Windows)
-            if _in_use(session, sweep):
-                return
+            if _in_use(session, sweep) or not logs.holds(name, session):
+                return  # a session another process put in its place is not the one inspected
     except NotADirectoryError:  # a link, a reparse point or a file
         return
     tombstone = f"{_TOMBSTONE}{name}"
