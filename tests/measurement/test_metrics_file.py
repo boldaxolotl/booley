@@ -50,10 +50,7 @@ def test_example_file_from_issue_3045_loads(tmp_path: Path) -> None:
         ("sim_fifo", "sim"),
     ]
     assert _table(rules, "synth_core", "synth").identity == "::synth_core:0#synth_core"
-    assert _bounds(_table(rules, "sim_core", "coverage")) == {
-        "tests_failed_max": 0,
-        "line_coverage_min": 90,
-    }
+    assert _bounds(_table(rules, "sim_core", "coverage")) == {"line_coverage_min": 90}
     fifo = _table(rules, "sim_fifo", "sim")
     assert fifo.bounds == ()
     assert [tracked.key for tracked in fifo.tracked] == ["tests_failed"]
@@ -494,7 +491,7 @@ def test_sim_defaults_reach_every_sim_table_and_no_coverage_table(tmp_path: Path
 
 
 def test_defaults_create_no_table(tmp_path: Path) -> None:
-    text = "[defaults.sim]\ntests_failed_max = 0\n[defaults.coverage]\ntests_failed_max = 0\n"
+    text = "[defaults.sim]\ntests_failed_max = 0\n[defaults.coverage]\nline_coverage_min = 90\n"
     assert _load(tmp_path, text).tables == ()
 
 

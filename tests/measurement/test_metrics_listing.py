@@ -59,8 +59,6 @@ def test_each_target_lists_its_flows_with_every_metric_and_unit(tmp_path: Path) 
     )
     assert block(listing, "[sim_core.coverage]") == (
         "[sim_core.coverage]\n"
-        "tests_failed_max =  # tests, plain\n"
-        "tests_total_min =  # tests, plain\n"
         "line_coverage_min =  # %, plain\n"
         "branch_coverage_min =  # %, plain\n"
         "expression_coverage_min =  # %, plain\n"
