@@ -339,17 +339,22 @@ Submodules nested inside a listed one are always exported.
 ## Old Flow output (`[retention]`)
 
 When a Flow starts, Booley deletes that Flow's old report run folders and every
-old finished Flow console transcript in the checkout it runs in:
+old finished Flow console transcript in the checkout it runs in, and the
+Developer Agent's old session folders under `job_logs/` in the main checkout's
+Booley Directory:
 
 ```toml
 [retention]
 flow_reports_days = 30
+job_logs_days = 30
 ```
 
-`flow_reports_days` is the age in days, a whole number, `30` by default; `0`
-keeps everything. [Cleaning up reports](FLOW_REFERENCE.md#cleaning-up-reports)
-says what is always kept. An invalid value turns the cleanup off, and
-`booley doctor` names it.
+`flow_reports_days` and `job_logs_days` are ages in days, whole numbers, `30` by
+default; `0` keeps everything of that kind. A session folder is old when its
+newest file is older than `job_logs_days`. Both keys are read from the
+`booley.toml` of the checkout the Flow runs in.
+[Cleaning up reports](FLOW_REFERENCE.md#cleaning-up-reports) says what is always
+kept. An invalid value turns the cleanup off, and `booley doctor` names it.
 
 ## Advanced setups
 

@@ -261,7 +261,7 @@ def invoke_endpoint(
     try:
         with run_roots(*_live_roots(endpoint)):
             _prepare_build_folder(endpoint, prepared)
-            _clean_checkout_state(endpoint, prepared)
+            _clean_flow_start_state(endpoint, prepared)
             result = _run_watched(endpoint, prepared, admission)
     finally:
         sys.stdout = witness.wrapped
@@ -285,11 +285,13 @@ def _prepare_build_folder(endpoint: SessionEndpoint, prepared: PreparedExecution
         create_build_folder(booley_dir)
 
 
-def _clean_checkout_state(endpoint: SessionEndpoint, prepared: PreparedExecution) -> None:
-    """Delete this checkout's old Flow output as an enabled Flow starts (#7254).
+def _clean_flow_start_state(endpoint: SessionEndpoint, prepared: PreparedExecution) -> None:
+    """Delete the Project's old Flow output as an enabled Flow starts (#7254, #7248).
 
-    Only the recorded Booley Directory's own roots are cleaned, never a custom
-    ``--report-dir``; a refused, disabled or non-persisting dry run deletes nothing.
+    The checkout's report runs and transcripts under the recorded Booley Directory's
+    own roots are cleaned, never a custom ``--report-dir``, and so are the Project's
+    old ``job_logs`` sessions; a refused, disabled or non-persisting dry run deletes
+    nothing.
     The cleanup never raises and never changes the run's outcome.
     """
     checkout, booley_dir = endpoint._run_roots or (None, None)
@@ -302,7 +304,7 @@ def _clean_checkout_state(endpoint: SessionEndpoint, prepared: PreparedExecution
     ):
         return
     report_dir = endpoint.args.report_dir
-    state_retention.clean_checkout_state(
+    state_retention.clean_flow_start_state(
         checkout,
         booley_dir,
         flow=endpoint.name,

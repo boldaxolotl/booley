@@ -224,7 +224,7 @@ deletes them:
 
 | Run started by | Reports | Cleaned up |
 |---|---|---|
-| The Developer Agent | `job_logs/<session>/` in the main checkout's Booley Directory, from any checkout | Not automatically; see below. |
+| The Developer Agent | `job_logs/<session>/` in the main checkout's Booley Directory, from any checkout | When any Flow starts in any checkout, once the session is old (see below). |
 | You, from the CLI | `build/flow-reports/` in the Booley Directory of the checkout you run in, or `--report-dir` | When the same Flow starts again in that checkout, once old (see below); and with the worktree, for a run in a linked worktree. A `--report-dir` is never cleaned. |
 
 When a Flow starts, Booley deletes that Flow's run folders under
@@ -243,8 +243,12 @@ everything. Booley always keeps:
 Each Flow deletes only its own run folders, so a Flow you no longer run keeps
 its old ones until you delete them.
 
-Agent runs under `job_logs/` are not deleted automatically: delete the
-sessions you don't need when no run is active.
+When any Flow starts, in any checkout of the Project, Booley also deletes the
+Developer Agent's `job_logs/<session>/` folders whose newest file is older than
+`[retention] job_logs_days` days: 30 unless you set it. Set it to `0` to keep
+every session. A session with a running or queued Job is kept. If another Flow
+start is already cleaning the sessions, this one skips them and starts without
+waiting.
 
 ### Cleaning up Simulation builds
 

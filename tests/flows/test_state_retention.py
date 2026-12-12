@@ -98,7 +98,7 @@ def _clean(
     clock: Callable[[], float] = time.monotonic,
     report_dir: Path | None = None,
 ) -> None:
-    _retention().clean_checkout_state(
+    _retention().clean_flow_start_state(
         root, booley_dir, flow=flow, keeps=keeps, report_dir=report_dir, now=now, clock=clock
     )
 
