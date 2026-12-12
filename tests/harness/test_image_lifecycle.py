@@ -824,7 +824,7 @@ def test_commit_refuses_drift_found_before_downtime(
     overlay = refs[-1]
     del docker.images[overlay]  # the overlay must build; the substrate is reused in place
     builder = TransactionBuilder(docker)
-    builder.docker_dir = root / ".booley" / "docker"
+    builder.docker_dir = root / ".booley" / "common" / "docker"
     prepared = lifecycle.prepare(
         lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker),
         docker=docker,
@@ -832,7 +832,7 @@ def test_commit_refuses_drift_found_before_downtime(
     )
     before = {ref: docker.image_id(ref) for ref in refs}
     if drift == "edited-context":
-        (root / ".booley" / "docker" / "setup.sh").write_text("echo two\n", encoding="utf-8")
+        (builder.docker_dir / "setup.sh").write_text("echo two\n", encoding="utf-8")
     elif drift == "retagged-parent":
         docker.images[planned.nodes[0].reference] = ("sha256:" + "9" * 64, {})
     elif drift == "drifted-reused-ancestor":
