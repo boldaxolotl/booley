@@ -340,6 +340,7 @@ one refresh before calling a mismatch.
 | Run form choices and review screen | `booley targets`, `booley specialist <name> --help`, the `[agent]` settings; the shown command run in the Sandbox, whose Job record must match the form's |
 | A `measure` Job and the report it links | The run's own document by run ID (the Job record carries `run_id`): `find /work/.booley/common/measurements -name '<run_id>.json'` read with `jq .`, and its commit against `git -C <worktree> rev-parse HEAD`. Never run `booley measure` as an oracle on a commit that is not Measured: it starts a measurement |
 | Doctor | `booley doctor 2>&1 \| grep -v gitconfig-identity` |
+| Waveform Viewer rows, values, and markers | `bwave @<alias> list` for signal names and widths; `bwave @<alias> value --async --at <tick>t -s '<signal>%<radix>'` (or unit-bearing physical time) at the exact screenshot instant for cursor values; `bwave markers @<alias> list` for registered markers |
 
 A surface with no oracle is still checked against what you did. Record the
 gap in `log.md` the first time you meet it.

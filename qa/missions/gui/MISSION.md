@@ -30,11 +30,13 @@ mission; to check one PR's GUI change, use `booley-gui-check` instead.
   and area 4's reviewer a few minutes. Run at most one such request at a time.
 - Budget: 4 h: 235 area minutes plus 5 contingency, not counting the
   candidate build (runbook step 2), which the run logs separately. Areas are
-  in priority order. Areas 4 (its warnings item) and 6 need area 3's child or
-  its measurement still running, and that work (about 30 min) usually ends
-  inside area 3's hour: once it has run about 10 min and the Flow comparisons
-  are done, do area 6 and area 4's warnings item, then finish area 3. Log the
-  order.
+  in priority order. Area 11 (`waveform-viewer`) is an optional follow-up
+  outside this timebox (~25 min); run it before area 12 (`cleanup`) while the
+  Sandbox and area 5's trace are still live. Areas 4 (its warnings item) and 6
+  need area 3's child or its measurement still running, and that work (about
+  30 min) usually ends inside area 3's hour: once it has run about 10 min and
+  the Flow comparisons are done, do area 6 and area 4's warnings item, then
+  finish area 3. Log the order.
 
 ## Mission-specific rules
 - **Developer Agents run in T3 Code threads** (runbook Hard rules). Apply
@@ -237,9 +239,10 @@ Evidence: `measure-report-*` screenshots and the run document.
 ### 9. matrix — Viewport and appearance matrix (~15 min)
 Intent: the main views still work at other sizes and color schemes.
 Try: the main run is 1440×900 in the tab's default scheme. Do a short pass
-over the paired Project, one thread and the main checkout's Dashboard at
-1024×768, then with `preview_set_appearance` dark and light. Change the
-scheme only that way, never in the host's T3 Code.
+over the paired Project, one thread, the main checkout's Dashboard, and the
+Waveform Viewer tab from area 5 at 1024×768, then with
+`preview_set_appearance` dark and light. Change the scheme only that way,
+never in the host's T3 Code.
 Look for: status shown by color alone (it never may be), text that vanishes in
 a scheme, layout that breaks at 1024.
 Evidence: `matrix-*` screenshots named by size and scheme.
@@ -252,7 +255,58 @@ images, and every link from the demo README.
 Look for: dead links, a docs page that contradicts what the run did.
 Evidence: `docs-site-*` screenshots and the list of links checked.
 
-### 11. cleanup — Runbook cleanup (~10 min)
+### 11. waveform-viewer — Waveform Viewer styling, markers, records, and URL faults (~25 min, optional follow-up)
+Intent: styled and grouped `bwave gui` views, session markers,
+keyboard/pointer navigation, stored view records, and inline URL recovery or
+fatal errors match the CLI oracle and behave cleanly in the preview panel.
+Depends on: area 5's traced simulation and registered trace (with a detected
+clock).
+Try:
+- Styled/grouped view, markers and CLI oracle: add two markers with
+  `bwave markers @<alias> set <name> <cycle>` (verify with `list`)—one inside
+  `--time START:END` and one outside `--time` but inside the trace. Run
+  `bwave gui @<alias>` combining `-s` and repeated `-g NAME=...` (checking
+  that repeated group names merge) with `%b`, `%h` and `%d` radices, `@red`,
+  `@blue` and `@green` colors, `--time START:END` and `--cursor T`. Open the
+  URL in the preview panel and check group headers, colors, radices, the
+  `--time` bracket, the initial cursor, and that only the in-window marker is
+  shown. Compare the cursor values at that instant and at a newly clicked tick
+  against `bwave @<alias> value --async --at <tick>t -s '<signal>%<radix>'`
+  (or the displayed unit-bearing physical time; runbook step 8).
+- Interactive navigation and second marker: zoom in (`+` or scroll wheel) so
+  the viewport has room to move, then pan with drag, Left/Right,
+  `Shift`+Arrow, `Home` and `End`; press `0` or `f` (Fit) and confirm the
+  out-of-window marker now appears and cursor readouts stay accurate.
+- Clock suppression: run `bwave gui @<alias>` with an exact non-clock `-s`
+  selector with and without `--no-clock`, and confirm `--no-clock` omits the
+  implicit clock row.
+- Stored view record: copy area 5's FST to an unregistered path and open it
+  with `bwave gui`; confirm it emits a `record=` URL, loads the same selection
+  and cursor value, and survives a page reload.
+- URL recovery vs. fatal errors: on an inline URL, verify the viewer stays
+  usable with a visible notice when given (a) an invalid row radix or color
+  (falling back to `h` / default color) or (b) a negative or past-end cursor
+  (with no invalid cursor line). Verify the viewer refuses to load with a
+  clear error banner (never a blank or crashed page) for (c) an unknown query
+  parameter, (d) a `record=` URL whose ID is replaced with an absent 32-char
+  lowercase hex ID, and (e) an inline URL with an unregistered `trace=` path.
+- If time and fixture permit: test `--max-signals` above 256 on a trace with
+  >256 signals and confirm the 256-row ceiling diagnostic; open a direct
+  `.vcd` file and confirm auto-conversion caches a hashed `.fst` under the
+  worktree's session `stores/` directory; ask a Developer Agent thread for
+  specific signals around an event and verify it calls `bwave gui` and opens
+  the view with `preview_open` (or gives a working URL).
+Look for: cursor values that disagree with `bwave value --at`, wrong radix or
+color rendering, unmerged repeated `-g` groups, a second marker dropped
+instead of revealed on Fit, `--no-clock` still adding a clock, broken
+`record=` reload, pan/zoom that stalls or leaves stale readouts, recoverable
+URL faults that block loading, or fatal URL faults that render blank.
+Evidence: `waveform-viewer-*` screenshots (styled/grouped view with markers
+and bracket, Fit view showing the second marker, cursor readout paired with
+the `bwave value --at` `.txt` oracle, and recovery-notice / fatal-error
+states) plus command `.txt` logs.
+
+### 12. cleanup — Runbook cleanup (~10 min)
 Try: runbook step 10. Then release every `resources.md` row.
 Look for: anything still running after `session down`, an outer-host row
 outside `qa-host` in the IDs diff.
