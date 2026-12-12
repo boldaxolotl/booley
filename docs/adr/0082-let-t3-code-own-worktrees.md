@@ -40,11 +40,19 @@ post-setup hook, or pass a Codex thread's worktree via cwd (Codex shares one
 ### Common and Checkout Booley State
 
 Every live Booley Directory path is classified in `booley.core.booley_dir_parts`
-as **Common Booley State** (one per Project in the Main Booley Directory: job
-coordination and shared caches) or **Checkout Booley State** (per checkout:
-versioned config copied by Snapshots, or source-tied outputs never copied).
-The common resolver reaches the Main Booley Directory via Git's common dir;
+as **Common Booley State** (one per Project: job coordination and shared
+caches) or **Checkout Booley State** (per checkout: the **Booley Config**,
+which Snapshots copy, and the **Build Booley State**, never copied). The
+common resolver reaches the Main Booley Directory via Git's common dir;
 the checkout resolver returns the active checkout's directory.
+
+Common and Build Booley State each have their own folder
+([ADR 0111](0111-split-the-booley-directory-into-config-common-and-build.md)
+records why and how Projects migrate). Common Booley State lives in `common/`
+of the Main Booley Directory only, and Build Booley State in `build/` of each
+checkout. `t3-worktrees/` stays at the root, where T3's managed policy locks
+it, and counts as Common. Each of these folders ignores itself with its own
+untracked `.gitignore` of `*`, so none reaches a clone.
 
 Booley 0.6.0 retires `.baseline-wt-*` and pre-0.5 leftover path tables from
 classification, Git ignore, Specialist Source Isolation, trackability, and
