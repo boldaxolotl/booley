@@ -770,6 +770,7 @@ def test_a_target_run_is_never_reported_as_measured(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo, _, head = feature_repo(tmp_path)
+    (tmp_path / "job").mkdir()
     store = MeasurementStore(tmp_path / "job")
     table = Table("synth", (Entry("cell_count_max", "cell_count", 90, bound=100),))
     stored = store.write(build_run(key_of(repo, head), "scoped", (table,)), [])

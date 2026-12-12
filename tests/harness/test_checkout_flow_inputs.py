@@ -156,8 +156,8 @@ def write_fake_tools(directory: Path, ctl: Path) -> None:
 
 
 def tree_outside_runtime(checkout: Path) -> set[str]:
-    """Every path in *checkout* except the scratch under ``.booley/.runtime`` and ``build``."""
-    scratch = (checkout / ".booley" / ".runtime", checkout / ".booley" / "build")
+    """Every path in *checkout* except the scratch under ``.booley/common`` and ``build``."""
+    scratch = (checkout / ".booley" / "common", checkout / ".booley" / "build")
     return {
         path.relative_to(checkout).as_posix()
         for path in checkout.rglob("*")

@@ -229,7 +229,7 @@ ERRORS = {
         FOCUS + 'exclude = ["**"]\n',
         [
             "[sim_core.review] exclude: glob '**' matches files outside the Target: "
-            ".booley/booley.toml, .booley/common/reviews.toml, docs/spec.md and 2 more"
+            ".booley/booley.toml, .booley/reviews.toml, docs/spec.md and 2 more"
         ],
     ),
     "glob-matches-only-the-other-role": (
@@ -399,7 +399,7 @@ def test_reviewer_doc_example_loads(tmp_path: Path) -> None:
 
 
 IN_TREE_REVIEWS = '[sim_core.review]\nrtl = ["bugs"]\nspec = "docs/spec.md"\n'
-REVIEWS_PATH = ".booley/common/reviews.toml"
+REVIEWS_PATH = ".booley/reviews.toml"
 IN_TREE_CASES = {
     "unchanged": ({}, (), ()),
     "reviews-edited": (

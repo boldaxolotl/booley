@@ -348,6 +348,10 @@ def _project_files(root: Path) -> dict[str, bytes]:
     if gitignore is not None:
         assert gitignore == b"*\n"
         assert (root / ".booley" / "build" / "doctor").is_dir()
+    # Doctor's state below common/ likewise creates it holding a .gitignore of "*".
+    common_gitignore = files.pop(".booley/common/.gitignore", None)
+    if common_gitignore is not None:
+        assert common_gitignore == b"*\n"
     return {
         name: data
         for name, data in files.items()
