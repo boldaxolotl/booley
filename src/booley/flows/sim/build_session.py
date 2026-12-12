@@ -35,6 +35,7 @@ from booley.core.file_lock import (
     wait_for_file_lock,
 )
 from booley.flows import edam as edam_layer
+from booley.flows import state_retention
 from booley.flows.run_log import RUN_LOG_NAME
 from booley.flows.terminal_progress import announce_unit
 from booley.fusesoc import target_setup
@@ -457,6 +458,7 @@ class TargetBuildLease(AbstractContextManager["TargetBuildLease"]):
                 lock.close()
                 raise
             self._lock = lock
+            state_retention.write_build_tree_stamp(self.slot / state_retention.SLOT_STAMP)
             self._lease_token = set_child_lease_fd(lock.fileno())
             return self
         except SimulationBuildSlotError:

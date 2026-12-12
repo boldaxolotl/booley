@@ -107,7 +107,9 @@ Everything else is in the run's numbered directory (`synth/3/` above; see
 For the rest of the EDA tools' output, such as the netlist and OpenROAD's
 intermediate files, go to the build directory in your checkout,
 `.booley/build/edalize/synth/<target>/synth/`. The next run of the same
-Target overwrites it.
+Target overwrites it, and Booley deletes it once no run has used it for
+`build_trees_days` days (see [Cleaning up Simulation
+builds](FLOW_REFERENCE.md#cleaning-up-simulation-builds)).
 
 `flow-reports/synth_<target>.json`, next to `synth/`, is a copy of the latest
 run's `targets/<target>.json`. A VLNV-qualified Target selector becomes a

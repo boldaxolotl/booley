@@ -250,8 +250,22 @@ sessions you don't need when no run is active.
 
 Simulation keeps each Target's latest reusable build under
 `.booley/build/edalize/sim/` in the checkout for
-[build reuse](FLOW-SIM.md#build-reuse). Booley deletes a build once a newer
-one replaces it or nothing can reuse it.
+[build reuse](FLOW-SIM.md#build-reuse). Within a Target's folder, Booley
+deletes a build once a newer one replaces it or nothing can reuse it.
+
+When a Flow starts, Booley also deletes the Simulation, FPGA and Synthesis
+build folders under `.booley/build/edalize/` in the checkout it runs in that no
+run has used for `[retention] build_trees_days` days: 14 unless you set it (see
+[Old Flow output](CONFIG.md#old-flow-output-retention)). Set it to `0` to keep
+them. A Target whose folder is gone rebuilds on its next run. Booley always
+keeps:
+
+- a folder a run is using;
+- the folders of the Targets the starting Flow is about to run;
+- a folder it has not seen used before, which counts from the first Flow start
+  that finds it.
+
+Lint and `booley targets` build folders are not deleted.
 
 You can delete the whole directory when no simulation is running. The next
 run rebuilds.

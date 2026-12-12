@@ -14,11 +14,19 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from booley.core import booley_dir_parts
+from booley.core import booley_dir_parts, timefmt
 from booley.core.booley_dir import BooleyPaths
+from booley.core.build_paths import work_root_for
+from booley.core.file_lock import acquire_file_lock, release_file_lock
+from booley.flows.base import BuiltinFlow
+from booley.flows.edam import work_root_lease
 from booley.flows.lint.flow import LintFlow
+from booley.flows.sim.build_session import TargetBuildLease, simulation_build_slot
+from booley.flows.sim.flow import SimulateFlow
+from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.targets.catalog import PreparedTargetSelection
 from tests.conftest import symlink_or_skip
 from tests.flows.invocation_doubles import replace_run
 from tests.sandbox_venue_fake import place
@@ -49,6 +57,63 @@ def _reports(booley_dir: Path) -> Path:
 
 def _console(booley_dir: Path) -> Path:
     return booley_dir_parts.FLOW_CONSOLE.under(booley_dir)
+
+
+def _slot_at(slot: Path, days: float | None, now: float, *, pointer: bool = True) -> Path:
+    """A Simulation slot with a generation, its lease file and, unless *days* is ``None``, a stamp."""
+    (slot / "g" / "1").mkdir(parents=True)
+    (slot / "g" / "1" / "obj.o").write_bytes(b"obj\n")
+    (slot / "lease.lock").write_bytes(b"")
+    if pointer:
+        (slot / "current.json").write_bytes(b"{}\n")
+    if days is not None:
+        _stamp(slot / "last-used", days, now)
+    return slot
+
+
+def _slot(booley_dir: Path, ident: str, days: float | None, now: float) -> Path:
+    return _slot_at(
+        booley_dir_parts.EDALIZE_BUILDS.under(booley_dir) / "sim" / (ident * 20), days, now
+    )
+
+
+def _work_root_at(root: Path, days: float | None, now: float) -> Path:
+    """Work root *root* and its ``-fusesoc`` sibling, with the lock and stamp beside them."""
+    for tree in (root, root.with_name(f"{root.name}-fusesoc")):
+        (tree / "g" / "1").mkdir(parents=True)
+        (tree / "g" / "1" / "obj.o").write_bytes(b"obj\n")
+    locks = root.parent / ".locks"
+    locks.mkdir(exist_ok=True)
+    (locks / f"{root.name}.lock").write_bytes(b"")
+    if days is not None:
+        _stamp(locks / f"{root.name}.last-used", days, now)
+    return root
+
+
+def _work_root(booley_dir: Path, flow: str, leaf: str, days: float | None, now: float) -> Path:
+    return _work_root_at(
+        booley_dir_parts.EDALIZE_BUILDS.under(booley_dir) / flow / leaf, days, now
+    )
+
+
+def _stamp(path: Path, days: float, now: float) -> None:
+    path.write_bytes(f"{timefmt.rfc3339_from_epoch(now - days * DAY)}\n".encode("ascii"))
+
+
+def _alive(tree: Path) -> bool:
+    """Whether the tree still holds its generation: a retired slot keeps only its lease file."""
+    return (tree / "g" / "1" / "obj.o").is_file()
+
+
+@contextmanager
+def _locked(lock: Path) -> Iterator[None]:
+    """Hold *lock* as a lessee does, without writing a stamp."""
+    with lock.open("a+b") as handle:
+        acquire_file_lock(handle, preserve_contents=True)
+        try:
+            yield
+        finally:
+            release_file_lock(handle)
 
 
 def _back_date(path: Path, days: float, now: float) -> None:
@@ -97,10 +162,30 @@ def _clean(
     keeps: Callable[[HeldRun], bool] = lambda _run: False,
     clock: Callable[[], float] = time.monotonic,
     report_dir: Path | None = None,
+    own: frozenset[Path] | None = None,
 ) -> None:
+    """Run the cleanup; *own* names the starting Flow's build trees (none when left out)."""
+    named = {} if own is None else {"own_build_trees": own}
     _retention().clean_checkout_state(
-        root, booley_dir, flow=flow, keeps=keeps, report_dir=report_dir, now=now, clock=clock
+        root,
+        booley_dir,
+        flow=flow,
+        keeps=keeps,
+        report_dir=report_dir,
+        now=now,
+        clock=clock,
+        **named,
     )
+
+
+def _start(
+    flow: BuiltinFlow, root: Path, monkeypatch: pytest.MonkeyPatch, target: str, *extra: str
+) -> ExecutionResult:
+    """Start *flow* in *root* with an ordinary run that reports success; it resolves its Targets."""
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
+    replace_run(monkeypatch, flow, lambda: EndpointOutcome(report_text="ok"), select_targets=True)
+    return flow.execute_cli(["--target", target, "--work-dir", str(root), *extra])
 
 
 def _start_lint(root: Path, monkeypatch: pytest.MonkeyPatch, *extra: str) -> ExecutionResult:
@@ -132,16 +217,124 @@ def test_flow_start_deletes_old_report_runs_and_transcripts(
     _back_date(_reports(booley_dir) / "lint.json", 40, now)
     old_transcript = _transcript(_console(booley_dir), "invocation-old", 40, now)
     new_transcript = _transcript(_console(booley_dir), "invocation-new", 1, now)
+    old_slot, new_slot = _slot(booley_dir, "a", 40, now), _slot(booley_dir, "b", 1, now)
 
     result = _start_lint(tmp_path, monkeypatch)
 
     assert result.exit_code == 0, result.outcome.report_text
     assert not old_run.exists()
     assert not old_transcript.exists()
+    assert not _alive(old_slot), "a 40-day-old build tree was kept"
+    assert _alive(new_slot)
     assert (new_run / "report.json").is_file()
     assert (new_transcript / "tool-output.log").is_file()
     assert (_reports(booley_dir) / "lint.json").is_file()
     assert (lint / "3" / "report.json").is_file()
+
+
+@pytest.mark.parametrize("kind", ["sim-slot", "work-root"])
+def test_lease_refreshes_the_stamp(tmp_path: Path, kind: str) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    if kind == "sim-slot":
+        leased, other = _slot(booley_dir, "a", 20, now), _slot(booley_dir, "b", 20, now)
+        lease = TargetBuildLease(leased, wait_s=5.0)
+    else:
+        leased = _work_root(booley_dir, "synth", "alpha", 20, now)
+        other = _work_root(booley_dir, "synth", "beta", 20, now)
+        lease = work_root_lease(leased, timeout_s=5.0)
+    with lease:
+        pass
+
+    _clean(tmp_path, booley_dir, now)
+
+    assert _alive(leased), "a leased build tree was deleted"
+    assert not _alive(other), "a 20-day-old build tree was kept"
+
+
+@pytest.mark.parametrize(
+    ("days", "pointer", "deleted"),
+    [(13, True, False), (15, True, True), (15, False, True)],
+    ids=["13-days-kept", "15-days-deleted", "no-pointer-deleted"],
+)
+def test_build_tree_age_cut_off(tmp_path: Path, days: int, pointer: bool, deleted: bool) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    slot = _slot(booley_dir, "b", days, now)
+    if not pointer:
+        (slot / "current.json").unlink()
+    control = _slot(booley_dir, "c", 400, now)
+
+    _clean(tmp_path, booley_dir, now)
+
+    assert not _alive(control), "a 400-day-old build tree was kept"
+    assert _alive(slot) is not deleted
+    if deleted:
+        assert sorted(path.name for path in slot.iterdir()) == ["lease.lock"]
+        _clean(tmp_path, booley_dir, now)  # a retired slot is skipped, not stamped again
+        assert sorted(path.name for path in slot.iterdir()) == ["lease.lock"]
+        assert sorted(path.name for path in slot.parent.iterdir()) == sorted(
+            [slot.name, control.name]
+        )
+
+
+def test_unstamped_tree_ages_from_first_sight(tmp_path: Path) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    slot = _slot(booley_dir, "a", None, now)
+    work_root = _work_root(booley_dir, "synth", "alpha", None, now)
+
+    _clean(tmp_path, booley_dir, now)
+
+    assert _alive(slot) and _alive(work_root)
+    stamp = slot / "last-used"
+    assert stamp.is_file(), "a build tree first seen was not stamped"
+    assert abs(timefmt.parse_timestamp(stamp.read_text("ascii").strip()).timestamp() - now) < 2
+    _clean(tmp_path, booley_dir, now + 13 * DAY)
+    assert _alive(slot) and _alive(work_root)
+    _clean(tmp_path, booley_dir, now + 15 * DAY)
+    assert not _alive(slot), "a tree first seen 15 days ago was kept"
+    assert not _alive(work_root)
+
+
+_BUILD_TREE_CORE = (
+    "CAPI=2:\nname: ::demo:0\ntargets:\n"
+    "  sim: {flow: sim, flow_options: {tool: verilator}, toplevel: tb}\n"
+    "  other_sim: {flow: sim, flow_options: {tool: verilator}, toplevel: tb}\n"
+    "  synth: {flow: generic, flow_options: {tool: yosys, arch: xilinx}, toplevel: top}\n"
+    "  other_synth: {flow: generic, flow_options: {tool: yosys, arch: xilinx}, toplevel: top}\n"
+)
+
+
+@pytest.mark.parametrize("flow_name", ["sim", "synth"])
+def test_flow_start_keeps_its_own_trees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flow_name: str
+) -> None:
+    now = time.time()
+    (tmp_path / "demo.core").write_bytes(_BUILD_TREE_CORE.encode("utf-8"))
+    _booley_dir(tmp_path)
+    (own,) = PreparedTargetSelection.resolve(tmp_path, flow_name, for_flow=flow_name).handles
+    (other,) = PreparedTargetSelection.resolve(
+        tmp_path, f"other_{flow_name}", for_flow=flow_name
+    ).handles
+    if flow_name == "sim":
+        flow: BuiltinFlow = SimulateFlow()
+        kept = [
+            _slot_at(simulation_build_slot(own, variant), 400, now)
+            for variant in ("", "trace", "coverage", "trace-coverage")
+        ]
+        stale = _slot_at(simulation_build_slot(other, ""), 400, now)
+    else:
+        flow = AsicSynthesizeFlow()
+        root = _work_root_at(work_root_for(tmp_path, "synth", own.selector), 400, now)
+        kept = [root, root.with_name(f"{root.name}-fusesoc")]
+        stale = _work_root_at(work_root_for(tmp_path, "synth", other.selector), 400, now)
+
+    result = _start(flow, tmp_path, monkeypatch, flow_name)
+
+    assert result.exit_code == 0, result.outcome.report_text
+    assert all(_alive(tree) for tree in kept), "a Flow's own build tree was deleted"
+    assert not _alive(stale), "a build tree of another Target was kept"
 
 
 @pytest.mark.parametrize(
@@ -162,14 +355,26 @@ def test_age_cut_off(tmp_path: Path, days: int, deleted: bool) -> None:
 
 def test_zero_days_keeps_everything(tmp_path: Path) -> None:
     now = time.time()
-    booley_dir = _booley_dir(tmp_path, "[retention]\nflow_reports_days = 0\n")
+    booley_dir = _booley_dir(
+        tmp_path, "[retention]\nflow_reports_days = 0\nbuild_trees_days = 0\n"
+    )
     run = _run_folder(_reports(booley_dir) / "lint", 1, 400, now)
     transcript = _transcript(_console(booley_dir), "invocation-a", 400, now)
+    slot = _slot(booley_dir, "a", 400, now)
 
     _clean(tmp_path, booley_dir, now)
 
     assert (run / "report.json").is_file()
     assert (transcript / "tool-output.log").is_file()
+    assert _alive(slot)
+    _booley_dir(tmp_path, "[retention]\nbuild_trees_days = 0\n")  # each age is its own switch
+    _clean(tmp_path, booley_dir, now)
+    assert not run.exists(), "the report age was turned off with the build tree age"
+    assert not transcript.exists()
+    assert _alive(slot)
+    _booley_dir(tmp_path, "[retention]\nflow_reports_days = 0\n")
+    _clean(tmp_path, booley_dir, now)
+    assert not _alive(slot), "the build tree age was turned off with the report age"
 
 
 @contextmanager
@@ -241,8 +446,27 @@ def _subject(case: str, tmp_path: Path, booley_dir: Path, now: float) -> list[Pa
         "linked-flow-dir": lambda: _linked_flow_dir(lint, outside, now),
         "linked-transcript": lambda: _linked_transcript(console, outside),
         "linked-lock-file": lambda: _linked_lock_file(lint, outside, now),
+        "held-slot-lease": lambda: [_slot(booley_dir, "a", 400, now)],
+        "held-work-root-lease": lambda: [
+            _work_root(booley_dir, "synth", "alpha", 400, now),
+            booley_dir_parts.EDALIZE_BUILDS.under(booley_dir) / "synth" / ".locks",
+        ],
+        "own-build-tree": lambda: [_slot(booley_dir, "a", 400, now)],
+        "unstamped-build-tree": lambda: [_slot(booley_dir, "a", None, now)],
     }
     return builders[case]()
+
+
+@contextmanager
+def _holding(case: str, kept: list[Path]) -> Iterator[None]:
+    """Hold what makes *case*'s item live: its run lock, or its lease lock (no stamp written)."""
+    locks = {
+        "locked-run": lambda: _held(kept[0]),
+        "held-slot-lease": lambda: _locked(kept[0] / "lease.lock"),
+        "held-work-root-lease": lambda: _locked(kept[1] / "alpha.lock"),
+    }
+    with locks.get(case, nullcontext)():
+        yield
 
 
 @pytest.mark.parametrize(
@@ -257,6 +481,10 @@ def _subject(case: str, tmp_path: Path, booley_dir: Path, now: float) -> list[Pa
         "linked-flow-dir",
         "linked-transcript",
         "linked-lock-file",
+        "held-slot-lease",
+        "held-work-root-lease",
+        "own-build-tree",
+        "unstamped-build-tree",
     ],
 )
 def test_never_deletes(tmp_path: Path, case: str) -> None:
@@ -265,23 +493,29 @@ def test_never_deletes(tmp_path: Path, case: str) -> None:
     kept = _subject(case, tmp_path, booley_dir, now)
     snapshots = {path: _files(path) if path.is_dir() else path.read_bytes() for path in kept}
     control = _transcript(_console(booley_dir), "invocation-done", 400, now)
+    control_slot = _slot(booley_dir, "c", 400, now)
     control_run = (
         None
         if case == "linked-flow-dir"
         else _run_folder(_reports(booley_dir) / "lint", 5, 400, now)
     )
 
-    with _held(kept[0]) if case == "locked-run" else nullcontext():
+    with _holding(case, kept):
         _clean(
             tmp_path,
             booley_dir,
             now,
             keeps=lambda run: case == "kept-by-flow" and run.path.name == "1",
+            own=frozenset(kept[:1]) if case == "own-build-tree" else None,
         )
 
+    assert not _alive(control_slot), "a 400-day-old build tree was kept"
     for path in kept:
         assert os.path.lexists(path), path
-        assert (_files(path) if path.is_dir() else path.read_bytes()) == snapshots[path]
+        after = _files(path) if path.is_dir() else path.read_bytes()
+        if case == "unstamped-build-tree":  # first sight stamps the tree and keeps it
+            assert isinstance(after, dict) and after.pop("last-used")
+        assert after == snapshots[path]
     assert not control.exists()
     assert control_run is None or not control_run.exists()
 
@@ -404,13 +638,15 @@ def test_deletion_error_never_changes_the_flow_outcome(
     booley_dir = _booley_dir(tmp_path)
     lint = _reports(booley_dir) / "lint"
     _run_folder(lint, 1, 400, now)
+    slot = _slot(booley_dir, "a", 400, now)
     real_unlink = os.unlink
+    not_in_tombstone = (".invocation-", "current.json", "last-used")
 
     def failing_unlink(path: str | os.PathLike[str], *args: object, **kwargs: object) -> None:
         name = os.fspath(path)
         # By path the tombstone is in the name; by descriptor only the entry's own name is.
         in_tombstone = ".pruned-" in name or (
-            kwargs.get("dir_fd") is not None and not name.startswith(".invocation-")
+            kwargs.get("dir_fd") is not None and not name.startswith(not_in_tombstone)
         )
         if in_tombstone:
             raise PermissionError(13, "denied", name)
@@ -425,8 +661,27 @@ def test_deletion_error_never_changes_the_flow_outcome(
     assert (lint / "2" / "report.json").is_file()
     assert (lint / ".pruned-1" / "report.json").is_file()
     assert "cannot delete" in caplog.text and ".pruned-1" in caplog.text
+    tombstones = list(slot.parent.glob(".pruned-*"))
+    assert len(tombstones) == 1, "the old build tree left no tombstone"
+    assert (tombstones[0] / "1" / "obj.o").is_file()
     _clean(tmp_path, booley_dir, time.time())
     assert not (lint / ".pruned-1").exists()
+    assert not list(slot.parent.glob(".pruned-*"))
+
+
+def test_a_stamp_that_cannot_be_written_never_fails_the_lease(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    slot = tmp_path / "slot"
+    (slot / "last-used").mkdir(parents=True)  # a directory where the stamp goes
+
+    with (
+        caplog.at_level(logging.WARNING, logger=_RETENTION_LOGGER),
+        TargetBuildLease(slot, wait_s=5.0),
+    ):
+        pass
+
+    assert "cannot record the last use" in caplog.text
 
 
 def test_run_lock_is_released_when_publication_fails(
@@ -638,6 +893,8 @@ def test_path_walk_without_descriptors_deletes_what_the_descriptor_walk_deletes(
     _back_date(run, 400, now)
     transcript = _transcript(_console(booley_dir), "invocation-a", 400, now)
     _run_folder(lint, 2, 0, now)
+    slot = _slot(booley_dir, "a", 400, now)
+    work_root = _work_root(booley_dir, "synth", "alpha", 400, now)
     _as_windows(monkeypatch, booley_dir)
     if pin == "links-as-themselves":
         monkeypatch.setattr(
@@ -649,6 +906,8 @@ def test_path_walk_without_descriptors_deletes_what_the_descriptor_walk_deletes(
     assert not run.exists()
     assert not (lint / ".pruned-1").exists()
     assert not transcript.exists()
+    assert not _alive(slot) and not _alive(work_root)
+    assert not list(slot.parent.glob(".pruned-*")) and not list(work_root.parent.glob(".pruned-*"))
     assert (outside / "keep.txt").read_bytes() == b"keep\n"
     assert (lint / "2" / "report.json").is_file()
 

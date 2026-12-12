@@ -50,6 +50,7 @@ from booley.core.file_lock import (
     release_file_lock,
     wait_for_file_lock,
 )
+from booley.flows.state_retention import WORK_ROOT_STAMP_SUFFIX, write_build_tree_stamp
 from booley.flows.target_parameters import ParameterValue
 from booley.runtime.platform_paths import posix_relpath
 
@@ -401,6 +402,7 @@ def _work_root_lease_context(
         if not acquired:
             yield None
             return
+        write_build_tree_stamp(lock_path.with_name(f"{root.name}{WORK_ROOT_STAMP_SUFFIX}"))
         try:
             yield root
         finally:

@@ -97,7 +97,9 @@ project, with each stage's reports, logs and checkpoints under
 `fpga_<target>.runs/synth_1/` and `fpga_<target>.runs/impl_1/`; the JSON
 report lists these directories under `metrics.artifacts.live_dirs`. The next
 build of the same Target overwrites them, and a `--baseline` build's are
-deleted when the run ends.
+deleted when the run ends. The directory itself is deleted once no run has
+used it for `build_trees_days` days (see [Cleaning up Simulation
+builds](FLOW_REFERENCE.md#cleaning-up-simulation-builds)).
 
 | Verdict | Meaning | Exit |
 |---|---|---:|

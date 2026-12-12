@@ -338,17 +338,23 @@ Submodules nested inside a listed one are always exported.
 
 ## Old Flow output (`[retention]`)
 
-When a Flow starts, Booley deletes that Flow's old report run folders and every
-old finished Flow console transcript in the checkout it runs in:
+When a Flow starts, Booley deletes that Flow's old report run folders, every
+old finished Flow console transcript, and the Simulation, FPGA and Synthesis
+build folders no run has used for a while, in the checkout it runs in:
 
 ```toml
 [retention]
 flow_reports_days = 30
+build_trees_days = 14
 ```
 
 `flow_reports_days` is the age in days, a whole number, `30` by default; `0`
-keeps everything. [Cleaning up reports](FLOW_REFERENCE.md#cleaning-up-reports)
-says what is always kept. An invalid value turns the cleanup off, and
+keeps every report and transcript.
+[Cleaning up reports](FLOW_REFERENCE.md#cleaning-up-reports) says what is
+always kept. `build_trees_days` is how many days a build folder may go unused,
+a whole number, `14` by default; `0` keeps every build folder.
+[Cleaning up Simulation builds](FLOW_REFERENCE.md#cleaning-up-simulation-builds)
+says what is always kept. An invalid value turns the whole cleanup off, and
 `booley doctor` names it.
 
 ## Advanced setups
