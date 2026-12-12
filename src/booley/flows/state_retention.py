@@ -5,7 +5,7 @@ State it knows is deleted once it is older than its ``[retention]`` age. The kin
 the starting Flow's report run folders (``build/flow-reports/<flow>/<N>``), every Flow console
 transcript (``build/flow-console/invocation-*``) and, in Common Booley State, the
 session folders ``job_logs/<session>`` whose newest file is old and that hold no
-running or queued Job and no ``measure --target`` run's measurements. Only the last kind is shared by every checkout, so it runs
+running or queued Job and no stored Measurement Run (a ``measure --target`` run). Only the last kind is shared by every checkout, so it runs
 under ``JOB_LOGS_RETENTION_LOCK``, taken without waiting: a start that finds it held
 skips that kind.
 
@@ -620,7 +620,7 @@ def _prune_session(logs: _Directory, name: str, sweep: _Sweep) -> None:
 
 
 def _in_use(session: _Directory, sweep: _Sweep) -> bool:
-    """Whether *session* stays: a Job may still run, it holds a ``measure --target`` run's measurements, a file is newer than the age, or time ran out."""
+    """Whether *session* stays: a Job may still run, it holds a Measurement Run, a file is newer than the age, or time ran out."""
     with ExitStack() as stack:
         jobs = _open_below(stack, session, _parts(booley_dir_parts.RUNTIME_JOBS))
         if jobs is not None and _jobs_in_use(jobs, sweep):
@@ -629,10 +629,10 @@ def _in_use(session: _Directory, sweep: _Sweep) -> bool:
 
 
 def _holds_measurement(session: _Directory, sweep: _Sweep) -> bool:
-    """Whether a Job folder below *session* keeps ``measure --target`` measurements, or the budget ends first.
+    """Whether a Job folder below *session* keeps a Measurement Run, or the budget ends first.
 
     A ``booley measure --target`` run is stored beside its Job's log, not in the Main Booley
-    Directory (:mod:`booley.harness.measure_command`); that output is never deleted.
+    Directory (:mod:`booley.harness.measure_command`), and a Measurement Run is never deleted.
     """
     for name in session.names():
         if sweep.spent():

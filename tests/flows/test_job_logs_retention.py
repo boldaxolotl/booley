@@ -119,7 +119,7 @@ def _clean(root: Path, booley_dir: Path, now: float, **options: object) -> None:
         flow="lint",
         keeps=lambda _run: False,
         now=now,
-        **options,  # type: ignore[arg-type]  # forwards loosely typed test options
+        **options,  # type: ignore[arg-type]
     )
 
 
@@ -249,7 +249,7 @@ def test_session_whose_job_ended_or_expired_is_deleted(
 ) -> None:
     now = time.time()
     booley_dir = _project(tmp_path)
-    session = _session(booley_dir, "ended", 40, now, record=_record("lint-1", now, **record))  # type: ignore[arg-type]  # loosely typed record fields
+    session = _session(booley_dir, "ended", 40, now, record=_record("lint-1", now, **record))  # type: ignore[arg-type]
 
     _start_lint(tmp_path, monkeypatch)
 
@@ -513,7 +513,7 @@ def test_job_logs_deletion_error_never_changes_the_flow_outcome(
         )
         if in_tombstone:
             raise PermissionError(13, "denied", name)
-        real_unlink(path, *args, **kwargs)  # type: ignore[arg-type]  # wraps os.unlink as given
+        real_unlink(path, *args, **kwargs)  # type: ignore[arg-type]
 
     with caplog.at_level(logging.WARNING, logger=_RETENTION_LOGGER):
         monkeypatch.setattr(os, "unlink", failing_unlink)  # boundary: the filesystem refuses
