@@ -13,12 +13,31 @@ from booley.flows.sim.runtime_inputs import preview_runtime_inputs
 from booley.targets.domain import TargetInput
 
 from .codec import (
+    MANIFEST_MAX_BYTES,
     SimulationRecordIntegrityError,
     canonical_json_bytes,
-    decode_simulation_record_manifest,
     validate_relative_path,
 )
 from .model import SimulationRecordManifest
+
+# The fields of a Simulation Record's frozen plan: the top-level fields of a checkpoint that
+# the plan digest covers.
+PLAN_FIELDS = frozenset(
+    {
+        "$schema",
+        "simulation_record_id",
+        "created_at",
+        "origin",
+        "target",
+        "workload",
+        "required_suite",
+        "build_variants",
+        "planning_disclosures",
+        "prerequisites",
+        "work_items",
+        "fingerprints",
+    }
+)
 
 # Report order. Each key names one per-area fingerprint of a manifest.
 _AREA_LABELS = {
@@ -83,28 +102,19 @@ def derive_runtime_input_declarations(
 
 
 def finalize_manifest(document: Mapping[str, object]) -> SimulationRecordManifest:
-    """Compute every component fingerprint and return the decoded manifest."""
+    """Compute every component fingerprint and return the frozen plan."""
     mutable = _json_copy(document)
-    required = {
-        "$schema",
-        "simulation_record_id",
-        "created_at",
-        "origin",
-        "target",
-        "workload",
-        "required_suite",
-        "build_variants",
-        "planning_disclosures",
-        "prerequisites",
-        "work_items",
-    }
+    required = PLAN_FIELDS - {"fingerprints"}
     if set(mutable) != required:
         raise SimulationRecordIntegrityError(
             f"manifest planning input must have exact fields {sorted(required)}"
         )
     mutable["fingerprints"] = _manifest_fingerprints(mutable)
-    raw = canonical_json_bytes(mutable)
-    return decode_simulation_record_manifest(raw)
+    if len(canonical_json_bytes(mutable)) > MANIFEST_MAX_BYTES:
+        raise SimulationRecordIntegrityError(
+            f"document exceeds {MANIFEST_MAX_BYTES}-byte size ceiling"
+        )
+    return SimulationRecordManifest(mutable)
 
 
 def _area_members(document: Mapping[str, Any]) -> dict[str, object]:
@@ -167,11 +177,7 @@ def workload_diagnostic(
     expected: SimulationRecordManifest, current: SimulationRecordManifest
 ) -> WorkloadDiagnostic:
     """Decide workload identity and, only when it differs, name the changed areas."""
-    suite = cast("Mapping[str, Any]", expected.document["required_suite"])
-    # A record written before per-Target fingerprints compares the whole file.
-    legacy = "target_tests" not in suite
-    left = _identity_document(expected, legacy=legacy, recorded=suite)
-    right = _identity_document(current, legacy=legacy, recorded=suite)
+    left, right = _identity_document(expected), _identity_document(current)
     if left == right:
         return WorkloadDiagnostic(())
     # Digests, not ==, so that a parameter changed from false to 0 is still named.
@@ -199,9 +205,7 @@ def manifest_digest(manifest: SimulationRecordManifest) -> str:
     return document_digest(manifest.document)
 
 
-def _identity_document(
-    manifest: SimulationRecordManifest, *, legacy: bool, recorded: Mapping[str, Any]
-) -> Mapping[str, object]:
+def _identity_document(manifest: SimulationRecordManifest) -> Mapping[str, object]:
     document = manifest.document
     identity: dict[str, object] = {
         key: document[key]
@@ -216,27 +220,10 @@ def _identity_document(
         )
     }
     suite = cast("Mapping[str, Any]", document["required_suite"])
-    identity["required_suite"] = _suite_identity(suite, legacy=legacy, recorded=recorded)
+    identity["required_suite"] = {
+        key: suite[key] for key in ("names", "default_invocation", "target_tests")
+    }
     return identity
-
-
-def _suite_identity(
-    suite: Mapping[str, Any], *, legacy: bool, recorded: Mapping[str, Any]
-) -> dict[str, object]:
-    """The members of ``required_suite`` that decide whether a resume is compatible."""
-    if not legacy:
-        keys = ("names", "default_invocation", "target_tests")
-        return {key: suite[key] for key in keys}
-    keys = ("names", "source_path", "source_bytes", "source_sha256", "default_invocation")
-    identity = {key: suite[key] for key in keys}
-    if recorded["default_invocation"]:
-        identity["registered_tests"] = _registered_tests(suite)
-    return identity
-
-
-def _registered_tests(suite: Mapping[str, Any]) -> list[str]:
-    """The Test names the Target's section registers, empty for a legacy record."""
-    return [item["name"] for item in suite.get("target_tests", {}).get("tests", ())]
 
 
 def _relative_path(value: str, *, field: str) -> str:

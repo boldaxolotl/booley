@@ -49,7 +49,6 @@ from .capacity import SimulationRecordCapacity, SimulationRecordCapacityError
 from .checkpoint import (
     CheckpointRecovery,
     SimulationCheckpointWriter,
-    checkpoint_manifest,
     probe_simulation_checkpoint,
     recover_simulation_checkpoint,
 )
@@ -447,7 +446,7 @@ class SimulationRecord:
             return store, manifest, recovery
         recovery = _published_checkpoint(store)
         if recovery is not None:
-            manifest = checkpoint_manifest(recovery)
+            manifest = recovery.plan
             verify_workload(manifest, request.plan.manifest)
             return store, manifest, recovery
         manifest = request.plan.manifest
@@ -600,7 +599,7 @@ class SimulationRecord:
         if request.record_directory is not None:
             _continued_checkpoint(store, manifest)
         elif (recovery := _published_checkpoint(store)) is not None:
-            verify_workload(checkpoint_manifest(recovery), manifest)
+            verify_workload(recovery.plan, manifest)
         else:
             self._publish_initial_checkpoint(store, manifest, request.project_root)
             return checkpoint_path
@@ -1132,7 +1131,7 @@ def _continued_checkpoint(
 ) -> tuple[CheckpointRecovery, SimulationRecordManifest]:
     """The record's checkpoint and manifest, once *planned* has the same workload identity."""
     recovery = recover_simulation_checkpoint(_checkpoint_path(store))
-    stored = checkpoint_manifest(recovery)
+    stored = recovery.plan
     verify_workload(stored, planned)
     return recovery, stored
 

@@ -19,7 +19,7 @@ SIMULATION_PROJECTION_SCHEMA = "booley.simulation-projection/v5"
 #: Booley 0.5 wrote v4, which also references ``record/manifest.json``; it is only read.
 _V4_PROJECTION_SCHEMA = "booley.simulation-projection/v4"
 READABLE_PROJECTION_SCHEMAS = (SIMULATION_PROJECTION_SCHEMA, _V4_PROJECTION_SCHEMA)
-SIMULATION_CHECKPOINT_SCHEMA = "booley.simulation-checkpoint/v1"
+SIMULATION_CHECKPOINT_SCHEMA = "booley.simulation-checkpoint/v2"
 
 
 class ProjectionTrust(StrEnum):
