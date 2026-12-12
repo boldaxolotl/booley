@@ -10,6 +10,7 @@ its own module (``doctor_agent_credentials``).
 from __future__ import annotations
 
 import argparse
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,7 @@ from booley.audit.doctor_waivers import (
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, old_layout_errors
 from booley.core.booley_layout import OldBooleyLayoutError
+from booley.harness import layout_preconditions
 from booley.harness import terminal_status as ts
 from booley.harness.setup import readiness
 from booley.harness.setup.common import info
@@ -553,26 +555,55 @@ def _common_steps(error: OldBooleyLayoutError) -> list[str]:
     return steps
 
 
-def _layout_steps(errors: list[OldBooleyLayoutError]) -> str:
+def _slot_roots(booley_dir: Path) -> list[Path]:
+    """Where an earlier or the current layout keeps Job admission claims."""
+    slots = Path("slots")
+    return [
+        booley_dir / "runtime" / "jobs" / slots,
+        booley_dir_parts.JOB_SLOTS.under(booley_dir) / slots,
+    ]
+
+
+def _numbered(steps: list[str]) -> str:
+    return "\n".join(f"{number}. {step}" for number, step in enumerate(steps, 1))
+
+
+def _job_step(jobs: layout_preconditions.RunningJobs) -> list[str]:
+    if not jobs.names:
+        return []
+    return [f"These Jobs of this Project may still run: {', '.join(jobs.names)}. {jobs.stop}"]
+
+
+def _worktree_steps(errors: list[OldBooleyLayoutError]) -> list[str]:
+    """Steps for each Git worktree registered under a path a step moves, or why none are known."""
+    steps: list[str] = []
+    for error in errors:
+        try:
+            entries = layout_preconditions.moving_worktrees(
+                error.booley_dir, (*error.remaining, *error.collisions)
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            steps.append(
+                f"Doctor could not list the Git worktrees of {error.booley_dir} ({exc}): remove "
+                "each one inside a path a step below moves or merges with "
+                "`git worktree remove <path>` before that step."
+            )
+            continue
+        steps.extend(layout_preconditions.worktree_steps(entries, error.booley_dir, moved=False))
+    return steps
+
+
+def _layout_steps(errors: list[OldBooleyLayoutError], project_root: Path) -> str:
     """The numbered steps that make an old or half-moved layout current.
 
-    Build Booley State is rebuilt, so its steps delete it. Common Booley State is
-    kept: its steps move it into ``common/``, or ask for a merge by hand when its
-    new path is already present, so nothing is ever moved over existing state.
+    Running Jobs and registered worktrees under a moving path come first, as they
+    are found. Build Booley State is rebuilt, so its steps delete it. Common Booley
+    State is kept: its steps move it into ``common/``, or ask for a merge by hand
+    when its new path is already present, so nothing is ever moved over existing state.
     """
-    steps = [
-        "Make sure no Job of this Project is running: if the Project's Sandbox still runs, "
-        "stop it with `docker stop <container>` (`docker ps` on the host lists it)."
-    ]
-    keeping = [error for error in errors if any(_is_common(old) for old in error.remaining)]
-    if keeping:
-        worktrees = booley_dir_parts.WORKTREES.under(Path())
-        steps.append(
-            "If `git worktree list` names a worktree inside a path a step below moves or "
-            f"merges (most often `{keeping[0].booley_dir / worktrees.name}`), remove it with "
-            "`git worktree remove <path>`, or move it out of that path with "
-            "`git worktree move <path> <new path>`, before that step."
-        )
+    roots = [root for error in errors for root in _slot_roots(error.booley_dir)]
+    steps = _job_step(layout_preconditions.running_jobs(roots, project_root))
+    steps.extend(_worktree_steps(errors))
     for error in errors:
         steps.extend(
             f"Delete `{error.booley_dir / old}` (Build Booley State; Booley now keeps it at "
@@ -583,7 +614,40 @@ def _layout_steps(errors: list[OldBooleyLayoutError]) -> str:
     for error in errors:
         steps.extend(_common_steps(error))
     steps.append("Rerun Doctor.")
-    return "\n".join(f"{number}. {step}" for number, step in enumerate(steps, 1))
+    return _numbered(steps)
+
+
+def _moved_layout_failure(project_root: Path) -> tuple[str, str] | None:
+    """The message and steps for a current layout that still has a Job or old worktree."""
+    try:
+        common = BooleyPaths.from_ambient(project_root).common_dir
+    except (OSError, ValueError, RuntimeError):
+        return None
+    jobs = layout_preconditions.running_jobs(_slot_roots(common)[-1:], project_root)
+    try:
+        entries = layout_preconditions.moving_worktrees(
+            common, booley_dir_parts.MOVED_BOOLEY_DIR_PATHS
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        entries = ()
+    if not jobs.names and not entries:
+        return None
+    found: list[str] = []
+    if jobs.names:
+        found.append(
+            f"{common} still has a Job of an earlier Booley running: {', '.join(jobs.names)}"
+        )
+    if entries:
+        paths = ", ".join(str(entry.path) for entry in entries)
+        found.append(
+            f"{common} still registers Git worktrees at paths an earlier Booley used: {paths}"
+        )
+    steps = [
+        *_job_step(jobs),
+        *layout_preconditions.worktree_steps(entries, common, moved=True),
+        "Rerun Doctor.",
+    ]
+    return "; ".join(found), _numbered(steps)
 
 
 def old_layout_failure(
@@ -591,16 +655,24 @@ def old_layout_failure(
 ) -> DoctorRunResult | None:
     """Report Booley state left at an earlier version's paths as the only finding.
 
-    Every other command refuses this layout, so Doctor stops after this FAIL,
-    reads no waiver file and writes nothing.
+    A current layout still fails while a Job of an earlier Booley runs or Git
+    registers a worktree at an old path. Every other command refuses an old
+    layout, so Doctor stops after this FAIL, reads no waiver file and writes nothing.
     """
     errors = old_layout_errors(project_root)
-    if not errors:
+    if errors:
+        found = (
+            "; ".join(_layout_clause(error) for error in errors),
+            _layout_steps(errors, project_root),
+        )
+        directory = errors[0].booley_dir
+    elif (moved := _moved_layout_failure(project_root)) is not None:
+        found, directory = moved, BooleyPaths.from_ambient(project_root).common_dir
+    else:
         return None
-    message = "; ".join(_layout_clause(error) for error in errors)
-    waivers = DoctorWaivers.empty(booley_dir_parts.DOCTOR_WAIVERS_TOML.under(errors[0].booley_dir))
+    waivers = DoctorWaivers.empty(booley_dir_parts.DOCTOR_WAIVERS_TOML.under(directory))
     reporter = Reporter.create(waivers, profile=profile, verbose=verbose, concise=concise)
-    reporter.fail_(message, _layout_steps(errors), check_id="project.layout")
+    reporter.fail_(*found, check_id="project.layout")
     return reporter.result(reporter.finish())
 
 
