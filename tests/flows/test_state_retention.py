@@ -274,7 +274,7 @@ def test_tree_refreshed_between_the_stamp_read_and_the_lock_is_kept(
             _stamp(stamp, 0, now)  # a lessee leased and released after the first read
             yield taken
 
-    monkeypatch.setattr(module, "_taken", lessee_refreshed_first)
+    monkeypatch.setattr(module, "_taken", lessee_refreshed_first)  # boundary: a racing lessee
 
     _clean(tmp_path, booley_dir, now)
 
