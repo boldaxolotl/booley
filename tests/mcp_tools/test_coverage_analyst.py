@@ -41,11 +41,10 @@ def sandbox_execution(monkeypatch):
     )
 
 
-@pytest.fixture(autouse=True)
-def adapter_calls(monkeypatch):
-    monkeypatch.setattr(
-        CoverageAnalystSpecialist, "_cli_invocation", CliInvocation(transport=True)
-    )
+class AdapterAnalyst(CoverageAnalystSpecialist):
+    """The analyst as Booley's adapter drives it, where --work-dir applies."""
+
+    _cli_invocation = CliInvocation(transport=True)
 
 
 def persist_coverage_record(root: Path):
@@ -87,7 +86,7 @@ def test_cli_reports_invalid_findings_before_calling_model(tmp_path: Path) -> No
     corrupt_coverage_record_with_invalid_thresholds(path)
     model = Model()
 
-    outcome = CoverageAnalystSpecialist(model=model).execute_cli(
+    outcome = AdapterAnalyst(model=model).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -106,7 +105,7 @@ def test_cli_invalid_report_is_bounded_and_control_safe(tmp_path: Path) -> None:
     corrupt_coverage_record_with_invalid_thresholds(path, threshold_key=threshold_key)
     model = Model()
 
-    outcome = CoverageAnalystSpecialist(model=model).execute_cli(
+    outcome = AdapterAnalyst(model=model).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -202,7 +201,7 @@ def test_large_current_coverage_record_uses_scoped_evidence_tool_without_oversiz
             structured={"hypotheses": [], "recommendations": [], "waiver_candidates": []}
         )
 
-    result = CoverageAnalystSpecialist(model=bounded_model).execute_cli(
+    result = AdapterAnalyst(model=bounded_model).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -230,7 +229,7 @@ def test_persisted_current_analysis_does_not_encode_the_complete_coverage_record
 
     monkeypatch.setattr(coverage_analysis, "encode_coverage_record", reject_full_encode)
 
-    result = CoverageAnalystSpecialist(model=Model()).execute_cli(
+    result = AdapterAnalyst(model=Model()).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -256,7 +255,7 @@ def test_persisted_collector_error_rejects_before_provider_and_evidence_session(
     path = publish_coverage_record(target_dir, coverage_record).coverage_record
     model = Model()
 
-    result = CoverageAnalystSpecialist(model=model).execute_cli(
+    result = AdapterAnalyst(model=model).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -280,7 +279,7 @@ def test_report_records_exact_evidence_scope(tmp_path, monkeypatch, fresh_eviden
             structured={"hypotheses": [], "recommendations": [], "waiver_candidates": []}
         )
 
-    analyst = CoverageAnalystSpecialist(model=querying_model)
+    analyst = AdapterAnalyst(model=querying_model)
     analyst.parse_args(["--work-dir", str(tmp_path), "--record", str(path)])
     report = analyst.coverage_analyst(path).to_dict()
 
@@ -316,7 +315,7 @@ def test_cli_resolves_short_references_and_prints_the_analysis(
         )
 
     report = (
-        CoverageAnalystSpecialist(model=referencing_model)
+        AdapterAnalyst(model=referencing_model)
         .execute_cli(
             [
                 "--work-dir",
@@ -367,7 +366,7 @@ def test_unknown_model_short_references_report_all_json_pointers(tmp_path):
             }
         )
 
-    result = CoverageAnalystSpecialist(model=invalid_model).execute_cli(
+    result = AdapterAnalyst(model=invalid_model).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -398,7 +397,7 @@ def test_delivered_legacy_exact_model_ids_remain_compatible(
             }
         )
 
-    result = CoverageAnalystSpecialist(model=legacy_model).execute_cli(
+    result = AdapterAnalyst(model=legacy_model).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -419,7 +418,7 @@ def test_undelivered_legacy_exact_model_id_is_rejected(tmp_path):
             }
         )
 
-    result = CoverageAnalystSpecialist(model=unsupported_legacy_model).execute_cli(
+    result = AdapterAnalyst(model=unsupported_legacy_model).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -430,7 +429,7 @@ def test_undelivered_legacy_exact_model_id_is_rejected(tmp_path):
 def test_exact_coverage_record_wrapper_analyzes_without_native_payload_or_project_state(tmp_path):
     path = persist_coverage_record(tmp_path)
     model = Model()
-    analyst = CoverageAnalystSpecialist(model=model)
+    analyst = AdapterAnalyst(model=model)
     analyst.parse_args(["--work-dir", str(tmp_path), "--record", str(path)])
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     report = analyst.coverage_analyst(path, "Explain the gaps").to_dict()
@@ -464,7 +463,7 @@ def test_wrapper_rejects_noncanonical_or_unfinished_report_before_model(tmp_path
         document["complete" if defect == "nonterminal" else "target_identity"] = False
         projection.write_text(json.dumps(document))
     model = Model()
-    analyst = CoverageAnalystSpecialist(model=model)
+    analyst = AdapterAnalyst(model=model)
     analyst.parse_args(["--work-dir", str(tmp_path), "--record", str(path)])
     with pytest.raises(CoverageAnalysisError):
         analyst.coverage_analyst(path)
@@ -501,7 +500,7 @@ def source_project(root, rtl=b"module counter; endmodule\n"):
 def test_verified_sources_are_available_only_through_scoped_tool(tmp_path):
     path = source_project(tmp_path)
     model = Model()
-    analyst = CoverageAnalystSpecialist(model=model)
+    analyst = AdapterAnalyst(model=model)
     analyst.parse_args(["--work-dir", str(tmp_path), "--record", str(path)])
     report = analyst.coverage_analyst(path).to_dict()
     assert report["source_access"] == "verified"
@@ -548,7 +547,7 @@ def test_source_mismatch_degrades_transactionally_to_report_only(tmp_path, defec
         source.unlink()
         symlink_or_skip(source, tmp_path / "rtl/counter.sv")
     model = Model()
-    analyst = CoverageAnalystSpecialist(model=model)
+    analyst = AdapterAnalyst(model=model)
     analyst.parse_args(["--work-dir", str(tmp_path), "--record", str(path)])
     report = analyst.coverage_analyst(path).to_dict()
     assert report["source_access"] == "report_only"
@@ -587,7 +586,7 @@ def test_verified_candidate_is_ready_only_for_human_review(
             }
         )
 
-    analyst = CoverageAnalystSpecialist(model=model)
+    analyst = AdapterAnalyst(model=model)
     analyst.parse_args(["--work-dir", str(tmp_path), "--record", str(path)])
     candidate = analyst.coverage_analyst(path).to_dict()["waiver_candidates"][0]
     assert candidate["screening"] == "ready_for_human_review"
@@ -625,7 +624,7 @@ def test_candidate_is_advice_with_its_source_line_digest(
             structured={"hypotheses": [], "recommendations": [], "waiver_candidates": [candidate]}
         )
 
-    result = CoverageAnalystSpecialist(model=model).execute_cli(
+    result = AdapterAnalyst(model=model).execute_cli(
         [
             "--work-dir",
             str(tmp_path),
@@ -662,7 +661,7 @@ def test_cli_analysis_never_loads_or_saves_harness_criteria(tmp_path, monkeypatc
     state = tmp_path / "state.json"
     state.write_text("intentionally not a Harness state")
     monkeypatch.setenv("BOOLEY_STATE_FILE", str(state))
-    result = CoverageAnalystSpecialist(model=Model()).execute_cli(
+    result = AdapterAnalyst(model=Model()).execute_cli(
         [
             "--work-dir",
             str(tmp_path),
@@ -681,7 +680,7 @@ def test_cli_analysis_writes_no_development_state(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")  # the Sandbox spec hand-off
     monkeypatch.delenv("BOOLEY_STATE_FILE", raising=False)
     path = persist_coverage_record(tmp_path)
-    result = CoverageAnalystSpecialist(model=Model()).execute_cli(
+    result = AdapterAnalyst(model=Model()).execute_cli(
         [
             "--work-dir",
             str(tmp_path),
@@ -700,7 +699,7 @@ def test_cli_analysis_writes_no_development_state(tmp_path, monkeypatch):
 @pytest.mark.parametrize("failure", ["timed_out", "max_turns_exhausted"])
 def test_cli_reports_unfinished_model_as_analysis_error(tmp_path, failure):
     path = persist_coverage_record(tmp_path)
-    analyst = CoverageAnalystSpecialist(model=lambda params: AgentResult(**{failure: True}))
+    analyst = AdapterAnalyst(model=lambda params: AgentResult(**{failure: True}))
     result = analyst.execute_cli(["--work-dir", str(tmp_path), "--record", str(path)])
     assert result.exit_code == 2
     assert "model did not finish" in result.outcome.report_text
@@ -717,9 +716,7 @@ def test_cli_distinguishes_empty_and_malformed_model_output(
     tmp_path, output, expected, unexpected
 ):
     path = persist_coverage_record(tmp_path)
-    analyst = CoverageAnalystSpecialist(
-        model=lambda _params: AgentResult(output=output, structured=None)
-    )
+    analyst = AdapterAnalyst(model=lambda _params: AgentResult(output=output, structured=None))
 
     result = analyst.execute_cli(["--work-dir", str(tmp_path), "--record", str(path)])
 
@@ -758,7 +755,7 @@ def test_cli_reports_terminal_provider_failures_without_mutating_state(
     def fail(_params):
         raise provider_error
 
-    result = CoverageAnalystSpecialist(model=fail).execute_cli(
+    result = AdapterAnalyst(model=fail).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path), "--report-dir", str(report_dir)]
     )
 
@@ -785,7 +782,7 @@ def test_cli_reports_result_error_terminal_text(tmp_path):
     def fail(_params):
         raise provider_error
 
-    result = CoverageAnalystSpecialist(model=fail).execute_cli(
+    result = AdapterAnalyst(model=fail).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -801,7 +798,7 @@ def test_cli_does_not_misclassify_internal_runtime_error_as_provider_failure(tmp
     def fail(_params):
         raise RuntimeError("internal bug")
 
-    result = CoverageAnalystSpecialist(model=fail).execute_cli(
+    result = AdapterAnalyst(model=fail).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -823,7 +820,7 @@ def test_cli_reports_backend_input_limit_as_actionable_error(tmp_path):
             provider="codex",
         )
 
-    result = CoverageAnalystSpecialist(model=oversized).execute_cli(
+    result = AdapterAnalyst(model=oversized).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -843,7 +840,7 @@ def test_cli_rejects_partial_report_after_evidence_budget_exhaustion(tmp_path):
             structured={"hypotheses": [], "recommendations": [], "waiver_candidates": []}
         )
 
-    result = CoverageAnalystSpecialist(model=exhausted_model).execute_cli(
+    result = AdapterAnalyst(model=exhausted_model).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -864,7 +861,7 @@ def test_cli_rejects_partial_report_after_terminal_evidence_error(tmp_path):
             structured={"hypotheses": [], "recommendations": [], "waiver_candidates": []}
         )
 
-    result = CoverageAnalystSpecialist(model=failed_evidence_model).execute_cli(
+    result = AdapterAnalyst(model=failed_evidence_model).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -892,7 +889,7 @@ def test_cli_rejects_malformed_persisted_evidence_audit(
             structured={"hypotheses": [], "recommendations": [], "waiver_candidates": []}
         )
 
-    result = CoverageAnalystSpecialist(model=corrupting_model).execute_cli(
+    result = AdapterAnalyst(model=corrupting_model).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -902,7 +899,7 @@ def test_cli_rejects_malformed_persisted_evidence_audit(
 
 def test_relative_coverage_record_resolves_against_selected_work_dir(tmp_path):
     path = persist_coverage_record(tmp_path)
-    analyst = CoverageAnalystSpecialist(model=Model())
+    analyst = AdapterAnalyst(model=Model())
     result = analyst.execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path.relative_to(tmp_path))]
     )
@@ -927,7 +924,7 @@ def test_default_wrapper_keeps_role_usage_and_exposes_only_evidence_tool(tmp_pat
         )
     )
     try:
-        result = CoverageAnalystSpecialist().execute_cli(
+        result = AdapterAnalyst().execute_cli(
             [
                 "--work-dir",
                 str(tmp_path),
@@ -1047,7 +1044,7 @@ def test_specialist_opens_and_closes_bounded_point_query(tmp_path: Path, monkeyp
     path = persist_coverage_record(tmp_path)
     events = _track_point_query_lifecycle(monkeypatch)
 
-    ok_result = CoverageAnalystSpecialist(model=Model()).execute_cli(
+    ok_result = AdapterAnalyst(model=Model()).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
     assert ok_result.exit_code == 0
@@ -1062,7 +1059,7 @@ def test_specialist_opens_and_closes_bounded_point_query(tmp_path: Path, monkeyp
             }
         )
 
-    fail_result = CoverageAnalystSpecialist(model=failing_model).execute_cli(
+    fail_result = AdapterAnalyst(model=failing_model).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
     assert fail_result.exit_code == 2
