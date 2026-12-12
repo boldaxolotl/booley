@@ -15,7 +15,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 from collections.abc import Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -134,15 +133,11 @@ def moving_worktrees(booley_dir: Path, olds: Iterable[str]) -> tuple[WorktreeEnt
     """The worktrees registered under *booley_dir*'s *olds* paths.
 
     A worktree folder reached through a link is registered at its real path, which a
-    move of the link leaves as it is, so it is not one. A failing `git worktree list`
-    finds none (Doctor's Git checks report Git); an unrunnable Git raises ``OSError``
-    or ``subprocess.TimeoutExpired``.
+    move of the link leaves as it is, so it is not one. A failing or unrunnable Git
+    raises ``subprocess.SubprocessError`` or ``OSError``.
     """
     inside = [booley_dir.resolve() / old for old in olds]
-    try:
-        entries = list_worktrees(booley_dir)[1:]
-    except subprocess.CalledProcessError:
-        return ()
+    entries = list_worktrees(booley_dir)[1:]
     return tuple(
         entry
         for entry in entries

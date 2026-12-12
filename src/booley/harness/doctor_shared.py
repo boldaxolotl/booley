@@ -555,12 +555,15 @@ def _common_steps(error: OldBooleyLayoutError) -> list[str]:
     return steps
 
 
+_SLOTS_FOLDER = Path("slots")
+_EARLIER_JOB_SLOTS = Path("runtime") / "jobs" / _SLOTS_FOLDER
+
+
 def _slot_roots(booley_dir: Path) -> list[Path]:
     """Where an earlier or the current layout keeps Job admission claims."""
-    slots = Path("slots")
     return [
-        booley_dir / "runtime" / "jobs" / slots,
-        booley_dir_parts.JOB_SLOTS.under(booley_dir) / slots,
+        booley_dir / _EARLIER_JOB_SLOTS,
+        booley_dir_parts.JOB_SLOTS.under(booley_dir) / _SLOTS_FOLDER,
     ]
 
 
@@ -582,7 +585,7 @@ def _worktree_steps(errors: list[OldBooleyLayoutError]) -> list[str]:
             entries = layout_preconditions.moving_worktrees(
                 error.booley_dir, (*error.remaining, *error.collisions)
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
             steps.append(
                 f"Doctor could not list the Git worktrees of {error.booley_dir} ({exc}): remove "
                 "each one inside a path a step below moves or merges with "
@@ -628,7 +631,7 @@ def _moved_layout_failure(project_root: Path) -> tuple[str, str] | None:
         entries = layout_preconditions.moving_worktrees(
             common, booley_dir_parts.MOVED_BOOLEY_DIR_PATHS
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.SubprocessError):
         entries = ()
     if not jobs.names and not entries:
         return None
