@@ -277,6 +277,19 @@ def test_concurrent_lint_runs_share_the_target_tree(run_lint: LintRun, tmp_path:
     assert seen == {"stamp refreshed": True, "lock held": True}
 
 
+def test_lint_fails_when_the_tree_lease_cannot_be_taken(
+    run_lint: LintRun, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    locks = tmp_path / ".booley/build/edalize/lint/.locks"
+    locks.parent.mkdir(parents=True)
+    locks.write_bytes(b"a file where the lock folder belongs\n")
+
+    result, _ = run_lint(_process(), args=("--timeout-ms", "1000"))
+
+    assert result.exit_code != EXIT_SUCCESS
+    assert "lite: cannot lease" in capsys.readouterr().err
+
+
 _LEGACY_LINT_CORE_TEXT = """\
 CAPI=2:
 name: ::lint_demo:0

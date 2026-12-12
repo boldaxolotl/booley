@@ -816,6 +816,17 @@ class TestDetail:
         assert any(line.endswith("(none)") and "parameters" in line for line in lines)
         assert any("cocotb" in line and "tb_alpha_tests" in line for line in lines)
 
+    def test_resolved_half_reports_an_unleasable_tree(self, project: Path):
+        _touch(project, "alpha/rtl/alpha.sv", "alpha/tb/tb_alpha.sv")
+        locks = project / ".booley/build/edalize/targets/.locks"
+        locks.parent.mkdir(parents=True, exist_ok=True)
+        locks.write_bytes(b"a file where the lock folder belongs\n")
+
+        payload = detail_payload(project, "sim", runner=fusesoc_setup_runner(edams={}))
+
+        assert "cannot lease" in payload["resolved_error"]
+        assert "resolved" not in payload
+
     def test_resolved_half_reads_edam(self, project: Path):
         _touch(project, "alpha/rtl/alpha.sv", "alpha/tb/tb_alpha.sv")
         edam_text = textwrap.dedent(

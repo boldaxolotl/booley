@@ -118,6 +118,27 @@ def _shared_tree(root: Path, flow: str, leaf: str) -> Path:
     return tree
 
 
+def test_shared_lease_refuses_when_the_lock_cannot_be_taken(tmp_path: Path) -> None:
+    from booley.core.build_paths import BuildTreeLeaseError, shared_work_root_lease
+
+    tree = work_root_for(tmp_path, "lint", "busy")
+    lock = tree.parent / ".locks" / "busy.lock"
+    lock.parent.mkdir(parents=True)
+    with (
+        _locked(lock),
+        pytest.raises(BuildTreeLeaseError, match="cannot lease"),
+        shared_work_root_lease(tree, timeout_s=0.05),
+    ):
+        pytest.fail("a tree under an exclusive lock must not be leased")
+
+    (tmp_path / "blocked").write_bytes(b"a file where the lock folder belongs\n")
+    with (
+        pytest.raises(BuildTreeLeaseError, match="cannot lease"),
+        shared_work_root_lease(tmp_path / "blocked" / "leaf", timeout_s=0.05),
+    ):
+        pytest.fail("a lock folder that cannot be made must not be leased")
+
+
 @contextmanager
 def _locked(lock: Path, *, shared: bool = False) -> Iterator[None]:
     """Hold *lock* as a lessee does, without writing a stamp."""
