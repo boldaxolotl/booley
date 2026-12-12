@@ -147,6 +147,9 @@ def _answer_git(
     answer("config", "gc.worktreePruneExpire", stdout=b"never\n")
     answer("config", "worktree.useRelativePaths", stdout=b"true\n")
     answer("config", "extensions.relativeWorktrees", returncode=1)
+    fake.rewrite(
+        "-C", "worktree", "list", edit=lambda result, _kw: result
+    )  # Doctor lists for real
     answer("-C", stdout=b"ok\n")  # every other `git -C` command, as the default answers
     answer("rev-parse", "--is-inside-work-tree", stdout=b"true\n")
     answer("rev-parse", "--show-toplevel", stdout=top)
