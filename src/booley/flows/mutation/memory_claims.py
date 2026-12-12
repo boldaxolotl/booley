@@ -78,7 +78,8 @@ class CampaignClaims:
             job=admission.work_item_label(target, tests),
         )
         try:
-            yield
+            with admission.holding(token):
+                yield
         finally:
             store.release(token)
 
