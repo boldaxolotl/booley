@@ -1,9 +1,10 @@
-"""Delete a checkout's old Flow output when a Flow starts (#7254).
+"""Delete a checkout's old Flow output when a Flow starts (#7254, #7255).
 
 ``clean_checkout_state`` is the one entry point: each kind of Build Booley State it
 knows is deleted once it is older than its ``[retention]`` age. Today the kinds are
-the starting Flow's report run folders (``build/flow-reports/<flow>/<N>``) and every
-Flow console transcript (``build/flow-console/invocation-*``).
+the starting Flow's report run folders (``build/flow-reports/<flow>/<N>``), every
+Flow console transcript (``build/flow-console/invocation-*``) and the build trees
+under ``build/edalize/``.
 
 A run folder is deleted only when its run is shown to be over: a Flow holds
 ``.invocation-<N>.lock`` beside the folder from reservation until the invocation ends
@@ -12,6 +13,15 @@ folder is first renamed to the tombstone ``.pruned-<N>``, which number allocator
 still count, so a number is never reused; the highest tombstone stays as an empty
 directory. Nothing below a link or Windows reparse point is followed. Every failure
 is logged and left for a later start; a Flow's outcome never depends on the cleanup.
+
+A build tree is a Simulation slot (``sim/<20 hex>``, leased on its ``lease.lock``) or an
+FPGA or Synthesis work root (``<flow>/<leaf>`` and its ``<leaf>-*`` siblings, leased on
+``<flow>/.locks/<leaf>.lock``). Each lease writes a stamp (:func:`write_build_tree_stamp`),
+inside the slot or beside the lock, and the stamp, not a file time, gives the tree's age. A
+tree is retired only under its lease lock, taken without waiting, and never when the
+starting Flow names it among its own. A tree without a readable stamp is stamped as used
+now and kept. A retired slot keeps its (now empty) folder and lock file, so a lessee
+already waiting on the lock holds a valid one.
 """
 
 from __future__ import annotations
@@ -19,6 +29,8 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import re
+import secrets
 import stat
 import sys
 import time
@@ -31,7 +43,9 @@ from typing import IO, Protocol
 
 from booley.config.settings import RetentionConfig
 from booley.core import booley_dir_parts
+from booley.core.atomic_files import Durability, atomic_write_text
 from booley.core.file_lock import acquire_file_lock, release_file_lock
+from booley.core.timefmt import parse_timestamp, rfc3339_from_epoch, utc_now_rfc3339
 from booley.runtime.regular_file import pin_directory_windows, windows_directory_path
 
 logger = logging.getLogger(__name__)
@@ -39,10 +53,19 @@ logger = logging.getLogger(__name__)
 # One shared budget per Flow start, checked before every removal.
 _BUDGET_S = 2.0
 _DAY_S = 86_400
+_MAX_DAYS = 1_000_000  # about 2,700 years: older than any file, and small enough for a float
 _TOMBSTONE = ".pruned-"
 _TRANSCRIPT_PREFIX = "invocation-"
 _ACTIVE_TRANSCRIPT = "active"
 _FINISHED_RUN = "report.json"
+# A build tree's stamp: inside a Simulation slot, beside the lock of a work root.
+SLOT_STAMP = "last-used"
+WORK_ROOT_STAMP_SUFFIX = ".last-used"
+_STAMP_LIMIT = 64
+_SLOT_NAME = re.compile(r"[0-9a-f]{20}")
+_SIMULATION_SLOTS = "sim"
+_SLOT_LEASE = "lease.lock"
+_WORK_ROOT_LOCKS = ".locks"
 _ROOT_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
 _DIRECTORY_FLAGS = _ROOT_FLAGS | getattr(os, "O_NOFOLLOW", 0)
 # What os.open raises for a directory replaced by a link (O_NOFOLLOW) or a file.
@@ -97,6 +120,17 @@ def release_report_run(handle: IO[bytes] | None) -> None:
         logger.debug("Could not release a report run lock", exc_info=True)
     finally:
         handle.close()
+
+
+def write_build_tree_stamp(path: Path) -> None:
+    """Record now as the last use of the build tree whose stamp is *path*.
+
+    A failure is logged and swallowed: a missed stamp can cost a rebuild, never a run.
+    """
+    try:
+        atomic_write_text(path, f"{utc_now_rfc3339()}\n", durability=Durability.NONE)
+    except OSError as exc:
+        logger.warning("cannot record the last use of build tree %s: %s", path, exc)
 
 
 def _pin(path: Path, *, follow: bool = False) -> int:
@@ -226,8 +260,14 @@ class _Directory:
 
     def open_file(self, name: str, flags: int) -> int:
         if _BY_DESCRIPTOR:
-            return os.open(name, flags, dir_fd=self._fd)
-        return os.open(self.path / name, flags)
+            return os.open(name, flags, 0o600, dir_fd=self._fd)
+        return os.open(self.path / name, flags, 0o600)
+
+    def create_file(self, name: str, data: bytes) -> None:
+        """Create regular file *name* holding *data*; ``FileExistsError`` when the name is taken."""
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(self.open_file(name, flags | getattr(os, "O_BINARY", 0)), "wb") as handle:
+            handle.write(data)
 
     def read_file(self, name: str, limit: int) -> bytes:
         """Read regular file *name* of at most *limit* bytes; ``OSError`` for a link, another kind or more."""
@@ -247,6 +287,13 @@ class _Directory:
             os.rename(name, new_name, src_dir_fd=self._fd, dst_dir_fd=self._fd)
         else:
             (self.path / name).rename(self.path / new_name)
+
+    def move_to(self, name: str, target: _Directory, new_name: str) -> None:
+        """Rename entry *name* into directory *target* as *new_name*."""
+        if _BY_DESCRIPTOR:
+            os.rename(name, new_name, src_dir_fd=self._fd, dst_dir_fd=target._fd)
+        else:
+            (self.path / name).rename(target.path / new_name)
 
     def rmdir(self, name: str) -> None:
         if _BY_DESCRIPTOR:
@@ -344,6 +391,11 @@ class _Sweep:
     deadline: float
     clock: Callable[[], float]
 
+    @classmethod
+    def of(cls, started: float, days: int, deadline: float, clock: Callable[[], float]) -> _Sweep:
+        """The sweep that spares what was used within *days* of *started*; a huge age never overflows."""
+        return cls(started - min(days, _MAX_DAYS) * _DAY_S, deadline, clock)
+
     def spent(self) -> bool:
         return self.clock() >= self.deadline
 
@@ -354,32 +406,36 @@ def clean_checkout_state(
     *,
     flow: str,
     keeps: Callable[[HeldRun], bool],
+    own_build_trees: frozenset[Path] | None = frozenset(),
     report_dir: Path | None = None,
     now: float | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> None:
-    """Delete *flow*'s old report run folders and every old transcript of *booley_dir*.
+    """Delete *flow*'s old report run folders, every old transcript and the unused build trees.
 
-    The age comes from ``[retention] flow_reports_days`` in *project_root*'s
-    ``booley.toml``; ``0`` deletes nothing. *keeps* is the starting Flow's own rule
-    for a run folder that must stay; it reads the folder only through the descriptor
-    the cleanup holds on it. A *report_dir* chosen inside the cleaned roots
-    turns the cleanup off for this start. Never raises.
+    The ages come from ``[retention]`` in *project_root*'s ``booley.toml``
+    (``flow_reports_days``, ``build_trees_days``); ``0`` turns that kind off. *keeps* is
+    the starting Flow's own rule for a run folder that must stay; it reads the folder
+    only through the descriptor the cleanup holds on it. A *report_dir* chosen inside the
+    cleaned roots turns the report kinds off for this start. *own_build_trees* are the
+    trees the starting Flow leases, which stay; ``None`` (the Flow could not name them)
+    turns the build tree kind off for this start. Never raises.
     """
     reports = booley_dir_parts.FLOW_REPORTS.under(booley_dir)
     console = booley_dir_parts.FLOW_CONSOLE.under(booley_dir)
     try:
-        days = RetentionConfig.load(project_root).flow_reports_days
-        if days == 0 or _custom_root_inside(report_dir, reports, console):
-            return
+        config = RetentionConfig.load(project_root)
+        report_days = (
+            0 if _custom_root_inside(report_dir, reports, console) else config.flow_reports_days
+        )
+        tree_days = 0 if own_build_trees is None else config.build_trees_days
     except Exception as exc:  # noqa: BLE001 — the Flow-start boundary: an invalid key never stops a Flow
         logger.warning("old Flow output was not deleted: %s", exc)
         return
-    sweep = _Sweep(
-        cutoff=(time.time() if now is None else now) - days * _DAY_S,
-        deadline=clock() + _BUDGET_S,
-        clock=clock,
-    )
+    if report_days == 0 and tree_days == 0:
+        return
+    started = time.time() if now is None else now
+    deadline = clock() + _BUDGET_S
     try:
         root = _Directory.open_root(booley_dir)
     except (FileNotFoundError, NotADirectoryError):
@@ -387,9 +443,14 @@ def clean_checkout_state(
     except OSError as exc:
         logger.warning("old Flow output was not deleted: %s", exc)
         return
-    kinds: tuple[Callable[[], None], ...] = (
-        lambda: _clean_report_runs(root, flow, keeps, sweep),
-        lambda: _clean_transcripts(root, sweep),
+    kinds = _kinds(
+        root,
+        flow,
+        keeps,
+        report_sweep=_Sweep.of(started, report_days, deadline, clock) if report_days else None,
+        tree_sweep=_Sweep.of(started, tree_days, deadline, clock) if tree_days else None,
+        own_build_trees=own_build_trees,
+        started=started,
     )
     with root:
         for kind in kinds:
@@ -397,6 +458,33 @@ def clean_checkout_state(
                 kind()
             except Exception as exc:  # noqa: BLE001 — the Flow-start boundary: cleanup never fails a Flow
                 logger.warning("old Flow output was not deleted: %s", exc)
+
+
+def _kinds(
+    root: _Directory,
+    flow: str,
+    keeps: Callable[[HeldRun], bool],
+    *,
+    report_sweep: _Sweep | None,
+    tree_sweep: _Sweep | None,
+    own_build_trees: frozenset[Path] | None,
+    started: float,
+) -> list[Callable[[], None]]:
+    """The cleanups to run for this start, one callable per kind that is on."""
+    kinds: list[Callable[[], None]] = []
+    if report_sweep is not None:
+        kinds += [
+            lambda: _clean_report_runs(root, flow, keeps, report_sweep),
+            lambda: _clean_transcripts(root, report_sweep),
+        ]
+    if tree_sweep is not None and own_build_trees is not None:
+        named = own_build_trees
+        kinds.append(
+            lambda: _clean_build_trees(
+                root, frozenset(path.resolve() for path in named), tree_sweep, started
+            )
+        )
+    return kinds
 
 
 def _custom_root_inside(report_dir: Path | None, reports: Path, console: Path) -> bool:
@@ -525,6 +613,138 @@ def _drop(console: _Directory, name: str, sweep: _Sweep) -> None:
     if console.clear(name, sweep) and not sweep.spent():
         with suppress(FileNotFoundError):
             console.rmdir(name)
+
+
+def _clean_build_trees(root: _Directory, own: frozenset[Path], sweep: _Sweep, now: float) -> None:
+    """Retire the build trees below ``build/edalize/`` whose stamp is older than the cut-off."""
+    with ExitStack() as stack:
+        builds = _open_below(stack, root, _parts(booley_dir_parts.EDALIZE_BUILDS))
+        if builds is None:
+            return
+        for name in sorted(builds.names()):
+            if not name.startswith(".") and not sweep.spent():
+                _attempt(
+                    builds,
+                    name,
+                    lambda flow_dir: _clean_flow_builds(builds, flow_dir, own, sweep, now),
+                )
+
+
+def _clean_flow_builds(
+    builds: _Directory, name: str, own: frozenset[Path], sweep: _Sweep, now: float
+) -> None:
+    """Empty one Flow folder's leftover tombstones, then retire its old trees except *own*."""
+    try:
+        flow_dir = builds.child(name)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    with flow_dir:
+        names = sorted(flow_dir.names())
+        for dead in (entry for entry in names if entry.startswith(_TOMBSTONE)):
+            if not sweep.spent():
+                _attempt(flow_dir, dead, lambda old: _drop(flow_dir, old, sweep))
+        if name == _SIMULATION_SLOTS:
+            trees, retire = [entry for entry in names if _SLOT_NAME.fullmatch(entry)], _retire_slot
+        else:
+            leaves = {entry.split("-", 1)[0] for entry in names if not entry.startswith(".")}
+            trees, retire = sorted(leaves), _retire_work_root
+        for tree in trees:
+            if sweep.spent():
+                return
+            if (flow_dir.path / tree).resolve() not in own:
+                _attempt(flow_dir, tree, lambda leaf: retire(flow_dir, leaf, sweep, now))
+
+
+def _stamp_time(stamps: _Directory, name: str) -> float | None:
+    """When stamp *name* says its tree was last used; ``None`` when it is absent or unreadable."""
+    try:
+        text = stamps.read_file(name, _STAMP_LIMIT).decode("ascii")
+        return parse_timestamp(text.strip()).timestamp()
+    except (OSError, ValueError):
+        return None
+
+
+def _first_sight(stamps: _Directory, name: str, now: float) -> None:
+    """Stamp a tree no readable stamp covers as used at *now*; it stays this start."""
+    with suppress(FileNotFoundError):
+        stamps.unlink(name)  # an unreadable stamp is replaced
+    with suppress(FileExistsError):  # a lease stamped it meanwhile
+        stamps.create_file(name, f"{rfc3339_from_epoch(now)}\n".encode("ascii"))
+
+
+def _retire_slot(sim: _Directory, name: str, sweep: _Sweep, now: float) -> None:
+    """Retire slot *name* when its stamp is old and nobody holds its lease.
+
+    Every step tolerates its target being gone, so a retry after a partial retirement
+    completes. The stamp goes last: a slot that still has it stays a candidate.
+    """
+    try:
+        slot = sim.child(name)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    tombstone = f"{_TOMBSTONE}{name}-{secrets.token_hex(4)}"
+    with slot:
+        if not slot.exists(_SLOT_LEASE):
+            return
+        when = _stamp_time(slot, SLOT_STAMP)
+        if when is None:  # a slot with no generation and no pointer was retired already
+            if slot.exists("g") or slot.exists("current.json"):
+                _first_sight(slot, SLOT_STAMP, now)
+            return
+        if when >= sweep.cutoff:
+            return
+        with _taken(slot, _SLOT_LEASE, required=True) as taken:
+            if not taken or _used_since(slot, SLOT_STAMP, sweep):
+                return
+            with suppress(FileNotFoundError):
+                slot.unlink("current.json")
+            with suppress(FileNotFoundError):
+                slot.move_to("g", sim, tombstone)
+            slot.unlink(SLOT_STAMP)
+    if sim.exists(tombstone):
+        _attempt(sim, tombstone, lambda dead: _drop(sim, dead, sweep))
+
+
+def _used_since(stamps: _Directory, name: str, sweep: _Sweep) -> bool:
+    """Whether the stamp read again under the lease is gone or newer than the cut-off."""
+    when = _stamp_time(stamps, name)
+    return when is None or when >= sweep.cutoff
+
+
+def _retire_work_root(flow_dir: _Directory, leaf: str, sweep: _Sweep, now: float) -> None:
+    """Retire work root *leaf* and its ``<leaf>-*`` siblings when its stamp is old and its lease is free.
+
+    A *leaf* that is a link is a relocated root: its lessees lock the link's target, so the
+    lock and stamp named *leaf* say nothing about use, and the root is kept.
+    """
+    if flow_dir.is_link(leaf):
+        return
+    try:
+        locks = flow_dir.child(_WORK_ROOT_LOCKS)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    lock, stamp = f"{leaf}.lock", f"{leaf}{WORK_ROOT_STAMP_SUFFIX}"
+    tombstones: list[str] = []
+    with locks:
+        if not locks.exists(lock):
+            return
+        when = _stamp_time(locks, stamp)
+        if when is None:
+            _first_sight(locks, stamp, now)
+            return
+        if when >= sweep.cutoff:
+            return
+        with _taken(locks, lock, required=True) as taken:
+            if not taken or _used_since(locks, stamp, sweep):
+                return
+            for member in flow_dir.names():
+                if member == leaf or member.startswith(f"{leaf}-"):
+                    tombstone = f"{_TOMBSTONE}{member}-{secrets.token_hex(4)}"
+                    flow_dir.rename(member, tombstone)
+                    tombstones.append(tombstone)
+            locks.unlink(stamp)
+    for tombstone in tombstones:
+        _attempt(flow_dir, tombstone, lambda dead: _drop(flow_dir, dead, sweep))
 
 
 def _attempt(directory: _Directory, name: str, action: Callable[[str], None]) -> None:

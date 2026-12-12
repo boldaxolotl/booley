@@ -35,6 +35,7 @@ from .engine import (
     SimulationBuildResult,
     SimulationExecution,
     SimulationLaunch,
+    simulation_target_slots,
     target_test_plan,
 )
 from .stale_outputs import stale_top_level_outputs
@@ -71,6 +72,7 @@ __all__ = [
     "has_simulation_timeout",
     "literal_run_cwd_problem",
     "parse_results_line",
+    "simulation_target_slots",
     "stale_top_level_outputs",
     "target_test_plan",
     "unstaged_runtime_input_diagnostic",

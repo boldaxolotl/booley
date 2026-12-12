@@ -88,7 +88,7 @@ from .execution import (
     SimulationPreview,
     SimulationSelection,
 )
-from .execution.engine import TRACE_CLEANUP_MARGIN_S
+from .execution.engine import TRACE_CLEANUP_MARGIN_S, simulation_target_slots
 from .execution.record_executor import SimulationRecordExecutor
 from .flow_resume import SimulationRecordResumeMixin
 from .mode import SimulationMode
@@ -329,6 +329,10 @@ class SimulateFlow(
     def report_run_kept(self, run: state_retention.HeldRun) -> bool:
         """Keep an unfinished or resumed Simulation run folder from the Flow-start cleanup."""
         return simulation_run_kept(run)
+
+    def own_build_trees(self) -> frozenset[Path] | None:
+        """Every build slot the selected Targets can lease; the Flow-start cleanup keeps them."""
+        return self._selected_build_trees(simulation_target_slots)
 
     def _next_invocation_dir(self, report_dir: Path) -> Path:
         """Acquire the Simulation producer lock before publishing its directory."""

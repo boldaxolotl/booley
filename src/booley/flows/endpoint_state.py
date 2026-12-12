@@ -152,6 +152,14 @@ class EndpointState(ABC):
         """Whether the Flow-start cleanup must keep this Flow's old run folder *run*."""
         return False
 
+    def own_build_trees(self) -> frozenset[Path] | None:
+        """The build trees this Flow leases, which the Flow-start cleanup must keep.
+
+        ``None`` when the Flow leases trees it cannot name yet: the cleanup then keeps
+        every build tree for this start.
+        """
+        return frozenset()
+
     def refresh_report_detail(self, result: EndpointOutcome) -> None:  # noqa: B027 — optional hook with a no-op default
         """Refresh derived report detail before it is written; most endpoints have none."""
 
