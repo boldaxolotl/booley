@@ -198,8 +198,8 @@ this, sandboxed or not.
 
 Booley guards against those kills by admitting work against a Memory Budget:
 the Sandbox's memory limit (`[sandbox].memory`) less a reserve for the agents.
-Every Booley Flow and Specialist run is a Job, and a Job starts when its
-estimated memory fits what the budget has left.
+Every Booley Flow and Specialist run is a Job. Jobs start first come, first
+served, each once its estimated memory fits what the budget has left.
 
 - **Measured, not guessed.** Booley reserves the peak memory the same Target
   used before, so nobody guesses what each EDA tool needs. That works because
@@ -207,8 +207,11 @@ estimated memory fits what the budget has left.
   same name means the same build, so its last peak predicts the next one. An ad
   hoc command line would have no history to go on. `booley resources` shows
   those peaks.
-- **Waits instead of failing.** A Job that doesn't fit waits until memory frees
-  up. A running Job is never interrupted to make room.
+- **Waits its turn instead of failing.** A Job that doesn't fit waits until
+  memory frees up, and every Job submitted after it waits too. So a small
+  Job can wait behind a larger earlier one even when memory looks free; in
+  exchange, a large Job is never held back forever by smaller ones. A
+  running Job is never interrupted to make room.
 - **Fails with the cause.** When the kernel kills an EDA tool run because the
   Sandbox reached its memory limit (`[sandbox].memory` plus its swap), the
   result names the kill and the limit, and the next run of that work reserves
@@ -218,7 +221,8 @@ estimated memory fits what the budget has left.
 <summary>With host-installed licensed tools</summary>
 
 `[jobs.seats]` caps how many licensed seats of a commercial EDA tool, such as
-Vivado, Booley uses at once. See [Commercial
+Vivado, Booley uses at once. A Job waiting for a seat holds its place in the
+order like one waiting for memory. See [Commercial
 EDA](SANDBOX.md#commercial-eda-provisioning).
 
 </details>
