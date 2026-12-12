@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from booley.config.feature_flags import readable_features
 from booley.core.booley_dir import BooleyPaths
 from booley.flows.metric_declarations import Better, MetricDeclaration, MetricKind
 from booley.flows.sim.custom_metrics import (
@@ -51,7 +50,6 @@ def render_metrics_listing(project_root: Path) -> str:
     """
     catalog = TargetCatalog.build(project_root)
     store = MeasurementStore(BooleyPaths.for_checkout(project_root).common_dir)
-    features = readable_features(project_root)
     custom, left_out = _custom_metrics(project_root)
     blocks: list[str] = []
     for handle in catalog.list():
@@ -63,9 +61,7 @@ def render_metrics_listing(project_root: Path) -> str:
             blocks.append(selector)
             continue
         tests = _test_keys(project_root, handle) if "sim" in flows else ()
-        blocks.extend(
-            _flow_block(store, handle, selector, flow, tests, features, custom) for flow in flows
-        )
+        blocks.extend(_flow_block(store, handle, selector, flow, tests, custom) for flow in flows)
     listing = "\n\n".join(blocks) if blocks else NO_TARGET_FLOW
     return f"{left_out}\n\n{listing}" if left_out else listing
 
@@ -158,12 +154,11 @@ def _flow_block(
     selector: str,
     flow: str,
     tests: tuple[_TestKey, ...] | str,
-    features: frozenset[str],
     custom: tuple[CustomSimMetric, ...],
 ) -> str:
     """The header and metric lines of one ``[<target>.<flow>]`` table."""
     lines = [table_header(selector, flow)]
-    declarations = table_metric_declarations(flow, features, custom)
+    declarations = table_metric_declarations(flow, custom)
     # Only a Flow with per-clock metrics needs the store; reading it parses every stored run.
     clocks = (
         store.clock_names(handle.identity, flow)

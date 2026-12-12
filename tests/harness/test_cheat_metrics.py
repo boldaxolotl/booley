@@ -38,18 +38,10 @@ def listing_lines(output: str) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize("flag_on", [False, True], ids=["flag-off", "flag-on"])
 def test_printed_listing_with_numbers_passes_measure_validate(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    flag_on: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     project = write_listing_project(tmp_path)
-    if flag_on:  # not the feature_flags fixture: it would hide a missing registration
-        (project / ".booley" / "booley.toml").write_bytes(
-            b'[project]\n[features]\nenable = ["coverage-test-metrics-removal"]\n'
-        )
     assert run_cli(monkeypatch, project, "cheat", "--metrics") == 0
     out = capsys.readouterr().out
     assert out.startswith("\nMetric-Driven Development\n")
@@ -65,9 +57,8 @@ def test_printed_listing_with_numbers_passes_measure_validate(
     assert "count = 10  # setting: Mutants to score" in printed
     coverage = [b for b in "\n".join(printed).split("\n[") if ".coverage]\n" in b]
     assert coverage
-    assert any("tests_" in block for block in coverage) is not flag_on
-    if flag_on:
-        assert "[sim_core.coverage]\nline_coverage_min =  # %, plain\n" in out
+    assert not any("tests_" in block for block in coverage)
+    assert "[sim_core.coverage]\nline_coverage_min =  # %, plain\n" in out
 
     (project / ".booley" / "metrics.toml").write_bytes(fill_listing("\n".join(printed)).encode())
     assert run_cli(monkeypatch, project, "measure", "--validate") == 0

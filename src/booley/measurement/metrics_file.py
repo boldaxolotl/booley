@@ -30,7 +30,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from booley.config.feature_flags import readable_features
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import is_str_list, require_finite_number_value, require_int
@@ -257,12 +256,10 @@ class _Loader:
 
     With a *checkout* the Target keys and test prefixes are resolved against its
     catalog and Test Run plans; without one (``None``) they are kept as written.
-    *features* are the Feature Flags whose vocabulary the tables are held to.
     """
 
-    def __init__(self, checkout: Path | None, features: frozenset[str]) -> None:
+    def __init__(self, checkout: Path | None) -> None:
         self.checkout = checkout
-        self.features = features
         self.errors: list[MetricsLoadError] = []
         self.switched_off: dict[tuple[str, str], frozenset[_Address]] = {}
         self.custom: tuple[CustomSimMetric, ...] = ()
@@ -603,7 +600,7 @@ class _Loader:
     def _coverage_only(self, header: str, sim_header: str, flow: str, parsed: _Body) -> None:
         """Record an error for each entry naming a metric this *flow* table may not name.
 
-        Only a flagged ``coverage`` table has one; the hint moves the entry to *sim_header*.
+        Only a ``coverage`` table has one; the hint moves the entry to *sim_header*.
         """
         entries = [
             *(
@@ -627,8 +624,8 @@ class _Loader:
                 )
 
     def _nameable(self, flow: str, metric: str) -> bool:
-        """Whether a table of *flow* may name *metric* under the loader's Feature Flags."""
-        declared = table_metric_declarations(flow, self.features, self.custom)
+        """Whether a table of *flow* may name *metric*."""
+        declared = table_metric_declarations(flow, self.custom)
         return any(item.name == metric for item in declared)
 
     # --- test prefixes ----------------------------------------------------------------
@@ -811,14 +808,13 @@ def load_metrics_rules(checkout: Path) -> MetricsRules:
 
     A missing file declares nothing. Raises :class:`MetricsFileError` holding
     every load error, and ``OSError`` when the file exists but cannot be read.
-    The Feature Flags of that ``booley.toml`` apply; none when it cannot be read.
     """
     path = BooleyPaths.for_checkout(checkout).path(booley_dir_parts.METRICS_TOML)
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
         return MetricsRules(path, ())
-    return MetricsRules(path, _parse_bytes(raw, _Loader(checkout, readable_features(checkout))))
+    return MetricsRules(path, _parse_bytes(raw, _Loader(checkout)))
 
 
 def parse_metrics_as_written(raw: bytes) -> WrittenRules:
@@ -828,8 +824,7 @@ def parse_metrics_as_written(raw: bytes) -> WrittenRules:
     Target catalog or a Test Run plan (unknown Target, unknown test prefix, two
     spellings of one Test Run) are skipped, so a file that :func:`load_metrics_rules`
     accepts always parses. A note whose spelling names no bound is dropped.
-    No Feature Flag applies: the content may come from any commit.
     Raises :class:`MetricsFileError` holding every load error.
     """
-    loader = _Loader(None, frozenset())
+    loader = _Loader(None)
     return WrittenRules(_parse_bytes(raw, loader), loader.switched_off)
