@@ -395,8 +395,18 @@ def test_jobs_seats_audit_fails_a_malformed_count_naming_the_key() -> None:
         ({"flow_reports_days": True}, "flow_reports_days"),
         ({"flow_reports_days": "30"}, "flow_reports_days"),
         ({"flow_report_days": 30}, "flow_report_days"),
+        ({"build_trees_days": 0}, None),
+        ({"build_trees_days": -1}, "build_trees_days must be a whole number"),
     ],
-    ids=["valid", "negative", "bool", "string", "unknown-key"],
+    ids=[
+        "valid",
+        "negative",
+        "bool",
+        "string",
+        "unknown-key",
+        "build-trees-zero",
+        "build-trees-negative",
+    ],
 )
 def test_retention_table_audit(retention: dict[str, object], error: str | None) -> None:
     data = {"retention": retention}

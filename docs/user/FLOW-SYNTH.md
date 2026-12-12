@@ -107,7 +107,9 @@ Everything else is in the run's numbered directory (`synth/3/` above; see
 For the rest of the EDA tools' output, such as the netlist and OpenROAD's
 intermediate files, go to the build directory in your checkout,
 `.booley/build/edalize/synth/<target>/synth/`. The next run of the same
-Target overwrites it.
+Target overwrites it, and when a Flow starts, Booley deletes it once no run
+has used it for 14 days (`[retention] build_trees_days`; see
+[Cleaning up build folders](FLOW_REFERENCE.md#cleaning-up-build-folders)).
 
 `flow-reports/synth_<target>.json`, next to `synth/`, is a copy of the latest
 run's `targets/<target>.json`. A VLNV-qualified Target selector becomes a
@@ -303,7 +305,8 @@ are that run's, and the result counts like a fresh one.
 SDC files that use Tcl beyond plain constraint commands (variables, `set`,
 `expr`, `source`, `;`) always run OpenROAD, as do runs outside the Sandbox,
 a library that includes other files, and a preloaded library (`LD_PRELOAD`). The stored results survive
-cleaning the Target's build directory. Pass `--no-cache`, or ask the agent
+cleaning the Target's build directory, but Booley also deletes them once no run
+has used the Target for 14 days. Pass `--no-cache`, or ask the agent
 for a fresh run, to run OpenROAD anyway, run `--baseline` fresh instead of
 reusing a stored Measurement Run, and replace the stored OpenROAD results.
 

@@ -118,6 +118,12 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         """Return the shared mutable work root for one Target."""
         return work_root_for(self.args.work_dir, self.name, target)
 
+    def own_build_trees(self) -> frozenset[Path] | None:
+        """The work root of every selected Target; the Flow-start cleanup keeps them."""
+        return self._selected_build_trees(
+            lambda handle: (self._target_work_root(handle.selector),)
+        )
+
     def _report_workspace_wait(self, target: str) -> None:
         """Surface same-Target serialization in logs, stderr, and live progress."""
         line = f"waiting for {self.name} target workspace [{target}]"
