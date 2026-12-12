@@ -5198,13 +5198,15 @@ def test_a_worktree_folder_reached_through_a_link_is_not_moved_with_the_link(
     root = _layout_project(tmp_path, monkeypatch)
     outside = tmp_path / "elsewhere"
     run_bounded_child(
-        ["git", "worktree", "add", "-q", "--detach", str(outside / "w1")], cwd=root, check=True
+        ["git", "worktree", "add", "-q", "--detach", str(outside / "linked-wt")],
+        cwd=root,
+        check=True,
     )
     symlink_or_skip(root / ".booley" / "worktrees", outside, target_is_directory=True)
 
     fix = _layout_finding(root).fix
 
-    assert "w1" not in fix and "git worktree" not in fix
+    assert "linked-wt" not in fix and "elsewhere" not in fix and "git worktree" not in fix
 
 
 def test_worktree_commands_quote_a_path_with_a_space(tmp_path, monkeypatch):
