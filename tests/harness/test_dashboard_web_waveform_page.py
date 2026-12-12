@@ -1214,8 +1214,8 @@ def test_page_opens_view_record_uses_record_routes_and_warns_before_drawing_when
     assert [urlsplit(f["url"]).path for f in out["fetches"]] == [
         "/api/waveform/record",
         "/api/waveform/scope",
-        "/api/waveform/window",
         "/api/waveform/info",
+        "/api/waveform/window",
         "/api/waveform/point",
     ]
     scope_qs = parse_qs(urlsplit(out["fetches"][1]["url"]).query)
