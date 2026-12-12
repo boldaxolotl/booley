@@ -28,6 +28,7 @@ from booley.flows.builtin_cli import parse_request
 from booley.flows.reservation_phases import ReservationShrinker
 from booley.flows.synth import openroad_reuse
 from booley.flows.synth.backends import pipeline
+from booley.flows.synth.backends.yosys.structure import STRUCTURE_ARGV
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc import target_setup
 from booley.mcp.base import EXIT_SUCCESS
@@ -52,6 +53,11 @@ SDC = (
     "set_load 0.1 {a b}\n"
 )
 NETLIST = "// netlist v0\nmodule dut(input clk); wire n1; endmodule\n"
+#: A structure check whose two ``check`` runs completed and found nothing.
+CLEAN_STRUCTURE = (
+    "BOOLEY_LATCH_CELLS\nChecking module dut...\nFound and reported 0 problems.\n"
+    "BOOLEY_LOOPS\nFound and reported 0 problems.\n"
+)
 _REAL_CATALOG_BUILD = TargetCatalog.build
 # Per-run fields: when, how long, this run's id and numbered artifact paths.
 _VOLATILE_REPORT_KEYS = {
@@ -140,20 +146,23 @@ class Bench:
         self.commands.append(cmd)
         self.timeouts.append(timeout)
         self.children.append(child)
-        result = self._emulate(cmd[0], child.directory)
+        result = self._emulate(cmd, child.directory)
         if not self.measured or self.flow is None or result.returncode == -1:
             return result  # -1: the command never started, as the real run returns it
         real = self.flow._execute(canned_command(result))
         real.dispatched_unix = result.dispatched_unix  # the stale guard sees the bench's files
         return real
 
-    def _emulate(self, tool: str, build: Path) -> SubprocessResult:
-        """Write what *tool* leaves in the build dir."""
+    def _emulate(self, cmd: list[str], build: Path) -> SubprocessResult:
+        """Write what *cmd* leaves in the build dir."""
         # Stamped before writing: the stale guard stays active while the coarse
         # file clock cannot make this call's own writes look stale.
         dispatched = time.time() - 1
         result = None
-        if tool == "sv2v":
+        tool = cmd[0]
+        if tuple(cmd) == STRUCTURE_ARGV:
+            (build / "structure_dut.txt").write_text(CLEAN_STRUCTURE, encoding="utf-8")
+        elif tool == "sv2v":
             (build / "sv2v.log").write_text("")
             (build / "sv2v_converted.v").write_text("module dut(input clk); endmodule\n")
             if self.on_sv2v:
@@ -289,20 +298,20 @@ def test_openroad_gets_the_job_thread_share_without_changing_the_reuse_key(bench
 
     plain = ["openroad", "-no_init", "-exit", "run_openroad.tcl"]
     bench.run_fresh()
-    assert [cmd[0] for cmd in bench.commands] == ["sv2v", "yosys", "openroad"]
-    assert bench.commands[1:] == [["yosys", "-s", "synth.ys"], plain]
+    assert [cmd[0] for cmd in bench.commands] == ["sv2v", "yosys", "yosys", "openroad"]
+    assert bench.commands[1:] == [["yosys", "-s", "synth.ys"], [*STRUCTURE_ARGV], plain]
     build = work_root_for(bench.root, "synth", TARGET) / "synth"
     assert [(c.directory, c.log) for c in bench.children] == [
-        (build, build / f"{tool}.log") for tool in ("sv2v", "yosys", "openroad")
+        (build, build / f"{log}.log") for log in ("sv2v", "yosys", "structure", "openroad")
     ]
     # Only Yosys runs under its own short TMPDIR.
-    assert [sorted(c.env) for c in bench.children] == [[], ["TMPDIR"], []]
+    assert [sorted(c.env) for c in bench.children] == [[], ["TMPDIR"], ["TMPDIR"], []]
     assert bench.timeouts[0] > max(bench.timeouts[1:])  # the stages share one budget
 
     bench.commands.clear()
     with fixed_job_threads(2):
         bench.run_fresh("--no-cache")
-    assert bench.commands[2] == ["openroad", "-threads", "2", *plain[1:]]
+    assert bench.commands[3] == ["openroad", "-threads", "2", *plain[1:]]
 
     # The slot stored at 2 threads (and the none before) matches at 8: same key.
     with fixed_job_threads(8):
@@ -763,9 +772,11 @@ def test_reservation_follows_the_synthesis_phases(
     ):
         flow._run()
 
-    # core's two commands, then (core's OpenROAD ended at the reuse, or never ran) core2's three.
-    assert [held for held, _ in dispatched] == [2500.0, 2500.0, core2_start, core2_start, 125.0]
-    assert [cmd[0] for cmd in bench.commands[3:]] == [first, "yosys", first, "yosys", "openroad"]
+    # core's commands up to its structure check (none after a failed Yosys), then (core's
+    # OpenROAD ended at the reuse, or never ran) core2's four.
+    core = [first, "yosys", *["yosys"] * (scenario != "yosys_fails")]
+    assert [held for held, _ in dispatched] == [2500.0] * len(core) + [core2_start] * 3 + [125.0]
+    assert [cmd[0] for cmd in bench.commands[4:]] == [*core, first, "yosys", "yosys", "openroad"]
     # A run sv2v leaves the reservation before Yosys runs.
     assert ("sv2v" in dispatched[1][1]) == (first == "sv2v")
     if scenario == "reuse":
@@ -795,6 +806,7 @@ def _edit_stage_files(bench: Bench, **files: str | None) -> None:
         bench.on_yosys = write
 
 
+_NONZERO_THEN_ZERO = ["exit_nonzero", "exit_zero"]
 _CONFLICTING_DRIVERS = (
     "Warning: multiple conflicting drivers for dut.sig:\n"
     "    port Q[0] of cell $procdff$1 ($dff)\n"
@@ -804,18 +816,19 @@ _CONFLICTING_DRIVERS = (
 
 @pytest.mark.parametrize(
     ("target", "files", "openroad_exit", "outcomes"),
+    # The structure check's record keeps its own exit and is written as it ends: second.
     [
-        (LOGICAL_TARGET, {"yosys.log": "ERROR: boom\n"}, 0, ["exit_zero", "exit_nonzero"]),
-        (TARGET, {"yosys.log": "ERROR: boom\n"}, None, ["exit_zero", "exit_nonzero", "exit_zero"]),
+        (LOGICAL_TARGET, {"yosys.log": "ERROR: boom\n"}, 0, ["exit_zero"] * 2 + ["exit_nonzero"]),
+        (TARGET, {"yosys.log": "ERROR: boom\n"}, None, ["exit_zero"] * 2 + _NONZERO_THEN_ZERO),
         (
             TARGET,
             {"check_dut.txt": _CONFLICTING_DRIVERS},
             None,
-            ["exit_zero", "exit_nonzero", "exit_zero"],
+            ["exit_zero"] * 2 + _NONZERO_THEN_ZERO,
         ),
         (TARGET, {"sv2v_converted.v": None}, None, ["exit_nonzero"]),
-        (TARGET, {}, -1, ["exit_zero", "exit_zero"]),
-        (TARGET, {}, 1, ["exit_zero", "exit_zero", "exit_nonzero"]),
+        (TARGET, {}, -1, ["exit_zero"] * 3),
+        (TARGET, {}, 1, ["exit_zero"] * 3 + ["exit_nonzero"]),
     ],
     ids=[
         "logical",

@@ -113,34 +113,59 @@ def test_simulation_build_and_dry_run_timeout_contract_is_documented() -> None:
 
 def test_synth_help_lists_live_policy_keys():
     from booley.audit.flow_schema import SELECTIVE_FLOW_KNOBS
+    from booley.config.synth_waivers import RETIRED_COUNT_KEYS
 
     policy = AsicSynthesizeFlow.description.split("[flows.synth]")[1]
     assert not re.search(r"\btarget\b", policy, re.IGNORECASE)
-    for key in (
-        "enabled",
-        "timeout_ms",
-        "expected_latches",
-        "expected_comb_loops",
-        "fail_on_timing_violation",
-        "timing_report_paths",
-    ):
+    for key in ("enabled", "timeout_ms", "fail_on_timing_violation", "timing_report_paths"):
         assert key in policy
         if key != "enabled":
             assert "synth" in SELECTIVE_FLOW_KNOBS[key]
+    for key in RETIRED_COUNT_KEYS:
+        assert key not in policy
     assert "timing_report_paths" in (USER_DOCS / "FLOW-SYNTH.md").read_text(encoding="utf-8")
 
 
-def test_structural_allowance_knobs_documented_per_flow() -> None:
-    """Each Flow's user page documents its own allowance keys in ``## Configuration``."""
-    expected = {
-        "FLOW-SYNTH.md": ("expected_latches", "expected_comb_loops"),
-        "FLOW-FPGA.md": ("expected_latches", "expected_comb_loops"),
-    }
-    for page, keys in expected.items():
-        text = (USER_DOCS / page).read_text(encoding="utf-8")
-        configuration = text.split("\n## Configuration", 1)[1].split("\n## ", 1)[0]
-        for key in keys:
-            assert key in configuration, (page, key)
+def _section(text: str, heading: str) -> str:
+    """The body of the section *heading* opens, up to the next heading of its level."""
+    level = heading.split(" ", 1)[0]
+    return text.split(f"\n{heading}\n", 1)[1].split(f"\n{level} ", 1)[0]
+
+
+def test_synth_waivers_documented_per_flow() -> None:
+    """The Flow pages, the configuration reference and the setup skill describe
+    Synth Waivers, and none of them names a retired count."""
+    from booley.config.synth_waivers import RETIRED_COUNT_KEYS
+
+    synth = (USER_DOCS / "FLOW-SYNTH.md").read_text(encoding="utf-8")
+    fpga = (USER_DOCS / "FLOW-FPGA.md").read_text(encoding="utf-8")
+    config = (USER_DOCS / "CONFIG.md").read_text(encoding="utf-8")
+    steps = REPO_ROOT / "src" / "booley" / "data" / "skills" / "booley-setup" / "steps"
+    setup = [
+        (steps / name).read_text(encoding="utf-8") for name in ("0-plan.md", "2-project-config.md")
+    ]
+
+    waivers = " ".join(_section(synth, "## Synth Waivers").split())
+    for phrase in (
+        "[[synth_waivers]]",
+        "comb_loop",
+        "one instance",
+        "multi-driven net",
+        "wrapper module",
+    ):
+        assert phrase in waivers, phrase
+    fpga_waivers = " ".join(_section(fpga, "### Synth Waivers in FPGA builds").split())
+    for phrase in ("ALLOW_COMBINATORIAL_LOOPS", "write_bitstream"):
+        assert phrase in fpga_waivers, phrase
+    assert "(FLOW-SYNTH.md#synth-waivers)" in config
+    for step in setup:
+        assert "[[synth_waivers]]" in step
+    configurations = [
+        page.split("\n## Configuration", 1)[1].split("\n## ", 1)[0] for page in (synth, fpga)
+    ]
+    for key in RETIRED_COUNT_KEYS:
+        for text in (*configurations, config, *setup):
+            assert key not in text, key
 
 
 def test_flow_reference_documents_the_target_omission_rule() -> None:

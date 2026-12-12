@@ -48,7 +48,8 @@ def test_real_yosys_v068_structural_warnings_are_counted() -> None:
     assert diagnostics.warnings.unique_warnings == 2
     assert diagnostics.warnings.by_tool == {"yosys": 80}
     assert diagnostics.warnings.by_category == {"combinational_loop": 32, "multi_driver": 48}
-    assert diagnostics.warnings.by_disposition == {"structural": 80}
+    # Synth Waivers judge loops and nets from the structure check: the warnings inform.
+    assert diagnostics.warnings.by_disposition == {"informational": 80}
 
 
 def test_warning_groups_keep_counts_and_representative_diagnostics() -> None:
@@ -154,74 +155,33 @@ _EARLIER_LOOP = (
 _EARLIER_DRIVER = "Warning: multiple conflicting drivers for top.sig:\n"
 
 
-@pytest.mark.parametrize(
-    ("expected_comb_loops", "final", "loop", "driver", "actionable", "judged"),
-    [
-        # Optimization removed both: actionable, and only loops have an allowance.
-        (0, _CLEAN_CHECK, "advisory", "advisory", 3, False),
-        (2, _CLEAN_CHECK, "informational", "advisory", 1, False),
-        # One more than declared warns again.
-        (1, _CLEAN_CHECK, "advisory", "advisory", 3, False),
-        # A net the final check still reports stays structural.
-        (
-            2,
-            _EARLIER_DRIVER + "Found and reported 1 problem.\n",
-            "informational",
-            "structural",
-            2,
-            False,
-        ),
-        # Synth Waivers judge each loop and net before optimization: the warnings inform.
-        (0, _CLEAN_CHECK, "informational", "informational", 0, True),
-    ],
-    ids=["undeclared", "loops_declared", "one_more_loop", "driver_in_final", "judged"],
-)
-def test_removed_loop_warnings_need_a_declared_count(
-    expected_comb_loops, final, loop, driver, actionable, judged
-) -> None:
+@pytest.mark.parametrize("driver_removed", [True, False], ids=["removed", "driver_in_final"])
+def test_removed_loop_and_driver_warnings_name_their_judge(driver_removed: bool) -> None:
+    # Synth Waivers judge each loop and net before optimization: the warnings inform.
+    final = _CLEAN_CHECK if driver_removed else _EARLIER_DRIVER + "Found and reported 1 problem.\n"
     diagnostics = parse_synth_diagnostics(
         {
             "yosys": _EARLIER_LOOP * 2 + _EARLIER_DRIVER,
             "premap_check": _CLEAN_CHECK,
             "final_check": final,
-        },
-        expected_comb_loops=expected_comb_loops,
-        judged=judged,
+        }
     )
 
     groups = {group.category: group for group in diagnostics.warnings.representatives}
-    assert groups["combinational_loop"].disposition == loop
-    assert groups["multi_driver"].disposition == driver
-    assert diagnostics.warnings.actionable_warnings == actionable
+    assert groups["combinational_loop"].disposition == "informational"
+    assert groups["multi_driver"].disposition == "informational"
+    assert diagnostics.warnings.actionable_warnings == 0
     assert "$add$rtl.sv:7$1" in groups["combinational_loop"].message
     rationale = groups["combinational_loop"].rationale or ""
     assert "completed structural checks find no combinational loops" in rationale
+    assert "Synth Waivers judge the design before optimization." in rationale
     driver_rationale = groups["multi_driver"].rationale
-    if judged:
-        assert "Synth Waivers judge the design before optimization." in rationale
+    if driver_removed:
+        assert "completed final check finds no multi-driven nets" in (driver_rationale or "")
         assert "fails every multi-driven net before optimization." in (driver_rationale or "")
-        assert "expected_comb_loops" not in rationale + (driver_rationale or "")
-        return
-    assert f"expected_comb_loops (this run 2, declared {expected_comb_loops})" in rationale
-    if driver == "structural":
-        assert driver_rationale is None
     else:
-        assert "completed final check finds no multi-driven nets" in driver_rationale
-        assert "expected_comb_loops" not in driver_rationale
-
-
-def test_declared_removed_loop_survives_representative_saturation() -> None:
-    # The report reads its note from the capped representatives.
-    diagnostics = parse_synth_diagnostics(
-        {
-            "yosys": "".join(f"ABC: Warning: unrelated {n}\n" for n in range(12)) + _EARLIER_LOOP,
-            "premap_check": _CLEAN_CHECK,
-            "final_check": _CLEAN_CHECK,
-        },
-        expected_comb_loops=1,
-    )
-    first = diagnostics.warnings.representatives[0]
-    assert (first.category, first.disposition) == ("combinational_loop", "informational")
+        # A net the final check still reports was not removed.
+        assert driver_rationale is None
 
 
 def test_final_check_without_completion_marker_is_incomplete() -> None:
@@ -261,7 +221,7 @@ def test_informational_warning_summary_is_not_a_warning_record() -> None:
         (None, None),
     ],
 )
-def test_earlier_loop_without_both_completed_checks_stays_structural(premap, final):
+def test_earlier_loop_without_both_completed_checks_has_no_rationale(premap, final):
     sources = {"yosys": "Warning: found logic loop in module top:\n    wire \\feedback\n"}
     if premap is not None:
         sources["premap_check"] = premap
@@ -271,7 +231,7 @@ def test_earlier_loop_without_both_completed_checks_stays_structural(premap, fin
     assert not diagnostics.structural.complete
     assert diagnostics.structural.comb_loops == 0
     assert diagnostics.structural.multi_driven == 0
-    assert diagnostics.warnings.structural_warnings == 1
+    assert diagnostics.warnings.by_disposition == {"informational": 1}
     assert diagnostics.warnings.representatives[0].rationale is None
 
 
@@ -288,7 +248,7 @@ def test_earlier_repeated_loops_do_not_change_exact_final_count(count):
     assert diagnostics.structural.comb_loops == count
     # The pre-mapping check is a count source only: it is not in the inventory.
     assert diagnostics.warnings.total_warnings == 20
-    assert diagnostics.warnings.advisory_warnings == (20 if count == 0 else 0)
+    assert diagnostics.warnings.by_disposition == {"informational": 20}
 
 
 def test_real_yosys_v070_check_output_is_counted() -> None:
@@ -312,7 +272,7 @@ def test_real_yosys_v070_check_output_is_counted() -> None:
     # Booley's own pre-mapping check is not an inventory source: Yosys's
     # ``check`` passes inside ``synth`` already report the same warnings.
     assert diagnostics.warnings.by_category == {"combinational_loop": 2, "multi_driver": 3}
-    assert diagnostics.warnings.by_disposition == {"structural": 5}
+    assert diagnostics.warnings.by_disposition == {"informational": 5}
     assert "deprecated" not in (yosys + premap_check + final_check).lower()
     # ``tee -q`` keeps both Booley-owned checks out of ``yosys.log``.
     assert "Checking module chk" in premap_check
@@ -323,7 +283,7 @@ def test_real_yosys_v070_check_output_is_counted() -> None:
 def test_constant_conflict_is_multi_driven() -> None:
     # Captured from Yosys 0.71: a net driven by the constant 1'0 and by a plain
     # input. Yosys words it differently from "multiple conflicting drivers", but
-    # it is the same short (#7057), so it must fail the run, not end it WARN.
+    # it is the same short (#7057), so it must count as a multi-driven net.
     final_check = (
         "Checking module dut...\n"
         "Warning: Drivers conflicting with a constant 1'0 driver:\n"
@@ -340,20 +300,18 @@ def test_constant_conflict_is_multi_driven() -> None:
     assert diagnostics.structural.complete is True
     assert diagnostics.structural.multi_driven == 1
     assert diagnostics.warnings.by_category == {"multi_driver": 1}
-    assert diagnostics.warnings.by_disposition == {"structural": 1}
-    assert diagnostics.warnings.advisory_warnings == 0
 
 
 @pytest.mark.parametrize(
-    ("fixture", "comb_loops", "disposition"),
+    ("fixture", "comb_loops", "warned"),
     [
-        ("comb_loop_yosys_0_70.txt", 1, "structural"),
-        ("ff_feedback_yosys_0_70.txt", 0, None),
-        ("transient_loop_yosys_0_70.txt", 0, "advisory"),
+        ("comb_loop_yosys_0_70.txt", 1, True),
+        ("ff_feedback_yosys_0_70.txt", 0, False),
+        ("transient_loop_yosys_0_70.txt", 0, True),
     ],
     ids=["comb_loop", "ff_feedback", "transient_loop"],
 )
-def test_real_yosys_v070_loop_cases_are_counted(fixture, comb_loops, disposition) -> None:
+def test_real_yosys_v070_loop_cases_are_counted(fixture, comb_loops, warned) -> None:
     # Captured from Yosys 0.70+ (28ba3cb92) and the pinned Nangate45 Liberty
     # through Booley's generated script. The transient case is the #1417
     # pattern: a loop ``synth``'s first check reports and its optimisation
@@ -368,15 +326,12 @@ def test_real_yosys_v070_loop_cases_are_counted(fixture, comb_loops, disposition
         for group in diagnostics.warnings.representatives
         if group.category == "combinational_loop"
     ]
-    assert {group.disposition for group in loops} == ({disposition} if disposition else set())
-    assert diagnostics.warnings.structural_warnings == (
-        diagnostics.warnings.total_warnings if disposition == "structural" else 0
-    )
+    assert {group.disposition for group in loops} == ({"informational"} if warned else set())
 
 
 def test_loop_in_final_check_alone_still_counts() -> None:
     # The larger of the two counts wins, so a loop the final check ever reports
-    # still fails the run even when the pre-mapping check is clean.
+    # is counted even when the pre-mapping check is clean; the structure check judges it.
     loop = "Warning: found logic loop in module top:\n    wire \\feedback\n"
     diagnostics = parse_synth_diagnostics(
         {"premap_check": _CLEAN_CHECK, "final_check": loop + "Found and reported 1 problems.\n"}
@@ -431,13 +386,11 @@ def test_real_read_verilog_located_warning_is_frontend() -> None:
         ("multiple conflicting drivers for top.sig", "multi_driver"),
     ],
 )
-def test_located_structural_warning_keeps_structural_classification(
-    body: str, category: str
-) -> None:
+def test_located_structural_warning_is_informational(body: str, category: str) -> None:
     summary = parse_synth_diagnostics({"yosys": f"top.v:7: Warning: {body}\n"}).warnings
 
     assert summary.by_category == {category: 1}
-    assert summary.structural_warnings == 1
+    assert summary.by_disposition == {"informational": 1}
 
 
 def test_frontend_groups_sort_after_actionable_representatives() -> None:

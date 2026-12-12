@@ -102,10 +102,8 @@
     "conditions": {
       "has_critical": false,
       "latches": 0,
-      "expected_latches": 0,
       "unexpected_latches": 0,
       "comb_loops": 0,
-      "expected_comb_loops": 0,
       "unexpected_comb_loops": 0,
       "multi_driven": 0
     },
@@ -150,8 +148,6 @@
         "comparison": null,
         "conditions": {
           "comb_loops": 0,
-          "expected_comb_loops": 0,
-          "expected_latches": 0,
           "has_critical": false,
           "latches": 0,
           "multi_driven": 0,
