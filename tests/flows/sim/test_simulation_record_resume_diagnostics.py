@@ -208,7 +208,7 @@ def _prime_prior_refusal(root, reports, manifest, executions):
         ),
         pytest.param(
             ".booley/booley.toml",
-            '[flows.sim]\npre_sim_build_access = "legacy-per-test"\n',
+            '[flows.sim]\nrun_cwd = "runs/{test}"\n',
             "other workload settings",
             None,
             id="other",

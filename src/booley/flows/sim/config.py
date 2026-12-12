@@ -257,21 +257,19 @@ def resolve_pre_sim_commands(work_dir: Path | str | None = None) -> list[str]:
 def resolve_pre_sim_build_access(work_dir: Path | str | None = None) -> str:
     """Return the workload-identifying Pre-Sim build-access contract.
 
-    ``immutable`` (default) runs Pre-Sim Commands after the build and checks they
-    did not change build inputs; a hook that cannot start or does change them is
-    an integrity error (exit 2). ``legacy-per-test`` runs them before a private
-    per-test build; native coverage refuses it. A hook that fails or times out
-    becomes that test's ``elab_error`` and can never produce a pass.
+    ``immutable`` (default) is the only mode: Pre-Sim Commands run after the
+    build and are checked not to change build inputs; a hook that cannot start
+    or does change them is an integrity error (exit 2). A hook that fails or
+    times out becomes that test's ``elab_error`` and can never produce a pass.
     ``TargetHandle.project_root`` stays authoritative: registry fields and
     ``[flows.sim]`` load from each run's own checkout, so a baseline checkout is
     judged by its own configuration.
+
+    Raises:
+        BoundaryError: The value is not ``immutable``; ``legacy-per-test``
+            gets the migration text.
     """
-    value = _sim_config(work_dir).get("pre_sim_build_access", "immutable")
-    if value not in {"immutable", "legacy-per-test"}:
-        raise ValueError(
-            "[flows.sim].pre_sim_build_access must be 'immutable' or 'legacy-per-test'"
-        )
-    return str(value)
+    return flow_knobs.pre_sim_build_access("sim", _sim_config(work_dir))
 
 
 def resolve_pre_sim_concurrency(work_dir: Path | str | None = None) -> str:

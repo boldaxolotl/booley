@@ -150,7 +150,7 @@ def audit_flow_table(flow_name: str, section: Any) -> ConfigTableAudit:
     findings.extend(_target_recipe_findings(flow_name, section_table))
     findings.extend(_shared_knob_findings(flow_name, section_table))
     findings.extend(_ignored_flow_knob_findings(flow_name, section_table))
-    findings.extend(_pre_sim_concurrency_findings(flow_name, section_table))
+    findings.extend(_pre_sim_mode_findings(flow_name, section_table))
     return ConfigTableAudit(tuple(findings))
 
 
@@ -227,17 +227,20 @@ def _shared_knob_findings(flow_name: str, section: Mapping[str, Any]) -> list[Co
     return findings
 
 
-def _pre_sim_concurrency_findings(
-    flow_name: str, section: Mapping[str, Any]
-) -> list[ConfigFinding]:
-    """Validate ``[flows.sim].pre_sim_concurrency`` when configured."""
-    if flow_name != "sim" or "pre_sim_concurrency" not in section:
+def _pre_sim_mode_findings(flow_name: str, section: Mapping[str, Any]) -> list[ConfigFinding]:
+    """Validate ``[flows.sim].pre_sim_concurrency`` and ``pre_sim_build_access``."""
+    if flow_name != "sim":
         return []
-    try:
-        flow_knobs.pre_sim_concurrency(flow_name, section)
-    except BoundaryError as exc:
-        return [fail_finding(str(exc), "fix [flows.sim].pre_sim_concurrency")]
-    return []
+    findings: list[ConfigFinding] = []
+    for knob, reader in (
+        ("pre_sim_concurrency", flow_knobs.pre_sim_concurrency),
+        ("pre_sim_build_access", flow_knobs.pre_sim_build_access),
+    ):
+        try:
+            reader(flow_name, section)
+        except BoundaryError as exc:
+            findings.append(fail_finding(str(exc), f"fix [flows.sim].{knob}"))
+    return findings
 
 
 def _ignored_flow_knob_findings(flow_name: str, section: Mapping[str, Any]) -> list[ConfigFinding]:

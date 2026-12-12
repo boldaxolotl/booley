@@ -9,7 +9,7 @@ from booley.flows.sim.backends.cocotb_results import (
     parse_results_line,
 )
 from booley.flows.sim.build import PreparedSimulationBuild, SimulationBuildPreparationError
-from booley.flows.sim.config import literal_run_cwd_problem
+from booley.flows.sim.config import literal_run_cwd_problem, resolve_pre_sim_build_access
 from booley.flows.sim.result import SIM_INFRA_ERROR_PREFIX, has_infra_error, has_simulation_timeout
 from booley.flows.sim.run_guard import unstaged_runtime_input_diagnostic
 
@@ -72,6 +72,7 @@ __all__ = [
     "has_simulation_timeout",
     "literal_run_cwd_problem",
     "parse_results_line",
+    "resolve_pre_sim_build_access",
     "simulation_target_slots",
     "stale_top_level_outputs",
     "target_test_plan",

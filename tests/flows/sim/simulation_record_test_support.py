@@ -1440,20 +1440,25 @@ def _parallel_environment(tmp_path):
     return project, _ParallelState(build_root, run_log, handle)
 
 
+def plan_legacy_per_test_access(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Plan ``legacy-per-test`` access, which configuration now refuses.
+
+    The private per-test build route stays until #7394 deletes it with these tests.
+    """
+    monkeypatch.setattr(  # boundary: configuration refuses legacy-per-test; reaches the private route until #7394
+        "booley.flows.sim.record.flow_planning.resolve_pre_sim_build_access",
+        lambda _root: "legacy-per-test",
+    )
+
+
 def _facts(
-    root: Path,
-    *,
-    cocotb: bool,
-    preview_names: tuple[str, ...] = ("count", "reset"),
-    access: str = "immutable",
+    root: Path, *, cocotb: bool, preview_names: tuple[str, ...] = ("count", "reset")
 ) -> tuple[TargetHandle, TargetInspection, SimulationPreview]:
     project = root / ".booley"
     project.mkdir()
     if not (root / ".git").exists():
         init_repo(root)
-    (project / "booley.toml").write_text(
-        f"[flows.sim]\nrun_cwd = '.'\npre_sim_build_access = '{access}'\n", encoding="utf-8"
-    )
+    (project / "booley.toml").write_text("[flows.sim]\nrun_cwd = '.'\n", encoding="utf-8")
     (project / "tests.toml").write_text('[sim]\ntests = ["reset", "count"]\n', encoding="utf-8")
     source = root / ("test_counter.py" if cocotb else "tb.sv")
     source.write_text("# cocotb\n" if cocotb else "module tb; endmodule\n", encoding="utf-8")
@@ -1522,9 +1527,8 @@ def _plan(
     names: tuple[str, ...] = ("count", "reset"),
     cocotb: bool,
     no_waivers: bool = False,
-    access: str = "immutable",
 ):
-    handle, inspection, preview = _facts(root, cocotb=cocotb, preview_names=names, access=access)
+    handle, inspection, preview = _facts(root, cocotb=cocotb, preview_names=names)
     return plan_coarse_simulation_record(
         handle=handle,
         inspection=inspection,

@@ -29,6 +29,7 @@ from tests.flows.sim.launched_work import launched_work
 from tests.flows.sim.simulation_record_test_support import (
     _forge_firing_identity,
     committed_results,
+    plan_legacy_per_test_access,
 )
 from tests.flows.sim.test_simulation_record_characterization import _AdapterAbortExecution, _plan
 from tests.sandbox_venue_fake import place
@@ -1200,8 +1201,9 @@ def test_public_ordinary_prepared_endpoint_reports_each_shared_build_launch(
     command = "echo public-hook; echo public-err >&2" + ("; exit 7" if hook_exit else "")
     (project / ".booley/booley.toml").write_text(
         f"[flows.sim]\npre_run_commands = {json.dumps([command])}\n"
-        f'pre_sim_build_access = "{access}"\n'
     )
+    if access == "legacy-per-test":
+        plan_legacy_per_test_access(monkeypatch)
     result = flow.execute_cli(
         [
             "--target",
@@ -1600,8 +1602,8 @@ def test_prepared_ordinary_invoker_observes_owned_attempt_before_launch(
     from booley.flows.sim.request import SimRequest
 
     project, flow = _ordinary_public_hook_fixture(tmp_path, monkeypatch)
-    with (project / ".booley/booley.toml").open("a") as config:
-        config.write(f'pre_sim_build_access = "{access}"\n')
+    if access == "legacy-per-test":
+        plan_legacy_per_test_access(monkeypatch)
     original = flow._execute_boundary
     observations = []
     reports = tmp_path / "reports"

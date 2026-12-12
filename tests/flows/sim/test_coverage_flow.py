@@ -379,14 +379,16 @@ def _frozen_hook_execution(tmp_path, data, received):
 
 
 def test_injected_coverage_execution_receives_frozen_pre_sim_policy(tmp_path, monkeypatch) -> None:
+    from tests.flows.sim.simulation_record_test_support import plan_legacy_per_test_access
+
     data = _coverage_project(tmp_path, monkeypatch)
     (data / "booley.toml").write_text(
         "[flows.sim]\n"
         "build_timeout_ms = 7000\n"
         "timeout_ms = 5000\n"
         'pre_run_commands = ["echo frozen-hook"]\n'
-        'pre_sim_build_access = "legacy-per-test"\n'
     )
+    plan_legacy_per_test_access(monkeypatch)
     received = []
 
     execution_factory = _frozen_hook_execution(tmp_path, data, received)
@@ -1275,6 +1277,27 @@ def test_resume_refuses_every_coverage_record(tmp_path, monkeypatch, state, dry_
     assert set(reports.rglob("*")) == tree_before
     assert _simulation_record_bytes(simulation_record) == bytes_before
     assert result.outcome.detail[state] == list(items)
+
+
+def test_coverage_resume_with_legacy_build_access_names_the_migration(tmp_path, monkeypatch):
+    reports, _request = _interrupt_coverage_collection(tmp_path, monkeypatch)
+    (tmp_path / ".booley/booley.toml").write_text(
+        '[flows.sim]\npre_sim_build_access = "legacy-per-test"\n'
+    )
+    tree_before = set(reports.rglob("*"))
+    factory_calls = []
+
+    result = _coverage(
+        tmp_path,
+        factory=lambda *args: factory_calls.append(args),
+        resume_from=reports / "sim/1/targets/sim_0/simulation.json",
+    )
+
+    assert result.exit_code == 2
+    assert "[flows.sim].pre_sim_build_access" in result.outcome.report_text
+    assert "FuseSoC generators" in result.outcome.report_text
+    assert factory_calls == []
+    assert set(reports.rglob("*")) == tree_before
 
 
 @pytest.mark.parametrize(

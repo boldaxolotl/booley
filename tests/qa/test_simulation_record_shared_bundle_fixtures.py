@@ -213,7 +213,6 @@ def test_owned_targets_and_policy_fragments_are_explicit() -> None:
         in (UART / "runtime-inputs.toml").read_text()
     )
     assert 'pre_sim_build_access = "immutable"' in (UART / "immutable-presim.toml").read_text()
-    assert 'pre_sim_build_access = "legacy-per-test"' in (UART / "legacy-presim.toml").read_text()
 
 
 VARIANT = "variant:" + "b" * 64
@@ -479,7 +478,6 @@ def test_uart_validator_accepts_v5_records(tmp_path: Path) -> None:
     rewrite(immutable, _fail_alpha_on_setup)
     environment = _uart_environment(tmp_path, {"BOOLEY_RUN_CWD": "run-0"})
     validator.validate_immutable_failure(immutable, "alpha", environment)
-    validator.validate_legacy_builds(_uart_record(tmp_path / "legacy", "legacy-per-test"))
 
 
 def _set_workload(key: str, value: object) -> Callable[[Path], None]:
@@ -556,28 +554,6 @@ def _publish_shared_build(simulation: Path) -> None:
     _write_build(build, "bundle-shared", "shared_variant")
 
 
-def _beta_private_build(simulation: Path) -> Path:
-    return _beta_attempt(simulation) / "private-build"
-
-
-def _share_private_sharing(simulation: Path) -> None:
-    _write_build(_beta_private_build(simulation), "bundle-beta", "shared_variant")
-
-
-def _delete_private_build(simulation: Path) -> None:
-    (_beta_private_build(simulation) / "build-result.json").unlink()
-
-
-def _one_private_bundle(simulation: Path) -> None:
-    rewrite(simulation, _share_one_bundle)
-    for index in range(len(UART_TESTS)):
-        _write_build(
-            _uart_attempt(simulation, index) / "private-build",
-            "bundle-shared",
-            "private_work_item",
-        )
-
-
 def _runtime(validator, simulation: Path, _tmp_path: Path) -> None:
     validator.validate_runtime_isolation(simulation)
 
@@ -592,10 +568,6 @@ def _leaky_immutable(validator, simulation: Path, tmp_path: Path) -> None:
     validator.validate_immutable_failure(
         simulation, "alpha", _uart_environment(tmp_path, {"BOOLEY_BUILD_ROOT": "secret-build"})
     )
-
-
-def _legacy(validator, simulation: Path, _tmp_path: Path) -> None:
-    validator.validate_legacy_builds(simulation)
 
 
 def _set_alpha(key: str, value: object) -> Callable[[Path], None]:
@@ -714,33 +686,6 @@ def _cases(
             ),
             ("immutable-no-workload", _drop_workload, "checkpoint workload is missing"),
         ),
-        *_cases(
-            "immutable",
-            _legacy,
-            ("legacy-access", lambda _simulation: None, "does not disclose legacy-per-test"),
-        ),
-        *_cases(
-            "legacy-per-test",
-            _legacy,
-            ("legacy-shared-build", _publish_shared_build, "shared Simulator Bundle claim"),
-            (
-                "legacy-private-claims-shared",
-                _share_private_sharing,
-                "shared Simulator Bundle claim",
-            ),
-            ("legacy-missing-build", _delete_private_build, "private build is missing"),
-            (
-                "legacy-foreign-bundle",
-                _set_beta("bundle_id", "bundle-other"),
-                "does not use its private build",
-            ),
-            ("legacy-one-bundle", _one_private_bundle, "distinct private builds"),
-            (
-                "legacy-no-bundle-identity",
-                _drop_bundle_identities,
-                "Simulator Bundle identity is missing",
-            ),
-        ),
     ],
 )
 def test_uart_validator_rejects_broken_records(
@@ -756,7 +701,7 @@ def test_uart_validator_rejects_broken_records(
         check(_uart_validator(), simulation, tmp_path)
 
 
-@pytest.mark.parametrize("check", [_runtime, _immutable, _legacy, "literal"])
+@pytest.mark.parametrize("check", [_runtime, _immutable, "literal"])
 def test_uart_validators_refuse_a_v4_projection(tmp_path: Path, check: object) -> None:
     validator = _uart_validator()
     simulation = _uart_record(tmp_path, "immutable")

@@ -26,7 +26,10 @@ from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import encode_simulation_record_document
 from booley.flows.sim.request import SimRequest
-from tests.flows.sim.simulation_record_test_support import recorded_manifest
+from tests.flows.sim.simulation_record_test_support import (
+    plan_legacy_per_test_access,
+    recorded_manifest,
+)
 from tests.flows.sim.test_verilator_build_reuse_engine import (
     _clear_ambient_toolchain_env,
     _edit_keeping_mtime,
@@ -167,14 +170,14 @@ def test_flow_sim_unlisted_header_edit_is_not_an_input(flow_project: Path, tmp_p
 _RUN_CWD_FIRMWARE = 'pre_run_commands = ["printf fw > \\"$BOOLEY_RUN_CWD/firmware.hex\\""]'
 
 
-@pytest.mark.parametrize(
-    "access", [(), ('pre_sim_build_access = "legacy-per-test"',)], ids=["immutable", "legacy"]
-)
+@pytest.mark.parametrize("legacy", [False, True], ids=["immutable", "legacy"])
 def test_flow_sim_pre_sim_firmware_in_run_cwd_keeps_reuse(
-    flow_project: Path, tmp_path: Path, access: tuple[str, ...]
+    flow_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool
 ) -> None:
     """A Pre-Sim firmware command writing only into the run directory still hits."""
-    _configure(flow_project, *access, _RUN_CWD_FIRMWARE)
+    if legacy:
+        plan_legacy_per_test_access(monkeypatch)
+    _configure(flow_project, _RUN_CWD_FIRMWARE)
     reports = tmp_path / "reports"
     _assert_built(_flow_sim(flow_project, reports, "first"), "missing provenance")
     retained = _current_generation(flow_project)
@@ -195,7 +198,7 @@ def test_flow_sim_pre_sim_firmware_in_run_cwd_keeps_reuse(
     ids=["file", "reserved-name", "adapter-result-name", "chmod-only", "empty-dir"],
 )
 def test_flow_sim_legacy_pre_sim_change_to_generation_forces_build(
-    flow_project: Path, tmp_path: Path, effect: str
+    flow_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, effect: str
 ) -> None:
     """A per-test Pre-Sim Command that changes the candidate generation never hits.
 
@@ -203,10 +206,9 @@ def test_flow_sim_legacy_pre_sim_change_to_generation_forces_build(
     retained when it runs: the change alone must force the second build, and
     the image it built (with the hook's effect) is never retained for a hit.
     """
+    plan_legacy_per_test_access(monkeypatch)
     _configure(
-        flow_project,
-        'pre_sim_build_access = "legacy-per-test"',
-        f'pre_run_commands = ["[ \\"$BOOLEY_TEST_NAME\\" != second ] || {effect}"]',
+        flow_project, f'pre_run_commands = ["[ \\"$BOOLEY_TEST_NAME\\" != second ] || {effect}"]'
     )
     reports = tmp_path / "reports"
     _assert_built(_flow_sim(flow_project, reports, "first"), "missing provenance")
