@@ -1,4 +1,4 @@
-"""The run-directory sweep's entry checks, which run on a Windows host too."""
+"""The run-directory sweep's entry checks, which must also pass on a Windows host."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from booley.flows.sim.record import run_directory_sweep as sweep_module
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import canonical_json_bytes
 from booley.flows.sim.record.run_directory import restore_run_directory_from_project_data
+from tests.conftest import symlink_or_skip
 from tests.flows.sim import simulation_record_test_support as support
 
 _ATTEMPT_MARKER = ".booley-simulation-attempt.json"
@@ -102,6 +103,18 @@ def _seed_pre_checkpoint_interrupted(
             "work_items": [],
         },
     }
+
+
+def test_a_seeded_attempt_restores_through_a_linked_project_root(tmp_path: Path) -> None:
+    """The seeded collision key is the resolved, case-normalized path production derives."""
+    real = tmp_path / "real"
+    real.mkdir()
+    linked = tmp_path / "linked"
+    symlink_or_skip(linked, real, target_is_directory=True)
+
+    leftover, _ = _seed_pre_checkpoint_interrupted(tmp_path / "targets/pre_cp", linked)
+
+    assert leftover.resolve() == real.resolve()
 
 
 def test_sweep_skips_elab_only_complete_v4_and_pre_checkpoint_records(

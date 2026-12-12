@@ -1757,7 +1757,8 @@ class _NoEdaExecutor:
                 "kind": run_cwd["kind"],
                 "configured": run_cwd["configured"],
                 "resolved": str(request.project_root),
-                "collision_key": str(request.project_root),
+                # Mirrors run_directory.py (expand_run_directory, _restore_run_directory).
+                "collision_key": os.path.normcase(str(request.project_root.resolve(strict=False))),
                 "owned": False,
             },
             "child_execution_id": request.child_execution_id,
