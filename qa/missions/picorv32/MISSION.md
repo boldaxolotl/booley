@@ -19,7 +19,8 @@ the findings format and cleanup bookkeeping.
   commits its `overlay/` (`.booley/` and the root `.core` files) on top of the
   upstream checkout.
 - Host: Docker with at least 6 GB free, and both Claude Code and Codex logged
-  in. Optional: Vivado on x86-64 Linux.
+  in. An operator client with the `preview_*` tools, for Developer Agents in
+  T3 Code threads. Optional: Vivado on x86-64 Linux.
 - Docs: drive Booley from the candidate's `README.md`, `docs/user/`, `--help`, cheat sheets and
   packaged skills. Read Booley's Python source and `docs/internals/` only to diagnose a finding.
 - Budget: 8 h: 460 area minutes (50 baseline, 70 mdd, 60 agent-clis, 40

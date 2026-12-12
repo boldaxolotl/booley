@@ -45,8 +45,16 @@ def fsync_directory(directory: Path) -> None:
         os.close(descriptor)
 
 
-def _staged_bytes(path: Path, content: bytes, *, mode: int | None, durability: Durability) -> Path:
-    make_directories(path.parent)
+def _staged_bytes(
+    path: Path,
+    content: bytes,
+    *,
+    mode: int | None,
+    durability: Durability,
+    create_parent: bool = True,
+) -> Path:
+    if create_parent:
+        make_directories(path.parent)
     # with_name keeps *path*'s own path class, so the replace and cleanup are calls on
     # that type, which a test can schedule step by step.
     temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
@@ -76,6 +84,7 @@ def atomic_replace_bytes(
     keep_mode: bool = False,
     durability: Durability = Durability.FULL,
     mtime_ns: int | None = None,
+    create_parent: bool = True,
 ) -> None:
     """Publish complete bytes at *path* with one atomic replacement.
 
@@ -86,11 +95,14 @@ def atomic_replace_bytes(
     fails after it raises with the new content already published.
 
     *mtime_ns* stamps the staged file before the rename, so the published file
-    never shows another modification time.
+    never shows another modification time. ``create_parent=False`` never creates
+    the parent folder: a parent removed meanwhile raises ``FileNotFoundError``.
     """
     if keep_mode and path.exists():
         mode = stat.S_IMODE(path.stat().st_mode)
-    temporary = _staged_bytes(path, content, mode=mode, durability=durability)
+    temporary = _staged_bytes(
+        path, content, mode=mode, durability=durability, create_parent=create_parent
+    )
     try:
         if mtime_ns is not None:
             os.utime(temporary, ns=(mtime_ns, mtime_ns))

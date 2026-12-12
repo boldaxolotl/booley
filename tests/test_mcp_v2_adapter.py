@@ -217,6 +217,38 @@ def test_application_call_translates_only_unexpected_errors(
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("case", ["boundary", "application"])
+def test_layout_refusal_is_a_tool_error(tmp_path, monkeypatch, case) -> None:
+    """A layout refusal reaches the agent as a tool error naming Doctor, not an internal error."""
+    from booley.core.booley_layout import BooleyLayoutError
+
+    if case == "boundary":
+        directory = tmp_path / ".booley"
+        directory.mkdir()
+        monkeypatch.setenv("BOOLEY_DIR", str(directory))
+        server = _server(tmp_path, monkeypatch)
+        # The layout turns old under the running server.
+        (directory / ".runtime" / "sim-runs").mkdir(parents=True)
+        expected = ".runtime/sim-runs/"
+    else:
+        monkeypatch.delenv("BOOLEY_DIR", raising=False)
+        server = _server(tmp_path, monkeypatch)
+        expected = "old layout"
+        fake.install(monkeypatch, BooleyLayoutError("old layout; run `booley doctor`"))
+
+    async def exercise() -> tuple[bool | None, str]:
+        async with Client(server, mode="2026-07-28") as client:
+            try:
+                called = await client.call_tool("bwave", {"extra_args": ["--help"]})
+            except MCPError as exc:
+                return None, exc.message
+            return called.is_error, called.content[0].text
+
+    is_error, text = asyncio.run(exercise())
+    assert is_error is True, text
+    assert "booley doctor" in text and expected in text
+
+
 def test_context_free_application_call_translates_only_unexpected_errors() -> None:
     # Private seam: the SDK always supplies a request context and an observer; only a direct
     # call reaches the context-free arm.

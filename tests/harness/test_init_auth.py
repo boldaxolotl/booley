@@ -1,4 +1,4 @@
-"""Tests for init's configured-provider authentication reporting."""
+"""Tests for init's authentication reporting."""
 
 from __future__ import annotations
 
@@ -39,23 +39,24 @@ def _auth_step(selection, **kwargs):
         pytest.param(
             ("claude",),
             ("codex",),
-            ("claude", "subscription"),
+            ("subscription", "subscription"),
             False,
-            ("auth", "ok", "claude/subscription (in Sandbox)"),
+            ("auth", "ok", "claude/subscription (in Sandbox); codex/subscription (in Sandbox)"),
             (
-                "configured agent: claude/subscription",
+                "agent auth: claude=subscription,codex=subscription",
                 "claude: subscription sign-in happens inside the Sandbox",
+                "codex: subscription sign-in happens inside the Sandbox",
                 "Sign in to Claude",
             ),
-            ("codex",),
-            id="configured-provider-only",
+            (),
+            id="every-cli-reported",
         ),
         pytest.param(
             ("claude",),
             ("claude",),
-            ("claude", "subscription"),
+            ("subscription", "subscription"),
             False,
-            ("auth", "ok", "claude/subscription (in Sandbox)"),
+            ("auth", "ok", "claude/subscription (in Sandbox); codex/subscription (in Sandbox)"),
             ("claude: subscription sign-in happens inside the Sandbox",),
             ("ANTHROPIC_API_KEY",),
             id="policy-picks-subscription",
@@ -63,9 +64,9 @@ def _auth_step(selection, **kwargs):
         pytest.param(
             ("claude",),
             ("claude",),
-            ("claude", "api_key"),
+            ("api_key", "subscription"),
             False,
-            ("auth", "ok", "claude/api_key"),
+            ("auth", "ok", "claude/api_key; codex/subscription (in Sandbox)"),
             (
                 "detected api_key auth for claude",
                 "using ANTHROPIC_API_KEY (exported)",
@@ -77,9 +78,9 @@ def _auth_step(selection, **kwargs):
         pytest.param(
             (),
             (),
-            ("codex", "api_key"),
+            ("subscription", "api_key"),
             False,
-            ("auth", "warn", "codex/api_key unavailable"),
+            ("auth", "warn", "claude/subscription (in Sandbox); codex/api_key unavailable"),
             ("no api_key auth available for codex",),
             (),
             id="no-credential-warns",
@@ -87,7 +88,7 @@ def _auth_step(selection, **kwargs):
         pytest.param(
             ("codex",),
             (),
-            ("codex", "subscription"),
+            ("subscription", "subscription"),
             True,
             ("auth", "skip", "credential check skipped"),
             ("credential check skipped by --skip-credentials",),
@@ -105,7 +106,10 @@ def test_auth_step_reports_the_credential_that_bills(
         api_key(monkeypatch, cli)
 
     with credential_reads(_home) as opened:
-        result = _auth_step(init_cmd.AgentSelection(*selection), skip_credentials=skip)
+        result = _auth_step(
+            init_cmd.AgentSelection(dict(zip(("claude", "codex"), selection, strict=True))),
+            skip_credentials=skip,
+        )
 
     assert (result.name, result.status, result.detail) == record
     out = capsys.readouterr().out
@@ -114,7 +118,7 @@ def test_auth_step_reports_the_credential_that_bills(
     for text in absent:
         assert text not in out
     # Skipping or host subscription must not read host login files.
-    if skip or selection[1] == "subscription":
+    if skip or "api_key" not in selection:
         assert opened == []
     else:
         assert opened != []
@@ -217,10 +221,7 @@ def test_issued_policy_uses_authorized_source_not_ambient_auth_handoff(tmp_path,
 def test_auth_step_defers_host_subscription_without_reading_host_login(_home, tmp_path, capsys):
     login(_home, "claude")
     login(_home, "codex")
-    config = project_config(
-        tmp_path / "project",
-        b'[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\nauth = "subscription"\n',
-    )
+    config = project_config(tmp_path / "project", b'[sandbox]\nmemory = "8g"\n')
     ctx = InitContext(check_only=True, show_step_banners=False)
     selection = init_cmd._resolve_agent_selection(ctx, argparse.Namespace(), config)
     assert selection is not None

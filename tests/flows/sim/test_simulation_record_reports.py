@@ -846,19 +846,20 @@ def test_invocation_booley_dir_ignores_a_refused_layout_beside_a_custom_root(
 
 
 @pytest.mark.parametrize(
-    "reports_name",
+    ("reports_name", "maps"),
     [
-        "build/flow-reports",
-        "build/doctor/checks/sim.sim_0/0123456789ab/flow-reports",
-        "tmp/doctor/flow-reports",
-        "flow-reports",
-        ".runtime/flow-reports",
+        ("build/flow-reports", True),
+        ("build/doctor/checks/sim.sim_0/0123456789ab/flow-reports", True),
+        # An earlier layout's report root leaves a Booley Directory every command refuses.
+        ("tmp/doctor/flow-reports", False),
+        ("flow-reports", False),
+        (".runtime/flow-reports", False),
     ],
 )
 def test_invocation_booley_dir_maps_every_checkout_report_root(
-    tmp_path: Path, reports_name: str
+    tmp_path: Path, reports_name: str, maps: bool
 ) -> None:
-    """The default, Doctor, retired and older-layout report roots map to their Booley Directory."""
+    """The default and Doctor report roots map to their Booley Directory; old-layout ones none."""
     from booley.flows.sim.record_reports import invocation_booley_dir
 
     project = tmp_path / "project"
@@ -866,7 +867,7 @@ def test_invocation_booley_dir_maps_every_checkout_report_root(
     invocation = booley_dir / reports_name / "sim" / "1"
     invocation.mkdir(parents=True)
 
-    assert invocation_booley_dir(invocation) == booley_dir.resolve()
+    assert invocation_booley_dir(invocation) == (booley_dir.resolve() if maps else None)
 
 
 def test_invocation_booley_dir_rejects_retired_goals_owner(tmp_path: Path) -> None:

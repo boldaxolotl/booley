@@ -101,7 +101,7 @@ def stub_host_images(
 
 def seed_init(root: Path, **flags: Any) -> int:
     """Run ``booley init --seed`` for *root* with the given argument overrides."""
-    values: dict[str, Any] = {"seed": True, "provider": None, "auth": None, **flags}
+    values: dict[str, Any] = {"seed": True, "auth": None, **flags}
     return init_cmd.run_init(argparse.Namespace(**values), root)
 
 

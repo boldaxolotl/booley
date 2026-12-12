@@ -59,10 +59,7 @@ def _parse_argv(monkeypatch, *argv):
         (["doctor", "--deep"], {"command": "doctor", "deep": True}),
         (["doctor", "--concise"], {"concise": True}),
         (["doctor", "--deep", "--skip-agent-checks"], {"skip_agent_checks": True}),
-        (
-            ["init", "--provider", "codex", "--auth", "api-key"],
-            {"provider": "codex", "auth": "api_key"},
-        ),
+        (["init", "--auth", "api-key"], {"auth": "api_key"}),
         (["init", "--scaffold", "demo"], {"style_lint": None}),
         (["init", "--scaffold", "demo", "--no-style-lint"], {"style_lint": False}),
         (["init", "--scaffold", "demo", "--style-lint"], {"style_lint": True}),
@@ -123,8 +120,13 @@ def test_session_enter_help_names_the_t3_code_terminal(monkeypatch, capsys):
             "unrecognized arguments: --repin-booley-dir",
             id="repin-booley-dir",
         ),
-        (["init", "--provider", "codex", "--auth", "auto"], "choose subscription or api-key"),
-        (["init", "--provider", "codex", "--auth", "visitor"], "choose subscription or api-key"),
+        pytest.param(
+            ["init", "--provider", "codex"],
+            "unrecognized arguments: --provider codex",
+            id="removed-provider",
+        ),
+        (["init", "--auth", "auto"], "choose subscription or api-key"),
+        (["init", "--auth", "visitor"], "choose subscription or api-key"),
         (["bootstrap", "--check-only", "--force"], "not allowed with argument"),
         (["bootstrap", "--with-qa-skills", "--without-qa-skills"], "not allowed with argument"),
         (["bootstrap", "--egress", "open"], "invalid choice"),
@@ -165,7 +167,7 @@ def test_auth_cli_and_hidden_app_alias_parse_identically(monkeypatch, capsys):
     assert "--app" not in auth_help
     words = " ".join(auth_help.split())
     assert (
-        "status reports this CLI only, else every Agent CLI the Project allows, default first"
+        "status reports this CLI only, else every Agent CLI the Sandbox offers, Claude first"
         in words
     )
 
@@ -1221,6 +1223,8 @@ def test_auth_token_stdin_outside_a_project_stores_codex_and_explains_pickup(
 
 def test_auth_status_runs_inside_sandbox(tmp_path, monkeypatch, capsys):
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
+    monkeypatch.setenv("BOOLEY_AGENT_CLIS", "claude=subscription,codex=subscription")
     home = tmp_path / "home"
     home.mkdir()
     for var in ("HOME", "USERPROFILE"):

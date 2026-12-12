@@ -25,7 +25,8 @@ from booley.audit.doctor_waivers import (
     warning,
 )
 from booley.core import booley_dir_parts
-from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, old_layout_errors
+from booley.core.booley_layout import OldBooleyLayoutError
 from booley.harness import terminal_status as ts
 from booley.harness.setup import readiness
 from booley.harness.setup.common import info
@@ -64,7 +65,8 @@ def layout_refusal(project_root: Path) -> int | None:
     """Print the FAIL row for an unsupported layout and return 2, else ``None``.
 
     This checkout's own symlinked ``.booley`` is left to
-    :func:`booley_dir_link_failure`, which reports it inside the run.
+    :func:`booley_dir_link_failure`, and an old layout to :func:`old_layout_failure`:
+    they report it inside the run.
     """
     from booley.core.booley_dir import require_supported_layout
     from booley.core.booley_layout import BooleyLayoutError, SymlinkedBooleyDirError
@@ -75,6 +77,8 @@ def layout_refusal(project_root: Path) -> int | None:
         if not (project_root / BOOLEY_DIR_NAME).is_symlink():
             print(ts.status_line(ts.LineStatus.FAIL, str(exc)))
             return 2
+    except OldBooleyLayoutError:
+        return None
     except BooleyLayoutError as exc:
         print(ts.status_line(ts.LineStatus.FAIL, str(exc)))
         return 2
@@ -496,6 +500,57 @@ def booley_dir_link_failure(
     waivers = DoctorWaivers.empty(booley_dir_parts.DOCTOR_WAIVERS_TOML.under(entry))
     reporter = Reporter.create(waivers, profile=profile, verbose=verbose, concise=concise)
     reporter.fail_(exc.detail, exc.remedy, check_id="project.booley-dir-link")
+    return reporter.result(reporter.finish())
+
+
+def _layout_clause(error: OldBooleyLayoutError) -> str:
+    if error.moved:
+        moved = ", ".join(f"{folder}/" for folder in error.moved)
+        return (
+            f"{error.booley_dir} is half-moved: {moved} exists but these old paths remain: "
+            + ", ".join(error.remaining)
+        )
+    return (
+        f"{error.booley_dir} has the old Booley Directory layout: Build Booley State is "
+        "still at the paths an earlier Booley used"
+    )
+
+
+def _layout_steps(errors: list[OldBooleyLayoutError]) -> str:
+    """The numbered steps that make an old or half-moved layout current.
+
+    Every map row today is Build Booley State, which Booley rebuilds, so each
+    step deletes it. Rows a later move adds (Common, Config) bring their own steps.
+    """
+    steps = [
+        "Make sure no Job of this Project is running: if the Project's Sandbox still runs, "
+        "stop it with `docker stop <container>` (`docker ps` on the host lists it)."
+    ]
+    for error in errors:
+        steps.extend(
+            f"Delete `{error.booley_dir / old}` (Build Booley State; Booley now keeps it at "
+            f"{booley_dir_parts.MOVED_BOOLEY_DIR_PATHS[old].pattern})."
+            for old in error.remaining
+        )
+    steps.append("Rerun Doctor.")
+    return "\n".join(f"{number}. {step}" for number, step in enumerate(steps, 1))
+
+
+def old_layout_failure(
+    project_root: Path, profile: DoctorProfile, *, verbose: bool, concise: bool
+) -> DoctorRunResult | None:
+    """Report Build Booley State left at an earlier version's paths as the only finding.
+
+    Every other command refuses this layout, so Doctor stops after this FAIL,
+    reads no waiver file and writes nothing.
+    """
+    errors = old_layout_errors(project_root)
+    if not errors:
+        return None
+    message = "; ".join(_layout_clause(error) for error in errors)
+    waivers = DoctorWaivers.empty(booley_dir_parts.DOCTOR_WAIVERS_TOML.under(errors[0].booley_dir))
+    reporter = Reporter.create(waivers, profile=profile, verbose=verbose, concise=concise)
+    reporter.fail_(message, _layout_steps(errors), check_id="project.layout")
     return reporter.result(reporter.finish())
 
 

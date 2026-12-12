@@ -197,8 +197,6 @@ def validate(
                 "--lint-eda-tool",
                 "verilator",
                 "--no-asic",
-                "--provider",
-                "codex",
                 # A pinned policy without its credential is a Doctor failure by design, and
                 # the runner has no login, so pin the API key that _environment provides.
                 "--auth",

@@ -29,8 +29,8 @@ child rules](../../shared/DEVELOPER-CHILD.md).
   external image with the same Booley build and EDA tools. Optional: a
   run-owned Git server.
 - Hosts: written for Ubuntu and Windows (Docker Desktop WSL2) with Codex and
-  Claude, in T3 Code threads or as CLIs in the Sandbox; rerun on another host
-  or client for coverage.
+  Claude in T3 Code threads (DEVELOPER-CHILD's fallback when the client has
+  no `preview_*` tools); rerun on another host or client for coverage.
   Area 2's CRLF cases are Windows-only.
 - Budget: 8 h for the primary run: 460 area minutes, including 90 for feature
   work and 45 for bounded repair, plus 20 contingency. Areas 12 and 16–19 are
@@ -89,11 +89,11 @@ Try:
 - `booley bootstrap --check-only` reports `pending` and exits 1. Plain `booley
   init` before Bootstrap refuses, names `booley bootstrap`, and changes nothing.
   Run `booley bootstrap`; check-only now reports clean. Then run plain `booley
-  init` and choose the provider. Run `booley init --scaffold qa_uart` with flags
-  for Verilator sim and lint, a SystemVerilog TB and ASIC support: it asks
-  nothing, keeps `[agent]`, and reports its defaults. The scaffold's
-  `metrics.toml` holds only the two `[defaults.*]` lines and no table; `booley
-  measure` exits 2 with "nothing to measure".
+  init`: it asks nothing about Agent CLIs. Run `booley init --scaffold qa_uart`
+  with flags for Verilator sim and lint, a SystemVerilog TB and ASIC support: it
+  asks nothing, keeps what init recorded, and reports its defaults. The
+  scaffold's `metrics.toml` holds only the two `[defaults.*]` lines and no
+  table; `booley measure` exits 2 with "nothing to measure".
 - Repeat `init` and Bootstrap: source, config, generated state, images and skills must not
   drift. A repeated scaffold must keep authored files and Target names. Inspect the core,
   counter, skills and image.
@@ -101,7 +101,7 @@ Try:
   nothing; `--force` restores owned generated state and keeps a user sentinel
   file; `--seed` issues only this folder's Sandbox spec and writes nothing under
   `.devcontainer`; `--skip-credentials` touches no credentials; the
-  `--provider`/`--auth` choice matches the issued auth and client policy. `init`
+  `--auth` choice matches the issued auth and client policy. `init`
   inside a Booley-issued Sandbox gets an actionable refusal.
 - Break a run-owned managed resource and force-repair it: caches and sentinel survive, then
   check-only reports ready. Windows CRLF fixture: automatic LF reconciliation, the
@@ -117,7 +117,8 @@ Try:
   continue in the Sandbox. Plain, deep (`--deep` runs the scaffold counter) and plain Doctor
   again are all clean.
 - Copy `spec/` (never `evaluator/`) into the Project and give an Interactive
-  child `prompts/interactive.md`: `qa_uart` interface plus minimal CTRL
+  child, in a T3 Code thread on the main checkout, `prompts/interactive.md`:
+  `qa_uart` interface plus minimal CTRL
   reset/read/write, an MMIO smoke test, and `sim_uart`, `lint_uart`, `lint_uart_verible`,
   `synth_uart`. Through MCP Flows the smoke sim self-checks and passes, Verilator and Verible
   lint are clean, Yosys gives a fresh netlist and reports, then Doctor is clean.

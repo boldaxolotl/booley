@@ -21,9 +21,8 @@ directory, findings format, and cleanup bookkeeping; this file says where to loo
 - Needs: Docker ≥6 GB free plus run-dir room; Codex or Claude login; Sandbox Image with Verilator,
   Cocotb, Verible, Yosys+slang, OpenROAD.
 - Optional: Vivado on x86-64 Linux, plus a paid license and relay, for area 14.
-- Primary: Ubuntu x86-64 with Codex (a T3 Code thread or the CLI in the
-  Sandbox); rerun on Windows (Docker Desktop, WSL2) or with Claude for
-  coverage.
+- Primary: Ubuntu x86-64 with Codex in T3 Code threads; rerun on Windows
+  (Docker Desktop, WSL2) or with Claude for coverage.
 - Budget: 8 h for the primary run: 460 area minutes plus 20 contingency.
   Areas 8 and 14 are optional follow-up work outside this timebox (75 minutes
   total). Log them as skipped unless a follow-up is requested. Run primary areas sequentially;
@@ -40,7 +39,8 @@ directory, findings format, and cleanup bookkeeping; this file says where to loo
   contrast, affected file and evidence pointers; hide seed location and fix.
 - Follow the shared [Developer Agent child
   rules](../../shared/DEVELOPER-CHILD.md)
-  for areas 10 and 11.
+  for areas 10 and 11, and their thread route for area 5's Interactive
+  child.
 
 ## Areas
 
@@ -63,7 +63,7 @@ Try:
 - Compare config/cores/guidance with the plan (every deviation stated). Run the Setup findings
   handoff and native-parity comparison; compare documented selector lists with real ones.
 - The `src/eth/lib/taxi -> ../../../` symlink is unchanged; sources resolve without a working host
-  symlink (Windows). Rerun plain `booley init`: no drift. Another run with the other provider:
+  symlink (Windows). Rerun plain `booley init`: no drift. Another run with `--auth api-key`:
   issued auth/client policy follows.
 - Image faults: changed dependency pin → stale image rebuilt; bounded
   post-setup hook in a new worktree prepared with `booley worktree prepare`
@@ -133,7 +133,8 @@ Look for: `estimated_fmax_mhz` as physical timing, dropped clocks, false paths, 
 Intent: a read-only Interactive child drives everything over MCP and changes nothing.
 Depends on: areas 2–4; if they failed, use what works and log gaps.
 Try:
-- Start one long-lived Interactive child in the setup-complete Sandbox (Project cwd, MCP) and send
+- Start one long-lived Interactive child in a T3 Code thread on the main
+  checkout of the setup-complete Sandbox (MCP) and send
   `prompts/interactive.md`. It confirms runtime, cleanliness, Doctor and Targets, compares CLI and
   MCP discovery, runs the focused PFC test with a fresh FST (for area 6) and the TB-quality Reviewer
   on `sim_mac_10g`. The tree stays clean.

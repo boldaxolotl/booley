@@ -54,7 +54,12 @@ from booley import __version__
 from booley.config.feature_flags import FeatureConfigError
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
-from booley.core.booley_layout import BOOLEY_DIR_NAME, JOB_LOGS_DIR_NAME
+from booley.core.booley_layout import (
+    BOOLEY_DIR_NAME,
+    JOB_LOGS_DIR_NAME,
+    BooleyLayoutError,
+    OldBooleyLayoutError,
+)
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.mcp import (
     _bootstrap,
@@ -283,6 +288,11 @@ def _sdk_tool_result(
     )
 
 
+def _tool_refusal(text: str) -> CallToolResult:
+    """A refusal the calling agent reads and acts on, such as a layout that names Doctor."""
+    return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
+
+
 async def _call_application_tool(
     application: McpApplication,
     params: CallToolRequestParams,
@@ -291,9 +301,7 @@ async def _call_application_tool(
     """Translate one application result or failure into MCP SDK types."""
     caller = await _caller_checkout(context, params)
     if caller is not None and caller.refusal is not None:
-        return CallToolResult(
-            content=[TextContent(type="text", text=caller.refusal)], is_error=True
-        )
+        return _tool_refusal(caller.refusal)
     request = await _request_context(context, params, caller)
     try:
         if context is None:
@@ -309,6 +317,8 @@ async def _call_application_tool(
         raise MCPError(INVALID_PARAMS, f"Unknown MCP tool: {exc.name}") from None
     except MCPError:
         raise
+    except BooleyLayoutError as exc:
+        return _tool_refusal(str(exc))
     except Exception as exc:
         logger.exception("Unexpected MCP tool failure for %s", params.name)
         message = "Internal server error"
@@ -413,7 +423,12 @@ def _build_sdk_server(
             from booley.targets.flow_names import canonical
 
             if canonical(params.name) not in _BOUNDARY_EXEMPT_TOOLS:
-                _validate_project_boundary(validate_project)
+                try:
+                    _validate_project_boundary(validate_project)
+                except OldBooleyLayoutError as exc:
+                    # Only an old layout names Doctor; every other boundary refusal keeps the
+                    # MCPError that list_tools also raises.
+                    return _tool_refusal(str(exc))
             return await _call_application_tool(application, params, _ctx)
         finally:
             lifetime.mark_mcp_endpoint_end()

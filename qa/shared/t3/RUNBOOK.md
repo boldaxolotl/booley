@@ -62,7 +62,10 @@ host.
   and the like).
 - **One GUI run per host at a time.** There is one QA Host per host, with
   fixed ports. Two runs would share it, `$QA_PROJECT`, its relay port and the
-  browser profile's session for `127.0.0.1`.
+  browser profile's session for `127.0.0.1`. A mission that pairs a tab with
+  its own Project on the host, for Developer Agent threads
+  ([DEVELOPER-CHILD.md](../DEVELOPER-CHILD.md)), shares none of these and
+  may run beside it.
 - **Leave the outer host's Booley alone.** Never install a candidate on the
   outer host or touch its `booley-*` resources; the QA Host runbook's rules
   apply throughout.
@@ -172,20 +175,6 @@ The pin sits on a local branch `qa/<short>` (never push it): on a detached
 checkout a New worktree thread offers `main`, the upstream tip, as its base,
 not the pin. Choose `qa/<short>` as the base of every New worktree thread.
 
-Until [#5907](https://github.com/boldaxolotl/booley/issues/5907) is fixed,
-T3 Code runs `git fetch origin` before it creates a New worktree, even from a
-local base, and the default egress proxy refuses GitHub, so the setup fails at
-"Fetch base branch". A run that starts a New worktree thread therefore adds
-`github.com`, where both `origin`s are, to `egress_allowlist` under
-`[sandbox]` in the QA Host's `/home/qa/.config/booley/config.toml` (create the
-file, or add the key to an existing `[sandbox]` table), then runs
-`qa$ booley bootstrap` before `booley init`. Step 10 takes it out again.
-
-```toml
-[sandbox]
-egress_allowlist = ["github.com"]
-```
-
 Then, in `$QA_PROJECT`:
 
 ```sh
@@ -267,20 +256,8 @@ or stop a Dashboard by hand: a second one finds the port taken, and
 Code's own port, so your tab can't load the Dashboard directly; it appears
 only inside the panel.
 
-Until [#5906](https://github.com/boldaxolotl/booley/issues/5906) is fixed,
-the panel shows "Browser connection was refused." because T3 Code looks for
-its headless Chrome only in its own tools directory, and its download of one
-is blocked. Once per Project, after step 3's `session up`, link the image's
-browser there, then click **Reconnect** in the panel:
-
-```sh
-qa$ booley session enter -- sh -c 'v=$(chrome-headless-shell --version); d="$BOOLEY_T3_BASE_DIR/tools/chrome-headless-shell/linux64"; mkdir -p "$d" && ln -sfn /opt/chrome-headless-shell "$d/${v##* }"'
-```
-
-The link is on the Project's T3 state volume: it survives `session down` and
-`up`, and `projects forget --purge` removes it. A run confirmed that, with
-this link, the panel loads the Dashboard and a second click on the script
-lists the worktrees again.
+Sandbox startup links the image's headless browser where T3 Code looks for
+it. A panel that shows "Browser connection was refused." is a finding.
 
 Worked when `qa$ booley session status` reports `Dashboard: running` and the
 preview panel shows the Dashboard page for the chosen worktree, refreshing
@@ -292,10 +269,8 @@ the prompt. For a child, start the thread in a new worktree, as
 [DEVELOPER-CHILD.md](../DEVELOPER-CHILD.md) says: T3 Code creates it under
 `t3-worktrees/` in the Booley Directory, names its branch, and runs
 `booley worktree prepare` before the first turn; if that fails, the thread
-does not start. A run confirmed that T3 Code creates and prepares the worktree
-once its fetch works. Until
-[#5907](https://github.com/boldaxolotl/booley/issues/5907) is fixed, that
-needs step 3's `github.com` egress. Approve or reject the agent's permission
+does not start. T3 Code starts a new worktree from the chosen local base
+without fetching `origin`. Approve or reject the agent's permission
 requests in the thread. Deleting a thread together with its worktree leaves
 nothing prunable in `git -C /work worktree list`.
 
@@ -398,9 +373,7 @@ gap in `log.md` the first time you meet it.
    Agent CLI state volumes and its images, so the next run at that path starts
    with none. Done when it ends with
    `No Docker resources left behind for this Project.` It keeps the relay's
-   port record. If step 3 added `github.com` to `egress_allowlist`, remove it
-   again and run `qa$ booley bootstrap`, so the next run starts with default
-   egress.
+   port record.
 4. `qa$ rm -rf $QA_PROJECT`, and remove any link files left in
    `/home/qa/scratch/` and `<run-dir>/scratch/`.
 5. Remove the candidate wheel and source checkout inside the QA Host
@@ -432,3 +405,6 @@ in its `log.md`; fix this file where it is wrong:
 - Clicks inside the preview panel land where a screenshot point scaled to
   the viewport (×1.125 at 1440×900) says, rather than at the screenshot's
   own coordinates.
+- Two tabs paired with two Projects' T3 Code at once, one in the QA Host
+  and one on the host, both stay paired across a reload: Booley names each
+  Project's session cookie after the Project.

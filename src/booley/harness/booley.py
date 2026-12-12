@@ -628,8 +628,8 @@ def _add_auth_subparser(sub) -> None:
         default=None,
         help=(
             "Agent CLI (use --cli codex to store or clear a Codex API key; "
-            "status reports this CLI only, else every Agent CLI the Project allows, "
-            "default first, or both outside a Project)"
+            "status reports this CLI only, else every Agent CLI the Sandbox offers, "
+            "Claude first)"
         ),
     )
     # Historical spelling of --cli: same dest, so both parse identically.
@@ -773,7 +773,7 @@ def _add_init_subparser(sub) -> None:
     init_p.add_argument(
         "--skip-credentials",
         action="store_true",
-        help="Skip agent credential inspection; provider and auth policy are still recorded",
+        help="Skip agent credential inspection; --auth api-key is still recorded",
     )
     init_p.add_argument(
         "--force",
@@ -795,15 +795,11 @@ def _add_init_subparser(sub) -> None:
         "or worktree, without scaffolding; run once per worktree",
     )
     init_p.add_argument(
-        "--provider",
-        choices=("claude", "codex"),
-        help="Agent provider to record for this project (default: claude)",
-    )
-    init_p.add_argument(
         "--auth",
         type=_agent_auth_arg,
         metavar="{subscription,api-key}",
-        help="Agent authentication policy to record (default: detected from your credentials)",
+        help="Bill every Agent CLI through its API key (api-key) or its subscription; "
+        "a fresh init records only api-key, since a missing policy bills the subscription",
     )
     _add_init_scaffold_arguments(init_p)
 

@@ -42,7 +42,9 @@ def _plain_reporter_run(capsys, monkeypatch, *, colored: bool) -> str:
     reporter.skip_("optional probe unavailable")
     warning = doctor.warning("sim.trace-unavailable", "trace unavailable", subject="sim_fast")
     reporter.warn_(warning, "declare trace_files")
-    reporter.fail_("sandbox broken", "rebuild the image", check_id="sandbox.broken")
+    reporter.fail_(
+        "sandbox broken", "rebuild the image\nthen rerun Doctor", check_id="sandbox.broken"
+    )
     reporter.finish()
     return capsys.readouterr().out
 
@@ -82,6 +84,8 @@ def test_rows_drop_status_words_and_colors_strip_to_the_plain_layout(capsys, mon
     assert fail_row.endswith("  sandbox.broken")
     assert "     → declare trace_files" in lines
     assert "     → rebuild the image" in lines
+    # A multi-line hint keeps its later lines at the hint's own column.
+    assert "       then rerun Doctor" in lines
     assert "     → split it up" in lines
     assert not re.search(r"\b(PASS|WARN|FAIL|NOTE|SKIP)\b", output)
     assert "\033" not in plain
