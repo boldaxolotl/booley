@@ -43,6 +43,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import IO, Any, NamedTuple
 
+from booley.core.build_paths import (
+    WORK_ROOT_STAMP_SUFFIX,
+    work_root_lock_path,
+    write_build_tree_stamp,
+)
 from booley.core.directories import make_directories
 from booley.core.file_lock import (
     LockContentionError,
@@ -50,7 +55,6 @@ from booley.core.file_lock import (
     release_file_lock,
     wait_for_file_lock,
 )
-from booley.flows.state_retention import WORK_ROOT_STAMP_SUFFIX, write_build_tree_stamp
 from booley.flows.target_parameters import ParameterValue
 from booley.runtime.platform_paths import posix_relpath
 
@@ -377,18 +381,13 @@ def configure(flow: str, edam: dict[str, Any], work_root: Path | str) -> Path:
     return root
 
 
-def _work_root_lock_path(work_root: Path) -> Path:
-    root = work_root.resolve()
-    return root.parent / ".locks" / f"{root.name}.lock"
-
-
 @contextmanager
 def _work_root_lease_context(
     work_root: Path | str, acquire: Callable[[IO[Any]], bool]
 ) -> Iterator[Path | None]:
     """Apply one acquisition policy to a safely managed work-root lock."""
     root = Path(work_root).resolve()
-    lock_path = _work_root_lock_path(root)
+    lock_path = work_root_lock_path(root)
     try:
         make_directories(lock_path.parent)
         handle = lock_path.open("a+", encoding="utf-8")

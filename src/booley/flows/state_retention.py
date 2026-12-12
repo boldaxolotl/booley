@@ -18,9 +18,12 @@ still count, so a number is never reused; the highest tombstone stays as an empt
 directory. Nothing below a link or Windows reparse point is followed. Every failure
 is logged and left for a later start; a Flow's outcome never depends on the cleanup.
 
-A build tree is a Simulation slot (``sim/<20 hex>``, leased on its ``lease.lock``) or an
-FPGA or Synthesis work root (``<flow>/<leaf>`` and its ``<leaf>-*`` siblings, leased on
-``<flow>/.locks/<leaf>.lock``). Each lease writes a stamp (:func:`write_build_tree_stamp`),
+A build tree is a Simulation slot (``sim/<20 hex>``, leased on its ``lease.lock``) or a
+work root of FPGA, Synthesis, Lint or Target inspection (``<flow>/<leaf>`` and its
+``<leaf>-*`` siblings, leased on ``<flow>/.locks/<leaf>.lock``). Lint and Target inspection
+lease shared (:func:`booley.core.build_paths.shared_work_root_lease`); where the platform
+has no shared lock they take none, so their folders (``lint``, ``targets``) are skipped there.
+Each lease writes a stamp (:func:`booley.core.build_paths.write_build_tree_stamp`),
 inside the slot or beside the lock, and the stamp, not a file time, gives the tree's age. A
 tree is retired only under its lease lock, taken without waiting, and never when the
 starting Flow names it among its own. A tree without a readable stamp is stamped as used
@@ -46,13 +49,13 @@ from types import TracebackType
 from typing import IO, Protocol
 
 from booley.config.settings import RetentionConfig
-from booley.core import booley_dir_parts
-from booley.core.atomic_files import Durability, atomic_write_text
+from booley.core import booley_dir_parts, file_lock
 from booley.core.booley_dir import BooleyPaths
+from booley.core.build_paths import WORK_ROOT_STAMP_SUFFIX
 from booley.core.directories import make_directories
 from booley.core.file_lock import acquire_file_lock, release_file_lock, try_file_lock
 from booley.core.process_identity import ProcessIdentity
-from booley.core.timefmt import parse_timestamp, rfc3339_from_epoch, utc_now_rfc3339
+from booley.core.timefmt import parse_timestamp, rfc3339_from_epoch
 from booley.runtime.job_records import STATUS_RUNNING, JobRecord, derive_status, parse_record
 from booley.runtime.pid import DEAD_PROCESS_STATES, observe_process
 from booley.runtime.regular_file import pin_directory_windows, windows_directory_path
@@ -70,12 +73,12 @@ _RECORD_LIMIT = 1 << 20
 _FINISHED_RUN = "report.json"
 # A build tree's stamp: inside a Simulation slot, beside the lock of a work root.
 SLOT_STAMP = "last-used"
-WORK_ROOT_STAMP_SUFFIX = ".last-used"
 _STAMP_LIMIT = 64
 _SLOT_NAME = re.compile(r"[0-9a-f]{20}")
 _SIMULATION_SLOTS = "sim"
 _SLOT_LEASE = "lease.lock"
 _WORK_ROOT_LOCKS = ".locks"
+_SHARED_LEASE_FLOWS = frozenset({"lint", "targets"})
 _ROOT_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
 _DIRECTORY_FLAGS = _ROOT_FLAGS | getattr(os, "O_NOFOLLOW", 0)
 # What os.open raises for a directory replaced by a link (O_NOFOLLOW) or a file.
@@ -130,17 +133,6 @@ def release_report_run(handle: IO[bytes] | None) -> None:
         logger.debug("Could not release a report run lock", exc_info=True)
     finally:
         handle.close()
-
-
-def write_build_tree_stamp(path: Path) -> None:
-    """Record now as the last use of the build tree whose stamp is *path*.
-
-    A failure is logged and swallowed: a missed stamp can cost a rebuild, never a run.
-    """
-    try:
-        atomic_write_text(path, f"{utc_now_rfc3339()}\n", durability=Durability.NONE)
-    except OSError as exc:
-        logger.warning("cannot record the last use of build tree %s: %s", path, exc)
 
 
 def _pin(path: Path, *, follow: bool = False) -> int:
@@ -828,6 +820,8 @@ def _clean_flow_builds(
     builds: _Directory, name: str, own: frozenset[Path], sweep: _Sweep, now: float
 ) -> None:
     """Empty one Flow folder's leftover tombstones, then retire its old trees except *own*."""
+    if name in _SHARED_LEASE_FLOWS and not file_lock.shared_locks_supported():
+        return
     try:
         flow_dir = builds.child(name)
     except (FileNotFoundError, NotADirectoryError):
