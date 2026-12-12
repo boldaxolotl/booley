@@ -28,6 +28,7 @@ SELECTIVE_FLOW_KNOBS = {
     "trace_convert_timeout_ms": frozenset({"sim"}),
     "pre_run_commands": frozenset({"sim"}),
     "pre_sim_concurrency": frozenset({"sim"}),
+    "pre_sim_build_access": frozenset({"sim"}),
     "sim_time_grace_s": frozenset({"sim"}),
     "fail_on_timing_violation": frozenset({"synth"}),
     "warnings_as_errors": frozenset({"lint"}),
@@ -231,13 +232,18 @@ def _pre_sim_concurrency_findings(
     flow_name: str, section: Mapping[str, Any]
 ) -> list[ConfigFinding]:
     """Validate ``[flows.sim].pre_sim_concurrency`` when configured."""
-    if flow_name != "sim" or "pre_sim_concurrency" not in section:
+    if flow_name != "sim":
         return []
-    try:
-        flow_knobs.pre_sim_concurrency(flow_name, section)
-    except BoundaryError as exc:
-        return [fail_finding(str(exc), "fix [flows.sim].pre_sim_concurrency")]
-    return []
+    findings: list[ConfigFinding] = []
+    for knob, reader in (
+        ("pre_sim_concurrency", flow_knobs.pre_sim_concurrency),
+        ("pre_sim_build_access", flow_knobs.pre_sim_build_access),
+    ):
+        try:
+            reader(flow_name, section)
+        except BoundaryError as exc:
+            findings.append(fail_finding(str(exc), f"fix [flows.sim].{knob}"))
+    return findings
 
 
 def _ignored_flow_knob_findings(flow_name: str, section: Mapping[str, Any]) -> list[ConfigFinding]:

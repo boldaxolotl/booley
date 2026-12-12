@@ -71,9 +71,10 @@ current attempt's evidence.
 
 - On the Simulation Record path, Pre-Sim Commands fire once per Simulation
   Attempt, after bundle verification and runtime-input staging and before
-  launch. The explicit legacy per-test access mode uses a private build per work
-  item and fires before compilation. Cocotb fires once per batch, or once per
-  Test Run in a coverage run.
+  launch. Immutable access is the only Pre-Sim build access mode: a Pre-Sim
+  Command never runs before compilation or writes into the shared build, so
+  steps that change compile inputs belong in the Target's FuseSoC generators.
+  Cocotb fires once per batch, or once per Test Run in a coverage run.
 - Elaboration Check does not use this seam; it shares only build preparation
   and classification with full Simulation.
 

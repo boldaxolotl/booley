@@ -266,12 +266,7 @@ def resolve_pre_sim_build_access(work_dir: Path | str | None = None) -> str:
     ``[flows.sim]`` load from each run's own checkout, so a baseline checkout is
     judged by its own configuration.
     """
-    value = _sim_config(work_dir).get("pre_sim_build_access", "immutable")
-    if value not in {"immutable", "legacy-per-test"}:
-        raise ValueError(
-            "[flows.sim].pre_sim_build_access must be 'immutable' or 'legacy-per-test'"
-        )
-    return str(value)
+    return flow_knobs.pre_sim_build_access("sim", _sim_config(work_dir))
 
 
 def resolve_pre_sim_concurrency(work_dir: Path | str | None = None) -> str:
