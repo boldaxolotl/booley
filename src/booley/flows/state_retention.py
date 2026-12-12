@@ -626,11 +626,11 @@ def _clean_flow_builds(
     builds: _Directory, name: str, own: frozenset[Path], sweep: _Sweep, now: float
 ) -> None:
     """Empty one Flow folder's leftover tombstones, then retire its old trees except *own*."""
+    if name in _SHARED_LEASE_FLOWS and not file_lock.shared_locks_supported():
+        return
     try:
         flow_dir = builds.child(name)
     except (FileNotFoundError, NotADirectoryError):
-        return
-    if name in _SHARED_LEASE_FLOWS and not file_lock.shared_locks_supported():
         return
     with flow_dir:
         names = sorted(flow_dir.names())

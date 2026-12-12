@@ -258,7 +258,8 @@ and `booley targets <name>` build folders under `.booley/build/edalize/` in the
 checkout it runs in that no run has used for `[retention] build_trees_days`
 days: 14 unless you set it (see
 [Old Flow output](CONFIG.md#old-flow-output-retention)). Set it to `0` to keep
-them. Booley always keeps:
+them. On Windows, Booley keeps the Lint and `booley targets <name>` folders.
+Booley always keeps:
 
 - a folder a run is using;
 - the folders of the Targets the starting Flow is about to run;

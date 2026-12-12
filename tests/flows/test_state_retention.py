@@ -458,11 +458,17 @@ def test_idle_shared_lease_trees_age_out(
     _stamp(locks / "recent.last-used", 13, now)
     (locks / "x.last-used").write_bytes(b"not a time\n")
     if case.endswith("no-shared-lock"):
-        monkeypatch.setattr(file_lock, "shared_locks_supported", lambda: False)
+        monkeypatch.setattr(
+            file_lock, "shared_locks_supported", lambda: False
+        )  # boundary: platform
 
+    fds = Path("/proc/self/fd")
+    descriptors = len(list(fds.iterdir())) if fds.is_dir() else None
     with shared_work_root_lease(work_root_for(tmp_path, flow, "fresh"), timeout_s=5.0):
         _clean(tmp_path, booley_dir, now)
 
+    if descriptors is not None and case.endswith("no-shared-lock"):
+        assert len(list(fds.iterdir())) <= descriptors  # the skipped folder stays closed
     assert _alive(recent) and _alive(unstamped)
     assert _alive(idle) is case.endswith("no-shared-lock")
     assert (locks / "idle.lock").is_file()
