@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Callable
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +14,8 @@ import pytest
 import yaml
 
 from booley.core import doctor_selftest
+from booley.core.file_lock import LockContentionError, acquire_file_lock
+from booley.core.timefmt import parse_timestamp, rfc3339_from_epoch
 from booley.flows import artifacts as flow_artifacts
 from booley.flows.base import SubprocessResult
 from booley.flows.lint.flow import (
@@ -244,6 +248,46 @@ def test_lint_runs_make_over_the_resolved_build_root(run_lint: LintRun, tmp_path
     assert "command -v verilator" in command[2]
     assert re.search(r"BOOLEY_EDA_FAILURE token=[0-9a-f]{32}", command[2])
     assert "make -C .booley/build/edalize/lint/lite/lint_demo_0/lite" in command[2]
+
+
+def test_concurrent_lint_runs_share_the_target_tree(run_lint: LintRun, tmp_path: Path) -> None:
+    from booley.core.build_paths import shared_work_root_lease
+
+    tree = tmp_path / ".booley/build/edalize/lint/lite"
+    lock, stamp = tree.parent / ".locks/lite.lock", tree.parent / ".locks/lite.last-used"
+    other_run = ExitStack()
+    other_run.enter_context(shared_work_root_lease(tree, timeout_s=5.0))
+    stamp.write_text(f"{rfc3339_from_epoch(time.time() - 20 * 86_400)}\n", encoding="ascii")
+    seen: dict[str, bool] = {}
+
+    def resolved(handle: TargetHandle, build_root: Path) -> object:
+        seen["stamp refreshed"] = (
+            abs(parse_timestamp(stamp.read_text("ascii").strip()).timestamp() - time.time()) < 60
+        )
+        other_run.close()
+        with lock.open("a+b") as probe, suppress(LockContentionError):
+            acquire_file_lock(probe, preserve_contents=True)
+            seen["lock held"] = False
+        seen.setdefault("lock held", True)
+        return stub_resolved(build_root=tmp_path / handle.selector)
+
+    result, _ = run_lint(_process(), args=("--timeout-ms", "1000"), resolved=resolved)
+
+    assert result.exit_code == EXIT_SUCCESS
+    assert seen == {"stamp refreshed": True, "lock held": True}
+
+
+def test_lint_fails_when_the_tree_lease_cannot_be_taken(
+    run_lint: LintRun, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    locks = tmp_path / ".booley/build/edalize/lint/.locks"
+    locks.parent.mkdir(parents=True)
+    locks.write_bytes(b"a file where the lock folder belongs\n")
+
+    result, _ = run_lint(_process(), args=("--timeout-ms", "1000"))
+
+    assert result.exit_code != EXIT_SUCCESS
+    assert "lite: cannot lease" in capsys.readouterr().err
 
 
 _LEGACY_LINT_CORE_TEXT = """\

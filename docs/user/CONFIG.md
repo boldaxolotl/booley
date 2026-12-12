@@ -340,11 +340,11 @@ Submodules nested inside a listed one are always exported.
 ## Old Flow output (`[retention]`)
 
 When a Flow starts, Booley deletes that Flow's old report run folders, every
-old finished Flow console transcript, and the Simulation, FPGA and Synthesis
-build folders no run has used for a while, in the checkout it runs in. It also
-deletes old session folders under `common/job_logs/` in the Main Booley
-Directory, where the Developer Agent and your CLI Specialist and `measure` runs
-write their output:
+old finished Flow console transcript, and the Simulation, FPGA, Synthesis, Lint
+and `booley targets <name>` build folders no run has used for a while, in the
+checkout it runs in. It also deletes old session folders under `common/job_logs/`
+in the Main Booley Directory, where the Developer Agent and your CLI Specialist
+and `measure` runs write their output:
 
 ```toml
 [retention]
