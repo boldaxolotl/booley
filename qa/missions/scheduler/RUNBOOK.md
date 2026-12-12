@@ -105,5 +105,5 @@ directory's `evidence/`.
 
 - **No history, so a Job runs alone:** two `mem_hog` runs on an empty
   `mem_hog` history never overlap; the second waits to run alone.
-- **Double OOM:** under `sandbox-oom`, `mem_hog --mb 14000` exceeds the
-  container limit alone, so both attempts are killed.
+- **Over-limit OOM:** under `sandbox-oom`, `mem_hog --mb 14000` exceeds the
+  container limit, so the one run is killed and fails with the kill line.

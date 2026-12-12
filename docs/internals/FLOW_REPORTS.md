@@ -68,8 +68,9 @@ run, so you can watch a run or see where an interrupted one stopped. `lint` and
 - `phase: complete`: every planned Target was processed.
 - `phase: aborted`: the run stopped early; `pending_targets` lists the Targets
   that did not finish.
-- `phase: superseded`: a Job attempt killed for running out of memory and
-  run again. Only releases before 0.6.0 write it; readers still accept it.
+- `phase: superseded`: a report an older Booley wrote for a Job attempt killed
+  for running out of memory and run again. Booley no longer writes it; readers
+  still accept it.
 
 ## Dry-run plan
 

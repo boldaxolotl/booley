@@ -109,7 +109,6 @@ class EndpointState(ABC):
         self._run_roots: tuple[Path, Path | None] | None = None
         # The first of them found removed during the run.
         self._removed_run_root: Path | None = None
-        # Failures retiring a killed attempt's progress; the final result reports them.
         self._skip_report_detail_refresh = False
         # The live terminal observer; only a CLI-attached Flow sets one.
         self.terminal_progress: TerminalProgress | None = None

@@ -210,10 +210,9 @@ estimated memory fits what the budget has left.
 - **Waits instead of failing.** A Job that doesn't fit waits until memory frees
   up. A running Job is never interrupted to make room.
 - **Fails with the cause.** When the kernel kills an EDA tool run because the
-  Sandbox reached its memory limit (`[sandbox].memory` plus its swap), the work
-  runs once and fails with a line naming the kill and the limit. The next run
-  of that work reserves more memory. A kill caused by the host running out of
-  memory says so instead, and names host memory.
+  Sandbox reached its memory limit (`[sandbox].memory` plus its swap), the
+  result names the kill and the limit, and the next run of that work reserves
+  more memory. A kill by the host running out of memory says so instead.
 
 <details markdown>
 <summary>With host-installed licensed tools</summary>
