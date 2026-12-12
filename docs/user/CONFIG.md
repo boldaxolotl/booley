@@ -131,18 +131,18 @@ reserve as much as that Target's build until Booley has measured them.
 
 If the kernel kills a Job for running out of memory because the Sandbox has
 used `[sandbox].memory` plus its
-[swap](SANDBOX.md#project-settings-sandbox), Booley runs it again once,
-alone. A second kill fails the Job. When one test of a Simulation (with its
-Pre-Sim Commands) is killed after the shared build, or one build or simulation
-of a Mutation run is killed, only that part runs again.
+[swap](SANDBOX.md#project-settings-sandbox), the Job fails and its result
+names the kill, the limit and the memory the next run reserves. Raise
+`[sandbox].memory`, or run less in parallel. When one test of a Simulation
+(with its Pre-Sim Commands) is killed after the shared build, only that test
+fails and the others keep running. A Mutant whose build or simulation is
+killed counts as inconclusive.
 
 If the host itself runs out of memory while the Sandbox stays below that
-limit, running alone does not help, so Booley does not retry the Job. The
-result says the host ran out of memory: free memory on the host, or lower
-`[sandbox].memory` and recreate the Sandbox, then run the Job again. A Mutant
-whose build or simulation is killed on the host, or killed again when run
-alone, counts as inconclusive. A kill Booley cannot see (inside a FuseSoC
-generator, for example) is a plain failure.
+limit, the result says so: free memory on the host, or lower
+`[sandbox].memory` and recreate the Sandbox, then run the Job again. A kill
+Booley cannot see (inside a FuseSoC generator, for example) is a plain
+failure.
 
 Limits apply to one Project.
 
@@ -342,12 +342,15 @@ Submodules nested inside a listed one are always exported.
 When a Flow starts, Booley deletes that Flow's old report run folders, every
 old finished Flow console transcript, and the Simulation, FPGA, Synthesis, Lint
 and `booley targets <name>` build folders no run has used for a while, in the
-checkout it runs in:
+checkout it runs in. It also deletes old session folders under `job_logs/` in
+the Main Booley Directory, where the Developer Agent and your CLI Specialist and
+`measure` runs write their output:
 
 ```toml
 [retention]
 flow_reports_days = 30
 build_trees_days = 14
+job_logs_days = 30
 ```
 
 `flow_reports_days` is the age in days, a whole number, `30` by default; `0`
@@ -356,8 +359,10 @@ keeps every report and transcript.
 always kept. `build_trees_days` is how many days a build folder may go unused,
 a whole number, `14` by default; `0` keeps every build folder.
 [Cleaning up build folders](FLOW_REFERENCE.md#cleaning-up-build-folders)
-says what is always kept. An invalid value turns the whole cleanup off, and
-`booley doctor` names it.
+says what is always kept. `job_logs_days` is the age in days of a `job_logs/`
+session folder, a whole number, `30` by default; `0` keeps every session. All
+three keys are read from the `booley.toml` of the checkout the Flow runs in. An
+invalid value turns the whole cleanup off, and `booley doctor` names it.
 
 ## Advanced setups
 

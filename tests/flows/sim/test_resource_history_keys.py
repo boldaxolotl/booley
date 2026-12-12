@@ -178,20 +178,19 @@ def _fusesoc_killed_by_sigkill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     _fusesoc_stub(tmp_path, monkeypatch, b"import os\nos.kill(os.getpid(), 9)\n")
 
 
-def test_oom_killed_fusesoc_setup_requeues_the_job(
+def test_oom_killed_fusesoc_setup_is_blamed(
     flow_project: Path,  # noqa: F811 -- shared fixture keeps its required name
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An OOM kill of FuseSoC setup is blamed, recorded and ends the attempt for requeue (#3787).
+    """An OOM kill of FuseSoC setup is blamed, recorded and ends the build preparation (#3787).
 
     Drives the engine with the Flow's measured runner, as ``SimulateFlow`` does,
-    inside the attempt scope that arms a requeue (``tests/runtime`` covers the
-    requeue itself: an own OOM kill plus a failed result).
+    inside a Job attempt.
     """
     # Private seam: ``SimulateFlow.execute`` prepares the Target twice, so the public run
-    # records two ``sim_prepare`` kills; the single-attempt stop on the first OOM kill is only
-    # observable by driving the engine with the Flow's own measured boundary.
+    # records two ``sim_prepare`` kills; one is observable only by driving the engine with the
+    # Flow's own measured boundary.
     from booley.flows.sim.build import SimulationBuildPreparationError
     from booley.flows.sim.execution.contract import SimulationOptions
     from booley.flows.sim.execution.engine import SimulationExecution
@@ -214,10 +213,7 @@ def test_oom_killed_fusesoc_setup_requeues_the_job(
         invoke=flow._execute_boundary, options=SimulationOptions(timeout_ms=hang_guard_s() * 1000)
     )
 
-    with (
-        job_attempt(stop_on_oom=True) as attempt,
-        pytest.raises(SimulationBuildPreparationError) as raised,
-    ):
+    with job_attempt() as attempt, pytest.raises(SimulationBuildPreparationError) as raised:
         run_prepared_group(execution, _select(flow_project), ("first",))
 
     assert "OOM kill" in str(raised.value)

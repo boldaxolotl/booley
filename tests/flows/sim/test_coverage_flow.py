@@ -1237,38 +1237,6 @@ def test_resume_reports_busy_origin_lock(tmp_path, monkeypatch):
     assert "memory_admission_warning" not in detail
 
 
-def test_requeued_resume_attempt_keeps_the_origin_lock_it_already_holds(tmp_path):
-    """The OOM requeue resumes the same origin again: this process must not refuse its own lock."""
-    from booley.core.file_lock import LockContentionError
-    from booley.flows.sim.record.codec import (
-        canonical_json_bytes,
-        decode_simulation_record_manifest,
-    )
-    from booley.flows.sim.record.resume import ValidatedManifestNode, ValidatedResumeManifest
-    from tests.flows.sim.test_simulation_record_manifest_codec import _manifest
-
-    origin = tmp_path / "sim/1"
-    origin.mkdir(parents=True)
-    manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
-    path = origin / "targets/sim_0/simulation.json"
-    validated = ValidatedResumeManifest(ValidatedManifestNode(path, manifest, "sha256:x"), ())
-    flow = SimulateFlow()
-
-    # The Job runner's OOM requeue repeats this call on the Flow object that already holds the
-    # origin lock; no Flow input repeats it within one attempt.
-    lock = flow._lock_simulation_record_resume_origin
-    first = lock(validated, None)
-    flow.begin_requeued_attempt()
-    second = lock(validated, None)
-
-    assert (first, second) == (None, None)
-    with pytest.raises(LockContentionError), SimulationRecord().resume_origin_lock(validated):
-        raise AssertionError("the origin lock must be held")
-    flow.publication_resources.close()
-    with SimulationRecord().resume_origin_lock(validated):
-        pass
-
-
 def _simulation_record_bytes(root):
     return {path: path.read_bytes() for path in sorted(root.rglob("*")) if path.is_file()}
 

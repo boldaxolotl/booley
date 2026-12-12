@@ -277,18 +277,6 @@ def test_job_result_attaches_only_its_own_report(
     assert (structured is not None and structured["passed"]) is fresh
 
 
-def test_requeued_job_result_shows_only_the_final_attempts_output():
-    # A Job requeued after an OOM kill prints a marker line between the killed
-    # attempt's output and the final attempt's; the agent reads from the marker on.
-    marker = "[requeue] requeued after out-of-memory; the output above is from the killed attempt"
-
-    result = ReportEncoder().text_result(
-        0, f"attempt 1 verdict\n{marker}\nattempt 2 verdict\n", ""
-    )
-
-    assert result == f"EXIT_CODE: 0\n\n--- stdout ---\n{marker}\nattempt 2 verdict\n"
-
-
 _COVERAGE_HEADLINE = (
     "sim_custom: simulation PASS · coverage collection COMPLETE · "
     "evaluation FAIL (branch: observed 1/2 points; displayed 50%; minimum 80%) "
@@ -944,21 +932,8 @@ def _custom_flow_definition(tmp_path: Path) -> dict:
     return definition
 
 
-@pytest.mark.parametrize(
-    ("kind", "queue_reason", "not_started"),
-    [
-        pytest.param("lint", None, "the run has not started", id="lint"),
-        pytest.param(
-            "custom_flow",
-            "requeued after out-of-memory",
-            "the retry has not started",
-            id="custom_flow",
-        ),
-    ],
-)
-def test_queued_call_hands_back_run_id_and_poll_follows_the_job(
-    monkeypatch, tmp_path, kind, queue_reason, not_started
-):
+@pytest.mark.parametrize("kind", ["lint", "custom_flow"])
+def test_queued_call_hands_back_run_id_and_poll_follows_the_job(monkeypatch, tmp_path, kind):
     """A Job memory admission can queue hands back a run_id at once (ADR 0087, ADR 0027)."""
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "runtime" / "jobs" / "slots"))
     monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(_SHORT_POLL_S))
@@ -969,13 +944,7 @@ def test_queued_call_hands_back_run_id_and_poll_follows_the_job(
     answer = (0, "CHILD DONE", "", False)
     calls = mcp_runner_fake.install(monkeypatch, answer, pid=os.getpid(), gate=release)
     store = job_slots.SlotStore(job_slots.slots_dir())
-    waiter = store.submit(
-        job_slots.CLASS_MEMORY,
-        pid=os.getpid(),
-        argv=[],
-        memory=_RUN_ALONE,
-        queue_reason=queue_reason,
-    )
+    waiter = store.submit(job_slots.CLASS_MEMORY, pid=os.getpid(), argv=[], memory=_RUN_ALONE)
     queued = "QUEUED (position 1): waits to run alone"
 
     async def scenario():
@@ -993,7 +962,7 @@ def test_queued_call_hands_back_run_id_and_poll_follows_the_job(
 
     assert handoff.startswith(queued)
     assert f"is queued and has not started yet (run_id={run_id})" in handoff
-    assert not_started in handoff
+    assert "the run has not started" in handoff
     assert "call 'booley_poll' with no run_id" in handoff
     assert "Keep polling until you have its EXIT_CODE" in handoff
     assert "running in the background" not in handoff and "slot" not in handoff
@@ -1005,7 +974,6 @@ def test_queued_call_hands_back_run_id_and_poll_follows_the_job(
         assert "Target: a" in lines
         assert expected_root in lines
     assert first.startswith(queued)
-    # A requeued holder keeps its reason: "RUNNING (requeued ...): job ...".
     assert second.startswith("RUNNING") and f": job {run_id} " in second
     assert "EXIT_CODE: 0" in done and "CHILD DONE" in done
     (call,) = calls

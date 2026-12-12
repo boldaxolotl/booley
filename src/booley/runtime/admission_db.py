@@ -92,7 +92,6 @@ _CLAIMS_SCHEMA_STATEMENTS = (
         run_alone INTEGER NOT NULL CHECK (run_alone IN (0, 1)),
         seats_json TEXT NOT NULL,
         unmeasured TEXT,
-        queue_reason TEXT,
         job_json TEXT,
         admitted INTEGER,
         admitted_reserving INTEGER CHECK (admitted_reserving IN (0, 1)),

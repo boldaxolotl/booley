@@ -385,9 +385,9 @@ def audit_retention_table(data: Mapping[str, Any]) -> ConfigTableAudit:
         RetentionConfig.parse(data)
     except ValueError as exc:  # RetentionConfigError
         return failure(
-            f"booley.toml {exc}; old Flow output is not deleted",
+            f"booley.toml {exc}; old Flow output and job_logs sessions are not deleted",
             "correct [retention] in booley.toml: flow_reports_days = <days>, "
-            "build_trees_days = <days>; 0 keeps everything",
+            "build_trees_days = <days>, job_logs_days = <days>; 0 keeps everything",
         )
     return ConfigTableAudit()
 

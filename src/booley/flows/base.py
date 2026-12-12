@@ -43,10 +43,8 @@ from booley.fusesoc.projected_core_cleanup import sweep_leftovers
 from booley.runtime import runtime_context
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
-    OOM_STOPPED_MESSAGE,
     EndpointOutcome,
     ExecutionResult,
-    job_stopped_after_oom,
     note_job_oom_kill,
 )
 from booley.runtime.process_group import own_process_group, release_process_group
@@ -142,6 +140,7 @@ def blame_own_oom_kill(
     measurement: job_resources.JobMeasurement,
     result: SubprocessResult,
     scope: Any,
+    command: str,
     *,
     kill_logs: tuple[Path, ...] = (),
     since: float = 0.0,
@@ -149,8 +148,8 @@ def blame_own_oom_kill(
     """Mark a command whose own process the OOM killer took, and which kind it was.
 
     A kill also counts for the current attempt, the Job's or a Simulation Record
-    work item's, which the requeue reads for a kill at the Sandbox's limit but
-    not for a host kill (ADR 0087).
+    work item's, which names *command* in the Job's result for a kill at the
+    Sandbox's limit (ADR 0087).
     """
     cancelled = scope is not None and scope.cancelled()
     result.oom_killed = job_resources.own_oom_kill(
@@ -158,7 +157,7 @@ def blame_own_oom_kill(
     )
     result.host_oom_kill = result.oom_killed and job_resources.host_oom_kill(measurement)
     if result.oom_killed:
-        note_job_oom_kill(host=result.host_oom_kill)
+        note_job_oom_kill(command, host=result.host_oom_kill)
 
 
 def _prepare_supervised_command(cmd: list[str], env: dict[str, str]):
@@ -377,10 +376,6 @@ class FlowMechanics:
         """
         import sys as _sys
 
-        if job_stopped_after_oom():
-            # The Job is requeued: start nothing, and do not record a command that never ran.
-            return SubprocessResult(returncode=-1, stderr=OOM_STOPPED_MESSAGE)
-
         # python3 is not on PATH on Windows; use the running interpreter.
         if cmd and cmd[0] == "python3" and _sys.platform == "win32":
             cmd = [_sys.executable, *cmd[1:]]
@@ -412,7 +407,10 @@ class FlowMechanics:
             return SubprocessResult(returncode=-1)
         result.peak_rss_mb = measurement.peak_rss_mb
         result.oom_kill_delta = measurement.oom_kill_delta or 0
-        blame_own_oom_kill(measurement, result, scope, kill_logs=label.kill_logs, since=dispatched)
+        killed = label.name_command(Path(cmd[0]).name if cmd else "command")
+        blame_own_oom_kill(
+            measurement, result, scope, killed, kill_logs=label.kill_logs, since=dispatched
+        )
         job_resources.record_command(flow, label, self._resource_flags(), measurement, result)
         return result
 
@@ -669,12 +667,6 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
         self.cycle_report_json: str | None = None
         self._prepared_target_selection = None
         self.begin_invocation()
-
-    def begin_requeued_attempt(self) -> None:
-        """Reset what the killed attempt left behind; keep the prepared Targets and seeds."""
-        super().begin_requeued_attempt()
-        self.cycle_report_json = None
-        job_resources.clear_label()
 
     def _finalize_result(self, result: EndpointOutcome) -> None:
         result.cycle_report_json = self.cycle_report_json or "{}"

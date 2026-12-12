@@ -9,7 +9,7 @@ import pytest
 
 from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
 from booley.runtime import resource_history
-from booley.runtime.endpoint_execution import job_attempt, work_item_attempt_requeues
+from booley.runtime.endpoint_execution import job_attempt
 from booley.targets.domain import TargetHandle
 from tests.oom_events_support import rising_oom_events
 from tests.time_budget import hang_guard_s
@@ -93,14 +93,14 @@ def test_pre_sim_commands_record_their_peak_per_target(
 def test_an_oom_killed_pre_sim_command_is_its_work_items_kill(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit_reached: bool, outcome: str
 ) -> None:
-    """A kill at the Sandbox's limit requeues the work item; a host kill is named, not requeued."""
+    """A Pre-Sim Command's kill marks its work item's attempt, naming the command at the limit."""
     handle = _project(tmp_path, "", command="kill -9 $$")
     booley_dir = tmp_path / ".booley"
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
     monkeypatch.delenv("BOOLEY_INTERNAL_DOCTOR_RUN", raising=False)
     rising_oom_events(monkeypatch, limit_reached=limit_reached)
 
-    with job_attempt(stop_on_oom=True, work_item=True) as attempt:
+    with job_attempt(work_item=True) as attempt:
         evidence = run_pre_sim_commands(
             handle,
             test_names=("smoke",),
@@ -111,8 +111,10 @@ def test_an_oom_killed_pre_sim_command_is_its_work_items_kill(
             run_cwd=Path("run"),
         )
         assert evidence is not None and evidence.status == "failed"
-        assert work_item_attempt_requeues(passed=False) is limit_reached
 
     assert attempt.host_oom_killed.is_set() is not limit_reached
+    assert attempt.killed_commands == (
+        ["Pre-Sim Command (sim_pre_run, Target sim)"] if limit_reached else []
+    )
     [record] = resource_history.load_records(booley_dir)
     assert record["outcome"] == outcome

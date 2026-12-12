@@ -108,6 +108,14 @@ class ResourceLabel:
     # for a kill sign (Vivado's run scripts log to their own files).
     kill_logs: tuple[Path, ...] = ()
 
+    def name_command(self, command: str) -> str:
+        """*command* as a Job's result names it when the OOM killer takes it."""
+        return (
+            f"{command} ({self.phase}, Target {self.target})"
+            if self.target
+            else f"{command} ({self.phase})"
+        )
+
 
 _label: ContextVar[ResourceLabel | None] = ContextVar("booley_resource_label", default=None)
 
