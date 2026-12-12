@@ -332,7 +332,9 @@ def _assert_codex_policy(root: Path) -> dict[str, str]:
         "project": [],
         "cli_config": ["-c", 'web_search="live"'],
         "search_flag": ["--search"],
-        "danger_full_access": ["--dangerously-bypass-approvals-and-sandbox"],
+        # Since 0.174 an unset web_search no longer defaults to "cached", so
+        # this case asks for live search to keep the requirement under test.
+        "danger_full_access": ["--dangerously-bypass-approvals-and-sandbox", "--search"],
     }
     return {case: _run_codex_case(case, root, args) for case, args in cases.items()}
 
