@@ -294,7 +294,6 @@ def _synth_tool_fakes(tmp_path: Path, monkeypatch, argv_log: Path) -> SimpleName
         sources=(),
         inc_dirs=(),
         defines=(),
-        structure_check=False,
     )
     return SimpleNamespace(build_dir=tmp_path / "build", spec=spec)
 

@@ -66,6 +66,12 @@ def baseline_payload_from_report(report: Mapping[str, Any], *, flow: str) -> dic
     return {"schema_version": SCHEMA_VERSION, "flow": flow, **baseline}
 
 
+def unmarked_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """*payload* as stored before Synth Waivers judged every run: without the marker."""
+    payload["conditions"].pop("synth_waivers_judged", None)
+    return payload
+
+
 def write_stored_baseline_run(
     project: Path,
     commit: str,

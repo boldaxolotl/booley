@@ -324,6 +324,7 @@ PYTHONPATH=/booley-source/src python - "$work/comb-loop" <<'PY'
 import sys
 from pathlib import Path
 
+from booley.flows.synth.flow import SynthMetrics
 from booley.flows.synth.warnings import parse_synth_diagnostics
 
 run_dir = Path(sys.argv[1])
@@ -348,17 +349,22 @@ require(
     diagnostics.structural.comb_loops == 1,
     f"expected 1 loop, counted {diagnostics.structural.comb_loops}",
 )
-# The loop warnings must be structural, so the run fails; other warnings (for
-# example from ABC) do not matter here.
+# Loop warnings are informational: the Synth Waiver verdict fails each unwaived
+# loop, not the warning's disposition. Other warnings (for example from ABC)
+# do not matter here.
 loop_groups = [
     group
     for group in diagnostics.warnings.representatives
     if group.category == "combinational_loop"
 ]
 require(
-    bool(loop_groups) and all(group.disposition == "structural" for group in loop_groups),
-    "loop warnings are not all structural",
+    bool(loop_groups) and all(group.disposition == "informational" for group in loop_groups),
+    "loop warnings are not all informational",
 )
+# With no Synth Waiver the counted loop is unwaived, so the run fails.
+metrics = SynthMetrics(comb_loops=diagnostics.structural.comb_loops)
+require(metrics.unexpected_comb_loops == 1, "the loop is not unwaived")
+require(metrics.has_critical, "an unwaived loop does not fail the run")
 PY
 
 yosys -q -s "$work/tristate/synth.ys" > "$work/tristate/yosys.log" 2>&1

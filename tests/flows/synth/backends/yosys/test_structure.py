@@ -60,7 +60,6 @@ def _spec(frontend: str, build: Path, **overrides) -> SynthSpec:
         "abc_recipe": None,
         "frontend": frontend,
         "timing": StaTimingConfig(mode=SynthMode.LOGICAL),
-        "structure_check": True,
     }
     fields.update(overrides)
     return SynthSpec(**fields)
@@ -126,8 +125,6 @@ def test_structure_script_ignores_flatten(tmp_path, frontend):
         assert (
             structure_traces_instances(_spec(frontend, build, slang_options=(option,))) is traced
         )
-    configure_synthesis(_spec(frontend, build, structure_check=False), build)
-    assert not (build / "structure.ys").exists()
 
 
 _RO_WRAP = [

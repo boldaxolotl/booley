@@ -350,7 +350,7 @@ def test_builds_keep_their_roots_and_keys(tmp_path: Path) -> None:
     recipe = flow._resolve_fpga_recipe("fpga")
     assert [Path(d).resolve() for d in recipe.include_dirs] == [_export_inc(fpga_root, "fpga")]
     with patch.object(edam_layer, "configure", side_effect=_fake_vivado_tcl):
-        edam = flow._materialize_fpga_project(recipe, work_root_for(root, "fpga", "fpga"))
+        edam = flow._materialize_fpga_project(recipe, work_root_for(root, "fpga", "fpga"), ())
         prepared = flow._prepare_fpga_command("fpga")
     assert prepared.fingerprint == fpga_cache.input_fingerprint(
         recipe.resolved,
@@ -358,6 +358,7 @@ def test_builds_keep_their_roots_and_keys(tmp_path: Path) -> None:
         out_of_context=recipe.out_of_context,
         recipe_sha256=recipe.recipe_fingerprint,
         reachable_dirs=recipe.reachable_dirs,
+        synth_waiver_modules=(),
     )
     _build_root, incdirs, _vc = _lint_incdirs(root)
     assert incdirs == [_export_inc(lint_root, "lint")]

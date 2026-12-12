@@ -13,7 +13,7 @@ sys.path.insert(0, str(_ROOT / ".github/scripts"))
 # Number of hand-written bool traps `src/booley` may hold outside `core/boundary.py`.
 # Lower it in the same change that replaces a trap with a boundary helper; never raise
 # it to add one.
-BOOL_TRAP_CEILING = 15
+BOOL_TRAP_CEILING = 14
 
 
 def test_package_bool_traps_equal_the_ceiling() -> None:

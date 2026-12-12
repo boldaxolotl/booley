@@ -1,11 +1,11 @@
 """Trace latch cells and loop alerts in Vivado's synthesized netlist to modules (ADR 0109).
 
-With the ``synth-waivers`` Feature Flag on, :func:`enable_structural_trace` patches
-the generated project Tcl: a synthesis-only XDC keeps the hierarchy of every
-instance of each waived module, and a ``synth_design`` post hook queries the
-netlist. The hook writes :data:`FINDINGS_FILE` into the synthesis run folder, one
-tab-separated line per latch cell and per cell of each combinational-loop or
-multiple-driver DRC violation. :func:`parse_structural_findings` turns that text
+:func:`enable_structural_trace` patches the generated project Tcl: a
+synthesis-only XDC keeps the hierarchy of every instance of each waived module,
+and a ``synth_design`` post hook queries the netlist. The hook writes
+:data:`FINDINGS_FILE` into the synthesis run folder, one tab-separated line per
+latch cell and per cell of each combinational-loop or multiple-driver DRC
+violation. :func:`parse_structural_findings` turns that text
 into :class:`~booley.flows.synth_waivers.StructuralFinding` values.
 
 The file names no DRC check and no utilization row, so the report parser's
@@ -24,7 +24,7 @@ TRACE_HOOK = "booley_structural_trace.tcl"
 WAIVER_XDC = "booley_synth_waivers.xdc"
 FINDINGS_FILE = "booley_structural_findings.txt"
 
-_MARKER = "# Booley: Synth Waiver structural trace (synth-waivers Feature Flag)."
+_MARKER = "# Booley: Synth Waiver structural trace."
 _LINE_TAG = "BOOLEY_STRUCTURAL"
 _MODULE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 
