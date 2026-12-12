@@ -9,13 +9,12 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
-from typing import Protocol
 
 from booley.config.sandbox import project_image_name_for_identity
 from booley.core.boundary import BoundaryError
@@ -56,14 +55,6 @@ _WIN_REPARSE_LINK_TAGS = frozenset({0xA000000C, 0xA0000003})
 
 class ImageContractError(RuntimeError):
     """Invalid schema-1 Sandbox Image contract input, label, or decoded metadata."""
-
-
-class StagedRevalidationError(ImageContractError):
-    """Pre-downtime revalidation detected recipe drift, parent drift, or missing artifact."""
-
-
-class TagAdoptionRollbackError(ImageContractError):
-    """Tag adoption failed and one or more prior managed tags could not be restored."""
 
 
 class SandboxFlavor(StrEnum):
@@ -157,42 +148,6 @@ class ImageContractMetadata:
 
 
 @dataclass(frozen=True, slots=True)
-class ReusedLayer:
-    """Unchanged managed ancestor revalidated before downtime without re-tagging."""
-
-    managed_tag: str
-    image_id: str
-    expected_inputs: LayerInputs
-
-
-@dataclass(frozen=True, slots=True)
-class StagedLayer:
-    """Untagged built image staged for pre-downtime revalidation and tag adoption."""
-
-    managed_tag: str
-    image_id: str
-    expected_inputs: LayerInputs
-    parent_tag: str | None = None
-    expected_parent_image_id: str | None = None
-
-
-class TagAdoptionPort(Protocol):
-    """Minimal Docker tag mutation boundary matching ``image_lifecycle.DockerPort``."""
-
-    def image_id(self, image: str) -> str | None: ...
-    def tag(self, source: str, target: str) -> None: ...
-    def remove_tag(self, image: str) -> None: ...
-
-
-@dataclass(frozen=True, slots=True)
-class AdoptionResult:
-    """Adopted managed tags and the prior image IDs captured before mutation."""
-
-    adopted: tuple[tuple[str, str], ...]
-    prior_tags: tuple[tuple[str, str | None], ...]
-
-
-@dataclass(frozen=True, slots=True)
 class ImageInventoryEntry:
     """One local daemon image reference row used for purge planning."""
 
@@ -227,11 +182,6 @@ _REQ_LAYERS = frozenset({ImageLayer.PROJECT_SUBSTRATE, ImageLayer.PROJECT_OVERLA
 def _check(ok: bool, msg: str) -> None:
     if not ok:
         raise ImageContractError(msg)
-
-
-def _reval(ok: bool, msg: str) -> None:
-    if not ok:
-        raise StagedRevalidationError(msg)
 
 
 def _hex64(value: str, name: str) -> str:
@@ -449,11 +399,6 @@ def verify_image_contract(metadata: ImageMetadata, expected: LayerInputs) -> Ima
     return decoded
 
 
-def untagged_build_flags(iidfile: Path) -> tuple[str, ...]:
-    """Return ``docker build`` flags for untagged ``--iidfile`` staging."""
-    return ("--iidfile", str(iidfile))
-
-
 def read_iidfile(path: Path) -> str:
     """Read and validate the local Docker image ID written by ``--iidfile``."""
     try:
@@ -462,161 +407,6 @@ def read_iidfile(path: Path) -> str:
         raise ImageContractError(f"could not read iidfile {path}: {exc}") from exc
     _check(is_local_image_id(raw), f"malformed iidfile {path}: {raw!r}")
     return raw
-
-
-def _resolve_parent_id(
-    expected_inputs: LayerInputs, parent_tag: str | None, expected_parent_image_id: str | None
-) -> str | None:
-    if expected_inputs.layer is ImageLayer.RUNTIME_BASE:
-        _check(
-            parent_tag is None and expected_parent_image_id is None, "runtime-base forbids parent"
-        )
-        return None
-    if parent_tag is None:
-        _check(expected_parent_image_id is None, "expected_parent_image_id requires parent_tag")
-        return None
-    parent_ref = validate_parent_id(expected_inputs.layer, expected_inputs.parent_id)
-    assert parent_ref is not None
-    if parent_ref.kind is ParentIdKind.LOCAL_IMAGE_ID:
-        if expected_parent_image_id is None:
-            return parent_ref.canonical
-        _check(expected_parent_image_id == parent_ref.canonical, "parent image ID mismatch")
-        return expected_parent_image_id
-    ok = expected_parent_image_id is not None and is_local_image_id(expected_parent_image_id)
-    _check(ok, "registry parent requires local expected_parent_image_id")
-    return expected_parent_image_id
-
-
-def verify_staged_iidfile(
-    iidfile: Path,
-    *,
-    managed_tag: str,
-    expected_inputs: LayerInputs,
-    inspect: Callable[[str], ImageMetadata | None],
-    parent_tag: str | None = None,
-    expected_parent_image_id: str | None = None,
-) -> StagedLayer:
-    """Verify an untagged ``--iidfile`` build output against *expected_inputs*."""
-    resolved = _resolve_parent_id(expected_inputs, parent_tag, expected_parent_image_id)
-    image_id = read_iidfile(iidfile)
-    metadata = inspect(image_id)
-    _check(metadata is not None, f"staged image missing on daemon: {image_id}")
-    assert metadata is not None
-    _check(metadata.image_id == image_id, f"inspected image_id mismatch: {metadata.image_id!r}")
-    verify_image_contract(metadata, expected_inputs)
-    return StagedLayer(managed_tag, image_id, expected_inputs, parent_tag, resolved)
-
-
-def _reval_inputs(
-    tag: str, current_inputs: Callable[[str], LayerInputs], expected: LayerInputs, label: str
-) -> None:
-    try:
-        same = compute_input_hash(current_inputs(tag)) == compute_input_hash(expected)
-    except ImageContractError as exc:
-        raise StagedRevalidationError(f"{label} invalid for {tag}: {exc}") from exc
-    _reval(same, f"{label} changed: {tag}")
-
-
-def revalidate_staged_layers(
-    staged: Sequence[StagedLayer],
-    *,
-    current_inputs: Callable[[str], LayerInputs],
-    resolve_image_id: Callable[[str], str | None],
-    reused: Sequence[ReusedLayer] = (),
-) -> None:
-    """Verify staged and reused layers have not drifted before mutating managed tags."""
-    _reval(bool(staged), "staged layers must not be empty")
-    reused_ids: dict[str, str] = {}
-    for item in reused:
-        _reval(
-            item.managed_tag not in reused_ids and is_local_image_id(item.image_id),
-            f"invalid or duplicate reused layer {item.managed_tag!r} ({item.image_id!r})",
-        )
-        _reval(
-            resolve_image_id(item.managed_tag) == item.image_id,
-            f"reused drifted: {item.managed_tag}",
-        )
-        _reval_inputs(item.managed_tag, current_inputs, item.expected_inputs, "reused inputs")
-        reused_ids[item.managed_tag] = item.image_id
-    staged_tags: set[str] = set()
-    for item in staged:
-        _reval(
-            item.managed_tag not in staged_tags and item.managed_tag not in reused_ids,
-            f"duplicate or overlapping staged tag: {item.managed_tag!r}",
-        )
-        staged_tags.add(item.managed_tag)
-    seen: dict[str, str] = {}
-    for item in staged:
-        _revalidate_one(item, staged_tags, seen, reused_ids, current_inputs, resolve_image_id)
-        seen[item.managed_tag] = item.image_id
-
-
-def _revalidate_one(
-    item: StagedLayer,
-    staged_tags: set[str],
-    seen: dict[str, str],
-    reused_ids: dict[str, str],
-    current_inputs: Callable[[str], LayerInputs],
-    resolve_image_id: Callable[[str], str | None],
-) -> None:
-    _reval(is_local_image_id(item.image_id), f"invalid staged id: {item.image_id!r}")
-    try:
-        expected_parent = _resolve_parent_id(
-            item.expected_inputs, item.parent_tag, item.expected_parent_image_id
-        )
-    except ImageContractError as exc:
-        raise StagedRevalidationError(str(exc)) from exc
-    _reval_inputs(item.managed_tag, current_inputs, item.expected_inputs, "staged inputs")
-    if item.parent_tag is not None:
-        if item.parent_tag in staged_tags:
-            _reval(
-                item.parent_tag in seen,
-                f"parent {item.parent_tag} must precede {item.managed_tag}",
-            )
-            actual = seen[item.parent_tag]
-        elif item.parent_tag in reused_ids:
-            actual = reused_ids[item.parent_tag]
-        else:
-            actual = resolve_image_id(item.parent_tag)
-        _reval(actual == expected_parent, f"parent drifted: {item.parent_tag}")
-    _reval(resolve_image_id(item.image_id) == item.image_id, f"staged missing: {item.image_id}")
-
-
-def adopt_staged_layers(
-    staged: Sequence[StagedLayer],
-    *,
-    docker: TagAdoptionPort,
-    current_inputs: Callable[[str], LayerInputs],
-    reused: Sequence[ReusedLayer] = (),
-) -> AdoptionResult:
-    """Revalidate, then adopt managed tags in dependency order with rollback on failure."""
-    revalidate_staged_layers(
-        staged, current_inputs=current_inputs, resolve_image_id=docker.image_id, reused=reused
-    )
-    prior_tags = tuple((item.managed_tag, docker.image_id(item.managed_tag)) for item in staged)
-    touched: list[tuple[str, str | None]] = []
-    try:
-        for item, (_, prior_id) in zip(staged, prior_tags, strict=True):
-            touched.append((item.managed_tag, prior_id))
-            docker.tag(item.image_id, item.managed_tag)
-            _check(
-                docker.image_id(item.managed_tag) == item.image_id,
-                f"verify failed: {item.managed_tag}",
-            )
-    except BaseException as exc:
-        failures: list[str] = []
-        for tag, prior_id in reversed(touched):
-            try:
-                if prior_id is not None:
-                    docker.tag(prior_id, tag)
-                elif docker.image_id(tag) is not None:
-                    docker.remove_tag(tag)
-            except Exception as rb_exc:  # noqa: BLE001 -- finish restoring remaining tags
-                failures.append(f"{tag}: {rb_exc}")
-        if failures:
-            raise TagAdoptionRollbackError("rollback failed: " + "; ".join(failures)) from exc
-        raise
-    return AdoptionResult(tuple((item.managed_tag, item.image_id) for item in staged), prior_tags)
 
 
 def _is_live_tag(reference: str) -> bool:

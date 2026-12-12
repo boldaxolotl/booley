@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import re
 import subprocess
+import tempfile
 import tomllib
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
@@ -57,6 +59,7 @@ from booley.runtime.images.image_contract import (
     compute_input_hash,
     decode_image_contract,
     packaged_layer_inputs,
+    read_iidfile,
     repo_layer_inputs,
 )
 from booley.runtime.images.image_identity import (
@@ -275,10 +278,13 @@ class LifecyclePlan:
 
 @dataclass(frozen=True, slots=True)
 class PreparedImage:
-    """Verified transaction-scoped artifact and its realized ancestry."""
+    """Verified transaction-scoped artifact and its realized ancestry.
+
+    ``source_reference`` is the reference or image ID it was staged or reused as.
+    """
 
     reference: str
-    candidate_reference: str
+    source_reference: str
     image_id: str
     parent_artifact: str | None
     wheel_sha256: str | None = None
@@ -294,7 +300,7 @@ class TagSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class PreparedConvergence:
-    """Built and verified candidates which have not changed managed tags."""
+    """Staged or reused images, verified, not yet adopted onto managed tags."""
 
     plan: LifecyclePlan
     candidates: tuple[PreparedImage, ...]
@@ -342,27 +348,29 @@ class DockerPort(Protocol):
 
 
 class TransactionBuildPort(Protocol):
-    """Role-aware builder which never writes a managed image tag directly."""
+    """Role-aware builder: ``prepare`` returns a build's image ID (also written to *iidfile*).
+
+    A pull or runtime-base acquisition returns a reference instead. It never writes a managed tag.
+    """
 
     source_root: Path | None
 
-    def prepare(
-        self, node: ImageNode, *, candidate_reference: str, parent_reference: str | None
-    ) -> str: ...
+    def prepare(self, node: ImageNode, *, parent_reference: str | None, iidfile: Path) -> str: ...
 
 
-def _candidate_reference_is_transactional(reference: str) -> bool:
+def _is_transaction_tag(reference: str) -> bool:
+    """True for a transient tag: ``:parent`` now, ``:candidate`` as earlier releases recorded."""
     local_reference = reference.removeprefix("127.0.0.1:1/")
     return local_reference.startswith("booley-lifecycle-") and local_reference.endswith(
-        ":candidate"
+        (":candidate", ":parent")
     )
 
 
-def _discard_orphaned_candidates(docker: DockerPort, project: Path | str) -> None:
+def _release_orphaned_tags(docker: DockerPort, project: Path | str) -> None:
     """Release only transaction refs explicitly recorded for this Project."""
     refs = OwnedImages(project).refs
-    orphans = [ref for ref in refs if _candidate_reference_is_transactional(ref)]
-    _discard_candidate_references(orphans, docker, refs)
+    orphans = [ref for ref in refs if _is_transaction_tag(ref)]
+    _release_transient_tags(orphans, docker, refs)
     cleanup_owned_images(project, docker=docker)
 
 
@@ -377,7 +385,7 @@ def _record_name(identity: str) -> str:
 
 
 class OwnedImages:
-    """One Project's refresh-built image IDs and candidate refs; a str root is not resolved."""
+    """One Project's refresh-built image IDs and transient parent refs; a str root is not resolved."""
 
     def __init__(self, project: Path | str = "", *, name: str = "") -> None:
         identity = project if isinstance(project, str) else str(project.resolve())
@@ -411,12 +419,6 @@ class OwnedImages:
         self.store.ensure_directory()
         record = {"version": 1, "owned_ids": self.ids, "candidate_refs": self.refs}
         self.store.atomic_write_text(self.name, json.dumps(record) + "\n")
-
-    def acquire(self, docker: DockerPort, before: frozenset[str], refs: list[str]) -> None:
-        """Own the IDs this transaction's refs gained since *before*; reused bytes stay refs."""
-        staged = filter(_candidate_reference_is_transactional, refs)
-        found = {ref: image for ref in staged if (image := docker.image_id(ref))}
-        self.record(found, tuple(image for image in found.values() if image not in before))
 
 
 #: The reason cleanup_owned_images gives for an owned image a tag still names.
@@ -1395,9 +1397,9 @@ def _compatible_reference(node, docker):
     return None
 
 
-def _candidate_reference(transaction_id: str, node: ImageNode) -> str:
+def _parent_tag(transaction_id: str, node: ImageNode) -> str:
     role = node.role.value if node.role else "image"
-    return f"booley-lifecycle-{transaction_id}-{role}:candidate"
+    return f"booley-lifecycle-{transaction_id}-{role}:parent"
 
 
 def _verify_prepared_image(
@@ -1410,7 +1412,7 @@ def _verify_prepared_image(
 ) -> PreparedImage:
     metadata = docker.inspect(reference)
     if metadata is None:
-        raise ImageLifecycleError(f"prepared candidate {reference!r} disappeared")
+        raise ImageLifecycleError(f"{node.reference}: staged image {reference} disappeared")
     wheel_sha256 = metadata.label(LABEL_WHEEL_SHA256)
     if node.role in {ImageRole.WHEEL_OVERLAY, ImageRole.PROJECT_OVERLAY} and not wheel_sha256:
         raise ImageLifecycleError(f"prepared wheel overlay {reference!r} has no wheel SHA-256")
@@ -1419,7 +1421,9 @@ def _verify_prepared_image(
     if reason is not None:
         wrong = reason.message == _release_flavor_mismatch(node, metadata)
         kind = "is the wrong image" if wrong else "has invalid provenance"
-        raise ImageLifecycleError(f"prepared candidate {reference!r} {kind}: {reason.message}")
+        raise ImageLifecycleError(
+            f"{node.reference}: staged image {reference} {kind}: {reason.message}"
+        )
     if node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
         parent_artifact = metadata.label(LABEL_IMAGE_PARENT_ID)
     return PreparedImage(
@@ -1476,7 +1480,7 @@ def prepare(
     """Acquire and verify candidates without changing any managed image tag."""
     resolved_docker = docker or docker_adapter()
     identity = lifecycle_plan.project_root or HOST_IDENTITY
-    _discard_orphaned_candidates(resolved_docker, identity)
+    _release_orphaned_tags(resolved_docker, identity)
     transaction = uuid4().hex
     owned = OwnedImages(identity)
     try:
@@ -1489,29 +1493,34 @@ def prepare(
 def _prepare_upstream(lifecycle_plan, transaction_id, resolved_docker, resolved_builder, owned):
     prepared = []
     realized = {}
-    candidate_references = []
+    pulled: dict[str, str | None] = {}
+    parents = {node.parent for node in lifecycle_plan.nodes}
     try:
         for node, step in zip(lifecycle_plan.nodes, lifecycle_plan.steps, strict=True):
-            acquired, candidates = _prepare_node(
-                node, step, transaction_id, realized, resolved_docker, resolved_builder, owned
+            image = _prepare_node(
+                node,
+                step,
+                transaction_id,
+                realized,
+                resolved_docker,
+                resolved_builder,
+                owned,
+                pulled,
+                is_parent=node.reference in parents,
             )
-            prepared.append(acquired)
-            realized[node.reference] = acquired
-            candidate_references.extend(candidates)
+            prepared.append(image)
+            realized[node.reference] = image
     except BaseException:
-        expected = {image.candidate_reference: image.image_id for image in prepared}
-        _discard_candidate_references(
-            candidate_references, resolved_docker, {**expected, **owned.refs}
-        )
+        _release_transient_tags([*owned.refs, *pulled], resolved_docker, {**pulled, **owned.refs})
         raise
     return prepared
 
 
-def _discard_candidate_references(references, docker, expected, *, checked=()) -> None:
-    """Check every candidate tag identity before any mutation, then release *references*."""
-    actual = {ref: docker.image_id(ref) for ref in dict.fromkeys([*checked, *references])}
+def _release_transient_tags(references, docker, expected) -> None:
+    """Check every transient tag's identity before any mutation, then release *references*."""
+    actual = {ref: docker.image_id(ref) for ref in references}
     if any(image not in {None, expected.get(ref)} for ref, image in actual.items()):
-        raise ImageLifecycleError("candidate reference changed before cleanup; preserved")
+        raise ImageLifecycleError("transient reference changed before cleanup; preserved")
     for reference in references:
         if actual[reference] is not None:
             docker.remove_tag(reference)
@@ -1529,6 +1538,19 @@ def _prepare_graph(lifecycle_plan, transaction_id, resolved_docker, resolved_bui
     return PreparedConvergence(lifecycle_plan, tuple(prepared), prior_tags)
 
 
+def _build_untagged(node, parent_reference, docker, builder, owned) -> str:
+    """Build *node* by ``--iidfile``; own the image ID even when the build did not return."""
+    before = docker.image_ids()
+    with tempfile.TemporaryDirectory(prefix="booley-image-id-") as directory:
+        iidfile = Path(directory) / "iid"
+        try:
+            return builder.prepare(node, parent_reference=parent_reference, iidfile=iidfile)
+        finally:
+            with contextlib.suppress(ImageContractError):
+                built = read_iidfile(iidfile)
+                owned.record({}, () if built in before else (built,))
+
+
 def _prepare_node(
     node: ImageNode,
     step: PlanStep,
@@ -1537,11 +1559,14 @@ def _prepare_node(
     docker: DockerPort,
     builder: TransactionBuildPort,
     owned: OwnedImages,
-) -> tuple[PreparedImage, tuple[str, ...]]:
+    pulled: dict[str, str | None],
+    *,
+    is_parent: bool,
+) -> PreparedImage:
     # A reused image was judged current by planning, so verify it by the same inputs.
     root = builder.source_root if step.action is PlanAction.BUILD else _planning_source_root()
     parent = realized.get(node.parent or "")
-    parent_reference = parent.candidate_reference if parent else node.parent
+    parent_reference = parent.source_reference if parent else node.parent
     parent_artifact = (
         parent.image_id if parent else docker.image_id(node.parent) if node.parent else None
     )
@@ -1551,38 +1576,24 @@ def _prepare_node(
             identity = docker.image_id(source)
             if identity is None:
                 raise ImageLifecycleError("selected external image disappeared before preparation")
-            return PreparedImage(node.reference, source, identity, None), ()
-        verified = _verify_prepared_image(node, source, parent_artifact, docker, source_root=root)
-        if source != node.reference:
-            candidate = _candidate_reference(transaction_id, node)
-            docker.tag(verified.image_id, candidate)
-            owned.record({candidate: verified.image_id})
-            return replace(verified, reference=node.reference, candidate_reference=candidate), (
-                candidate,
-            )
-        return replace(verified, reference=node.reference), ()
-    candidate = _candidate_reference(transaction_id, node)
-    candidates, before = [candidate], docker.image_ids()
-    expected: dict[str, str] = {}
-    try:
-        built = builder.prepare(
-            node, candidate_reference=candidate, parent_reference=parent_reference
-        )
-        if built not in candidates and built != node.reference:
-            candidates.append(built)
-        if identity := docker.image_id(built):
-            expected[built] = identity
-        owned.acquire(docker, before, candidates)
-        verified = _verify_prepared_image(node, built, parent_artifact, docker, source_root=root)
-        return verified, tuple(candidates)
-    except BaseException:
-        owned.acquire(docker, before, candidates)  # idempotent; records a failed build's refs
-        _discard_candidate_references(candidates, docker, {**expected, **owned.refs})
-        raise
+            return PreparedImage(node.reference, source, identity, None)
+        return _verify_prepared_image(node, source, parent_artifact, docker, source_root=root)
+    built = _build_untagged(node, parent_reference, docker, builder, owned)
+    if built != node.reference and not is_local_image_id(built):
+        pulled[built] = docker.image_id(built)  # a registry tag the pull made; failure releases it
+    staged = _verify_prepared_image(node, built, parent_artifact, docker, source_root=root)
+    if not (is_parent and is_local_image_id(built)):
+        return staged
+    # BuildKit cannot read an untagged parent, so a later build gets one recorded transient tag.
+    # It stays until the run adopts or aborts: removing an image's last tag deletes the image.
+    tag = _parent_tag(transaction_id, node)
+    owned.record({tag: staged.image_id})
+    docker.tag(staged.image_id, tag)
+    return replace(staged, source_reference=tag)
 
 
 def validate(prepared: PreparedConvergence, *, docker: DockerPort | None = None) -> None:
-    """Revalidate inputs and candidate identities before external downtime."""
+    """Revalidate inputs and every staged or reused image before external downtime."""
     resolved_docker = docker or docker_adapter()
     root = prepared.plan.project_root
     if root is None:
@@ -1600,34 +1611,44 @@ def validate(prepared: PreparedConvergence, *, docker: DockerPort | None = None)
                 _input_snapshot_mapping(current),
             )
         )
-    for image in prepared.candidates:
-        if image.candidate_reference == image.reference:
-            if resolved_docker.image_id(image.reference) != image.image_id:
-                raise ImageLifecycleError(
-                    f"immutable dependency {image.reference!r} changed before commit"
-                )
-            continue
-        if resolved_docker.image_id(image.candidate_reference) != image.image_id:
-            raise ImageLifecycleError(
-                f"prepared candidate {image.candidate_reference!r} changed before commit"
-            )
+    realized: dict[str, PreparedImage] = {}
+    for node, image in zip(nodes, prepared.candidates, strict=True):
+        _revalidate_image(node, image, realized, resolved_docker)
+        realized[node.reference] = image
+
+
+def _revalidate_image(
+    node: ImageNode, image: PreparedImage, realized: dict[str, PreparedImage], docker: DockerPort
+) -> None:
+    source = image.source_reference
+    # A bare image ID cannot be retagged; its disappearance is reported by the verification below.
+    if not is_local_image_id(source) and docker.image_id(source) != image.image_id:
+        raise ImageLifecycleError(f"{source} now names another image; nothing was adopted")
+    if node.role is ImageRole.EXTERNAL:
+        return
+    parent = realized.get(node.parent or "")
+    parent_id = (
+        parent.image_id if parent else docker.image_id(node.parent) if node.parent else None
+    )
+    _verify_prepared_image(
+        node, image.image_id, parent_id, docker, source_root=_planning_source_root()
+    )
 
 
 def abort(prepared: PreparedConvergence, *, docker: DockerPort | None = None) -> None:
     """Discard transaction references without disturbing managed tags."""
     resolved_docker = docker or docker_adapter()
     expected = {
-        image.candidate_reference: image.image_id
+        image.source_reference: image.image_id
         for image in prepared.candidates
-        if image.candidate_reference != image.reference
+        if _is_transaction_tag(image.source_reference)
     }
-    releases = [ref for ref in expected if ref.startswith("booley-lifecycle-")]
-    _discard_candidate_references(releases, resolved_docker, expected, checked=expected)
+    _release_transient_tags(list(expected), resolved_docker, expected)
     cleanup_owned_images(prepared.plan.project_root or HOST_IDENTITY, docker=resolved_docker)
 
 
 def commit(prepared: PreparedConvergence, *, docker: DockerPort | None = None) -> LifecycleResult:
-    """Revalidate inputs and atomically adopt verified candidates in graph order."""
+    """Revalidate, then adopt each staged or reused image onto its managed tag in graph order."""
     resolved_docker = docker or docker_adapter()
     try:
         validate(prepared, docker=resolved_docker)
@@ -1637,7 +1658,7 @@ def commit(prepared: PreparedConvergence, *, docker: DockerPort | None = None) -
     changed: list[str] = []
     try:
         for step, image in zip(prepared.plan.steps, prepared.candidates, strict=True):
-            if step.action is PlanAction.REUSE and image.candidate_reference == image.reference:
+            if step.action is PlanAction.REUSE and image.source_reference == image.reference:
                 continue
             resolved_docker.tag(image.image_id, image.reference)
             if resolved_docker.image_id(image.reference) != image.image_id:
@@ -1650,9 +1671,9 @@ def commit(prepared: PreparedConvergence, *, docker: DockerPort | None = None) -
         )
         if failures:
             raise ImageLifecycleError(
-                "candidate adoption failed and prior tags could not be restored: "
-                + "; ".join(failures)
+                "tag adoption failed and prior tags could not be restored: " + "; ".join(failures)
             ) from exc
+        abort(prepared, docker=resolved_docker)
         raise
     final = prepared.candidates[-1]
     abort(prepared, docker=resolved_docker)

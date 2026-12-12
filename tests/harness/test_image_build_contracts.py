@@ -395,7 +395,7 @@ class Builder:
     source_root = None  # an installed wheel has no verified checkout
 
     def __init__(self, docker, project): self.docker, self.project = docker, project
-    def prepare(self, node, *, candidate_reference, parent_reference):
+    def prepare(self, node, *, parent_reference, iidfile):
         labels = _retained_labels(node)
         if node.acquisition_policy is lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY:
             labels.update({
@@ -415,10 +415,13 @@ class Builder:
             )
             labels.update(build_contract_labels(inputs))
             labels[lifecycle.LABEL_WHEEL_SHA256] = self.docker.images[parent_reference][1].get(lifecycle.LABEL_WHEEL_SHA256)
-        self.docker.images[candidate_reference] = (
-            "sha256:" + f"{len(self.docker.images) + 1:064x}", labels
-        )
-        return candidate_reference
+        built = "sha256:" + f"{len(self.docker.images) + 1:064x}"
+        if node.acquisition_policy is lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY:
+            self.docker.images[node.reference] = (built, labels)
+            return node.reference
+        self.docker.images[built] = (built, labels)
+        iidfile.write_text(built, encoding="utf-8")
+        return built
 
 docker = Docker()
 build_execution._docker_adapter = lambda: docker
