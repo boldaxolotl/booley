@@ -1174,6 +1174,7 @@ def expected_layer_inputs(
             )
         elif role in {ImageRole.PROJECT_SUBSTRATE, ImageRole.PROJECT_OVERLAY}:
             inputs = _project_layer_inputs(node, parent_id)
+            compute_input_hash(inputs)
         elif role is ImageRole.RUNTIME_BASE and source_root is not None:
             inputs = repo_layer_inputs(source_root, ImageLayer.RUNTIME_BASE)
         elif (
@@ -1190,7 +1191,6 @@ def expected_layer_inputs(
             )
         else:
             return None
-        compute_input_hash(inputs)
     except ImageContractError as exc:
         raise ImageLifecycleError(f"{node.reference} build inputs rejected: {exc}") from exc
     return inputs
@@ -1406,7 +1406,7 @@ def _verify_prepared_image(
     parent_artifact: str | None,
     docker: DockerPort,
     *,
-    source_root: Path | None = None,
+    source_root: Path | None,
 ) -> PreparedImage:
     metadata = docker.inspect(reference)
     if metadata is None:

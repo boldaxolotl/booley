@@ -613,7 +613,7 @@ def test_incremental_plan_propagates_standard_change_only_to_descendants(
     root = _project(tmp_path, "booley-sandbox-riscv")
     docker = FakeDocker({})
     package_root, docker_dir = _source_recipe_tree(tmp_path, "package")
-    monkeypatch.setattr(lifecycle, "docker_data_dir", lambda: docker_dir)
+    monkeypatch.setattr(lifecycle, "docker_data_dir", lambda: docker_dir)  # boundary: package data
     _wire(monkeypatch, docker)
     initial = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
     _install_planned_graph(docker, initial.nodes)
@@ -1109,7 +1109,9 @@ def test_prepare_refuses_inconsistent_build_output(
         drifted_root, drifted_docker = _source_recipe_tree(tmp_path, "drifted-package")
         verible = drifted_root / "src" / "booley" / "data" / "edalize" / "verible.py"
         verible.write_text("# drifted\n", encoding="utf-8", newline="\n")
-        monkeypatch.setattr(lifecycle, "docker_data_dir", lambda: drifted_docker)
+        monkeypatch.setattr(  # boundary: package data
+            lifecycle, "docker_data_dir", lambda: drifted_docker
+        )
     changes = {key: knobs.pop(key) for key in ("parent", "role") if key in knobs}
     if changes:
         planned = replace(
@@ -1292,7 +1294,9 @@ def _check_verify_prepared(docker: FakeDocker, planned: lifecycle.LifecyclePlan)
     node = planned.nodes[-1]
     parent_id = docker.image_id(node.parent)
     docker.reads.clear()
-    prepared = lifecycle._verify_prepared_image(node, node.reference, parent_id, docker)
+    prepared = lifecycle._verify_prepared_image(
+        node, node.reference, parent_id, docker, source_root=None
+    )
     assert prepared.image_id == docker.images[node.reference][0]
     return node.reference
 
@@ -2005,9 +2009,11 @@ def _installed_shipped_chain(
 
     package_root, docker_dir = _source_recipe_tree(tmp_path, "package")
     source_root, _source_docker = _source_recipe_tree(tmp_path, "build-checkout")
-    monkeypatch.setattr(build_execution, "docker_data_dir", lambda: docker_dir)
-    monkeypatch.setattr(lifecycle, "docker_data_dir", lambda: docker_dir)
-    monkeypatch.setattr(
+    monkeypatch.setattr(  # boundary: package data
+        build_execution, "docker_data_dir", lambda: docker_dir
+    )
+    monkeypatch.setattr(lifecycle, "docker_data_dir", lambda: docker_dir)  # boundary: package data
+    monkeypatch.setattr(  # boundary: the installed distribution
         booley,
         "version_attribution",
         VersionAttribution(
