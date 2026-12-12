@@ -34,11 +34,10 @@ def discovery(project: Path, focus: str = "bugs") -> EndpointOutcome:
 
 
 def test_verify_is_an_unknown_option(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    argv = ["--work-dir", str(tmp_path), "--verify"]
     with pytest.raises(SystemExit) as raised:
-        ReviewerSpecialist().parse_args(argv)
+        ReviewerSpecialist().parse_args(["--verify"])
     assert raised.value.code == 2
-    assert "unrecognized arguments" in capsys.readouterr().err
+    assert "unrecognized arguments: --verify" in capsys.readouterr().err
 
 
 def test_mcp_schema_refuses_verify() -> None:

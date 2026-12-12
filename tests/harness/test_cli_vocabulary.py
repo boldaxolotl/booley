@@ -189,6 +189,12 @@ def test_project_conflicts_and_exclusions(projects, argv, diagnostic, monkeypatc
             ["doctor", "--project-root", "../b"], "--project-root", id="doctor-project-root"
         ),
         pytest.param(["host", "doctor", "-p", "../b"], "-p", id="host-doctor-p"),
+        pytest.param(["doctor", "-p", "../b"], "-p", id="doctor-p"),
+        pytest.param(
+            ["host", "doctor", "--project-root", "../b"],
+            "--project-root",
+            id="host-doctor-project-root",
+        ),
         pytest.param(
             ["cleanup", "--project-root=../b", "preview", "--run-id", "r"],
             "--project-root=../b",

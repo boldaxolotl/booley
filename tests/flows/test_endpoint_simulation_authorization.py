@@ -83,10 +83,7 @@ def test_invalid_pre_run_commands_refuse_in_preflight(
     # Private seam: Target preparation needs a resolved FuseSoC core; the stubs keep the test
     # on the preflight knob.
     flow._args = SimpleNamespace(
-        mode=SimulationMode.SIMULATE,
-        work_dir=tmp_path,
-        coverage=False,
-        resume_from=None,
+        mode=SimulationMode.SIMULATE, work_dir=tmp_path, coverage=False, resume_from=None
     )
     monkeypatch.setattr(  # boundary: skips Target resolution; this test drives authorization only
         flow, "_selected_target_handles", lambda: (handle,)
