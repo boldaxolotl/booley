@@ -25,20 +25,34 @@ from booley.runtime.images import (
 )
 from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.images.image_contract import (
+    LABEL_IMAGE_INPUT_HASH,
+    LABEL_IMAGE_PARENT_ID,
+    LABEL_IMAGE_SCHEMA,
     ImageLayer,
     LayerInputs,
     SandboxFlavor,
+    build_contract_labels,
     collect_context_digests,
     compute_input_hash,
+    repo_layer_inputs,
 )
 from booley.runtime.images.image_identity import ImageMetadata
-from booley.runtime.images.image_provenance import ENV_SANDBOX_FLAVOR, LABEL_PAYLOAD_FINGERPRINT
+from booley.runtime.images.image_provenance import (
+    ENV_SANDBOX_FLAVOR,
+    LABEL_PAYLOAD_FINGERPRINT,
+    PARENT_ARTIFACT_REGISTRY_DIGEST,
+)
 from booley.runtime.version_attribution import VersionOrigin
 from tests.conftest import symlink_or_skip
 from tests.fake_docker_executable import FakeDocker as FakeDockerCli
 from tests.fake_docker_executable import image_row, install_fake_docker
 from tests.python_modules import set_importable
 from tests.subprocess_budget import run_bounded_child
+
+
+def _recorded_parent(labels: dict[str, str]) -> str:
+    """The parent a fake image records: the schema-1 ``parent-id``, else the v3 label."""
+    return labels.get(LABEL_IMAGE_PARENT_ID, labels.get(lifecycle.LABEL_PARENT_ARTIFACT, ""))
 
 
 class FakeDocker:
@@ -80,7 +94,7 @@ class FakeDocker:
                 break
             seen.add(record[0])
             chain.insert(0, record[0])
-            image = record[1].get(lifecycle.LABEL_PARENT_ARTIFACT, "")
+            image = _recorded_parent(record[1])
         return tuple(chain)
 
     def repo_digests(self, image: str) -> tuple[str, ...]:
@@ -107,9 +121,7 @@ class FakeDocker:
         self.images[target] = source_record
 
     def remove_tag(self, image: str) -> None:
-        parents = {
-            labels.get(lifecycle.LABEL_PARENT_ARTIFACT) for _id, labels in self.images.values()
-        }
+        parents = {_recorded_parent(labels) for _id, labels in self.images.values()}
         if image in self.used_image_ids or image in parents:
             raise lifecycle.ImageLifecycleError(f"conflict: unable to delete {image}")
         self.mutations.append(("remove_tag", image))
@@ -271,16 +283,102 @@ def _node_labels(node: lifecycle.ImageNode) -> dict[str, str]:
     return labels
 
 
-def _install_planned_graph(docker: FakeDocker, nodes: tuple[lifecycle.ImageNode, ...]) -> None:
+_UNSET: Path = Path("<planner's own tree>")
+_NO_CONTEXT = Path("<no Project Docker directory>")
+_WHEEL_SOURCE = "c" * 64  # the pinned wheel-source fingerprint; schema-1 hashes need 64 hex
+
+
+def _contract_labels(
+    node: lifecycle.ImageNode,
+    parent_id: str | None,
+    flavor: SandboxFlavor,
+    *,
+    source_tree: Path | None = _UNSET,
+    package_tree: Path = _UNSET,
+    docker_dir: Path | None = None,
+) -> dict[str, str]:
+    """The schema-1 labels `build.sh` gives *node*, computed only from the contract module.
+
+    *source_tree* holds the runtime base and wheel-overlay inputs (None: not computable);
+    *package_tree* is repository-shaped around the packaged substrate recipes. Both default
+    to what the planner reads. An image without computable inputs gets a zero hash.
+    """
+    if source_tree is _UNSET:
+        source_tree = booley.version_attribution.source_root
+    if package_tree is _UNSET:
+        package_tree = lifecycle.docker_data_dir().parents[3]
+    layer = ImageLayer(node.role.value)
+    inputs = None
+    if layer is ImageLayer.RUNTIME_BASE and source_tree is not None:
+        inputs = repo_layer_inputs(source_tree, layer)
+    elif layer in {ImageLayer.STANDARD_SUBSTRATE, ImageLayer.RISCV_SUBSTRATE}:
+        inputs = repo_layer_inputs(package_tree, layer, parent_id=parent_id)
+    elif (
+        layer is ImageLayer.WHEEL_OVERLAY
+        and source_tree is not None
+        and node.acquisition_policy is not lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY
+    ):
+        inputs = repo_layer_inputs(
+            source_tree,
+            layer,
+            flavor=flavor,
+            parent_id=parent_id,
+            wheel_source_fingerprint=node.wheel_source_fingerprint,
+        )
+    elif layer in {ImageLayer.PROJECT_SUBSTRATE, ImageLayer.PROJECT_OVERLAY}:
+        if docker_dir is None:
+            docker_dir = node.recipe.parent if node.recipe.name == "Dockerfile" else _NO_CONTEXT
+        digests = collect_context_digests(
+            docker_dir, overrides={name: body.encode() for name, body in node.generated_files}
+        )
+        inputs = LayerInputs(
+            layer,
+            flavor,
+            digests["Dockerfile"]
+            if layer is ImageLayer.PROJECT_SUBSTRATE
+            else file_sha256(node.recipe),
+            context_file_digests=digests,
+            parent_id=parent_id,
+            requirements_sha256=digests["requirements.txt"] if node.generated_files else None,
+        )
+    if inputs is not None:
+        return build_contract_labels(inputs)
+    labels = {LABEL_IMAGE_SCHEMA: "1", LABEL_IMAGE_INPUT_HASH: "0" * 64}
+    if parent_id is not None:
+        labels[LABEL_IMAGE_PARENT_ID] = parent_id
+    return labels
+
+
+def _node_flavor(node: lifecycle.ImageNode, inherited: SandboxFlavor) -> SandboxFlavor:
+    """RISC-V from the riscv-substrate node on, or for a ``booley-sandbox-riscv`` release."""
+    riscv = node.role is _ROLE.RISCV_SUBSTRATE or "booley-sandbox-riscv" in {
+        node.published_reference,
+        node.reference,
+    }
+    return SandboxFlavor.RISCV if riscv else inherited
+
+
+def _install_planned_graph(
+    docker: FakeDocker,
+    nodes: tuple[lifecycle.ImageNode, ...],
+    *,
+    source_tree: Path | None = _UNSET,
+) -> None:
+    flavor = SandboxFlavor.STANDARD
     for index, node in enumerate(nodes, start=1):
         image_id = f"sha256:{index:064x}"
+        flavor = _node_flavor(node, flavor)
         labels = _node_labels(node)
         labels[lifecycle.LABEL_BUILD_ORIGIN] = "local"
+        parent_id = docker.image_id(node.parent) if node.parent is not None else None
         if node.parent is not None:
-            labels[lifecycle.LABEL_PARENT_ARTIFACT] = docker.image_id(node.parent) or ""
+            labels[lifecycle.LABEL_PARENT_ARTIFACT] = parent_id or ""
             labels[lifecycle.LABEL_PARENT_ARTIFACT_KIND] = lifecycle.PARENT_ARTIFACT_LOCAL_IMAGE_ID
         if node.role is lifecycle.ImageRole.WHEEL_OVERLAY:
             labels[lifecycle.LABEL_WHEEL_SHA256] = "f" * 64
+        labels.update(_contract_labels(node, parent_id, flavor, source_tree=source_tree))
+        if flavor is SandboxFlavor.RISCV:
+            docker.environments[image_id] = RISCV_ENVIRONMENT
         docker.images[node.reference] = (image_id, labels)
 
 
@@ -289,6 +387,8 @@ class TransactionBuilder:
     def __init__(self, docker: FakeDocker) -> None:
         self.docker = docker
         self.built: list[tuple[lifecycle.ImageRole, str | None]] = []
+        self.source_root = booley.version_attribution.source_root
+        self.docker_dir: Path | None = None  # the Project Docker directory, when a test has one
 
     def prepare(self, node, *, candidate_reference: str, parent_reference: str | None) -> str:
         parent_id = self.docker.image_id(parent_reference) if parent_reference else None
@@ -304,6 +404,11 @@ class TransactionBuilder:
             labels[lifecycle.LABEL_WHEEL_SHA256] = (
                 self.docker.images[parent_reference][1].get(lifecycle.LABEL_WHEEL_SHA256) or ""
             )
+        riscv = self.docker.environments.get(parent_id or "") == RISCV_ENVIRONMENT
+        flavor = _node_flavor(node, SandboxFlavor.RISCV if riscv else SandboxFlavor.STANDARD)
+        labels.update(_contract_labels(node, parent_id, flavor, docker_dir=self.docker_dir))
+        if flavor is SandboxFlavor.RISCV:
+            self.docker.environments[image_id] = RISCV_ENVIRONMENT
         self.docker.images[candidate_reference] = (image_id, labels)
         self.built.append((node.role, parent_id))
         return candidate_reference
@@ -336,28 +441,47 @@ def _check_project(
     return lifecycle.planned_result(observed, docker)
 
 
-def _source_recipe_tree(tmp_path: Path) -> tuple[Path, Path]:
-    source_root = tmp_path / "source"
+def _source_recipe_tree(tmp_path: Path, name: str = "source") -> tuple[Path, Path]:
+    """A repository-shaped tree: a source checkout, or an installed package's data."""
+    source_root = tmp_path / name
     docker_dir = source_root / "src" / "booley" / "data" / "docker"
     docker_dir.mkdir(parents=True)
-    (source_root / "pyproject.toml").write_text("[project]\nname='booley'\n", encoding="utf-8")
+    (source_root / "pyproject.toml").write_text(
+        "[project]\nname = 'booley'\ndependencies = []\n", encoding="utf-8", newline="\n"
+    )
     (docker_dir / "Dockerfile.riscv").write_text("FROM booley-sandbox\n", encoding="utf-8")
+    for recipe, body in (
+        ("Dockerfile.base", "FROM scratch\n"),
+        ("Dockerfile.substrate", "FROM booley-runtime-base\n"),
+        ("Dockerfile.wheel", "FROM booley-substrate\n"),
+    ):
+        (docker_dir / recipe).write_text(body, encoding="utf-8", newline="\n")
     (docker_dir / "stable-base-inputs.txt").write_text("pyproject.toml\n", encoding="utf-8")
     edalize = source_root / "src" / "booley" / "data" / "edalize" / "verible.py"
     edalize.parent.mkdir(parents=True)
     edalize.write_text("# adapter\n", encoding="utf-8")
     bwave = source_root / "crates" / "bwave"
-    for relative in ("Cargo.toml", "Cargo.lock", "src/lib.rs", "schema/query.json", "docs/a.md"):
+    for relative in (
+        "Cargo.toml",
+        "Cargo.lock",
+        "src/lib.rs",
+        "schema/query.json",
+        "docs/a.md",
+        "vendor/x",
+    ):
         path = bwave / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(relative + "\n", encoding="utf-8")
+        path.write_text(relative + "\n", encoding="utf-8", newline="\n")
+    validator = source_root / ".github" / "scripts" / "validate_installed_artifact.py"
+    validator.parent.mkdir(parents=True)
+    validator.write_text("# validator\n", encoding="utf-8", newline="\n")
     return source_root, docker_dir
 
 
 def pin_image_inputs(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    wheel: str | None = "wheel",
+    wheel: str | None = _WHEEL_SOURCE,
     contracts: lifecycle.ImageBuildContracts | None = None,
 ) -> None:
     """Pin the wheel-source fingerprint and, when given, the build contracts."""
@@ -389,7 +513,7 @@ def _wire(
             docker.images[lifecycle.BASE_IMAGE][1].setdefault(
                 lifecycle.LABEL_PARENT_ARTIFACT_KIND, lifecycle.PARENT_ARTIFACT_LOCAL_IMAGE_ID
             )
-    monkeypatch.setattr(lifecycle, "_expected_wheel_source_fingerprint", lambda: "wheel")
+    monkeypatch.setattr(lifecycle, "_expected_wheel_source_fingerprint", lambda: _WHEEL_SOURCE)
     monkeypatch.setattr(lifecycle, "_expected_version", lambda: "0.2.6")
     monkeypatch.setattr(docker_base_contract, "contract", lambda _root: "stable-contract")
     monkeypatch.setattr(lifecycle, "docker_adapter", lambda: docker)
@@ -413,7 +537,9 @@ def _wire(
     )
     docker.images[lifecycle.STABLE_RUNTIME_BASE_IMAGE] = (
         stable_id,
-        _node_labels(base) | {lifecycle.LABEL_BUILD_ORIGIN: "local"},
+        _node_labels(base)
+        | {lifecycle.LABEL_BUILD_ORIGIN: "local"}
+        | _contract_labels(base, None, SandboxFlavor.STANDARD),
     )
 
 
@@ -442,13 +568,13 @@ def test_incremental_plan_builds_only_wheel_overlay_for_python_change(
     root = _project(tmp_path)
     docker = FakeDocker({})
     _wire(monkeypatch, docker)
-    pin_image_inputs(monkeypatch, wheel="wheel-old")
+    pin_image_inputs(monkeypatch, wheel="1" * 64)
     initial = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
     _install_planned_graph(docker, initial.nodes)
     current = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
     assert all(step.action is lifecycle.PlanAction.REUSE for step in current.steps)
 
-    pin_image_inputs(monkeypatch, wheel="wheel-new")
+    pin_image_inputs(monkeypatch, wheel="2" * 64)
     refreshed = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
 
     assert [step.action for step in refreshed.steps] == [
@@ -486,14 +612,13 @@ def test_incremental_plan_propagates_standard_change_only_to_descendants(
 ) -> None:
     root = _project(tmp_path, "booley-sandbox-riscv")
     docker = FakeDocker({})
+    package_root, docker_dir = _source_recipe_tree(tmp_path, "package")
+    monkeypatch.setattr(lifecycle, "docker_data_dir", lambda: docker_dir)  # boundary: package data
     _wire(monkeypatch, docker)
     initial = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
     _install_planned_graph(docker, initial.nodes)
-    pin_image_inputs(
-        monkeypatch,
-        contracts=lifecycle.ImageBuildContracts(
-            runtime_base=initial.nodes[0].effective_inputs, standard_substrate="standard-new"
-        ),
+    (package_root / "src" / "booley" / "data" / "edalize" / "verible.py").write_text(
+        "# changed\n", encoding="utf-8", newline="\n"
     )
 
     refreshed = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
@@ -584,7 +709,7 @@ def test_prepare_uses_realized_parent_ids_and_commit_adopts_after_verification(
 
     assert result.changed_images == tuple(node.reference for node in planned.nodes[1:])
     assert result.selected_id == prepared.candidates[-1].image_id
-    assert result.wheel_source_fingerprint == "wheel"
+    assert result.wheel_source_fingerprint == _WHEEL_SOURCE
     assert result.wheel_sha256 == "e" * 64
 
 
@@ -630,6 +755,8 @@ def test_host_bootstrap_adopts_a_compatible_image_a_project_built(
     project = lifecycle.plan(lifecycle.ProjectImageScope(_project(tmp_path)), docker=docker)
     lifecycle.commit(lifecycle.prepare(project, docker=docker, builder=builder), docker=docker)
     built = len(builder.built)
+    for node in project.nodes[1:]:
+        docker.images[node.reference][1].update(_V3_DRIFT)
 
     checked = _reconcile_host(docker, lifecycle.Intent.CHECK)
     result = _reconcile_host(docker, lifecycle.Intent.ENSURE, builder=builder)
@@ -670,8 +797,8 @@ def test_parent_artifact_kind_is_part_of_reuse_ancestry(
     planned = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
     _install_planned_graph(docker, planned.nodes)
     child = planned.nodes[1].reference
-    docker.images[child][1][lifecycle.LABEL_PARENT_ARTIFACT_KIND] = (
-        lifecycle.PARENT_ARTIFACT_REGISTRY_DIGEST
+    docker.images[child][1][LABEL_IMAGE_PARENT_ID] = (
+        "ghcr.io/boldaxolotl/booley-sandbox-base@sha256:" + "d" * 64
     )
 
     refreshed = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
@@ -724,7 +851,7 @@ def docker_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleName
         capacity=[],
         wheels=1,
         wheel_built=True,
-        fingerprint="wheel",
+        fingerprint=_WHEEL_SOURCE,
         contracts=_BUILD_CONTRACTS,
         results={},
         labels={},
@@ -748,7 +875,15 @@ def docker_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleName
         if spec.parent_artifact:
             labels[lifecycle.LABEL_PARENT_ARTIFACT] = spec.parent_artifact
             labels[lifecycle.LABEL_PARENT_ARTIFACT_KIND] = lifecycle.PARENT_ARTIFACT_LOCAL_IMAGE_ID
-        docker.images[spec.image] = (f"sha256:{len(env.specs) + 40:064x}", labels)
+        image_id = f"sha256:{len(env.specs) + 40:064x}"
+        environment = (
+            RISCV_ENVIRONMENT
+            if spec.dockerfile.name == "Dockerfile.riscv"
+            else docker.environments.get(spec.parent_artifact or "")
+        )
+        if environment:
+            docker.environments[image_id] = environment
+        docker.images[spec.image] = (image_id, labels)
         return env.results.get(lifecycle.ImageRole(labels[lifecycle.LABEL_ARTIFACT_ROLE]), 0)
 
     def install_build_stubs() -> None:
@@ -871,6 +1006,25 @@ def test_prepare_builds_each_role_from_its_parent_candidate(
     assert candidates[-1].wheel_sha256 == _WHEEL_SHA256
     generated = {name: body.encode() for name, body in planned.nodes[3].generated_files}
     assert recipe.read_bytes() == generated["Dockerfile"]
+    source = booley.version_attribution.source_root
+    _assert_schema_one_labels(
+        specs[0].labels,
+        repo_layer_inputs(source, ImageLayer.STANDARD_SUBSTRATE, parent_id=candidates[0].image_id),
+    )
+    _assert_schema_one_labels(
+        specs[1].labels,
+        repo_layer_inputs(source, ImageLayer.RISCV_SUBSTRATE, parent_id=candidates[1].image_id),
+    )
+    _assert_schema_one_labels(
+        specs[3].labels,
+        repo_layer_inputs(
+            source,
+            ImageLayer.WHEEL_OVERLAY,
+            flavor=SandboxFlavor.RISCV,
+            parent_id=candidates[3].image_id,
+            wheel_source_fingerprint=_WHEEL_SOURCE,
+        ),
+    )
     digests = collect_context_digests(recipe.parent, overrides=generated)
     _assert_schema_one_labels(
         specs[2].labels,
@@ -881,6 +1035,33 @@ def test_prepare_builds_each_role_from_its_parent_candidate(
             context_file_digests=digests,
             parent_id=candidates[2].image_id,
             requirements_sha256=digests["requirements.txt"],
+        ),
+    )
+
+
+def test_prepare_labels_the_standard_chain_with_schema_one_inputs(
+    tmp_path: Path, docker_builds: SimpleNamespace
+) -> None:
+    planned = docker_builds.refresh_plan(_project(tmp_path))
+
+    prepared = build_execution.prepare_convergence(planned)
+
+    substrate, overlay = docker_builds.specs
+    source = booley.version_attribution.source_root
+    _assert_schema_one_labels(
+        substrate.labels,
+        repo_layer_inputs(
+            source, ImageLayer.STANDARD_SUBSTRATE, parent_id=prepared.candidates[0].image_id
+        ),
+    )
+    _assert_schema_one_labels(
+        overlay.labels,
+        repo_layer_inputs(
+            source,
+            ImageLayer.WHEEL_OVERLAY,
+            flavor=SandboxFlavor.STANDARD,
+            parent_id=prepared.candidates[1].image_id,
+            wheel_source_fingerprint=_WHEEL_SOURCE,
         ),
     )
 
@@ -903,17 +1084,34 @@ def test_prepare_builds_each_role_from_its_parent_candidate(
             id="standard-contract-drift",
         ),
         pytest.param(
+            {"packaged_drift": True},
+            "differs from the installed package data",
+            id="packaged-substrate-drift",
+        ),
+        pytest.param(
             {"parent": "missing:parent"}, "could not resolve prepared parent", id="parent"
         ),
         pytest.param({"role": lifecycle.ImageRole.EXTERNAL}, "unsupported image role", id="role"),
     ],
 )
 def test_prepare_refuses_inconsistent_build_output(
-    tmp_path: Path, docker_builds: SimpleNamespace, knobs: dict, message: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    docker_builds: SimpleNamespace,
+    knobs: dict,
+    message: str,
 ) -> None:
     planned = docker_builds.refresh_plan(_project(tmp_path))
     # A crafted plan reaches guards no real plan can: the wheel node names the change.
     knobs = dict(knobs)  # parametrize objects are reused when CI repeats a test
+    if knobs.pop("packaged_drift", False):
+        # The package data changed after planning: the checkout copies another verible.py.
+        drifted_root, drifted_docker = _source_recipe_tree(tmp_path, "drifted-package")
+        verible = drifted_root / "src" / "booley" / "data" / "edalize" / "verible.py"
+        verible.write_text("# drifted\n", encoding="utf-8", newline="\n")
+        monkeypatch.setattr(  # boundary: package data
+            lifecycle, "docker_data_dir", lambda: drifted_docker
+        )
     changes = {key: knobs.pop(key) for key in ("parent", "role") if key in knobs}
     if changes:
         planned = replace(
@@ -926,16 +1124,30 @@ def test_prepare_refuses_inconsistent_build_output(
         build_execution.prepare_convergence(planned)
 
 
+@pytest.mark.parametrize(
+    ("planted", "failure"),
+    [
+        pytest.param({LABEL_IMAGE_INPUT_HASH: "0" * 64}, "invalid provenance", id="input-hash"),
+        pytest.param({lifecycle.LABEL_RECIPE_FINGERPRINT: "drifted"}, None, id="v3-label-only"),
+    ],
+)
 def test_reconcile_planned_keeps_managed_tags_when_a_candidate_fails_verification(
-    tmp_path: Path, docker_builds: SimpleNamespace
+    tmp_path: Path, docker_builds: SimpleNamespace, planted: dict[str, str], failure: str | None
 ) -> None:
     root = _project(tmp_path)
     planned = docker_builds.refresh_plan(root)
     docker = docker_builds.docker
-    docker_builds.labels = {lifecycle.LABEL_RECIPE_FINGERPRINT: "drifted"}
+    docker_builds.labels = planted
     before = {node.reference: docker.image_id(node.reference) for node in planned.nodes}
 
-    with pytest.raises(lifecycle.ImageLifecycleError, match="invalid provenance"):
+    if failure is None:
+        result = harness_lifecycle.reconcile_planned(
+            lifecycle.ProjectImageScope(root), lifecycle.Intent.REFRESH
+        )
+        assert result.status is lifecycle.Status.CHANGED
+        assert docker.image_id(planned.selected_reference) != before[planned.selected_reference]
+        return
+    with pytest.raises(lifecycle.ImageLifecycleError, match=failure):
         harness_lifecycle.reconcile_planned(
             lifecycle.ProjectImageScope(root), lifecycle.Intent.REFRESH
         )
@@ -965,7 +1177,7 @@ def _release_puller(
     [
         pytest.param("verified", None, id="verified"),
         pytest.param("pull-fails", "could not pull", id="pull-fails"),
-        pytest.param("local-parent", "registry ancestry", id="local-parent"),
+        pytest.param("local-parent", "not digest-qualified", id="local-parent"),
         pytest.param("other-role", "no complete published", id="other-role"),
         pytest.param("other-flavor", "image is booley-sandbox-riscv", id="other-flavor"),
     ],
@@ -988,7 +1200,7 @@ def test_prepare_pulls_complete_release_and_refuses_other_roles(
     labels.pop(lifecycle.LABEL_LOGICAL_SELECTION_FINGERPRINT)
     labels[lifecycle.LABEL_WHEEL_SHA256] = "e" * 64
     if case == "local-parent":
-        labels[lifecycle.LABEL_PARENT_ARTIFACT_KIND] = lifecycle.PARENT_ARTIFACT_LOCAL_IMAGE_ID
+        labels[LABEL_IMAGE_PARENT_ID] = "sha256:" + "d" * 64
     if case == "other-role":
         planned = replace(
             planned, nodes=(replace(node, role=lifecycle.ImageRole.STANDARD_SUBSTRATE),)
@@ -1082,7 +1294,9 @@ def _check_verify_prepared(docker: FakeDocker, planned: lifecycle.LifecyclePlan)
     node = planned.nodes[-1]
     parent_id = docker.image_id(node.parent)
     docker.reads.clear()
-    prepared = lifecycle._verify_prepared_image(node, node.reference, parent_id, docker)
+    prepared = lifecycle._verify_prepared_image(
+        node, node.reference, parent_id, docker, source_root=None
+    )
     assert prepared.image_id == docker.images[node.reference][0]
     return node.reference
 
@@ -1117,6 +1331,16 @@ def test_descends_from_needs_both_images_and_a_nonempty_layer_prefix() -> None:
     assert not lifecycle.descends_from(image("a"), None)
 
 
+_V3_DRIFT = {
+    lifecycle.LABEL_RECIPE_FINGERPRINT: "changed",
+    lifecycle.LABEL_EFFECTIVE_INPUTS: "changed",
+    lifecycle.LABEL_LOGICAL_SELECTION_FINGERPRINT: "changed",
+    lifecycle.LABEL_ARTIFACT_ROLE: "project-overlay",
+    lifecycle.LABEL_BUILD_ORIGIN: "registry",
+    lifecycle.LABEL_PARENT_ARTIFACT_KIND: PARENT_ARTIFACT_REGISTRY_DIGEST,
+}
+
+
 def test_plan_and_prepare_reject_wrong_provenance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1125,11 +1349,26 @@ def test_plan_and_prepare_reject_wrong_provenance(
     final = planned.nodes[-1]
     labels = docker.images[final.reference][1]
 
-    labels[lifecycle.LABEL_RECIPE_FINGERPRINT] = "changed"
-    assert lifecycle.plan(scope, docker=docker).steps[-1].reason.code == "recipe-changed"
-    labels[lifecycle.LABEL_RECIPE_FINGERPRINT] = final.build.recipe_fingerprint
+    def reason() -> str:
+        return lifecycle.plan(scope, docker=docker).steps[-1].reason.code
+
+    labels.update(_V3_DRIFT)
+    assert reason() == "current"
+    labels[LABEL_IMAGE_INPUT_HASH] = "0" * 64
+    assert reason() == "inputs-changed"
+    labels[LABEL_IMAGE_INPUT_HASH] = _contract_labels(
+        final, labels[LABEL_IMAGE_PARENT_ID], SandboxFlavor.STANDARD
+    )[LABEL_IMAGE_INPUT_HASH]
+    labels[LABEL_IMAGE_PARENT_ID] = "sha256:" + "e" * 64
+    assert reason() == "parent-changed"
+    labels[LABEL_IMAGE_PARENT_ID] = docker.image_id(final.parent)
     labels.pop(lifecycle.LABEL_WHEEL_SHA256)
-    assert lifecycle.plan(scope, docker=docker).steps[-1].reason.code == "inputs-changed"
+    assert reason() == "inputs-changed"
+    # The parent can vanish after the parent step reused it; `plan` never reaches this.
+    missing = replace(final, parent="missing-parent")
+    gone = lifecycle._planned_reason(missing, docker, parent_invalid=False)
+    assert gone is not None and gone.code == "parent-changed"
+    assert "missing" in gone.message
 
     refresh = lifecycle.plan(scope, docker=docker, intent=lifecycle.Intent.REFRESH)
 
@@ -1236,17 +1475,8 @@ def test_official_release_plan_observes_only_selected_complete_image(
     # Private seam: the expected node is the planner's own release node; the
     # assertion below pins that the plan uses it unchanged.
     node = lifecycle._complete_release_node("booley-sandbox-riscv", contracts)
-    labels = _node_labels(node)
-    labels.update(
-        {
-            lifecycle.LABEL_BUILD_ORIGIN: "registry",
-            lifecycle.LABEL_PARENT_ARTIFACT_KIND: (lifecycle.PARENT_ARTIFACT_REGISTRY_DIGEST),
-            lifecycle.LABEL_PARENT_ARTIFACT: (
-                "ghcr.io/boldaxolotl/booley-sandbox-base@sha256:" + "d" * 64
-            ),
-            lifecycle.LABEL_WHEEL_SHA256: "e" * 64,
-        }
-    )
+    labels = _registry_labels(node, "ghcr.io/boldaxolotl/booley-sandbox-base@sha256:" + "d" * 64)
+    labels[lifecycle.LABEL_WHEEL_SHA256] = "e" * 64
     docker.images[node.reference] = ("sha256:" + "a" * 64, labels)
     docker.environments["sha256:" + "a" * 64] = RISCV_ENVIRONMENT
 
@@ -1425,7 +1655,8 @@ def _registry_labels(
         {
             lifecycle.LABEL_BUILD_ORIGIN: "registry",
             lifecycle.LABEL_PARENT_ARTIFACT: parent,
-            lifecycle.LABEL_PARENT_ARTIFACT_KIND: lifecycle.PARENT_ARTIFACT_REGISTRY_DIGEST,
+            lifecycle.LABEL_PARENT_ARTIFACT_KIND: PARENT_ARTIFACT_REGISTRY_DIGEST,
+            **_contract_labels(node, parent, _node_flavor(node, SandboxFlavor.STANDARD)),
             **(overrides or {}),
         }
     )
@@ -1483,9 +1714,33 @@ def test_host_base_without_current_provenance_schema_is_stale_and_rebuilt(
 
     _reconcile_host(docker, lifecycle.Intent.ENSURE)
 
-    assert docker.images[lifecycle.BASE_IMAGE][1][lifecycle.LABEL_SCHEMA] == (
-        lifecycle.PROVENANCE_SCHEMA
-    )
+    assert docker.images[lifecycle.BASE_IMAGE][1][LABEL_IMAGE_SCHEMA] == "1"
+
+
+def test_image_without_schema_one_labels_is_rebuilt_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    docker = FakeDocker({})
+    _wire(monkeypatch, docker)
+    _install_planned_graph(docker, lifecycle.plan(lifecycle.HostImageScope(), docker=docker).nodes)
+    for _image_id, labels in docker.images.values():
+        for name in (LABEL_IMAGE_SCHEMA, LABEL_IMAGE_INPUT_HASH, LABEL_IMAGE_PARENT_ID):
+            labels.pop(name, None)
+    builder = TransactionBuilder(docker)
+
+    checked = _reconcile_host(docker, lifecycle.Intent.CHECK)
+
+    assert checked.status is lifecycle.Status.STALE
+    assert any("older provenance labels" in item.message for item in checked.diagnostics)
+    assert not docker.mutations
+    assert not builder.built
+
+    ensured = _reconcile_host(docker, lifecycle.Intent.ENSURE, builder=builder)
+    built = len(builder.built)
+    again = _reconcile_host(docker, lifecycle.Intent.ENSURE, builder=builder)
+
+    assert ensured.status is lifecycle.Status.CHANGED
+    assert built == 3
+    assert again.status is lifecycle.Status.CURRENT
+    assert len(builder.built) == built
 
 
 def test_host_ensure_removes_all_bootstrap_release_tags_when_base_is_current(
@@ -1692,9 +1947,7 @@ def _wire_distribution_pull(
     import booley
     from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
 
-    docker_dir = tmp_path / "site-packages" / "booley" / "data" / "docker"
-    docker_dir.mkdir(parents=True, exist_ok=True)
-    (docker_dir / "Dockerfile.wheel").write_text("FROM booley-substrate\n", encoding="utf-8")
+    _package_root, docker_dir = _source_recipe_tree(tmp_path, "package")
     monkeypatch.setattr(build_execution, "docker_data_dir", lambda: docker_dir)
     monkeypatch.setattr(lifecycle, "docker_data_dir", lambda: docker_dir)
     monkeypatch.setattr(
@@ -1729,6 +1982,98 @@ def _wire_distribution_pull(
         build_execution, "_try_pull_image", pull
     )
     return docker, pulls
+
+
+_V3_PROVENANCE_LABELS = (
+    lifecycle.LABEL_SCHEMA,
+    lifecycle.LABEL_ARTIFACT_ROLE,
+    lifecycle.LABEL_EFFECTIVE_INPUTS,
+    lifecycle.LABEL_RECIPE_FINGERPRINT,
+    lifecycle.LABEL_BUILD_ORIGIN,
+    lifecycle.LABEL_PARENT_ARTIFACT,
+    lifecycle.LABEL_PARENT_ARTIFACT_KIND,
+    lifecycle.LABEL_LOGICAL_SELECTION_FINGERPRINT,
+)
+
+
+def _installed_shipped_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flavor: str
+) -> tuple[Path, FakeDocker, Path]:
+    """An installed distribution (no source checkout) holding the chain `build.sh` labels.
+
+    The substrates are labelled from the packaged tree the installation reads; the runtime
+    base and wheel overlay from a source tree the installation cannot read; no image carries
+    a v3 provenance label. Returns the Project root, Docker and the packaged tree root.
+    """
+    from booley.runtime.version_attribution import VersionAttribution
+
+    package_root, docker_dir = _source_recipe_tree(tmp_path, "package")
+    source_root, _source_docker = _source_recipe_tree(tmp_path, "build-checkout")
+    monkeypatch.setattr(  # boundary: package data
+        build_execution, "docker_data_dir", lambda: docker_dir
+    )
+    monkeypatch.setattr(lifecycle, "docker_data_dir", lambda: docker_dir)  # boundary: package data
+    monkeypatch.setattr(  # boundary: the installed distribution
+        booley,
+        "version_attribution",
+        VersionAttribution(
+            version="0.2.6", origin=VersionOrigin.DISTRIBUTION, distribution_name="booley-rtl"
+        ),
+    )
+    docker = FakeDocker({})
+    _wire(monkeypatch, docker)
+    pin_image_inputs(monkeypatch, contracts=_BUILD_CONTRACTS)
+    root = _project(tmp_path, flavor)
+    planned = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
+    _install_planned_graph(docker, planned.nodes, source_tree=source_root)
+    for _image_id, labels in docker.images.values():
+        for name in _V3_PROVENANCE_LABELS:
+            labels.pop(name, None)
+    return root, docker, package_root
+
+
+@pytest.mark.parametrize("flavor", [lifecycle.BASE_IMAGE, "booley-sandbox-riscv"])
+def test_installed_distribution_keeps_a_current_shipped_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flavor: str
+) -> None:
+    root, docker, _package_root = _installed_shipped_chain(tmp_path, monkeypatch, flavor)
+
+    checked = _check_project(root, docker)
+    planned = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
+
+    assert checked.status is lifecycle.Status.CURRENT
+    assert {step.reason.code for step in planned.steps} == {"current"}
+    assert not docker.mutations
+
+
+@pytest.mark.parametrize(
+    ("edited", "stale"),
+    [
+        pytest.param(
+            "src/booley/data/edalize/verible.py",
+            ("inputs-changed", "parent-changed", "parent-changed"),
+            id="verible-adapter",
+        ),
+        pytest.param(
+            "src/booley/data/docker/Dockerfile.riscv",
+            ("current", "inputs-changed", "parent-changed"),
+            id="riscv-recipe",
+        ),
+    ],
+)
+def test_installed_distribution_detects_a_changed_packaged_substrate_recipe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edited: str, stale: tuple[str, ...]
+) -> None:
+    root, docker, package_root = _installed_shipped_chain(
+        tmp_path, monkeypatch, "booley-sandbox-riscv"
+    )
+    assert _check_project(root, docker).status is lifecycle.Status.CURRENT
+
+    (package_root / edited).write_text("# edited recipe\n", encoding="utf-8", newline="\n")
+
+    planned = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
+    assert [step.reason.code for step in planned.steps] == ["current", *stale]
+    assert _check_project(root, docker).status is lifecycle.Status.STALE
 
 
 @pytest.mark.parametrize(
@@ -2110,43 +2455,28 @@ def test_project_recipe_fingerprint_includes_arbitrary_context_files(tmp_path, m
     assert lifecycle.plan(scope, docker=docker).steps[-1].action is lifecycle.PlanAction.BUILD
 
 
-_WHEEL_ROLE = {lifecycle.LABEL_ARTIFACT_ROLE: "wheel-overlay"}
-
-
 @pytest.mark.parametrize(
     ("labels", "code"),
     [
-        ({lifecycle.LABEL_BUILD_ORIGIN: "registry"}, "wrong-origin"),
-        (_WHEEL_ROLE, "topology-changed"),
-        ({**_WHEEL_ROLE, lifecycle.LABEL_SCHEMA: "legacy"}, "legacy-migration"),
-        ({**_WHEEL_ROLE, lifecycle.LABEL_SCHEMA: "1"}, "legacy-migration"),
-        ({**_WHEEL_ROLE, lifecycle.LABEL_SCHEMA: None}, "legacy-migration"),
+        ({LABEL_IMAGE_SCHEMA: None}, "legacy-migration"),
+        ({LABEL_IMAGE_SCHEMA: "2"}, "legacy-migration"),
+        ({LABEL_IMAGE_INPUT_HASH: "0" * 64}, "inputs-changed"),
+        ({LABEL_IMAGE_PARENT_ID: "sha256:" + "e" * 64}, "parent-changed"),
+        (_V3_DRIFT | {lifecycle.LABEL_SCHEMA: "legacy"}, "current"),
     ],
+    ids=["no-schema-1", "schema-2", "input-hash", "parent-id", "v3-labels-ignored"],
 )
 def test_plan_reports_why_the_selected_image_is_stale(tmp_path, monkeypatch, labels, code):
     root, docker, planned = _planned_kept_recipe(tmp_path, monkeypatch, _KEPT_RECIPE)
     terminal = docker.images[planned.nodes[-1].reference][1]
     terminal.update({name: value for name, value in labels.items() if value is not None})
-    if None in labels.values():
-        del terminal[lifecycle.LABEL_SCHEMA]
+    for name, value in labels.items():
+        if value is None:
+            del terminal[name]
 
     stale = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
 
     assert stale.steps[-1].reason.code == code
-
-
-def test_missing_parent_artifact_is_a_parent_change(tmp_path):
-    node = replace(
-        _incremental_node(tmp_path, lifecycle.ImageRole.STANDARD_SUBSTRATE),
-        parent="missing-parent",
-    )
-    docker = FakeDocker({node.reference: ("sha256:" + "a" * 64, _node_labels(node))})
-
-    # Private seam: `plan` marks a node stale when its parent step is, so a parent that
-    # vanishes after the parent step reused it is reachable only here.
-    reason = lifecycle._node_ancestry_reason(node, docker.inspect(node.reference), docker)
-
-    assert reason is not None and reason.code == "parent-changed"
 
 
 def test_release_project_overlay_retains_wheel_identity(tmp_path, monkeypatch):
@@ -2169,7 +2499,7 @@ def test_release_project_overlay_retains_wheel_identity(tmp_path, monkeypatch):
         lifecycle.ProjectImageScope(root), docker=docker, artifact_policy=policy
     )
     assert planned.nodes[-1].role is lifecycle.ImageRole.PROJECT_OVERLAY
-    assert planned.nodes[-1].wheel_source_fingerprint == "wheel"
+    assert planned.nodes[-1].wheel_source_fingerprint == _WHEEL_SOURCE
     prepared = lifecycle.prepare(planned, docker=docker, builder=TransactionBuilder(docker))
     assert prepared.candidates[-1].wheel_sha256 == "f" * 64
     lifecycle.validate(prepared, docker=docker)
@@ -2205,7 +2535,7 @@ def test_real_project_overlay_build_labels_inherit_prepared_release_wheel(
 ):
     # Private seam: the build adapter's role build runs only inside a real `docker build`.
     parent_id = "sha256:" + "a" * 64
-    node = _incremental_node(tmp_path, lifecycle.ImageRole.PROJECT_OVERLAY, source="wheel")
+    node = _incremental_node(tmp_path, lifecycle.ImageRole.PROJECT_OVERLAY, source=_WHEEL_SOURCE)
     docker = FakeDocker(
         {
             "release": (
@@ -2219,6 +2549,7 @@ def test_real_project_overlay_build_labels_inherit_prepared_release_wheel(
     )
     context = tmp_path / "context"
     context.mkdir()
+    node = replace(node, context=context)
     generated: dict[str, bytes] = {}
     if shape == "hand-written":
         node = replace(node, recipe=context / "Dockerfile", manual_parent="booley-sandbox")
@@ -2291,24 +2622,16 @@ RISCV_ENVIRONMENT = {ENV_SANDBOX_FLAVOR: "riscv"}
 
 
 def _published_release_labels(*, version: str = "0.2.6") -> dict[str, str]:
-    overlay_recipe = lifecycle.docker_data_dir() / "Dockerfile.wheel"
+    """A published image carries schema-1 provenance (a registry parent) and no v3 labels."""
     return {
-        lifecycle.LABEL_SCHEMA: lifecycle.PROVENANCE_SCHEMA,
+        LABEL_IMAGE_SCHEMA: "1",
+        LABEL_IMAGE_INPUT_HASH: "0" * 64,
+        LABEL_IMAGE_PARENT_ID: "ghcr.io/boldaxolotl/booley-sandbox-base@sha256:" + "7" * 64,
         lifecycle.LABEL_VERSION: version,
-        lifecycle.LABEL_ARTIFACT_ROLE: "wheel-overlay",
-        lifecycle.LABEL_EFFECTIVE_INPUTS: _PUBLISHED_WHEEL_SOURCE,
         lifecycle.LABEL_WHEEL_SOURCE_FINGERPRINT: _PUBLISHED_WHEEL_SOURCE,
         lifecycle.LABEL_WHEEL_SHA256: "6" * 64,
         lifecycle.LABEL_RUNTIME_BASE_CONTRACT: _PUBLISHED_CONTRACTS.runtime_base,
         lifecycle.LABEL_STANDARD_SUBSTRATE_CONTRACT: _PUBLISHED_CONTRACTS.standard_substrate,
-        lifecycle.LABEL_RECIPE_FINGERPRINT: lifecycle.resolve_recipe_fingerprint(
-            (overlay_recipe,)
-        ),
-        lifecycle.LABEL_PARENT_ARTIFACT_KIND: lifecycle.PARENT_ARTIFACT_REGISTRY_DIGEST,
-        lifecycle.LABEL_PARENT_ARTIFACT: (
-            "ghcr.io/boldaxolotl/booley-sandbox-base@sha256:" + "7" * 64
-        ),
-        lifecycle.LABEL_BUILD_ORIGIN: "registry",
     }
 
 
@@ -2327,7 +2650,6 @@ def test_official_host_check_accepts_only_a_release_for_the_current_wheel_source
 ) -> None:
     labels = _published_release_labels()
     labels[lifecycle.LABEL_WHEEL_SOURCE_FINGERPRINT] = wheel_source
-    labels[lifecycle.LABEL_EFFECTIVE_INPUTS] = wheel_source
     docker = FakeDocker({lifecycle.BASE_IMAGE: ("sha256:" + "8" * 64, labels)})
     _wire_official_release(monkeypatch, docker)
 
@@ -2365,7 +2687,6 @@ def test_official_host_check_rejects_a_release_image_of_another_version(
 def _stale_release_labels() -> dict[str, str]:
     labels = _published_release_labels()
     labels[lifecycle.LABEL_WHEEL_SOURCE_FINGERPRINT] = "0" * 64
-    labels[lifecycle.LABEL_EFFECTIVE_INPUTS] = "0" * 64
     return labels
 
 
@@ -2929,10 +3250,7 @@ def _candidate_checkout_env(
     from booley.runtime.images.packaged_docs import SHIPPED_DOCS
     from tests.installed_wheel_support import install_package
 
-    checkout = tmp_path / "candidate-src"
-    (checkout / "src" / "booley" / "data" / "docker").mkdir(parents=True)
-    (checkout / "src" / "booley" / "data" / "edalize").mkdir(parents=True)
-    (checkout / "crates" / "bwave" / "src").mkdir(parents=True)
+    checkout, _checkout_docker = _source_recipe_tree(tmp_path, "candidate-src")
     (checkout / "pyproject.toml").write_bytes(b"[tool.booley]\nsource_checkout = true\n")
     (checkout / "VERSION").write_bytes(b"0.2.6\n")
     (checkout / "CHANGELOG.md").write_bytes(b"# Changelog\n")
@@ -2940,7 +3258,6 @@ def _candidate_checkout_env(
     (checkout / "src" / "booley" / "data" / "docker" / "stable-base-inputs.txt").write_bytes(
         b"VERSION\n"
     )
-    (checkout / "src" / "booley" / "data" / "edalize" / "verible.py").write_bytes(b"# ok\n")
     (checkout / "crates" / "bwave" / "Cargo.toml").write_bytes(b"[package]\nname='bwave'\n")
     (checkout / "crates" / "bwave" / "Cargo.lock").write_bytes(b"# lock\n")
     for rel in ("src/lib.rs", "schema/query.json", "docs/README.md"):

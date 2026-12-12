@@ -27,7 +27,7 @@ import pytest
 
 from booley.core.file_lock import acquire_file_lock
 from booley.core.timefmt import utc_now_rfc3339
-from booley.flows import endpoint_admission
+from booley.flows import endpoint_admission, memory_admission
 from booley.flows.endpoint_admission import AdmissionContext, AdmissionGate
 from booley.flows.endpoint_session import _attach_memory_warning
 from booley.flows.job_estimates import JobRequest
@@ -199,6 +199,8 @@ class _Scenario:
     launches: dict[str, list[tuple[bool, str | None, bool]]] = field(default_factory=dict)
     # Per item: the Job thread count it saw while it ran (``None`` when it has none).
     threads: dict[str, int | None] = field(default_factory=dict)
+    # Per item: the Memory Reservation its commands saw held (``None`` when it ran alone).
+    held_mb: dict[str, float | None] = field(default_factory=dict)
     # Items running now, the most at once, and the Simulation Record lane threads that ran items.
     active: int = 0
     peak: int = 0
@@ -235,6 +237,7 @@ class _Scenario:
             token.execution_id == own_id for token in holders
         )
         self.threads[name] = job_thread_count()
+        self.held_mb[name] = memory_admission.held_reservation_mb()
         if name in self.hooks:
             self.hooks[name]()
         own = [token for token in holders if token.execution_id == own_id and own_id is not None]
@@ -608,6 +611,9 @@ def test_items_after_the_shared_build_hold_their_own_reservations(
     assert scenario.seen["alpha"] == {"flow": [0], "items": alpha}
     assert scenario.seen["beta"] == {"flow": [0], "items": beta}
     assert scenario.seen["gamma"] == {"flow": [0], "items": gamma}
+    # Each item's commands see its own claim, never the Flow's (0 MiB by then).
+    expected_held = [None if item == ["alone"] else item[0] for item in (alpha, beta, gamma)]
+    assert [scenario.held_mb[name] for name in NAMES] == expected_held
     # Every item ran as a lane of its own: the first one prepared its lane before its build.
     assert _own_lanes(scenario) == [True, True, True]
     warning = "Memory estimate 1125 MiB exceeds the Memory Budget of 1000 MiB; this Job ran alone."

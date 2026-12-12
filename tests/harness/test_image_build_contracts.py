@@ -348,9 +348,19 @@ import booley
 from booley.harness import image_lifecycle as harness_lifecycle
 from booley.runtime.images import build_execution
 from booley.runtime.images import image_lifecycle as lifecycle
+from booley.core.file_hash import file_sha256
 from booley.runtime.images.image_build_contracts import expected_image_build_contracts
+from booley.runtime.images.image_contract import (
+    LABEL_IMAGE_INPUT_HASH as IMAGE_INPUT_HASH_LABEL,
+    LABEL_IMAGE_PARENT_ID as IMAGE_PARENT_ID_LABEL,
+    LABEL_IMAGE_SCHEMA as IMAGE_SCHEMA_LABEL,
+    ImageLayer,
+    LayerInputs,
+    SandboxFlavor,
+    build_contract_labels,
+    collect_context_digests,
+)
 from booley.runtime.images.image_identity import ImageMetadata
-from booley.runtime.images.image_provenance import LABEL_PAYLOAD_FINGERPRINT
 
 # DockerPort and TransactionBuildPort stand-ins: the logic above them under test is planning and
 # preparing the hybrid image graph from an installed wheel.
@@ -365,7 +375,7 @@ class Docker:
     def _layers(self, ref):
         record = self.images.get(ref) or next((row for row in self.images.values() if row[0] == ref), None)
         if record is None: return ()
-        parent = record[1].get(lifecycle.LABEL_PARENT_ARTIFACT)
+        parent = record[1].get(IMAGE_PARENT_ID_LABEL)
         return (*self._layers(parent), record[0]) if parent and parent.startswith("sha256:") else (record[0],)
     def repo_digests(self, ref): return ()
     def image_references(self): return ()
@@ -373,41 +383,38 @@ class Docker:
     def tag(self, source, target): self.images[target] = self.images[source]
     def remove_tag(self, ref): self.images.pop(ref, None)
 
-def _node_labels(node):
-    labels = {
-        lifecycle.LABEL_SCHEMA: node.payload.schema,
-        lifecycle.LABEL_VERSION: node.payload.version,
-        lifecycle.LABEL_RECIPE_FINGERPRINT: node.build.recipe_fingerprint,
-    }
-    if node.payload.fingerprint: labels[LABEL_PAYLOAD_FINGERPRINT] = node.payload.fingerprint
-    if node.role is not None: labels[lifecycle.LABEL_ARTIFACT_ROLE] = node.role.value
-    if node.effective_inputs is not None: labels[lifecycle.LABEL_EFFECTIVE_INPUTS] = node.effective_inputs
+def _retained_labels(node):
+    # The retained (non-provenance) metadata of a built image; no v3 provenance label.
+    labels = {lifecycle.LABEL_VERSION: node.payload.version}
     if node.wheel_source_fingerprint is not None: labels[lifecycle.LABEL_WHEEL_SOURCE_FINGERPRINT] = node.wheel_source_fingerprint
     if node.runtime_base_contract is not None: labels[lifecycle.LABEL_RUNTIME_BASE_CONTRACT] = node.runtime_base_contract
     if node.standard_substrate_contract is not None: labels[lifecycle.LABEL_STANDARD_SUBSTRATE_CONTRACT] = node.standard_substrate_contract
-    if node.logical_selection_fingerprint is not None: labels[lifecycle.LABEL_LOGICAL_SELECTION_FINGERPRINT] = node.logical_selection_fingerprint
-    if node.build.parent_artifact: labels[lifecycle.LABEL_PARENT_ARTIFACT] = node.build.parent_artifact
-    elif node.parent is not None: labels[lifecycle.LABEL_PARENT_ARTIFACT] = ""
     return labels
 
 class Builder:
-    def __init__(self, docker): self.docker = docker
+    source_root = None  # an installed wheel has no verified checkout
+
+    def __init__(self, docker, project): self.docker, self.project = docker, project
     def prepare(self, node, *, candidate_reference, parent_reference):
-        labels = _node_labels(node)
+        labels = _retained_labels(node)
         if node.acquisition_policy is lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY:
             labels.update({
-                lifecycle.LABEL_BUILD_ORIGIN: "registry",
-                lifecycle.LABEL_PARENT_ARTIFACT_KIND: lifecycle.PARENT_ARTIFACT_REGISTRY_DIGEST,
-                lifecycle.LABEL_PARENT_ARTIFACT: "ghcr.io/boldaxolotl/base@sha256:" + "d" * 64,
+                IMAGE_SCHEMA_LABEL: "1",
+                IMAGE_INPUT_HASH_LABEL: "0" * 64,
+                IMAGE_PARENT_ID_LABEL: "ghcr.io/boldaxolotl/base@sha256:" + "d" * 64,
                 lifecycle.LABEL_WHEEL_SHA256: "e" * 64,
             })
         else:
-            labels.update({
-                lifecycle.LABEL_BUILD_ORIGIN: "local",
-                lifecycle.LABEL_PARENT_ARTIFACT_KIND: lifecycle.PARENT_ARTIFACT_LOCAL_IMAGE_ID,
-                lifecycle.LABEL_PARENT_ARTIFACT: self.docker.image_id(parent_reference),
-                lifecycle.LABEL_WHEEL_SHA256: self.docker.images[parent_reference][1].get(lifecycle.LABEL_WHEEL_SHA256),
-            })
+            parent_id = self.docker.image_id(parent_reference)
+            generated = {name: body.encode() for name, body in node.generated_files}
+            digests = collect_context_digests(lifecycle._project_docker_dir(self.project), overrides=generated)
+            inputs = LayerInputs(
+                ImageLayer.PROJECT_OVERLAY, SandboxFlavor.STANDARD, file_sha256(node.recipe),
+                context_file_digests=digests, parent_id=parent_id,
+                requirements_sha256=digests["requirements.txt"],
+            )
+            labels.update(build_contract_labels(inputs))
+            labels[lifecycle.LABEL_WHEEL_SHA256] = self.docker.images[parent_reference][1].get(lifecycle.LABEL_WHEEL_SHA256)
         self.docker.images[candidate_reference] = (
             "sha256:" + f"{len(self.docker.images) + 1:064x}", labels
         )
@@ -416,7 +423,7 @@ class Builder:
 docker = Docker()
 build_execution._docker_adapter = lambda: docker
 plan = harness_lifecycle.plan(lifecycle.ProjectImageScope(Path(sys.argv[1])))
-prepared = lifecycle.prepare(plan, docker=docker, builder=Builder(docker))
+prepared = lifecycle.prepare(plan, docker=docker, builder=Builder(docker, Path(sys.argv[1])))
 image_contracts = expected_image_build_contracts(booley.version_attribution)
 print(json.dumps({
     "origin": booley.version_attribution.origin.value,

@@ -80,6 +80,8 @@ _CHECKOUT_FILES = (
     "crates/bwave/src",
     "crates/bwave/schema",
     "crates/bwave/docs",
+    "crates/bwave/vendor",
+    ".github/scripts/validate_installed_artifact.py",
     *SHIPPED_DOCS,
 )
 

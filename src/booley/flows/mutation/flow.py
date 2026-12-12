@@ -94,6 +94,7 @@ from booley.flows.sim.execution import (
     has_simulation_timeout,
     literal_run_cwd_problem,
     parse_results_line,
+    simulation_target_slots,
     target_test_plan,
     unstaged_runtime_input_diagnostic,
 )
@@ -896,6 +897,10 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     uses_resource_history: ClassVar[bool] = False
     default_timeout: ClassVar[int] = 1800
     timeout_covers_whole_run: ClassVar[bool] = True
+
+    def own_build_trees(self) -> frozenset[Path] | None:
+        """Every build slot the selected Target can lease; the Flow-start cleanup keeps them."""
+        return self._selected_build_trees(simulation_target_slots)
 
     @classmethod
     def job_time_budget_s(cls, arguments: Mapping[str, Any], work_dir: Path | None) -> int:

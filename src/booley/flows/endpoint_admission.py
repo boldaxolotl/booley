@@ -22,6 +22,7 @@ from booley.flows.memory_admission import (
     MemorySizing,
     PlannedClaim,
     fixed_job_threads,
+    held_claim,
     job_threads_at_start,
 )
 from booley.flows.prepared_invocation import PreparedExecution
@@ -117,6 +118,12 @@ class AdmissionContext:
         label = token.job if isinstance(token, job_slots.SlotToken) else None
         return None if label is None else label.for_work_item(target, tests)
 
+    @contextmanager
+    def holding(self, token: job_slots.SlotToken) -> Iterator[None]:
+        """Make *token* the claim the running work item holds, for its OOM lower bound."""
+        with held_claim(token):
+            yield
+
 
 @dataclass(frozen=True, slots=True)
 class _Claim:
@@ -195,6 +202,7 @@ class AdmissionGate:
                     phase_plan = PhasePlan(memory_plan.phases, memory_plan.claim.reservation_mb)
                     scope.enter_context(shrinking(ReservationShrinker(phase_plan, store, token)))
                 scope.enter_context(fixed_job_threads(claim.threads))
+                scope.enter_context(held_claim(token))
                 yield AdmissionContext(
                     mode="managed" if store is not None else "unmanaged",
                     slot_store=store,

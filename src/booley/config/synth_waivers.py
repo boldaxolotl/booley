@@ -2,9 +2,8 @@
 
 A Synth Waiver names a module definition and a kind of structural finding the
 Project accepts in it. Config parses the declarative list and builds nothing;
-the synth and FPGA Flows match findings against it. The list is read only while
-the ``synth-waivers`` Feature Flag is on; the Flow-wide counts it replaces are
-then refused.
+the synth and FPGA Flows match findings against it. The Flow-wide counts it
+replaced are refused.
 """
 
 from __future__ import annotations
@@ -14,10 +13,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from booley.config.feature_flags import feature_enabled
 from booley.core.boundary import BoundaryError, require_dict, require_list
 
-SYNTH_WAIVERS_FLAG = "synth-waivers"
 SYNTH_WAIVERS_KEY = "synth_waivers"
 
 _FIELDS = frozenset({"module", "kind", "reason"})
@@ -46,11 +43,9 @@ class SynthWaiverConfigError(ValueError):
     """``booley.toml`` ``[[synth_waivers]]`` is invalid."""
 
 
-def parse_synth_waivers(
-    data: Mapping[str, Any], enabled: frozenset[str]
-) -> tuple[SynthWaiver, ...]:
-    """The Synth Waivers in file order; none, unread, while the flag is off."""
-    if not feature_enabled(SYNTH_WAIVERS_FLAG, enabled) or SYNTH_WAIVERS_KEY not in data:
+def parse_synth_waivers(data: Mapping[str, Any]) -> tuple[SynthWaiver, ...]:
+    """The Synth Waivers in file order."""
+    if SYNTH_WAIVERS_KEY not in data:
         return ()
     try:
         raw = require_list(data[SYNTH_WAIVERS_KEY], field="[[synth_waivers]]")
@@ -105,14 +100,14 @@ def _parse_entry(number: int, entry: object) -> SynthWaiver:
 
 
 def refused_count_keys(section: Mapping[str, object]) -> tuple[str, ...]:
-    """The retired counts a ``[flows.<flow>]`` table sets; refused while the flag is on."""
+    """The retired counts a ``[flows.<flow>]`` table sets; each is refused."""
     return tuple(key for key in RETIRED_COUNT_KEYS if key in section)
 
 
 def refused_count_key_message(flow: str, key: str) -> str:
     """Why ``[flows.<flow>].<key>`` is refused, and the entries that replace it."""
     return (
-        f"booley.toml [flows.{flow}].{key} is refused while the {SYNTH_WAIVERS_FLAG} "
-        f"Feature Flag is on: delete it and list each module allowed to hold "
-        f"{RETIRED_COUNT_KEYS[key]} as a [[synth_waivers]] entry (module, kind, reason)"
+        f"booley.toml [flows.{flow}].{key} is retired: delete it and list each module "
+        f"allowed to hold {RETIRED_COUNT_KEYS[key]} as a [[synth_waivers]] entry "
+        "(module, kind, reason)"
     )

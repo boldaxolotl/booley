@@ -5,11 +5,11 @@ Status: accepted (2026-12-09)
 Decided in [#5251](https://github.com/boldaxolotl/booley/issues/5251).
 
 Agents that edit RTL add latches, combinational loops and multi-driven nets
-and move on: Project-wide counts (`expected_latches`, `expected_comb_loops`)
-accept them, and a structure that optimization removed ends `WARN`. A few are
-intentional, such as clock gates and ring oscillators. Tying a finding to a
-signal is fragile, because Yosys renames nets between passes, after
-flattening and per frontend. The module definition is stable.
+and move on: Project-wide counts of latches and loops accepted them, and a
+structure that optimization removed ended `WARN`. A few are intentional, such
+as clock gates and ring oscillators. Tying a finding to a signal is fragile,
+because Yosys renames nets between passes, after flattening and per frontend.
+The module definition is stable.
 
 ## Decision
 
@@ -37,12 +37,9 @@ flattening and per frontend. The module definition is stable.
 - **One structure per waived module.** Docs and the setup skill tell users to
   put each intentional latch or loop in a leaf wrapper module that holds
   nothing else.
-- **Retirement.** While the feature is on, `expected_latches` and
-  `expected_comb_loops` under `[flows.synth]` and `[flows.fpga]` are refused
-  with an error that points to Synth Waivers. Each unwaived but waivable
-  finding prints a ready-to-paste waiver. One Feature Flag
-  ([ADR 0095](0095-gate-major-features-behind-feature-flags.md)) gates the
-  feature until a minor release.
+- **Retirement.** The latch and loop counts under `[flows.synth]` and
+  `[flows.fpga]` are refused with an error that points to Synth Waivers.
+  Each unwaived but waivable finding prints a ready-to-paste waiver.
 
 ## Considered Options
 
@@ -67,5 +64,5 @@ flattening and per frontend. The module definition is stable.
   across their boundary.
 - Vivado's timing summary counts allowed loops too, so the FPGA Flow reads its
   design-rule alerts instead.
-- Outside Booley, `write_bitstream` refuses a loop unless one of its nets
-  carries `ALLOW_COMBINATORIAL_LOOPS`.
+- `write_bitstream` refuses a loop unless one of its nets carries
+  `ALLOW_COMBINATORIAL_LOOPS`, in Booley's own builds and outside them.

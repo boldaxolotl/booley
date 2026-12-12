@@ -43,7 +43,6 @@ from booley.flows.eda_failures import (
     strip_failure_markers,
 )
 from booley.flows.edam import EdamFile
-from booley.flows.flow_config import expected_count
 from booley.flows.fpga.cli import FpgaArguments
 from booley.flows.fpga.request import FpgaRequest
 from booley.flows.job_resources import (
@@ -130,13 +129,13 @@ class _PreparedFpgaCommand:
     ppa_profile: VivadoProfile = VIVADO_PROFILES["balanced"]
     console_logs: tuple[Path, ...] = ()
     project_paths: ProjectSourcePaths = field(default_factory=ProjectSourcePaths)
-    # The checkout's Synth Waivers; None while its synth-waivers flag is off.
-    synth_waivers: tuple[waiver_config.SynthWaiver, ...] | None = None
+    # The checkout's Synth Waivers.
+    synth_waivers: tuple[waiver_config.SynthWaiver, ...] = ()
 
     @property
-    def synth_waiver_modules(self) -> tuple[str, ...] | None:
-        """Modules the structural trace keeps; None while the synth-waivers flag is off."""
-        return None if self.synth_waivers is None else tuple(w.module for w in self.synth_waivers)
+    def synth_waiver_modules(self) -> tuple[str, ...]:
+        """Modules the structural trace keeps."""
+        return tuple(w.module for w in self.synth_waivers)
 
     @property
     def kill_logs(self) -> tuple[Path, ...]:
@@ -328,14 +327,12 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         return isinstance(payload.get("recipe", {}).get("snapshot"), Mapping)
 
     def _run_policy_error(self) -> str | None:
-        """Refuse an invalid Synth Waiver list, or a retired count while the flag is on."""
+        """Refuse an invalid Synth Waiver list, or a retired count."""
         work_dir = Path(self.args.work_dir)
         try:
-            waivers = synth_waivers.project_synth_waivers(work_dir)
+            synth_waivers.project_synth_waivers(work_dir)
         except waiver_config.SynthWaiverConfigError as exc:
             return f"fpga: booley.toml {exc}"
-        if waivers is None:
-            return None
         refused = synth_waivers.project_refused_count_keys("fpga", work_dir)
         return (
             "\n".join(
@@ -473,7 +470,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         recipe = self._resolve_fpga_recipe(target)
         work_root = work_root_for(work_dir, "fpga", target)
         waivers = synth_waivers.project_synth_waivers(work_dir)
-        waiver_modules = None if waivers is None else tuple(w.module for w in waivers)
+        waiver_modules = tuple(w.module for w in waivers)
         edam = self._materialize_fpga_project(recipe, work_root, waiver_modules)
         fingerprint = fpga_cache.input_fingerprint(
             recipe.resolved,
@@ -512,10 +509,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         )
 
     def _materialize_fpga_project(
-        self,
-        recipe: ResolvedFpgaRecipe,
-        work_root: Path,
-        synth_waiver_modules: tuple[str, ...] | None = None,
+        self, recipe: ResolvedFpgaRecipe, work_root: Path, synth_waiver_modules: tuple[str, ...]
     ) -> dict[str, Any]:
         """Generate Vivado Tcl, then apply profile and out-of-context patches in order."""
         edam = fpga_edam.build_fpga_edam(
@@ -530,8 +524,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         # Vivado resets synthesis step properties when a strategy is assigned.
         # Apply the profile first so the OOC patch below remains authoritative.
         fpga_edam.apply_ppa_profile(work_root, project_name, recipe.ppa_profile)
-        if synth_waiver_modules is not None:
-            fpga_structural.enable_structural_trace(work_root, project_name, synth_waiver_modules)
+        fpga_structural.enable_structural_trace(work_root, project_name, synth_waiver_modules)
         # QoR-gate targets whose bare toplevel out-ports the package (e.g. an
         # engine block never meant for pin mapping) opt into OOC synthesis so
         # placement does not fail on IO-buffer overutilization. Strictly typed:
@@ -697,11 +690,9 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         self, metrics: FpgaMetrics, prepared: _PreparedFpgaCommand, dispatched_unix: float | None
     ) -> None:
         """Attach this run's structural trace, then cache a passing run's artifacts."""
-        structural = prepared.synth_waiver_modules is not None
-        if structural:
-            metrics.structural_findings = self._structural_findings(
-                prepared.work_root, min_mtime=dispatched_unix
-            )
+        metrics.structural_findings = self._structural_findings(
+            prepared.work_root, min_mtime=dispatched_unix
+        )
         if metrics.passed and prepared.fingerprint:
             fpga_cache.store(
                 prepared.work_root,
@@ -709,7 +700,6 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
                 require_bitstream=prepared.require_bitstream,
                 min_mtime=dispatched_unix,
                 producer_evidence=prepared.run_evidence,
-                structural=structural,
             )
 
     def _structural_findings(
@@ -846,12 +836,8 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         and is reused only while the current Synth Waivers cover its findings.
         """
         work_root, waivers = prepared.work_root, prepared.synth_waivers
-        structural = waivers is not None
         hit = fpga_cache.load(
-            work_root,
-            prepared.fingerprint,
-            require_bitstream=prepared.require_bitstream,
-            structural=structural,
+            work_root, prepared.fingerprint, require_bitstream=prepared.require_bitstream
         )
         if hit is None:
             return None
@@ -861,10 +847,9 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         parsed = fpga_edam.parse_fpga_reports(hit.report_text)
         parsed["exit_code"] = 0
         metrics = self._metrics_with_structural_policy(parsed, 0.0, waivers)
-        if structural:
-            metrics.structural_findings = fpga_structural.parse_structural_findings(
-                hit.structural_text
-            )
+        metrics.structural_findings = fpga_structural.parse_structural_findings(
+            hit.structural_text
+        )
         if not metrics.passed:
             return None
         metrics.route_completed = True
@@ -1008,25 +993,15 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         return artifacts.artifacts_block(self.args.work_dir, dirs=dirs).get("dirs", {})  # type: ignore[return-value]
 
     def _metrics_with_structural_policy(
-        self,
-        raw: dict[str, Any],
-        elapsed_s: float,
-        waivers: tuple[waiver_config.SynthWaiver, ...] | None,
+        self, raw: dict[str, Any], elapsed_s: float, waivers: tuple[waiver_config.SynthWaiver, ...]
     ) -> FpgaMetrics:
-        """Parse *raw* reports and attach the checkout's Synth Waivers or count allowances.
+        """Parse *raw* reports and attach the checkout's Synth Waivers.
 
         Used before the cache-store decision and on every cache reload, so a
-        cached route is reused only while it passes under the current waivers or
-        allowance. A judged run (the flag is on) never reads the declared counts.
+        cached route is reused only while it passes under the current waivers.
         """
         metrics = self._metrics_from_parsed_reports(raw, elapsed_s)
-        if waivers is not None:
-            metrics.synth_waivers = waivers
-            return metrics
-        metrics.expected_latches = expected_count("fpga", self.args.work_dir, "expected_latches")
-        metrics.expected_comb_loops = expected_count(
-            "fpga", self.args.work_dir, "expected_comb_loops"
-        )
+        metrics.synth_waivers = waivers
         return metrics
 
     @staticmethod

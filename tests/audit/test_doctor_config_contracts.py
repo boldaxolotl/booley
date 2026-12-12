@@ -88,10 +88,6 @@ def test_retired_and_target_owned_flow_settings_fail_with_their_migration(
         ("warnings_as_errors", "lint", "sim", False),
         ("trace_files", "sim", "lint", ["fpu.vcd"]),
         ("output_dir", "synth", "lint", "util/synth"),
-        ("expected_latches", "synth", "lint", 1),
-        ("expected_latches", "fpga", "sim", 1),
-        ("expected_comb_loops", "synth", "lint", 1),
-        ("expected_comb_loops", "fpga", "sim", 1),
         ("pre_run_commands", "sim", "lint", ["make prep CASE=$BOOLEY_TEST_NAME"]),
     ],
 )

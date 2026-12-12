@@ -79,8 +79,10 @@ COMMITTED_SETTINGS = """\
 pre_run_commands = ['echo "$BOOLEY_DIR" > {ctl}/presim']
 [flows.lint]
 warnings_as_errors = false
-[flows.synth]
-expected_latches = 1
+[[synth_waivers]]
+module = "dut"
+kind = "latch"
+reason = "the commit's waiver"
 """
 POISONED_SETTINGS = """\
 [flows.sim]
@@ -90,7 +92,6 @@ enabled = false
 warnings_as_errors = true
 [flows.synth]
 enabled = false
-expected_latches = 0
 """
 
 # What each fake tool does after the shared preamble (see ``write_fake_tools``).
@@ -100,7 +101,12 @@ TOOL_BEHAVIOR = {
     "vvp": "echo '[SIM_RESULT] PASSED'\n",
     "verilator": "echo '%Warning-UNUSED: rtl/dut.sv:1:1: Signal is not used: clk'\n",
     "sv2v": 'echo "module dut(input clk); endmodule" > sv2v_converted.v\n',
-    "yosys": "cat > stat_dut.txt <<'STAT'\n"
+    # The structure check finds the latch that only the commit's Synth Waiver accepts.
+    "yosys": 'if [ "$2" = structure.ys ]; then printf '
+    "'BOOLEY_LATCH_CELLS\\ndut/l1\\nBOOLEY_LATCH_SIGNALS\\ndut/q\\nBOOLEY_TRISTATE_PORTS\\n"
+    "Checking module dut...\\nFound and reported 0 problems.\\nBOOLEY_SCOPES\\nBOOLEY_LOOPS\\n"
+    "Found and reported 0 problems.\\n' > structure_dut.txt; exit 0; fi\n"
+    "cat > stat_dut.txt <<'STAT'\n"
     "13. Printing statistics.\n=== dut ===\n  16 36.176 cells\n  1 - $_DLATCH_P_\n  Chip area for module '\\dut': 36.176\nSTAT\n"
     "cat stat_dut.txt\n"
     "echo 'Found and reported 0 problems.' > premap_check_dut.txt\n"
@@ -255,6 +261,7 @@ def test_poisoned_main_flow_returns_the_commits_result(
         assert world.seen_booley_dir("presim") == own  # the Pre-Sim Command, as before
         assert '"good"' in json.dumps(document) and "bad_main_test" not in json.dumps(document)
     if flow == "synth":
-        assert '"expected_latches": 1' in json.dumps(document)
+        assert '"latches": 1' in json.dumps(document)
+        assert '"unexpected_latches": 0' in json.dumps(document)
     # Nothing but the run's scratch appeared in the checkout, and no shared state with it.
     assert tree_outside_runtime(world.checkout) == before

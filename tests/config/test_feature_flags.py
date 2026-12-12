@@ -110,3 +110,6 @@ def test_registered_flags_are_well_formed() -> None:
     ] == 4373
     with pytest.raises(flags.FeatureConfigError, match="sandbox-login"):
         flags.parse_enabled_features({"features": {"enable": ["sandbox-login"]}})
+    assert "synth-waivers" not in names
+    with pytest.raises(flags.FeatureConfigError, match="synth-waivers"):
+        flags.parse_enabled_features({"features": {"enable": ["synth-waivers"]}})

@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
@@ -726,6 +726,15 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
         if self._selects_targets:
             return TargetSelectionInvocation(self, self._prepared_target_selection, self._run)
         return OrdinaryRunInvocation(self._run)
+
+    def _selected_build_trees(
+        self, trees_of: Callable[[TargetHandle], Iterable[Path]]
+    ) -> frozenset[Path] | None:
+        """The build trees of every selected Target; ``None`` when no selection was prepared."""
+        selection = self._prepared_target_selection
+        if selection is None:
+            return None
+        return frozenset(tree for handle in selection.handles for tree in trees_of(handle))
 
     def _selected_target_selection(self) -> PreparedTargetSelection:
         """Return the complete selection prepared for this invocation."""

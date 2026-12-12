@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING, NoReturn
 from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_dir_parts import PROJECT_DOCKER
 from booley.core.boundary import as_str
-from booley.core.file_hash import file_sha256
 from booley.core.timefmt import format_duration
 from booley.runtime.build_metadata import embedded_payload_fingerprint
 from booley.runtime.guarded_write import SymlinkTargetError, replace_regular_file
@@ -56,9 +55,10 @@ from booley.runtime.images.image_build_contracts import source_image_build_contr
 from booley.runtime.images.image_contract import (
     ImageContractError,
     ImageLayer,
-    LayerInputs,
     build_contract_labels,
-    collect_context_digests,
+    compute_input_hash,
+    packaged_layer_inputs,
+    repo_layer_inputs,
 )
 from booley.runtime.images.image_lifecycle import (
     BASE_IMAGE,
@@ -669,7 +669,7 @@ class _IncrementalBuildAdapter:
                 parent_artifact=parent_id,
                 labels=(
                     *self._build_labels(node, parent_id),
-                    *self._contract_labels(node, recipe, prepared_context, parent_id),
+                    *self._contract_labels(node, parent_id),
                 ),
                 build_note=f"preparing {_built_role(node).value}",
                 required_gib=THIN_OVERLAY_REQUIRED_GIB,
@@ -700,26 +700,15 @@ class _IncrementalBuildAdapter:
             yield recipe, context
 
     def _contract_labels(
-        self, node: ImageNode, recipe: Path, context: Path, parent_id: str | None
+        self, node: ImageNode, parent_id: str | None
     ) -> tuple[tuple[str, str], ...]:
-        """Schema-1 provenance labels for a Project layer; other roles get none here."""
-        role = _built_role(node)
-        if role not in {ImageRole.PROJECT_SUBSTRATE, ImageRole.PROJECT_OVERLAY}:
-            return ()
-        assert self.project_root is not None, "only a Project build has Project layers"
-        try:
-            digests = collect_context_digests(context)
-            inputs = LayerInputs(
-                layer=ImageLayer(role.value),
-                flavor=runtime_lifecycle.project_sandbox_flavor(self.project_root),
-                dockerfile_sha256=file_sha256(recipe),
-                context_file_digests=digests,
-                parent_id=parent_id,
-                requirements_sha256=digests["requirements.txt"] if node.generated_files else None,
-            )
-            return tuple(build_contract_labels(inputs).items())
-        except ImageContractError as exc:
-            raise ImageLifecycleError(f"{role.value} build inputs rejected: {exc}") from exc
+        """Schema-1 provenance labels, from the inputs the currency check compares."""
+        inputs = runtime_lifecycle.expected_layer_inputs(
+            node, parent_id, source_root=self.source_root
+        )
+        if inputs is None:
+            raise ImageLifecycleError(f"{_built_role(node).value} build has no computable inputs")
+        return tuple(build_contract_labels(inputs).items())
 
     def _inherited_wheel_sha(self, node: ImageNode, parent_id: str | None) -> str:
         if node.role is ImageRole.PROJECT_OVERLAY and parent_id is not None:
@@ -827,8 +816,32 @@ class _IncrementalBuildAdapter:
                     "standard-substrate build context differs from the planned "
                     "compatibility inputs"
                 )
+            _refuse_drifted_substrate(root)
             return root, (("booley-runtime-base", parent),), ()
         return None
+
+
+def _refuse_drifted_substrate(root: Path) -> None:
+    """Refuse a checkout whose substrate inputs differ from the packaged ones the label hashes.
+
+    The build copies ``verible.py`` from the checkout context, while the recipe and the
+    label hash come from package data.
+    """
+    parent = "sha256:" + "0" * 64
+    try:
+        built = repo_layer_inputs(root, ImageLayer.STANDARD_SUBSTRATE, parent_id=parent)
+        packaged = packaged_layer_inputs(
+            runtime_lifecycle.docker_data_dir().parent,
+            ImageLayer.STANDARD_SUBSTRATE,
+            parent_id=parent,
+        )
+        matches = compute_input_hash(built) == compute_input_hash(packaged)
+    except ImageContractError as exc:
+        raise ImageLifecycleError(f"standard-substrate build inputs rejected: {exc}") from exc
+    if not matches:
+        raise ImageLifecycleError(
+            "standard-substrate build context differs from the installed package data"
+        )
 
 
 def _docker_adapter() -> DockerPort:

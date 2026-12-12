@@ -32,6 +32,7 @@ from booley.flows.edam import try_work_root_lease, work_root_lease
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.synth.backends import pipeline as syn_make
 from booley.flows.synth.backends.yosys import parsing as yosys_parsing
+from booley.flows.synth.backends.yosys.structure import STRUCTURE_ARGV
 from booley.flows.synth.flow import AsicSynthesizeFlow, SynthMetrics, synth_target_report_slug
 from booley.flows.synth.recipe import (
     default_recipe_args,
@@ -535,12 +536,15 @@ class SynthCli:
             self.commands.append(list(cmd))
             self.children.append(child)
             self.timeouts.append(kwargs.get("timeout"))
+            dispatched = time.time()
             if cmd[0] == "sv2v" and self.silent_sv2v:
                 result = SubprocessResult(returncode=0)
             else:
                 run = self.tool_output(cmd) if callable(self.tool_output) else self.tool_output
                 result, files = _split(run)
                 _leave(child.directory, files)
+            if tuple(cmd) == STRUCTURE_ARGV:
+                self._leave_clean_structure(child.directory, dispatched)
             if result.returncode == 0:
                 self._leave_outputs(cmd[0], child.directory)
             return result
@@ -550,6 +554,13 @@ class SynthCli:
         # the one faked seam.
         with patch.object(AsicSynthesizeFlow, "_execute", execute):
             return invoke(self.flow).outcome
+
+    def _leave_clean_structure(self, build_dir: Path, dispatched: float) -> None:
+        """Leave a completed structure check that finds nothing, unless the test left one."""
+        plan = next(p for p in self.configure.plans.values() if p.build_dir == build_dir)
+        report = build_dir / f"structure_{plan.spec.design_name}.txt"
+        if not report.exists() or report.stat().st_mtime < dispatched:
+            _leave(build_dir, {report.name: _only_structure(_SV2V_STRUCTURE)})
 
     def _leave_outputs(self, tool: str, build_dir: Path) -> None:
         """Create what *tool* leaves and the test did not, as stale files.
@@ -700,7 +711,8 @@ def test_dry_run_lists_the_commands_the_run_executes(
 
     planned = [command["argv"] for command in unit["commands"]]
     assert planned == synth_cli.commands
-    assert [argv[0] for argv in planned] == ["sv2v", "yosys"]
+    assert [argv[0] for argv in planned] == ["sv2v", "yosys", "yosys"]
+    assert planned[-1] == list(STRUCTURE_ARGV)
 
 
 def test_physical_dry_run_discloses_runtime_clock_validation(
@@ -1213,7 +1225,7 @@ def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
     assert len(candidate_calls) == 2
     assert "/.plan-" in candidate_calls[0][0].as_posix() and candidate_calls[0][1] is False
     assert candidate_calls[1] == (work_root, True)
-    assert executed_rtl == [v2_rtl]
+    assert executed_rtl == [v2_rtl] * 2  # synthesis, then its structure check
     report = synth_cli.report("syn")
     expected_src = run_evidence.capture_flow_source_evidence(tmp_path, "syn").source_sha256
     assert report["run_evidence"]["source_sha256"] == expected_src
@@ -1309,11 +1321,14 @@ def test_sandbox_gives_yosys_a_short_tmpdir_removed_after_the_run(
         )
     synth_cli.run()
 
-    ((tool, directory, existed),) = carried  # only Yosys gets its own TMPDIR
-    assert tool == "yosys" and existed
-    assert directory.parent == Path("/tmp")
-    assert len(str(directory)) <= 35
-    assert not directory.exists()
+    # Only Yosys, for synthesis and then the structure check, gets its own TMPDIR.
+    checked = _split(result)[0].returncode == 0
+    assert [tool for tool, _, _ in carried] == ["yosys", *["yosys"] * checked]
+    for _, directory, existed in carried:
+        assert existed
+        assert directory.parent == Path("/tmp")
+        assert len(str(directory)) <= 35
+        assert not directory.exists()
 
 
 def test_synth_label_carries_target_source_bytes(synth_cli: SynthCli) -> None:
@@ -1331,7 +1346,8 @@ def test_synth_label_carries_target_source_bytes(synth_cli: SynthCli) -> None:
 
     assert synth_cli.run().exit_code == EXIT_SUCCESS
 
-    (label,) = labels
+    label, check_label = labels  # synthesis, then the structure check
+    assert check_label == label
     assert label is not None
     assert [log.name for log in label.kill_logs] == ["sv2v.log", "yosys.log", "openroad.log"]
     assert label == job_resources.ResourceLabel(
@@ -2113,12 +2129,8 @@ _INLINE_AREA = "Chip area for module 'dut': 100.0\n"
     [
         pytest.param(
             _INLINE_AREA + "Warning: found $dlatch in cell A\nWarning: found $dlatch in cell B\n",
-            {
-                "latches": 2,
-                "failure_reasons": [
-                    "2 latches (actual=2, expected=0, excess=2; types: unavailable)"
-                ],
-            },
+            # The structure check, not the count, decides a latch's verdict.
+            {"latches": 2, "has_critical": False},
             id="dlatch-mentions",
         ),
         pytest.param(
@@ -2468,8 +2480,12 @@ _SUMMARY_CASES: dict[str, dict[str, Any]] = {
     },
     "latches-and-loop": {
         "files": _latch_loop_files(52480.0, 2),
+        "structure": lambda: (
+            _ok(),
+            {"structure_dut.txt": _only_structure(_SV2V_STRUCTURE, "icg_wrap/", "u_o.")},
+        ),
         "exit_code": EXIT_FAILURE,
-        "has": ["FAIL", "CRITICAL", "2 latches", "1 comb loop"],
+        "has": ["FAIL", "CRITICAL", "latch in icg_wrap: en_l", "comb_loop in osc (u_o)"],
     },
     "physical-without-timing": {
         "files": {
@@ -2508,6 +2524,7 @@ def test_run_result_reaches_the_summary(synth_cli: SynthCli, name: str) -> None:
             stdout=case.get("stdout", ""),
             stderr=case.get("stderr", ""),
             returncode=case.get("returncode", 0),
+            structure=case.get("structure"),
         )
     view = _report_view(outcome, report)
 
@@ -2691,21 +2708,29 @@ class TestSingleConfigRun:
 
 
 _RUN_PASS: _Run = (_ok(), _stat_files(52480.0, 100))
-_RUN_LATCH: _Run = (_ok(), _latch_loop_files(52480.0, 1))
+
+
+def _run_latch(cmd: list[str]) -> _Run:
+    """A run whose structure check finds ``icg_wrap``'s latch (real Yosys 0.71 output)."""
+    if tuple(cmd) == STRUCTURE_ARGV:
+        return _ok(), {"structure_dut.txt": _only_structure(_SV2V_STRUCTURE, "icg_wrap/")}
+    return _ok(), _latch_loop_files(52480.0, 1)
+
+
 _RUN_CRASH = SubprocessResult(returncode=1, stdout="", stderr="yosys crashed", duration_s=1.0)
 
 
 @pytest.mark.parametrize("named_state", [True, False], ids=["state-file", "no-state-file"])
 @pytest.mark.parametrize(
     ("process", "exit_code", "verdict"),
-    [(_RUN_PASS, EXIT_SUCCESS, 0), (_RUN_LATCH, EXIT_FAILURE, 0), (_RUN_CRASH, EXIT_ERROR, 2)],
+    [(_RUN_PASS, EXIT_SUCCESS, 0), (_run_latch, EXIT_FAILURE, 0), (_RUN_CRASH, EXIT_ERROR, 2)],
     ids=["pass", "fail", "crash"],
 )
 def test_synthesis_run_records_no_criterion(
     synth_cli: SynthCli,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    process: _Run,
+    process: _Run | Callable[[list[str]], _Run],
     exit_code: int,
     verdict: int,
     named_state: bool,
@@ -2855,8 +2880,9 @@ def _report_log(synth_cli: SynthCli, report: dict[str, Any]) -> str:
                 "ppa_complete": False,
                 "area_um2": None,
                 "latches": 1,
-                "unexpected_latches": 1,
-                "has_critical": True,
+                # The structure check found no latch; the unknown area fails the run.
+                "unexpected_latches": 0,
+                "has_critical": False,
             },
             id="unknown-area",
         ),
@@ -2954,16 +2980,22 @@ def test_inline_tool_output_cannot_stand_in_for_stale_stage_files(synth_cli: Syn
 def test_final_check_structural_findings_fail_and_reach_every_report_surface(
     synth_cli: SynthCli, returncode: int
 ) -> None:
-    outcome, report = _synthesize(
-        synth_cli, _final_structural_failure(returncode), returncode=returncode
-    )
+    files = {
+        **_final_structural_failure(returncode),
+        "structure_dut.txt": _only_structure(_LOOPS_STRUCTURE, "u_g."),
+    }
+    outcome, report = _synthesize(synth_cli, files, returncode=returncode)
 
     assert outcome.exit_code == (EXIT_ERROR if returncode else EXIT_FAILURE)
-    assert "1 comb loop" in outcome.report_text
-    assert "1 multi-driven" in outcome.report_text
+    # The structure check judges the loop and the multi-driven net fails a completed
+    # run. A crash leaves the check unrun and the counts inconclusive.
+    assert ("CRITICAL -- comb_loop in" in outcome.report_text) is not bool(returncode)
+    assert (
+        "INCONCLUSIVE" if returncode else "1 unwaived structural finding"
+    ) in outcome.report_text
     target = outcome.detail["lite"]
     assert target["total_warnings"] == 2
-    assert target["warning_summary"]["by_disposition"] == {"structural": 2}
+    assert target["warning_summary"]["by_disposition"] == {"informational": 2}
     assert target["comb_loops"] == 1
     assert target["multi_driven"] == 1
     assert report["termination"] == ("infrastructure_error" if returncode else "design_failure")
@@ -3533,7 +3565,7 @@ class TestIncompleteResourceResults:
         def run_one(_argv: list[str]) -> SubprocessResult:
             nonlocal calls
             calls += 1
-            if calls == 1:
+            if calls <= 2:  # the first Target's synthesis and structure check
                 return _PASS_OUTPUT
             if signalled:  # a signal ends the process here, without unwinding
                 abort_open_progress()
@@ -3601,7 +3633,8 @@ _OOM_KILL = SubprocessResult(returncode=2, oom_kill_delta=1, oom_killed=True)
         ),
         pytest.param(
             "physical",
-            [SubprocessResult(returncode=0), _OOM_KILL],
+            # Yosys and its structure check pass, then OpenROAD is OOM-killed.
+            [SubprocessResult(returncode=0), SubprocessResult(returncode=0), _OOM_KILL],
             "oom",
             id="openroad-oom-after-yosys",
         ),
@@ -3640,7 +3673,7 @@ def test_public_flow_modern_latch_design_failure(synth_cli: SynthCli, mode, fron
     assert report["returncode"] == 1
     assert report["termination"] == "design_failure"
     assert report["implementation"]["conditions"]["latches"] == 8
-    assert report["implementation"]["conditions"]["unexpected_latches"] == 8
+    assert report["implementation"]["conditions"]["unexpected_latches"] == 1
     assert report["implementation"]["conditions"]["has_critical"] is True
     assert cell in report["implementation"]["status"]["diagnostic_excerpt"]
     assert "8 latches" in result.report_text
@@ -3656,8 +3689,15 @@ _LATCH_ORD = "[ERROR ORD-2013] instance latch LEF master $_DLATCH_P_ not found."
 def _run_latch_case(
     synth_cli: SynthCli, case: dict[str, Any]
 ) -> tuple[EndpointOutcome, dict[str, Any]]:
-    """Run a Target whose Yosys stat holds 8 of ``case["cell"]``; the other keys shape the run."""
+    """Run a Target whose Yosys stat holds 8 of ``case["cell"]``; the other keys shape the run.
+
+    A latch cell's design also leaves the structure check its unwaived latch
+    (real Yosys 0.71 output for ``icg_wrap``), unless the case gives a structure.
+    """
     cell = case.get("cell", "$_DLATCH_P_")
+    structure = case.get("structure")
+    if structure is None and "DLATCH" in cell:
+        structure = (_ok(), {"structure_dut.txt": _only_structure(_SV2V_STRUCTURE, "icg_wrap/")})
     stat = (
         "Printing statistics.\n=== dut ===\n"
         f"  16 36.176 cells\n  8 - {cell}\n  Chip area for top module dut: 36.176\n"
@@ -3689,17 +3729,16 @@ def _run_latch_case(
         synth_cli,
         files,
         mode=case.get("mode", "logical"),
-        toml=(f"expected_latches = {case['expected']}\n" if "expected" in case else "")
-        + case.get("extra_toml", ""),
+        toml=case.get("extra_toml", ""),
         stale=stale,
         plan={"frontend": case.get("frontend", "sv2v"), **case.get("plan", {})},
-        structure=case.get("structure"),
+        structure=structure,
         **case.get("process", {}),
     )
 
 
-@pytest.mark.parametrize("expected", [0, 1])
-def test_captured_mapped_latch_physical_report(synth_cli: SynthCli, expected):
+@pytest.mark.parametrize("waived", [False, True])
+def test_captured_mapped_latch_physical_report(synth_cli: SynthCli, waived: bool):
     # Mapping rows and final stat captured from the one-latch physical probe
     # using bundled Yosys 0.70+ (28ba3cb92) and pinned Nangate45 Liberty.
     captured = (Path(__file__).parent / "fixtures/mapped_latch_yosys_0_70.txt").read_text()
@@ -3708,7 +3747,7 @@ def test_captured_mapped_latch_physical_report(synth_cli: SynthCli, expected):
         synth_cli,
         {
             "mode": "physical",
-            "expected": expected,
+            "extra_toml": _waiver("icg_wrap", "latch") if waived else "",
             "openroad": (
                 "STA_WORST_SLACK_NS: 0.000000\n"
                 "STA_PERCLOCK: name=clk period_ns=100.000000 wns_ns=0.000000 whs_ns=0.1 setup_same_clock=1\n"
@@ -3724,69 +3763,19 @@ def test_captured_mapped_latch_physical_report(synth_cli: SynthCli, expected):
             },
         },
     )
-    assert result.exit_code == (EXIT_SUCCESS if expected else EXIT_FAILURE)
+    assert result.exit_code == (EXIT_SUCCESS if waived else EXIT_FAILURE)
     conditions = report["implementation"]["conditions"]
     assert conditions["latches"] == 1
-    assert conditions["expected_latches"] == expected
-    assert conditions["unexpected_latches"] == 1 - expected
-    assert conditions["has_critical"] is (not expected)
+    assert conditions["unexpected_latches"] == (0 if waived else 1)
+    assert conditions["has_critical"] is (not waived)
     assert report["yosys_complete"] is True
     assert report["structural_checks_complete"] is True
-    assert report["passed"] is bool(expected)
-    if expected:
+    assert report["passed"] is waived
+    if waived:
         assert report["timing_complete"] is True
         assert report["ppa_complete"] is True
         assert report["cell_count"] == 23
         assert report["cell_count_source"] == "openroad_post_optimization"
-
-
-@pytest.mark.parametrize("expected", [8, 9])
-def test_public_latch_allowance_clean_logical_pass(synth_cli: SynthCli, expected):
-    result, report = _run_latch_case(synth_cli, {"expected": expected})
-    assert result.exit_code == EXIT_SUCCESS
-    assert report["implementation"]["conditions"]["latches"] == 8
-    assert report["implementation"]["conditions"]["unexpected_latches"] == 0
-    assert report["implementation"]["conditions"]["has_critical"] is False
-
-
-def test_public_latch_allowance_excess_is_design_failure(synth_cli: SynthCli):
-    result, report = _run_latch_case(synth_cli, {"expected": 7})
-    assert result.exit_code == EXIT_FAILURE
-    assert report["termination"] == "design_failure"
-    assert report["implementation"]["conditions"]["unexpected_latches"] == 1
-    assert (
-        "actual=8, expected=7, excess=1"
-        in report["implementation"]["status"]["diagnostic_excerpt"]
-    )
-    reason = "8 latches (actual=8, expected=7, excess=1; types: $_DLATCH_P_=8)"
-    assert report["implementation"]["status"]["failure_reasons"] == [reason]
-
-
-def test_expected_latch_unknown_area_still_fails_mapping(synth_cli: SynthCli):
-    result, report = _run_latch_case(synth_cli, {"expected": 8, "unknown_area": True})
-    assert result.exit_code == EXIT_FAILURE
-    assert report["termination"] == "design_failure"
-    assert report["implementation"]["conditions"]["has_critical"] is False
-    assert report["ppa_complete"] is False
-    excerpt = report["implementation"]["status"]["diagnostic_excerpt"]
-    assert "actual=8, expected=8, excess=0" in excerpt
-    assert "Area for cell type $_DLATCH_P_ is unknown!" in excerpt
-
-
-def test_expected_physical_unmapped_latch_is_noncritical_design_failure(synth_cli: SynthCli):
-    result, report = _run_latch_case(
-        synth_cli,
-        {"mode": "physical", "expected": 8, "openroad": _LATCH_ORD, "process": {"returncode": 2}},
-    )
-    assert result.exit_code == EXIT_FAILURE
-    assert report["returncode"] == 1
-    assert report["termination"] == "design_failure"
-    assert report["implementation"]["conditions"]["has_critical"] is False
-    assert report["yosys_complete"] is True
-    assert report["timing_complete"] is False
-    assert report["ppa_complete"] is False
-    assert "actual=8, expected=8, excess=0" in result.report_text
-    assert "$_DLATCH_P_" in report["implementation"]["status"]["diagnostic_excerpt"]
 
 
 _NO_PATH_OPENROAD_LOG = (
@@ -3796,11 +3785,11 @@ _NO_PATH_OPENROAD_LOG = (
 )
 
 
-def _no_path_physical_case(expected: int, **extra) -> dict:
+def _no_path_physical_case(*, waived: bool, **extra) -> dict:
     """Physical latch case whose STA found no paths (empty CSV, GPL-0028 in the log)."""
     return {
         "mode": "physical",
-        "expected": expected,
+        "extra_toml": _waiver("icg_wrap", "latch") if waived else "",
         "openroad": _NO_PATH_OPENROAD_LOG,
         "artifacts": {
             "openroad_dut.v": "module dut; endmodule\n",
@@ -3815,7 +3804,7 @@ def test_no_path_latch_failure_reports_no_slack_and_names_design_check(
     synth_cli: SynthCli, caplog
 ):
     with caplog.at_level(logging.ERROR, logger="booley.flows.synth.flow"):
-        result, report = _run_latch_case(synth_cli, _no_path_physical_case(0))
+        result, report = _run_latch_case(synth_cli, _no_path_physical_case(waived=False))
     assert report["termination"] == "design_failure"
     assert result.detail["lite"]["wns_ns"] is None
     assert "wns_ns" not in report
@@ -3825,13 +3814,14 @@ def test_no_path_latch_failure_reports_no_slack_and_names_design_check(
     assert "STA_FMAX_MHZ" not in run_log
     assert "+4.000" not in result.report_text
     messages = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
-    assert any("design check failed: 8 latches" in m for m in messages)
+    finding = "design check failed: 1 unwaived structural finding: latch in icg_wrap"
+    assert any(finding in m for m in messages)
     assert not any("rc=" in m for m in messages)
 
 
 def test_no_path_completed_run_has_no_timing_evidence(synth_cli: SynthCli):
     """Accepted rule (#2804 Q1): no STA path means no numeric timing evidence."""
-    result, report = _run_latch_case(synth_cli, _no_path_physical_case(8))
+    result, report = _run_latch_case(synth_cli, _no_path_physical_case(waived=True))
     assert result.detail["lite"]["wns_ns"] is None
     assert report["timing_complete"] is False
     assert report["ppa_complete"] is False
@@ -3850,7 +3840,10 @@ def test_tool_failure_log_keeps_exit_code_and_timeout_state(
     synth_cli: SynthCli, caplog, process, expected
 ):
     with caplog.at_level(logging.ERROR, logger="booley.flows.synth.flow"):
-        _run_latch_case(synth_cli, {"mode": "physical", "expected": 8, "process": process})
+        _run_latch_case(
+            synth_cli,
+            {"mode": "physical", "extra_toml": _waiver("icg_wrap", "latch"), "process": process},
+        )
     messages = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
     assert any(expected in m for m in messages)
     assert not any("design check failed" in m for m in messages)
@@ -3916,10 +3909,10 @@ def test_unrelated_openroad_failure_preserves_tool_status_and_latch_evidence(
     assert result.exit_code == EXIT_ERROR
     assert report["returncode"] == 2
     assert report["termination"] == "infrastructure_error"
-    assert report["implementation"]["conditions"]["unexpected_latches"] == 8
+    assert report["implementation"]["conditions"]["unexpected_latches"] == 1
     assert openroad in report["infra_error"]
     assert (
-        "actual=8, expected=0, excess=8"
+        "8 latches (types: $_DLATCH_P_=8)"
         in report["implementation"]["status"]["diagnostic_excerpt"]
     )
 
@@ -3992,7 +3985,7 @@ def test_latch_and_fresh_ord_do_not_override_stronger_execution_failure(
     )
     assert report["termination"] == termination
     assert report["implementation"]["status"]["failure_reasons"] == reasons
-    assert report["implementation"]["conditions"]["unexpected_latches"] == 8
+    assert report["implementation"]["conditions"]["unexpected_latches"] == 1
     assert result.exit_code == EXIT_ERROR
     assert report["returncode"] == 2
     assert report["infra_error"]
@@ -4042,6 +4035,10 @@ def _run_generated_latch_case(
         return syn_make.configure_synthesis(spec, stub.build_dir)
 
     def run_tool(cmd: list[str]) -> SubprocessResult:
+        if tuple(cmd) == STRUCTURE_ARGV:  # real Yosys 0.71 output for a latch
+            report = _only_structure(_SV2V_STRUCTURE, "icg_wrap/")
+            (synth_cli.child.directory / "structure_dut.txt").write_text(report, encoding="utf-8")
+            return SubprocessResult(returncode=0)
         process = run_bounded_child(
             cmd,
             cwd=synth_cli.child.directory,
@@ -4074,23 +4071,8 @@ def test_public_generated_latch_failure(synth_cli: SynthCli, frontend, mode):
     assert report["yosys_complete"] is True
     assert report["ppa_complete"] is False
     assert report["timing_complete"] is False
-    assert "actual=8, expected=0, excess=8" in result.report_text
+    assert "8 latches (types: $_DLATCH_P_=8)" in result.report_text
     assert "$_DLATCH_P_" in report["implementation"]["status"]["diagnostic_excerpt"]
-
-
-def test_nonlatch_generic_failure_with_expected_latches_names_actual_failure(synth_cli: SynthCli):
-    diagnostic = "[ERROR ORD-2013] instance flop LEF master $_DFF_P_ not found."
-    result, report = _run_latch_case(
-        synth_cli,
-        {"mode": "physical", "expected": 8, "openroad": diagnostic, "process": {"returncode": 2}},
-    )
-    assert report["implementation"]["conditions"]["has_critical"] is False
-    assert "unmapped generic cell" in result.report_text
-    assert "actual=8, expected=8, excess=0" in result.report_text
-    # The status cell and the RESULT line both separate the expected latches from the failure.
-    reason = "unmapped generic cell; 8 latches (actual=8, expected=8, excess=0"
-    assert f"FAIL ({reason}" in result.report_text
-    assert f"RESULT: FAIL (lite: {reason}" in result.report_text
 
 
 @pytest.mark.parametrize(
@@ -4326,8 +4308,9 @@ def test_earlier_loop_physical_native_boundary(synth_cli: SynthCli, degraded, fi
         "completed structural checks find no combinational loops" in result.report_text
     ) is clean
     if clean:
-        assert report["implementation"]["status"]["grade"] == "warn"
-        assert "RESULT: WARN" in result.report_text
+        # The structure check judges the loop, so its removed warnings only inform.
+        assert report["implementation"]["status"]["grade"] == "pass"
+        assert "RESULT: PASS" in result.report_text
         assert report["implementation"]["conditions"]["has_critical"] is False
         assert "CRITICAL" not in result.report_text
         for evidence in ("$add$rtl.sv:7$1", "\\feedback"):
@@ -4335,20 +4318,24 @@ def test_earlier_loop_physical_native_boundary(synth_cli: SynthCli, degraded, fi
 
 
 @pytest.mark.parametrize(
-    ("fixture", "exit_code", "comb_loops"),
+    ("fixture", "keep", "exit_code", "comb_loops"),
     [
-        ("comb_loop_yosys_0_70.txt", EXIT_FAILURE, 1),
-        ("transient_loop_yosys_0_70.txt", EXIT_SUCCESS, 0),
+        ("comb_loop_yosys_0_70.txt", ("u_g.",), EXIT_FAILURE, 1),
+        ("transient_loop_yosys_0_70.txt", (), EXIT_SUCCESS, 0),
     ],
     ids=["comb_loop", "transient_loop"],
 )
 def test_captured_comb_loop_cases_reach_verdict(
-    synth_cli: SynthCli, fixture, exit_code, comb_loops
+    synth_cli: SynthCli, fixture, keep, exit_code, comb_loops
 ):
     # Real Yosys 0.70+ output for a loop that survives optimisation (the run
-    # fails) and for a loop that optimisation removes (#1417; the run warns).
+    # fails) and for a loop that optimisation removes (#1417; the run passes).
+    # Real Yosys 0.71 structure check output judges each loop.
     captured = load_capture(fixture)
-    result, report = _run_latch_case(synth_cli, {"cell": "NAND2", "artifacts": captured})
+    structure = (_ok(), {"structure_dut.txt": _only_structure(_LOOPS_STRUCTURE, *keep)})
+    result, report = _run_latch_case(
+        synth_cli, {"cell": "NAND2", "artifacts": captured, "structure": structure}
+    )
 
     assert result.exit_code == exit_code
     assert report["structural_checks_complete"] is True
@@ -4357,18 +4344,14 @@ def test_captured_comb_loop_cases_reach_verdict(
     assert conditions["has_critical"] is bool(comb_loops)
     if comb_loops:
         assert report["passed"] is False
-        assert "CRITICAL" in result.report_text
-        assert "1 comb loop" in result.report_text
-        # Without the allowance knob a single loop fails, reported against expected 0.
-        assert conditions["expected_comb_loops"] == 0
+        assert "CRITICAL -- comb_loop in gated (u_g)" in result.report_text
         assert conditions["unexpected_comb_loops"] == 1
-        assert "actual=1, expected=0, excess=1" in result.report_text
         assert report["implementation"]["status"]["failure_reasons"] == [
-            "1 comb loops (actual=1, expected=0, excess=1)"
+            "1 unwaived structural finding: comb_loop in gated (u_g)"
         ]
     else:
         assert report["passed"] is True
-        assert report["implementation"]["status"]["grade"] == "warn"
+        assert report["implementation"]["status"]["grade"] == "pass"
         assert "completed structural checks find no combinational loops" in (result.report_text)
 
 
@@ -4412,7 +4395,6 @@ def test_captured_tristate_cases_reach_verdict(
             assert area_kge == pytest.approx(yosys_parsing.area_to_kge(area_um2), rel=1e-3)
 
 
-_SYNTH_WAIVERS_ON = '\n[features]\nenable = ["synth-waivers"]\n'
 _SV2V_STRUCTURE = ("structure_sv2v_yosys_0_71.txt", "structure_dut.txt")
 _LOOPS_STRUCTURE = ("structure_loops_yosys_0_71.txt", "sv2v/structure_dut.txt")
 _LISTING_HEADERS = ("BOOLEY_LATCH_CELLS", "BOOLEY_LATCH_SIGNALS", "BOOLEY_TRISTATE_PORTS")
@@ -4458,14 +4440,13 @@ def _judged_case(
     artifacts: dict[str, str] | None = None,
     structure_rc: int = 0,
 ) -> tuple[EndpointOutcome, dict[str, Any]]:
-    """A clean flag-on run whose structure check writes *structure*; *waivers* is TOML."""
+    """A clean run whose structure check writes *structure*; *waivers* is TOML."""
     return _run_latch_case(
         synth_cli,
         {
             "cell": "NAND2",
             "artifacts": artifacts or {},
-            "extra_toml": _SYNTH_WAIVERS_ON + waivers,
-            "plan": {"structure_check": True},
+            "extra_toml": waivers,
             "structure": (
                 SubprocessResult(returncode=structure_rc),
                 {"structure_dut.txt": structure},
@@ -4613,7 +4594,7 @@ def test_a_baseline_is_judged_by_its_own_synth_waivers(
     synth_cli: SynthCli, baseline_waivers: str
 ) -> None:
     _git_project(synth_cli.project)
-    synth_cli.config(_SYNTH_WAIVERS_ON + baseline_waivers)
+    synth_cli.config(baseline_waivers)
     for args in (("add", "-f", ".booley/booley.toml"), ("commit", "-q", "-m", "waivers")):
         identity = ("-c", "user.name=Booley", "-c", "user.email=booley@example.invalid")
         argv = ["git", *identity, "-c", "commit.gpgsign=false", *args]
@@ -4631,7 +4612,7 @@ def test_a_baseline_is_judged_by_its_own_synth_waivers(
 
 @pytest.mark.parametrize("key", ["expected_latches", "expected_comb_loops"])
 def test_synth_waivers_refuse_the_expected_keys(synth_cli: SynthCli, key: str) -> None:
-    synth_cli.config(f"{key} = 1\n{_SYNTH_WAIVERS_ON}")
+    synth_cli.config(f"{key} = 1\n")
 
     outcome = synth_cli.run()
 
@@ -4646,37 +4627,31 @@ def test_structure_check_leaves_later_stages_their_time(
     synth_cli: SynthCli, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The check's time is not charged to OpenROAD: a check that took most of
-    # the budget leaves OpenROAD the timeout it gets without the check.
+    # the budget leaves OpenROAD the timeout it gets after a quick check.
     from booley.flows.synth import flow as synth_flow
-    from booley.flows.synth.backends.yosys.structure import STRUCTURE_ARGV
 
     skew = [0.0]
     clock = SimpleNamespace(monotonic=lambda: time.monotonic() + skew[0], time=time.time)
     monkeypatch.setattr(synth_flow, "time", clock)
     timeouts: dict[str, int | None] = {}
-    for case in ("off", "on"):
+    for case in ("quick", "slow"):
         cli = SynthCli(tmp_path_factory.mktemp(case), synth_cli.resolution, synth_cli.configure)
 
-        def structure_takes_long(cli: SynthCli = cli) -> _Run:
+        def structure_takes(cli: SynthCli = cli, share: float = 0.9 * (case == "slow")) -> _Run:
             budget = cli.timeouts[0]  # sv2v's: the whole budget
             assert budget is not None
-            skew[0] += 0.9 * budget
+            skew[0] += share * budget
             return _ok()
 
-        _synthesize(
-            cli,
-            _physical_files(""),
-            mode="physical",
-            plan={"structure_check": case == "on"},
-            structure=structure_takes_long,
-        )
+        # An empty *plan* configures the physical stub Target.
+        _synthesize(cli, _physical_files(""), mode="physical", plan={}, structure=structure_takes)
         (index,) = [i for i, argv in enumerate(cli.commands) if argv[0] == "openroad"]
         timeouts[case] = cli.timeouts[index]
         checks = [argv for argv in cli.commands if tuple(argv) == STRUCTURE_ARGV]
-        assert len(checks) == (case == "on")
+        assert len(checks) == 1
 
-    assert timeouts["off"] is not None and timeouts["on"] is not None
-    assert abs(timeouts["on"] - timeouts["off"]) <= 1
+    assert timeouts["quick"] is not None and timeouts["slow"] is not None
+    assert abs(timeouts["slow"] - timeouts["quick"]) <= 1
 
 
 @pytest.mark.parametrize("listing", ["dut/pad\ndut/y\n", ""], ids=["ports", "empty-listing"])
@@ -4698,32 +4673,6 @@ def test_captured_missing_tristate_cell_fails_naming_ports(synth_cli: SynthCli, 
         assert "no tristate-buffer cell" in text
     for wording in ("multi-driven", "conflicting", "unknown"):
         assert wording not in report["failure_output"]
-
-
-@pytest.mark.parametrize(
-    ("declared", "grade", "label"), [(8, "pass", "NOTE"), (7, "warn", "WARNING")]
-)
-def test_declared_removed_loops_pass_and_one_more_warns(
-    synth_cli: SynthCli, declared, grade, label
-):
-    # The captured transient loop (#1417) is 8 earlier-pass warnings. Declaring
-    # all 8 with expected_comb_loops ends PASS with notes; 7 still warns (#4866).
-    result, report = _run_latch_case(
-        synth_cli,
-        {
-            "cell": "NAND2",
-            "extra_toml": f"expected_comb_loops = {declared}\n",
-            "artifacts": load_capture("transient_loop_yosys_0_70.txt"),
-        },
-    )
-
-    assert result.exit_code == EXIT_SUCCESS
-    assert report["implementation"]["status"]["grade"] == grade
-    assert f"RESULT: {grade.upper()}" in result.report_text
-    loop_lines = [line for line in result.report_text.splitlines() if "found logic loop" in line]
-    assert loop_lines
-    assert all(f"{label} --" in line for line in loop_lines)
-    assert all(f"(this run 8, declared {declared})" in line for line in loop_lines)
 
 
 @pytest.mark.parametrize("mode", ["logical", "physical"])
@@ -4873,7 +4822,13 @@ class TestSummaryTable:
             {
                 "lite": _PASS_OUTPUT,
                 "slow": _VIOLATED,
-                "latched": (_ok(), _latch_loop_files(6400.0, 2)),
+                "latched": (
+                    _ok(),
+                    {
+                        **_latch_loop_files(6400.0, 2),
+                        "structure_dut.txt": _only_structure(_SV2V_STRUCTURE, "icg_wrap/"),
+                    },
+                ),
                 "dead": SubprocessResult(returncode=2, stdout="", stderr="boom"),
             },
         )
@@ -4972,70 +4927,6 @@ class TestSummaryTable:
             assert "unrecognized option" in result_line
 
 
-def _loop_check_artifacts(loops: int) -> dict[str, str]:
-    """Pre-mapping and final check text reporting *loops* distinct logic loops."""
-    records = "".join(
-        f"Warning: found logic loop in module dut:\n    cell $not$loop{n} ($not)\n"
-        f"      A[0] --> Y[0]\n    wire \\feedback{n}\n"
-        for n in range(loops)
-    )
-    check = f"Checking module dut...\n{records}Found and reported {loops} problems.\n"
-    return {"premap_check_dut.txt": check, "check_dut.txt": check}
-
-
-def test_declared_comb_loop_allowance_passes_and_excess_fails(synth_cli: SynthCli):
-    """``expected_comb_loops = N`` passes N loops; N + 1 fails naming the excess."""
-    result, report = _run_latch_case(
-        synth_cli,
-        {
-            "cell": "NAND2",
-            "extra_toml": "expected_comb_loops = 2\n",
-            "artifacts": _loop_check_artifacts(2),
-        },
-    )
-    assert result.exit_code == EXIT_SUCCESS
-    assert report["passed"] is True
-    conditions = report["implementation"]["conditions"]
-    assert conditions["comb_loops"] == 2
-    assert conditions["expected_comb_loops"] == 2
-    assert conditions["unexpected_comb_loops"] == 0
-    assert conditions["has_critical"] is False
-    # A declared loop still emits the Yosys warning, so the run grades WARN.
-    assert report["implementation"]["status"]["grade"] == "warn"
-
-    result, report = _run_latch_case(
-        synth_cli,
-        {
-            "cell": "NAND2",
-            "extra_toml": "expected_comb_loops = 1\n",
-            "artifacts": _loop_check_artifacts(2),
-        },
-    )
-    assert result.exit_code == EXIT_FAILURE
-    assert report["termination"] == "design_failure"
-    conditions = report["implementation"]["conditions"]
-    assert conditions["unexpected_comb_loops"] == 1
-    assert conditions["has_critical"] is True
-    assert "actual=2, expected=1, excess=1" in result.report_text
-    assert (
-        "actual=2, expected=1, excess=1"
-        in report["implementation"]["status"]["diagnostic_excerpt"]
-    )
-
-    # The verdict uses the larger of the two checks: a loop only the pre-mapping
-    # check reports still counts against the allowance.
-    artifacts = {
-        "premap_check_dut.txt": _loop_check_artifacts(2)["premap_check_dut.txt"],
-        "check_dut.txt": _loop_check_artifacts(0)["check_dut.txt"],
-    }
-    result, report = _run_latch_case(
-        synth_cli,
-        {"cell": "NAND2", "extra_toml": "expected_comb_loops = 1\n", "artifacts": artifacts},
-    )
-    assert result.exit_code == EXIT_FAILURE
-    assert "actual=2, expected=1, excess=1" in result.report_text
-
-
 @pytest.mark.parametrize("case", ["plain", "baseline"])
 def test_synth_output_matches_golden(
     case: str, state_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -5094,7 +4985,9 @@ def test_synth_baseline_commit_export_topologies_and_delta(
     monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
     seen: list[tuple[Path, bool, int]] = []
 
-    def run(_argv: list[str]) -> _Run:
+    def run(argv: list[str]) -> _Run:
+        if tuple(argv) == STRUCTURE_ARGV:
+            return _ok()  # the fake leaves a clean structure report
         assert synth_cli.flow is not None
         active = Path(synth_cli.flow.args.work_dir)
         seen.append((active, (active / ".git").exists(), _worktree_count(project)))
@@ -5173,7 +5066,9 @@ def _setup_synth_reuse_project(
     monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
     runs: list[Path] = []
 
-    def run(_argv: list[str]) -> _Run:
+    def run(argv: list[str]) -> _Run:
+        if tuple(argv) == STRUCTURE_ARGV:
+            return _ok()  # the fake leaves a clean structure report
         assert synth_cli.flow is not None
         active = Path(synth_cli.flow.args.work_dir)
         runs.append(active)
@@ -5193,6 +5088,7 @@ def test_synth_baseline_reuses_stored_measurement_run(
     from booley.measurement.run_document import Verdict
     from tests.flows.baseline_reuse_helpers import (
         baseline_payload_from_report,
+        unmarked_payload,
         write_stored_baseline_run,
     )
 
@@ -5215,7 +5111,7 @@ def test_synth_baseline_reuses_stored_measurement_run(
         flow="synth",
         target="lite",
         identity=fresh_report["baseline_target_identity"],
-        payload=baseline_payload_from_report(fresh_report, flow="synth"),
+        payload=unmarked_payload(baseline_payload_from_report(fresh_report, flow="synth")),
         run_id=run_id,
         verdict=Verdict.MET if verdict == "met" else Verdict.UNMET,
     )
@@ -5261,7 +5157,11 @@ def test_synth_baseline_reuses_stored_measurement_run(
 def test_synth_baseline_falls_back_to_fresh_worktree(
     synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
-    from tests.flows.baseline_reuse_helpers import baseline_payload_from_report, seed_fallback_case
+    from tests.flows.baseline_reuse_helpers import (
+        baseline_payload_from_report,
+        seed_fallback_case,
+        unmarked_payload,
+    )
 
     _, project, revision, runs = _setup_synth_reuse_project(synth_cli, tmp_path, monkeypatch)
     seed = synth_cli.run(
@@ -5277,7 +5177,7 @@ def test_synth_baseline_falls_back_to_fresh_worktree(
         flow="synth",
         target="lite",
         identity=seed_report["baseline_target_identity"],
-        payload=baseline_payload_from_report(seed_report, flow="synth"),
+        payload=unmarked_payload(baseline_payload_from_report(seed_report, flow="synth")),
         reason=reason,
     )
     runs.clear()
@@ -5291,24 +5191,29 @@ def test_synth_baseline_falls_back_to_fresh_worktree(
 
 
 _REUSE_TOML = "[flows.synth]\nenabled = true\n"
-_ICG_WAIVED = _SYNTH_WAIVERS_ON + _waiver("icg_wrap", "latch")
+_ICG_WAIVED = _waiver("icg_wrap", "latch")
 
 
 @pytest.mark.parametrize(
-    "toml",
+    ("toml", "marked"),
     [
-        pytest.param((_ICG_WAIVED, _ICG_WAIVED + _waiver("spare", "latch")), id="waived"),
-        pytest.param((_ICG_WAIVED, ""), id="unwaived"),
-        pytest.param(("expected_latches = 8\n", _SYNTH_WAIVERS_ON), id="flag-off-baseline"),
+        pytest.param((_ICG_WAIVED, _ICG_WAIVED + _waiver("spare", "latch")), True, id="waived"),
+        pytest.param((_ICG_WAIVED, ""), True, id="unwaived"),
+        pytest.param((_ICG_WAIVED, _ICG_WAIVED), False, id="unmarked"),
     ],
 )
 def test_stored_synth_baseline_matches_a_fresh_run(
-    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toml: tuple[str, str]
+    synth_cli: SynthCli,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    toml: tuple[str, str],
+    marked: bool,
 ) -> None:
     from tests.flows import baseline_reuse_helpers as reuse
 
-    # A judged baseline (8 latches, none declared) runs fresh; its counts cannot re-grade it.
-    (baseline, candidate), fresh = toml, _SYNTH_WAIVERS_ON in toml[0]
+    # The stored payload keeps 8 latches and no waivers, so its counts cannot give the verdict
+    # of a run that waives them: a judged one, or an older unmarked one, runs fresh.
+    baseline, candidate = toml
     _, project, revision, runs = _setup_synth_reuse_project(
         synth_cli, tmp_path, monkeypatch, _REUSE_TOML + baseline
     )
@@ -5327,15 +5232,14 @@ def test_stored_synth_baseline_matches_a_fresh_run(
     synth_cli.run("--baseline", revision, "--no-cache", "--report-dir", str(project / "seed"))
     seed = json.loads((project / "seed/synth_lite.json").read_text("utf-8"))
     payload = reuse.baseline_payload_from_report(seed, flow="synth")
+    stored = payload if marked else reuse.unmarked_payload(payload)
     ident = seed["baseline_target_identity"]
     reuse.write_stored_baseline_run(
-        project, revision, flow="synth", target="lite", identity=ident, payload=payload, run_id="r"
+        project, revision, flow="synth", target="lite", identity=ident, payload=stored, run_id="r"
     )
     runs.clear()
     synth_cli.run("--baseline", revision, "--report-dir", str(project / "rerun"))
     rerun = json.loads((project / "rerun/synth_lite.json").read_text("utf-8"))
     status = [r["implementation"]["comparison"]["baseline"]["status"] for r in (seed, rerun)]
     assert [(s["passed"], s["failure_reasons"]) for s in status] == [(True, [])] * 2
-    assert (rerun["baseline"]["reused"], len(runs)) == (not fresh, 2 if fresh else 1)
-    # The stored Measurement Run validated the payload, marker included.
-    assert payload["conditions"].get("synth_waivers_judged") is (True if fresh else None)
+    assert (rerun["baseline"]["reused"], len(runs)) == (False, 2)
