@@ -25,7 +25,6 @@ from booley.core.sharing_retry import (
     replace_file,
 )
 from booley.core.timefmt import utc_now_rfc3339
-from booley.runtime.endpoint_execution import OOM_REQUEUE_REASON
 from booley.runtime.regular_file import open_regular_nofollow
 
 _MAX_PROGRESS_BYTES = 2 * 1024 * 1024
@@ -258,34 +257,6 @@ def repair_progress_after_reap(report_roots: Sequence[Path], endpoint: str, run_
     except (OSError, ValueError):
         return False
     return True
-
-
-def retire_progress_of_requeued_attempt(path: Path, *, endpoint: str, run_id: str) -> None:
-    """Retire the progress document an OOM-killed attempt left, so no caller reads it.
-
-    The Job's final attempt reports into a new numbered directory; this one keeps
-    its content but becomes ``superseded`` with an empty ``run_id``, so
-    :func:`read_progress_for_run` never matches it for the Job. A missing
-    document, one of another Flow or run, or an empty *run_id* is left alone.
-    Raises ``OSError`` or ``ValueError`` when the document cannot be rewritten.
-    """
-    if not run_id:
-        return
-    document = _read_trusted_progress(path, (path.parents[2],))
-    if document is None or document.get("flow") != endpoint or document.get("run_id") != run_id:
-        return
-    updated = dict(document)
-    updated.update(
-        {
-            "complete": True,
-            "phase": "superseded",
-            "run_id": "",
-            "terminal_timestamp": utc_now_rfc3339(),
-            "superseded_by": {"reason": OOM_REQUEUE_REASON, "run_id": run_id},
-        }
-    )
-    validate_progress_shape(updated)
-    _replace_if_unchanged(path, document, updated)
 
 
 def _read_trusted_progress(path: Path, report_roots: Sequence[Path]) -> dict[str, Any] | None:

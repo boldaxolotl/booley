@@ -230,10 +230,10 @@ def _slot(world: World, kind: str, seq: int, pid: int, payload: dict) -> None:
             "created_at, promoted_at, timeout_s, schema_version, execution_id, owner_kind, "
             "lease_state, lease_generation, owner_pid, owner_identity_kind, "
             "owner_identity_scope, owner_start_token, budget_mb, reservation_mb, run_alone, "
-            "seats_json, unmeasured, queue_reason, job_json, admitted"
+            "seats_json, unmeasured, job_json, admitted"
             ") VALUES ("
             "?, ?, ?, 1, ?, ?, ?, ?, '[]', ?, NULL, NULL, ?, ?, ?, 'active', 0, "
-            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL"
+            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL"
             ")",
             (
                 f"lease-{seq}-{pid}",
@@ -256,7 +256,6 @@ def _slot(world: World, kind: str, seq: int, pid: int, payload: dict) -> None:
                 1 if memory.get("run_alone") else 0,
                 json.dumps(memory.get("seats", {})),
                 memory.get("unmeasured"),
-                payload.get("queue_reason"),
                 json.dumps(payload["job"]) if "job" in payload else None,
             ),
         )

@@ -253,9 +253,9 @@ CPU, but they fail by running out of memory.
   server, and `t3 serve` stay at `0`; the kernel also weighs each process's
   memory, so the bias holds within the `50%` share bound of
   [ADR 0087](../adr/0087-admit-jobs-against-a-measured-memory-budget.md).
-  A Job killed at the Sandbox's limit runs once more, alone, with its estimate
-  raised; a second kill fails it. A kill while the Sandbox stayed below its
-  limit is the host's: the Job fails with that cause and is not retried.
+  A Job killed at the Sandbox's limit runs once and fails with a diagnostic
+  naming the kill; its next run's estimate is raised. A kill while the Sandbox
+  stayed below its limit is the host's: the Job fails with that cause.
 - **Parallel tests.** Each test of a Simulation Record is admitted on its
   own, so free memory decides how many tests run at once, never more than the
   cores.

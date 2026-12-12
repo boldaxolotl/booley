@@ -106,7 +106,7 @@ _CLAIM_COLUMNS = (
     "created_at, promoted_at, timeout_s, schema_version, execution_id, owner_kind, "
     "lease_state, lease_generation, owner_pid, owner_identity_kind, "
     "owner_identity_scope, owner_start_token, budget_mb, reservation_mb, run_alone, "
-    "seats_json, unmeasured, queue_reason, job_json, admitted, admitted_reserving"
+    "seats_json, unmeasured, job_json, admitted, admitted_reserving"
 )
 _CLASS_ORDER_SQL = (
     "ORDER BY CASE state WHEN 'holding' THEN 0 ELSE 1 END, "
@@ -297,12 +297,11 @@ class MemoryWait:
     free_mb: float
     seats: tuple[tuple[str, int, int], ...]
     holders: tuple[tuple[str, float | None], ...]
-    reason: str | None = None  # why the claim exists again (a requeued Job), else None
     memory_fits: bool = False
     ahead: str | None = None
 
     def describe(self) -> str:
-        """One line: what holds the claim, leading reason first, then the largest holders."""
+        """One line: what holds the claim, then the largest holders."""
         memory = self._memory_clause()
         others = [
             f"waits for a {tool} seat ({held} of {cap} held)" for tool, held, cap in self.seats
@@ -319,16 +318,14 @@ class MemoryWait:
         return "; ".join(clauses)
 
     def _memory_clause(self) -> str:
-        """The run-alone wait with its reason, or the need and the free memory."""
+        """The run-alone wait with its cause, or the need and the free memory."""
         claim = self.claim
         if not claim.run_alone:
             return (
                 f"needs {claim.reservation_mb or 0.0:,.0f} MiB; {self.free_mb:,.0f} MiB free "
                 f"of the {claim.budget_mb:,.0f} MiB Memory Budget"
             )
-        if self.reason is not None:
-            why = self.reason
-        elif claim.budget_mb == 0:
+        if claim.budget_mb == 0:
             why = "Memory Budget unavailable"
         elif claim.unmeasured:
             why = f"no memory measurement yet for {claim.unmeasured}"
@@ -377,7 +374,6 @@ def memory_wait(
     return MemoryWait(
         position=1 if starts_now else started.count(False) + 1,
         claim=claim,
-        reason=own.queue_reason,
         free_mb=free_mb,
         seats=seats,
         holders=_largest_holders(holders, admitted),
@@ -530,8 +526,6 @@ def _project_ahead(
 class TokenState:
     state: str
     position: int | None = None  # 0-based queue position when QUEUED
-    # Why this entry was queued again (a requeued Job's claim); ``None`` for a first claim.
-    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -574,9 +568,6 @@ class SlotToken:
     owner_kind: str = "process"
     lease_health: LeaseHealth = field(default_factory=lambda: LeaseHealth(threading.Event()))
     memory: MemoryClaim | None = None  # set exactly for memory-class entries
-    # Why this claim exists again after the Job's first attempt was killed
-    # (``None`` for a first claim); shown to the caller while the Job waits.
-    queue_reason: str | None = None
     job: JobLabel | None = None  # who the entry belongs to, for queue reports only
     # Memory-class holders only: the admission ordinal, one more than the
     # largest among the class's holders when this entry was promoted. It orders
@@ -797,10 +788,9 @@ def _row_to_token(root: Path, row: tuple[Any, ...]) -> SlotToken:
         owner_identity=_decode_owner_identity(*row[17:21]),
         owner_kind=str(row[14]),
         memory=_decode_memory_row(*row[21:26]),
-        queue_reason=_optional_text(row[26]),
-        job=_decode_job_label(row[27]),
-        admitted=as_int(row[28]),
-        admitted_reserving=None if row[29] is None else bool(row[29]),
+        job=_decode_job_label(row[26]),
+        admitted=as_int(row[27]),
+        admitted_reserving=None if row[28] is None else bool(row[28]),
     )
 
 
@@ -815,7 +805,7 @@ def _insert_claim_row(conn: Any, token: SlotToken) -> None:
     assert token.memory is not None
     ident = token.owner_identity
     conn.execute(
-        f"INSERT INTO claims ({_CLAIM_COLUMNS}) VALUES ({', '.join('?' for _ in range(30))})",
+        f"INSERT INTO claims ({_CLAIM_COLUMNS}) VALUES ({', '.join('?' for _ in range(29))})",
         (
             token.lease_id,
             token.job_class,
@@ -843,7 +833,6 @@ def _insert_claim_row(conn: Any, token: SlotToken) -> None:
             1 if token.memory.run_alone else 0,
             json.dumps(dict(token.memory.seats)),
             token.memory.unmeasured,
-            token.queue_reason,
             json.dumps(token.job.to_payload()) if token.job is not None else None,
             token.admitted,
             token.admitted_reserving,
@@ -946,7 +935,6 @@ class SlotStore:
         timeout_s: float | None = None,
         execution_id: str | ExecutionId | None = None,
         memory: MemoryClaim | None = None,
-        queue_reason: str | None = None,
         job: JobLabel | None = None,
         succeeds: SlotToken | None = None,
     ) -> SlotToken:
@@ -973,7 +961,6 @@ class SlotStore:
             linked_execution=linked_execution,
             owner_identity=owner_identity,
             memory=memory,
-            queue_reason=queue_reason,
             job=job,
             succeeds=succeeds,
         )
@@ -996,7 +983,6 @@ class SlotStore:
         linked_execution: ExecutionId | None,
         owner_identity: ProcessIdentity | None,
         memory: MemoryClaim,
-        queue_reason: str | None,
         job: JobLabel | None,
         succeeds: SlotToken | None,
     ) -> tuple[SlotToken, bool]:
@@ -1024,7 +1010,6 @@ class SlotStore:
                 owner_identity=owner_identity,
                 owner_kind="execution" if linked_execution is not None else "process",
                 memory=memory,
-                queue_reason=queue_reason,
                 job=job,
             )
             _insert_claim_row(conn, token)
@@ -1133,7 +1118,6 @@ class SlotStore:
         execution_id: str | ExecutionId | None = None,
         on_submitted: Callable[[SlotToken], None] | None = None,
         memory: MemoryClaim | None = None,
-        queue_reason: str | None = None,
         job: JobLabel | None = None,
         succeeds: SlotToken | None = None,
         replan: Callable[[MemoryClaim], MemoryClaim] | None = None,
@@ -1147,7 +1131,6 @@ class SlotStore:
             timeout_s=timeout_s,
             execution_id=execution_id,
             memory=memory,
-            queue_reason=queue_reason,
             job=job,
             succeeds=succeeds,
         )
@@ -1529,11 +1512,10 @@ class SlotStore:
         holders, waiters = self.snapshot(CLASS_MEMORY)
         holding = [tok for tok in holders if tok.pid == pid]
         if holding:
-            reason = next((tok.queue_reason for tok in holding if tok.queue_reason), None)
-            return TokenState(HOLDING, reason=reason)
+            return TokenState(HOLDING)
         for position, tok in enumerate(waiters):
             if tok.pid == pid:
-                return TokenState(QUEUED, position=position, reason=tok.queue_reason)
+                return TokenState(QUEUED, position=position)
         return None
 
     # ----------------------------------------------------------------- reap

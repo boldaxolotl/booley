@@ -17,12 +17,7 @@ from booley.flows.endpoint_diff import read_source_dirs_from_toml
 from booley.flows.source_fingerprint import as_str_list
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS, McpTool, McpToolResult
 from booley.runtime import job_slots
-from booley.runtime.endpoint_execution import (
-    HOST_OOM_KILL_NOTE,
-    OOM_KILL_NOTE,
-    OOM_REQUEUE_NOTE,
-    EndpointOutcome,
-)
+from booley.runtime.endpoint_execution import HOST_OOM_KILL_NOTE, OOM_KILL_NOTE, EndpointOutcome
 from tests.flows.report_headline import assert_paired_headline
 
 
@@ -188,21 +183,22 @@ def test_self_printed_verdict_gets_only_the_completion_suffix(capsys) -> None:
 
 
 _HOST = f"{HOST_OOM_KILL_NOTE}: the host ran out of memory, so the Job is not retried."
-_KILL = f"{OOM_KILL_NOTE}: this Job may not be requeued after an OOM kill, so it is not retried."
-_REQUEUE = f"{OOM_REQUEUE_NOTE}: the Job did not start again."
+_KILL = (
+    f"{OOM_KILL_NOTE}: the Sandbox reached its [sandbox].memory limit and the OOM killer took "
+    "make (build, Target demo); the next run reserves the raised memory estimate."
+)
 
 
 @pytest.mark.parametrize(
     ("printed", "report_text", "echoed"),
     [
-        pytest.param("design failed", f"design failed\n{_REQUEUE}", _REQUEUE, id="requeue"),
-        pytest.param("design failed", f"design failed\n{_KILL}", _KILL, id="oom-kill"),
+        pytest.param("design failed", f"{_KILL}\ndesign failed", _KILL, id="oom-kill-lead"),
         pytest.param("design failed", f"{_HOST}\ndesign failed", _HOST, id="host-lead"),
         pytest.param(
             "design failed",
-            f"{_HOST}\ndesign failed\n{_KILL}",
+            f"{_HOST}\n{_KILL}\ndesign failed",
             f"{_HOST}\n{_KILL}",
-            id="host-lead-and-note",
+            id="host-and-limit-lead",
         ),
         pytest.param(
             "", f"{_HOST}\ndesign failed", f"{_HOST}\ndesign failed", id="host-nothing-printed"

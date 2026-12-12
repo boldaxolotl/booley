@@ -117,7 +117,7 @@ def run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 def _execute(flow_object: EchoFlow, command: list[str], **options: Any) -> SubprocessResult:
     # Private seam: through execute_cli the endpoint's admission sets a Job thread
-    # count on every record, reads the container OOM counter for its own requeue
+    # count on every record, reads the container OOM counter for its own kill
     # decision and clears the stage label when the invocation starts, so one
     # command's OOM blame, label and thread count are observable only below it.
     return flow_object._execute_local(command, **options)
@@ -1725,3 +1725,20 @@ def test_legacy_history_drops_specialist_records_and_keeps_target_records(tmp_pa
     assert not hasattr(resource_history, "specialist_name")
     assert not hasattr(job_resources, "record_specialist")
     assert not hasattr(job_resources, "AgentCallUsage")
+
+
+@pytest.mark.parametrize(
+    ("label", "named"),
+    [
+        (
+            job_resources.ResourceLabel("sim_soc", "sim_build"),
+            "verilator (sim_build, Target sim_soc)",
+        ),
+        (job_resources.ResourceLabel("", "lint"), "verilator (lint)"),
+    ],
+    ids=["with-target", "without-target"],
+)
+def test_a_killed_command_is_named_by_executable_and_resource_label(
+    label: job_resources.ResourceLabel, named: str
+) -> None:
+    assert label.name_command("verilator") == named

@@ -86,7 +86,6 @@ class SimulationRecordResumeMixin:
     if TYPE_CHECKING:
         # Host members SimulateFlow provides; Pyright checks them against the host.
         publication_resources: ExitStack[bool | None]
-        _resume_origin_locked: bool
         endpoint_kind: str
         _args: SimRequest
         _target_handles: dict[str, TargetHandle]
@@ -403,10 +402,7 @@ class SimulationRecordResumeMixin:
         self, validated: ValidatedResumeManifest, observed: SimulationRecordRecoveryStatus
     ) -> EndpointOutcome | None:
         # The destination lock is already held; also hold the resumed origin until final
-        # publication ends. A Job's requeued attempt resumes the same origin, whose lock this
-        # invocation already holds: locking it again would refuse our own lock.
-        if self._resume_origin_locked:
-            return None
+        # publication ends.
         try:
             self.publication_resources.enter_context(
                 SimulationRecord().resume_origin_lock(validated)
@@ -420,7 +416,6 @@ class SimulationRecordResumeMixin:
                 detail=_simulation_record_recovery_detail(observed),
                 refused=True,
             )
-        self._resume_origin_locked = True
         return None
 
     def _simulation_record_resume_failure(
