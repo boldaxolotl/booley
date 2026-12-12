@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextvars
 import functools
+import inspect
 import json
 import os
 import threading
@@ -138,6 +139,27 @@ def _sizer(selector: str, runs: Sequence[object], flags: tuple[str, ...]) -> Job
     return JobRequest("sim", selector, test_runs=tuple(run.name for run in runs), flags=flags)  # type: ignore[attr-defined]
 
 
+def _inject_oom_kill(command: str) -> None:
+    """Note an OOM kill of *command* in the current attempt, with the revision's own arguments.
+
+    The kill is named by its command where ``note_job_oom_kill`` takes one.
+    """
+    if "command" in inspect.signature(note_job_oom_kill).parameters:
+        note_job_oom_kill(command)
+    else:
+        note_job_oom_kill()
+
+
+def _flow_attempt() -> AbstractContextManager[Any]:
+    """The Flow's own attempt, opened with the revision's own arguments.
+
+    An attempt that stops its commands after a kill is asked for where ``job_attempt`` offers it.
+    """
+    if "stop_on_oom" in inspect.signature(job_attempt).parameters:
+        return job_attempt(stop_on_oom=True)
+    return job_attempt()
+
+
 class _ObservedGroup(_ParallelGroup):
     """A fake simulator group that reports to its scenario while an item runs."""
 
@@ -148,7 +170,7 @@ class _ObservedGroup(_ParallelGroup):
         if getattr(self.state, "kill_build", False):
             # The OOM killer took the compiler of the item that builds: the build fails.
             self.state.kill_build = False
-            note_job_oom_kill("make (sim_build, Target sim)")
+            _inject_oom_kill("make (sim_build, Target sim)")
             return SimpleNamespace(passed=False)
         return super().compile()
 
@@ -244,7 +266,7 @@ class _Scenario:
             if killed:
                 self.kills[name] -= 1
         if killed:
-            note_job_oom_kill("verilator (sim_run, Target sim)")
+            _inject_oom_kill("verilator (sim_run, Target sim)")
         return killed
 
     @contextmanager
@@ -476,7 +498,7 @@ def _start_record(
         try:
             for request in requests:
                 record.publish_new(request)
-            with job_attempt() as scenario.flow_attempt:
+            with _flow_attempt() as scenario.flow_attempt:
                 scenario.outcomes.extend(record.run(request) for request in requests)
         except Exception as exc:  # noqa: BLE001 -- the scenario judges it
             run.error = exc
@@ -1275,8 +1297,15 @@ def _killed_beside_beta(
         }
     )
     run = _start_record(machine, scenario, [_manifest_for(NAMES)], record)
+    assert run.worker is not None
+    worker = run.worker
     _step(machine, lambda: {name, "beta"} <= set(scenario.idle))
+    first = scenario.idle[name]
     _close(machine, scenario, name, "beta")
+    # An item run again would idle a second time: the assertions below then name it.
+    _step(machine, lambda: worker.state == "done" or scenario.idle[name] is not first)
+    if scenario.idle[name] is not first:
+        _close(machine, scenario, name)
     _finish(machine, run)
     return run
 
@@ -1331,7 +1360,7 @@ def test_oom_kill_under_the_flow_claim_is_the_flows(
     """The first item's build runs under the Flow's claim: a kill of it is the Flow's."""
     with _scenario(tmp_path, monkeypatch, history=_history("sim")) as scenario:
         scenario.state.kill_build = True  # the OOM killer takes alpha's build
-        with job_attempt() as flow_attempt:
+        with _flow_attempt() as flow_attempt:
             scenario.simulation_record().run(scenario.request(_manifest_for(NAMES)))
 
     attempts = _item_attempts(scenario)

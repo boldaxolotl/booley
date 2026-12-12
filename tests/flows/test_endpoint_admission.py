@@ -148,11 +148,12 @@ def _build_harness(kind: str, runtime: Path, monkeypatch: pytest.MonkeyPatch) ->
     original_admission = EndpointState.admission
 
     def recording_admission(
-        self: EndpointState, prepared: PreparedExecution
+        self: EndpointState, prepared: PreparedExecution, **options: bool
     ) -> AbstractContextManager[AdmissionContext | None]:
         @contextmanager
         def record() -> Iterator[AdmissionContext | None]:
-            with original_admission(self, prepared) as borrowed:
+            # The spy forwards whatever options the revision's admission takes.
+            with original_admission(self, prepared, **options) as borrowed:
                 observed.admissions.append(borrowed)
                 yield borrowed
 
