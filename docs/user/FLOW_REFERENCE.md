@@ -253,9 +253,10 @@ Simulation keeps each Target's latest reusable build under
 [build reuse](FLOW-SIM.md#build-reuse). Within a Target's folder, Booley
 deletes a build once a newer one replaces it or nothing can reuse it.
 
-When a Flow starts, Booley also deletes the Simulation, FPGA and Synthesis
-build folders under `.booley/build/edalize/` in the checkout it runs in that no
-run has used for `[retention] build_trees_days` days: 14 unless you set it (see
+When a Flow starts, Booley also deletes the Simulation, FPGA, Synthesis, Lint
+and `booley targets <name>` build folders under `.booley/build/edalize/` in the
+checkout it runs in that no run has used for `[retention] build_trees_days`
+days: 14 unless you set it (see
 [Old Flow output](CONFIG.md#old-flow-output-retention)). Set it to `0` to keep
 them. Booley always keeps:
 
