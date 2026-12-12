@@ -30,15 +30,12 @@ _RUN_ID_STAMP = re.compile(r"-(\d{8}T\d{6}Z)-\d+-[0-9a-f]{8}$")
 
 JOB_TYPES = {
     "sim": "SIM",
-    "simulate": "SIM",
     "sim_baseline": "SIM",
     "synth": "SYN",
     "synth_baseline": "SYN",
-    "asic_synthesize": "SYN",
     "lint": "LINT",
     "lint_rtl": "LINT",
     "fpga": "FPGA",
-    "fpga_impl": "FPGA",
     "measure": "MEAS",
     "mutation": "MUT",
 }

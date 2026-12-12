@@ -3516,9 +3516,7 @@ def _flow_command(
         test_override=test_override,
     )
 
-    from booley.targets.flow_names import implementation_module
-
-    return [sys.executable, "-m", f"booley.flows.{implementation_module(flow_name)}", *argv]
+    return [sys.executable, "-m", f"booley.flows.{flow_name}", *argv]
 
 
 def _print_text_excerpt(text: str, max_lines: int = 8) -> None:

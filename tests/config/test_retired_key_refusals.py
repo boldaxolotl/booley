@@ -45,7 +45,7 @@ from booley.fusesoc.core_schema import core_schema_errors
 from booley.mcp.endpoint_config import parse_endpoint_config
 from booley.mcp.endpoint_validation import validate_custom_endpoints
 from booley.mcp.registry import custom_directory
-from booley.targets.flow_names import LEGACY_TO_CANONICAL, RETIRED_SPECIALIST_TO_FLOW
+from booley.targets.flow_names import RETIRED_SPECIALIST_TO_FLOW
 
 _ROOT = Path(__file__).resolve().parents[2]
 
@@ -324,7 +324,7 @@ def _mapping_cases() -> Iterator[Refusal]:
         yield Refusal(
             f"models-{name}", (_UNKNOWN_MODELS,), name, None, _models({name: "claude-opus-5-5"})
         )
-    for old, new in LEGACY_TO_CANONICAL.items():
+    for old, new in flow_schema.RETIRED_FLOW_TABLES.items():
         yield Refusal(
             f"flows-legacy-{old}",
             (_RETIRED_FLOWS,),

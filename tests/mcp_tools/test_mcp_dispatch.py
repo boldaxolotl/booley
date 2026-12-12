@@ -19,7 +19,12 @@ import pytest
 
 from booley.flows import progress_lifecycle
 from booley.mcp import catalog, catalog_worker, endpoint_process, job_lifecycle
-from booley.mcp.application import McpApplication, McpDispatchResult, McpToolPayload
+from booley.mcp.application import (
+    McpApplication,
+    McpDispatchResult,
+    McpToolPayload,
+    UnknownMcpToolError,
+)
 from booley.mcp.base import McpTool
 from booley.mcp.flow_adapter import flow_schema
 from booley.mcp.job_lifecycle import JobPoll
@@ -155,6 +160,18 @@ def test_work_dir_must_be_the_workspace_or_a_linked_worktree_root(
     else:
         assert refusal in run.content[0].text and refusal in fetch.content[0].text
         assert calls == []
+
+
+@pytest.mark.parametrize("name", ["asic_synthesize", "fpga_impl", "simulate"])
+def test_retired_flow_name_is_an_unknown_tool(monkeypatch, tmp_path, name):
+    app = mcp_runner_fake.application(monkeypatch, tmp_path)
+    with pytest.raises(UnknownMcpToolError) as raised:
+        mcp_runner_fake.call(app, name, {"unexpected": 1})
+    assert raised.value.name == name
+    assert re.fullmatch(
+        rf"Unknown MCP tool: {name}\. Available tools: (?=.*\bsim\b)(?=.*\bsynth\b)(?=.*\bfpga\b).*",
+        str(raised.value),
+    )
 
 
 def test_flow_timeout_error_is_refused_before_spawn(monkeypatch, tmp_path):

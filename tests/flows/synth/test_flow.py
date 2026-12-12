@@ -158,7 +158,7 @@ def _write_execution_config(tmp_path: Path, body: str) -> None:
 _SYN_CORE_TEXT = """\
 CAPI=2:
 name: ::syn_demo:0
-description: asic_synthesize slice fixture
+description: synth slice fixture
 filesets:
   rtl:
     files:
@@ -192,7 +192,7 @@ targets:
 def _fake_synth_resolved(
     work_dir: Path, *, config: str = "lite", toplevel: str = "dut"
 ) -> target_setup.ResolvedTarget:
-    """A ResolvedTarget shaped like a real synth EDAM, under asic_synthesize's work root."""
+    """A ResolvedTarget shaped like a real synth EDAM, under synth's work root."""
     build_root = (
         Path(work_dir) / ".booley" / "build" / "edalize" / "synth" / config / "syn_demo_0" / "syn"
     )
@@ -1365,7 +1365,7 @@ def test_real_fusesoc_synth_setup(
     """End-to-end: a real `fusesoc run --setup` leaves a resolved synth EDAM.
 
     Proves the RTL sources/top/typed-params resolve, the build dir is
-    relocatable, and asic_synthesize feeds the resolved filelist + include
+    relocatable, and synth feeds the resolved filelist + include
     dir + defines to the synthesis spec.
     """
     pytest.importorskip("fusesoc")

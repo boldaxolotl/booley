@@ -125,7 +125,7 @@ def test_purpose_cells_are_summarized_not_the_agent_description() -> None:
     """Purpose is a one-line summary.
 
     Tool descriptions are written for the agent picking flags from them, so
-    they carry contract prose (asic_synthesize's SDC rules) that turns a table
+    they carry contract prose (synth's SDC rules) that turns a table
     cell into a ~900-char wall. The cheatsheet targets humans; the agent still
     reads the full description via the MCP schema.
     """

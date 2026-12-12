@@ -3,7 +3,7 @@
 A minimal Booley project with a cocotb Python testbench: an 8-bit counter DUT
 (with deliberate `$error`/`$fatal` traps) and a 7-function cocotb module.
 Six `.core` Targets share one build shape; only their `tests.toml` selected
-sets differ, so each G-case is one `simulate` invocation.
+sets differ, so each G-case is one `sim` invocation.
 
 The e2e runs **inside the Sandbox Image**, which pins cocotb. From the
 Booley repository root, with a freshly built image:

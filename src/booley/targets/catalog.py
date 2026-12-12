@@ -161,7 +161,7 @@ class TargetCatalog:
     def list(self, *, for_flow: str | None = None) -> tuple[TargetHandle, ...]:
         """List visible Targets from this snapshot, optionally by compatible Flow."""
         self._require_fresh()
-        for_flow = _canonical_flow(for_flow)
+        for_flow = _target_aware_flow(for_flow)
         handles: list[TargetHandle] = []
         for _name, refs in self._declarations:
             visible = self._visible(refs)
@@ -174,7 +174,7 @@ class TargetCatalog:
     def select(self, token: str, *, for_flow: str | None = None) -> TargetHandle:
         """Resolve one authored token once and return its canonical handle."""
         self._require_fresh()
-        for_flow = _canonical_flow(for_flow)
+        for_flow = _target_aware_flow(for_flow)
         declarations = self._visible_declarations()
         ref = resolve(declarations, token)
         if for_flow is not None and not flow_can_drive(for_flow, ref):
@@ -361,18 +361,15 @@ class TargetCatalog:
             )
 
 
-def _canonical_flow(flow: str | None) -> str | None:
+def _target_aware_flow(flow: str | None) -> str | None:
     if flow is None:
         return None
-    from booley.targets.flow_names import canonical
-
-    result = canonical(flow)
-    if result not in TARGET_AWARE_FLOWS:
+    if flow not in TARGET_AWARE_FLOWS:
         raise ValueError(
-            f"{result!r} is not a target-aware Booley Flow; "
+            f"{flow!r} is not a target-aware Booley Flow; "
             f"choose one of: {', '.join(TARGET_AWARE_FLOWS)}"
         )
-    return result
+    return flow
 
 
 __all__ = ["TargetCatalog", "TargetCompileSurface", "selector_is_alias", "selector_names_match"]

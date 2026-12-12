@@ -139,7 +139,7 @@ def _summarize(text: str) -> str:
 
     Keeps the first sentence, hard-capped. An endpoint's ``description`` is written
     for the *agent* that has to pick flags from it, so it spells out contracts
-    (asic_synthesize's SDC rules, simulate's --trace advice) at a length no
+    (synth's SDC rules, sim's --trace advice) at a length no
     reader wants in a reference table. Callers that render for humans summarize;
     the agent still gets the full text through the MCP schema and `--help`.
     """

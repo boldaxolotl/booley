@@ -307,7 +307,7 @@ def test_same_vlnv_two_versions_collapse_to_first(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# parse_edam — include-file partition (asic_synthesize slice)
+# parse_edam — include-file partition (synth slice)
 # ---------------------------------------------------------------------------
 
 _EDAM_WITH_INCLUDE = textwrap.dedent(

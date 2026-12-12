@@ -88,12 +88,7 @@ def test_utility_tool_schemas_validate_arguments_before_dispatch(tool, arguments
         calls.append((name, received))
         return []
 
-    application = McpApplication(
-        [definition],
-        dispatch=dispatch,
-        canonicalize=lambda name: name,
-        on_discovery_error=pytest.fail,
-    )
+    application = McpApplication([definition], dispatch=dispatch, on_discovery_error=pytest.fail)
     payload = asyncio.run(application.call_tool(tool, arguments))
 
     assert payload.is_error is not accepted
@@ -152,9 +147,7 @@ def test_coverage_evidence_tool_def_uses_shared_query_contract() -> None:
     async def dispatch(_n: str, _r: dict[str, object], _s: object) -> list[object]:
         return []
 
-    app = McpApplication(
-        [tool_def], dispatch=dispatch, canonicalize=lambda n: n, on_discovery_error=pytest.fail
-    )
+    app = McpApplication([tool_def], dispatch=dispatch, on_discovery_error=pytest.fail)
     ref = ["point:1"]
     cases: tuple[tuple[dict[str, object], bool], ...] = (
         ({"view": "points", "disposition": "eligible", "limit": c.max_point_limit}, True),

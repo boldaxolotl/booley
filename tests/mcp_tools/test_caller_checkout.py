@@ -173,7 +173,6 @@ def capturing_application(*schemas: dict[str, Any]) -> tuple[McpApplication, lis
         [{"name": f"tool{number}", "schema": schema} for number, schema in enumerate(schemas)],
         dispatch=dispatch,
         request_dispatch=dispatch,
-        canonicalize=lambda name: name,
         on_discovery_error=lambda _: None,
     )
     return application, seen

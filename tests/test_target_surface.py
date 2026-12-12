@@ -583,9 +583,10 @@ class TestFilterSurface:
         assert tuple(filter_surface(surface, for_flow="sim").entries()) == (handle,)
         assert not tuple(filter_surface(surface, for_flow="lint").entries())
 
-    def test_for_flow_rejects_non_flow(self, project: Path):
+    @pytest.mark.parametrize("name", ["reviewer", "asic_synthesize", "fpga_impl", "simulate"])
+    def test_for_flow_rejects_non_flow(self, project: Path, name: str):
         with pytest.raises(ValueError, match=", ".join(TARGET_AWARE_FLOWS)):
-            filter_surface(collect_surface(project), for_flow="reviewer")
+            filter_surface(collect_surface(project), for_flow=name)
 
     def test_observations_survive_filtering(self, project: Path):
         original = collect_surface(project)
