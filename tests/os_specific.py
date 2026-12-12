@@ -80,6 +80,7 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/flows/test_endpoint_reporting.py",
     "tests/flows/test_flow_base.py",
     "tests/flows/test_job_resources.py",
+    "tests/flows/test_oom_killed_job_runs_once.py",
     "tests/flows/test_state_retention_host.py",
     "tests/flows/test_tool_runs.py",
     "tests/flows/test_transport_contract.py",
