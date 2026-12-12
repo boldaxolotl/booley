@@ -573,9 +573,9 @@ def test_retention_keeps_an_unfinished_record_and_deletes_a_finished_one(
         for path in (*invocation.iterdir(), invocation):
             os.utime(path, (now - 40 * 86_400, now - 40 * 86_400))
 
-    from booley.flows.state_retention import clean_checkout_state
+    from booley.flows.state_retention import clean_flow_start_state
 
-    clean_checkout_state(
+    clean_flow_start_state(
         tmp_path, tmp_path / ".booley", flow="sim", keeps=SimulateFlow().report_run_kept, now=now
     )
 
