@@ -117,7 +117,7 @@ def run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 def _execute(flow_object: EchoFlow, command: list[str], **options: Any) -> SubprocessResult:
     # Private seam: through execute_cli the endpoint's admission sets a Job thread
-    # count on every record, reads the container OOM counter for its own requeue
+    # count on every record, reads the container OOM counter for its own kill
     # decision and clears the stage label when the invocation starts, so one
     # command's OOM blame, label and thread count are observable only below it.
     return flow_object._execute_local(command, **options)

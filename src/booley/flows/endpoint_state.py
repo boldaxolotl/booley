@@ -26,15 +26,9 @@ from booley.flows.prepared_invocation import (
     PreparedExecution,
     PreparedInvocation,
 )
-from booley.flows.progress_lifecycle import retire_progress_of_requeued_attempt
 from booley.runtime import job_slots
 from booley.runtime.display_identity import DisplayIdentity
-from booley.runtime.endpoint_execution import (
-    OOM_REQUEUE_MARKER,
-    EndpointOutcome,
-    ExecutionResult,
-    execute_endpoint,
-)
+from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult, execute_endpoint
 
 if TYPE_CHECKING:
     from booley.flows.state_retention import HeldRun
@@ -116,7 +110,6 @@ class EndpointState(ABC):
         # The first of them found removed during the run.
         self._removed_run_root: Path | None = None
         # Failures retiring a killed attempt's progress; the final result reports them.
-        self._requeue_cleanup_errors: list[Exception] = []
         self._skip_report_detail_refresh = False
         # The live terminal observer; only a CLI-attached Flow sets one.
         self.terminal_progress: TerminalProgress | None = None
@@ -277,47 +270,9 @@ class EndpointState(ABC):
         return endpoint_session.apply_pre_state_gate(self)
 
     def admission(
-        self, prepared: PreparedExecution, *, requeued: bool = False
+        self, prepared: PreparedExecution
     ) -> AbstractContextManager[endpoint_admission.AdmissionContext | None]:
-        return endpoint_admission.admission(self, prepared, requeued=requeued)
-
-    def may_requeue_after_oom(self, prepared: PreparedExecution, admission: object | None) -> bool:  # noqa: ARG002 — implements ExecutableEndpoint.may_requeue_after_oom
-        """Whether an own OOM kill of this admitted Job's first attempt requeues it (ADR 0087).
-
-        Only a Flow Job holding its own Memory Reservation: not a dry run, not a
-        child under its parent's claim, not a Specialist or a tool. A 0 MiB
-        coordinator claim is never requeued.
-        """
-        if self.endpoint_kind != "flow" or not isinstance(
-            admission, endpoint_admission.AdmissionContext
-        ):
-            return False
-        token = admission.outer_token
-        if not isinstance(token, job_slots.SlotToken) or token.job_class != job_slots.CLASS_MEMORY:
-            return False
-        # A 0 MiB coordinator that came back run-alone would block every other Job.
-        return token.memory is None or token.memory.reserves
-
-    def begin_requeued_attempt(self) -> None:
-        """Mark the stdout the killed attempt wrote and start the next attempt's report afresh.
-
-        The second attempt reports into its own numbered directory; the killed
-        attempt's directory keeps its partial artifacts and no report, and its
-        progress document is retired so no caller reads it for this Job. A failed
-        retirement does not stop the requeue: the final result reports it.
-        """
-        print(OOM_REQUEUE_MARKER, flush=True)
-        killed_dir = self._reserved_invocation_dir
-        if killed_dir is not None:
-            try:
-                retire_progress_of_requeued_attempt(
-                    killed_dir / "progress.json",
-                    endpoint=self.name,
-                    run_id=os.environ.get("BOOLEY_RUN_ID", ""),
-                )
-            except (OSError, ValueError) as exc:
-                self._requeue_cleanup_errors.append(exc)
-        self._reserved_invocation_dir = None
+        return endpoint_admission.admission(self, prepared)
 
     def invoke_endpoint(
         self, prepared: PreparedExecution, *, admission: object | None

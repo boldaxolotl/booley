@@ -148,13 +148,11 @@ def _build_harness(kind: str, runtime: Path, monkeypatch: pytest.MonkeyPatch) ->
     original_admission = EndpointState.admission
 
     def recording_admission(
-        self: EndpointState, prepared: PreparedExecution, *, requeued: bool = False
+        self: EndpointState, prepared: PreparedExecution
     ) -> AbstractContextManager[AdmissionContext | None]:
         @contextmanager
         def record() -> Iterator[AdmissionContext | None]:
-            # Only the requeued admission names the keyword, as only it is new.
-            options = {"requeued": True} if requeued else {}
-            with original_admission(self, prepared, **options) as borrowed:
+            with original_admission(self, prepared) as borrowed:
                 observed.admissions.append(borrowed)
                 yield borrowed
 
@@ -697,7 +695,7 @@ def test_a_memory_admitted_job_lends_work_item_sizing(
 
 
 def test_mutation_coordinator_holds_a_zero_ordinary_claim(memory_runtime: Path) -> None:
-    """The coordinator holds a 0 MiB ordinary claim and is never requeued after OOM (#6820)."""
+    """The coordinator holds a 0 MiB ordinary claim (#6820)."""
     from booley.flows.mutation.flow import MutationFlow
 
     flow = MutationFlow()
@@ -708,7 +706,6 @@ def test_mutation_coordinator_holds_a_zero_ordinary_claim(memory_runtime: Path) 
         (holder,) = _held(memory_runtime, job_slots.CLASS_MEMORY)
         assert holder.memory == job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=0.0)
         assert not hasattr(holder.memory, "companion")
-        assert not flow.may_requeue_after_oom(_prepared(), context)
         assert context.memory_sizing is not None
         assert context.memory_sizing.booley_dir == memory_runtime
         assert context.memory_sizing.warnings == []
@@ -1122,25 +1119,10 @@ def test_memory_admitted_job_shrinks_when_a_phase_ends(
     assert reservation_phases._active.get() is None
 
 
-# --- requeue of an OOM-killed Job (#3762, ADR 0087) ---------------------------------
-
-REQUEUE_REASON = "requeued after out-of-memory"
-REQUEUE_MARKER = (
-    "[requeue] requeued after out-of-memory; the output above is from the killed attempt"
-)
-# One attempt's behavior: it may print, note an OOM kill, and returns its outcome.
-Attempt = Callable[[], EndpointOutcome]
+# --- an OOM-killed Job (#7278, ADR 0087) ---------------------------------------------
 
 
-def _killed(text: str = "attempt 1 verdict", exit_code: int = 1) -> EndpointOutcome:
-    """An attempt that noted an own OOM kill and returns *exit_code*."""
-    from booley.runtime.endpoint_execution import note_job_oom_kill
-
-    note_job_oom_kill()
-    return EndpointOutcome(exit_code=exit_code, report_text=text)
-
-
-def _requeue_harness(
+def _sized_harness(
     kind: str, memory_runtime: Path, runtime: Path, monkeypatch: pytest.MonkeyPatch
 ) -> _Harness:
     """A harness whose Job is sized from the Resource History: 400 MiB, reserving 500 MiB."""
@@ -1155,107 +1137,6 @@ def _requeue_harness(
     return _build_harness(kind, runtime, monkeypatch)
 
 
-def _per_attempt(
-    harness: _Harness, memory_runtime: Path, *attempts: Attempt
-) -> list[job_slots.SlotToken]:
-    """Make attempt N run ``attempts[N]`` (the last repeats); return each attempt's held claim."""
-    claims: list[job_slots.SlotToken] = []
-
-    def behavior() -> EndpointOutcome:
-        number = len(harness.invocations) - 1
-        (claim,) = _held(memory_runtime, job_slots.CLASS_MEMORY)
-        claims.append(claim)
-        return attempts[min(number, len(attempts) - 1)]()
-
-    harness.behavior = behavior
-    return claims
-
-
-def test_oom_killed_job_is_requeued_once_to_run_alone(
-    memory_runtime: Path, runtime: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    harness = _requeue_harness("synth", memory_runtime, runtime, monkeypatch)
-    claims = _per_attempt(
-        harness, memory_runtime, _killed, lambda: EndpointOutcome(report_text="attempt 2 verdict")
-    )
-
-    result = harness.execute()
-
-    assert len(harness.invocations) == 2
-    first, second = claims
-    assert first.memory == job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=500.0)
-    assert first.queue_reason is None
-    # The requeued attempt claims the whole budget, with the reason in its entry.
-    assert second.memory == job_slots.MemoryClaim(budget_mb=1000.0, run_alone=True)
-    assert second.queue_reason == REQUEUE_REASON
-    # The caller sees the requeue and the final attempt's result.
-    assert result.exit_code == 0
-    assert result.outcome.detail["oom_requeue"] == {"reason": REQUEUE_REASON, "attempts": 2}
-    assert "Requeued after out-of-memory" in result.outcome.report_text
-    assert _held(memory_runtime, job_slots.CLASS_MEMORY) == []
-
-
-def test_requeued_job_narrates_the_requeue_reason_while_queued(
-    memory_runtime: Path,
-    runtime: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    harness = _requeue_harness("synth", memory_runtime, runtime, monkeypatch)
-    _per_attempt(harness, memory_runtime, _killed, EndpointOutcome)
-    real_acquire = job_slots.SlotStore.acquire
-
-    def narrating_acquire(
-        self: job_slots.SlotStore, job_class: str, **kwargs: Any
-    ) -> job_slots.SlotToken:
-        # A claim that is no longer waiting narrates nothing: no entry exists yet.
-        kwargs["on_queued"](0)
-        # As if the claim had to wait once: a waiting entry exists while it narrates.
-        waiting = self.submit(
-            job_class,
-            pid=os.getpid(),
-            memory=kwargs["memory"],
-            queue_reason=kwargs["queue_reason"],
-        )
-        kwargs["on_queued"](0)
-        self.release(waiting)
-        return real_acquire(self, job_class, **kwargs)
-
-    monkeypatch.setattr(job_slots.SlotStore, "acquire", narrating_acquire)
-
-    harness.execute()
-
-    lines = [
-        line for line in capsys.readouterr().err.splitlines() if line.startswith("[admission]")
-    ]
-    assert len(lines) == 2
-    assert lines[0].startswith("[admission] synth: queued (position 1): needs 500 MiB")
-    assert lines[0].count(REQUEUE_REASON) == 0
-    assert lines[1].startswith(
-        f"[admission] synth: queued (position 1): waits to run alone ({REQUEUE_REASON})"
-    )
-    assert "memory estimate unknown" not in lines[1]
-
-
-def test_requeue_never_waits_behind_its_own_claim(memory_runtime: Path, runtime: Path) -> None:
-    """A deferred release can leave this process's claim behind: refuse, never wait for ourselves."""
-    flow = AsicSynthesizeFlow()
-    prepared = _selection_prepared(flow, runtime)
-
-    with _holding(memory_runtime, job_slots.MemoryClaim(budget_mb=1000.0, run_alone=True)) as (
-        leftover,
-    ):
-        with (
-            pytest.raises(EndpointRejectedError, match="still holds its claim") as refused,
-            AdmissionGate(flow, prepared, requeued=True).enter(),
-        ):
-            pytest.fail("the requeued claim queued behind its own process")
-        assert refused.value.outcome.oom_killed is True
-        assert [token.seq for token in _held(memory_runtime, job_slots.CLASS_MEMORY)] == [
-            leftover.seq
-        ]
-
-
 @pytest.mark.skipif(sys.platform == "win32", reason="the command kills itself with SIGKILL")
 @pytest.mark.parametrize("verdict", (EXIT_FAILURE, EXIT_SUCCESS), ids=("failed", "passed"))
 def test_oom_killed_job_runs_once_and_fails_with_its_diagnostic(
@@ -1263,7 +1144,7 @@ def test_oom_killed_job_runs_once_and_fails_with_its_diagnostic(
 ) -> None:
     """A kill at the Sandbox's limit is never rerun: the Job fails, whatever its own verdict."""
     rising_oom_events(monkeypatch, limit_reached=True)
-    harness = _requeue_harness("synth", memory_runtime, runtime, monkeypatch)
+    harness = _sized_harness("synth", memory_runtime, runtime, monkeypatch)
 
     def attempt() -> EndpointOutcome:
         # Private seam: the Flow's command runner has no public caller short of a real EDA tool.
@@ -1286,302 +1167,6 @@ def test_oom_killed_job_runs_once_and_fails_with_its_diagnostic(
     assert "Raise [sandbox].memory, or run with less in parallel" in result.outcome.report_text
     assert result.outcome.report_text.endswith("design verdict")
     assert _held(memory_runtime, job_slots.CLASS_MEMORY) == []
-
-
-def test_requeued_job_reports_only_its_final_attempt(
-    memory_runtime: Path,
-    runtime: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    report_clock: Callable[[float], None],
-) -> None:
-    def first() -> EndpointOutcome:
-        print("attempt 1 verdict")
-        report_clock(3.0)
-        return _killed("attempt 1 report")
-
-    def second() -> EndpointOutcome:
-        print("attempt 2 verdict")
-        report_clock(4.0)
-        return EndpointOutcome(report_text="attempt 2 report")
-
-    harness = _requeue_harness("synth", memory_runtime, runtime, monkeypatch)
-    _per_attempt(harness, memory_runtime, first, second)
-
-    result = harness.execute()
-
-    # One report, attempt 2's own.
-    (report_path,) = (runtime / "reports" / "synth").glob("*/report.json")
-    report = json.loads(report_path.read_text(encoding="utf-8"))
-    assert "attempt 2 report" in report["report_text"]
-    assert "attempt 1" not in report_path.read_text(encoding="utf-8")
-    assert report["detail"]["oom_requeue"]["attempts"] == 2
-    # The Job's time from the start of the invocation: both attempts.
-    assert report["elapsed_s"] == 7.0
-    assert "attempt 1" not in result.outcome.report_text
-    # The streams keep the killed attempt's output, with the marker line before attempt 2's.
-    assert capsys.readouterr().out.splitlines() == [
-        "attempt 1 verdict",
-        REQUEUE_MARKER,
-        "attempt 2 verdict",
-    ]
-
-
-def test_requeued_attempt_reruns_the_same_prepared_request(
-    memory_runtime: Path, runtime: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    harness = _requeue_harness("sim", memory_runtime, runtime, monkeypatch)
-    _per_attempt(harness, memory_runtime, _killed, EndpointOutcome)
-
-    harness.execute()
-
-    # The same prepared simulation (Targets, Test Runs, drawn seeds) twice,
-    # each under its own borrowed admission.
-    first, second = harness.run_prepared
-    assert first is second
-    first_admission, second_admission = harness.run_admissions
-    assert isinstance(first_admission, AdmissionContext)
-    assert isinstance(second_admission, AdmissionContext)
-    assert first_admission is not second_admission
-    assert isinstance(second_admission.outer_token, job_slots.SlotToken)
-    assert second_admission.outer_token.queue_reason == REQUEUE_REASON
-
-
-def _requeue_failure_result(
-    failure: Exception,
-    memory_runtime: Path,
-    runtime: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    first_attempt: Callable[[_Harness], Attempt] = lambda _harness: _killed,
-) -> ExecutionResult:
-    """Run a Job whose requeued claim fails with *failure* (its first claim is real)."""
-    harness = _requeue_harness("synth", memory_runtime, runtime, monkeypatch)
-    _per_attempt(harness, memory_runtime, first_attempt(harness))
-    real_acquire = job_slots.SlotStore.acquire
-
-    def acquire(self: job_slots.SlotStore, job_class: str, **kwargs: Any) -> job_slots.SlotToken:
-        if kwargs.get("queue_reason") is not None:
-            raise failure
-        return real_acquire(self, job_class, **kwargs)
-
-    monkeypatch.setattr(job_slots.SlotStore, "acquire", acquire)
-    result = harness.execute()
-    assert len(harness.invocations) == 1  # the requeued attempt never started
-    return result
-
-
-def test_job_cancelled_while_requeued_ends_cancelled(
-    memory_runtime: Path, runtime: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    failure = job_slots.ClaimLostError("withdrawn")
-    result = _requeue_failure_result(failure, memory_runtime, runtime, monkeypatch)
-
-    assert result.exit_code == EXIT_ERROR
-    assert result.outcome.report_text.startswith("CANCELLED:")
-    assert "did not start again" in result.outcome.report_text
-    assert result.outcome.detail["oom_requeue"]["reason"] == REQUEUE_REASON
-    assert _held(memory_runtime, job_slots.CLASS_MEMORY) == []
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="the command kills itself with SIGKILL")
-def test_killed_attempt_runs_no_command_after_its_oom_kill(
-    memory_runtime: Path, runtime: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A real Flow command stops the attempt at its first OOM kill: the next never starts."""
-    import itertools
-
-    from booley.flows import job_resources
-
-    # The container's OOM counter rises over attempt 1's first command only.
-    counts = itertools.chain((0, 1), itertools.repeat(1))
-    monkeypatch.setattr(
-        job_resources,
-        "cgroup_memory_events",
-        lambda: job_resources.MemoryEvents(*[next(counts)] * 2),
-    )
-    marker = runtime / "attempts.txt"
-    harness = _requeue_harness("synth", memory_runtime, runtime, monkeypatch)
-    # Private seam: the Flow's command runner has no public caller short of a real EDA tool.
-    run_command = harness.flow._execute_local
-
-    def attempt() -> EndpointOutcome:
-        number = len(harness.invocations)
-        run_command(
-            [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"]
-        )
-        run_command(
-            [sys.executable, "-c", f"open({str(marker)!r}, 'a').write('attempt {number}\\n')"]
-        )
-        return EndpointOutcome(exit_code=1 if number == 1 else 0)
-
-    harness.behavior = attempt
-
-    harness.execute()
-
-    assert len(harness.invocations) == 2
-    assert marker.read_text(encoding="utf-8").splitlines() == ["attempt 2"]
-
-
-# --- progress of a requeued Job (#3763) ----------------------------------------------
-
-PROGRESS_RUN_ID = "run-3763"
-
-
-def _progress_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Give the Job the run id its progress documents are stamped with."""
-    monkeypatch.setenv("BOOLEY_RUN_ID", PROGRESS_RUN_ID)
-
-
-def _checkpoint(harness: _Harness, outcome: Callable[[], EndpointOutcome]) -> Attempt:
-    """An attempt that checkpoints a ``running`` progress document, then ends as *outcome*."""
-    from booley.flows.progress_lifecycle import progress_document, write_progress_json
-
-    def attempt() -> EndpointOutcome:
-        directory = harness.flow.reserve_invocation_dir()
-        assert directory is not None
-        document = progress_document(
-            flow="synth",
-            run_id=PROGRESS_RUN_ID,
-            phase="running",
-            targets=("demo",),
-            completed_targets=(),
-            detail={},
-        )
-        write_progress_json(directory / "progress.json", document)
-        return outcome()
-
-    return attempt
-
-
-def _progress_of_job(runtime: Path) -> dict[str, Any] | None:
-    """What a caller polling the Job reads as its progress."""
-    # Private seam: an MCP poll reads a Job's progress through this reader, reachable
-    # publicly only from a live MCP session; read_progress_for_run lacks its fallbacks.
-    from booley.mcp.job_results import _progress_for_run_id
-
-    return _progress_for_run_id("synth", PROGRESS_RUN_ID, report_dirs=(runtime / "reports",))
-
-
-def test_caller_sees_no_progress_from_the_killed_attempt(
-    memory_runtime: Path, runtime: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _progress_run(monkeypatch)
-
-    # The final attempt runs: nothing of the killed one is visible while it runs, or after.
-    harness = _requeue_harness("synth", memory_runtime, runtime, monkeypatch)
-    seen_by_final_attempt: list[dict[str, Any] | None] = []
-
-    def final_attempt() -> EndpointOutcome:
-        seen_by_final_attempt.append(_progress_of_job(runtime))
-        return EndpointOutcome()
-
-    _per_attempt(harness, memory_runtime, _checkpoint(harness, _killed), final_attempt)
-    harness.execute()
-    assert seen_by_final_attempt == [None]
-    assert _progress_of_job(runtime) is None
-
-    # Withdrawn while queued again: the Job ends with no report, and still no progress.
-    _requeue_failure_result(
-        job_slots.ClaimLostError("withdrawn"),
-        memory_runtime,
-        runtime,
-        monkeypatch,
-        first_attempt=lambda harness: _checkpoint(harness, _killed),
-    )
-    assert _progress_of_job(runtime) is None
-
-
-def test_progress_retirement_failure_does_not_stop_the_requeue(
-    memory_runtime: Path, runtime: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from booley.flows import progress_lifecycle
-
-    _progress_run(monkeypatch)
-
-    def refuse(*_args: object, **_kwargs: object) -> None:
-        raise OSError("progress is held")
-
-    # Private seam: the only way to fail the retirement write without a file-permission trick,
-    # which does not hold on Windows.
-    monkeypatch.setattr(progress_lifecycle, "_replace_if_unchanged", refuse)
-    harness = _requeue_harness("synth", memory_runtime, runtime, monkeypatch)
-    _per_attempt(harness, memory_runtime, _checkpoint(harness, _killed), EndpointOutcome)
-
-    result = harness.execute()
-
-    assert len(harness.invocations) == 2  # the requeue went ahead
-    assert result.exit_code == EXIT_ERROR
-    error = result.outcome.detail["completion_error"]
-    assert error["operation"] == "retire the killed attempt's progress"
-    assert "progress is held" in error["message"]
-
-
-def _killed_but_passed() -> EndpointOutcome:
-    return _killed(exit_code=0)
-
-
-def _cancelled_after_kill() -> EndpointOutcome:
-    from booley.runtime.endpoint_execution import EXIT_CANCELLED
-
-    return _killed(exit_code=EXIT_CANCELLED)
-
-
-def _cancelled_after_skipped_command() -> EndpointOutcome:
-    from booley.runtime.endpoint_execution import (
-        EXIT_CANCELLED,
-        job_stopped_after_oom,
-        note_job_oom_kill,
-    )
-
-    note_job_oom_kill()
-    assert job_stopped_after_oom()  # a command was skipped
-    return EndpointOutcome(exit_code=EXIT_CANCELLED)
-
-
-@pytest.mark.parametrize(
-    ("case", "outcome"),
-    (
-        # Armed, but it fails without an OOM kill.
-        pytest.param("failed", lambda: EndpointOutcome(exit_code=1), id="failed"),
-        # OOM-killed, but the Job still succeeded.
-        pytest.param("killed_but_passed", _killed_but_passed, id="killed_but_passed"),
-        pytest.param("cancelled_after_kill", _cancelled_after_kill, id="cancelled_after_kill"),
-        pytest.param(
-            "cancelled_after_skipped_command",
-            _cancelled_after_skipped_command,
-            id="cancelled_after_skipped_command",
-        ),
-        # Under a parent's claim the Job holds none of its own: nothing to requeue.
-        pytest.param("inherited_claim", _killed, id="inherited_claim"),
-    ),
-)
-def test_job_that_is_not_requeued_runs_once_and_keeps_its_progress(
-    case: str,
-    outcome: Callable[[], EndpointOutcome],
-    memory_runtime: Path,
-    runtime: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from booley.flows.progress_lifecycle import read_progress_for_run
-
-    _progress_run(monkeypatch)
-    if case == "inherited_claim":
-        monkeypatch.setenv(job_slots.INHERITED_SLOT_ENV, "memory/1")
-    harness = _requeue_harness("synth", memory_runtime, runtime, monkeypatch)
-    attempt = _checkpoint(harness, outcome)
-    if case == "inherited_claim":
-        harness.behavior = attempt
-    else:
-        _per_attempt(harness, memory_runtime, attempt)
-
-    harness.execute()
-
-    assert len(harness.invocations) == 1
-    found = read_progress_for_run((runtime / "reports",), "synth", PROGRESS_RUN_ID)
-    assert found is not None
-    assert found[1]["phase"] == "running"
-    assert found[1]["run_id"] == PROGRESS_RUN_ID
 
 
 # --- Verilator -j from the container's cores and the running Jobs (#3246) ------------

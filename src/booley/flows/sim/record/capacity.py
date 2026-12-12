@@ -39,8 +39,6 @@ class PlannedMemory(Protocol):
 
     def replan(self, current: MemoryClaim, /) -> MemoryClaim: ...
 
-    def alone(self) -> PlannedMemory: ...
-
 
 _SHUTDOWN_POLL_SLICES = 10
 # A busy lease gate refuses renewal without losing the lease; retry well inside the lease.
@@ -159,18 +157,9 @@ class SimulationRecordCapacity:
             self.cancellation_cause,
         )
 
-    def work_item_claim(
-        self, item: Mapping[str, object], *, alone: bool = False
-    ) -> PlannedMemory | None:
-        """The Memory Reservation *item* takes itself; ``None`` while it runs under the Flow's.
-
-        With *alone* the claim is the whole budget (an item requeued after an
-        out-of-memory kill), so it runs beside no other claim that reserves memory.
-        """
-        planned = None if self._item_claim is None else self._item_claim(item)
-        if planned is None or not alone:
-            return planned
-        return planned.alone()
+    def work_item_claim(self, item: Mapping[str, object]) -> PlannedMemory | None:
+        """The Memory Reservation *item* takes itself; ``None`` while it runs under the Flow's."""
+        return None if self._item_claim is None else self._item_claim(item)
 
     @contextmanager
     def child_permit(
@@ -182,7 +171,6 @@ class SimulationRecordCapacity:
         attempt_directory: Path,
         publish: Callable[[ExecutionId], None],
         memory: PlannedMemory,
-        queue_reason: str | None = None,
         tests: Sequence[str] = (),
     ) -> Iterator[ChildPermit]:
         """Give one lane its identity and slot, retiring both on exit.
@@ -197,9 +185,7 @@ class SimulationRecordCapacity:
                 attempt_directory=attempt_directory,
                 publish=publish,
             ) as prepared,
-            self.admitted_lane(
-                prepared, work_item_id, memory=memory, queue_reason=queue_reason, tests=tests
-            ) as permit,
+            self.admitted_lane(prepared, work_item_id, memory=memory, tests=tests) as permit,
         ):
             yield permit
 
@@ -251,14 +237,13 @@ class SimulationRecordCapacity:
         work_item_id: str,
         *,
         memory: PlannedMemory,
-        queue_reason: str | None = None,
         tests: Sequence[str] = (),
     ) -> Iterator[ChildPermit]:
         """Acquire the slot of a prepared lane, run on it, then retire both.
 
         A *memory* claim is the item's Memory Reservation; it fixes the item's thread count
         at its share of the cores for everything it runs.
-        *queue_reason* names why a requeued item claims again. While the Flow
+        While the Flow
         still reserves memory, the claim takes over its reservation and queue place.
         *tests* are the item's test names, shown beside its run, Flow and Target
         in queue reports.
@@ -271,7 +256,7 @@ class SimulationRecordCapacity:
         try:
             if self._cancelled():
                 raise ClaimAbortedError("record shutdown requested")
-            token = self._acquire_child(store, child_id, memory, queue_reason, tests)
+            token = self._acquire_child(store, child_id, memory, tests)
         except BaseException:
             self._lanes.mark_terminal(prepared, "record_error")
             raise
@@ -410,12 +395,7 @@ class SimulationRecordCapacity:
         return True
 
     def _acquire_child(
-        self,
-        store,
-        child_execution_id: ExecutionId,
-        memory: PlannedMemory,
-        queue_reason: str | None,
-        tests: Sequence[str],
+        self, store, child_execution_id: ExecutionId, memory: PlannedMemory, tests: Sequence[str]
     ) -> SlotToken:
         submitted: list[SlotToken] = []
         outer = self._admission.outer_token
@@ -441,7 +421,6 @@ class SimulationRecordCapacity:
                 on_submitted=register,
                 memory=memory.claim,
                 replan=memory.replan,
-                queue_reason=queue_reason,
                 succeeds=outer if isinstance(outer, SlotToken) else None,
                 job=self._admission.work_item_label(self._target, tests),
             )

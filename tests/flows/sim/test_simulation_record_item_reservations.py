@@ -55,12 +55,7 @@ from booley.flows.sim.record.planning import finalize_manifest
 from booley.flows.sim.record.scheduler import ScheduledAttempt
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.runtime import job_slots, resource_history
-from booley.runtime.endpoint_execution import (
-    EndpointOutcome,
-    job_attempt,
-    job_stopped_after_oom,
-    note_job_oom_kill,
-)
+from booley.runtime.endpoint_execution import EndpointOutcome, job_attempt, note_job_oom_kill
 from booley.runtime.execution_records import execution_paths
 from booley.runtime.job_slots import (
     CLASS_MEMORY,
@@ -153,7 +148,7 @@ class _ObservedGroup(_ParallelGroup):
         if getattr(self.state, "kill_build", False):
             # The OOM killer took the compiler of the item that builds: the build fails.
             self.state.kill_build = False
-            note_job_oom_kill()
+            note_job_oom_kill("make (sim_build, Target sim)")
             return SimpleNamespace(passed=False)
         return super().compile()
 
@@ -194,9 +189,9 @@ class _Scenario:
     # Per item: does its own child execution hold a Memory Reservation while it runs?
     holds_own: dict[str, bool] = field(default_factory=dict)
     # Item name -> how many of its next launches the OOM killer takes; each launch's own
-    # claim (``(run_alone, queue_reason)``) and whether it was killed, in launch order.
+    # claim (``(run_alone, killed)``) and whether it was killed, in launch order.
     kills: dict[str, int] = field(default_factory=dict)
-    launches: dict[str, list[tuple[bool, str | None, bool]]] = field(default_factory=dict)
+    launches: dict[str, list[tuple[bool, bool]]] = field(default_factory=dict)
     # Per item: the Job thread count it saw while it ran (``None`` when it has none).
     threads: dict[str, int | None] = field(default_factory=dict)
     # Per item: the Memory Reservation its commands saw held (``None`` when it ran alone).
@@ -244,16 +239,12 @@ class _Scenario:
         killed = self.kills.get(name, 0) > 0
         with self._gate:
             self.launches.setdefault(name, []).append(
-                (
-                    bool(own and own[0].memory is not None and own[0].memory.run_alone),
-                    own[0].queue_reason if own else None,
-                    killed,
-                )
+                (bool(own and own[0].memory is not None and own[0].memory.run_alone), killed)
             )
             if killed:
                 self.kills[name] -= 1
         if killed:
-            note_job_oom_kill()
+            note_job_oom_kill("verilator (sim_run, Target sim)")
         return killed
 
     @contextmanager
@@ -485,7 +476,7 @@ def _start_record(
         try:
             for request in requests:
                 record.publish_new(request)
-            with job_attempt(stop_on_oom=True) as scenario.flow_attempt:
+            with job_attempt() as scenario.flow_attempt:
                 scenario.outcomes.extend(record.run(request) for request in requests)
         except Exception as exc:  # noqa: BLE001 -- the scenario judges it
             run.error = exc
@@ -1252,9 +1243,9 @@ def _item_attempts(scenario: _Scenario) -> dict[str, tuple[int, dict]]:
 
 
 def _failing_record(
-    monkeypatch: pytest.MonkeyPatch, scenario: _Scenario, name: str, times: int
+    monkeypatch: pytest.MonkeyPatch, scenario: _Scenario, name: str
 ) -> SimulationRecord:
-    """A record whose executor fails after item *name*'s last OOM-killed launch of *times*."""
+    """A record whose executor fails after item *name*'s OOM-killed launch."""
     record = scenario.simulation_record()
     assert record._executor is not None
     execute = record._executor.execute
@@ -1264,7 +1255,7 @@ def _failing_record(
         before = len(scenario.launches.get(name, []))
         result = execute(request)
         launches = len(scenario.launches.get(name, []))
-        if launches > before and launches == times and scenario.kills[name] == 0:
+        if launches > before and scenario.kills[name] == 0:
             raise OSError("evidence write failed")
         return result
 
@@ -1273,38 +1264,21 @@ def _failing_record(
 
 
 def _killed_beside_beta(
-    machine: LaneStepMachine,
-    scenario: _Scenario,
-    name: str,
-    times: int,
-    record: SimulationRecord | None,
-) -> tuple[ScheduledRun, dict[str, bool]]:
-    """Run the record with item *name*'s next *times* launches OOM-killed, the first beside beta.
-
-    A second launch with the real executor (no *record*) closes while the lane's lease gate is
-    held. Returns the ended run and whether beta's commands were told to stop after the kill.
-    """
-    scenario.kills[name] = times
-    seen: dict[str, bool] = {}
-    beta_idle = _idle_until_closed(machine, scenario, "beta")
-
-    def peer() -> None:
-        beta_idle()
-        seen["peer_stopped"] = job_stopped_after_oom()
-
-    scenario.hooks.update({name: _idle_until_closed(machine, scenario, name), "beta": peer})
+    machine: LaneStepMachine, scenario: _Scenario, name: str, record: SimulationRecord | None
+) -> ScheduledRun:
+    """Run the record with item *name*'s launch OOM-killed beside beta, until it ends."""
+    scenario.kills[name] = 1
+    scenario.hooks.update(
+        {
+            name: _idle_until_closed(machine, scenario, name),
+            "beta": _idle_until_closed(machine, scenario, "beta"),
+        }
+    )
     run = _start_record(machine, scenario, [_manifest_for(NAMES)], record)
-    assert run.worker is not None
-    worker = run.worker
     _step(machine, lambda: {name, "beta"} <= set(scenario.idle))
-    first = scenario.idle[name]
-    _close(machine, scenario, name, "beta")  # the kill is noted before beta looks
-    _step(machine, lambda: worker.state == "done" or scenario.idle[name] is not first)
-    if scenario.idle[name] is not first:
-        _lane, _scope = scenario.idle[name]
-        _close(machine, scenario, name)
+    _close(machine, scenario, name, "beta")
     _finish(machine, run)
-    return run, seen
+    return run
 
 
 @pytest.mark.parametrize("raises", [False, True], ids=["completes", "execution-raises"])
@@ -1325,8 +1299,8 @@ def test_stepped_oom_killed_item_runs_once_and_the_others_still_run(
     item is named all the same.
     """
     with stepped(history=_history("sim"), cores=2) as scenario:
-        record = _failing_record(monkeypatch, scenario, killed, 1) if raises else None
-        run, _seen = _killed_beside_beta(machine, scenario, killed, 1, record)
+        record = _failing_record(monkeypatch, scenario, killed) if raises else None
+        run = _killed_beside_beta(machine, scenario, killed, record)
         assert scenario.store.observe(CLASS_MEMORY)[1] == []
 
     flow_attempt = scenario.flow_attempt
@@ -1344,24 +1318,24 @@ def test_stepped_oom_killed_item_runs_once_and_the_others_still_run(
     reason = result["observations"][0]["detail"]["reason"]
     assert reason.startswith("OOM-killed at the Sandbox's [sandbox].memory limit")
     for other in ("beta", third):
-        other_count, other_result = attempts[other]
-        assert other_count == 1 and other_result["grade"] == "pass"
+        # The items beside it were not stopped, and published their own single result.
+        assert attempts[other][0] == 1 and len(scenario.launches[other]) == 1
     assert flow_attempt.final_item_kills == [killed]
     # The Flow's own attempt saw no kill: only the item's did.
     assert not flow_attempt.oom_killed.is_set()
 
 
-def test_oom_kill_under_the_flow_claim_keeps_the_flow_requeue(
+def test_oom_kill_under_the_flow_claim_is_the_flows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The first item's build runs under the Flow's claim: a kill of it is the Flow's."""
     with _scenario(tmp_path, monkeypatch, history=_history("sim")) as scenario:
         scenario.state.kill_build = True  # the OOM killer takes alpha's build
-        with job_attempt(stop_on_oom=True) as flow_attempt:
+        with job_attempt() as flow_attempt:
             scenario.simulation_record().run(scenario.request(_manifest_for(NAMES)))
 
     attempts = _item_attempts(scenario)
-    # Every item published its blocked result once: no item was requeued on its own.
+    # Every item published its blocked result once: the kill was the Flow's, no item's.
     assert {name: count for name, (count, _result) in attempts.items()} == dict.fromkeys(NAMES, 1)
     assert flow_attempt.oom_killed.is_set()
     assert scenario.launches == {}  # nothing launched after the failed build

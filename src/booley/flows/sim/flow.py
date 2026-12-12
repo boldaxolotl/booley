@@ -263,8 +263,6 @@ class SimulateFlow(
         self._simulation_record_outcomes: tuple[Any, ...] = ()
         # Targets whose projection could not be published, with the error: they stay pending.
         self._projection_failures: list[tuple[SimulationRecordOutcome, Exception]] = []
-        # Whether `publication_resources` already lock the resumed origin (see flow_resume).
-        self._resume_origin_locked = False
 
     def begin_invocation(self) -> None:
         """Start this invocation's Test Run decisions afresh.
@@ -284,13 +282,6 @@ class SimulateFlow(
         self._work_item_plans: dict[str, TargetTestPlan] = {}
         self._standalone_plan_recipe = None
         self._custom_sim_metrics: tuple[CustomSimMetric, ...] = ()
-
-    def begin_requeued_attempt(self) -> None:
-        """Drop the killed attempt's outcomes; keep its Test Runs, seeds and build settings."""
-        super().begin_requeued_attempt()
-        self._simulation_record_outcomes = ()
-        self._projection_failures = []
-        self._current_published_pre_sim_keys = set()
 
     request_type = SimRequest
     argument_adapter = SimArguments
@@ -393,11 +384,9 @@ class SimulateFlow(
     def finish_execution(
         self, prepared: PreparedExecution, outcome: EndpointOutcome
     ) -> ExecutionResult:
-        """Register the published Targets' bwave traces, then report: the attempt's final step.
+        """Register the published Targets' bwave traces, then report: the invocation's final step.
 
-        Only the attempt whose result stands reaches this, so a requeued first attempt never
-        moves a bwave alias. ``work_dir`` is the candidate checkout, never the cwd or
-        BOOLEY_DIR.
+        ``work_dir`` is the candidate checkout, never the cwd or BOOLEY_DIR.
         """
         if self._simulation_record_outcomes:
             register_trace_sessions(self._simulation_record_outcomes, Path(self.args.work_dir))

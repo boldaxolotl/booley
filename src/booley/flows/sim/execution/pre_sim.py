@@ -22,7 +22,6 @@ from booley.flows.job_resources import (
 from booley.flows.sim.config import resolve_pre_sim_commands
 from booley.flows.sim.live_progress import observe_stage
 from booley.flows.test_runs import TestRun
-from booley.runtime.endpoint_execution import OOM_STOPPED_MESSAGE, job_stopped_after_oom
 from booley.runtime.execution_records import RUNTIME_EXECUTION_ENV
 from booley.runtime.platform_paths import bash_bin, kill_process_tree, popen_new_group_kwargs
 from booley.runtime.process_group import own_process_group, release_process_group
@@ -212,9 +211,6 @@ def _invoke_pre_sim(
     turn_fds: tuple[int, ...] = (),
 ) -> PreSimEvidence:
     """Execute one prepared hook and normalize its result."""
-    if job_stopped_after_oom():
-        # A failure, not a stopped scope: the Simulation Record must not end cancelled.
-        return PreSimEvidence(commands, test_names, "failed", 0.0, OOM_STOPPED_MESSAGE)
     started = time.monotonic()
     try:
         lease_fd = active_child_lease_fd()
@@ -358,8 +354,8 @@ def _await_pre_sim(process, command, timeout, monitor, owners):
                 timed_out=timed_out,
                 duration_s=time.monotonic() - started,
             )
-            # The kill is the attempt's: a work item's requeues only that item (ADR 0087).
-            blame_own_oom_kill(measurement, result, scope)
+            # The kill is the attempt's: a work item's fails only that item (ADR 0087).
+            blame_own_oom_kill(measurement, result, scope, label.name_command("Pre-Sim Command"))
             record_command("sim", label, flags, measurement, result)
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 

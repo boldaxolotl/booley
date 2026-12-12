@@ -117,17 +117,17 @@ class ProjectWriteWatch:
         return None if before is None else cls(root, keys, before)
 
     def timed(
-        self, execute: Callable[[ScheduledAttempt, str | None], bool | None]
-    ) -> Callable[[ScheduledAttempt, str | None], bool | None]:
+        self, execute: Callable[[ScheduledAttempt, str | None], None]
+    ) -> Callable[[ScheduledAttempt, str | None], None]:
         """Wrap *execute* so each call records its window."""
 
-        def run(attempt: ScheduledAttempt, child_id: str | None) -> bool | None:
+        def run(attempt: ScheduledAttempt, child_id: str | None) -> None:
             names = tuple(
                 run_.name for run_ in work_item_test_runs(cast(Mapping[str, object], attempt.item))
             )
             start = wall_clock()
             try:
-                return execute(attempt, child_id)
+                execute(attempt, child_id)
             finally:
                 with self._lock:
                     self.windows.append((names, start, wall_clock()))

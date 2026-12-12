@@ -26,12 +26,7 @@ from booley.flows.endpoint_reporting import (
 )
 from booley.flows.prepared_invocation import PreparedExecution
 from booley.flows.run_root_watchdog import RunRootWatchdog
-from booley.runtime.endpoint_execution import (
-    EXIT_ERROR,
-    EndpointOutcome,
-    ExecutionResult,
-    normalize_completion_error,
-)
+from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome, ExecutionResult
 from booley.runtime.exception_diagnostics import (
     exception_report_text,
     print_exception_diagnostic,
@@ -51,7 +46,6 @@ class SessionEndpoint(ReportRootEndpoint, ElapsedClockEndpoint, ReportRunEndpoin
     endpoint_kind: ClassVar[str]
     name: str
     _invocation_id: str
-    _requeue_cleanup_errors: list[Exception]
     _stdout_witness: StdoutWitness | None
 
     def reset_report_metadata(self) -> None: ...
@@ -158,7 +152,6 @@ def prepare_execution(endpoint: SessionEndpoint) -> PreparedExecution | Endpoint
     # An interrupted earlier run on this endpoint skipped finish.
     release_report_run(endpoint, invocation_ended=True)
     endpoint.reset_report_metadata()
-    endpoint._requeue_cleanup_errors.clear()
     endpoint._stdout_witness = None
     if (early_outcome := endpoint._apply_pre_state_gate()) is not None:
         return early_outcome
@@ -328,9 +321,6 @@ def finish_execution(
     endpoint: SessionEndpoint, prepared: PreparedExecution, outcome: EndpointOutcome
 ) -> ExecutionResult:
     """Publish completion: refresh the report, then the console report."""
-    for cleanup_error in endpoint._requeue_cleanup_errors:
-        normalize_completion_error(outcome, cleanup_error, "retire the killed attempt's progress")
-    endpoint._requeue_cleanup_errors.clear()
     removed = removed_root(endpoint)
     if removed is not None:
         outcome.exit_code = EXIT_ERROR

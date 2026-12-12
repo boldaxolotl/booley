@@ -65,11 +65,6 @@ class MemoryAdmissionPlan:
     #: so a later Resource History may size it (``PlannedClaim.replan``).
     unsized: bool = False
 
-    def alone(self) -> MemoryAdmissionPlan:
-        """The same Job claiming the whole budget, never shrinking: a requeued Job's plan."""
-        claim = MemoryClaim(budget_mb=self.claim.budget_mb, run_alone=True)
-        return MemoryAdmissionPlan(claim, self.warning)
-
 
 def plan_memory_claim(
     requests: Sequence[JobRequest] | None,
@@ -282,7 +277,7 @@ class PlannedClaim:
 
     A claim that runs alone only because a phase has no estimate is planned
     again, as at submission, whenever the committed ``history_revision``
-    changed since the last plan. Sized, over-budget and requeued claims never
+    changed since the last plan. Sized and over-budget claims never
     read the history again.
     """
 
@@ -307,11 +302,6 @@ class PlannedClaim:
                 self._revision = revision
                 self.plan = self._planner()
         return self.plan.claim
-
-    def alone(self) -> PlannedClaim:
-        """The same claim for the whole budget, never planned again: a requeued claim's."""
-        alone = self.plan.alone()
-        return PlannedClaim(lambda: alone, None)
 
 
 @dataclass
