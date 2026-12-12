@@ -52,6 +52,19 @@ def test_replace_bytes_publishes_complete_content(tmp_path: Path) -> None:
     assert destination.read_bytes() == b'{"a": 2, "b": 1}\n'
 
 
+def test_create_parent_option_controls_whether_a_missing_parent_is_made(tmp_path: Path) -> None:
+    folder = tmp_path / "folder"
+    with pytest.raises(FileNotFoundError):
+        atomic_files.atomic_replace_bytes(folder / "record", b"x", create_parent=False)
+    assert not folder.exists()
+
+    atomic_files.atomic_replace_bytes(folder / "record", b"x")
+    assert (folder / "record").read_bytes() == b"x"
+    atomic_files.atomic_replace_bytes(folder / "record", b"y", create_parent=False)
+    assert (folder / "record").read_bytes() == b"y"
+    assert sorted(entry.name for entry in folder.iterdir()) == ["record"]
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
 @pytest.mark.parametrize(
     ("existing", "options", "expected"),

@@ -61,7 +61,7 @@ from typing import IO, cast
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.project_config import configured_project_name
 from booley.core import atomic_files, booley_dir_parts
-from booley.core.booley_dir import BooleyPaths
+from booley.core.booley_dir import BooleyPaths, create_t3_worktrees_folder
 from booley.core.boundary import require_dict, require_int, require_str
 from booley.core.directories import make_directories
 from booley.core.sandbox_layout import (
@@ -586,6 +586,8 @@ def _serve_t3(project_root: Path, base: str) -> str:
     try:
         paths = BooleyPaths.from_ambient(project_root)
         log_path = _sandbox_log_path(paths, booley_dir_parts.T3_SERVE_LOG)
+        # T3 Code's worktree folder ignores itself before T3 Code can write there.
+        create_t3_worktrees_folder(paths.common_dir)
         title = configured_project_name(paths.checkout_dir)
         # stdout carries T3 Code's startup pairing token, so it goes to no log.
         with log_path.open("ab") as log:
