@@ -23,7 +23,12 @@ from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
 from booley.core.boundary import as_str_list
-from booley.core.build_paths import prepare_work_roots, work_root_for
+from booley.core.build_paths import (
+    BuildTreeLeaseError,
+    prepare_work_roots,
+    shared_work_root_lease,
+    work_root_for,
+)
 from booley.fusesoc import target_setup, target_sources
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TARGET_AWARE_FLOWS, FuseSocError, TargetHandle
@@ -31,6 +36,8 @@ from booley.targets.domain import TARGET_AWARE_FLOWS, FuseSocError, TargetHandle
 # Glob metacharacters: a `booley targets` positional containing any of these is
 # a filter pattern; anything else is a selection token for the detail view.
 _GLOB_CHARS = frozenset("*?[")
+# How long `booley targets <name>` waits for a build-tree lease a cleanup holds.
+_INSPECTION_LEASE_WAIT_S = 60.0
 
 
 def is_glob(token: str) -> bool:
@@ -370,9 +377,12 @@ def detail_payload(
     build_root = work_root_for(root, "targets", handle.selector)
     prepare_work_roots(root)
     try:
-        resolved = target_setup.resolve_target_handle(
-            handle, build_root=build_root, fusesoc_cmd=fusesoc_cmd, env=env, runner=runner
-        )
+        with shared_work_root_lease(build_root, timeout_s=_INSPECTION_LEASE_WAIT_S):
+            resolved = target_setup.resolve_target_handle(
+                handle, build_root=build_root, fusesoc_cmd=fusesoc_cmd, env=env, runner=runner
+            )
+    except BuildTreeLeaseError as exc:
+        payload["resolved_error"] = str(exc)
     except FuseSocError as exc:
         payload["resolved_error"] = _resolved_error(catalog, handle, exc)
     else:

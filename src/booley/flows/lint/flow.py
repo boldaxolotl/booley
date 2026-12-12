@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from booley.core.atomic_files import atomic_write_json
-from booley.core.build_paths import work_root_for
+from booley.core.build_paths import BuildTreeLeaseError, shared_work_root_lease, work_root_for
 from booley.core.timefmt import format_duration, utc_now_rfc3339
 from booley.flows import eda_parsers
 from booley.flows.cli_help import CliHelp
@@ -1241,6 +1241,29 @@ class LintFlow(BuiltinFlow[LintRequest]):
         artifacts.merge_artifacts(detail, self._log_artifacts(target_results))
         return EndpointOutcome(exit_code=EXIT_ERROR, report_text=summary, detail=detail)
 
+    def own_build_trees(self) -> frozenset[Path] | None:
+        """The Lint tree of every selected Target; the Flow-start cleanup keeps them."""
+        return self._selected_build_trees(
+            lambda handle: (work_root_for(self.args.work_dir, "lint", handle.selector),)
+        )
+
+    def _hold_lint_trees(
+        self, targets: tuple[TargetHandle, ...], plan: FlowPlan
+    ) -> EndpointOutcome | None:
+        """Lease each Target's Lint tree until the report is published, then open its run log."""
+        for target in targets:
+            tree = work_root_for(self.args.work_dir, "lint", target.selector)
+            try:
+                self.publication_resources.enter_context(
+                    shared_work_root_lease(tree, timeout_s=self._get_timeout())
+                )
+            except BuildTreeLeaseError as exc:
+                return self._planning_failure(
+                    (f"{target.selector}: {exc}",), {"plan": plan.as_dict()}
+                )
+            self._open_run_log(target.selector, tree)
+        return None
+
     def _run(self) -> EndpointOutcome:  # noqa: PLR0915 — linear aggregate orchestration
         """Run lint across configured build Targets."""
         targets = self._refuse_before_planning()
@@ -1257,10 +1280,9 @@ class LintFlow(BuiltinFlow[LintRequest]):
         invocation_dir = self.reserve_invocation_dir()
         assert invocation_dir is not None, "every Flow entry resolves a report directory"
         self._lint_invocation_dir = invocation_dir
-        for target in targets:
-            self._open_run_log(
-                target.selector, work_root_for(self.args.work_dir, "lint", target.selector)
-            )
+        refused = self._hold_lint_trees(targets, plan)
+        if refused is not None:
+            return refused
         prepared, preparation_errors = self._prepare_lint_targets(targets)
         if preparation_errors:
             messages = tuple(f"{result.target}: {result.error}" for result in preparation_errors)
