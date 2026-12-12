@@ -153,29 +153,43 @@ def test_doctor_and_the_flow_agree_on_each_shared_knob(
         assert f"[flows.sim].{knob}" in refusal
 
 
-@pytest.mark.parametrize("value", ["per-target", "per-test", "bogus"])
-def test_pre_sim_concurrency_is_checked_for_sim(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
+@pytest.mark.parametrize(
+    ("knob", "value", "valid"),
+    [
+        ("pre_sim_concurrency", "per-target", True),
+        ("pre_sim_concurrency", "per-test", True),
+        ("pre_sim_concurrency", "bogus", False),
+        ("pre_sim_build_access", "immutable", True),
+        ("pre_sim_build_access", "legacy-per-test", False),
+        ("pre_sim_build_access", "bogus", False),
+    ],
+)
+def test_doctor_and_the_flow_agree_on_each_pre_sim_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, knob: str, value: str, valid: bool
 ) -> None:
     from booley.flows.sim import config as sim_config
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     (tmp_path / ".booley").mkdir()
-    text = f'[flows.sim]\npre_sim_concurrency = "{value}"\n'
+    text = f'[flows.sim]\n{knob} = "{value}"\n'
     (tmp_path / ".booley" / "booley.toml").write_bytes(text.encode())
+    resolve = getattr(sim_config, f"resolve_{knob}")
     refusal: str | None = None
     try:
-        resolved = sim_config.resolve_pre_sim_concurrency(tmp_path)
+        resolved = resolve(tmp_path)
     except ValueError as exc:
         resolved, refusal = None, str(exc)
 
     audit = flow_schema.audit_flow_tables(tomllib.loads(text), ())
 
-    if value == "bogus":
-        assert [item.message for item in audit.findings] == [refusal]
-        assert refusal is not None and "[flows.sim].pre_sim_concurrency" in refusal
-    else:
+    if valid:
         assert audit.findings == () and resolved == value
+    else:
+        assert [item.message for item in audit.findings] == [refusal]
+        assert refusal is not None and f"[flows.sim].{knob}" in refusal
+    if value == "legacy-per-test":
+        assert refusal is not None
+        assert "FuseSoC generators" in refusal and "build/pre-sim" in refusal
 
 
 def test_sim_output_dir_is_retired_without_failing_doctor() -> None:
