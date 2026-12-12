@@ -9,12 +9,9 @@ _SIM_CORE = (
     "    flow_options: {{tool: verilator}}\n    toplevel: top\n"
 )
 
-# The example ``metrics.toml`` of issue #3045, verbatim.
+# The example ``metrics.toml`` of issue #3045, without its ``[defaults.coverage]`` test bound (#7377).
 EXAMPLE_METRICS = """\
 [defaults.sim]
-tests_failed_max = 0
-
-[defaults.coverage]
 tests_failed_max = 0
 
 [synth_core.synth]
