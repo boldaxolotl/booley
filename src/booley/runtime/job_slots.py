@@ -334,13 +334,12 @@ class MemoryWait:
         return f"waits to run alone ({why})"
 
 
-def _holder_name(token: SlotToken) -> str:
-    """``run-1 (synth, a)`` for a labelled holder, ``pid N`` when no run ID is known."""
-    label = token.job
+def job_name(label: JobLabel | None, pid: int) -> str:
+    """``run-1 (synth, a)`` for a labelled Job, ``pid N`` when no run ID is known."""
     if label is None:
-        return f"pid {token.pid}"
+        return f"pid {pid}"
     detail = ", ".join(part for part in (label.flow, label.target, label.test) if part)
-    name = label.run_id or f"pid {token.pid}"
+    name = label.run_id or f"pid {pid}"
     return f"{name} ({detail})" if detail else name
 
 
@@ -393,7 +392,7 @@ def _largest_holders(
     ]
     largest = sorted(reserving, key=lambda pair: _holder_weight(pair[1]))[:_WAIT_HOLDERS]
     return tuple(
-        (_holder_name(token), None if held.run_alone else held.reservation_mb)
+        (job_name(token.job, token.pid), None if held.run_alone else held.reservation_mb)
         for token, held in largest
     )
 
@@ -414,8 +413,8 @@ def _job_ahead(
     """
     if starts_now:
         nearest = [token for token, starts in zip(ahead, started, strict=True) if starts]
-        return _holder_name(nearest[-1]) if nearest else None
-    return _holder_name(ahead[front]) if stopped and front is not None else None
+        return job_name(nearest[-1].job, nearest[-1].pid) if nearest else None
+    return job_name(ahead[front].job, ahead[front].pid) if stopped and front is not None else None
 
 
 def _holder_weight(claim: MemoryClaim) -> tuple[int, float]:
