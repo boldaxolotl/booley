@@ -243,9 +243,9 @@ everything. Booley always keeps:
 Each Flow deletes only its own run folders, so a Flow you no longer run keeps
 its old ones until you delete them.
 
-When any Flow starts, Booley also deletes the `common/job_logs/<session>/` folders
-whose newest file is older than `[retention] job_logs_days` days: 30 unless you
-set it. Set it to `0` to keep every session. A session with a running or queued
+When any Flow starts, Booley also deletes the `common/job_logs/<session>/`
+folders whose newest file is older than `[retention] job_logs_days` days: 30
+unless you set it. Set it to `0` to keep every session. A session with a running or queued
 Job is kept. `common/job_logs/standalone/`, which holds the output of your CLI
 Specialist and `measure` runs, is one such folder: it goes once everything in it
 is old, unless it holds a `measure --target` run, which is never deleted.
