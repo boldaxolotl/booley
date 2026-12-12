@@ -437,27 +437,50 @@ def clean_checkout_state(
     except OSError as exc:
         logger.warning("old Flow output was not deleted: %s", exc)
         return
-    kinds: list[Callable[[], None]] = []
-    if report_days:
-        sweep = _Sweep(started - report_days * _DAY_S, deadline, clock)
-        kinds += [
-            lambda: _clean_report_runs(root, flow, keeps, sweep),
-            lambda: _clean_transcripts(root, sweep),
-        ]
-    if tree_days and own_build_trees is not None:
-        trees = _Sweep(started - tree_days * _DAY_S, deadline, clock)
-        named = own_build_trees
-        kinds.append(
-            lambda: _clean_build_trees(
-                root, frozenset(path.resolve() for path in named), trees, started
-            )
-        )
+    kinds = _kinds(
+        root,
+        flow,
+        keeps,
+        report_sweep=_Sweep(started - report_days * _DAY_S, deadline, clock)
+        if report_days
+        else None,
+        tree_sweep=_Sweep(started - tree_days * _DAY_S, deadline, clock) if tree_days else None,
+        own_build_trees=own_build_trees,
+        started=started,
+    )
     with root:
         for kind in kinds:
             try:
                 kind()
             except Exception as exc:  # noqa: BLE001 — the Flow-start boundary: cleanup never fails a Flow
                 logger.warning("old Flow output was not deleted: %s", exc)
+
+
+def _kinds(
+    root: _Directory,
+    flow: str,
+    keeps: Callable[[HeldRun], bool],
+    *,
+    report_sweep: _Sweep | None,
+    tree_sweep: _Sweep | None,
+    own_build_trees: frozenset[Path] | None,
+    started: float,
+) -> list[Callable[[], None]]:
+    """The cleanups to run for this start, one callable per kind that is on."""
+    kinds: list[Callable[[], None]] = []
+    if report_sweep is not None:
+        kinds += [
+            lambda: _clean_report_runs(root, flow, keeps, report_sweep),
+            lambda: _clean_transcripts(root, report_sweep),
+        ]
+    if tree_sweep is not None and own_build_trees is not None:
+        named = own_build_trees
+        kinds.append(
+            lambda: _clean_build_trees(
+                root, frozenset(path.resolve() for path in named), tree_sweep, started
+            )
+        )
+    return kinds
 
 
 def _custom_root_inside(report_dir: Path | None, reports: Path, console: Path) -> bool:
