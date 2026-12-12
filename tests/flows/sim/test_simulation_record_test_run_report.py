@@ -12,10 +12,7 @@ import pytest
 from booley.config.project_config import normalize_tests_toml
 from booley.flows.builtin_cli import parse_request
 from booley.flows.sim.flow import SimulateFlow
-from booley.flows.sim.record.codec import (
-    decode_simulation_record_manifest,
-    encode_simulation_record_document,
-)
+from booley.flows.sim.record.model import SimulationRecordManifest
 from booley.flows.sim.record.test_run_report import (
     simulation_record_test_run_lines,
     simulation_record_test_run_rows,
@@ -139,10 +136,10 @@ def test_structured_detail_carries_bounded_rows(tmp_path: Path):
 
 def test_a_damaged_simulation_record_has_no_rows(tmp_path: Path):
     outcome = _outcome(tmp_path, (_SOAK,), (False,))
-    document = json.loads(encode_simulation_record_document(outcome.manifest))
+    document = json.loads(canonical_json(outcome.manifest.document))
     document["work_items"][0]["test_runs"][0]["fingerprint"] = "sha256:" + "0" * 64
     # The codec accepts the document and only the fingerprint is wrong.
-    outcome.manifest = decode_simulation_record_manifest(canonical_json(document))
+    outcome.manifest = SimulationRecordManifest(document)
     assert simulation_record_test_run_rows(outcome) == []
 
 

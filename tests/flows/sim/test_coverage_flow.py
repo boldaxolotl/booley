@@ -19,7 +19,7 @@ from booley.flows.sim.execution.contract import SimulationOptions
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import SimulationRecord, collect_pre_sim_firings
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
-from booley.flows.sim.record.codec import encode_simulation_record_document
+from booley.flows.sim.record.codec import canonical_json_bytes
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import SimulationRunResult
 from booley.mcp.flow_adapter import flow_schema
@@ -262,7 +262,7 @@ def _assert_enclosing_result_is_authenticated(coverage_record_path, resolved) ->
     projection_path = coverage_record_path.with_name("simulation.json")
     projection_raw = projection_path.read_bytes()
     hostile = json.loads(projection_raw)
-    hostile["checkpoint"]["work_items"][0]["result"]["evidence"][0]["sha256"] = (
+    hostile["checkpoint"]["work_item_states"][0]["result"]["evidence"][0]["sha256"] = (
         "sha256:" + "0" * 64
     )
     projection_path.write_bytes(canonical_json_bytes(hostile))
@@ -1240,16 +1240,13 @@ def test_resume_reports_busy_origin_lock(tmp_path, monkeypatch):
 def test_requeued_resume_attempt_keeps_the_origin_lock_it_already_holds(tmp_path):
     """The OOM requeue resumes the same origin again: this process must not refuse its own lock."""
     from booley.core.file_lock import LockContentionError
-    from booley.flows.sim.record.codec import (
-        canonical_json_bytes,
-        decode_simulation_record_manifest,
-    )
+    from booley.flows.sim.record.model import SimulationRecordManifest
     from booley.flows.sim.record.resume import ValidatedManifestNode, ValidatedResumeManifest
     from tests.flows.sim.test_simulation_record_manifest_codec import _manifest
 
     origin = tmp_path / "sim/1"
     origin.mkdir(parents=True)
-    manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
+    manifest = SimulationRecordManifest(_manifest())
     path = origin / "targets/sim_0/simulation.json"
     validated = ValidatedResumeManifest(ValidatedManifestNode(path, manifest, "sha256:x"), ())
     flow = SimulateFlow()
@@ -1611,7 +1608,7 @@ def _finding_codes(outcome) -> list[str]:
 def _workload(reports: Path, selector: str) -> dict[str, object]:
     record = next(reports.rglob(f"targets/{selector}/record"))
     manifest = recorded_manifest(SimulatorBundleStore(record))
-    return json.loads(encode_simulation_record_document(manifest))["workload"]
+    return json.loads(canonical_json_bytes(manifest.document))["workload"]
 
 
 def test_no_waivers_reports_raw(tmp_path, monkeypatch):

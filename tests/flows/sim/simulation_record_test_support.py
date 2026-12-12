@@ -42,7 +42,6 @@ from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.record import (
     CheckpointRecovery,
     SimulationCheckpointWriter,
-    checkpoint_manifest,
     recover_simulation_checkpoint,
 )
 from booley.flows.sim.record import capacity as simulation_record_capacity
@@ -84,6 +83,7 @@ from tests.booley_checkouts_support import commit_all, init_repo
 from tests.flows.sim.test_coverage_invocation import project
 from tests.flows.sim.test_coverage_transaction import NativeExecution
 from tests.flows.sim.test_simulation_record_manifest_codec import (
+    _TARGET_TESTS,
     _manifest,
     _selection_test_runs,
     _sha,
@@ -119,7 +119,7 @@ def committed_results(store: SimulatorBundleStore) -> dict[str, Mapping[str, Any
 
 def recorded_manifest(store: SimulatorBundleStore) -> SimulationRecordManifest:
     """The manifest ``simulation.json`` holds for *store*'s record."""
-    return checkpoint_manifest(recovery_of(store))
+    return recovery_of(store).plan
 
 
 def handed_results(monkeypatch: pytest.MonkeyPatch) -> list[SimulationResult]:
@@ -219,7 +219,7 @@ def _recorded_simulation_record(
     directory = Path(tempfile.mkdtemp(prefix="recorded-record-", dir=root))
     manifest = _hdl_plan(directory, tuple((run,) for run in runs), required).manifest
     manifest_path = directory / "manifest.json"
-    manifest_path.write_bytes(encode_simulation_record_document(manifest))
+    manifest_path.write_bytes(canonical_json_bytes(manifest.document))
     return _RecordedSimulationRecord(manifest_path, manifest)
 
 
@@ -412,6 +412,7 @@ def _named_manifest(
     document["required_suite"] = {
         "names": list(names),
         "default_invocation": False,
+        "target_tests": _TARGET_TESTS,
         "source_path": "tests.toml",
         "source_bytes": len(suite_raw),
         "source_sha256": "sha256:" + hashlib.sha256(suite_raw).hexdigest(),
@@ -815,6 +816,7 @@ def _manifest_for(names: tuple[str, ...], *, access: str = "immutable"):
     document["required_suite"] = {
         "names": list(names),
         "default_invocation": False,
+        "target_tests": _TARGET_TESTS,
         "source_path": "tests.toml",
         "source_bytes": len(suite_raw),
         "source_sha256": "sha256:" + hashlib.sha256(suite_raw).hexdigest(),
@@ -1912,7 +1914,7 @@ def _own_attempt_run_directory(
     record_id = envelope["checkpoint"]["simulation_record_id"]
     (entry,) = (
         item
-        for item in envelope["checkpoint"]["work_items"]
+        for item in envelope["checkpoint"]["work_item_states"]
         if item["work_item_id"] == work_item_id
     )
     attempt = entry["active_attempt"]
@@ -2006,7 +2008,7 @@ def prerequisite_documents(plan: Any, manifest_path: Path) -> list[Mapping[str, 
 
     Resume refuses a record with prerequisites; this builds that format.
     """
-    raw = encode_simulation_record_document(plan.manifest)
+    raw = canonical_json_bytes(plan.manifest.document)
     manifest_ref = {
         "path_base": "origin_invocation",
         "path": manifest_path.as_posix(),

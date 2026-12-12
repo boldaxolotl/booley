@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 from tests.qa.simulation_checkpoint_support import as_v4, rewrite, work_item, write_simulation_json
 
-from booley.flows.sim.record.checkpoint import checkpoint_manifest, recover_simulation_checkpoint
+from booley.flows.sim.record.checkpoint import recover_simulation_checkpoint
 from booley.flows.sim.record.projection import decode_simulation_projection
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -61,7 +61,7 @@ def _attempt_directory(simulation: Path, index: int) -> Path:
 
 
 def _result(document: dict[str, Any], index: int) -> dict[str, Any]:
-    return document["checkpoint"]["work_items"][index]["result"]
+    return document["checkpoint"]["work_item_states"][index]["result"]
 
 
 @pytest.fixture
@@ -91,7 +91,7 @@ def test_taxi_parallel_fixture_is_a_checkpoint_booley_reads() -> None:
         json.loads(simulation.read_bytes()), coverage_expected=False
     )
     assert projection.trust == "authenticated"
-    manifest = checkpoint_manifest(recover_simulation_checkpoint(simulation)).document
+    manifest = recover_simulation_checkpoint(simulation).plan.document
     assert [item["work_item_id"] for item in manifest["work_items"]] == list(WORK_ITEMS)
 
 
@@ -141,7 +141,7 @@ def _swap_work_items(timeline: Path, _simulation: Path) -> None:
 
 def _drop_result(_timeline: Path, simulation: Path) -> None:
     def mutate(document: dict[str, Any]) -> None:
-        document["checkpoint"]["work_items"][1].update(
+        document["checkpoint"]["work_item_states"][1].update(
             state="pending", attempt_count=0, result=None
         )
 
@@ -195,7 +195,7 @@ def test_taxi_attempt_isolation_rejects_broken_simulation_record(
 
 
 def _start_again(document: dict[str, Any]) -> None:
-    item = document["checkpoint"]["work_items"][1]
+    item = document["checkpoint"]["work_item_states"][1]
     item.update(state="running", active_attempt={"attempt_id": "again", "attempt_ordinal": 2})
 
 
@@ -244,7 +244,9 @@ def _swap_test_run_grades(document: dict[str, Any]) -> None:
         ),
         pytest.param(_share_attempt, "share an attempt", id="shared-attempt"),
         pytest.param(
-            lambda doc: doc["checkpoint"]["work_items"].reverse(),
+            lambda doc: [
+                doc["checkpoint"][key].reverse() for key in ("work_items", "work_item_states")
+            ],
             "checkpoint order differs",
             id="checkpoint-order",
         ),

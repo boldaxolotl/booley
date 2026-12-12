@@ -23,9 +23,7 @@ from booley.flows.sim.record.codec import (
     canonical_json_bytes,
     decode_bundle_build_attempt,
     decode_bundle_build_result,
-    decode_simulation_record_manifest,
     decode_simulator_bundle,
-    encode_simulation_record_document,
 )
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
@@ -49,7 +47,6 @@ from tests.flows.sim.simulation_record_test_support import (
     _manifest_for,
     _recovery_executor,
     _retained_invocation,
-    recorded_manifest,
 )
 from tests.flows.sim.test_simulation_record_unsupported_formats import (
     _assert_refused,
@@ -66,7 +63,7 @@ reports = _reports_fixture
 _OLD_MANIFEST = "booley.simulation-campaign-manifest/v4"
 _OLD_RESULT = "booley.simulation-result/v3"
 _OLD_RECORDS = {
-    _OLD_MANIFEST: decode_simulation_record_manifest,
+    _OLD_MANIFEST: codec.refuse_retired_document,
     _OLD_RESULT: codec.refuse_retired_document,
     "booley.simulation-attempt/v1": codec.refuse_retired_document,
     "booley.bundle-build-attempt/v1": decode_bundle_build_attempt,
@@ -226,9 +223,6 @@ def _with_old_key(document: dict[str, Any]) -> bytes:
 def test_old_simulation_record_names_are_not_aliases(tmp_path: Path) -> None:
     _reports, _project_data, store = _retained_invocation(tmp_path)
     documents = {
-        decode_simulation_record_manifest: encode_simulation_record_document(
-            recorded_manifest(store)
-        ),
         decode_bundle_build_attempt: next(store.root.rglob("build-attempt.json")).read_bytes(),
         decode_bundle_build_result: next(store.root.rglob("build-result.json")).read_bytes(),
     }

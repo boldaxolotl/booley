@@ -10,7 +10,6 @@ import pytest
 from booley.flows.sim.record import codec
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from tests.flows.sim.test_simulation_record_codec_golden import _BUILD_READY
-from tests.flows.sim.test_simulation_record_manifest_codec import _manifest
 
 
 def test_codec_rejects_non_json_wrong_shape_and_wrong_schema() -> None:
@@ -53,38 +52,9 @@ def _tamper_bundle(document: dict[str, object]) -> None:
     document["artifacts"][0]["kind"] = "log"  # type: ignore[index]
 
 
-def _tamper_manifest(document: dict[str, object]) -> None:
-    workload = document["workload"]
-    workload["mode"] = "lint"  # type: ignore[index]
-    workload["source_recipe"]["defines"] = [""]  # type: ignore[index]
-    workload["build_recipe"]["toplevel"] = ""  # type: ignore[index]
-    document["required_suite"] = {"names": ["x", "x"], "default_invocation": False}
-    document["build_variants"][0]["kind"] = "unknown"  # type: ignore[index]
-    document["build_variants"][0]["recipe_sha256"] = "sha256:" + "1" * 64  # type: ignore[index]
-    document["planning_disclosures"] = [{"planner": ""}]
-    document["origin"]["execution_id"] = "not-an-execution"  # type: ignore[index]
-    document["target"]["role"] = "unknown"  # type: ignore[index]
-    document["target"]["display_name"] = 7  # type: ignore[index]
-    item = document["work_items"][0]  # type: ignore[index]
-    item["kind"] = "unknown"
-    item["selection"]["kind"] = "unknown"
-    item["run_directory"]["collision_template"] = "../escape"
-    item["arguments"] = [1]
-    item["revision"] = "other-revision"
-    item["fingerprint_sha256"] = "not-a-digest"
-    item["test_runs"][0]["fingerprint"] = "sha256:" + "3" * 64
-    document["fingerprints"]["unexpected"] = "not-a-digest"  # type: ignore[index]
-    document["fingerprints"]["workload_sha256"] = "sha256:" + "2" * 64  # type: ignore[index]
-    document["simulation_record_id"] = "not-a-uuid"
-    document["created_at"] = "yesterday"
-    document["target"]["selector"] = 7  # type: ignore[index]
-    document["extra_field"] = None
-
-
 @pytest.mark.parametrize(
     ("decode", "make_document", "tamper"),
     [
-        (codec.decode_simulation_record_manifest, _manifest, _tamper_manifest),
         (
             codec.decode_bundle_build_attempt,
             lambda: _fixture_document("build-attempt-private.json"),
@@ -93,7 +63,7 @@ def _tamper_manifest(document: dict[str, object]) -> None:
         (codec.decode_bundle_build_result, lambda: json.loads(_BUILD_READY), _tamper_build_result),
         (codec.decode_simulator_bundle, lambda: _fixture_document("bundle.json"), _tamper_bundle),
     ],
-    ids=["manifest", "build_attempt", "build_result", "bundle"],
+    ids=["build_attempt", "build_result", "bundle"],
 )
 def test_record_decoders_do_not_revalidate_nested_fields(decode, make_document, tamper) -> None:
     """These records get only the boundary check; their consumers guard what they use (#1743)."""
@@ -106,13 +76,13 @@ def test_record_decoders_do_not_revalidate_nested_fields(decode, make_document, 
 
 @pytest.mark.parametrize("error", ["truncated", "schema", "missing"])
 def test_reader_rejects_corrupt_record(error):
-    """All four readers share one decode path, so the manifest reader stands for them."""
-    document = _manifest()
-    codec.decode_simulation_record_manifest(codec.canonical_json_bytes(document))
+    """All three readers share one decode path, so the build attempt reader stands for them."""
+    document = _fixture_document("build-attempt-private.json")
+    codec.decode_bundle_build_attempt(codec.canonical_json_bytes(document))
     if error == "schema":
         document["$schema"] = "unknown"
     elif error == "missing":
         del document[next(key for key in document if key != "$schema")]
     raw = b"{" if error == "truncated" else codec.canonical_json_bytes(document)
     with pytest.raises(SimulationRecordIntegrityError):
-        codec.decode_simulation_record_manifest(raw)
+        codec.decode_bundle_build_attempt(raw)
