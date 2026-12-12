@@ -417,6 +417,45 @@ def test_entries_that_are_not_plain_sessions_are_left_alone(
     assert (outside / "keep").is_dir()
 
 
+def test_session_holding_a_measure_target_run_is_kept(tmp_path: Path) -> None:
+    """A ``measure --target`` run is stored below its Job's folder and is never deleted."""
+    now = time.time()
+    booley_dir = _project(tmp_path)
+    standalone = _session(booley_dir, "standalone", 0, now)
+    stored = (
+        standalone
+        / "run-1"
+        / booley_dir_parts.MEASUREMENTS.pattern.rstrip("/")
+        / "tree"
+        / "r.json"
+    )
+    stored.parent.mkdir(parents=True)
+    stored.write_bytes(b"{}\n")
+    (standalone / "run-2").write_bytes(b"not a Job folder\n")
+    (standalone / "run-3").mkdir()
+    ended = _session(booley_dir, "ended", 40, now)
+    _age(standalone, 40, now)
+
+    _clean(tmp_path, booley_dir, now)
+
+    assert stored.is_file()
+    assert not ended.exists()
+
+
+def test_session_without_a_measure_run_is_deleted_whatever_its_job_folders_hold(
+    tmp_path: Path,
+) -> None:
+    now = time.time()
+    booley_dir = _project(tmp_path)
+    standalone = _session(booley_dir, "standalone", 0, now)
+    (standalone / "run-1" / "other").mkdir(parents=True)
+    _age(standalone, 40, now)
+
+    _clean(tmp_path, booley_dir, now)
+
+    assert not standalone.exists()
+
+
 @pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="checks a descriptor's directory entry")
 def test_session_replaced_while_it_is_inspected_is_kept(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
