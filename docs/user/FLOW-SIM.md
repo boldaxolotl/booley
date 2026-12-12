@@ -813,7 +813,7 @@ shown are the defaults. Coverage settings are on the
 # cycle_sentinels = ["[SIM_CYCLES]"]
 # run_cwd = ""                       # unset: each attempt runs in its own Run View
 # pre_run_commands = []              # see Pre-Sim Commands
-# pre_sim_build_access = "immutable" # the only mode; see Pre-Sim Commands
+# pre_sim_build_access = "immutable" # the only accepted value
 # pre_sim_concurrency = "per-target" # or "per-test" to overlap Pre-Sim Commands across Tests
 # trace_args = ["+trace", "+tracefile={file}"]   # Verilator; see Waveforms
 # trace_files = []                   # see Waveforms
