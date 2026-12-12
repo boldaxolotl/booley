@@ -8,7 +8,7 @@ and passes the answers — and a missing flag takes the default init reports. It
 emits a minimal but *working* project — parameterized counter RTL, a
 self-checking testbench, a `.core` with one Target per enabled flow, and
 populated ``booley.toml``/``tests.toml`` — so ``booley doctor`` and the
-simulate/lint/synth flows are green before the user writes a single line.
+sim/lint/synth flows are green before the user writes a single line.
 
 Placeholder-shaped but real on purpose: empty stubs cannot pass doctor's core
 audit or the sim-verdict check, so a from-scratch user's first contact with

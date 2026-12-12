@@ -3343,7 +3343,7 @@ def _is_simulate_tb_top_skip(
 ) -> bool:
     """Recognize the stateless dry-run tb_top limitation as a skip, not a fail.
 
-    A stateless ``simulate --dry-run`` cannot resolve tb_top from run state. When
+    A stateless ``sim --dry-run`` cannot resolve tb_top from run state. When
     no config pins tb_top statically, the Flow exits non-zero with a --tb-top
     error that does not reflect a real misconfiguration; real state-backed runs
     resolve tb_top from the sim Target's toplevel (``tb_top_for_target``).
@@ -3428,7 +3428,7 @@ def _check_doctor_targets(
 
 
 def _first_smoke_test(project: ProjectAudit, target: str) -> str | None:
-    """The one test the deep simulate smoke should pin for *target*.
+    """The one test the deep sim smoke should pin for *target*.
 
     Without a ``--test``, the Simulation Flow runs the Target's WHOLE test list —
     on a large design that blows the smoke budget (openc910: 16 full-chip C910

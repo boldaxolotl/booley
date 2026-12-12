@@ -90,7 +90,7 @@ and an explicit `review` star; evidence-forced and pre-set rows are unstarred.
 Booley can drive four flows: **`sim`**, **`lint`**, **`synth`**,
 and **`fpga`**. (A fifth, **`mutation`**, reuses a `sim` Target, so it needs no
 feasibility verdict of its own.) Feasibility is per-flow: a project may be a perfect fit
-for sim and lint while its synthesis flow needs extra wiring. Per flow the
+for `sim` and `lint` while its synthesis flow needs extra wiring. Per flow the
 verdict falls into one of three buckets. The authoritative EDA-tool → bucket mapping
 lives in the supported EDA tools matrix, `/booley-docs/SUPPORTED-EDA-TOOLS.md` — treat it as the
 source of truth; the EDA-tool names in the buckets below are illustrative and can

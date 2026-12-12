@@ -324,7 +324,9 @@ def _mapping_cases() -> Iterator[Refusal]:
         yield Refusal(
             f"models-{name}", (_UNKNOWN_MODELS,), name, None, _models({name: "claude-opus-5-5"})
         )
-    for old, new in flow_schema.RETIRED_FLOW_TABLES.items():
+    literal_fix = {"asic_synthesize": "synth", "fpga_impl": "fpga", "simulate": "sim"}
+    assert literal_fix == flow_schema.RETIRED_FLOW_TABLES
+    for old, new in literal_fix.items():
         yield Refusal(
             f"flows-legacy-{old}",
             (_RETIRED_FLOWS,),

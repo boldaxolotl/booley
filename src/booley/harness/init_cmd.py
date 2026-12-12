@@ -191,7 +191,7 @@ BOOLEY_TOML_SKELETON = f"""\
 # annotated TESTS_TEMPLATE.toml verbatim, which left the *example* test names
 # (`reset`, `basic`, `stress`) under a `[sim]` key in a real project. Doctor's
 # "tests.toml valid" check passes on that, so a half-finished setup read as
-# healthier than it was, and a simulate run would pin a test that never existed
+# healthier than it was, and a sim run would pin a test that never existed
 # (F-5). Scaffold nothing to declare instead; the template stays package data
 # for the booley-setup skill to read.
 TESTS_TOML_SKELETON = """\
