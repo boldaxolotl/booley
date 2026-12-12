@@ -168,6 +168,7 @@ HANDOFFS = BooleyDirPath("common/handoffs/", _COMMON)
 PROJECT_DOCKER = BooleyDirPath("common/docker/", _COMMON)
 # Common, written by other Booley modules.
 UPGRADE_REVIEW_LOCK = BooleyDirPath("common/runtime/upgrade_review.lock", _COMMON)
+JOB_LOGS_RETENTION_LOCK = BooleyDirPath("common/runtime/job-logs-retention.lock", _COMMON)
 REVIEW_RUNS = BooleyDirPath("common/reviews/", _COMMON)  # Review Runs
 DOCTOR_STATE = BooleyDirPath("common/runtime/doctor/", _COMMON)
 DEVELOPER_PROBE = BooleyDirPath("common/runtime/developer_probe.json", _COMMON)
@@ -248,6 +249,7 @@ NAMED_BOOLEY_DIR_PATHS: tuple[BooleyDirPath, ...] = (
     HANDOFFS,
     PROJECT_DOCKER,
     UPGRADE_REVIEW_LOCK,
+    JOB_LOGS_RETENTION_LOCK,
     REVIEW_RUNS,
     DOCTOR_STATE,
     DEVELOPER_PROBE,
