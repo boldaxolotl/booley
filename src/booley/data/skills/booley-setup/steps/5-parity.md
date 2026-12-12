@@ -61,12 +61,12 @@ The first cut covers **simulation only**, at the cheapest useful strength:
    (`.booley/build/setup/<run-id>/`) right after the run you are comparing,
    before running anything else against that Target.
 2. **Quarantine the golden.** Write it to
-   `.booley/setup-evidence/parity/sim-<target>.golden` — **never** the RTL
-   repo's tracked tree. Golden dumps are IP-derived and can be large; the
+   `.booley/common/setup-evidence/parity/sim-<target>.golden` — **never** the
+   RTL repo's tracked tree. Golden dumps are IP-derived and can be large; the
    minimal-footprint guardrail and the "never commit a design's VCDs into
    Booley" rule both apply. The Booley Directory's ignore rules exclude
-   `setup-evidence/`, so Git ignores the golden, and Step 7 keeps it because it
-   lies outside the run's scratch root.
+   `common/setup-evidence/`, so Git ignores the golden, and Step 7 keeps it
+   because it lies outside the run's scratch root.
 3. **Diff.** Run Booley `sim` for the Target and compare its stdout capture
    against the golden. **Same simulator + same design ⇒ expect an exact match**
    on the verdict and on deterministic telemetry — there is no tolerance band at
@@ -83,7 +83,7 @@ The first cut covers **simulation only**, at the cheapest useful strength:
 
 ## Output — `PARITY-REPORT.md`
 
-Write `.booley/PARITY-REPORT.md`. Per Target: the tier used, the golden
+Write `.booley/common/PARITY-REPORT.md`. Per Target: the tier used, the golden
 fixture path, the diff result (match / mismatch + the diverging lines), and —
 explicitly — **what was not compared** (every phase skipped for EDA-tool mismatch or
 a missing golden, with the reason). A parity check that quietly narrows its own

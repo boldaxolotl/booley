@@ -129,7 +129,7 @@ def test_server_start_keeps_job_logs_in_the_booley_directory(tmp_path, monkeypat
     logs = os.environ.get("BOOLEY_LOGS_DIR")
     if layout == "project":
         assert Path(logs).is_dir()
-        assert Path(logs).parent == (tmp_path / ".booley" / "job_logs").resolve()
+        assert Path(logs).parent == (tmp_path / ".booley" / "common" / "job_logs").resolve()
     else:
         assert logs == (str(configured) if layout == "configured" else None)
 

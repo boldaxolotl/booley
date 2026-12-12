@@ -209,4 +209,4 @@ def test_apply_from_worktree_removes_checkout_run_root_without_touching_main(
     assert not run_root.exists()
     assert leftover_log.read_bytes() == b"corrupt pre-upgrade findings line\n"
     assert not (common / "setup-evidence").exists()
-    assert not (worktree / ".booley" / "setup-evidence").exists()
+    assert not (worktree / ".booley" / "common" / "setup-evidence").exists()

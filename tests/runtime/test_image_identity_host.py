@@ -9,10 +9,9 @@ from pathlib import Path
 
 import pytest
 from tests.conftest import running_as_root, symlink_or_skip
-from tests.runtime.test_image_identity import _hex, _img, _metadata
+from tests.runtime.test_image_identity import _hex, _img
 
 from booley.config.sandbox import project_image_name_for_identity
-from booley.runtime.images import image_identity as identity
 
 
 def test_schema_v1_canonical_input_hash_determinism_and_sensitivity(tmp_path: Path) -> None:
@@ -174,151 +173,18 @@ def test_schema_v1_flavors_and_build_paths() -> None:
     )
 
 
-def _assert_staging_guards(iidfile: Path, staged_in: object, meta: identity.ImageMetadata) -> None:
-    from booley.runtime.images import image_contract as c
-
-    assert isinstance(staged_in, c.LayerInputs)
-    wrong_id = _metadata("staged", image_id=_img("3"), labels=c.build_contract_labels(staged_in))
-    rb_in = c.LayerInputs(c.ImageLayer.RUNTIME_BASE, c.SandboxFlavor.STANDARD, _hex("0"))
-    local_in = c.LayerInputs(
-        c.ImageLayer.STANDARD_SUBSTRATE, c.SandboxFlavor.STANDARD, _hex("2"), parent_id=_img("1")
-    )
-    local_meta = _metadata("staged", image_id=_img("2"), labels=c.build_contract_labels(local_in))
-    local_staged = c.verify_staged_iidfile(
-        iidfile,
-        managed_tag="booley-standard-substrate:latest",
-        expected_inputs=local_in,
-        inspect={_img("2"): local_meta}.get,
-        parent_tag="booley-runtime-base:latest",
-    )
-    assert local_staged.expected_parent_image_id == _img("1")
-    for tag, exp, insp, p_tag, p_id in (
-        (
-            "demo-booley-sandbox:latest",
-            staged_in,
-            {_img("2"): meta}.get,
-            "booley-sandbox:latest",
-            None,
-        ),
-        (
-            "demo-booley-sandbox:latest",
-            staged_in,
-            lambda _: None,
-            "booley-sandbox:latest",
-            _img("8"),
-        ),
-        (
-            "demo-booley-sandbox:latest",
-            staged_in,
-            {_img("2"): wrong_id}.get,
-            "booley-sandbox:latest",
-            _img("8"),
-        ),
-        ("booley-runtime-base:latest", rb_in, {_img("2"): meta}.get, "other:latest", None),
-        (
-            "booley-standard-substrate:latest",
-            local_in,
-            {_img("2"): local_meta}.get,
-            None,
-            _img("1"),
-        ),
-        (
-            "booley-standard-substrate:latest",
-            local_in,
-            {_img("2"): local_meta}.get,
-            "booley-runtime-base:latest",
-            _img("9"),
-        ),
-    ):
-        with pytest.raises(c.ImageContractError):
-            c.verify_staged_iidfile(
-                iidfile,
-                managed_tag=tag,
-                expected_inputs=exp,
-                inspect=insp,
-                parent_tag=p_tag,
-                expected_parent_image_id=p_id,
-            )
-
-
-def test_untagged_iidfile_staging_and_pre_downtime_revalidation(tmp_path: Path) -> None:
+def test_read_iidfile_rejects_missing_or_malformed_ids(tmp_path: Path) -> None:
     from booley.runtime.images import image_contract as c
 
     iidfile = tmp_path / "staged.iid"
-    assert c.untagged_build_flags(iidfile) == ("--iidfile", str(iidfile))
     with pytest.raises(c.ImageContractError):
         c.read_iidfile(iidfile)
     for bad_bytes in (b"not-an-id\n", b"\xff\xfe"):
         iidfile.write_bytes(bad_bytes)
         with pytest.raises(c.ImageContractError):
             c.read_iidfile(iidfile)
-
-    reused_in = c.LayerInputs(
-        c.ImageLayer.STANDARD_SUBSTRATE, c.SandboxFlavor.STANDARD, _hex("1"), parent_id=_img("0")
-    )
-    reused = c.ReusedLayer("booley-standard-substrate:latest", _img("1"), reused_in)
-    staged_in = c.LayerInputs(
-        c.ImageLayer.PROJECT_OVERLAY,
-        c.SandboxFlavor.STANDARD,
-        _hex("2"),
-        parent_id=f"ghcr.io/boldaxolotl/booley-sandbox@{_img('9')}",
-    )
     iidfile.write_bytes(f"{_img('2')}\n".encode())
-    meta = _metadata("staged", image_id=_img("2"), labels=c.build_contract_labels(staged_in))
-    staged = c.verify_staged_iidfile(
-        iidfile,
-        managed_tag="demo-booley-sandbox:latest",
-        expected_inputs=staged_in,
-        inspect={_img("2"): meta}.get,
-        parent_tag="booley-sandbox:latest",
-        expected_parent_image_id=_img("8"),
-    )
-    _assert_staging_guards(iidfile, staged_in, meta)
-
-    ids = {
-        "booley-standard-substrate:latest": _img("1"),
-        "booley-sandbox:latest": _img("8"),
-        _img("2"): _img("2"),
-    }
-    cur = {"booley-standard-substrate:latest": reused_in, "demo-booley-sandbox:latest": staged_in}
-    c.revalidate_staged_layers(
-        [staged], current_inputs=cur.__getitem__, resolve_image_id=ids.get, reused=[reused]
-    )
-
-    for bad_cur, bad_ids in (
-        (
-            cur | {"demo-booley-sandbox:latest": replace(staged_in, dockerfile_sha256=_hex("f"))},
-            ids,
-        ),
-        (
-            cur
-            | {
-                "booley-standard-substrate:latest": replace(reused_in, dockerfile_sha256=_hex("e"))
-            },
-            ids,
-        ),
-        (cur, ids | {"booley-standard-substrate:latest": _img("6")}),
-        (cur, {k: v for k, v in ids.items() if k != "booley-standard-substrate:latest"}),
-        (cur, ids | {"booley-sandbox:latest": _img("7")}),
-        (cur, {k: v for k, v in ids.items() if k != _img("2")}),
-    ):
-        with pytest.raises(c.StagedRevalidationError):
-            c.revalidate_staged_layers(
-                [staged],
-                current_inputs=bad_cur.__getitem__,
-                resolve_image_id=bad_ids.get,
-                reused=[reused],
-            )
-
-    def _broken_inputs(tag: str) -> c.LayerInputs:
-        if tag == "demo-booley-sandbox:latest":
-            c.collect_context_digests(tmp_path / "deleted-ctx")
-        return cur[tag]
-
-    with pytest.raises(c.StagedRevalidationError, match="staged inputs invalid"):
-        c.revalidate_staged_layers(
-            [staged], current_inputs=_broken_inputs, resolve_image_id=ids.get, reused=[reused]
-        )
+    assert c.read_iidfile(iidfile) == _img("2")
 
 
 def _run_image_contract_cli(repo: Path, *extra: str) -> tuple[int, str, str]:

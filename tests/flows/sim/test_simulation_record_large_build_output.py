@@ -27,7 +27,10 @@ from booley.flows.sim.record.store_records import (
     bounded_build_execution_document,
 )
 from booley.flows.sim.request import SimRequest
-from tests.flows.sim.simulation_record_test_support import _build_execution
+from tests.flows.sim.simulation_record_test_support import (
+    _build_execution,
+    plan_legacy_per_test_access,
+)
 from tests.flows.sim.test_verilator_build_reuse_record import _configure, flow_project
 from tests.time_budget import hang_guard_s
 
@@ -88,14 +91,14 @@ _posix_only = pytest.mark.skipif(
 
 
 @_posix_only
-@pytest.mark.parametrize(
-    "access", [(), ('pre_sim_build_access = "legacy-per-test"',)], ids=["shared", "legacy"]
-)
+@pytest.mark.parametrize("legacy", [False, True], ids=["shared", "legacy"])
 def test_flow_sim_with_build_output_over_record_ceiling_passes(
-    flow_project: Path, tmp_path: Path, access: tuple[str, ...]
+    flow_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool
 ) -> None:
     """The compile record stays readable; the full output survives in run.log."""
-    _configure(flow_project, *access)
+    if legacy:
+        plan_legacy_per_test_access(monkeypatch)
+    _configure(flow_project)
     _make_verilator_noisy(flow_project)
     run = _run_flow_sim(flow_project, tmp_path / "reports")
 
@@ -119,7 +122,7 @@ def test_flow_sim_with_build_output_over_record_ceiling_passes(
     assert logs, "no run.log kept the full compiler output"
     assert all(path.stat().st_size > 2 * _NOISE_BYTES for path in logs)
 
-    if not access:
+    if not legacy:
         attempt = json.loads((record_path.parents[1] / "build-attempt.json").read_bytes())
         recovered = SimulatorBundleStore(run / "targets/sim/record").recover_shared_build(
             attempt["build_variant_id"], attempt["producer_invocation_id"]

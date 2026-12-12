@@ -28,12 +28,13 @@ configuration (settings, `cores/`, and hooks).
 
 Then the Project's `post-setup` hook (`.booley/hooks/post-setup.sh`, `.py`, or
 no suffix), if it has one, runs in the worktree. Its output is shown and saved
-to `.booley/worktrees/.logs/<folder>.log` in the main Booley Directory, where
-`<folder>` is the worktree's folder name. If the hook fails, Booley removes what
-the run created and exits nonzero. After the hook, Prepare links the worktree's
-root `AGENTS.md` and `CLAUDE.md` to the guidance file in the worktree's own
-Booley Directory, if it has one. Running the command again keeps what exists,
-repairs those links, and runs the hook again. Git submodules are not filled in.
+to `.booley/common/worktrees/.logs/<folder>.log` in the main Booley Directory,
+where `<folder>` is the worktree's folder name. If the hook fails, Booley
+removes what the run created and exits nonzero. After the hook, Prepare links
+the worktree's root `AGENTS.md` and `CLAUDE.md` to the guidance file in the
+worktree's own Booley Directory, if it has one. Running the command again keeps
+what exists, repairs those links, and runs the hook again. Git submodules are
+not filled in.
 
 Outside a Booley Project the command does nothing and exits 0. It refuses the
 main checkout.

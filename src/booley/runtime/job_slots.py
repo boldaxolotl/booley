@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from booley.core import booley_dir_parts
-from booley.core.booley_dir import BooleyPaths
+from booley.core.booley_dir import BooleyPaths, common_path
 from booley.core.boundary import as_int, as_positive_int, require_finite_number
 from booley.core.timefmt import rfc3339_from_epoch
 from booley.runtime import admission_db
@@ -585,13 +585,13 @@ class SlotToken:
 
 def project_slots_dir(booley_dir: Path) -> Path:
     """The slot store of the Project whose Booley Directory is *booley_dir*, with no override."""
-    return booley_dir_parts.JOB_SLOTS.under(booley_dir) / "slots"
+    return common_path(booley_dir, booley_dir_parts.JOB_SLOTS) / "slots"
 
 
 def slots_dir(booley_dir: Path | None = None) -> Path | None:
     """Root of the shared slot store, or None when no project is resolvable.
 
-    Project-scoped (``.booley/runtime/jobs/slots/``): admission
+    Project-scoped (``.booley/common/runtime/jobs/slots/``): admission
     arbitrates across every workload in the Sandbox, so claims share one
     directory independently of each execution's Job records. ``BOOLEY_SLOTS_DIR`` overrides for tests and doctor probes.
     """

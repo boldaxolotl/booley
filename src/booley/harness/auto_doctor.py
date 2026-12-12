@@ -88,7 +88,7 @@ def run_if_due(
     """Run one automatic Doctor attempt when stale; never raises."""
     try:
         booley_dir = BooleyPaths.from_ambient(project_root).common_dir
-        lock_path = health.state_dir(booley_dir) / _RUN_LOCK_NAME
+        lock_path = health.writable_state_dir(booley_dir) / _RUN_LOCK_NAME
         with health.try_state_lock(lock_path) as acquired:
             if not acquired:
                 return None

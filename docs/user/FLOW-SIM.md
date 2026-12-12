@@ -672,12 +672,10 @@ each test reserves as much as that Target's build. Each firing gets its own
 empty `TMPDIR`, deleted when the firing ends, before the tests it prepared run:
 keep files the tests read under `$BOOLEY_RUN_CWD` or the Project.
 
-By default the commands can't change the simulator build: they run after it is
-built and see only run-time inputs, so the build can be reused across tests.
-If a command must write into the build tree, set
-`pre_sim_build_access = "legacy-per-test"`. Each test then gets its own build,
-exposed as `BOOLEY_BUILD_ROOT`, which is slower. A `--coverage` run refuses this
-setting before anything builds.
+The commands can't change the simulator build: they run after it is built and
+see only run-time inputs, so the build can be reused across tests. A step that
+changes what gets compiled, such as generating RTL or a header the RTL
+includes, belongs in a FuseSoC `generators:` entry of the Target's `.core`.
 
 Because Test Runs execute in parallel, Pre-Sim Commands of the same Target take
 turns by default (`pre_sim_concurrency = "per-target"`) so parallel firings
@@ -789,8 +787,8 @@ in the Sandbox, including worktrees. To inspect or empty it, run inside
 the Sandbox:
 
 ```sh
-CCACHE_DIR=/work/.booley/.runtime/compiler-cache/ccache ccache --show-stats
-CCACHE_DIR=/work/.booley/.runtime/compiler-cache/ccache ccache --clear
+CCACHE_DIR=/work/.booley/common/.runtime/compiler-cache/ccache ccache --show-stats
+CCACHE_DIR=/work/.booley/common/.runtime/compiler-cache/ccache ccache --clear
 ```
 
 If ccache isn't available, the build prints a warning and compiles without it.
@@ -814,7 +812,7 @@ shown are the defaults. Coverage settings are on the
 # cycle_sentinels = ["[SIM_CYCLES]"]
 # run_cwd = ""                       # unset: each attempt runs in its own Run View
 # pre_run_commands = []              # see Pre-Sim Commands
-# pre_sim_build_access = "immutable" # or a private build per test
+# pre_sim_build_access = "immutable" # the only accepted value
 # pre_sim_concurrency = "per-target" # or "per-test" to overlap Pre-Sim Commands across Tests
 # trace_args = ["+trace", "+tracefile={file}"]   # Verilator; see Waveforms
 # trace_files = []                   # see Waveforms

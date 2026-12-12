@@ -306,7 +306,7 @@ def job_log(project: Path, run_id: str) -> str:
 def dashboard_states(project: Path, run_id: str) -> list[str]:
     """What the Dashboard's Job reader shows for *run_id*."""
     snapshot = JobReader(
-        booley_dir_of(project), slots_root=booley_dir_of(project) / "runtime/jobs/slots"
+        booley_dir_of(project), slots_root=booley_dir_of(project) / "common/runtime/jobs/slots"
     ).read()
     return [view.state for view in snapshot.jobs if view.record.run_id == run_id]
 
@@ -397,7 +397,9 @@ def test_specialist_job_survives_its_submitter_with_worktree_settings(
     assert seen["default_cli"] == "claude"
     assert seen["claude_auth"] == "subscription"
     assert seen["codex_auth"] == "api_key"
-    transcripts = booley_dir_of(project) / "job_logs" / "standalone" / run_id / "transcripts"
+    transcripts = (
+        booley_dir_of(project) / "common" / "job_logs" / "standalone" / run_id / "transcripts"
+    )
     assert seen["argv"] == ["--ctl", str(ctl), "--transcript-dir", str(transcripts)]
     assert final.argv == ["booley", "specialist", "stub_specialist", "--ctl", str(ctl)]
     request = json.loads(
@@ -551,7 +553,7 @@ def test_worker_refuses_a_bad_invocation(
 
 @linux_only
 def test_worker_job_queues_in_the_shell_slot_store(project: Path, ctl: Path) -> None:
-    slots_root = booley_dir_of(project) / "runtime" / "jobs" / "slots"
+    slots_root = booley_dir_of(project) / "common" / "runtime" / "jobs" / "slots"
     store = job_slots.SlotStore(slots_root)
     # A Shell run holds the memory class alone; its own command line keeps the holder live.
     holders = [

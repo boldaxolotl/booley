@@ -33,10 +33,11 @@ def test_open_read_refuses_symlinked_admission_db(tmp_path: Path) -> None:
 
 def test_job_observer_degrades_gracefully_on_corrupt_admission_db(tmp_path: Path) -> None:
     booley_dir = tmp_path / ".booley"
+    booley_dir.mkdir()
     db_path = admission_db.admission_db_path(booley_dir)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     db_path.write_bytes(b"corrupt-admission-db")
-    jobs_root = booley_dir / "runtime" / "jobs"
+    jobs_root = booley_dir / "common" / "runtime" / "jobs"
     jobs_root.mkdir(parents=True, exist_ok=True)
 
     observer = JobObserver(booley_dir, slots_root=db_path.parent, proc_root=tmp_path / "proc")
@@ -48,6 +49,7 @@ def test_job_observer_degrades_gracefully_on_corrupt_admission_db(tmp_path: Path
 
 def test_slot_store_operations_with_missing_or_history_only_db(tmp_path: Path) -> None:
     booley_dir = tmp_path / ".booley"
+    booley_dir.mkdir()
     slots_root = job_slots.slots_dir(booley_dir)
     assert slots_root is not None
     store = job_slots.SlotStore(slots_root)

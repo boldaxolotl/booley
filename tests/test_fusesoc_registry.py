@@ -545,7 +545,7 @@ class TestResolveTargetHandleReal:
         }[kind]
 
     @pytest.mark.parametrize(
-        "copy", [None, ".booley/worktrees/stale", "build", "_build", ".runtime", "bulk"]
+        "copy", [None, ".booley/common/worktrees/stale", "build", "_build", ".runtime", "bulk"]
     )
     def test_real_setup_resolves_edam(self, tmp_path: Path, copy: str | None):
         pytest.importorskip("fusesoc")

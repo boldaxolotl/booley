@@ -532,7 +532,7 @@ def test_spec_agent_app_of_a_hand_written_spec(spec) -> None:
     assert sandbox_spec.spec_agent_app({"remoteEnv": {"BOOLEY_AGENT_APP": "codex"}}) == "codex"
 
 
-_CACHE_ROOT = "/work/.booley/.runtime/compiler-cache/ccache"
+_CACHE_ROOT = "/work/.booley/common/.runtime/compiler-cache/ccache"
 _HAS_TBILISI = "Asia/Tbilisi" in zoneinfo.available_timezones()
 
 

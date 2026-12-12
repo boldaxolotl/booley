@@ -37,7 +37,7 @@ from pathlib import Path
 
 from booley.audit.health import HEALTHY_MAX_AGE_DAYS
 from booley.core import booley_dir_parts
-from booley.core.booley_dir import resolve_main_checkout_root
+from booley.core.booley_dir import create_common_folder, resolve_main_checkout_root
 from booley.core.boundary import as_str
 from booley.core.differences import format_differences
 from booley.core.file_hash import file_sha256_or_none
@@ -64,7 +64,7 @@ def stamp_path(booley_dir: Path) -> Path:
     """Location of the stamp inside project runtime state.
 
     Lives beside the developer probe and the slot store
-    (``runtime/jobs/slots``) -- container-lifetime bookkeeping that both
+    (``common/runtime/jobs/slots``) -- container-lifetime bookkeeping that both
     contexts reach through the Booley Directory bind mount.
     """
     return booley_dir_parts.DOCTOR_STAMP.under(booley_dir)
@@ -121,6 +121,7 @@ def record_clean_run(booley_dir: Path, project_root: Path, *, deep: bool) -> Pat
         "fingerprint": compute_fingerprint(booley_dir, project_root),
     }
     try:
+        create_common_folder(booley_dir)
         path.parent.mkdir(parents=True, exist_ok=True)
         # tmp + rename so a concurrent reader never sees a partial file.
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")

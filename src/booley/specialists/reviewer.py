@@ -1677,7 +1677,7 @@ object, even after calling the capability.
         if getattr(self.args, "dry_run", False):
             return self._dry_run_preview()
         self._review_evidence_path = (
-            BooleyPaths.from_ambient(Path(self.args.work_dir)).path(
+            BooleyPaths.from_ambient(Path(self.args.work_dir)).common_path(
                 booley_dir_parts.REVIEWER_EVIDENCE
             )
             / f"{self._review_run_id}.json"
@@ -2567,7 +2567,7 @@ object, even after calling the capability.
         if self.args.dry_run:
             return self._recheck_dry_run(recheck)
         self._review_evidence_path = (
-            BooleyPaths.from_ambient(Path(self.args.work_dir)).path(
+            BooleyPaths.from_ambient(Path(self.args.work_dir)).common_path(
                 booley_dir_parts.REVIEWER_EVIDENCE
             )
             / f"{self._review_run_id}.json"

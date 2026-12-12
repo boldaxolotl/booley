@@ -697,7 +697,7 @@ def _setup_admitted_reviewer(
     booley_dir.mkdir(exist_ok=True)
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
     pin_budget(monkeypatch, budget_mb)
-    return job_slots.SlotStore(booley_dir / "runtime" / "jobs" / "slots")
+    return job_slots.SlotStore(booley_dir / "common" / "runtime" / "jobs" / "slots")
 
 
 def test_reviewer_executor_concurrency_matches_admitted_guide_fanout(

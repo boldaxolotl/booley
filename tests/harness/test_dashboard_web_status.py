@@ -103,7 +103,7 @@ def _write_measurement(
             }
         ],
     }
-    path = booley_dir / "measurements" / tree / f"{run_id}.json"
+    path = booley_dir / "common" / "measurements" / tree / f"{run_id}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(json.dumps(doc).encode())
     md = path.with_suffix(".md")
@@ -150,7 +150,7 @@ def _measure_job(
     root = (
         standalone_jobs_dir(world.booley)
         if session is None
-        else world.booley / "job_logs" / session / ".runtime" / "jobs"
+        else world.booley / "common" / "job_logs" / session / ".runtime" / "jobs"
     )
     job_records.write_record(
         job_records.JobRecord(
@@ -314,7 +314,7 @@ def test_snapshot_reviewed_commit_status_and_feature_flag(world, monkeypatch):
         assert "review" not in _snapshot(client, world.wt)["header"]
         # Flag on + passing anc + damaged JSON on head (skipped) -> Reviewed <anc>
         anc_md = _write_review(world.booley, anc, "r2", PASS, markdown="# Review 2\n", older=True)
-        (world.booley / "reviews" / head / "r-bad.json").write_bytes(b"{bad json")
+        (world.booley / "common" / "reviews" / head / "r-bad.json").write_bytes(b"{bad json")
         review = _snapshot(client, world.wt)["header"].get("review")
         assert review is not None, "review status missing from header"
         assert (review["text"], review["state"]) == (f"Reviewed {anc[:7]}", "reviewed")
@@ -465,7 +465,7 @@ def test_snapshot_omits_status_on_missing_invalid_or_corrupt_inputs(world, monke
         assert "measurement" not in _snapshot(client, world.wt)["header"]
         head = _commit_metrics(world.wt)
         tree = git(world.wt, "rev-parse", f"{head}^{{tree}}")
-        corrupt = world.booley / "measurements" / tree / "bad.json"
+        corrupt = world.booley / "common" / "measurements" / tree / "bad.json"
         corrupt.parent.mkdir(parents=True, exist_ok=True)
         corrupt.write_bytes(b"{corrupt")
         assert "measurement" not in _snapshot(client, world.wt)["header"]

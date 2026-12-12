@@ -55,7 +55,7 @@ def booley_dir(
         "peak_memory_mb": 400,
         "wall_s": 1.0,
     }
-    history = directory / "runtime" / "resources" / "history.json"
+    history = directory / "common" / "runtime" / "resources" / "history.json"
     history.parent.mkdir(parents=True)
     history.write_text(json.dumps({"$schema": SCHEMA, "records": [record]}), encoding="utf-8")
     monkeypatch.setattr(

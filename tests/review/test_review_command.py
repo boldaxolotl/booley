@@ -106,14 +106,14 @@ def project_on_main(tmp_path: Path, flags: FeatureFlagHelper | None, reviews: st
 
 def stored_runs(root: Path, commit: str | None = None) -> list[dict[str, Any]]:
     """Every stored Review Run of *commit* (of any commit by default), oldest first."""
-    folder = root / ".booley" / "reviews"
+    folder = root / ".booley" / "common" / "reviews"
     pattern = f"{commit or '*'}/*.json"
     return [json.loads(path.read_bytes()) for path in sorted(folder.glob(pattern))]
 
 
 def stored_report(root: Path, commit: str, run: dict[str, Any]) -> str:
     """The Markdown report stored beside the JSON of *run*."""
-    path = root / ".booley" / "reviews" / commit / f"{run['run_id']}.md"
+    path = root / ".booley" / "common" / "reviews" / commit / f"{run['run_id']}.md"
     return path.read_text(encoding="utf-8")
 
 
@@ -464,7 +464,7 @@ def test_refusals_exit_two_and_store_nothing(
     assert review(monkeypatch, root, *arguments) == 2
 
     assert fragment in capsys.readouterr().err
-    assert not (root / ".booley" / "reviews").exists()
+    assert not (root / ".booley" / "common" / "reviews").exists()
     assert agent.calls == []
 
 
@@ -479,7 +479,7 @@ def test_an_unwritable_store_exits_two_without_a_misleading_summary(
     root = project_on_main(tmp_path, feature_flags, BUGS_ONLY)
     write(root / "rtl" / "a.sv", A_V2)
     commit_all(root, "Edit a")
-    write(root / ".booley" / "reviews", "a file where the folder belongs\n")
+    write(root / ".booley" / "common" / "reviews", "a file where the folder belongs\n")
 
     assert review(monkeypatch, root) == 2
 
@@ -535,7 +535,7 @@ def test_target_run_is_not_stored_and_json_prints_the_run(
     assert printed["kind"] == "discovery"
     assert [item["role"] for item in printed["reviews"]] == ["rtl", "tb"]
     assert [item["target"] for item in printed["reviews"][0]["targets"]] == [SIM_CORE_ID]
-    assert not (root / ".booley" / "reviews").exists()
+    assert not (root / ".booley" / "common" / "reviews").exists()
 
     git(root, "checkout", "-q", "-b", "docs", "main")
     write(root / "docs" / "spec.md", SPEC + "more\n")

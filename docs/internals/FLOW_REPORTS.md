@@ -19,7 +19,7 @@ Booley picks the report root in this order:
 2. `$BOOLEY_RUNTIME_DIR/flow-reports`, when that variable is set. Every MCP
    endpoint subprocess sets it: a Developer Agent call uses the server's
    session runtime
-   (`job_logs/<session>/.runtime` in the Booley Directory).
+   (`common/job_logs/<session>/.runtime` in the Booley Directory).
 3. Otherwise, `build/flow-reports/` in the Booley Directory of the checkout.
 
 Each run reserves the next number `N` under `<report-root>/<flow>/`. Every Flow
@@ -133,13 +133,14 @@ and infrastructure-failure documents Booley derives, plus a copy of any trace
 or adapter file the simulator wrote outside the attempt (for example in a
 configured run directory) whose original is removed with that directory.
 
-The versioned `simulation.json` checkpoint (`booley.simulation-checkpoint/v1`)
+The versioned `simulation.json` checkpoint (`booley.simulation-checkpoint/v2`)
 is the sole authority for `--resume-from`, public `coverage.json` validation,
-and Measurement coverage reading. It carries the frozen manifest payload, its
-canonical `manifest_sha256`, active-attempt ownership, and committed work-item
-results. Resume checks the checkpoint's embedded manifest digest
-(`manifest_sha256`), plus the Target's current sources and test suite, before
-it runs anything, and refuses when the suite or sources changed.
+and Measurement coverage reading. Its top-level plan fields are the frozen plan,
+covered by the canonical `manifest_sha256`; run state (active-attempt ownership
+and committed work-item results) is in `work_item_states`. Every reader checks
+the plan digest when it decodes the checkpoint. Resume also checks the Target's
+current sources and test suite before it runs anything, and refuses when the
+suite or sources changed.
 `simulation.json` itself is `booley.simulation-projection/v5`.
 
 A typed reference stores a relative `path` and names its base in `path_base`:

@@ -229,8 +229,11 @@ def test_an_unnamed_invocation_that_fails_before_the_simulator_is_named_by_its_t
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, access: str
 ):
     """Pre-sim and build failures bind to the unnamed run in both build access modes."""
-    sim_table = f"pre_sim_build_access = '{access}'\n"
-    config = '[flows.sim]\nrun_cwd = "."\n' + sim_table
+    from tests.flows.sim.simulation_record_test_support import plan_legacy_per_test_access
+
+    config = '[flows.sim]\nrun_cwd = "."\n'
+    if access == "legacy-per-test":
+        plan_legacy_per_test_access(monkeypatch)
     if stage == "pre-sim":
         config += 'pre_run_commands = ["exit 3"]\n'
     outcome, runs, launches = _invoke(

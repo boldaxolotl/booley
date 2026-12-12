@@ -2,8 +2,9 @@
 
 Booley 0.6 keeps a Simulation Record in one file per Target:
 ``targets/<Target>/simulation.json`` (``booley.simulation-projection/v5``), whose
-``checkpoint`` (``booley.simulation-checkpoint/v1``) holds the frozen workload and
-each work item's state, active attempt and result. Attempt directories stay under
+``checkpoint`` (``booley.simulation-checkpoint/v2``) holds the frozen plan in its
+top-level fields and each work item's state, active attempt and result in
+``work_item_states``. Attempt directories stay under
 ``targets/<Target>/record/work-items/``.
 
 Keep this helper standard-library-only so retained evidence can be checked
@@ -19,24 +20,33 @@ from pathlib import Path
 from typing import cast
 
 PROJECTION_SCHEMA = "booley.simulation-projection/v5"
-CHECKPOINT_SCHEMA = "booley.simulation-checkpoint/v1"
-
-#: Booley digests the frozen workload as a document of this schema.
-_MANIFEST_SCHEMA = "booley.simulation-record-manifest/v1"
+CHECKPOINT_SCHEMA = "booley.simulation-checkpoint/v2"
 
 #: Older-Booley refusal table: documents Booley 0.6 no longer writes or reads.
 _OLDER_FORMATS = {
     "booley.simulation-projection/v4": "a Booley 0.5 simulation.json",
-    _MANIFEST_SCHEMA: "a retired record/manifest.json",
+    "booley.simulation-record-manifest/v1": "a retired record/manifest.json",
     "booley.simulation-record-summary/v1": "a retired record/summary.json",
     "booley.simulation-result/v5": "a retired work-item result.json",
     "booley.simulation-attempt/v2": "a retired attempt.json",
 }
 _OLDER_BACKLINK = "simulation_record_manifest"
 
-#: Checkpoint keys that are not part of the frozen workload.
-_CHECKPOINT_STATE_KEYS = ("checkout_root", "coverage_reference")
-_ITEM_STATE_KEYS = ("state", "attempt_count", "active_attempt", "result")
+#: The checkpoint's top-level fields that make up the frozen plan; Booley digests exactly these.
+_PLAN_FIELDS = (
+    "$schema",
+    "simulation_record_id",
+    "created_at",
+    "origin",
+    "target",
+    "workload",
+    "required_suite",
+    "build_variants",
+    "planning_disclosures",
+    "prerequisites",
+    "work_items",
+    "fingerprints",
+)
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _WORK_ITEM_ID = re.compile(r"item:(\d+):([0-9a-f]{16})")
@@ -84,11 +94,21 @@ def load_simulation_json(path: Path) -> tuple[dict[str, object], dict[str, objec
         checkpoint.get("$schema") == CHECKPOINT_SCHEMA,
         f"{path}: checkpoint schema is not supported",
     )
-    items = checkpoint.get("work_items")
-    _need(
-        isinstance(items, list) and all(isinstance(item, dict) for item in items),
-        f"{path}: checkpoint work items are invalid",
-    )
+    for key in ("work_items", "work_item_states"):
+        items = checkpoint.get(key)
+        _need(
+            isinstance(items, list) and all(isinstance(item, dict) for item in items),
+            f"{path}: checkpoint work items are invalid",
+        )
+    planned_ids = [
+        item.get("work_item_id")
+        for item in cast("list[dict[str, object]]", checkpoint["work_items"])
+    ]
+    state_ids = [
+        item.get("work_item_id")
+        for item in cast("list[dict[str, object]]", checkpoint["work_item_states"])
+    ]
+    _need(planned_ids == state_ids, f"{path}: checkpoint work item states disagree with the plan")
     record_id = projection.get("simulation_record_id")
     _need(
         isinstance(record_id, str) and bool(record_id),
@@ -107,25 +127,22 @@ def load_simulation_json(path: Path) -> tuple[dict[str, object], dict[str, objec
 
 
 def work_items(checkpoint: dict[str, object]) -> list[dict[str, object]]:
-    """Return the work items of a checkpoint that ``load_simulation_json`` returned."""
-    return cast("list[dict[str, object]]", checkpoint["work_items"])
+    """Return each work item of a loaded checkpoint joined with its run state."""
+    planned = cast("list[dict[str, object]]", checkpoint["work_items"])
+    states = cast("list[dict[str, object]]", checkpoint["work_item_states"])
+    return [item | state for item, state in zip(planned, states, strict=True)]
 
 
 def frozen_manifest(checkpoint: dict[str, object]) -> dict[str, object]:
-    """Return the checkpoint's frozen workload, without run state."""
-    frozen = {k: v for k, v in checkpoint.items() if k not in _CHECKPOINT_STATE_KEYS}
-    frozen["work_items"] = [
-        {k: v for k, v in item.items() if k not in _ITEM_STATE_KEYS}
-        for item in work_items(checkpoint)
-    ]
-    return frozen
+    """Return the checkpoint's frozen plan and its digest, without run state."""
+    keep = (*_PLAN_FIELDS, "manifest_sha256")
+    return {key: value for key, value in checkpoint.items() if key in keep}
 
 
 def manifest_digest(checkpoint: dict[str, object]) -> str:
-    """Return the digest Booley records as ``manifest_sha256`` for this checkpoint's frozen workload."""
-    document = {k: v for k, v in frozen_manifest(checkpoint).items() if k != "manifest_sha256"}
-    document["$schema"] = _MANIFEST_SCHEMA
-    return canonical_sha256(document)
+    """Return the digest Booley records as ``manifest_sha256`` for this checkpoint's frozen plan."""
+    plan = {key: value for key, value in checkpoint.items() if key in _PLAN_FIELDS}
+    return canonical_sha256(plan)
 
 
 def canonical(value: object) -> bytes:

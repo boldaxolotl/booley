@@ -38,12 +38,6 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         "reviewed-commits", "booley review: Declared Reviews of a commit and its Review Runs", 3064
     ),
     FeatureFlag(
-        "coverage-test-metrics-removal",
-        "metrics.toml: a coverage table declares coverage metrics only; "
-        "booley init writes the test bound under [defaults.sim]",
-        4387,
-    ),
-    FeatureFlag(
         "egress-probes",
         "booley doctor: in a proxy Sandbox, connect to the egress proxy and check that direct egress is blocked",
         5939,
