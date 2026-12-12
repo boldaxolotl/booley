@@ -40,7 +40,7 @@ from .projection import (
     decode_simulation_projection,
 )
 from .resume import ValidatedResumeManifest, validate_resume_manifest
-from .run_directory_sweep import remove_dead_invocation
+from .run_directory_sweep import mark_resumed, remove_dead_invocation, simulation_run_kept
 
 __all__ = [
     "CHECKPOINT_MAX_BYTES",
@@ -76,9 +76,11 @@ __all__ = [
     "decode_simulation_projection",
     "decode_simulation_record_manifest",
     "encode_artifact_reference",
+    "mark_resumed",
     "read_existing_checkpoint_payload",
     "recover_simulation_checkpoint",
     "remove_dead_invocation",
     "resolve_artifact_reference",
+    "simulation_run_kept",
     "validate_resume_manifest",
 ]

@@ -7,10 +7,13 @@ Submodules own their concerns; this facade re-exports for backward compat:
 from __future__ import annotations
 
 import logging
+import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from booley.core.boundary import BoundaryError, is_str_list, require_dict
+from booley.core.boundary import BoundaryError, is_str_list, require_dict, require_int
 from booley.core.config_paths import resolve_booley_toml
 
 logger = logging.getLogger(__name__)
@@ -89,6 +92,59 @@ def load_submodule_config(project_root: Path) -> SubmoduleConfig:
     if not is_str_list(raw_paths):
         raise SubmoduleConfigError("[submodules].paths must be an array of strings")
     return SubmoduleConfig(paths=tuple(raw_paths))
+
+
+class RetentionConfigError(ValueError):
+    """The Project's ``[retention]`` configuration is invalid."""
+
+
+_RETENTION_KEYS = frozenset({"flow_reports_days"})
+
+
+@dataclass(frozen=True)
+class RetentionConfig:
+    """How many days old Flow output is kept; ``0`` keeps it forever."""
+
+    flow_reports_days: int = 30
+
+    @classmethod
+    def parse(cls, data: Mapping[str, Any]) -> RetentionConfig:
+        """Strictly validate the ``[retention]`` table of a parsed ``booley.toml``."""
+        raw_section = data.get("retention")
+        if raw_section is None:
+            return cls()
+        try:
+            section = require_dict(raw_section, field="[retention]")
+        except BoundaryError as exc:
+            raise RetentionConfigError(str(exc)) from exc
+        unknown = sorted(str(key) for key in section if key not in _RETENTION_KEYS)
+        if unknown:
+            raise RetentionConfigError(f"[retention] has unknown key(s): {', '.join(unknown)}")
+        days = section.get("flow_reports_days", cls.flow_reports_days)
+        message = f"[retention].flow_reports_days must be a whole number of days, 0 or more; got {days!r}"
+        try:
+            days = require_int(days, field="[retention].flow_reports_days")
+        except BoundaryError as exc:
+            raise RetentionConfigError(message) from exc
+        if days < 0:
+            raise RetentionConfigError(message)
+        return cls(flow_reports_days=days)
+
+    @classmethod
+    def load(cls, project_root: Path) -> RetentionConfig:
+        """Load and strictly validate the Project's ``[retention]`` configuration.
+
+        A ``booley.toml`` that cannot be read or parsed raises: its age is never guessed.
+        """
+        toml_path = resolve_booley_toml(project_root)
+        if not toml_path.exists():
+            return cls()
+        try:
+            with toml_path.open("rb") as file:
+                data = tomllib.load(file)
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise RetentionConfigError(f"cannot read {toml_path}: {exc}") from exc
+        return cls.parse(data)
 
 
 # --- Host-owned [sandbox] config compatibility exports ---

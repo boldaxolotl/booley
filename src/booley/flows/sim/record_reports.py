@@ -23,6 +23,7 @@ from booley.core.booley_layout import (
 from booley.core.boundary import as_str, require_dict, require_list
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.file_lock import nonblocking_file_lock
+from booley.flows import state_retention
 from booley.flows.base import ResultCardLink
 from booley.flows.sim import faults
 from booley.runtime.session_paths import RUNTIME_DIR
@@ -137,7 +138,7 @@ def simulation_record_invocation_lock(invocation: Path) -> Iterator[None]:
 
 def invocation_lock_path(invocation: Path) -> Path:
     """The producer lock file beside invocation folder ``<reports_root>/sim/<N>``."""
-    return invocation.with_name(f".invocation-{invocation.name}.lock")
+    return state_retention.invocation_lock_path(invocation)
 
 
 def is_report_link(path: Path) -> bool:

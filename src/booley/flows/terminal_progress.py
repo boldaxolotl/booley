@@ -1,6 +1,7 @@
 """Invocation-scoped human observation, installed only by the built-in CLI.
 
-Completed flow-console directories may be deleted manually. Active directories
+Completed flow-console directories are deleted by the Flow-start cleanup
+(``booley.flows.state_retention``) once old. Active directories
 contain an ``active`` marker and must be left alone. Observation is advisory;
 its failures never change execution evidence or verdicts.
 """

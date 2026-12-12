@@ -2,9 +2,10 @@
 
 `.booley/booley.toml` holds your Project's Booley settings. This page covers the
 Project-wide ones: Project identity, extra Protected Inputs, turning Flows and
-Specialists off, Job limits, the Agent CLIs and their billing, models, and Git
-submodules and worktree hooks. Settings for one Flow or the Sandbox live on
-their own pages; the table below says where.
+Specialists off, Job limits, the Agent CLIs and their billing, models, Git
+submodules and worktree hooks, and how long old Flow output is kept. Settings
+for one Flow or the Sandbox live on their own pages; the table below says
+where.
 
 You rarely edit this file by hand. The `booley-setup` skill writes it during
 [setup](SETUP.md), and afterwards you ask the Developer Agent to change a
@@ -15,7 +16,7 @@ here to look up what a setting means and what its default is.
 
 | Setting | Documented in |
 |---|---|
-| `[project]`, `enabled`, `[jobs]`, `[agent]`, `[models]`, `[submodules]` | this page |
+| `[project]`, `enabled`, `[jobs]`, `[agent]`, `[models]`, `[submodules]`, `[retention]` | this page |
 | `[flows.sim]` | [Simulation](FLOW-SIM.md#configuration-flowssim) |
 | `[coverage.waivers]` and per-Target coverage settings | [Coverage](COVERAGE.md#configuration) |
 | `[flows.lint]` | [Lint](FLOW-LINT.md#configuration-flowslint) |
@@ -334,6 +335,21 @@ paths = ["deps/bus_pkg", "deps/axi_verif"]
 Without `paths`, every top-level submodule is exported; `paths = []` exports
 none. Unlisted submodules are left out of the export.
 Submodules nested inside a listed one are always exported.
+
+## Old Flow output (`[retention]`)
+
+When a Flow starts, Booley deletes that Flow's old report run folders and every
+old finished Flow console transcript in the checkout it runs in:
+
+```toml
+[retention]
+flow_reports_days = 30
+```
+
+`flow_reports_days` is the age in days, a whole number, `30` by default; `0`
+keeps everything. [Cleaning up reports](FLOW_REFERENCE.md#cleaning-up-reports)
+says what is always kept. An invalid value turns the cleanup off, and
+`booley doctor` names it.
 
 ## Advanced setups
 
