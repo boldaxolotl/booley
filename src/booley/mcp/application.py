@@ -88,8 +88,8 @@ class McpInputRequired:
 class UnknownMcpToolError(ValueError):
     """The caller named a tool outside the advertised catalog."""
 
-    def __init__(self, name: str) -> None:
-        super().__init__(name)
+    def __init__(self, name: str, available: Iterable[str]) -> None:
+        super().__init__(f"Unknown MCP tool: {name}. Available tools: {', '.join(available)}")
         self.name = name
 
 
@@ -97,7 +97,6 @@ Dispatch = Callable[[str, dict[str, Any], Mapping[str, Any]], Awaitable[object]]
 RequestDispatch = Callable[
     [str, dict[str, Any], Mapping[str, Any], McpRequestContext], Awaitable[object]
 ]
-Canonicalize = Callable[[str], str]
 DiscoveryError = Callable[[str], None]
 # Last step of a tool response: may add to a payload, e.g. a notice for the caller.
 Finalize = Callable[[McpToolPayload, McpRequestContext], McpToolPayload]
@@ -107,7 +106,7 @@ class McpApplication:
     """Deep MCP application module shared by every transport adapter.
 
     The public interface is deliberately two methods.  Catalog construction,
-    alias collision detection, schema dialect selection, input validation,
+    duplicate-name detection, schema dialect selection, input validation,
     and result normalization stay local to this implementation.
     """
 
@@ -116,7 +115,6 @@ class McpApplication:
         definitions: Iterable[Mapping[str, Any]],
         *,
         dispatch: Dispatch,
-        canonicalize: Canonicalize,
         on_discovery_error: DiscoveryError,
         request_dispatch: RequestDispatch | None = None,
         finalize: Finalize | None = None,
@@ -124,7 +122,6 @@ class McpApplication:
         self._finalize = finalize
         self._dispatch = dispatch
         self._request_dispatch = request_dispatch
-        self._canonicalize = canonicalize
         self._definitions: dict[str, McpToolDefinition] = {}
         self._sources: dict[str, Mapping[str, Any]] = {}
         self._validators: dict[str, Validator] = {}
@@ -150,11 +147,10 @@ class McpApplication:
         request_context: McpRequestContext | None = None,
     ) -> McpToolPayload | McpInputRequired:
         """Validate and dispatch one tool call through the advertised catalog."""
-        canonical_name = self._canonicalize(name)
-        definition = self._definitions.get(canonical_name)
+        definition = self._definitions.get(name)
         if definition is None:
-            raise UnknownMcpToolError(canonical_name)
-        error = next(self._validators[canonical_name].iter_errors(arguments), None)
+            raise UnknownMcpToolError(name, sorted(self._definitions))
+        error = next(self._validators[name].iter_errors(arguments), None)
         if error is not None:
             return McpToolPayload(
                 content=(McpTextBlock(_format_validation_error(error)),), is_error=True
@@ -165,10 +161,10 @@ class McpApplication:
             )
         if self._request_dispatch is not None and request_context is not None:
             result = await self._request_dispatch(
-                canonical_name, arguments, self._sources[canonical_name], request_context
+                name, arguments, self._sources[name], request_context
             )
         else:
-            result = await self._dispatch(canonical_name, arguments, self._sources[canonical_name])
+            result = await self._dispatch(name, arguments, self._sources[name])
         return result if isinstance(result, McpInputRequired) else _normalize_payload(result)
 
     def finalize(
@@ -184,13 +180,8 @@ class McpApplication:
 
     def _register(self, source: Mapping[str, Any]) -> None:
         name = str(source["name"])
-        canonical_name = self._canonicalize(name)
-        if name != canonical_name:
-            raise ValueError(
-                f"MCP tool {name!r} is an alias of {canonical_name!r}; advertise only canonical names"
-            )
-        if canonical_name in self._definitions:
-            raise ValueError(f"Duplicate MCP wire name or canonical alias: {canonical_name!r}")
+        if name in self._definitions:
+            raise ValueError(f"Duplicate MCP wire name: {name!r}")
         schema = require_dict(source.get("schema"), field=f"MCP tool {name!r} input schema")
         validator_type = validator_for(schema, default=Draft202012Validator)
         validator_type.check_schema(schema)
@@ -199,14 +190,14 @@ class McpApplication:
             output_schema = require_dict(output_schema, field=f"MCP tool {name!r} output schema")
             output_validator = validator_for(output_schema, default=Draft202012Validator)
             output_validator.check_schema(output_schema)
-        self._definitions[canonical_name] = McpToolDefinition(
-            name=canonical_name,
+        self._definitions[name] = McpToolDefinition(
+            name=name,
             description=str(source.get("description") or ""),
             input_schema=schema,
             output_schema=output_schema,
         )
-        self._sources[canonical_name] = source
-        self._validators[canonical_name] = validator_type(schema)
+        self._sources[name] = source
+        self._validators[name] = validator_type(schema)
 
 
 def _with_routed_work_dir(

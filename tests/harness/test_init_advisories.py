@@ -138,7 +138,7 @@ _OUTSTANDING = {
 def test_send_off_lists_only_outstanding_setup_steps(
     project: Path, send_off: SendOffRunner, case: str
 ) -> None:
-    """A half-finished project lists only its gaps (F-4: fpga_impl silent is one).
+    """A half-finished project lists only its gaps (F-4: fpga silent is one).
 
     `enabled = false` is a deliberate choice (ADR 0039), and an unparsable config is
     never reported as ready.

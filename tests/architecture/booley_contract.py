@@ -507,7 +507,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.runtime.session": InterfaceCeiling(15, 1),
     "booley.runtime.worktrees": InterfaceCeiling(13, 1),
     "booley.specialists": InterfaceCeiling(10, 6),
-    "booley.targets": InterfaceCeiling(46, 8),
+    "booley.targets": InterfaceCeiling(40, 8),
 }
 
 BOOLEY_SOURCE_DEPENDENCY_CONTRACT = ArchitectureContract(

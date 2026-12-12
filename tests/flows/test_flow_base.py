@@ -297,7 +297,7 @@ class TestTimeoutKillsTheWholeTree:
     ``subprocess.run(timeout=...)`` kills only the direct child, so the
     grandchild that does the actual work (``python -m booley.flows.sim.backends.verilator``
     and its ``V<top>``) was reparented to init and kept burning a core — 99.9%
-    CPU for 38+ minutes was observed after a single simulate timeout.
+    CPU for 38+ minutes was observed after a single sim timeout.
     """
 
     @staticmethod

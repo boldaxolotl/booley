@@ -63,10 +63,10 @@ def test_probe_entrypoint_builds_real_interactive_catalog(tmp_path: Path, writab
 @pytest.mark.parametrize(
     ("definitions", "error_type"),
     [
-        ([_definition("synth"), _definition("asic_synthesize")], ValueError),
+        ([_definition("synth"), _definition("synth")], ValueError),
         ([{**_definition("broken"), "schema": {"type": "not-a-json-schema-type"}}], SchemaError),
     ],
-    ids=["canonical-name-collision", "invalid-schema"],
+    ids=["duplicate-name", "invalid-schema"],
 )
 def test_probe_and_live_server_share_catalog_validation(
     monkeypatch: pytest.MonkeyPatch,

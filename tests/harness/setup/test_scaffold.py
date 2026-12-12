@@ -676,7 +676,7 @@ def _doctor_findings(root: Path, monkeypatch) -> list:
 def _assert_variant_sources_and_header(tmp_path, simulator, tb_style, linter, asic, fpga):
     rtl = (tmp_path / "rtl/my_ip.sv").read_text()
     header = rtl.split("every configured flow (")[1].split(")")[0]
-    enabled = ["simulate", "lint"] + (["synth"] if asic else []) + (["fpga"] if fpga else [])
+    enabled = ["sim", "lint"] + (["synth"] if asic else []) + (["fpga"] if fpga else [])
     assert header.replace("//", "").split() == " / ".join(enabled).split()
     core = yaml.safe_load((tmp_path / "my_ip.core").read_text())
     lint_targets = {name for name in core["targets"] if name.startswith("lint_")}

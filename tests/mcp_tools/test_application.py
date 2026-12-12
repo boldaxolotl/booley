@@ -34,20 +34,15 @@ def _application(definitions, calls=None, errors=None):
         calls.append((name, arguments, source))
         return [SimpleNamespace(text=arguments["text"])]
 
-    return McpApplication(
-        definitions,
-        dispatch=dispatch,
-        canonicalize=lambda name: {"run_echo": "echo"}.get(name, name),
-        on_discovery_error=errors.append,
-    )
+    return McpApplication(definitions, dispatch=dispatch, on_discovery_error=errors.append)
 
 
-def test_catalog_is_deterministic_and_dispatch_accepts_alias() -> None:
+def test_catalog_is_deterministic_and_dispatches_by_name() -> None:
     calls: list[tuple] = []
     application = _application([_definition("zeta"), _definition()], calls=calls)
 
     assert [tool.name for tool in application.list_tools()] == ["echo", "zeta"]
-    payload = asyncio.run(application.call_tool("run_echo", {"text": "hello"}))
+    payload = asyncio.run(application.call_tool("echo", {"text": "hello"}))
 
     assert payload.content[0].text == "hello"
     assert calls[0][0:2] == ("echo", {"text": "hello"})
@@ -65,13 +60,13 @@ def test_invalid_arguments_return_tool_error_with_json_path() -> None:
 def test_unknown_tool_is_a_distinct_protocol_error() -> None:
     application = _application([_definition()])
 
-    with pytest.raises(UnknownMcpToolError, match="missing"):
+    with pytest.raises(UnknownMcpToolError, match=r"missing\. Available tools: echo"):
         asyncio.run(application.call_tool("missing", {}))
 
 
-def test_duplicate_canonical_alias_fails_catalog_construction() -> None:
-    with pytest.raises(ValueError, match="alias"):
-        _application([_definition("echo"), _definition("run_echo")])
+def test_duplicate_wire_name_fails_catalog_construction() -> None:
+    with pytest.raises(ValueError, match="Duplicate"):
+        _application([_definition("echo"), _definition("echo")])
 
 
 _BAD_TYPE = {"type": "definitely-not-a-json-schema-type"}
@@ -128,10 +123,7 @@ def _result_of(value):
         return value
 
     application = McpApplication(
-        [_definition()],
-        dispatch=dispatch,
-        canonicalize=lambda name: name,
-        on_discovery_error=pytest.fail,
+        [_definition()], dispatch=dispatch, on_discovery_error=pytest.fail
     )
     return asyncio.run(application.call_tool("echo", {"text": "x"}))
 

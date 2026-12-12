@@ -254,9 +254,7 @@ def test_coverage_request_maps_to_recorded_keys(tmp_path: Path, monkeypatch) -> 
     recorded: list = []
     for label in labels:
         assert label is not None
-        (record,) = job_resources.history_records(
-            "simulate", label, ("coverage",), measurement, result
-        )
+        (record,) = job_resources.history_records("sim", label, ("coverage",), measurement, result)
         if history_key(record) not in recorded:
             recorded.append(history_key(record))
     request = sim_job_request(plan, runs, flags=("coverage",))

@@ -845,12 +845,11 @@ def test_unknown_flow_name_lists_available_flows(flow_main, capsys, name):
     assert "\x1b[" not in streams.err  # colour follows stdout; the stderr listing is plain
 
 
-def test_legacy_flow_name_reaches_the_canonical_flow(flow_main, capsys):
-    """`booley flow simulate` still runs `sim`; its help shows without a run."""
-    with pytest.raises(SystemExit) as done:
-        flow_main.run("flow", "simulate", "--help")
-    assert done.value.code == 0
-    assert capsys.readouterr().out.startswith("usage: booley flow sim ")
+@pytest.mark.parametrize("name", ["asic_synthesize", "fpga_impl", "simulate"])
+def test_retired_flow_name_is_an_unknown_flow(flow_main, capsys, name):
+    assert flow_main.run("flow", name, "--help") == 2
+    err = capsys.readouterr().err
+    assert err.startswith(f"ERROR: '{name}' is not a flow for booley flow.\n\nAvailable Flows\n")
 
 
 def test_unloadable_flow_errors_without_running(flow_main, capsys):

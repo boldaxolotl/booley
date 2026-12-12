@@ -57,7 +57,6 @@ def test_custom_flow_keeps_its_model_and_turn_arguments() -> None:
     application = McpApplication(
         [{"name": endpoint.name, "description": "", "schema": schema}],
         dispatch=dispatch,
-        canonicalize=lambda name: name,
         on_discovery_error=lambda _message: None,
     )
     result = asyncio.run(application.call_tool(endpoint.name, {"model": "logic", "max_turns": 3}))
@@ -267,7 +266,6 @@ def test_specialist_schema_rejects_undeclared_arguments(
     application = McpApplication(
         [{"name": specialist.name, "description": "", "schema": schema}],
         dispatch=dispatch,
-        canonicalize=lambda name: name,
         on_discovery_error=lambda _message: None,
     )
 
@@ -294,7 +292,6 @@ def test_specialist_schema_accepts_omitted_agent_controls(specialist: type[Any])
     application = McpApplication(
         [{"name": specialist.name, "description": "", "schema": schema}],
         dispatch=dispatch,
-        canonicalize=lambda name: name,
         on_discovery_error=lambda _message: None,
     )
 
