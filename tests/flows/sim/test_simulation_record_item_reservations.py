@@ -1308,28 +1308,25 @@ def _killed_beside_beta(
 
 
 @pytest.mark.parametrize("raises", [False, True], ids=["completes", "execution-raises"])
-@pytest.mark.parametrize("times", [1, 2], ids=["requeued-once", "killed-again-while-alone"])
 @pytest.mark.parametrize(
     ("killed", "third"), [("gamma", "alpha"), ("alpha", "gamma")], ids=["later-item", "first-item"]
 )
-def test_stepped_oom_killed_item_is_requeued_once_alone_and_never_a_third_time(
+def test_stepped_oom_killed_item_runs_once_and_the_others_still_run(
     machine: LaneStepMachine,
     stepped: _Stepped,
     monkeypatch: pytest.MonkeyPatch,
-    times: int,
     killed: str,
     third: str,
     raises: bool,
 ) -> None:
-    """The first item is killed after its build settled, so it is requeued like the others.
+    """The killed item publishes one failed result naming the kill; the other items still run.
 
-    A requeued item that completes confirms its lease while the lease gate is busy (#5534).
-    With *raises*, its executor fails after its last kill (for example on evidence I/O): a first
-    attempt that dies and then fails is not requeued, so it is named too.
+    With *raises*, its executor fails after the kill (for example on evidence I/O): the
+    item is named all the same.
     """
     with stepped(history=_history("sim"), cores=2) as scenario:
-        record = _failing_record(monkeypatch, scenario, killed, times) if raises else None
-        run, seen = _killed_beside_beta(machine, scenario, killed, times, record)
+        record = _failing_record(monkeypatch, scenario, killed, 1) if raises else None
+        run, _seen = _killed_beside_beta(machine, scenario, killed, 1, record)
         assert scenario.store.observe(CLASS_MEMORY)[1] == []
 
     flow_attempt = scenario.flow_attempt
@@ -1340,25 +1337,18 @@ def test_stepped_oom_killed_item_is_requeued_once_alone_and_never_a_third_time(
     assert run.error is None, repr(run.error)
     assert scenario.outcomes[0].complete is True
     attempts = _item_attempts(scenario)
-    # Two attempts, one result: the second one, never a third.
     count, result = attempts[killed]
-    assert count == 2, "the killed item was not run again"
-    assert result["attempt_ordinal"] == 2
-    first, second = scenario.launches[killed]
-    assert first[2] and first[:2] == (False, None)
-    assert second[:2] == (True, "requeued after out-of-memory")  # alone, with its reason
-    if times == 1:
-        assert not second[2] and result["grade"] == "pass"
-        # The item beside it was not stopped, and published its own single result.
-        assert seen == {"peer_stopped": False}
-        assert attempts["beta"][0] == 1 and len(scenario.launches["beta"]) == 1
-        assert attempts[third][0] == 1
-    else:
-        assert second[2] and result["state"] == "crash" and result["grade"] != "pass"
-    # Only an item killed again while alone is named, by its tests, on the Flow's attempt.
-    assert flow_attempt.final_item_kills == ([killed] if times == 2 else [])
-    # The Flow's own attempt saw no kill: it is not requeued.
-    assert not flow_attempt.oom_killed.is_set() and not flow_attempt.stopped.is_set()
+    assert count == 1, "the killed item was run again"
+    assert len(scenario.launches[killed]) == 1
+    assert result["grade"] != "pass"
+    reason = result["observations"][0]["detail"]["reason"]
+    assert reason.startswith("OOM-killed at the Sandbox's [sandbox].memory limit")
+    for other in ("beta", third):
+        other_count, other_result = attempts[other]
+        assert other_count == 1 and other_result["grade"] == "pass"
+    assert flow_attempt.final_item_kills == [killed]
+    # The Flow's own attempt saw no kill: only the item's did.
+    assert not flow_attempt.oom_killed.is_set()
 
 
 def test_oom_kill_under_the_flow_claim_keeps_the_flow_requeue(

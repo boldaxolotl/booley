@@ -33,6 +33,8 @@ from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.runtime import admission_db, job_slots, resource_history
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
+    EXIT_FAILURE,
+    EXIT_SUCCESS,
     EndpointOutcome,
     EndpointRejectedError,
     ExecutionResult,
@@ -41,6 +43,7 @@ from booley.runtime.execution_records import RUNTIME_EXECUTION_ENV, ExecutionId
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.flows.run_root_removal_support import NEEDS_PROC, RemovalRun, wait_until
 from tests.memory_budget_support import fail_budget
+from tests.oom_events_support import rising_oom_events
 from tests.sandbox_venue_fake import place
 from tests.time_budget import hang_guard_s
 
@@ -1253,20 +1256,36 @@ def test_requeue_never_waits_behind_its_own_claim(memory_runtime: Path, runtime:
         ]
 
 
-def test_second_oom_kill_fails_the_job_with_its_oom_outcome(
-    memory_runtime: Path, runtime: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.skipif(sys.platform == "win32", reason="the command kills itself with SIGKILL")
+@pytest.mark.parametrize("verdict", (EXIT_FAILURE, EXIT_SUCCESS), ids=("failed", "passed"))
+def test_oom_killed_job_runs_once_and_fails_with_its_diagnostic(
+    verdict: int, memory_runtime: Path, runtime: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A kill at the Sandbox's limit is never rerun: the Job fails, whatever its own verdict."""
+    rising_oom_events(monkeypatch, limit_reached=True)
     harness = _requeue_harness("synth", memory_runtime, runtime, monkeypatch)
-    _per_attempt(harness, memory_runtime, lambda: _killed("attempt verdict"))
+
+    def attempt() -> EndpointOutcome:
+        # Private seam: the Flow's command runner has no public caller short of a real EDA tool.
+        harness.flow._execute_local(
+            [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"]
+        )
+        return EndpointOutcome(exit_code=verdict, report_text="design verdict")
+
+    harness.behavior = attempt
 
     result = harness.execute()
 
-    # Never a third attempt: the second kill fails the Job as it would without a requeue.
-    assert len(harness.invocations) == 2
-    assert result.exit_code == 1
+    assert len(harness.invocations) == 1
+    assert result.exit_code == EXIT_FAILURE
     assert result.outcome.oom_killed
-    assert "attempt verdict" in result.outcome.report_text
-    assert "second attempt" in result.outcome.report_text
+    assert result.outcome.report_text.startswith(
+        "Killed for out-of-memory: the Sandbox reached its [sandbox].memory limit "
+        "and the OOM killer took "
+    )
+    assert "Raise [sandbox].memory, or run with less in parallel" in result.outcome.report_text
+    assert result.outcome.report_text.endswith("design verdict")
+    assert _held(memory_runtime, job_slots.CLASS_MEMORY) == []
 
 
 def test_requeued_job_reports_only_its_final_attempt(
