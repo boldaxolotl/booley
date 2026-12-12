@@ -9,6 +9,7 @@ import pytest
 
 from booley.config.sandbox import project_image_name
 from booley.runtime.images import image_lifecycle as lifecycle
+from booley.runtime.images.image_contract import LABEL_IMAGE_INPUT_HASH
 from booley.runtime.images.image_identity import ImageMetadata
 from tests.booley_checkouts_support import committed_linked_worktree, isolate_git
 from tests.harness.test_image_lifecycle import (
@@ -23,6 +24,7 @@ from tests.harness.test_image_lifecycle import (
 )
 
 RELEASE_ID = "sha256:" + "e" * 64
+CHANGED_ID = "sha256:" + "c" * 64
 
 
 def _bootstrap_base(monkeypatch, docker):
@@ -141,8 +143,8 @@ def test_input_drift_aborts_commit_without_moving_managed_tags(tmp_path, monkeyp
 
     def change_runtime_base():
         old = docker.images[lifecycle.STABLE_RUNTIME_BASE_IMAGE]
-        docker.images[lifecycle.STABLE_RUNTIME_BASE_IMAGE] = ("sha256:changed", old[1])
-        managed[lifecycle.STABLE_RUNTIME_BASE_IMAGE] = "sha256:changed"
+        docker.images[lifecycle.STABLE_RUNTIME_BASE_IMAGE] = (CHANGED_ID, old[1])
+        managed[lifecycle.STABLE_RUNTIME_BASE_IMAGE] = CHANGED_ID
 
     if drift == "before-prepare":
         change_runtime_base()
@@ -153,7 +155,7 @@ def test_input_drift_aborts_commit_without_moving_managed_tags(tmp_path, monkeyp
     with pytest.raises(lifecycle.ImageLifecycleError, match="changed while candidates") as caught:
         lifecycle.commit(prepared, docker=docker)
     assert ".parent_compatibility_key" in str(caught.value)  # names the changed input
-    assert "sha256:changed" in str(caught.value)
+    assert CHANGED_ID in str(caught.value)
     assert {ref: docker.image_id(ref) for ref in managed} == managed
     assert not any(row[0] == "tag" and row[-1] in managed for row in docker.mutations)
     assert not any(ref.startswith("booley-lifecycle-") for ref in docker.images)
@@ -306,7 +308,7 @@ def test_stale_base_requires_bootstrap_and_is_never_repaired(tmp_path, monkeypat
     root = _project(tmp_path)
     docker = FakeDocker({})
     _bootstrap_base(monkeypatch, docker)
-    docker.images[lifecycle.STABLE_RUNTIME_BASE_IMAGE][1][lifecycle.LABEL_EFFECTIVE_INPUTS] = "old"
+    docker.images[lifecycle.STABLE_RUNTIME_BASE_IMAGE][1][LABEL_IMAGE_INPUT_HASH] = "0" * 64
     with pytest.raises(lifecycle.ImageLifecycleError, match="booley bootstrap --update"):
         lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
     assert docker.mutations == []
@@ -356,9 +358,7 @@ def test_run_init_observes_bootstrap_only_and_fails_base_before_project_mutation
     if base_state == "missing":
         docker.images.clear()
     elif base_state == "stale":
-        docker.images[lifecycle.STABLE_RUNTIME_BASE_IMAGE][1][lifecycle.LABEL_EFFECTIVE_INPUTS] = (
-            "stale"
-        )
+        docker.images[lifecycle.STABLE_RUNTIME_BASE_IMAGE][1][LABEL_IMAGE_INPUT_HASH] = "0" * 64
     else:
         monkeypatch.setattr(
             docker,
@@ -441,6 +441,7 @@ class _PreservingDependencyBuilder(TransactionBuilder):
         super().__init__(docker)
         self.root = root
         self.directory = recipe_dir or root / ".booley/docker"
+        self.docker_dir = self.directory
 
     def prepare(self, node, **kwargs):
         from booley.runtime.images.build_execution import _IncrementalBuildAdapter
