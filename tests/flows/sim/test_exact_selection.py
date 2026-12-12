@@ -187,14 +187,3 @@ def test_mcp_schema_rejects_explicit_empty_test_selection() -> None:
 def test_help_distinguishes_coverage_and_plain_selection_order() -> None:
     help_text = " ".join(build_parser(SimulateFlow()).format_help().split())
     assert "coverage: deterministic sorted order; plain: input order" in help_text
-
-
-@pytest.mark.parametrize("dry_run", [False, True])
-def test_resume_verbose_parser_to_request_is_output_only(tmp_path, dry_run):
-    argv = ["--resume-from", str(tmp_path / "manifest.json"), "--verbose"]
-    if dry_run:
-        argv.append("--dry-run")
-    request = parse_request(SimulateFlow(), argv)
-    assert request.verbose is True
-    assert request.dry_run is dry_run
-    assert request.target == ""

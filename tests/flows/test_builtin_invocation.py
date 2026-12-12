@@ -584,15 +584,6 @@ def test_direct_dry_run_uses_project_data_default_without_numbering(
     assert not any(path.name == "report.json" for path in report_root.rglob("*"))
 
 
-def test_sim_verbose_cli_and_typed_request_construct_identical_output_request(tmp_path):
-    from booley.flows.sim.request import SimRequest
-
-    manifest = tmp_path / "manifest.json"
-    cli = parse_request(SimulateFlow(), ["--resume-from", str(manifest), "--verbose", "--dry-run"])
-    typed = SimRequest(resume_from=manifest, verbose=True, dry_run=True)
-    assert cli == typed
-
-
 def test_flow_start_sweeps_what_older_versions_left(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

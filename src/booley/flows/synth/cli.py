@@ -106,7 +106,7 @@ class SynthArguments(BuiltinArguments):
     )
 
     @staticmethod
-    def add_args(parser: argparse.ArgumentParser, features: frozenset[str]) -> None:  # noqa: ARG004 — implements BuiltinArguments.add_args
+    def add_args(parser: argparse.ArgumentParser) -> None:
         parser.add_argument(
             "--baseline", default=None, help="Baseline git ref (SHA/branch/tag) for comparison"
         )

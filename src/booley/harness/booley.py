@@ -441,9 +441,7 @@ def _outer_endpoint_selection(args: argparse.Namespace) -> bool:
     return hasattr(args, "_cli_selection") and not getattr(args, "_cli_tail_selection", False)
 
 
-def _invoke_endpoint(
-    endpoint, argv, args, *, features: frozenset[str] | None = None, **kwargs
-) -> int:
+def _invoke_endpoint(endpoint, argv, args, **kwargs) -> int:
     from booley.flows.cli_selection import CliInvocation
     from booley.harness.endpoint_help import supports_shared_cli
 
@@ -457,7 +455,7 @@ def _invoke_endpoint(
             file=sys.stderr,
         )
         return 2
-    endpoint._cli_invocation = CliInvocation(project=selected, features=features)
+    endpoint._cli_invocation = CliInvocation(project=selected)
     return endpoint.main(argv, **kwargs)
 
 
@@ -1741,7 +1739,6 @@ def _dispatch_endpoint(args, info: McpToolInfo, project_root: Path) -> int:
         print(f"ERROR: could not load endpoint {info.name!r} from {info.path}.", file=sys.stderr)
         return 2
     argv = _endpoint_argv(args)
-    features = readable_features(project_root)
     # Prepared before the endpoint exists: it reads BOOLEY_RUN_ID as its invocation identity.
     job = StandaloneJob.prepare(
         project_root,
@@ -1756,7 +1753,7 @@ def _dispatch_endpoint(args, info: McpToolInfo, project_root: Path) -> int:
 
             if supports_shared_cli(endpoint):
                 selected = getattr(args, "_cli_endpoint_project", None)
-                try_render_help(endpoint, argv, selected, features)
+                try_render_help(endpoint, argv, selected)
             elif not runtime_context.inside_session_runtime():
                 print(
                     "ERROR: host help requires the shared CLI; inspect this custom command inside the Sandbox.",
@@ -1770,9 +1767,9 @@ def _dispatch_endpoint(args, info: McpToolInfo, project_root: Path) -> int:
             _enforce_runtime_location(args.command)
             runtime_context.ensure_proxy_env()
         if job is None:
-            return _invoke_endpoint(endpoint, argv, args, features=features)
+            return _invoke_endpoint(endpoint, argv, args)
         try:
-            return job.run(lambda: _invoke_endpoint(endpoint, argv, args, features=features))
+            return job.run(lambda: _invoke_endpoint(endpoint, argv, args))
         except KeyboardInterrupt:
             # The Job runner records a started run as cancelled with exit 130 (when it can).
             print("interrupted; run cancelled", file=sys.stderr)

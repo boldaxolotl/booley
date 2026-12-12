@@ -8,7 +8,6 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Protocol
 
-from booley.config.feature_flags import readable_features
 from booley.flows.cli_help import SurfaceHelp
 from booley.flows.cli_selection import CliInvocation
 from booley.flows.endpoint_cli import (
@@ -49,11 +48,7 @@ class BuiltinCliFlow(Protocol):
 
 
 def build_parser(
-    flow: BuiltinCliFlow,
-    *,
-    human: bool = False,
-    project: Path | None = None,
-    features: frozenset[str] | None = None,
+    flow: BuiltinCliFlow, *, human: bool = False, project: Path | None = None
 ) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=flow.name, description=flow.description, allow_abbrev=False
@@ -75,7 +70,7 @@ def build_parser(
         human=human,
     )
     flow.argument_adapter.add_common_args(parser, human=human)
-    flow.argument_adapter.add_args(parser, readable_features() if features is None else features)
+    flow.argument_adapter.add_args(parser)
     if human:
         from booley.flows.cli_arguments import add_human_options
         from booley.flows.cli_help import present_command, project_help, shared_help
@@ -97,9 +92,7 @@ def build_cli_parser(
 
     invocation = invocation or CliInvocation.of(flow)
     human = not invocation.transport
-    parser = build_parser(
-        flow, human=human, project=invocation.project, features=invocation.features
-    )
+    parser = build_parser(flow, human=human, project=invocation.project)
     add_quiet(parser, human=human)
     return parser
 

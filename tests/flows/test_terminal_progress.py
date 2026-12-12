@@ -487,8 +487,6 @@ def test_cli_flags_do_not_change_shared_schema(flow_type):
         request = parse_request(flow, ["--target", "demo", flag])
         assert not any(name.startswith("_console") for name in vars(request))
         assert flag in build_cli_parser(flow).format_help()
-    if flow.name == "sim":
-        assert parse_request(flow, ["--target", "demo", "--verbose", "--quiet"]).verbose
     for flag in ("-v", "--tool-output"):
         with pytest.raises(SystemExit) as exc:
             parse_request(flow, ["--target", "demo", flag])

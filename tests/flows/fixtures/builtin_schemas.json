@@ -104,11 +104,6 @@
         "type": "string",
         "description": "Resume one exact Simulation Record simulation.json"
       },
-      "verbose": {
-        "type": "boolean",
-        "default": false,
-        "description": "Deprecated: has no effect; removed in the next minor release"
-      },
       "trace": {
         "type": "boolean",
         "default": false,
