@@ -128,6 +128,14 @@ def patch_doctor_environment(
     return fake.commands
 
 
+def _listing_or_ok(result, options):
+    """Real Git's worktree listing; where Git finds no repository, the `ok` every `git -C` gets."""
+    if result.returncode == 0:
+        return result
+    ok = "ok\n" if options.get("text") else b"ok\n"
+    return subprocess.CompletedProcess(result.args, 0, ok, result.stderr)
+
+
 def _answer_git(
     fake: GitCommandFake, root: Path, identity: incontainer_git_identity.GitIdentity | None
 ) -> None:
