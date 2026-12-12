@@ -9,18 +9,19 @@ from pathlib import Path
 import pytest
 
 from booley.flows.sim.flow import SimulateFlow
-from booley.flows.sim.record.checkpoint import checkpoint_manifest, recover_simulation_checkpoint
+from booley.flows.sim.record.checkpoint import recover_simulation_checkpoint
 from booley.flows.sim.record.codec import (
     MAX_OBSERVATIONS,
     MAX_WORK_ITEMS,
     SimulationRecordIntegrityError,
-    decode_simulation_record_manifest,
-    encode_simulation_record_document,
+    canonical_json_bytes,
 )
 from booley.flows.sim.record.flow_planning import (
     plan_coarse_simulation_record,
     plan_ordinary_hdl_simulation_record,
 )
+from booley.flows.sim.record.model import SimulationRecordManifest
+from booley.flows.sim.record.projection import SIMULATION_CHECKPOINT_SCHEMA
 from booley.flows.sim.record.test_run_binding import work_item_test_runs
 from booley.flows.sim.request import SimRequest
 from booley.flows.test_runs import TestRun, TestRunLimitError, build_test_run, test_run_document
@@ -28,7 +29,7 @@ from tests.flows.sim import test_simulation_record_resume_diagnostics as resume_
 from tests.flows.sim.simulation_record_test_support import recovery_of
 from tests.flows.sim.test_simulation_record_flow_planning import _planning_fixture
 
-_V4 = "booley.simulation-record-manifest/v1"
+_V4 = SIMULATION_CHECKPOINT_SCHEMA
 
 
 def _hdl_plan(
@@ -120,10 +121,9 @@ def test_hdl_test_runs_that_differ_each_get_their_own_work_item(tmp_path: Path):
 
 def test_work_item_test_runs_round_trip_to_the_same_values(tmp_path: Path):
     plan = _hdl_plan(tmp_path, ((_SOAK,), (_FAULT,)))
-    raw = encode_simulation_record_document(plan.manifest)
-    manifest = decode_simulation_record_manifest(raw)
+    manifest = SimulationRecordManifest(json.loads(canonical_json_bytes(plan.manifest.document)))
     assert work_item_test_runs(manifest.document["work_items"][1]) == (_FAULT,)
-    assert encode_simulation_record_document(manifest) == raw
+    assert manifest == plan.manifest
 
 
 def test_unnamed_invocation_records_its_seed(tmp_path: Path):
@@ -211,7 +211,7 @@ def test_interrupted_simulation_record_resumes_with_byte_identical_test_runs(
 
 def _recorded_manifest_bytes(simulation_json: Path) -> bytes:
     recovery = recover_simulation_checkpoint(simulation_json)
-    return encode_simulation_record_document(checkpoint_manifest(recovery))
+    return canonical_json_bytes(recovery.plan.document)
 
 
 def _interrupted(root, monkeypatch, fields):

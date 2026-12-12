@@ -16,6 +16,7 @@ from tests.qa.simulation_checkpoint_support import (
     RECORD_ID,
     as_v4,
     attempt,
+    edit_item,
     result,
     rewrite,
     work_item,
@@ -71,7 +72,8 @@ def test_validator_preserves_requested_work_item_order(tmp_path: Path) -> None:
     assert result["manifest_sha256"] == MANIFEST_SHA256
     # The frozen digest ignores run state, so a copy saved before completion matches.
     rewrite(
-        simulation, lambda document: document["checkpoint"]["work_items"][0].update(result=None)
+        simulation,
+        lambda document: document["checkpoint"]["work_item_states"][0].update(result=None),
     )
     assert (
         _validator().validate(simulation, ["tail", "quick"])["frozen_sha256"]
@@ -163,7 +165,7 @@ def test_record_check_accepts_a_complete_record(tmp_path: Path) -> None:
             id="record-id",
         ),
         pytest.param(
-            lambda document: document["checkpoint"]["work_items"][1].update(
+            lambda document: document["checkpoint"]["work_item_states"][1].update(
                 state="running", result=None
             ),
             "complete Simulation Record has an unfinished work item",
@@ -233,14 +235,24 @@ def test_resume_check_keeps_the_completed_result(tmp_path: Path) -> None:
 
 def _after_item(index: int, **fields: object) -> Callable[[Path, Path], None]:
     def mutate(_before: Path, after: Path) -> None:
-        rewrite(after, lambda document: document["checkpoint"]["work_items"][index].update(fields))
+        rewrite(
+            after,
+            lambda document: edit_item(
+                document["checkpoint"], index, lambda item: item.update(fields)
+            ),
+        )
 
     return mutate
 
 
 def _before_quick(**fields: object) -> Callable[[Path, Path], None]:
     def mutate(before: Path, _after: Path) -> None:
-        rewrite(before, lambda document: document["checkpoint"]["work_items"][0].update(fields))
+        rewrite(
+            before,
+            lambda document: edit_item(
+                document["checkpoint"], 0, lambda item: item.update(fields)
+            ),
+        )
 
     return mutate
 

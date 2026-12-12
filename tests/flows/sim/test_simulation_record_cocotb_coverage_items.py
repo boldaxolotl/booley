@@ -32,6 +32,7 @@ from booley.flows.sim.record.coordinator import (
 from booley.flows.sim.record.coverage_execution import CoverageAggregateExecutor
 from booley.flows.sim.record.flow_planning import plan_coarse_simulation_record
 from booley.flows.sim.record.model import SimulationResult, create_simulation_record_plan
+from booley.flows.sim.record.projection import SIMULATION_CHECKPOINT_SCHEMA
 from booley.flows.sim.verilator_coverage import SimulationCommandResult, SimulationRunResult
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetInspection
@@ -63,11 +64,11 @@ def test_no_waivers_is_written_only_when_requested(tmp_path: Path) -> None:
     default = _plan(
         tmp_path / "default", kind="coverage_aggregate", cocotb=False
     ).manifest.document
-    assert default["$schema"] == "booley.simulation-record-manifest/v1"
+    assert default["$schema"] == SIMULATION_CHECKPOINT_SCHEMA
     assert "no_waivers" not in default["workload"]  # type: ignore[operator]
     raw = _plan(tmp_path / "raw", kind="coverage_aggregate", cocotb=False, no_waivers=True)
     document = raw.manifest.document
-    assert document["$schema"] == "booley.simulation-record-manifest/v1"
+    assert document["$schema"] == SIMULATION_CHECKPOINT_SCHEMA
     assert document["workload"]["no_waivers"] is True  # type: ignore[index]
     # Waivers never change the build, so the variant identity must not move.
     assert document["build_variants"] == default["build_variants"]
@@ -692,22 +693,27 @@ def test_production_cocotb_batch_retries_whole_batch_after_crash(tmp_path: Path)
         execution_factory=lambda _options: execution,  # type: ignore[arg-type,return-value]
     )
     invocation, store = _start_crashed_cocotb_simulation_record(plan, tmp_path, executor)
-    outcome = SimulationRecord(executor).run(
-        NewSimulationRecordRunRequest(
-            plan,
-            tmp_path,
-            invocation.parent,
-            SimulationRecordPolicy(),
-            record_directory=store.root,
-            invocation_directory=invocation,
-            admission=_admission(),
-        )
+    request = NewSimulationRecordRunRequest(
+        plan,
+        tmp_path,
+        invocation.parent,
+        SimulationRecordPolicy(),
+        record_directory=store.root,
+        invocation_directory=invocation,
+        admission=_admission(),
     )
+    outcome = SimulationRecord(executor).run(request)
 
     assert outcome.complete is True
     assert launches == [("count", "reset"), ("count", "reset")]
     recovered = recovery_of(store).items[0]
     assert recovered.attempt_count == 2
+    SimulationRecord(executor).run(request)
+    assert len(launches) == 2, "the committed batch is skipped"
+    (state,) = json.loads((store.root.parent / "simulation.json").read_text())["checkpoint"][
+        "work_item_states"
+    ]
+    assert (state["state"], state["attempt_count"]) == ("complete", 2)
     result = _committed_result(store)
     assert tuple(item["test"] for item in result.document["observations"]) == ("count", "reset")
     assert [item["kind"] for item in result.document["evidence"]] == ["cocotb_results"]
@@ -897,7 +903,13 @@ def test_flagged_test_runs_share_one_build_and_name_their_data(
     SimulationRecord(executor).run(request)
 
     checkpoint = json.loads((store.root.parent / "simulation.json").read_text())["checkpoint"]
-    items = [item for item in checkpoint["work_items"] if item["kind"] == "coverage_test_run"]
+    items = [
+        plan | state
+        for plan, state in zip(
+            checkpoint["work_items"], checkpoint["work_item_states"], strict=True
+        )
+        if plan["kind"] == "coverage_test_run"
+    ]
     assert native.builds == 1
     (bundle_id,) = {item["result"]["bundle_id"] for item in items}
     assert bundle_id is not None
@@ -933,6 +945,10 @@ def test_flagged_merge_ignores_test_run_completion_order(tmp_path: Path) -> None
 
     # The first Test Run finished last; the merge still follows the plan.
     assert [run.test.name for run in late.runs] == ["wrap", "reset"]
+    checkpoint = json.loads((late_store.root.parent / "simulation.json").read_text())["checkpoint"]
+    states = checkpoint["work_item_states"]
+    assert {item["state"] for item in states} == {"complete"}
+    assert states[1]["attempt_count"] == 1, "the committed wrap Test Run is skipped"
     first, second = _merged(store), _merged(late_store)
     assert first.collection["status"] == "complete"
     assert (second.runs, second.points, second.collection) == (

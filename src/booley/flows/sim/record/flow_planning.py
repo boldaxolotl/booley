@@ -27,15 +27,11 @@ from booley.flows.sim.record_files import document_digest
 from booley.flows.test_runs import TestRun, TestRunLimitError, test_run_document
 from booley.targets.domain import TargetHandle, TargetInput, TargetInspection
 
-from .codec import (
-    MANIFEST_SCHEMA,
-    MAX_OBSERVATIONS,
-    MAX_WORK_ITEMS,
-    SimulationRecordIntegrityError,
-)
+from .codec import MAX_OBSERVATIONS, MAX_WORK_ITEMS, SimulationRecordIntegrityError
 from .model import SimulationRecordPlan, create_simulation_record_plan
 from .own_run_directory import probe_run_view_symlinks, run_view_fallback_warning
 from .planning import derive_runtime_input_declarations, finalize_manifest
+from .projection import SIMULATION_CHECKPOINT_SCHEMA
 
 _PER_TEST_RUN = "coverage_test_run"
 _COVERAGE_KINDS = frozenset({"coverage_aggregate", _PER_TEST_RUN})
@@ -213,10 +209,10 @@ def _validate_coarse_inputs(
 def _manifest_document(
     invocation_id, execution_id, target, workload, suite, variant, planning_disclosures, work_items
 ):
-    # v4: every work item records its concrete Test Runs (ADR 0072).
+    # Every work item records its concrete Test Runs (ADR 0072).
     return finalize_manifest(
         {
-            "$schema": MANIFEST_SCHEMA,
+            "$schema": SIMULATION_CHECKPOINT_SCHEMA,
             "simulation_record_id": str(uuid.uuid4()),
             "created_at": utc_now_rfc3339(),
             "origin": {"execution_id": execution_id, "invocation_id": invocation_id},

@@ -392,7 +392,7 @@ def _simulation_record_stand_in(tmp_path: Path) -> SimpleNamespace:
             "evidence": item["result"]["evidence"],
             "diagnostics": item["result"]["diagnostics"],
         }
-        for item in simulation["checkpoint"]["work_items"]
+        for item in simulation["checkpoint"]["work_item_states"]
         if item.get("result") is not None
     ]
     return SimpleNamespace(

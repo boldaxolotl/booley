@@ -18,13 +18,7 @@ from typing import NoReturn, ParamSpec, TypeAlias, TypeVar, cast
 from booley.core.boundary import BoundaryError, require_dict, require_str_value
 from booley.flows.sim.record_files import canonical_json
 
-from .model import (
-    BundleBuildAttempt,
-    BundleBuildResult,
-    SimulationRecordDocument,
-    SimulationRecordManifest,
-    SimulatorBundle,
-)
+from .model import BundleBuildAttempt, BundleBuildResult, SimulationRecordDocument, SimulatorBundle
 
 JsonScalar: TypeAlias = str | int | float | bool | None
 FrozenJson: TypeAlias = JsonScalar | tuple["FrozenJson", ...] | Mapping[str, "FrozenJson"]
@@ -112,13 +106,6 @@ def canonical_json_bytes(value: object) -> bytes:
         raise SimulationRecordIntegrityError(f"value is not canonical JSON: {exc}") from exc
 
 
-# v1 of the Simulation Record manifest (it replaces simulation-campaign-manifest/v4):
-# the exact work-item shape with the required ``test_runs`` of every work item: the
-# concrete Test Runs (Test Variant, seed, declared arguments and environment) the item
-# executes (ADR 0072), an optional ``no_waivers`` and explicit declared source
-# identities in disclosures. It is the only version written and read.
-MANIFEST_SCHEMA = "booley.simulation-record-manifest/v1"
-
 # The schema of an in-memory Simulation Result; the checkpoint stores selected fields. v5 = the
 # Simulation Record identity key, on top of v3's required ``test_run`` of every observation: the
 # resolved name of the Test Run it observed (ADR 0072), and ``bundle_verification``, the
@@ -153,22 +140,6 @@ _RETIRED_SCHEMAS = {
     "booley.coverage-campaign-reference/v1": "Coverage Campaign reference",
 }
 
-_MANIFEST_FIELDS = frozenset(
-    {
-        "$schema",
-        "simulation_record_id",
-        "created_at",
-        "origin",
-        "target",
-        "workload",
-        "required_suite",
-        "build_variants",
-        "planning_disclosures",
-        "prerequisites",
-        "work_items",
-        "fingerprints",
-    }
-)
 _BUILD_ATTEMPT_FIELDS = frozenset(
     {
         "$schema",
@@ -276,7 +247,6 @@ def _decode(
 
 
 _DOCUMENT_SPECS: dict[type[SimulationRecordDocument], tuple[str, frozenset[str], int]] = {
-    SimulationRecordManifest: (MANIFEST_SCHEMA, _MANIFEST_FIELDS, MANIFEST_MAX_BYTES),
     BundleBuildAttempt: (
         "booley.bundle-build-attempt/v2",
         _BUILD_ATTEMPT_FIELDS,
@@ -290,10 +260,6 @@ _DOCUMENT_SPECS: dict[type[SimulationRecordDocument], tuple[str, frozenset[str],
 def _decode_registered(raw: bytes, value_type: type[T]) -> T:
     schema, fields, limit = _DOCUMENT_SPECS[value_type]
     return _decode(raw, schema=schema, fields=fields, limit=limit, value_type=value_type)
-
-
-def decode_simulation_record_manifest(raw: bytes) -> SimulationRecordManifest:
-    return _decode_registered(raw, SimulationRecordManifest)
 
 
 def decode_bundle_build_attempt(raw: bytes) -> BundleBuildAttempt:

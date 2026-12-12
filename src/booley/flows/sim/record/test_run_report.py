@@ -25,7 +25,8 @@ from booley.flows.test_runs import (
     test_run_from_document,
 )
 
-from .codec import SimulationRecordIntegrityError, SimulationRecordManifest
+from .codec import SimulationRecordIntegrityError
+from .model import SimulationRecordManifest
 from .planning import manifest_digest
 from .test_run_files import TestRunFiles, simulation_record_test_run_files
 

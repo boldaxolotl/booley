@@ -15,7 +15,7 @@ from booley.flows.sim.record_reports import report_link_ancestor
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 
-from .checkpoint import checkpoint_manifest, recover_simulation_checkpoint
+from .checkpoint import recover_simulation_checkpoint
 from .codec import (
     MANIFEST_MAX_BYTES,
     OlderBooleyRecordError,
@@ -162,7 +162,7 @@ def _load_node(path: Path) -> ValidatedManifestNode:
         recovery = recover_simulation_checkpoint(path)
     except UnsupportedSimulationRecordFormatError as exc:
         raise exc.located(_origin_invocation(path)) from None
-    manifest = checkpoint_manifest(recovery)
+    manifest = recovery.plan
     return ValidatedManifestNode(path, manifest, recovery.manifest_sha256)
 
 

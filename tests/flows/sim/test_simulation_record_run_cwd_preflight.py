@@ -38,6 +38,7 @@ from tests.flows.sim.simulation_record_test_support import (
 from tests.flows.sim.test_coverage_flow import _coverage, _coverage_project, _pin_revision
 from tests.flows.sim.test_coverage_transaction import NativeExecution
 from tests.flows.sim.test_simulation_record_manifest_codec import (
+    _TARGET_TESTS,
     _manifest,
     _selection_test_runs,
     _sha,
@@ -71,6 +72,7 @@ def literal_document(access: str, *, configured: str = "run", selector: str = "s
     document["required_suite"] = {
         "names": [name],
         "default_invocation": False,
+        "target_tests": _TARGET_TESTS,
         "source_path": "tests.toml",
         "source_bytes": len(suite_raw),
         "source_sha256": "sha256:" + hashlib.sha256(suite_raw).hexdigest(),

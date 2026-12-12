@@ -172,10 +172,10 @@ def test_initial_plan_and_active_child_ownership_published_before_execution(
         assert sim_json.is_file(), "simulation.json must be published before launch"
         init = _read_json(sim_json)
         cp = init["checkpoint"]
-        assert init["complete"] is False and cp["$schema"] == "booley.simulation-checkpoint/v1"
+        assert init["complete"] is False and cp["$schema"] == "booley.simulation-checkpoint/v2"
         assert cp["checkout_root"] == str(checkout.resolve())
-        assert [i["state"] for i in cp["work_items"]] == ["pending", "pending"]
-        assert all(i["active_attempt"] is None for i in cp["work_items"])
+        assert [i["state"] for i in cp["work_item_states"]] == ["pending", "pending"]
+        assert all(i["active_attempt"] is None for i in cp["work_item_states"])
         rec.run(req)
     finally:
         slots.release(outer)
@@ -183,13 +183,13 @@ def test_initial_plan_and_active_child_ownership_published_before_execution(
     assert len(snaps) == 2
     for wid, cid, doc in snaps:
         assert doc["complete"] is False and isinstance(cid, str) and cid
-        (entry,) = [i for i in doc["checkpoint"]["work_items"] if i["work_item_id"] == wid]
+        (entry,) = [i for i in doc["checkpoint"]["work_item_states"] if i["work_item_id"] == wid]
         assert (
             entry["state"],
             entry["attempt_count"],
             entry["active_attempt"]["child_execution_id"],
         ) == ("running", 1, cid)
-    final_items = _read_json(sim_json)["checkpoint"]["work_items"]
+    final_items = _read_json(sim_json)["checkpoint"]["work_item_states"]
     assert [i["state"] for i in final_items] == ["complete", "complete"] and all(
         i["active_attempt"] is None for i in final_items
     )
@@ -266,6 +266,7 @@ def test_whole_work_items_checkpoint_all_terminal_outcomes_and_frozen_identity(
 
     rec: CheckpointRecovery = recover_simulation_checkpoint(sim_json)
     assert decode_simulation_checkpoint(_read_json(sim_json)).completed == rec.completed
+    assert rec.plan == manifest
     cp = rec.document
     wl = cast(dict[str, Any], cp["workload"])
     assert cp["$schema"] == SIMULATION_CHECKPOINT_SCHEMA
@@ -283,7 +284,8 @@ def test_whole_work_items_checkpoint_all_terminal_outcomes_and_frozen_identity(
     items = cast(list[dict[str, Any]], cp["work_items"])
     assert items[0]["selection"] == {"kind": "named", "names": ["alpha"]}
     assert (items[0]["test_runs"][0]["variant"], items[0]["test_runs"][0]["seed"]) == ("fast", 42)
-    assert [i["result"]["state"] for i in items] == [
+    states = cast(list[dict[str, Any]], cp["work_item_states"])
+    assert [i["result"]["state"] for i in states] == [
         "completed",
         "timeout",
         "crash",
@@ -291,7 +293,7 @@ def test_whole_work_items_checkpoint_all_terminal_outcomes_and_frozen_identity(
         "setup_error",
         "completed",
     ]
-    assert [i["result"]["grade"] for i in items] == [
+    assert [i["result"]["grade"] for i in states] == [
         "pass",
         "fail",
         "error",
@@ -299,7 +301,7 @@ def test_whole_work_items_checkpoint_all_terminal_outcomes_and_frozen_identity(
         "error",
         "fail",
     ]
-    obs5 = [(o["test"], o["functional"]) for o in items[5]["result"]["observations"]]
+    obs5 = [(o["test"], o["functional"]) for o in states[5]["result"]["observations"]]
     assert obs5 == [("cocotb_a", "pass"), ("cocotb_b", "fail")]
 
 
@@ -701,6 +703,10 @@ def test_checkpoint_decode_and_projection_guards(
         decode_simulation_checkpoint(
             {"checkpoint": {"$schema": projection.SIMULATION_CHECKPOINT_SCHEMA}, "complete": "no"}
         )
+    with pytest.raises(codec.SimulationRecordIntegrityError, match="required plan fields"):
+        decode_simulation_checkpoint(
+            {"checkpoint": {"$schema": projection.SIMULATION_CHECKPOINT_SCHEMA}, "complete": False}
+        )
     valid_proj = {
         "$schema": projection.SIMULATION_PROJECTION_SCHEMA,
         "flow": "sim",
@@ -904,37 +910,40 @@ def test_checkpoint_decode_validation_and_warning_paths(
     """Decoder rejects malformed item/checkpoint fields; reader warns on invalid schema or identity mismatch."""
     from booley.flows.sim.record import checkpoint as cp_mod
 
-    def _env(
-        items: list[dict[str, object]],
-        *,
-        coverage_ref: object = None,
-        rid: str = "11111111-1111-4111-8111-111111111111",
-        digest: str = "sha256:" + "a" * 64,
-    ) -> dict[str, object]:
-        return {
-            "complete": False,
-            "checkpoint": {
-                "$schema": projection.SIMULATION_CHECKPOINT_SCHEMA,
-                "simulation_record_id": rid,
-                "manifest_sha256": digest,
-                "checkout_root": str(tmp_path),
-                "coverage_reference": coverage_ref,
-                "work_items": items,
-            },
-        }
+    plan = cp_mod._build_payload(support._manifest_for(("reset",)), tmp_path)
+    states = cast(list[dict[str, object]], plan["work_item_states"])
+    wid = states[0]["work_item_id"]
+
+    def _env(items: list[dict[str, object]] | None = None, **changes: object) -> dict[str, object]:
+        checkpoint = json.loads(json.dumps(plan)) | changes
+        checkpoint["work_item_states"] = states if items is None else items
+        return {"complete": False, "checkpoint": checkpoint}
 
     bad_items: list[dict[str, object]] = [
-        {"work_item_id": "w1", "state": "bogus", "attempt_count": 0},
-        {"work_item_id": "w1", "state": "pending", "attempt_count": -1},
-        {"work_item_id": "w1", "state": "running", "attempt_count": 1, "active_attempt": "bad"},
-        {"work_item_id": "w1", "state": "complete", "attempt_count": 1, "result": None},
-        {"work_item_id": "w1", "state": "complete", "attempt_count": 1, "result": "bad"},
+        {"work_item_id": wid, "state": "bogus", "attempt_count": 0},
+        {"work_item_id": wid, "state": "pending", "attempt_count": -1},
+        {"work_item_id": wid, "state": "running", "attempt_count": 1, "active_attempt": "bad"},
+        {"work_item_id": wid, "state": "complete", "attempt_count": 1, "result": None},
+        {"work_item_id": wid, "state": "complete", "attempt_count": 1, "result": "bad"},
+        {**states[0], "work_item_id": "other"},
     ]
     for item in bad_items:
         with pytest.raises(codec.SimulationRecordIntegrityError):
             cp_mod.decode_simulation_checkpoint(_env([item]))
     with pytest.raises(codec.SimulationRecordIntegrityError):
-        cp_mod.decode_simulation_checkpoint(_env([], coverage_ref="bad"))
+        cp_mod.decode_simulation_checkpoint(_env(coverage_reference="bad"))
+    assert cp_mod.decode_simulation_checkpoint(_env()).plan == support._manifest_for(("reset",))
+
+    # Changing any plan area after the fact breaks the plan digest.
+    for edit in (
+        lambda cp: cp["target"].update(revision="other"),
+        lambda cp: cp["work_items"][0].update(test_runs=[]),
+        lambda cp: cp["required_suite"].update(names=["other"]),
+    ):
+        tampered = _env()
+        edit(tampered["checkpoint"])
+        with pytest.raises(codec.SimulationRecordIntegrityError, match="plan digest disagrees"):
+            cp_mod.decode_simulation_checkpoint(tampered)
 
     # _reconcile_items must reconcile a state=="complete" entry whose result is missing.
     items_mut: list[dict[str, object]] = [
@@ -962,7 +971,7 @@ def test_checkpoint_decode_validation_and_warning_paths(
         json.dumps({"complete": False, "checkpoint": {"$schema": "wrong"}}), encoding="utf-8"
     )
     mismatch = tmp_path / "mismatch.json"
-    mismatch.write_text(json.dumps(_env([])), encoding="utf-8")
+    mismatch.write_text(json.dumps(_env()), encoding="utf-8")
     with caplog.at_level("WARNING"):
         assert (
             cp_mod.read_existing_checkpoint_payload(
@@ -1125,13 +1134,20 @@ def test_resume_from_simulation_json_locks_finalizes_verifies_and_skips_complete
     )
     assert resumed.result.exit_code == 0, resumed.result.outcome.report_text
     assert resumed.launched == [("sim", ("t1",))]
-    assert _read_json(sim_json)["complete"] is True
+    _assert_completed_with_t0_skipped(sim_json)
     # The origin stays: the resumed run's report names its Record and evidence.
     origin = validated.origin_invocation
     assert _run_kept(origin) is True
     # A resume made before the marker existed is found from the Record itself.
     (origin / ".resumed").unlink()
     assert _run_kept(origin) is True
+
+
+def _assert_completed_with_t0_skipped(sim_json: Path) -> None:
+    assert _read_json(sim_json)["complete"] is True
+    states = _read_json(sim_json)["checkpoint"]["work_item_states"]
+    assert [i["state"] for i in states] == ["complete", "complete"]
+    assert states[0]["attempt_count"] == 1
 
 
 def _run_kept(run: Path) -> bool:

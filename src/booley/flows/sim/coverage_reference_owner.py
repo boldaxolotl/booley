@@ -18,7 +18,6 @@ from booley.flows.sim.record import (
     SimulationRecordIntegrityError,
     SimulationRecordManifest,
     SimulationRecordManifestView,
-    checkpoint_manifest,
     recover_simulation_checkpoint,
     resolve_artifact_reference,
 )
@@ -90,7 +89,7 @@ def authenticate_coverage_record_owner(
     simulation_path = resolved.reference_path.parent / "simulation.json"
     try:
         recovery = recover_simulation_checkpoint(simulation_path)
-        manifest = checkpoint_manifest(recovery)
+        manifest = recovery.plan
     except (SimulationRecordIntegrityError, KeyError, TypeError) as exc:
         raise CoverageRecordReferenceError(
             "enclosing Simulation Record cannot be authenticated"

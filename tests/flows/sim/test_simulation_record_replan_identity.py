@@ -7,7 +7,7 @@ import pytest
 
 from booley.flows.sim.cli import SimArguments
 from booley.flows.sim.record import planning
-from booley.flows.sim.record.checkpoint import checkpoint_manifest, recover_simulation_checkpoint
+from booley.flows.sim.record.checkpoint import recover_simulation_checkpoint
 from tests.flows.sim.simulation_record_boundary import PASS_PROCESS, run_simulation_record_sim
 from tests.flows.sim.test_cocotb import _CORE_FILES
 
@@ -48,7 +48,7 @@ def _record_and_replan(tmp_path, monkeypatch, toml, request):
             **selection,
         )
         path = tmp_path / f"reports/sim/{number}/targets/{target}/simulation.json"
-        return run.flow, path, checkpoint_manifest(recover_simulation_checkpoint(path))
+        return run.flow, path, recover_simulation_checkpoint(path).plan
 
     flow, path, stored = record(1, request)
     # Private seam: publicly, only a resume refusal prints these options until #4371.

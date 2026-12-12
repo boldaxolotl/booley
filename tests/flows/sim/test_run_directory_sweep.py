@@ -11,6 +11,7 @@ import pytest
 from booley.flows.sim.record import projection
 from booley.flows.sim.record import run_directory_sweep as sweep_module
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+from booley.flows.sim.record.checkpoint import _build_payload
 from booley.flows.sim.record.codec import canonical_json_bytes
 from booley.flows.sim.record.run_directory import restore_run_directory_from_project_data
 from tests.flows.sim import simulation_record_test_support as support
@@ -93,14 +94,7 @@ def _seed_pre_checkpoint_interrupted(
     return run.path, {
         "$schema": projection.SIMULATION_PROJECTION_SCHEMA,
         "complete": True,
-        "checkpoint": {
-            "$schema": projection.SIMULATION_CHECKPOINT_SCHEMA,
-            "simulation_record_id": manifest.document["simulation_record_id"],
-            "manifest_sha256": "sha256:" + "a" * 64,
-            "checkout_root": str(project_root.resolve()),
-            "coverage_reference": None,
-            "work_items": [],
-        },
+        "checkpoint": _build_payload(manifest, project_root),
     }
 
 
