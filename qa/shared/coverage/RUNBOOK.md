@@ -176,8 +176,9 @@ emits.
 
 For the verdict combinations, use `sim_custom` with the registry limited to
 `[gap]` or `[fail]` (both produce 2/3 cover properties), a bound of 66 or 100,
-and the default `tests_failed_max = 0`. `gap` is a simulation pass; `fail`
-emits the failure sentinel after a valid write and returns nonzero. Expected:
+and a `[sim_custom.sim]` table with
+`tests_failed_max = 0`. `gap` is a simulation pass; `fail` emits the failure
+sentinel after a valid write and returns nonzero. Expected:
 gap/66 exit 0; gap/100 exit 1; fail/66 and fail/100 exit 1. Restoration
 returns to the fixed valid registry; it never lowers the failing case's bound.
 Multi-Target precedence uses the Targets `sim_pass`, `sim_miss` and

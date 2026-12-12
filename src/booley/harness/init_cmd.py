@@ -46,7 +46,7 @@ import subprocess
 import sys
 import tomllib
 from collections.abc import Callable, Mapping
-from contextlib import nullcontext, suppress
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -65,7 +65,6 @@ from booley.config.agent import (
     required_agent_clis,
     visitor_mode_honoured,
 )
-from booley.config.feature_flags import directory_features, feature_enabled
 from booley.config.host_config import retired_project_policy_message
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import (
@@ -208,22 +207,6 @@ METRICS_TOML_SKELETON = """\
 # metrics.toml - the Target Metrics that `booley measure` checks.
 #
 # Written by `booley init` with the default bounds only: they apply to a
-# `[<target>.sim]` or `[<target>.coverage]` table, and there is none yet, so
-# nothing is measured. `booley cheat --metrics` explains the file.
-
-[defaults.sim]
-tests_failed_max = 0
-
-[defaults.coverage]
-tests_failed_max = 0
-"""
-
-# With `coverage-test-metrics-removal` on; replaces METRICS_TOML_SKELETON when the
-# flag is deleted.
-SIM_ONLY_METRICS_TOML_SKELETON = """\
-# metrics.toml - the Target Metrics that `booley measure` checks.
-#
-# Written by `booley init` with the default bounds only: they apply to a
 # `[<target>.sim]` table, and there is none yet, so nothing is measured.
 # `booley cheat --metrics` explains the file.
 
@@ -237,17 +220,6 @@ tests_failed_max = 0
 # ---------------------------------------------------------------------------
 
 
-def _metrics_skeleton(booley_dir: Path) -> str:
-    """The ``metrics.toml`` init writes, chosen by the Feature Flags already in *booley_dir*."""
-    features: frozenset[str] = frozenset()
-    # Init also runs over a booley.toml that dispatch would refuse: no flag is on there.
-    with suppress(OSError, ValueError):
-        features = directory_features(booley_dir)
-    if feature_enabled("coverage-test-metrics-removal", features):
-        return SIM_ONLY_METRICS_TOML_SKELETON
-    return METRICS_TOML_SKELETON
-
-
 def _backfill_config_skeletons(
     booley_dir: Path, ctx: InitContext, content: str = BOOLEY_TOML_SKELETON
 ) -> None:
@@ -256,7 +228,7 @@ def _backfill_config_skeletons(
     skeletons = {
         booley_dir_parts.BOOLEY_TOML: content,
         booley_dir_parts.TESTS_TOML: TESTS_TOML_SKELETON,
-        booley_dir_parts.METRICS_TOML: _metrics_skeleton(booley_dir),
+        booley_dir_parts.METRICS_TOML: METRICS_TOML_SKELETON,
     }
     added = [
         entry.pattern
