@@ -511,8 +511,8 @@ def test_builtin_dry_run_skips_admission_and_normal_persistence(
     admission = EndpointState.admission
 
     @contextmanager
-    def spy_admission(self: EndpointState, prepared: Any, *, requeued: bool = False):
-        with admission(self, prepared, requeued=requeued) as borrowed:
+    def spy_admission(self: EndpointState, prepared: Any):
+        with admission(self, prepared) as borrowed:
             admitted.append(borrowed)
             yield borrowed
 

@@ -63,7 +63,6 @@ from booley.flows.sim.record.store_records import (
 from booley.flows.sim.record.test_run_binding import work_item_test_runs
 from booley.flows.sim.runtime_inputs import RuntimeInputBinding
 from booley.flows.test_runs import TestRun
-from booley.runtime.endpoint_execution import work_item_attempt_requeues
 from booley.targets.catalog import TargetCatalog, TargetCompileSurface
 from booley.targets.domain import TargetHandle
 
@@ -388,9 +387,7 @@ class SimulationRecordExecutor(SerialWorkExecutor):
             infrastructure=infrastructure,
         )
         failure = fresh_shared_failure(directory, result, outcome)
-        if not work_item_attempt_requeues(passed=False):
-            # An OOM-killed work item attempt is run again: its killed build must not block it.
-            self._shared_failure[key] = failure
+        self._shared_failure[key] = failure
         return blocked_shared_result(request, failure, time.monotonic() - started)
 
     @staticmethod

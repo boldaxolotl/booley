@@ -334,7 +334,7 @@ class ChildScheduler:
     # --------------------------------------------------------------- withdrawal
 
     def _waiting_first_claim(self, pid: int) -> job_slots.SlotToken | None:
-        """The waiting first claim of *pid*, when it holds no slot yet and none is requeued.
+        """The waiting claim of *pid*, when it holds no slot yet.
 
         A Flow that holds its admission and waits for a work item's claim (the same PID) is
         running: its waiting item claim is never withdrawn.
@@ -344,7 +344,7 @@ class ChildScheduler:
         if any(token.pid == pid for token in holders):
             return None
         for token in waiters:
-            if token.pid == pid and token.queue_reason is None:
+            if token.pid == pid:
                 found = token
         return found
 

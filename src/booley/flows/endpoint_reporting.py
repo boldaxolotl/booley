@@ -21,7 +21,6 @@ from booley.runtime.endpoint_execution import (
     EXIT_SUCCESS,
     HOST_OOM_KILL_NOTE,
     OOM_KILL_NOTE,
-    OOM_REQUEUE_NOTE,
     EndpointOutcome,
     normalize_completion_error,
 )
@@ -391,8 +390,8 @@ def _process_resources() -> dict[str, float] | None:
 def start_elapsed_clock(endpoint: ElapsedClockEndpoint) -> None:
     """Start counting ``elapsed_s`` at the beginning of this invocation's preparation.
 
-    A report written at any later stage (Target selection, admission, a requeued
-    attempt, the finish) measures this invocation only.
+    A report written at any later stage (Target selection, admission, the
+    finish) measures this invocation only.
     """
     endpoint._start_time = monotonic()
 
@@ -558,29 +557,35 @@ def _publish_console_verdict(endpoint: ReportingEndpoint, result: EndpointOutcom
     if not result.report_text:
         return
     witness = endpoint._stdout_witness
-    # The host line leads the result; the Flow's own verdict, printed while it ran, follows it.
-    host_line, text = "", result.report_text
-    if text.startswith(HOST_OOM_KILL_NOTE):
-        host_line, _, text = text.partition("\n")
+    # The OOM kill lines lead the result; the Flow's own verdict, printed while it ran, follows them.
+    kill_lines, text = _split_oom_kill_lines(result.report_text)
     if witness is not None and witness.saw(text):
-        if host_line:
-            print(host_line, file=sys.stderr, flush=True)
+        if kill_lines:
+            print(kill_lines, file=sys.stderr, flush=True)
         return
     # A note appended after the report the witness already saw is all that is new.
-    for opening in ("\nCompletion failure (", f"\n{OOM_REQUEUE_NOTE}", f"\n{OOM_KILL_NOTE}"):
-        original, separator, rest = text.partition(opening)
-        if separator and witness is not None and witness.saw(original):
-            print(
-                "\n".join(filter(None, (host_line, f"{opening[1:]}{rest}"))),
-                file=sys.stderr,
-                flush=True,
-            )
-            return
+    original, separator, rest = text.partition("\nCompletion failure (")
+    if separator and witness is not None and witness.saw(original):
+        print(
+            "\n".join(filter(None, (kill_lines, f"Completion failure ({rest}"))),
+            file=sys.stderr,
+            flush=True,
+        )
+        return
     if result.exit_code != EXIT_SUCCESS:
         print(result.report_text, file=sys.stderr, flush=True)
         return
     if endpoint.endpoint_kind == "flow" or endpoint.announce_success_report:
         print(result.report_text, flush=True)
+
+
+def _split_oom_kill_lines(report_text: str) -> tuple[str, str]:
+    """The OOM kill lines a result leads with, and the rest of it."""
+    lines = report_text.split("\n")
+    count = 0
+    while count < len(lines) and lines[count].startswith((HOST_OOM_KILL_NOTE, OOM_KILL_NOTE)):
+        count += 1
+    return "\n".join(lines[:count]), "\n".join(lines[count:])
 
 
 def removed_root(endpoint: RunRootEndpoint) -> str | None:

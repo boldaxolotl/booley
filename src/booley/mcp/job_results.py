@@ -84,12 +84,9 @@ def _job_phase(run_id: str) -> str:
 
 
 def _phase_for_record(rec: jobrec.JobRecord | None) -> str:
-    """Admission phase of a detached job: "RUNNING", "RUNNING (<reason>)" or "QUEUED (position N)".
+    """Admission phase of a detached job: "RUNNING" or "QUEUED (position N)".
 
-    A holder whose claim carries a requeue reason reads ``RUNNING (<reason>)``.
-
-    A queued memory claim appends ``: <what it waits for>``, the leading
-    reason first (see ``MemoryWait.describe``).
+    A queued memory claim appends ``: <what it waits for>`` (see ``MemoryWait.describe``).
 
     Derived from the child's own slot-store claim (ADR 0028): a waiter entry
     means the child process is alive but idling for its class slot. Position
@@ -102,9 +99,6 @@ def _phase_for_record(rec: jobrec.JobRecord | None) -> str:
     try:
         store = job_slots.SlotStore(root)
         state = store.state_for_pid(rec.pid)
-        if state is not None and state.state == job_slots.HOLDING and state.reason:
-            # A requeued Job holding its run-alone claim: the reason would otherwise vanish.
-            return f"RUNNING ({state.reason})"
         if state is None or state.state != job_slots.QUEUED:
             return "RUNNING"
         # Only a memory waiter (admitted by Memory Reservation) has a wait to report.

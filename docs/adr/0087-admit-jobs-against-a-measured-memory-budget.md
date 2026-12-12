@@ -36,7 +36,7 @@ read-only, and delegating it would loosen the hardening.
   remains: the light Job Class is
   gone, and the Job queue has no limit. A waiting claim reserves no memory,
   so a long queue costs little, and a cap would refuse work already admitted
-  (requeues, measurement children).
+  (measurement children).
 - Memory is the only budget. CPU is recorded, not admitted; tool thread
   counts come from the container's cores and the running Jobs. Verilator
   builds and OpenROAD take the Job's share; Yosys and Vivado use their own
@@ -53,8 +53,8 @@ read-only, and delegating it would loosen the hardening.
   `--memory-swap` limit: `[sandbox].swap` beyond the memory, else a quarter of
   `memory`, capped at the swap the Docker host has (read from the host, or the
   Docker Desktop VM on Windows). Docker's default (swap equal to memory) never
-  applies. The OOM kill, and so the single requeue, happens at memory plus
-  swap. Doctor warns when the host cannot back the setting. With a swap
+  applies. The OOM kill happens at memory plus swap. Doctor warns when the
+  host cannot back the setting. With a swap
   allowance (read from the cgroup, capped at the host's swap) swap absorbs a
   short overshoot, so the budget holds back nothing beyond the reserve and
   memory estimates use a margin of 1.10. Without one the budget holds back a
@@ -83,7 +83,8 @@ read-only, and delegating it would loosen the hardening.
   costs only parallelism. Estimates are memory only.
 - RTL changes are ignored: keys carry no input fingerprint. The agent edits
   RTL before nearly every run, so treating a changed input as unknown would
-  serialize it. A large jump is caught by the OOM guard and requeue.
+  serialize it. A large jump is caught by the OOM guard, and the next run's
+  estimate is raised.
 - Keys include the Test Variant but not the seed, so baseline runs of older
   revisions share keys with current runs. Records also store source input
   size as data for testing size-based scaling later; it is not policy,
@@ -160,8 +161,8 @@ read-only, and delegating it would loosen the hardening.
   they run no EDA tools.
 - The Mutation Flow's coordinating Job holds a `0 MiB` ordinary claim: it
   reserves nothing, does not block `run_alone` or ordinary Jobs, is excluded
-  from EDA core division, reports `queued` when its work item waits with no
-  holding work item, and is never requeued.
+  from EDA core division, and reports `queued` when its work item waits with no
+  holding work item.
 
 ### Out-of-memory guard
 
@@ -188,18 +189,18 @@ read-only, and delegating it would loosen the hardening.
   machinery, and the kernel's `500` vs `0` bias already protects
   coordinators, the Developer Agent, and Booley services within that `50%`
   bound. It would be added only if OOM kills turn out to be common.
-- A Job killed by the OOM killer at the Sandbox's limit is requeued once, to
-  run alone, with its estimate raised to at least its observed peak; a second
-  kill while alone fails it. Results and evidence come only from the final
-  attempt. A Job bound to a Goal is never requeued as a whole, so its
-  evidence comes from its only attempt.
+- A Job killed by the OOM killer at the Sandbox's limit runs once and fails,
+  and its result leads with a line naming the kill, the limit and the remedy.
+  Its next run's estimate is raised to at least the observed peak, so it is
+  less likely to be killed again. Results and evidence come from the one
+  attempt.
 - The two kinds of kill are told apart by the cgroup's `oom` event count,
   read in one snapshot with `oom_kill`: `oom` counts the times the Sandbox
   reached its own limit, `oom_kill` every process an OOM killer took, the
   host's too. An own kill while `oom` did not rise is a host kill: the host
-  ran out of memory while the Sandbox stayed within its limit. Running alone
-  cannot relieve pressure from outside the Sandbox, so a host kill is never
-  requeued; the result leads with a line naming host memory, the Sandbox
+  ran out of memory while the Sandbox stayed within its limit. Running
+  alone cannot relieve pressure from outside the Sandbox, so a host kill is
+  not retried; the result leads with a line naming host memory, the Sandbox
   limit, and the remedy (free host memory or lower `[sandbox].memory`), and
   the Flow's own error follows it. The Resource History records outcome
   `host_oom_kill`, a lower bound like `oom_kill`. A Sandbox with no memory
@@ -215,14 +216,14 @@ read-only, and delegating it would loosen the hardening.
   scripts' own logs.
   Detection is deliberately conservative: a kill hidden behind a wrapper that
   reports none of these (a FuseSoC generator names no signal) is a plain
-  failure and is not requeued.
-- A requeue reruns the smallest unit the kill took. A Pre-Sim Command's kill
-  is its attempt's, as its simulator's would be: a Simulation Record work
-  item's requeues only that item. A mutation campaign's coordinator holds a
+  failure.
+- A kill takes the smallest unit that holds the claim. A Pre-Sim Command's
+  kill is its attempt's, as its simulator's would be: a Simulation Record work
+  item's kill fails only that item. A mutation campaign's coordinator holds a
   `0 MiB` ordinary claim, so each Mutant build and simulation, which holds a
-  claim of its own, is the unit: a kill at the Sandbox's limit runs it once
-  more, alone. A second kill, or a host kill, makes that Mutant inconclusive (or
-  fails the baseline), and its reason names the kill.
+  claim of its own, is the unit: a kill, at the Sandbox's limit or the host's,
+  makes that Mutant inconclusive (or fails the baseline), and its reason names
+  the kill.
 
 ### Simulation Records
 
@@ -234,10 +235,9 @@ build too when it builds inside itself (a private build, a coverage aggregate
 or a shared build not yet settled). Each item's EDA subprocesses inherit the
 static `500` `oom_score_adj` from the Linux launcher while coordinators stay
 at `0`. An item's own OOM kill at the Sandbox's limit stops only that item: it
-is requeued once,
-to run alone after the running items finish, and its second failure is its
-result. A host kill of an item is never requeued. A kill of an item running
-under the Flow's own claim requeues the whole Flow Job instead.
+runs once and publishes a failed result naming the kill, and the other items
+still run. A host kill of an item is named the same way. A kill of an item
+running under the Flow's own claim fails the whole Flow Job instead.
 
 ## Considered options
 

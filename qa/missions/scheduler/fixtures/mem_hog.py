@@ -58,7 +58,7 @@ class MemHogFlow(BooleyFlow):
     def _interpret_result(self, result: SubprocessResult) -> McpToolResult:
         evidence = "\n".join(part for part in (result.stdout, result.stderr) if part)
         if result.timed_out or result.returncode != 0:
-            # A kernel OOM kill lands here (exit 137); Booley's requeue decides what follows.
+            # A kernel OOM kill lands here (exit 137); Booley fails the Job with the kill named.
             return McpToolResult(
                 exit_code=EXIT_ERROR,
                 report_text=(evidence or f"mem_hog exited {result.returncode}")[-2000:],

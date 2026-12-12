@@ -662,7 +662,6 @@ def test_an_unsized_item_is_planned_again_only_when_the_history_file_changed(
     assert db_path.is_file()
 
     item = sizing.plan_work_item(request, build=True)
-    requeued = item.alone()
     assert item.claim.run_alone and "No memory measurement yet" in sizing.warnings[0]
 
     # The same committed revision: nothing is read again.
@@ -685,10 +684,9 @@ def test_an_unsized_item_is_planned_again_only_when_the_history_file_changed(
         assert wal_path.stat().st_size > before_wal
         assert item.replan(item.claim).reservation_mb == 500.0
         assert sizing.warnings == []
-    # A sized claim is final, and a requeued one never leaves the whole budget.
+    # A sized claim is final.
     append("a", 800)
     assert item.replan(item.claim).reservation_mb == 500.0
-    assert requeued.replan(requeued.claim).run_alone
 
 
 def test_an_unsized_item_over_the_budget_warns_once_the_history_says_so(
