@@ -563,7 +563,7 @@ def _fail_planning(monkeypatch):
     monkeypatch.setattr(LintFlow, "_plan_lint", plan)  # boundary: planner failure seam
     for cls in (AsicSynthesizeFlow, FpgaImplFlow):
         monkeypatch.setattr(cls, "_plan_implementation", plan)  # boundary: planner failure seam
-    # A simulate run plans by previewing; fail one Target so the other still shows.
+    # A sim run plans by previewing; fail one Target so the other still shows.
     preview = SimulationExecution.preview
 
     def fail_chosen1(self, handle, *args):

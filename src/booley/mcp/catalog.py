@@ -400,12 +400,9 @@ class Exposure:
     @classmethod
     def from_mapping(cls, values: Mapping[str, str]) -> Exposure:
         from booley.runtime.mcp_config import DEVELOPER_AGENT_ENV
-        from booley.targets.flow_names import canonical_set
 
         def names(key: str) -> frozenset[str]:
-            return frozenset(
-                canonical_set(t.strip() for t in values.get(key, "").split(",") if t.strip())
-            )
+            return frozenset(t.strip() for t in values.get(key, "").split(",") if t.strip())
 
         return cls(
             developer_agent=values.get(DEVELOPER_AGENT_ENV) == "1",
@@ -419,9 +416,6 @@ class Exposure:
 
 
 def tool_visible(name: str, exposure: Exposure) -> bool:
-    from booley.targets.flow_names import canonical
-
-    name = canonical(name)
     if exposure.nested is not None:
         return name in exposure.nested
     if exposure.explicit is not None:

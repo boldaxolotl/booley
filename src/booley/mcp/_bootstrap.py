@@ -218,8 +218,6 @@ def build_mcp_application(
     :mod:`booley.mcp.job_ownership`); a client-spawned server derives its own.
     """
     server_identity = server_identity or job_ownership.server_identity()
-    from booley.targets.flow_names import canonical
-
     mcp_tool_index = build_mcp_tool_index(mcp_tools)
     status_mcp_tool_names: list[str] = []
     jobs = _create_job_manager(lifetime, mcp_tool_index)
@@ -241,7 +239,6 @@ def build_mcp_application(
     application = McpApplication(
         catalog.visible_definitions(exposure(), mcp_tools),
         dispatch=dispatch,
-        canonicalize=canonical,
         on_discovery_error=discovery_errors.append,
         request_dispatch=request_dispatch,
         finalize=append_unread_notice,

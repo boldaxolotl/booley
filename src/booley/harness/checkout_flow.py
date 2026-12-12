@@ -67,7 +67,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -98,7 +98,6 @@ from booley.runtime.process_group import (
 )
 from booley.runtime.project_discovery import has_git_worktree_marker
 from booley.runtime.project_prepare import find_post_setup_hook, prepare_project
-from booley.targets.flow_names import canonical
 
 # The Flow's tools run in sessions of their own: SIGINT lets the Flow reap them
 # before this grace period ends and the process group is killed.
@@ -783,7 +782,6 @@ def prepare_checkout_flow(request: CheckoutFlowRequest) -> PreparedCheckoutFlow:
             scratch space is removed first.
     """
     checkout, main, report_dir = _refuse_unsafe(request)
-    request = replace(request, flow=canonical(request.flow))  # the CLI reports under this name
     roots = _live_roots(main)
     _refuse_live_checkout(checkout, roots)
     pdk_root = _pdk_root(roots)

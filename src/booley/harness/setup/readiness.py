@@ -542,9 +542,6 @@ def _check_project_setup(
     main_toml = resolve_toml(BooleyPaths.from_ambient(project_root).common_dir)
     _add_config_audit(project_schema.audit_retired_jobs_keys(main_toml), report)
     _add_config_audit(project_schema.audit_retired_stealth_table(main_toml), report)
-    from booley.targets.flow_names import canonicalize_config
-
-    booley_toml = canonicalize_config(booley_toml)
 
     first_target = _first_target(project_root)
 

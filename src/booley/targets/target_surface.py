@@ -190,11 +190,6 @@ def filter_surface(
     Raises :class:`ValueError` when *for_flow* is not a target-aware Booley Flow.
     """
 
-    if for_flow is not None:
-        from booley.targets.flow_names import canonical
-
-        for_flow = canonical(for_flow)
-
     def keep(entry: TargetHandle) -> bool:
         if for_flow is not None and for_flow not in entry.drivable_by:
             return False

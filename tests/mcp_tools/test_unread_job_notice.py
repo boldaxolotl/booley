@@ -322,7 +322,6 @@ async def test_form_request_is_returned_unchanged():
         [{"name": "probe", "schema": {"type": "object"}}],
         dispatch=form,
         request_dispatch=form,
-        canonicalize=lambda value: value,
         on_discovery_error=lambda _: None,
         finalize=forbidden,
     )

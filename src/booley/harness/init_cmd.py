@@ -191,7 +191,7 @@ BOOLEY_TOML_SKELETON = f"""\
 # annotated TESTS_TEMPLATE.toml verbatim, which left the *example* test names
 # (`reset`, `basic`, `stress`) under a `[sim]` key in a real project. Doctor's
 # "tests.toml valid" check passes on that, so a half-finished setup read as
-# healthier than it was, and a simulate run would pin a test that never existed
+# healthier than it was, and a sim run would pin a test that never existed
 # (F-5). Scaffold nothing to declare instead; the template stays package data
 # for the booley-setup skill to read.
 TESTS_TOML_SKELETON = """\
@@ -1181,13 +1181,10 @@ def _setup_step_done(key: str, project_root: Path, data: dict) -> bool:
         return booley_dir_parts.AGENTS_MD.under(project_root / BOOLEY_DIR_NAME).is_file()
     raw_flows = data.get("flows")
     flows = raw_flows if isinstance(raw_flows, dict) else {}
-    from booley.targets.flow_names import LEGACY_TO_CANONICAL, config_section
+    from booley.targets.flow_names import config_section
 
     section = config_section(flows, key)
-    section_present = key in flows or any(
-        old in flows and new == key for old, new in LEGACY_TO_CANONICAL.items()
-    )
-    if not section_present:
+    if key not in flows:
         return False
     if section.get("enabled") is False:
         return True
