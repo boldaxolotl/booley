@@ -644,8 +644,6 @@ def test_finalize_manifest_writes_the_planned_fingerprints() -> None:
 def test_finalize_manifest_refuses_a_plan_over_the_size_ceiling(monkeypatch) -> None:
     document = _manifest()
     document.pop("fingerprints")
-    monkeypatch.setattr(
-        planning, "MANIFEST_MAX_BYTES", 10
-    )  # boundary: the 16 MiB ceiling is too large to build a real oversized plan
+    monkeypatch.setattr(planning, "MANIFEST_MAX_BYTES", 10)  # boundary: real ceiling is 16 MiB
     with pytest.raises(SimulationRecordIntegrityError, match="size ceiling"):
         finalize_manifest(document)
