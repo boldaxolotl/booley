@@ -248,8 +248,6 @@ class TestGhostReaping:
         holder = store.snapshot(CLASS_MEMORY)[0][0]
         assert holder.lease_state == job_slots.LEASE_CANCELLING
         assert cancellations == [execution_id]
-        assert store.renew(token) is False
-        assert token.lease_health.lost.is_set()
         store.release(token)
         assert store.token_absent(token) is False
 
@@ -484,7 +482,6 @@ class TestAcquire:
         def tick(_seconds):
             polls["n"] += 1
             world.clock += 10  # 10s per poll
-            a.renew(holder)
             if polls["n"] >= 8:  # 80s of waiting, then let it through
                 a.release(holder)
 
@@ -871,11 +868,8 @@ def test_sqlite_wal_transitions_without_gates_or_lease_expiry(
         assert list(root.rglob("*.lock")) == []
         assert list(root.rglob("*.json")) == []
 
-        # renew() confirms active holder state and bumps lease_generation without 30s expiry.
+        # An active holder has no time-based expiry.
         world.clock += 3600.0
-        assert store.renew(holder) is True
-        assert holder.lease_generation == 1
-        assert not holder.lease_health.lost.is_set()
         assert store.reap(CLASS_MEMORY) == []
 
         # shrink_reservation lowers active holder reservation in SQLite.
@@ -971,7 +965,6 @@ def test_promoted_holder_cancel_race_terminates_outside_write_lock_and_waits_for
     # Transition holder to cancelling; capacity and Seat Cap stay held; cancel runs outside write lock.
     assert store.begin_token_recovery(holder) is True
     assert holder.lease_state == job_slots.LEASE_CANCELLING
-    assert holder.lease_health.lost.is_set()
     if owner_kind == "execution":
         assert "cancel_execution" in lock_free_checks
 
