@@ -53,6 +53,7 @@ logger = logging.getLogger(__name__)
 # One shared budget per Flow start, checked before every removal.
 _BUDGET_S = 2.0
 _DAY_S = 86_400
+_MAX_DAYS = 1_000_000  # about 2,700 years: older than any file, and small enough for a float
 _TOMBSTONE = ".pruned-"
 _TRANSCRIPT_PREFIX = "invocation-"
 _ACTIVE_TRANSCRIPT = "active"
@@ -390,6 +391,11 @@ class _Sweep:
     deadline: float
     clock: Callable[[], float]
 
+    @classmethod
+    def of(cls, started: float, days: int, deadline: float, clock: Callable[[], float]) -> _Sweep:
+        """The sweep that spares what was used within *days* of *started*; a huge age never overflows."""
+        return cls(started - min(days, _MAX_DAYS) * _DAY_S, deadline, clock)
+
     def spent(self) -> bool:
         return self.clock() >= self.deadline
 
@@ -441,10 +447,8 @@ def clean_checkout_state(
         root,
         flow,
         keeps,
-        report_sweep=_Sweep(started - report_days * _DAY_S, deadline, clock)
-        if report_days
-        else None,
-        tree_sweep=_Sweep(started - tree_days * _DAY_S, deadline, clock) if tree_days else None,
+        report_sweep=_Sweep.of(started, report_days, deadline, clock) if report_days else None,
+        tree_sweep=_Sweep.of(started, tree_days, deadline, clock) if tree_days else None,
         own_build_trees=own_build_trees,
         started=started,
     )

@@ -253,6 +253,44 @@ def test_lease_refreshes_the_stamp(tmp_path: Path, kind: str) -> None:
     assert not _alive(other), "a 20-day-old build tree was kept"
 
 
+@pytest.mark.parametrize("kind", ["sim-slot", "work-root"])
+def test_tree_refreshed_between_the_stamp_read_and_the_lock_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    if kind == "sim-slot":
+        tree = _slot(booley_dir, "a", 20, now)
+        stamp = tree / "last-used"
+    else:
+        tree = _work_root(booley_dir, "synth", "alpha", 20, now)
+        stamp = tree.parent / ".locks" / "alpha.last-used"
+    module = _retention()
+    real = module._taken
+
+    @contextmanager
+    def lessee_refreshed_first(directory: object, lock: str, *, required: bool) -> Iterator[bool]:
+        with real(directory, lock, required=required) as taken:
+            _stamp(stamp, 0, now)  # a lessee leased and released after the first read
+            yield taken
+
+    monkeypatch.setattr(module, "_taken", lessee_refreshed_first)
+
+    _clean(tmp_path, booley_dir, now)
+
+    assert _alive(tree), "a tree a lessee refreshed before the lock was taken was deleted"
+
+
+def test_an_unrepresentably_large_age_keeps_everything_and_never_raises(tmp_path: Path) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path, f"[retention]\nbuild_trees_days = 1{'0' * 400}\n")
+    slot = _slot(booley_dir, "a", 400, now)
+
+    _clean(tmp_path, booley_dir, now, own=frozenset())
+
+    assert _alive(slot), "a 400-day-old tree was deleted under an age of 10**400 days"
+
+
 @pytest.mark.parametrize(
     ("days", "pointer", "deleted"),
     [(13, True, False), (15, True, True), (15, False, True)],
