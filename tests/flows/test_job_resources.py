@@ -1726,3 +1726,20 @@ def test_legacy_history_drops_specialist_records_and_keeps_target_records(tmp_pa
     assert not hasattr(resource_history, "specialist_name")
     assert not hasattr(job_resources, "record_specialist")
     assert not hasattr(job_resources, "AgentCallUsage")
+
+
+@pytest.mark.parametrize(
+    ("label", "named"),
+    [
+        (
+            job_resources.ResourceLabel("sim_soc", "sim_build"),
+            "verilator (sim_build, Target sim_soc)",
+        ),
+        (job_resources.ResourceLabel("", "lint"), "verilator (lint)"),
+    ],
+    ids=["with-target", "without-target"],
+)
+def test_a_killed_command_is_named_by_executable_and_resource_label(
+    label: job_resources.ResourceLabel, named: str
+) -> None:
+    assert label.name_command("verilator") == named
