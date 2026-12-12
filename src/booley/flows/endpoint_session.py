@@ -56,6 +56,7 @@ class SessionEndpoint(ReportRootEndpoint, ElapsedClockEndpoint, ReportRunEndpoin
 
     def reset_report_metadata(self) -> None: ...
     def report_run_kept(self, run: state_retention.HeldRun) -> bool: ...
+    def own_build_trees(self) -> frozenset[Path] | None: ...
     def _flow_enabled(self) -> bool: ...
     def _pre_state_gate(self) -> EndpointOutcome | None: ...
     def _apply_pre_state_gate(self) -> EndpointOutcome | None: ...
@@ -286,7 +287,7 @@ def _prepare_build_folder(endpoint: SessionEndpoint, prepared: PreparedExecution
 
 
 def _clean_flow_start_state(endpoint: SessionEndpoint, prepared: PreparedExecution) -> None:
-    """Delete the Project's old Flow output as an enabled Flow starts (#7254, #7248).
+    """Delete the Project's old Flow output as an enabled Flow starts (#7254, #7255, #7248).
 
     The checkout's report runs and transcripts under the recorded Booley Directory's
     own roots are cleaned, never a custom ``--report-dir``, and so are the Project's
@@ -309,6 +310,7 @@ def _clean_flow_start_state(endpoint: SessionEndpoint, prepared: PreparedExecuti
         booley_dir,
         flow=endpoint.name,
         keeps=endpoint.report_run_kept,
+        own_build_trees=endpoint.own_build_trees(),
         report_dir=None if report_dir is None else Path(report_dir),
     )
 

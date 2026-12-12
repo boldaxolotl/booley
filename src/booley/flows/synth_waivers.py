@@ -14,7 +14,6 @@ from enum import StrEnum
 from pathlib import Path
 
 from booley.config import synth_waivers
-from booley.config.feature_flags import FeatureConfigError, feature_enabled, parse_enabled_features
 from booley.flows.flow_config import flow_section
 
 
@@ -145,25 +144,17 @@ def _origin(path: str | None, module: str | None) -> str:
     return name if module is None else f"{name} ({module})"
 
 
-def project_synth_waivers(work_dir: Path) -> tuple[synth_waivers.SynthWaiver, ...] | None:
-    """The Project's Synth Waivers; ``None`` while the ``synth-waivers`` flag is off.
+def project_synth_waivers(work_dir: Path) -> tuple[synth_waivers.SynthWaiver, ...]:
+    """The Project's Synth Waivers.
 
-    An invalid ``[features]`` table counts as off, so a Project without the flag
-    never fails here. An invalid ``[[synth_waivers]]`` list raises
+    An invalid ``[[synth_waivers]]`` list raises
     :class:`~booley.config.synth_waivers.SynthWaiverConfigError`.
     """
     from booley.runtime.shared_infra import load_rtl_config
 
-    data = load_rtl_config(work_dir) or {}
-    try:
-        enabled = parse_enabled_features(data)
-    except FeatureConfigError:
-        return None
-    if not feature_enabled(synth_waivers.SYNTH_WAIVERS_FLAG, enabled):
-        return None
-    return synth_waivers.parse_synth_waivers(data, enabled)
+    return synth_waivers.parse_synth_waivers(load_rtl_config(work_dir) or {})
 
 
 def project_refused_count_keys(flow: str, work_dir: Path) -> tuple[str, ...]:
-    """The retired counts the Project's ``[flows.<flow>]`` table sets; refused while the flag is on."""
+    """The retired counts the Project's ``[flows.<flow>]`` table sets; each is refused."""
     return synth_waivers.refused_count_keys(flow_section(flow, work_dir))

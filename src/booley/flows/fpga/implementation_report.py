@@ -58,10 +58,8 @@ def _run(metrics: FpgaMetrics) -> ImplementationRun:
         conditions={
             "has_critical": metrics.has_critical,
             "latches": metrics.latches,
-            "expected_latches": metrics.expected_latches,
             "unexpected_latches": metrics.unexpected_latches,
             "comb_loops": metrics.comb_loops,
-            "expected_comb_loops": metrics.expected_comb_loops,
             "unexpected_comb_loops": metrics.unexpected_comb_loops,
             "multi_driven": metrics.multi_driven,
             # A stored baseline keeps only the counts, which cannot reproduce this verdict.
@@ -131,8 +129,6 @@ def fpga_metrics_from_baseline_payload(payload: Mapping[str, Any]) -> FpgaMetric
         latches=int(conditions["latches"]),
         comb_loops=int(conditions["comb_loops"]),
         multi_driven=int(conditions["multi_driven"]),
-        expected_latches=int(conditions["expected_latches"]),
-        expected_comb_loops=int(conditions["expected_comb_loops"]),
         returncode=int(status["tool_returncode"]),
         route_completed=bool(status["completion"]["route"]),
         timed_out=bool(status["timed_out"]),

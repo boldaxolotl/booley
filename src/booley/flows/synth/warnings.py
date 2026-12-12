@@ -10,9 +10,10 @@ because mapped library cells are black boxes to ``check``; the reported loop
 count is the larger of the two. The final check owns multi-driven nets after
 mapping.
 
-A loop or driver warning from an earlier pass that the completed checks no
-longer find was removed by optimization, not reviewed: it stays actionable
-unless it is a loop the Project declared with ``expected_comb_loops``.
+Loop and driver warnings are informational: Synth Waivers judge each latch,
+loop and multi-driven net from the structure check. One from an earlier pass
+that the completed checks no longer find was removed by optimization, and its
+rationale says so.
 """
 
 from __future__ import annotations
@@ -318,7 +319,7 @@ def _disposition(message: str, category: str) -> tuple[WarningDisposition, str |
     # Unknown warning forms default to "advisory" (actionable), so a new message
     # is never silently ignored; only a known-benign form earns "benign".
     if category in {"combinational_loop", "multi_driver"}:
-        return "structural", None
+        return "informational", None
     if _BENIGN_STA_0503_RE.match(message):
         return (
             "benign",
@@ -380,27 +381,13 @@ def _openroad_records(text: str, project_text: Callable[[str], str]) -> list[_Wa
     return result
 
 
-def _removed_rationale(category: str, seen: int, expected_comb_loops: int, judged: bool) -> str:
-    """Say why a removed structure still matters.
-
-    Only loops have an allowance to declare; a *judged* run defers to the
-    structure check, which no Synth Waiver covers for a multi-driven net.
-    """
-    if judged and category == "combinational_loop":
-        verdict = "Synth Waivers judge the design before optimization."
-    elif judged:
-        verdict = "The structure check fails every multi-driven net before optimization."
-    elif category != "combinational_loop":
-        verdict = "Removed is not reviewed: check the RTL and fix it."
-    else:
-        verdict = (
-            (
-                "Declared as intentional"
-                if seen <= expected_comb_loops
-                else "Removed is not reviewed: check the RTL, then fix it or declare the count"
-            )
-            + f": [flows.synth].expected_comb_loops (this run {seen}, declared {expected_comb_loops})."
-        )
+def _removed_rationale(category: str) -> str:
+    """Say why a removed structure still matters: the structure check judges it."""
+    verdict = (
+        "Synth Waivers judge the design before optimization."
+        if category == "combinational_loop"
+        else "The structure check fails every multi-driven net before optimization."
+    )
     return (
         f"An earlier synthesis pass reported this; {_REMOVED_EVIDENCE[category]}, "
         f"so optimization removed it. {verdict}"
@@ -408,51 +395,29 @@ def _removed_rationale(category: str, seen: int, expected_comb_loops: int, judge
 
 
 def _annotate_removed(
-    records: list[_WarningRecord],
-    structural: StructuralConditions,
-    expected_comb_loops: int,
-    judged: bool,
+    records: list[_WarningRecord], structural: StructuralConditions
 ) -> list[_WarningRecord]:
-    """Mark earlier-pass loop and driver warnings the completed checks no longer find.
-
-    They stay actionable, except loops within ``expected_comb_loops``: one more
-    than declared warns again. Multi-driven nets have no allowance. A run
-    *judged* by Synth Waivers names them as the judge instead.
-    """
+    """Name the judge of earlier-pass loop and driver warnings the completed checks no longer find."""
     if not structural.complete:
         return records
     remaining = {
         "combinational_loop": structural.comb_loops,
         "multi_driver": structural.multi_driven,
     }
-    seen = Counter(item.category for item in records)
-    result: list[_WarningRecord] = []
-    for item in records:
-        if remaining.get(item.category, 1):
-            result.append(item)
-            continue
-        declared = (
-            item.category == "combinational_loop" and seen[item.category] <= expected_comb_loops
-        )
-        result.append(
-            replace(
-                item,
-                disposition="informational" if declared else "advisory",
-                rationale=_removed_rationale(
-                    item.category, seen[item.category], expected_comb_loops, judged
-                ),
-            )
-        )
-    return result
+    return [
+        item
+        if remaining.get(item.category, 1)
+        else replace(item, rationale=_removed_rationale(item.category))
+        for item in records
+    ]
 
 
 def _records(
     sources: Mapping[str, str],
     structural: StructuralConditions,
     project_text: Callable[[str], str],
-    expected_comb_loops: int,
-    judged: bool,
 ) -> list[_WarningRecord]:
+    """Every warning record; loop and driver warnings are informational (the structure check judges them)."""
     records: list[_WarningRecord] = []
     for source in _SOURCE_ORDER:
         text = sources.get(source, "")
@@ -465,17 +430,8 @@ def _records(
         elif source == "final_check":
             records.extend(_yosys_records(text, project_text))
         else:
-            records.extend(
-                _annotate_removed(
-                    _yosys_records(text, project_text), structural, expected_comb_loops, judged
-                )
-            )
-    if not judged:
-        return records
-    return [
-        replace(item, disposition="informational") if item.category in _REMOVED_EVIDENCE else item
-        for item in records
-    ]
+            records.extend(_annotate_removed(_yosys_records(text, project_text), structural))
+    return records
 
 
 def _sv2v_records(text: str, project_text: Callable[[str], str]) -> list[_WarningRecord]:
@@ -543,7 +499,7 @@ def _structural_conditions(sources: Mapping[str, str]) -> StructuralConditions:
 
     Both checks must carry the completion marker, otherwise the counts are
     not trusted. The loop count is the larger of the two so a loop that the
-    final check ever reports counts toward ``expected_comb_loops``.
+    final check ever reports is counted.
     """
     premap_check = sources.get("premap_check", "")
     final_check = sources.get("final_check", "")
@@ -565,25 +521,17 @@ def _structural_conditions(sources: Mapping[str, str]) -> StructuralConditions:
 
 
 def parse_synth_diagnostics(
-    sources: Mapping[str, str],
-    project_text: Callable[[str], str] = _as_printed,
-    *,
-    expected_comb_loops: int = 0,
-    judged: bool = False,
+    sources: Mapping[str, str], project_text: Callable[[str], str] = _as_printed
 ) -> SynthDiagnostics:
     """Parse fresh stage text into bounded warnings and structural conditions.
 
     *project_text* renames the source files a warning message names before
-    warnings are grouped; classification reads the message as printed.
-    ``expected_comb_loops`` is the Project's declared loop count, which also
-    covers earlier-pass loop warnings that optimization removed. In a run
-    *judged* by Synth Waivers every loop and multi-driven warning is
-    informational: the Synth Waiver verdict fails each unwaived finding.
+    warnings are grouped; classification reads the message as printed. Every
+    loop and multi-driven warning is informational: the Synth Waiver verdict
+    fails each unwaived finding.
     """
     structural = _structural_conditions(sources)
     return SynthDiagnostics(
-        warnings=_warning_summary(
-            _records(sources, structural, project_text, expected_comb_loops, judged)
-        ),
+        warnings=_warning_summary(_records(sources, structural, project_text)),
         structural=structural,
     )

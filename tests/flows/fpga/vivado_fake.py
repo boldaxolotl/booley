@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from booley.flows.fpga.backends.vivado import edam as fpga_edam
+from booley.flows.fpga.backends.vivado.structural import FINDINGS_FILE
 from booley.flows.fpga.flow import FpgaImplFlow
 from booley.runtime.endpoint_execution import EndpointOutcome
 
@@ -179,7 +180,8 @@ class FakeVivado:
         callable ``(work_root, work_dir) -> dict``; ``None`` leaves one out) and a
         ``broken_report`` (``"<report>:<fault>"``, fault ``missing``, ``empty`` or
         ``stale``) and ``synth``, files (name to text) the run writes into its
-        synthesis run folder. A list answers one run each, in run order: baseline
+        synthesis run folder; without ``synth`` it writes an empty structural trace,
+        which found nothing. A list answers one run each, in run order: baseline
         Targets first, then current, each in Target order."""
         metrics = answers.get("metrics", {})
         if not callable(metrics):
@@ -203,7 +205,7 @@ class FakeVivado:
             "returncode": returncode,
             "files": _routed_files(metrics) if self._take("route", returncode == 0) else {},
             "broken_report": self._take("broken_report", ""),
-            "synth": self._take("synth", {}),
+            "synth": self._take("synth", {FINDINGS_FILE: ""}),
             "stdout": self._take("stdout", "").replace(
                 "{work_root}", work_root.resolve().as_posix()
             ),

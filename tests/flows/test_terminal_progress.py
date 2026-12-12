@@ -629,7 +629,6 @@ def prepare_synth_unit(flow, tmp_path, monkeypatch):
         frontend="sv2v",
         design_name="demo",
         liberty=tmp_path / "cells.lib",
-        structure_check=False,
     )
     plan = SimpleNamespace(build_dir=build, spec=spec)
     recipe = SimpleNamespace(

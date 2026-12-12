@@ -15,12 +15,7 @@ from booley.audit.config_common import (
     pass_finding,
 )
 from booley.config import synth_waivers
-from booley.config.feature_flags import (
-    FEATURES_TABLE,
-    FeatureConfigError,
-    feature_enabled,
-    parse_enabled_features,
-)
+from booley.config.feature_flags import FEATURES_TABLE, FeatureConfigError, parse_enabled_features
 from booley.core.boundary import BoundaryError, as_dict, as_str, require_bool
 from booley.targets.flow_names import RETIRED_SPECIALIST_TO_FLOW, config_section
 
@@ -71,9 +66,7 @@ def audit_known_tables(data: Mapping[str, Any]) -> ConfigTableAudit:
             continue
         if key == FEATURES_TABLE:  # maintainer-only; audit_features_table reports it
             continue
-        if key == synth_waivers.SYNTH_WAIVERS_KEY and feature_enabled(
-            synth_waivers.SYNTH_WAIVERS_FLAG, _readable_flags(data)
-        ):  # audit_synth_waivers_table reports it
+        if key == synth_waivers.SYNTH_WAIVERS_KEY:  # audit_synth_waivers_table reports it
             continue
         if key == "stealth":  # audit_retired_stealth_table reports it
             continue
@@ -111,20 +104,11 @@ def audit_features_table(data: Mapping[str, Any]) -> ConfigTableAudit:
     )
 
 
-def _readable_flags(data: Mapping[str, Any]) -> frozenset[str]:
-    """The enabled flags, or none when ``[features]`` is invalid (``audit_features_table`` FAILs)."""
-    try:
-        return parse_enabled_features(data)
-    except FeatureConfigError:
-        return frozenset()
-
-
 def audit_synth_waivers_table(data: Mapping[str, Any]) -> ConfigTableAudit:
-    """Validate ``[[synth_waivers]]`` and refuse the synth and FPGA counts while the flag is on."""
-    enabled = _readable_flags(data)
+    """Validate ``[[synth_waivers]]`` and refuse the retired synth and FPGA counts."""
     findings: list[ConfigFinding] = []
     try:
-        synth_waivers.parse_synth_waivers(data, enabled)
+        synth_waivers.parse_synth_waivers(data)
     except synth_waivers.SynthWaiverConfigError as exc:
         findings.append(
             fail_finding(
@@ -133,16 +117,15 @@ def audit_synth_waivers_table(data: Mapping[str, Any]) -> ConfigTableAudit:
                 "comb_loop) and a non-empty reason, one entry per module and kind",
             )
         )
-    if feature_enabled(synth_waivers.SYNTH_WAIVERS_FLAG, enabled):
-        flows = as_dict(data.get("flows")) or {}
-        findings.extend(
-            fail_finding(
-                synth_waivers.refused_count_key_message(flow, key),
-                f"delete [flows.{flow}].{key} and add [[synth_waivers]] entries",
-            )
-            for flow in ("synth", "fpga")
-            for key in synth_waivers.refused_count_keys(config_section(flows, flow))
+    flows = as_dict(data.get("flows")) or {}
+    findings.extend(
+        fail_finding(
+            synth_waivers.refused_count_key_message(flow, key),
+            f"delete [flows.{flow}].{key} and add [[synth_waivers]] entries",
         )
+        for flow in ("synth", "fpga")
+        for key in synth_waivers.refused_count_keys(config_section(flows, flow))
+    )
     return ConfigTableAudit(tuple(findings))
 
 
@@ -403,8 +386,8 @@ def audit_retention_table(data: Mapping[str, Any]) -> ConfigTableAudit:
     except ValueError as exc:  # RetentionConfigError
         return failure(
             f"booley.toml {exc}; old Flow output and job_logs sessions are not deleted",
-            "correct [retention] in booley.toml: flow_reports_days = <days> and "
-            "job_logs_days = <days>, 0 keeps everything",
+            "correct [retention] in booley.toml: flow_reports_days = <days>, "
+            "build_trees_days = <days>, job_logs_days = <days>; 0 keeps everything",
         )
     return ConfigTableAudit()
 

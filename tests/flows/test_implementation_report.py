@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -444,10 +445,8 @@ def _sample_synth_metrics(mode: SynthMode, *, wns_ns: float | None = 0.25) -> Sy
         reg2reg_slack_ns=0.45 if physical else None,
         reg2reg_fmax_mhz=104.7 if physical else None,
         elapsed_s=12.345,
-        latches=1,
-        expected_latches=1,
+        latches=0,
         comb_loops=0,
-        expected_comb_loops=0,
         multi_driven=0,
         warning_summary=_sample_warning_summary(),
         timing_complete=physical,
@@ -475,10 +474,8 @@ def _sample_fpga_metrics(*, wns_ns: float = 0.4, cached: bool = True) -> FpgaMet
         elapsed_s=45.678,
         cached=cached,
         cache_fingerprint="cache-fp-1" if cached else "",
-        latches=1,
-        expected_latches=1,
+        latches=0,
         comb_loops=0,
-        expected_comb_loops=0,
         multi_driven=0,
         route_completed=True,
         recipe_fingerprint="sha256:" + "2" * 64,
@@ -533,14 +530,48 @@ def test_synth_baseline_payload_round_trips_metrics_and_reports(
     )
 
 
-def test_flag_off_synth_payload_keeps_its_declared_count_verdict() -> None:
-    # Written by synth_baseline_payload with the flag off: 8 latches against 8 declared,
-    # unmarked. A release before #7188 deletes the flag would store payloads like this;
-    # #7188 must keep their verdict or refuse them, and change this test to say which.
+def _declared_latches_payload(variant: str) -> dict[str, Any]:
+    # Written by synth_baseline_payload before every run was judged: 8 latches against 8
+    # declared, unmarked. Its `expected_*` keys are the legacy shape a reused payload may hold.
     fixture = Path(__file__).parent / "fixtures/synth_flag_off_declared_latches_payload.json"
     raw = json.loads(fixture.read_text(encoding="utf-8"))
-    payload = impl_report.validate_implementation_baseline(raw, expected_flow="synth")
-    assert synth_impl_report.synth_metrics_from_baseline_payload(payload).passed is True
+    conditions = raw["conditions"]
+    if variant != "declared-latches":
+        conditions["latches"] = conditions["unexpected_latches"] = 0
+    if variant == "judged":
+        conditions["synth_waivers_judged"] = True
+    if variant == "loop-count":
+        conditions["comb_loops"] = 1
+    if variant in {"loop-warning", "multi-driver-warning"}:
+        category = "combinational_loop" if variant == "loop-warning" else "multi_driver"
+        conditions["warning_summary"]["by_category"][category] = 1
+    return raw
+
+
+@pytest.mark.parametrize(
+    ("variant", "reproduces"),
+    [
+        pytest.param("declared-latches", False, id="declared-latches"),
+        pytest.param("clean", True, id="clean"),
+        pytest.param("judged", False, id="judged"),
+        pytest.param("loop-count", False, id="loop-count"),
+        pytest.param("loop-warning", False, id="loop-warning"),
+        pytest.param("multi-driver-warning", False, id="multi-driver-warning"),
+    ],
+)
+def test_stored_payload_counts_reproduce_its_verdict(variant: str, reproduces: bool) -> None:
+    payload = impl_report.validate_implementation_baseline(
+        _declared_latches_payload(variant), expected_flow="synth"
+    )
+    assert impl_report.counts_reproduce_verdict(payload) is reproduces
+
+
+def test_fpga_payload_with_a_stray_warning_summary_still_reproduces_its_verdict() -> None:
+    # FPGA validation leaves `warning_summary` unchecked; a malformed one must not crash reuse.
+    raw = fpga_impl_report.fpga_baseline_payload(_sample_fpga_metrics())
+    raw["conditions"]["warning_summary"] = None
+    payload = impl_report.validate_implementation_baseline(raw, expected_flow="fpga")
+    assert impl_report.counts_reproduce_verdict(payload) is True
 
 
 @pytest.mark.parametrize(

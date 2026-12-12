@@ -85,26 +85,14 @@ def test_matcher_reports_every_unmatched_waiver_as_unused():
     assert match_synth_waivers([a, b, c], []).unused == (a, b, c)
 
 
-@pytest.mark.parametrize(
-    ("features", "expected"),
-    [
-        pytest.param(b"", None, id="flag-off"),
-        pytest.param(b'[features]\nenable = "synth-waivers"\n', None, id="invalid-features"),
-        pytest.param(b'[features]\nenable = ["synth-waivers"]\n', ("ro",), id="flag-on"),
-    ],
-)
-def test_project_reads_its_waivers_only_with_the_flag_on(
-    tmp_path: Path, features: bytes, expected: tuple[str, ...] | None
-) -> None:
+def test_project_reads_its_waivers(tmp_path: Path) -> None:
     from booley.flows.synth_waivers import project_synth_waivers
 
     (tmp_path / ".booley").mkdir()
     waiver = b'[[synth_waivers]]\nmodule = "ro"\nkind = "comb_loop"\nreason = "r"\n'
-    (tmp_path / ".booley" / "booley.toml").write_bytes(features + waiver)
+    (tmp_path / ".booley" / "booley.toml").write_bytes(waiver)
 
-    waivers = project_synth_waivers(tmp_path)
-
-    assert (None if waivers is None else tuple(w.module for w in waivers)) == expected
+    assert tuple(w.module for w in project_synth_waivers(tmp_path)) == ("ro",)
 
 
 def test_report_rows_list_waived_failing_and_unused():
@@ -181,7 +169,7 @@ def _finding(kind: str, module: str | None, *origins: tuple[str | None, str | No
 def test_waiver_entry_loads_and_waives_its_finding(finding, waivable: bool) -> None:
     import tomllib
 
-    from booley.config.synth_waivers import SYNTH_WAIVERS_FLAG, parse_synth_waivers
+    from booley.config.synth_waivers import parse_synth_waivers
     from booley.flows.synth_waivers import match_synth_waivers, waiver_entry
 
     entry = waiver_entry(finding)
@@ -190,6 +178,6 @@ def test_waiver_entry_loads_and_waives_its_finding(finding, waivable: bool) -> N
         assert entry is None
         return
     assert entry is not None
-    waivers = parse_synth_waivers(tomllib.loads(entry), frozenset({SYNTH_WAIVERS_FLAG}))
+    waivers = parse_synth_waivers(tomllib.loads(entry))
     assert match_synth_waivers(waivers, [finding]).waived == ((finding, waivers[0]),)
     assert waivers[0].reason.startswith(f"TODO: why {finding.module} holds this")

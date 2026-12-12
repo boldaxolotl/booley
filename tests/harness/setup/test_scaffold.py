@@ -830,6 +830,7 @@ def test_scaffold_logical_request_reaches_synthesis_report(tmp_path, monkeypatch
     from booley.flows.base import SubprocessResult
     from booley.flows.endpoint_reporting import write_report
     from booley.flows.synth.backends import pipeline
+    from booley.flows.synth.backends.yosys.structure import STRUCTURE_ARGV
     from booley.flows.synth.flow import AsicSynthesizeFlow
     from booley.flows.synth.recipe import synthesis_spec
     from tests.path_tool_fake import PathToolFake
@@ -859,6 +860,13 @@ def test_scaffold_logical_request_reaches_synthesis_report(tmp_path, monkeypatch
     monkeypatch.setattr(AsicSynthesizeFlow, "_configure_synth", configure_actual)
 
     def boundary(_flow, command, *, child, **_kwargs):
+        if tuple(command) == STRUCTURE_ARGV:  # a structure check that finds nothing
+            (child.directory / "structure_my_ip.txt").write_text(
+                "BOOLEY_LATCH_CELLS\nChecking module my_ip...\nFound and reported 0 problems.\n"
+                "BOOLEY_LOOPS\nFound and reported 0 problems.\n",
+                encoding="utf-8",
+            )
+            return SubprocessResult(returncode=0, stdout="", stderr="")
         for name, _ in pipeline.required_outputs("my_ip", command[0]):
             (child.directory / name).write_bytes(b"Found and reported 0 problems.\n")
         if command[0] == "yosys":

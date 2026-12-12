@@ -10,8 +10,6 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from booley.config.feature_flags import enabled_features, feature_enabled
-from booley.config.synth_waivers import SYNTH_WAIVERS_FLAG
 from booley.core.boundary import BoundaryError, require_bool, require_opt_str
 from booley.evidence.fields import (
     BASELINE_RECIPE_FINGERPRINT_DETAIL,
@@ -227,7 +225,6 @@ def synthesis_spec(
         abc_script=yosys.abc_script,
         abc_delay_ps=yosys.abc_delay_ps,
         target=target,
-        structure_check=feature_enabled(SYNTH_WAIVERS_FLAG, enabled_features(project_root)),
     )
 
 

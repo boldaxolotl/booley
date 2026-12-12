@@ -98,14 +98,28 @@ class RetentionConfigError(ValueError):
     """The Project's ``[retention]`` configuration is invalid."""
 
 
-_RETENTION_KEYS = frozenset({"flow_reports_days", "job_logs_days"})
+_RETENTION_KEYS = frozenset({"flow_reports_days", "build_trees_days", "job_logs_days"})
+
+
+def _retention_days(section: Mapping[str, Any], key: str, default: int) -> int:
+    """The whole number of days *key* holds in ``[retention]``, 0 or more."""
+    days = section.get(key, default)
+    message = f"[retention].{key} must be a whole number of days, 0 or more; got {days!r}"
+    try:
+        days = require_int(days, field=f"[retention].{key}")
+    except BoundaryError as exc:
+        raise RetentionConfigError(message) from exc
+    if days < 0:
+        raise RetentionConfigError(message)
+    return days
 
 
 @dataclass(frozen=True)
 class RetentionConfig:
-    """How many days old Flow output and job_logs sessions are kept; ``0`` keeps them forever."""
+    """How many days old Flow output, unused build trees and job_logs sessions are kept; ``0`` keeps them forever."""
 
     flow_reports_days: int = 30
+    build_trees_days: int = 14
     job_logs_days: int = 30
 
     @classmethod
@@ -123,6 +137,7 @@ class RetentionConfig:
             raise RetentionConfigError(f"[retention] has unknown key(s): {', '.join(unknown)}")
         return cls(
             flow_reports_days=_retention_days(section, "flow_reports_days", cls.flow_reports_days),
+            build_trees_days=_retention_days(section, "build_trees_days", cls.build_trees_days),
             job_logs_days=_retention_days(section, "job_logs_days", cls.job_logs_days),
         )
 
