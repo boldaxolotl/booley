@@ -11,11 +11,14 @@ from typing import TYPE_CHECKING, ClassVar, Protocol
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths, create_build_folder
 from booley.core.directories import run_roots
+from booley.flows import state_retention
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.endpoint_reporting import (
     ElapsedClockEndpoint,
     ReportRootEndpoint,
+    ReportRunEndpoint,
     StdoutWitness,
+    release_report_run,
     removed_root,
     report_root_removed,
     runtime_report_root,
@@ -42,7 +45,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class SessionEndpoint(ReportRootEndpoint, ElapsedClockEndpoint, Protocol):
+class SessionEndpoint(ReportRootEndpoint, ElapsedClockEndpoint, ReportRunEndpoint, Protocol):
     """Endpoint state and hooks consumed by preparation and invocation stages."""
 
     endpoint_kind: ClassVar[str]
@@ -52,6 +55,8 @@ class SessionEndpoint(ReportRootEndpoint, ElapsedClockEndpoint, Protocol):
     _stdout_witness: StdoutWitness | None
 
     def reset_report_metadata(self) -> None: ...
+    def report_run_kept(self, run: state_retention.HeldRun) -> bool: ...
+    def _flow_enabled(self) -> bool: ...
     def _pre_state_gate(self) -> EndpointOutcome | None: ...
     def _apply_pre_state_gate(self) -> EndpointOutcome | None: ...
     def _default_target_args(self) -> None: ...
@@ -150,6 +155,8 @@ def _live_roots(endpoint: SessionEndpoint) -> list[Path]:
 def prepare_execution(endpoint: SessionEndpoint) -> PreparedExecution | EndpointOutcome:
     """Adapt CLI arguments into one prepared execution request."""
     start_elapsed_clock(endpoint)
+    # An interrupted earlier run on this endpoint skipped finish.
+    release_report_run(endpoint, invocation_ended=True)
     endpoint.reset_report_metadata()
     endpoint._requeue_cleanup_errors.clear()
     endpoint._stdout_witness = None
@@ -249,10 +256,12 @@ def invoke_endpoint(
     """Run the prepared invocation under the neutral coordinator."""
     witness = StdoutWitness(sys.stdout)
     endpoint._stdout_witness = witness
+    endpoint._holds_report_run = True
     sys.stdout = witness  # type: ignore[assignment]
     try:
         with run_roots(*_live_roots(endpoint)):
             _prepare_build_folder(endpoint, prepared)
+            _clean_checkout_state(endpoint, prepared)
             result = _run_watched(endpoint, prepared, admission)
     finally:
         sys.stdout = witness.wrapped
@@ -274,6 +283,32 @@ def _prepare_build_folder(endpoint: SessionEndpoint, prepared: PreparedExecution
         return
     with suppress(OSError):
         create_build_folder(booley_dir)
+
+
+def _clean_checkout_state(endpoint: SessionEndpoint, prepared: PreparedExecution) -> None:
+    """Delete this checkout's old Flow output as an enabled Flow starts (#7254).
+
+    Only the recorded Booley Directory's own roots are cleaned, never a custom
+    ``--report-dir``; a refused, disabled or non-persisting dry run deletes nothing.
+    The cleanup never raises and never changes the run's outcome.
+    """
+    checkout, booley_dir = endpoint._run_roots or (None, None)
+    if (
+        endpoint.endpoint_kind != "flow"
+        or prepared.non_persisting_dry_run
+        or checkout is None
+        or booley_dir is None
+        or not endpoint._flow_enabled()
+    ):
+        return
+    report_dir = endpoint.args.report_dir
+    state_retention.clean_checkout_state(
+        checkout,
+        booley_dir,
+        flow=endpoint.name,
+        keeps=endpoint.report_run_kept,
+        report_dir=None if report_dir is None else Path(report_dir),
+    )
 
 
 def _attach_memory_warning(result: EndpointOutcome, admission: object | None) -> None:
@@ -301,6 +336,9 @@ def finish_execution(
         outcome.exit_code = EXIT_ERROR
         outcome.report_text = f"{endpoint.name} failed: {removed} was removed during the run"
     persist_report = not prepared.non_persisting_dry_run and not report_root_removed(endpoint)
-    with run_roots(*_live_roots(endpoint)):
-        exit_code = endpoint._finish_main(outcome, persist_report=persist_report)
+    try:
+        with run_roots(*_live_roots(endpoint)):
+            exit_code = endpoint._finish_main(outcome, persist_report=persist_report)
+    finally:
+        release_report_run(endpoint, invocation_ended=True)  # also when publication failed
     return ExecutionResult(exit_code=exit_code, outcome=outcome)

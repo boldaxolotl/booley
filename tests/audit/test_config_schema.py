@@ -385,3 +385,28 @@ def test_jobs_seats_audit_fails_a_malformed_count_naming_the_key() -> None:
     (finding,) = audit.findings
     assert "[jobs.seats].vivado" in finding.message
     assert "[jobs.seats]" in finding.fix
+
+
+@pytest.mark.parametrize(
+    ("retention", "error"),
+    [
+        ({"flow_reports_days": 7}, None),
+        ({"flow_reports_days": -1}, "flow_reports_days"),
+        ({"flow_reports_days": True}, "flow_reports_days"),
+        ({"flow_reports_days": "30"}, "flow_reports_days"),
+        ({"flow_report_days": 30}, "flow_report_days"),
+    ],
+    ids=["valid", "negative", "bool", "string", "unknown-key"],
+)
+def test_retention_table_audit(retention: dict[str, object], error: str | None) -> None:
+    data = {"retention": retention}
+    assert project_schema.audit_known_tables(data).findings == ()
+
+    audit = project_schema.audit_retention_table(data)
+
+    assert audit.is_valid is (error is None)
+    if error is not None:
+        (finding,) = audit.findings
+        assert finding.severity is config_common.ConfigFindingSeverity.FAIL
+        assert error in finding.message
+        assert "[retention]" in finding.fix

@@ -30,6 +30,62 @@ def _windows_path_from_handle(descriptor: int) -> str:  # pragma: no cover
     return value.removeprefix("\\\\?\\")
 
 
+def windows_directory_path(descriptor: int) -> Path:  # pragma: no cover
+    """The final path of a Windows directory descriptor, every link resolved."""
+    return Path(_windows_path_from_handle(descriptor))
+
+
+def pin_directory_windows(path: Path, *, follow: bool) -> int:  # pragma: no cover
+    """Open directory *path* on Windows as a descriptor whose handle denies delete and rename.
+
+    Without ``FILE_SHARE_DELETE`` no one can rename, replace or delete the directory,
+    nor an ancestor of it, while the descriptor is open. Unless *follow*, a link or
+    junction is opened itself (``FILE_FLAG_OPEN_REPARSE_POINT``) so the caller sees it.
+    """
+    if sys.platform != "win32":
+        raise OSError("pin_directory_windows is Windows-only")
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel32.CreateFileW
+    create.restype = ctypes.c_void_p
+    create.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+    ]
+    close = kernel32.CloseHandle
+    close.restype = wintypes.BOOL
+    close.argtypes = [ctypes.c_void_p]
+    # Windows skips share-mode checks for a handle that asks only for attribute access,
+    # so listing the directory is what makes the missing FILE_SHARE_DELETE deny a rename.
+    list_directory, read_attributes = 0x1, 0x80
+    share_read_write, open_existing = 0x1 | 0x2, 3
+    backup_semantics, open_reparse_point = 0x02000000, 0x00200000
+    handle = create(
+        str(path),
+        list_directory | read_attributes,
+        share_read_write,
+        None,
+        open_existing,
+        backup_semantics | (0 if follow else open_reparse_point),
+        None,
+    )
+    if handle in {None, ctypes.c_void_p(-1).value}:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY)
+    except OSError:
+        close(handle)
+        raise
+
+
 def _open_windows(path: Path) -> int:  # pragma: no cover
     """Reject Windows reparse-point traversal; exercised by native Windows CI."""
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
