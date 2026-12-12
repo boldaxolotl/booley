@@ -44,7 +44,7 @@ optional is not covered by a primary run.
 | Job admission control | [scheduler/sched-admission](missions/scheduler/MISSION.md), [scheduler/sched-specialists](missions/scheduler/MISSION.md), [scheduler/sched-fullchip](missions/scheduler/MISSION.md) (optional), [scheduler/sched-fifo](missions/scheduler/MISSION.md), [scheduler/sched-records](missions/scheduler/MISSION.md), [taxi/sim-record](missions/taxi/MISSION.md), [taxi/interactive](missions/taxi/MISSION.md) |
 | Job resource history | [scheduler/sched-history](missions/scheduler/MISSION.md) |
 | Memory reservation shrinking | [scheduler/sched-shrink](missions/scheduler/MISSION.md) |
-| Out-of-memory requeue | [scheduler/sched-oom](missions/scheduler/MISSION.md) |
+| Out-of-memory kills | [scheduler/sched-oom](missions/scheduler/MISSION.md) |
 | Seat Caps | [scheduler/sched-seats](missions/scheduler/MISSION.md) |
 | Build thread counts | [scheduler/sched-threads](missions/scheduler/MISSION.md) |
 | Retired `[jobs]` keys | [scheduler/sched-cutover](missions/scheduler/MISSION.md) |

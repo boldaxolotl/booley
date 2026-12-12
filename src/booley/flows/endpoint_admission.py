@@ -29,12 +29,7 @@ from booley.flows.prepared_invocation import PreparedExecution
 from booley.flows.reservation_phases import PhasePlan, ReservationShrinker, shrinking
 from booley.runtime import job_slots
 from booley.runtime.cpu_budget import available_cpu_count
-from booley.runtime.endpoint_execution import (
-    EXIT_ERROR,
-    OOM_REQUEUE_REASON,
-    EndpointOutcome,
-    EndpointRejectedError,
-)
+from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome, EndpointRejectedError
 from booley.runtime.execution_records import RUNTIME_EXECUTION_ENV, ExecutionId
 from booley.runtime.job_records import proc_cmdline
 from booley.runtime.shared_infra import load_job_budget_config
@@ -146,17 +141,11 @@ class AdmissionGate:
     """Lazy admission entered once, after Target authorization and the binding gate."""
 
     def __init__(
-        self,
-        endpoint: AdmissionEndpoint,
-        prepared: PreparedExecution | None = None,
-        *,
-        requeued: bool = False,
+        self, endpoint: AdmissionEndpoint, prepared: PreparedExecution | None = None
     ) -> None:
         self._endpoint = endpoint
         # What the Job will run sizes its Memory Reservation; ``None`` is unknown.
         self._prepared = prepared
-        # The Job's second attempt, after an OOM kill: it claims the memory to itself.
-        self._requeued = requeued
         self._entered = False
 
     def _claim(self) -> _Claim:
@@ -167,7 +156,7 @@ class AdmissionGate:
         """
         endpoint = self._endpoint
         if endpoint._memory_admitted():
-            return _acquire_memory_reservation(endpoint, self._prepared, requeued=self._requeued)
+            return _acquire_memory_reservation(endpoint, self._prepared)
         return _Claim(None, None)
 
     @contextmanager
@@ -258,7 +247,7 @@ def _admission_cancellation_cause(
 
 @contextmanager
 def admission(
-    endpoint: AdmissionEndpoint, prepared: PreparedExecution, *, requeued: bool = False
+    endpoint: AdmissionEndpoint, prepared: PreparedExecution
 ) -> Iterator[AdmissionContext | None]:
     """Gate, then hold one Flow-neutral admission through final reporting.
 
@@ -270,17 +259,13 @@ def admission(
         yield None
         return
     with ExitStack() as held:
-        borrowed = _enter_admission(endpoint, held, prepared, requeued=requeued)
+        borrowed = _enter_admission(endpoint, held, prepared)
         endpoint._pre_run_head = endpoint._get_head_sha()
         yield borrowed
 
 
 def _enter_admission(
-    endpoint: AdmissionEndpoint,
-    held: ExitStack,
-    prepared: PreparedExecution | None = None,
-    *,
-    requeued: bool = False,
+    endpoint: AdmissionEndpoint, held: ExitStack, prepared: PreparedExecution | None = None
 ) -> AdmissionContext:
     """Enter the gate on ``held``, mapping admission failures to a rejection.
 
@@ -288,7 +273,7 @@ def _enter_admission(
     body must pass through unchanged.
     """
     try:
-        return held.enter_context(AdmissionGate(endpoint, prepared, requeued=requeued).enter())
+        return held.enter_context(AdmissionGate(endpoint, prepared).enter())
     except job_slots.ClaimAbortedError as exc:
         # The queue wait ends only when a run root is removed; the finish names it.
         raise EndpointRejectedError(EndpointOutcome(exit_code=EXIT_ERROR)) from exc
@@ -389,7 +374,7 @@ def _memory_narrator(
 
 
 def _acquire_memory_reservation(
-    endpoint: AdmissionEndpoint, prepared: PreparedExecution | None, *, requeued: bool = False
+    endpoint: AdmissionEndpoint, prepared: PreparedExecution | None
 ) -> _Claim:
     """Claim this memory-admitted Job's Memory Reservation, waiting in queue order if needed.
 
@@ -397,9 +382,6 @@ def _acquire_memory_reservation(
     is claimed (the parent process already holds this run's slot, or no runtime is
     configured: bare invocations outside a project keep working unguarded). That check comes before any
     sizing, so a child under its parent's claim does no estimate work.
-
-    A *requeued* Job (its first attempt was OOM-killed) claims the whole
-    budget, run alone, and waits at the back of the queue with the reason.
     """
     found = _admission_root(endpoint)
     if found is None:
@@ -415,9 +397,6 @@ def _acquire_memory_reservation(
         lambda: endpoint._memory_admission_plan(project, requests),
         project if endpoint.uses_resource_history else None,
     )
-    if requeued:
-        _refuse_waiting_behind_own_claim(endpoint, store)
-        planned = planned.alone()
     claim = dataclasses.replace(planned.claim, seats=seats)
     pid = os.getpid()
     label = _job_label(endpoint, requests)
@@ -430,7 +409,6 @@ def _acquire_memory_reservation(
         on_queued=_memory_narrator(endpoint, store, pid),
         memory=claim,
         job=label,
-        queue_reason=OOM_REQUEUE_REASON if requeued else None,
         should_abort=lambda: removed_root(endpoint) is not None,
         replan=planned.replan,
     )
@@ -459,26 +437,3 @@ def _job_label(
     selected = endpoint._selected_target if endpoint._args is not None else ""
     targets = ", ".join(dict.fromkeys(request.target for request in requests or ())) or selected
     return job_slots.JobLabel(os.environ.get("BOOLEY_RUN_ID", ""), endpoint.name, targets)
-
-
-def _refuse_waiting_behind_own_claim(
-    endpoint: AdmissionEndpoint, store: job_slots.SlotStore
-) -> None:
-    """Refuse a requeued claim while this process still holds an entry in any class.
-
-    A deferred release (a Simulation Record whose shutdown overruns) can keep the killed
-    attempt's claim past its end; queueing behind it would wait for ourselves.
-    The process runs one Job, so a held entry of any class is the killed attempt's.
-    """
-    state = store.state_for_pid(os.getpid())
-    if state is not None and state.state == job_slots.HOLDING:
-        raise EndpointRejectedError(
-            EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text=(
-                    f"{endpoint.name}: the killed attempt's work still holds its claim, "
-                    "so the Job cannot wait for the memory to itself."
-                ),
-                oom_killed=True,
-            )
-        )

@@ -39,7 +39,7 @@ from booley.flows.sim.record_reports import (
 )
 from booley.runtime.endpoint_execution import (
     note_final_work_item_oom_kill,
-    work_item_attempt_requeues,
+    work_item_oom_kill_reason,
 )
 from booley.runtime.supervised_execution import current_supervised_execution
 from booley.targets.domain import TargetHandle
@@ -65,6 +65,7 @@ from .model import (
     AssertionObservation,
     ExecutionObservation,
     FailureClass,
+    FrozenJson,
     FunctionalObservation,
     SimulationAttempt,
     SimulationRecordManifest,
@@ -679,8 +680,8 @@ class SimulationRecord:
         request,
         watch: ProjectWriteWatch | None,
     ) -> BoundedSimulationRecordScheduler:
-        def execute(attempt: ScheduledAttempt, child_id: str | None) -> bool | None:
-            return self._execute_scheduled(store, manifest, attempt, invocation, request, child_id)
+        def execute(attempt: ScheduledAttempt, child_id: str | None) -> None:
+            self._execute_scheduled(store, manifest, attempt, invocation, request, child_id)
 
         return BoundedSimulationRecordScheduler(
             capacity,
@@ -746,7 +747,7 @@ class SimulationRecord:
         except (PreSimScopeStoppedError, SimulationBuildLeaseStoppedError) as signal:
             raise SimulationRecordCapacityError(str(signal)) from signal
         except BaseException:
-            note_final_work_item_oom_kill(work_item_label(attempt.item), passed=False, raised=True)
+            note_final_work_item_oom_kill(work_item_label(attempt.item), passed=False)
             raise
 
     def _execute_scheduled(
@@ -757,13 +758,11 @@ class SimulationRecord:
         invocation: int,
         request: NewSimulationRecordRunRequest,
         child_execution_id: str | None,
-    ) -> bool:
-        """Run one attempt and publish its result; ``True`` when it was OOM-killed instead.
+    ) -> None:
+        """Run one attempt and publish its result.
 
-        A work item attempt that was OOM-killed and whose result does not
-        survive the kill publishes no result and does not settle its build: the
-        scheduler runs the item again, alone, as a new attempt, and only the
-        final attempt's result counts.
+        A work item attempt the OOM killer took publishes its failed result like
+        any other, naming the kill; its lane takes the next item.
         """
         work_item = attempt.item
         own = _scheduled_own_directory(store, manifest, request, attempt)
@@ -773,9 +772,8 @@ class SimulationRecord:
                 store, manifest, attempt, invocation, request, child_execution_id
             )
             passed = result.document["grade"] == "pass"
-            if work_item_attempt_requeues(passed=passed):
-                raise_if_cancelled_before_publication()  # a cancelled attempt is never requeued
-                return True
+            if not passed:
+                result = _with_oom_kill_reason(result)
             if self._flow_claim is not None:
                 # The item's shared build is settled; the last one frees the Flow's reservation.
                 self._flow_claim.settle(store.root, work_item)
@@ -796,7 +794,6 @@ class SimulationRecord:
                     if request.kept_directories is not None:  # before publication: a cancel there
                         request.kept_directories.add(own.run, own.identity)  # still removes it
             self._publish_attempt(store, manifest, attempt, result)
-            return False
         finally:
             if own is not None and not marked:
                 _discard_quietly(own)
@@ -930,7 +927,7 @@ def _verify_result_identity(
 def _scheduling_phases(
     pending: Sequence[Mapping[str, object]],
 ) -> tuple[list[Mapping[str, object]], ...]:
-    """The merge runs once every Test Run has its result, even after an out-of-memory requeue."""
+    """The merge runs once every Test Run has its result."""
     merges = [item for item in pending if item["kind"] == "coverage_merge"]
     others = [item for item in pending if item["kind"] != "coverage_merge"]
     return tuple(phase for phase in (others, merges) if phase)
@@ -1036,9 +1033,39 @@ def _scheduled_own_directory(
     )
 
 
+_MAX_OBSERVATION_REASON_CHARS = 1536  # the bound of ``observation_document``'s reason
+
+
 def _with_kept_directory(result: SimulationResult, path: Path) -> SimulationResult:
     """*result* with the optional ``kept_run_directory`` field naming *path*."""
     return SimulationResult({**result.document, "kept_run_directory": str(path)})
+
+
+def _with_oom_kill_reason(result: SimulationResult) -> SimulationResult:
+    """*result*, a failed attempt's, with each observation's reason led by the OOM kill it suffered.
+
+    Nothing changes for an attempt that was not killed. The reason keeps its
+    existing bound: the kill's text stays whole and the original reason loses its start.
+    """
+    kill = work_item_oom_kill_reason()
+    if not kill:
+        return result
+    observations = tuple(
+        _led_by_kill(observation, kill)
+        for observation in cast(
+            tuple[Mapping[str, FrozenJson], ...], result.document["observations"]
+        )
+    )
+    return SimulationResult({**result.document, "observations": observations})
+
+
+def _led_by_kill(observation: Mapping[str, FrozenJson], kill: str) -> Mapping[str, FrozenJson]:
+    """*observation* with *kill* leading its detail's reason, which keeps the record's bound."""
+    detail = cast(Mapping[str, FrozenJson], observation.get("detail") or {})
+    original = str(detail.get("reason") or "")
+    room = _MAX_OBSERVATION_REASON_CHARS - len(kill) - 1
+    reason = f"{kill}\n{original[-room:]}" if original else kill
+    return {**observation, "detail": {**detail, "reason": reason}}
 
 
 def _discard_quietly(own: _OwnDirectory) -> None:

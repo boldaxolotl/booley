@@ -379,80 +379,82 @@ def _kill_runs(
 
 
 @pytest.mark.parametrize(
-    ("first_killed", "kills", "runs", "status", "says"),
+    ("first_killed", "kill", "runs", "says"),
     [
         # Runs: baseline build, baseline simulation, Mutant build, Mutant simulation.
-        pytest.param(4, ["sandbox_limit"], 5, "not_detected", None, id="limit-once"),
         pytest.param(
-            4, ["sandbox_limit"] * 2, 5, "inconclusive", "also when run alone", id="limit-twice"
+            4, "sandbox_limit", 4, "OOM-killed at the Sandbox's [sandbox].memory limit", id="limit"
         ),
-        pytest.param(4, ["host"], 4, "inconclusive", "the host ran out of memory", id="host"),
-        pytest.param(
-            3, ["sandbox_limit"] * 2, 4, "inconclusive", "build: OOM-killed", id="build-twice"
-        ),
+        pytest.param(3, "sandbox_limit", 3, "build: OOM-killed at the Sandbox's", id="build"),
+        pytest.param(4, "host", 4, "the host ran out of memory", id="host"),
     ],
 )
-def test_a_run_killed_at_the_sandbox_limit_runs_once_more_alone(
+def test_a_run_killed_at_the_sandbox_limit_is_not_rerun(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     managed: _Managed,
-    capsys: pytest.CaptureFixture[str],
     first_killed: int,
-    kills: list[OomKill],
+    kill: OomKill,
     runs: int,
-    status: str,
-    says: str | None,
+    says: str,
 ) -> None:
-    """Only the killed build or simulation runs again; a host kill or a second kill is final."""
+    """A killed build or simulation is final: the Mutant is inconclusive and names the kill."""
     managed.record_history()
-    seen = _kill_runs(monkeypatch, managed, first_killed, kills)
+    seen = _kill_runs(monkeypatch, managed, first_killed, [kill])
 
     outcome = _admitted_run(tmp_path, monkeypatch, managed.context())
 
     assert len(seen) == runs
-    first, *rerun = [_items(observed)[0][1] for observed in seen[first_killed - 1 :]]
-    assert first is not None and not first.run_alone
-    if says != "the host ran out of memory":
-        assert rerun[0] is not None and rerun[0].run_alone and rerun[0].reservation_mb is None
-        assert "[requeue] default" in capsys.readouterr().out
     [row] = outcome.detail["classified"]
-    assert row["status"] == status
-    if says is not None:
-        assert says in row["sim_output_snippet"]
+    assert row["status"] == "inconclusive"
+    assert says in row["sim_output_snippet"]
     assert _only_the_coordinator_holds(managed)
 
 
 @pytest.mark.parametrize(
-    ("killed_run", "result"),
+    ("killed_run", "kill", "result"),
     [
-        (1, "RESULT: ERROR (elaboration: pristine source build was OOM-killed: the host"),
-        (2, "RESULT: ERROR (baseline: test '<default>' inconclusive: OOM-killed: the host"),
+        pytest.param(
+            1,
+            "host",
+            "RESULT: ERROR (elaboration: pristine source build was OOM-killed: the host",
+            id="host-build",
+        ),
+        pytest.param(
+            2,
+            "host",
+            "RESULT: ERROR (baseline: test '<default>' inconclusive: OOM-killed: the host",
+            id="host-simulation",
+        ),
+        pytest.param(
+            1,
+            "sandbox_limit",
+            "RESULT: ERROR (elaboration: pristine source build was OOM-killed at the Sandbox's",
+            id="limit-build",
+        ),
     ],
-    ids=["build", "simulation"],
 )
 def test_a_killed_baseline_blames_the_kill_not_the_source(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     managed: _Managed,
     killed_run: int,
+    kill: OomKill,
     result: str,
 ) -> None:
-    """A host kill of the baseline's build or simulation ends the run naming the kill."""
+    """A kill of the baseline's build or simulation ends the run naming the kill."""
     managed.record_history()
-    seen = _kill_runs(monkeypatch, managed, killed_run, ["host"])
+    seen = _kill_runs(monkeypatch, managed, killed_run, [kill])
 
     outcome = _admitted_run(tmp_path, monkeypatch, managed.context())
 
-    assert len(seen) == killed_run  # a host kill is not retried, and nothing runs after it
+    assert len(seen) == killed_run  # a kill is not retried, and nothing runs after it
     assert outcome.exit_code == EXIT_ERROR
     assert result in outcome.report_text
 
 
-@pytest.mark.parametrize("alone", [False, True], ids=["queued", "requeued-after-oom"])
-def test_a_queued_run_is_planned_again_unless_it_runs_alone_after_oom(
-    tmp_path: Path, managed: _Managed, alone: bool
-) -> None:
-    """A run waiting with no estimate is sized by the history the wait produced; a requeued one is not."""
+def test_a_queued_run_is_planned_again(tmp_path: Path, managed: _Managed) -> None:
+    """A run waiting with no estimate is sized by the history the wait produced."""
     context = managed.context()
     budget_holder = managed.hold_budget()
 
@@ -464,13 +466,11 @@ def test_a_queued_run_is_planned_again_unless_it_runs_alone_after_oom(
     claims = CampaignClaims(replace(context, slot_store=store))
 
     with claims.hold(
-        lambda: JobRequest("sim", _TARGET, test_runs=()), build=False, target=_TARGET, alone=alone
+        lambda: JobRequest("sim", _TARGET, test_runs=()), build=False, target=_TARGET
     ):
         holders = store.observe(job_slots.CLASS_MEMORY)[0]
         (holder,) = [
             token for token in holders if token.memory is not None and token.memory.reserves
         ]
-        assert holder.memory.run_alone is alone
-        assert holder.memory.reservation_mb == (None if alone else 125.0)
-        if alone:
-            assert holder.queue_reason == "requeued after out-of-memory"
+        assert not holder.memory.run_alone
+        assert holder.memory.reservation_mb == 125.0

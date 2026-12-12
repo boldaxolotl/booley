@@ -28,7 +28,6 @@ from booley.mcp.job_ownership import Caller
 from booley.measurement import mcp_job
 from booley.runtime import job_records as jobrec
 from booley.runtime import pid
-from booley.runtime.endpoint_execution import OOM_REQUEUE_REASON
 
 is_pid_alive = pid.is_pid_alive
 
@@ -259,11 +258,8 @@ def format_job_running(
 ) -> str:
     """Message returned when a heavy endpoint detaches past the inline wait."""
     phase = _phase_for_job(run_id, record)
-    retry = (
-        "the retry has not started" if OOM_REQUEUE_REASON in phase else "the run has not started"
-    )
     status = (
-        f"is queued and has not started yet (run_id={run_id}). This is NOT the result — {retry}."
+        f"is queued and has not started yet (run_id={run_id}). This is NOT the result — the run has not started."
         if phase.startswith("QUEUED")
         else f"is taking longer than the inline wait and is now running in the background "
         f"(run_id={run_id}). This is NOT the result — the run has not finished."

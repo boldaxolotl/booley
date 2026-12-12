@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextvars
 import functools
+import inspect
 import json
 import os
 import threading
@@ -55,12 +56,7 @@ from booley.flows.sim.record.planning import finalize_manifest
 from booley.flows.sim.record.scheduler import ScheduledAttempt
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.runtime import job_slots, resource_history
-from booley.runtime.endpoint_execution import (
-    EndpointOutcome,
-    job_attempt,
-    job_stopped_after_oom,
-    note_job_oom_kill,
-)
+from booley.runtime.endpoint_execution import EndpointOutcome, job_attempt, note_job_oom_kill
 from booley.runtime.execution_records import execution_paths
 from booley.runtime.job_slots import (
     CLASS_MEMORY,
@@ -143,6 +139,27 @@ def _sizer(selector: str, runs: Sequence[object], flags: tuple[str, ...]) -> Job
     return JobRequest("sim", selector, test_runs=tuple(run.name for run in runs), flags=flags)  # type: ignore[attr-defined]
 
 
+def _inject_oom_kill(command: str) -> None:
+    """Note an OOM kill of *command* in the current attempt, with the revision's own arguments.
+
+    The kill is named by its command where ``note_job_oom_kill`` takes one.
+    """
+    if "command" in inspect.signature(note_job_oom_kill).parameters:
+        note_job_oom_kill(command)
+    else:
+        note_job_oom_kill()
+
+
+def _flow_attempt() -> AbstractContextManager[Any]:
+    """The Flow's own attempt, opened with the revision's own arguments.
+
+    An attempt that stops its commands after a kill is asked for where ``job_attempt`` offers it.
+    """
+    if "stop_on_oom" in inspect.signature(job_attempt).parameters:
+        return job_attempt(stop_on_oom=True)
+    return job_attempt()
+
+
 class _ObservedGroup(_ParallelGroup):
     """A fake simulator group that reports to its scenario while an item runs."""
 
@@ -153,7 +170,7 @@ class _ObservedGroup(_ParallelGroup):
         if getattr(self.state, "kill_build", False):
             # The OOM killer took the compiler of the item that builds: the build fails.
             self.state.kill_build = False
-            note_job_oom_kill()
+            _inject_oom_kill("make (sim_build, Target sim)")
             return SimpleNamespace(passed=False)
         return super().compile()
 
@@ -194,9 +211,9 @@ class _Scenario:
     # Per item: does its own child execution hold a Memory Reservation while it runs?
     holds_own: dict[str, bool] = field(default_factory=dict)
     # Item name -> how many of its next launches the OOM killer takes; each launch's own
-    # claim (``(run_alone, queue_reason)``) and whether it was killed, in launch order.
+    # claim (``(run_alone, killed)``) and whether it was killed, in launch order.
     kills: dict[str, int] = field(default_factory=dict)
-    launches: dict[str, list[tuple[bool, str | None, bool]]] = field(default_factory=dict)
+    launches: dict[str, list[tuple[bool, bool]]] = field(default_factory=dict)
     # Per item: the Job thread count it saw while it ran (``None`` when it has none).
     threads: dict[str, int | None] = field(default_factory=dict)
     # Per item: the Memory Reservation its commands saw held (``None`` when it ran alone).
@@ -244,16 +261,12 @@ class _Scenario:
         killed = self.kills.get(name, 0) > 0
         with self._gate:
             self.launches.setdefault(name, []).append(
-                (
-                    bool(own and own[0].memory is not None and own[0].memory.run_alone),
-                    own[0].queue_reason if own else None,
-                    killed,
-                )
+                (bool(own and own[0].memory is not None and own[0].memory.run_alone), killed)
             )
             if killed:
                 self.kills[name] -= 1
         if killed:
-            note_job_oom_kill()
+            _inject_oom_kill("verilator (sim_run, Target sim)")
         return killed
 
     @contextmanager
@@ -485,7 +498,7 @@ def _start_record(
         try:
             for request in requests:
                 record.publish_new(request)
-            with job_attempt(stop_on_oom=True) as scenario.flow_attempt:
+            with _flow_attempt() as scenario.flow_attempt:
                 scenario.outcomes.extend(record.run(request) for request in requests)
         except Exception as exc:  # noqa: BLE001 -- the scenario judges it
             run.error = exc
@@ -1252,9 +1265,9 @@ def _item_attempts(scenario: _Scenario) -> dict[str, tuple[int, dict]]:
 
 
 def _failing_record(
-    monkeypatch: pytest.MonkeyPatch, scenario: _Scenario, name: str, times: int
+    monkeypatch: pytest.MonkeyPatch, scenario: _Scenario, name: str
 ) -> SimulationRecord:
-    """A record whose executor fails after item *name*'s last OOM-killed launch of *times*."""
+    """A record whose executor fails after item *name*'s OOM-killed launch."""
     record = scenario.simulation_record()
     assert record._executor is not None
     execute = record._executor.execute
@@ -1264,7 +1277,7 @@ def _failing_record(
         before = len(scenario.launches.get(name, []))
         result = execute(request)
         launches = len(scenario.launches.get(name, []))
-        if launches > before and launches == times and scenario.kills[name] == 0:
+        if launches > before and scenario.kills[name] == 0:
             raise OSError("evidence write failed")
         return result
 
@@ -1273,63 +1286,50 @@ def _failing_record(
 
 
 def _killed_beside_beta(
-    machine: LaneStepMachine,
-    scenario: _Scenario,
-    name: str,
-    times: int,
-    record: SimulationRecord | None,
-) -> tuple[ScheduledRun, dict[str, bool]]:
-    """Run the record with item *name*'s next *times* launches OOM-killed, the first beside beta.
-
-    A second launch with the real executor (no *record*) closes while the lane's lease gate is
-    held. Returns the ended run and whether beta's commands were told to stop after the kill.
-    """
-    scenario.kills[name] = times
-    seen: dict[str, bool] = {}
-    beta_idle = _idle_until_closed(machine, scenario, "beta")
-
-    def peer() -> None:
-        beta_idle()
-        seen["peer_stopped"] = job_stopped_after_oom()
-
-    scenario.hooks.update({name: _idle_until_closed(machine, scenario, name), "beta": peer})
+    machine: LaneStepMachine, scenario: _Scenario, name: str, record: SimulationRecord | None
+) -> ScheduledRun:
+    """Run the record with item *name*'s launch OOM-killed beside beta, until it ends."""
+    scenario.kills[name] = 1
+    scenario.hooks.update(
+        {
+            name: _idle_until_closed(machine, scenario, name),
+            "beta": _idle_until_closed(machine, scenario, "beta"),
+        }
+    )
     run = _start_record(machine, scenario, [_manifest_for(NAMES)], record)
     assert run.worker is not None
     worker = run.worker
     _step(machine, lambda: {name, "beta"} <= set(scenario.idle))
     first = scenario.idle[name]
-    _close(machine, scenario, name, "beta")  # the kill is noted before beta looks
+    _close(machine, scenario, name, "beta")
+    # An item run again would idle a second time: the assertions below then name it.
     _step(machine, lambda: worker.state == "done" or scenario.idle[name] is not first)
     if scenario.idle[name] is not first:
-        _lane, _scope = scenario.idle[name]
         _close(machine, scenario, name)
     _finish(machine, run)
-    return run, seen
+    return run
 
 
 @pytest.mark.parametrize("raises", [False, True], ids=["completes", "execution-raises"])
-@pytest.mark.parametrize("times", [1, 2], ids=["requeued-once", "killed-again-while-alone"])
 @pytest.mark.parametrize(
     ("killed", "third"), [("gamma", "alpha"), ("alpha", "gamma")], ids=["later-item", "first-item"]
 )
-def test_stepped_oom_killed_item_is_requeued_once_alone_and_never_a_third_time(
+def test_stepped_oom_killed_item_runs_once_and_the_others_still_run(
     machine: LaneStepMachine,
     stepped: _Stepped,
     monkeypatch: pytest.MonkeyPatch,
-    times: int,
     killed: str,
     third: str,
     raises: bool,
 ) -> None:
-    """The first item is killed after its build settled, so it is requeued like the others.
+    """The killed item publishes one failed result naming the kill; the other items still run.
 
-    A requeued item that completes confirms its lease while the lease gate is busy (#5534).
-    With *raises*, its executor fails after its last kill (for example on evidence I/O): a first
-    attempt that dies and then fails is not requeued, so it is named too.
+    With *raises*, its executor fails after the kill (for example on evidence I/O): the
+    item is named all the same.
     """
     with stepped(history=_history("sim"), cores=2) as scenario:
-        record = _failing_record(monkeypatch, scenario, killed, times) if raises else None
-        run, seen = _killed_beside_beta(machine, scenario, killed, times, record)
+        record = _failing_record(monkeypatch, scenario, killed) if raises else None
+        run = _killed_beside_beta(machine, scenario, killed, record)
         assert scenario.store.observe(CLASS_MEMORY)[1] == []
 
     flow_attempt = scenario.flow_attempt
@@ -1340,38 +1340,31 @@ def test_stepped_oom_killed_item_is_requeued_once_alone_and_never_a_third_time(
     assert run.error is None, repr(run.error)
     assert scenario.outcomes[0].complete is True
     attempts = _item_attempts(scenario)
-    # Two attempts, one result: the second one, never a third.
     count, result = attempts[killed]
-    assert count == 2, "the killed item was not run again"
-    assert result["attempt_ordinal"] == 2
-    first, second = scenario.launches[killed]
-    assert first[2] and first[:2] == (False, None)
-    assert second[:2] == (True, "requeued after out-of-memory")  # alone, with its reason
-    if times == 1:
-        assert not second[2] and result["grade"] == "pass"
-        # The item beside it was not stopped, and published its own single result.
-        assert seen == {"peer_stopped": False}
-        assert attempts["beta"][0] == 1 and len(scenario.launches["beta"]) == 1
-        assert attempts[third][0] == 1
-    else:
-        assert second[2] and result["state"] == "crash" and result["grade"] != "pass"
-    # Only an item killed again while alone is named, by its tests, on the Flow's attempt.
-    assert flow_attempt.final_item_kills == ([killed] if times == 2 else [])
-    # The Flow's own attempt saw no kill: it is not requeued.
-    assert not flow_attempt.oom_killed.is_set() and not flow_attempt.stopped.is_set()
+    assert count == 1, "the killed item was run again"
+    assert len(scenario.launches[killed]) == 1
+    assert result["grade"] != "pass"
+    reason = result["observations"][0]["detail"]["reason"]
+    assert reason.startswith("OOM-killed at the Sandbox's [sandbox].memory limit")
+    for other in ("beta", third):
+        # The items beside it were not stopped, and published their own single result.
+        assert attempts[other][0] == 1 and len(scenario.launches[other]) == 1
+    assert flow_attempt.final_item_kills == [killed]
+    # The Flow's own attempt saw no kill: only the item's did.
+    assert not flow_attempt.oom_killed.is_set()
 
 
-def test_oom_kill_under_the_flow_claim_keeps_the_flow_requeue(
+def test_oom_kill_under_the_flow_claim_is_the_flows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The first item's build runs under the Flow's claim: a kill of it is the Flow's."""
     with _scenario(tmp_path, monkeypatch, history=_history("sim")) as scenario:
         scenario.state.kill_build = True  # the OOM killer takes alpha's build
-        with job_attempt(stop_on_oom=True) as flow_attempt:
+        with _flow_attempt() as flow_attempt:
             scenario.simulation_record().run(scenario.request(_manifest_for(NAMES)))
 
     attempts = _item_attempts(scenario)
-    # Every item published its blocked result once: no item was requeued on its own.
+    # Every item published its blocked result once: the kill was the Flow's, no item's.
     assert {name: count for name, (count, _result) in attempts.items()} == dict.fromkeys(NAMES, 1)
     assert flow_attempt.oom_killed.is_set()
     assert scenario.launches == {}  # nothing launched after the failed build

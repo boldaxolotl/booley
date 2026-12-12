@@ -102,7 +102,7 @@ def test_malformed_runtime_identity_rejects_before_slot_acquisition(
     monkeypatch.setenv(RUNTIME_EXECUTION_ENV, "sim-20260925T153819Z-1")
     acquisitions = 0
 
-    def acquire(_endpoint, _prepared, requeued=False):
+    def acquire(_endpoint, _prepared):
         nonlocal acquisitions
         acquisitions += 1
         return _Claim(object(), object()) if managed else _Claim(None, None)  # type: ignore[arg-type]
@@ -150,16 +150,8 @@ def test_simulation_admission_reports_malformed_runtime_identity(
         def _get_head_sha() -> str:
             return "head"
 
-        def admission(self, prepared, *, requeued: bool = False):
-            return admission(self, prepared, requeued=requeued)
-
-        @staticmethod
-        def may_requeue_after_oom(_prepared, _admission) -> bool:
-            return False
-
-        @staticmethod
-        def begin_requeued_attempt() -> None:
-            pass
+        def admission(self, prepared):
+            return admission(self, prepared)
 
         @staticmethod
         def record_acceptance(_prepared, _outcome) -> None:

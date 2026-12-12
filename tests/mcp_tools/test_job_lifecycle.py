@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
 import errno
 import json
 import math
@@ -509,96 +508,6 @@ async def test_real_queued_job_credit_and_withdrawal(context, withdraw):
         await stop_jobs(jobs, run_id)
 
 
-def requeued_command(context):
-    """A child that claims memory again after an OOM kill: run alone, with the reason."""
-    return command(f"""
-        from pathlib import Path
-        import os, time
-        from booley.runtime import job_slots
-        store = job_slots.SlotStore(job_slots.slots_dir())
-        deadline = time.monotonic() + {2 * hang_guard_s()}
-        claim = job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=None, run_alone=True)
-        token = store.acquire(job_slots.CLASS_MEMORY, pid=os.getpid(), timeout_s={hang_guard_s()},
-            poll_interval=0.01, memory=claim, queue_reason='requeued after out-of-memory',
-            on_submitted=lambda _: Path({str(context.work_dir / "queued")!r}).touch(),
-            should_abort=lambda: time.monotonic() > deadline)
-        store.release(token)
-    """)
-
-
-@contextlib.asynccontextmanager
-async def requeued_job(context):
-    """A Job whose child is queued again behind a live memory holder."""
-    store = job_slots.SlotStore(job_slots.slots_dir())
-    holder_claim = job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=100.0)
-    holder = store.acquire(
-        job_slots.CLASS_MEMORY, pid=os.getpid(), timeout_s=2 * hang_guard_s(), memory=holder_claim
-    )
-    jobs = FastSupervisor()
-    run_id = jobs.submit("lint", requeued_command(context), JOB_TIMEOUT, context=context)
-    try:
-        await wait_until((context.work_dir / "queued").exists)
-        yield jobs, run_id
-    finally:
-        store.release(holder)
-        await stop_jobs(jobs, run_id)
-
-
-@pytest.mark.asyncio
-async def test_cancelled_requeued_job_names_the_requeue(context):
-    async with requeued_job(context) as (jobs, run_id):
-        queued = await jobs.poll(run_id)
-        assert queued.phase.startswith(
-            "QUEUED (position 1): waits to run alone (requeued after out-of-memory)"
-        )
-        assert await jobs.cancel(run_id) == "queued"
-        result = (await jobs.poll(run_id)).result
-        assert result.exit_code == 130
-        assert "while queued again (requeued after out-of-memory)" in result.stderr
-
-
-@pytest.mark.asyncio
-async def test_unrecorded_cancellation_keeps_no_requeue_reason(context, monkeypatch):
-    """A reason saved for a cancellation that never got recorded must not linger."""
-    async with requeued_job(context) as (jobs, run_id):
-
-        async def task_already_finished(*_args):
-            return None
-
-        # Private seams: the stale reason is in-memory state with no public read, and
-        # the race needs the task to finish between withdrawal and cancellation.
-        with monkeypatch.context() as race:
-            race.setattr(jobs, "_cancel_tracked_task", task_already_finished)
-            assert jobs._cancel_waiter(job_records.read_record(run_id, context.jobs_root))
-            assert jobs._requeue_reasons == {run_id: "requeued after out-of-memory"}
-
-            await jobs.cancel(run_id)
-
-            assert jobs._requeue_reasons == {}
-
-
-def test_child_requeued_reads_the_reason_of_its_own_claim(context):
-    store = job_slots.SlotStore(job_slots.slots_dir())
-    claim = {"pid": os.getpid(), "timeout_s": 2 * hang_guard_s(), "memory": _RUN_ALONE}
-    rec = job_records.JobRecord("lint-1", "lint", utc_now_rfc3339(), JOB_TIMEOUT, pid=os.getpid())
-    jobs = JobLifecycle()
-    # Private seam (both ``_child_requeued`` blocks): the budget reset it drives shows
-    # only as elapsed wall time (covered with a controlled clock below).
-    first = store.acquire(job_slots.CLASS_MEMORY, **claim)
-    try:
-        assert jobs._child_requeued(rec) is False  # a first claim must not reset the budget
-    finally:
-        store.release(first)
-    token = store.acquire(
-        job_slots.CLASS_MEMORY, **claim, queue_reason="requeued after out-of-memory"
-    )
-    try:
-        assert jobs._child_requeued(rec) is True  # a Job without a PID owns no claim
-        assert jobs._child_requeued(dataclasses.replace(rec, pid=None)) is False
-    finally:
-        store.release(token)
-
-
 def descendant_command(context):
     descendant_ready = context.work_dir / "descendant"
     child_script = f"""
@@ -753,64 +662,6 @@ async def test_queue_wait_does_not_consume_active_budget(context, monkeypatch):
     assert attempts == [5, 5, 5, 5, 2]
     assert active == [20]
     assert clock.elapsed == 22
-
-
-class _TickedProcess:
-    """A child whose ``wait()`` blocks until the watchdog has sampled *exit_after* times."""
-
-    def __init__(self, exit_after: int):
-        self.exit_after = exit_after
-        self.samples = 0  # one per watchdog loop pass, counted by ``is_queued``
-
-    def is_queued(self) -> bool:
-        self.samples += 1
-        return False
-
-    async def wait(self) -> int:
-        if self.samples >= self.exit_after:
-            return 0
-        await asyncio.sleep(3600)  # cancelled by the watchdog's per-tick timeout
-        return 0
-
-
-@pytest.mark.asyncio
-async def test_requeued_child_gets_its_full_budget_again():
-    ticks_before_requeue = 2
-    ticks_after_requeue = 2
-    # Samples 1..4 are charged ticks; the child exits during the fifth pass.
-    exit_after = ticks_before_requeue + ticks_after_requeue + 1
-    budget = 2.5  # fits either half of the run, never both
-
-    async def run(*, requeue_signal: bool) -> bool:
-        child = _TickedProcess(exit_after)
-        clock_value = 0.0
-
-        def clock() -> float:
-            # Every sample advances one second, so each timed-out tick charges 1.0.
-            nonlocal clock_value
-            clock_value += 1.0
-            return clock_value
-
-        def is_requeued() -> bool:
-            # The claim says "requeued" for the attempt's whole life; the watchdog
-            # first sees it once the killed attempt has used up its two ticks, and
-            # the new claim is granted at once (is_queued stays False throughout).
-            return child.samples >= ticks_before_requeue
-
-        # Private seam: the watchdog takes its clock only here (controlled clock).
-        return await endpoint_process._wait_with_queue_credit(
-            child,
-            budget,
-            child.is_queued,
-            None,
-            tick_seconds=0.001,
-            is_requeued=is_requeued if requeue_signal else None,
-            clock=clock,
-        )
-
-    assert await run(requeue_signal=True) is True
-    # Contrast: without the reset the same sequence overruns the budget.
-    assert await run(requeue_signal=False) is False
 
 
 def _orphan_with_report(context):

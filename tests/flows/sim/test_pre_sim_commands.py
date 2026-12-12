@@ -497,8 +497,8 @@ def test_actual_hook_normalizes_invalid_utf8_output(tmp_path: Path) -> None:
     assert evidence.stderr_tail == "�hook-err\n"
 
 
-def test_pre_sim_commands_do_not_run_after_the_jobs_oom_kill(tmp_path: Path) -> None:
-    """An armed attempt that already had an OOM kill spawns no hook; an unarmed one does."""
+def test_pre_sim_commands_still_run_after_the_jobs_oom_kill(tmp_path: Path) -> None:
+    """A kill of an earlier command stops nothing: the Job's result is its only one."""
     from booley.runtime.endpoint_execution import job_attempt, note_job_oom_kill
 
     handle = _handle(tmp_path)
@@ -518,17 +518,8 @@ def test_pre_sim_commands_do_not_run_after_the_jobs_oom_kill(tmp_path: Path) -> 
             run_cwd=Path("run"),
         )
 
-    with job_attempt(stop_on_oom=True):
-        note_job_oom_kill()
-        stopped = run_hook()
-    assert stopped is not None
-    assert stopped.status == "failed"
-    assert "OOM-killed" in stopped.detail
-    assert not marker.exists()
-
-    # Contrast: the attempt that will not be requeued still runs its hook after a kill.
-    with job_attempt(stop_on_oom=False):
-        note_job_oom_kill()
+    with job_attempt():
+        note_job_oom_kill("make (sim_build, Target demo)")
         ran = run_hook()
     assert ran is not None and ran.status == "passed", ran
     assert marker.exists()
