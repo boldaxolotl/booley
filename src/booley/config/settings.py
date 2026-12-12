@@ -158,19 +158,6 @@ class RetentionConfig:
         return cls.parse(data)
 
 
-def _retention_days(section: Mapping[str, Any], key: str, default: int) -> int:
-    """The whole number of days (0 or more) *key* of ``[retention]`` holds, or *default*."""
-    days = section.get(key, default)
-    message = f"[retention].{key} must be a whole number of days, 0 or more; got {days!r}"
-    try:
-        days = require_int(days, field=f"[retention].{key}")
-    except BoundaryError as exc:
-        raise RetentionConfigError(message) from exc
-    if days < 0:
-        raise RetentionConfigError(message)
-    return days
-
-
 # --- Host-owned [sandbox] config compatibility exports ---
 
 from .host_config import DEFAULT_IDLE_TIMEOUT_SECONDS as DEFAULT_INTERACTIVE_IDLE_TIMEOUT_S  # noqa: F401 - compatibility re-export
