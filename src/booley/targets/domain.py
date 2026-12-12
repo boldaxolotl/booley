@@ -203,9 +203,6 @@ def _immutable_value(value: object) -> object:
 
 def flow_can_drive(flow: str, target: TargetRef | TargetHandle) -> bool:
     """Return whether a Booley Flow can drive a declared Target."""
-    from booley.targets.flow_names import canonical
-
-    flow = canonical(flow)
     if flow not in TARGET_AWARE_FLOWS:
         raise ValueError(
             f"{flow!r} is not a target-aware Booley Flow; "

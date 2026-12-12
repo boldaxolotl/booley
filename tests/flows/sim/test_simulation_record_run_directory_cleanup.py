@@ -432,7 +432,7 @@ _OWN = ""
 def _interrupted_attempt(simulation_json: Path) -> dict[str, object]:
     """The identity and run directory of the attempt ``simulation.json`` left running."""
     checkpoint = json.loads(simulation_json.read_bytes())["checkpoint"]
-    (item,) = [item for item in checkpoint["work_items"] if item.get("active_attempt")]
+    (item,) = [item for item in checkpoint["work_item_states"] if item.get("active_attempt")]
     return {
         **item["active_attempt"],
         "simulation_record_id": checkpoint["simulation_record_id"],
@@ -848,7 +848,7 @@ def test_sweep_leaves_a_record_without_interrupted_attempts_alone(
     current, leftover = _sweep_beside_killed_record(tmp_path, monkeypatch)
     for sim_json in current.parent.rglob("simulation.json"):
         doc = json.loads(sim_json.read_text(encoding="utf-8"))
-        for item in doc["checkpoint"]["work_items"]:
+        for item in doc["checkpoint"]["work_item_states"]:
             item.update(state="pending", attempt_count=0, active_attempt=None)
         sim_json.write_bytes(json.dumps(doc).encode("utf-8"))
 

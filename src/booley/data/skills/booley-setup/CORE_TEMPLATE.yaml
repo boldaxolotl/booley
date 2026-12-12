@@ -113,7 +113,7 @@ targets:
     flow_options: {tool: verible, booley: {doctor: [lint]}}
     filesets: [rtl]
     toplevel: dut
-  synth_dut:                 # asic_synthesize (an fpga_impl target would be `fpga_dut`)
+  synth_dut:                 # synth (an fpga target would be `fpga_dut`)
     flow: generic
     flow_options: {tool: yosys, arch: xilinx, booley: {doctor: [synth]}}
                              # Every Doctor-marked synth Target is deep-run;

@@ -66,6 +66,9 @@ def test_refusal_precedes_build_timeout(
         pytest.param('[flows.sim]\npre_run_commands = "make -C tests build"\n', id="bare-string"),
         pytest.param('[flows.sim]\npre_run_commands = ["make", 3]\n', id="non-string-entry"),
         pytest.param('[flows.sim]\npre_sim_concurrency = "bogus"\n', id="pre-sim-concurrency"),
+        pytest.param(
+            '[flows.sim]\npre_sim_build_access = "legacy-per-test"\n', id="legacy-per-test"
+        ),
     ],
 )
 def test_invalid_pre_run_commands_refuse_in_preflight(

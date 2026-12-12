@@ -303,7 +303,7 @@ async def _assert_server_one(client, calls: list[mcp_runner_fake.RunnerCall]) ->
     assert "reviewer" in listed
     assert "booley_review" not in listed
 
-    with pytest.raises(MCPError, match="Unknown MCP tool"):
+    with pytest.raises(MCPError, match=r"Unknown MCP tool: added_flow\. Available tools:"):
         await client.call_tool("added_flow", {})
     with pytest.raises(MCPError, match="Unknown MCP tool"):
         await client.call_tool("booley_review", {})

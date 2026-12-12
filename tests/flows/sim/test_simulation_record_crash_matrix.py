@@ -34,8 +34,8 @@ from booley.flows.sim.record.coordinator import (
     SimulationRecordPolicy,
 )
 from booley.flows.sim.record.coverage_execution import CoverageAggregateExecutor
-from booley.flows.sim.record.model import create_simulation_record_plan
-from booley.flows.sim.record.planning import finalize_manifest
+from booley.flows.sim.record.model import SimulationRecordManifest, create_simulation_record_plan
+from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
 from booley.flows.sim.record_reports import write_compatibility_projection
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.simulation_record_test_support import (
@@ -277,9 +277,10 @@ def test_serial_publication_boundary_resume_matrix(
     # The route axis must really reach its build: private builds live under the attempt.
     private_builds = list(store.root.glob("work-items/*/attempts/*/private-build"))
     assert bool(private_builds) == (route == "private")
-    from booley.flows.sim.record.codec import MANIFEST_SCHEMA, RESULT_SCHEMA
+    from booley.flows.sim.record.codec import RESULT_SCHEMA
+    from booley.flows.sim.record.projection import SIMULATION_CHECKPOINT_SCHEMA
 
-    assert recorded_manifest(store).document["$schema"] == MANIFEST_SCHEMA
+    assert recorded_manifest(store).document["$schema"] == SIMULATION_CHECKPOINT_SCHEMA
     committed = committed_results(store)
     assert len(committed) == len(manifest.document["work_items"])
     full = {result.document["work_item_id"]: result.document for result in handed}
@@ -828,8 +829,8 @@ def test_invalid_committed_result_fails_closed_before_executor_entry(tmp_path: P
     ).publish_initial()
     sim_json = store.root.parent / "simulation.json"
     doc = json.loads(sim_json.read_text(encoding="utf-8"))
-    doc["checkpoint"]["work_items"][0]["state"] = "complete"
-    doc["checkpoint"]["work_items"][0]["result"] = None
+    doc["checkpoint"]["work_item_states"][0]["state"] = "complete"
+    doc["checkpoint"]["work_item_states"][0]["result"] = None
     sim_json.write_text(json.dumps(doc), encoding="utf-8")
     entered: list[str] = []
 
@@ -1221,21 +1222,21 @@ def test_checkpoint_decode_and_active_attempt_guards(tmp_path: Path) -> None:
     bad_digest = json.loads(json.dumps(base_doc))
     bad_digest["checkpoint"]["manifest_sha256"] = "0" * 64
     with pytest.raises(SimulationRecordIntegrityError, match="digest disagrees"):
-        cp_mod.checkpoint_manifest(cp_mod.decode_simulation_checkpoint(bad_digest))
+        cp_mod.decode_simulation_checkpoint(bad_digest)
 
     bad_act = json.loads(json.dumps(base_doc))
-    bad_act["checkpoint"]["work_items"][0].update(
+    bad_act["checkpoint"]["work_item_states"][0].update(
         state="running", attempt_count=1, active_attempt={}
     )
     with pytest.raises(SimulationRecordIntegrityError, match="active_attempt missing"):
         cp_mod.decode_simulation_checkpoint(bad_act)
 
     omitted_act = json.loads(json.dumps(base_doc))
-    omitted_act["checkpoint"]["work_items"][0].update(state="running", attempt_count=1)
-    omitted_act["checkpoint"]["work_items"][0].pop("active_attempt")
+    omitted_act["checkpoint"]["work_item_states"][0].update(state="running", attempt_count=1)
+    omitted_act["checkpoint"]["work_item_states"][0].pop("active_attempt")
     rec_omitted = cp_mod.decode_simulation_checkpoint(omitted_act)
     assert rec_omitted.interrupted == (manifest.document["work_items"][0]["work_item_id"],)
-    cp_mod._reconcile_items(omitted_act["checkpoint"]["work_items"], rec_omitted.items)
+    cp_mod._reconcile_items(omitted_act["checkpoint"]["work_item_states"], rec_omitted.items)
 
     sim_json.write_text('{"corrupt":', encoding="utf-8")
     with pytest.raises(SimulationRecordIntegrityError):
@@ -1271,6 +1272,14 @@ def test_coordinator_coexistence_symlink_and_v4_guards(tmp_path: Path) -> None:
         coord_mod._recover_final_checkpoint(store, manifest)
     mismatch = json.loads(json.dumps(base_doc))
     mismatch["checkpoint"]["simulation_record_id"] = "00000000-0000-4000-8000-000000000000"
+    mismatch["checkpoint"]["manifest_sha256"] = manifest_digest(
+        SimulationRecordManifest(
+            dict(
+                manifest.document,
+                simulation_record_id=mismatch["checkpoint"]["simulation_record_id"],
+            )
+        )
+    )
     sim_json.write_text(json.dumps(mismatch), encoding="utf-8")
     with pytest.raises(SimulationRecordIntegrityError, match="disagrees with manifest"):
         coord_mod._recover_final_checkpoint(store, manifest)

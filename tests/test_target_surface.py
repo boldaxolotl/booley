@@ -7,12 +7,16 @@ import re
 import subprocess
 import sys
 import textwrap
+import time
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
 
 from booley.core import doctor_selftest
 from booley.core.checkout_role import SourceCheckoutProjectError
+from booley.core.file_lock import LockContentionError, acquire_file_lock
+from booley.core.timefmt import parse_timestamp
 from booley.flows.synth.recipe import synth_target_tools
 from booley.harness import targets_view
 from booley.targets import target_surface
@@ -583,9 +587,10 @@ class TestFilterSurface:
         assert tuple(filter_surface(surface, for_flow="sim").entries()) == (handle,)
         assert not tuple(filter_surface(surface, for_flow="lint").entries())
 
-    def test_for_flow_rejects_non_flow(self, project: Path):
+    @pytest.mark.parametrize("name", ["reviewer", "asic_synthesize", "fpga_impl", "simulate"])
+    def test_for_flow_rejects_non_flow(self, project: Path, name: str):
         with pytest.raises(ValueError, match=", ".join(TARGET_AWARE_FLOWS)):
-            filter_surface(collect_surface(project), for_flow="reviewer")
+            filter_surface(collect_surface(project), for_flow=name)
 
     def test_observations_survive_filtering(self, project: Path):
         original = collect_surface(project)
@@ -812,6 +817,17 @@ class TestDetail:
         assert any(line.endswith("(none)") and "parameters" in line for line in lines)
         assert any("cocotb" in line and "tb_alpha_tests" in line for line in lines)
 
+    def test_resolved_half_reports_an_unleasable_tree(self, project: Path):
+        _touch(project, "alpha/rtl/alpha.sv", "alpha/tb/tb_alpha.sv")
+        locks = project / ".booley/build/edalize/targets/.locks"
+        locks.parent.mkdir(parents=True, exist_ok=True)
+        locks.write_bytes(b"a file where the lock folder belongs\n")
+
+        payload = detail_payload(project, "sim", runner=fusesoc_setup_runner(edams={}))
+
+        assert "cannot lease" in payload["resolved_error"]
+        assert "resolved" not in payload
+
     def test_resolved_half_reads_edam(self, project: Path):
         _touch(project, "alpha/rtl/alpha.sv", "alpha/tb/tb_alpha.sv")
         edam_text = textwrap.dedent(
@@ -831,10 +847,22 @@ class TestDetail:
         )
         edam = ("acme_ip_alpha_1.0/sim/acme_ip_alpha_1.0.eda.yml", edam_text)
 
-        payload = detail_payload(
-            project, "sim", runner=fusesoc_setup_runner(edams={"acme:ip:alpha:1.0": edam})
-        )
+        setup = fusesoc_setup_runner(edams={"acme:ip:alpha:1.0": edam})
+        locks = project / ".booley/build/edalize/targets/.locks"
+        leased: list[bool] = []
 
+        def runner(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            with (locks / "sim.lock").open("a+b") as probe, suppress(LockContentionError):
+                acquire_file_lock(probe, preserve_contents=True)
+                leased.append(False)
+            leased.append(True)
+            return setup(cmd, **kwargs)
+
+        payload = detail_payload(project, "sim", runner=runner)
+
+        assert leased == [True]
+        stamp = (locks / "sim.last-used").read_text("ascii").strip()
+        assert abs(parse_timestamp(stamp).timestamp() - time.time()) < 60
         resolved = payload["resolved"]
         assert resolved["toplevel"] == "tb_alpha"
         assert resolved["eda_tool"] == "verilator"

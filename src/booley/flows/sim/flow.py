@@ -23,6 +23,7 @@ from typing import Any, ClassVar, cast
 
 from booley.config.feature_flags import enabled_features, feature_enabled
 from booley.config.project_config import lookup_target_section
+from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
 from booley.core.file_lock import LockContentionError
 from booley.flows import state_retention
@@ -42,6 +43,7 @@ from booley.flows.sim.acceptance import publish_simulation_record_projections
 from booley.flows.sim.bwave_registration import register_trace_sessions
 from booley.flows.sim.cli import SimArguments
 from booley.flows.sim.config import (
+    resolve_pre_sim_build_access,
     resolve_pre_sim_commands,
     resolve_pre_sim_concurrency,
     resolve_sim_build_timeout_ms,
@@ -503,12 +505,22 @@ class SimulateFlow(
 
     def _prepare_resume(self, manifest: Path) -> PreparedSimulationEndpoint | EndpointOutcome:
         """A resume replays its manifest instead of running the shared preamble."""
+        if (refusal := self._build_access_refusal()) is not None:
+            return refusal
         resume = validate_resume_manifest(manifest, project_root=Path(self.args.work_dir))
         if (refusal := self._refuse_coverage_resume(resume)) is not None:
             return refusal
         selected, test_names_map = self._replay_simulation_record(resume)
         self._validate_simulation_knobs()
         return PreparedSimulationEndpoint(resume.target_handles, resume, selected, test_names_map)
+
+    def _build_access_refusal(self) -> EndpointOutcome | None:
+        """Refuse the Pre-Sim build access Doctor fails, before any mode or resume builds."""
+        try:
+            resolve_pre_sim_build_access(self.args.work_dir)
+        except BoundaryError as exc:
+            return EndpointOutcome(exit_code=EXIT_ERROR, report_text=f"sim: {exc}", refused=True)
+        return None
 
     def _validate_simulation_knobs(self) -> None:
         """Raise on a malformed budget, Pre-Sim Commands, or custom-metrics knob before any spawn."""
@@ -532,6 +544,8 @@ class SimulateFlow(
 
     def _refuse_request(self, handles: tuple[TargetHandle, ...]) -> EndpointOutcome | None:
         """Mode arguments, then a simulate run's test selection, knobs and coverage preflight."""
+        if (refusal := self._build_access_refusal()) is not None:
+            return refusal
         coverage = getattr(self.args, "coverage", False)
         simulates = self._mode is SimulationMode.SIMULATE
         if coverage and not simulates:

@@ -866,7 +866,7 @@ def test_report_dir_values_that_stay_valid(value: str, as_posix: bool) -> None:
     assert _parse_report_dir(value, as_posix=as_posix).report_dir == flavour(value)
 
 
-@pytest.mark.parametrize("run_id", ["simulate-20260716T120000-1", None], ids=["set", "unset"])
+@pytest.mark.parametrize("run_id", ["sim-20260716T120000-1", None], ids=["set", "unset"])
 def test_run_id_from_env_lands_in_report(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_id: str | None
 ) -> None:

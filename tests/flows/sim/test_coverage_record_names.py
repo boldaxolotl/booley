@@ -391,7 +391,7 @@ def _evidence_kind_refusal(run: CoverageInvocation) -> str:
     sim_path = genuine.simulation_path
     original = sim_path.read_bytes()
     doc = json.loads(original)
-    for item in doc["checkpoint"]["work_items"]:
+    for item in doc["checkpoint"]["work_item_states"]:
         if item["work_item_id"] == genuine.work_item_id:
             item["result"]["evidence"] = [
                 {**ev, "kind": "coverage_campaign_manifest"}

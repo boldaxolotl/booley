@@ -17,22 +17,21 @@ from booley.flows.sim.record_files import read_json_object
 from booley.flows.sim.record_reports import report_link_ancestor
 
 from .codec import (
-    MANIFEST_SCHEMA,
+    FrozenJson,
     OlderBooleyRecordError,
     SimulationRecordIntegrityError,
     canonical_json_bytes,
-    decode_simulation_record_manifest,
     raise_if_retired,
 )
 from .model import SimulationAttempt, SimulationRecordManifest, SimulationResult
-from .planning import manifest_digest
+from .planning import PLAN_FIELDS, manifest_digest
 from .projection import (
     READABLE_PROJECTION_SCHEMAS,
     SIMULATION_CHECKPOINT_SCHEMA,
     SIMULATION_PROJECTION_SCHEMA,
 )
 
-CHECKPOINT_MAX_BYTES = 64 * 1024 * 1024  # 16 MiB manifest + 1,000 results + 4,000 observations
+CHECKPOINT_MAX_BYTES = 64 * 1024 * 1024  # 16 MiB plan + 1,000 results + 4,000 observations
 _MAX_INLINE_EVIDENCE_BYTES = 4 * 1024
 _MAX_INLINE_DIAGNOSTICS_BYTES = 4 * 1024
 _REQUIRED_EVIDENCE_KINDS = frozenset(
@@ -63,6 +62,7 @@ class CheckpointRecovery:
     coverage_reference: Mapping[str, object] | None
     items: tuple[CheckpointWorkItemRecovery, ...]
     document: Mapping[str, object]
+    plan: SimulationRecordManifest
 
     @property
     def completed(self) -> tuple[str, ...]:
@@ -169,11 +169,13 @@ def _result_doc(result: SimulationResult | Mapping[str, object]) -> dict[str, ob
 def _build_payload(manifest: SimulationRecordManifest, checkout_root: Path) -> dict[str, object]:
     p = cast(dict[str, object], _thaw(manifest.document))
     base = {"state": "pending", "attempt_count": 0, "active_attempt": None, "result": None}
-    p["$schema"] = SIMULATION_CHECKPOINT_SCHEMA
     p["manifest_sha256"] = manifest_digest(manifest)
     p["checkout_root"] = str(checkout_root.resolve())
-    p["work_items"] = [it | base for it in cast(list[dict[str, object]], p["work_items"])]
     p["coverage_reference"] = None
+    p["work_item_states"] = [
+        {"work_item_id": it["work_item_id"]} | base
+        for it in cast(list[dict[str, object]], p["work_items"])
+    ]
     return p
 
 
@@ -211,8 +213,27 @@ def _decode_item(raw: object) -> CheckpointWorkItemRecovery:
     return CheckpointWorkItemRecovery(wid, st, n, act, res)
 
 
-_CHECKPOINT_ENVELOPE_KEYS = frozenset({"manifest_sha256", "checkout_root", "coverage_reference"})
-_CHECKPOINT_ITEM_KEYS = frozenset({"state", "attempt_count", "active_attempt", "result"})
+def _decode_plan(
+    cp: Mapping[str, object],
+) -> tuple[SimulationRecordManifest, tuple[CheckpointWorkItemRecovery, ...]]:
+    """The digest-checked frozen plan in the checkpoint's top-level fields, and its run state."""
+    missing = sorted(PLAN_FIELDS - set(cp))
+    if missing:
+        raise SimulationRecordIntegrityError(f"checkpoint lacks required plan fields {missing}")
+    plan = SimulationRecordManifest(
+        cast(Mapping[str, FrozenJson], {k: cp[k] for k in PLAN_FIELDS})
+    )
+    if manifest_digest(plan) != cp.get("manifest_sha256"):
+        raise SimulationRecordIntegrityError("simulation.json checkpoint plan digest disagrees")
+    states = boundary.require_list(cp.get("work_item_states"), field="work_item_states")
+    items = tuple(_decode_item(i) for i in states)
+    planned = [
+        boundary.require_dict(w, field="work item").get("work_item_id")
+        for w in boundary.require_list(cp["work_items"], field="work_items")
+    ]
+    if [i.work_item_id for i in items] != planned:
+        raise SimulationRecordIntegrityError("checkpoint work item states disagree with plan")
+    return plan, items
 
 
 def decode_simulation_checkpoint(document: Mapping[str, object]) -> CheckpointRecovery:
@@ -230,39 +251,19 @@ def decode_simulation_checkpoint(document: Mapping[str, object]) -> CheckpointRe
         if cp.get("$schema") != SIMULATION_CHECKPOINT_SCHEMA:
             raise SimulationRecordIntegrityError("unsupported simulation checkpoint schema")
         complete = boundary.require_bool_value(env.get("complete"), field="complete")
-        raw_items = boundary.require_list(cp.get("work_items"), field="work_items")
+        plan, items = _decode_plan(cp)
         return CheckpointRecovery(
             rstr(cp.get("simulation_record_id"), field="simulation_record_id"),
             rstr(cp.get("manifest_sha256"), field="manifest_sha256"),
             rstr(cp.get("checkout_root"), field="checkout_root"),
             complete,
             _optional_mapping(cp.get("coverage_reference"), field="coverage_reference"),
-            tuple(_decode_item(i) for i in raw_items),
+            items,
             cp,
+            plan,
         )
     except boundary.BoundaryError as exc:
         raise SimulationRecordIntegrityError(str(exc)) from exc
-
-
-def checkpoint_manifest(recovery: CheckpointRecovery) -> SimulationRecordManifest:
-    """Reconstruct and verify the canonical manifest stored in *recovery*."""
-    doc = {k: _thaw(v) for k, v in recovery.document.items() if k not in _CHECKPOINT_ENVELOPE_KEYS}
-    doc["$schema"] = MANIFEST_SCHEMA
-    raw_items = doc.get("work_items")
-    if not isinstance(raw_items, list):
-        raise SimulationRecordIntegrityError("checkpoint work_items must be a list")
-    doc["work_items"] = [
-        {k: v for k, v in item.items() if k not in _CHECKPOINT_ITEM_KEYS}
-        if isinstance(item, Mapping)
-        else item
-        for item in raw_items
-    ]
-    manifest = decode_simulation_record_manifest(canonical_json_bytes(doc))
-    if manifest_digest(manifest) != recovery.manifest_sha256:
-        raise SimulationRecordIntegrityError(
-            "simulation.json checkpoint manifest digest disagrees"
-        )
-    return manifest
 
 
 def recover_simulation_checkpoint(path: Path) -> CheckpointRecovery:
@@ -381,7 +382,7 @@ class SimulationCheckpointWriter:
         self._path, self._envelope = path, envelope
         self._lock, self.needs_sync = threading.Lock(), needs_sync
         cp = cast(dict[str, object], envelope["checkpoint"])
-        self._items = cast(list[dict[str, object]], cp["work_items"])
+        self._items = cast(list[dict[str, object]], cp["work_item_states"])
         self._index_by_id = {cast(str, it["work_item_id"]): i for i, it in enumerate(self._items)}
 
     @classmethod
@@ -400,7 +401,7 @@ class SimulationCheckpointWriter:
             existing_env, path, simulation_record_id=rid, manifest_sha256=manifest_digest(manifest)
         )
         cp = existing if existing is not None else _build_payload(manifest, checkout_root)
-        items = cast(list[dict[str, object]], cp["work_items"])
+        items = cast(list[dict[str, object]], cp["work_item_states"])
         reconciled = _reconcile_items(items, recovery_items)
         complete_on_disk = (
             existing_env is not None

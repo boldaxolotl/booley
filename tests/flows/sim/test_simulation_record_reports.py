@@ -201,8 +201,8 @@ def _mark_checkpoint_interrupted(original) -> None:
     sim_json = original.target_root / "simulation.json"
     doc = json.loads(sim_json.read_text(encoding="utf-8"))
     doc["complete"] = False
-    doc["checkpoint"]["work_items"][0]["state"] = "running"
-    doc["checkpoint"]["work_items"][0]["result"] = None
+    doc["checkpoint"]["work_item_states"][0]["state"] = "running"
+    doc["checkpoint"]["work_item_states"][0]["result"] = None
     sim_json.write_text(json.dumps(doc), encoding="utf-8")
 
 

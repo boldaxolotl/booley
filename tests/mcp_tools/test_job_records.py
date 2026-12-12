@@ -141,7 +141,7 @@ def test_parse_stamp(stamp: object, parses: bool) -> None:
 
 def test_write_then_read(_jobs_env) -> None:
     rec = jobrec.JobRecord(
-        run_id="simulate-x-1",
+        run_id="sim-x-1",
         endpoint="sim",
         started_at=_STARTED,
         timeout_s=1290,
@@ -173,9 +173,9 @@ def test_write_then_read(_jobs_env) -> None:
     got = jobrec.read_record(rec.run_id, root=_jobs_env)
     assert got is not None and got.status == jobrec.STATUS_DONE
     assert not list(_jobs_env.glob("*.tmp"))
-    jobrec.write_record(_rec(run_id="simulate-x-2"), root=_jobs_env)
+    jobrec.write_record(_rec(run_id="sim-x-2"), root=_jobs_env)
     run_ids = {r.run_id for r in jobrec.list_records(root=_jobs_env)}
-    assert run_ids == {"simulate-x-1", "simulate-x-2"}
+    assert run_ids == {"sim-x-1", "sim-x-2"}
 
 
 @pytest.mark.parametrize("content", [None, "{not json"], ids=["missing", "malformed"])

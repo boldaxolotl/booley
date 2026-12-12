@@ -138,7 +138,7 @@ def _target(name: str, **fields: Any) -> dict[str, Any]:
             set(),
             id="non-fpga-axis-with-vivado",
         ),
-        # Generators run at resolution time (in-sandbox), so fpga_impl may use them.
+        # Generators run at resolution time (in-sandbox), so fpga may use them.
         pytest.param(
             "impl",
             {"flow": "generic", "flow_options": {"tool": "vivado"}, "generate": ["make_xdc"]},

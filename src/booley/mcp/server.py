@@ -314,7 +314,7 @@ async def _call_application_tool(
         payload = application.finalize(payload, request)
         return _sdk_tool_result(payload)
     except UnknownMcpToolError as exc:
-        raise MCPError(INVALID_PARAMS, f"Unknown MCP tool: {exc.name}") from None
+        raise MCPError(INVALID_PARAMS, str(exc)) from None
     except MCPError:
         raise
     except BooleyLayoutError as exc:
@@ -420,9 +420,7 @@ def _build_sdk_server(
     ) -> CallToolResult | InputRequiredResult:
         lifetime.mark_mcp_endpoint_start()
         try:
-            from booley.targets.flow_names import canonical
-
-            if canonical(params.name) not in _BOUNDARY_EXEMPT_TOOLS:
+            if params.name not in _BOUNDARY_EXEMPT_TOOLS:
                 try:
                     _validate_project_boundary(validate_project)
                 except OldBooleyLayoutError as exc:

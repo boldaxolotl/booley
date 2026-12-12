@@ -264,7 +264,7 @@ class TestRunSubprocess:
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group semantics")
     def test_cancellation_kills_process_group(self, tmp_path):
         """Interrupting a MCP tool cancels this coroutine; the whole subprocess
-        group must be reaped so an interrupted `simulate` can't leave an
+        group must be reaped so an interrupted `sim` can't leave an
         orphaned simulator holding the sim lock.
         """
         started = tmp_path / "started"
@@ -692,6 +692,12 @@ _EXPOSURES = {
         True,
     ),
     "nested": (_NESTED, ["sim"], ["reviewer"], False),
+    "retired-names": (
+        {**_DEV, "BOOLEY_MCP_TOOLS": "simulate,asic_synthesize,fpga_impl"},
+        [],
+        ["sim", "synth", "fpga"],
+        True,
+    ),
 }
 
 

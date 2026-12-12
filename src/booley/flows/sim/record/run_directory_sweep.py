@@ -31,7 +31,6 @@ from booley.flows.sim.record_reports import (
 from .checkpoint import (
     CHECKPOINT_MAX_BYTES,
     CheckpointRecovery,
-    checkpoint_manifest,
     probe_checkpoint_envelope,
     probe_simulation_checkpoint,
 )
@@ -193,7 +192,7 @@ def _sweep_record(checkpoint: Path, project_data: Path, main_dir: Path) -> bool:
     recovery = probe_simulation_checkpoint(checkpoint)
     if recovery is None or recovery.complete:
         return True
-    manifest = checkpoint_manifest(recovery)
+    manifest = recovery.plan
     workload = cast(Mapping[str, object], manifest.document["workload"])
     if cast(Mapping[str, object], workload["run_cwd"])["kind"] == "literal":
         return True  # a literal run_cwd is never owned: nothing to remove

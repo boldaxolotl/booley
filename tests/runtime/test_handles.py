@@ -16,10 +16,10 @@ STAMP = "2026-10-14T10:00:00Z"
 
 def test_job_kinds_and_project_wide_counter(tmp_path_factory):
     for prefix, endpoints in {
-        "SIM": ("sim", "simulate", "sim_baseline"),
-        "SYN": ("asic_synthesize", "synth"),
+        "SIM": ("sim", "sim_baseline"),
+        "SYN": ("synth",),
         "LINT": ("lint", "lint_rtl"),
-        "FPGA": ("fpga_impl", "fpga"),
+        "FPGA": ("fpga",),
         "MEAS": ("measure",),
         "MUT": ("mutation",),
         "JOB": ("custom", "reviewer"),

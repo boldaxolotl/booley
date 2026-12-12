@@ -904,22 +904,6 @@ def test_settle_decides_the_outcome_from_the_record(
 
 
 @linux_only
-def test_legacy_flow_spelling_is_reported_under_its_canonical_name(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from booley.harness.checkout_flow import CheckoutFlowStatus, run_checkout_flow
-    from booley.targets import flow_names
-
-    monkeypatch.setitem(flow_names.LEGACY_TO_CANONICAL, "checkout_legacy", FLOW)
-
-    result = run_checkout_flow(world.request("pass", flow="checkout_legacy"))
-
-    assert result.status is CheckoutFlowStatus.PASSED
-    (report,) = result.reports
-    assert report.parent.parent.name == FLOW
-
-
-@linux_only
 def test_child_selects_the_checkout_explicitly(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:

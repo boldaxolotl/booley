@@ -15,7 +15,7 @@ from typing import Any, Final
 
 from booley.config import flow_knobs
 from booley.core.boundary import BoundaryError, require_positive_int
-from booley.targets.flow_names import canonical, config_section
+from booley.targets.flow_names import config_section
 
 _BUILTIN_TIMEOUT_DEFAULTS_MS: Final[Mapping[str, int]] = MappingProxyType(
     {"sim": 600_000, "lint": 120_000, "synth": 1_800_000, "fpga": 7_200_000, "mutation": 1_800_000}
@@ -23,10 +23,9 @@ _BUILTIN_TIMEOUT_DEFAULTS_MS: Final[Mapping[str, int]] = MappingProxyType(
 
 
 def default_timeout_ms(flow_name: str) -> int:
-    """Return the canonical default timeout for a shipped Flow."""
-    name = canonical(flow_name)
+    """Return the default timeout for a shipped Flow."""
     try:
-        return _BUILTIN_TIMEOUT_DEFAULTS_MS[name]
+        return _BUILTIN_TIMEOUT_DEFAULTS_MS[flow_name]
     except KeyError as exc:
         raise BoundaryError(f"{flow_name!r} is not a built-in Flow") from exc
 
@@ -46,9 +45,8 @@ def resolve_timeout_ms(flow_name: str, work_dir: Path | None, requested: Any) ->
 
     config = load_rtl_config(work_dir or Path.cwd()) or {}
     flows = config.get("flows", {})
-    name = canonical(flow_name)
-    section = config_section(flows, name) if isinstance(flows, dict) else {}
-    configured = flow_knobs.timeout_ms(name, section, field)
+    section = config_section(flows, flow_name) if isinstance(flows, dict) else {}
+    configured = flow_knobs.timeout_ms(flow_name, section, field)
     return default_timeout_ms(flow_name) if configured is None else configured
 
 
