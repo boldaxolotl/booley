@@ -58,6 +58,7 @@ from booley.runtime.images.image_contract import (
     build_contract_labels,
     compute_input_hash,
     packaged_layer_inputs,
+    read_iidfile,
     repo_layer_inputs,
 )
 from booley.runtime.images.image_lifecycle import (
@@ -196,6 +197,7 @@ class _DockerBuildSpec:
     dockerfile: Path
     context: Path
     exists: bool
+    iidfile: Path
     image: str = BASE_IMAGE
     build_note: str = "this can take 20-30 minutes on first build"
     build_contexts: tuple[tuple[str, str], ...] = ()
@@ -455,7 +457,7 @@ def _docker_build_command(spec: _DockerBuildSpec) -> list[str]:
     build_cmd += spec.build_args
     for name, source in sorted(spec.build_contexts):
         build_cmd += ["--build-context", f"{name}={source}"]
-    build_cmd += ["-t", spec.image, "-f", str(spec.dockerfile), str(spec.context)]
+    build_cmd += ["--iidfile", str(spec.iidfile), "-f", str(spec.dockerfile), str(spec.context)]
     return build_cmd
 
 
@@ -545,7 +547,7 @@ def required_capacity_gib(lifecycle_plan: LifecyclePlan) -> int | None:
 
 
 class _IncrementalBuildAdapter:
-    """Build role-specific candidates without moving managed image tags."""
+    """Build role-specific images untagged, by ``--iidfile``, without moving managed tags."""
 
     def __init__(
         self,
@@ -566,9 +568,7 @@ class _IncrementalBuildAdapter:
 
         self.source_root = booley.version_attribution.source_root
 
-    def prepare(
-        self, node: ImageNode, *, candidate_reference: str, parent_reference: str | None
-    ) -> str:
+    def prepare(self, node: ImageNode, *, parent_reference: str | None, iidfile: Path) -> str:
         if node.role is ImageRole.RUNTIME_BASE:
             return self._acquire_runtime_base(node)
         if node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
@@ -579,12 +579,16 @@ class _IncrementalBuildAdapter:
                 f"could not resolve prepared parent {parent_reference!r} for {node.reference}"
             )
         self._materialize_managed_project_recipe(node)
-        self._build_role(node, candidate_reference, parent_reference, parent_id)
-        if self.docker.image_id(candidate_reference) is None:
-            raise ImageLifecycleError(f"candidate build produced no image {candidate_reference!r}")
+        self._build_role(node, iidfile, parent_reference, parent_id)
+        try:
+            built = read_iidfile(iidfile)
+        except ImageContractError as exc:
+            raise ImageLifecycleError(
+                f"{node.reference} build produced no image ID: {exc}"
+            ) from exc
         if node.manual_parent is not None:
-            self._verify_manual_ancestry(candidate_reference, parent_id)
-        return candidate_reference
+            self._verify_manual_ancestry(built, parent_id)
+        return built
 
     def _acquire_runtime_base(self, node: ImageNode) -> str:
         """Host Bootstrap reuses a provenance-matching runtime base or builds one."""
@@ -654,7 +658,7 @@ class _IncrementalBuildAdapter:
                     raise ImageLifecycleError(str(exc)) from exc
 
     def _build_role(
-        self, node: ImageNode, candidate: str, parent_reference: str | None, parent_id: str | None
+        self, node: ImageNode, iidfile: Path, parent_reference: str | None, parent_id: str | None
     ) -> None:
         root = self.source_root
         build_context, contexts, build_args = self._role_build_inputs(node, root, parent_reference)
@@ -663,7 +667,8 @@ class _IncrementalBuildAdapter:
                 dockerfile=recipe,
                 context=prepared_context,
                 exists=False,
-                image=candidate,
+                iidfile=iidfile,
+                image=node.reference,
                 build_contexts=contexts,
                 build_args=build_args,
                 parent_artifact=parent_id,

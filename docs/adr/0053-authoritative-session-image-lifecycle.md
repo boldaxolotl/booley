@@ -46,12 +46,18 @@ schema are stale. Live callers temporarily remain on schema v3 until Wave 5a
 
 ## Untagged staging, revalidation, and tag adoption
 
-Builds stage untagged via `docker build --iidfile`. After verifying the built
-image ID, Booley revalidates staged layers and reused managed ancestors before
-downtime to catch edited recipes, changed contexts, or retagged parents before
-mutating any live tag. Adoption applies `docker tag <iid> <managed-tag>`
-parent-before-child; on failure, Booley restores prior tag IDs and removes new
-tags in reverse order.
+Builds stage untagged via `docker build --iidfile` and are verified by image
+ID. Reuse pins an existing image by ID, and a release pull keeps only its
+registry tag, so neither creates a tag. BuildKit cannot read an untagged image
+as a build parent, and removing an image's last tag deletes it. So a staged
+layer that a later build in the same run uses as its parent gets one transient
+tag, held until the run adopts or discards that layer. The tag is recorded
+first, so the next run releases it after a crash. Before downtime, Booley
+re-runs the currency check on every staged and reused layer: edited recipes or
+contexts, retagged parents, drifted reused ancestors, and vanished staged
+images stop the run before any live tag moves. Adoption applies
+`docker tag <iid> <managed-tag>` parent-before-child; on failure, Booley
+restores prior tag IDs and removes new tags in reverse order.
 
 ## Managed-tag ownership and Project purge
 

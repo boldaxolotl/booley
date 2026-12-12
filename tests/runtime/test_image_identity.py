@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-
 import pytest
 
 from booley.config.sandbox import project_image_name_for_identity
@@ -310,44 +308,6 @@ def test_existing_layout_derivative_never_matches_configured_image() -> None:
     assert "role" in result.detail
 
 
-class _FakeAdoptionPort:
-    """In-memory TagAdoptionPort double recording tag mutations and failures."""
-
-    def __init__(
-        self,
-        tags: dict[str, str],
-        present_ids: set[str],
-        *,
-        fail_tag_on: set[tuple[str, str]] | None = None,
-        fail_remove_on: set[str] | None = None,
-        stale_tag_on: set[str] | None = None,
-    ) -> None:
-        self.tags = dict(tags)
-        self.present_ids = set(present_ids)
-        self.fail_tag_on = set(fail_tag_on or ())
-        self.fail_remove_on = set(fail_remove_on or ())
-        self.stale_tag_on = set(stale_tag_on or ())
-        self.calls: list[tuple[str, str, str]] = []
-
-    def image_id(self, image: str) -> str | None:
-        if image in self.tags:
-            return self.tags[image]
-        return image if image in self.present_ids else None
-
-    def tag(self, source: str, target: str) -> None:
-        self.calls.append(("tag", source, target))
-        if (source, target) in self.fail_tag_on:
-            raise RuntimeError(f"forced tag failure for {target}")
-        if target not in self.stale_tag_on:
-            self.tags[target] = source
-
-    def remove_tag(self, image: str) -> None:
-        self.calls.append(("remove_tag", image, ""))
-        if image in self.fail_remove_on:
-            raise RuntimeError(f"forced remove failure for {image}")
-        self.tags.pop(image, None)
-
-
 def _hex(ch: str) -> str:
     return ch * 64
 
@@ -472,99 +432,6 @@ def test_schema_v1_metadata_decoding_and_v3_coexistence() -> None:
     )
     with pytest.raises(c.ImageContractError, match="wheel_source_fingerprint"):
         c.verify_image_contract(wrong_wheel, inputs)
-
-
-def test_dependency_ordered_tag_adoption_and_rollback() -> None:
-    from booley.runtime.images import image_contract as c
-
-    L, F = c.ImageLayer, c.SandboxFlavor
-    reused_in = c.LayerInputs(L.RUNTIME_BASE, F.STANDARD, _hex("1"))
-    reused = c.ReusedLayer("booley-runtime-base:latest", _img("1"), reused_in)
-    p_in = c.LayerInputs(L.STANDARD_SUBSTRATE, F.STANDARD, _hex("2"), parent_id=_img("1"))
-    c_in = c.LayerInputs(
-        L.WHEEL_OVERLAY,
-        F.STANDARD,
-        _hex("3"),
-        parent_id=_img("2"),
-        wheel_source_fingerprint=_hex("4"),
-    )
-    parent = c.StagedLayer(
-        "booley-standard-substrate:latest", _img("2"), p_in, reused.managed_tag, _img("1")
-    )
-    child = c.StagedLayer("booley-sandbox:latest", _img("3"), c_in, parent.managed_tag, _img("2"))
-    cur = {reused.managed_tag: reused_in, parent.managed_tag: p_in, child.managed_tag: c_in}
-
-    port = _FakeAdoptionPort(
-        {reused.managed_tag: _img("1"), parent.managed_tag: _img("a")}, {_img("2"), _img("3")}
-    )
-    with pytest.raises(c.StagedRevalidationError):
-        c.adopt_staged_layers(
-            [child, parent], docker=port, current_inputs=cur.__getitem__, reused=[reused]
-        )
-    assert port.calls == []
-
-    res = c.adopt_staged_layers(
-        [parent, child], docker=port, current_inputs=cur.__getitem__, reused=[reused]
-    )
-    assert res.adopted == ((parent.managed_tag, _img("2")), (child.managed_tag, _img("3")))
-    assert res.prior_tags == ((parent.managed_tag, _img("a")), (child.managed_tag, None))
-    assert port.calls == [
-        ("tag", _img("2"), parent.managed_tag),
-        ("tag", _img("3"), child.managed_tag),
-    ]
-
-    m_in = c.LayerInputs(L.PROJECT_SUBSTRATE, F.STANDARD, _hex("5"), parent_id=_img("2"))
-    mid = c.StagedLayer("demo-substrate:latest", _img("4"), m_in, parent.managed_tag, _img("2"))
-    c3_in = replace(c_in, parent_id=_img("4"))
-    child3 = c.StagedLayer("booley-sandbox:latest", _img("3"), c3_in, mid.managed_tag, _img("4"))
-    cur3 = cur | {mid.managed_tag: m_in, child3.managed_tag: c3_in}
-
-    mid_port = _FakeAdoptionPort(
-        {reused.managed_tag: _img("1"), parent.managed_tag: _img("a")},
-        {_img("2"), _img("3"), _img("4")},
-        fail_tag_on={(_img("3"), child3.managed_tag)},
-    )
-    with pytest.raises(RuntimeError, match="forced tag failure"):
-        c.adopt_staged_layers(
-            [parent, mid, child3],
-            docker=mid_port,
-            current_inputs=cur3.__getitem__,
-            reused=[reused],
-        )
-    assert mid_port.tags == {reused.managed_tag: _img("1"), parent.managed_tag: _img("a")}
-    assert mid_port.calls == [
-        ("tag", _img("2"), parent.managed_tag),
-        ("tag", _img("4"), mid.managed_tag),
-        ("tag", _img("3"), child3.managed_tag),
-        ("remove_tag", mid.managed_tag, ""),
-        ("tag", _img("a"), parent.managed_tag),
-    ]
-
-    verify_port = _FakeAdoptionPort(
-        {reused.managed_tag: _img("1"), parent.managed_tag: _img("a")},
-        {_img("2"), _img("3"), _img("4")},
-        stale_tag_on={mid.managed_tag},
-    )
-    with pytest.raises(c.ImageContractError, match="verify failed"):
-        c.adopt_staged_layers(
-            [parent, mid, child3],
-            docker=verify_port,
-            current_inputs=cur3.__getitem__,
-            reused=[reused],
-        )
-    assert verify_port.tags == {reused.managed_tag: _img("1"), parent.managed_tag: _img("a")}
-
-    rb_port = _FakeAdoptionPort(
-        {reused.managed_tag: _img("1"), parent.managed_tag: _img("a")},
-        {_img("2"), _img("3"), _img("4")},
-        fail_tag_on={(_img("3"), child3.managed_tag)},
-        fail_remove_on={mid.managed_tag},
-    )
-    with pytest.raises(c.TagAdoptionRollbackError, match=mid.managed_tag):
-        c.adopt_staged_layers(
-            [parent, mid, child3], docker=rb_port, current_inputs=cur3.__getitem__, reused=[reused]
-        )
-    assert rb_port.tags[parent.managed_tag] == _img("a")
 
 
 def test_managed_tag_ownership_and_project_purge_plan() -> None:

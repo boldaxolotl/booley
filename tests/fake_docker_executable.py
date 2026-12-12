@@ -481,7 +481,9 @@ def _remove(state: _State, args: list[str]) -> _Result:
     if key is None:
         return 1, "", f"Error: No such image: {reference}\n"
     if key == reference and reference != _id(images[key]):  # a tag: untag only
-        del images[reference]
+        image_id = _id(images.pop(reference))
+        if not any(_id(value) == image_id and name != image_id for name, value in images.items()):
+            images.pop(image_id, None)  # the last tag of an image deletes it
         return 0, "", ""
     used = [c if isinstance(c, str) else c["Image"] for c in state["containers"].values()]
     if reference in used:
@@ -495,14 +497,17 @@ def _remove(state: _State, args: list[str]) -> _Result:
 def _build(state: _State, args: list[str]) -> _Result:
     images = state["images"]
     labels = _pairs(args, "--label")
-    output = args[args.index("-t") + 1]
     recipe = Path(args[args.index("-f") + 1]).read_text(encoding="utf-8")
     final = [line.split()[1] for line in recipe.splitlines() if line.startswith("FROM ")][-1]
     parent = _pairs(args, "--build-context").get(final, final).removeprefix("docker-image://")
     state["counter"] += 1
     number = state["counter"]
-    layers = _layers(images[parent]) if parent in images else [f"sha256:layer-{number}"]
+    key = _find(images, parent) or _find(images, parent.removesuffix(":latest"))
+    layers = _layers(images[key]) if key else [f"sha256:layer-{number}"]
     built = {"Id": f"sha256:{number:064x}", "Labels": labels, "Layers": layers, "Parent": parent}
+    output = built["Id"] if "--iidfile" in args else args[args.index("-t") + 1]
+    if "--iidfile" in args:
+        Path(args[args.index("--iidfile") + 1]).write_text(output, encoding="utf-8")
     images[output] = built
     edits, state["after_build"] = state["after_build"], {}
     for reference, fields in edits.items():

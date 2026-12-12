@@ -147,7 +147,7 @@ def _host_pull(monkeypatch: pytest.MonkeyPatch, root: Path) -> str | None:
         verbose=False,
         reporter=harness_lifecycle._HARNESS_REPORTER,
     )
-    return adapter.prepare(node, candidate_reference=BASE_IMAGE, parent_reference=None)
+    return adapter.prepare(node, parent_reference=None, iidfile=root / "iid")
 
 
 def _use_checkout(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
@@ -200,7 +200,11 @@ def _count(docker: FakeDocker, *prefix: str) -> int:
 
 
 def _build_tags(docker: FakeDocker, since: int = 0) -> list[str]:
-    return [call[call.index("-t") + 1] for call in docker.calls[since:] if call[0] == "build"]
+    return [
+        call[call.index("-t") + 1] if "-t" in call else "<staged>"
+        for call in docker.calls[since:]
+        if call[0] == "build"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -225,15 +229,21 @@ def _build_tags(docker: FakeDocker, since: int = 0) -> list[str]:
             id="build-contexts",
         ),
         pytest.param({"network": "none"}, [["--network", "none"]], id="layout"),
+        pytest.param({}, [["--iidfile", "staged.iid"]], id="staged-untagged"),
     ],
 )
 def test_build_command_carries_provenance_labels_and_contexts(tmp_path, fields, expected) -> None:
     fields = {"image": "project-image", **fields}
     # private: the command is built from the spec directly; each field comes from a plan node.
     spec = build_execution._DockerBuildSpec(
-        dockerfile=tmp_path / "Dockerfile", context=tmp_path, exists=False, **fields
+        dockerfile=tmp_path / "Dockerfile",
+        context=tmp_path,
+        exists=False,
+        iidfile=Path("staged.iid"),
+        **fields,
     )
     command = build_execution._docker_build_command(spec)
+    assert "-t" not in command
 
     pairs = [command[i : i + 2] for i in range(len(command) - 1)]
     for fragment in expected:
@@ -335,6 +345,15 @@ def test_local_bootstrap_builds_booley_sandbox_on_the_host_standard_substrate(
     assert labels[WHEEL_SOURCE] == resolve_wheel_source_fingerprint(source_checkout)
     assert labels[LABEL_WHEEL_SHA256]
     assert not [name for name in docker.images if name.startswith("booley-lifecycle-")]
+    substrate, overlay = [call for call in docker.calls if call[0] == "build"][1:]
+    assert "--iidfile" in substrate + overlay and "-t" not in substrate + overlay
+    assert any(
+        word.startswith("booley-substrate=docker-image://booley-lifecycle-")
+        and word.endswith(":parent")
+        for word in overlay
+    )
+    tagged = {call[-1] for call in docker.calls if call[0] == "tag"}
+    assert {tag for tag in tagged if not tag.endswith(":parent")} <= {BASE, SUBSTRATE, SANDBOX}
 
 
 def _stale_previous_host_path_image(docker: FakeDocker) -> None:
@@ -825,7 +844,10 @@ def test_build_timeout_uses_human_duration(monkeypatch, tmp_path, capsys, raises
         build_execution, "run_docker_build", build
     )
     spec = build_execution._DockerBuildSpec(
-        dockerfile=tmp_path / "Dockerfile", context=tmp_path, exists=False
+        dockerfile=tmp_path / "Dockerfile",
+        context=tmp_path,
+        exists=False,
+        iidfile=tmp_path / "iid",
     )
     with pytest.raises(ImageLifecycleError, match="build timed out"):
         build_execution._docker_build_image(
