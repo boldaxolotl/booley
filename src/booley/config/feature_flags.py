@@ -38,11 +38,6 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         "reviewed-commits", "booley review: Declared Reviews of a commit and its Review Runs", 3064
     ),
     FeatureFlag(
-        "sim-verbose-removal",
-        "booley flow sim and the sim MCP tool: remove the deprecated no-op --verbose",
-        5735,
-    ),
-    FeatureFlag(
         "coverage-test-metrics-removal",
         "metrics.toml: a coverage table declares coverage metrics only; "
         "booley init writes the test bound under [defaults.sim]",

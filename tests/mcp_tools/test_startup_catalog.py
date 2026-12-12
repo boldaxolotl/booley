@@ -299,7 +299,7 @@ async def _assert_server_one(client, calls: list[mcp_runner_fake.RunnerCall]) ->
     assert "second" not in listed["initial_flow"].input_schema["properties"]
     assert "removed_flow" in listed
     assert "added_flow" not in listed, "running server must not pick up new custom flows"
-    assert "sim" in listed and "verbose" in listed["sim"].input_schema["properties"]
+    assert "sim" in listed and "verbose" not in listed["sim"].input_schema["properties"]
     assert "reviewer" in listed
     assert "booley_review" not in listed
 
@@ -316,8 +316,9 @@ async def _assert_server_one(client, calls: list[mcp_runner_fake.RunnerCall]) ->
 
     ok_removed = await client.call_tool("removed_flow", {"target": "smoke"})
     assert not ok_removed.is_error
-    ok_sim = await client.call_tool("sim", {"target": "smoke", "verbose": True})
-    assert not ok_sim.is_error
+    assert not (await client.call_tool("sim", {"target": "smoke"})).is_error
+    refused = await client.call_tool("sim", {"target": "smoke", "verbose": True})
+    assert refused.is_error and "'verbose' was unexpected" in refused.content[0].text
     ok_reviewer = await client.call_tool("reviewer", {})
     assert not ok_reviewer.is_error
 
@@ -350,10 +351,7 @@ async def _assert_server_two(
     assert len(calls) > before and "review" in calls[-1].cmd
 
     # Turning reviewed-commits off while running must not hide or break booley_review until restart.
-    config.write_bytes(
-        b"[flows.sim]\nenabled = false\n[specialists.reviewer]\nenabled = false\n"
-        b'[features]\nenable = ["sim-verbose-removal"]\n'
-    )
+    config.write_bytes(b"[flows.sim]\nenabled = false\n[specialists.reviewer]\nenabled = false\n")
     assert "booley_review" in await tools(client)
     before = len(calls)
     still_review = await client.call_tool("booley_review", {})
@@ -362,20 +360,11 @@ async def _assert_server_two(
     assert len(calls) > before and "review" in calls[-1].cmd
 
 
-async def _assert_server_three(client, config: Path) -> None:
+async def _assert_server_three(client) -> None:
     listed = await tools(client)
     assert "booley_review" not in listed
     with pytest.raises(MCPError, match="Unknown MCP tool"):
         await client.call_tool("booley_review", {})
-    assert "sim" in listed and "verbose" not in listed["sim"].input_schema["properties"]
-    refused = await client.call_tool("sim", {"target": "smoke", "verbose": True})
-    assert refused.is_error and "'verbose' was unexpected" in refused.content[0].text
-
-    # Turning sim-verbose-removal off while running must keep the startup schema until restart.
-    config.write_bytes(b"[flows.sim]\nenabled = true\n")
-    assert "verbose" not in (await tools(client))["sim"].input_schema["properties"]
-    still_refused = await client.call_tool("sim", {"target": "smoke", "verbose": True})
-    assert still_refused.is_error and "'verbose' was unexpected" in still_refused.content[0].text
 
 
 def test_running_server_keeps_startup_catalog_until_restart(
@@ -399,7 +388,7 @@ def test_running_server_keeps_startup_catalog_until_restart(
             config.write_bytes(
                 b"[flows.sim]\nenabled = false\n"
                 b"[specialists.reviewer]\nenabled = false\n"
-                b'[features]\nenable = ["reviewed-commits", "sim-verbose-removal"]\n'
+                b'[features]\nenable = ["reviewed-commits"]\n'
             )
             await _assert_server_one(client1, calls)
 
@@ -407,11 +396,9 @@ def test_running_server_keeps_startup_catalog_until_restart(
         async with live_client(sdk2) as client2:
             await _assert_server_two(client2, config, calls)
 
-        config.write_bytes(
-            b'[flows.sim]\nenabled = true\n[features]\nenable = ["sim-verbose-removal"]\n'
-        )
+        config.write_bytes(b"[flows.sim]\nenabled = true\n")
         sdk3, _ = build_server()
         async with live_client(sdk3) as client3:
-            await _assert_server_three(client3, config)
+            await _assert_server_three(client3)
 
     asyncio.run(exercise())

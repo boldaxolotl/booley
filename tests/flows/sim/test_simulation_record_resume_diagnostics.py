@@ -224,20 +224,9 @@ def test_public_resume_refusal_names_the_changed_area_and_a_new_run_command(
     before = _snapshot(unchanged)
     argv = ["--resume-from", str(manifest), "--work-dir", str(tmp_path)]
     argv += ["--report-dir", str(reports), *(["--dry-run"] if dry_run else [])]
-    results = []
-    for extra in ([], ["--verbose"]):
-        flow = SimulateFlow()
-        results.append(flow.execute(parse_request(flow, [*argv, *extra])))
-
-    plain, verbose = results
-    assert plain.exit_code == verbose.exit_code == 2
-    # Each real resume publishes its own invocation, named only on the report.json line.
-    first, second = (
-        [line for line in r.outcome.report_text.splitlines() if "report.json" not in line]
-        for r in results
-    )
-    assert first == second
-    assert plain.outcome.detail == verbose.outcome.detail
+    flow = SimulateFlow()
+    plain = flow.execute(parse_request(flow, argv))
+    assert plain.exit_code == 2
     areas = plain.outcome.detail["mismatches"]
     assert area in areas
     if area == "test suite":

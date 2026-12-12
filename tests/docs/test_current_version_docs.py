@@ -36,14 +36,7 @@ class ExceptionRule:
     count: int
 
 
-CLI_HELP_EXCEPTIONS = (
-    ExceptionRule(
-        "booley flow sim",
-        "Deprecated: has no effect; removed in the next minor release",
-        "--verbose is still accepted until #5735, so its help states the deprecation",
-        1,
-    ),
-)
+CLI_HELP_EXCEPTIONS = ()
 
 
 def normalized_text(text: str) -> tuple[str, list[int]]:

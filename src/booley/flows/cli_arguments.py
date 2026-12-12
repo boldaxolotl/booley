@@ -100,7 +100,7 @@ class BuiltinArguments:
     help_groups: tuple[HelpGroup, ...] = ()
 
     @staticmethod
-    def add_args(parser: argparse.ArgumentParser, features: frozenset[str]) -> None:
+    def add_args(parser: argparse.ArgumentParser) -> None:
         """Concrete adapters add their own options."""
 
     @staticmethod
