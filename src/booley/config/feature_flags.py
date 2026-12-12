@@ -49,11 +49,6 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         4387,
     ),
     FeatureFlag(
-        "egress-probes",
-        "booley doctor: in a proxy Sandbox, connect to the egress proxy and check that direct egress is blocked",
-        5939,
-    ),
-    FeatureFlag(
         "coverage-resume",
         "booley flow sim --coverage: one work item per Test Run and a separate merge step",
         2712,

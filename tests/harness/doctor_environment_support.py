@@ -23,7 +23,7 @@ from booley.audit import resource_policy
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.agent import SANDBOX_IMAGE
 from booley.core.resources import package_data_dir
-from booley.harness import developer_probe, doctor, web_isolation
+from booley.harness import developer_probe, doctor, egress_probes, web_isolation
 from booley.harness import image_lifecycle as harness_lifecycle
 from booley.runtime import incontainer_git_identity, runtime_context, sandbox_spec
 from booley.runtime.images import image_identity, image_inspection
@@ -249,10 +249,15 @@ def _place_in_issued_sandbox(monkeypatch, root: Path, booley_dir: Path) -> None:
     answer_mcp_server_check(monkeypatch, _mcp_server_serving)
     # Job slots live outside the Project, as in an issued Sandbox.
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(root.parent / f"{root.name}-slots"))
-    # Proxied egress: the proxy resolves; nothing else touches the network.
+    # Proxied egress: the proxy accepts and direct egress is blocked; nothing else touches the network.
     for var in ("BOOLEY_EGRESS", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
         monkeypatch.delenv(var, raising=False)
-    NetworkFake().install(monkeypatch).resolve = {"booley-proxy": ["127.0.0.1"]}
+    network = NetworkFake().install(monkeypatch)
+    network.resolve = {"booley-proxy": ["127.0.0.1"]}
+    network.answers = {
+        ("127.0.0.1", 8080): "accept",
+        **dict.fromkeys(egress_probes.DIRECT_TARGETS, TimeoutError()),
+    }
     # The test host's own Docker socket is not this Sandbox's host authority.
     monkeypatch.setattr(
         inspection, "_runtime_path_exposed", lambda _path: False
