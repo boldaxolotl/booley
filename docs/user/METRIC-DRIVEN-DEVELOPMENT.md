@@ -111,9 +111,7 @@ Inside a table:
   one. Its `better` decides when a Measurement Report warns that it is worse
   than the base.
 - A `coverage` table names coverage metrics only. Bound or track test counts
-  (`tests_failed`, `tests_total`) in the Target's `sim` table, which Booley
-  reads from the same coverage run; `--validate` names that table for each one
-  it finds.
+  (`tests_failed`, `tests_total`) in the Target's `sim` table.
 - A `mutation` table also sets how many Mutants and which sample; see
   [Measuring the mutation score](FLOW-MUTATION.md#measuring-the-mutation-score).
 - `track = ["cell_count"]` reports a metric in every measurement without a
@@ -171,11 +169,10 @@ percentage value is an error that says so.
 Where Booley can give a corrected line, it prints it as a `write instead:`
 line. Four kinds of entry get one: an unquoted prefixed key, a relative-bound
 key name, `<metric>_increase_at_most`, `<metric>_increase_at_least`,
-`<metric>_reduce_at_most` or `<metric>_reduce_at_least`, a bound outside
-its metric's valid range, which gets the nearest edge of the range, and a test
+`<metric>_reduce_at_most` or `<metric>_reduce_at_least`, a bound outside its
+metric's valid range, which gets the nearest edge of the range, and a test
 metric in a `coverage` table, which gets the `sim` table header and the entry
-to move there. An unknown
-metric lists the metrics of its Flow instead.
+to move there. An unknown metric lists the metrics of its Flow instead.
 
 ```text
 [sim_core.sim] smoke: a table holds bounds at its top level, and an unquoted dotted key is a nested table; quote the key
