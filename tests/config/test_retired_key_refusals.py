@@ -27,6 +27,7 @@ from booley.audit import agent_schema, flow_schema, project_schema
 from booley.audit.config_common import ConfigTableAudit
 from booley.config import agent as agent_config
 from booley.config.flow_enablement import flow_enabled_from_config
+from booley.config.flow_knobs import pre_sim_build_access
 from booley.config.host_config import (
     load_host_policy,
     plan_host_egress,
@@ -673,6 +674,15 @@ CASES: list[Refusal] = [
         "{campaign}",
         "{record}",
         lambda _env: _raised(lambda: parse_run_cwd_template("{campaign}")),
+    ),
+    Refusal(
+        "sim-pre-sim-build-access-legacy-per-test",
+        ("src/booley/config/flow_knobs.py::<module>",),
+        "pre_sim_build_access",
+        None,
+        lambda _env: _raised(
+            lambda: pre_sim_build_access("sim", {"pre_sim_build_access": "legacy-per-test"})
+        ),
     ),
     Refusal(
         "mcp-tools-directory",

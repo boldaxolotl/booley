@@ -94,6 +94,7 @@ from booley.flows.sim.execution import (
     has_simulation_timeout,
     literal_run_cwd_problem,
     parse_results_line,
+    resolve_pre_sim_build_access,
     simulation_target_slots,
     target_test_plan,
     unstaged_runtime_input_diagnostic,
@@ -1198,6 +1199,10 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         if len(handles) != 1:
             message = "--target must select exactly one Target"
             return _error_outcome("options", message, report_text=f"mutation: {message}")
+        try:
+            resolve_pre_sim_build_access(self.args.work_dir)
+        except BoundaryError as exc:
+            return _error_outcome("config", str(exc), report_text=f"mutation: {exc}")
         scope = self.args.scope
         if scope is not None and not any(entry.strip() for entry in scope.split(",")):
             message = (

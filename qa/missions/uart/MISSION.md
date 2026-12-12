@@ -325,14 +325,10 @@ Try:
   per-directory lock, not memory queueing, so it asserts the overlap only.
 - `immutable-presim.toml`: the hook sees no `BOOLEY_BUILD_ROOT` and exits 73. Expect an
   attributed setup failure, no pass, and unchanged source and bundle hashes.
-- `legacy-presim.toml`: `legacy-per-test` is disclosed, each test gets its own private build,
-  and nothing claims a shared bundle.
-- Optionally cross-check two Simulation Records with the functions in
-  `fixtures/simulation-record/validate_campaign.py`: pass the record's
+- Optionally cross-check the `runtime-inputs` Simulation Record: pass its
   `.booley/build/flow-reports/sim/<N>/targets/<Target>/simulation.json` to
-  `validate_runtime_isolation` for `runtime-inputs` and to
-  `validate_legacy_builds` for `legacy-presim`. Each raises `ValueError` on a
-  fault.
+  `validate_runtime_isolation` in `fixtures/simulation-record/validate_campaign.py`.
+  It raises `ValueError` on a fault.
 Look for: global serialization, a leaked build root, a failed hook reported as a pass.
 
 ### 16. external-image — Externally supplied image (~15 min, optional follow-up)

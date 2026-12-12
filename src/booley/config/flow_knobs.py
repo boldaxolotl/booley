@@ -56,6 +56,24 @@ def pre_sim_concurrency(flow_name: str, section: Mapping[str, Any]) -> str:
     return str(value)
 
 
+PRE_SIM_BUILD_ACCESS_MIGRATION = (
+    "pre_sim_build_access = 'legacy-per-test' was removed in Booley 0.6.0; delete the "
+    "setting. Move steps that change compile inputs into the Target's FuseSoC generators, "
+    "and build Pre-Sim output the tests read under $BOOLEY_DIR/build/pre-sim, then copy "
+    "or link it into $BOOLEY_RUN_CWD"
+)
+
+
+def pre_sim_build_access(flow_name: str, section: Mapping[str, Any]) -> str:
+    """Return the Pre-Sim build access mode; only ``immutable`` (the default) is accepted."""
+    value = section.get("pre_sim_build_access", "immutable")
+    if value == "legacy-per-test":
+        raise BoundaryError(f"booley.toml [flows.{flow_name}].{PRE_SIM_BUILD_ACCESS_MIGRATION}")
+    if value != "immutable":
+        raise BoundaryError(f"{_field(flow_name, 'pre_sim_build_access')} must be 'immutable'")
+    return value
+
+
 SHARED_KNOBS: Mapping[str, Callable[[str, Mapping[str, Any]], object]] = MappingProxyType(
     {
         "timeout_ms": partial(timeout_ms, knob="timeout_ms"),
