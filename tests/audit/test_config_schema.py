@@ -390,13 +390,14 @@ def test_jobs_seats_audit_fails_a_malformed_count_naming_the_key() -> None:
 @pytest.mark.parametrize(
     ("retention", "error"),
     [
-        ({"flow_reports_days": 7}, None),
+        ({"flow_reports_days": 7, "job_logs_days": 14}, None),
+        ({"job_logs_days": -1}, "job_logs_days"),
         ({"flow_reports_days": -1}, "flow_reports_days"),
         ({"flow_reports_days": True}, "flow_reports_days"),
         ({"flow_reports_days": "30"}, "flow_reports_days"),
         ({"flow_report_days": 30}, "flow_report_days"),
     ],
-    ids=["valid", "negative", "bool", "string", "unknown-key"],
+    ids=["valid", "job-logs-negative", "negative", "bool", "string", "unknown-key"],
 )
 def test_retention_table_audit(retention: dict[str, object], error: str | None) -> None:
     data = {"retention": retention}
