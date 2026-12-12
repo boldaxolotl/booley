@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from booley.config.feature_flags import feature_enabled
 from booley.flows.fpga.backends.vivado.metrics import FPGA_METRIC_DECLARATIONS
 from booley.flows.fpga.backends.vivado.metrics import report_metric_values as _fpga_values
 from booley.flows.lint.flow import LINT_METRIC_DECLARATIONS
@@ -78,14 +77,14 @@ def metric_declarations(
 
 
 def table_metric_declarations(
-    flow: str, features: frozenset[str], custom: Sequence[CustomSimMetric] = ()
+    flow: str, custom: Sequence[CustomSimMetric] = ()
 ) -> tuple[MetricDeclaration, ...]:
-    """The metrics a ``metrics.toml`` table of *flow* may name under *features*.
+    """The metrics a ``metrics.toml`` table of *flow* may name.
 
-    With ``coverage-test-metrics-removal`` on, a ``coverage`` table names coverage metrics only.
+    A ``coverage`` table names coverage metrics only; its test counts belong to the ``sim`` table.
     """
     declared = metric_declarations(flow, custom)
-    if flow != "coverage" or not feature_enabled("coverage-test-metrics-removal", features):
+    if flow != "coverage":
         return declared
     return tuple(item for item in declared if item.name in COVERAGE_METRIC_NAMES.values())
 

@@ -1,4 +1,4 @@
-[defaults.coverage]
+[sim_generated.sim]
 tests_failed_max = 0
 
 [sim_generated.coverage]
