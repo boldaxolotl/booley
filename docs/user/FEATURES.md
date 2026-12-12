@@ -348,7 +348,8 @@ and a time window, or click **Waveform** on a finished traced simulation Job
 card in the Dashboard. Views open in Booley UI's preview panel and load only
 the visible time window, so multi-gigabyte traces stay interactive with zoom,
 pan, fit, and cursor value readout without loading the whole file into the
-browser ([Viewing waveforms](USAGE.md#viewing-waveforms)).
+browser. Add or remove signals from the trace's hierarchy right in the viewer
+([Viewing waveforms](USAGE.md#viewing-waveforms)).
 
 **FST trace store.** Raw VCD files from complex designs can reach 10 GB+, so
 Booley's successful trace artifact is FST: the open, transition-based waveform

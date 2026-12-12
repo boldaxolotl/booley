@@ -257,8 +257,7 @@ const winObj = {
 };
 
 const copied = [];
-const pickerEnabled = typeof scenario.html === 'string' && scenario.html.includes('data-hierarchy-picker="1"');
-const docEl = { dataset: pickerEnabled ? { hierarchyPicker: '1' } : {} };
+const docEl = {};
 const querySelector = (sel) => {
   if (sel === '.wave-main') return mainEl;
   if (sel === '.wave-controls') return controlsEl;

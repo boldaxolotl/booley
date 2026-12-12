@@ -40,11 +40,11 @@ a browser.
 - **Result cards may link a view**, so an engineer can reopen a run's
   waveform from its result while the trace exists. The link is one of those
   a Booley Flow declares for its card (ADR 0093).
-- **Scoped views first, hierarchy browsing after.** The viewer focuses on
-  what an engineer needs to read a view the Developer Agent chose (scoped
-  signals, groups, zoom, pan, fit, and a cursor). Adding a signal from the
-  trace's hierarchy inside the page follows later; until then, a missing row
-  comes from asking the agent for a new view.
+- **Scoped views, edited in the page.** The viewer opens the view the
+  Developer Agent chose (scoped signals, groups, zoom, pan, fit, and a
+  cursor). The engineer adds or removes a signal from the trace's hierarchy in
+  the page, and the page offers a new link for the changed view, so a URL
+  still says alone what a view shows.
 
 ## Considered options
 

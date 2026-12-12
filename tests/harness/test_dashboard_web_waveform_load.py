@@ -22,7 +22,6 @@ from tests.harness.test_dashboard_web_waveform import (
     _client,
     _info,
     _named,
-    _picker_client,
     _point,
     _scope,
     _window,
@@ -370,7 +369,7 @@ def test_scope_route_enforces_load_limits_without_superseding_siblings(
     fake.answer("list", "--children", stdout=json.dumps(SCOPE_TOP))
     trace = _named(world.wt)
 
-    with _picker_client(world) as client:
+    with _client(world) as client:
         with _hanging(client, world.wt, trace, CAP) as held:
             _settled(fake, held)
             assert _scope(client, world.wt, trace).status_code == 429
