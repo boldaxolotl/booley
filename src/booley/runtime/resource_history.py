@@ -69,6 +69,12 @@ def history_key(record: dict[str, Any]) -> HistoryKey:
     return HistoryKey(key["target"], key["phase"], tuple(key["flags"]), key["test_run"])
 
 
+def memory_peak_mb(record: dict[str, Any]) -> Any:
+    """A record's memory peak: resident plus swap, else the resident peak older records hold."""
+    with_swap = record.get("peak_memory_with_swap_mb")
+    return record["peak_memory_mb"] if with_swap is None else with_swap
+
+
 def _is_legacy_specialist_record(record: dict[str, Any]) -> bool:
     """True for a Specialist row written by v0.5.1 ``history.json``."""
     key = record.get("key")

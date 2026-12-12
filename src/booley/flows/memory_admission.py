@@ -45,6 +45,7 @@ _BYTES_PER_MIB = 1024 * 1024
 SPECIALIST_CALL_MEMORY_MB = 512.0
 
 _job_threads: ContextVar[int | None] = ContextVar("booley_job_threads", default=None)
+_held_claim: ContextVar[SlotToken | None] = ContextVar("booley_held_claim", default=None)
 
 #: Flows whose Jobs report phase ends, so their reservation can shrink.
 _SHRINKING_FLOWS = frozenset({"sim", "synth", "fpga"})
@@ -401,3 +402,24 @@ def job_thread_count() -> int | None:
         return count
     inherited = os.environ.get(JOB_THREADS_ENV)
     return None if inherited is None else int(inherited)
+
+
+@contextmanager
+def held_claim(token: SlotToken | None) -> Iterator[None]:
+    """Make *token* the claim the running Job or work item holds (``None`` for none) in the block."""
+    reset = _held_claim.set(token)
+    try:
+        yield
+    finally:
+        _held_claim.reset(reset)
+
+
+def held_reservation_mb() -> float | None:
+    """The Memory Reservation the running Job or work item holds now, in MiB.
+
+    Read live from the claim, so a phase end that shrank it shows. ``None``
+    with no claim, a claim without memory, or a run-alone claim.
+    """
+    token = _held_claim.get()
+    memory = None if token is None else token.memory
+    return None if memory is None or memory.run_alone else memory.reservation_mb

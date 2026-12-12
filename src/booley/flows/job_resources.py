@@ -33,12 +33,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from booley.core.timefmt import utc_now_rfc3339
-from booley.flows.memory_admission import job_thread_count
+from booley.flows.memory_admission import held_reservation_mb, job_thread_count
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import current_job
 from booley.runtime.oom_launcher import oom_launch_command
 from booley.runtime.pid import is_pid_alive
-from booley.runtime.resource_history import DOCTOR_RUN_ENV, append_records
+from booley.runtime.resource_history import DOCTOR_RUN_ENV, append_records, memory_peak_mb
 
 if TYPE_CHECKING:
     import resource
@@ -49,6 +49,9 @@ logger = logging.getLogger(__name__)
 
 _MIB = 1024 * 1024
 _SAMPLE_INTERVAL_S = 0.25
+#: A Sandbox-limit OOM kill's records store this times the larger of the observed
+#: peak and the held Memory Reservation as their OOM lower bound (ADR 0087).
+OOM_LOWER_BOUND_FACTOR = 1.5
 # The OOM killer sends SIGKILL (a shell reports its child's death as 128 + 9).
 _SIGKILL = 9
 _SIGKILL_STATUSES = (-_SIGKILL, 128 + _SIGKILL)
@@ -658,6 +661,9 @@ class JobMeasurement:
     # How often the Sandbox reached its own memory limit while the command ran;
     # ``None`` when unreadable.
     limit_oom_delta: int | None = None
+    # The Memory Reservation the Job held when the command was reaped; ``None``
+    # when it held none (no claim, or a run-alone claim).
+    held_reservation_mb: float | None = None
 
     @property
     def peak_rss_mb(self) -> float | None:
@@ -744,6 +750,8 @@ class JobResourceMonitor:
             solo=None if None in others else alone and not any(others),
             descendant_kills=self._count_descendant_kills(),
             limit_oom_delta=limit_oom,
+            # Read at reap, before a phase end the Flow reports can shrink it.
+            held_reservation_mb=held_reservation_mb(),
         )
 
     def _count_descendant_kills(self) -> int:
@@ -848,6 +856,15 @@ def host_oom_kill(measurement: JobMeasurement) -> bool:
     return measurement.limit_oom_delta == 0
 
 
+def _oom_lower_bound(peak_mb: float | None, held_mb: float | None) -> float | None:
+    """The OOM lower bound of a Sandbox-limit kill: the larger known value, times the factor.
+
+    ``None`` when neither the peak nor the held reservation is known.
+    """
+    known = [value for value in (peak_mb, held_mb) if value is not None]
+    return round(max(known) * OOM_LOWER_BOUND_FACTOR, 1) if known else None
+
+
 def _mb(value: int | None) -> float | None:
     return round(value / _MIB, 1) if value is not None else None
 
@@ -868,9 +885,10 @@ def history_records(
     # The OOM counter is container-wide: blame only a command whose own process was killed.
     if result.oom_killed:
         outcome = "host_oom_kill" if result.host_oom_kill else "oom_kill"
+    outcome = "timeout" if result.timed_out else outcome
     common = {
         "flow": flow,
-        "outcome": "timeout" if result.timed_out else outcome,
+        "outcome": outcome,
         "returncode": result.returncode,
         **_run_fields(measurement.interval_s, measurement.oom_kill_delta, measurement.solo),
     }
@@ -887,7 +905,7 @@ def history_records(
     threads = {} if job_threads is None else {"threads": job_threads}
     # Which Job ran the command: the history counts and retains Jobs, not records.
     job = {} if (job_id := current_job()) is None else {"job": job_id}
-    return [
+    records = [
         {
             **common,
             **size,
@@ -903,6 +921,21 @@ def history_records(
         }
         for phase, usage, wall, cpu in rows
     ]
+    return _with_oom_lower_bounds(records, outcome, measurement.held_reservation_mb)
+
+
+def _with_oom_lower_bounds(
+    records: list[dict[str, Any]], outcome: str, held_mb: float | None
+) -> list[dict[str, Any]]:
+    """*records*, each with its OOM lower bound: ``None`` unless a Sandbox-limit OOM kill.
+
+    Each record's bound comes from its own memory peak.
+    """
+    killed = outcome == "oom_kill"
+    for record in records:
+        bound = _oom_lower_bound(memory_peak_mb(record), held_mb) if killed else None
+        record["oom_lower_bound_mb"] = bound
+    return records
 
 
 def _run_fields(

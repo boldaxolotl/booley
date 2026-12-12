@@ -21,7 +21,7 @@ from unittest.mock import patch
 import pytest
 
 from booley.core.timefmt import rfc3339_from_datetime, utc_now_rfc3339
-from booley.flows import job_resources
+from booley.flows import job_resources, memory_admission
 from booley.flows.base import SubprocessResult
 from booley.flows.fpga.flow import FpgaImplFlow
 from booley.flows.lint.flow import LintFlow
@@ -31,6 +31,7 @@ from booley.flows.sim.live_progress import observe_stage
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.flows.terminal_progress import TerminalProgress
 from booley.runtime import resource_history
+from booley.runtime.job_slots import MemoryClaim
 from booley.runtime.project_gitignore import PROJECT_GITIGNORE
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.supervised_execution import (
@@ -65,6 +66,7 @@ RECORD_FIELDS = {
     "cpu_sys_s",
     "wall_s",
     "container_peak_delta_mb",
+    "oom_lower_bound_mb",
 }
 
 
@@ -581,17 +583,20 @@ def test_oom_blame_follows_the_commands_own_evidence(
 
 
 @pytest.mark.parametrize(
-    ("judged", "result", "outcome"),
+    ("judged", "result", "outcome", "lower_bound"),
     [
-        (None, {"returncode": 3}, "exit_nonzero"),
-        (True, {"returncode": 3, "timed_out": True}, "timeout"),
-        (True, {"returncode": 3, "oom_killed": True}, "oom_kill"),
-        (True, {"returncode": 3}, "exit_zero"),
-        (False, {"returncode": 0}, "exit_nonzero"),
+        (None, {"returncode": 3}, "exit_nonzero", None),
+        (True, {"returncode": 3, "timed_out": True}, "timeout", None),
+        # ADR 0087: 1.5 x the peak with swap (3000 MiB), above the held 2048 MiB.
+        (True, {"returncode": 3, "oom_killed": True}, "oom_kill", 4500.0),
+        (True, {"returncode": 3}, "exit_zero", None),
+        (False, {"returncode": 0}, "exit_nonzero", None),
     ],
     ids=["unjudged", "timeout", "oom-kill", "judged-success", "judged-failure"],
 )
-def test_judged_commands_follow_the_judgment_except_for_stops(tmp_path, judged, result, outcome):
+def test_judged_commands_follow_the_judgment_except_for_stops(
+    tmp_path, judged, result, outcome, lower_bound
+):
     label = job_resources.ResourceLabel("test", "echo_tool")
     process = SimpleNamespace(
         **{
@@ -602,7 +607,13 @@ def test_judged_commands_follow_the_judgment_except_for_stops(tmp_path, judged, 
             **result,
         }
     )
-    measurement = job_resources.JobMeasurement(0.25, job_resources.Usage(), {}, None, None, None)
+    mib = 1 << 20
+    usage = job_resources.Usage(
+        peak_rss=1024 * mib, peak_memory=1024 * mib, peak_with_swap=3000 * mib
+    )
+    measurement = job_resources.JobMeasurement(
+        0.25, usage, {}, None, None, None, held_reservation_mb=2048.0
+    )
 
     with job_resources.judged_commands() as commands:
         job_resources.record_command("flow", label, (), measurement, process)
@@ -613,6 +624,7 @@ def test_judged_commands_follow_the_judgment_except_for_stops(tmp_path, judged, 
 
     (record,) = _history(tmp_path)
     assert (record["outcome"], record["returncode"]) == (outcome, result["returncode"])
+    assert record["oom_lower_bound_mb"] == lower_bound
 
 
 @posix_only
@@ -620,22 +632,58 @@ def test_own_kill_without_a_sandbox_limit_oom_is_a_host_kill(flow, tmp_path, mon
     # The kill counter rose but the Sandbox never reached its own limit.
     _oom_counter(monkeypatch, iter([0, 1]), iter([0, 0]))
 
-    result = _execute(flow, _python(SELF_SIGKILL))
+    with memory_admission.held_claim(_held_token(4096.0)):
+        result = _execute(flow, _python(SELF_SIGKILL))
 
     assert result.oom_killed and result.host_oom_kill and result.oom_blamed
     (record,) = _history(tmp_path)
     assert record["outcome"] == "host_oom_kill"
+    assert record["oom_lower_bound_mb"] is None
+
+
+def _held_token(reservation_mb: float | None) -> Any:
+    """A stand-in for the slot token of a Job holding *reservation_mb* (``None``: no claim)."""
+    if reservation_mb is None:
+        return None
+    return SimpleNamespace(memory=MemoryClaim(budget_mb=8192.0, reservation_mb=reservation_mb))
 
 
 @posix_only
-def test_own_kill_with_a_sandbox_limit_oom_is_not_a_host_kill(flow, tmp_path, monkeypatch):
+@pytest.mark.parametrize("held", [None, 4096.0], ids=["alone", "held"])
+def test_own_kill_with_a_sandbox_limit_oom_is_not_a_host_kill(flow, tmp_path, monkeypatch, held):
     _oom_counter(monkeypatch, iter([0, 1]), iter([0, 1]))
 
-    result = _execute(flow, _python(SELF_SIGKILL))
+    with memory_admission.held_claim(_held_token(held)):
+        result = _execute(flow, _python(SELF_SIGKILL))
 
     assert result.oom_killed and not result.host_oom_kill
     (record,) = _history(tmp_path)
     assert record["outcome"] == "oom_kill"
+    # The bound sits apart: the measured peaks stay what was measured, below it.
+    peak = record["peak_memory_with_swap_mb"]
+    assert peak is not None and record["peak_memory_mb"] is not None
+    assert record["peak_memory_mb"] <= peak
+    # ADR 0087: 1.5 x the larger of the peak and the held reservation. A
+    # self-kill can exit before a sample sees its memory, so the peak may be 0.
+    assert record["oom_lower_bound_mb"] == round(1.5 * max(peak, held or 0.0), 1)
+    if held is not None:
+        # 1.5 x the held 4096 MiB, above the self-killed peak.
+        assert record["oom_lower_bound_mb"] == 6144.0 > peak
+
+
+@posix_only
+def test_oom_lower_bound_uses_the_reservation_held_at_reap(flow, tmp_path, monkeypatch):
+    _oom_counter(monkeypatch, iter([0, 1]), iter([0, 1]))
+    token = _held_token(4096.0)
+
+    with memory_admission.held_claim(token), job_resources.judged_commands() as commands:
+        _execute(flow, _python(SELF_SIGKILL))
+        # A phase end after the reap shrinks the claim before the record is written.
+        token.memory = MemoryClaim(budget_mb=8192.0, reservation_mb=1024.0)
+        commands.judge(False)
+
+    (record,) = _history(tmp_path)
+    assert record["oom_lower_bound_mb"] == 6144.0
 
 
 def test_unreadable_limit_count_is_not_a_host_kill():
@@ -720,7 +768,7 @@ def test_a_stale_run_log_does_not_blame_the_next_command(flow, tmp_path, monkeyp
 
 
 @posix_only
-def test_unreadable_counter_or_timeout_is_never_oom_killed(flow, monkeypatch):
+def test_unreadable_counter_or_timeout_is_never_oom_killed(flow, tmp_path, monkeypatch):
     # An unreadable counter proves nothing, even for a command that killed itself.
     _oom_counter(monkeypatch, iter([None, None]))
     assert not _execute(flow, _python(SELF_SIGKILL)).oom_killed
@@ -731,6 +779,7 @@ def test_unreadable_counter_or_timeout_is_never_oom_killed(flow, monkeypatch):
         flow, _python("import time; time.sleep(30)"), timeout=math.ceil(scaled(1))
     )
     assert timed_out.timed_out and not timed_out.oom_killed
+    assert [record["oom_lower_bound_mb"] for record in _history(tmp_path)] == [None, None]
 
 
 def _measurement(
@@ -795,7 +844,7 @@ def test_command_killed_by_a_cancelled_scope_is_not_oom_killed(flow, tmp_path, m
     canceller = threading.Thread(target=cancel_once_running)
     canceller.start()
     try:
-        with supervised_execution_scope(scope):
+        with supervised_execution_scope(scope), memory_admission.held_claim(_held_token(4096.0)):
             result = _execute(
                 flow,
                 # Ignores SIGTERM, so the cancellation ends in SIGKILL, sent by Booley.
@@ -810,6 +859,8 @@ def test_command_killed_by_a_cancelled_scope_is_not_oom_killed(flow, tmp_path, m
         canceller.join()
 
     assert result.returncode != 0 and not result.oom_killed
+    (record,) = _history(tmp_path)
+    assert record["oom_lower_bound_mb"] is None
 
 
 @linux_only
@@ -1476,13 +1527,13 @@ def test_report_shows_spread_ratio_and_solo_calibration(tmp_path, capsys):
     from booley.harness import resources_cli
 
     samples = [(100.0, 10.0, False, None), (200.0, 20.0, True, 250.0), (400.0, 30.0, True, 380.0)]
-    resource_history.append_records(
-        tmp_path,
-        [
-            _record("core", peak_memory_mb=m, wall_s=w, solo=s, container_peak_delta_mb=c)
-            for m, w, s, c in samples
-        ],
-    )
+    records = [
+        _record("core", peak_memory_mb=m, wall_s=w, solo=s, container_peak_delta_mb=c)
+        for m, w, s, c in samples
+    ]
+    # An OOM-killed run's lower bound is the estimator's, never the report's.
+    records[2].update(outcome="oom_kill", oom_lower_bound_mb=9999.0)
+    resource_history.append_records(tmp_path, records)
     (summary,) = resource_history.summarize(_history(tmp_path))
     assert summary["runs"] == 3 and summary["solo_runs"] == 2
     assert summary["peak_memory_mb"] == {"min": 100.0, "median": 200.0, "max": 400.0, "ratio": 2.0}
@@ -1497,8 +1548,10 @@ def test_report_shows_spread_ratio_and_solo_calibration(tmp_path, capsys):
     assert "wall 10s / 20s / 30s (max/median 1.50)" in text
     assert "solo runs 2: container peak / peak memory 0.95 / 1.10 / 1.25" in text
     assert "outside TMPDIR" in text
+    assert "9999" not in text
     assert resources_cli.run(type("Args", (), {"json": True})(), tmp_path) == 0
-    assert json.loads(capsys.readouterr().out) == [summary]
+    report = capsys.readouterr().out
+    assert json.loads(report) == [summary] and "9999" not in report
 
 
 def test_report_shows_peak_swap_only_when_nonzero(tmp_path, capsys):

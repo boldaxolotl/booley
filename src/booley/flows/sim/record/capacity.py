@@ -285,6 +285,7 @@ class SimulationRecordCapacity:
         with (
             self._held_lane(store, work_item_id, prepared, token) as permit,
             fixed_job_threads(threads),
+            self._admission.holding(token),
         ):
             yield permit
         if not store.token_absent(token):
