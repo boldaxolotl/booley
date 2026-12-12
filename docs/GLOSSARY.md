@@ -116,9 +116,9 @@ A **Sandbox** that explicitly opts out of Booley's egress proxy, so agents and
 tools reach the network the platform provides, such as a Codespace. It is never
 inferred; Doctor keeps it visible as the waivable WARN `sandbox.unproxied` ([ADR
 0077](adr/0077-declare-unproxied-sandboxes-explicitly.md)). It is the declared
-way out when direct egress is open: a `proxy` Sandbox with open direct egress
-FAILs instead. The declaration is not a
-boundary, and a process can set it for itself.
+way out when the Sandbox leaks to public addresses: a `proxy` Sandbox that
+does so FAILs instead. The declaration is not a boundary, and a process can
+set it for itself.
 _Avoid_: no proxy, open egress, direct egress
 
 **EDA Provisioning**:

@@ -102,13 +102,13 @@ To fix a problem yourself, follow the `→` hint under it.
 
 In a Sandbox that reaches the network through an egress proxy, Doctor
 connects to the proxy and tries a few public addresses directly. Neither
-failure can be waived.
+`sandbox.egress-proxy` nor `sandbox.direct-egress` can be waived.
 
 | Check ID | Level | Meaning and fix |
 |---|---|---|
-| `sandbox.egress-proxy` | `✗` | The proxy doesn't resolve or doesn't answer, or its URL names no valid port, so the agent can't reach its model provider. If the URL has no valid port, set one in `HTTPS_PROXY` or `HTTP_PROXY` in the Sandbox spec's `containerEnv`. Otherwise start the proxy that URL names; for a Booley-issued Sandbox, run `booley bootstrap` on the host. |
-| `sandbox.direct-egress` | `✗` | A direct connection to a public address was not shown to be blocked: it connected, was refused by the remote end, or failed in a way Doctor can't read as a block, so the Sandbox may bypass the proxy. Make the Sandbox drop direct egress, or declare an Unproxied Sandbox with `BOOLEY_EGRESS=unproxied`. |
-| `sandbox.unproxied` | `!` | The Sandbox declares `BOOLEY_EGRESS=unproxied`, so Booley's proxy doesn't mediate its egress. Waive it when that is intended; see the example under [Doctor waivers](#doctor-waivers-doctor-waiverstoml). |
+| `sandbox.egress-proxy` | `✗` | The proxy doesn't answer, so the agent can't reach its model provider. Start the proxy; for a Booley-issued Sandbox, run `booley bootstrap` on the host. |
+| `sandbox.direct-egress` | `✗` | A direct connection to a public address got out or was not shown to be blocked, so the Sandbox may bypass the proxy. Make the Sandbox drop direct egress, or opt out of the proxy with `booley bootstrap --egress unproxied` (see [Host configuration](SANDBOX.md#host-configuration-configtoml)); a hand-written spec declares `BOOLEY_EGRESS=unproxied` instead. |
+| `sandbox.unproxied` | `!` | The Sandbox declares `BOOLEY_EGRESS=unproxied`, so Booley's proxy doesn't mediate its egress (an Unproxied Sandbox). Waive it when that is intended; see the example under [Doctor waivers](#doctor-waivers-doctor-waiverstoml). |
 
 ## Automatic checks
 
