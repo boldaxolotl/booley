@@ -260,7 +260,8 @@ class TestGhostReaping:
     def test_execution_id_is_inherited_and_persisted(self, tmp_path, world, monkeypatch):
         execution_id = "c" * 32
         project = tmp_path / ".booley"
-        root = project / "runtime" / "jobs" / "slots"
+        project.mkdir(exist_ok=True)
+        root = project / "common" / "runtime" / "jobs" / "slots"
         spawn(world, 50)
         spawn(world, 100)
         supervisor = world.capture_identity(50)
@@ -299,7 +300,8 @@ class TestGhostReaping:
     def test_one_runtime_execution_can_own_multiple_job_leases(self, tmp_path, world, monkeypatch):
         execution_id = "e" * 32
         project = tmp_path / ".booley"
-        root = project / "runtime" / "jobs" / "slots"
+        project.mkdir(exist_ok=True)
+        root = project / "common" / "runtime" / "jobs" / "slots"
         monkeypatch.setenv("BOOLEY_RUNTIME_EXECUTION_ID", execution_id)
         spawn(world, 50)
         spawn(world, 100)
@@ -345,10 +347,10 @@ class TestGhostReaping:
         root = (
             tmp_path / "override-slots"
             if case == "noncanonical-root"
-            else (project / "runtime" / "jobs" / "slots")
+            else (project / "common" / "runtime" / "jobs" / "slots")
         )
         record_project = tmp_path / "foreign" / ".booley" if case == "foreign-project" else project
-        record_project.parent.mkdir(exist_ok=True)
+        record_project.mkdir(parents=True, exist_ok=True)
         spawn(world, 50, ["supervisor"])
         spawn(world, 100, ["owner"])
         spawn(world, 200, ["waiter"])
@@ -397,7 +399,7 @@ class TestGhostReaping:
     @pytest.mark.parametrize("owner", ["execution-missing", "execution-unrecoverable", "process"])
     def test_expired_lease_recovers_only_its_owner(self, tmp_path, monkeypatch, owner):
         project = tmp_path / ".booley"
-        project.mkdir()
+        project.mkdir(exist_ok=True)
         monkeypatch.setenv("BOOLEY_DIR", str(project))
         execution = owner != "process"
         # Unique: real recovery signals every host process carrying this ID (xdist workers too).
@@ -411,7 +413,7 @@ class TestGhostReaping:
             env={**clean_env, RUNTIME_EXECUTION_ENV: execution_id} if execution else clean_env,
         )
         unrelated = subprocess.Popen(sleeper, env=clean_env)
-        slots_root = project / "runtime" / "jobs" / "slots"
+        slots_root = project / "common" / "runtime" / "jobs" / "slots"
         store = SlotStore(slots_root)
         claim = (
             {"execution_id": execution_id, "timeout_s": 1.0} if execution else {"timeout_s": 1.0}
@@ -723,7 +725,7 @@ def test_failed_wait_withdraws_the_entry(root, world, failure):
 
 
 class TestSlotsDir:
-    """Where the store lives. `.booley/runtime/` here is DOTLESS on
+    """Where the store lives. `.booley/common/runtime/` here is DOTLESS on
     purpose (init_cmd F-6): `.runtime/` is the multi-GB EDA scratch tree,
     `runtime/` is container-lifetime bookkeeping (doctor stamp, developer
     probe, slot store) that must survive a scratch wipe. Nothing else pinned
@@ -734,7 +736,7 @@ class TestSlotsDir:
         target = tmp_path / "target"
         target.mkdir()
         monkeypatch.setenv("BOOLEY_DIR", str(target))
-        assert job_slots.slots_dir() == target / "runtime" / "jobs" / "slots"
+        assert job_slots.slots_dir() == target / "common" / "runtime" / "jobs" / "slots"
 
     def test_env_override_wins_and_resolving_it_creates_nothing(self, tmp_path, monkeypatch):
         # Readers (mcp_server._job_phase) call this on hot paths; resolving
@@ -828,10 +830,10 @@ def test_default_recovery_keeps_a_cancelling_holder_while_its_record_is_unreadab
 ) -> None:
     """A lasting sharing error keeps the slot: release() must never raise."""
     project = tmp_path / ".booley"
-    project.mkdir()
+    project.mkdir(exist_ok=True)
     monkeypatch.setenv("BOOLEY_DIR", str(project))
     execution_id = "f" * 32
-    store = SlotStore(project / "runtime" / "jobs" / "slots")
+    store = SlotStore(project / "common" / "runtime" / "jobs" / "slots")
     token = store.submit(CLASS_MEMORY, memory=_ALONE, pid=os.getpid(), execution_id=execution_id)
     assert store.refresh(token).state == HOLDING
     assert store.begin_token_recovery(token) is True  # the default cancel writes the real request
@@ -1024,7 +1026,8 @@ def test_observe_read_only_missing_claims_table_and_process_identity_unknown(
 ) -> None:
     """AC4: observe() is read-only, treats missing claims table as empty, persists full identity, keeps UNKNOWN."""
     booley_dir = tmp_path / ".booley"
-    slots_root = booley_dir / "runtime" / "jobs" / "slots"
+    booley_dir.mkdir()
+    slots_root = booley_dir / "common" / "runtime" / "jobs" / "slots"
     db_path = admission_db.admission_db_path(booley_dir)
 
     # Missing DB: observe returns empty without creating admission.db.

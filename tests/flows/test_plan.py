@@ -179,7 +179,7 @@ def test_plan_path_does_not_respell_symlinked_booley_dir(tmp_path: Path) -> None
     data.mkdir()
     symlink_or_skip(root / ".booley", data, target_is_directory=True)
 
-    candidate = root / ".booley" / "runtime" / "run.log"
+    candidate = root / ".booley" / "common" / "runtime" / "run.log"
     assert normalize_plan_path(candidate, root) == candidate.as_posix()
 
 

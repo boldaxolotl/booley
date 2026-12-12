@@ -109,7 +109,7 @@ The flag spells the policy `api-key`; `.booley/booley.toml` spells it
 the `[agent]` table (see [CONFIG.md](CONFIG.md)).
 
 `booley init` is safe to re-run. It never overwrites a hand-edited
-`.booley/docker/{Dockerfile,requirements.txt}` (one missing its
+`.booley/common/docker/{Dockerfile,requirements.txt}` (one missing its
 `# AUTO-GENERATED` header or carrying `# booley:keep`). Project
 Initialization walks through:
 
@@ -256,7 +256,7 @@ and cleanup. The skill stops for your approval only once, after Step 0.
   timing constraints file), or red (not supported, such as a VHDL-only design).
   It then settles every choice the later steps need. It asks you only a few
   questions and proposes defaults for the rest, which you can accept in one
-  go. It writes the result to `.booley/SETUP-PLAN.md` and stops for your
+  go. It writes the result to `.booley/common/SETUP-PLAN.md` and stops for your
   approval.
 - **1 · Environment · host.** Applies the plan's sandbox-image decision if it
   made one (`booley init` re-run), then hands you into the Sandbox:
@@ -426,7 +426,7 @@ repository.
 | `tests.toml` | The Tests of each simulation Target, their Test Variants and seeds | [TESTS.md](TESTS.md) |
 | `AGENTS.md` | Project guidance for Developer Agents | [Step 3](#porting-an-existing-project-plan-then-execute) |
 | `doctor-waivers.toml` | Doctor warnings you accept, each with a reason | [DOCTOR.md](DOCTOR.md#doctor-waivers-doctor-waiverstoml) |
-| `docker/Dockerfile`, `docker/requirements.txt` | The Project's Sandbox Image, in the main checkout only and not committed. `booley init` generates them; edit them to add tools | [SANDBOX.md](SANDBOX.md#custom-sandbox-image) |
+| `common/docker/Dockerfile`, `common/docker/requirements.txt` | The Project's Sandbox Image, in the main checkout only and not committed. `booley init` generates them; edit them to add tools | [SANDBOX.md](SANDBOX.md#custom-sandbox-image) |
 | `hooks/` | Scripts that prepare the main checkout at Sandbox start and each new worktree | [CONFIG.md](CONFIG.md#worktree-setup-hooks-booleyhooks) |
 | `mcp_tools/` | The Project's own tools for the Developer Agent | [CONFIG.md](CONFIG.md#custom-mcp-tools) |
 | `~/.config/booley/config.toml` | Host settings shared by every Project on this machine | [SANDBOX.md](SANDBOX.md#host-configuration-configtoml) |

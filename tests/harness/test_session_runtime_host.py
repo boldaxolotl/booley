@@ -17,7 +17,6 @@ from typing import Any
 
 import pytest
 
-from booley.core.booley_dir import BooleyPaths
 from booley.runtime import execution_records, health
 from booley.runtime.images import project_image
 from booley.runtime.session import runtime_attachment, session_argv, t3_relay
@@ -340,7 +339,7 @@ def test_session_enter_from_booley_worktree_uses_owner_and_worktree_cwd(
     )
     container = "id-" + sr.session_container_name(root)
     observed = [(r, n, c, kw.get("cwd")) for r, n, c, kw in calls]
-    assert observed == [(root, container, command, "/work/.booley/worktrees/goal/rtl")], (
+    assert observed == [(root, container, command, "/work/.booley/common/worktrees/goal/rtl")], (
         "session enter must use the owning Project and mapped worktree cwd"
     )
     assert result == 0
@@ -355,7 +354,7 @@ def test_session_enter_selected_worktree_ignores_unrelated_cwd(tmp_path, monkeyp
     calls = attach_commands(monkeypatch)
     run_cli(monkeypatch, ["-C", str(linked), "session", "enter", "--", "pwd"])
     assert [(r, kw.get("cwd")) for r, _, _, kw in calls] == [
-        (root, "/work/.booley/worktrees/goal")
+        (root, "/work/.booley/common/worktrees/goal")
     ], "explicit worktree selection must control session cwd"
 
 
@@ -366,7 +365,7 @@ def test_enter_passes_worktree_cwd_to_docker_exec(tmp_path, monkeypatch):
     runs = capture_sandbox_executions(monkeypatch, exit_code=7)
     assert run_cli(monkeypatch, ["session", "enter", "--", "printf", "a b;$HOME"]) == 7
     container = "id-" + sr.session_container_name(root)
-    cwd = "/work/.booley/worktrees/goal"
+    cwd = "/work/.booley/common/worktrees/goal"
     argv = runs[0].argv
     assert argv[argv.index("--workdir") + 1] == cwd, "linked worktree cwd must reach docker exec"
     assert argv.index("--workdir") < argv.index(container)
@@ -412,7 +411,7 @@ def test_enter_rejects_unavailable_mapped_cwd(tmp_path, monkeypatch):
     docker.answer("exec --user agent", code=1, stderr="inaccessible")
     runs = capture_sandbox_executions(monkeypatch)
     with pytest.raises(sr.SessionError, match="directory"):
-        sr.enter(root, ["pwd"], tty=False, cwd="/work/.booley/worktrees/goal")
+        sr.enter(root, ["pwd"], tty=False, cwd="/work/.booley/common/worktrees/goal")
     assert runs == []
 
 
@@ -482,10 +481,9 @@ class TestT3CodeRelay:
 
 _TRANSPORT_CHILD = """
 import json, os, sys
-execution_id, booley_dir = sys.argv[1], sys.argv[2]
-root = os.path.join(booley_dir, ".runtime", "executions", execution_id)
+root = sys.argv[1]
 record = {
-    "schema_version": int(sys.argv[3]),
+    "schema_version": int(sys.argv[2]),
     "state": "terminal",
     "exit_code": 3,
     "tree_terminal": True,
@@ -504,15 +502,15 @@ def test_host_attachment_supervises_a_transport_child_on_windows(
     root = tmp_path / "project"
     (root / ".booley").mkdir(parents=True)
     monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley"))
-    booley_dir = BooleyPaths.for_checkout(root).checkout_dir
 
     def transport(
         _container: str, _supervisor: list[str], *, env: Mapping[str, str], **_kwargs: object
     ) -> list[str]:
         """A real child in place of `docker exec`: no Docker runs on the Windows runners."""
         execution_id = env[execution_records.RUNTIME_EXECUTION_ENV]
+        execution_root = execution_records.execution_paths(execution_id).root
         version = str(execution_records.PROTOCOL_VERSION)
-        return [sys.executable, "-c", _TRANSPORT_CHILD, execution_id, str(booley_dir), version]
+        return [sys.executable, "-c", _TRANSPORT_CHILD, str(execution_root), version]
 
     monkeypatch.setattr(  # boundary: the `docker exec` argv; Windows runners have no Docker
         runtime_attachment, "exec_argv", transport

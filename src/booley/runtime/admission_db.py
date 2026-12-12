@@ -137,7 +137,7 @@ def slots_db_path(slots_root: Path) -> Path:
 
 
 def admission_db_path(booley_dir: Path) -> Path:
-    """Path to the shared SQLite WAL database under *booley_dir*."""
+    """Path to the shared SQLite WAL database under *booley_dir*; creates nothing."""
     return slots_db_path(booley_dir_parts.JOB_SLOTS.under(booley_dir) / "slots")
 
 

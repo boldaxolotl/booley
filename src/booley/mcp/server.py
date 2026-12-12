@@ -53,7 +53,7 @@ from mcp.types import Tool as McpSdkTool
 from booley import __version__
 from booley.config.feature_flags import FeatureConfigError
 from booley.core import booley_dir_parts
-from booley.core.booley_dir import BooleyPaths
+from booley.core.booley_dir import BooleyPaths, common_path
 from booley.core.booley_layout import (
     BOOLEY_DIR_NAME,
     JOB_LOGS_DIR_NAME,
@@ -483,11 +483,12 @@ def _sdk_tool(tool: McpToolDefinition) -> McpSdkTool:
     )
 
 
-def _job_logs_dir() -> Path | None:
+def _job_logs_dir(*, create: bool = False) -> Path | None:
     """The Sandbox's per-session logs directory under the Main Booley Directory, unmade.
 
     The Sandbox is detected by a Project resolving from the server's environment
     and CWD; ``None`` means there is no Project or no usable Booley Directory.
+    With *create*, ``common/`` is made first, holding its ``.gitignore``.
     """
     try:
         paths = BooleyPaths.from_ambient()
@@ -506,6 +507,8 @@ def _job_logs_dir() -> Path | None:
         # Host servers of different checkouts share a hostname: keep their Job
         # records, reports and Specialist sessions apart in the shared directory.
         session_id += "-" + hashlib.sha256(str(selected.resolve()).encode()).hexdigest()[:8]
+    if create:
+        return common_path(booley_dir, booley_dir_parts.JOB_LOGS) / session_id
     return booley_dir_parts.JOB_LOGS.under(booley_dir) / session_id
 
 
@@ -517,14 +520,14 @@ def _maybe_configure_job_logs_dir() -> None:
     disappears on container exit. An explicitly configured ``BOOLEY_LOGS_DIR``
     takes precedence over this default.
 
-    Logs accumulate at ``<Main Booley Directory>/job_logs/<session-id>/``
+    Logs accumulate at ``<Main Booley Directory>/common/job_logs/<session-id>/``
     (gitignored — see the template emitted by ``booley init``), whichever
     checkout the server runs in, so the Dashboard and handle pruning, which
     read the Main Booley Directory, see this session's Job records.
     """
     if os.environ.get("BOOLEY_LOGS_DIR"):
         return
-    logs_dir = _job_logs_dir()
+    logs_dir = _job_logs_dir(create=True)
     if logs_dir is None:
         return
     logs_dir.mkdir(parents=True, exist_ok=True)

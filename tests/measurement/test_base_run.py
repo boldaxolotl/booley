@@ -396,7 +396,7 @@ def test_without_a_base_run_delta_reads_no_base_run_and_gives_the_command(world:
     assert view.command == f"booley measure --all {world.base.commit}"
     assert (view.base, view.base_run_id, view.problem) == (world.base.commit, None, None)
     assert (view.worsened, view.tests_dropped, view.toolchain_changes) == ((), (), ())
-    kept = (world.repository / ".booley" / "measurements").iterdir()
+    kept = (world.repository / ".booley" / "common" / "measurements").iterdir()
     assert [p.name for p in kept] == [world.head_keyed.key.project_tree]  # the view stored none
 
 
@@ -404,7 +404,10 @@ def test_unreadable_base_run_is_reported_without_a_command(world: World) -> None
     tables = (Table("synth", (Entry("cell_count", "cell_count", 1),), values({"cell_count": 1})),)
     head = world.head_document("head", tables)
     base_tree = git(world.repository, "rev-parse", f"{world.base.commit}^{{tree}}")
-    write(world.repository / ".booley" / "measurements" / base_tree / "bad.json", "{not json")
+    write(
+        world.repository / ".booley" / "common" / "measurements" / base_tree / "bad.json",
+        "{not json",
+    )
 
     view = world.view(head)
 

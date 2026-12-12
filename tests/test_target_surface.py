@@ -251,7 +251,7 @@ class TestTargetInterface:
 
     @pytest.mark.parametrize(
         "excluded_tree",
-        [Path(".booley/worktrees/ticket"), Path("build/cache")],
+        [Path(".booley/common/worktrees/ticket"), Path("build/cache")],
         ids=["project-state", "generated-build"],
     )
     def test_inspection_prunes_symlink_aliases_into_excluded_trees(

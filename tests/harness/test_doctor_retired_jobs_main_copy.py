@@ -65,5 +65,5 @@ def test_doctor_ignores_another_project(tmp_path, monkeypatch):
     rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), project)
 
     assert rc == 0
-    assert (booley_dir / "runtime" / "upgrade_review.json").is_file()
-    assert not (other_booley / "runtime" / "upgrade_review.json").exists()
+    assert (booley_dir / "common" / "runtime" / "upgrade_review.json").is_file()
+    assert not (other_booley / "common" / "runtime" / "upgrade_review.json").exists()

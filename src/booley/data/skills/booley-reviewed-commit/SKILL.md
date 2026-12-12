@@ -35,7 +35,7 @@ as `work_dir`.
    A commit the measurement forces after verify is not reviewed: say so in
    the report.
 6. **Report.** Give the user the Review Report path:
-   `reviews/<commit>/<run id>.md` in the Main Booley Directory, where
+   `common/reviews/<commit>/<run id>.md` in the Main Booley Directory, where
    `<commit>` and `<run id>` are those of the last Review Run (verify, or
    discovery when it was clean); check that the file exists before you
    cite it. Then summarize: waivers first, each with its justification; then

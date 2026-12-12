@@ -81,7 +81,7 @@ def _core(name: str) -> str:
         ),
         pytest.param(
             {
-                ".booley/worktrees/t1/copy.core": "c",
+                ".booley/common/worktrees/t1/copy.core": "c",
                 ".booley/.baseline-wt-7-abc/.git": "gitdir: ../../.git/worktrees/old\n",
                 ".booley/.baseline-wt-7-abc/copy.core": "c",
                 ".booley/tmp/fusesoc-isolated-cores/copy.core": "c",

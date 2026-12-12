@@ -2,7 +2,7 @@
 
 > Part of the `booley-setup` skill. This step runs on the **host**, before
 > anything runs in the Sandbox. It is **read-only with respect to the
-> repository** — its only write is `.booley/SETUP-PLAN.md` (the Booley
+> repository** — its only write is `.booley/common/SETUP-PLAN.md` (the Booley
 > Directory; `booley init` created it). No project config is authored here;
 > that is Steps 2–4, and they run only against an approved plan.
 
@@ -165,7 +165,7 @@ leaves all of this on a blank slate:
 
 Tell-tales of a **prior setup** are therefore only things init never writes:
 any actual key in `booley.toml`/`tests.toml` (a `[sandbox].image`,
-`[flows]`, or `[agent]` block), a `.booley/docker/` dir, a
+`[flows]`, or `[agent]` block), a `.booley/common/docker/` dir, a
 `.booley/AGENTS.md` (and its second exclude block,
 `# Booley guidance links` → `/AGENTS.md`, `/CLAUDE.md`), an existing
 `SETUP-PLAN.md`, `<axis>_<subject>` targets in a `.core`, or a **tracked**
@@ -212,7 +212,7 @@ the only branch that short-circuits the rest is the first.
 `rg --files` inventories, reading docs/CI/Makefiles/filelists,
 `find . -type l`, counting `.core` files, license-daemon reachability. What
 you may NOT do yet: run EDA tools in the sandbox, resolve targets through real
-`fusesoc`, or write any file outside `.booley/SETUP-PLAN.md`. Where
+`fusesoc`, or write any file outside `.booley/common/SETUP-PLAN.md`. Where
 only an in-sandbox probe would settle a question, record the decision at its
 honest confidence and add the probe to the plan's **execution-time checks**
 list — Steps 2–4 run it, and the deviation rule catches a contradiction.
@@ -885,7 +885,7 @@ Part D before that confirmation.
 ## Part D — Write the plan and get approval
 
 Fill `../SETUP_PLAN_TEMPLATE.md` and write it to
-`.booley/SETUP-PLAN.md`:
+`.booley/common/SETUP-PLAN.md`:
 
 - **§1 Feasibility** — the per-flow verdict table + determinant evidence.
 - **§2 Decision sheet** — plain label first, with each Booley term defined
@@ -901,7 +901,7 @@ Fill `../SETUP_PLAN_TEMPLATE.md` and write it to
 
 The standard decision rows also include setup-artifact retention. `minimal` is
 the recommended default: remove the run's scratch root, keeping configuration,
-authored integrations, reports, and `.booley/setup-evidence/`. `diagnostic`
+authored integrations, reports, and `.booley/common/setup-evidence/`. `diagnostic`
 keeps the scratch root. Unattended planning writes that default without a late
 approval gate.
 

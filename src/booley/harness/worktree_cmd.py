@@ -16,7 +16,7 @@ from pathlib import Path
 
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
 from booley.core import booley_dir_parts
-from booley.core.booley_dir import BOOLEY_DIR_NAME
+from booley.core.booley_dir import BOOLEY_DIR_NAME, common_path
 from booley.core.booley_layout import BooleyLayoutError
 from booley.runtime.project_prepare import find_post_setup_hook, prepare_project
 from booley.runtime.worktrees import (
@@ -77,7 +77,7 @@ def run_post_setup(booley_dir: Path, worktree: Path, name: str) -> None:
     hook = find_post_setup_hook(worktree)
     if hook is None:
         return
-    log = booley_dir_parts.WORKTREES.under(booley_dir) / ".logs" / f"{name}.log"
+    log = common_path(booley_dir, booley_dir_parts.WORKTREES) / ".logs" / f"{name}.log"
     shown = os.path.relpath(hook, worktree)
     print(f"Running post-setup hook {shown} (log: {log})...", file=sys.stderr)
     try:

@@ -19,6 +19,7 @@ from typing import Any
 
 from booley.core import booley_dir_parts
 from booley.core.atomic_files import atomic_replace_bytes, atomic_write_json
+from booley.core.booley_dir import common_path
 from booley.core.file_hash import file_sha256
 from booley.core.timefmt import compact_utc_now
 from booley.evidence.review_vocabulary import OPEN_STATUSES
@@ -183,13 +184,15 @@ def review_document(facts: RunFacts) -> dict[str, Any]:
 
 
 def store_review_run(main_booley_dir: Path, document: dict[str, Any], markdown: str) -> Path:
-    """Write *markdown* and then *document* under ``reviews/<commit>/<run id>``; earlier runs stay.
+    """Write *markdown* and then *document* under ``common/reviews/<commit>/<run id>``.
+
+    Earlier runs stay.
 
     The JSON is the source of truth: a failure between the two writes leaves a Markdown file
     no loader reads. Returns the JSON path.
     """
     path = (
-        booley_dir_parts.REVIEW_RUNS.under(main_booley_dir)
+        common_path(main_booley_dir, booley_dir_parts.REVIEW_RUNS)
         / document["commit"]
         / f"{document['run_id']}.json"
     )

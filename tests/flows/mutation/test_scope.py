@@ -72,7 +72,7 @@ def _main(
     """
     root = tmp_path / "project"
     reports = tmp_path / "reports"
-    for key, value in _flow_env(tmp_path / "logs").items():
+    for key, value in _flow_env(tmp_path / "common" / "logs").items():
         monkeypatch.setenv(key, value)
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     reached = EndpointOutcome(exit_code=EXIT_SUCCESS, report_text="reached generation")
@@ -284,7 +284,7 @@ def test_only_mutation_enablement_turns_mutation_off(
         code, out, _ = _main(tmp_path, monkeypatch, capsys, *args)
         assert code == EXIT_SUCCESS, out
         return
-    for key, value in _flow_env(tmp_path / "logs").items():
+    for key, value in _flow_env(tmp_path / "common" / "logs").items():
         monkeypatch.setenv(key, value)
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     argv = ["--work-dir", str(root), "--report-dir", str(tmp_path / "reports")]

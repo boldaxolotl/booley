@@ -14,7 +14,7 @@ from typing import Any
 
 from booley.core import booley_dir_parts
 from booley.core.atomic_files import STAGED_SUFFIX, atomic_write_json
-from booley.core.booley_dir import BooleyPaths
+from booley.core.booley_dir import BooleyPaths, common_path
 from booley.core.directories import make_directories
 from booley.core.file_lock import release_file_lock, wait_for_file_lock
 from booley.core.sharing_retry import is_transient_read_error, read_file_bytes, replace_file
@@ -80,9 +80,9 @@ def execution_paths(
     """Resolve protocol paths for one validated opaque execution ID."""
     validated_id = ExecutionId(execution_id)
     executions = (
-        booley_dir_parts.EXECUTIONS.under(booley_dir)
+        common_path(booley_dir, booley_dir_parts.EXECUTIONS)
         if booley_dir is not None
-        else BooleyPaths.from_ambient().path(booley_dir_parts.EXECUTIONS)
+        else BooleyPaths.from_ambient().common_path(booley_dir_parts.EXECUTIONS)
     )
     root = executions / validated_id
     return ExecutionPaths(

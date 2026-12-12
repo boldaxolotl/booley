@@ -679,7 +679,7 @@ def test_session_id_persists_where_resume_can_find_it(
 ):
     """SETUP-F-42: outside Ticket Mode there is no BOOLEY_LOGS_DIR, and returning nothing
     there silently disabled resume, so every retry round cold-started the agent."""
-    logs = tmp_path / "logs"
+    logs = tmp_path / "session-logs"
     logs.mkdir()
     if where == "logs_dir":
         monkeypatch.setenv("BOOLEY_LOGS_DIR", str(logs))
@@ -691,7 +691,7 @@ def test_session_id_persists_where_resume_can_find_it(
         endpoint = ReviewSpecialist()
         endpoint._last_session_id = "sess-abc-123"
         endpoint._persist_session_id("k")
-        expected = main / ".runtime" / "sessions" / "k.session_id"
+        expected = main / "common" / ".runtime" / "sessions" / "k.session_id"
         assert expected.is_file() and expected.read_text(encoding="utf-8") == "sess-abc-123"
         assert_booley_dir_classified(worktree / ".booley", checkout_only=True)
         assert_booley_dir_classified(main)
@@ -700,7 +700,10 @@ def test_session_id_persists_where_resume_can_find_it(
         active = tmp_path / "active" / ".booley"
         active.mkdir(parents=True)
         monkeypatch.setenv("BOOLEY_DIR", str(active))
-        endpoint, expected = ReviewSpecialist(), active / ".runtime" / "sessions" / "k.session_id"
+        endpoint, expected = (
+            ReviewSpecialist(),
+            active / "common" / ".runtime" / "sessions" / "k.session_id",
+        )
         endpoint._last_session_id = "sess-abc-123"
         assert endpoint._session_file_path("k") == expected and not (active / ".runtime").exists()
         endpoint._persist_session_id("k")
@@ -720,11 +723,11 @@ def test_session_id_persists_where_resume_can_find_it(
     written = {
         "logs_dir": logs / "k.session_id",
         # The autouse _set_booley_dir fixture pins BOOLEY_DIR=tmp_path.
-        "project_runtime": tmp_path / ".runtime" / "sessions" / "k.session_id",
+        "project_runtime": tmp_path / "common" / ".runtime" / "sessions" / "k.session_id",
     }.get(where)
     if written is None:
         assert not list(logs.iterdir())
-        assert not (tmp_path / ".runtime" / "sessions" / "k.session_id").exists()
+        assert not (tmp_path / "common" / ".runtime" / "sessions" / "k.session_id").exists()
     else:
         assert written.read_text(encoding="utf-8") == "sess-abc-123"
 

@@ -5,7 +5,7 @@ Host validation reads the private authority store without creating or locking it
 In-runtime validation probes mounted Vivado (90s), without host authority access.
 A CLI timeout does not itself prove remote container cleanup. Live execution
 must independently validate authority; a diagnostic report grants no authority.
-It also owns the host-side Interactive Git inspection (tracked `job_logs`) through
+It also owns the host-side Interactive Git inspection (tracked `common/job_logs`) through
 a bounded `git ls-files` probe.
 """
 
@@ -800,18 +800,16 @@ def _check_sandbox_state_volumes(
 
 
 def _check_job_logs_tracked(booley_dir: Path, report: Findings) -> None:
-    """Fail when ephemeral job_logs/ scratch is committed to git.
+    """Fail when ephemeral common/job_logs/ scratch is committed to git.
 
     Tracked scratch is laid down read-protected on fresh clones and makes the
     in-container MCP server fail with an opaque PermissionError. The gitignore
     check alone does not catch an already-poisoned repository.
     """
+    logs = booley_dir_parts.JOB_LOGS.under(PurePosixPath()).as_posix()
     try:
         result = platform_paths.run_captured_bounded(
-            ["git", "ls-files", "--", booley_dir_parts.JOB_LOGS.under(PurePosixPath()).as_posix()],
-            timeout=10,
-            cwd=booley_dir,
-            errors="strict",
+            ["git", "ls-files", "--", logs], timeout=10, cwd=booley_dir, errors="strict"
         )
     except (FileNotFoundError, subprocess.SubprocessError):
         return
@@ -820,9 +818,9 @@ def _check_job_logs_tracked(booley_dir: Path, report: Findings) -> None:
     tracked = [line for line in result.stdout.splitlines() if line.strip()]
     if tracked:
         report.fail(
-            f"job_logs/ has {len(tracked)} tracked file(s); committed "
+            f"{logs}/ has {len(tracked)} tracked file(s); committed "
             "scratch breaks fresh clones in the sandbox",
-            "git rm -r --cached job_logs && commit the removal",
+            f"git rm -r --cached {logs} && commit the removal",
         )
     else:
-        report.pass_("job_logs/ is not tracked in git")
+        report.pass_(f"{logs}/ is not tracked in git")
