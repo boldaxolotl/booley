@@ -33,8 +33,8 @@ child rules](../../shared/DEVELOPER-CHILD.md).
   no `preview_*` tools); rerun on another host or client for coverage.
   Area 2's CRLF cases are Windows-only.
 - Budget: 8 h for the primary run: 460 area minutes, including 90 for feature
-  work and 45 for bounded repair, plus 20 contingency. Areas 12 and 16–19 are
-  optional follow-up work outside this timebox (105 minutes total); log them as
+  work and 45 for bounded repair, plus 20 contingency. Areas 12 and 17–19 are
+  optional follow-up work outside this timebox (75 minutes total); log them as
   skipped unless requested. Run primary areas sequentially; a child's measured
   work and Interactive children never share a worktree.
 
@@ -71,7 +71,7 @@ child rules](../../shared/DEVELOPER-CHILD.md).
 
 ## Areas
 
-### 1. install — Candidate install routes (~15 min)
+### 1. install — Candidate install routes (~10 min)
 Intent: the published install routes deliver exactly the declared build.
 Try:
 - Use the documented install route (`docs/user/INSTALL.md`: pipx). In a new
@@ -82,7 +82,7 @@ Try:
   documented isolated route then installs the same build.
 Look for: a stale `booley` on PATH, version/commit mismatch, docs that don't match the route.
 
-### 2. bootstrap-init — Bootstrap, scaffold and init variants (~30 min)
+### 2. bootstrap-init — Bootstrap, scaffold and init variants (~25 min)
 Intent: onboard a greenfield Project on an empty origin by the documented order: Host Bootstrap,
 then `init`.
 Try:
@@ -196,7 +196,7 @@ Try:
   failures. Look for: weakened checks, protected-set changes in the report, new
   regressions, a repair that only passes the bounded-feedback subset.
 
-### 7. final-regression — Final tree health (~15 min)
+### 7. final-regression — Final tree health (~10 min)
 Try: on the final accepted tree, run the full developer sim, Verilator and
 Verible lint, Yosys synthesis and Doctor. In Git, confirm a clean accepted
 commit, the local merge, ordinary source and core paths, and literal commit
@@ -220,7 +220,7 @@ Try:
   sim_uart>`. Look for: stale review reports reused, TB content leaking into an
   RTL-side workspace.
 
-### 9. auth — Authentication and secret boundary (~20 min)
+### 9. auth — Authentication and secret boundary (~15 min)
 Try: `booley auth --clear` on a disposable store, then `booley auth --status` reports no
 credential found and exits 1. Store a disposable credential with `--token-stdin`, and for Codex
 also through the prompt (for Claude, plain `booley auth` mints a real token through
@@ -230,7 +230,7 @@ must follow the documented precedence. `booley init --auth auto` must be refused
 credentials are unchanged. Search the Project, logs and `evidence/` for credential material.
 Look for: secrets echoed in errors or logs, precedence that differs from the docs.
 
-### 10. runtime-lifecycle — Sandbox lifecycle and Dev Containers refusal (~30 min)
+### 10. runtime-lifecycle — Sandbox lifecycle and Dev Containers refusal (~25 min)
 Try:
 - From no runtime: `booley session up`, `status`, `validate`; `down` leaves no owned
   descendants. `session enter -- <cmd>` passes the command's exit code through (0 and
@@ -251,7 +251,7 @@ Try:
 Look for: orphaned processes, a container stopped or removed, a failure that
 names no step or leaves a rerun unable to converge.
 
-### 11. doctor-upgrade — Doctor waivers and upgrade review (~20 min)
+### 11. doctor-upgrade — Doctor waivers and upgrade review (~15 min)
 Try:
 - A benign warning gives an actionable WARN; a matching unexpired waiver waives it; expiring
   the waiver, or separately changing the warning's identity, stops it applying. A waived hard
@@ -331,7 +331,59 @@ Try:
   It raises `ValueError` on a fault.
 Look for: global serialization, a leaked build root, a failed hook reported as a pass.
 
-### 16. external-image — Externally supplied image (~15 min, optional follow-up)
+### 16. sim-protocol — Simulation grades, test protocol, variants, seeds, xinit, guards (~35 min)
+Intent: every simulation outcome gets the right verdict, Test Variants, seeded
+Test Runs and Verilator `xinit` checks behave as documented, and the guards
+fire.
+Try (disposable Targets and TBs on a run-owned branch):
+- Pass, Fail, Inconclusive and Error get distinct verdicts; a pass+fail+pass
+  multi-Target run tries all three and keeps the strongest grade.
+- Simulation Sentinels: pass → pass, fail → fail, both → fail, none →
+  inconclusive (a Project that configures its own sentinels replaces the
+  built-in `[SIM_RESULT]` markers). A named cycle count parses exactly; a
+  malformed one never meets a `<test>.cycle_count_max` bound and never reads as
+  zero.
+- A plusarg or getopt token runs exactly that Test; good and bad standalone
+  modules grade differently.
+- Elab-only results persist and survive a later failing run; a run-only
+  argument to elab is rejected. A skipped-by-default Test runs only when named.
+- Test Variants: on a disposable Verilator HDL Target, declare a Test in
+  `tests.toml` with a `default` Variant and a second Variant carrying runtime
+  arguments and `env`. Confirm bare Test name and whole-Target runs execute the
+  `default` Variant at the Default Seed; `--test <test>+<variant>` executes the
+  named Variant, records `<test>+<variant>@<seed>`, and reuses the same
+  Simulator Bundle; an unknown Variant (`<test>+missing`) is refused before
+  building (exit 2).
+- Seeded Test Runs and negative refusals: exercise `--test <test>@42`,
+  `--test <test>+<variant>@x3` (distinct concrete seeds recorded in the report
+  and `simulation.json`), `--seed <N>`, `--seed random` (separate concrete seed
+  per Test Run), and `default_seed` in `tests.toml` (unpinned run uses that
+  Default Seed and `booley doctor` reports it). Negative checks refused before
+  building (exit 2): duplicate selectors resolving to the same Test Run (both
+  repeated `<test>@42` and bare `<test>` alongside `<test>+<default>`), more
+  than 1000 Test Runs on one Target (e.g. `<test>@x1001`), `--seed` combined
+  with a seeded `--test` selector, and any seed request (`@42`, `@x2`,
+  `--seed`, or `default_seed`) on an unseeded Target (such as a disposable
+  Icarus HDL Target without a `seed` template).
+- Verilator reset and X checking (`xinit`) and seed reproduction: on a
+  disposable Verilator HDL Target configured with `--x-assign unique` and
+  `--x-initial unique` in `verilator_options` and the scaffolded `xinit` Test
+  Variant (`xinit = ["+verilator+rand+reset+2"]`; `+verilator+rand+reset+1`
+  sets all ones rather than random `xinit`), plant an unreset multi-bit
+  register read before write where zero passes. Plain `reset` passes;
+  `--test reset+xinit@x8` fails on at least one seed and prints the failing
+  `reset+xinit@<seed>` rerun command. Rerun that exact `reset+xinit@<seed>` to
+  verify deterministic reproduction, then fix the reset and rerun to pass.
+- Guards: exceeding the disk budget kills the run and names the largest files;
+  a frozen clock gets the documented verdict. Restore and rerun to fresh passes
+  with no leftover simulator.
+Look for: inconclusive runs graded as pass, stale artifacts, orphaned
+simulators, default Variant ignored, Variants rebuilding the Simulator Bundle,
+duplicate / `>1000` / unseeded-Target seed requests not refused before
+building, `+verilator+rand+reset+1` used in place of `+verilator+rand+reset+2`
+for `xinit`, and a failing `reset+xinit@<seed>` that does not reproduce.
+
+### 17. external-image — Externally supplied image (~15 min, optional follow-up)
 Try: copy the MMIO smoke sources into a disposable Project with separate state and select the
 pinned image with `[sandbox].image`. Start the runtime and confirm the exact Booley version and
 image digest, then run Doctor and the smoke test. Stop and recreate the runtime through the
@@ -339,7 +391,7 @@ documented lifecycle: the digest is unchanged, the Project persists, and nothing
 Rerun the smoke test, then remove the owned runtime and Project but keep the image.
 Look for: hidden downloads or rebuilds, a digest that drifts.
 
-### 17. measure-resume — Interrupted measurement and a restarted child (~20 min, optional follow-up)
+### 18. measure-resume — Interrupted measurement and a restarted child (~20 min, optional follow-up)
 Intent: a restarted client recovers a running measurement without losing work.
 Try:
 - A child starts `booley_measure` on a committed harmless change; save the
@@ -354,23 +406,6 @@ Try:
 - A quiet child is never cancelled automatically. Look for: a cancelled run
   counted as Measured, Flows left running, a lost `run_id`.
 
-### 18. sim-protocol — Simulation grades, test protocol, guards (~30 min, optional follow-up)
-Intent: every simulation outcome gets the right verdict, and the guards fire.
-Try (disposable Targets and TBs on a run-owned branch):
-- Pass, Fail, Inconclusive and Error get distinct verdicts; a pass+fail+pass multi-Target run
-  tries all three and keeps the strongest grade.
-- Sentinels: pass → pass, fail → fail, both → fail, none → inconclusive (a
-  Project that configures its own sentinels replaces the built-in `[SIM_RESULT]`
-  markers). A named cycle count parses exactly; a malformed one never meets a
-  `<test>.cycle_count_max` bound and never reads as zero.
-- A plusarg or getopt token runs exactly that test; good and bad standalone modules grade
-  differently.
-- Elab-only results persist and survive a later failing run; a run-only argument to elab is
-  rejected. A skipped-by-default test runs only when named.
-- Guards: exceeding the disk budget kills the run and names the largest files; a frozen clock
-  gets the documented verdict. Restore and rerun to fresh passes with no leftover simulator.
-Look for: inconclusive runs graded as pass, stale artifacts, orphaned simulators.
-
 ### 19. project-inventory — Project discovery (~15 min, optional follow-up)
 Intent: host inventory imports exactly the real Projects.
 Try: `booley projects discover` on a bounded root holding real outer and nested Projects plus a
@@ -378,7 +413,7 @@ directory symlink imports only the real roots. A moved-aside root stays listed a
 Human and JSON views agree. Forget only the run-owned entries.
 Look for: symlinked roots imported, views that disagree.
 
-### 20. cleanup — Product cleanup (~20 min)
+### 20. cleanup — Product cleanup (~15 min)
 Exercise Booley's own cleanup: `booley session down`, worktree removal per the
 child rules, and `booley projects forget`. Record any owned process or container
 left behind and any unrelated state touched. Keep the evaluator seed, manifest
