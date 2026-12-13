@@ -1968,9 +1968,7 @@ def coverage_invocation(tmp_path, monkeypatch, *, prepare=None) -> CoverageInvoc
     data.mkdir()
     (data / "tests.toml").write_text('[sim_0]\ntests = ["reset", "wrap"]\n', encoding="utf-8")
     reports = tmp_path / "reports"
-    flow = SimulateFlow(
-        coverage_execution=lambda _handle, _options, _cmds, _access: NativeExecution()
-    )
+    flow = SimulateFlow(coverage_execution=lambda _handle, _options, _cmds: NativeExecution())
     request = SimRequest(target="sim_0", work_dir=tmp_path, coverage=True, report_dir=reports)
     assert flow.execute(request).exit_code == 0
     target = reports / "sim/1/targets/sim_0"
