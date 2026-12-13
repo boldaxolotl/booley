@@ -282,9 +282,10 @@ if len(LIVE_BOOLEY_DIR_PATHS) != len(NAMED_BOOLEY_DIR_PATHS):
     raise ValueError("a Booley Directory pattern has more than one named row")
 
 # Old→new path map (ADR 0111): each path an older layout kept, and the row that
-# replaced it: Build rows (deleted by Doctor's steps), then Common rows (moved).
-# Lookups classify an old path as its row, so a leftover is never copied into a
-# Snapshot or reported as unclassified. Later moves append here.
+# replaced it: Build rows (deleted by Doctor's steps), Common rows (moved), then
+# Booley Config rows (moved with ``git mv`` when tracked). Lookups classify an old
+# path as its row, so Build/Common leftovers stay out of Snapshots while old Config
+# rows remain classified as VERSIONED and nothing is reported as unclassified.
 MOVED_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirPath] = MappingProxyType(
     {
         "tmp/doctor/": DOCTOR_TMP,

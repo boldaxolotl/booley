@@ -38,7 +38,7 @@ from booley.harness.setup.readiness import ProjectAudit
 from booley.presentation.colors import bold, bold_green, bold_red, dim, yellow
 from booley.presentation.terminal_table import render_table, width_budget
 from booley.runtime import runtime_context
-from booley.runtime.project_repositories import git_ls_files
+from booley.runtime.project_repositories import git_ls_files, run_git
 
 if TYPE_CHECKING:
     from booley.config.agent import DeclaredAgent
@@ -583,10 +583,10 @@ def _tracked_config_paths(directory: Path, moves: list[str]) -> set[str] | None:
     """Which *moves* are Git-tracked in *directory*; ``None`` when Git could not answer."""
     if not moves:
         return set()
-    in_git = (directory.name == BOOLEY_DIR_NAME and (directory.parent / ".git").exists()) or (
-        directory / ".git"
-    ).exists()
-    if not in_git:
+    probe = run_git(directory, "rev-parse", "--is-inside-work-tree")
+    if probe.returncode != 0:
+        return set() if "not a git repository" in probe.stderr.lower() else None
+    if probe.stdout.strip().lower() != "true":
         return set()
     keys = [old.rstrip("/") for old in moves]
     listed = git_ls_files(directory, ["--cached"], keys)
@@ -597,6 +597,24 @@ def _tracked_config_paths(directory: Path, moves: list[str]) -> set[str] | None:
         for old, key in zip(moves, keys, strict=True)
         if any(entry == key or entry.startswith(f"{key}/") for entry in listed)
     }
+
+
+def _relative_config_symlinks(directory: Path, moves: list[str]) -> list[Path]:
+    """Relative symlinks in *moves* whose targets shift when moved one directory deeper."""
+    found: list[Path] = []
+    for old in moves:
+        src = directory / old.rstrip("/")
+        candidates = [src] if src.is_symlink() else list(src.rglob("*")) if src.is_dir() else []
+        for candidate in candidates:
+            if not candidate.is_symlink():
+                continue
+            try:
+                target = candidate.readlink()
+            except OSError:
+                continue
+            if not target.is_absolute():
+                found.append(candidate)
+    return found
 
 
 def _config_collision_steps(directory: Path, collisions: list[str]) -> list[str]:
@@ -630,32 +648,40 @@ def _config_steps(error: OldBooleyLayoutError) -> list[str]:
     steps: list[str] = []
     config_dir = booley_dir_parts.CONFIG_FOLDER.under(directory)
     if moves and not config_dir.is_dir():
-        steps.append(f"Create `{config_dir}` (`mkdir -p {quote_arg(str(config_dir))}`).")
+        steps.append(f"Create `{config_dir}`.")
     tracked = _tracked_config_paths(directory, moves)
+    git_dir = quote_arg(str(directory))
     for old in moves:
         src = directory / old.rstrip("/")
         dst = booley_dir_parts.MOVED_BOOLEY_DIR_PATHS[old].under(directory)
+        git_mv = f"git -C {git_dir} mv {quote_arg(str(src))} {quote_arg(str(dst))}"
         if tracked is None:
             steps.append(
-                f"Move `{src}` to `{dst}` with `git mv {quote_arg(str(src))} {quote_arg(str(dst))}` "
+                f"Move `{src}` to `{dst}` with `{git_mv}` "
                 "if tracked, or move it without overwriting existing files if untracked "
                 "(Booley Config)."
             )
         elif old in tracked:
-            steps.append(
-                f"Run `git mv {quote_arg(str(src))} {quote_arg(str(dst))}` "
-                "(Booley Config; staged without committing)."
-            )
+            steps.append(f"Run `{git_mv}` (Booley Config; staged without committing).")
         else:
             steps.append(
                 f"Move `{src}` to `{dst}` without overwriting existing files "
                 "(untracked Booley Config)."
             )
+    rel_links = _relative_config_symlinks(directory, moves)
+    if rel_links:
+        listed = ", ".join(f"`{link}`" for link in rel_links)
+        steps.append(
+            f"Retarget relative symlink(s) after moving them into `{config_dir}` "
+            f"(moving one directory deeper shifts relative targets): {listed}."
+        )
     steps.extend(_config_collision_steps(directory, collisions))
     steps.append(
-        "Switch any hook or custom tool scripts that count parent directories to "
-        "`BOOLEY_PROJECT_ROOT`, update affected `.core` fileset paths (Booley never "
-        "rewrites file contents), and run `booley init` to repair untracked root "
+        "Switch any `post-setup` hook scripts that count parent directories to "
+        "`BOOLEY_PROJECT_ROOT` (Custom Flow and custom MCP tool scripts under "
+        "`.booley/config/mcp_tools/` use `self.args.work_dir` or `BOOLEY_DIR`), "
+        "update affected `.core` fileset paths (Booley never rewrites file contents), "
+        "and run `booley init` on the host to repair untracked root "
         "`AGENTS.md`/`CLAUDE.md` links (or update tracked root guidance symlinks by hand)."
     )
     return steps

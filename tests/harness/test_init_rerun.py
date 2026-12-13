@@ -139,11 +139,37 @@ def _write_booley_toml(repo: Path) -> None:
 
 
 @pytest.mark.timeout(120)
-def test_every_path_init_creates_is_classified(repo):
-    """Every file and empty directory of a full init has a Booley State part and passes layout."""
+def test_every_path_init_creates_is_classified(repo, monkeypatch):
+    """Every file and empty directory of a full init has a Booley State part and passes Doctor."""
+    from booley.audit.diagnostic_results import Severity
     from booley.core.booley_dir_parts import booley_dir_part
     from booley.harness import doctor_shared
+    from tests.harness.doctor_environment_support import patch_doctor_environment
+    from tests.harness.doctor_run_support import run_doctor
 
+    # Seed minimal RTL + .core (ADR 0039 requires a resolvable .core for Doctor to pass).
+    (repo / "rtl").mkdir()
+    (repo / "tb").mkdir()
+    (repo / "rtl" / "dut.sv").write_text("module dut; endmodule\n", encoding="utf-8")
+    (repo / "tb" / "tb.sv").write_text(
+        'module tb; initial $display("[SIM_RESULT] PASSED"); endmodule\n', encoding="utf-8"
+    )
+    (repo / "unit.core").write_text(
+        "CAPI=2:\nname: ::unit:0\nfilesets:\n"
+        "  rtl:\n    files: [rtl/dut.sv: {file_type: systemVerilogSource}]\n"
+        "  tb:\n    files: [tb/tb.sv: {file_type: systemVerilogSource}]\n    tags: [tb]\n"
+        "targets:\n"
+        "  sim_fast:\n    flow: sim\n"
+        "    flow_options: {tool: verilator, booley: {doctor: [sim]}}\n"
+        "    filesets: [rtl, tb]\n    toplevel: tb\n"
+        "  lint_fast:\n    flow: lint\n"
+        "    flow_options: {tool: verilator, booley: {doctor: [lint]}}\n"
+        "    filesets: [rtl]\n    toplevel: dut\n"
+        "  synth_fast:\n    flow: generic\n"
+        "    flow_options: {tool: yosys, arch: xilinx, booley: {doctor: [synth]}}\n"
+        "    filesets: [rtl]\n    toplevel: dut\n",
+        encoding="utf-8",
+    )
     assert _run_full_init(repo) == 0
     booley = repo / ".booley"
     assert (booley / "config").is_dir()
@@ -163,6 +189,10 @@ def test_every_path_init_creates_is_classified(repo):
         )
         is None
     )
+    patch_doctor_environment(monkeypatch, repo, booley)
+    result = run_doctor(repo)
+    assert result.exit_code == 0
+    assert [f for f in result.findings if f.severity is Severity.FAIL] == []
 
 
 def _info_exclude(repo: Path) -> list[str]:

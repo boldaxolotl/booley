@@ -113,7 +113,7 @@ class TestBooleyToml:
     def test_malformed_toml_falls_through(self, tmp_path: Path, monkeypatch):
         """Broken booley.toml should fall through to step 2."""
         monkeypatch.delenv("BOOLEY_DIR", raising=False)
-        write_config(tmp_path, "INVALID{{{")
+        (tmp_path / "booley.toml").write_bytes(b"INVALID{{{")
         sibling = tmp_path / ".booley"
         write_config(sibling, "# Project\n")
 
@@ -123,7 +123,8 @@ class TestBooleyToml:
         clean_a = tmp_path / "project_a" / ".booley"
         clean_a.mkdir(parents=True)
         bad_b = tmp_path / "project_b"
-        write_config(bad_b, '[project]\ndir = "state"\n')
+        bad_b.mkdir()
+        (bad_b / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
         monkeypatch.chdir(bad_b)
         monkeypatch.setenv("BOOLEY_DIR", str(clean_a))
 
@@ -218,7 +219,7 @@ class TestSourceCheckoutRefusal:
             BooleyPaths.from_ambient()
 
     def test_source_checkout_guard_precedes_unrelated_ancestor_layout(self, tmp_path):
-        write_config(tmp_path, '[project]\ndir = "state"\n')
+        (tmp_path / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
         source = tmp_path / "framework"
         init_repo(source)
         (source / "pyproject.toml").write_bytes(b"[tool.booley]\nsource_checkout = true\n")
@@ -447,13 +448,17 @@ def test_home_watcher_state_is_not_adopted_even_with_dotfiles_repository(
 ) -> None:
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     ancestor = tmp_path / ".booley"
-    ancestor.mkdir()
-    (ancestor / "booley.toml").write_bytes(b"# actual Project\n")
+    write_config(ancestor, "# actual Project\n")
     home = tmp_path / "user"
     init_repo(home)
     (home / ".booley").mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     assert BooleyPaths.from_ambient(home).checkout_dir == ancestor
+
+    # An old-layout ancestor above a non-project ~/.booley is still validated and refused.
+    (ancestor / "booley.toml").write_bytes(b"# old layout\n")
+    with pytest.raises(OldBooleyLayoutError):
+        BooleyPaths.from_ambient(home)
 
 
 def _separate_git_dir_project(tmp_path: Path) -> Path:
@@ -849,7 +854,7 @@ class TestBooleyPaths:
         isolate_git(tmp_path, monkeypatch)
         enclosing = tmp_path / "enclosing"
         init_repo(enclosing)
-        write_config(enclosing, '[project]\ndir = "state"\n')
+        (enclosing / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
         nested = enclosing / "sub"
         (nested / ".booley").mkdir(parents=True)
         assert BooleyPaths.for_checkout(nested).common_dir == (nested / ".booley").resolve()

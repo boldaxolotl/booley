@@ -95,7 +95,10 @@ def _legacy_guidance_link_targets(
     ]
     for old in old_patterns:
         for base in (project_root / BOOLEY_DIR_NAME, booley_dir):
-            rel = os.path.relpath(base / old, link_parent)
+            try:
+                rel = os.path.relpath(base / old, link_parent)
+            except ValueError:
+                continue
             candidates.append(rel)
             candidates.append(rel.replace("\\", "/"))
     return tuple(dict.fromkeys(candidates))

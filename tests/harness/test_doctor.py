@@ -4778,8 +4778,8 @@ def test_doctor_fails_on_symlinked_booley_dir(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
     project, ext = tmp_path / "project", tmp_path / "ext"
     project.mkdir()
-    ext.mkdir()
-    (ext / "booley.toml").write_bytes(b"[project]\n")
+    (ext / "config").mkdir(parents=True)
+    (ext / "config" / "booley.toml").write_bytes(b"[project]\n")
     entry = project / ".booley"
     entry.symlink_to(ext, target_is_directory=True)
     args = argparse.Namespace(verbose=False, deep=False)
@@ -4800,8 +4800,8 @@ def test_doctor_fails_on_symlinked_booley_dir(tmp_path, monkeypatch, capsys):
 _LAYOUT_STEP = re.compile(r"^\d+\. Delete `([^`]+)`", re.MULTILINE)
 _MOVE_STEP = re.compile(r"^\d+\. Move `([^`]+)` to `([^`]+)`", re.MULTILINE)
 _CREATE_STEP = re.compile(r"^\d+\. Create `([^`]+)` holding a file `\.gitignore`", re.MULTILINE)
-_CREATE_CONFIG_STEP = re.compile(r"^\d+\. Create `([^`]+)` \(`mkdir -p ", re.MULTILINE)
-_GIT_MV_STEP = re.compile(r"^\d+\. Run `(git mv [^`]+)`", re.MULTILINE)
+_CREATE_CONFIG_STEP = re.compile(r"^\d+\. Create `([^`]+)`\.", re.MULTILINE)
+_GIT_MV_STEP = re.compile(r"^\d+\. Run `(git -C [^`]+ mv [^`]+)`", re.MULTILINE)
 _MERGE_STEP = re.compile(r"^\d+\. Both `([^`]+)` and `([^`]+)` hold Common", re.MULTILINE)
 _CONFIG_MERGE_STEP = re.compile(
     r"^\d+\. Both `([^`]+)` and `([^`]+)` hold Booley Config", re.MULTILINE
@@ -4927,7 +4927,7 @@ def _follow_layout_steps(fix: str, root: Path) -> None:
     for folder in _CREATE_CONFIG_STEP.findall(fix):
         Path(folder).mkdir(parents=True, exist_ok=True)
     for command in _GIT_MV_STEP.findall(fix):
-        run_bounded_child(shlex.split(command), cwd=root, check=True)
+        run_bounded_child(shlex.split(command), cwd=root.parent, check=True)
     for source, target in _MOVE_STEP.findall(fix):
         Path(target).parent.mkdir(parents=True, exist_ok=True)
         Path(source).rename(target)
@@ -5174,19 +5174,29 @@ def test_layout_steps_never_move_common_state_over_state_already_there(
     assert _booley_dir_files(booley_dir) == before
 
 
-def test_layout_steps_never_delete_state_reached_through_a_link(tmp_path, monkeypatch):
+@pytest.mark.parametrize("kind", ["common", "config"])
+def test_layout_steps_never_delete_state_reached_through_a_link(tmp_path, monkeypatch, kind):
     """A new path linking back to the old one is the same state: no step deletes it."""
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    (booley_dir / "measurements" / "a").mkdir(parents=True)
-    symlink_or_skip(booley_dir / "common", booley_dir, target_is_directory=True)
+    if kind == "common":
+        (booley_dir / "measurements" / "a").mkdir(parents=True)
+        symlink_or_skip(booley_dir / "common", booley_dir, target_is_directory=True)
+    else:
+        shutil.rmtree(booley_dir / "config")
+        (booley_dir / "metrics.toml").write_bytes(b"# keep\n")
+        symlink_or_skip(booley_dir / "config", booley_dir, target_is_directory=True)
 
     finding = _only_layout_failure(run_doctor(tmp_path))
 
     assert not _MERGE_STEP.findall(finding.fix)
+    assert not _CONFIG_MERGE_STEP.findall(finding.fix)
     assert "delete nothing" in finding.fix
     assert "deleting" in finding.fix
-    assert (booley_dir / "measurements" / "a").is_dir()
+    if kind == "common":
+        assert (booley_dir / "measurements" / "a").is_dir()
+    else:
+        assert (booley_dir / "metrics.toml").is_file()
 
 
 def _layout_finding(root: Path) -> DiagnosticFinding | None:
@@ -5311,6 +5321,7 @@ def test_layout_steps_say_why_docker_or_git_could_not_be_asked(tmp_path, monkeyp
     root = _layout_project(tmp_path, monkeypatch)
     booley_dir = root / ".booley"
     (booley_dir / "measurements").mkdir()
+    (booley_dir / "metrics.toml").write_bytes(b"# old\n")
     holder = owners()
     _write_claim(booley_dir / "runtime" / "jobs" / "slots" / "memory", holder, "sim-1")
     place(monkeypatch, RuntimeLocation.HOST)
@@ -5325,6 +5336,29 @@ def test_layout_steps_say_why_docker_or_git_could_not_be_asked(tmp_path, monkeyp
     )
     assert "sim-1 (sim, top)" in fix
     assert "could not list the Git worktrees" in fix and "`git worktree remove <path>`" in fix
+    assert "if tracked, or move it without overwriting existing files if untracked" in fix
+
+
+def test_config_layout_steps_handle_monorepo_and_relative_symlinks(tmp_path, monkeypatch):
+    """Tracked config in a Git subdirectory gets `git -C ... mv`; relative symlinks get retarget advice."""
+    isolate_git(tmp_path, monkeypatch)
+    repo = tmp_path / "monorepo"
+    init_repo(repo)
+    sub = repo / "designs" / "ip"
+    booley_dir = sub / ".booley"
+    booley_dir.mkdir(parents=True)
+    (booley_dir / "booley.toml").write_bytes(b"[project]\n")
+    (sub / "policy").mkdir()
+    (sub / "policy" / "reviews.toml").write_bytes(b"# shared\n")
+    symlink_or_skip(booley_dir / "reviews.toml", Path("../policy/reviews.toml"))
+    commit_all(repo)
+
+    finding = _layout_finding(sub)
+
+    assert finding is not None
+    assert len(_GIT_MV_STEP.findall(finding.fix)) == 2
+    assert "Retarget relative symlink(s)" in finding.fix
+    assert str(booley_dir.resolve() / "reviews.toml") in finding.fix
 
 
 def test_a_worktree_folder_reached_through_a_link_is_not_moved_with_the_link(

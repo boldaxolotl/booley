@@ -92,6 +92,29 @@ def test_links_name_the_checkouts_own_booley_directory(tmp_path: Path, layout: s
     assert {target.link_target for target in plan.request.targets} == {own / "config" / CANON_NAME}
 
 
+def test_plan_guidance_links_skips_cross_drive_legacy_booley_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Cross-drive ``BOOLEY_DIR`` on Windows skips legacy relpath instead of raising ValueError."""
+    project_root, _booley_dir, _canon = _make_project(tmp_path)
+    external = tmp_path / "external_state"
+    (external / "config").mkdir(parents=True)
+    (external / "config" / CANON_NAME).write_text("# AGENTS\n", encoding="utf-8")
+    real_relpath = os.path.relpath
+
+    def fake_relpath(
+        path: os.PathLike[str] | str, start: os.PathLike[str] | str = os.curdir
+    ) -> str:
+        if Path(path).is_relative_to(external):
+            raise ValueError("path is on mount 'D:', start on mount 'C:'")
+        return real_relpath(path, start)
+
+    monkeypatch.setattr(os.path, "relpath", fake_relpath)
+    plan = plan_guidance_links(project_root, external)
+
+    assert len(plan.request.targets) == len(LINK_NAMES)
+
+
 @pytest.mark.parametrize("entry", ["hardlink", "copy", "absent"])
 def test_only_a_link_to_the_canon_is_current(tmp_path: Path, entry: str):
     """A hardlink resolves to itself, so it is recognized by identity; a copy goes stale."""
