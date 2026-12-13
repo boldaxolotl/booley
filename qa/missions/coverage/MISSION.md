@@ -140,16 +140,16 @@ Try:
   WARNING that it is not a coverage result. The nested manifest, a Target name
   or `latest` → exit 2 with the `coverage.json` hint.
 - `booley coverage uncovered <t>/coverage.json --waiver-entries` on the
-  `sim_toggle` `half` record from inside the fixture Project checkout exits 0
-  and emits valid `[[waiver]]` TOML entries with each point's `point_id`,
+  `sim_toggle` `half` record from inside the fixture Project Root exits 0 and
+  emits valid `[[waiver]]` TOML entries with each point's `point_id`,
   `target`, placeholder `reason` and `justification`, and verified
   `source_lines_sha256`, ending with `# 4 uncovered points`; prepending
   `schema = "booley.coverage-waivers/v2"` and filling the placeholders yields a
   valid v2 waiver file. In a separate disposable copy of the initialized fixture
-  Project (with `BOOLEY_DIR` unset so it reads that copy's RTL, leaving the
-  shared fixture RTL untouched), edit `rtl/toggle.sv` and rerun
-  `--waiver-entries`, then delete `rtl/toggle.sv` and rerun: both exit 0, omit
-  `source_lines_sha256 = ...`, and emit
+  Project, run from inside that copy's Project Root with both `BOOLEY_DIR` and
+  `RTL_PROJECT_ROOT` unset (leaving the shared fixture RTL untouched): edit
+  `rtl/toggle.sv` and rerun `--waiver-entries`, then delete `rtl/toggle.sv` and
+  rerun; both exit 0, omit `source_lines_sha256 = ...`, and emit
   `# source_lines_sha256 unavailable: rtl/toggle.sv changed since collection`
   on each entry. Discard the disposable copy and confirm the clean output still
   holds in the fixture Project.
@@ -206,25 +206,20 @@ Try:
   directory, symlink, bad schema, duplicate scope, unknown field, bad reason,
   unconverted v1 file naming `booley coverage convert-waivers`) → blocked with
   exit 2, neither entry applied.
-- In a disposable waiver-directory copy pointed to by `[coverage.waivers]` per
-  RUNBOOK.md "Fixture waivers", run `booley coverage convert-waivers` across:
-  (a) a matching-digest `booley.coverage-waivers/v1` file
-  (`rtl/waiver_counter.sv.toml`) holding the two valid `sim_waiver` bit-zero
-  `[[approval]]` entries plus one stale/invalid-point sibling (cross-file,
-  out-of-range, or undecodable `point_id`), (b) a changed-digest v1 file
-  (`rtl/properties4.sv.toml` with a mismatched `source_sha256`), (c) a
-  missing-RTL v1 file (`rtl/missing.sv.toml`), and (d) a non-TOML file
-  (`proofs/waiver-note.md`). Verify exit 0: the two valid entries rewrite as
-  `booley.coverage-waivers/v2` with fresh `source_lines_sha256` while the bad
-  sibling is dropped and printed; the changed-digest and missing-RTL files have
-  their dropped entries printed and both all-dropped files are deleted
-  (`deleted <path>: no entry carried`); `proofs/waiver-note.md` is untouched
-  byte-for-byte and printed as
+- Point `[coverage.waivers]` at a disposable waiver directory populated per
+  RUNBOOK.md "Fixture waivers" (matching-digest v1 file with two valid
+  `sim_waiver` bit-zero entries plus one invalid-point sibling, changed-digest
+  v1 file, missing-RTL v1 file, and a non-TOML file) and run
+  `booley coverage convert-waivers`. Verify exit 0: the two valid entries
+  rewrite as `booley.coverage-waivers/v2` with fresh `source_lines_sha256`
+  while the invalid sibling is dropped and printed; the changed-digest and
+  missing-RTL files have their dropped entries printed and both all-dropped
+  files are deleted (`deleted <path>: no entry carried`); the non-TOML file is
+  untouched byte-for-byte and printed as
   `proof file no longer used: proofs/waiver-note.md`. Recollect `sim_waiver`
   `run` with `--coverage` against the converted directory → both converted v2
   waivers apply cleanly (two bit-zero points waived, no waiver errors or
-  warnings, non-TOML file ignored). Restore `[coverage.waivers]` and discard
-  the disposable copy.
+  warnings, non-TOML file ignored), then restore and clean up per RUNBOOK.md.
 - In separate copies, keep one valid entry and stale the other (changed source
   lines, unknown Target identity, missing point, TB point) → valid sibling still
   applies, stale entry warns and is ignored.
