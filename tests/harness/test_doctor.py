@@ -5479,7 +5479,12 @@ def _seed_waiver_migration_case(tmp_path: Path, root: Path, case: str) -> str:
     from tests.flows.sim.test_coverage_record import _POINT_ID
 
     booley_dir = root / ".booley"
-    directory = "config/waivers" if case == "config-prefixed" else "coverage/waivers"
+    dirs = {
+        "config-prefixed": "config/waivers",
+        "config-bare": "config",
+        "reserved-subdir": "logs/waivers",
+    }
+    directory = dirs.get(case, "coverage/waivers")
     waiver_cfg = (
         f'[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "{directory}"\n'
     ).encode()
@@ -5488,7 +5493,7 @@ def _seed_waiver_migration_case(tmp_path: Path, root: Path, case: str) -> str:
         f'point_id = "{_POINT_ID}"\nreason = "excluded"\n'
         f'justification = "Reviewed."\nsource_lines_sha256 = "sha256:{"0" * 64}"\n'
     ).encode()
-    if case == "old":
+    if case in ("old", "reserved-subdir"):
         run_bounded_child(
             ["git", "mv", ".booley/config/booley.toml", ".booley/booley.toml"],
             cwd=root,
@@ -5498,9 +5503,11 @@ def _seed_waiver_migration_case(tmp_path: Path, root: Path, case: str) -> str:
         (booley_dir / "booley.toml").write_bytes(waiver_cfg)
     else:
         (booley_dir / "config" / "booley.toml").write_bytes(waiver_cfg)
-    waiver_dir = booley_dir / ("config/waivers" if case == "config-prefixed" else directory)
-    waiver_dir.mkdir(parents=True)
+    waiver_dir = booley_dir / directory
+    waiver_dir.mkdir(parents=True, exist_ok=True)
     (waiver_dir / "rtl.sv.toml").write_bytes(waiver_body)
+    if case == "reserved-subdir":
+        (booley_dir / "logs" / "run.log").write_bytes(b"log\n")
     commit_all(root)
     if case == "collision":
         (booley_dir / "config" / directory).mkdir(parents=True)
@@ -5509,11 +5516,23 @@ def _seed_waiver_migration_case(tmp_path: Path, root: Path, case: str) -> str:
         outside = tmp_path / "outside"
         outside.mkdir()
         symlink_or_skip(booley_dir / "config" / "coverage", outside, target_is_directory=True)
+    elif case == "file-ancestor":
+        (booley_dir / "config" / "coverage").write_bytes(b"not a dir\n")
     return directory
 
 
 @pytest.mark.parametrize(
-    "case", ["old", "half-moved", "collision", "symlink-ancestor", "config-prefixed"]
+    "case",
+    [
+        "old",
+        "half-moved",
+        "collision",
+        "symlink-ancestor",
+        "file-ancestor",
+        "config-prefixed",
+        "config-bare",
+        "reserved-subdir",
+    ],
 )
 def test_doctor_config_migration_relocates_configured_waiver_directory(
     tmp_path, monkeypatch, case
@@ -5528,23 +5547,34 @@ def test_doctor_config_migration_relocates_configured_waiver_directory(
     patch_doctor_environment(monkeypatch, root, booley_dir, real_worktrees=True)
 
     finding = _only_layout_failure(run_doctor(root))
-    if case == "symlink-ancestor":
-        assert "symlink" in finding.fix.lower()
+    if case in ("symlink-ancestor", "file-ancestor"):
+        expected = "symlink" if case == "symlink-ancestor" else "is not a directory"
+        assert expected in finding.fix.lower()
         assert not _GIT_MV_STEP.findall(finding.fix) and not _MOVE_STEP.findall(finding.fix)
         return
-    if case == "config-prefixed":
-        assert "config/waivers" in finding.fix and "waivers" in finding.fix
+    if case in ("config-prefixed", "config-bare"):
+        assert (
+            "do not move `config/` wholesale" in finding.fix
+            if case == "config-bare"
+            else ("config/waivers" in finding.fix and "waivers" in finding.fix)
+        )
         assert not _GIT_MV_STEP.findall(finding.fix) and not _MOVE_STEP.findall(finding.fix)
+        if case == "config-bare":
+            return
         (booley_dir / "config" / "booley.toml").write_bytes(
             b'[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "waivers"\n'
         )
     else:
         if case in ("old", "half-moved"):
             assert any("coverage" in cmd for cmd in _GIT_MV_STEP.findall(finding.fix))
+        elif case == "reserved-subdir":
+            assert any("logs/waivers" in src for src, _dst in _MOVE_STEP.findall(finding.fix))
         else:
             assert any("coverage" in src for src, _dst in _CONFIG_MERGE_STEP.findall(finding.fix))
         _follow_layout_steps(finding.fix, root)
         assert (booley_dir / "config" / directory / "rtl.sv.toml").is_file()
+        if case == "reserved-subdir":
+            assert (booley_dir / "common" / "logs" / "run.log").is_file()
 
     assert run_doctor(root).exit_code == 0
     ctx = coverage_project_context(root)
@@ -5566,12 +5596,21 @@ def test_doctor_config_migration_names_escaping_core_files(tmp_path, monkeypatch
         b"CAPI=2:\nname: acme:demo:esc_map:1\nfilesets:\n  rtl:\n    files_append:\n"
         b"      - 'tool_verilator ? (../../rtl/pkg.sv)': {file_type: systemVerilogSource}\n"
     )
+    escaping_inc = (
+        b"CAPI=2:\nname: acme:demo:esc_inc:1\nfilesets:\n  rtl:\n    files:\n"
+        b"      - local.svh: {is_include_file: true, include_path: '../../rtl/include'}\n"
+    )
     safe_core = (
         b"CAPI=2:\nname: acme:demo:safe:1\nfilesets:\n  rtl:\n    files:\n"
         b"      - local.sv\n      - '../shared/pkg.sv'\n"
         b"      - /abs/file.sv\n      - https://example.com/a.sv\n"
     )
     malformed = b"CAPI=2:\nfilesets: [not, a, mapping]\n"
+    bad_expr = (
+        b"CAPI=2:\nname: acme:demo:bad_expr:1\nfilesets:\n  rtl:\n"
+        b"    files: ['flag ? (../rtl/top.sv']\n"
+    )
+    unreadable = b"CAPI=2:\nfilesets: [unterminated\n"
 
     roots_to_seed: list[Path] = []
     if layout == "old":
@@ -5593,8 +5632,11 @@ def test_doctor_config_migration_names_escaping_core_files(tmp_path, monkeypatch
         for rel, body in (
             ("esc_str.core", escaping_str),
             ("sub/esc_map.core", escaping_map),
+            ("esc_inc.core", escaping_inc),
             ("sub/safe.core", safe_core),
             ("bad.core", malformed),
+            ("bad_expr.core", bad_expr),
+            ("unreadable.core", unreadable),
         ):
             path = cores_dir / rel
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -5606,9 +5648,15 @@ def test_doctor_config_migration_names_escaping_core_files(tmp_path, monkeypatch
     finding = _only_layout_failure(run_doctor(root))
     for cores_dir in roots_to_seed:
         resolved = cores_dir.resolve()
-        assert str(resolved / "esc_str.core") in finding.fix
-        assert str(resolved / "sub" / "esc_map.core") in finding.fix
-        assert str(resolved / "bad.core") in finding.fix
+        for name in (
+            "esc_str.core",
+            "sub/esc_map.core",
+            "esc_inc.core",
+            "bad.core",
+            "bad_expr.core",
+            "unreadable.core",
+        ):
+            assert str(resolved / name) in finding.fix
         assert str(resolved / "sub" / "safe.core") not in finding.fix
     for path, body in seeded.items():
         assert path.read_bytes() == body

@@ -13,7 +13,7 @@ import argparse
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
@@ -715,21 +715,22 @@ def _config_collision_steps(error: OldBooleyLayoutError, collisions: list[str]) 
 
 
 def _ambiguous_waiver_steps(directory: Path, ambiguous: tuple[str, ...]) -> list[str]:
-    """Manual resolution steps for ``config``-prefixed ``[coverage.waivers].directory`` values."""
+    """Manual resolution steps for ``config``-prefixed or reserved waiver directory values."""
     steps: list[str] = []
     for item in ambiguous:
-        if item == "config":
-            steps.append(
-                "Update `[coverage.waivers].directory` in `booley.toml` to a dedicated waiver "
-                "subdirectory under `config/` instead of `config` (do not move `config/` wholesale)."
-            )
-        else:
+        if item.startswith("config/"):
             subpath = item.removeprefix("config/")
             steps.append(
                 f'`[coverage.waivers].directory = "{item}"` now resolves under `config/`: '
                 f'either update it to `"{subpath}"` (keeping `{directory / "config" / subpath}`) '
                 f"or move `{directory / 'config' / subpath}` to "
                 f"`{directory / 'config' / 'config' / subpath}`."
+            )
+        else:
+            steps.append(
+                "Update `[coverage.waivers].directory` in `booley.toml` to a dedicated waiver "
+                f"subdirectory under `config/` instead of `{item}` (do not move `{item}/` "
+                "wholesale)."
             )
     return steps
 
@@ -754,14 +755,45 @@ def _core_escape_steps(directory: Path) -> list[str]:
     return steps
 
 
+def _nested_non_config_waiver_paths(error: OldBooleyLayoutError) -> set[str]:
+    """Dynamic Config moves nested inside a remaining Build or Common path."""
+    non_config = [
+        PurePosixPath(old.rstrip("/")) for old in error.remaining if not _is_versioned(error, old)
+    ]
+    if not non_config:
+        return set()
+    return {
+        old
+        for old in error.remaining
+        if _is_versioned(error, old)
+        and old not in booley_dir_parts.MOVED_BOOLEY_DIR_PATHS
+        and any(PurePosixPath(old.rstrip("/")).is_relative_to(parent) for parent in non_config)
+    }
+
+
+def _nested_waiver_steps(error: OldBooleyLayoutError) -> list[str]:
+    """Relocate dynamic waiver subdirs before their parent Build/Common folder is moved/deleted."""
+    nested = [old for old in error.remaining if old in _nested_non_config_waiver_paths(error)]
+    if not nested:
+        return []
+    moves = [old for old in nested if old not in error.collisions]
+    collisions = [old for old in nested if old in error.collisions]
+    return [*_config_move_steps(error, moves), *_config_collision_steps(error, collisions)]
+
+
 def _config_steps(error: OldBooleyLayoutError) -> list[str]:
     """Steps that move old Booley Config paths into ``config/`` or ask for a hand merge."""
     directory = error.booley_dir
-    config_remaining = [old for old in error.remaining if _is_versioned(error, old)]
-    if not config_remaining and not error.ambiguous_waiver_dirs:
+    handled_early = _nested_non_config_waiver_paths(error)
+    config_remaining = [
+        old for old in error.remaining if _is_versioned(error, old) and old not in handled_early
+    ]
+    if not config_remaining and not handled_early and not error.ambiguous_waiver_dirs:
         return []
     moves = [old for old in config_remaining if old not in error.collisions]
-    collisions = [old for old in error.collisions if _is_versioned(error, old)]
+    collisions = [
+        old for old in error.collisions if _is_versioned(error, old) and old not in handled_early
+    ]
     config_dir = booley_dir_parts.CONFIG_FOLDER.under(directory)
     steps = _config_move_steps(error, moves)
     rel_links = _relative_config_symlinks(directory, moves)
@@ -837,6 +869,9 @@ def _layout_steps(errors: list[OldBooleyLayoutError], project_root: Path) -> str
     roots = [root for error in errors for root in _slot_roots(error.booley_dir)]
     steps = _job_step(layout_preconditions.running_jobs(roots, project_root))
     steps.extend(_worktree_steps(errors))
+    for error in errors:
+        if not error.linked_worktree_rebase:
+            steps.extend(_nested_waiver_steps(error))
     for error in errors:
         steps.extend(
             f"Delete `{error.booley_dir / old}` (Build Booley State; Booley now keeps it at "

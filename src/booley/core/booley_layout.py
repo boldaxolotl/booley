@@ -275,9 +275,21 @@ def _dir_present_inside(booley_dir: Path, relative: str) -> bool:
             path /= folder
             if path.is_symlink() or not path.is_dir():
                 return False
-        return (path / leaf).is_dir()
+        leaf_path = path / leaf
+        return not leaf_path.is_symlink() and leaf_path.is_dir()
     except OSError:
         return False
+
+
+def _covered_by_moved_non_config(directory: str) -> str | None:
+    """Return the non-Config ``MOVED_BOOLEY_DIR_PATHS`` key covering *directory*, if any."""
+    path = PurePosixPath(directory)
+    for old, row in MOVED_BOOLEY_DIR_PATHS.items():
+        if row.booley_class is BooleyDirClass.VERSIONED:
+            continue
+        if path.is_relative_to(PurePosixPath(old.rstrip("/"))):
+            return old
+    return None
 
 
 def _collapse_overlapping_dirs(directories: Sequence[str]) -> tuple[str, ...]:
@@ -301,7 +313,17 @@ def _waiver_dir_findings(booley_dir: Path) -> tuple[dict[str, BooleyDirPath], tu
                 booley_dir, f"config/{directory}"
             ):
                 ambiguous.append(directory)
-        elif not is_booley_reserved_path(directory) and _dir_present_inside(booley_dir, directory):
+            continue
+        if not _dir_present_inside(booley_dir, directory):
+            continue
+        moved_non_config = _covered_by_moved_non_config(directory)
+        if moved_non_config is not None:
+            if directory == moved_non_config.rstrip("/"):
+                if not _dir_present_inside(booley_dir, f"config/{directory}"):
+                    ambiguous.append(directory)
+            else:
+                unmigrated.append(directory)
+        elif not is_booley_reserved_path(directory):
             unmigrated.append(directory)
     moves = {
         f"{directory}/": BooleyDirPath(f"config/{directory}/", BooleyDirClass.VERSIONED)

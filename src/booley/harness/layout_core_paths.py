@@ -38,26 +38,47 @@ def _iter_ast_strings(node: object) -> Iterator[str]:
             yield from _iter_ast_strings(item)
 
 
-def _expand_capi2_paths(raw: str) -> list[str]:
+def _expand_capi2_paths(raw: str) -> tuple[list[str], str | None]:
     try:
         parsed = capi2_exprs.parse(raw)
-    except ValueError:
-        return [raw]
+    except ValueError as exc:
+        return [], str(exc)
     expanded = list(_iter_ast_strings(parsed))
-    return expanded or [raw]
+    return (expanded or [raw]), None
 
 
-def _extract_entry_paths(entry: object) -> list[str] | None:
+def _extract_attr_paths(attrs: object) -> tuple[list[str], str | None]:
+    if attrs is None:
+        return [], None
+    if not isinstance(attrs, Mapping):
+        return [], "file entry attributes must be a mapping"
+    include_path = attrs.get("include_path")
+    if include_path is None:
+        return [], None
+    if not isinstance(include_path, str):
+        return [], "include_path must be a string"
+    return _expand_capi2_paths(include_path)
+
+
+def _extract_entry_paths(entry: object) -> tuple[list[str], str | None]:
     if isinstance(entry, str):
         return _expand_capi2_paths(entry)
     if isinstance(entry, Mapping):
         if "name" in entry and isinstance(entry["name"], str):
-            return _expand_capi2_paths(entry["name"])
+            paths, err = _expand_capi2_paths(entry["name"])
+            if err is not None:
+                return [], err
+            inc_paths, inc_err = _extract_attr_paths(entry)
+            return (paths + inc_paths), inc_err
         if len(entry) == 1:
-            (key,) = entry.keys()
+            ((key, attrs),) = entry.items()
             if isinstance(key, str):
-                return _expand_capi2_paths(key)
-    return None
+                paths, err = _expand_capi2_paths(key)
+                if err is not None:
+                    return [], err
+                inc_paths, inc_err = _extract_attr_paths(attrs)
+                return (paths + inc_paths), inc_err
+    return [], "malformed entry"
 
 
 def _escapes_cores_root(core_file: Path, cores_root: Path, raw_path: str) -> bool:
@@ -85,9 +106,9 @@ def _audit_fileset(
         if not isinstance(entries, (list, tuple)):
             return False, f"fileset {name!r}.{field} must be a list"
         for entry in entries:
-            paths = _extract_entry_paths(entry)
-            if paths is None:
-                return False, f"fileset {name!r}.{field} contains a malformed entry"
+            paths, err = _extract_entry_paths(entry)
+            if err is not None:
+                return False, f"fileset {name!r}.{field}: {err}"
             if any(_escapes_cores_root(core_file, cores_root, raw) for raw in paths):
                 return True, None
     return False, None
