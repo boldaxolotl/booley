@@ -33,9 +33,9 @@ def _make_project(tmp_path: Path) -> tuple[Path, Path, Path]:
     """Return (project_root, booley_dir, canon) with a git repo and canon file."""
     project_root = tmp_path / "repo"
     booley_dir = project_root / ".booley"
-    booley_dir.mkdir(parents=True)
+    (booley_dir / "config").mkdir(parents=True)
     (project_root / ".git" / "info").mkdir(parents=True)
-    canon = booley_dir / CANON_NAME
+    canon = booley_dir / "config" / CANON_NAME
     canon.write_text("# AGENTS\n", encoding="utf-8")
     return project_root, booley_dir, canon
 
@@ -50,7 +50,7 @@ def test_creates_both_links_readable_from_the_host_and_reruns_as_current(tmp_pat
         assert link.read_text(encoding="utf-8") == "# AGENTS\n"
         if sys.platform != "win32":
             # Relative to the repo-local canon, so it survives a relocated checkout.
-            assert link.readlink() == Path(".booley") / CANON_NAME
+            assert link.readlink() == Path(".booley") / "config" / CANON_NAME
     rerun = plan_guidance_links(project_root, booley_dir)
     # A host with neither symlinks nor hardlinks gets copies, which are stale by design.
     expected = {
@@ -60,6 +60,17 @@ def test_creates_both_links_readable_from_the_host_and_reruns_as_current(tmp_pat
         for link in links
     }
     assert {action.ownership for action in rerun.actions} == expected
+    if sys.platform != "win32":
+        # A stale root symlink pointing to the pre-move `.booley/AGENTS.md` is repaired.
+        for name in LINK_NAMES:
+            link = project_root / name
+            link.unlink()
+            link.symlink_to(Path(".booley") / CANON_NAME)
+        legacy_plan = plan_guidance_links(project_root, booley_dir)
+        assert {a.ownership for a in legacy_plan.actions} == {Ownership.MANAGED_STALE}
+        ensure_guidance_links(project_root, booley_dir)
+        for name in LINK_NAMES:
+            assert (project_root / name).readlink() == Path(".booley") / "config" / CANON_NAME
 
 
 @pytest.mark.parametrize("layout", ["repo-local", "sandbox-mount"])
@@ -68,17 +79,40 @@ def test_links_name_the_checkouts_own_booley_directory(tmp_path: Path, layout: s
     project_root = tmp_path / "repo"
     (project_root / ".git" / "info").mkdir(parents=True)
     own = project_root / ".booley"
-    own.mkdir(parents=True)
-    (own / CANON_NAME).write_text("# AGENTS\n", encoding="utf-8")
+    (own / "config").mkdir(parents=True)
+    (own / "config" / CANON_NAME).write_text("# AGENTS\n", encoding="utf-8")
     selected = own
     if layout == "sandbox-mount":
         selected = tmp_path / "booley"  # the directory as the Sandbox mounts it
-        selected.mkdir()
-        (selected / CANON_NAME).write_text("# AGENTS\n", encoding="utf-8")
+        (selected / "config").mkdir(parents=True)
+        (selected / "config" / CANON_NAME).write_text("# AGENTS\n", encoding="utf-8")
 
     plan = plan_guidance_links(project_root, selected)
 
-    assert {target.link_target for target in plan.request.targets} == {own / CANON_NAME}
+    assert {target.link_target for target in plan.request.targets} == {own / "config" / CANON_NAME}
+
+
+def test_plan_guidance_links_skips_cross_drive_legacy_booley_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Cross-drive ``BOOLEY_DIR`` on Windows skips legacy relpath instead of raising ValueError."""
+    project_root, _booley_dir, _canon = _make_project(tmp_path)
+    external = tmp_path / "external_state"
+    (external / "config").mkdir(parents=True)
+    (external / "config" / CANON_NAME).write_text("# AGENTS\n", encoding="utf-8")
+    real_relpath = os.path.relpath
+
+    def fake_relpath(
+        path: os.PathLike[str] | str, start: os.PathLike[str] | str = os.curdir
+    ) -> str:
+        if Path(path).is_relative_to(external):
+            raise ValueError("path is on mount 'D:', start on mount 'C:'")
+        return real_relpath(path, start)
+
+    monkeypatch.setattr(os.path, "relpath", fake_relpath)
+    plan = plan_guidance_links(project_root, external)
+
+    assert len(plan.request.targets) == len(LINK_NAMES)
 
 
 @pytest.mark.parametrize("entry", ["hardlink", "copy", "absent"])

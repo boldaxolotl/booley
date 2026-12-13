@@ -85,8 +85,8 @@ def transport_host(tmp_path, monkeypatch, transport_image):
 def _issued_transport_spec(root, image, app, policy, monkeypatch):
     project = root / "project"
     data = project / ".booley"
-    data.mkdir(parents=True)
-    (data / "booley.toml").write_text(f'[agent]\nprovider="{app}"\nauth="{policy}"\n')
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "booley.toml").write_text(f'[agent]\nprovider="{app}"\nauth="{policy}"\n')
     monkeypatch.setenv(auth_token.API_KEY_ENV[app], "SYNTHETIC_API_KEY")
     if app == "claude":
         monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_OAUTH")

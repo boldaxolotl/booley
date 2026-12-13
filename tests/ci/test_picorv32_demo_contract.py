@@ -861,7 +861,7 @@ def test_demo_verifier_validates_the_overlay_and_measures_the_single_repository(
 def _overlay_demo(tmp_path: Path) -> tuple[Path, Path, str]:
     """An upstream checkout with the demo project's overlay committed on top."""
     project = repository(tmp_path / "project")
-    overlay = {".booley/booley.toml": "[project]\n", "demo.core": "CAPI=2:\n"}
+    overlay = {".booley/config/booley.toml": "[project]\n", "demo.core": "CAPI=2:\n"}
     commit_files(
         project, {"README.md": "demo\n"} | {f"overlay/{k}": v for k, v in overlay.items()}
     )

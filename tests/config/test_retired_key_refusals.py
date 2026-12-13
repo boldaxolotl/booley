@@ -116,8 +116,9 @@ def _logged(call: Callable[[], object]) -> str:
 
 def _booley_dir(env: Env, text: str, name: str = "booley.toml") -> Path:
     directory = env.tmp / ".booley"
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / name).write_bytes(text.encode("utf-8"))
+    config = directory / "config"
+    config.mkdir(parents=True, exist_ok=True)
+    (config / name).write_bytes(text.encode("utf-8"))
     return directory
 
 
@@ -161,14 +162,14 @@ def _refuse_config(toml: str) -> Callable[[Env], str]:
 
 def _jobs_doctor(toml: str) -> Callable[[Env], str]:
     def trigger(env: Env) -> str:
-        path = _booley_dir(env, toml) / "booley.toml"
+        path = _booley_dir(env, toml) / "config" / "booley.toml"
         return _audit(project_schema.audit_retired_jobs_keys(path))
 
     return trigger
 
 
 def _stealth_doctor(env: Env) -> str:
-    path = _booley_dir(env, "[stealth]\nenabled = false\n") / "booley.toml"
+    path = _booley_dir(env, "[stealth]\nenabled = false\n") / "config" / "booley.toml"
     return _audit(project_schema.audit_retired_stealth_table(path))
 
 
@@ -209,7 +210,7 @@ def _legacy_pipeline_toml(env: Env) -> str:
 
 
 def _endpoint_sandbox_attr(env: Env) -> str:
-    mcp_tools = _booley_dir(env, "") / "mcp_tools"
+    mcp_tools = _booley_dir(env, "") / "config" / "mcp_tools"
     mcp_tools.mkdir()
     (mcp_tools / "custom.py").write_bytes(
         b"class Custom(McpTool):\n    name = 'custom_check'\n"
@@ -220,7 +221,7 @@ def _endpoint_sandbox_attr(env: Env) -> str:
 
 
 def _mcp_tools_directory(env: Env) -> str:
-    (env.tmp / "tools").mkdir()
+    (env.tmp / "config" / "tools").mkdir(parents=True)
     return _raised(lambda: custom_directory(env.tmp))
 
 

@@ -72,7 +72,10 @@ def _invoke(
     """
     root.mkdir()
     catalog, registry_toml = registry
-    files = {"lite.core": _CORE.format(vlnv=vlnv, tool=tool), ".booley/tests.toml": registry_toml}
+    files = {
+        "lite.core": _CORE.format(vlnv=vlnv, tool=tool),
+        ".booley/config/tests.toml": registry_toml,
+    }
     files.update(extra_files or {})
     if any("#" in word for word in argv):
         # A second core with a Target of the same name: only the qualified
@@ -243,7 +246,7 @@ def test_an_unnamed_invocation_that_fails_before_the_simulator_is_named_by_its_t
         "verilator",
         "::lite:0",
         registry=_UNNAMED,
-        extra_files={".booley/booley.toml": config},
+        extra_files={".booley/config/booley.toml": config},
         build=SubprocessResult(returncode=1, stdout="build broke\n") if stage == "build" else None,
         exit_code=EXIT_ERROR if stage == "build" else EXIT_FAILURE,
     )

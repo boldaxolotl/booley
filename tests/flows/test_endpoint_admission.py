@@ -956,7 +956,8 @@ def _write_jobs(booley_dir: Path, seats: str | None, *, fpga_enabled: bool = Tru
     """Write ``[jobs]``, with *seats* as ``[jobs.seats]`` if given, and the FPGA Flow's switch."""
     seats_table = "" if seats is None else f"\n[jobs.seats]\n{seats}\n"
     flows_table = "" if fpga_enabled else "\n[flows.fpga]\nenabled = false\n"
-    (booley_dir / "booley.toml").write_text(
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_text(
         f"[jobs]\n{seats_table}{flows_table}", encoding="utf-8"
     )
 

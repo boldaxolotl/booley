@@ -163,10 +163,10 @@ def coverage_result(
     work.mkdir(parents=True)
     project(work)
     data = work / ".booley"
-    data.mkdir()
-    (data / "tests.toml").write_text('[sim_0]\ntests = ["reset", "wrap"]\n')
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "tests.toml").write_text('[sim_0]\ntests = ["reset", "wrap"]\n')
     if booley_toml:
-        (data / "booley.toml").write_text(booley_toml, encoding="utf-8", newline="\n")
+        (data / "config" / "booley.toml").write_text(booley_toml, encoding="utf-8", newline="\n")
     outer = tmp_path / "out"
     flow = SimulateFlow(coverage_execution=lambda *_args: execution)
     result = flow.execute(
@@ -215,7 +215,7 @@ def test_sim_and_lint_runs_return_their_typed_values(
 
 _WAIVERS = '[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "{}"\n'
 _ABSENT_WAIVERS = _WAIVERS.format("missing-waivers")
-_BLOCKED_WAIVERS = _WAIVERS.format("booley.toml")
+_BLOCKED_WAIVERS = _WAIVERS.format("config/booley.toml")
 
 
 @pytest.mark.parametrize(

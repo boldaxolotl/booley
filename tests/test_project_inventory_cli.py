@@ -66,7 +66,7 @@ def _run_without_keepers(*argv: str) -> int:
 
 def _remember(tmp_path: Path, name: str = "project") -> Path:
     project = tmp_path / name
-    (project / ".booley").mkdir(parents=True)
+    (project / ".booley" / "config").mkdir(parents=True)
     project_inventory.remember_project(project)
     return project
 
@@ -87,7 +87,7 @@ def test_discover_and_list_need_no_keeper_operations(
     search_root = tmp_path / "workplace"
     project = search_root / "project"
     (project / ".git").mkdir(parents=True)
-    (project / ".booley").mkdir()
+    (project / ".booley" / "config").mkdir(parents=True)
     root = str(project.resolve())
 
     assert _run_without_keepers("projects", "discover", str(search_root)) == 0
@@ -386,7 +386,7 @@ def test_forget_withdraws_a_real_issuance_until_it_is_reissued(
     """Forget withdraws the Project's Sandbox issuance so it must be reissued (#1112)."""
     monkeypatch.setenv("PATH", str(docker.path.parent))
     project = _remember(tmp_path)
-    (project / ".booley" / "booley.toml").write_text(
+    (project / ".booley" / "config" / "booley.toml").write_text(
         '[agent]\nclis = ["claude"]\n', encoding="utf-8"
     )
     docker.images[project_image_name(project)] = sandbox_image(_A)

@@ -10,9 +10,7 @@ import pytest
 from tests.conftest import symlink_or_skip
 
 _CORE = "CAPI=2:\nname: booley::demo:0\nfilesets: {}\ntargets: {}\n"
-_OWNED = (
-    b"CAPI=2:\n# Booley stealth core projection: .booley/cores/demo.core\nname: booley::demo:0\n"
-)
+_OWNED = b"CAPI=2:\n# Booley stealth core projection: .booley/config/cores/demo.core\nname: booley::demo:0\n"
 _TEMPORARY = ".booley-projected-demo.core.0123456789abcdef"
 
 
@@ -24,9 +22,11 @@ def _cleanup():
 
 def _project(tmp_path: Path, *, stealth: str = "true") -> Path:
     root = tmp_path / "repo"
-    cores = root / ".booley" / "cores"
+    cores = root / ".booley" / "config" / "cores"
     cores.mkdir(parents=True)
-    (root / ".booley" / "booley.toml").write_bytes(f"[stealth]\nenabled = {stealth}\n".encode())
+    (root / ".booley" / "config" / "booley.toml").write_bytes(
+        f"[stealth]\nenabled = {stealth}\n".encode()
+    )
     (cores / "demo.core").write_bytes(_CORE.encode())
     return root
 

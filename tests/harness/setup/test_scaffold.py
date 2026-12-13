@@ -132,7 +132,7 @@ def test_verilator_scaffolds_get_xinit(
     sim = _core(files)["targets"]["sim_my_ip"]
     assert sim["flow_options"]["verilator_options"] == expected_options
     xinit = {"default": "plain", "plain": [], "xinit": ["+verilator+rand+reset+2"]}
-    tests_cfg = tomllib.loads(files[".booley/tests.toml"])
+    tests_cfg = tomllib.loads(files[".booley/config/tests.toml"])
     assert tests_cfg["sim_my_ip"]["variants"] == dict.fromkeys(expected_tests, xinit)
 
 
@@ -140,7 +140,7 @@ def test_verilator_scaffolds_get_xinit(
 def test_icarus_scaffolds_omit_xinit(tb_style) -> None:
     files = scaffold_files(_choices(sim_eda_tool="icarus", tb_style=tb_style))
 
-    assert "variants" not in tomllib.loads(files[".booley/tests.toml"])["sim_my_ip"]
+    assert "variants" not in tomllib.loads(files[".booley/config/tests.toml"])["sim_my_ip"]
     for marker in ("--x-assign", "--x-initial", "rand+reset"):
         assert not [name for name, text in files.items() if marker in text], marker
 
@@ -156,9 +156,9 @@ def test_default_combo_files_and_shapes() -> None:
         "verif/booley_doctor_selftest.core",
         "verif/booley_doctor_selftest/lint_bad.sv",
         "constraints/my_ip.sdc",
-        ".booley/booley.toml",
-        ".booley/tests.toml",
-        ".booley/selftest/sim/bad-overlay/my_ip.sv",
+        ".booley/config/booley.toml",
+        ".booley/config/tests.toml",
+        ".booley/config/selftest/sim/bad-overlay/my_ip.sv",
     }
 
     core = _core(files)
@@ -196,11 +196,11 @@ def test_default_combo_files_and_shapes() -> None:
     sdc_entry = core["filesets"]["constraints"]["files"][0]
     assert sdc_entry == {"constraints/my_ip.sdc": {"file_type": "SDC"}}
 
-    cfg = tomllib.loads(files[".booley/booley.toml"])
+    cfg = tomllib.loads(files[".booley/config/booley.toml"])
     assert cfg["project"]["name"] == "my_ip"
     # Stealth is omitted in a default non-Stealth scaffold (missing key means off).
     assert "stealth" not in cfg
-    assert "[stealth]" not in files[".booley/booley.toml"]
+    assert "[stealth]" not in files[".booley/config/booley.toml"]
     # Target selection lives beside each Target in the .core file.
     assert cfg["flows"]["sim"] == {"trace_files": ["dump.vcd"]}
     assert cfg["flows"]["lint"] == {}
@@ -209,7 +209,7 @@ def test_default_combo_files_and_shapes() -> None:
     assert sim["flow_options"]["booley"]["doctor"] == ["sim"]
     assert cfg["flows"]["fpga"] == {"enabled": False}
 
-    tests_cfg = tomllib.loads(files[".booley/tests.toml"])
+    tests_cfg = tomllib.loads(files[".booley/config/tests.toml"])
     assert tests_cfg["sim_my_ip"]["tests"] == ["reset", "count"]
     assert tests_cfg["sim_my_ip"]["select"] == "+test_id={index}"
 
@@ -229,7 +229,7 @@ def test_default_combo_files_and_shapes() -> None:
 def test_sim_bad_overlay_only_injects_the_reset_defect() -> None:
     files = scaffold_files(_choices())
     good_rtl = files["rtl/my_ip.sv"]
-    bad_rtl = files[".booley/selftest/sim/bad-overlay/my_ip.sv"]
+    bad_rtl = files[".booley/config/selftest/sim/bad-overlay/my_ip.sv"]
     good_body = good_rtl[good_rtl.index("`timescale") :]
     bad_body = bad_rtl[bad_rtl.index("`timescale") :]
 
@@ -294,7 +294,7 @@ def test_scaffold_sim_bad_overlay_replaces_the_staged_rtl(tmp_path: Path) -> Non
     assert copied == 1
     assert (
         staged_rtl.read_text(encoding="utf-8")
-        == files[".booley/selftest/sim/bad-overlay/my_ip.sv"]
+        == files[".booley/config/selftest/sim/bad-overlay/my_ip.sv"]
     )
 
 
@@ -405,7 +405,7 @@ def test_cocotb_combo_shapes() -> None:
     tb_entry = core["filesets"]["tb"]["files"][0]
     assert tb_entry == {"tb/test_my_ip.py": {"file_type": "user", "copyto": "test_my_ip.py"}}
 
-    tests_cfg = tomllib.loads(files[".booley/tests.toml"])
+    tests_cfg = tomllib.loads(files[".booley/config/tests.toml"])
     assert tests_cfg["sim_my_ip"]["tests"] == ["test_reset", "test_count"]
     # A select plusarg on a Cocotb Target is a setup-time error — never emit one.
     assert "select" not in tests_cfg["sim_my_ip"]
@@ -422,7 +422,7 @@ def test_fpga_part_adds_xdc_and_enables_the_fpga_flow() -> None:
     assert "xdc" in core["targets"]["fpga_my_ip"]["filesets"]
     assert core["filesets"]["xdc"]["files"] == [{"constraints/my_ip.xdc": {"file_type": "xdc"}}]
     assert "constraints/my_ip.xdc" in files
-    assert tomllib.loads(files[".booley/booley.toml"])["flows"]["fpga"] == {}
+    assert tomllib.loads(files[".booley/config/booley.toml"])["flows"]["fpga"] == {}
 
 
 # ---------------------------------------------------------------------------
@@ -499,7 +499,7 @@ def test_existing_design_files_finds_rtl_and_cores(tmp_path: Path) -> None:
     # Hidden trees are skipped...
     (tmp_path / ".git" / "objects").mkdir(parents=True)
     (tmp_path / ".git" / "objects" / "junk.sv").write_text("not rtl\n")
-    left = tmp_path / ".booley" / "cores"
+    left = tmp_path / ".booley" / "config" / "cores"
     left.mkdir(parents=True)
     (left / "left.core").write_text("CAPI=2:\n")
 
@@ -527,8 +527,8 @@ def test_step_refuses_on_existing_design(tmp_path: Path, monkeypatch, capsys) ->
 def test_step_refuses_on_populated_config(
     tmp_path: Path, monkeypatch, capsys, content: str
 ) -> None:
-    pd = tmp_path / ".booley"
-    pd.mkdir()
+    pd = tmp_path / ".booley" / "config"
+    pd.mkdir(parents=True)
     (pd / "booley.toml").write_text(content)
     ctx = _ctx(tmp_path, monkeypatch)
     assert step_scaffold(ctx, _args()) is False
@@ -539,8 +539,8 @@ def test_step_refuses_on_populated_config(
 
 def test_step_keeps_agent_table_from_plain_init(tmp_path: Path, monkeypatch, capsys) -> None:
     """The `[agent]` table plain init wrote is not authored config: the scaffold keeps it."""
-    pd = tmp_path / ".booley"
-    pd.mkdir()
+    pd = tmp_path / ".booley" / "config"
+    pd.mkdir(parents=True)
     (pd / "booley.toml").write_text(
         "# booley-init-origin: port\n"
         + BOOLEY_TOML_SKELETON
@@ -570,8 +570,8 @@ def test_step_keeps_hand_written_agent_forms_as_a_table(
     tmp_path: Path, monkeypatch, capsys, agent_toml: str
 ) -> None:
     """An inline or dotted `agent` must not land inside the trailing `[flows.fpga]` table."""
-    pd = tmp_path / ".booley"
-    pd.mkdir()
+    pd = tmp_path / ".booley" / "config"
+    pd.mkdir(parents=True)
     (pd / "booley.toml").write_text(agent_toml, encoding="utf-8")
     ctx = _ctx(tmp_path, monkeypatch)
     assert step_scaffold(ctx, _args()) is True
@@ -584,8 +584,8 @@ def test_step_keeps_hand_written_agent_forms_as_a_table(
 def test_step_overwrites_comment_only_skeletons(tmp_path: Path, monkeypatch, capsys) -> None:
     # A prior plain `booley init` leaves comment-only skeletons; scaffolding
     # over them is the supported "ran init first, then decided to scaffold" path.
-    pd = tmp_path / ".booley"
-    pd.mkdir()
+    pd = tmp_path / ".booley" / "config"
+    pd.mkdir(parents=True)
     (pd / "booley.toml").write_text(BOOLEY_TOML_SKELETON, encoding="utf-8")
     (pd / "tests.toml").write_text(TESTS_TOML_SKELETON, encoding="utf-8")
     ctx = _ctx(tmp_path, monkeypatch)
@@ -618,7 +618,7 @@ def _initialize(root: Path, ctx: InitContext) -> None:
     """
     request = init_cmd.ProjectInitialization(
         init_cmd.AgentSelection({"claude": "subscription", "codex": "subscription"}),
-        root / ".booley" / "booley.toml",
+        root / ".booley" / "config" / "booley.toml",
         lambda: init_cmd.ProjectFacts((2, 53, 0)),
         reconcile_interactive_files=False,
     )
@@ -653,11 +653,13 @@ def _doctor_findings(root: Path, monkeypatch) -> list:
 
     The host and its commands are healthy, so no finding may warn or fail.
     """
-    (root / ".booley" / "AGENTS.md").write_bytes(b"Run Booley Flows inside the Sandbox.\n")
+    (root / ".booley" / "config" / "AGENTS.md").write_bytes(
+        b"Run Booley Flows inside the Sandbox.\n"
+    )
     ensure_guidance_links(root, root / ".booley")  # the setup skill's guidance step
     with (root / ".git/info/exclude").open("a", encoding="utf-8") as exclude:
         exclude.write("/.devcontainer\n/home/\n")  # the fake host's home is <root>/home
-    config = root / ".booley" / "booley.toml"
+    config = root / ".booley" / "config" / "booley.toml"
     # LF bytes: write_text would turn the tracked file's LF into CRLF on Windows, which
     # Doctor reports as a CRLF checkout.
     # Host init still writes the retired [agent] default, which Doctor warns about, until
@@ -685,7 +687,7 @@ def _assert_variant_sources_and_header(tmp_path, simulator, tb_style, linter, as
         {"lint_my_ip", "lint_my_ip_style"} if linter == "verilator" else {"lint_my_ip"}
     )
     owned = simulator == "verilator" and tb_style == "sv"
-    config = tomllib.loads((tmp_path / ".booley/booley.toml").read_text())
+    config = tomllib.loads((tmp_path / ".booley/config/booley.toml").read_text())
     assert config["flows"]["sim"] == ({"trace_files": ["dump.vcd"]} if owned else {})
     assert ("tb_cpp" in core["filesets"]) is owned
     assert (tmp_path / "tb/sim_main.cpp").exists() is owned
@@ -804,7 +806,9 @@ def test_scaffold_physical_default_and_disabled_synthesis():
     assert "synth_my_ip" not in _core(files)["targets"]
     assert "constraints" not in _core(files)["filesets"]
     assert "constraints/my_ip.sdc" not in files
-    assert tomllib.loads(files[".booley/booley.toml"])["flows"]["synth"] == {"enabled": False}
+    assert tomllib.loads(files[".booley/config/booley.toml"])["flows"]["synth"] == {
+        "enabled": False
+    }
 
 
 def test_scaffold_rejects_explicit_mode_with_no_asic(tmp_path, monkeypatch, capsys):

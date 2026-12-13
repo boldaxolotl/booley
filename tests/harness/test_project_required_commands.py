@@ -291,7 +291,10 @@ def test_canonical_replacements_dispatch(command, venue, setting, cli_project, m
     monkeypatch.setattr(sys, "argv", ["booley", command])
     place(monkeypatch, venue)
     if setting == "visitor":  # Visitor mode: a hand-written Sandbox with no agent sign-in
-        (cli_project / ".booley" / "booley.toml").write_bytes(b'[agent]\nauth = "visitor"\n')
+        (cli_project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+        (cli_project / ".booley" / "config" / "booley.toml").write_bytes(
+            b'[agent]\nauth = "visitor"\n'
+        )
     if setting == "unproxied":  # an Unproxied Sandbox
         monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")
     calls = []

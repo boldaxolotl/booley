@@ -44,8 +44,10 @@ def sandbox(tmp_path, monkeypatch):
 
 
 def _project(root: Path) -> None:
-    (root / ".booley").mkdir(parents=True)
-    (root / ".booley" / "booley.toml").write_text('[agent]\nauth = "visitor"\n', encoding="utf-8")
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley" / "config" / "booley.toml").write_text(
+        '[agent]\nauth = "visitor"\n', encoding="utf-8"
+    )
 
 
 @pytest.mark.parametrize("flavor", ["claude", "codex-native", "codex-gateway"])
@@ -119,8 +121,8 @@ def test_probe_scratch_failure_is_a_probe_error(sandbox, monkeypatch):
 
 def test_probe_bills_a_hand_written_handoff(sandbox, monkeypatch):
     """The issue's example (#7297): the probe's Codex backend runs under the hand-off."""
-    (sandbox / ".booley").mkdir(parents=True)
-    (sandbox / ".booley" / "booley.toml").write_bytes(b"")
+    (sandbox / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (sandbox / ".booley" / "config" / "booley.toml").write_bytes(b"")
     monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "api_key")
     monkeypatch.setenv("OPENAI_API_KEY", "SYNTHETIC_OPENAI_KEY")

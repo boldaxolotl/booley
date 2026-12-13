@@ -16,8 +16,8 @@ def test_init_rejects_host_provisioning_on_windows(
 ) -> None:
     project = tmp_path / "project"
     booley_dir = project / ".booley"
-    booley_dir.mkdir(parents=True)
-    (booley_dir / "booley.toml").write_text(
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_text(
         '[eda.vivado]\nprovisioning = "host"\n', encoding="utf-8"
     )
     monkeypatch.delenv("BOOLEY_DIR", raising=False)

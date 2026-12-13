@@ -134,7 +134,8 @@ def linked_versioned_worktree(tmp_path, monkeypatch):
     commit_all(root)
     source = root / ".booley"
     init_repo(source)
-    (source / "booley.toml").write_bytes(b"")
+    (source / "config").mkdir(parents=True, exist_ok=True)
+    (source / "config" / "booley.toml").write_bytes(b"")
     commit_all(source)
     linked = tmp_path / "p1"
     git(root, "worktree", "add", "-q", "-b", "p1", str(linked), "HEAD")

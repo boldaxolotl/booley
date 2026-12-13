@@ -59,7 +59,7 @@ def specialist_command(argv, root):
 
 
 def register_project_specialist(data):
-    directory = data / "mcp_tools"
+    directory = data / "config" / "mcp_tools"
     directory.mkdir()
     (directory / "project_review.py").write_text(
         'class ProjectReview(Specialist):\n    name = "project_review"\n'
@@ -100,9 +100,9 @@ def test_dispatch_preserves_arguments_and_exit(tmp_path, monkeypatch, separator,
 def test_listing_filters_disabled_and_discovers_project_specialist(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     directory = tmp_path / ".booley"
-    (directory / "mcp_tools").mkdir(parents=True)
-    (directory / "booley.toml").write_text("[specialists.reviewer]\nenabled = false\n")
-    (directory / "mcp_tools/project_review.py").write_text(
+    (directory / "config" / "mcp_tools").mkdir(parents=True)
+    (directory / "config" / "booley.toml").write_text("[specialists.reviewer]\nenabled = false\n")
+    (directory / "config" / "mcp_tools/project_review.py").write_text(
         'from booley.specialists.specialist import Specialist\nclass ProjectReview(Specialist):\n    name = "project_review"\n    description = "Project fixture"\n'
     )
     assert specialist_command([], tmp_path) == 0
@@ -169,9 +169,9 @@ def test_unusable_report_dir_is_refused_before_the_specialist_runs(tmp_path, san
 
 def test_module_gate_rejects_disabled_specialist(tmp_path, sandbox, capsys):
     data = tmp_path / ".booley"
-    data.mkdir()
+    (data / "config").mkdir(parents=True, exist_ok=True)
     register_project_specialist(data)
-    (data / "booley.toml").write_text("[specialists.project_review]\nenabled = false\n")
+    (data / "config" / "booley.toml").write_text("[specialists.project_review]\nenabled = false\n")
     endpoint = adapter_call(ProjectSpecialist())
     assert endpoint.main(["--work-dir", str(tmp_path)]) == 2
     output = capsys.readouterr()
@@ -180,8 +180,8 @@ def test_module_gate_rejects_disabled_specialist(tmp_path, sandbox, capsys):
 
 def test_module_gate_reports_retirement_before_admission(tmp_path, sandbox, capsys):
     data = tmp_path / ".booley"
-    data.mkdir()
-    (data / "booley.toml").write_text("[mcp_tools.project_review]\nenabled = false\n")
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "booley.toml").write_text("[mcp_tools.project_review]\nenabled = false\n")
     endpoint = adapter_call(ProjectSpecialist())
 
     assert endpoint.main(["--work-dir", str(tmp_path)]) == 2
@@ -193,8 +193,8 @@ def test_reviewer_gate_rejects_misspelled_setting_before_admission(tmp_path, san
     from booley.specialists.reviewer import ReviewerSpecialist
 
     data = tmp_path / ".booley"
-    data.mkdir()
-    (data / "booley.toml").write_text("[specialists.reveiwer]\nenabled = false\n")
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "booley.toml").write_text("[specialists.reveiwer]\nenabled = false\n")
     endpoint = adapter_call(ReviewerSpecialist())
 
     assert (
@@ -223,9 +223,9 @@ def test_disabled_gate_uses_selected_project_config(
     root = tmp_path / "checkout"
     root.mkdir()
     data = root / ".booley"
-    data.mkdir()
+    (data / "config").mkdir(parents=True, exist_ok=True)
     register_project_specialist(data)
-    (data / "booley.toml").write_text("[specialists.project_review]\nenabled = false\n")
+    (data / "config" / "booley.toml").write_text("[specialists.project_review]\nenabled = false\n")
     if selection == "checkout_snapshot":
         session_data = tmp_path / "session_data"
         session_data.mkdir()
@@ -242,9 +242,9 @@ def test_disabled_gate_uses_selected_project_config(
 
 def test_listing_resolves_booley_directory_override(tmp_path, monkeypatch, capsys):
     data = tmp_path / "project_data"
-    (data / "mcp_tools").mkdir(parents=True)
-    (data / "booley.toml").write_text("[specialists.reviewer]\nenabled = false\n")
-    (data / "mcp_tools/project_review.py").write_text(
+    (data / "config" / "mcp_tools").mkdir(parents=True)
+    (data / "config" / "booley.toml").write_text("[specialists.reviewer]\nenabled = false\n")
+    (data / "config" / "mcp_tools/project_review.py").write_text(
         'from booley.specialists.specialist import Specialist\nclass ProjectReview(Specialist):\n    name = "project_review"\n    description = "Project fixture"\n'
     )
     monkeypatch.setenv("BOOLEY_DIR", str(data))

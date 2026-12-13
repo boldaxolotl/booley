@@ -22,8 +22,8 @@ def test_campaign_fingerprint_tracks_tests_and_selected_core(tmp_path) -> None:
     _write_core(tmp_path, "design", "sim_unit", "rtl/dut.sv")
     _write_core(tmp_path, "unrelated", "sim_other", "rtl/dut.sv")
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    tests = booley_dir / "tests.toml"
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    tests = booley_dir / "config" / "tests.toml"
     tests.write_text('[sim_unit]\ntests = ["smoke"]\n')
 
     first = compute_source_fingerprint(tmp_path, target="sim_unit")["campaign"]
@@ -36,7 +36,7 @@ def test_campaign_fingerprint_tracks_tests_and_selected_core(tmp_path) -> None:
     )
     unrelated_changed = compute_source_fingerprint(tmp_path, target="sim_unit")["campaign"]
     assert unrelated_changed["digest"] == tests_changed["digest"]
-    assert unrelated_changed["files"] == [".booley/tests.toml", "design.core"]
+    assert unrelated_changed["files"] == [".booley/config/tests.toml", "design.core"]
 
 
 def test_campaign_fingerprint_tracks_transitive_core_changes(tmp_path) -> None:
@@ -71,8 +71,8 @@ def test_campaign_fingerprint_uses_resolved_booley_dir(tmp_path, monkeypatch) ->
     checkout.mkdir()
     _write_core(checkout, "design", "sim", "rtl/dut.sv")
     booley_dir = tmp_path / "control"
-    booley_dir.mkdir()
-    tests = booley_dir / "tests.toml"
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    tests = booley_dir / "config" / "tests.toml"
     tests.write_text('[sim]\ntests = ["smoke"]\n')
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
 
@@ -94,9 +94,9 @@ def test_unknown_target_fails_instead_of_falling_back(tmp_path) -> None:
 def test_workload_fingerprint_tracks_pre_sim_program_not_its_arguments(tmp_path) -> None:
     _write_core(tmp_path, "design", "sim", "rtl/dut.sv")
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    (booley_dir / "tests.toml").write_text('[sim]\ntests = ["smoke"]\n')
-    (booley_dir / "booley.toml").write_text(
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "tests.toml").write_text('[sim]\ntests = ["smoke"]\n')
+    (booley_dir / "config" / "booley.toml").write_text(
         '[flows.sim]\npre_run_commands = ["python3 hooks/build.py --output generated/report.py"]\n'
     )
     script = tmp_path / "hooks" / "build.py"
@@ -117,13 +117,13 @@ def test_workload_fingerprint_tracks_pre_sim_program_under_booley_dir(tmp_path) 
     root.mkdir()
     _write_core(root, "design", "sim", "rtl/dut.sv")
     data = root / ".booley"
-    (data / "hooks").mkdir(parents=True)
+    (data / "config" / "hooks").mkdir(parents=True)
     (data / ".git").mkdir()
-    (data / "tests.toml").write_text('[sim]\ntests = ["smoke"]\n')
-    (data / "booley.toml").write_text(
-        '[flows.sim]\npre_run_commands = ["bash .booley/hooks/x.sh"]\n'
+    (data / "config" / "tests.toml").write_text('[sim]\ntests = ["smoke"]\n')
+    (data / "config" / "booley.toml").write_text(
+        '[flows.sim]\npre_run_commands = ["bash .booley/config/hooks/x.sh"]\n'
     )
-    hook = data / "hooks" / "x.sh"
+    hook = data / "config" / "hooks" / "x.sh"
     hook.write_text("echo first\n")
 
     first = compute_source_fingerprint(root, target="sim")["workload"]
@@ -131,14 +131,15 @@ def test_workload_fingerprint_tracks_pre_sim_program_under_booley_dir(tmp_path) 
     edited = compute_source_fingerprint(root, target="sim")["workload"]
 
     # The Versioned Booley Directory entry is a redirecting entry.
-    assert first["files"] == [".booley", ".booley/hooks/x.sh", "rtl/dut.sv"]
+    assert first["files"] == [".booley", ".booley/config/hooks/x.sh", "rtl/dut.sv"]
     assert edited["files"] == first["files"]
     assert edited["digest"] != first["digest"]
 
 
 # Independently captured from origin/main 9da903961 using its original source
-# fingerprint on the fixture below.
-_GOLDEN_1337 = '{"selected":{"algorithm":"sha256","campaign":{"digest":"eb48344a8e37d572036aef167d9d8279a21edf6245cb1aae0717b702cdced67b","files":[".booley/tests.toml","design.core"]},"rtl":{"digest":"23a11f8393229e2945923aab32a010401bd5c5c4a5d9b6b40884e2ec6d8d5036","files":["data.hex","dut.v"]},"rtl_dirs":["."],"target":"top","tb":{"digest":"6e69edf2b14b48e26a0cac94366c5217b0ce1f49952a2cd6f7391a271fdcaada","files":["tb.py"]},"tb_dirs":["."],"work_dir":"<ROOT>","workload":{"digest":"340bdff048c1c377f96e39b100ea6ceec28610e0fa5ab6012502bc278ccc7216","files":["build.py","data.hex","dut.v","tb.py"]}},"shared":{"algorithm":"sha256","campaign":{"digest":"eb48344a8e37d572036aef167d9d8279a21edf6245cb1aae0717b702cdced67b","files":[".booley/tests.toml","design.core"]},"rtl":{"digest":"23a11f8393229e2945923aab32a010401bd5c5c4a5d9b6b40884e2ec6d8d5036","files":["data.hex","dut.v"]},"rtl_dirs":["."],"target":null,"tb":{"digest":"6e69edf2b14b48e26a0cac94366c5217b0ce1f49952a2cd6f7391a271fdcaada","files":["tb.py"]},"tb_dirs":["."],"work_dir":"<ROOT>","workload":{"digest":"340bdff048c1c377f96e39b100ea6ceec28610e0fa5ab6012502bc278ccc7216","files":["build.py","data.hex","dut.v","tb.py"]}}}'
+# fingerprint on the fixture below, with campaign digest refreshed for
+# `.booley/config/tests.toml` (issue #7454).
+_GOLDEN_1337 = '{"selected":{"algorithm":"sha256","campaign":{"digest":"f11cb8b344eecdd0beefbdcafe648435dc4d26798e6d30b2f9923b1b28fe09cb","files":[".booley/config/tests.toml","design.core"]},"rtl":{"digest":"23a11f8393229e2945923aab32a010401bd5c5c4a5d9b6b40884e2ec6d8d5036","files":["data.hex","dut.v"]},"rtl_dirs":["."],"target":"top","tb":{"digest":"6e69edf2b14b48e26a0cac94366c5217b0ce1f49952a2cd6f7391a271fdcaada","files":["tb.py"]},"tb_dirs":["."],"work_dir":"<ROOT>","workload":{"digest":"340bdff048c1c377f96e39b100ea6ceec28610e0fa5ab6012502bc278ccc7216","files":["build.py","data.hex","dut.v","tb.py"]}},"shared":{"algorithm":"sha256","campaign":{"digest":"f11cb8b344eecdd0beefbdcafe648435dc4d26798e6d30b2f9923b1b28fe09cb","files":[".booley/config/tests.toml","design.core"]},"rtl":{"digest":"23a11f8393229e2945923aab32a010401bd5c5c4a5d9b6b40884e2ec6d8d5036","files":["data.hex","dut.v"]},"rtl_dirs":["."],"target":null,"tb":{"digest":"6e69edf2b14b48e26a0cac94366c5217b0ce1f49952a2cd6f7391a271fdcaada","files":["tb.py"]},"tb_dirs":["."],"work_dir":"<ROOT>","workload":{"digest":"340bdff048c1c377f96e39b100ea6ceec28610e0fa5ab6012502bc278ccc7216","files":["build.py","data.hex","dut.v","tb.py"]}}}'
 
 
 def _compatibility_fixture(tmp_path):
@@ -147,11 +148,11 @@ def _compatibility_fixture(tmp_path):
     git(tmp_path, "init", "-q")
     # The golden digests cover these bytes, so no platform newline translation.
     (tmp_path / ".git/info/exclude").write_text("data.hex\n")
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley/booley.toml").write_bytes(
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley/config/booley.toml").write_bytes(
         b'[flows.sim]\npre_run_commands = ["python3 build.py"]\n'
     )
-    (tmp_path / ".booley/tests.toml").write_bytes(b'[top]\ntests = ["smoke"]\n')
+    (tmp_path / ".booley/config/tests.toml").write_bytes(b'[top]\ntests = ["smoke"]\n')
     (tmp_path / "design.core").write_bytes(
         b"CAPI=2:\nname: ::design:0\nfilesets:\n"
         b"  rtl: {files: [dut.v, {data.hex: {file_type: user}}], file_type: verilogSource}\n"

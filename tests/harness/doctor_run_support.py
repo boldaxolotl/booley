@@ -118,7 +118,8 @@ name = "unit"
 [agent]
 auth = "subscription"
 """.lstrip().replace("{sandbox_section}", sandbox_section)
-    (booley_dir / "booley.toml").write_text(booley_toml, encoding="utf-8")
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_text(booley_toml, encoding="utf-8")
     (booley_dir / ".gitignore").write_text(project_gitignore.PROJECT_GITIGNORE, encoding="utf-8")
     # ADR 0039: a resolvable .core Target is mandatory — without one the core
     # audit hard-FAILs and every doctor E2E fixture here would go red.
@@ -226,7 +227,7 @@ def doctor_report_dir(booley_dir: Path, argv: list[str]) -> Path:
 
 def write_bad_overlay(booley_dir: Path) -> None:
     """Add the sim known-bad fixture that arms Doctor's sim self-tests."""
-    overlay = booley_dir / "selftest" / "sim" / "bad-overlay" / "firmware.hex"
+    overlay = booley_dir / "config" / "selftest" / "sim" / "bad-overlay" / "firmware.hex"
     overlay.parent.mkdir(parents=True)
     overlay.write_text("broken\n", encoding="utf-8")
 
@@ -278,7 +279,7 @@ def runtime_setup(
     booley_dir = write_project(tmp_path)
     calls = patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     if not valid:
-        (booley_dir / "booley.toml").write_text("[project\n", encoding="utf-8")
+        (booley_dir / "config" / "booley.toml").write_text("[project\n", encoding="utf-8")
     set_venue(monkeypatch, sandbox)
     _set_agent_session(monkeypatch, app)
     monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")  # keeps the egress probes off the network

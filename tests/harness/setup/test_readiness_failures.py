@@ -12,8 +12,8 @@ from tests.harness.doctor_run_support import write_project
 @pytest.mark.parametrize(
     ("filename", "text", "message"),
     [
-        ("booley.toml", "[broken", "booley.toml does not parse"),
-        ("booley.toml", None, "unsupported EDA"),
+        ("config/booley.toml", "[broken", "booley.toml does not parse"),
+        ("config/booley.toml", None, "unsupported EDA"),
     ],
     ids=["malformed-booley-toml", "unsupported-eda"],
 )
@@ -23,7 +23,7 @@ def test_project_load_fails_on_bad_configuration_and_keeps_the_directory(
     booley_dir = write_project(tmp_path)
     config = booley_dir / filename
     config.write_text(text or config.read_text() + "\n[eda.unknown]\n")
-    (booley_dir / "configs.toml").write_text("[broken", encoding="utf-8")
+    (booley_dir / "config" / "configs.toml").write_text("[broken", encoding="utf-8")
     result = readiness.load_project(tmp_path)
     assert result.project is None
     assert result.booley_dir == booley_dir
@@ -40,7 +40,7 @@ def test_project_load_reports_unreadable_configuration(tmp_path, monkeypatch):
     original = Path.open
 
     def open_file(path, *args, **kwargs):
-        if path == booley_dir / "booley.toml":
+        if path == booley_dir / "config" / "booley.toml":
             raise PermissionError("unreadable project config")
         return original(path, *args, **kwargs)
 
@@ -63,7 +63,7 @@ def test_project_load_has_no_first_target_when_no_core_is_available(tmp_path):
 
 def test_guidance_read_error_retains_scope_warning_identity(tmp_path, monkeypatch):
     booley_dir = write_project(tmp_path)
-    canon = booley_dir / "AGENTS.md"
+    canon = booley_dir / "config" / "AGENTS.md"
     canon.write_text("booley_status\n")
     project = readiness.load_project(tmp_path).project
     assert project is not None
@@ -90,7 +90,7 @@ def test_guidance_read_error_retains_scope_warning_identity(tmp_path, monkeypatc
 )
 def test_legacy_notifications_do_not_block_project_readiness(tmp_path, settings):
     booley_dir = write_project(tmp_path)
-    config = booley_dir / "booley.toml"
+    config = booley_dir / "config" / "booley.toml"
     baseline = readiness.load_project(tmp_path)
     config.write_text(config.read_text() + "\n" + settings)
     result = readiness.load_project(tmp_path)

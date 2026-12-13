@@ -28,8 +28,8 @@ def test_count_skips_untracked_files_under_the_excluded_booley_directory(tmp_pat
     (root / "base.txt").write_bytes(b"edited\n")
     (root / "new.txt").write_bytes(b"new\n")
     # A Snapshot's copied Booley Directory is untracked but is not the agent's work.
-    (root / ".booley").mkdir()
-    (root / ".booley" / "booley.toml").write_bytes(b"# copy\n")
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley" / "config" / "booley.toml").write_bytes(b"# copy\n")
 
     assert count_uncommitted(root, ".booley") == 2
     assert count_uncommitted(root, None) == 3

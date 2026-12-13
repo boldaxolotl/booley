@@ -124,9 +124,10 @@ def write_two_core_sim_project(root: Path, tests_toml: str, *, target: str = "si
     Both declare a Target named *target* (``sim`` by default), so their
     ``tests.toml`` sections can collide.
     """
-    (root / ".booley").mkdir(exist_ok=True)
-    (root / ".booley" / "booley.toml").write_text("[project]\n", encoding="utf-8")
-    (root / ".booley" / "tests.toml").write_text(tests_toml, encoding="utf-8")
+    config = root / ".booley" / "config"
+    config.mkdir(parents=True, exist_ok=True)
+    (config / "booley.toml").write_text("[project]\n", encoding="utf-8")
+    (config / "tests.toml").write_text(tests_toml, encoding="utf-8")
     for vendor, name in (("a", "x"), ("b", "y")):
         (root / f"{name}.v").write_text(f"module {name}; endmodule\n", encoding="utf-8")
         (root / f"{name}.core").write_text(
@@ -144,7 +145,7 @@ def write_sim_preview_project(root: Path, targets: dict[str, list[str]]) -> Path
     *targets* maps each Target selector to its configured Tests (empty: none).
     """
     data = root / ".booley"
-    data.mkdir(exist_ok=True)
+    (data / "config").mkdir(parents=True, exist_ok=True)
     registry = ""
     for name, tests in targets.items():
         (root / f"{name}.core").write_text(
@@ -154,5 +155,5 @@ def write_sim_preview_project(root: Path, targets: dict[str, list[str]]) -> Path
         )
         if tests:
             registry += f"[{name}]\ntests = {json.dumps(tests)}\n"
-    (data / "tests.toml").write_text(registry, encoding="utf-8")
+    (data / "config" / "tests.toml").write_text(registry, encoding="utf-8")
     return data

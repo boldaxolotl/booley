@@ -70,7 +70,7 @@ def test_resolved_compile_surface_is_target_scoped_and_snapshot_is_walk_free(
     unselected.write_text("module changed; endmodule\n", encoding="utf-8")
     ticket_source.write_text("module changed_copy; endmodule\n", encoding="utf-8")
     assert project_compile_surface(surface) == before
-    config = tmp_path / ".booley/booley.toml"
+    config = tmp_path / ".booley/config/booley.toml"
     config.parent.mkdir(exist_ok=True)
     config.write_text("[flows.sim]\n", encoding="utf-8")
     assert project_compile_surface(surface) == before

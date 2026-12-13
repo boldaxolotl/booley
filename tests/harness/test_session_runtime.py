@@ -129,8 +129,8 @@ def test_container_matches_issuance_ignores_leftover_claude_token(
     legacy = tmp_path / "config" / "booley" / "claude-oauth-token"
     legacy.parent.mkdir(parents=True, exist_ok=True)
     legacy.write_bytes(b"SYNTHETIC_STORED_TOKEN\n")
-    (workspace / ".booley").mkdir()
-    (workspace / ".booley" / "booley.toml").write_bytes(b'[agent]\nclis = ["claude"]\n')
+    (workspace / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (workspace / ".booley" / "config" / "booley.toml").write_bytes(b'[agent]\nclis = ["claude"]\n')
     spec = _issued_spec(workspace, credentials={"CLAUDE_CODE_OAUTH_TOKEN": "PLAN_VALUE_UNUSED"})
     state = _issued_container(spec, workspace)
     state["Config"]["Env"] = [
@@ -272,8 +272,10 @@ class TestIssuedRuntimeDriftFix:
             sr.issued_runtime_drift_fix(workspace, [canonical], checkout=linked)
             == "run `booley session refresh` on the host"
         )
-        (workspace / ".booley").mkdir(exist_ok=True)
-        (workspace / ".booley" / "booley.toml").write_bytes(b'[sandbox]\nimage = "own:1"\n')
+        (workspace / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+        (workspace / ".booley" / "config" / "booley.toml").write_bytes(
+            b'[sandbox]\nimage = "own:1"\n'
+        )
         assert f"`booley init --seed{scope}" in sr.issued_runtime_drift_fix(
             workspace, [canonical], checkout=linked
         )
@@ -588,14 +590,14 @@ def attached(started: FakeDocker, monkeypatch: pytest.MonkeyPatch) -> SimpleName
 def _configure_image(monkeypatch: pytest.MonkeyPatch, workspace: Path, image: str) -> None:
     """Point `[sandbox].image` of the Project's real `booley.toml` at *image*."""
 
-    (workspace / ".booley" / "booley.toml").write_text(
-        f'[sandbox]\nimage = "{image}"\n', encoding="utf-8"
-    )
+    config = workspace / ".booley" / "config" / "booley.toml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(f'[sandbox]\nimage = "{image}"\n', encoding="utf-8")
     monkeypatch.setenv("BOOLEY_DIR", str(workspace / ".booley"))
 
 
 def _add_post_setup_hook(workspace: Path) -> None:
-    hooks = workspace / ".booley" / "hooks"
+    hooks = workspace / ".booley" / "config" / "hooks"
     hooks.mkdir(parents=True, exist_ok=True)
     (hooks / "post-setup.sh").write_bytes(b"#!/bin/sh\n")
 
@@ -1778,7 +1780,10 @@ class TestT3CodeRelay:
         other = tmp_path / "other"
         other.mkdir()
         _issue_on(started, other, monkeypatch)
-        (other / ".booley" / "booley.toml").write_text('[project]\nname = "other"\n', newline="\n")
+        (other / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+        (other / ".booley" / "config" / "booley.toml").write_text(
+            '[project]\nname = "other"\n', newline="\n"
+        )
 
         first, _ = relay_cli.up(workspace)
         second, _ = relay_cli.up(other)
@@ -1918,8 +1923,8 @@ class TestT3CodeRelay:
     ) -> None:
         t3_relay = _relay_module(monkeypatch, relay_ports)
         external = tmp_path / "external"
-        external.mkdir()
-        (external / "booley.toml").write_text('[project]\nname = "ext"\n', newline="\n")
+        (external / "config").mkdir(parents=True)
+        (external / "config" / "booley.toml").write_text('[project]\nname = "ext"\n', newline="\n")
         stopped = tmp_path / "stopped"
         stopped.mkdir()
         with monkeypatch.context() as scoped:
@@ -3757,9 +3762,9 @@ def _real_issued_project(
 ) -> tuple[Path, FakeDocker]:
     """Create a real issuable Project with FakeDocker and real running-sandbox selection."""
     project = tmp_path / "project"
-    (project / ".booley").mkdir(parents=True)
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     if toml is not None:
-        (project / ".booley" / "booley.toml").write_bytes(toml.encode("utf-8"))
+        (project / ".booley" / "config" / "booley.toml").write_bytes(toml.encode("utf-8"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     image = sandbox_image("sha256:image")
@@ -3838,7 +3843,7 @@ _SKILLS_TOML = '[agent]\nprovider = "claude"\n[sandbox]\nmount_host_skills = tru
 
 def _change_config(case: str, project: Path, tmp_path: Path, mp: pytest.MonkeyPatch) -> str:
     """Change one setting the issued spec was built from; return what a refusal names."""
-    config = project / ".booley" / "booley.toml"
+    config = project / ".booley" / "config" / "booley.toml"
     if case == "skill-relink":
         _linked_skill(tmp_path, mp, "skill-b")
         return "booley-host-skills"
@@ -3933,7 +3938,7 @@ def _check_env_or_gateway_case(
     if case == "mismatched-exported-env":
         mp.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_NEW")
         _assert_resume_refused(project, image_id, docker, name)
-        (project / ".booley" / "booley.toml").write_bytes(
+        (project / ".booley" / "config" / "booley.toml").write_bytes(
             b'[agent]\nprovider = "claude"\nauth = "api_key"\n'
         )
         mp.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
@@ -4143,14 +4148,14 @@ def test_an_old_sandbox_is_reissued_for_both_clis_when_it_starts(
         ),
         # An ``[agent]`` edit is refused as for any Sandbox, never carried into the reissue.
         pytest.param(
-            lambda project: (project / ".booley" / "booley.toml").write_bytes(
+            lambda project: (project / ".booley" / "config" / "booley.toml").write_bytes(
                 b'[agent]\ndefault = "claude"\nauth = "api_key"\n'
             ),
             id="changed-auth",
         ),
         # Drift beyond the CLIs is refused as for any start, never resealed by the reissue.
         pytest.param(
-            lambda project: (project / ".booley" / "booley.toml").write_bytes(
+            lambda project: (project / ".booley" / "config" / "booley.toml").write_bytes(
                 b'[agent]\ndefault = "claude"\n[agent.git]\nname = "Changed Agent"\n'
             ),
             id="other-drift",
@@ -4197,7 +4202,7 @@ def test_an_interrupted_reissue_completes_at_the_next_start(
     worker.start()
     try:
         docker.wait_until_paused()
-        (project / ".booley" / "booley.toml").write_bytes(
+        (project / ".booley" / "config" / "booley.toml").write_bytes(
             (toml + '[agent.auth]\ncodex = "api_key"\n').encode()
         )
     finally:
@@ -4209,7 +4214,7 @@ def test_an_interrupted_reissue_completes_at_the_next_start(
     assert "booley session refresh" in str(error)
     assert runtime_spec.stamp_path(project).read_bytes() == old
     assert name not in docker.containers
-    (project / ".booley" / "booley.toml").write_bytes(toml.encode())
+    (project / ".booley" / "config" / "booley.toml").write_bytes(toml.encode())
     assert sr.ensure(project, ui=False).started
     spec = runtime_spec.load_issued_record(project).spec
     assert list(spec.cli_policies.items()) == list(_BOTH_SUBSCRIPTION.items())
@@ -4225,7 +4230,7 @@ def test_drift_made_before_an_old_sandbox_stops_is_refused_not_reissued(
 
     def edit(_sandbox: object) -> None:  # its agent edits booley.toml until it stops
         changed = toml + '[agent.git]\nname = "Changed Agent"\n'
-        (project / ".booley" / "booley.toml").write_bytes(changed.encode())
+        (project / ".booley" / "config" / "booley.toml").write_bytes(changed.encode())
 
     with pytest.raises(sr.SessionError, match=r"refusing Sandbox startup.*out of date"):
         sr.ensure(project, ui=False, rebuild=True, before_stop=edit)

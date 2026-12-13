@@ -86,7 +86,9 @@ def test_every_row_has_one_named_helper() -> None:
     assert sorted([entry.pattern for entry in named] + list(moved)) == sorted(BOOLEY_DIR_PATHS)
     for old, entry in moved.items():
         assert entry in named
-        assert entry.pattern.startswith((parts.BUILD.pattern, parts.COMMON_FOLDER.pattern)), old
+        assert entry.pattern.startswith(
+            (parts.BUILD.pattern, parts.COMMON_FOLDER.pattern, parts.CONFIG_FOLDER.pattern)
+        ), old
         assert BOOLEY_DIR_PATHS[old] is entry.booley_class
     checkout, common = Path("checkout"), Path("common")
     paths = BooleyPaths(project_root=None, checkout_dir=checkout, common_dir=common)
@@ -107,7 +109,7 @@ def test_an_entry_resolves_under_any_booley_directory() -> None:
 
     main = Path("main")
     assert parts.JOB_SLOTS.under(main) == main / "common" / "runtime" / "jobs"
-    assert parts.BOOLEY_TOML.under(main) == main / "booley.toml"
+    assert parts.BOOLEY_TOML.under(main) == main / "config" / "booley.toml"
     # A pure path keeps its flavor, so a container mount path stays POSIX.
     mount = PurePosixPath("/work/.booley")
     resolved = parts.COMPILER_CACHE.under(mount)
@@ -174,8 +176,8 @@ def _seed_legacy_project(root: Path) -> Path:
     (root / "live.core").write_bytes(b"CAPI=2:\nname: ::live:0\n")
     booley_dir = root / ".booley"
     tracked = {
-        "booley.toml": b'[project]\nname = "legacy"\n',
-        "cores/retired.core": b"CAPI=2:\nname: ::retired:0\n",
+        "config/booley.toml": b'[project]\nname = "legacy"\n',
+        "config/cores/retired.core": b"CAPI=2:\nname: ::retired:0\n",
         "goals/history/G1.md": b"# old goal\n",
         "tickets/history/T1.md": b"# old ticket\n",
         "project/legacy.txt": b"old\n",
@@ -213,8 +215,7 @@ def test_project_with_tracked_retired_histories_and_old_nested_checkout_stays_cl
 
     assert BooleyPaths.from_ambient(root).checkout_dir == booley_dir.resolve()
     walked = dict(iter_booley_dir(booley_dir))
-    assert walked["booley.toml"] is BooleyDirClass.VERSIONED
-    assert walked["cores"] is BooleyDirClass.VERSIONED
+    assert walked["config"] is BooleyDirClass.VERSIONED
     assert walked["common"] is BooleyDirClass.COMMON
     assert all(
         walked[name] is None for name in ("goals", "tickets", "project", ".baseline-wt-old")
@@ -225,7 +226,9 @@ def test_project_with_tracked_retired_histories_and_old_nested_checkout_stays_cl
 
     dest = tmp_path / "snapshot"
     skipped = set(copy_snapshot(booley_dir, dest))
-    assert (dest / "booley.toml").is_file() and (dest / "cores" / "retired.core").is_file()
+    assert (dest / "config" / "booley.toml").is_file() and (
+        dest / "config" / "cores" / "retired.core"
+    ).is_file()
     assert not (dest / "goals").exists() and not (dest / "tickets").exists()
     assert not (dest / ".baseline-wt-old").exists()
     assert skipped.isdisjoint({"goals", "tickets", "project"})
@@ -389,7 +392,10 @@ def test_copy_snapshot_replaces_existing_entries_without_following_links(tmp_pat
         (".runtime/transcripts/sim/3", "common/.runtime/transcripts/sim/3"),
         ("worktrees", "common/worktrees"),
         ("flow-reports/sim/1", "build/flow-reports/sim/1"),
-        ("cores/ip.core", "cores/ip.core"),
+        ("booley.toml", "config/booley.toml"),
+        ("hooks/post-setup.sh", "config/hooks/post-setup.sh"),
+        ("cores/ip.core", "config/cores/ip.core"),
+        ("config/booley.toml", "config/booley.toml"),
         ("common/measurements/r.json", "common/measurements/r.json"),
         ("", ""),
     ],

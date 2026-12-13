@@ -326,9 +326,14 @@ def test_cached_inventory_preserves_custom_order_exclusions_and_duplicate_metada
 def test_schema_worker_excludes_job_report_and_transport_owners(tmp_path):
     from booley.mcp.catalog_worker import run_schema_worker
 
-    path = tmp_path / "local.py"
+    booley_dir = tmp_path / ".booley"
+    path = booley_dir / "config" / "mcp_tools" / "local.py"
+    path.parent.mkdir(parents=True)
+    expected_booley_dir = str(booley_dir.resolve())
     path.write_text(
-        "import sys\n"
+        "import os, sys\n"
+        f"assert os.environ.get('BOOLEY_DIR') == {expected_booley_dir!r}, "
+        "os.environ.get('BOOLEY_DIR')\n"
         "for module in ('booley.mcp.server', 'booley.mcp.job_lifecycle', "
         "'booley.mcp.job_results', 'booley.mcp.report_encoding'):\n"
         "    assert module not in sys.modules, module\n"
@@ -337,8 +342,9 @@ def test_schema_worker_excludes_job_report_and_transport_owners(tmp_path):
         "    name = 'local'\n"
         "    description = 'Neutral worker guard'\n"
         "    def _add_args(self, parser): pass\n"
-        "    def _run(self, args): pass\n"
+        "    def _run(self, args): pass\n",
+        encoding="utf-8",
     )
     definitions, errors = run_schema_worker({"local": path})
-    assert not errors
+    assert not errors, errors
     assert definitions[0]["name"] == "local"

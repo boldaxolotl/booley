@@ -1474,7 +1474,7 @@ def test_hierarchy_picker_routes_serve_without_a_features_entry(world, tmp_path,
         b'[project]\nname = "demo"\n',
         b'[project]\nname = "demo"\n\n[features]\nenable = ["waveform-hierarchy-picker"]\n',
     ):
-        (world.booley / "booley.toml").write_bytes(toml_bytes)
+        (world.booley / "config" / "booley.toml").write_bytes(toml_bytes)
         assert _web().serve(world.main, 0) == 0
         app = served[-1][0]
         assert isinstance(app, Starlette)

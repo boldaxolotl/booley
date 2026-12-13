@@ -437,7 +437,7 @@ def _required_suite(
             raise SimulationRecordIntegrityError(
                 "registered Required Simulation Suite has no readable tests.toml"
             ) from exc
-        relative = f"{BOOLEY_DIR_NAME}/tests.toml"
+        relative = f"{BOOLEY_DIR_NAME}/{booley_dir_parts.TESTS_TOML.pattern}"
     return {
         "names": ordered,
         "default_invocation": not backed,

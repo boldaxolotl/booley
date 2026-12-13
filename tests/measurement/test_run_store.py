@@ -56,7 +56,7 @@ def in_tree_repository(root: Path) -> tuple[Path, str]:
     """An RTL repository whose Booley Directory is tracked; returns it with HEAD."""
     repo = new_repository(root)
     write(repo / "rtl.v", "module a; endmodule\n")
-    write(repo / ".booley" / "booley.toml", "[project]\n")
+    write(repo / ".booley" / "config" / "booley.toml", "[project]\n")
     write(repo / ".booley" / ".gitignore", PROJECT_GITIGNORE)
     return repo, commit_all(repo)
 
@@ -213,7 +213,7 @@ def _gitignored_booley_directory(tmp_path: Path) -> tuple[Path, str]:
     repo = new_repository(tmp_path / "repo")
     write(repo / ".gitignore", ".booley/\n")
     write(repo / "rtl.v", "x\n")
-    write(repo / ".booley" / "booley.toml", "[project]\n")
+    write(repo / ".booley" / "config" / "booley.toml", "[project]\n")
     git(repo, "add", ".gitignore", "rtl.v")  # the ignored Booley Directory stays untracked
     return repo, commit_all(repo, staged_only=True)
 
@@ -223,7 +223,7 @@ def test_unversioned_rules_fail_with_rules_must_be_versioned(tmp_path: Path) -> 
 
     with pytest.raises(
         RulesNotVersionedError,
-        match=r"rules must be versioned: \.booley/booley\.toml is not in commit [0-9a-f]{12}$",
+        match=r"rules must be versioned: \.booley/config/booley\.toml is not in commit [0-9a-f]{12}$",
     ):
         key_of(repo, head)
 
@@ -231,7 +231,11 @@ def test_unversioned_rules_fail_with_rules_must_be_versioned(tmp_path: Path) -> 
 def test_moving_the_config_keeps_the_earlier_key_and_measures_the_moved_commit(
     tmp_path: Path,
 ) -> None:
-    repo, before = in_tree_repository(tmp_path / "repo")
+    repo = new_repository(tmp_path / "repo")
+    write(repo / "rtl.v", "module a; endmodule\n")
+    write(repo / ".booley" / "booley.toml", "[project]\n")
+    write(repo / ".booley" / ".gitignore", PROJECT_GITIGNORE)
+    before = commit_all(repo)
     store = MeasurementStore(repo / ".booley")
     first = key_of(repo, before)
     store.write(make_run(first, "r1"), [])
