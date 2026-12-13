@@ -15,8 +15,8 @@ def test_a_linked_worktrees_doctor_reports_the_main_copys_keys(tmp_path, monkeyp
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     main_dir = tmp_path / "main-booley"
-    main_dir.mkdir()
-    (main_dir / "booley.toml").write_bytes(b"[jobs]\nmax_heavy = 2\n")
+    (main_dir / "config").mkdir(parents=True)
+    (main_dir / "config" / "booley.toml").write_bytes(b"[jobs]\nmax_heavy = 2\n")
     monkeypatch.setenv("BOOLEY_DIR", str(main_dir))
 
     rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
@@ -24,7 +24,7 @@ def test_a_linked_worktrees_doctor_reports_the_main_copys_keys(tmp_path, monkeyp
     output = colors.strip_ansi(capsys.readouterr().out)
     assert rc != 0
     assert "retired [jobs] key max_heavy (line 2)" in output
-    assert str(main_dir.resolve() / "booley.toml") in output
+    assert str(main_dir.resolve() / "config" / "booley.toml") in output
 
 
 def test_doctor_drops_goal_leftover_and_goals_section_checks_while_keeping_jobs_refusal(
@@ -32,7 +32,7 @@ def test_doctor_drops_goal_leftover_and_goals_section_checks_while_keeping_jobs_
 ):
     """Doctor drops Goal Mode leftovers and ``[goals]`` refusal; ``[goals]`` warns as unknown."""
     booley_dir = write_project(tmp_path)
-    toml_path = booley_dir / "booley.toml"
+    toml_path = booley_dir / "config" / "booley.toml"
     toml_path.write_bytes(toml_path.read_bytes() + b"\n[goals]\nquiet_after = 60\n")
     (booley_dir / "goals" / "g1").mkdir(parents=True)
     (booley_dir / "goals" / "g1" / "record.json").write_bytes(b"{}\n")
@@ -55,7 +55,7 @@ def test_doctor_ignores_another_project(tmp_path, monkeypatch):
     other = tmp_path / "other"
     other.mkdir()
     other_booley = write_project(other)
-    (other_booley / "booley.toml").write_bytes(b"[jobs]\nmax_heavy = 2\n")
+    (other_booley / "config" / "booley.toml").write_bytes(b"[jobs]\nmax_heavy = 2\n")
     project = tmp_path / "project"
     project.mkdir()
     booley_dir = write_project(project)

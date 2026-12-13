@@ -134,7 +134,7 @@ def write_fpga_project(root: Path, *, width: str = "int", default: str = "8") ->
         "demo.core": _CORE.replace("DATATYPE", width).replace("DEFAULT", default),
         "rtl/top.sv": "module top #(parameter WIDTH = 8); endmodule\n",
         "timing.xdc": "create_clock -period 10 [get_ports clk]\n",
-        ".booley/booley.toml": "[flows.fpga]\n\n[jobs.seats]\nvivado = 1\n",
+        ".booley/config/booley.toml": "[flows.fpga]\n\n[jobs.seats]\nvivado = 1\n",
     }
     for name, text in files.items():
         (root / name).parent.mkdir(parents=True, exist_ok=True)

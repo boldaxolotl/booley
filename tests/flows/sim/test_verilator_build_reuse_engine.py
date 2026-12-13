@@ -201,9 +201,9 @@ def _write_project(root: Path, *, options: str = "--timing") -> Path:
     from tests.booley_checkouts_support import init_repo
 
     project = root / "project"
-    (project / ".booley").mkdir(parents=True)
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     init_repo(project)
-    (project / ".booley" / "booley.toml").write_text("", encoding="utf-8")
+    (project / ".booley" / "config" / "booley.toml").write_text("", encoding="utf-8")
     for name, text in (
         ("rtl/tb.sv", '`include "defs.svh"\nmodule tb; // OLD\nendmodule\n'),
         ("inc/defs.svh", "// DEFS v1\n"),

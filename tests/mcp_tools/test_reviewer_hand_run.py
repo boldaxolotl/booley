@@ -580,7 +580,7 @@ def tb_route(params: Any) -> str:
 def tb_project(root: Path) -> Path:
     for name in ("tb/test.py", "tb/main.cpp"):
         (root / name).write_text("// authored\n", encoding="utf-8", newline="\n")
-    overlay = root / ".booley" / "tb_style_guide.md"
+    overlay = root / ".booley" / "config" / "tb_style_guide.md"
     overlay.parent.mkdir(parents=True, exist_ok=True)
     overlay.write_text(TB_STYLE_MARKER, encoding="utf-8", newline="\n")
     return root
@@ -588,8 +588,8 @@ def tb_project(root: Path) -> Path:
 
 def write_sim_contract(project: Path) -> None:
     """A project simulation contract with custom sentinels and trace file."""
-    (project / ".booley").mkdir(exist_ok=True)
-    (project / ".booley" / "booley.toml").write_text(
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (project / ".booley" / "config" / "booley.toml").write_text(
         "[flows.sim]\n"
         'pass_sentinels = ["ALL TESTS OK"]\n'
         'fail_sentinels = ["TESTS BROKEN"]\n'

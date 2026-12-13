@@ -18,8 +18,10 @@ from booley.runtime.sandbox_spec import SandboxSpec
 def _write_project(root: Path) -> Path:
     """Minimal project layout: booley.toml."""
     booley_dir = root / ".booley"
-    booley_dir.mkdir()
-    (booley_dir / "booley.toml").write_text('[project]\nname = "unit"\n', encoding="utf-8")
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_text(
+        '[project]\nname = "unit"\n', encoding="utf-8"
+    )
     return booley_dir
 
 
@@ -126,14 +128,14 @@ class TestCheckStamp:
     ("edit", "key"),
     [
         (
-            lambda root: (root / ".booley/booley.toml").write_text(
+            lambda root: (root / ".booley/config/booley.toml").write_text(
                 '[project]\nname = "edited"\n', encoding="utf-8"
             ),
             "booley_toml_sha256",
         ),
         (lambda root: store_issued_spec(root, SandboxSpec(image="new")), "sandbox_spec_sha256"),
         (
-            lambda root: (root / ".booley/doctor-waivers.toml").write_text(
+            lambda root: (root / ".booley/config/doctor-waivers.toml").write_text(
                 "version = 1\n", encoding="utf-8"
             ),
             "doctor_waivers_sha256",

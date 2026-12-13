@@ -139,6 +139,11 @@ def _booley_copy_roots(paths: BooleyPaths) -> list[Path]:
         *(entry.under(directory) for entry in _DISPOSABLE_COPY_ENTRIES),
     ]
     for old, entry in booley_dir_parts.MOVED_BOOLEY_DIR_PATHS.items():
+        if (
+            entry.booley_class is booley_dir_parts.BooleyDirClass.VERSIONED
+            and entry not in _DISPOSABLE_COPY_ENTRIES
+        ):
+            continue
         leftover = booley_dir_parts.BooleyDirPath(old, entry.booley_class).under(directory)
         if not any(leftover.is_relative_to(root) for root in roots):
             roots.append(leftover)

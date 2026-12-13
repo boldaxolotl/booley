@@ -606,8 +606,8 @@ def test_candidate_is_advice_with_its_source_line_digest(
     from booley.mcp import coverage_evidence
 
     path = source_project(tmp_path, TEN_LINE_RTL)
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley/booley.toml").write_bytes(b"")
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley/config/booley.toml").write_bytes(b"")
     seen = []
 
     def model(params):

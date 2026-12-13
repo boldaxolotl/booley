@@ -49,8 +49,10 @@ def _retention() -> ModuleType:
 
 
 def _booley_dir(root: Path, config: str = "") -> Path:
-    (root / ".booley").mkdir(exist_ok=True)
-    (root / ".booley" / "booley.toml").write_text(config, encoding="utf-8", newline="\n")
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley" / "config" / "booley.toml").write_text(
+        config, encoding="utf-8", newline="\n"
+    )
     return BooleyPaths.for_checkout(root).checkout_dir
 
 

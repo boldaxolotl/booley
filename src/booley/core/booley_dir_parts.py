@@ -94,18 +94,19 @@ class BooleyDirPath:
 # first, then paths other Booley modules write (see the runtime/, mcp/, doctor and
 # setup writers).
 
-# Checkout: versioned with the RTL.
-BOOLEY_TOML = BooleyDirPath("booley.toml", _VERSIONED)
-TESTS_TOML = BooleyDirPath("tests.toml", _VERSIONED)
-METRICS_TOML = BooleyDirPath("metrics.toml", _VERSIONED)
-DOCTOR_WAIVERS_TOML = BooleyDirPath("doctor-waivers.toml", _VERSIONED)
-CONFIGS_TOML = BooleyDirPath("configs.toml", _VERSIONED)
-CORES = BooleyDirPath("cores/", _VERSIONED)
-HOOKS = BooleyDirPath("hooks/", _VERSIONED)
-GENERATORS = BooleyDirPath("generators/", _VERSIONED)
-MCP_TOOLS = BooleyDirPath("mcp_tools/", _VERSIONED)
-SELFTEST = BooleyDirPath("selftest/", _VERSIONED)
-AGENTS_MD = BooleyDirPath("AGENTS.md", _VERSIONED)
+# Checkout: versioned with the RTL. Booley Config lives below ``config/`` (ADR 0111).
+CONFIG_FOLDER = BooleyDirPath("config/", _VERSIONED)
+BOOLEY_TOML = BooleyDirPath("config/booley.toml", _VERSIONED)
+TESTS_TOML = BooleyDirPath("config/tests.toml", _VERSIONED)
+METRICS_TOML = BooleyDirPath("config/metrics.toml", _VERSIONED)
+DOCTOR_WAIVERS_TOML = BooleyDirPath("config/doctor-waivers.toml", _VERSIONED)
+CONFIGS_TOML = BooleyDirPath("config/configs.toml", _VERSIONED)
+CORES = BooleyDirPath("config/cores/", _VERSIONED)
+HOOKS = BooleyDirPath("config/hooks/", _VERSIONED)
+GENERATORS = BooleyDirPath("config/generators/", _VERSIONED)
+MCP_TOOLS = BooleyDirPath("config/mcp_tools/", _VERSIONED)
+SELFTEST = BooleyDirPath("config/selftest/", _VERSIONED)
+AGENTS_MD = BooleyDirPath("config/AGENTS.md", _VERSIONED)
 FUSESOC_IGNORE = BooleyDirPath("FUSESOC_IGNORE", _VERSIONED)
 # Checkout: tied to one checkout's sources. Build Booley State lives below ``build/``,
 # which ignores itself through its own ``.gitignore`` (ADR 0111).
@@ -118,13 +119,13 @@ FLOW_REPORTS = BooleyDirPath("build/flow-reports/", _SOURCE_TIED)
 MCP_TOOL_REPORTS = BooleyDirPath("build/mcp-tool-reports/", _SOURCE_TIED)
 SETUP_TMP = BooleyDirPath("build/setup/", _SOURCE_TIED)
 # Checkout, written by other Booley modules: versioned.
-PIPELINE_TOML = BooleyDirPath("pipeline.toml", _VERSIONED)
-RETIRED_TOOLS = BooleyDirPath("tools/", _VERSIONED)
-RTL_STYLE_GUIDE = BooleyDirPath("rtl_style_guide.md", _VERSIONED)
-TB_STYLE_GUIDE = BooleyDirPath("tb_style_guide.md", _VERSIONED)
+PIPELINE_TOML = BooleyDirPath("config/pipeline.toml", _VERSIONED)
+RETIRED_TOOLS = BooleyDirPath("config/tools/", _VERSIONED)
+RTL_STYLE_GUIDE = BooleyDirPath("config/rtl_style_guide.md", _VERSIONED)
+TB_STYLE_GUIDE = BooleyDirPath("config/tb_style_guide.md", _VERSIONED)
 GITIGNORE = BooleyDirPath(".gitignore", _VERSIONED)
-GITATTRIBUTES = BooleyDirPath(".gitattributes", _VERSIONED)
-REVIEWS_TOML = BooleyDirPath("reviews.toml", _VERSIONED)  # Declared Reviews
+GITATTRIBUTES = BooleyDirPath("config/.gitattributes", _VERSIONED)
+REVIEWS_TOML = BooleyDirPath("config/reviews.toml", _VERSIONED)  # Declared Reviews
 # Git hook bundle (gitignored) that older versions left behind; a kept hook
 # prefers the checkout's own copy, so a Snapshot keeps it.
 MANAGED_HOOK_BUNDLE = BooleyDirPath(".managed/", _VERSIONED)
@@ -190,6 +191,7 @@ LEGACY_SESSION_JOBS = BooleyDirPath("common/runtime/sessions/", _COMMON)
 
 # Every row, once. The constants above are the only place a pattern is classified.
 NAMED_BOOLEY_DIR_PATHS: tuple[BooleyDirPath, ...] = (
+    CONFIG_FOLDER,
     BOOLEY_TOML,
     TESTS_TOML,
     METRICS_TOML,
@@ -339,6 +341,23 @@ MOVED_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirPath] = MappingProxyType(
         "logs/": LOGS,
         "human-logs/": HUMAN_LOGS,
         "runtime/sessions/": LEGACY_SESSION_JOBS,
+        "booley.toml": BOOLEY_TOML,
+        "tests.toml": TESTS_TOML,
+        "metrics.toml": METRICS_TOML,
+        "doctor-waivers.toml": DOCTOR_WAIVERS_TOML,
+        "configs.toml": CONFIGS_TOML,
+        "cores/": CORES,
+        "hooks/": HOOKS,
+        "generators/": GENERATORS,
+        "mcp_tools/": MCP_TOOLS,
+        "selftest/": SELFTEST,
+        "AGENTS.md": AGENTS_MD,
+        "pipeline.toml": PIPELINE_TOML,
+        "tools/": RETIRED_TOOLS,
+        "rtl_style_guide.md": RTL_STYLE_GUIDE,
+        "tb_style_guide.md": TB_STYLE_GUIDE,
+        ".gitattributes": GITATTRIBUTES,
+        "reviews.toml": REVIEWS_TOML,
     }
 )
 if any(old in LIVE_BOOLEY_DIR_PATHS for old in MOVED_BOOLEY_DIR_PATHS):

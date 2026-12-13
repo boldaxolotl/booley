@@ -47,16 +47,20 @@ def _publish(publisher: Path) -> None:
     publisher.mkdir()
     _git(publisher, "init", "-b", "main")
     booley_dir = publisher / ".booley"
-    (booley_dir / "cores").mkdir(parents=True)
-    (booley_dir / "AGENTS.md").write_text("# Project guide\n", encoding="utf-8", newline="\n")
+    (booley_dir / "config" / "cores").mkdir(parents=True)
+    (booley_dir / "config" / "AGENTS.md").write_text(
+        "# Project guide\n", encoding="utf-8", newline="\n"
+    )
     # A published demo ships its Booley Directory as its own repository.
     _git(booley_dir, "init", "-b", "main")
-    (booley_dir / "booley.toml").write_bytes(b'[agent]\nprovider = "claude"\n')
-    (booley_dir / "cores" / "cpu.core").write_text(CORE_TEXT, encoding="utf-8", newline="\n")
+    (booley_dir / "config" / "booley.toml").write_bytes(b'[agent]\nprovider = "claude"\n')
+    (booley_dir / "config" / "cores" / "cpu.core").write_text(
+        CORE_TEXT, encoding="utf-8", newline="\n"
+    )
     (publisher / "README.md").write_bytes(b"# Demo\n")
     (publisher / ".gitignore").write_bytes(b"/.booley\n")
     ctx = InitContext(project_root=publisher, interactive=False, show_step_banners=False)
-    config_path = booley_dir / "booley.toml"
+    config_path = booley_dir / "config" / "booley.toml"
     selection = init_cmd.AgentSelection(
         {"claude": "subscription", "codex": "subscription"}, auth_record="subscription"
     )
@@ -118,9 +122,9 @@ def _booley_init(root: Path, monkeypatch: pytest.MonkeyPatch, *options: str) -> 
 
 def _set_booley_toml(root: Path, text: str) -> bytes:
     """Replace and commit the clone's ``booley.toml``; return its bytes."""
-    path = root / ".booley" / "booley.toml"
+    path = root / ".booley" / "config" / "booley.toml"
     path.write_bytes(text.encode())
-    _commit_all(root / ".booley", "booley.toml")
+    _commit_all(root / ".booley", "config/booley.toml")
     return path.read_bytes()
 
 
@@ -141,8 +145,8 @@ def test_sandbox_init_sets_up_a_fresh_project(
 
     capsys.readouterr()
     booley_dir = project / ".booley"
-    assert (project / "AGENTS.md").resolve() == (booley_dir / "AGENTS.md").resolve()
-    assert (project / "CLAUDE.md").resolve() == (booley_dir / "AGENTS.md").resolve()
+    assert (project / "AGENTS.md").resolve() == (booley_dir / "config" / "AGENTS.md").resolve()
+    assert (project / "CLAUDE.md").resolve() == (booley_dir / "config" / "AGENTS.md").resolve()
     assert not (project / ".vscode").exists()
     assert _local_config(project, "gc.worktreePruneExpire") == "never"
     assert _local_config(project, "worktree.useRelativePaths") in {"true", "false"}
@@ -202,7 +206,7 @@ def test_sandbox_init_keeps_agent_settings_or_replaces_visitor(
 
     assert _booley_init(project, monkeypatch) == 0
 
-    text = (project / ".booley" / "booley.toml").read_bytes()
+    text = (project / ".booley" / "config" / "booley.toml").read_bytes()
     assert (text == original) is kept
     assert kept or b'auth = "subscription"' in text
 
@@ -236,13 +240,13 @@ def test_sandbox_init_writes_no_default_cli(
     assert _booley_init(project, monkeypatch) == 0
 
     expected = original + (b'\n[agent]\nauth = "subscription"\n' if recorded else b"")
-    assert (project / ".booley" / "booley.toml").read_bytes() == expected
+    assert (project / ".booley" / "config" / "booley.toml").read_bytes() == expected
 
 
 def test_sandbox_init_records_detected_auth(
     project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config = project / ".booley" / "booley.toml"
+    config = project / ".booley" / "config" / "booley.toml"
     seed = tmp_path / "absent" / "HOME" / auth_token.TOKEN_SEED_BASENAME["codex"]
     monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
     place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)

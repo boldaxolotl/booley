@@ -22,7 +22,12 @@ from booley.audit import agent_schema, config_common, flow_schema, host_environm
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.eda import EdaConfig, parse_eda_config
 from booley.core import booley_dir_parts
-from booley.core.booley_dir import BooleyPaths, linked_worktree_main, resolve_main_checkout_root
+from booley.core.booley_dir import (
+    BOOLEY_DIR_NAME,
+    BooleyPaths,
+    linked_worktree_main,
+    resolve_main_checkout_root,
+)
 from booley.core.booley_dir_parts import in_linked_worktree
 from booley.core.config_paths import resolve_toml
 from booley.core.host_shell import quote_arg
@@ -708,16 +713,17 @@ def _check_booley_dir_cores(booley_dir: Path, report: Findings) -> None:
     # Unfiltered: Booley reads no core here, so report every one, ``cores/tmp`` included.
     leftover = sorted(cores_root.rglob("*.core"))
     if leftover:
+        cores_display = f"{BOOLEY_DIR_NAME}/{booley_dir_parts.CORES.pattern.rstrip('/')}"
         names = ", ".join(p.relative_to(cores_root).as_posix() for p in leftover)
         report.warn(
-            f"{len(leftover)} authored core(s) left in .booley/cores by an older "
+            f"{len(leftover)} authored core(s) left in {cores_display} by an older "
             f"Stealth setup: {names}",
             "move each core, with the files only it uses, into the RTL repository "
             "(at the repository root its fileset paths, written relative to the Project "
             "Root, stay valid), commit them, then run booley targets to check that "
             "every Target still resolves",
             check_id="stealth.booley-dir-cores",
-            subject=".booley/cores",
+            subject=cores_display,
         )
 
     stranded = [

@@ -22,10 +22,10 @@ def test_load_custom_sim_metrics_valid_absent_and_ignores_unrelated_tables(
     assert load_custom_sim_metrics(tmp_path) == ()
 
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
     assert load_custom_sim_metrics(tmp_path) == ()
 
-    (booley_dir / "metrics.toml").write_text(
+    (booley_dir / "config" / "metrics.toml").write_text(
         "[sim_0.sim]\n"
         'bad_field = "ignored_by_sim_metrics_loader"\n'
         "[sim_metrics.loop_cycles]\n"
@@ -54,11 +54,11 @@ def test_load_custom_sim_metrics_valid_absent_and_ignores_unrelated_tables(
     ext_root = tmp_path / "ext-project"
     ext_root.mkdir()
     ext_dir = tmp_path / "external-booley"
-    ext_dir.mkdir()
-    (ext_dir / "booley.toml").write_text(
+    (ext_dir / "config").mkdir(parents=True)
+    (ext_dir / "config" / "booley.toml").write_text(
         '[flows.sim]\ncycle_sentinels = ["EXT_CYC:", 123]\n', encoding="utf-8", newline="\n"
     )
-    (ext_dir / "metrics.toml").write_text(
+    (ext_dir / "config" / "metrics.toml").write_text(
         '[sim_metrics.ok]\nbetter = "lower"\nsentinel = "OK:"\n', encoding="utf-8", newline="\n"
     )
     monkeypatch.setenv("BOOLEY_DIR", str(ext_dir))
@@ -137,12 +137,14 @@ def test_load_custom_sim_metrics_rejects_invalid_declarations(
 
     # TOML syntax error and invalid UTF-8 raise CustomSimMetricsError.
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    (booley_dir / "metrics.toml").write_text("[sim_metrics.x\n", encoding="utf-8", newline="\n")
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "metrics.toml").write_text(
+        "[sim_metrics.x\n", encoding="utf-8", newline="\n"
+    )
     with pytest.raises(CustomSimMetricsError):
         load_custom_sim_metrics(tmp_path)
 
-    (booley_dir / "metrics.toml").write_bytes(b"\xff\xfe[sim_metrics.x]\n")
+    (booley_dir / "config" / "metrics.toml").write_bytes(b"\xff\xfe[sim_metrics.x]\n")
     with pytest.raises(CustomSimMetricsError):
         load_custom_sim_metrics(tmp_path)
 
@@ -150,11 +152,11 @@ def test_load_custom_sim_metrics_rejects_invalid_declarations(
     ext_root = tmp_path / "ext-project"
     ext_root.mkdir()
     ext_dir = tmp_path / "ext"
-    ext_dir.mkdir()
-    (ext_dir / "booley.toml").write_text(
+    (ext_dir / "config").mkdir(parents=True)
+    (ext_dir / "config" / "booley.toml").write_text(
         '[flows.sim]\ncycle_sentinels = ["EXT_CYC:"]\n', encoding="utf-8", newline="\n"
     )
-    (ext_dir / "metrics.toml").write_text(
+    (ext_dir / "config" / "metrics.toml").write_text(
         '[sim_metrics.bad]\nbetter = "lower"\nsentinel = "EXT_CYC:"\n',
         encoding="utf-8",
         newline="\n",

@@ -720,9 +720,12 @@ class FeatureFlagHelper:
         )
 
     def enable(self, booley_dir: Path, *names: str) -> None:
+        from booley.core import booley_dir_parts
+
         self.register(*names)
         listed = ", ".join(f'"{name}"' for name in names)
-        toml = booley_dir / "booley.toml"
+        toml = booley_dir_parts.BOOLEY_TOML.under(booley_dir)
+        toml.parent.mkdir(parents=True, exist_ok=True)
         existing = toml.read_bytes().decode("utf-8") if toml.exists() else ""
         toml.write_bytes(f"{existing}\n[features]\nenable = [{listed}]\n".encode())
 

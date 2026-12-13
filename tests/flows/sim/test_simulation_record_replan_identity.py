@@ -34,7 +34,7 @@ _CASES = {
 def _record_and_replan(tmp_path, monkeypatch, toml, request):
     """Plan a record, then a new run from its frozen options; return both and the options."""
     target = "ccfg" if toml.startswith("[ccfg]") else "sim_0"
-    files = {**_CORE_FILES, ".booley/tests.toml": toml}
+    files = {**_CORE_FILES, ".booley/config/tests.toml": toml}
 
     def record(number, selection):
         # The runs' grades are irrelevant: only the planned manifests are compared.

@@ -39,9 +39,9 @@ def _booley(root: Path, output: str, returncode: int = 0) -> PathToolFake:
 
 def _write_project_config(project: Path, *, synth_enabled: bool = False) -> None:
     booley_dir = project / ".booley"
-    booley_dir.mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
     enabled = "true" if synth_enabled else "false"
-    (booley_dir / "booley.toml").write_text(
+    (booley_dir / "config" / "booley.toml").write_text(
         f"[flows.synth]\nenabled = {enabled}\n", encoding="utf-8", newline="\n"
     )
 

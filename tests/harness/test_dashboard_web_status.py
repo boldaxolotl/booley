@@ -58,10 +58,10 @@ def _commit(repo: Path, rel: str, data: bytes, msg: str) -> str:
 
 
 def _commit_metrics(repo: Path, booley_toml: bytes = b"") -> str:
-    (repo / ".booley").mkdir(parents=True, exist_ok=True)
-    (repo / ".booley" / "booley.toml").write_bytes(booley_toml)
-    (repo / ".booley" / "metrics.toml").write_bytes(METRICS_TOML)
-    git(repo, "add", ".booley/booley.toml", ".booley/metrics.toml")
+    (repo / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (repo / ".booley" / "config" / "booley.toml").write_bytes(booley_toml)
+    (repo / ".booley" / "config" / "metrics.toml").write_bytes(METRICS_TOML)
+    git(repo, "add", ".booley/config/booley.toml", ".booley/config/metrics.toml")
     git(repo, "commit", "-qm", "add metrics")
     return git(repo, "rev-parse", "HEAD")
 
@@ -306,10 +306,10 @@ def test_snapshot_reviewed_commit_status_and_feature_flag(world, monkeypatch):
         anc_md = _write_review(world.booley, anc, "r1", PASS, markdown="# Review 1\n")
         assert "review" not in _snapshot(client, world.wt)["header"]
         # Unparsable booley.toml -> omitted
-        (world.wt / ".booley" / "booley.toml").write_bytes(b"[broken\n")
+        (world.wt / ".booley" / "config" / "booley.toml").write_bytes(b"[broken\n")
         assert "review" not in _snapshot(client, world.wt)["header"]
         # Flag on, but only pre-base or non-passing runs if anc run removed
-        (world.wt / ".booley" / "booley.toml").write_bytes(REVIEW_FLAG_TOML)
+        (world.wt / ".booley" / "config" / "booley.toml").write_bytes(REVIEW_FLAG_TOML)
         anc_md.with_suffix(".json").unlink()
         assert "review" not in _snapshot(client, world.wt)["header"]
         # Flag on + passing anc + damaged JSON on head (skipped) -> Reviewed <anc>
@@ -380,7 +380,7 @@ def test_markdown_report_viewer_renders_safely_and_enforces_scope(world, monkeyp
         # Review report viewer works with flag on, 404 with flag off
         rev_url = snap["review"]["report_url"]
         assert client.get(rev_url).status_code == 200
-        (world.wt / ".booley" / "booley.toml").unlink()
+        (world.wt / ".booley" / "config" / "booley.toml").unlink()
         assert client.get(rev_url).status_code == 404
         # 400 validation
         for params in (
@@ -456,12 +456,12 @@ def test_page_renders_header_status_strip_and_hides_when_absent(world, monkeypat
 def test_snapshot_omits_status_on_missing_invalid_or_corrupt_inputs(world, monkeypatch, tmp_path):
     with _client(world, monkeypatch) as client:
         assert "measurement" not in _snapshot(client, world.wt)["header"]
-        (world.wt / ".booley" / "metrics.toml").write_bytes(b"[defaults]\n")
+        (world.wt / ".booley" / "config" / "metrics.toml").write_bytes(b"[defaults]\n")
         assert "measurement" not in _snapshot(client, world.wt)["header"]
         declaration_only = b'[sim_metrics.ipc]\nbetter = "higher"\n'
-        (world.wt / ".booley" / "metrics.toml").write_bytes(declaration_only)
+        (world.wt / ".booley" / "config" / "metrics.toml").write_bytes(declaration_only)
         assert "measurement" not in _snapshot(client, world.wt)["header"]
-        (world.wt / ".booley" / "metrics.toml").write_bytes(b"[broken\n")
+        (world.wt / ".booley" / "config" / "metrics.toml").write_bytes(b"[broken\n")
         assert "measurement" not in _snapshot(client, world.wt)["header"]
         head = _commit_metrics(world.wt)
         tree = git(world.wt, "rev-parse", f"{head}^{{tree}}")
@@ -485,8 +485,8 @@ def test_snapshot_omits_status_on_missing_invalid_or_corrupt_inputs(world, monke
     unborn = tmp_path / "unborn"
     unborn.mkdir()
     git(unborn, "init", "-q", "-b", "main")
-    (unborn / ".booley").mkdir()
-    (unborn / ".booley" / "metrics.toml").write_bytes(METRICS_TOML)
+    (unborn / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (unborn / ".booley" / "config" / "metrics.toml").write_bytes(METRICS_TOML)
     from booley.harness.dashboard.measurement import read_measurement_status
 
     assert read_measurement_status(unborn, (), 0.0, main_booley_dir=unborn / ".booley") is None
@@ -506,8 +506,8 @@ def test_dashboard_status_and_jobs_in_linked_worktree(
         assert (rev := read_review_status(wt)) is not None and rev.text == f"Reviewed {short}"
 
     _check_status(world.wt)
-    (world.booley / "metrics.toml").write_bytes(METRICS_TOML)
-    (world.booley / "booley.toml").write_bytes(REVIEW_FLAG_TOML)
+    (world.booley / "config" / "metrics.toml").write_bytes(METRICS_TOML)
+    (world.booley / "config" / "booley.toml").write_bytes(REVIEW_FLAG_TOML)
     no_local, ext = tmp_path / "no-local", tmp_path / "ext-booley"
     git(world.main, "worktree", "add", "-q", "-b", "no-local", str(no_local), head)
     shutil.rmtree(no_local / ".booley")

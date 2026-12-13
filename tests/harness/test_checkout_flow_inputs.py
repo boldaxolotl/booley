@@ -179,13 +179,13 @@ def poisoned_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[
             pytest.skip(f"{tool} is not on PATH; the child cannot resolve Targets without it")
     live, ctl = tmp_path / "live", tmp_path / "ctl"
     ctl.mkdir()
-    (live / ".booley").mkdir(parents=True)
+    (live / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     for relative, text in {
         "rtl/dut.sv": "module dut(input clk); endmodule\n",
         "tb/tb.sv": "module tb; endmodule\n",
         "dut.core": CORE,
-        ".booley/booley.toml": COMMITTED_SETTINGS.format(ctl=ctl),
-        ".booley/tests.toml": '[sim_dut]\ntests = ["good"]\n',
+        ".booley/config/booley.toml": COMMITTED_SETTINGS.format(ctl=ctl),
+        ".booley/config/tests.toml": '[sim_dut]\ntests = ["good"]\n',
     }.items():
         (live / relative).parent.mkdir(parents=True, exist_ok=True)
         (live / relative).write_bytes(text.encode())
@@ -196,10 +196,12 @@ def poisoned_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[
     export_commit(live, git(live, "rev-parse", "HEAD"), checkout)
 
     # Poison Main's Booley Directory and the live working tree.
-    (live / ".booley" / "booley.toml").write_bytes(POISONED_SETTINGS.encode())
-    (live / ".booley" / "tests.toml").write_bytes(b'[sim_dut]\ntests = ["bad_main_test"]\n')
-    (live / ".booley" / "cores").mkdir()
-    (live / ".booley" / "cores" / "poison.core").write_bytes(POISONED_CORE.encode())
+    (live / ".booley" / "config" / "booley.toml").write_bytes(POISONED_SETTINGS.encode())
+    (live / ".booley" / "config" / "tests.toml").write_bytes(
+        b'[sim_dut]\ntests = ["bad_main_test"]\n'
+    )
+    (live / ".booley" / "config" / "cores").mkdir()
+    (live / ".booley" / "config" / "cores" / "poison.core").write_bytes(POISONED_CORE.encode())
     (live / "dut.core").write_bytes(POISONED_CORE.encode())
     (live / "rtl" / "poison.sv").write_bytes(b"module poison; // POISON\nendmodule\n")
     (live / "rtl" / "dut.sv").write_bytes(b"module dut(input clk); // POISON\nendmodule\n")

@@ -660,8 +660,9 @@ def _plan_run_view_record(project: Path, cwd: str | None):
     """Write an unflagged Git Project with *cwd* and plan its Simulation Record."""
     init_repo(project)
     booley_toml = f'[flows.sim]\nrun_cwd = "{cwd}"\n' if cwd else ""
-    (project / ".booley/booley.toml").write_bytes(booley_toml.encode())
-    (project / ".booley/tests.toml").write_bytes(b'[sim]\ntests = ["alpha", "beta"]\n')
+    (project / ".booley/config").mkdir(parents=True, exist_ok=True)
+    (project / ".booley/config/booley.toml").write_bytes(booley_toml.encode())
+    (project / ".booley/config/tests.toml").write_bytes(b'[sim]\ntests = ["alpha", "beta"]\n')
     (project / "tb.sv").write_bytes(b"module tb; endmodule\n")
     tracked = project / (cwd or ".") / "tracked.txt"
     tracked.parent.mkdir(parents=True, exist_ok=True)

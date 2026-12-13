@@ -58,8 +58,8 @@ _CORE = textwrap.dedent(
 @pytest.fixture
 def project(tmp_path: Path) -> Path:
     (tmp_path / "alpha.core").write_text(_CORE, encoding="utf-8")
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley" / "booley.toml").write_text("[flows.sim]\n", encoding="utf-8")
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_text("[flows.sim]\n", encoding="utf-8")
     return tmp_path
 
 

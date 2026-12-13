@@ -583,8 +583,8 @@ def _fleet_scheduler(
     from booley.harness import measure_children
 
     checkout, booley_dir = tmp_path / "checkout", tmp_path / "checkout" / ".booley"
-    booley_dir.mkdir(parents=True, exist_ok=True)
-    (booley_dir / "booley.toml").write_bytes(booley_toml.encode("utf-8"))
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_bytes(booley_toml.encode("utf-8"))
     fleet = Fleet(tmp_path / "slots", world, slots=8)
 
     def prepare(request: CheckoutFlowRequest) -> FakeChild:

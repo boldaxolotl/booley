@@ -42,8 +42,8 @@ TOOLS = {"sim": "verilator", "lint": "verilator", "synth": "yosys", "fpga": "viv
 
 def write_targets(root: Path, flow: str, count: int = 1, *, core: str = "demo") -> None:
     root.mkdir(parents=True, exist_ok=True)
-    (root / ".booley").mkdir(exist_ok=True)
-    (root / ".booley/booley.toml").write_text("", encoding="utf-8")
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley/config/booley.toml").write_text("", encoding="utf-8")
     targets = "".join(
         f"  chosen{index if count > 1 else ''}:\n"
         f"    flow: {flow}\n    flow_options: {{tool: {TOOLS[flow]}}}\n"
@@ -252,7 +252,7 @@ def test_help_states_cardinality_rule(name):
 
 def test_omitted_sim_target_budget_counts_default_suite(project):
     write_targets(project, "sim")
-    (project / ".booley/tests.toml").write_text(
+    (project / ".booley/config/tests.toml").write_text(
         '[chosen]\ntests = ["first", "second", "third"]\nselect = "+test={name}"\n',
         encoding="utf-8",
     )
@@ -446,7 +446,7 @@ def test_disabled_flow_preserves_selection_error_order(
     name, count, project, executed, monkeypatch
 ):
     write_targets(project, name, count)
-    (project / ".booley/booley.toml").write_text(f"[flows.{name}]\nenabled = false\n")
+    (project / ".booley/config/booley.toml").write_text(f"[flows.{name}]\nenabled = false\n")
     code, text = invoke("cli", name, project)
     assert code == 2 and executed == []
     assert (f"{name} is disabled" in text) == (count == 1)
@@ -465,7 +465,7 @@ def test_only_a_job_that_runs_reports_its_memory_warning(
     else:
         fail_budget(monkeypatch)
     if not enabled:
-        (project / ".booley/booley.toml").write_text(f"[flows.{name}]\nenabled = false\n")
+        (project / ".booley/config/booley.toml").write_text(f"[flows.{name}]\nenabled = false\n")
     code, text = invoke("cli", name, project)
     assert (code, "this Job ran alone" in text) == ((0, True) if enabled else (2, False)), text
 
@@ -600,7 +600,7 @@ def test_the_run_preamble_refuses_in_one_order(shape, case, project, executed, m
     key, invalid, invalid_text = INVALID[shape] if "invalid" in case else ("", {}, "")
     if "disabled" in case:
         key += "enabled = false\n"
-    (project / ".booley/booley.toml").write_text(f"[flows.{flow}]\n{key}", encoding="utf-8")
+    (project / ".booley/config/booley.toml").write_text(f"[flows.{flow}]\n{key}", encoding="utf-8")
     if case.endswith("planning"):
         _fail_planning(monkeypatch)
     target = "," if case.startswith("no-target") else "chosen0,chosen1"

@@ -41,9 +41,9 @@ _TOOL_TIMEOUT_S = 10 * hang_guard_s()
 def _write_project(root: Path, revision: int) -> Path:
     """Write a one-Target Verilator Project whose RTL drives *revision*."""
     data = root / ".booley"
-    data.mkdir(parents=True, exist_ok=True)
-    (data / "booley.toml").write_text('[project]\nname="compiler-cache-smoke"\n')
-    (data / "tests.toml").write_text('[sim]\ntests=["check"]\n')
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "booley.toml").write_text('[project]\nname="compiler-cache-smoke"\n')
+    (data / "config" / "tests.toml").write_text('[sim]\ntests=["check"]\n')
     _write_rtl(root, revision)
     (root / "top.sv").write_text(
         "module top;\n"

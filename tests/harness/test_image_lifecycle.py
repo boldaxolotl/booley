@@ -423,11 +423,11 @@ class TransactionBuilder:
 def _project(tmp_path: Path, image: str | None = None) -> Path:
     root = tmp_path / "project"
     booley_dir = root / ".booley"
-    booley_dir.mkdir(parents=True)
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
     body = "[sandbox]\n"
     if image is not None:
         body += f'image = "{image}"\n'
-    (booley_dir / "booley.toml").write_text(body, encoding="utf-8")
+    (booley_dir / "config" / "booley.toml").write_text(body, encoding="utf-8")
     return root
 
 
@@ -963,7 +963,7 @@ def _requirements_project(tmp_path: Path) -> Path:
     """A RISC-V Project whose pip requirements select the generated Project substrate."""
     root = _project(tmp_path, "booley-sandbox-riscv")
     (root / "requirements.txt").write_text("cocotb==2.0.0\n", encoding="utf-8")
-    (root / ".booley" / "booley.toml").write_text(
+    (root / ".booley" / "config" / "booley.toml").write_text(
         '[sandbox]\nimage = "booley-sandbox-riscv"\npip_requirements = ["requirements.txt"]\n',
         encoding="utf-8",
     )
@@ -1561,7 +1561,7 @@ def test_official_release_project_requirements_use_local_overlay_only(
     root = _project(tmp_path, "booley-sandbox-riscv")
     requirement = root / "requirements.txt"
     requirement.write_text("cocotb==2.0.1\n", encoding="utf-8")
-    config = root / ".booley" / "booley.toml"
+    config = root / ".booley" / "config" / "booley.toml"
     config.write_text(
         '[sandbox]\nimage = "booley-sandbox-riscv"\npip_requirements = ["requirements.txt"]\n',
         encoding="utf-8",
@@ -1600,7 +1600,7 @@ def test_hybrid_project_selection_fingerprint_includes_release_flavor(
     pin_image_inputs(monkeypatch, contracts=lifecycle.ImageBuildContracts("a" * 64, "b" * 64))
     fingerprints = []
     for configured in ("booley-sandbox", "booley-sandbox-riscv"):
-        (root / ".booley" / "booley.toml").write_text(
+        (root / ".booley" / "config" / "booley.toml").write_text(
             f'[sandbox]\nimage = "{configured}"\npip_requirements = ["requirements.txt"]\n',
             encoding="utf-8",
         )
@@ -1633,7 +1633,7 @@ def test_source_project_check_detects_a_flavor_switch(
     )
     assert _check_project(root, docker).status is lifecycle.Status.CURRENT
 
-    (root / ".booley" / "booley.toml").write_text(
+    (root / ".booley" / "config" / "booley.toml").write_text(
         f'[sandbox]\nimage = "{switched}"\n', encoding="utf-8", newline="\n"
     )
 
@@ -1658,7 +1658,7 @@ def test_official_release_artifact_policy_follows_embedding_and_overlay(
     root = _project(tmp_path)
     if requirements:
         (root / "requirements.txt").write_text("cocotb==2.0.1\n", encoding="utf-8")
-        (root / ".booley" / "booley.toml").write_text(
+        (root / ".booley" / "config" / "booley.toml").write_text(
             '[sandbox]\npip_requirements = ["requirements.txt"]\n', encoding="utf-8"
         )
     _wire(monkeypatch, FakeDocker({}))
@@ -2212,7 +2212,7 @@ def test_invalid_sandbox_configuration_fails_loudly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str, message: str
 ) -> None:
     root = _project(tmp_path)
-    (root / ".booley" / "booley.toml").write_text(body, encoding="utf-8")
+    (root / ".booley" / "config" / "booley.toml").write_text(body, encoding="utf-8")
     docker = FakeDocker({})
     _wire(monkeypatch, docker)
 
@@ -2224,7 +2224,7 @@ def test_missing_configured_requirement_fails_loudly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = _project(tmp_path)
-    (root / ".booley" / "booley.toml").write_text(
+    (root / ".booley" / "config" / "booley.toml").write_text(
         '[sandbox]\npip_requirements = ["missing.txt"]\n', encoding="utf-8"
     )
     docker = FakeDocker({})
@@ -2535,7 +2535,7 @@ def test_installed_release_overlay_rebuilds_revalidates_and_adopts_without_a_che
     root = _project(tmp_path)
     requirements = root / "requirements.txt"
     requirements.write_text("cocotb\n", encoding="utf-8")
-    (root / ".booley/booley.toml").write_text(
+    (root / ".booley/config/booley.toml").write_text(
         '[sandbox]\npip_requirements = ["requirements.txt"]\n', encoding="utf-8"
     )
     docker, pulls = _wire_distribution_pull(tmp_path, monkeypatch, docker=docker_builds.docker)
@@ -2889,9 +2889,9 @@ def test_plan_never_selects_or_builds_layout_image(tmp_path, monkeypatch):
     assert planned.nodes[-1].role is lifecycle.ImageRole.WHEEL_OVERLAY
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    (root / ".booley").mkdir(exist_ok=True)
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     for ref in (layout_tag, layout_id):
-        (root / ".booley" / "booley.toml").write_text(
+        (root / ".booley" / "config" / "booley.toml").write_text(
             f'[sandbox]\nimage = "{ref}"\n', encoding="utf-8"
         )
         with pytest.raises(lifecycle.ImageLifecycleError, match="retired or unsupported"):
@@ -2902,7 +2902,7 @@ def test_plan_never_selects_or_builds_layout_image(tmp_path, monkeypatch):
         ("custom-derived:latest", {lifecycle.LABEL_ARTIFACT_ROLE: "wheel-overlay"}),
     ):
         docker.images[name] = ("sha256:" + "c" * 64, labels)
-        (root / ".booley" / "booley.toml").write_text(
+        (root / ".booley" / "config" / "booley.toml").write_text(
             f'[sandbox]\nimage = "{name}"\n', encoding="utf-8"
         )
         custom = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)

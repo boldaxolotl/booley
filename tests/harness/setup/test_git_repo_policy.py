@@ -99,7 +99,7 @@ def _initialize(
     )
     request = init_cmd.ProjectInitialization(
         init_cmd.AgentSelection({"claude": "subscription", "codex": "subscription"}),
-        root / ".booley" / "booley.toml",
+        root / ".booley" / "config" / "booley.toml",
         lambda: init_cmd.ProjectFacts(sandbox),
         reconcile_interactive_files=False,
         guidance_plan=guidance_plan,
@@ -293,14 +293,14 @@ class TestProjectGitHookMigration:
     @pytest.fixture(autouse=True)
     def booley_directory(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("BOOLEY_DIR", raising=False)
-        (tmp_path / ".booley").mkdir()
+        (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
 
     @staticmethod
     def _seed(root: Path, files: dict[str, bytes]) -> Path:
         """Write *files* into the Booley Directory's hooks/ of a fresh repository."""
         _git_init(root)
-        hooks = root / ".booley" / "hooks"
-        hooks.mkdir(exist_ok=True)
+        hooks = root / ".booley" / "config" / "hooks"
+        hooks.mkdir(parents=True, exist_ok=True)
         for name, data in files.items():
             (hooks / name).write_bytes(data)
         return hooks
@@ -570,8 +570,8 @@ class TestProjectGitHookRetirement:
 
     def test_declared_stealth_keeps_the_hooks(self, repo: Path):
         booley_dir = repo / ".booley"
-        booley_dir.mkdir()
-        (booley_dir / "booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
+        (booley_dir / "config").mkdir(parents=True)
+        (booley_dir / "config" / "booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
         hooks = install_old_hooks(repo)
         before = _tree_snapshot(hooks)
 
@@ -627,16 +627,16 @@ def _tracked_clean(root: Path) -> bool:
 
 def _init(root: Path, monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> dict[str, StepResult]:
     """Run Project Initialization with a Booley Directory present."""
-    (root / ".booley").mkdir(exist_ok=True)
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     return _initialize(root, monkeypatch, **kwargs)
 
 
 def _guidance_project(root: Path) -> Path:
     """Project whose CRLF canonical guidance carries Booley's root hardlinks."""
-    _repo(root, "true", {".booley/AGENTS.md": GUIDANCE}, crlf=(".booley/AGENTS.md",))
+    _repo(root, "true", {".booley/config/AGENTS.md": GUIDANCE}, crlf=(".booley/config/AGENTS.md",))
     data = root / ".booley"
     for name in ("AGENTS.md", "CLAUDE.md"):
-        os.link(data / "AGENTS.md", root / name)
+        os.link(data / "config" / "AGENTS.md", root / name)
     return data
 
 
@@ -765,7 +765,7 @@ def test_external_booley_dir_repository_is_normalized(tmp_path, monkeypatch):
         {"hooks/post-setup.sh": b"#!/bin/sh\nset -u\n"},
         crlf=("hooks/post-setup.sh",),
     )
-    hook = data / "hooks" / "post-setup.sh"
+    hook = data / "config" / "hooks" / "post-setup.sh"
     assert b"\r\n" in hook.read_bytes()
 
     report = reconcile_project_line_endings(project, data, mode=LineEndingMode.REPAIR)
@@ -788,7 +788,7 @@ def _repository_snapshot(root: Path) -> dict[str, bytes]:
 
 def test_init_leaves_a_leftover_booley_dir_repository_untouched(tmp_path, monkeypatch):
     _repo(tmp_path, "true", {"a.v": LF}, crlf=("a.v",))
-    leftover = {"notes.md": b"notes\n", "hooks/post-setup.sh": b"#!/bin/sh\n"}
+    leftover = {"notes.md": b"notes\n", "config/hooks/post-setup.sh": b"#!/bin/sh\n"}
     data = _repo(tmp_path / ".booley", "true", leftover, crlf=tuple(leftover))
     before = _repository_snapshot(data)
 
@@ -1100,7 +1100,7 @@ def test_failed_smudge_filter_leaves_original_file_present(tmp_path):
 @_NEEDS_HARDLINKS
 def test_init_releases_own_guidance_hardlinks_for_normalization(tmp_path, monkeypatch, capsys):
     data = _guidance_project(tmp_path)
-    canonical = data / "AGENTS.md"
+    canonical = data / "config" / "AGENTS.md"
     foreign = tmp_path / "notes-mirror.md"
     os.link(canonical, foreign)
 
@@ -1132,7 +1132,7 @@ def test_partial_release_failure_keeps_the_locked_links_bytes_and_reports_it(
     tmp_path, monkeypatch
 ):
     data = _guidance_project(tmp_path)
-    canonical = data / "AGENTS.md"
+    canonical = data / "config" / "AGENTS.md"
     plan = plan_guidance_links(tmp_path, data)
     original_unlink = Path.unlink
 
@@ -1159,13 +1159,13 @@ def test_partial_release_failure_keeps_the_locked_links_bytes_and_reports_it(
 @_NEEDS_HARDLINKS
 def test_release_keeps_links_when_canonical_needs_no_normalization(tmp_path, monkeypatch, capsys):
     _repo(tmp_path, None)
-    data = _repo(tmp_path / ".booley", None, {"AGENTS.md": GUIDANCE})
-    os.link(data / "AGENTS.md", tmp_path / "AGENTS.md")
+    data = _repo(tmp_path / ".booley", None, {"config/AGENTS.md": GUIDANCE})
+    os.link(data / "config" / "AGENTS.md", tmp_path / "AGENTS.md")
 
     _init(tmp_path, monkeypatch)
 
     assert "released guidance hardlink" not in capsys.readouterr().out
-    assert (tmp_path / "AGENTS.md").samefile(data / "AGENTS.md")
+    assert (tmp_path / "AGENTS.md").samefile(data / "config" / "AGENTS.md")
 
 
 @_NEEDS_HARDLINKS
@@ -1193,8 +1193,8 @@ class TestDetachGuidanceHardlinks:
     @staticmethod
     def _canonical(tmp_path: Path) -> Path:
         booley_dir = tmp_path / ".booley"
-        booley_dir.mkdir()
-        canonical = booley_dir / "AGENTS.md"
+        (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+        canonical = booley_dir / "config" / "AGENTS.md"
         canonical.write_bytes(b"guidance\n")
         return canonical
 
@@ -1360,8 +1360,8 @@ def test_policy_discovery_rejects_missing_repository_identity(tmp_path, monkeypa
 def test_init_writes_no_attributes_file(tmp_path, monkeypatch, capsys, stealth):
     _repo(tmp_path, "true")
     data = tmp_path / ".booley"
-    data.mkdir()
-    (data / "booley.toml").write_text(f"[stealth]\nenabled = {str(stealth).lower()}\n")
+    (data / "config").mkdir(parents=True)
+    (data / "config" / "booley.toml").write_text(f"[stealth]\nenabled = {str(stealth).lower()}\n")
     attribute_files = (tmp_path / ".gitattributes", tmp_path / ".git/info/attributes")
 
     for check_only, autocrlf in ((True, "true"), (False, "false")):

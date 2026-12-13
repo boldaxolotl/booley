@@ -741,7 +741,7 @@ jobs:
         run: | # zizmor: ignore[template-injection] expands only this workflow's own job and step outputs and github.workspace, no event data
           mkdir -p "${RUNNER_TEMP}/simulation-evidence"
           cp -a demo "${RUNNER_TEMP}/simulation-project"
-          project_config="${RUNNER_TEMP}/simulation-project/.booley/booley.toml"
+          project_config="${RUNNER_TEMP}/simulation-project/.booley/config/booley.toml"
           grep -Fxq 'image = "booley-sandbox-riscv"' "${project_config}"
           sed -i 's/^image = "booley-sandbox-riscv"$/image = "booley-sandbox"/' \
             "${project_config}"

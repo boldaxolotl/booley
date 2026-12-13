@@ -112,8 +112,8 @@ def _write_project(
         (root / "data" / f"{name}.hex").write_text("00\n", encoding="utf-8")
     for name in ("listed", "keep", "unlisted"):
         (root / "rtl" / "inc" / f"{name}.vh").write_text(f"// {name} v1\n", encoding="utf-8")
-    (root / ".booley").mkdir()
-    (root / ".booley" / "booley.toml").write_text("[flows.sim]\n", encoding="utf-8")
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley" / "config" / "booley.toml").write_text("[flows.sim]\n", encoding="utf-8")
     _write_project_core(root, dependency=dependency, absolute_include=absolute_include)
     if dependency:
         (root / "dep" / "inc").mkdir(parents=True)

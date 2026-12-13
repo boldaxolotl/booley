@@ -2,7 +2,7 @@
 
 import tomllib
 from collections.abc import Collection, Mapping
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from booley.audit.project_schema import audit_specialist_table
@@ -45,8 +45,11 @@ def parse_endpoint_config(data: Mapping[str, Any]) -> tuple[dict[str, Any], dict
     return specialists, flows
 
 
+_BOOLEY_TOML_DEPTH = len(PurePosixPath(booley_dir_parts.BOOLEY_TOML.pattern).parts)
+
+
 def read_endpoint_config(
-    path: Path, *, specialist_names: Collection[str] | None = None
+    path: Path, *, specialist_names: Collection[str] | None = None, booley_dir: Path | None = None
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Read optional configuration, failing closed on unreadable or invalid content."""
     try:
@@ -62,8 +65,11 @@ def read_endpoint_config(
     elif specialists:
         from booley.mcp.registry import discover_mcp_tools
 
+        resolved_booley_dir = (
+            booley_dir if booley_dir is not None else path.parents[_BOOLEY_TOML_DEPTH - 1]
+        )
         discover_mcp_tools(
-            project_mcp_tools_dir=booley_dir_parts.MCP_TOOLS.under(path.parent),
+            project_mcp_tools_dir=booley_dir_parts.MCP_TOOLS.under(resolved_booley_dir),
             specialist_config=specialists,
             flow_config=flows,
         )
@@ -80,7 +86,9 @@ def get_endpoint_config(project_root: Path | None = None) -> tuple[dict[str, Any
         )
     except FileNotFoundError:
         return {}, {}
-    return read_endpoint_config(paths.path(booley_dir_parts.BOOLEY_TOML))
+    return read_endpoint_config(
+        paths.path(booley_dir_parts.BOOLEY_TOML), booley_dir=paths.checkout_dir
+    )
 
 
 def endpoint_is_enabled(

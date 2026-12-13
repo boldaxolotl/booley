@@ -190,7 +190,7 @@ _SELFTEST_FOOTPRINT_NOTE = {
     # behavior: no Doctor-only shell belongs in booley.toml.
     "sim": (
         "Footprint: mirror only the broken staged file(s) beneath "
-        ".booley/selftest/sim/bad-overlay/; Doctor applies that overlay "
+        ".booley/config/selftest/sim/bad-overlay/; Doctor applies that overlay "
         "only to its bad run."
     ),
     # lint has no pre_run_commands hook, so its bad Target resolves through a
@@ -1966,7 +1966,7 @@ def _check_custom_endpoints(project_root: Path, _pass: Check, _warn: Warn, _fail
     except (ImportError, OSError, ValueError) as exc:
         _fail(
             f"custom endpoint validation failed: {exc}",
-            "fix .booley/mcp_tools and the [flows]/[specialists] tables in booley.toml",
+            "fix .booley/config/mcp_tools and the [flows]/[specialists] tables in booley.toml",
         )
         return
     for item in skipped:
@@ -2683,7 +2683,7 @@ class _SelftestPlan:
 def _warn_unvalidated_selftest(flow_name: str, _warn: Check) -> None:
     """Explain the missing conventional fixture for one enabled Flow."""
     if flow_name == "sim":
-        requirement = "add at least one file beneath .booley/selftest/sim/bad-overlay/"
+        requirement = "add at least one file beneath .booley/config/selftest/sim/bad-overlay/"
     else:
         requirement = (
             f"add a known-bad Target named {_LINT_SELFTEST_BAD_TARGET!r} in a dedicated "

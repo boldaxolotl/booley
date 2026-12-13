@@ -96,11 +96,11 @@ def _write_project_config(tmp_path: Path, *, execution_lines: str = "") -> None:
     migration error.
     """
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir(exist_ok=True)
-    (booley_dir / "booley.toml").write_text(
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_text(
         "[jobs.seats]\nvivado = 1\n\n[flows.fpga]\n" + execution_lines, encoding="utf-8"
     )
-    (booley_dir / "configs.toml").write_text(
+    (booley_dir / "config" / "configs.toml").write_text(
         '[default]\ntop_module = "dut_top"\ndefines = ["CFG_DEFAULT"]\n', encoding="utf-8"
     )
     (tmp_path / "constraints").mkdir()
@@ -785,7 +785,7 @@ _RECORDED_TRACE = (
 
 def _waive_ro_and_icg(project: Path) -> None:
     """List three Synth Waivers over two modules."""
-    toml = project / ".booley" / "booley.toml"
+    toml = project / ".booley" / "config" / "booley.toml"
     toml.write_bytes(toml.read_bytes() + _SYNTH_WAIVERS)
 
 
@@ -826,7 +826,7 @@ def _judge_with(project: Path, *waivers: tuple[str, str, str]) -> None:
         f'\n[[synth_waivers]]\nmodule = "{module}"\nkind = "{kind}"\nreason = "{reason}"\n'
         for module, kind, reason in waivers
     )
-    (project / ".booley" / "booley.toml").write_bytes(
+    (project / ".booley" / "config" / "booley.toml").write_bytes(
         (f"[jobs.seats]\nvivado = 1\n\n[flows.fpga]\n{entries}").encode()
     )
 
@@ -1183,7 +1183,7 @@ def _real_fusesoc_fpga_outcome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "tb/tb_dut.sv": "module tb_dut; dut_top d(.clk(1'b0)); endmodule\n",
         "constraints/timing.xdc": "create_clock\n",
         "fpga_demo.core": _FPGA_CORE_TEXT,
-        ".booley/booley.toml": "[jobs.seats]\nvivado = 1\n[flows.fpga]\n",
+        ".booley/config/booley.toml": "[jobs.seats]\nvivado = 1\n[flows.fpga]\n",
     }
     for name, text in sources.items():
         (project / name).parent.mkdir(parents=True, exist_ok=True)
@@ -1281,7 +1281,7 @@ def test_failed_fusesoc_setup_is_recorded_as_fpga_prepare(
         "tb/tb_dut.sv": "module tb_dut; endmodule\n",
         "constraints/timing.xdc": "create_clock\n",
         "fpga_demo.core": _FPGA_CORE_TEXT,
-        ".booley/booley.toml": "[jobs.seats]\nvivado = 1\n[flows.fpga]\n",
+        ".booley/config/booley.toml": "[jobs.seats]\nvivado = 1\n[flows.fpga]\n",
     }.items():
         (project / name).parent.mkdir(parents=True, exist_ok=True)
         (project / name).write_bytes(text.encode())

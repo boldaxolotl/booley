@@ -426,7 +426,8 @@ def test_project_after_bootstrap_builds_only_its_own_recipe(
     _host_build(monkeypatch, source_checkout)
     project = tmp_path / "project"
     (project / ".booley" / "common" / "docker").mkdir(parents=True)
-    (project / ".booley" / "booley.toml").write_bytes(b"[sandbox]\n")
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (project / ".booley" / "config" / "booley.toml").write_bytes(b"[sandbox]\n")
     if recipe == "manual-recipe":
         (project / ".booley" / "common" / "docker" / "Dockerfile").write_bytes(
             b"FROM booley-sandbox\nRUN true\n"

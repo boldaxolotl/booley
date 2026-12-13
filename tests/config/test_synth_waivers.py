@@ -23,7 +23,7 @@ def test_doctor_validates_synth_waivers(tmp_path, monkeypatch, kind):
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     booley_dir = write_project(tmp_path)
-    toml = booley_dir / "booley.toml"
+    toml = booley_dir / "config" / "booley.toml"
     waivers = f'\n[[synth_waivers]]\nmodule = "icg"\nkind = "{kind}"\nreason = "why"\n'
     toml.write_bytes((toml.read_bytes().decode("utf-8") + waivers).encode())
 
@@ -124,7 +124,7 @@ _EXPECTED_KEYS = [
 
 def _declare_expected_key(booley_dir, flow: str, key: str) -> None:
     """Set ``[flows.<flow>].<key> = 1``; the fixture project has no ``[flows.fpga]`` table."""
-    toml = booley_dir / "booley.toml"
+    toml = booley_dir / "config" / "booley.toml"
     text = toml.read_bytes().decode("utf-8")
     if flow == "synth":
         text = text.replace("[flows.synth]\n", f"[flows.synth]\n{key} = 1\n")

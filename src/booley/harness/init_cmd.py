@@ -225,6 +225,8 @@ def _backfill_config_skeletons(
     booley_dir: Path, ctx: InitContext, content: str = BOOLEY_TOML_SKELETON
 ) -> None:
     """Create missing config skeletons without guessing project-specific values."""
+    if not ctx.check_only:
+        booley_dir_parts.CONFIG_FOLDER.under(booley_dir).mkdir(parents=True, exist_ok=True)
     # Create-only configuration preserves Project-authored content.
     skeletons = {
         booley_dir_parts.BOOLEY_TOML: content,
@@ -687,10 +689,13 @@ def _step_agent_config(ctx: InitContext, selection: AgentSelection, path: Path) 
         warn(f"would record [agent] {label} in {path}")
         ctx.record("agent_config", "warn", label)
         return True
-    if not path.parent.is_dir():
-        err(f"cannot persist agent selection: Booley Directory is missing at {path.parent}")
+    config_folder_name = booley_dir_parts.CONFIG_FOLDER.pattern.rstrip("/")
+    booley_dir = path.parent.parent if path.parent.name == config_folder_name else path.parent
+    if not booley_dir.is_dir():
+        err(f"cannot persist agent selection: Booley Directory is missing at {booley_dir}")
         ctx.record("agent_config", "err", "Booley Directory missing")
         return False
+    path.parent.mkdir(parents=True, exist_ok=True)
     content = path.read_text(encoding="utf-8") if path.is_file() else ""
     updated = _insert_agent_fields(content, fields)
     try:
@@ -1264,12 +1269,19 @@ _PUBLISHED_PROJECT_ORIGIN_PREFIX = "github.com/boldaxolotl/booley-prj-"
 #: elsewhere are ignored on purpose: init writes its own (``.managed/``)
 #: and ordinary use leaves reports and notes behind, so counting
 #: them would flip the send-off on the first re-run.
-_PUBLISHED_PROJECT_SETUP_PATHS = ("tests.toml", "AGENTS.md", "cores")
+_PUBLISHED_PROJECT_SETUP_PATHS = (
+    booley_dir_parts.TESTS_TOML.pattern,
+    booley_dir_parts.AGENTS_MD.pattern,
+    booley_dir_parts.CORES.pattern.rstrip("/"),
+)
 
 #: Tracked files a pristine checkout may differ in, as git pathspecs: init
 #: appends its transient-state rules to ``.gitignore``, and ``booley.toml`` is
 #: compared by content instead (see ``_published_config_unchanged``).
-_PUBLISHED_PROJECT_INIT_OWNED = (":(exclude).gitignore", ":(exclude)booley.toml")
+_PUBLISHED_PROJECT_INIT_OWNED = (
+    f":(exclude){booley_dir_parts.GITIGNORE.pattern}",
+    f":(exclude){booley_dir_parts.BOOLEY_TOML.pattern}",
+)
 
 
 def _normalize_git_origin(origin: str) -> str:
@@ -1343,7 +1355,9 @@ def _published_config_unchanged(booley_dir: Path) -> bool:
     leaves it open, and that choice must not turn a pristine checkout into a
     "modified" one.
     """
-    published = _query_project_git(booley_dir, "show", "HEAD:./booley.toml")
+    published = _query_project_git(
+        booley_dir, "show", f"HEAD:./{booley_dir_parts.BOOLEY_TOML.pattern}"
+    )
     if published is None:
         return False
     try:
@@ -1819,8 +1833,8 @@ def _release_guidance_for_line_endings(
         pending = pending_normalization_paths(ctx.project_root, booley_dir)
         if not any(path.is_file() and path.samefile(canon) for path in pending):
             return _GuidanceRelease(False)
-        detached = detach_guidance_hardlinks(ctx.project_root, canon.parent)
-        stuck = remaining_guidance_hardlinks(ctx.project_root, canon.parent)
+        detached = detach_guidance_hardlinks(ctx.project_root, booley_dir)
+        stuck = remaining_guidance_hardlinks(ctx.project_root, booley_dir)
     except OSError as exc:
         warn(f"could not release guidance hardlinks for line-ending repair: {exc}")
         return _GuidanceRelease(False)

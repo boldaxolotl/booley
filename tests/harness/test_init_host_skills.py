@@ -26,8 +26,8 @@ def _setup(
     monkeypatch.setattr(session_issuance, "skills_dir", lambda: builtin)
     project_root = tmp_path / "proj"
     project_root.mkdir()
-    toml = project_root / ".booley" / "booley.toml"
-    toml.parent.mkdir()
+    toml = project_root / ".booley" / "config" / "booley.toml"
+    toml.parent.mkdir(parents=True, exist_ok=True)
     toml.write_bytes(b"[sandbox]\n" + (b"mount_host_skills = true\n" if enabled else b""))
     monkeypatch.setenv("BOOLEY_DIR", str(project_root / ".booley"))
     return project_root, home, builtin

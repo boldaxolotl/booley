@@ -83,6 +83,24 @@ class _GuidanceHostProbe:
         return _is_git_tracked(root, path)
 
 
+def _legacy_guidance_link_targets(
+    project_root: Path, booley_dir: Path, link_parent: Path, expected_relative: str
+) -> tuple[str, ...]:
+    """Recognized relative symlink targets, including pre-move ``AGENTS.md`` paths."""
+    candidates: list[str] = [expected_relative]
+    old_patterns = [
+        old
+        for old, row in booley_dir_parts.MOVED_BOOLEY_DIR_PATHS.items()
+        if row == booley_dir_parts.AGENTS_MD
+    ]
+    for old in old_patterns:
+        for base in (project_root / BOOLEY_DIR_NAME, booley_dir):
+            rel = os.path.relpath(base / old, link_parent)
+            candidates.append(rel)
+            candidates.append(rel.replace("\\", "/"))
+    return tuple(dict.fromkeys(candidates))
+
+
 def plan_guidance_links(project_root: Path, booley_dir: Path) -> InitPlan:
     """Inspect every root guidance entry without changing any of them."""
     canon = booley_dir_parts.AGENTS_MD.under(booley_dir).resolve()
@@ -94,6 +112,9 @@ def plan_guidance_links(project_root: Path, booley_dir: Path) -> InitPlan:
     for name in LINK_NAMES:
         link = project_root / name
         expected_relative = os.path.relpath(portable_target, link.parent)
+        legacy_targets = _legacy_guidance_link_targets(
+            project_root, booley_dir, link.parent, expected_relative
+        )
         targets.append(
             InitTarget.link_file(
                 link,
@@ -101,7 +122,7 @@ def plan_guidance_links(project_root: Path, booley_dir: Path) -> InitPlan:
                 portable_target,
                 reason="point root guidance at the canonical project guidance",
                 recognized_legacy_digests=(legacy_digest,),
-                recognized_legacy_link_targets=(expected_relative,),
+                recognized_legacy_link_targets=legacy_targets,
             )
         )
     return plan_init_filesystem(
@@ -226,7 +247,7 @@ def _portable_target(project_root: Path, canon: Path) -> Path:
     The host then sees two dangling links and an editor or host-side agent reads
     no guidance at all.
 
-    ``<project_root>/.booley/AGENTS.md`` names the same file in both
+    ``<project_root>/.booley/config/AGENTS.md`` names the same file in both
     contexts (the container reaches it through the workspace mount), so prefer it
     whenever it exists, and fall back to *canon* otherwise.
     """

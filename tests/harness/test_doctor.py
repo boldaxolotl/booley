@@ -223,7 +223,7 @@ def test_doctor_clean_run_records_freshness_stamp(tmp_path, monkeypatch, capsys,
     # This broad integration fixture intentionally leaves several environmental
     # warnings active.  Exercise the real waiver path so the clean-run contract
     # remains zero *unwaived* warnings.
-    (booley_dir / "doctor-waivers.toml").write_text(
+    (booley_dir / "config" / "doctor-waivers.toml").write_text(
         """\
 version = 1
 
@@ -317,7 +317,7 @@ def test_doctor_failing_run_does_not_record_stamp(tmp_path, monkeypatch):
 )
 def test_doctor_names_the_value_for_a_retired_auto_auth(tmp_path, monkeypatch, auth_toml, rows):
     booley_dir = write_project(tmp_path)
-    toml_path = booley_dir / "booley.toml"
+    toml_path = booley_dir / "config" / "booley.toml"
     toml_path.write_text(
         toml_path.read_text(encoding="utf-8").replace(
             '[agent]\nauth = "subscription"\n', "[agent]\n" + auth_toml
@@ -361,10 +361,10 @@ def doctor_project(root: Path) -> Path:
     init_repo(root)
     booley_dir = write_project(root)
     hide_booley_dir(root)
-    toml = booley_dir / "booley.toml"
+    toml = booley_dir / "config" / "booley.toml"
     toml.write_text(toml.read_text(encoding="utf-8") + 'default = "claude"\n', encoding="utf-8")
     issue_claude_spec(root)
-    (booley_dir / "AGENTS.md").write_text("# Guidance\n", encoding="utf-8")
+    (booley_dir / "config" / "AGENTS.md").write_text("# Guidance\n", encoding="utf-8")
     ensure_guidance_links(root, booley_dir)
     commit_all(root)
     return toml
@@ -500,7 +500,7 @@ def _deep_synth_writes_complete_report(monkeypatch, booley_dir: Path) -> None:
 def test_doctor_deep_runs_first_config_without_dry_run(tmp_path, monkeypatch):
     # A leftover configs.toml is ignored: it pins no `--test` for the deep smoke.
     booley_dir = write_project(tmp_path)
-    (booley_dir / "configs.toml").write_text(
+    (booley_dir / "config" / "configs.toml").write_text(
         '[lint_fast]\ndefines = []\ntop_module = "dut"\ntests = ["smoke", "full"]\n',
         encoding="utf-8",
     )
@@ -537,7 +537,7 @@ def test_doctor_deep_surfaces_synthesis_warning_verdict(tmp_path, monkeypatch, c
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     if waived:
-        (booley_dir / "doctor-waivers.toml").write_text(
+        (booley_dir / "config" / "doctor-waivers.toml").write_text(
             'version = 1\n\n[[waiver]]\ncheck = "flow.synth-deep-warning"\n'
             'subject = "synth_fast"\nreason = "Hold slack is reviewed."\npermanent = true\n',
             encoding="utf-8",
@@ -893,7 +893,7 @@ def test_deep_sim_smoke_pins_one_runnable_tests_toml_test(tmp_path, monkeypatch)
         {
             "c910.core": _vlnv_core("c910", pinned),
             "other.core": _vlnv_core("other", _target("sim_core", doctor=True)),
-            ".booley/tests.toml": (
+            ".booley/config/tests.toml": (
                 '[sim_core]\ntests = ["shared"]\n'
                 '[sim_pin]\ntests = ["first", "second"]\n'
                 '[sim_skip]\ntests = ["hang", "runnable"]\nskip = ["hang"]\n'
@@ -1217,7 +1217,7 @@ def test_doctor_fails_when_job_logs_tracked(tmp_path, monkeypatch, capsys):
 def test_doctor_sim_dry_run_follows_tb_top_resolution(tmp_path, monkeypatch):
     # No static tb_top source exists: a leftover configs.toml pinning one does not stop the skip.
     booley_dir = write_project(tmp_path)
-    (booley_dir / "configs.toml").write_text(
+    (booley_dir / "config" / "configs.toml").write_text(
         '[lint_fast]\ndefines = []\ntop_module = "dut"\ntb_top = "tb"\n', encoding="utf-8"
     )
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
@@ -1258,7 +1258,7 @@ def _core_project(
     *sim* is TOML added to the fixture's `[flows.sim]` table; *toml* is appended to `booley.toml`.
     """
     booley_dir = write_project(tmp_path)
-    config = booley_dir / "booley.toml"
+    config = booley_dir / "config" / "booley.toml"
     config.write_text(
         config.read_text(encoding="utf-8").replace("[flows.sim]\n", f"[flows.sim]\n{sim}") + toml,
         encoding="utf-8",
@@ -1318,8 +1318,8 @@ def test_cores_left_in_booley_cores_warn_with_migration_steps(
         tmp_path,
         monkeypatch,
         {
-            ".booley/cores/legacy.core": "CAPI=2:\nname: ::legacy:0\n",
-            ".booley/cores/sub/other.core": "CAPI=2:\nname: ::other:0\n",
+            ".booley/config/cores/legacy.core": "CAPI=2:\nname: ::legacy:0\n",
+            ".booley/config/cores/sub/other.core": "CAPI=2:\nname: ::other:0\n",
         },
     )
 
@@ -1329,7 +1329,7 @@ def test_cores_left_in_booley_cores_warn_with_migration_steps(
     assert "legacy.core" in message and "sub/other.core" in message
     (fix,) = _fixes(result, message)
     assert "booley targets" in fix
-    assert not _rows(result, Severity.FAIL, ".booley/cores")
+    assert not _rows(result, Severity.FAIL, ".booley/config/cores")
 
 
 class TestCoreAudit:
@@ -1371,7 +1371,7 @@ class TestCoreAudit:
                     "values", (("map", "{A: 1}"), ("list", "[A, B=2]"), ("string", "A"))
                 ),
                 "defines_null.core": defines("null", (("null", ""),)),
-                ".booley/tests.toml": '[sim_fast]\nselect = "not-a-plusarg with spaces"\n',
+                ".booley/config/tests.toml": '[sim_fast]\nselect = "not-a-plusarg with spaces"\n',
             },
         )
 
@@ -1401,7 +1401,7 @@ class TestCoreAudit:
             "tb/harness.cc": "#include <libelf.h>\n",
         }
         if waived:
-            files[".booley/doctor-waivers.toml"] = (
+            files[".booley/config/doctor-waivers.toml"] = (
                 "version = 1\n\n[[waiver]]\n"
                 'check = "sandbox.native-dependency-missing"\n'
                 'subject = "libelf-dev"\n'
@@ -1436,7 +1436,7 @@ class TestCoreAudit:
         files = {
             "design.core": clean_core,
             "rtl/gen.py": "print('generated')\n",
-            ".booley/doctor-waivers.toml": waiver,
+            ".booley/config/doctor-waivers.toml": waiver,
         }
         _core_project(clean_root, monkeypatch, files)
         clean_result = run_doctor(clean_root, verbose=True)
@@ -1700,7 +1700,7 @@ def _adr28_project(tmp_path: Path, *, booley_toml: dict | None = None) -> doctor
 
 
 def _edit_booley_toml(booley_dir: Path, old: str, new: str) -> None:
-    path = booley_dir / "booley.toml"
+    path = booley_dir / "config" / "booley.toml"
     text = path.read_text(encoding="utf-8")
     assert old in text
     path.write_text(text.replace(old, new), encoding="utf-8")
@@ -1728,7 +1728,7 @@ def test_sandbox_memory(row, tmp_path, monkeypatch):
     elif row == "unparseable":
         _edit_booley_toml(booley_dir, '"16g"', '"lots"')
     elif row == "no-project":
-        (booley_dir / "booley.toml").write_text("[project\n", encoding="utf-8")
+        (booley_dir / "config" / "booley.toml").write_text("[project\n", encoding="utf-8")
     elif row == "inside-unaligned":
         _edit_booley_toml(booley_dir, '"16g"', '"17179869185"')
     elif row.endswith("unapplied"):
@@ -1895,7 +1895,7 @@ def test_sandbox_swap_skips_without_memory_or_project(tmp_path, monkeypatch):
         "no swap limit without a parseable" in m for m in finding_messages(result, Severity.SKIP)
     )
 
-    (booley_dir / "booley.toml").write_text("[project\n", encoding="utf-8")
+    (booley_dir / "config" / "booley.toml").write_text("[project\n", encoding="utf-8")
     result = run_doctor(tmp_path)
     assert "sandbox swap skipped - no valid project config" in finding_messages(
         result, Severity.SKIP
@@ -2092,11 +2092,13 @@ def test_disabled_endpoints_note(row, tmp_path, monkeypatch):
         if name == "flows.lint":  # the fixture Project already declares this table
             _edit_booley_toml(booley_dir, "[flows.lint]\n", "[flows.lint]\nenabled = false\n")
         else:
-            toml = booley_dir / "booley.toml"
+            toml = booley_dir / "config" / "booley.toml"
             toml.write_bytes(toml.read_bytes() + f"\n[{name}]\nenabled = false\n".encode())
     if row == "custom-and-specialist":
-        (booley_dir / "mcp_tools").mkdir()
-        (booley_dir / "mcp_tools" / "custom_flow.py").write_text(_CUSTOM_FLOW, encoding="utf-8")
+        (booley_dir / "config" / "mcp_tools").mkdir()
+        (booley_dir / "config" / "mcp_tools" / "custom_flow.py").write_text(
+            _CUSTOM_FLOW, encoding="utf-8"
+        )
 
     result = run_doctor(tmp_path)
 
@@ -3003,7 +3005,7 @@ def test_doctor_renders_removed_documentation_item_with_fix(
 ):
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    (booley_dir / "booley.toml").write_text(
+    (booley_dir / "config" / "booley.toml").write_text(
         '[project]\nname = "unit"\n[agent]\nauth = "subscription"\n' + config
     )
 
@@ -3020,7 +3022,7 @@ def test_doctor_warns_on_unused_sources_and_preflight_checks(tmp_path, monkeypat
     """Doctor renders WARNs for the retired `[sources]` table and `preflight_checks`."""
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    toml_path = booley_dir / "booley.toml"
+    toml_path = booley_dir / "config" / "booley.toml"
     text = toml_path.read_text(encoding="utf-8")
     assert 'name = "unit"\n' in text
     text = text.replace('name = "unit"\n', 'name = "unit"\npreflight_checks = ["lint"]\n', 1)
@@ -3046,7 +3048,7 @@ def test_doctor_warns_on_unused_sources_and_preflight_checks(tmp_path, monkeypat
 def test_doctor_warns_once_on_feedback_table_or_scalar(tmp_path, monkeypatch, capsys, toml_text):
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    (booley_dir / "booley.toml").write_text(toml_text, encoding="utf-8")
+    (booley_dir / "config" / "booley.toml").write_text(toml_text, encoding="utf-8")
 
     result = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
 
@@ -3069,7 +3071,7 @@ def test_doctor_renders_each_project_policy_migration(tmp_path, monkeypatch, cap
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     value = '["example.com"]' if key == "egress_allowlist" else "600"
-    (booley_dir / "booley.toml").write_text(f"[{table}]\n{key} = {value}\n")
+    (booley_dir / "config" / "booley.toml").write_text(f"[{table}]\n{key} = {value}\n")
 
     assert doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path) == 1
 
@@ -3116,11 +3118,11 @@ def test_project_checks_run_custom_endpoint_checks_and_no_criteria_check(tmp_pat
     isolate_git(tmp_path, monkeypatch)
     init_repo(tmp_path)
     project = tmp_path / ".booley"
-    (project / "mcp_tools").mkdir(parents=True)
-    (project / "booley.toml").write_bytes(b"[stealth]\nenabled = false\n")
+    (project / "config" / "mcp_tools").mkdir(parents=True)
+    (project / "config" / "booley.toml").write_bytes(b"[stealth]\nenabled = false\n")
     (project / "criteria.toml").write_bytes(b'[lint_clean]\ndescription = "x"\n')
     commit_all(tmp_path)
-    (project / "mcp_tools" / "lint.py").write_bytes(
+    (project / "config" / "mcp_tools" / "lint.py").write_bytes(
         b"class Lint(McpTool):\n    name = 'lint'\n    description = 'x'\n"
     )
     for name in (
@@ -3193,8 +3195,8 @@ def _seed_mount_policy_project(tmp_path, monkeypatch, app, policy):
     for key in auth_token.CREDENTIAL_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
     data = tmp_path / "project" / ".booley"
-    data.mkdir(parents=True)
-    (data / "booley.toml").write_text(f'[agent]\nprovider="{app}"\nauth="{policy}"\n')
+    (data / "config").mkdir(parents=True)
+    (data / "config" / "booley.toml").write_text(f'[agent]\nprovider="{app}"\nauth="{policy}"\n')
     if app == "codex":
         auth_token.store_token("SYNTHETIC", app)
     return data
@@ -3211,14 +3213,14 @@ def _assert_unavailable_policy_fails_without_comparing(tmp_path, monkeypatch, da
 
     data = _seed_mount_policy_project(tmp_path, monkeypatch, "claude", "subscription")
     if damage == "non-default-ambiguous-seed":
-        (data / "booley.toml").write_text(
+        (data / "config" / "booley.toml").write_text(
             '[agent]\nclis = ["claude", "codex"]\ndefault = "codex"\nauth = "subscription"\n'
         )
     app = "codex" if damage == "non-default-ambiguous-seed" else "claude"
     spec = SandboxSpec(image="test-image", agent_app=app, cli_policies={app: "subscription"})
     store_issued_spec(data.parent, spec)
     if damage == "invalid-policy":
-        (data / "booley.toml").write_text('[agent]\nauth="invalid"\n')
+        (data / "config" / "booley.toml").write_text('[agent]\nauth="invalid"\n')
     elif damage in ("ambiguous-seed", "non-default-ambiguous-seed"):
         (Path.home() / ".claude.json").write_text('{"primaryApiKey":"SYNTHETIC_SECRET"}')
     else:
@@ -3614,7 +3616,10 @@ def test_init_fix_hints_name_where_to_run_init(
     _core_project(
         tmp_path,
         monkeypatch,
-        {".booley/.gitignore": None, ".booley/cores/hidden.core": "CAPI=2:\nname: ::hidden:0\n"},
+        {
+            ".booley/.gitignore": None,
+            ".booley/config/cores/hidden.core": "CAPI=2:\nname: ::hidden:0\n",
+        },
         toml="\n[stealth]\nenabled = true\n",
     )
     place(monkeypatch, RuntimeLocation[location])
@@ -3632,9 +3637,9 @@ def test_doctor_ignores_files_older_versions_left(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     """Leftover copies and their state change no Doctor row; an unreadable core is still named."""
-    cores = {f".booley/cores/{n}.core": f"CAPI=2:\nname: ::{n}:0\n" for n in ("a", "b")}
+    cores = {f".booley/config/cores/{n}.core": f"CAPI=2:\nname: ::{n}:0\n" for n in ("a", "b")}
     booley_dir = _core_project(tmp_path, monkeypatch, cores, toml="\n[stealth]\nenabled = true\n")
-    owned = b"CAPI=2:\n# Booley stealth core projection: .booley/cores/c.core\n"
+    owned = b"CAPI=2:\n# Booley stealth core projection: .booley/config/cores/c.core\n"
     leftover = tmp_path / ".booley-projected-c.core"
     if case != "foreign":
         leftover.write_bytes(owned)
@@ -3723,7 +3728,7 @@ def test_doctor_warns_once_that_configs_toml_is_ignored(tmp_path, monkeypatch, c
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     before = run_doctor(tmp_path)
-    (booley_dir / "configs.toml").write_text(configs, encoding="utf-8")
+    (booley_dir / "config" / "configs.toml").write_text(configs, encoding="utf-8")
 
     after = run_doctor(tmp_path)
 
@@ -4006,7 +4011,7 @@ def test_retired_jobs_key_fails_with_its_own_fix(
     """ADR 0087: Doctor reports a retired ``[jobs]`` key as a FAIL and keeps checking."""
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    toml = booley_dir / "booley.toml"
+    toml = booley_dir / "config" / "booley.toml"
     toml.write_bytes(toml.read_bytes() + snippet)
 
     rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
@@ -4297,8 +4302,8 @@ def test_line_endings_leave_retired_attributes_state_unreported(
     _line_endings_repo(root, "false", ((".gitignore", b".booley/\n"),))
     run_bounded_child(["git", "-C", str(root), "config", "core.eol", "lf"], check=True)
     data = root / ".booley"
-    data.mkdir()
-    (data / "booley.toml").write_text(f"[stealth]\nenabled = {str(stealth).lower()}\n")
+    (data / "config").mkdir(parents=True)
+    (data / "config" / "booley.toml").write_text(f"[stealth]\nenabled = {str(stealth).lower()}\n")
     rule = b"* text=auto eol=lf\n"
     if location is not None:
         written = root / location
@@ -4469,7 +4474,7 @@ def test_seat_cap_check_leaves_malformed_seats_to_the_schema_audit(tmp_path):
 def test_nonstealth_doctor_reports_selectively_ignored_config(tmp_path, monkeypatch):
     _history_git(tmp_path, "init", "-q")
     excludes = tmp_path / "global ignores"
-    excludes.write_bytes(b"# local policy\n.booley/booley.toml\n")
+    excludes.write_bytes(b"# local policy\n.booley/config/booley.toml\n")
     _history_git(tmp_path, "config", "core.excludesFile", str(excludes))
     # The fixture's `/.booley` exclude would hide every input and mask the selective rule.
     _core_project(
@@ -4484,11 +4489,11 @@ def test_nonstealth_doctor_reports_selectively_ignored_config(tmp_path, monkeypa
 
     warned = _warnings(result, "project.inputs-ignored")
     (message,) = warned.values()
-    assert ".booley/booley.toml (1 path(s))" in message
+    assert ".booley/config/booley.toml (1 path(s))" in message
     assert f"{excludes}:2:" in message
-    (fix,) = _fixes(result, ".booley/booley.toml (1 path(s))")
+    (fix,) = _fixes(result, ".booley/config/booley.toml (1 path(s))")
     assert "edit the reported" in fix
-    assert excludes.read_text() == "# local policy\n.booley/booley.toml\n"
+    assert excludes.read_text() == "# local policy\n.booley/config/booley.toml\n"
 
 
 @pytest.mark.parametrize(
@@ -4664,7 +4669,9 @@ def test_slot_store_probe_verifies_sqlite_wal_writability(
 def test_doctor_reports_stealth_leftovers_in_one_run(tmp_path, monkeypatch, inner):
     booley_dir = write_project(tmp_path)
     git_init(tmp_path)
-    with (booley_dir / "booley.toml").open("a", encoding="utf-8", newline="\n") as stream:
+    with (booley_dir / "config" / "booley.toml").open(
+        "a", encoding="utf-8", newline="\n"
+    ) as stream:
         stream.write("\n[stealth]\nenabled = false\n")
     if inner == "git-dir":
         (booley_dir / ".git").mkdir()
@@ -4793,7 +4800,12 @@ def test_doctor_fails_on_symlinked_booley_dir(tmp_path, monkeypatch, capsys):
 _LAYOUT_STEP = re.compile(r"^\d+\. Delete `([^`]+)`", re.MULTILINE)
 _MOVE_STEP = re.compile(r"^\d+\. Move `([^`]+)` to `([^`]+)`", re.MULTILINE)
 _CREATE_STEP = re.compile(r"^\d+\. Create `([^`]+)` holding a file `\.gitignore`", re.MULTILINE)
+_CREATE_CONFIG_STEP = re.compile(r"^\d+\. Create `([^`]+)` \(`mkdir -p ", re.MULTILINE)
+_GIT_MV_STEP = re.compile(r"^\d+\. Run `(git mv [^`]+)`", re.MULTILINE)
 _MERGE_STEP = re.compile(r"^\d+\. Both `([^`]+)` and `([^`]+)` hold Common", re.MULTILINE)
+_CONFIG_MERGE_STEP = re.compile(
+    r"^\d+\. Both `([^`]+)` and `([^`]+)` hold Booley Config", re.MULTILINE
+)
 
 
 def _booley_dir_files(booley_dir: Path) -> list[str]:
@@ -4912,12 +4924,23 @@ def _follow_layout_steps(fix: str, root: Path) -> None:
     for folder in _CREATE_STEP.findall(fix):
         Path(folder).mkdir(exist_ok=True)
         (Path(folder) / ".gitignore").write_bytes(b"*\n")
+    for folder in _CREATE_CONFIG_STEP.findall(fix):
+        Path(folder).mkdir(parents=True, exist_ok=True)
+    for command in _GIT_MV_STEP.findall(fix):
+        run_bounded_child(shlex.split(command), cwd=root, check=True)
     for source, target in _MOVE_STEP.findall(fix):
         Path(target).parent.mkdir(parents=True, exist_ok=True)
         Path(source).rename(target)
     for source, target in _MERGE_STEP.findall(fix):
         shutil.copytree(source, target, dirs_exist_ok=True)
         shutil.rmtree(source)
+    for source, target in _CONFIG_MERGE_STEP.findall(fix):
+        src_path, dst_path = Path(source), Path(target)
+        if src_path.is_dir():
+            shutil.copytree(src_path, dst_path, dirs_exist_ok=True)
+            shutil.rmtree(src_path)
+        else:
+            src_path.unlink()
 
 
 @pytest.fixture
@@ -4999,6 +5022,43 @@ def _seed_old_state(tmp_path: Path, root: Path, layout: str) -> tuple[Measuremen
     return keyed.key, review
 
 
+def _seed_old_config_state(root: Path, booley_dir: Path, layout: str) -> None:
+    """Seed tracked and untracked old-layout Booley Config paths for *layout*."""
+    if layout == "old":
+        run_bounded_child(
+            ["git", "mv", ".booley/config/booley.toml", ".booley/booley.toml"],
+            cwd=root,
+            check=True,
+        )
+        (booley_dir / "config").rmdir()
+        (booley_dir / "hooks").mkdir()
+        (booley_dir / "hooks" / "post-setup.sh").write_bytes(b"#!/bin/sh\n")
+        commit_all(root)
+    else:
+        (booley_dir / "tests.toml").write_bytes(b"# tracked old config\n")
+        commit_all(root)
+        (booley_dir / "booley.toml").write_bytes(b"# colliding old config\n")
+    (booley_dir / "metrics.toml").write_bytes(b"# untracked old config\n")
+
+
+def _assert_config_migration_steps(fix: str, booley_dir: Path, layout: str) -> None:
+    """Assert Doctor's Booley Config move, merge, and advisory steps."""
+    git_mvs = _GIT_MV_STEP.findall(fix)
+    resolved = booley_dir.resolve()
+    if layout == "old":
+        assert _CREATE_CONFIG_STEP.findall(fix) == [str(resolved / "config")]
+        assert len(git_mvs) == 2
+        assert any("booley.toml" in cmd for cmd in git_mvs)
+        assert any("hooks" in cmd for cmd in git_mvs)
+        assert _CONFIG_MERGE_STEP.findall(fix) == []
+    else:
+        assert len(git_mvs) == 1 and "tests.toml" in git_mvs[0]
+        assert _CONFIG_MERGE_STEP.findall(fix) == [
+            (str(resolved / "booley.toml"), str(resolved / "config/booley.toml"))
+        ]
+    assert "BOOLEY_PROJECT_ROOT" in fix and ".core" in fix
+
+
 @pytest.mark.parametrize("layout", ["old", "half-moved"])
 def test_following_layout_steps_makes_doctor_pass(tmp_path, monkeypatch, owners, layout):
     """An old or half-moved layout names its Job and worktree; following the steps passes Doctor.
@@ -5010,12 +5070,17 @@ def test_following_layout_steps_makes_doctor_pass(tmp_path, monkeypatch, owners,
 
     root = _layout_project(tmp_path, monkeypatch, "worktrees/w1")
     booley_dir = root / ".booley"
+    _seed_old_config_state(root, booley_dir, layout)
     key, review = _seed_old_state(tmp_path, root, layout)  # before Git is faked
     patch_doctor_environment(monkeypatch, root, booley_dir, real_worktrees=True)
     (booley_dir / ".runtime" / "flow-reports").mkdir(parents=True)
     (booley_dir / "tmp" / "setup").mkdir(parents=True)
     old = {".runtime/flow-reports/": "build/flow-reports/", "tmp/setup/": "build/setup/"}
-    moved = {"reviews/": "common/reviews/", "worktrees/": "common/worktrees/"}
+    moved = {
+        "reviews/": "common/reviews/",
+        "worktrees/": "common/worktrees/",
+        "metrics.toml": "config/metrics.toml",
+    }
     live, dead = owners(), owners()
     slots = Path("runtime", "jobs", "slots", "memory")
     if layout == "old":
@@ -5030,6 +5095,7 @@ def test_following_layout_steps_makes_doctor_pass(tmp_path, monkeypatch, owners,
     finding = _only_layout_failure(run_doctor(root))
     assert ("half-moved" in finding.message) == (layout == "half-moved")
     _assert_layout_steps(finding.fix, booley_dir, old, moved, found=True)
+    _assert_config_migration_steps(finding.fix, booley_dir, layout)
     merged = sorted(
         Path(source).relative_to(booley_dir.resolve())
         for source, _new in _MERGE_STEP.findall(finding.fix)
@@ -5041,15 +5107,33 @@ def test_following_layout_steps_makes_doctor_pass(tmp_path, monkeypatch, owners,
 
     _kill(live)
     _follow_layout_steps(finding.fix, root)
+    _assert_staged_config_renames(root, layout)
     result = run_doctor(root)
-    assert result.exit_code == 0
-    assert [f for f in result.findings if f.severity is Severity.FAIL] == []
+    assert (
+        result.exit_code == 0 and [f for f in result.findings if f.severity is Severity.FAIL] == []
+    )
     common = booley_dir / "common"
-    assert (common / ".gitignore").read_bytes() == b"*\n"
+    assert (common / ".gitignore").read_bytes() == b"*\n" and (
+        booley_dir / "config" / "metrics.toml"
+    ).is_file()
     runs = MeasurementStore(booley_dir).history(key)
     assert [run.run_id for run in runs] == (["r1", "r2"] if layout == "half-moved" else ["r1"])
     [(stored, _document)] = load_review_runs(booley_dir, "abc")
     assert stored == common / review
+
+
+def _assert_staged_config_renames(root: Path, layout: str) -> None:
+    """Assert `git mv` left Booley Config renames staged without committing."""
+    porcelain = run_bounded_child(["git", "status", "--porcelain"], cwd=root, check=True).stdout
+    expected_renames = (
+        [
+            "R  .booley/booley.toml -> .booley/config/booley.toml",
+            "R  .booley/hooks/post-setup.sh -> .booley/config/hooks/post-setup.sh",
+        ]
+        if layout == "old"
+        else ["R  .booley/tests.toml -> .booley/config/tests.toml"]
+    )
+    assert all(rename in porcelain for rename in expected_renames)
 
 
 @pytest.mark.parametrize("taken", ["populated", "empty", "link"])
@@ -5069,6 +5153,9 @@ def test_layout_steps_never_move_common_state_over_state_already_there(
         if taken == "populated":
             (new / "b").mkdir()
     (booley_dir / "reviews").mkdir()
+    # Half-moved Booley Config collision: old metrics.toml beside config/metrics.toml.
+    (booley_dir / "metrics.toml").write_bytes(b"# old\n")
+    (booley_dir / "config" / "metrics.toml").write_bytes(b"# new\n")
     before = _booley_dir_files(booley_dir)
 
     finding = _only_layout_failure(run_doctor(tmp_path))
@@ -5077,8 +5164,12 @@ def test_layout_steps_never_move_common_state_over_state_already_there(
     assert [(Path(old), Path(new)) for old, new in _MERGE_STEP.findall(finding.fix)] == [
         (resolved / "measurements", resolved / "common" / "measurements")
     ]
+    assert [(Path(old), Path(new)) for old, new in _CONFIG_MERGE_STEP.findall(finding.fix)] == [
+        (resolved / "metrics.toml", resolved / "config" / "metrics.toml")
+    ]
     moves = [Path(source) for source, _target in _MOVE_STEP.findall(finding.fix)]
     assert moves == [resolved / "reviews"]
+    assert "git mv" not in finding.fix
     assert "git worktree" not in finding.fix
     assert _booley_dir_files(booley_dir) == before
 
@@ -5103,6 +5194,46 @@ def _layout_finding(root: Path) -> DiagnosticFinding | None:
         root, doctor_shared.DoctorProfile(), verbose=False, concise=False
     )
     return None if result is None else _only_layout_failure(result)
+
+
+def test_doctor_linked_worktree_pre_move_branch_advises_rebase(tmp_path, monkeypatch):
+    """Doctor advises rebase (no git mv) on a pre-move linked worktree, and normal steps otherwise."""
+    from tests.booley_checkouts_support import main_project, snapshot
+
+    isolate_git(tmp_path, monkeypatch)
+    main = main_project(tmp_path)
+    worktree = snapshot(main)
+    wt_booley = worktree / ".booley"
+
+    # Pre-move linked worktree: old .booley/booley.toml, no config/booley.toml.
+    shutil.rmtree(wt_booley / "config")
+    (wt_booley / "booley.toml").write_bytes(b"")
+    finding = _layout_finding(worktree)
+    assert finding is not None
+    assert "rebase" in finding.fix.lower()
+    assert "git mv" not in finding.fix
+
+    # Post-move linked worktree with old Build state: Build-deletion step, no rebase.
+    (wt_booley / "booley.toml").unlink()
+    (wt_booley / "config").mkdir()
+    (wt_booley / "config" / "booley.toml").write_bytes(b"")
+    (wt_booley / "flow-reports").mkdir()
+    build_finding = _layout_finding(worktree)
+    assert build_finding is not None
+    assert "rebase" not in build_finding.fix.lower()
+    assert [Path(p) for p in _LAYOUT_STEP.findall(build_finding.fix)] == [
+        wt_booley.resolve() / "flow-reports"
+    ]
+
+    # Migrated linked worktree with current config plus an untracked old config file: move step.
+    shutil.rmtree(wt_booley / "flow-reports")
+    (wt_booley / "metrics.toml").write_bytes(b"# leftover\n")
+    leftover_finding = _layout_finding(worktree)
+    assert leftover_finding is not None
+    assert "rebase" not in leftover_finding.fix.lower()
+    assert [(Path(s), Path(d)) for s, d in _MOVE_STEP.findall(leftover_finding.fix)] == [
+        (wt_booley.resolve() / "metrics.toml", wt_booley.resolve() / "config" / "metrics.toml")
+    ]
 
 
 def _place_on_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

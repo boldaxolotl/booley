@@ -93,8 +93,8 @@ def _write_project(root: Path, **core_kwargs) -> Path:
     for name in ("listed", "keep", "unlisted"):
         (root / "rtl" / "inc" / f"{name}.vh").write_text(f"// {name} v1\n", encoding="utf-8")
     (root / "constraints" / "timing.xdc").write_text("create_clock\n", encoding="utf-8")
-    (root / ".booley").mkdir()
-    (root / ".booley" / "booley.toml").write_text("[flows.fpga]\n", encoding="utf-8")
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley" / "config" / "booley.toml").write_text("[flows.fpga]\n", encoding="utf-8")
     _write_core(root, **core_kwargs)
     return root
 

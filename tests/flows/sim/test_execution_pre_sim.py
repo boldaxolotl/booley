@@ -17,9 +17,9 @@ from tests.time_budget import hang_guard_s
 
 def _project(root: Path, marker: str, command: str | None = None) -> TargetHandle:
     project = root / ".booley"
-    project.mkdir(parents=True)
+    (project / "config").mkdir(parents=True, exist_ok=True)
     command = command or f"printf {marker} > hook.txt"
-    (project / "booley.toml").write_text(
+    (project / "config" / "booley.toml").write_text(
         f'[flows.sim]\npre_run_commands = ["{command}"]\nrun_cwd = "."\n', encoding="utf-8"
     )
     return cast(

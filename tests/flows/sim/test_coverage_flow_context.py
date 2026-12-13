@@ -15,10 +15,10 @@ def test_context_uses_checkout_local_legacy_config_over_env_override(
     root = tmp_path / "checkout"
     local = root / ".booley"
     override = tmp_path / "override"
-    local.mkdir(parents=True)
+    (local / "config").mkdir(parents=True, exist_ok=True)
     override.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-    (local / "pipeline.toml").write_text(
+    (local / "config" / "pipeline.toml").write_text(
         '[coverage.waivers]\nanchor = "rtl_repository"\ndirectory = "approved-waivers"\n',
         encoding="utf-8",
     )

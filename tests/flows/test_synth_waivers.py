@@ -88,9 +88,9 @@ def test_matcher_reports_every_unmatched_waiver_as_unused():
 def test_project_reads_its_waivers(tmp_path: Path) -> None:
     from booley.flows.synth_waivers import project_synth_waivers
 
-    (tmp_path / ".booley").mkdir()
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     waiver = b'[[synth_waivers]]\nmodule = "ro"\nkind = "comb_loop"\nreason = "r"\n'
-    (tmp_path / ".booley" / "booley.toml").write_bytes(waiver)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_bytes(waiver)
 
     assert tuple(w.module for w in project_synth_waivers(tmp_path)) == ("ro",)
 

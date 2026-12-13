@@ -355,7 +355,7 @@ def test_cocotb_named_cycles_within_batch(tmp_path: Path, monkeypatch: pytest.Mo
         tmp_path,
         monkeypatch,
         stdout,
-        files={".booley/booley.toml": '[flows.sim]\ncycle_sentinels = ["CYCLES"]\n'},
+        files={".booley/config/booley.toml": '[flows.sim]\ncycle_sentinels = ["CYCLES"]\n'},
     )
 
     assert "test_count: cycles=17" in run.result.outcome.report_text
@@ -431,7 +431,7 @@ def test_select_template_rejected_only_on_cocotb(
     cocotb = _run_cocotb(
         tmp_path / "cocotb",
         monkeypatch,
-        files={".booley/tests.toml": selecting.format(target="ccfg", test="test_reset")},
+        files={".booley/config/tests.toml": selecting.format(target="ccfg", test="test_reset")},
     )
 
     assert cocotb.result.exit_code == EXIT_ERROR
@@ -445,7 +445,7 @@ def test_select_template_rejected_only_on_cocotb(
         monkeypatch,
         {"lite": ["t0"]},
         SubprocessResult(returncode=0, stdout="[SIM_RESULT] PASSED\n", duration_s=0.1),
-        files={".booley/tests.toml": selecting.format(target="lite", test="t0")},
+        files={".booley/config/tests.toml": selecting.format(target="lite", test="t0")},
         target="lite",
     )
     assert native.result.exit_code == EXIT_SUCCESS, native.result.outcome.report_text
@@ -504,8 +504,8 @@ class TestCocotbDryRun:
         (tmp_path / "rtl/counter.sv").write_text("module counter; endmodule\n", encoding="utf-8")
         (tmp_path / "tb").mkdir()
         (tmp_path / "tb/test_counter.py").write_text("", encoding="utf-8")
-        (tmp_path / ".booley").mkdir()
-        (tmp_path / ".booley/tests.toml").write_text(
+        (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+        (tmp_path / ".booley/config/tests.toml").write_text(
             f"[ccfg]\ntests = {json.dumps(_TESTS['ccfg'])}\n", encoding="utf-8"
         )
         monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))

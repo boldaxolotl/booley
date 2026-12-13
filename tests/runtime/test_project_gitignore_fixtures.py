@@ -125,7 +125,7 @@ def _old_policy_checkouts(tmp_path, paired):
     excludes.write_text("")
     git(root, "config", "core.excludesFile", str(excludes))
     directory = root / ".booley"
-    directory.mkdir()
+    (directory / "config").mkdir(parents=True)
     if paired:
         git(directory, "init", "-q", "-b", "main")
         git(directory, "config", "core.excludesFile", str(excludes))
@@ -137,7 +137,7 @@ def _old_policy_checkouts(tmp_path, paired):
         "  rtl: {files: [rtl/top.sv], file_type: systemVerilogSource}\n"
         "targets:\n  default: {filesets: [rtl], toplevel: top}\n"
     )
-    (directory / "booley.toml").write_text("[project]\nname='test'\n")
+    (directory / "config" / "booley.toml").write_text("[project]\nname='test'\n")
     old = PROJECT_GITIGNORE.replace("mcp-tool-reports/\n", "").replace("reviewer-state/\n", "")
     (directory / ".gitignore").write_text(old, encoding="utf-8")
     git(root, "add", "-A")
