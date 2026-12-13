@@ -44,6 +44,17 @@ _LEGACY_CORES_NAMES: tuple[str, ...] = tuple(
     if row == booley_dir_parts.CORES
 )
 
+_CONFIG_TOML_ROWS: tuple[booley_dir_parts.BooleyDirPath, ...] = (
+    booley_dir_parts.BOOLEY_TOML,
+    booley_dir_parts.PIPELINE_TOML,
+)
+
+_LEGACY_CONFIG_TOML_NAMES: tuple[str, ...] = tuple(
+    old.rstrip("/")
+    for old, row in booley_dir_parts.MOVED_BOOLEY_DIR_PATHS.items()
+    if row in _CONFIG_TOML_ROWS
+)
+
 _MoveRule = tuple[PurePosixPath, PurePosixPath, bool]
 
 
@@ -324,10 +335,8 @@ def _refuse_escaping_config_tomls(root: Path, booley_dir: Path, commit: str) -> 
     """Refuse any committed config TOML symlink that resolves outside the export."""
     resolved_root = root.resolve()
     candidates = (
-        booley_dir_parts.BOOLEY_TOML.under(booley_dir),
-        booley_dir_parts.PIPELINE_TOML.under(booley_dir),
-        booley_dir / "booley.toml",
-        booley_dir / "pipeline.toml",
+        *(row.under(booley_dir) for row in _CONFIG_TOML_ROWS),
+        *(booley_dir / name for name in _LEGACY_CONFIG_TOML_NAMES),
     )
     for path in candidates:
         if path.exists() and not path.resolve().is_relative_to(resolved_root):
