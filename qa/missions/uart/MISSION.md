@@ -34,7 +34,7 @@ child rules](../../shared/DEVELOPER-CHILD.md).
   Area 2's CRLF cases are Windows-only.
 - Budget: 8 h for the primary run: 475 area minutes, including 90 for feature
   work and 45 for bounded repair, plus 5 contingency. Areas 12 and 17–19 are
-  optional follow-up work outside this timebox (75 minutes total); log them as
+  optional follow-up work outside this timebox (85 minutes total); log them as
   skipped unless requested. Run primary areas sequentially; a child's measured
   work and Interactive children never share a worktree.
 
@@ -420,7 +420,7 @@ Try:
   `booley upgrade acknowledge`, nothing is pending and Doctor is clean.
 Look for: waivers that hide failures, a pending review that never clears.
 
-### 12. host-policy — Host policy file (~25 min, optional follow-up)
+### 12. host-policy — Host policy file (~35 min, optional follow-up)
 Follow `fixtures/host-policy/README.md`.
 Try:
 - With no config file, the documented defaults apply.
@@ -428,13 +428,28 @@ Try:
   `fixtures/host-policy/cap.toml` (a second Project hits the one-Sandbox cap),
   `fixtures/host-policy/egress.toml` (named host allowed; an unlisted name at the same
   endpoint denied).
-- Each `invalid-{scheme,path,port,ip,wildcard,key}.toml` is rejected before Bootstrap changes
-  anything, with file bytes unchanged. Then `fixtures/host-policy/recovery.toml` succeeds.
+- Each `invalid-{scheme,path,port,ip,wildcard,key,unproxied-allowlist}.toml` is
+  rejected before Bootstrap changes anything, with file bytes unchanged. Then
+  `fixtures/host-policy/recovery.toml` succeeds.
 - Run `legacy.toml` and `both-tables.toml` through real init and Doctor commands
   as the fixture README specifies; verify migration output, unchanged host
   bytes, canonical-only precedence, and rejection of host keys in Project `[sandbox]`.
+- Unproxied Sandbox: preview and switch with
+  `booley bootstrap --egress unproxied [--check-only]` (plus `egress_allowlist`
+  conflict rejection against `fixtures/host-policy/egress.toml` with bytes
+  unchanged); inside the recreated Unproxied Sandbox verify `booley doctor`
+  emits waivable WARN `sandbox.unproxied` and a matching
+  `.booley/config/doctor-waivers.toml` waiver waives it; while it still runs,
+  preview and switch back with
+  `booley bootstrap --egress proxy [--check-only]`, verify `booley host doctor`
+  warns `host.sandbox-egress-mismatch`, then run `booley session refresh` and
+  confirm both `booley host doctor` and in-Sandbox `booley doctor` converge
+  cleanly on `proxy`.
 - Observed provider, relay and egress routes match the declared policy.
-Look for: typos accepted silently, a partial Bootstrap after a rejection.
+Look for: typos accepted silently, a partial Bootstrap after a rejection,
+check-only mutating `config.toml`, `unproxied` accepted alongside
+`egress_allowlist`, missing `sandbox.unproxied` or
+`host.sandbox-egress-mismatch` warnings, or a waiver left behind.
 
 ### 13. sandbox-isolation — Sandbox isolation (~25 min)
 Try:
