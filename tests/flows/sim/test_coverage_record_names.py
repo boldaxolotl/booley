@@ -18,17 +18,14 @@ import pytest
 
 from booley.flows.sim.coverage_analysis_input import CoverageAnalysisError, read_coverage_record
 from booley.flows.sim.coverage_json import content_digest
-from booley.flows.sim.coverage_record_store import (
-    CoverageRecordStoreError,
-    load_coverage_record,
-    load_coverage_record_bytes,
-)
+from booley.flows.sim.coverage_record_types import CoverageRecordStoreError
 from booley.flows.sim.coverage_reference import (
     CoverageRecordReferenceError,
     decode_coverage_record_reference,
     resolve_coverage_record_reference,
 )
 from booley.flows.sim.coverage_reference_owner import authenticate_coverage_record_owner
+from booley.flows.sim.coverage_sqlite import load_coverage_record, load_coverage_record_bytes
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import canonical_json_bytes
 from booley.runtime.runtime_context import RuntimeLocation
@@ -177,7 +174,7 @@ def test_a_coverage_run_writes_coverage_record_names(
 
 
 def test_the_coverage_analysis_report_names_the_coverage_record(tmp_path: Path) -> None:
-    from booley.flows.sim.coverage_record_store import publish_coverage_record
+    from booley.flows.sim.coverage_sqlite import publish_coverage_record
 
     # A stored Coverage Record: the report carries its manifest and point store digest.
     paths = publish_coverage_record(tmp_path, _evaluated_coverage_record(1, 2, 50))

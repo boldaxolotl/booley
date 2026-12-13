@@ -190,10 +190,10 @@ Give the Coverage Analyst the numbered Target-level `coverage.json`: it
 resolves the reference and authenticates against the completed sibling
 `simulation.json` checkpoint, so the nested path alone is not a valid input.
 Booley code reads a Coverage Record through
-`booley.flows.sim.coverage_point_query` or `booley.flows.sim.coverage_sqlite`,
-which authenticate the SQLite point store's size, header, and digest; never open
-the point store directly. Keep the reference, the attempt, and the sibling
-`simulation.json` together.
+`booley.flows.sim.coverage_analysis_input` or
+`booley.flows.sim.coverage_sqlite`, which authenticate the SQLite point store's
+size, header, and digest; never open the point store directly. Keep the
+reference, the attempt, and the sibling `simulation.json` together.
 
 In `report.json`, `detail.targets[<target>]` keeps each Target's results and a
 `coverage_record` reference to the Target-level `coverage.json`.

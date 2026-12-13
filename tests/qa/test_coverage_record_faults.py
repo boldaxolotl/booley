@@ -118,7 +118,7 @@ def test_fault_reaches_product_content_validation(tmp_path: Path) -> None:
 
     from booley.flows.sim.coverage_json import MANIFEST_JSON
     from booley.flows.sim.coverage_record import CoverageRecordValidationError
-    from booley.flows.sim.coverage_record_store import CoverageRecordStoreError
+    from booley.flows.sim.coverage_record_types import CoverageRecordStoreError
     from booley.flows.sim.coverage_reference import resolve_coverage_record_reference
     from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
 

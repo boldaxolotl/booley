@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Self, cast
 from booley.core.boundary import BoundaryError, require_int, require_str_value
 from booley.flows.artifact_durability import durable_create
 from booley.flows.sim.coverage_json import content_digest, freeze_coverage_mapping
-from booley.flows.sim.coverage_record_store import (
+from booley.flows.sim.coverage_record_types import (
     COVERAGE_RECORD_SCHEMA,
     MAX_MANIFEST_BYTES,
     LoadedCoverageRecord,
