@@ -20,6 +20,7 @@ from booley.flows.sim.live_progress import end_phase
 from booley.flows.sim.record.bundle import BundleVerificationCache, verify_bundle_in_place
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.coordinator import WorkExecutionRequest, publish_pre_sim_firing
+from booley.flows.sim.record.manifest_view import SimulationRecordManifestView
 from booley.flows.sim.record.model import (
     BundleBuildAttempt,
     BundleBuildResult,
@@ -481,11 +482,11 @@ class SimulationRecordExecutor(RecordWorkExecutor):
         return captured
 
     def _group_inputs(self, request: WorkExecutionRequest) -> _GroupInputs:
-        target = cast(Mapping[str, str], request.manifest.document["target"])
+        target = SimulationRecordManifestView(request.manifest).target
         handle = request.target_handle or TargetCatalog.build(request.project_root).select(
-            target["selector"], for_flow="sim"
+            target.selector, for_flow="sim"
         )
-        if handle.identity != f"{target['vlnv']}#{target['name']}":
+        if handle.identity != target.identity:
             raise SimulationRecordIntegrityError(
                 "current Target identity disagrees with record manifest"
             )
