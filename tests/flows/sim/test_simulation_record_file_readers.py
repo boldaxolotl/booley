@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import datetime
 import os
+import stat
 from pathlib import Path
 
 import pytest
 
+from booley.core import timefmt
 from booley.flows.sim import record_files
 from booley.flows.sim.coverage_json import content_digest
+from booley.flows.sim.record import bundle_store, pre_sim_evidence, store_records
 
 
 class _DomainError(Exception):
@@ -82,3 +85,62 @@ def test_canonical_json_refuses_a_value_that_is_not_json() -> None:
 def test_parse_json_object_refuses_non_canonical_documents(raw: bytes, message: str) -> None:
     with pytest.raises(_DomainError, match=message):
         record_files.parse_json_object(raw, error=_DomainError, canonical=True)
+
+
+def test_create_immutable_writes_bytes_mode_and_refuses_overwrite(tmp_path: Path) -> None:
+    assert hasattr(record_files, "create_immutable")
+    default_path = tmp_path / "default.json"
+    record_files.create_immutable(default_path, b"first")
+    assert default_path.read_bytes() == b"first"
+    if os.name != "nt":
+        assert stat.S_IMODE(default_path.stat().st_mode) == 0o600
+    with pytest.raises(FileExistsError):
+        record_files.create_immutable(default_path, b"second")
+    assert default_path.read_bytes() == b"first"
+
+    readonly_path = tmp_path / "readonly.bin"
+    record_files.create_immutable(readonly_path, b"ro", mode=0o444)
+    assert readonly_path.read_bytes() == b"ro"
+    if os.name != "nt":
+        assert stat.S_IMODE(readonly_path.stat().st_mode) == 0o444
+    else:
+        readonly_path.chmod(stat.S_IWRITE)
+
+    assert bundle_store.create_immutable is record_files.create_immutable
+    assert store_records.create_immutable is record_files.create_immutable
+    assert not hasattr(store_records, "_create_immutable")
+    assert store_records.utc_now_rfc3339 is timefmt.utc_now_rfc3339
+    assert not hasattr(store_records, "_now")
+
+
+def test_record_reference_streams_file_bytes_identical_to_in_memory(tmp_path: Path) -> None:
+    assert hasattr(record_files, "record_reference")
+    points = tmp_path / "coverage-record" / "points.sqlite3"
+    points.parent.mkdir()
+    raw = b"sqlite-bytes"
+    points.write_bytes(raw)
+
+    streamed = record_files.record_reference(
+        points, tmp_path, None, "coverage_point_store", "attempt-1"
+    )
+    in_memory = record_files.record_reference(
+        points, tmp_path, raw, "coverage_point_store", "attempt-1"
+    )
+    assert (
+        streamed
+        == in_memory
+        == {
+            "path": "coverage-record/points.sqlite3",
+            "bytes": len(raw),
+            "sha256": content_digest(raw),
+            "kind": "coverage_point_store",
+            "owner": "attempt-1",
+        }
+    )
+
+    pre_sim_path = tmp_path / "pre-sim" / "0001.json"
+    assert pre_sim_evidence.pre_sim_reference(
+        pre_sim_path, raw, "attempt-1"
+    ) == record_files.record_reference(
+        Path("pre-sim") / "0001.json", Path(), raw, "pre_sim_commands", "attempt-1"
+    )

@@ -21,7 +21,7 @@ from typing import Any, cast
 
 from booley.core.atomic_files import atomic_write_once
 from booley.core.directories import make_directories
-from booley.core.file_hash import file_sha256, file_sha256_and_size
+from booley.core.file_hash import file_sha256
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim.backends.shared import RunTerminationKind, SimulationFailureKind
 from booley.flows.sim.coverage_invocation import CoverageTargetPlan
@@ -46,7 +46,7 @@ from booley.flows.sim.execution.contract import (
     SimulationTestOutcome,
     SimulationVerdict,
 )
-from booley.flows.sim.live_progress import attempt_scope
+from booley.flows.sim.record_files import record_reference
 from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY
 from booley.flows.sim.runtime_inputs import RuntimeInputBinding
 from booley.flows.sim.verilator_coverage import (
@@ -68,13 +68,7 @@ from booley.flows.sim.verilator_coverage import (
 from .bundle import BundleVerificationCache
 from .checkpoint import recover_simulation_checkpoint
 from .codec import SimulationRecordIntegrityError, canonical_json_bytes
-from .coordinator import (
-    SerialWorkExecutor,
-    WorkExecutionRequest,
-    coverage_attempt_directory,
-    publish_pre_sim_firing,
-    simulation_options_from_policy,
-)
+from .coordinator import WorkExecutionRequest, coverage_attempt_directory, publish_pre_sim_firing
 from .model import (
     BundleBuildAttempt,
     BundleBuildResult,
@@ -87,7 +81,7 @@ from .run_directory import RunDirectory
 from .store_records import (
     BUILD_FAILED_REASON,
     BuildScope,
-    PreparedAttempts,
+    RecordWorkExecutor,
     SharedBuildFailure,
     VerifiedBundle,
     blocked_shared_result,
@@ -100,9 +94,7 @@ from .store_records import (
     publish_build_failure,
     publish_failed_build_result,
     publish_private_build_attempt,
-    publish_ready,
-    record_reference,
-    refuse_stopped_pre_sim_scope,
+    publish_ready_build_result,
     request_workload,
     runtime_input_documents,
     settled_state,
@@ -259,8 +251,11 @@ class _KeptRun:
     document: Mapping[str, Any]
 
 
-class CoverageAggregateExecutor(SerialWorkExecutor):
+class CoverageAggregateExecutor(RecordWorkExecutor):
     """Execute one complete Coverage Record as one Simulation Work Item."""
+
+    _supported_kinds = frozenset({"coverage_aggregate", "coverage_test_run", "coverage_merge"})
+    _unsupported_kind_message = "coverage executor received another work-item kind"
 
     def __init__(
         self,
@@ -272,37 +267,25 @@ class CoverageAggregateExecutor(SerialWorkExecutor):
         ],
         custom_metrics: tuple[CustomSimMetric, ...] | None = None,
     ) -> None:
+        super().__init__(custom_metrics=custom_metrics)
         self._plans = dict(plans)
         self._execution_factory = execution_factory
-        self._custom_metrics = custom_metrics
-        self._attempts = PreparedAttempts()
         self._shared: dict[Path, _SharedBuild] = {}
 
-    def prepare_attempt(self, request: WorkExecutionRequest) -> None:
-        """Publish the exact coverage attempt before child admission."""
-        self._attempts.prepare(request)
+    def _execute_item(
+        self, request: WorkExecutionRequest, run_directory: RunDirectory
+    ) -> SimulationResult:
+        kind = request.work_item["kind"]
+        if kind == "coverage_aggregate":
+            return self._execute_observed(request, run_directory)
+        if kind == "coverage_test_run":
+            return self._execute_test_run(request, run_directory)
+        return self._execute_merge(request)
 
-    def execute(self, request: WorkExecutionRequest) -> SimulationResult:
-        """Bind lifecycle observations to this durable work item's attempt."""
-        target = cast(Mapping[str, str], request.manifest.document["target"])
-        with attempt_scope(
-            target["selector"],
-            identity=f"{target['vlnv']}#{target['name']}",
-            attempt_id=request.attempt_id,
-        ):
-            refuse_stopped_pre_sim_scope(request)
-            kind = request.work_item["kind"]
-            if kind == "coverage_aggregate":
-                return self._execute_observed(request)
-            if kind == "coverage_test_run":
-                return self._execute_test_run(request)
-            if kind == "coverage_merge":
-                return self._execute_merge(request)
-        raise SimulationRecordIntegrityError("coverage executor received another work-item kind")
-
-    def _execute_observed(self, request: WorkExecutionRequest) -> SimulationResult:
+    def _execute_observed(
+        self, request: WorkExecutionRequest, run_directory: RunDirectory
+    ) -> SimulationResult:
         """Collect, merge and commit one nested Coverage Record atomically."""
-        run_directory = self._attempts.take(request)
         started = time.monotonic()
         build_directory, build_attempt = publish_private_build_attempt(request)
         execution = self._execution(request)
@@ -331,9 +314,10 @@ class CoverageAggregateExecutor(SerialWorkExecutor):
         _raise_if_coverage_aborted(outcome, capturing.build_result)
         return _completed_result(request, capturing.launch, outcome, started)
 
-    def _execute_test_run(self, request: WorkExecutionRequest) -> SimulationResult:
+    def _execute_test_run(
+        self, request: WorkExecutionRequest, run_directory: RunDirectory
+    ) -> SimulationResult:
         """Run one Test Run on the record's shared build and keep what it left."""
-        run_directory = self._attempts.take(request)
         started = time.monotonic()
         shared = self._shared_build(request)
         if shared.failure is not None:
@@ -384,7 +368,9 @@ class CoverageAggregateExecutor(SerialWorkExecutor):
             source_root, paths = execution.authenticated_image()
             workload = request_workload(request)
             artifacts = capture_bundle_evidence(paths, source_root, directory, workload)
-            result, bundle = publish_ready(request, directory, attempt, artifacts, None, elapsed)
+            result, bundle = publish_ready_build_result(
+                request, directory, attempt, artifacts, None, elapsed
+            )
             return _Launch(verified_before_launch(directory, result, bundle), ())
 
         capturing = _CapturingExecution(execution, ready)
@@ -417,7 +403,6 @@ class CoverageAggregateExecutor(SerialWorkExecutor):
 
     def _execute_merge(self, request: WorkExecutionRequest) -> SimulationResult:
         """Merge every kept Test Run once, in plan order, as the aggregate merges its runs."""
-        self._attempts.take(request)
         started = time.monotonic()
         shared = self._shared.get(request.bundle_store.root)
         if shared is None:
@@ -480,11 +465,8 @@ class CoverageAggregateExecutor(SerialWorkExecutor):
         return collection
 
     def _execution(self, request: WorkExecutionRequest) -> AuthenticatedSimulationExecutionPort:
-        workload = cast(Mapping[str, object], request.manifest.document["workload"])
-        options = replace(
-            simulation_options_from_policy(request.policy, trace=cast(bool, workload["trace"])),
-            custom_metrics=self._custom_metrics or None,
-        )
+        workload = request_workload(request)
+        options = self.simulation_options(request)
         commands = frozen_pre_sim_commands(request.manifest)
         access = cast(str, workload["pre_sim_build_access"])
         execution = self._execution_factory(self._plan(request), options, commands, access)
@@ -505,7 +487,9 @@ def _launch_ready(
     workload = cast(Mapping[str, object], request.manifest.document["workload"])
     artifacts = capture_bundle_evidence(paths, source_root, directory, workload)
     # Native coverage records no compiler process, so the Build Result has no evidence.
-    result, bundle = publish_ready(request, directory, attempt, artifacts, None, elapsed)
+    result, bundle = publish_ready_build_result(
+        request, directory, attempt, artifacts, None, elapsed
+    )
     return _bind_attempt(
         request, (directory, result, bundle, None), execution, run_directory, stack
     )
@@ -693,15 +677,10 @@ def _coverage_evidence(
     ]
     points = root / SQLITE_POINT_STORE_NAME
     if points.is_file():
-        digest, size = file_sha256_and_size(points)
         references.append(
-            {
-                "path": points.relative_to(request.attempt_directory).as_posix(),
-                "bytes": size,
-                "sha256": f"sha256:{digest}",
-                "kind": "coverage_point_store",
-                "owner": request.attempt_id,
-            }
+            record_reference(
+                points, request.attempt_directory, None, "coverage_point_store", request.attempt_id
+            )
         )
     return references
 

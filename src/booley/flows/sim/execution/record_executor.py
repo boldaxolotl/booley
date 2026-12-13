@@ -16,15 +16,10 @@ from booley.flows.base import DEFAULT_TIMEOUT_S
 from booley.flows.job_resources import judged_commands_failing_on_error
 from booley.flows.sim.build_session import project_compile_surface
 from booley.flows.sim.custom_metrics import CustomSimMetric
-from booley.flows.sim.live_progress import attempt_scope, end_phase
+from booley.flows.sim.live_progress import end_phase
 from booley.flows.sim.record.bundle import BundleVerificationCache, verify_bundle_in_place
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
-from booley.flows.sim.record.coordinator import (
-    SerialWorkExecutor,
-    WorkExecutionRequest,
-    publish_pre_sim_firing,
-    simulation_options_from_policy,
-)
+from booley.flows.sim.record.coordinator import WorkExecutionRequest, publish_pre_sim_firing
 from booley.flows.sim.record.model import (
     BundleBuildAttempt,
     BundleBuildResult,
@@ -36,7 +31,7 @@ from booley.flows.sim.record.model import (
 from booley.flows.sim.record.run_directory import RunDirectory
 from booley.flows.sim.record.store_records import (
     BuildScope,
-    PreparedAttempts,
+    RecordWorkExecutor,
     SharedBuildFailure,
     authenticate_planning_disclosure,
     blocked_shared_result,
@@ -51,10 +46,8 @@ from booley.flows.sim.record.store_records import (
     publish_build_failure,
     publish_failed_build_result,
     publish_private_build_attempt,
-    publish_ready,
+    publish_ready_build_result,
     recovered_shared_failure,
-    refuse_stopped_pre_sim_scope,
-    request_manifest_target,
     request_workload,
     setup_result,
     staged_runtime_inputs,
@@ -66,7 +59,7 @@ from booley.flows.test_runs import TestRun
 from booley.targets.catalog import TargetCatalog, TargetCompileSurface
 from booley.targets.domain import TargetHandle
 
-from .contract import PreSimEvidence, SimulationOptions
+from .contract import SimulationOptions
 from .engine import (
     PreparedOrdinaryGroup,
     ProcessInvoker,
@@ -83,7 +76,6 @@ class _LaunchSpec:
     group: PreparedOrdinaryGroup
     handle: TargetHandle
     names: tuple[str, ...]
-    options: SimulationOptions
     access: str
     run_directory: RunDirectory
     started: float
@@ -107,7 +99,6 @@ class _GroupInputs:
     names: tuple[str, ...]
     #: The work item's concrete Test Runs; ``None`` for a manifest older than v4.
     test_runs: tuple[TestRun, ...] | None
-    options: SimulationOptions
     execution: SimulationExecution
     workload: Mapping[str, object]
     access: str
@@ -122,8 +113,11 @@ class _CapturedBuild:
     build_execution: Mapping[str, object]
 
 
-class SimulationRecordExecutor(SerialWorkExecutor):
+class SimulationRecordExecutor(RecordWorkExecutor):
     """Execute one Simulation Record work item through :class:`SimulationExecution`."""
+
+    _supported_kinds = frozenset({"ordinary_hdl", "cocotb_batch"})
+    _unsupported_kind_message = "HDL record executor supports only ordinary or Cocotb work items"
 
     def __init__(
         self,
@@ -132,39 +126,18 @@ class SimulationRecordExecutor(SerialWorkExecutor):
         execution_factory: Callable[[SimulationOptions], SimulationExecution] | None = None,
         custom_metrics: tuple[CustomSimMetric, ...] | None = None,
     ) -> None:
+        super().__init__(custom_metrics=custom_metrics)
         self._invoke = invoke
         self._execution_factory = execution_factory
-        self._custom_metrics = custom_metrics
         self._shared_ready: dict[tuple[Path, str, int], _SharedReady] = {}
         self._shared_failure: dict[tuple[Path, str, int], SharedBuildFailure] = {}
         self._shared_locks: dict[tuple[Path, str, int], threading.Lock] = {}
         self._shared_locks_gate = threading.Lock()
-        self._attempts = PreparedAttempts()
 
-    def prepare_attempt(self, request: WorkExecutionRequest) -> None:
-        """Publish the child-bound attempt before its slot waiter becomes visible."""
-        self._attempts.prepare(request)
-
-    def execute(self, request: WorkExecutionRequest) -> SimulationResult:
-        """Bind lifecycle observations to this durable work item's attempt."""
-        target = request_manifest_target(request)
-        with attempt_scope(
-            target["selector"],
-            identity=f"{target['vlnv']}#{target['name']}",
-            attempt_id=request.attempt_id,
-        ):
-            return self._execute_observed(request)
-
-    def _execute_observed(self, request: WorkExecutionRequest) -> SimulationResult:
-        refuse_stopped_pre_sim_scope(request)
-        item = request.work_item
-        if item["kind"] not in {"ordinary_hdl", "cocotb_batch"}:
-            raise SimulationRecordIntegrityError(
-                "HDL record executor supports only ordinary or Cocotb work items"
-            )
-        run_directory = self._attempts.take(request)
-        workload = request_workload(request)
-        if workload["pre_sim_build_access"] == "immutable":
+    def _execute_item(
+        self, request: WorkExecutionRequest, run_directory: RunDirectory
+    ) -> SimulationResult:
+        if request_workload(request)["pre_sim_build_access"] == "immutable":
             return self._execute_shared(request, run_directory)
         build_directory, build_attempt = publish_private_build_attempt(request)
         return self._execute_group(request, build_directory, build_attempt, run_directory)
@@ -249,14 +222,13 @@ class SimulationRecordExecutor(SerialWorkExecutor):
             launch_group = ready.preparation.for_work_item(
                 inputs.names, work_item_test_runs(request.work_item)
             )
-            _authenticate_planning_disclosure(request, launch_group)
+            authenticate_planning_disclosure(request, launch_group.planning_disclosure)
         spec = _LaunchSpec(
             build_result=ready.result,
             bundle=ready.bundle,
             group=launch_group,
             handle=inputs.handle,
             names=inputs.names,
-            options=inputs.options,
             access=inputs.access,
             run_directory=run_directory,
             started=started,
@@ -328,11 +300,11 @@ class SimulationRecordExecutor(SerialWorkExecutor):
         with execution.ordinary_group(
             handle, names, work_item_test_runs(request.work_item)
         ) as group:
-            _authenticate_planning_disclosure(request, group)
+            authenticate_planning_disclosure(request, group.planning_disclosure)
             captured = self._compile_and_capture(directory, attempt, group, workload)
             if captured is None:
                 return self._shared_build_failure(request, key, directory, attempt, group, started)
-        result, bundle = publish_ready(
+        result, bundle = publish_ready_build_result(
             request,
             directory,
             attempt,
@@ -401,7 +373,7 @@ class SimulationRecordExecutor(SerialWorkExecutor):
         with execution.ordinary_group(
             handle, names, work_item_test_runs(request.work_item)
         ) as group:
-            _authenticate_planning_disclosure(request, group)
+            authenticate_planning_disclosure(request, group.planning_disclosure)
             group.bind_authenticated_bundle(ready.build_execution)
         return group
 
@@ -450,7 +422,7 @@ class SimulationRecordExecutor(SerialWorkExecutor):
             )
             if isinstance(prepared, SimulationResult):
                 return prepared
-        build_result, bundle = publish_ready(
+        build_result, bundle = publish_ready_build_result(
             request,
             build_directory,
             build_attempt,
@@ -464,7 +436,6 @@ class SimulationRecordExecutor(SerialWorkExecutor):
             group=group,
             handle=inputs.handle,
             names=inputs.names,
-            options=inputs.options,
             access=inputs.access,
             run_directory=run_directory,
             started=started,
@@ -482,7 +453,7 @@ class SimulationRecordExecutor(SerialWorkExecutor):
         run_cwd: Path,
     ) -> _CapturedBuild | SimulationResult:
         """Compile the private build; return its captured evidence or the terminal failure."""
-        _authenticate_planning_disclosure(request, group)
+        authenticate_planning_disclosure(request, group.planning_disclosure)
         if inputs.access == "legacy-per-test":
             failure = self._legacy_hook_failure(
                 request,
@@ -491,7 +462,6 @@ class SimulationRecordExecutor(SerialWorkExecutor):
                 inputs.handle,
                 group,
                 inputs.names,
-                inputs.options,
                 started,
                 run_cwd,
             )
@@ -501,11 +471,17 @@ class SimulationRecordExecutor(SerialWorkExecutor):
             build_directory, build_attempt, group, inputs.workload
         )
         if captured is None:
-            return self._compile_failure(request, build_directory, build_attempt, group, started)
+            return publish_build_failure(
+                request,
+                build_directory,
+                build_attempt,
+                group.finish_build_failure(),
+                time.monotonic() - started,
+            )
         return captured
 
     def _group_inputs(self, request: WorkExecutionRequest) -> _GroupInputs:
-        target = request_manifest_target(request)
+        target = cast(Mapping[str, str], request.manifest.document["target"])
         handle = request.target_handle or TargetCatalog.build(request.project_root).select(
             target["selector"], for_flow="sim"
         )
@@ -516,10 +492,7 @@ class SimulationRecordExecutor(SerialWorkExecutor):
         selection = cast(Mapping[str, object], request.work_item["selection"])
         names = cast(tuple[str, ...], selection["names"])
         workload = request_workload(request)
-        options = replace(
-            simulation_options_from_policy(request.policy, trace=cast(bool, workload["trace"])),
-            custom_metrics=self._custom_metrics or None,
-        )
+        options = self.simulation_options(request)
         # Build and launch commands name paths relative to the record's Project Root,
         # so they run there.
         execution = (
@@ -533,7 +506,6 @@ class SimulationRecordExecutor(SerialWorkExecutor):
             handle,
             names,
             work_item_test_runs(request.work_item),
-            options,
             execution,
             workload,
             cast(str, workload["pre_sim_build_access"]),
@@ -547,17 +519,18 @@ class SimulationRecordExecutor(SerialWorkExecutor):
         handle: TargetHandle,
         group: PreparedOrdinaryGroup,
         names: tuple[str, ...],
-        options: SimulationOptions,
         started: float,
         run_cwd: Path,
     ) -> SimulationResult | None:
-        pre_sim = _run_hook(
+        pre_sim = run_pre_sim_commands(
             handle,
-            group.build_root,
-            names,
-            options,
-            run_cwd,
-            True,
+            test_names=names,
+            build_root=group.build_root,
+            eda_tool=cast(str, getattr(handle, "eda_tool", "")),
+            timeout_s=DEFAULT_TIMEOUT_S,
+            simulator_environment=simulation_target_environment(handle),
+            run_cwd=run_cwd,
+            expose_build_root=True,
             commands=frozen_pre_sim_commands(request.manifest),
             test_runs=work_item_test_runs(request.work_item),
             resource_flags=frozen_resource_flags(request.manifest),
@@ -567,18 +540,6 @@ class SimulationRecordExecutor(SerialWorkExecutor):
         if pre_sim is None or pre_sim.status == "passed":
             return None
         outcome = pre_sim_failure_outcome(handle.selector, names, pre_sim)
-        elapsed = time.monotonic() - started
-        return publish_build_failure(request, build_directory, build_attempt, outcome, elapsed)
-
-    def _compile_failure(
-        self,
-        request: WorkExecutionRequest,
-        build_directory: Path,
-        build_attempt: BundleBuildAttempt,
-        group: PreparedOrdinaryGroup,
-        started: float,
-    ) -> SimulationResult:
-        outcome = group.finish_build_failure()
         elapsed = time.monotonic() - started
         return publish_build_failure(request, build_directory, build_attempt, outcome, elapsed)
 
@@ -625,12 +586,6 @@ class SimulationRecordExecutor(SerialWorkExecutor):
             )
 
 
-def _authenticate_planning_disclosure(
-    request: WorkExecutionRequest, group: PreparedOrdinaryGroup
-) -> None:
-    authenticate_planning_disclosure(request, group.planning_disclosure)
-
-
 def _immutable_hook_failure(
     request: WorkExecutionRequest,
     build_directory: Path,
@@ -641,18 +596,20 @@ def _immutable_hook_failure(
     if spec.access != "immutable":
         return None
     fire = functools.partial(
-        _run_hook,
+        run_pre_sim_commands,
         spec.handle,
-        spec.group.build_root,
-        spec.names,
-        spec.options,
-        run_cwd,
+        test_names=spec.names,
+        build_root=spec.group.build_root,
+        eda_tool=cast(str, getattr(spec.handle, "eda_tool", "")),
+        timeout_s=DEFAULT_TIMEOUT_S,
+        simulator_environment=simulation_target_environment(spec.handle),
+        run_cwd=run_cwd,
         commands=frozen_pre_sim_commands(request.manifest),
         test_runs=work_item_test_runs(request.work_item),
         resource_flags=frozen_resource_flags(request.manifest),
     )
     pre_sim = run_immutable_pre_sim(
-        fire,
+        lambda expose_build_root: fire(expose_build_root=expose_build_root),
         publish=functools.partial(publish_pre_sim_firing, request),
         guard=functools.partial(compile_surface_guard, spec.group.compile_surface),
     )
@@ -715,33 +672,6 @@ def launch_bundle_attempt(
         bindings,
         time.monotonic() - started,
         run_cwd,
-    )
-
-
-def _run_hook(
-    handle: TargetHandle,
-    build_root: Path,
-    names: tuple[str, ...],
-    _options: SimulationOptions,
-    run_cwd: Path,
-    expose_build_root: bool,
-    *,
-    resource_flags: tuple[str, ...],
-    commands: tuple[str, ...] | None = None,
-    test_runs: tuple[TestRun, ...] = (),
-) -> PreSimEvidence | None:
-    return run_pre_sim_commands(
-        handle,
-        test_names=names,
-        build_root=build_root,
-        eda_tool=cast(str, getattr(handle, "eda_tool", "")),
-        timeout_s=DEFAULT_TIMEOUT_S,
-        simulator_environment=simulation_target_environment(handle),
-        run_cwd=run_cwd,
-        expose_build_root=expose_build_root,
-        commands=commands,
-        test_runs=test_runs,
-        resource_flags=resource_flags,
     )
 
 

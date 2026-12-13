@@ -1600,10 +1600,13 @@ def test_failed_private_build_is_returned_and_never_launched(
     else:
         _edit_keeping_mtime(stale_icarus.source, "module tb; // BAD\nendmodule\n")
 
-    result, launch = stale_icarus.execution().build_and_launch(
-        handle,
-        _default_runs(handle, "smoke"),
-        build_root=stale_icarus.project / ".booley" / "private",
+    assert not hasattr(SimulationExecution, "build_and_launch")
+    execution = stale_icarus.execution()
+    result = execution.build(handle, build_root=stale_icarus.project / ".booley" / "private")
+    launch = (
+        None
+        if result.handle is None
+        else execution.launch(result.handle, _default_runs(handle, "smoke"))
     )
 
     assert not result.build.passed and result.handle is None and launch is None

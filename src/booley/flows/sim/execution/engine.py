@@ -997,20 +997,6 @@ class SimulationExecution:
             attempt = self._private_attempt(build, names, test_runs)
             return self._launch_private(build, attempt, started)
 
-    def build_and_launch(
-        self,
-        handle: TargetHandle,
-        test_runs: tuple[TestRun, ...],
-        *,
-        build_root: Path,
-        prepare_sources: Callable[[PreparedSimulationBuild], None] | None = None,
-    ) -> tuple[SimulationBuildResult, SimulationLaunch | None]:
-        """:meth:`build`, then :meth:`launch` when the build passed."""
-        result = self.build(handle, build_root=build_root, prepare_sources=prepare_sources)
-        if result.handle is None:
-            return result, None
-        return result, self.launch(result.handle, test_runs)
-
     def _compile_prepared(
         self,
         handle: TargetHandle,

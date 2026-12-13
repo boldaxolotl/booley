@@ -10,9 +10,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from booley.core.timefmt import utc_now_rfc3339
-from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.execution.contract import PreSimEvidence
 from booley.flows.sim.execution.pre_sim_reporting import pre_sim_document
+from booley.flows.sim.record_files import record_reference
 
 from .codec import MANIFEST_MAX_BYTES, SimulationRecordIntegrityError, canonical_json_bytes
 from .model import FrozenJson, SimulationRecordDocument
@@ -59,13 +59,7 @@ def _firing_key(value: Mapping[str, object]) -> tuple[str, str, str, int]:
 
 
 def pre_sim_reference(path: Path, raw: bytes, owner: str) -> dict[str, object]:
-    return {
-        "kind": "pre_sim_commands",
-        "path": f"pre-sim/{path.name}",
-        "bytes": len(raw),
-        "sha256": content_digest(raw),
-        "owner": owner,
-    }
+    return record_reference(Path("pre-sim") / path.name, Path(), raw, "pre_sim_commands", owner)
 
 
 def encode_pre_sim_firing(
