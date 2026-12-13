@@ -594,7 +594,7 @@ def test_sim_shared_tree_cleanup_stays_inside_checkout_build_state(tmp_path: Pat
     _clean(checkout, booley_dir, now)
     assert not _alive(sweep) and not _alive(elab) and relocated.is_symlink()
     assert _alive(other_sweep) and keep.read_bytes() == b"keep\n"
-    assert (booley_dir / "booley.toml").is_file()
+    assert (booley_dir / "config" / "booley.toml").is_file()
 
 
 def test_zero_days_keeps_everything(tmp_path: Path) -> None:

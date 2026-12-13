@@ -759,7 +759,7 @@ def test_commit_refuses_drift_found_before_downtime(
     elif drift == "drifted-reused-ancestor":
         docker.images[refs[0]] = ("sha256:" + "9" * 64, docker.images[refs[0]][1])
     elif drift == "graph-changed":
-        (root / ".booley" / "booley.toml").write_text(
+        (root / ".booley" / "config" / "booley.toml").write_text(
             '[sandbox]\nimage = "booley-sandbox-riscv"\n', encoding="utf-8"
         )
     else:
