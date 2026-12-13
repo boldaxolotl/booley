@@ -32,8 +32,8 @@ child rules](../../shared/DEVELOPER-CHILD.md).
   Claude in T3 Code threads (DEVELOPER-CHILD's fallback when the client has
   no `preview_*` tools); rerun on another host or client for coverage.
   Area 2's CRLF cases are Windows-only.
-- Budget: 8 h for the primary run: 460 area minutes, including 90 for feature
-  work and 45 for bounded repair, plus 20 contingency. Areas 12 and 16–19 are
+- Budget: 8 h for the primary run: 465 area minutes, including 90 for feature
+  work and 45 for bounded repair, plus 15 contingency. Areas 12 and 16–19 are
   optional follow-up work outside this timebox (105 minutes total); log them as
   skipped unless requested. Run primary areas sequentially; a child's measured
   work and Interactive children never share a worktree.
@@ -384,7 +384,7 @@ Try:
 - Observed provider, relay and egress routes match the declared policy.
 Look for: typos accepted silently, a partial Bootstrap after a rejection.
 
-### 13. sandbox-isolation — Sandbox isolation (~20 min)
+### 13. sandbox-isolation — Sandbox isolation (~25 min)
 Try:
 - In the Sandbox: non-root restricted user; no host home, SSH keys or Docker socket mounted;
   PDK writes refused; undeclared routes blocked while provider calls work; interrupting owned
@@ -392,9 +392,54 @@ Try:
 - Push-deny: a control client outside the runtime can push to a run-owned Git server. The same
   push from the Sandbox to a separate probe ref must be blocked by the network boundary, not by
   credentials or the server, and the ref stays unchanged.
+- Doctor egress probes in a `proxy` Sandbox:
+  - Healthy baseline: inside the `proxy` Sandbox (`BOOLEY_EGRESS` unset), run
+    plain `booley doctor`; confirm exit `0` and the PASS (`✓`) line `egress
+    proxy booley-proxy:8080 accepts connections; direct connects blocked (...)`
+    listing the six literal public targets (`1.1.1.1:443`, `1.1.1.1:53`,
+    `198.41.0.4:53`, `[2606:4700:4700::1111]:443`,
+    `[2606:4700:4700::1111]:53`, `[2001:503:ba3e::2:30]:53`).
+  - Egress-proxy connect FAIL (`sandbox.egress-proxy`): inside the Sandbox, run
+    `env HTTPS_PROXY=http://127.0.0.1:1 booley doctor` (closed loopback port,
+    leaving the shared `booley-proxy` container untouched). Confirm exit `1`,
+    FAIL (`✗`) `sandbox.egress-proxy` (`egress proxy 127.0.0.1:1 is not
+    reachable (refused)`), fix naming `HTTPS_PROXY`/`HTTP_PROXY`, `booley
+    bootstrap`, and `BOOLEY_EGRESS=unproxied`, no `accepts connections` PASS
+    row, and no `sandbox.direct-egress` FAIL.
+  - Direct-egress-blocked FAIL (`sandbox.direct-egress`): on the host,
+    temporarily attach Docker's routed `bridge` network to the running Sandbox
+    container (`docker network connect bridge <sandbox-container>`) while
+    keeping `booley-egress-v2` attached so `booley-proxy:8080` still answers,
+    then run `docker exec <sandbox-container> booley doctor` (`booley session
+    enter` refuses a container whose network set diverges from its issued
+    spec). Confirm exit `1`, FAIL (`✗`) `sandbox.direct-egress` (`direct egress
+    is open, bypassing the egress proxy (...)` naming the reachable public
+    target), fix naming restoring the block or declaring an Unproxied Sandbox
+    (`BOOLEY_EGRESS=unproxied` / `sandbox.unproxied`), no `accepts connections`
+    PASS row, and no `sandbox.egress-proxy` FAIL.
+  - Unwaivable FAILs and recovery: record whether
+    `.booley/config/doctor-waivers.toml` already exists and save its original
+    bytes, then add permanent waivers for both `sandbox.egress-proxy` and
+    `sandbox.direct-egress` in `.booley/config/doctor-waivers.toml`. While
+    `bridge` is still attached, rerun `docker exec <sandbox-container> booley
+    doctor` and confirm `sandbox.direct-egress` stays FAIL (`✗`, exit `1`,
+    never `~` WAIVED). Disconnect `bridge` (`docker network disconnect bridge
+    <sandbox-container>`), then rerun `booley session enter -- env
+    HTTPS_PROXY=http://127.0.0.1:1 booley doctor` and confirm
+    `sandbox.egress-proxy` stays FAIL (`✗`, exit `1`, never `~` WAIVED).
+    Restore `.booley/config/doctor-waivers.toml` to its original bytes (delete
+    it only if this probe created it, leaving Git clean and removing only the
+    temporary waivers), and confirm `booley session validate` and `booley
+    session enter -- booley doctor` both pass clean (exit `0`, PASS `egress
+    proxy booley-proxy:8080 accepts connections; direct connects blocked
+    (...)`, no temporary waivers remaining).
 - Local lifecycle: stored Measurement Runs and their reports survive `session
-  down` and `up`; automatic Doctor persists its report. Look for: writable
-  mounts that should be read-only, missing local lifecycle reports.
+  down` and `up`; automatic Doctor persists its report.
+Look for: writable mounts that should be read-only, missing local lifecycle
+reports, Doctor passing or waiving `sandbox.egress-proxy` or
+`sandbox.direct-egress`, `accepts connections` printed alongside an egress
+FAIL, or a leftover `bridge` attachment or temporary waiver polluting later
+areas.
 
 ### 14. interactive-surface — MCP, discovery, custom flows, feedback (~25 min)
 Try:
@@ -516,3 +561,8 @@ starting state.
 - A candidate whose version string equals the latest release (only the commit differs) can't
   raise a real pending upgrade review; reviews are keyed on the version. Simulate one by editing
   `reviewed_through` and record that you did.
+- Area 13's `sandbox.direct-egress` FAIL probe via `docker network connect
+  bridge` requires a host whose `bridge` network can reach (or get a remote
+  refusal from) at least one of the six public probe targets. On a host whose
+  upstream firewall silently drops all six, record an environment-blocked
+  observation rather than a Booley bug.
