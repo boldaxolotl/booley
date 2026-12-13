@@ -368,7 +368,8 @@ Try:
   `booley upgrade acknowledge`, nothing is pending and Doctor is clean.
 - Flow output retention (`[retention]`): using temporary edits to
   `.booley/config/booley.toml` in the Sandbox (or a disposable initialized
-  Project) and restoring afterward:
+  Project, substituting its lint Target for `lint_uart` and staging a dummy
+  `synth.json` or `sim.json` if absent) and restoring afterward:
   - Stage disposable expired and protected items:
     - Reports and transcripts (`flow_reports_days`): an expired finished `lint`
       report run `.booley/build/flow-reports/lint/<old>/` (with `report.json`,
@@ -430,15 +431,21 @@ Try:
     unchanged bytes), `invocation-qa-active/`, and
     `common/job_logs/qa-protected/` are preserved.
   - Independent `0`-day disable for `job_logs` (`flow_reports_days = 1`,
-    `build_trees_days = 1`, `job_logs_days = 0`): restage an expired session
+    `build_trees_days = 1`, `job_logs_days = 0`): restage an expired finished
+    `lint` report run (with `report.json`, mtimes `> 2` days old, and a
+    higher-numbered sibling), an expired transcript
+    `.booley/build/flow-console/invocation-qa-old2/`, and an expired session
     `.booley/common/job_logs/qa-expired3/` (mtimes `> 2` days old); run
-    `booley flow lint --target lint_uart`. Confirm `synth/qa_old2/` (preserved
-    above) is now pruned while `common/job_logs/qa-expired3/` is preserved by
+    `booley flow lint --target lint_uart`. Confirm the restaged `lint` report
+    run, `invocation-qa-old2/`, and `synth/qa_old2/` (preserved above) are
+    pruned while `common/job_logs/qa-expired3/` is preserved by
     `job_logs_days = 0`.
-  - Restore: release any test lock, remove `lint/lint_uart/qa-sentinel.txt` and
-    remaining staged disposable folders, restore `.booley/config/booley.toml`
-    (and any touched mtime on `synth.json` or `sim.json`), and confirm
-    `booley doctor` is clean.
+  - Restore: release any test lock, remove `lint/lint_uart/qa-sentinel.txt`,
+    remaining staged disposable folders, and staged lock/stamp files
+    (`.booley/build/edalize/synth/.locks/qa_*.{lock,last-used}` and
+    `.booley/build/flow-reports/lint/.invocation-<n>.lock`), restore
+    `.booley/config/booley.toml` (and any touched mtime on `synth.json` or
+    `sim.json`), and confirm `booley doctor` is clean.
 Look for: waivers that hide failures, a pending review that never clears,
 invalid `[retention]` ignored by Doctor or deleting directories,
 active/protected folders pruned, or `0`-day settings pruning expired folders.
