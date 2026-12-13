@@ -568,51 +568,66 @@ def test_export_refuses_old_cores_and_normalization_conflicts(tmp_path: Path, ca
         )
 
 
-def test_export_review_edge_cases(tmp_path: Path) -> None:
-    require_symlinks(tmp_path)
-    # Symlinked old waiver dir, new-layout symlinked config dir, escaping toml, dir collision.
-    for tag, setup, pattern in (
-        (
-            "waiver-link",
-            lambda r: (
-                write(
-                    r / ".booley/booley.toml",
-                    '[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "waivers"\n',
-                ),
-                (r / ".booley/waivers").symlink_to("../outside"),
-            ),
-            "after the move",
-        ),
-        (
-            "new-config-link",
-            lambda r: ((r / ".booley").mkdir(), (r / ".booley/config").symlink_to("../outside")),
-            "symlink",
-        ),
-        (
-            "escaping-toml",
-            lambda r: (
-                (r / ".booley/config").mkdir(parents=True),
-                write(r.parent / "outside.toml", "[project]\n"),
-                (r / ".booley/config/booley.toml").symlink_to("../../../outside.toml"),
-            ),
-            "outside the export",
-        ),
-        (
-            "hooks-collision",
-            lambda r: (
-                write(r / ".booley/hooks/a.sh", "# a\n"),
-                write(r / ".booley/config/hooks/b.sh", "# b\n"),
-            ),
-            "colliding",
-        ),
-    ):
-        repo = new_repository(tmp_path / tag)
-        setup(repo)
-        head = commit_all(repo)
-        assert_refused(repo, head, tmp_path / f"out-{tag}", rf"{head[:12]}.*{pattern}")
+@pytest.mark.parametrize(
+    ("case", "pattern"),
+    [
+        ("waiver-symlink", "after the move"),
+        ("waiver-ancestor-gitlink", "after the move"),
+        ("new-config-symlink", "symlink"),
+        ("escaping-toml", "outside the export"),
+        ("escaping-legacy-pipeline-toml", "outside the export"),
+        ("hooks-dir-collision", "colliding"),
+    ],
+)
+def test_export_refuses_escaping_config_and_waiver_layout_hazards(
+    tmp_path: Path, case: str, pattern: str
+) -> None:
+    if case in {
+        "waiver-symlink",
+        "new-config-symlink",
+        "escaping-toml",
+        "escaping-legacy-pipeline-toml",
+    }:
+        require_symlinks(tmp_path)
+    repo = new_repository(tmp_path / "repo")
+    staged_only = False
+    if case == "waiver-symlink":
+        write(
+            repo / ".booley/booley.toml",
+            '[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "waivers"\n',
+        )
+        (repo / ".booley/waivers").symlink_to("../outside")
+    elif case == "waiver-ancestor-gitlink":
+        write(
+            repo / ".booley/config/booley.toml",
+            '[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "waivers/sub"\n',
+        )
+        git(repo, "add", ".booley/config/booley.toml")
+        add_gitlink(repo, ".booley/waivers")
+        staged_only = True
+    elif case == "new-config-symlink":
+        (repo / ".booley").mkdir()
+        (repo / ".booley/config").symlink_to("../outside")
+    elif case == "escaping-toml":
+        (repo / ".booley/config").mkdir(parents=True)
+        write(tmp_path / "outside.toml", "[project]\n")
+        (repo / ".booley/config/booley.toml").symlink_to("../../../outside.toml")
+    elif case == "escaping-legacy-pipeline-toml":
+        write(repo / ".booley/config/booley.toml", "[project]\n")
+        write(tmp_path / "outside.toml", "[project]\n")
+        (repo / ".booley/pipeline.toml").symlink_to("../../outside.toml")
+    else:
+        write(repo / ".booley/hooks/a.sh", "# a\n")
+        write(repo / ".booley/config/hooks/b.sh", "# b\n")
+    head = commit_all(repo, staged_only=staged_only)
+    assert_refused(repo, head, tmp_path / "out", rf"{head[:12]}.*{pattern}")
 
-    # Pruned nested container (A2), untracked old-layout symlink target (A3), and '..' dest (S3).
-    repo = new_repository(tmp_path / "nested")
+
+def test_export_normalizes_pruned_nested_container_and_untracked_link_target(
+    tmp_path: Path,
+) -> None:
+    require_symlinks(tmp_path)
+    repo = new_repository(tmp_path / "repo")
     write(repo / ".booley/booley.toml", "[project]\n")
     write(repo / ".booley/runtime/doctor/core-resolve/item.txt", "cr\n")
     (repo / ".booley/hooks").mkdir(parents=True)
@@ -620,7 +635,7 @@ def test_export_review_edge_cases(tmp_path: Path) -> None:
     (repo / ".booley/hooks/link_untracked").symlink_to("../.runtime/syn")
     head = commit_all(repo)
     (tmp_path / "sub").mkdir()
-    result = export_commit(repo, head, tmp_path / "sub" / ".." / "out-nested")
+    result = export_commit(repo, head, tmp_path / "sub" / ".." / "out")
     booley = result.root / ".booley"
     assert (booley / "build/core-resolve/item.txt").is_file()
     assert (booley / "config/hooks/link_cfg").resolve() == (

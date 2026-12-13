@@ -280,14 +280,11 @@ def _populate(repository: Path, commit: str, root: Path) -> tuple[SubmoduleDrift
     rows = _export_repository(repository, commit, root, is_project_root=True)
     _normalize_exported_booley_dir(root, rows, commit)
     booley_dir = root / BOOLEY_DIR_NAME
-    selected: tuple[str, ...] | None = None
-    if booley_dir.is_dir() and not booley_dir.is_symlink():
-        toml_path = resolve_toml(booley_dir)
-        if toml_path.exists() and not toml_path.resolve().is_relative_to(root.resolve()):
-            raise CommitExportError(
-                f"commit {commit[:12]} redirects {BOOLEY_DIR_NAME}/ config outside the export"
-            )
-        selected = configured_submodule_paths(toml_path)
+    selected = (
+        configured_submodule_paths(resolve_toml(booley_dir))
+        if booley_dir.is_dir() and not booley_dir.is_symlink()
+        else None
+    )
     drift: list[SubmoduleDrift] = []
     _export_gitlinks(repository, rows, root, PurePosixPath(), selected, drift)
     return tuple(drift)
@@ -323,6 +320,22 @@ def _refuse_unnormalizable_old_entries(rows: Mapping[bytes, bytes], commit: str)
             )
 
 
+def _refuse_escaping_config_tomls(root: Path, booley_dir: Path, commit: str) -> None:
+    """Refuse any committed config TOML symlink that resolves outside the export."""
+    resolved_root = root.resolve()
+    candidates = (
+        booley_dir_parts.BOOLEY_TOML.under(booley_dir),
+        booley_dir_parts.PIPELINE_TOML.under(booley_dir),
+        booley_dir / "booley.toml",
+        booley_dir / "pipeline.toml",
+    )
+    for path in candidates:
+        if path.exists() and not path.resolve().is_relative_to(resolved_root):
+            raise CommitExportError(
+                f"commit {commit[:12]} redirects {BOOLEY_DIR_NAME}/ config outside the export"
+            )
+
+
 def _refuse_waiver_gitlinks(
     waiver_dirs: tuple[PurePosixPath, ...], rows: Mapping[bytes, bytes], commit: str
 ) -> None:
@@ -337,7 +350,12 @@ def _refuse_waiver_gitlinks(
         if not decoded.startswith(prefix):
             continue
         rel = PurePosixPath(decoded[len(prefix) :])
-        if any(rel == wd or rel.is_relative_to(wd) for wd in waiver_dirs):
+        if any(
+            rel == wd
+            or rel.is_relative_to(wd)
+            or (wd.parts[0] != "config" and wd.is_relative_to(rel))
+            for wd in waiver_dirs
+        ):
             raise CommitExportError(
                 f"commit {commit[:12]} keeps waiver submodule {decoded} in the old Booley "
                 f"Directory layout; pick a commit after the move to {BOOLEY_DIR_NAME}/config/"
@@ -474,6 +492,7 @@ def _normalize_exported_booley_dir(root: Path, rows: Mapping[bytes, bytes], comm
             f"commit {commit[:12]} cannot normalize {BOOLEY_DIR_NAME}/ through committed "
             f"symlink {BOOLEY_DIR_NAME}/config"
         )
+    _refuse_escaping_config_tomls(root, booley_dir, commit)
     waiver_dirs = tuple(PurePosixPath(d) for d in configured_project_data_waiver_dirs(booley_dir))
     _refuse_waiver_gitlinks(waiver_dirs, rows, commit)
     _refuse_unnormalizable_waiver_entries(booley_dir, waiver_dirs, commit)
