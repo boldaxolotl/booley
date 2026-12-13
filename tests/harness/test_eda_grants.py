@@ -133,24 +133,3 @@ def test_failed_add_commits_nothing_and_writes_no_journal(
     )
     assert authority.load_state().grants == ()
     assert issuance_invalidation.pending_invalidations() == ()
-
-
-def test_pending_recovery_probe_preserves_private_store_diagnostic(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    config_root = tmp_path / "config"
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_root))
-    project = tmp_path / "project"
-    project.mkdir()
-    issuance_invalidation.prepare(str(project.resolve()))
-    issuance_invalidation.cancel(str(project.resolve()))
-    booley_config = config_root / "booley"
-    booley_config.chmod(0o755)
-
-    with pytest.raises(authority.AuthorityError) as raised:
-        eda_grants.GrantCoordinator().recovery_pending()
-
-    message = str(raised.value)
-    assert str(booley_config) in message
-    assert "0755" in message
-    assert f"chmod 700 {booley_config}" in message

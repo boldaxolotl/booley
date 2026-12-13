@@ -374,7 +374,7 @@ def main(argv: list[str]) -> int:
     parser = build_cli_parser(flow, CliInvocation())
     # The worktree chooses the Project: a selector would send the Job elsewhere.
     if tail_project_selections(parser, typed):
-        parser.error("the worktree chooses the Project; remove -C/--project/--work-dir")
+        parser.error("the worktree chooses the Project; remove -C/--project")
     try:
         request, _quiet = prepare_request(flow, typed, CliInvocation())
     except SystemExit as exit_request:

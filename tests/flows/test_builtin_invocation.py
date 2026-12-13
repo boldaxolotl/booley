@@ -34,6 +34,7 @@ from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import DuplicateTargetError
+from tests.adapter_call_support import adapter_call
 from tests.conftest import running_as_root
 from tests.flows.invocation_doubles import prepare_as, replace_run
 from tests.sandbox_venue_fake import place
@@ -130,7 +131,7 @@ def test_duplicate_target_fails_before_admission(
     )
     flow = flow_type()
 
-    result = flow.execute_cli(
+    result = adapter_call(flow).execute_cli(
         [
             "--target",
             "a",
@@ -154,7 +155,7 @@ def test_duplicate_target_fails_before_admission(
 
 
 @pytest.mark.parametrize("flow_type", FLOW_TYPES)
-@pytest.mark.parametrize("option,expected", [("--timeout-ms", 2500), ("--timeout", 2500000)])
+@pytest.mark.parametrize("option,expected", [("--timeout", 2500000)])
 def test_builtin_timeout_conversion(
     flow_type: type[BooleyFlow], option: str, expected: int
 ) -> None:
@@ -163,9 +164,12 @@ def test_builtin_timeout_conversion(
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "1.5", "nan", "words"])
-def test_builtin_timeout_rejects_non_positive_or_non_integer_values(value: str) -> None:
+def test_builtin_timeout_rejects_non_positive_or_non_integer_values(
+    value: str, capsys: pytest.CaptureFixture[str]
+) -> None:
     with pytest.raises(SystemExit):
-        LintFlow().parse_args(["--target", "demo", "--timeout-ms", value])
+        adapter_call(LintFlow()).parse_args(["--target", "demo", "--timeout-ms", value])
+    assert "must be a positive integer" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(("_flow_type", "name", "default_ms"), BUILTINS)
@@ -206,7 +210,9 @@ def test_builtin_pre_state_gate_validates_timeout_before_dry_run(
         "booley.flows.base.runtime_context.container_only_error", lambda _command: None
     )
 
-    result = LintFlow().execute_cli(["--target", "demo", "--work-dir", str(tmp_path), "--dry-run"])
+    result = adapter_call(LintFlow()).execute_cli(
+        ["--target", "demo", "--work-dir", str(tmp_path), "--dry-run"]
+    )
 
     assert result.exit_code == 2
     assert f"[flows.lint].{knob}" in result.outcome.report_text
@@ -262,7 +268,7 @@ def test_unusable_report_dir_is_refused_before_any_job_work(
             argv = ["--target", "t", "--work-dir", str(root), "--report-dir", str(report_dir)]
             refusal: BaseException | None = None
             try:
-                flow_type().execute_cli(argv)
+                adapter_call(flow_type()).execute_cli(argv)
             except BaseException as exc:  # noqa: BLE001 - anything but a refusal fails below
                 refusal = exc
             finally:
@@ -345,7 +351,7 @@ def test_cli_report_preserves_authored_repeated_target_argv(
     )
 
     with mock.patch.object(EndpointState, "admission", return_value=nullcontext(None)):
-        result = flow.execute_cli(argv)
+        result = adapter_call(flow).execute_cli(argv)
 
     report = json.loads((report_dir / "lint.json").read_text())
     assert result.outcome.detail["targets"] == ["a", "b", "c"]
@@ -443,7 +449,7 @@ def test_state_backed_flow_verdict_reaches_one_stream_once(
 ) -> None:
     flow = _VerdictLifecycleFlow(outcome, self_print=self_print)
 
-    execution = flow.execute_cli(["--target", "demo", "--work-dir", str(tmp_path)])
+    execution = adapter_call(flow).execute_cli(["--target", "demo", "--work-dir", str(tmp_path)])
 
     streams = dict(zip(("out", "err"), capsys.readouterr(), strict=True))
     assert execution.exit_code == outcome.exit_code
@@ -480,7 +486,7 @@ def test_state_backed_simulation_coverage_verdict_reaches_stdout(
     )
 
     with mock.patch.object(EndpointState, "admission", return_value=nullcontext(None)):
-        execution = flow.execute_cli(
+        execution = adapter_call(flow).execute_cli(
             ["--target", "demo", "--coverage", "--work-dir", str(tmp_path)]
         )
 
@@ -504,6 +510,7 @@ def test_builtin_dry_run_skips_admission_and_normal_persistence(
     logs_dir = tmp_path / "logs"
     report_dir = tmp_path / "reports"
     logs_dir.mkdir()
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("BOOLEY_STATE_FILE", str(state_file))
     monkeypatch.setenv("BOOLEY_LOGS_DIR", str(logs_dir))
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(logs_dir / ".runtime"))
@@ -519,15 +526,7 @@ def test_builtin_dry_run_skips_admission_and_normal_persistence(
     monkeypatch.setattr(EndpointState, "admission", spy_admission)
 
     execution = _DryLifecycleFlow(errors).execute_cli(
-        [
-            "--target",
-            "demo",
-            "--dry-run",
-            "--work-dir",
-            str(tmp_path),
-            "--report-dir",
-            str(report_dir),
-        ]
+        ["--target", "demo", "--dry-run", "--report-dir", str(report_dir)]
     )
 
     captured = capsys.readouterr()
@@ -558,10 +557,6 @@ def test_builtin_dry_run_skips_admission_and_normal_persistence(
     assert separator
     assert summary == ""
     assert json.loads(plan_text) == execution.outcome.detail
-    assert (
-        captured.err
-        == "booley: --work-dir is deprecated; use --project instead (removal after one compatibility release)\n"
-    )
     assert not list((logs_dir / ".runtime").glob("*.jsonl"))
     assert not (report_dir / "dry_contract.json").exists()
     assert not any(path.name == "report.json" for path in report_dir.rglob("*"))
@@ -573,7 +568,9 @@ def test_direct_dry_run_uses_project_data_default_without_numbering(
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
     flow = _DryLifecycleFlow()
 
-    execution = flow.execute_cli(["--target", "demo", "--dry-run", "--work-dir", str(tmp_path)])
+    execution = adapter_call(flow).execute_cli(
+        ["--target", "demo", "--dry-run", "--work-dir", str(tmp_path)]
+    )
 
     report_root = tmp_path / "build" / "flow-reports"
     assert execution.exit_code == 0
@@ -600,7 +597,7 @@ def test_flow_start_sweeps_what_older_versions_left(
         leftover.write_bytes(b"x\n")
 
     # The unknown Target fails after the gate, so only the gate's sweep can remove these.
-    LintFlow().execute_cli(["--target", "demo", "--work-dir", str(tmp_path)])
+    adapter_call(LintFlow()).execute_cli(["--target", "demo", "--work-dir", str(tmp_path)])
 
     assert not owned.exists()
     assert not registry.parent.exists()
@@ -620,6 +617,6 @@ def test_flow_start_survives_a_sweep_that_cannot_run(
     monkeypatch.setattr("booley.flows.base.sweep_leftovers", refuse)  # boundary: file lock
 
     with caplog.at_level("WARNING"):
-        LintFlow().execute_cli(["--target", "demo", "--work-dir", str(tmp_path)])
+        adapter_call(LintFlow()).execute_cli(["--target", "demo", "--work-dir", str(tmp_path)])
 
     assert "Could not remove files older Booley versions left" in caplog.text

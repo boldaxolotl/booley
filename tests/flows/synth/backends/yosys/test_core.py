@@ -19,6 +19,7 @@ from booley.flows.synth.backends.yosys import core as syn_core
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.flows.synth.mode import SynthMode
 from booley.flows.synth.timing import OpenRoadPpaSettings, StaTimingConfig
+from tests.adapter_call_support import adapter_call
 from tests.conftest import symlink_or_skip
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S
 
@@ -235,7 +236,7 @@ def test_abc_completes_under_a_long_job_tmpdir(tmp_path, monkeypatch):
     job_tmp.mkdir()
     monkeypatch.setenv("TMPDIR", str(job_tmp))
     flow = AsicSynthesizeFlow()
-    flow.parse_args(["--target", "dut", "--work-dir", str(tmp_path)])
+    adapter_call(flow).parse_args(["--target", "dut", "--work-dir", str(tmp_path)])
     flow.begin_invocation()
     # Only the Yosys stage: the converted source is written above, so sv2v is not needed.
     yosys = syn_make.StageCommand("yosys", syn_make.YOSYS_ARGV)

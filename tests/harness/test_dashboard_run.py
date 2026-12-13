@@ -151,8 +151,7 @@ def test_check_changes_no_environment_and_writes_nothing(tmp_path, capfd):
         return sorted(p.name for p in worktree.rglob("*") if not p.name.startswith(".coverage"))
 
     environment = dict(os.environ)
-    # --timeout-ms is a deprecated alias: an in-process parse would warn here and set the environment.
-    assert launch.check(worktree, "flow", "lint", ("--timeout-ms", "1000")).error == ""
+    assert launch.check(worktree, "flow", "lint", ("--timeout", "1s")).error == ""
     assert dict(os.environ) == environment
     assert listing() == []
     captured = capfd.readouterr()
@@ -195,7 +194,7 @@ def test_child_main_rejects_selector_and_help(tmp_path, monkeypatch, capsys):
     ("flow", "argv", "config", "expected"),
     [
         ("sim", ("--dry-run",), "", ("memory", True, None)),
-        ("synth", ("--timeout-ms", "5000"), "", ("memory", False, 5000)),
+        ("synth", ("--timeout", "5s"), "", ("memory", False, 5000)),
         ("synth", (), "[flows.synth]\ntimeout_ms = 60000\n", ("memory", False, 60_000)),
         ("synth", ("--dry-run",), "[flows.synth]\ntimeout_ms = 60000\n", ("memory", True, 60_000)),
         ("sim", (), "[flows.sim]\ntimeout_ms = 60000\n", ("memory", False, None)),

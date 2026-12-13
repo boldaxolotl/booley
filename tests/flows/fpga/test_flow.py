@@ -46,6 +46,7 @@ from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.runtime import resource_history
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle, TargetResolutionError
+from tests.adapter_call_support import adapter_call
 from tests.booley_checkouts_support import assert_booley_dir_classified
 from tests.canned_process_support import canned_command
 from tests.flows.fpga.vivado_fake import FakeVivado, write_fpga_project
@@ -227,7 +228,7 @@ def vivado(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeVivado:
 
 
 def _fpga_flow(project: Path, *args: str, targets: str = "default") -> FpgaImplFlow:
-    flow = FpgaImplFlow()
+    flow = adapter_call(FpgaImplFlow())
     flow.parse_args(
         [
             "--target",
@@ -2037,16 +2038,10 @@ def test_summary_failure_prints_once_on_stdout(
     sink = _TtyOut() if tty else io.StringIO()
     monkeypatch.setattr("sys.stdout", sink)
     capsys.readouterr()  # argument-parsing notices are not the report under test
+    monkeypatch.chdir(tmp_path)
 
     result = FpgaImplFlow().execute_cli(
-        [
-            "--target",
-            "default",
-            "--work-dir",
-            str(tmp_path),
-            "--report-dir",
-            str(tmp_path / "reports"),
-        ]
+        ["--target", "default", "--report-dir", str(tmp_path / "reports")]
     )
 
     printed = sink.getvalue()

@@ -2347,7 +2347,7 @@ def _test_reason(
     if verdict == "timeout":
         reason = detail or f"TIMEOUT: simulation exceeded {_timeout_ms(process)} ms"
         return (
-            f"{reason} (raise --timeout-ms or [flows.sim].timeout_ms "
+            f"{reason} (raise --timeout or [flows.sim].timeout_ms "
             "if the test legitimately needs longer)"
         )
     if termination != "completed" and detail:

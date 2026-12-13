@@ -24,6 +24,7 @@ from booley.mcp._endpoint_dispatch import params_to_argv
 from booley.mcp.base import McpToolResult
 from booley.runtime.agents import model_unavailable_error
 from booley.specialists.reviewer import ReviewerSpecialist
+from tests.adapter_call_support import adapter_call
 from tests.agent_call_fake import install_agent
 from tests.runtime.test_commit_export import commit_all, git
 
@@ -72,7 +73,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _reviewer(root: Path, monkeypatch: pytest.MonkeyPatch, args: list[str], output: str) -> Any:
-    reviewer = ReviewerSpecialist()
+    reviewer = adapter_call(ReviewerSpecialist())
     reviewer.parse_args(["--work-dir", str(root), *args])
     invoke = MagicMock(
         return_value=SimpleNamespace(output=output, captured_agent_capability_calls={})
@@ -479,7 +480,7 @@ def test_recheck_grants_only_scope_files_that_still_exist(
 
     monkeypatch.setattr("booley.specialists.specialist.isolated_agent_workspace", recording)
     install_agent(monkeypatch, {"verdicts": [verdict(ids[RESET], "fixed")]})
-    reviewer = ReviewerSpecialist()
+    reviewer = adapter_call(ReviewerSpecialist())
     reviewer.parse_args(["--work-dir", str(project), "--recheck", str(path)])
     result = reviewer._run()
 
@@ -869,7 +870,7 @@ def test_recheck_hashes_immutable_snapshot_after_fallback(
         )
     )
     try:
-        reviewer = ReviewerSpecialist()
+        reviewer = adapter_call(ReviewerSpecialist())
         reviewer.parse_args(["--work-dir", str(project), "--recheck", str(evidence)])
         result = reviewer._run()
     finally:

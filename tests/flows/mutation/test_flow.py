@@ -51,6 +51,7 @@ from booley.runtime.endpoint_execution import (
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import IncompatibleTargetError
+from tests.adapter_call_support import adapter_call
 from tests.canned_process_support import canned_command
 from tests.conftest import require_symlinks, symlink_or_skip
 from tests.flows.sim.launched_work import launched_environment, launched_work
@@ -136,7 +137,7 @@ def _make_endpoint(
             monkeypatch.setenv(k, v)
         if not state_file:
             monkeypatch.delenv("BOOLEY_STATE_FILE", raising=False)
-    endpoint = MutationFlow()
+    endpoint = adapter_call(MutationFlow())
     with patch.dict(os.environ, env):
         endpoint.parse_args(argv)
     if monkeypatch is not None:
@@ -324,7 +325,7 @@ def test_auto_dry_run_with_long_scope_paths_succeeds(tmp_path, monkeypatch):
     _patch_fake_simulation(monkeypatch)
     _make_endpoint(tmp_path, monkeypatch)  # the run's environment and Target top
 
-    result = MutationFlow().execute_cli(
+    result = adapter_call(MutationFlow()).execute_cli(
         [
             "--work-dir",
             str(tmp_path),

@@ -41,6 +41,7 @@ from booley.runtime.endpoint_execution import (
 )
 from booley.runtime.execution_records import RUNTIME_EXECUTION_ENV, ExecutionId
 from booley.runtime.runtime_context import RuntimeLocation
+from tests.adapter_call_support import adapter_call
 from tests.flows.run_root_removal_support import NEEDS_PROC, RemovalRun, wait_until
 from tests.memory_budget_support import fail_budget
 from tests.oom_events_support import rising_oom_events
@@ -733,7 +734,7 @@ def test_reviewer_reserves_fixed_memory_scaled_by_guide_fanout(
     ]
     for args, expected_mb in cases:
         reviewer = ReviewerSpecialist()
-        reviewer.parse_args(["--work-dir", str(tmp_path), *args])
+        adapter_call(reviewer).parse_args(["--work-dir", str(tmp_path), *args])
         with AdmissionGate(reviewer).enter() as context:
             (holder,) = _held(memory_runtime, job_slots.CLASS_MEMORY)
             assert holder.memory == job_slots.MemoryClaim(
@@ -776,7 +777,7 @@ def test_specialist_admission_and_run_never_read_or_write_resource_history(
     monkeypatch.setattr(resource_history, "append_records", forbid)
 
     reviewer = ReviewerSpecialist()
-    reviewer.parse_args(
+    adapter_call(reviewer).parse_args(
         [
             "--work-dir",
             str(tmp_path),

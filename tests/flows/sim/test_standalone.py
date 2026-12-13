@@ -18,6 +18,7 @@ from booley.flows.sim.flow import SimulateFlow
 # Private seam: the scanner is the lexical rule; the sweep only reports its result.
 from booley.flows.sim.standalone import _scan_hdl_declarations
 from booley.targets.domain import immutable_mapping
+from tests.adapter_call_support import adapter_call
 
 
 @pytest.fixture(autouse=True)
@@ -32,7 +33,7 @@ def _make_flow(tmp_path: Path, *, config: str = "", standalone: bool = True) -> 
         (booley_dir / "booley.toml").write_text(config, encoding="utf-8")
     env = os.environ.copy()
     env.update(BOOLEY_DIR=str(booley_dir), BOOLEY_SLUG="standalone-test")
-    flow = SimulateFlow()
+    flow = adapter_call(SimulateFlow())
     with patch.dict(os.environ, env):
         args = [
             "--work-dir",

@@ -15,6 +15,7 @@ from booley.mcp.base import McpToolResult
 from booley.mcp.flow_adapter import flow_schema
 from booley.mcp.registry import McpToolInfo
 from booley.specialists.specialist import Specialist
+from tests.adapter_call_support import adapter_call
 
 
 @pytest.fixture(autouse=True)
@@ -139,7 +140,7 @@ def test_host_refusal_precedes_reports_and_admission(tmp_path, monkeypatch):
         "booley.runtime.runtime_context.container_only_error",
         lambda command: f"use booley session enter -- {command}",
     )
-    endpoint = ProjectSpecialist()
+    endpoint = adapter_call(ProjectSpecialist())
     # The test is that neither hook is reached before the host refusal.
     for hook in ["_invoke_agent", "write_report"]:
         monkeypatch.setattr(endpoint, hook, Mock(side_effect=AssertionError(hook)))
@@ -152,7 +153,7 @@ def test_host_refusal_precedes_reports_and_admission(tmp_path, monkeypatch):
 def test_unusable_report_dir_is_refused_before_the_specialist_runs(tmp_path, sandbox, capsys):
     afile = tmp_path / "afile"
     afile.write_bytes(b"")
-    endpoint = ProjectSpecialist()
+    endpoint = adapter_call(ProjectSpecialist())
     for hook in ["_invoke_agent", "write_report"]:
         setattr(endpoint, hook, Mock(side_effect=AssertionError(hook)))
 
@@ -171,7 +172,7 @@ def test_module_gate_rejects_disabled_specialist(tmp_path, sandbox, capsys):
     data.mkdir()
     register_project_specialist(data)
     (data / "booley.toml").write_text("[specialists.project_review]\nenabled = false\n")
-    endpoint = ProjectSpecialist()
+    endpoint = adapter_call(ProjectSpecialist())
     assert endpoint.main(["--work-dir", str(tmp_path)]) == 2
     output = capsys.readouterr()
     assert "is disabled" in output.out + output.err
@@ -181,7 +182,7 @@ def test_module_gate_reports_retirement_before_admission(tmp_path, sandbox, caps
     data = tmp_path / ".booley"
     data.mkdir()
     (data / "booley.toml").write_text("[mcp_tools.project_review]\nenabled = false\n")
-    endpoint = ProjectSpecialist()
+    endpoint = adapter_call(ProjectSpecialist())
 
     assert endpoint.main(["--work-dir", str(tmp_path)]) == 2
     output = capsys.readouterr()
@@ -194,7 +195,7 @@ def test_reviewer_gate_rejects_misspelled_setting_before_admission(tmp_path, san
     data = tmp_path / ".booley"
     data.mkdir()
     (data / "booley.toml").write_text("[specialists.reveiwer]\nenabled = false\n")
-    endpoint = ReviewerSpecialist()
+    endpoint = adapter_call(ReviewerSpecialist())
 
     assert (
         endpoint.main(
@@ -233,7 +234,7 @@ def test_disabled_gate_uses_selected_project_config(
     else:
         root = root / "rtl"
         root.mkdir()
-    endpoint = ProjectSpecialist()
+    endpoint = adapter_call(ProjectSpecialist())
     assert endpoint.main(["--work-dir", str(root)]) == 2
     output = capsys.readouterr()
     assert "is disabled" in output.out + output.err
@@ -254,10 +255,11 @@ def test_listing_resolves_booley_directory_override(tmp_path, monkeypatch, capsy
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "1.5"])
-def test_positive_milliseconds(value):
+def test_positive_milliseconds(value, capsys):
     with pytest.raises(SystemExit) as error:
-        ProjectSpecialist().parse_args(["--timeout-ms", value])
+        adapter_call(ProjectSpecialist()).parse_args(["--timeout-ms", value])
     assert error.value.code == 2
+    assert "must be a positive integer" in capsys.readouterr().err
 
 
 def test_human_timeout_uses_seconds_and_preserves_no_abbreviations():
@@ -270,7 +272,7 @@ def test_human_timeout_uses_seconds_and_preserves_no_abbreviations():
 
 
 def test_project_params_round_up_without_a_floor(tmp_path):
-    endpoint = ProjectSpecialist()
+    endpoint = adapter_call(ProjectSpecialist())
     endpoint.parse_args(["--work-dir", str(tmp_path), "--timeout-ms", "1001"])
     # Each timeout check below is the only test of the rounding at its call site; the public
     # path would need a full agent run.
@@ -317,7 +319,7 @@ def test_real_public_and_module_execution_preserve_reports(
     monkeypatch.setattr(ProjectSpecialist, "_invoke_agent", model)
     project_data = tmp_path / ".booley"
     project_data.mkdir()
-    argv = ["--work-dir", str(tmp_path)]
+    argv = ["-C", str(tmp_path)]
     assert specialist_command([ProjectSpecialist.name, *argv], tmp_path) == verdict
     endpoint = ProjectSpecialist()
     monkeypatch.setattr("sys.argv", ["booley.specialists.project_review", *argv])
@@ -390,7 +392,7 @@ def test_empty_registry_and_load_failure(tmp_path, monkeypatch, capsys):
 def test_reviewer_review_call_rounds_up(tmp_path, monkeypatch):
     from booley.specialists.reviewer import ReviewerSpecialist
 
-    endpoint = ReviewerSpecialist()
+    endpoint = adapter_call(ReviewerSpecialist())
     endpoint.parse_args(
         [
             "--category",
@@ -430,7 +432,7 @@ def test_top_level_invalid_duration_is_rejected(tmp_path, route):
 def test_coverage_provider_preserves_minimum_and_rounding(tmp_path):
     from booley.specialists.coverage_analyst import CoverageAnalystSpecialist
 
-    endpoint = CoverageAnalystSpecialist()
+    endpoint = adapter_call(CoverageAnalystSpecialist())
     endpoint.parse_args(["--record", "coverage.json", "--timeout-ms", "1001"])
     # The coverage call's timeout rounding has no public path short of a full agent run.
     params = endpoint._coverage_agent_params(
@@ -463,7 +465,10 @@ def test_builtin_specialist_defaults_stay_seconds_for_watchdogs():
 def invoke_mcp(tmp_path, verdict):
     async def dispatch(_name, arguments, _source):
         assert arguments == {"work_dir": str(tmp_path)}
-        assert ProjectSpecialist().main(["--work-dir", arguments["work_dir"]]) == verdict
+        assert (
+            adapter_call(ProjectSpecialist()).main(["--work-dir", arguments["work_dir"]])
+            == verdict
+        )
         return []
 
     application = McpApplication(
@@ -480,19 +485,9 @@ def invoke_mcp(tmp_path, verdict):
     asyncio.run(application.call_tool(ProjectSpecialist.name, {"work_dir": str(tmp_path)}))
 
 
-@pytest.mark.parametrize(
-    ("alias", "replacement"), [("--work-dir", "--project"), ("--timeout-ms", "--timeout")]
-)
-def test_removed_specialist_alias_docs_keep_actionable_notices(
-    tmp_path, capsys, alias, replacement
-):
-    endpoint = ProjectSpecialist()
-    value = str(tmp_path) if alias == "--work-dir" else "1001"
-    endpoint.parse_args([alias, value])
-    if alias == "--timeout-ms":
-        assert endpoint.args.timeout_ms == 1001
-    else:
-        assert endpoint.args.work_dir == tmp_path
-    notice = capsys.readouterr().err
-    assert alias in notice
-    assert f"use {replacement} instead" in notice
+@pytest.mark.parametrize("alias", ["--work-dir", "--timeout-ms"])
+def test_removed_specialist_aliases_are_usage_errors(tmp_path, capsys, alias):
+    with pytest.raises(SystemExit) as error:
+        ProjectSpecialist().parse_args([alias, str(tmp_path)])
+    assert error.value.code == 2
+    assert f"unrecognized arguments: {alias}" in capsys.readouterr().err

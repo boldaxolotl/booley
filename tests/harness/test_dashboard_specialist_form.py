@@ -50,8 +50,6 @@ HIDDEN: dict[str, dict[str, str]] = {
     "reviewer": {
         "-C": "the worktree chooses the Project",
         "--project": "the worktree chooses the Project",
-        "--work-dir": "the worktree chooses the Project",
-        "--timeout-ms": "hidden alias of --timeout, which the form writes",
         "--report-dir": "the Job writes to its default report directory",
         "--transcript-dir": "the Job worker sets it beside job.log",
         "--dry-run": "a Job is a real run; Review already checks the command",
@@ -65,8 +63,6 @@ HIDDEN: dict[str, dict[str, str]] = {
     "coverage_analyst": {
         "-C": "the worktree chooses the Project",
         "--project": "the worktree chooses the Project",
-        "--work-dir": "the worktree chooses the Project",
-        "--timeout-ms": "hidden alias of --timeout, which the form writes",
         "--report-dir": "the Job writes to its default report directory",
         "--transcript-dir": "the Job worker sets it beside job.log",
     },

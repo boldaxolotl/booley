@@ -124,7 +124,7 @@ def _lint(project: Path, target: str, exit_code: int) -> dict:
             "booley.flows.lint",
             "--target",
             target,
-            "--work-dir",
+            "-C",
             "/work",
             "--report-dir",
             "/work/rep",

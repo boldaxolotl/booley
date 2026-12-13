@@ -30,6 +30,7 @@ from booley.runtime.runtime_context import RuntimeLocation
 from booley.targets.catalog import PreparedTargetSelection, TargetCatalog
 from booley.targets.domain import FuseSocError
 from tests import mcp_runner_fake
+from tests.adapter_call_support import adapter_call
 from tests.memory_budget_support import fail_budget, pin_budget
 from tests.sandbox_venue_fake import place
 
@@ -172,7 +173,9 @@ def invoke(entry, name, project, arguments=None):
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
             try:
                 # Builds the argv the MCP server builds, so both routes agree.
-                result = execute_cli(FLOWS[name](), _endpoint_dispatch.params_to_argv(params))
+                result = execute_cli(
+                    adapter_call(FLOWS[name]()), _endpoint_dispatch.params_to_argv(params)
+                )
                 code = result.exit_code
             except SystemExit as exc:
                 code = exc.code
@@ -363,7 +366,7 @@ def test_selection_notice_is_once_for_quiet_and_normal_calls(quiet, project, exe
     write_targets(project, "lint")
     flow = LintFlow()
     argv = ["--work-dir", str(project)] + (["--quiet"] if quiet else [])
-    result = flow.execute_cli(argv)
+    result = adapter_call(flow).execute_cli(argv)
     # A second publication must not print the notice again; only the endpoint
     # object can republish, no public entry point does.
     flow._publish_console_report(result.outcome)
@@ -388,7 +391,7 @@ def test_selection_notice_survives_preparation_failure(
     # Both refuse publicly before any EDA tool runs; only the CLI transport
     # sets `_cli_invocation`, and it spawns a process.
     flow._cli_invocation = CliInvocation(transport=True)
-    result = flow.execute_cli(["--work-dir", str(project), *argv])
+    result = adapter_call(flow).execute_cli(["--work-dir", str(project), *argv])
     captured = capsys.readouterr()
     assert result.exit_code == 2 and executed == []
     assert captured.err.count(notice) == 1 and captured.err.rstrip().endswith(notice)
@@ -480,7 +483,9 @@ def test_dry_run_notice_preserves_stdout_and_selection(project, executed, monkey
         target = ["--target", "chosen"] if explicit else []
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            result = LintFlow().execute_cli(["--work-dir", str(project), "--dry-run", *target])
+            result = adapter_call(LintFlow()).execute_cli(
+                ["--work-dir", str(project), "--dry-run", *target]
+            )
         assert result.exit_code == (2 if failed else 0)
         outputs.append(stdout.getvalue())
         assert ("--target omitted" in stderr.getvalue()) == (not explicit)
@@ -606,7 +611,9 @@ def test_the_run_preamble_refuses_in_one_order(shape, case, project, executed, m
         params["dry_run"] = True
 
     endpoint = MutationFlow() if mutation else FLOWS[flow]()
-    outcome = execute_cli(endpoint, _endpoint_dispatch.params_to_argv(params)).outcome
+    outcome = execute_cli(
+        adapter_call(endpoint), _endpoint_dispatch.params_to_argv(params)
+    ).outcome
 
     text = outcome.report_text
     assert (outcome.exit_code, executed) == (2, []), text

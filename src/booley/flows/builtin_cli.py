@@ -117,7 +117,6 @@ def prepare_request(
     quiet = vars(args).pop("_console_quiet")
     normalize_endpoint_args(args)
     normalize_target_arg(args)
-    flow.argument_adapter.normalize(args, parser)
     try:
         request = flow.request_type(**vars(args))
     except RequestFieldError as exc:

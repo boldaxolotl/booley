@@ -19,6 +19,7 @@ from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult
 from booley.runtime.job_records import JobRecord
 from booley.runtime.pid import capture_process_identity
 from booley.runtime.runtime_context import RuntimeLocation
+from tests.adapter_call_support import adapter_call
 from tests.booley_checkouts_support import linked_worktree
 from tests.conftest import symlink_or_skip
 from tests.flows.invocation_doubles import replace_run
@@ -129,7 +130,7 @@ def _start_lint(root: Path, monkeypatch: pytest.MonkeyPatch) -> ExecutionResult:
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
     flow = LintFlow()
     replace_run(monkeypatch, flow, lambda: EndpointOutcome(report_text="lint ok"))
-    return flow.execute_cli(["--target", "demo", "--work-dir", str(root)])
+    return adapter_call(flow).execute_cli(["--target", "demo", "--work-dir", str(root)])
 
 
 @pytest.mark.parametrize("where", ["main", "linked-worktree"])

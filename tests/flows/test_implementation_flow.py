@@ -27,6 +27,7 @@ from booley.flows.implementation_report import (
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
+from tests.adapter_call_support import adapter_call
 from tests.flows.test_implementation_report import _pair_plan
 from tests.time_budget import hang_guard_s
 
@@ -88,7 +89,7 @@ def _probe(tmp_path: Path | None = None, *args: str) -> Any:
     flow = _probe_class()()
     if tmp_path is not None:
         report_dir = str(tmp_path / "reports")
-        flow.parse_args(
+        adapter_call(flow).parse_args(
             ["--target", "new", "--work-dir", str(tmp_path), "--report-dir", report_dir, *args]
         )
         flow._implementation_reports = {}
@@ -235,7 +236,9 @@ def _two_targets_one_baseline(
 ) -> tuple[Any, list[Any], Path, list[str]]:
     """A real Flow with Targets ``a`` and ``b`` both paired with baseline ``old``."""
     flow = _FLOW_CLASSES[name]()
-    flow.parse_args(["--target", "a", "--work-dir", str(tmp_path), "--baseline", "v1"])
+    adapter_call(flow).parse_args(
+        ["--target", "a", "--work-dir", str(tmp_path), "--baseline", "v1"]
+    )
     worktree = tmp_path / "baseline-worktree"
     events: list[str] = []
 
