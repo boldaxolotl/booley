@@ -14,7 +14,7 @@ import pytest
 from booley.core.file_hash import file_sha256
 from booley.flows.sim.backends import cocotb_results
 from booley.flows.sim.build_session import SimulationBuildLeaseTimeoutError
-from booley.flows.sim.coverage_record_store import load_coverage_record
+from booley.flows.sim.coverage_sqlite import load_coverage_record
 from booley.flows.sim.execution.contract import (
     SimulationArtifactEvidence,
     SimulationTargetOutcome,

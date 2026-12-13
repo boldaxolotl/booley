@@ -12,8 +12,8 @@ import pytest
 from booley.core.directories import safe_rmtree
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.sim.coverage_progress import CoverageProgress
-from booley.flows.sim.coverage_record_store import load_coverage_record
 from booley.flows.sim.coverage_reference import REFERENCE_SCHEMA, resolve_coverage_record_reference
+from booley.flows.sim.coverage_sqlite import load_coverage_record
 from booley.flows.sim.execution import SimulationExecution
 from booley.flows.sim.execution.contract import SimulationOptions
 from booley.flows.sim.flow import SimulateFlow

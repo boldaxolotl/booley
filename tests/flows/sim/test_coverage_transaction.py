@@ -18,9 +18,8 @@ from booley.flows.sim.coverage_invocation import (
 from booley.flows.sim.coverage_json import coverage_mapping_document, freeze_coverage_mapping
 from booley.flows.sim.coverage_policy import CoverageCriterion, CoverageThreshold, coverage_metrics
 from booley.flows.sim.coverage_record import NO_DECLARED_INPUTS_FINGERPRINT, DurableTargetIdentity
-from booley.flows.sim.coverage_record_store import load_coverage_record
 from booley.flows.sim.coverage_source_gaps import GAP_CODE
-from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
+from booley.flows.sim.coverage_sqlite import load_coverage_record, open_coverage_sqlite_query
 from booley.flows.sim.coverage_transaction import CoverageTargetOutcome, run_coverage_target
 from booley.flows.sim.coverage_waivers import CoverageWaiverConfig, load_approved_waiver_set
 from booley.flows.sim.execution.contract import PreSimEvidence, SimulationOptions

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.flows.sim.coverage_json import content_digest
-from booley.flows.sim.coverage_point_query import CoverageRecordMetadata
+from booley.flows.sim.coverage_point_query_contract import CoverageRecordMetadata
 from booley.flows.sim.coverage_reference import (
     MAX_REFERENCE_BYTES,
     encode_coverage_record_reference,

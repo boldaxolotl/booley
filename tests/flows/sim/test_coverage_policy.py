@@ -497,10 +497,7 @@ def test_fingerprint_ignores_metric_authoring_order_and_numeric_spelling() -> No
 
 
 def test_fingerprint_is_independent_of_coverage_record_storage_version(tmp_path) -> None:
-    from booley.flows.sim.coverage_record_store import (
-        load_coverage_record,
-        publish_coverage_record,
-    )
+    from booley.flows.sim.coverage_sqlite import load_coverage_record, publish_coverage_record
     from tests.flows.sim.test_coverage_record import _valid_document
 
     document = _valid_document()

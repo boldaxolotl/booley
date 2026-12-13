@@ -10,7 +10,6 @@ import pytest
 
 from booley.flows.sim import coverage_reference
 from booley.flows.sim.coverage_record import CoverageRecordValidationError, DurableTargetIdentity
-from booley.flows.sim.coverage_record_store import publish_coverage_record
 from booley.flows.sim.coverage_reference import (
     MAX_REFERENCE_BYTES,
     CoverageRecordReference,
@@ -21,6 +20,7 @@ from booley.flows.sim.coverage_reference import (
     publish_coverage_record_reference,
     resolve_coverage_record_reference,
 )
+from booley.flows.sim.coverage_sqlite import publish_coverage_record
 from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
 from tests.flows.sim.coverage_record_test_support import (
     corrupt_coverage_record_with_invalid_thresholds,

@@ -334,7 +334,7 @@ def _targets_mcp_tool_def() -> dict[str, Any]:
 def _coverage_evidence_tool_def() -> dict[str, Any]:
     """Return the bound Coverage Analyst evidence-tool definition."""
     from booley.flows.sim.coverage_evidence import COVERAGE_POINT_REFERENCE_PATTERN
-    from booley.flows.sim.coverage_point_query import COVERAGE_POINT_QUERY_CONTRACT
+    from booley.flows.sim.coverage_point_query_contract import COVERAGE_POINT_QUERY_CONTRACT
 
     contract = COVERAGE_POINT_QUERY_CONTRACT
     return {
