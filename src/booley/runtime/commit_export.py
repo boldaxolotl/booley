@@ -26,14 +26,10 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
+from booley.core.booley_layout import configured_project_data_waiver_dirs, old_layout_error
 from booley.core.boundary import is_str_list, require_dict
-from booley.runtime.pinned_history import (
-    FileCommitError,
-    commit_config_dir,
-    raw_git,
-    tree_rows,
-    validate_pin,
-)
+from booley.core.config_paths import resolve_toml
+from booley.runtime.pinned_history import FileCommitError, raw_git, tree_rows, validate_pin
 
 CHECKOUT_ATTRIBUTES = ("text", "eol", "filter", "working-tree-encoding", "ident", "crlf")
 
@@ -41,6 +37,25 @@ CHECKOUT_ATTRIBUTES = ("text", "eol", "filter", "working-tree-encoding", "ident"
 _REGULAR_MODES = {b"100644", b"100755"}
 
 _FILE_TRANSFORM_ATTRIBUTES = ("filter", "working-tree-encoding")
+
+_LEGACY_CORES_NAMES: tuple[str, ...] = tuple(
+    old.rstrip("/")
+    for old, row in booley_dir_parts.MOVED_BOOLEY_DIR_PATHS.items()
+    if row == booley_dir_parts.CORES
+)
+
+_CONFIG_TOML_ROWS: tuple[booley_dir_parts.BooleyDirPath, ...] = (
+    booley_dir_parts.BOOLEY_TOML,
+    booley_dir_parts.PIPELINE_TOML,
+)
+
+_LEGACY_CONFIG_TOML_NAMES: tuple[str, ...] = tuple(
+    old.rstrip("/")
+    for old, row in booley_dir_parts.MOVED_BOOLEY_DIR_PATHS.items()
+    if row in _CONFIG_TOML_ROWS
+)
+
+_MoveRule = tuple[PurePosixPath, PurePosixPath, bool]
 
 
 class CommitExportError(ValueError):
@@ -273,15 +288,258 @@ def _require_new_destination(repository: Path, destination: Path) -> None:
 
 
 def _populate(repository: Path, commit: str, root: Path) -> tuple[SubmoduleDrift, ...]:
-    rows = _export_repository(repository, commit, root)
-    config_dir = commit_config_dir(repository, commit) or BOOLEY_DIR_NAME
-    toml_dir = root / config_dir
-    primary = toml_dir / "booley.toml"
-    toml_path = primary if primary.is_file() else toml_dir / "pipeline.toml"
-    selected = configured_submodule_paths(toml_path)
+    rows = _export_repository(repository, commit, root, is_project_root=True)
+    _normalize_exported_booley_dir(root, rows, commit)
+    booley_dir = root / BOOLEY_DIR_NAME
+    selected = (
+        configured_submodule_paths(resolve_toml(booley_dir))
+        if booley_dir.is_dir() and not booley_dir.is_symlink()
+        else None
+    )
     drift: list[SubmoduleDrift] = []
     _export_gitlinks(repository, rows, root, PurePosixPath(), selected, drift)
     return tuple(drift)
+
+
+def _refuse_unnormalizable_old_entries(rows: Mapping[bytes, bytes], commit: str) -> None:
+    """Refuse old-layout ``cores/`` and old-layout gitlinks before writing to disk."""
+    prefix = f"{BOOLEY_DIR_NAME}/"
+    booley_bytes = BOOLEY_DIR_NAME.encode("ascii")
+    for name, metadata in rows.items():
+        _mode, kind, _oid = metadata.split()
+        if name == booley_bytes and kind == b"commit":
+            raise CommitExportError(
+                f"commit {commit[:12]} keeps {BOOLEY_DIR_NAME} as a separate Git submodule; "
+                f"pick a commit after {BOOLEY_DIR_NAME}/ was committed directly in the Project "
+                "repository"
+            )
+        decoded = os.fsdecode(name)
+        if not decoded.startswith(prefix):
+            continue
+        rel = decoded[len(prefix) :]
+        for legacy in _LEGACY_CORES_NAMES:
+            if rel == legacy or rel.startswith(f"{legacy}/"):
+                raise CommitExportError(
+                    f"commit {commit[:12]} keeps {BOOLEY_DIR_NAME}/{legacy}/ in the old Booley "
+                    f"Directory layout; pick a commit after the move to {BOOLEY_DIR_NAME}/config/"
+                )
+        rel_path = PurePosixPath(rel)
+        if kind == b"commit" and booley_dir_parts.current_relative_path(rel_path) != rel_path:
+            raise CommitExportError(
+                f"commit {commit[:12]} keeps submodule {decoded} in the old Booley Directory "
+                f"layout; pick a commit after the move to {BOOLEY_DIR_NAME}/config/"
+            )
+
+
+def _refuse_escaping_config_tomls(root: Path, booley_dir: Path, commit: str) -> None:
+    """Refuse any committed config TOML symlink that resolves outside the export."""
+    resolved_root = root.resolve()
+    candidates = (
+        *(row.under(booley_dir) for row in _CONFIG_TOML_ROWS),
+        *(booley_dir / name for name in _LEGACY_CONFIG_TOML_NAMES),
+    )
+    for path in candidates:
+        if path.exists() and not path.resolve().is_relative_to(resolved_root):
+            raise CommitExportError(
+                f"commit {commit[:12]} redirects {BOOLEY_DIR_NAME}/ config outside the export"
+            )
+
+
+def _refuse_waiver_gitlinks(
+    waiver_dirs: tuple[PurePosixPath, ...], rows: Mapping[bytes, bytes], commit: str
+) -> None:
+    """Refuse gitlinks under ``.booley/`` covered by a configured waiver directory."""
+    if not waiver_dirs:
+        return
+    prefix = f"{BOOLEY_DIR_NAME}/"
+    for name, metadata in rows.items():
+        if metadata.split()[1] != b"commit":
+            continue
+        decoded = os.fsdecode(name)
+        if not decoded.startswith(prefix):
+            continue
+        rel = PurePosixPath(decoded[len(prefix) :])
+        if any(
+            rel == wd
+            or rel.is_relative_to(wd)
+            or (wd.parts[0] != "config" and wd.is_relative_to(rel))
+            for wd in waiver_dirs
+        ):
+            raise CommitExportError(
+                f"commit {commit[:12]} keeps waiver submodule {decoded} in the old Booley "
+                f"Directory layout; pick a commit after the move to {BOOLEY_DIR_NAME}/config/"
+            )
+
+
+def _refuse_unnormalizable_waiver_entries(
+    booley_dir: Path, waiver_dirs: tuple[PurePosixPath, ...], commit: str
+) -> None:
+    """Refuse old-layout waiver paths blocked by a committed symlink or non-directory."""
+    for wd in waiver_dirs:
+        if wd.parts[0] == "config":
+            continue
+        current = booley_dir
+        for part in wd.parts:
+            current = current / part
+            if not os.path.lexists(current):
+                break
+            if current.is_symlink() or not current.is_dir():
+                raise CommitExportError(
+                    f"commit {commit[:12]} keeps {BOOLEY_DIR_NAME}/{wd.as_posix()} as a symlink "
+                    f"or non-directory in the old Booley Directory layout; pick a commit after "
+                    f"the move to {BOOLEY_DIR_NAME}/config/"
+                )
+
+
+def _map_moved_path(rel: PurePosixPath, move_rules: tuple[_MoveRule, ...]) -> PurePosixPath:
+    """Map *rel* through deepest-first *move_rules*, returning on the first covering rule."""
+    for old_rel, new_rel, is_dir_rule in move_rules:
+        if rel == old_rel:
+            return new_rel
+        if is_dir_rule and rel.is_relative_to(old_rel):
+            return new_rel / rel.relative_to(old_rel)
+    return rel
+
+
+def _collect_retargeted_links(
+    booley_dir: Path, move_rules: tuple[_MoveRule, ...]
+) -> list[tuple[Path, str]]:
+    """Compute new relative targets for symlinks inside *booley_dir* before entries move."""
+    retargets: list[tuple[Path, str]] = []
+    for dirpath, dirnames, filenames in os.walk(booley_dir, followlinks=False):
+        for name in (*dirnames, *filenames):
+            entry = Path(dirpath) / name
+            if not entry.is_symlink():
+                continue
+            raw_target = entry.readlink()
+            if raw_target.is_absolute():
+                continue
+            old_rel = PurePosixPath(*entry.relative_to(booley_dir).parts)
+            new_rel = _map_moved_path(old_rel, move_rules)
+            old_resolved = Path(os.path.normpath(entry.parent / raw_target))
+            if old_resolved.is_relative_to(booley_dir):
+                target_old_rel = PurePosixPath(*old_resolved.relative_to(booley_dir).parts)
+                mapped_target = _map_moved_path(target_old_rel, move_rules)
+                if mapped_target == target_old_rel:
+                    mapped_target = booley_dir_parts.current_relative_path(target_old_rel)
+                target_new_path = booley_dir / mapped_target
+            else:
+                target_new_path = old_resolved
+            new_link_path = booley_dir / new_rel
+            new_target = PurePosixPath(
+                *Path(os.path.relpath(target_new_path, new_link_path.parent)).parts
+            ).as_posix()
+            if new_target != raw_target.as_posix():
+                retargets.append((new_link_path, new_target))
+    return retargets
+
+
+def _ensure_real_directory(booley_dir: Path, directory: Path, commit: str) -> None:
+    """Create *directory* under *booley_dir*, refusing any symlink or non-directory component."""
+    current = booley_dir
+    for part in directory.relative_to(booley_dir).parts:
+        current = current / part
+        if current.is_symlink():
+            rel = current.relative_to(booley_dir).as_posix()
+            raise CommitExportError(
+                f"commit {commit[:12]} cannot normalize {BOOLEY_DIR_NAME}/ through committed "
+                f"symlink {BOOLEY_DIR_NAME}/{rel}"
+            )
+        if os.path.lexists(current):
+            if not current.is_dir():
+                rel = current.relative_to(booley_dir).as_posix()
+                raise CommitExportError(
+                    f"commit {commit[:12]} cannot normalize {BOOLEY_DIR_NAME}/: "
+                    f"{BOOLEY_DIR_NAME}/{rel} is not a directory"
+                )
+        else:
+            current.mkdir()
+
+
+def _move_normalized_entry(booley_dir: Path, source: Path, target: Path, commit: str) -> None:
+    """Move *source* to *target* inside *booley_dir*, merging disjoint dirs and refusing collisions."""
+    if not os.path.lexists(target):
+        source.rename(target)
+        return
+    if not source.is_symlink() and source.is_dir() and not target.is_symlink() and target.is_dir():
+        for child in sorted(source.iterdir()):
+            _move_normalized_entry(booley_dir, child, target / child.name, commit)
+        source.rmdir()
+        return
+    rel = target.relative_to(booley_dir).as_posix()
+    raise CommitExportError(
+        f"commit {commit[:12]} has both old and new paths colliding at {BOOLEY_DIR_NAME}/{rel}"
+    )
+
+
+def _prune_empty_parents(directory: Path, *, stop: Path) -> None:
+    """Remove empty old container directories up to (not including) *stop*."""
+    current = directory
+    while current != stop and current.is_relative_to(stop):
+        if any(current.iterdir()):
+            break
+        current.rmdir()
+        current = current.parent
+
+
+def _apply_retargeted_links(retargets: list[tuple[Path, str]]) -> None:
+    for link_path, new_target in retargets:
+        link_path.unlink()
+        link_path.symlink_to(
+            new_target,
+            target_is_directory=Path(os.path.normpath(link_path.parent / new_target)).is_dir(),
+        )
+
+
+def _normalize_exported_booley_dir(root: Path, rows: Mapping[bytes, bytes], commit: str) -> None:
+    """Normalize an exported old-layout ``.booley/`` to the current layout before overlays."""
+    booley_dir = Path(os.path.normpath(root / BOOLEY_DIR_NAME))
+    if booley_dir.is_symlink() or not booley_dir.is_dir():
+        return
+    if booley_dir_parts.CONFIG_FOLDER.under(booley_dir).is_symlink():
+        raise CommitExportError(
+            f"commit {commit[:12]} cannot normalize {BOOLEY_DIR_NAME}/ through committed "
+            f"symlink {BOOLEY_DIR_NAME}/config"
+        )
+    _refuse_escaping_config_tomls(root, booley_dir, commit)
+    waiver_dirs = tuple(PurePosixPath(d) for d in configured_project_data_waiver_dirs(booley_dir))
+    _refuse_waiver_gitlinks(waiver_dirs, rows, commit)
+    _refuse_unnormalizable_waiver_entries(booley_dir, waiver_dirs, commit)
+    error = old_layout_error(booley_dir)
+    if error is None:
+        return
+    if error.ambiguous_waiver_dirs:
+        dirs = ", ".join(error.ambiguous_waiver_dirs)
+        raise CommitExportError(
+            f"commit {commit[:12]} has ambiguous [coverage.waivers] directory ({dirs}) in the "
+            f"old Booley Directory layout; pick a commit after the move to {BOOLEY_DIR_NAME}/config/"
+        )
+    if error.collisions:
+        first = error.destination(error.collisions[0]).pattern.rstrip("/")
+        raise CommitExportError(
+            f"commit {commit[:12]} has both old and new paths colliding at {BOOLEY_DIR_NAME}/{first}"
+        )
+    ordered = sorted(
+        error.remaining, key=lambda old: (-len(PurePosixPath(old.rstrip("/")).parts), old)
+    )
+    move_rules: tuple[_MoveRule, ...] = tuple(
+        (
+            PurePosixPath(old.rstrip("/")),
+            PurePosixPath(error.destination(old).pattern.rstrip("/")),
+            old.endswith("/"),
+        )
+        for old in ordered
+    )
+    retargets = _collect_retargeted_links(booley_dir, move_rules)
+    for old in ordered:
+        source = booley_dir / old.rstrip("/")
+        if not os.path.lexists(source):
+            continue
+        target = error.destination(old).under(booley_dir)
+        _ensure_real_directory(booley_dir, target.parent, commit)
+        _move_normalized_entry(booley_dir, source, target, commit)
+        _prune_empty_parents(source.parent, stop=booley_dir)
+    _apply_retargeted_links(retargets)
 
 
 def require_real_placement(root: Path, place: Path) -> None:
@@ -303,9 +561,13 @@ def require_real_placement(root: Path, place: Path) -> None:
         raise CommitExportError(f"Booley Directory placement {place} escapes the export")
 
 
-def _export_repository(repository: Path, commit: str, destination: Path) -> dict[bytes, bytes]:
+def _export_repository(
+    repository: Path, commit: str, destination: Path, *, is_project_root: bool = False
+) -> dict[bytes, bytes]:
     """One repository's tree at *commit*, refusing collisions and transformations first."""
     rows = tree_rows(repository, commit)
+    if is_project_root:
+        _refuse_unnormalizable_old_entries(rows, commit)
     _refuse_case_collisions(rows)
     attrs = pinned_attributes(repository, commit, list(rows))
     transformed = transformed_path(attrs)

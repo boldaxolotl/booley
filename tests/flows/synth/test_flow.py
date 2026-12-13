@@ -5251,3 +5251,65 @@ def test_stored_synth_baseline_matches_a_fresh_run(
     status = [r["implementation"]["comparison"]["baseline"]["status"] for r in (seed, rerun)]
     assert [(s["passed"], s["failure_reasons"]) for s in status] == [(True, [])] * 2
     assert (rerun["baseline"]["reused"], len(runs)) == (False, 2)
+
+
+def test_synth_baseline_old_layout_config_and_cores_refusal(
+    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.flows.test_baseline_worktree import (
+        _commit_all,
+        _git,
+        _isolate_tmpdir,
+        _make_baseline_topology_project,
+    )
+
+    temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
+    project, _, _ = _make_baseline_topology_project(tmp_path, "plain")
+    (project / ".booley/config/booley.toml").unlink()
+    (project / ".booley/config").rmdir()
+    (project / ".booley/booley.toml").write_bytes((_REUSE_TOML + _ICG_WAIVED).encode("utf-8"))
+    _git(project, "add", "-f", ".booley/booley.toml")
+    _commit_all(project, "old waived")
+    old_waived = _git(project, "rev-parse", "HEAD")
+    (project / ".booley/booley.toml").write_bytes(_REUSE_TOML.encode("utf-8"))
+    _commit_all(project, "old unwaived")
+    old_unwaived = _git(project, "rev-parse", "HEAD")
+    (project / ".booley/cores").mkdir()
+    (project / ".booley/cores/top.core").write_bytes(b"CAPI=2:\nname: x:ip:top:1\n")
+    _git(project, "add", "-f", ".booley/cores/top.core")
+    _commit_all(project, "old with cores")
+    old_cores = _git(project, "rev-parse", "HEAD")
+    _git(project, "rm", "-q", "-rf", ".booley")
+    (project / ".booley/config").mkdir(parents=True)
+    (project / ".booley/config/booley.toml").write_bytes(_REUSE_TOML.encode("utf-8"))
+    _git(project, "add", "-f", ".booley/config/booley.toml")
+    _commit_all(project, "migrated")
+
+    synth_cli.project = project
+    monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
+    synth_cli.configure_for_real(monkeypatch, tmp_path / "pdk")
+    structure = {"structure_dut.txt": _only_structure(_SV2V_STRUCTURE, "icg_wrap/")}
+    synth_cli.tool_output = lambda argv: (
+        (_ok(), structure)
+        if argv[-1] == "structure.ys"
+        else (_ok(), _yosys_outputs("Chip area for top module dut: 36.176\n  8 - $_DLATCH_P_\n"))
+    )
+
+    for rev, today_toml, expect_base, expect_cand, tag in (
+        (old_waived, _REUSE_TOML, True, False, "old-waives"),
+        (old_unwaived, _REUSE_TOML + _ICG_WAIVED, False, True, "today-waives"),
+    ):
+        (project / ".booley/config/booley.toml").write_bytes(today_toml.encode("utf-8"))
+        out = synth_cli.run("--baseline", rev, "--no-cache", "--report-dir", str(project / tag))
+        assert out.exit_code == (EXIT_SUCCESS if expect_cand else EXIT_FAILURE), out.report_text
+        report = json.loads((project / tag / "synth_lite.json").read_text("utf-8"))
+        assert (
+            report["implementation"]["comparison"]["baseline"]["status"]["passed"] is expect_base
+        )
+        assert report["implementation"]["status"]["passed"] is expect_cand
+
+    synth_cli.commands.clear()
+    refused = synth_cli.run("--baseline", old_cores)
+    assert refused.exit_code == EXIT_ERROR
+    assert old_cores[:12] in refused.report_text and "after the move" in refused.report_text
+    assert synth_cli.commands == [] and list(temp_root.iterdir()) == []
