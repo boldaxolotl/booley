@@ -448,19 +448,19 @@ Try:
       `build_trees_days = 1` run, plus unstamped
       `.booley/build/edalize/synth/qa_unstamped/` (with
       `.locks/qa_unstamped.lock` and no `.last-used` stamp).
-    - `job_logs` sessions (`job_logs_days`): an expired
+    - `common/job_logs/` sessions (`job_logs_days`): an expired
       `.booley/common/job_logs/qa-expired/` in the Main Booley Directory (all
       file and folder mtimes `> 2` days old); protected backdated
       `.booley/common/job_logs/qa-protected/` holding a stored Measurement Run
       (`<job>/common/measurements/`) or an active running Job record under
-      `.runtime/jobs/`.
+      `qa-protected/.runtime/jobs/`.
   - Invalid `[retention]`: set an invalid value (for example,
     `flow_reports_days = -1`, an unknown key, or a non-integer); confirm
     `booley doctor` fails (exit 1) naming the invalid `[retention]` key and
-    stating that old Flow output and `job_logs` sessions are not deleted; run
-    `booley flow lint --target lint_uart` (real Flow start, not `--dry-run`)
-    and confirm the Flow runs normally and deletes none of the staged expired
-    folders.
+    stating that old Flow output and `common/job_logs/` sessions are not
+    deleted; run `booley flow lint --target lint_uart` (real Flow start, not
+    `--dry-run`) and confirm the Flow runs normally and deletes none of the
+    staged expired folders.
   - Independent `0`-day disable for reports (`flow_reports_days = 0`,
     `build_trees_days = 1`, `job_logs_days = 1`): confirm `booley doctor`
     passes clean; backdate `.booley/build/edalize/lint/.locks/lint_uart.last-used`
@@ -482,7 +482,7 @@ Try:
     protected active/locked `lint` run, backdated `synth.json` (or `sim.json`,
     unchanged bytes), `invocation-qa-active/`, and
     `common/job_logs/qa-protected/` are preserved.
-  - Independent `0`-day disable for `job_logs` (`flow_reports_days = 1`,
+  - Independent `0`-day disable for `common/job_logs/` (`flow_reports_days = 1`,
     `build_trees_days = 1`, `job_logs_days = 0`): restage an expired finished
     `lint` report run (with `report.json`, mtimes `> 2` days old, and a
     higher-numbered sibling), an expired transcript
