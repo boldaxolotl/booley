@@ -1605,7 +1605,7 @@ def _workload(reports: Path, selector: str) -> dict[str, object]:
 
 def test_no_waivers_reports_raw(tmp_path, monkeypatch):
     _prepare_sim_custom_project(tmp_path, monkeypatch)
-    _configure_waiver_directory(tmp_path, "config/booley.toml")
+    _configure_waiver_directory(tmp_path, "booley.toml")
 
     def run(name: str, **options):
         _coverage(
@@ -1650,7 +1650,7 @@ def test_absent_waiver_directory_is_evaluated_and_an_invalid_one_blocks(tmp_path
     assert "No waivers found" in absent.outcome.report_text
     assert "missing-waivers" in absent.outcome.report_text
 
-    _configure_waiver_directory(tmp_path, "config/booley.toml")
+    _configure_waiver_directory(tmp_path, "booley.toml")
     blocked = run("default")
     assert blocked.exit_code == 2
     assert _coverage_evaluation_status(tmp_path / "default", "sim_0") == "blocked"

@@ -311,7 +311,7 @@ def _waiver_project(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (data / "config" / "booley.toml").write_bytes(
         b'[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "waivers"\n'
     )
-    path = data / "waivers" / _WAIVER_FILE
+    path = data / "config" / "waivers" / _WAIVER_FILE
     path.parent.mkdir(parents=True)
     return path
 

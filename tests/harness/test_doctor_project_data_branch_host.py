@@ -160,7 +160,7 @@ def test_common_state_the_project_repository_tracks_is_not_reported(tmp_path, mo
 
 @pytest.mark.parametrize(
     "stray",
-    ["runtime/stray.json", None, "coverage-waivers/w.toml"],
+    ["runtime/stray.json", None, "config/coverage-waivers/w.toml"],
     ids=["unclassified", "classified-only", "waiver-directory"],
 )
 def test_unclassified_path_in_worktree_booley_directory_warns(tmp_path, monkeypatch, stray):
