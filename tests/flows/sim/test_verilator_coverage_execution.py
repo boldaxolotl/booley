@@ -712,8 +712,11 @@ def test_pre_sim_cannot_mutate_authenticated_coverage_surfaces(
         "hook_evidence": hook_path,
     }
     generated = {"image": "Vcounter_tb", "build_input": "target.eda.yml"}
+    # Scope find to .booley/build so it does not walk tmp_path while
+    # JobResourceMonitor creates and renames .common.*.tmp into common/.
+    build_dir = tmp_path / ".booley" / "build"
     command = (
-        f"find {shlex.quote(str(tmp_path))} -name {generated[surface]} -exec "
+        f"find {shlex.quote(str(build_dir))} -name {generated[surface]} -exec "
         "sh -c 'printf changed >> \"$1\"' _ {} \\;"
         if surface in generated
         else f"printf changed >> {shlex.quote(str(paths[surface]))}"
