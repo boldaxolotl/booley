@@ -42,6 +42,7 @@ from booley.flows.sim.runtime_inputs import (
     materialize_simulation_record_runtime_inputs,
     safe_runtime_relative,
 )
+from booley.runtime.endpoint_execution import work_item_oom_kill_reason
 from booley.runtime.supervised_execution import current_supervised_execution
 
 from .codec import (
@@ -1005,7 +1006,28 @@ def bundle_result(
             if artifact.kind == "trace"
             for warning in artifact.warnings
         ),
+        error_diagnostics=_batch_error_diagnostics(outcome, observations),
     )
+
+
+def _batch_error_diagnostics(
+    outcome: SimulationTargetOutcome, observations: list[dict[str, object]]
+) -> tuple[dict[str, str], ...]:
+    if (
+        not outcome.passed
+        and outcome.infrastructure_failure is None
+        and observations
+        and _result_grade(observations) == "pass"
+        and bool(work_item_oom_kill_reason())
+    ):
+        return (
+            {
+                "code": "batch_execution_failed",
+                "pointer": "",
+                "message": "Simulation batch did not complete successfully.",
+            },
+        )
+    return ()
 
 
 def _named_observations(
@@ -1033,6 +1055,7 @@ def simulation_result(
     runtime_inputs: list[dict[str, object]] | None = None,
     diagnostics: tuple[str, ...] = (),
     trace_warnings: tuple[str, ...] = (),
+    error_diagnostics: Sequence[Mapping[str, str]] = (),
     grade: str | None = None,
 ) -> SimulationResult:
     """Build the terminal simulation result for a completed run.
@@ -1055,7 +1078,7 @@ def simulation_result(
         "runtime_inputs": runtime_inputs or [],
         "observations": observations,
         "grade": grade or _result_grade(observations),
-        "diagnostics": _result_diagnostics(diagnostics, trace_warnings),
+        "diagnostics": _result_diagnostics(diagnostics, trace_warnings, error_diagnostics),
         "evidence": [
             *evidence,
             *request.bundle_store.pre_sim_references(request.attempt_directory),
@@ -1065,18 +1088,34 @@ def simulation_result(
 
 
 def _result_diagnostics(
-    diagnostics: tuple[str, ...], trace_warnings: tuple[str, ...]
+    diagnostics: tuple[str, ...],
+    trace_warnings: tuple[str, ...],
+    error_diagnostics: Sequence[Mapping[str, str]] = (),
 ) -> list[dict[str, object]]:
-    """The Result's warning diagnostics: persistence notes, then the waveform's conversion warnings."""
+    """The Result's diagnostics: persistence notes, waveform warnings, then item errors."""
     entries = [
         ("artifact_persistence" if item.startswith("artifact_persistence:") else "execution", item)
         for item in diagnostics
     ]
     entries.extend((TRACE_WARNING_CODE, warning) for warning in trace_warnings)
-    return [
+    result: list[dict[str, object]] = [
         {"severity": "warning", "code": code, "pointer": "", "message": _bounded_reason(message)}
         for code, message in entries
     ]
+    result.extend(
+        {
+            "severity": "error",
+            "code": str(item["code"]),
+            "pointer": str(item.get("pointer", "")),
+            "message": _bounded_error_message(str(item["message"])),
+        }
+        for item in error_diagnostics
+    )
+    return result
+
+
+def _bounded_error_message(text: str, limit: int = 1536) -> str:
+    return text.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
 
 
 def _result_grade(observations: list[dict[str, object]]) -> str:
