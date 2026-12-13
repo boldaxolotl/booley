@@ -157,8 +157,8 @@ def test_catalog_route_reports_the_live_catalog_without_an_mcp_session(
 
     if case == "discovery-error":
         # A Project endpoint that fails to import: the live discovery reports it.
-        (catalog_dir / "mcp_tools").mkdir()
-        (catalog_dir / "mcp_tools" / "broken.py").write_text(
+        (catalog_dir / "config" / "mcp_tools").mkdir(parents=True, exist_ok=True)
+        (catalog_dir / "config" / "mcp_tools" / "broken.py").write_text(
             "raise RuntimeError('broken endpoint boom')\n"
             "class Broken(McpTool):\n"
             "    name = 'broken_check'\n"

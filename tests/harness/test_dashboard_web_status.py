@@ -214,7 +214,7 @@ def _setup_measurement_case(
         # What an older release stored where ``.booley`` was also its own repository.
         nested = world.wt / ".booley"
         git(nested, "init", "-q")
-        git(nested, "add", "booley.toml")
+        git(nested, "add", "config/booley.toml")
         git(nested, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "r")
         _write_measurement(
             world.booley,

@@ -88,12 +88,12 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     (main / "base.txt").write_bytes(b"base\n")
     git(main, "add", "base.txt")
     git(main, "commit", "-qm", "base")
-    (main / ".booley").mkdir()
+    (main / ".booley" / "config").mkdir(parents=True)
     other = main / ".booley" / "common" / "worktrees" / "other"
     git(main, "worktree", "add", "-q", "-b", "booley/other", str(other), "HEAD")
     wt = tmp_path / "wt"
     git(main, "worktree", "add", "-q", "-b", "booley/wt", str(wt), "HEAD")
-    (wt / ".booley").mkdir()
+    (wt / ".booley" / "config").mkdir(parents=True)
     cgroup = tmp_path / "cgroup"
     cgroup.mkdir()
     for name, text in (

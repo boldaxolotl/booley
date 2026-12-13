@@ -762,8 +762,8 @@ def test_external_booley_dir_repository_is_normalized(tmp_path, monkeypatch):
     data = _repo(
         tmp_path / "data",
         None,
-        {"hooks/post-setup.sh": b"#!/bin/sh\nset -u\n"},
-        crlf=("hooks/post-setup.sh",),
+        {"config/hooks/post-setup.sh": b"#!/bin/sh\nset -u\n"},
+        crlf=("config/hooks/post-setup.sh",),
     )
     hook = data / "config" / "hooks" / "post-setup.sh"
     assert b"\r\n" in hook.read_bytes()

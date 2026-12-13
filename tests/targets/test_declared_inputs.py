@@ -250,7 +250,7 @@ def _pre_sim_project(tmp_path: Path, *, linked: bool) -> tuple[Path, Path]:
     project = tmp_path / "project"
     project.mkdir()
     data = tmp_path / "booley-data" if linked else project / ".booley"
-    _write(data, "hooks/x.sh")
+    _write(data, "config/hooks/x.sh")
     # A Versioned Booley Directory is a nested repository in the plain layout too.
     (data / ".git").mkdir()
     if linked:
