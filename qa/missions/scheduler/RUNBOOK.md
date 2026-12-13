@@ -22,8 +22,8 @@ points. The mission says what to exercise; this file says exactly how.
 3. Run every command through `booley session enter -- ...` from the host.
    For several Jobs at once, start each in its own host shell (backgrounded,
    its output in a file under the run directory) and note the start times.
-4. Keep a copy of the staged `booley.toml` before area 2; every fragment below
-   is undone by copying it back.
+4. Keep a copy of the staged `booley.toml` before area 1's config edits; every
+   fragment below is undone by copying it back.
 
 ## Fixtures
 
@@ -74,8 +74,8 @@ why the build was or was not reused; check it rebuilt. Revert with
 
 ## Configuration fragments
 
-Add each fragment to the staged `.booley/booley.toml`, and remove it when its
-step ends.
+Add each fragment to the staged `.booley/config/booley.toml`, and remove it
+when its step ends.
 
 | Name | Fragment | Use |
 |---|---|---|
@@ -84,6 +84,8 @@ step ends.
 | `retired` | `[jobs]` `max_heavy = 2`, `heavy_memory = "22g"`, `max_light = 4`, `queue_max = 8` and `memory_budget = "20g"`; for the one-key-at-a-time step, one of them | Retired keys, refused with a fix hint |
 | `seats` | Remove `[jobs.seats]`; then `vivado = 0`, `vivado = "x"`, `unknown_tool = 1` under `[jobs.seats]`, and `[jobs] seats = 1` | Seat Cap values, good and bad |
 | `sandbox-oom` | `[sandbox]` `memory = "12g"`; restart the Session as `docs/user/SANDBOX.md` says, and set it back to `"28g"` after area 6 | Real OOM kills without squeezing the host |
+| `swap-zero` | `[sandbox]` `swap = "0"` (keeping `memory = "28g"`); run `booley session refresh` on the host, check `memory.swap.max` and a Job's `budget_mb`, then restore `booley.toml` and run `booley session refresh` | Disable swap and lower the Memory Budget by a quarter of `memory` when the host has positive swap and a readable, positive baseline `memory.swap.max` |
+| `swap-over-host` | `[sandbox]` `swap = "999g"` (or any size above `/proc/meminfo` `SwapTotal`, keeping `memory = "28g"`); run `booley doctor` in the Sandbox, then restore `booley.toml` | Trigger Doctor's `sandbox.swap-unbacked` warning |
 
 ## Where to look
 
@@ -97,6 +99,7 @@ step ends.
 | Verilator parallelism | The build log, or `ps` during the build: the `make` command line's `-j<N>` |
 | Cores | `nproc` in the Sandbox, and `/sys/fs/cgroup/cpu.max` |
 | Host health | `free -g` and `vmstat 5` on the host during areas 3, 6 and 12 |
+| Swap limits and host swap | `/sys/fs/cgroup/memory.swap.max` in the Sandbox (`0` under `swap = "0"`, up to `min(memory / 4, host swap)` by default; absent when swap accounting is off) and `SwapTotal` in `/proc/meminfo` (the Docker host's swap) |
 
 Record times in UTC and keep every copied claim file and log under the run
 directory's `evidence/`.
