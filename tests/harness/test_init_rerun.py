@@ -17,6 +17,7 @@ with a stubbed image build.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import re
 import shutil
@@ -38,12 +39,10 @@ from booley.runtime.git import add_git_excludes
 from booley.runtime.images import project_image as pi
 from booley.runtime.images.image_lifecycle import LifecycleResult
 from booley.runtime.images.image_lifecycle import Status as ImageLifecycleStatus
-from booley.runtime.project_gitignore import PROJECT_GITIGNORE_PATTERNS
 from booley.runtime.session import session_issuance as runtime_spec
 from booley.runtime.session import session_runtime as sr
 from tests.conftest import symlink_or_skip, use_terminal_stdin
 from tests.docker_host_support import fake_docker_host
-from tests.git_support import git
 from tests.harness.test_project_initialization import _initialize
 from tests.session_issuance_support import SHIPPED_T3_POLICY
 from tests.subprocess_budget import run_bounded_child
@@ -365,24 +364,21 @@ def test_curated_override_advisory(repo, monkeypatch, capsys, base_packages):
         assert "overrides the base image" not in out
 
 
-def test_gitignore_backfill_appends_each_missing_pattern_once(repo):
-    authored = b"# custom policy\r\nmy_custom_dir/\r\ntmp/\r\n"
-    ignore = repo / ".booley/.gitignore"
-    ignore.parent.mkdir()
-    ignore.write_bytes(authored)
+def test_init_writes_no_project_gitignore_and_pattern_list_is_retired(repo: Path) -> None:
+    """`project_gitignore` and its backfill are gone; `init` never creates or edits `.gitignore`."""
+    assert importlib.util.find_spec("booley.runtime.project_gitignore") is None
+    assert not hasattr(init_cmd, "_backfill_project_gitignore")
 
+    _initialize(repo)
+    ignore = repo / ".booley" / ".gitignore"
+    assert not ignore.exists()
+
+    custom = b"# user-owned\nmy_scratch/\n"
+    ignore.write_bytes(custom)
     _initialize(repo, check_only=True)
-    assert ignore.read_bytes() == authored
-
+    assert ignore.read_bytes() == custom
     _initialize(repo)
-    first = ignore.read_bytes()
-    lines = first.decode().splitlines()
-    kept = authored.decode().splitlines()
-    assert lines[: len(kept)] == kept  # the authored lines lead; init only appends
-    for pattern in PROJECT_GITIGNORE_PATTERNS:
-        assert lines.count(pattern) == 1, pattern
-    _initialize(repo)
-    assert ignore.read_bytes() == first
+    assert ignore.read_bytes() == custom
 
 
 # ---------------------------------------------------------------------------
@@ -441,36 +437,6 @@ def test_initial_authored_scaffolding_remains_uncommitted(repo):
     assert _managed_git(repo, "ls-files", "--stage", "-z") == before
     assert not _managed_git(data, "ls-files", "--stage", "-z")
     assert "booley.toml" in _managed_git(data, "status", "--porcelain", "--untracked-files=all")
-
-
-def test_managed_bundle_ignore_backfill_and_check(repo, capsys):
-    assert _run_full_init(repo) == 0
-    data = repo / ".booley"
-    _managed_git(data, "init", "-q")
-    ignore = data / ".gitignore"
-    stale = ignore.read_text().replace(".managed/\n", "") + "# custom policy\ncustom/\n"
-    ignore.write_text(stale)
-    _managed_git(data, "config", "user.name", "Fixture")
-    _managed_git(data, "config", "user.email", "fixture@example.invalid")
-    _managed_git(data, "add", ".gitignore")
-    _managed_git(data, "commit", "-qm", "stale authored policy")
-    before = _managed_git(data, "ls-files", "--stage", "-z")
-    capsys.readouterr()
-    _initialize(repo, check_only=True)
-    assert (
-        "would add 1 missing ignore pattern(s) to .gitignore: .managed/" in capsys.readouterr().out
-    )
-    assert ignore.read_text() == stale
-    assert _managed_git(data, "ls-files", "--stage", "-z") == before
-    _initialize(repo)
-    repaired = ignore.read_text()
-    assert repaired.startswith(stale)
-    assert repaired.count(".managed/\n") == 1
-    assert ".managed" not in _managed_git(data, "status", "--porcelain", "--untracked-files=all")
-    assert " M .gitignore" in _managed_git(data, "status", "--porcelain")
-    _initialize(repo)
-    assert ignore.read_text() == repaired
-    assert _managed_git(data, "ls-files", "--stage", "-z") == before
 
 
 @pytest.mark.parametrize("spelling", ["relative", "absolute"])
@@ -1012,36 +978,6 @@ def test_full_init_output_order_is_unchanged(repo, monkeypatch, capsys):
 
     assert fresh == EXPECTED_FRESH_INIT
     assert rerun == EXPECTED_RERUN_INIT
-
-
-@pytest.mark.parametrize(
-    ("existing", "status"),
-    [(b"tmp/\n", "M .booley/.gitignore"), (None, "?? .booley/.gitignore")],
-    ids=["append", "create"],
-)
-def test_gitignore_backfill_asks_for_a_commit_and_commits_nothing(repo, capsys, existing, status):
-    ignore = repo / ".booley" / ".gitignore"
-    (ignore.parent / "config").mkdir(parents=True, exist_ok=True)
-    (ignore.parent / "config" / "booley.toml").write_bytes(b"[project]\nname = 'test'\n")
-    if existing is None:
-        ignore.unlink(missing_ok=True)
-    else:
-        ignore.write_bytes(existing)
-    git(repo, "add", "-A")
-    git(repo, "commit", "-qm", "baseline")
-    commits = git(repo, "rev-list", "--count", "HEAD")
-    capsys.readouterr()
-
-    _initialize(repo)
-
-    notice = f"review and commit {ignore}; linked worktrees see only its committed version"
-    assert notice in capsys.readouterr().out
-    assert git(repo, "diff", "--cached", "--name-only") == ""
-    assert git(repo, "rev-list", "--count", "HEAD") == commits
-    # `git` strips the output, so the leading space of " M" is gone.
-    assert git(repo, "status", "--porcelain", "--", ".booley/.gitignore") == status
-    _initialize(repo)
-    assert "review and commit" not in capsys.readouterr().out
 
 
 def test_seed_refuses_external_booley_dir_before_image_work(

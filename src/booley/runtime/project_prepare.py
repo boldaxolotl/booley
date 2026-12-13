@@ -21,6 +21,7 @@ from booley.runtime.process_group import (
     owned_group_kwargs,
     release_process_group,
 )
+from booley.runtime.python_artifacts import python_artifact_root, relocate_python_artifacts
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +68,7 @@ def _hook_environment(
     ticket_path: Path | str | None,
     sim_flow_enabled: bool,
 ) -> dict[str, str]:
-    return {
+    env = {
         **base,
         "BOOLEY_WORKTREE": str(checkout),
         "BOOLEY_DIR": str(booley_dir),
@@ -77,6 +78,9 @@ def _hook_environment(
         "BOOLEY_SIM_FLOW_ENABLED": "1" if sim_flow_enabled else "0",
         "BOOLEY_IN_DOCKER": "",
     }
+    return relocate_python_artifacts(
+        env, python_artifact_root(env, booley_dir_parts.PYTHON_ARTIFACTS.under(booley_dir))
+    )
 
 
 def _wait_tick() -> None:

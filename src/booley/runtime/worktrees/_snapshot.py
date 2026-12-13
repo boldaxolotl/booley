@@ -1,7 +1,7 @@
 """Choose and copy what a Snapshot holds of the Main Booley Directory (ADR 0082).
 
-The Snapshot is an allowlist read from
-:data:`booley.core.booley_dir_parts.BOOLEY_DIR_PATHS`: only paths classified as
+The Snapshot is an allowlist read from folder classification in
+:mod:`booley.core.booley_dir_parts`: only paths classified as
 Checkout state versioned with the RTL are copied. Common state, state tied to
 one checkout's sources, and paths no row covers stay in the Main Booley
 Directory. An unclassified path is named so a missing row is noticed, unless Git

@@ -45,8 +45,22 @@ def _project(tmp_path: Path) -> tuple[Path, Path]:
     return root, project
 
 
-def test_prepare_project_is_idempotent_and_never_commits_generated_files(tmp_path: Path) -> None:
-    root, _booley_dir = _project(tmp_path)
+@pytest.mark.parametrize("kind", ["shell", "python"])
+def test_prepare_project_is_idempotent_and_never_commits_generated_files(
+    tmp_path: Path, kind: str
+) -> None:
+    root, booley_dir = _project(tmp_path)
+    if kind == "python":
+        hooks = booley_dir / "config" / "hooks"
+        (hooks / "post-setup.sh").unlink()
+        (hooks / "helper.py").write_text("VALUE = 'firmware\\n'\n", encoding="utf-8")
+        (hooks / "post-setup.py").write_text(
+            "from pathlib import Path\nimport helper\n"
+            "Path('generated.hex').write_text(helper.VALUE, encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        git(root, "add", "-A")
+        git(root, "commit", "-m", "python hook")
     before = git(root, "rev-parse", "HEAD")
 
     first = prepare_project(root, root, slug="demo", sim_flow_enabled=True)
@@ -54,6 +68,7 @@ def test_prepare_project_is_idempotent_and_never_commits_generated_files(tmp_pat
 
     assert first.ok and second.ok
     assert (root / "generated.hex").read_text(encoding="utf-8") == "firmware\n"
+    assert not (booley_dir / "config" / "hooks" / "__pycache__").exists()
     assert git(root, "rev-parse", "HEAD") == before
     assert git(root, "status", "--porcelain") == ""
 

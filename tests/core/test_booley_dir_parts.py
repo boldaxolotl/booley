@@ -76,25 +76,40 @@ def test_paths_are_classified(path: str | PurePath, expected: str) -> None:
 
 
 def test_every_row_has_one_named_helper() -> None:
-    """Each row has one named constant, resolved from its own part (ADR 0111)."""
+    """Folder classification agrees with every named/moved row; old tables are gone (ADR 0111)."""
     from booley.core import booley_dir_parts as parts
     from booley.core.booley_dir import BooleyPaths
-    from booley.core.booley_dir_parts import BOOLEY_DIR_PATHS, BooleyDirPart
 
-    named = parts.NAMED_BOOLEY_DIR_PATHS
-    moved = parts.MOVED_BOOLEY_DIR_PATHS
-    assert sorted([entry.pattern for entry in named] + list(moved)) == sorted(BOOLEY_DIR_PATHS)
-    for old, entry in moved.items():
-        assert entry in named
-        assert entry.pattern.startswith(
-            (parts.BUILD.pattern, parts.COMMON_FOLDER.pattern, parts.CONFIG_FOLDER.pattern)
-        ), old
-        assert BOOLEY_DIR_PATHS[old] is entry.booley_class
+    assert not hasattr(parts, "BOOLEY_DIR_PATHS")
+    assert not hasattr(parts, "LIVE_BOOLEY_DIR_PATHS")
     checkout, common = Path("checkout"), Path("common")
     paths = BooleyPaths(project_root=None, checkout_dir=checkout, common_dir=common)
-    for entry in named:
-        base = common if entry.part is BooleyDirPart.COMMON else checkout
+    for entry in parts.NAMED_BOOLEY_DIR_PATHS:
+        sample = entry.pattern.rstrip("/")
+        assert parts.booley_dir_class(sample) is entry.booley_class, entry.pattern
+        if entry.pattern.endswith("/"):
+            assert parts.booley_dir_class(f"{sample}/nested/leaf") is entry.booley_class
+        elif "/" not in sample:
+            with pytest.raises(parts.UnclassifiedBooleyPathError):
+                parts.booley_dir_class(f"{sample}/child")
+        base = common if entry.part is parts.BooleyDirPart.COMMON else checkout
         assert paths.path(entry).is_relative_to(base)
+    prefixes = (parts.BUILD.pattern, parts.COMMON_FOLDER.pattern, parts.CONFIG_FOLDER.pattern)
+    for old, entry in parts.MOVED_BOOLEY_DIR_PATHS.items():
+        assert entry in parts.NAMED_BOOLEY_DIR_PATHS and entry.pattern.startswith(prefixes), old
+        sample = old.rstrip("/")
+        assert parts.booley_dir_class(sample) is entry.booley_class, old
+        if old.endswith("/"):
+            assert parts.booley_dir_class(f"{sample}/nested/leaf") is entry.booley_class, old
+    for rel, expected in (
+        ("config/new-file.toml", parts.BooleyDirClass.VERSIONED),
+        ("common/new-dir/state.json", parts.BooleyDirClass.COMMON),
+        ("t3-worktrees/w1/a", parts.BooleyDirClass.COMMON),
+        ("build/new-tool/out.bin", parts.BooleyDirClass.SOURCE_TIED),
+        (".managed/bundle/x", parts.BooleyDirClass.VERSIONED),
+        (".git/HEAD", parts.BooleyDirClass.SOURCE_TIED),
+    ):
+        assert parts.booley_dir_class(rel) is expected, rel
     stamp = Path("common", "runtime", "doctor_stamp.json")
     assert parts.DOCTOR_STAMP.under(checkout) == checkout / stamp
     assert paths.path(parts.DOCTOR_STAMP) == common / stamp
@@ -120,16 +135,15 @@ def test_an_entry_resolves_under_any_booley_directory() -> None:
 def test_retired_leftovers_are_removed_from_booley_dir_parts() -> None:
     from booley.core import booley_dir_parts
     from booley.core.booley_dir_parts import (
-        BOOLEY_DIR_PATHS,
         LINKED_WORKTREE_DIRECTORIES,
-        LIVE_BOOLEY_DIR_PATHS,
-        MOVED_BOOLEY_DIR_PATHS,
         UnclassifiedBooleyPathError,
         booley_dir_class,
         in_linked_worktree,
     )
 
     for name in (
+        "BOOLEY_DIR_PATHS",
+        "LIVE_BOOLEY_DIR_PATHS",
         "RETIRED_LEFTOVER_PATHS",
         "RETIRED_BASELINE_WORKTREE_DIR",
         "RETIRED_GOALS_DIR",
@@ -140,8 +154,6 @@ def test_retired_leftovers_are_removed_from_booley_dir_parts() -> None:
     ):
         assert not hasattr(booley_dir_parts, name), f"{name} still exists"
 
-    moved = {old: entry.booley_class for old, entry in MOVED_BOOLEY_DIR_PATHS.items()}
-    assert {**LIVE_BOOLEY_DIR_PATHS, **moved} == BOOLEY_DIR_PATHS
     assert ".baseline-wt-*/" not in LINKED_WORKTREE_DIRECTORIES
     assert not in_linked_worktree(".baseline-wt-1-ab/x")
     assert in_linked_worktree("common/worktrees/s1/x")

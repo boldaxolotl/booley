@@ -9,13 +9,11 @@ from pathlib import Path
 
 import pytest
 
-from booley.runtime.project_gitignore import PROJECT_GITIGNORE_PATTERNS
 from booley.runtime.worktrees import untracked_common_paths
 from tests.conftest import symlink_or_skip
 from tests.harness.doctor_run_support import findings
 from tests.harness.git_support import git_stdout as _git
 from tests.harness.test_doctor_project_data_branch import (
-    _commit,
     _doctor,
     _identify,
     _linked_worktree,
@@ -24,49 +22,6 @@ from tests.harness.test_doctor_project_data_branch import (
     _repositories,
     _warnings,
 )
-
-
-def _linked_project_data_worktree(tmp_path: Path) -> Path:
-    root, booley_dir = _repositories(tmp_path, "main", "main")
-    _commit(root, "README.md")
-    _commit(booley_dir, "baseline.txt")
-    ticket_root = tmp_path / "ticket-worktree"
-    _git(root, "worktree", "add", "-b", "ticket", str(ticket_root))
-    _git(booley_dir, "worktree", "add", "-b", "ticket-project", str(ticket_root / ".booley"))
-    return ticket_root
-
-
-@pytest.mark.parametrize(
-    ("dropped", "message"),
-    [
-        (("/t3-worktrees/", "/measurements/"), None),
-        (
-            ("/t3-worktrees/", "flow-reports/"),
-            ".booley/.gitignore is missing 1 pattern(s): flow-reports/",
-        ),
-        (None, ".booley/.gitignore missing; transient Booley state may be tracked"),
-    ],
-    ids=["common-only", "checkout-local", "absent"],
-)
-def test_linked_worktree_gitignore_skips_common_state_patterns(
-    tmp_path, monkeypatch, dropped, message
-):
-    worktree = _linked_project_data_worktree(tmp_path)
-    gitignore = worktree / ".booley" / ".gitignore"
-    if dropped is None:
-        gitignore.unlink(missing_ok=True)
-    else:
-        kept = [p for p in PROJECT_GITIGNORE_PATTERNS if p not in dropped]
-        gitignore.write_bytes("".join(f"{p}\n" for p in kept).encode())
-
-    warnings = _warnings(_doctor(monkeypatch, worktree), "project.gitignore")
-
-    main_dir = (tmp_path / "project" / ".booley").resolve()
-    fix = (
-        f"add any missing pattern to .gitignore in {main_dir}, run `git add .gitignore` "
-        "and `git commit` there, then merge or rebase this branch"
-    )
-    assert [(w.message, w.fix) for w in warnings] == ([(message, fix)] if message else [])
 
 
 @pytest.mark.parametrize("linked", [False, True], ids=["real", "symlinked-worktree-booley"])

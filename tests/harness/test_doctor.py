@@ -55,7 +55,7 @@ from booley.measurement.run_key import MeasurementKey
 from booley.measurement.run_store import MeasurementStore
 from booley.presentation import colors
 from booley.runtime import agents as runtime_agents
-from booley.runtime import auth_token, doctor_stamp, project_gitignore, sandbox_apply, sandbox_spec
+from booley.runtime import auth_token, doctor_stamp, sandbox_apply, sandbox_spec
 from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.job_slots import JobLabel
 from booley.runtime.pid import capture_process_identity
@@ -3127,7 +3127,6 @@ def test_project_checks_run_custom_endpoint_checks_and_no_criteria_check(tmp_pat
     )
     for name in (
         "_check_handle_map_size",
-        "_check_project_gitignore",
         "_check_project_trackability",
         "_check_git_state",
         "_check_repo_footprint",
@@ -3532,8 +3531,7 @@ class TestDoctorCommonStateFromWorktree:
             ),
         )
         for name in (
-            # Private: a linked-worktree Project needs the five Project checks below stubbed out; the whole run does not model that layout (not yet moved onto the public run).
-            "_check_project_gitignore",
+            # Private: a linked-worktree Project needs the four Project checks below stubbed out; the whole run does not model that layout (not yet moved onto the public run).
             "_check_project_trackability",
             "_check_git_state",
             "_check_repo_footprint",
@@ -3604,8 +3602,8 @@ def test_invalid_endpoint_config_is_left_to_the_endpoint_check(tmp_path):
 @pytest.mark.parametrize(
     ("location", "where"),
     [
-        ("HAND_WRITTEN_SANDBOX", "booley init in this Sandbox"),
-        ("ISSUED_SANDBOX", "booley init on the host"),
+        ("HAND_WRITTEN_SANDBOX", "run `booley init` in this Sandbox"),
+        ("ISSUED_SANDBOX", "run `booley init` on the host"),
     ],
     ids=["hand-written", "issued"],
 )
@@ -3616,10 +3614,7 @@ def test_init_fix_hints_name_where_to_run_init(
     _core_project(
         tmp_path,
         monkeypatch,
-        {
-            ".booley/.gitignore": None,
-            ".booley/config/cores/hidden.core": "CAPI=2:\nname: ::hidden:0\n",
-        },
+        {".booley/config/cores/hidden.core": "CAPI=2:\nname: ::hidden:0\n"},
         toml="\n[stealth]\nenabled = true\n",
     )
     place(monkeypatch, RuntimeLocation[location])
@@ -3627,9 +3622,8 @@ def test_init_fix_hints_name_where_to_run_init(
 
     result = run_doctor(tmp_path)
 
-    missing = ".booley/.gitignore missing; transient Booley state may be tracked"
-    assert _warnings(result, "project.gitignore") == {"None": missing}
-    assert _fixes(result, missing) == [where]
+    (missing,) = _warnings(result, "fusesoc.worktree-core-shadow").values()
+    assert where in missing
 
 
 @pytest.mark.parametrize("case", ["leftovers", "foreign", "non-utf8"])
@@ -3665,55 +3659,56 @@ def test_doctor_ignores_files_older_versions_left(
     assert len(unreadable) == (case == "non-utf8")
 
 
-_FIXED_EVIDENCE_PATTERNS = ("/reviewer-evidence/", "/setup-evidence/", "/PARITY-REPORT.md")
-
-
-def test_project_gitignore_names_each_missing_pattern(
+def test_doctor_notes_retired_gitignore_patterns_without_project_gitignore_warning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Doctor names every missing pattern, the fixed evidence ones included, and never rewrites."""
-    dropped = ("mcp-tool-reports/", "reviewer-state/", *_FIXED_EVIDENCE_PATTERNS)
-    kept = [
-        pattern
-        for pattern in project_gitignore.PROJECT_GITIGNORE_PATTERNS
-        if pattern not in dropped
+    """Doctor drops `project.gitignore` and notes only when `.booley/.gitignore` has old rules."""
+    absent = tmp_path / "absent"
+    absent.mkdir()
+    absent_booley = _core_project(absent, monkeypatch, {})
+    (absent_booley / ".gitignore").unlink(missing_ok=True)
+    absent_result = run_doctor(absent)
+    assert _warnings(absent_result, "project.gitignore") == {}
+    assert not [m for m in finding_messages(absent_result, Severity.NOTE) if ".gitignore" in m]
+
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    legacy_content = "flow-reports/\n/measurements/\n# custom\nmy_scratch/\n"
+    legacy_booley = _core_project(legacy, monkeypatch, {".booley/.gitignore": legacy_content})
+    legacy_result = run_doctor(legacy)
+    assert legacy_result.exit_code == 0
+    assert _warnings(legacy_result, "project.gitignore") == {}
+    notes = [
+        m for m in finding_messages(legacy_result, Severity.NOTE) if "still lists Booley" in m
     ]
-    original = "".join(f"{pattern}\n" for pattern in kept)
-    booley_dir = _core_project(tmp_path, monkeypatch, {".booley/.gitignore": original})
+    assert len(notes) == 1
+    assert any(
+        "__pycache__" in fix and "delete" in fix and ".gitignore" in fix
+        for fix in _fixes(legacy_result, notes[0])
+    )
+    assert (legacy_booley / ".gitignore").read_text(encoding="utf-8") == legacy_content
 
-    result = run_doctor(tmp_path)
+    container = tmp_path / "container"
+    container.mkdir()
+    _core_project(container, monkeypatch, {".booley/.gitignore": "tmp/\n"})
+    container_result = run_doctor(container)
+    assert container_result.exit_code == 0
+    assert _warnings(container_result, "project.gitignore") == {}
+    assert [
+        m for m in finding_messages(container_result, Severity.NOTE) if "still lists Booley" in m
+    ]
 
-    (message,) = _warnings(result, "project.gitignore").values()
-    expected = project_gitignore.missing_gitignore_patterns(original)
-    assert len(expected) == 5
-    assert all(pattern in message for pattern in expected)
-    assert _fixes(result, "pattern(s)") == ["booley init on the host"]
-    assert (booley_dir / ".gitignore").read_text(encoding="utf-8") == original
-
-
-def _respelled_policy(spelling: dict[str, str]) -> str:
-    patterns = project_gitignore.PROJECT_GITIGNORE_PATTERNS
-    return "".join(f"{spelling.get(pattern, pattern)}\n" for pattern in patterns)
-
-
-@pytest.mark.parametrize(
-    ("spelling", "missing"),
-    [
-        pytest.param({"worktrees/": "/worktrees/"}, ["worktrees/"], id="anchored-top-level"),
-        pytest.param(
-            {p: p.lstrip("/") for p in _FIXED_EVIDENCE_PATTERNS},
-            list(_FIXED_EVIDENCE_PATTERNS),
-            id="unanchored-evidence",
-        ),
-    ],
-)
-def test_missing_gitignore_patterns_compare_anchored_spellings(
-    spelling: dict[str, str], missing: list[str]
-) -> None:
-    # `worktrees/` matches at any depth; `/worktrees/` only at the top.
-    content = _respelled_policy(spelling)
-
-    assert sorted(project_gitignore.missing_gitignore_patterns(content)) == sorted(missing)
+    custom = tmp_path / "custom"
+    custom.mkdir()
+    _core_project(
+        custom,
+        monkeypatch,
+        {".booley/.gitignore": "# project only\nmy_scratch/\nconfig/local.toml\n!flow-reports/\n"},
+    )
+    custom_result = run_doctor(custom)
+    assert custom_result.exit_code == 0
+    assert _warnings(custom_result, "project.gitignore") == {}
+    assert not [m for m in finding_messages(custom_result, Severity.NOTE) if ".gitignore" in m]
 
 
 _VERIBLE_CONTAINER_ROW = "verible-verilog-lint (a .core lint Target selects verible)"
@@ -5504,11 +5499,14 @@ def _seed_waiver_migration_case(tmp_path: Path, root: Path, case: str) -> str:
     else:
         (booley_dir / "config" / "booley.toml").write_bytes(waiver_cfg)
     waiver_dir = booley_dir / directory
-    waiver_dir.mkdir(parents=True, exist_ok=True)
-    (waiver_dir / "rtl.sv.toml").write_bytes(waiver_body)
-    if case == "reserved-subdir":
-        (booley_dir / "logs" / "run.log").write_bytes(b"log\n")
+    if case != "reserved-subdir":
+        waiver_dir.mkdir(parents=True, exist_ok=True)
+        (waiver_dir / "rtl.sv.toml").write_bytes(waiver_body)
     commit_all(root)
+    if case == "reserved-subdir":
+        waiver_dir.mkdir(parents=True, exist_ok=True)
+        (waiver_dir / "rtl.sv.toml").write_bytes(waiver_body)
+        (booley_dir / "logs" / "run.log").write_bytes(b"log\n")
     if case == "collision":
         (booley_dir / "config" / directory).mkdir(parents=True)
         (booley_dir / "config" / directory / "other.sv.toml").write_bytes(waiver_body)

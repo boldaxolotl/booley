@@ -71,6 +71,7 @@ from booley.core.booley_dir import (
     BOOLEY_DIR_NAME,
     BooleyPaths,
     create_common_folder,
+    create_t3_worktrees_folder,
     init_booley_dir_scope,
     require_supported_layout,
 )
@@ -148,11 +149,6 @@ from booley.runtime.images import Intent as ImageLifecycleIntent
 from booley.runtime.images import Status as ImageLifecycleStatus
 from booley.runtime.init_plan import InitPlan, InitPreconditionError
 from booley.runtime.platform_paths import IS_WINDOWS
-from booley.runtime.project_gitignore import (
-    PROJECT_GITIGNORE,
-    PROJECT_GITIGNORE_PATTERNS,
-    missing_gitignore_patterns,
-)
 from booley.runtime.session import RuntimeSpecError
 
 # ---------------------------------------------------------------------------
@@ -248,66 +244,6 @@ def _backfill_config_skeletons(
     ok(f"added {len(added)} config skeleton file(s) under {booley_dir}")
 
 
-def _report_gitignore_written(message: str, gitignore: Path) -> None:
-    """Report a write to *gitignore* and ask for the commit init does not make."""
-    ok(message)
-    hint(f"review and commit {gitignore}; linked worktrees see only its committed version")
-
-
-def _backfill_project_gitignore(booley_dir: Path, ctx: InitContext) -> None:
-    """Ensure ``.booley/.gitignore`` covers every required ignore pattern.
-
-    Pre-existing projects predate later ignore lines (``job_logs/``,
-    ``.runtime/``, ``worktrees/``).  Rather than only creating the file when it's
-    absent, we *self-heal*: any required pattern that isn't already present is
-    appended.  This is non-destructive — existing (possibly user-customised)
-    lines are never removed or reordered — but it means running ``booley init``
-    on an old project repairs a stale ignore list instead of silently leaving a
-    multi-GB ``.runtime/`` tree stage-able.
-    """
-    gitignore = booley_dir_parts.GITIGNORE.under(booley_dir)
-
-    if gitignore.is_symlink():
-        warn(f"refusing symlinked {gitignore}; ignore patterns not reconciled")
-        ctx.record("booley_dir", "warn", "refuse symlinked .gitignore")
-        return
-
-    if not gitignore.exists():
-        if ctx.check_only:
-            warn(f"would add {gitignore.name} (covers {', '.join(PROJECT_GITIGNORE_PATTERNS)})")
-            ctx.record("booley_dir", "warn", "would add .gitignore")
-            return
-        guarded_write(gitignore, PROJECT_GITIGNORE, newline="\n")
-        added = f"added {gitignore} (ignores {', '.join(PROJECT_GITIGNORE_PATTERNS)})"
-        _report_gitignore_written(added, gitignore)
-        return
-
-    # File present — append only the patterns it's missing.  Compare against
-    # normalized lines so trailing whitespace, a missing final newline, or an
-    # anchored spelling doesn't cause a spurious duplicate.
-    existing = gitignore.read_text(encoding="utf-8")
-    missing = missing_gitignore_patterns(existing)
-    if not missing:
-        return
-
-    if ctx.check_only or ctx.preserve_tracked_content:  # the file may be tracked
-        warn(
-            f"would add {len(missing)} missing ignore pattern(s) to {gitignore.name}: {', '.join(missing)}"
-        )
-        ctx.record("booley_dir", "warn", "missing .gitignore patterns: " + ", ".join(missing))
-        return
-
-    prefix = "" if existing.endswith("\n") or not existing else "\n"
-    addition = (
-        prefix
-        + "\n# Added by booley init — transient Booley state.\n"
-        + "".join(f"{p}\n" for p in missing)
-    )
-    replace_regular_file(gitignore, (existing + addition).encode("utf-8"))
-    added = f"added {len(missing)} missing ignore pattern(s) to {gitignore}: {', '.join(missing)}"
-    _report_gitignore_written(added, gitignore)
-
-
 FUSESOC_IGNORE_BODY = (
     "# Marker: FuseSoC's library scanner (and Booley's discover_cores) skip any\n"
     "# directory carrying this file. .booley/ holds transient git\n"
@@ -365,9 +301,13 @@ def _make_common_folder(ctx: InitContext, target: Path) -> None:
     """Make ``common/`` holding its ``.gitignore`` in the Main Booley Directory.
 
     State a skill writes there before any Booley writer runs then stays out of Git.
+    Also ensure any pre-existing ``t3-worktrees/`` folder holds its own ``.gitignore``
+    so retiring ``.booley/.gitignore`` never exposes existing worktrees to Git.
     """
     if not ctx.check_only and BooleyPaths.for_init(ctx.project_root).common_dir == target:
         create_common_folder(target)
+        if booley_dir_parts.T3_WORKTREES.under(target).is_dir():
+            create_t3_worktrees_folder(target)
 
 
 def _step_booley_dir(ctx: InitContext) -> None:
@@ -389,7 +329,6 @@ def _step_booley_dir(ctx: InitContext) -> None:
             return
         current(f"Booley Directory found at {target}")
         _backfill_config_skeletons(target, ctx)
-        _backfill_project_gitignore(target, ctx)
         _backfill_fusesoc_ignore(target, ctx)
         _make_common_folder(ctx, target)
         if permissions_pending:
@@ -406,9 +345,6 @@ def _step_booley_dir(ctx: InitContext) -> None:
     target.mkdir(parents=True, mode=0o700, exist_ok=True)
     if os.name != "nt":
         target.chmod(0o700)
-
-    gitignore = booley_dir_parts.GITIGNORE.under(target)
-    guarded_write(gitignore, PROJECT_GITIGNORE, newline="\n")
 
     # booley.toml + tests.toml + metrics.toml skeletons (idempotent, never overwrites).
     _backfill_config_skeletons(target, ctx, "# booley-init-origin: port\n" + BOOLEY_TOML_SKELETON)
@@ -1275,13 +1211,9 @@ _PUBLISHED_PROJECT_SETUP_PATHS = (
     booley_dir_parts.CORES.pattern.rstrip("/"),
 )
 
-#: Tracked files a pristine checkout may differ in, as git pathspecs: init
-#: appends its transient-state rules to ``.gitignore``, and ``booley.toml`` is
-#: compared by content instead (see ``_published_config_unchanged``).
-_PUBLISHED_PROJECT_INIT_OWNED = (
-    f":(exclude){booley_dir_parts.GITIGNORE.pattern}",
-    f":(exclude){booley_dir_parts.BOOLEY_TOML.pattern}",
-)
+#: Tracked files a pristine checkout may differ in, as git pathspecs:
+#: ``booley.toml`` is compared by content instead (see ``_published_config_unchanged``).
+_PUBLISHED_PROJECT_INIT_OWNED = (f":(exclude){booley_dir_parts.BOOLEY_TOML.pattern}",)
 
 
 def _normalize_git_origin(origin: str) -> str:

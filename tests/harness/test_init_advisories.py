@@ -246,8 +246,8 @@ def test_published_project_gets_runtime_steps_instead_of_setup_skill(
 
 #: Files a change writes into a pristine published checkout (None deletes AGENTS.md).
 _CHANGES = {
-    # Init appends to .gitignore and writes untracked state on every run.
-    "init-owned": {".gitignore": "goals/*/\n", ".managed/project-git-hooks.pyz": ""},
+    # Init writes untracked state on every run.
+    "init-owned": {".managed/project-git-hooks.pyz": ""},
     # Init records the agent choice when the published file leaves it open.
     "agent-choice": {
         "config/booley.toml": CONFIGURED_TOML + '[agent]\ndefault="claude"\nauth="api"\n'
