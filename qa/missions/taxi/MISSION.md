@@ -171,23 +171,42 @@ Try:
 - Real trace: focused-PFC FST is fresh, nonempty, queryable, expected scopes/counts. Register
   alias and `_last`; alias resolves in a new context; stale/missing ones rejected. Create/list/resolve/delete
   markers.
-- Run `list`, `signal`, `wave`, `value`, `find`, `sample`, `diff`, `distance`, `stats`, `stuck` on
-  PFC request, frame start, XGMII, timestamp, reset and statistics signals, with sync/async views,
-  explicit clock/reset, cycle tokens and typed time. Cross-check one request-to-frame latency with
-  Cocotb.
-- Oracle `fixtures/known-trace.vcd` (truth: `fixtures/known-trace-events.json`): `--format json` on
-  `list`, `signal`, `wave`, `value`, `find`, `distance`, `stats` gives the documented envelope
-  matching the oracle; `sample`, `diff`, `stuck` reject it with exit 2; markers resolve via
-  `value --at`, `diff`, `wave`; alias replace and in-place trace regeneration are picked up.
+- Run `overview`, `list`, `signal`, `wave`, `value`, `find`, `sample`, `diff`,
+  `distance`, `stats`, `stuck` on PFC request, frame start, XGMII, timestamp,
+  reset and statistics signals, with sync/async views, explicit clock/reset,
+  cycle tokens and typed time. On `overview`, verify stdout clock header,
+  clock-regularity verdict (and any multi-clock findings), clock-stop summary,
+  and `# reset:` line, with `--clock` (stderr override line in text mode,
+  suppressed in `--format json`), `--reset`, and `--with-reset`. Cross-check
+  one request-to-frame latency with Cocotb.
+- Build (`fixtures/known-trace.vcd`): run `bwave build` from positional VCD and
+  stdin into disposable `.fst` outputs, plus `--scope qa` on a disposable
+  multi-scope VCD (confirming out-of-scope signals are excluded) — exit 0,
+  empty stdout, stderr `# wrote <path>` plus clock header/verdict, no leftover
+  `.progress` sidecar, and queryable stores. Negative `build` checks: unmatched
+  `--scope`, signal-less VCD, a `.bwave` output path, and `--format json` each
+  exit 2 without leaving a store; missing input VCD exits 1. Discard disposable
+  files when done.
+- Oracle `fixtures/known-trace.vcd` (truth: `fixtures/known-trace-events.json`):
+  `--format json` on `overview`, `list`, `signal`, `wave`, `value`, `find`,
+  `distance`, `stats` gives the documented envelope matching the oracle (for
+  `overview`: `total_ticks: 70`, `signal_count: 5`, `period_ticks: 10`,
+  `first_rise_tick: 5`, `clock_regularity` pass/regular on `qa.clk`, and
+  `reset` active-high `qa.rst` deasserting at `10ns` with `1` skipped cycle, or
+  `0` with `--with-reset`); `sample`, `diff`, `stuck` reject `--format json`
+  with exit 2; `overview` rejects `--sample-mode pre-edge` and unmatched or
+  non-1-bit `--clock`/`--reset` patterns with exit 2; markers resolve via
+  `value --at`, `diff`, `wave`; alias replace and in-place trace regeneration
+  are picked up.
 - Time model: physical, cycle and tick tokens hit the same event; reset include/skip work; literals
   and bit slices work; a bare async time, bad literal, unknown signal and width mismatch each give
   the documented error, then work once fixed.
 - `--marker` exits 2 on every subcommand but `wave`. On `wave`: typed in-window marker → right
   column; out-of-window → omitted; negative or bare async → rejected; tick without transition →
   column kept; repeated name → last wins; two names on one tick → comma label.
-- `--virtual` exits 2 on build, diff, list, signal, stats, stuck (never silently ignored). On
-  distance, find, sample, value, wave a malformed definition exits 2 with a diagnostic and a
-  composite one matches the oracle.
+- `--virtual` exits 2 on build, diff, list, overview, signal, stats, stuck
+  (never silently ignored). On distance, find, sample, value, wave a malformed
+  definition exits 2 with a diagnostic and a composite one matches the oracle.
 - Raw VCD, old `.bwave`, empty and truncated stores → actionable rejection; regenerate after. Also
   try `--version`, `schema`, `docs topics`/`search`/`show`, `skill`, a pattern
   miss, an ambiguous name, and a `--limit` output cap.
@@ -197,7 +216,9 @@ Try:
   Dashboard Waveform Viewer URL on `127.0.0.1:8090/waveform` and exits 0. From
   an MCP client call status, targets, a Flow and a Specialist, and read the MCP
   schemas.
-Look for: exit 0 with wrong values, ignored options, off-by-one markers, dropped signals.
+Look for: exit 0 with wrong values, ignored options, off-by-one markers,
+dropped signals, non-empty `build` stdout, leftover `.progress` sidecars, or
+empty stores written on rejected builds.
 
 ### 7. isolation — Sandbox security boundary and Git safety policy (~25 min)
 Intent: the Sandbox enforces its filesystem, network, process, and Git safety
