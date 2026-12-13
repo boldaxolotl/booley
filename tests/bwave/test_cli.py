@@ -981,13 +981,11 @@ def test_issue_1108_query_limit_dispatch(monkeypatch, capsys, extra, expected_li
 @pytest.mark.parametrize(
     ("extra", "subcommand", "remaining"),
     [
-        (["--distance", "a", "change", "--stats"], "distance", "--stats"),
-        (["--stats"], "stats", None),
         (["--grep", "*", "--format", "json", "--limit=10001"], "list", "--format"),
         (["--grep", "*", "--async", "--unsupported"], "list", "--unsupported"),
     ],
 )
-def test_issue_1108_legacy_and_grep_dispatch(monkeypatch, extra, subcommand, remaining):
+def test_issue_1108_grep_dispatch(monkeypatch, extra, subcommand, remaining):
     from booley.bwave import cli as bwave
 
     captured = []
@@ -1046,7 +1044,7 @@ def test_issue_1108_real_json_cap_preserves_native_warnings(monkeypatch, tmp_pat
         ["value", "--at", "0", "--limit= 10001"],
         ["value", "--at", "0", "--limit", "2", "--limit=3"],
         ["value", "--at", "0", "--limit", "-1"],
-        ["--distance", "a", "change", "-s", "a"],
+        ["distance", "a", "change", "-s", "a"],
         ["--grep", "*", "--unsupported"],
     ],
 )
@@ -1092,31 +1090,6 @@ def test_issue_1108_invalid_limits_reach_native_dispatch(monkeypatch, capsys, ex
 
 
 @pytest.mark.parametrize(
-    ("extra", "diagnostic"),
-    [
-        (["--wave", "--stats"], "multiple query modes are mutually exclusive"),
-        (["--distance", "a"], "--distance requires PATTERN VALUE"),
-    ],
-)
-def test_issue_1108_invalid_legacy_modes_fail_before_dispatch(
-    monkeypatch, capsys, extra, diagnostic
-):
-    from booley.bwave import cli as bwave
-
-    captured = []
-    monkeypatch.setattr(bwave, "_resolve_trace", lambda args: "/tmp/trace.fst")
-    monkeypatch.setattr(bwave, "_resolve_markers_in_args", lambda *args: None)
-    monkeypatch.setattr(bwave, "_inject_marker_flags", lambda *args: None)
-    monkeypatch.setattr(bwave, "_bwave_cmd", lambda: ["bwave"])
-    monkeypatch.setattr(bwave, "_run", lambda args: captured.extend(args) or 0)
-    with pytest.raises(SystemExit) as exc:
-        bwave.cmd_query(argparse.Namespace(extra=extra))
-    assert exc.value.code == 2
-    assert diagnostic in capsys.readouterr().err
-    assert captured == []
-
-
-@pytest.mark.parametrize(
     "args",
     [
         ["overview", "--format", "json", "--clock", "clk"],
@@ -1131,7 +1104,7 @@ def test_issue_1108_invalid_legacy_modes_fail_before_dispatch(
 def test_clock_grid_options_forward_to_registered_store(args):
     from booley.bwave import cli as bwave
 
-    assert bwave._translate_to_subcommand(args, "trace.fst") == [args[0], "trace.fst", *args[1:]]
+    assert bwave._passthrough_subcommand(args, "trace.fst") == [args[0], "trace.fst", *args[1:]]
 
 
 def test_list_envelope_refuses_native_usage_error(monkeypatch, capsys):
