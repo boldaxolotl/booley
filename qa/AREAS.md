@@ -1,12 +1,13 @@
 # Capability map
 
 Which mission areas exercise each Booley capability (the Capability Map in
-`GLOSSARY.md`). Read it when adding to QA, as the `booley-add-to-qa` skill
-does, to spot gaps and place new work. It is a breadth guide, not a pass/fail
-contract or execution evidence; each mission says how its areas run.
+[`qa/GLOSSARY.md`](GLOSSARY.md)). Read it when adding to QA, as the
+`booley-add-to-qa` skill does, to spot gaps and place new work. It is a breadth
+guide, not a pass/fail contract or execution evidence; each mission says how
+its areas run.
 
-Each link names `mission/area` and points at that mission's file. An area is
-marked (optional) exactly when its mission heading calls it an optional
+Each table link names `mission/area` and points at that mission's file. An area
+is marked (optional) exactly when its mission heading calls it an optional
 follow-up, outside the mission's primary timebox, so a row whose areas are all
 optional is not covered by a primary run.
 `test_capability_map_links_resolve_to_mission_areas` in
@@ -61,7 +62,7 @@ optional is not covered by a primary run.
 | Commit measurement | [gui/dashboard-live](missions/gui/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/metrics](missions/taxi/MISSION.md), [uart/feature](missions/uart/MISSION.md) |
 | Unmet bounds | [coverage/cov-closure](missions/coverage/MISSION.md), [coverage/cov-metrics](missions/coverage/MISSION.md), [taxi/repair](missions/taxi/MISSION.md) |
 | Measurement `error` verdicts | [coverage/cov-metrics](missions/coverage/MISSION.md), [taxi/metrics](missions/taxi/MISSION.md) |
-| Loosened rules and protected-set changes | [coverage/cov-closure](missions/coverage/MISSION.md), [taxi/repair](missions/taxi/MISSION.md) |
+| Changed Booley config and coverage waivers | [coverage/cov-closure](missions/coverage/MISSION.md), [taxi/repair](missions/taxi/MISSION.md) |
 | Base runs | [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [uart/repair](missions/uart/MISSION.md) |
 | Measured Commits kept by tree | [coverage/cov-closure](missions/coverage/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/repair](missions/taxi/MISSION.md) |
 | Measurement cancellation and recovery | [gui/stop-resume](missions/gui/MISSION.md), [uart/measure-resume](missions/uart/MISSION.md) (optional) |
@@ -73,7 +74,7 @@ optional is not covered by a primary run.
 | Waveform queries | [gui/bwave-gui](missions/gui/MISSION.md), [taxi/bwave](missions/taxi/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
 | Waveform time model | [taxi/bwave](missions/taxi/MISSION.md) |
 | Waveform Viewer | [gui/bwave-gui](missions/gui/MISSION.md), [gui/waveform-viewer](missions/gui/MISSION.md) (optional), [taxi/bwave](missions/taxi/MISSION.md) |
-| T3 Code pairing and onboarding | [gui/docs-site](missions/gui/MISSION.md), [gui/setup](missions/gui/MISSION.md), [gui/stop-resume](missions/gui/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [scheduler/sched-admission](missions/scheduler/MISSION.md), [taxi/interactive](missions/taxi/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
+| Booley UI | [gui/docs-site](missions/gui/MISSION.md), [gui/setup](missions/gui/MISSION.md), [gui/stop-resume](missions/gui/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [scheduler/sched-admission](missions/scheduler/MISSION.md), [taxi/interactive](missions/taxi/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
 | Dashboard | [gui/dashboard-default](missions/gui/MISSION.md), [gui/dashboard-live](missions/gui/MISSION.md), [gui/matrix](missions/gui/MISSION.md), [gui/stop-resume](missions/gui/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [scheduler/sched-admission](missions/scheduler/MISSION.md), [taxi/observability](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [uart/feature](missions/uart/MISSION.md), [uart/repair](missions/uart/MISSION.md) |
 | Terminal output rendering | [gui/terminal-output](missions/gui/MISSION.md) |
 | Dashboard Run form | [gui/run-wizard](missions/gui/MISSION.md) |

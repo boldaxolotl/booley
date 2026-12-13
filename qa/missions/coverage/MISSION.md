@@ -266,27 +266,31 @@ Try:
   `../../shared/coverage/closure/close-test-gap.md`: it asks the Analyst about
   the first Coverage Record, adds decoder choice 2 in the TB only, leaving
   RTL/core/registry/`metrics.toml` intact, and returns a Measured Commit: green
-  header, no "tests changed" or "rules loosened", TB-only diff. Integrate.
+  header, no "tests.toml changed", "metrics.toml changed", or "coverage waivers
+  changed", TB-only diff. Integrate.
 - Same tree, new message: amend the message only → still Measured; edit a TB
   comment and commit → a new tree, not Measured until measured again.
-- Loosened rule: in a disposable commit lower the bound to 50 with a `notes`
-  entry and measure with `--base <the commit that installed the closure rules>`
-  (the fixture Project's default branch gives its own commits no Base) → met but
-  amber "rules loosened" with the note; without the note "(no note)".
-- Waivers, in a separate disposable Project: `[sim_waiver.coverage]
-  toggle_coverage_min = 100`; collect, the Analyst screens Waiver Candidates
-  with each point's `source_lines_sha256` (record `sim_waiver`'s observed toggle
+- Changed `metrics.toml`: in a disposable commit lower the bound to 50 and
+  measure with `--base <the commit that installed the closure rules>` (the
+  fixture Project's default branch gives its own commits no Base) → met with
+  amber "metrics.toml changed" and `metrics.toml` listed under Changed files.
+- Waivers, in a separate disposable Project: configure a tracked waiver
+  directory (`anchor = "rtl_repository"`) and `[sim_waiver.coverage]
+  toggle_coverage_min = 100`, commit this pre-waiver baseline and save its SHA;
+  collect, the Analyst screens Waiver Candidates with each point's
+  `source_lines_sha256` (record `sim_waiver`'s observed toggle
   numerator/denominator, not `sim_toggle`'s 8-point figures); measure → unmet.
   `faults/approvals.py` binds both bit-zero points at once and refuses an
   existing output file (`qa/shared/coverage/faults/approvals.py::select`
   requires exactly two, `bind` opens with `"x"`), so stage it: bind into an
   owned staging directory, install a copy of the TOML keeping only the first
-  `[[waiver]]` table, commit, measure → still unmet; install the full file,
-  commit, measure → Measured with amber "coverage waivers added".
-  Candidates never become waivers by themselves, and never waive the decoder gap
-  in the main closure.
+  `[[waiver]]` table, commit, measure with `--base <pre-waiver commit>` → still
+  unmet; install the full file, commit, measure with `--base <pre-waiver
+  commit>` → Measured with amber "coverage waivers changed". Candidates never
+  become waivers by themselves, and never waive the decoder gap in the main
+  closure.
 Look for: Analyst self-approval, candidates treated as waivers, a stale Measured
-verdict on a changed tree, a loosening shown green.
+verdict on a changed tree, a `metrics.toml` change shown green.
 
 ### 8. cov-analyst — Coverage Analyst and its evidence boundary (~50 min)
 Intent: the Analyst binds one exact Coverage Record, sees only

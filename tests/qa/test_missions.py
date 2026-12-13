@@ -13,6 +13,7 @@ from tests.time_budget import hang_guard_s
 
 from booley.core.timefmt import parse_timestamp
 from booley.flows.job_estimates import ResourceEstimator
+from booley.measurement.base import ProtectedPaths, amber_reasons
 from booley.measurement.metrics_file import parse_metrics_as_written
 from booley.runtime.admission_db import admission_db_path, open_read
 from booley.runtime.paths import skills_dir
@@ -48,6 +49,9 @@ UNSUPPORTED_AGENT_LAUNCH = re.compile(
 )
 # Frozen third-party text that QA only quotes.
 QA_TEXT_EXEMPT = ("missions/uart/spec/",)
+AMBER_REASON_LIST = re.compile(
+    r'\bamber(?:\s+with)?\s+("[^"]+"(?:(?:\s*,\s*|\s+(?:and|or)\s+|\s*,\s*(?:and|or)\s+)"[^"]+")*)'
+)
 
 
 def _asset_references(text: str) -> set[str]:
@@ -117,9 +121,10 @@ def test_taxi_setup_prompt_carries_the_sdc_fixture() -> None:
 
 def test_capability_map_links_resolve_to_mission_areas() -> None:
     document = QA_ROOT / "AREAS.md"
-    links = re.findall(
-        r"\[([^]]+)\]\(([^)]+)\)( \(optional\))?", document.read_text(encoding="utf-8")
+    table_text = "\n".join(
+        line for line in document.read_text(encoding="utf-8").splitlines() if line.startswith("|")
     )
+    links = re.findall(r"\[([^]]+)\]\(([^)]+)\)( \(optional\))?", table_text)
     assert links
     for label, link, marker in links:
         assert "#" not in link, link
@@ -336,3 +341,25 @@ def test_qa_text_never_starts_developer_agents_through_retired_launchers() -> No
     assert not offenders, "QA text starts an agent through a retired launcher:\n" + "\n".join(
         offenders
     )
+
+
+def test_qa_amber_header_assertions_match_measurement_reasons() -> None:
+    current = set(
+        amber_reasons(
+            (".booley/metrics.toml", ".booley/tests.toml", ".booley/waivers/w.toml"),
+            ProtectedPaths(),
+        )
+    )
+    assert current
+    stale: list[str] = []
+    seen: set[str] = set()
+    for path in _qa_text_files():
+        collapsed = " ".join(path.read_text(encoding="utf-8").split())
+        for match in AMBER_REASON_LIST.finditer(collapsed):
+            for phrase in re.findall(r'"([^"]+)"', match.group(1)):
+                seen.add(phrase)
+                if phrase not in current:
+                    stale.append(f"{path.relative_to(QA_ROOT)}: {phrase!r}")
+    assert not stale, f"QA amber header assertions do not match amber_reasons(): {stale}"
+    missing = sorted(current - seen)
+    assert not missing, f"Current amber_reasons() strings missing from QA text: {missing}"

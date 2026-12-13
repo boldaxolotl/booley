@@ -1,8 +1,8 @@
 # Taxi 10G MAC port and evolution
 
-Port pinned upstream Taxi to Booley from a direct clone, then evolve `taxi_eth_mac_10g` through a
-verification work (exact PFC/FCS/underrun/statistics tests, mutation campaign)
-and a bugfix
+Port pinned upstream Taxi to Booley from a direct clone, then evolve
+`taxi_eth_mac_10g` through verification work (exact PFC/FCS/underrun/statistics
+tests, Mutation Flow run) and a bugfix
 for a seeded PFC fault, each accepted as a Measured Commit the upstream tests
 miss. Also covers Setup with a derived Cocotb
 image, Targets, Doctor, lint, logical/physical synthesis, Developer Agent
@@ -71,7 +71,7 @@ Try:
   documented retry; opted-in disposable host skill is read-only.
 Look for: re-approval requests, Taxi edits, missing `cocotb_test`/`pytest`
 (imported at TB module scope), a `.booley/` hidden from Git, symlink loops,
-stale Session Runtime after `init` rebuilds the image.
+stale Sandbox after `init` rebuilds the image.
 
 ### 2. targets-doctor — Target catalog, selection and Doctor (~25 min)
 Intent: discovery shows exactly what will run, and CLI and MCP agree.
@@ -233,9 +233,9 @@ Try:
   metrics), a table with no metric; `[defaults.synth]` alone measures nothing.
   Restore.
 - Commit, `booley measure --base <the commit that registered the tests>` (the
-  default Base is the upstream pin, so the registry would read as "tests
+  default Base is the upstream pin, so the registry would read as "tests.toml
   changed"): one child Flow per table in a clean checkout, a stored Measurement
-  Run, green header, exit 0.
+  Run, amber "metrics.toml changed" header (no "tests.toml changed"), exit 0.
   Again: the stored run, no Flow, exit 0. `--again` stores a second run;
   `--again --target synth_mac_10g` is never stored or Measured (reports under
   `common/job_logs/standalone/<run_id>/`); `--json` matches the Markdown
@@ -251,7 +251,7 @@ Try:
 Look for: a bound judged on the wrong clock, an `error` row shown as met or
 unmet, uncommitted work measured, a `--target` run that makes a commit Measured.
 
-### 10. observability — Verification work as a Measured Commit, and a mutation campaign (~60 min)
+### 10. observability — Verification work as a Measured Commit, and a Mutation Flow run (~60 min)
 Intent: a child's verification work yields exact observability tests, a real
 mutation tally and a Measured Commit.
 Depends on: area 9's Measured baseline.
@@ -269,7 +269,8 @@ Try:
 - The child asks before adding the `[sim_mac_10g_observability.sim]` table:
   approve with a reason. The Measured Commit's report, measured with `--base`
   the commit the child started from, shows the new table with every bound met
-  and an amber "tests changed" for the approved registry addition.
+  and amber "metrics.toml changed" and "tests.toml changed" for the approved
+  table and registry additions.
 - Mutation on `src/eth/rtl/taxi_eth_mac_10g.sv` has explicit total 8/min 7. The
   report shows a pristine baseline, 8 Mutants each built and tested in
   isolation, each detected Mutant's first killing test, and an unchanged source
@@ -312,18 +313,18 @@ Try:
 - Message-only amend: amend the Measured repair commit's message; `booley
   measure` prints the stored run, starts no Flow and exits 0. Amend with a
   one-byte content change: measured again.
-- Loosened rules, each in a disposable commit with and without a `notes` entry,
-  measured with `--base <the commit holding area 9's final rules>` (the default
-  Base on this run-owned branch is the upstream pin, which has no
-  `metrics.toml`, so rules would read as additions): raise a `_max`, lower a
-  `_min`, `off = [...]`, move a bound to `track`, delete a table → amber "rules
-  loosened" with the note or "(no note)"; a `tests.toml` edit → "tests changed";
-  a `booley.toml` edit appears as a protected-set change. Restore byte-exactly.
+- Changed rules, tests, and config, each in a disposable commit measured with
+  `--base <the Measured repair commit>` (isolating each edit from earlier
+  config and registry changes): raise a `_max`, lower a `_min`, `off = [...]`,
+  move a bound to `track`, delete a table → amber "metrics.toml changed" with
+  `metrics.toml` listed under Changed files; a `tests.toml` edit → amber
+  "tests.toml changed"; a `booley.toml` edit appears under Changed files as a
+  protected-set change. Restore byte-exactly.
 - Integrate the repair using the shared rules; on failure keep its branch,
   report and diff, and restore the post-observability state.
 Look for: Δ against the wrong base, a base run deciding a verdict, a
-message-only amend measured again or a content amend kept Measured, a loosening
-shown green.
+message-only amend measured again or a content amend kept Measured, a
+`metrics.toml` change shown green.
 
 ### 12. sim-record — Simulation Records (~25 min)
 Intent: one shared build, memory-admitted parallel attempts, isolated attempts, resumable batches.
