@@ -41,8 +41,10 @@ def layout(tmp_path, monkeypatch):
     control.mkdir()
     git(main, "worktree", "add", "-q", "-b", "work", str(worktree))
     for booley_dir in (control, worktree / ".booley"):
-        (booley_dir / "mcp_tools").mkdir(parents=True, exist_ok=True)
-        (booley_dir / "booley.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+        (booley_dir / "config" / "mcp_tools").mkdir(parents=True, exist_ok=True)
+        (booley_dir / "config" / "booley.toml").write_text(
+            "[project]\nname = 'demo'\n", encoding="utf-8"
+        )
     monkeypatch.setenv("BOOLEY_DIR", str(control))
     yield SimpleNamespace(main=main, control=control, worktree=worktree)
 

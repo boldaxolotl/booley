@@ -124,7 +124,9 @@ def demo_leg(
     clone = workspace / "demo"
     state = clone / ".booley"
     _git(workspace, "clone", "--quiet", str(project), str(clone))
-    (state / "metrics.toml").write_bytes(render_metrics(target_metrics).encode("utf-8"))
+    metrics_path = state / "config" / "metrics.toml"
+    metrics_path.parent.mkdir(parents=True, exist_ok=True)
+    metrics_path.write_bytes(render_metrics(target_metrics).encode("utf-8"))
     head = _commit_all(clone, "Declare the demo contract's Target Metrics")
 
     first = _measure(clone, state, "--json")
@@ -220,7 +222,9 @@ def submodule_leg(workspace: Path) -> dict[str, Any]:
     _git(project, "init", "--quiet", "-b", "main")
     _write_scaffold(project, files, only_rtl=False)
     metrics = render_metrics({target: {"lint": {"errors_max": 0}}})
-    (project / ".booley" / "metrics.toml").write_bytes(metrics.encode("utf-8"))
+    metrics_path = project / ".booley" / "config" / "metrics.toml"
+    metrics_path.parent.mkdir(parents=True, exist_ok=True)
+    metrics_path.write_bytes(metrics.encode("utf-8"))
     _git(project, "add", "-A")
     _git(project, "submodule", "add", "--quiet", "--name", _SUBMODULE_NAME, str(ip), "rtl")
     _git(project / "rtl", "checkout", "--quiet", good)

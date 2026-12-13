@@ -77,8 +77,10 @@ def _host(
         login.parent.mkdir(parents=True, exist_ok=True)
         login.write_bytes(json.dumps(body).encode())
     project = tmp_path / "project"
-    (project / ".booley").mkdir(parents=True)
-    (project / ".booley" / "booley.toml").write_bytes((toml or _TOML.format(codex=codex)).encode())
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (project / ".booley" / "config" / "booley.toml").write_bytes(
+        (toml or _TOML.format(codex=codex)).encode()
+    )
     return project
 
 
@@ -164,7 +166,9 @@ def test_issued_sandbox_routes_codex_through_gateway_and_never_claude(tmp_path, 
     monkeypatch.setenv("BOOLEY_GATEWAY_TOKEN", "SYNTHETIC_TOKEN")
     spec = _issue(project)
     assert spec.env["BOOLEY_AGENT_CLIS"] == "claude=subscription,codex=gateway"
-    toml_data = tomllib.loads((project / ".booley" / "booley.toml").read_text(encoding="utf-8"))
+    toml_data = tomllib.loads(
+        (project / ".booley" / "config" / "booley.toml").read_text(encoding="utf-8")
+    )
 
     # Add the forwarded host variables to the literal environment, then act as
     # the Sandbox, with the default CLI's policy as the hand-off.

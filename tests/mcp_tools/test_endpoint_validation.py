@@ -14,7 +14,7 @@ from booley.mcp.endpoint_validation import validate_custom_endpoints
 @pytest.fixture
 def project(tmp_path):
     data = tmp_path / ".booley"
-    (data / "mcp_tools").mkdir(parents=True)
+    (data / "config" / "mcp_tools").mkdir(parents=True)
     return tmp_path, data
 
 
@@ -25,7 +25,7 @@ def _endpoint(data, *, name="custom_check", base="McpTool", extra=""):
         f"    name = {name!r}\n"
         "    description = 'Check the design'\n" + extra
     )
-    (data / "mcp_tools/custom.py").write_text(source, encoding="utf-8")
+    (data / "config" / "mcp_tools/custom.py").write_text(source, encoding="utf-8")
 
 
 def _warnings(caplog) -> list[str]:
@@ -93,7 +93,7 @@ def test_skipped_endpoint_is_returned_with_reason_and_fix(project, source, reaso
     if source is None:
         _endpoint(data, name="lint")
     else:
-        (data / "mcp_tools/custom.py").write_text(source, encoding="utf-8")
+        (data / "config" / "mcp_tools/custom.py").write_text(source, encoding="utf-8")
     skipped = validate_custom_endpoints(root)
     assert [(s.file, s.reason, s.fix) for s in skipped] == [("custom.py", reason, fix)]
 
@@ -101,8 +101,8 @@ def test_skipped_endpoint_is_returned_with_reason_and_fix(project, source, reaso
 def test_disabled_flow_and_private_files_are_not_validated(project, caplog):
     root, data = project
     _endpoint(data, base="BooleyFlow", name="lint")
-    (data / "booley.toml").write_text("[flows.lint]\nenabled = false\n")
-    (data / "mcp_tools/_ignored.py").write_text("invalid syntax !")
+    (data / "config" / "booley.toml").write_text("[flows.lint]\nenabled = false\n")
+    (data / "config" / "mcp_tools/_ignored.py").write_text("invalid syntax !")
     assert validate_custom_endpoints(root) == []
     assert _warnings(caplog) == []
 
@@ -117,14 +117,14 @@ def test_disabled_flow_and_private_files_are_not_validated(project, caplog):
 )
 def test_invalid_endpoint_configuration_fails_closed(project, config, message):
     root, data = project
-    (data / "booley.toml").write_text(config)
+    (data / "config" / "booley.toml").write_text(config)
     with pytest.raises(ValueError, match=message):
         validate_custom_endpoints(root)
 
 
 def test_project_without_custom_endpoint_directory_is_valid(project):
     root, data = project
-    (data / "mcp_tools").rmdir()
+    (data / "config" / "mcp_tools").rmdir()
     assert validate_custom_endpoints(root) == []
 
 
@@ -133,7 +133,7 @@ def _source_checkout(_tmp_path: Path, _monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _skipped_files(tmp_path: Path, _monkeypatch: pytest.MonkeyPatch) -> Path:
-    tools = tmp_path / ".booley" / "mcp_tools"
+    tools = tmp_path / ".booley" / "config" / "mcp_tools"
     tools.mkdir(parents=True)
     (tools / "broken.py").write_text("x = 1\nclass Invalid(:\n", encoding="utf-8")
     (tools / "ordinary.py").write_text(
@@ -146,7 +146,7 @@ def _external_booley_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     root = tmp_path / "design"
     root.mkdir()
     external = tmp_path / "external-project-data"
-    (external / "mcp_tools").mkdir(parents=True)
+    (external / "config" / "mcp_tools").mkdir(parents=True)
     (external / "criteria.toml").write_bytes(b'[lint_clean]\ndescription = "Left over"\n')
     _endpoint(external)
     monkeypatch.setenv("BOOLEY_DIR", str(external))

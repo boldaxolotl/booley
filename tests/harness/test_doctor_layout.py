@@ -51,7 +51,7 @@ def _plain_reporter_run(capsys, monkeypatch, *, colored: bool) -> str:
 
 def test_phase_sections_render_as_headers_with_glyph_rows(capsys, monkeypatch, tmp_path):
     booley_dir = write_project(tmp_path)
-    (booley_dir / "booley.toml").write_bytes(b"[project\n")
+    (booley_dir / "config" / "booley.toml").write_bytes(b"[project\n")
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
 
     run_doctor(tmp_path)
@@ -185,13 +185,13 @@ def _setup_doctor_layout_error(monkeypatch, repo, outside, case):
         return ["booley", "doctor"], repo, expected
     if case == "external-selection":
         other = outside / "other"
-        (other / ".booley").mkdir(parents=True)
-        (other / ".booley" / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
+        (other / ".booley" / "config").mkdir(parents=True)
+        (other / ".booley" / "config" / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
         monkeypatch.setenv("BOOLEY_DIR", str(other / ".booley"))
         return (
             ["booley", "doctor"],
             repo,
-            f"[project].dir in {other.resolve() / '.booley' / 'booley.toml'}",
+            f"[project].dir in {other.resolve() / '.booley' / 'config' / 'booley.toml'}",
         )
     (repo / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
     expected = f"[project].dir in {repo.resolve() / 'booley.toml'}"

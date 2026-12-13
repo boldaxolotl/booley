@@ -38,7 +38,7 @@ def test_resolved_target_plans_one_private_serial_item_per_exact_test(
     catalog_empty = _plan(handle, inspection, preview, (), catalog_backed=True)
     assert catalog_empty["required_suite"]["names"] == ()  # type: ignore[index]
     assert catalog_empty["required_suite"]["default_invocation"] is False  # type: ignore[index]
-    assert catalog_empty["required_suite"]["source_path"] == ".booley/tests.toml"  # type: ignore[index]
+    assert catalog_empty["required_suite"]["source_path"] == ".booley/config/tests.toml"  # type: ignore[index]
     plan_legacy_per_test_access(monkeypatch)
     private = _plan(handle, inspection, preview, ("reset", "count"))
     assert private["build_variants"][0]["sharing_eligible"] is False  # type: ignore[index]
@@ -47,7 +47,7 @@ def test_resolved_target_plans_one_private_serial_item_per_exact_test(
 def test_invalid_run_cwd_template_is_refused_before_a_manifest_exists(tmp_path: Path) -> None:
     """Planning rejects a bad template; no plan means nothing can be published."""
     project, handle, inspection, preview = _planning_fixture(tmp_path)
-    (project / "booley.toml").write_text(
+    (project / "config" / "booley.toml").write_text(
         '[flows.sim]\nrun_cwd = "runs/{bogus}"\n', encoding="utf-8"
     )
 
@@ -69,7 +69,7 @@ def test_invalid_pre_run_commands_are_refused_before_a_manifest_exists(
 ) -> None:
     """Planning rejects a knob that is not a list of strings; nothing is frozen."""
     project, handle, inspection, preview = _planning_fixture(tmp_path)
-    (project / "booley.toml").write_text(
+    (project / "config" / "booley.toml").write_text(
         f"[flows.sim]\npre_run_commands = {value}\n", encoding="utf-8"
     )
 
@@ -79,9 +79,13 @@ def test_invalid_pre_run_commands_are_refused_before_a_manifest_exists(
 
 def _planning_fixture(tmp_path: Path):
     project = tmp_path / ".booley"
-    project.mkdir()
-    (project / "booley.toml").write_text("[flows.sim]\nrun_cwd = '.'\n", encoding="utf-8")
-    (project / "tests.toml").write_text('[sim]\ntests = ["reset", "count"]\n', encoding="utf-8")
+    (project / "config").mkdir(parents=True, exist_ok=True)
+    (project / "config" / "booley.toml").write_text(
+        "[flows.sim]\nrun_cwd = '.'\n", encoding="utf-8"
+    )
+    (project / "config" / "tests.toml").write_text(
+        '[sim]\ntests = ["reset", "count"]\n', encoding="utf-8"
+    )
     source = tmp_path / "tb.sv"
     source.write_text("module tb; endmodule\n", encoding="utf-8")
     handle = cast(
@@ -177,7 +181,7 @@ def test_target_input_under_symlinked_booley_dir_is_refused(tmp_path: Path, link
     directory.mkdir(exist_ok=True)
     (directory / "dut.sv").write_text("module dut; endmodule\n", encoding="utf-8")
     # The Target reports the input by its lexical spelling through the entry.
-    lexical = entry / "cores" / "dut.sv"
+    lexical = entry / "config" / "cores" / "dut.sv"
     inputs = (
         TargetInput(str(lexical), "acme:lib:dut:1", "systemVerilogSource", ("tb",), False, {}),
     )
@@ -195,7 +199,7 @@ _SECTION = '[sim]\ntests = ["reset", "count"]\n'
 
 
 def _target_tests(handle, inspection, preview, tmp_path: Path, text: str):
-    (tmp_path / ".booley" / "tests.toml").write_bytes(text.encode())
+    (tmp_path / ".booley" / "config" / "tests.toml").write_bytes(text.encode())
     return _plan(handle, inspection, preview, ("reset", "count"))["required_suite"][  # type: ignore[index]
         "target_tests"
     ]

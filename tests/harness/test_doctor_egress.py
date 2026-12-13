@@ -98,7 +98,7 @@ def test_unproxied_warning_is_waivable(sandbox_doctor, monkeypatch, network):
     monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")
     doc = (Path(__file__).parents[2] / "docs/user/DOCTOR.md").read_text(encoding="utf-8")
     example = doc.split("```toml\n", 1)[1].split("```", 1)[0]
-    (sandbox_doctor / ".booley" / "doctor-waivers.toml").write_bytes(example.encode())
+    (sandbox_doctor / ".booley" / "config" / "doctor-waivers.toml").write_bytes(example.encode())
 
     [row] = _rows(sandbox_doctor, "Unproxied Sandbox")
 
@@ -289,7 +289,7 @@ def test_egress_probe_failures_are_not_waivable(
     for table in (network.resolve, network.answers):
         table.update({k: gate for k, v in table.items() if v == "block"})
     waivers = "".join(f'[[waiver]]\ncheck="{i}"\nreason="x"\npermanent=true\n' for i in _IDS)
-    (sandbox_doctor / ".booley" / "doctor-waivers.toml").write_bytes(
+    (sandbox_doctor / ".booley" / "config" / "doctor-waivers.toml").write_bytes(
         f"version=1\n{waivers}".encode()
     )
     before = set(threading.enumerate())

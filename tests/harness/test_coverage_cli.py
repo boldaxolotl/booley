@@ -399,8 +399,8 @@ def _checkout(root: Path) -> None:
 def _waiver_project(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A Project at *root* and a record collected from its ``rtl/a.sv``."""
     _checkout(root)
-    (root / ".booley").mkdir()
-    (root / ".booley/booley.toml").write_bytes(b"")
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley/config/booley.toml").write_bytes(b"")
     (root / "rtl").mkdir()
     (root / "rtl/a.sv").write_bytes(_RTL)
     points = [
@@ -497,8 +497,8 @@ def _multipage_project(
 ) -> tuple[Path, dict[str, bytes]]:
     """Project with 105 uncovered eligible points (100 line + 5 branch) and 2 waived points."""
     _checkout(root)
-    (root / ".booley").mkdir()
-    (root / ".booley/booley.toml").write_bytes(b"")
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley/config/booley.toml").write_bytes(b"")
     (root / "rtl").mkdir()
     rtl = {
         f"rtl/{name}.sv": "".join(f"  logic {name}_{i};\n" for i in range(1, 65)).encode("utf-8")

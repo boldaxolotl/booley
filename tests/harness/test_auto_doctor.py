@@ -34,8 +34,10 @@ def _isolated_project_resolution(monkeypatch):
 
 def _project(root: Path) -> Path:
     booley_dir = root / ".booley"
-    booley_dir.mkdir()
-    (booley_dir / "booley.toml").write_text("[project]\nname = 'unit'\n", encoding="utf-8")
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_text(
+        "[project]\nname = 'unit'\n", encoding="utf-8"
+    )
     return booley_dir
 
 
@@ -91,12 +93,17 @@ def test_unhealthy_result_cadence(tmp_path, finding, age, reason):
 @pytest.mark.parametrize(
     "files,reason",
     [
-        pytest.param(["booley.toml"], "booley.toml", id="config"),
+        pytest.param(["config/booley.toml"], "booley.toml", id="config"),
         pytest.param(
             ["common/runtime/upgrade_review.json"], "upgrade review", id="upgrade-review"
         ),
         pytest.param(
-            ["tests.toml", "configs.toml", "booley.toml", "doctor-waivers.toml"],
+            [
+                "config/tests.toml",
+                "config/configs.toml",
+                "config/booley.toml",
+                "config/doctor-waivers.toml",
+            ],
             "booley.toml, doctor-waivers.toml, tests.toml, +1 more",
             id="ordered-and-bounded",
         ),
@@ -118,8 +125,8 @@ def test_fingerprint_ignores_project_mount_basename(tmp_path: Path):
     host.mkdir()
     directory = _project(host)
     (host / "design.core").write_text("project core")
-    (directory / "cores").mkdir()
-    (directory / "cores" / "design.core").write_text("Booley core")
+    (directory / "config" / "cores").mkdir(parents=True, exist_ok=True)
+    (directory / "config" / "cores" / "design.core").write_text("Booley core")
     sandbox = tmp_path / "work"
     _mounted_view(host, sandbox)
     host_fingerprint = health.compute_fingerprint(
@@ -196,7 +203,8 @@ def test_fingerprint_labels_cover_every_input(tmp_path):
 
 def test_configs_toml_changes_only_by_presence(tmp_path):
     directory = _project(tmp_path)
-    configs = directory / "configs.toml"
+    configs = directory / "config" / "configs.toml"
+    configs.parent.mkdir(parents=True, exist_ok=True)
     configs.write_text("one")
     present = health.compute_fingerprint(directory, tmp_path)
     configs.write_text("two")

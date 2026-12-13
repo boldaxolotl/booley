@@ -87,9 +87,11 @@ _COUNT = 8
 def _write_project(root: Path) -> None:
     """A one-Target Verilator Project whose single test checks `dut` exhaustively."""
     data = root / ".booley"
-    data.mkdir(parents=True)
-    (data / "booley.toml").write_text('[project]\nname = "mutation-equivalence-smoke"\n')
-    (data / "tests.toml").write_text('[sim]\ntests = ["check"]\n')
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "booley.toml").write_text(
+        '[project]\nname = "mutation-equivalence-smoke"\n'
+    )
+    (data / "config" / "tests.toml").write_text('[sim]\ntests = ["check"]\n')
     (root / "rtl").mkdir()
     (root / "rtl" / "dut.sv").write_bytes(_DUT.encode())
     (root / "top.sv").write_bytes(_TESTBENCH.encode())

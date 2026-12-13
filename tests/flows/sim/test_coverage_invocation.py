@@ -156,10 +156,10 @@ def test_suite_reads_the_qualified_section_of_its_core(tmp_path: Path) -> None:
 
 def test_suite_never_mixes_the_qualified_and_bare_sections(tmp_path: Path) -> None:
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    (booley_dir / "booley.toml").write_text("[project]\n", encoding="utf-8")
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_text("[project]\n", encoding="utf-8")
     # The qualified section declares no ``tests``: the bare section's must not fill in.
-    (booley_dir / "tests.toml").write_text(
+    (booley_dir / "config" / "tests.toml").write_text(
         '["acme:demo:counter#sim_0"]\nenv = { A = "1" }\n[sim_0]\ntests = ["reset"]\n',
         encoding="utf-8",
     )

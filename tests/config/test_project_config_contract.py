@@ -16,8 +16,8 @@ from booley.config.project_config import (
 
 def _write_toml(work_dir: Path, body: str) -> None:
     project = work_dir / ".booley"
-    project.mkdir(parents=True, exist_ok=True)
-    (project / "booley.toml").write_text(body, encoding="utf-8")
+    (project / "config").mkdir(parents=True, exist_ok=True)
+    (project / "config" / "booley.toml").write_text(body, encoding="utf-8")
 
 
 class TestProjectName:
@@ -34,7 +34,7 @@ class TestProjectName:
     @pytest.mark.parametrize("body", [b"[project\nname = 'broken'", b"[project]\nname = '\xff'"])
     def test_malformed_toml_logs_checkout_context(self, tmp_path: Path, caplog, body: bytes):
         _write_toml(tmp_path, "")
-        (tmp_path / ".booley" / "booley.toml").write_bytes(body)
+        (tmp_path / ".booley" / "config" / "booley.toml").write_bytes(body)
 
         with caplog.at_level(logging.WARNING, logger="booley.config.project_config"):
             assert project_name(tmp_path) == "rtl_project"
@@ -116,17 +116,25 @@ class TestTestsTomlNameRules:
 
     def test_explicit_checkout_read_path_applies_the_rules(self, tmp_path: Path):
         project = tmp_path / ".booley"
-        project.mkdir()
-        (project / "booley.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
-        (project / "tests.toml").write_text('[sim]\ntests = ["default"]\n', encoding="utf-8")
+        (project / "config").mkdir(parents=True, exist_ok=True)
+        (project / "config" / "booley.toml").write_text(
+            '[project]\nname = "demo"\n', encoding="utf-8"
+        )
+        (project / "config" / "tests.toml").write_text(
+            '[sim]\ntests = ["default"]\n', encoding="utf-8"
+        )
         with pytest.raises(ValueError, match=r"tests\.toml \[sim\]\.tests: .*reserved"):
             load_test_configuration(tmp_path)
 
     def test_active_project_read_path_applies_the_rules(self, tmp_path: Path, monkeypatch):
         project = tmp_path / ".booley"
-        project.mkdir()
-        (project / "booley.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
-        (project / "tests.toml").write_text('[sim]\ntests = ["a+b"]\n', encoding="utf-8")
+        (project / "config").mkdir(parents=True, exist_ok=True)
+        (project / "config" / "booley.toml").write_text(
+            '[project]\nname = "demo"\n', encoding="utf-8"
+        )
+        (project / "config" / "tests.toml").write_text(
+            '[sim]\ntests = ["a+b"]\n', encoding="utf-8"
+        )
         monkeypatch.setenv("BOOLEY_DIR", str(project))
         monkeypatch.chdir(tmp_path)
         # private: no public function empties the memoized Project configuration

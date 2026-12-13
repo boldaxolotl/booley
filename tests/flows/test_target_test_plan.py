@@ -245,9 +245,11 @@ class TestBuildPlan:
 
     def test_load_reads_the_checkout_and_tolerates_a_qualified_target(self, tmp_path: Path):
         project = tmp_path / ".booley"
-        project.mkdir()
-        (project / "booley.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
-        (project / "tests.toml").write_text(
+        (project / "config").mkdir(parents=True, exist_ok=True)
+        (project / "config" / "booley.toml").write_text(
+            '[project]\nname = "demo"\n', encoding="utf-8"
+        )
+        (project / "config" / "tests.toml").write_text(
             '[sim]\ntests = ["reset"]\ndefault_seed = 9\n', encoding="utf-8"
         )
         plan = load_target_test_plan(

@@ -101,7 +101,7 @@ def installed_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: Fake
 
 def _new_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     project = tmp_path / "project"
-    (project / ".booley").mkdir(parents=True)
+    (project / ".booley" / "config").mkdir(parents=True)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     return project
 
@@ -119,7 +119,7 @@ _RELAY_ID = "sha256:" + "d" * 64
 
 def _enable_vivado(project: Path, provisioning: str) -> None:
     """Give *project* an active Vivado Flow with the given provisioning."""
-    (project / ".booley" / "booley.toml").write_bytes(
+    (project / ".booley" / "config" / "booley.toml").write_bytes(
         f'[flows.fpga]\nenabled = true\n[eda.vivado]\nprovisioning = "{provisioning}"\n'.encode()
     )
 
@@ -268,7 +268,9 @@ def test_issuance_serializes_with_concurrent_grant_revoke(
 
 
 def _skill_mounts_enabled(project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    (project / ".booley" / "booley.toml").write_text("[sandbox]\nmount_host_skills = true\n")
+    (project / ".booley" / "config" / "booley.toml").write_text(
+        "[sandbox]\nmount_host_skills = true\n"
+    )
     home = tmp_path / "home"
     skill = home / ".agents" / "skills" / "example-skill"
     skill.mkdir(parents=True)
@@ -313,7 +315,9 @@ def test_issuance_revalidates_what_changed_while_it_ran(
     try:
         docker.wait_until_paused()
         if change == "agent-config":
-            (project / ".booley" / "booley.toml").write_text('[agent.auth]\ncodex = "api_key"\n')
+            (project / ".booley" / "config" / "booley.toml").write_text(
+                '[agent.auth]\ncodex = "api_key"\n'
+            )
         elif change == "egress":
             _set_host_egress("unproxied")
         else:
@@ -480,7 +484,7 @@ def _move_stamp_to_legacy_location(project: Path) -> None:
 
 def _write_project_toml(text: str):
     def damage(project: Path) -> None:
-        (project / ".booley" / "booley.toml").write_bytes(text.encode("utf-8"))
+        (project / ".booley" / "config" / "booley.toml").write_bytes(text.encode("utf-8"))
 
     return damage
 
@@ -593,7 +597,7 @@ def test_session_up_distinguishes_pruned_issued_image_from_docker_unavailable(
 
 
 def _drift_sandbox_config(project: Path) -> None:
-    (project / ".booley" / "booley.toml").write_bytes(b'[agent.git]\nname = "Other"\n')
+    (project / ".booley" / "config" / "booley.toml").write_bytes(b'[agent.git]\nname = "Other"\n')
 
 
 def _write_host_egress(_project: Path) -> None:
@@ -647,7 +651,7 @@ def test_spec_refusal_names_the_repair_for_its_cause(
     project, _spec, _stamp = issued
     docker.networks[sandbox_spec.EGRESS_NETWORK] = {}
     damage(project)
-    toml = project / ".booley" / "booley.toml"
+    toml = project / ".booley" / "config" / "booley.toml"
     with pytest.raises(session_runtime.SessionError) as raised:
         session_runtime.up(project)
     message = str(raised.value)
@@ -675,15 +679,15 @@ def test_credential_policy_refusal_keeps_the_parser_line_of_the_stamped_director
     """The credential reader may read another Booley Directory than EDA; its line survives."""
     project = issued[0]
     stamped = tmp_path / "stamped"
-    stamped.mkdir()
-    (stamped / "booley.toml").write_bytes(b"[agent]\n[agent]\n")
+    (stamped / "config").mkdir(parents=True)
+    (stamped / "config" / "booley.toml").write_bytes(b"[agent]\n[agent]\n")
     with pytest.raises(runtime_spec.ProjectConfigError) as raised:
         # private: through `validate_issued`, the EDA and Flow readers parse the same
         # booley.toml first and raise, so only a direct call reaches this reader's refusal.
         runtime_spec._validate_allowed_cli_policies(
             project, stamped, runtime_spec.load_issued_record(project).spec
         )
-    assert raised.value.path == stamped / "booley.toml"
+    assert raised.value.path == stamped / "config" / "booley.toml"
     assert raised.value.line == 2
 
 
@@ -892,7 +896,7 @@ def test_issue_handles_the_empty_mask_source_its_spec_binds(
 def test_missing_project_data_bind_names_source_and_target(issued, operation: str) -> None:
     project, _spec, _stamp = issued
     source = project / ".booley"
-    source.rmdir()
+    shutil.rmtree(source)
 
     with pytest.raises(runtime_spec.RuntimeSpecError) as caught:
         _run_operation(operation, project)
@@ -1012,7 +1016,7 @@ def test_validate_refuses_drift_since_issuance(
 
 def test_disabled_fpga_does_not_request_host_vivado(issuable_project: Path) -> None:
     project = issuable_project
-    (project / ".booley" / "booley.toml").write_bytes(
+    (project / ".booley" / "config" / "booley.toml").write_bytes(
         b'[flows.fpga]\nenabled = false\n\n[eda.vivado]\nprovisioning = "host"\n'
     )
     _corrupt_authority_store()  # any authority read raises
@@ -1027,7 +1031,9 @@ def test_disabled_fpga_does_not_request_host_vivado(issuable_project: Path) -> N
 def test_licensed_seal_gives_vscode_and_headless_the_same_networks_and_labels(
     licensed_project: Path, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, egress: str
 ) -> None:
-    licensed_toml = (licensed_project / ".booley" / "booley.toml").read_text(encoding="utf-8")
+    licensed_toml = (licensed_project / ".booley" / "config" / "booley.toml").read_text(
+        encoding="utf-8"
+    )
     project, _home = _multi_cli_host(
         (licensed_project,),
         monkeypatch,
@@ -1116,7 +1122,7 @@ def test_authorized_project_data_source_refuses_env_booley_dir_project_dir(
 ) -> None:
     project = _new_project(tmp_path, monkeypatch)
     booley_dir = project / ".booley"
-    toml_path = booley_dir / "booley.toml"
+    toml_path = booley_dir / "config" / "booley.toml"
     toml_path.write_bytes(b'[project]\ndir = "state"\n')
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir.resolve()))
 
@@ -1276,7 +1282,7 @@ def test_seal_pins_project_identity_and_detects_stale_config(
 ) -> None:
     project = issuable_project
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    config = project / ".booley" / "booley.toml"
+    config = project / ".booley" / "config" / "booley.toml"
     config.write_bytes(b'[agent.git]\nname="Mounted Agent"\nemail="mounted@example.invalid"\n')
 
     spec, _stamp = issue_project(project)
@@ -1327,14 +1333,14 @@ def test_policy_change_requires_refresh_even_when_shell_exports_change(issued, m
     for key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
         monkeypatch.setenv(key, "SYNTHETIC")
     runtime_spec.validate_issued(project)
-    (project / ".booley" / "booley.toml").write_text('[agent]\nauth="api_key"\n')
+    (project / ".booley" / "config" / "booley.toml").write_text('[agent]\nauth="api_key"\n')
     # The issued Claude record no longer matches: the validator refuses before any rebuild.
     with pytest.raises(runtime_spec.RuntimeSpecError, match="policies differ"):
         runtime_spec.validate_issued(project)
 
 
 def _set_toml(project: Path, toml: str) -> None:
-    (project / ".booley" / "booley.toml").write_text(toml)
+    (project / ".booley" / "config" / "booley.toml").write_text(toml)
 
 
 @pytest.fixture
@@ -1369,7 +1375,7 @@ def _change_source(
     setting: str, project: Path, home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Change the one source of the init-path spec that *setting* names."""
-    config = project / ".booley" / "booley.toml"
+    config = project / ".booley" / "config" / "booley.toml"
     host_files = {
         "token-seed": (auth_token.token_path("codex"), "fixture"),
         "skills": (home / ".agents" / "skills" / "custom" / "SKILL.md", "fixture"),
@@ -2455,8 +2461,8 @@ def test_t3_policy_publish_order_retry_withdrawal_and_orphan_pruning(
 ) -> None:
     project1, _home = _multi_cli_host(issued, monkeypatch, _AGENT)
     project2 = project1.parent / "project2"
-    (project2 / ".booley").mkdir(parents=True)
-    (project2 / ".booley" / "booley.toml").write_bytes(_AGENT.encode("utf-8"))
+    (project2 / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (project2 / ".booley" / "config" / "booley.toml").write_bytes(_AGENT.encode("utf-8"))
     docker.images[project_image_name(project2)] = sandbox_image("sha256:image")
 
     spec1, _ = issue_project(project1, agent_app="claude")
@@ -2584,8 +2590,8 @@ def test_orphan_t3_policy_pruning_validates_stamp_versions(
 ) -> None:
     project1, _home = _multi_cli_host(issued, monkeypatch, _AGENT)
     project2 = project1.parent / "project2"
-    (project2 / ".booley").mkdir(parents=True)
-    (project2 / ".booley" / "booley.toml").write_bytes(_AGENT.encode("utf-8"))
+    (project2 / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (project2 / ".booley" / "config" / "booley.toml").write_bytes(_AGENT.encode("utf-8"))
     docker.images[project_image_name(project2)] = sandbox_image("sha256:image")
 
     spec1, _ = issue_project(project1, agent_app="claude")
@@ -3113,7 +3119,7 @@ def test_symlinked_booley_dir_is_refused_with_conversion_steps(
     entry = project / ".booley"
     external = tmp_path / "external-data"
     entry.rename(external)
-    (external / "booley.toml").write_bytes(b"[project]\n")
+    (external / "config" / "booley.toml").write_bytes(b"[project]\n")
     entry.symlink_to(external, target_is_directory=True)
     ask = runtime_spec.IssuanceRequest(project, None)
 

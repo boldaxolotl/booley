@@ -41,8 +41,8 @@ def write_endpoint(
     option: str = "first",
     required: bool = False,
 ) -> Path:
-    custom = directory / "mcp_tools"
-    custom.mkdir(exist_ok=True)
+    custom = directory / "config" / "mcp_tools"
+    custom.mkdir(parents=True, exist_ok=True)
     imports = {
         "McpTool": "booley.mcp.base",
         "BooleyFlow": "booley.flows.base",
@@ -221,7 +221,8 @@ def test_disabled_duplicate_custom_flows_do_not_reject_startup(project: Path) ->
             encoding="utf-8",
             newline="\n",
         )
-    config = project / "booley.toml"
+    config = project / "config" / "booley.toml"
+    config.parent.mkdir(parents=True, exist_ok=True)
     config.write_bytes(b"[flows.local]\nenabled = false\n")
     application, _, _ = build_catalog()
     names = {item.name for item in application.list_tools()}
@@ -237,7 +238,8 @@ def test_server_start_refuses_an_invalid_features_table(project: Path, feature_f
     from booley.config.feature_flags import FeatureConfigError
 
     feature_flags.register("test-flag")
-    (project / "booley.toml").write_bytes(b'[features]\nenable = ["ghost"]\n')
+    (project / "config").mkdir(parents=True, exist_ok=True)
+    (project / "config" / "booley.toml").write_bytes(b'[features]\nenable = ["ghost"]\n')
 
     with pytest.raises(FeatureConfigError, match="ghost"):
         _bootstrap.validate_features()
@@ -245,7 +247,7 @@ def test_server_start_refuses_an_invalid_features_table(project: Path, feature_f
 
 
 def test_startup_refuses_retired_custom_directory(project: Path) -> None:
-    (project / "tools").mkdir()
+    (project / "config" / "tools").mkdir(parents=True)
     with pytest.raises(RuntimeError, match="retired"):
         build_catalog()
 
@@ -259,8 +261,8 @@ def test_request_time_project_boundary_validation_without_catalog_refresh(
     async def exercise() -> None:
         async with live_client(sdk) as client:
             assert "sim" in await tools(client)
-            retired = project / "tools"
-            retired.mkdir()
+            retired = project / "config" / "tools"
+            retired.mkdir(parents=True)
             with pytest.raises(MCPError):
                 await client.list_tools()
             with pytest.raises(MCPError):
@@ -280,7 +282,7 @@ def test_request_time_project_boundary_validation_without_catalog_refresh(
             assert "sim" in await tools(client)
 
             write_endpoint(project, "later_flow")
-            (project / "booley.toml").write_bytes(b"[flows.sim]\nenabled = false\n")
+            (project / "config" / "booley.toml").write_bytes(b"[flows.sim]\nenabled = false\n")
             listed = await tools(client)
             assert "later_flow" not in listed, (
                 "request-time boundary validation must not refresh the catalog"
@@ -371,7 +373,8 @@ def test_running_server_keeps_startup_catalog_until_restart(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls = mcp_runner_fake.install(monkeypatch)
-    config = project / "booley.toml"
+    config = project / "config" / "booley.toml"
+    config.parent.mkdir(parents=True, exist_ok=True)
     config.write_bytes(b"[flows.sim]\nenabled = true\n[specialists.reviewer]\nenabled = true\n")
     write_endpoint(project, "initial_flow", family="BooleyFlow", option="first", required=True)
     removed_path = write_endpoint(project, "removed_flow", family="BooleyFlow", option="first")

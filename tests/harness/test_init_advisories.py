@@ -39,14 +39,14 @@ enabled = false
 @pytest.fixture
 def project(tmp_path: Path, monkeypatch) -> Path:
     root = tmp_path / "proj"
-    (root / ".booley").mkdir(parents=True)
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
 
     return root
 
 
 def _write(project: Path, toml: str, *, agents: bool = True) -> None:
-    (project / ".booley" / "booley.toml").write_text(toml, encoding="utf-8")
+    (project / ".booley" / "config" / "booley.toml").write_text(toml, encoding="utf-8")
     (project / "demo.core").write_text(
         "CAPI=2:\n"
         "name: ::demo:0\n"
@@ -66,7 +66,7 @@ def _write(project: Path, toml: str, *, agents: bool = True) -> None:
         encoding="utf-8",
     )
     if agents:
-        (project / ".booley" / "AGENTS.md").write_text("# guide\n", encoding="utf-8")
+        (project / ".booley" / "config" / "AGENTS.md").write_text("# guide\n", encoding="utf-8")
 
 
 class SendOff(NamedTuple):
@@ -174,8 +174,8 @@ def _publish(project: Path, origin: str, toml: str, *, fetched: bool = True) -> 
     """
     _write(project, toml)
     state_dir = project / ".booley"
-    (state_dir / "scripts").mkdir()
-    (state_dir / "scripts" / "build.sh").write_text("exit 0\n", encoding="utf-8")
+    (state_dir / "config" / "scripts").mkdir(parents=True)
+    (state_dir / "config" / "scripts" / "build.sh").write_text("exit 0\n", encoding="utf-8")
     _git(state_dir, "init", "-q", "-b", "main")
     _git(state_dir, "remote", "add", "origin", origin)
     _git(state_dir, "add", "-A")
@@ -238,7 +238,7 @@ def test_published_project_gets_runtime_steps_instead_of_setup_skill(
     assert "Step 2 (fpga)" not in out
     assert off.detail == "published"
     # Sandbox start runs a shipped post-setup hook, so no step asks the user to.
-    hook = project / ".booley" / "hooks" / "post-setup.sh"
+    hook = project / ".booley" / "config" / "hooks" / "post-setup.sh"
     hook.parent.mkdir()
     hook.write_bytes(b"#!/bin/sh\n")
     assert "hooks/post-setup" not in send_off().advice
@@ -249,14 +249,16 @@ _CHANGES = {
     # Init appends to .gitignore and writes untracked state on every run.
     "init-owned": {".gitignore": "goals/*/\n", ".managed/project-git-hooks.pyz": ""},
     # Init records the agent choice when the published file leaves it open.
-    "agent-choice": {"booley.toml": CONFIGURED_TOML + '[agent]\ndefault="claude"\nauth="api"\n'},
+    "agent-choice": {
+        "config/booley.toml": CONFIGURED_TOML + '[agent]\ndefault="claude"\nauth="api"\n'
+    },
     # Reports and notes from ordinary use are not setup changes.
     "setup-notes": {"SETUP-NOTES.md": "x\n"},
-    "edit-toml": {"booley.toml": CONFIGURED_TOML + "\n[flows.formal]\n"},
-    "break-toml": {"booley.toml": "[project\n"},
-    "add-core": {"cores/extra.core": "CAPI=2:\n"},
+    "edit-toml": {"config/booley.toml": CONFIGURED_TOML + "\n[flows.formal]\n"},
+    "break-toml": {"config/booley.toml": "[project\n"},
+    "add-core": {"config/cores/extra.core": "CAPI=2:\n"},
     "delete-agents": None,
-    "edit-script": {"scripts/build.sh": "exit 1\n"},  # any tracked published file counts
+    "edit-script": {"config/scripts/build.sh": "exit 1\n"},  # any tracked published file counts
     "commit": {"notes.md": "mine\n"},
 }
 _KEEPS_PUBLISHED = ["init-owned", "agent-choice", "setup-notes"]
@@ -271,7 +273,7 @@ _OTHER_ORIGINS = [
 def _change(state_dir: Path, change: str) -> None:
     files = _CHANGES[change]
     if files is None:
-        (state_dir / "AGENTS.md").unlink()
+        (state_dir / "config" / "AGENTS.md").unlink()
     for name, text in (files or {}).items():
         (state_dir / name).parent.mkdir(parents=True, exist_ok=True)
         (state_dir / name).write_text(text, encoding="utf-8")
@@ -466,7 +468,7 @@ def test_configured_scaffold_stops_repeating_greenfield_setup(
             assert "AGENTS.md is\n" not in output
             assert "doctor" in output.lower()
             assert "T3 Code thread's terminal on the main checkout." in output
-            (project / ".booley/AGENTS.md").unlink(missing_ok=True)
+            (project / ".booley/config/AGENTS.md").unlink(missing_ok=True)
     (project / "demo.core").unlink()
     output = send_off().advice
     assert "/booley-setup new" in output
@@ -486,7 +488,7 @@ def test_unrecorded_legacy_projects_keep_generic_advice(
         for configured in (False, True):
             body = CONFIGURED_TOML if configured else init_cmd.BOOLEY_TOML_SKELETON
             _write(project, header + body, agents=configured)
-            before = (project / ".booley/booley.toml").read_bytes()
+            before = (project / ".booley/config/booley.toml").read_bytes()
             output = send_off().advice
             assert "/booley-setup new" not in output
             assert ("already configured" in output) == configured
@@ -494,15 +496,15 @@ def test_unrecorded_legacy_projects_keep_generic_advice(
                 assert "Step 2 (fpga)" not in output
             else:
                 assert "plan phase" in output
-            assert (project / ".booley/booley.toml").read_bytes() == before
-            (project / ".booley/AGENTS.md").unlink(missing_ok=True)
+            assert (project / ".booley/config/booley.toml").read_bytes() == before
+            (project / ".booley/config/AGENTS.md").unlink(missing_ok=True)
 
 
 def test_plain_init_without_rtl_suggests_new_ip_setup(
     project: Path, send_off: SendOffRunner
 ) -> None:
     """No RTL or `.core`: a new IP starts with `/booley-setup new` on the host."""
-    (project / ".booley" / "booley.toml").write_text(
+    (project / ".booley" / "config" / "booley.toml").write_text(
         init_cmd.BOOLEY_TOML_SKELETON, encoding="utf-8"
     )
 

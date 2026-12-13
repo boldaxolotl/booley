@@ -311,11 +311,13 @@ _OBSERVATIONS = [
 @pytest.mark.parametrize("valid", [False, True])
 def test_project_observations_keep_the_existing_order(tmp_path, monkeypatch, valid):
     booley_dir = write_project(tmp_path)
-    (booley_dir / "AGENTS.md").write_text("# Project guidance\n")
-    with (booley_dir / "booley.toml").open("a", encoding="utf-8", newline="\n") as stream:
+    (booley_dir / "config" / "AGENTS.md").write_text("# Project guidance\n")
+    with (booley_dir / "config" / "booley.toml").open(
+        "a", encoding="utf-8", newline="\n"
+    ) as stream:
         stream.write("\n[stealth]\nenabled = true\n")
     if not valid:
-        (booley_dir / "booley.toml").unlink()
+        (booley_dir / "config" / "booley.toml").unlink()
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
 
     result = run_doctor(tmp_path, record_clean=True)
@@ -361,14 +363,14 @@ def _project_files(root: Path) -> dict[str, bytes]:
 
 def test_manual_and_automatic_doctor_agree_and_write_no_project_file(tmp_path, monkeypatch):
     booley_dir = write_project(tmp_path)
-    (booley_dir / "AGENTS.md").write_text("# Project guidance\n")
-    with (booley_dir / "booley.toml").open("a") as stream:
+    (booley_dir / "config" / "AGENTS.md").write_text("# Project guidance\n")
+    with (booley_dir / "config" / "booley.toml").open("a") as stream:
         stream.write("\n[stealth]\nenabled = true\n")
-    (booley_dir / "cores").mkdir()
-    (booley_dir / "cores" / "hidden.core").write_text("CAPI=2:\nname: ::hidden:0\n")
+    (booley_dir / "config" / "cores").mkdir()
+    (booley_dir / "config" / "cores" / "hidden.core").write_text("CAPI=2:\nname: ::hidden:0\n")
     # A copy an older version wrote: Doctor, read-only, leaves it.
     (tmp_path / ".booley-projected-old.core").write_text(
-        "CAPI=2:\n# Booley stealth core projection: .booley/cores/old.core\n"
+        "CAPI=2:\n# Booley stealth core projection: .booley/config/cores/old.core\n"
     )
     run_bounded_child(["git", "init", "-q", str(tmp_path)], check=True)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
@@ -432,8 +434,10 @@ def test_doctor_reports_cocotb_targets(tmp_path, monkeypatch, cocotb):
             newline="\n",
         )
         tests_toml = '["demo#sim_a"]\nselect = "+t={name}"\ntests = ["test_reset", "test_typo"]\n'
-        (booley_dir / "tests.toml").write_text(tests_toml, encoding="utf-8", newline="\n")
-        (booley_dir / "doctor-waivers.toml").write_text(
+        (booley_dir / "config" / "tests.toml").write_text(
+            tests_toml, encoding="utf-8", newline="\n"
+        )
+        (booley_dir / "config" / "doctor-waivers.toml").write_text(
             'version = 1\n[[waiver]]\ncheck = "cocotb.tb-tag-missing"\nsubject = "sim_b"\n'
             'reason = "Accepted for this fixture"\npermanent = true\n',
             encoding="utf-8",
@@ -546,7 +550,7 @@ def _core_tree_project(root: Path) -> Path:
         encoding="utf-8",
         newline="\n",
     )
-    (booley_dir / "doctor-waivers.toml").write_text(
+    (booley_dir / "config" / "doctor-waivers.toml").write_text(
         'version = 1\n[[waiver]]\ncheck = "core.security-scope-advisory"\n'
         'subject = "sec.core:-"\nreason = "Accepted for this fixture"\npermanent = true\n',
         encoding="utf-8",
@@ -828,7 +832,9 @@ def test_flow_runtime_rows_render_unchanged(tmp_path, monkeypatch, capsys, scena
     booley_dir = write_project(tmp_path)
     if flow == "fpga":
         (tmp_path / "design.core").write_text(_FPGA_CORE, encoding="utf-8", newline="\n")
-        with (booley_dir / "booley.toml").open("a", encoding="utf-8", newline="\n") as stream:
+        with (booley_dir / "config" / "booley.toml").open(
+            "a", encoding="utf-8", newline="\n"
+        ) as stream:
             stream.write("\n[flows.fpga]\n")
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     if scenario == "binary missing":

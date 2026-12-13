@@ -41,13 +41,13 @@ FILES = ("rtl/a.sv", "rtl/b.sv", "rtl/gen/c.sv", "tb/tb.sv", "docs/spec.md", "fw
 def write_project(root: Path, reviews: str | bytes | None) -> Path:
     """A Project with Targets ``sim_core`` and ``sim_fifo`` and two files in no fileset."""
     root.mkdir(parents=True, exist_ok=True)
-    write(root / ".booley" / "booley.toml", "[project]\n")
+    write(root / ".booley" / "config" / "booley.toml", "[project]\n")
     write(root / "sim.core", SIM_CORE)
     for name in FILES:
         write(root / name, "module m; endmodule\n")
     if reviews is not None:
         data = reviews if isinstance(reviews, bytes) else reviews.encode()
-        (root / ".booley" / "reviews.toml").write_bytes(data)
+        (root / ".booley" / "config" / "reviews.toml").write_bytes(data)
     return root
 
 
@@ -101,7 +101,7 @@ resolve = "critical"
         "minor",
     )
     assert table.inherited == {"tb", "resolve"}
-    assert declared.path == root / ".booley" / "reviews.toml"
+    assert declared.path == root / ".booley" / "config" / "reviews.toml"
 
 
 def test_unwritten_keys_take_built_in_defaults_and_entries_carry_their_own(tmp_path: Path) -> None:
@@ -229,7 +229,7 @@ ERRORS = {
         FOCUS + 'exclude = ["**"]\n',
         [
             "[sim_core.review] exclude: glob '**' matches files outside the Target: "
-            ".booley/booley.toml, .booley/reviews.toml, docs/spec.md and 2 more"
+            ".booley/config/booley.toml, .booley/config/reviews.toml, docs/spec.md and 2 more"
         ],
     ),
     "glob-matches-only-the-other-role": (
@@ -379,7 +379,7 @@ def test_a_commit_without_reviews_toml_declares_nothing(tmp_path: Path) -> None:
     from booley.review.declared_reviews import declared_reviews_at
 
     repo = new_repository(tmp_path / "repo")
-    write(repo / ".booley" / "booley.toml", "[project]\n")
+    write(repo / ".booley" / "config" / "booley.toml", "[project]\n")
     head = commit_all(repo, "head")
 
     assert declared_reviews_at(repo, head) == ()
@@ -399,7 +399,7 @@ def test_reviewer_doc_example_loads(tmp_path: Path) -> None:
 
 
 IN_TREE_REVIEWS = '[sim_core.review]\nrtl = ["bugs"]\nspec = "docs/spec.md"\n'
-REVIEWS_PATH = ".booley/reviews.toml"
+REVIEWS_PATH = ".booley/config/reviews.toml"
 IN_TREE_CASES = {
     "unchanged": ({}, (), ()),
     "reviews-edited": (
@@ -423,10 +423,12 @@ def test_review_rules_changes_since_the_base(tmp_path: Path, case: str) -> None:
     if "docs/real.md" in flags and sys.platform == "win32":
         pytest.skip("needs symlinks")
     repo = new_repository(tmp_path / "repo")
-    write(repo / ".booley" / "booley.toml", "[project]\n")
+    base_config = repo / ".booley" if "moved" in flags else repo / ".booley" / "config"
+    write(base_config / "booley.toml", "[project]\n")
     write(repo / "rtl.v", "rtl\n")
     reviews = "[sim_core\n" if "broken" in flags else IN_TREE_REVIEWS
-    write(repo / REVIEWS_PATH, reviews)
+    base_reviews = base_config / "reviews.toml"
+    write(base_reviews, reviews)
     write(
         repo / "docs" / "spec.md" if "docs/real.md" not in flags else repo / "docs" / "real.md",
         "one\n",
@@ -434,7 +436,7 @@ def test_review_rules_changes_since_the_base(tmp_path: Path, case: str) -> None:
     if "docs/real.md" in flags:
         (repo / "docs" / "spec.md").symlink_to("real.md")
     base = commit_all(repo, "base")
-    write(repo / REVIEWS_PATH, IN_TREE_REVIEWS)
+    write(base_reviews, IN_TREE_REVIEWS)
     for path, text in edits.items():
         write(repo / path, text)
     if "moved" in flags:
@@ -463,10 +465,10 @@ def test_review_rules_changes_read_symlinks_and_submodules_as_the_reviewer_does(
     write(sub / "spec.md", "two\n")
     sub_two = commit_all(sub, "two")
     repo = new_repository(tmp_path / "repo")
-    write(repo / ".booley" / "booley.toml", "[project]\n")
+    write(repo / ".booley" / "config" / "booley.toml", "[project]\n")
     write(repo / "rtl.v", "rtl\n")
     write(repo / "config" / "reviews.toml", IN_TREE_REVIEWS.replace("docs/spec.md", spec))
-    (repo / REVIEWS_PATH).symlink_to("../config/reviews.toml")
+    (repo / REVIEWS_PATH).symlink_to("../../config/reviews.toml")
     write(repo / "docs" / "old.md", "old\n")
     write(repo / "docs" / "new.md", "new\n")
     (repo / "docs" / "alias.md").symlink_to("old.md")

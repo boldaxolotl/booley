@@ -67,7 +67,7 @@ def _doctor_sim_project(flow_project, sim=""):
     from booley.harness.setup.readiness import ProjectAudit
 
     data = flow_project / ".booley"
-    config = data / "booley.toml"
+    config = data / "config" / "booley.toml"
     config.write_text(
         f"[flows.sim]\nenabled=true\n{sim}[flows.lint]\nenabled=false\n"
         "[flows.synth]\nenabled=false\n[flows.fpga]\nenabled=false\n"
@@ -175,7 +175,7 @@ def test_missing_targets_are_incomplete_even_without_health_warning(tmp_path, mo
     # No Target carries a `doctor:` marker, and the optional FPGA Flow is configured.
     core = tmp_path / "unit.core"
     core.write_bytes(re.sub(rb", booley: \{[^}]*\}", b"", core.read_bytes()))
-    config = project.booley_dir / "booley.toml"
+    config = project.booley_dir / "config" / "booley.toml"
     config.write_text(config.read_text(encoding="utf-8") + "\n[flows.fpga]\n", encoding="utf-8")
 
     result, record = _deep_run(project)
@@ -325,7 +325,7 @@ def _model_probe_run(
     git_init(tmp_path)
     runtime_setup(tmp_path, monkeypatch)
     booley_dir = tmp_path / ".booley"
-    toml = booley_dir / "booley.toml"
+    toml = booley_dir / "config" / "booley.toml"
     # The fixture's own `[agent]` table would duplicate the one in *config*.
     base = toml.read_text(encoding="utf-8").replace('[agent]\nauth = "subscription"\n', "")
     toml.write_text(base + config, encoding="utf-8")
@@ -554,12 +554,12 @@ def _qualification_project(tmp_path, monkeypatch, policy, missing, health_failur
     # Select exactly one real Simulation Target and exclude unrelated Flow families.
     core = tmp_path / "unit.core"
     core.write_text(core.read_text().split("  lint_fast:")[0])
-    config = tomllib.loads((directory / "booley.toml").read_text())
+    config = tomllib.loads((directory / "config" / "booley.toml").read_text())
     config["flows"]["lint"]["enabled"] = False
     config["flows"]["synth"]["enabled"] = False
     config["flows"]["sim"]["enabled"] = True
     audit = readiness.ProjectAudit(tmp_path, directory, config, "sim_fast")
-    overlay = directory / "selftest" / "sim" / "bad-overlay"
+    overlay = directory / "config" / "selftest" / "sim" / "bad-overlay"
     overlay.mkdir(parents=True)
     (overlay / "bad.sv").write_text("invalid fixture for boundary transport\n")
     # A fresh repository leaves the policy unset, which is the `None` row.
@@ -723,7 +723,7 @@ def test_real_qualification_applies_warning_waiver_without_inventing_execution(
 ):
     audit = _qualification_project(tmp_path, monkeypatch, "false", missing, False, None)
     if waived:
-        (audit.booley_dir / "doctor-waivers.toml").write_text(
+        (audit.booley_dir / "config" / "doctor-waivers.toml").write_text(
             'version=1\n[[waiver]]\ncheck="git.worktree-portability"\n'
             'reason="Reviewed policy exception"\npermanent=true\n'
         )

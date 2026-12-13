@@ -275,8 +275,8 @@ def claude_session(gateway_env, monkeypatch):
 
 def _write_toml(root, text):
     data = root / ".booley"
-    data.mkdir(parents=True, exist_ok=True)
-    (data / "booley.toml").write_bytes(text.encode("utf-8"))
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "booley.toml").write_bytes(text.encode("utf-8"))
 
 
 def test_doctor_in_claude_session_notes_hidden_gateway(claude_session, monkeypatch):

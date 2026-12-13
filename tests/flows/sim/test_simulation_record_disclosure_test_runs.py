@@ -73,7 +73,7 @@ def test_simulation_record_inputs_disclose_the_concrete_test_runs(tmp_path, monk
             stdout=_cocotb_output([("a", "pass", ""), ("b", "pass", "")]),
             duration_s=2.0,
         ),
-        files={**_CORE_FILES, ".booley/tests.toml": _TESTS_TOML},
+        files={**_CORE_FILES, ".booley/config/tests.toml": _TESTS_TOML},
         target="ccfg",
         test=("a+shared", "b+shared"),
     )

@@ -1543,8 +1543,8 @@ def test_server_supervisor_writes_job_log(tmp_path, logged):
 def test_flow_tool_call_refuses_retired_config(app, monkeypatch, tmp_path, config, named):
     """A Flow call refuses while booley.toml holds retired settings; each line is named."""
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    (booley_dir / "booley.toml").write_bytes(config)
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_bytes(config)
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
     calls = mcp_runner_fake.install(monkeypatch)
 

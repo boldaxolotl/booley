@@ -193,8 +193,8 @@ def test_shell_env_file_under_subscription_carries_only_the_oauth_token(clean_en
     # Codex's stored credential IS an API key; under subscription it is not injected either.
     auth_token.store_token("sk-proj-stored", auth_token.APP_CODEX)
     root = clean_env / "project"
-    (root / ".booley").mkdir(parents=True)
-    (root / ".booley" / "booley.toml").write_text(
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley" / "config" / "booley.toml").write_text(
         '[agent]\nauth = "subscription"\n', encoding="utf-8"
     )
     runner = DockerRunner(DockerSandboxConfig(image="test-image", needs_network=False), root)
@@ -291,9 +291,9 @@ def _issue_spec(clean_env, app, policy) -> SandboxSpec:
 
     root = clean_env / "project"
     project_data = root / ".booley"
-    project_data.mkdir(parents=True)
+    (project_data / "config").mkdir(parents=True, exist_ok=True)
     (root / ".devcontainer").mkdir()
-    (project_data / "booley.toml").write_text(f'[agent]\nauth="{policy}"\n')
+    (project_data / "config" / "booley.toml").write_text(f'[agent]\nauth="{policy}"\n')
     # booley init writes this spec through Docker and VS Code; this is the sealed spec it issues.
     ask = session_issuance.IssuanceRequest(root, None, agent_app=app)
     return session_issuance.preview_issuance(ask).spec
@@ -379,8 +379,8 @@ def test_reporting_policy_matrix(clean_env, monkeypatch, capsys, app, policy, ke
     pin_issued(monkeypatch, f"claude={policy},codex={policy}")
     root = clean_env / "project"
     data = root / ".booley"
-    data.mkdir(parents=True)
-    (data / "booley.toml").write_text(f'[agent]\nauth="{policy}"\n')
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "booley.toml").write_text(f'[agent]\nauth="{policy}"\n')
     _give_credentials(app, key, stored, login, monkeypatch)
     expected = (
         "api_key" if policy != "subscription" and (key or (app == "codex" and stored)) else None
@@ -492,8 +492,8 @@ def test_auth_status_reports_each_project_cli_under_its_policy(
     monkeypatch.setattr(colors, "COLORS_ENABLED", False)
     root = clean_env / "project"
     data = root / ".booley"
-    data.mkdir(parents=True)
-    (data / "booley.toml").write_text(
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "booley.toml").write_text(
         '[agent.auth]\nclaude = "api_key"\ncodex = "subscription"\n', encoding="utf-8"
     )
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_API_KEY")
@@ -531,8 +531,8 @@ def test_auth_status_requested_cli_is_allowed_when_project_declares_none(
 
     root = clean_env / "project"
     data = root / ".booley"
-    data.mkdir(parents=True)
-    (data / "booley.toml").write_text(toml)
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "booley.toml").write_text(toml)
     monkeypatch.setenv("OPENAI_API_KEY", "SYNTHETIC_API_KEY")
 
     code = auth_cmd.run_auth(argparse.Namespace(status=True, app="codex"), root)
@@ -597,8 +597,10 @@ def test_auth_status_lists_the_clis_the_sandbox_offers(
         agent_app.record_path().write_bytes(agent_app.encode(choice))
     root = clean_env / "project"
     if in_project:
-        (root / ".booley").mkdir(parents=True)
-        (root / ".booley" / "booley.toml").write_bytes(b'[agent]\nauth = "subscription"\n')
+        (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+        (root / ".booley" / "config" / "booley.toml").write_bytes(
+            b'[agent]\nauth = "subscription"\n'
+        )
 
     result = auth_cmd.run_auth(
         argparse.Namespace(status=True, app=app), root if in_project else None
@@ -709,8 +711,8 @@ def test_malformed_or_unreadable_codex_login_never_establishes_subscription(
 
 def _project_with_agent_section(root: Path, agent_toml: str) -> Path:
     project = root / "project"
-    (project / ".booley").mkdir(parents=True)
-    (project / ".booley" / "booley.toml").write_bytes(f"[agent]\n{agent_toml}".encode())
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (project / ".booley" / "config" / "booley.toml").write_bytes(f"[agent]\n{agent_toml}".encode())
     return project
 
 
@@ -890,12 +892,12 @@ def test_auth_status_sandbox_login(
     for app in logins:
         _give_credentials(app, False, False, True, monkeypatch)
     root = clean_env / "project"
-    (root / ".booley").mkdir(parents=True)
-    (root / ".booley" / "booley.toml").write_bytes(toml.encode("utf-8"))
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley" / "config" / "booley.toml").write_bytes(toml.encode("utf-8"))
     if ext_toml is not None:
         ext = clean_env / "ext-booley"
-        ext.mkdir()
-        (ext / "booley.toml").write_bytes(ext_toml.encode("utf-8"))
+        (ext / "config").mkdir(parents=True)
+        (ext / "config" / "booley.toml").write_bytes(ext_toml.encode("utf-8"))
         monkeypatch.setenv("BOOLEY_DIR", str(ext))
 
     code = auth_cmd.run_auth(argparse.Namespace(status=True, app=None), root)
@@ -916,11 +918,11 @@ def test_auth_status_in_sandbox_mounted_booley_dir(clean_env, monkeypatch, capsy
 
     pin_issued(monkeypatch)
     root = clean_env / "project"
-    (root / ".booley").mkdir(parents=True)
-    (root / ".booley" / "booley.toml").write_bytes(b'[agent]\nauth = "api_key"\n')
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley" / "config" / "booley.toml").write_bytes(b'[agent]\nauth = "api_key"\n')
     mounted = root / "mounted-booley"
-    mounted.mkdir()
-    (mounted / "booley.toml").write_bytes(b'[agent]\nauth = "subscription"\n')
+    (mounted / "config").mkdir(parents=True)
+    (mounted / "config" / "booley.toml").write_bytes(b'[agent]\nauth = "subscription"\n')
     monkeypatch.setenv("BOOLEY_DIR", str(mounted))
     code = auth_cmd.run_auth(argparse.Namespace(status=True, app=None), root)
     output = capsys.readouterr().out
@@ -940,12 +942,12 @@ def test_auth_status_host_external_booley_dir_expands_tilde_and_rejects_retired(
 
     pin_venue(monkeypatch, inside=False)
     root = clean_env / "project"
-    (root / ".booley").mkdir(parents=True)
-    (root / ".booley" / "booley.toml").write_bytes(b'[agent]\nauth = "api_key"\n')
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley" / "config" / "booley.toml").write_bytes(b'[agent]\nauth = "api_key"\n')
     home = clean_env / "home"
     ext = home / "ext-booley"
-    ext.mkdir(parents=True)
-    (ext / "booley.toml").write_bytes(b'[agent]\nauth = "subscription"\n')
+    (ext / "config").mkdir(parents=True)
+    (ext / "config" / "booley.toml").write_bytes(b'[agent]\nauth = "subscription"\n')
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
 
@@ -959,8 +961,8 @@ def test_auth_status_host_external_booley_dir_expands_tilde_and_rejects_retired(
 
     # An external BOOLEY_DIR setting [project].dir must raise instead of falling back to local .booley.
     invalid = clean_env / "legacy" / "state"
-    invalid.mkdir(parents=True)
-    (invalid / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
+    (invalid / "config").mkdir(parents=True)
+    (invalid / "config" / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
     monkeypatch.setenv("BOOLEY_DIR", str(invalid))
     with pytest.raises(BooleyLayoutError):
         auth_cmd.run_auth(argparse.Namespace(status=True, app=None), root)

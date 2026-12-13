@@ -410,7 +410,9 @@ def test_execution_paths_and_runtime_callers_in_linked_worktree(
     from booley.runtime.worktrees import worktree_state_dir
 
     main, worktree = linked_worktree(tmp_path, monkeypatch, layout=LAYOUTS[0], runtime="host")
-    (worktree / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "worktree"\n')
+    (worktree / ".booley" / "config" / "booley.toml").write_bytes(
+        b'[project]\nname = "worktree"\n'
+    )
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.chdir(worktree)

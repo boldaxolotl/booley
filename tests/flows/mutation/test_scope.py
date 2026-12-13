@@ -276,7 +276,7 @@ def test_only_mutation_enablement_turns_mutation_off(
     root = tmp_path / "project"
     root.mkdir()
     _author_project(root)
-    toml = root / ".booley" / "booley.toml"
+    toml = root / ".booley" / "config" / "booley.toml"
     toml.write_text(
         toml.read_text("utf-8") + f"[flows.{section}]\nenabled = false\n", encoding="utf-8"
     )

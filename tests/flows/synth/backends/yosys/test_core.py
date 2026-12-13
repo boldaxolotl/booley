@@ -685,8 +685,10 @@ class TestPerClockMarkers:
 def _timing_toml(root: Path, table: str = "") -> None:
     """Write ``<root>/.booley/booley.toml`` holding ``[flows.synth.timing]`` plus *table*."""
     config_dir = root / ".booley"
-    config_dir.mkdir(exist_ok=True)
-    (config_dir / "booley.toml").write_text(f"[flows.synth.timing]\n{table}\n", encoding="utf-8")
+    (config_dir / "config").mkdir(parents=True, exist_ok=True)
+    (config_dir / "config" / "booley.toml").write_text(
+        f"[flows.synth.timing]\n{table}\n", encoding="utf-8"
+    )
 
 
 class TestSynthTimingConfigTomlBoundary:
@@ -747,7 +749,7 @@ class TestSynthTimingConfigTomlBoundary:
             (data / "cores" / "top.sdc").write_text(
                 "create_clock -period 4 [get_ports clk]\n", encoding="utf-8"
             )
-            sdc_arg = ".booley/cores/top.sdc"
+            sdc_arg = ".booley/config/cores/top.sdc"
         with pytest.raises(SystemExit, match="escapes the selected checkout"):
             syn_core.synth_timing_config(sdc=[sdc_arg], project_root=root)
 

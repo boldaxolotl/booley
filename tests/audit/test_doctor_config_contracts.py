@@ -128,9 +128,9 @@ def test_doctor_and_the_flow_agree_on_each_shared_knob(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, knob: str, toml_value: str, valid: bool
 ) -> None:
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    (tmp_path / ".booley").mkdir()
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     text = f"[flows.sim]\n{knob} = {toml_value}\n"
-    (tmp_path / ".booley" / "booley.toml").write_bytes(text.encode())
+    (tmp_path / ".booley" / "config" / "booley.toml").write_bytes(text.encode())
     flow_reader = {
         "timeout_ms": lambda: resolve_timeout_ms("sim", tmp_path, None),
         "build_timeout_ms": lambda: resolve_sim_build_timeout_ms(tmp_path),
@@ -170,9 +170,9 @@ def test_doctor_and_the_flow_agree_on_each_pre_sim_mode(
     from booley.flows.sim import config as sim_config
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    (tmp_path / ".booley").mkdir()
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     text = f'[flows.sim]\n{knob} = "{value}"\n'
-    (tmp_path / ".booley" / "booley.toml").write_bytes(text.encode())
+    (tmp_path / ".booley" / "config" / "booley.toml").write_bytes(text.encode())
     resolve = getattr(sim_config, f"resolve_{knob}")
     refusal: str | None = None
     try:
@@ -279,8 +279,8 @@ def test_doctor_reports_every_retired_flow_key_and_a_command_refuses_with_the_fi
 ) -> None:
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    (booley_dir / "booley.toml").write_bytes(
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_bytes(
         b'[flows.elab]\nx = 1\n[flows.sim]\nstandalone_frontend = "auto"\n'
     )
 
