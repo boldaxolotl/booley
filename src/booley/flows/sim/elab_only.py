@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import shlex
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
@@ -13,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from booley.config.project_config import lookup_target_section
 from booley.core.atomic_files import Durability, atomic_write_text
-from booley.core.build_paths import work_root_for
+from booley.core.build_paths import prepare_work_roots, shared_work_root_lease, work_root_for
 from booley.core.directories import make_directories
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.eda_failures import find_missing_executable, new_attempt_token
@@ -592,14 +593,19 @@ class ElabOnlyMixin:
     def _persist_elab_only_log(self, target: str, output: str) -> str:
         """Archive complete build output outside the mutable shared cache."""
         invocation_dir = self.reserve_invocation_dir()
+        lease: AbstractContextManager[object]
         if invocation_dir is not None:
             log_dir = invocation_dir / "artifacts" / _artifact_path_component(f"sim_{target}")
+            lease = nullcontext()
         else:
-            token = new_attempt_token()[:12]
-            log_dir = work_root_for(self.args.work_dir, "sim", target) / f"elab-only-{token}"
+            tree = work_root_for(self.args.work_dir, "sim", target, variant="elab-only")
+            prepare_work_roots(self.args.work_dir)
+            log_dir = tree / f"elab-only-{new_attempt_token()[:12]}"
+            lease = shared_work_root_lease(tree, timeout_s=self._effective_timeout_ms() / 1000)
         try:
-            make_directories(log_dir)
-            path = write_run_log(log_dir, output, max_bytes=None)
+            with lease:
+                make_directories(log_dir)
+                path = write_run_log(log_dir, output, max_bytes=None)
         except OSError:
             logger.debug("could not persist elab-only log for %s", target, exc_info=True)
             return ""

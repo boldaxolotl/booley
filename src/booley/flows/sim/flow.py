@@ -24,6 +24,7 @@ from typing import Any, ClassVar, cast
 from booley.config.feature_flags import enabled_features, feature_enabled
 from booley.config.project_config import lookup_target_section
 from booley.core.boundary import BoundaryError
+from booley.core.build_paths import work_root_for
 from booley.core.directories import make_directories
 from booley.core.file_lock import LockContentionError
 from booley.flows import state_retention
@@ -324,8 +325,25 @@ class SimulateFlow(
         return simulation_run_kept(run)
 
     def own_build_trees(self) -> frozenset[Path] | None:
-        """Every build slot the selected Targets can lease; the Flow-start cleanup keeps them."""
-        return self._selected_build_trees(simulation_target_slots)
+        """Every build tree this Simulation run can lease; the Flow-start cleanup keeps them."""
+        selection = self._prepared_target_selection
+        if selection is None:
+            return None
+        trees = set(self._selected_build_trees(simulation_target_slots) or ())
+        if self._mode.elaborates_only and self.args.report_dir is None:
+            trees.update(
+                work_root_for(self.args.work_dir, "sim", handle.selector, variant="elab-only")
+                for handle in selection.handles
+            )
+        if self._standalone_requested():
+            trees.add(work_root_for(self.args.work_dir, "sim", "standalone", variant="sweep"))
+            if self.args.report_dir is None:
+                trees.add(
+                    work_root_for(
+                        self.args.work_dir, "sim", "standalone-sweep", variant="elab-only"
+                    )
+                )
+        return frozenset(trees)
 
     def _next_invocation_dir(self, report_dir: Path) -> Path:
         """Acquire the Simulation producer lock before publishing its directory."""
