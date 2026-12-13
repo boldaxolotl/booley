@@ -297,13 +297,8 @@ is its user interface: each Developer Agent session is a T3 Code thread with
 its own terminals, and the [Booley Dashboard](../GLOSSARY.md), a web page of
 each worktree's Jobs in T3 Code's preview panel, shows what runs and links the
 reports of finished Flow and Specialist Jobs. Still missing is UI for
-supervising agents rather than editing code:
-
-- Adding signals from the trace hierarchy inside the
-  [Waveform Viewer](../../crates/bwave/GLOSSARY.md)
-  ([#6347](https://github.com/boldaxolotl/booley/issues/6347)).
-- Views for [Measurement Reports](../GLOSSARY.md) and
-  [Review Runs](../GLOSSARY.md).
+supervising agents rather than editing code: views for
+[Measurement Reports](../GLOSSARY.md) and [Review Runs](../GLOSSARY.md).
 
 The end state is Booley as a **standalone ADE**: an app built around running
 and reviewing Developer Agent sessions, with the editor as one pane among

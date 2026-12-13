@@ -147,16 +147,18 @@ def test_page_requests_match_the_waveform_routes_for_url_and_width(world, tmp_pa
                         }
                     ],
                     "/api/waveform/window": [{"status": 200, "body": wf.WINDOW}],
+                    "/api/waveform/scope": [_ok({"scope": None, "scopes": [], "signals": []})],
                 },
             },
             tmp_path / "probe",
         )
         assert [urlsplit(f["url"]).path for f in page_out["fetches"]] == [
+            "/api/waveform/scope",
             "/api/waveform/info",
             "/api/waveform/window",
         ]
-        info_qs = parse_qs(urlsplit(page_out["fetches"][0]["url"]).query)
-        win_qs = parse_qs(urlsplit(page_out["fetches"][1]["url"]).query)
+        info_qs = parse_qs(urlsplit(page_out["fetches"][1]["url"]).query)
+        win_qs = parse_qs(urlsplit(page_out["fetches"][2]["url"]).query)
         assert info_qs == {
             "worktree": [str(world.wt)],
             "trace": [str(trace)],
@@ -167,8 +169,8 @@ def test_page_requests_match_the_waveform_routes_for_url_and_width(world, tmp_pa
         assert win_qs["row"] == ["tb.clk%b", "tb.dut.data[7:0]%h"]
         assert len(win_qs["view"]) == 1 and win_qs["view"][0]
         # Replay exact page URLs against the live Starlette routes.
-        assert client.get(page_out["fetches"][0]["url"]).status_code == 200
         assert client.get(page_out["fetches"][1]["url"]).status_code == 200
+        assert client.get(page_out["fetches"][2]["url"]).status_code == 200
     assert [call.args[0] for call in fake.calls()] == ["list", "window"]
     assert "--columns=600" in fake.calls()[1].args
 
@@ -1195,6 +1197,7 @@ def test_page_opens_view_record_uses_record_routes_and_warns_before_drawing_when
                     "/api/waveform/info": [_ok(info_resp.json())],
                     "/api/waveform/window": [{**_ok(win_resp.json()), "held": True}],
                     "/api/waveform/point": [_ok(pt_resp.json())],
+                    "/api/waveform/scope": [_ok({"scope": None, "scopes": [], "signals": []})],
                 },
             },
             tmp_path / "record_page",
@@ -1207,14 +1210,17 @@ def test_page_opens_view_record_uses_record_routes_and_warns_before_drawing_when
     assert after_draw["opCount"] > 0 and after_draw["noticeHidden"] is False
     assert any("trace changed" in m.lower() for m in after_draw["notices"])
     assert after_click["noticeHidden"] is False
-    # All four API requests use ?record= and never ?trace= or ?row=.
+    # The picker's scope request names the record's trace; the other four use ?record= only.
     assert [urlsplit(f["url"]).path for f in out["fetches"]] == [
         "/api/waveform/record",
+        "/api/waveform/scope",
         "/api/waveform/info",
         "/api/waveform/window",
         "/api/waveform/point",
     ]
-    for f in out["fetches"]:
+    scope_qs = parse_qs(urlsplit(out["fetches"][1]["url"]).query)
+    assert scope_qs["trace"] == [rec_resp.json()["selection"]["trace"]]
+    for f in out["fetches"][:1] + out["fetches"][2:]:
         qs = parse_qs(urlsplit(f["url"]).query)
         assert qs["record"] == [rec.record_id]
         assert "trace" not in qs and "row" not in qs
@@ -1247,11 +1253,9 @@ def _picker_point(rows: list[tuple[str, int, str]], *, tick: int = 25) -> dict[s
     }
 
 
-def test_hierarchy_picker_mounts_only_when_flag_is_enabled(world, tmp_path):
-    with wf._client(world) as off_client, wf._picker_client(world) as on_client:
-        assets = _waveform_assets(on_client)
-        off_html = off_client.get("/waveform").text
-        on_html = on_client.get("/waveform").text
+def test_hierarchy_picker_mounts_on_the_served_page(world, tmp_path):
+    with wf._client(world) as client:
+        assets = _waveform_assets(client)
     info = {"time_unit": "1ns", "end_tick": 100, "rows": [{"name": "tb.clk", "width": 1}]}
     win = _picker_window([("tb.clk", 1, "0")])
     top = {
@@ -1261,29 +1265,11 @@ def test_hierarchy_picker_mounts_only_when_flag_is_enabled(world, tmp_path):
     }
     url = f"/waveform?worktree={world.wt}&trace={world.wt}/t.fst&row=tb.clk%25b&ticks=0:100"
 
-    off_out = _run_probe(
-        assets,
-        {
-            "mode": "page",
-            "url": url,
-            "html": off_html,
-            "width": 400,
-            "routes": {"/api/waveform/info": [_ok(info)], "/api/waveform/window": [_ok(win)]},
-        },
-        tmp_path / "off",
-    )
-    assert off_out["pickerPresent"] is False and off_out["linkBarPresent"] is False
-    assert [urlsplit(f["url"]).path for f in off_out["fetches"]] == [
-        "/api/waveform/info",
-        "/api/waveform/window",
-    ]
-
     on_out = _run_probe(
         assets,
         {
             "mode": "page",
             "url": url,
-            "html": on_html,
             "width": 400,
             "routes": {
                 "/api/waveform/info": [_ok(info)],
@@ -1334,14 +1320,13 @@ def test_hierarchy_picker_loads_one_scope_at_a_time_and_filters_loaded_scopes(
     win = _picker_window([("tb.clk", 1, "0")])
     url = f"/waveform?worktree={world.wt}&trace={trace}&row=tb.clk%25b&ticks=0:100"
 
-    with wf._picker_client(world) as client:
+    with wf._client(world) as client:
         assets = _waveform_assets(client)
         out = _run_probe(
             assets,
             {
                 "mode": "page",
                 "url": url,
-                "html": client.get("/waveform").text,
                 "width": 400,
                 "routes": {
                     "/api/waveform/info": [_ok(info)],
@@ -1430,14 +1415,13 @@ def test_hierarchy_picker_adds_removes_rows_updates_drawing_and_offered_link(wor
     link_nogrp = f"/waveform?worktree={world.wt}&trace={trace}&row=tb.clk%25b&row=tb.data%5B7%3A0%5D%25h&ticks=0:100&cursor=25"
     link_one = f"/waveform?worktree={world.wt}&trace={trace}&row=tb.clk%25b&ticks=0:100&cursor=25"
 
-    with wf._picker_client(world) as client:
+    with wf._client(world) as client:
         assets = _waveform_assets(client)
         out = _run_probe(
             assets,
             {
                 "mode": "page",
                 "url": url,
-                "html": client.get("/waveform").text,
                 "width": 400,
                 "routes": {
                     "/api/waveform/info": [_ok(info)],
@@ -1625,9 +1609,8 @@ def test_hierarchy_picker_edits_record_opened_view_without_mutating_original_rec
             {"name": "tb.extra2", "width": 8},
         ],
     }
-    with wf._picker_client(world) as client:
+    with wf._client(world) as client:
         assets = _waveform_assets(client)
-        page_html = client.get("/waveform").text
         short_rec_body = client.get(
             "/api/waveform/record",
             params={"worktree": str(world.wt), "record": short_rec.record_id},
@@ -1643,7 +1626,6 @@ def test_hierarchy_picker_edits_record_opened_view_without_mutating_original_rec
         {
             "mode": "page",
             "url": short_rec.url,
-            "html": page_html,
             "width": 400,
             "routes": {
                 "/api/waveform/record": [_ok(short_rec_body)],
@@ -1711,7 +1693,6 @@ def test_hierarchy_picker_edits_record_opened_view_without_mutating_original_rec
         {
             "mode": "page",
             "url": long_rec.url,
-            "html": page_html,
             "width": 400,
             "routes": {
                 "/api/waveform/record": [_ok(long_rec_body)],
@@ -1773,11 +1754,11 @@ def test_hierarchy_picker_edits_record_opened_view_without_mutating_original_rec
         and fresh_rec in (long_out["views"][6]["linkHref"])
     )
     assert long_out["url"] == long_rec.url and long_rec_path.read_bytes() == long_bytes_before
-    _assert_inline_to_spillover(assets, page_html, world.wt, trace, fresh_rec, tmp_path)
+    _assert_inline_to_spillover(assets, world.wt, trace, fresh_rec, tmp_path)
 
 
 def _assert_inline_to_spillover(
-    assets: dict[str, str], page_html: str, wt: Any, trace: Any, fresh_rec: str, tmp_path: Path
+    assets: dict[str, str], wt: Any, trace: Any, fresh_rec: str, tmp_path: Path
 ) -> None:
     """Rapid inline-to-spillover toggle invalidates superseded inline window failure."""
     near_rows = [f"tb.near_sig_{i:02d}" for i in range(10)]
@@ -1801,7 +1782,6 @@ def _assert_inline_to_spillover(
         {
             "mode": "page",
             "url": near_url,
-            "html": page_html,
             "width": 400,
             "routes": {
                 "/api/waveform/info": [_ok({"time_unit": "1ns", "end_tick": 100, "rows": []})],
