@@ -280,7 +280,7 @@ UI's preview panel.
 2. The agent opens the scoped Waveform Viewer in Booley UI's preview panel, or
    gives you a link to open there. Waveform links open only in Booley UI's
    preview panel, because they are served inside the Sandbox and cannot open in
-   a host browser tab. To add or change signals, ask the agent for a new view.
+   a host browser tab.
 
 To reopen a traced simulation later, click **Waveform** on its finished Job
 card in the Dashboard to open a default view of its top-level signals.
@@ -293,6 +293,8 @@ Inside the Waveform Viewer:
   (hold `Shift` for a larger step), `Home`, and `End`.
 - **Inspect values:** click on the waveform to place the cursor and read exact
   values at that time.
+- **Add or remove signals:** click a signal in the **Signals** panel. **Copy
+  link** shares the changed view.
 
 The underlying trace is a standard FST file, so you can also open it in an
 external viewer such as GTKWave or Surfer.

@@ -104,10 +104,9 @@ def test_registered_flags_are_well_formed() -> None:
     assert "coverage-test-metrics-removal" not in names
     with pytest.raises(flags.FeatureConfigError, match="coverage-test-metrics-removal"):
         flags.parse_enabled_features({"features": {"enable": ["coverage-test-metrics-removal"]}})
-    # Contract of #6633 (ADR 0095): #4373 tracks this flag. Delete with the flag.
-    assert {flag.name: flag.issue for flag in flags.FEATURE_FLAGS}[
-        "waveform-hierarchy-picker"
-    ] == 4373
+    assert "waveform-hierarchy-picker" not in names
+    with pytest.raises(flags.FeatureConfigError, match="waveform-hierarchy-picker"):
+        flags.parse_enabled_features({"features": {"enable": ["waveform-hierarchy-picker"]}})
     with pytest.raises(flags.FeatureConfigError, match="sandbox-login"):
         flags.parse_enabled_features({"features": {"enable": ["sandbox-login"]}})
     assert "egress-probes" not in names
