@@ -71,6 +71,7 @@ from booley.core.booley_dir import (
     BOOLEY_DIR_NAME,
     BooleyPaths,
     create_common_folder,
+    create_t3_worktrees_folder,
     init_booley_dir_scope,
     require_supported_layout,
 )
@@ -300,9 +301,13 @@ def _make_common_folder(ctx: InitContext, target: Path) -> None:
     """Make ``common/`` holding its ``.gitignore`` in the Main Booley Directory.
 
     State a skill writes there before any Booley writer runs then stays out of Git.
+    Also ensure any pre-existing ``t3-worktrees/`` folder holds its own ``.gitignore``
+    so retiring ``.booley/.gitignore`` never exposes existing worktrees to Git.
     """
     if not ctx.check_only and BooleyPaths.for_init(ctx.project_root).common_dir == target:
         create_common_folder(target)
+        if booley_dir_parts.T3_WORKTREES.under(target).is_dir():
+            create_t3_worktrees_folder(target)
 
 
 def _step_booley_dir(ctx: InitContext) -> None:

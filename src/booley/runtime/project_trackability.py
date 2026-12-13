@@ -200,9 +200,7 @@ def _owner(directory: Path) -> Path:
     return Path(result.stdout.strip()).resolve()
 
 
-def _walk_inputs(
-    directory: Path, selected: Path, owners: set[Path], errors: list[str]
-) -> list[Path]:
+def _walk_inputs(directory: Path, owners: set[Path], errors: list[str]) -> list[Path]:
     """Walk only audited input trees; prune transient directories before recursion."""
     paths = []
     try:
@@ -215,7 +213,7 @@ def _walk_inputs(
             if entry.is_dir(follow_symlinks=False):
                 if not _discover_owner(path, owners, errors):
                     continue
-                paths.extend(_walk_inputs(path, selected, owners, errors))
+                paths.extend(_walk_inputs(path, owners, errors))
             elif not entry.name.endswith(".pyc"):
                 paths.append(path)
     except OSError as exc:
@@ -246,7 +244,7 @@ def _candidates(selected: Path, owners: set[Path], errors: list[str]) -> list[Pa
         if directory.is_symlink():
             paths.append(directory)
         elif directory.is_dir() and _discover_owner(directory, owners, errors):
-            paths.extend(_walk_inputs(directory, selected, owners, errors))
+            paths.extend(_walk_inputs(directory, owners, errors))
     return paths
 
 

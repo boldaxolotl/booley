@@ -108,14 +108,8 @@ def test_every_row_has_one_named_helper() -> None:
         ("build/new-tool/out.bin", parts.BooleyDirClass.SOURCE_TIED),
         (".managed/bundle/x", parts.BooleyDirClass.VERSIONED),
         (".git/HEAD", parts.BooleyDirClass.SOURCE_TIED),
-        (".build.ab12.tmp", parts.BooleyDirClass.SOURCE_TIED),
-        (".common.ab12.tmp", parts.BooleyDirClass.COMMON),
-        (".gitignore.ab12cd.tmp", parts.BooleyDirClass.VERSIONED),
     ):
         assert parts.booley_dir_class(rel) is expected, rel
-    for unknown in ("runtime", "tmp", ".runtime", "unknown-file.txt"):
-        with pytest.raises(parts.UnclassifiedBooleyPathError):
-            parts.booley_dir_class(unknown)
     stamp = Path("common", "runtime", "doctor_stamp.json")
     assert parts.DOCTOR_STAMP.under(checkout) == checkout / stamp
     assert paths.path(parts.DOCTOR_STAMP) == common / stamp

@@ -118,7 +118,18 @@ def test_initialization_makes_the_common_folder_holding_its_gitignore(
     assert (common / ".gitignore").read_bytes() == b"*\n"
     assert _git(project, "status", "--porcelain", "--ignored=no", "--", ".booley/common") == ""
 
-    if directory == "new":
+    if directory == "existing":
+        t3_worktrees = booley_dir / "t3-worktrees"
+        (t3_worktrees / "work").mkdir(parents=True)
+        (t3_worktrees / "work" / "note.txt").write_bytes(b"worktree\n")
+        _initialize(project)
+        assert (t3_worktrees / ".gitignore").read_bytes() == b"*\n"
+        assert (
+            _git(project, "status", "--porcelain", "--ignored=no", "--", ".booley/t3-worktrees")
+            == ""
+        )
+    else:
+        assert not (booley_dir / "t3-worktrees").exists()
         (common / "runtime.log").write_bytes(b"transient\n")
         build = create_build_folder(booley_dir)
         (build / "artifact.bin").write_bytes(b"build-output\n")

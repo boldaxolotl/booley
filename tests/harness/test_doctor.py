@@ -3682,12 +3682,29 @@ def test_doctor_notes_retired_gitignore_patterns_without_project_gitignore_warni
         m for m in finding_messages(legacy_result, Severity.NOTE) if "still lists Booley" in m
     ]
     assert len(notes) == 1
-    assert any("delete" in fix and ".gitignore" in fix for fix in _fixes(legacy_result, notes[0]))
+    assert any(
+        "__pycache__" in fix and "delete" in fix and ".gitignore" in fix
+        for fix in _fixes(legacy_result, notes[0])
+    )
     assert (legacy_booley / ".gitignore").read_text(encoding="utf-8") == legacy_content
+
+    container = tmp_path / "container"
+    container.mkdir()
+    _core_project(container, monkeypatch, {".booley/.gitignore": "tmp/\n"})
+    container_result = run_doctor(container)
+    assert container_result.exit_code == 0
+    assert _warnings(container_result, "project.gitignore") == {}
+    assert [
+        m for m in finding_messages(container_result, Severity.NOTE) if "still lists Booley" in m
+    ]
 
     custom = tmp_path / "custom"
     custom.mkdir()
-    _core_project(custom, monkeypatch, {".booley/.gitignore": "# project only\nmy_scratch/\n"})
+    _core_project(
+        custom,
+        monkeypatch,
+        {".booley/.gitignore": "# project only\nmy_scratch/\nconfig/local.toml\n!flow-reports/\n"},
+    )
     custom_result = run_doctor(custom)
     assert custom_result.exit_code == 0
     assert _warnings(custom_result, "project.gitignore") == {}

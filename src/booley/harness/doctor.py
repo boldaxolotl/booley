@@ -1804,10 +1804,12 @@ def _note_legacy_project_gitignore(booley_dir: Path, _note: Callable[[str, str],
     except OSError:
         return
     if any(_is_retired_booley_gitignore_line(line) for line in content.splitlines()):
+        config_dir = booley_dir_parts.CONFIG_FOLDER.under(booley_dir)
         _note(
             f"{gitignore} still lists Booley state patterns; "
             "common/, build/, and t3-worktrees/ now ignore themselves",
-            f"you may delete Booley's old pattern list from {gitignore} "
+            f"remove any leftover __pycache__/ or *.pyc under {config_dir}, "
+            f"then delete Booley's old pattern list from {gitignore} "
             "(or remove the file if it has no project-specific rules)",
         )
 

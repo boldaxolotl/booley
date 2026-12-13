@@ -149,6 +149,7 @@ def test_audited_inputs_and_transient_pruning(project, monkeypatch):
     paths = [p for g in result.ignored for p in g.paths]
     assert not result.errors
     assert ".booley/config/cores/a.core" in paths
+    assert ".booley/config/cores/compiled.pyc" not in paths
     assert ".booley/common/docker/requirements.txt" not in paths
     assert ".booley/common/SETUP-PLAN.md" not in paths
     assert ".booley/tickets/history/t.md" not in paths

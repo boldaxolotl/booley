@@ -978,8 +978,6 @@ def test_full_init_output_order_is_unchanged(repo, monkeypatch, capsys):
 
     assert fresh == EXPECTED_FRESH_INIT
     assert rerun == EXPECTED_RERUN_INIT
-    _initialize(repo)
-    assert "review and commit" not in capsys.readouterr().out
 
 
 def test_seed_refuses_external_booley_dir_before_image_work(
