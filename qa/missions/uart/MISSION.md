@@ -288,7 +288,7 @@ Try:
   conflict rejection against `fixtures/host-policy/egress.toml` with bytes
   unchanged); inside the recreated Unproxied Sandbox verify `booley doctor`
   emits waivable WARN `sandbox.unproxied` and a matching
-  `.booley/config/doctor-waivers.toml` waiver clears it; while it still runs,
+  `.booley/config/doctor-waivers.toml` waiver waives it; while it still runs,
   preview and switch back with
   `booley bootstrap --egress proxy [--check-only]`, verify `booley host doctor`
   warns `host.sandbox-egress-mismatch`, then run `booley session refresh` and

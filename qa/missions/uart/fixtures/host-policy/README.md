@@ -89,13 +89,14 @@ Run these steps on the disposable `XDG_CONFIG_HOME` and dedicated Docker daemon:
    under `proxy`, or `booley init` and `booley session up`). Confirm it runs on
    `booley-unproxied-v1` with `BOOLEY_EGRESS=unproxied` and no Booley-forced
    proxy variables, then run `booley session enter -- booley doctor`. Require
-   the waivable WARN `sandbox.unproxied` (`!`). Add a matching `[[waiver]]` in
-   `.booley/config/doctor-waivers.toml` (`version = 1`,
-   `check = "sandbox.unproxied"`, `reason`, and `expires` or
-   `permanent = true`), rerun `booley session enter -- booley doctor`, and
-   confirm `sandbox.unproxied` is waived (`~`) with the reason shown and no
-   unwaived warning remains. Remove the temporary
-   `.booley/config/doctor-waivers.toml` afterwards.
+   the waivable WARN `sandbox.unproxied` (`!`). Add
+   `.booley/config/doctor-waivers.toml` with top-level `version = 1` and a
+   `[[waiver]]` entry (`check = "sandbox.unproxied"`, `reason`, and either a
+   TOML date `expires` or `permanent = true`), rerun
+   `booley session enter -- booley doctor`, and confirm `sandbox.unproxied` is
+   waived (`~`) with the reason shown and no unwaived `sandbox.unproxied`
+   warning remains. Remove the temporary `.booley/config/doctor-waivers.toml`
+   afterwards.
 4. **Switch back to `proxy` and `booley host doctor` mode-mismatch warning:**
    with that Unproxied Sandbox still running, run
    `booley bootstrap --egress proxy --check-only` (require exit 1, pending
@@ -108,6 +109,6 @@ Run these steps on the disposable `XDG_CONFIG_HOME` and dedicated Docker daemon:
    `host.sandbox-egress-mismatch` naming the running Sandbox and its recreate
    command. Run `booley session refresh`, confirm `booley host doctor` clears
    `host.sandbox-egress-mismatch`, and confirm
-   `booley session enter -- booley doctor` passes under `proxy` with no
+   `booley session enter -- booley doctor` reports `proxy` egress with no
    `sandbox.unproxied` warning. Stop the Sandbox (`booley session down`) before
    case cleanup.
