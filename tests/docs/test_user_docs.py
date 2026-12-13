@@ -125,40 +125,29 @@ _DISTINCTIVE_OLD_COMMON = (
 )
 
 
-def _old_booley_dir_path() -> re.Pattern[str]:
-    """Match any moved Booley Directory path at its pre-split location (ADR 0111)."""
+def test_docs_and_skills_name_no_old_booley_dir_path() -> None:
+    """Docs, cheatsheet, skills, templates and QA name moved paths under new folders (#7273)."""
     from booley.core.booley_dir_parts import MOVED_BOOLEY_DIR_PATHS as MOVED
 
     moved = "|".join(re.escape(k.rstrip("/")) for k in sorted(MOVED, key=len, reverse=True))
     common = "|".join(re.escape(k.rstrip("/")) for k, n in MOVED.items() if n.part == "common")
     bare = "|".join(re.escape(old) for old in _DISTINCTIVE_OLD_COMMON)
-    return re.compile(
+    old = re.compile(
         rf"(?:\.booley/|\$\{{?BOOLEY_DIR\}}?/|<booley_dir>/)(?:{moved})(?![\w.-])"
         rf"|(?<=`)(?:{common})/"
         rf"|(?<!common/)(?<![\w.-])(?:{bare})(?![\w-])"
     )
-
-
-# Lines that intentionally name a pre-move path to test stale-target repair.
-_ALLOWED_STALE_PATH_FRAGMENTS = (
-    ("qa/missions/uart/MISSION.md", "`.booley/AGENTS.md`, then rerun `booley worktree prepare`"),
-)
-
-
-def test_docs_and_skills_name_no_old_booley_dir_path() -> None:
-    """Docs, cheatsheet, skills, templates and QA name moved paths under new folders (#7273)."""
     scope = (
         "docs/user/*.md docs/internals/*.md docs/GLOSSARY.md website/docs/docs/**/*.md"
         " src/booley/data/*.md src/booley/data/**/*.md src/booley/data/**/*.toml"
     )
-    old = _old_booley_dir_path()
+    uart_mission = ROOT / "qa/missions/uart/MISSION.md"
+    allowed = "`.booley/AGENTS.md`, then rerun `booley worktree prepare`"
     hits = [
-        f"{rel}:{number}: {line.strip()}"
+        f"{path.relative_to(ROOT).as_posix()}:{number}: {line.strip()}"
         for path in source_checkout_files(ROOT, *scope.split(), "qa/*.md", "qa/**/*.md")
-        for rel in (path.relative_to(ROOT).as_posix(),)
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
-        if old.search(line)
-        and not any(rel == p and frag in line for p, frag in _ALLOWED_STALE_PATH_FRAGMENTS)
+        if old.search(line) and not (path == uart_mission and allowed in line)
     ]
     assert not hits, "\n".join(hits)
 
