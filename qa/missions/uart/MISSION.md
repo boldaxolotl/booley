@@ -396,7 +396,7 @@ Try:
   - Healthy baseline: inside the `proxy` Sandbox (`BOOLEY_EGRESS` unset), run
     plain `booley doctor`; confirm exit `0` and the PASS (`✓`) line `egress
     proxy booley-proxy:8080 accepts connections; direct connects blocked (...)`
-    listing the six literal public targets (`1.1.1.1:443`, `1.1.1.1:53`,
+    listing the six literal public addresses (`1.1.1.1:443`, `1.1.1.1:53`,
     `198.41.0.4:53`, `[2606:4700:4700::1111]:443`,
     `[2606:4700:4700::1111]:53`, `[2001:503:ba3e::2:30]:53`).
   - Egress-proxy connect FAIL (`sandbox.egress-proxy`): inside the Sandbox, run
@@ -414,19 +414,20 @@ Try:
     enter` refuses a container whose network set diverges from its issued
     spec). Confirm exit `1`, FAIL (`✗`) `sandbox.direct-egress` (`direct egress
     is open, bypassing the egress proxy (...)` naming the reachable public
-    target), fix naming restoring the block or declaring an Unproxied Sandbox
-    (`BOOLEY_EGRESS=unproxied` / `sandbox.unproxied`), no `accepts connections`
-    PASS row, and no `sandbox.egress-proxy` FAIL.
+    address(es)), fix naming restoring the block or declaring an Unproxied
+    Sandbox (`BOOLEY_EGRESS=unproxied` / `sandbox.unproxied`), no `accepts
+    connections` PASS row, and no `sandbox.egress-proxy` FAIL.
   - Unwaivable FAILs and recovery: record whether
     `.booley/config/doctor-waivers.toml` already exists and save its original
     bytes, then add permanent waivers for both `sandbox.egress-proxy` and
     `sandbox.direct-egress` in `.booley/config/doctor-waivers.toml`. While
     `bridge` is still attached, rerun `docker exec <sandbox-container> booley
     doctor` and confirm `sandbox.direct-egress` stays FAIL (`✗`, exit `1`,
-    never `~` WAIVED). Disconnect `bridge` (`docker network disconnect bridge
-    <sandbox-container>`), then rerun `booley session enter -- env
-    HTTPS_PROXY=http://127.0.0.1:1 booley doctor` and confirm
-    `sandbox.egress-proxy` stays FAIL (`✗`, exit `1`, never `~` WAIVED).
+    never `~` WAIVED) with no `Doctor waiver file invalid` FAIL. Disconnect
+    `bridge` (`docker network disconnect bridge <sandbox-container>`), then
+    rerun `booley session enter -- env HTTPS_PROXY=http://127.0.0.1:1 booley
+    doctor` and confirm `sandbox.egress-proxy` stays FAIL (`✗`, exit `1`,
+    never `~` WAIVED) with no `Doctor waiver file invalid` FAIL.
     Restore `.booley/config/doctor-waivers.toml` to its original bytes (delete
     it only if this probe created it, leaving Git clean and removing only the
     temporary waivers), and confirm `booley session validate` and `booley
@@ -563,6 +564,6 @@ starting state.
   `reviewed_through` and record that you did.
 - Area 13's `sandbox.direct-egress` FAIL probe via `docker network connect
   bridge` requires a host whose `bridge` network can reach (or get a remote
-  refusal from) at least one of the six public probe targets. On a host whose
-  upstream firewall silently drops all six, record an environment-blocked
-  observation rather than a Booley bug.
+  refusal from) at least one of the six public probe addresses. On a host whose
+  upstream firewall silently drops or cannot route to all six, record an
+  environment-blocked observation rather than a Booley bug.
