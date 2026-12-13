@@ -281,7 +281,7 @@ def runtime_setup(
         (booley_dir / "booley.toml").write_text("[project\n", encoding="utf-8")
     set_venue(monkeypatch, sandbox)
     _set_agent_session(monkeypatch, app)
-    monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")  # keeps the egress check off real DNS
+    monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")  # keeps the egress probes off the network
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / slots))
     if marker:
         monkeypatch.setenv("BOOLEY_CONTAINER", "1")
