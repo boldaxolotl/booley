@@ -11,10 +11,12 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tomllib
+import uuid
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path, PureWindowsPath
@@ -31,6 +33,7 @@ from booley.core import doctor_selftest
 from booley.core.booley_dir import BooleyPaths
 from booley.core.host_shell import quote_arg
 from booley.core.models import AgentCallParams, AgentResult
+from booley.evidence.measurement_runs import resolve_measurement_key
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
 from booley.flows.sim.execution import stale_outputs
 from booley.flows.synth.flow import AsicSynthesizeFlow
@@ -42,15 +45,20 @@ from booley.harness import (
     doctor_deep,
     doctor_shared,
     host_doctor,
+    host_doctor_cmd,
     web_isolation,
     worktree_cmd,
 )
 from booley.harness.setup import readiness
 from booley.harness.setup.guidance_links import ensure_guidance_links
+from booley.measurement.run_key import MeasurementKey
+from booley.measurement.run_store import MeasurementStore
 from booley.presentation import colors
 from booley.runtime import agents as runtime_agents
 from booley.runtime import auth_token, doctor_stamp, project_gitignore, sandbox_apply, sandbox_spec
 from booley.runtime.images import image_lifecycle as lifecycle
+from booley.runtime.job_slots import JobLabel
+from booley.runtime.pid import capture_process_identity
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.runtime.sandbox_spec import SandboxSpec
@@ -60,8 +68,13 @@ from tests.agent_call_fake import install_agent
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git, linked_worktree
 from tests.conftest import symlink_or_skip
 from tests.diagnostic_helpers import _Rec
-from tests.docker_cli_guard import docker_cli_answers, route_docker_helper_through_subprocess_run
+from tests.docker_cli_guard import (
+    docker_cli_absent,
+    docker_cli_answers,
+    route_docker_helper_through_subprocess_run,
+)
 from tests.docker_host_support import fake_sandbox_meminfo
+from tests.fake_docker_executable import install_fake_docker
 from tests.harness import test_session_runtime as resolution_fixtures
 from tests.harness.agent_auth_support import pin_issued
 from tests.harness.doctor_environment_support import (
@@ -94,6 +107,7 @@ from tests.mcp_server_launch_fake import McpServerLaunchFake
 from tests.sandbox_venue_fake import mount_booley_dir, place
 from tests.session_issuance_support import store_issued_spec
 from tests.subprocess_budget import run_bounded_child
+from tests.time_budget import hang_guard_s
 
 
 @pytest.fixture(autouse=True)
@@ -4790,13 +4804,22 @@ def _only_layout_failure(result: doctor.DoctorRunResult) -> DiagnosticFinding:
 
 
 def _assert_layout_steps(
-    fix: str, booley_dir: Path, old: dict[str, str], moved: dict[str, str] | None = None
+    fix: str,
+    booley_dir: Path,
+    old: dict[str, str],
+    moved: dict[str, str] | None = None,
+    *,
+    found: bool = False,
 ) -> None:
-    """Steps: no Job running first, one Delete per old Build path naming its build/ row,
-    the Git worktree and ``common/`` steps before one Move per old Common path, rerun last.
+    """Steps: the Job and Git worktree steps (``found``, else none), one Delete per old
+    Build path naming its build/ row, the ``common/`` steps before one Move per old
+    Common path, rerun last.
     """
     lines = fix.splitlines()
-    assert lines[0].startswith("1. ") and "Job" in lines[0] and "docker stop" in lines[0]
+    assert found == ("docker stop" in fix)
+    assert found == ("git worktree" in fix)
+    if found:
+        assert "Job" in lines[0] and "git worktree" in lines[1]
     assert lines[-1].endswith("Rerun Doctor.")
     deleted = _LAYOUT_STEP.findall(fix)
     assert [Path(path) for path in deleted] == [booley_dir.resolve() / path for path in old]
@@ -4808,8 +4831,7 @@ def _assert_layout_steps(
     assert moves == expected
     if moved:
         first_move = next(n for n, line in enumerate(lines) if _MOVE_STEP.match(line))
-        worktree_step = next(n for n, line in enumerate(lines) if "git worktree" in line)
-        assert worktree_step < first_move
+        assert not found or first_move > 1
         assert [Path(path) for path in _CREATE_STEP.findall(fix)] == [resolved / "common"]
 
 
@@ -4817,7 +4839,7 @@ def test_doctor_reports_old_layout_steps_and_stops(tmp_path, monkeypatch, capsys
     """An old layout: Doctor reports one project.layout FAIL with steps; every other entry refuses."""
     from booley.flows.lint.flow import LintFlow
     from booley.harness import booley as cli
-    from booley.harness import host_doctor_cmd, init_cmd
+    from booley.harness import init_cmd
 
     root = tmp_path / "project"
     root.mkdir()
@@ -4873,49 +4895,154 @@ def test_doctor_reports_old_layout_steps_and_stops(tmp_path, monkeypatch, capsys
     assert _booley_dir_files(booley_dir) == before
 
 
-def test_following_layout_steps_makes_doctor_pass(tmp_path, monkeypatch):
-    """A half-moved layout names the paths left; following the steps makes Doctor pass.
-
-    Common Booley State is moved, never deleted: its Measurement and Review Runs still load.
-    """
-    from booley.core.booley_dir import create_build_folder
-    from booley.review.review_run import SCHEMA_VERSION, load_review_runs
-
-    booley_dir = write_project(tmp_path)
-    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    create_build_folder(booley_dir)
-    (booley_dir / ".runtime" / "flow-reports").mkdir(parents=True)
-    (booley_dir / "tmp" / "setup").mkdir(parents=True)
-    measurement = Path("measurements", "tree", "r1.json")
-    review = Path("reviews", "abc", "run-1.json")
-    for path, content in (
-        (measurement, b'{"run_id": "r1"}\n'),
-        (review, json.dumps({"schema_version": SCHEMA_VERSION}).encode()),
-    ):
-        (booley_dir / path).parent.mkdir(parents=True)
-        (booley_dir / path).write_bytes(content)
-    old = {".runtime/flow-reports/": "build/flow-reports/", "tmp/setup/": "build/setup/"}
-    moved = {"measurements/": "common/measurements/", "reviews/": "common/reviews/"}
-
-    finding = _only_layout_failure(run_doctor(tmp_path))
-    assert "half-moved" in finding.message
-    assert all(path in finding.message for path in (*old, *moved))
-    _assert_layout_steps(finding.fix, booley_dir, old, moved)
-
-    for path in _LAYOUT_STEP.findall(finding.fix):
+def _follow_layout_steps(fix: str, root: Path) -> None:
+    """Do what each claim, Git, Delete, Create, Move and merge step says."""
+    for claim in re.findall(r"Then delete ((?:`[^`]+`(?:, )?)+),", fix):
+        for path in re.findall(r"`([^`]+)`", claim):
+            Path(path).unlink()
+    for command in re.findall(r"`git (worktree (?:unlock|remove|repair) [^`]+)`", fix):
+        run_bounded_child(["git", *shlex.split(command)], cwd=root, check=True)
+    for path in _LAYOUT_STEP.findall(fix):
         shutil.rmtree(path)
-    for folder in _CREATE_STEP.findall(finding.fix):
-        Path(folder).mkdir()
+    for folder in _CREATE_STEP.findall(fix):
+        Path(folder).mkdir(exist_ok=True)
         (Path(folder) / ".gitignore").write_bytes(b"*\n")
-    for source, target in _MOVE_STEP.findall(finding.fix):
+    for source, target in _MOVE_STEP.findall(fix):
         Path(target).parent.mkdir(parents=True, exist_ok=True)
         Path(source).rename(target)
-    result = run_doctor(tmp_path)
+    for source, target in _MERGE_STEP.findall(fix):
+        shutil.copytree(source, target, dirs_exist_ok=True)
+        shutil.rmtree(source)
+
+
+@pytest.fixture
+def owners():
+    """Start Job owner processes on demand; every one is killed when the test ends."""
+    started: list[subprocess.Popen[bytes]] = []
+
+    def start() -> subprocess.Popen[bytes]:
+        code = f"import time; time.sleep({hang_guard_s()})"
+        started.append(subprocess.Popen([sys.executable, "-c", code]))
+        return started[-1]
+
+    yield start
+    _kill(*started)
+
+
+def _write_claim(
+    slots: Path, owner: subprocess.Popen[bytes], run_id: str = "", *, state: str = "h", scope=None
+) -> None:
+    """Write a Job admission claim as Booley 0.5.1 named and filled it, owned by *owner*."""
+    identity = capture_process_identity(owner.pid)
+    assert identity is not None
+    job = JobLabel(run_id, "sim", "top", work_item=state == "w").to_payload() if run_id else None
+    payload = {
+        "owner_identity": identity.to_payload()
+        | {"identity_scope": scope or identity.identity_scope},
+        "job": job,
+    }
+    slots.mkdir(parents=True, exist_ok=True)
+    name = (
+        f"{state}-p0-s{len(list(slots.iterdir())):010d}-{owner.pid:010d}-{uuid.uuid4().int}.json"
+    )
+    (slots / name).write_bytes(json.dumps(payload).encode())
+
+
+def _layout_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *worktrees: str, folder: str = "project"
+) -> Path:
+    """A committed Git Project with a worktree registered at each of ``.booley/<worktrees>``."""
+    isolate_git(tmp_path, monkeypatch)
+    root = tmp_path / folder
+    init_repo(root)
+    write_project(root)
+    commit_all(root)
+    for name in worktrees:
+        path = root / ".booley" / name
+        argv = ["git", "worktree", "add", "-q", "--detach", "--lock", str(path)]
+        run_bounded_child(argv, cwd=root, check=True)
+    return root
+
+
+def _kill(*owners: subprocess.Popen[bytes]) -> None:
+    for owner in owners:
+        owner.kill()
+        owner.wait()
+
+
+def _seed_old_state(tmp_path: Path, root: Path, layout: str) -> tuple[MeasurementKey, Path]:
+    """Write Measurement Runs and a Review Run at the old paths; return the key and Review Run."""
+    from booley.review.review_run import SCHEMA_VERSION
+    from tests.measurement.test_run_store import make_run
+    from tests.project_runtime_git_support import git
+
+    booley_dir = root / ".booley"
+    keyed = resolve_measurement_key(root, git(root, "rev-parse", "HEAD").strip())
+    (tmp_path / "seed").mkdir()
+    seed = MeasurementStore(tmp_path / "seed")
+    for number, run_id in enumerate(("r1", "r2")):
+        seed.write(make_run(keyed, run_id, minute=number), [])
+    stored = tmp_path / "seed" / "common" / "measurements" / keyed.key.project_tree
+    # Half-moved: r2 sits in common/ beside the old folder's r1, so Doctor asks for a merge.
+    for run_id, folder in (("r1", "measurements"), ("r2", "common/measurements")):
+        if run_id == "r1" or layout == "half-moved":
+            (booley_dir / folder / stored.name).mkdir(parents=True)
+            shutil.copy(stored / f"{run_id}.json", booley_dir / folder / stored.name)
+    review = Path("reviews", "abc", "run-1.json")
+    (booley_dir / review).parent.mkdir(parents=True)
+    (booley_dir / review).write_bytes(json.dumps({"schema_version": SCHEMA_VERSION}).encode())
+    return keyed.key, review
+
+
+@pytest.mark.parametrize("layout", ["old", "half-moved"])
+def test_following_layout_steps_makes_doctor_pass(tmp_path, monkeypatch, owners, layout):
+    """An old or half-moved layout names its Job and worktree; following the steps passes Doctor.
+
+    Common Booley State is moved or merged, never lost: its Measurement and Review Runs still load.
+    """
+    from booley.core.booley_dir import create_build_folder
+    from booley.review.review_run import load_review_runs
+
+    root = _layout_project(tmp_path, monkeypatch, "worktrees/w1")
+    booley_dir = root / ".booley"
+    key, review = _seed_old_state(tmp_path, root, layout)  # before Git is faked
+    patch_doctor_environment(monkeypatch, root, booley_dir, real_worktrees=True)
+    (booley_dir / ".runtime" / "flow-reports").mkdir(parents=True)
+    (booley_dir / "tmp" / "setup").mkdir(parents=True)
+    old = {".runtime/flow-reports/": "build/flow-reports/", "tmp/setup/": "build/setup/"}
+    moved = {"reviews/": "common/reviews/", "worktrees/": "common/worktrees/"}
+    live, dead = owners(), owners()
+    slots = Path("runtime", "jobs", "slots", "memory")
+    if layout == "old":
+        _write_claim(booley_dir / slots, live, "sim-1")
+        moved |= {"measurements/": "common/measurements/", "runtime/jobs/": "common/runtime/jobs/"}
+    else:
+        create_build_folder(booley_dir)
+        _write_claim(booley_dir / slots, dead, "sim-2")
+        _write_claim(booley_dir / "common" / slots, live, "sim-1")
+    _kill(dead)
+
+    finding = _only_layout_failure(run_doctor(root))
+    assert ("half-moved" in finding.message) == (layout == "half-moved")
+    _assert_layout_steps(finding.fix, booley_dir, old, moved, found=True)
+    merged = sorted(
+        Path(source).relative_to(booley_dir.resolve())
+        for source, _new in _MERGE_STEP.findall(finding.fix)
+    )
+    assert merged == (
+        [Path("measurements"), Path("runtime/jobs")] if layout == "half-moved" else []
+    )
+    assert "sim-1 (sim, top)" in finding.fix and "sim-2" not in finding.fix
+
+    _kill(live)
+    _follow_layout_steps(finding.fix, root)
+    result = run_doctor(root)
     assert result.exit_code == 0
     assert [f for f in result.findings if f.severity is Severity.FAIL] == []
     common = booley_dir / "common"
     assert (common / ".gitignore").read_bytes() == b"*\n"
-    assert (common / measurement).read_bytes() == b'{"run_id": "r1"}\n'
+    runs = MeasurementStore(booley_dir).history(key)
+    assert [run.run_id for run in runs] == (["r1", "r2"] if layout == "half-moved" else ["r1"])
     [(stored, _document)] = load_review_runs(booley_dir, "abc")
     assert stored == common / review
 
@@ -4942,14 +5069,12 @@ def test_layout_steps_never_move_common_state_over_state_already_there(
     finding = _only_layout_failure(run_doctor(tmp_path))
 
     resolved = booley_dir.resolve()
-    lines = finding.fix.splitlines()
     assert [(Path(old), Path(new)) for old, new in _MERGE_STEP.findall(finding.fix)] == [
         (resolved / "measurements", resolved / "common" / "measurements")
     ]
     moves = [Path(source) for source, _target in _MOVE_STEP.findall(finding.fix)]
     assert moves == [resolved / "reviews"]
-    merge = next(n for n, line in enumerate(lines) if _MERGE_STEP.match(line))
-    assert next(n for n, line in enumerate(lines) if "git worktree" in line) < merge
+    assert "git worktree" not in finding.fix
     assert _booley_dir_files(booley_dir) == before
 
 
@@ -4966,6 +5091,170 @@ def test_layout_steps_never_delete_state_reached_through_a_link(tmp_path, monkey
     assert "delete nothing" in finding.fix
     assert "deleting" in finding.fix
     assert (booley_dir / "measurements" / "a").is_dir()
+
+
+def _layout_finding(root: Path) -> DiagnosticFinding | None:
+    result = doctor_shared.old_layout_failure(
+        root, doctor_shared.DoctorProfile(), verbose=False, concise=False
+    )
+    return None if result is None else _only_layout_failure(result)
+
+
+def _place_on_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Run Doctor on the host with a fake Docker and the real Git; return the fake Docker."""
+    place(monkeypatch, RuntimeLocation.HOST)
+    git_folder = str(Path(cast("str", shutil.which("git"))).parent)
+    docker = install_fake_docker(tmp_path / "docker", monkeypatch, {}, images={})
+    monkeypatch.setenv("PATH", os.pathsep.join([os.environ["PATH"], git_folder]))
+    return docker
+
+
+@pytest.mark.parametrize("where", ["sandbox", "host-running", "host-stopped"])
+def test_layout_failure_names_each_running_job_and_moving_worktree(
+    tmp_path, monkeypatch, capsys, owners, where
+):
+    """The steps name each Job that may run and each registered worktree under a moving path."""
+    root = _layout_project(tmp_path, monkeypatch, "worktrees/kept", "worktrees/gone")
+    booley_dir = root / ".booley"
+    outside = ["git", "worktree", "add", "-q", "--detach", str(tmp_path / "outside")]
+    run_bounded_child(outside, cwd=root, check=True)
+    shutil.rmtree(booley_dir / "worktrees" / "gone")
+    slots = booley_dir / "runtime" / "jobs" / "slots" / "memory"
+    live, bare, earlier = owners(), owners(), owners()
+    _write_claim(slots, live, "sim-1")
+    _write_claim(slots, live, "sim-1", state="w")
+    _write_claim(slots, bare)
+    _write_claim(slots, earlier, "sim-9", scope="pid:[1]")
+    (slots / f".h-p0-s0000000009-{live.pid:010d}-1.json.2.tmp").write_bytes(b"{}")
+    name = ""
+    if where == "sandbox":
+        place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+        fix = _layout_finding(root).fix
+    else:
+        docker = _place_on_host(tmp_path, monkeypatch)
+        if where == "host-running":
+            name = docker.add_headless_session(root)
+        capsys.readouterr()
+        assert host_doctor_cmd.run_host_doctor(argparse.Namespace(), root) == 1
+        fix = capsys.readouterr().out
+    for folder in ("kept", "gone"):
+        path = booley_dir.resolve() / "worktrees" / folder
+        assert f"`git worktree unlock {path}`" in fix and f"`git worktree remove {path}`" in fix
+    assert "outside" not in fix and "git worktree prune" not in fix
+    named = where != "host-stopped"
+    assert fix.count("sim-1 (sim, top)") == named
+    assert (f"pid {bare.pid}" in fix, f"pid {earlier.pid}" in fix) == (named, False)
+    assert ("sim-9" in fix) == (where == "host-running")
+    assert ("docker stop" in fix) == named
+    assert not name or f"`docker stop {name}`" in fix
+
+
+def test_host_doctor_after_the_move_has_leftover_claims_deleted_while_a_sandbox_runs(
+    tmp_path, monkeypatch, owners
+):
+    """A stopped Sandbox leaves its claims; the host cannot tell, so the steps delete them."""
+    root = _layout_project(tmp_path, monkeypatch)
+    common = root / ".booley" / "common"
+    slots = common / "runtime" / "jobs" / "slots" / "memory"
+    common.mkdir()
+    (common / ".gitignore").write_bytes(b"*\n")
+    gone = owners()
+    _write_claim(slots, gone, "sim-1")
+    _kill(gone)
+    _place_on_host(tmp_path, monkeypatch).add_headless_session(root)
+
+    finding = _layout_finding(root)
+
+    assert finding is not None and "Then delete `" in finding.fix
+    _follow_layout_steps(finding.fix, root)
+    assert not list(slots.glob("*.json")) and _layout_finding(root) is None
+
+
+def test_layout_steps_say_why_docker_or_git_could_not_be_asked(tmp_path, monkeypatch, owners):
+    """With Docker or Git unusable the claims count and the steps still name the commands."""
+    root = _layout_project(tmp_path, monkeypatch)
+    booley_dir = root / ".booley"
+    (booley_dir / "measurements").mkdir()
+    holder = owners()
+    _write_claim(booley_dir / "runtime" / "jobs" / "slots" / "memory", holder, "sim-1")
+    place(monkeypatch, RuntimeLocation.HOST)
+    docker_cli_absent(monkeypatch)
+    monkeypatch.setenv("PATH", "")
+
+    fix = _layout_finding(root).fix
+
+    assert (
+        "could not ask Docker which Sandbox runs them" in fix
+        and "`docker stop <container>`" in fix
+    )
+    assert "sim-1 (sim, top)" in fix
+    assert "could not list the Git worktrees" in fix and "`git worktree remove <path>`" in fix
+
+
+def test_a_worktree_folder_reached_through_a_link_is_not_moved_with_the_link(
+    tmp_path, monkeypatch
+):
+    """A registration at the link's real path stays valid when the link moves: none is named."""
+    root = _layout_project(tmp_path, monkeypatch)
+    outside = tmp_path / "elsewhere"
+    run_bounded_child(
+        ["git", "worktree", "add", "-q", "--detach", str(outside / "linked-wt")],
+        cwd=root,
+        check=True,
+    )
+    symlink_or_skip(root / ".booley" / "worktrees", outside, target_is_directory=True)
+
+    fix = _layout_finding(root).fix
+
+    assert "linked-wt" not in fix and "elsewhere" not in fix and "git worktree" not in fix
+
+
+def test_worktree_commands_quote_a_path_with_a_space(tmp_path, monkeypatch):
+    """The printed Git commands work for a Project in a folder whose name holds a space."""
+    root = _layout_project(tmp_path, monkeypatch, "worktrees/w1", folder="my project")
+
+    fix = _layout_finding(root).fix
+
+    assert "git worktree unlock '" in fix and "my project" in fix
+    _follow_layout_steps(fix, root)
+    assert _layout_finding(root) is None
+
+
+@pytest.mark.parametrize("case", ["moved-worktree", "deleted-worktree", "moved-job"])
+def test_doctor_fails_after_the_move_while_a_job_or_old_worktree_remains(
+    tmp_path, monkeypatch, owners, case
+):
+    """A current layout still fails, as one project.layout FAIL, until each is dealt with."""
+    root = _layout_project(
+        tmp_path, monkeypatch, *(["worktrees/w1"] if "worktree" in case else [])
+    )
+    booley_dir, common, job = root / ".booley", root / ".booley" / "common", owners()
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    common.mkdir()
+    (common / ".gitignore").write_bytes(b"*\n")
+    old, new = (folder.resolve() / "worktrees" / "w1" for folder in (booley_dir, common))
+    if case == "moved-worktree":
+        new.parent.mkdir()
+        old.rename(new)
+    if case == "deleted-worktree":
+        shutil.rmtree(old)
+    if "worktree" in case:
+        old.parent.rmdir()
+    else:
+        _write_claim(common / "runtime" / "jobs" / "slots" / "memory", job, "sim-1")
+
+    finding = _layout_finding(root)
+
+    assert finding is not None
+    expected = {
+        "moved-worktree": f"`git worktree repair {new}`",
+        "deleted-worktree": f"`git worktree unlock {old}`, then `git worktree remove {old}`",
+        "moved-job": "sim-1 (sim, top)",
+    }
+    assert expected[case] in finding.fix
+    _follow_layout_steps(finding.fix, root)
+    _kill(job)
+    assert _layout_finding(root) is None
 
 
 @pytest.mark.parametrize("case", ["home-from-subdir", "worktree-and-main", "selected-worktree"])
