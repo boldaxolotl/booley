@@ -28,7 +28,7 @@ mission; to check one PR's GUI change, use `booley-gui-check` instead.
   (runbook step 1, `qa$ booley auth --status`), and Claude too for area 3's
   second thread. Area 3's Zbb request runs about half an hour of agent time
   and area 4's reviewer a few minutes. Run at most one such request at a time.
-- Budget: 4 h: 235 area minutes plus 5 contingency, not counting the
+- Budget: 4 h: 240 area minutes (no contingency), not counting the
   candidate build (runbook step 2), which the run logs separately. Areas are
   in priority order. Area 11 (`waveform-viewer`) is an optional follow-up
   outside this timebox (~25 min); run it before area 12 (`cleanup`) while the
@@ -168,24 +168,53 @@ back-out that leaves a Job behind.
 Evidence: `run-wizard-*` review-screen screenshots, each with its Job record
 and the CLI run's record.
 
-### 5. bwave-gui — `bwave gui` and the Waveform Viewer (~10 min)
+### 5. bwave-gui — `bwave gui` and the Waveform Viewer (~15 min)
 Intent: `bwave gui` checks its request, prints a Dashboard Waveform Viewer URL
-for valid selections, opens cleanly in the preview panel, and rejects bad
-selections or `--append`.
-Try: in a thread's terminal drawer, run `booley flow sim --target sim_core --trace`
-(if not already traced) and register its trace, then run `bwave gui` with a
-valid `-s` glob, with no selection, and with `-g NAME=GLOB`, and open one
-returned URL in T3 Code's preview panel (testing zoom, pan, fit, and cursor
-readout). Also open that finished traced simulation Job's **Waveform** link
-from the Dashboard. Then run `bwave gui` with a missing trace, `--append`,
-`-s` globs that all match nothing, bare `--time`/`--cursor` without `-s`, and
-`-s` with a `--time` start past the trace end or a `--cursor` past the trace
-end.
+for valid selections, opens cleanly in the preview panel with a working
+hierarchy signal picker and updated link builder, and rejects bad selections or
+`--append`.
+Try:
+- In a thread's terminal drawer, run `booley flow sim --target sim_core --trace`
+  (if not already traced) and register its trace, then run `bwave gui` with a
+  valid `-s` glob, with no selection, and with `-g NAME=GLOB`. Open one
+  returned URL in T3 Code's preview panel (testing zoom, pan, fit, and cursor
+  readout), and open that finished traced simulation Job's **Waveform** link
+  from the Dashboard.
+- Hierarchy signal picker: confirm the **Signals** panel opens by default with
+  the root scope, row count (`N/256`), and signal names and `<width>b` widths
+  matching `bwave @<alias> list` (runbook step 8); confirm the `Updated link:`
+  bar stays hidden before any signal toggle. Expand a collapsed child scope
+  (`▸` to `▾`), filter loaded scopes with `Filter loaded scopes…` (a matching
+  substring, a non-matching query showing `No matching signals in loaded
+  scopes.`, then clear), and toggle the **Signals** header button to hide and
+  reopen the panel.
+- Add/remove signals, updated link, and last-row guard: with a zoomed range and
+  placed cursor, click an unselected signal (`+`) to add it (check `✓`,
+  incremented count, new waveform row, and cursor value against `bwave @<alias>
+  value --async --at <tick>t -s '<signal>%h'`). Confirm the `Updated link:` bar
+  appears with a `/waveform?...` URL and an enabled **Copy link** button beside
+  it (do not press **Copy link** per runbook Hard rules; log the copy itself as
+  a standing gap). Click the link anchor in the `Updated link:` bar and confirm
+  the reopened view loads cleanly with the modified signal list, viewport
+  range, and cursor values matching the CLI oracle. Click a selected signal
+  (`✓`) to remove it (check `+`, decremented count, row removal, and refreshed
+  `Updated link:` bar); once one row remains (or on a single-signal view),
+  click that last selected signal and confirm the panel keeps the row and shows
+  `At least one signal row must remain in the view.`.
+- CLI faults: run `bwave gui` with a missing trace, `--append`, `-s` globs that
+  all match nothing, bare `--time`/`--cursor` without `-s`, and `-s` with a
+  `--time` start past the trace end or a `--cursor` past the trace end.
 Look for: a valid request that fails or prints a broken URL, a preview-panel
-page that fails to load or loses navigation/cursor values, a failing request or
-`--append` that exits 0, or a selector error that is silent or unclear.
-Evidence: `bwave-gui-*` `.txt` files with each command, its output and exit
-code, plus a preview-panel screenshot.
+page that fails to load or loses navigation/cursor values, hierarchy picker
+names or widths that disagree with `bwave list`, failed scope expansion, lost
+cursor values on signal toggle, removal of the last remaining row, a missing or
+broken `Updated link:` URL, dropped signals/range/cursor on reopen, a failing
+request or `--append` that exits 0, or a selector error that is silent or
+unclear.
+Evidence: `bwave-gui-*` `.txt` files with each command, CLI oracle output, and
+exit code, plus preview-panel screenshots of the expanded **Signals** panel
+with an added signal and `Updated link:` bar, the last-row refusal, and the
+reopened updated-link view.
 
 ### 6. stop-resume — Stop and start the Sandbox mid-measurement (~20 min)
 Intent: Booley's and T3 Code's state survive `booley session down` and `up`,
