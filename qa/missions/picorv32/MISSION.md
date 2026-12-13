@@ -85,15 +85,15 @@ Intent: one Project uses both Claude Code and Codex, as
 [SANDBOX.md](../../../docs/user/SANDBOX.md#agent-cli-logins-in-the-sandbox)
 describe.
 Try:
-- Without `[agent] clis`, every issued Sandbox offers both `claude` and `codex`
-  with Booley's MCP tools. Under `subscription`, sign each CLI in inside the
-  Sandbox and run `booley auth --status` there; on the host, it defers
-  `subscription` sign-in checks to the Sandbox.
+- Every issued Sandbox offers both `claude` and `codex` with Booley's MCP
+  tools. Under `subscription`, sign each CLI in inside the Sandbox and run
+  `booley auth --status` there; on the host, it defers `subscription` sign-in
+  checks to the Sandbox.
 - Per-CLI billing via `[agent.auth]` (such as `claude = "subscription"` and
   `codex = "api_key"`, with a Codex key via `OPENAI_API_KEY` or
   `booley auth --cli codex`, then `booley session refresh`; clear any
   disposable stored key afterward): each CLI bills only its configured policy.
-  Leaving `auth` unset defaults to `"subscription"` in a managed Sandbox and
+  Leaving `auth` unset defaults to `"subscription"` in an issued Sandbox and
   passes Doctor; `"auto"` (string or `[agent.auth]` entry) is refused, and
   Doctor fails naming the value `booley init` would record.
 - Specialist CLI selection: with no `[models]` entry, a Specialist runs on the
@@ -174,9 +174,10 @@ Grants, installations, images and Sessions untouched. Record the final pin state
 - The demo's Verilator Targets use a custom C++ `main` without `custom_main_hooks`, so they write
   no coverage data. Disable `[specialists.coverage_analyst]` rather than report that.
 - The demo ships `doctor-waivers.toml`. Waived Doctor rows are expected.
-- Every Sandbox offers both Claude Code and Codex; choose Claude or Codex per
-  T3 Code thread. Specialists without a `[models]` entry run on the first
-  usable CLI (Claude Code before Codex).
+- Every issued Sandbox offers both Claude Code and Codex; choose Claude or
+  Codex per T3 Code thread. Until #7238 updates the pinned demo's agent
+  configuration, a config-load or Doctor refusal on the unchanged demo is
+  known, not a finding; migrate a disposable copy to proceed.
 - Integrate every worktree branch before cutting the next worktree.
 - Flow `--baseline` reuses a stored Measurement Run only once #3845 has
   landed. If it is still open on the candidate, a re-synthesized baseline is
