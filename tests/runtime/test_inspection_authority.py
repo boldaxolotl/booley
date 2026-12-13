@@ -33,8 +33,8 @@ def _docker_helper_uses_subprocess_run(monkeypatch):
 def _configured_project(tmp_path, monkeypatch, *, active: bool):
     project = tmp_path / "project"
     data = project / ".booley"
-    data.mkdir(parents=True)
-    (data / "booley.toml").write_text(
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "booley.toml").write_text(
         f"[flows.fpga]\nenabled = {str(active).lower()}\n[eda.vivado]\nprovisioning = 'image'\n"
     )
     monkeypatch.delenv("BOOLEY_DIR", raising=False)

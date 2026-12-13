@@ -34,7 +34,7 @@ from booley.measurement.metrics_file import table_header
 from booley.runtime.pinned_history import FileCommitError, commit_config_dir, commit_file, raw_git
 from booley.specialists.reviewer import RTL_FOCUSES, TB_FOCUS_CATEGORIES
 
-REVIEWS_FILE = booley_dir_parts.REVIEWS_TOML.pattern
+REVIEWS_FILE = PurePosixPath(booley_dir_parts.REVIEWS_TOML.pattern).name
 
 Role = Literal["rtl", "tb"]
 Resolve = Literal["critical", "major", "minor"]

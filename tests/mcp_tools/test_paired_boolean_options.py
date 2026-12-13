@@ -106,7 +106,7 @@ def test_project_tool_pair_survives_catalog_worker_extraction(
 ) -> None:
     """A Project tool's paired option keeps its negative flag through the worker (#2828 review);
     an unpaired boolean still sends its flag for true and nothing for false (AC4)."""
-    tool = tmp_path / ".booley" / "mcp_tools" / "pair_tool.py"
+    tool = tmp_path / ".booley" / "config" / "mcp_tools" / "pair_tool.py"
     tool.parent.mkdir(parents=True)
     tool.write_text(
         "from booley.mcp.base import McpTool\n"

@@ -114,19 +114,21 @@ def _make_baseline_topology_project(tmp_path: Path, topology: str) -> tuple[Path
     (project / "rtl/top.v").write_bytes(b"module top; // current\nendmodule\n")
     _commit_all(project, "current RTL")
     booley_dir = project / ".booley"
-    booley_dir.mkdir(exist_ok=True)
-    (booley_dir / "booley.toml").write_bytes(
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_bytes(
         b"[flows.synth]\nenabled = true\n[flows.fpga]\nenabled = true\n[jobs.seats]\nvivado = 1\n"
     )
     if topology == "plain":
         return project, revision, Path("rtl/top.v")
-    (booley_dir / "cores/ip").mkdir(parents=True)
-    (booley_dir / "cores/ip/top.core").write_bytes(
+    (booley_dir / "config" / "cores/ip").mkdir(parents=True)
+    (booley_dir / "config" / "cores/ip/top.core").write_bytes(
         b"CAPI=2:\nname: acme:lib:top:1\nfilesets:\n  rtl:\n    files: [rtl/top.v]\n"
         b"    file_type: verilogSource\n"
     )
-    symlink_or_skip(booley_dir / "cores/ip/rtl", Path("../../../rtl"), target_is_directory=True)
-    return project, revision, Path(".booley/cores/ip/rtl/top.v")
+    symlink_or_skip(
+        booley_dir / "config" / "cores/ip/rtl", Path("../../../../rtl"), target_is_directory=True
+    )
+    return project, revision, Path(".booley/config/cores/ip/rtl/top.v")
 
 
 def test_yields_baseline_content_and_leaves_tree_untouched(
@@ -264,12 +266,12 @@ def test_stealth_cores_copied_into_worktree(tmp_path: Path) -> None:
     so a bare checkout has none — the helper must mirror them in, or a
     stealth-only project's baseline run would scan zero cores."""
     _init_repo(tmp_path)
-    stealth = tmp_path / ".booley" / "cores" / "ip"
-    stealth.mkdir(parents=True)
+    stealth = tmp_path / ".booley" / "config" / "cores" / "ip"
+    (stealth / "config").mkdir(parents=True, exist_ok=True)
     (stealth / "top.core").write_text("CAPI=2:\nname: x:ip:top:1.0\n", encoding="utf-8")
 
     with baseline_worktree(tmp_path, "HEAD~1") as wt:
-        copied = wt / ".booley" / "cores" / "ip" / "top.core"
+        copied = wt / ".booley" / "config" / "cores" / "ip" / "top.core"
         assert copied.read_text(encoding="utf-8").startswith("CAPI=2:")
 
     # The copied (untracked) files must not break force-removal on exit.
@@ -281,12 +283,12 @@ def test_stealth_cores_copied_into_worktree(tmp_path: Path) -> None:
 def _stealth_core_linking_to_rtl(repo: Path, link_name: str = "rtl") -> Path:
     """A stealth core dir whose fileset reaches repo-root ``rtl/`` via a
     core-relative resolution link (ADR 0036). Returns the link path."""
-    core_dir = repo / ".booley" / "cores" / "ip"
+    core_dir = repo / ".booley" / "config" / "cores" / "ip"
     core_dir.mkdir(parents=True)
     (core_dir / "top.core").write_text("CAPI=2:\nname: x:ip:top:1.0\n", encoding="utf-8")
     link = core_dir / link_name
-    # cores/ip -> cores -> .booley -> Project Root
-    link.symlink_to(Path("..", "..", "..", "rtl"), target_is_directory=True)
+    # config/cores/ip -> cores -> config -> .booley -> Project Root
+    link.symlink_to(Path("..", "..", "..", "..", "rtl"), target_is_directory=True)
     return link
 
 
@@ -304,14 +306,14 @@ def test_resolution_symlink_is_preserved_not_dereferenced(tmp_path: Path) -> Non
     core_dir = _stealth_core_linking_to_rtl(tmp_path).parent
     # The reported shape was a per-file link; a whole-dir link is the other
     # half of the same convention. Both must survive the copy.
-    (core_dir / "top.v").symlink_to("../../../rtl/top.v")
+    (core_dir / "top.v").symlink_to("../../../../rtl/top.v")
 
     with baseline_worktree(tmp_path, "HEAD~1") as wt:
-        copied_file = wt / ".booley" / "cores" / "ip" / "top.v"
+        copied_file = wt / ".booley" / "config" / "cores" / "ip" / "top.v"
         assert copied_file.is_symlink(), "resolution link was dereferenced into a real file"
         assert copied_file.read_text(encoding="utf-8") == "baseline\n"
 
-        copied = wt / ".booley" / "cores" / "ip" / "rtl"
+        copied = wt / ".booley" / "config" / "cores" / "ip" / "rtl"
         assert copied.is_symlink(), "resolution link was dereferenced into a real dir"
         # It resolves inside the export, onto the *baseline* revision...
         assert (copied / "top.v").read_text(encoding="utf-8") == "baseline\n"
@@ -330,12 +332,12 @@ def test_absolute_in_project_symlink_is_rebased_onto_the_worktree(tmp_path: Path
     _commit_all(tmp_path, "add rtl")
     (rtl / "top.v").write_text("modified\n", encoding="utf-8")
     _commit_all(tmp_path, "modify rtl")
-    core_dir = tmp_path / ".booley" / "cores" / "ip"
-    core_dir.mkdir(parents=True)
+    core_dir = tmp_path / ".booley" / "config" / "cores" / "ip"
+    core_dir.mkdir(parents=True, exist_ok=True)
     (core_dir / "rtl").symlink_to(rtl)  # absolute target
 
     with baseline_worktree(tmp_path, "HEAD~1") as wt:
-        copied = wt / ".booley" / "cores" / "ip" / "rtl"
+        copied = wt / ".booley" / "config" / "cores" / "ip" / "rtl"
         assert copied.is_symlink()
         assert (copied / "top.v").read_text(encoding="utf-8") == "baseline\n"
 
@@ -349,14 +351,14 @@ def test_symlink_outside_the_project_is_left_verbatim(tmp_path: Path, monkeypatc
     shared = tmp_path / "shared"
     shared.mkdir()
     (shared / "lib.v").write_text("vendor\n", encoding="utf-8")
-    core_dir = repo / ".booley" / "cores" / "ip"
-    core_dir.mkdir(parents=True)
+    core_dir = repo / ".booley" / "config" / "cores" / "ip"
+    core_dir.mkdir(parents=True, exist_ok=True)
     (core_dir / "vendor").symlink_to(shared)
 
     monkeypatch.setenv("BOOLEY_DIR", str(repo / ".booley"))
 
     with baseline_worktree(repo, "HEAD") as wt:
-        copied = wt / ".booley" / "cores" / "ip" / "vendor"
+        copied = wt / ".booley" / "config" / "cores" / "ip" / "vendor"
         assert copied.is_symlink()
         assert (copied / "lib.v").read_text(encoding="utf-8") == "vendor\n"
 
@@ -367,14 +369,14 @@ def test_link_into_the_state_dir_follows_the_live_tree(tmp_path: Path) -> None:
     one — the link must keep naming the LIVE Booley Directory instead of dangling."""
     _init_repo(tmp_path)
     frozen = tmp_path / ".booley" / "common" / "worktrees" / "pinned"
-    frozen.mkdir(parents=True)
+    frozen.mkdir(parents=True, exist_ok=True)
     (frozen / "top.v").write_text("frozen\n", encoding="utf-8")
-    core_dir = tmp_path / ".booley" / "cores" / "ip"
-    core_dir.mkdir(parents=True)
-    (core_dir / "worktrees").symlink_to("../../common/worktrees")
+    core_dir = tmp_path / ".booley" / "config" / "cores" / "ip"
+    core_dir.mkdir(parents=True, exist_ok=True)
+    (core_dir / "worktrees").symlink_to("../../../common/worktrees")
 
     with baseline_worktree(tmp_path, "HEAD") as wt:
-        copied = wt / ".booley" / "cores" / "ip" / "worktrees"
+        copied = wt / ".booley" / "config" / "cores" / "ip" / "worktrees"
         assert (copied / "pinned" / "top.v").read_text(encoding="utf-8") == "frozen\n"
 
 
@@ -383,11 +385,11 @@ def test_stealth_core_inputs_elsewhere_in_booley_directory_are_mirrored(tmp_path
     the baseline needs them too, or Target resolution fails on missing files."""
     _init_repo(tmp_path)
     project = tmp_path / ".booley"
-    (project / "cores").mkdir()
-    (project / "cores" / "top.core").write_text("CAPI=2:\n", encoding="utf-8")
-    (project / "tools").mkdir()
-    (project / "tools" / "top.sdc").write_text("create_clock\n", encoding="utf-8")
-    (project / "cores" / "tools").symlink_to("../tools")
+    (project / "config" / "cores").mkdir(parents=True)
+    (project / "config" / "cores" / "top.core").write_text("CAPI=2:\n", encoding="utf-8")
+    (project / "config" / "tools").mkdir()
+    (project / "config" / "tools" / "top.sdc").write_text("create_clock\n", encoding="utf-8")
+    (project / "config" / "cores" / "tools").symlink_to("../tools")
     (project / "common" / "worktrees" / "other").mkdir(parents=True)
     (project / "common" / "worktrees" / "other" / "big.v").write_text("x\n", encoding="utf-8")
     (project / "common" / "runtime").mkdir(parents=True)
@@ -395,9 +397,11 @@ def test_stealth_core_inputs_elsewhere_in_booley_directory_are_mirrored(tmp_path
 
     with baseline_worktree(tmp_path, "HEAD") as wt:
         mirrored = wt / ".booley"
-        assert (mirrored / "tools" / "top.sdc").read_text(encoding="utf-8") == "create_clock\n"
+        assert (mirrored / "config" / "tools" / "top.sdc").read_text(
+            encoding="utf-8"
+        ) == "create_clock\n"
         # A link to a mirrored directory names the copy, not the live tree.
-        assert (mirrored / "cores" / "tools").readlink() == Path("../tools")
+        assert (mirrored / "config" / "cores" / "tools").readlink() == Path("../tools")
         assert not (mirrored / "common").exists()
         assert not (mirrored / "common").exists()
         assert not list(mirrored.glob(".baseline-wt-*"))
@@ -411,13 +415,13 @@ def test_baseline_snapshot_and_booley_directory_repository_refusal(
     _init_repo(tmp_path)
     (tmp_path / ".git/info/exclude").write_text("/.booley\n", encoding="utf-8")
     project = tmp_path / ".booley"
-    (project / "cores").mkdir()
-    (project / "cores" / "top.core").write_text("CAPI=2:\n", encoding="utf-8")
+    (project / "config" / "cores").mkdir(parents=True)
+    (project / "config" / "cores" / "top.core").write_text("CAPI=2:\n", encoding="utf-8")
     if repository:
         _git(project, "init", "-q")
         _git(project, "config", "user.name", "Test")
         _git(project, "config", "user.email", "t@example.invalid")
-        _commit_all(project, "cores")
+        _commit_all(project, "config")
     (project / "unclassified").mkdir()
     (project / "unclassified" / "note.txt").write_text("skip\n", encoding="utf-8")
     (project / "common" / "runtime").mkdir(parents=True)
@@ -437,7 +441,7 @@ def test_baseline_snapshot_and_booley_directory_repository_refusal(
         return
     with baseline_worktree(tmp_path, "HEAD") as wt:
         mirrored = wt / ".booley"
-        assert (mirrored / "cores" / "top.core").is_file()
+        assert (mirrored / "config" / "cores" / "top.core").is_file()
         assert not (mirrored / "unclassified").exists()
         assert not (mirrored / "common").exists()
         assert not (mirrored / ".git").exists()
@@ -446,14 +450,14 @@ def test_baseline_snapshot_and_booley_directory_repository_refusal(
 def test_link_within_the_cores_tree_stays_verbatim(tmp_path: Path) -> None:
     """A link between two mirrored cores resolves inside the copy already."""
     _init_repo(tmp_path)
-    cores = tmp_path / ".booley" / "cores"
+    cores = tmp_path / ".booley" / "config" / "cores"
     (cores / "common").mkdir(parents=True)
     (cores / "common" / "util.v").write_text("util\n", encoding="utf-8")
     (cores / "ip").mkdir()
     (cores / "ip" / "shared").symlink_to("../common")
 
     with baseline_worktree(tmp_path, "HEAD") as wt:
-        copied = wt / ".booley" / "cores" / "ip" / "shared"
+        copied = wt / ".booley" / "config" / "cores" / "ip" / "shared"
         assert copied.readlink() == Path("../common")
         assert (copied / "util.v").read_text(encoding="utf-8") == "util\n"
 
@@ -482,7 +486,7 @@ def test_link_target_missing_from_the_ref_is_refused(
 
 
 def _write_hook(project: Path, script: str) -> None:
-    hook = project / ".booley" / "hooks" / "post-setup.sh"
+    hook = project / ".booley" / "config" / "hooks" / "post-setup.sh"
     hook.parent.mkdir(parents=True, exist_ok=True)
     hook.write_bytes(f"{script}\n".encode())
 
@@ -495,7 +499,7 @@ def test_a_hook_built_link_target_lifts_the_refusal(tmp_path: Path) -> None:
     _write_hook(tmp_path, "mkdir -p rtl && echo built > rtl/top.v")
 
     with baseline_worktree(tmp_path, "HEAD") as baseline:
-        assert (baseline / ".booley/cores/ip/rtl/top.v").read_text() == "built\n"
+        assert (baseline / ".booley/config/cores/ip/rtl/top.v").read_text() == "built\n"
 
 
 @pytest.mark.parametrize("fails", [False, True], ids=["builds", "fails"])
@@ -533,11 +537,11 @@ def test_linked_worktree_baseline_mirrors_its_own_booley_directory(
 
     main, worktree = linked_worktree(tmp_path, monkeypatch, layout="snapshot", runtime=runtime)
     own = worktree / ".booley"
-    (main / ".booley" / "booley.toml").write_text("# main\n", encoding="utf-8")
-    (own / "booley.toml").write_text("# worktree\n", encoding="utf-8")
+    (main / ".booley" / "config" / "booley.toml").write_text("# main\n", encoding="utf-8")
+    (own / "config" / "booley.toml").write_text("# worktree\n", encoding="utf-8")
     for directory, label in ((main / ".booley", "main"), (own, "worktree")):
         if with_cores:
-            core = directory / "cores" / "ip"
+            core = directory / "config" / "cores" / "ip"
             core.mkdir(parents=True)
             (core / "top.core").write_text(
                 f"CAPI=2:\nname: {label}:ip:top:1.0\n", encoding="utf-8"
@@ -550,9 +554,9 @@ def test_linked_worktree_baseline_mirrors_its_own_booley_directory(
         assert untracked_common_paths(worktree, own) == []
         copied = BooleyPaths.for_checkout(baseline).checkout_dir
         assert copied == baseline / ".booley"
-        assert (copied / "booley.toml").read_text(encoding="utf-8") == "# worktree\n"
+        assert (copied / "config" / "booley.toml").read_text(encoding="utf-8") == "# worktree\n"
         if with_cores:
-            top = copied / "cores" / "ip" / "top.core"
+            top = copied / "config" / "cores" / "ip" / "top.core"
             assert "worktree:ip:top" in top.read_text(encoding="utf-8")
 
 
@@ -562,13 +566,14 @@ def test_nonstealth_ignored_project_baseline_keeps_live_tests_resolution(tmp_pat
     _init_repo(tmp_path)
     (tmp_path / ".git/info/exclude").write_text("/.booley\n", encoding="utf-8")
     project = tmp_path / ".booley"
-    (project / "booley.toml").write_text("[stealth]\nenabled=false\n", encoding="utf-8")
-    tests = project / "tests.toml"
+    (project / "config").mkdir(parents=True, exist_ok=True)
+    (project / "config" / "booley.toml").write_text("[stealth]\nenabled=false\n", encoding="utf-8")
+    tests = project / "config" / "tests.toml"
     tests.write_text('[top]\ntests=["smoke"]\n', encoding="utf-8")
     with baseline_worktree(tmp_path, "HEAD") as worktree:
         assert BooleyPaths.for_checkout(worktree).checkout_dir == worktree / ".booley"
         assert (
-            BooleyPaths.for_checkout(worktree).checkout_dir / "tests.toml"
+            BooleyPaths.for_checkout(worktree).checkout_dir / "config" / "tests.toml"
         ).read_bytes() == tests.read_bytes()
 
 
@@ -603,7 +608,7 @@ def test_standalone_project_baseline_copies_stealth_cores(
     link = _stealth_core_linking_to_rtl(root)
 
     with baseline_worktree(root, "HEAD~1") as baseline:
-        copied = baseline / ".booley/cores/ip"
+        copied = baseline / ".booley/config/cores/ip"
         assert (copied / "top.core").is_file()
         assert (copied / "rtl/top.v").read_text(encoding="utf-8") == "old\n"
         assert not (baseline / ".booley/.git").exists()
@@ -638,8 +643,8 @@ def _project_topology_checkout(tmp_path: Path, monkeypatch) -> tuple[Path, str]:
     (outer / "rtl/top.v").write_text("module top; // current\nendmodule\n", encoding="utf-8")
     _commit_all(outer, "current RTL")
     project = outer / ".booley"
-    project.mkdir()
-    (project / "booley.toml").write_text(
+    (project / "config").mkdir(parents=True, exist_ok=True)
+    (project / "config" / "booley.toml").write_text(
         "[flows.sim]\nrun_cwd = '.'\n[flows.synth]\nenabled = true\n"
         "[flows.fpga]\nenabled = true\n[jobs.seats]\nvivado = 1\n",
         encoding="utf-8",
@@ -654,7 +659,9 @@ def _assert_topology_baseline(root: Path, candidate: Path, selector: str) -> Non
     assert root != candidate
     assert "historical" in (root / "rtl/top.v").read_text(encoding="utf-8")
     assert "current" in (candidate / "rtl/top.v").read_text(encoding="utf-8")
-    config = tomllib.loads((root / ".booley" / "booley.toml").read_text(encoding="utf-8"))
+    config = tomllib.loads(
+        (root / ".booley" / "config" / "booley.toml").read_text(encoding="utf-8")
+    )
     assert config["flows"]["sim"]["run_cwd"] == "."
     assert TargetCatalog.build(root).select(selector).identity == f"acme:lib:top:1#{selector}"
 
@@ -664,8 +671,8 @@ def test_standalone_project_baseline_failure_cleans_worktree(tmp_path, monkeypat
     root, revision = _project_topology_checkout(tmp_path, monkeypatch)
     if failure == "planning":
         (root / "missing.v").write_text("generated\n", encoding="utf-8")
-        (root / ".booley/cores/ip").mkdir(parents=True)
-        (root / ".booley/cores/ip/missing").symlink_to("../../../missing.v")
+        (root / ".booley/config/cores/ip").mkdir(parents=True)
+        (root / ".booley/config/cores/ip/missing").symlink_to("../../../../missing.v")
         with (
             pytest.raises(BaselineWorktreeError, match="no source for Booley Directory link"),
             baseline_worktree(root, revision),
@@ -703,16 +710,18 @@ def test_external_standalone_project_baseline_copies_cores(tmp_path, monkeypatch
     root.mkdir()
     _init_repo(root)
     project = tmp_path / "external"
-    project.mkdir()
+    (project / "config").mkdir(parents=True, exist_ok=True)
     _init_repo(project)
-    (project / "cores").mkdir()
-    (project / "cores/top.core").write_text("CAPI=2:\nname: acme:lib:top:1\n", encoding="utf-8")
+    (project / "config" / "cores").mkdir()
+    (project / "config" / "cores/top.core").write_text(
+        "CAPI=2:\nname: acme:lib:top:1\n", encoding="utf-8"
+    )
     _commit_all(project, "add top core")
     monkeypatch.setenv("BOOLEY_DIR", str(project))
     with baseline_worktree(root, "HEAD~1") as baseline:
         assert (baseline / "f.txt").read_text(encoding="utf-8") == "v1\n"
-        assert (baseline / ".booley/cores/top.core").read_bytes() == (
-            project / "cores/top.core"
+        assert (baseline / ".booley/config/cores/top.core").read_bytes() == (
+            project / "config" / "cores/top.core"
         ).read_bytes()
         assert not (baseline / ".booley/.git").exists()
         assert (project / ".git").is_dir()
@@ -778,19 +787,23 @@ def test_partially_tracked_booley_dir_preserves_committed_and_adds_snapshot(
     repo.mkdir()
     _init_repo(repo)
     _isolate_tmpdir(tmp_path, monkeypatch)
-    (repo / ".booley").mkdir()
-    (repo / ".booley/booley.toml").write_text("# v1\n", encoding="utf-8")
+    (repo / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (repo / ".booley/config/booley.toml").write_text("# v1\n", encoding="utf-8")
     _commit_all(repo, "commit v1 booley.toml")
-    (repo / ".booley/booley.toml").write_text("# v2\n", encoding="utf-8")
+    (repo / ".booley/config/booley.toml").write_text("# v2\n", encoding="utf-8")
     _commit_all(repo, "commit v2 booley.toml")
-    (repo / ".booley/cores/ip").mkdir(parents=True)
-    (repo / ".booley/cores/ip/top.core").write_text(
+    (repo / ".booley/config/cores/ip").mkdir(parents=True)
+    (repo / ".booley/config/cores/ip/top.core").write_text(
         "CAPI=2:\nname: x:ip:top:1\n", encoding="utf-8"
     )
 
     with baseline_worktree(repo, "HEAD~1") as wt:
-        assert (wt / ".booley/booley.toml").read_text(encoding="utf-8") == "# v1\n"
-        assert (wt / ".booley/cores/ip/top.core").read_text(encoding="utf-8").startswith("CAPI=2:")
+        assert (wt / ".booley/config/booley.toml").read_text(encoding="utf-8") == "# v1\n"
+        assert (
+            (wt / ".booley/config/cores/ip/top.core")
+            .read_text(encoding="utf-8")
+            .startswith("CAPI=2:")
+        )
 
 
 def test_transient_booley_target_uses_booley_dir_class(
@@ -798,13 +811,13 @@ def test_transient_booley_target_uses_booley_dir_class(
 ) -> None:
     outer = tmp_path / "outer"
     project = outer / ".booley"
-    project.mkdir(parents=True)
+    (project / "config").mkdir(parents=True, exist_ok=True)
     _init_repo(outer)
     (outer / ".git/info/exclude").write_text("/.booley\n", encoding="utf-8")
-    (project / "cores/ip").mkdir(parents=True)
+    (project / "config" / "cores/ip").mkdir(parents=True)
     symlink_or_skip(
-        project / "cores/ip/cache",
-        Path("../../common/result-cache/entry"),
+        project / "config" / "cores/ip/cache",
+        Path("../../../common/result-cache/entry"),
         target_is_directory=True,
     )
     (project / "common/result-cache/entry").mkdir(parents=True)
@@ -812,7 +825,7 @@ def test_transient_booley_target_uses_booley_dir_class(
     _isolate_tmpdir(tmp_path, monkeypatch)
 
     with baseline_worktree(outer, "HEAD") as wt:
-        assert (wt / ".booley/cores/ip/cache/data.txt").read_text(
+        assert (wt / ".booley/config/cores/ip/cache/data.txt").read_text(
             encoding="utf-8"
         ) == "live-cache\n"
 

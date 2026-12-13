@@ -77,12 +77,12 @@ def project(tmp_path: Path, monkeypatch) -> Path:
     assert _git(root, "add", "README.md").returncode == 0
     assert _git(root, "commit", "-m", "init").returncode == 0
     # Untracked files in the Booley Directory: configuration that must be copied ...
-    _write(data / "booley.toml", "[submodules]\npaths = []\n")
+    _write(data / "config" / "booley.toml", "[submodules]\npaths = []\n")
     # ... and live session state that must stay behind.
     _write(data / "common" / "runtime" / "sessions" / "s1" / "state.json", "{}\n")
     # Nested directories that merely share those names are ordinary contents of the Booley Directory.
-    _write(data / "cores" / "runtime" / "local.core", "CAPI=2:\n")
-    _write(data / "mcp_tools" / "runtime" / "sessions" / "helper.py", "# helper\n")
+    _write(data / "config" / "cores" / "runtime" / "local.core", "CAPI=2:\n")
+    _write(data / "config" / "mcp_tools" / "runtime" / "sessions" / "helper.py", "# helper\n")
     return root
 
 
@@ -101,9 +101,15 @@ def versioned_project(tmp_path):
     _write(root / ".git/info/exclude", "/.booley\n/.booley-projected-*.core\n")
     source = root / ".booley"
     _write(source / ".gitignore", PROJECT_GITIGNORE)
-    _write(source / "booley.toml", "[agent.git]\nname='Worktree Test'\nemail='wt@test.invalid'\n")
-    _write(source / "cores/top.core", CORE)
-    _write(source / "cores/constraints/top.sdc", "create_clock -period 10 [get_ports clk]\n")
+    _write(
+        source / "config" / "booley.toml",
+        "[agent.git]\nname='Worktree Test'\nemail='wt@test.invalid'\n",
+    )
+    _write(source / "config" / "cores/top.core", CORE)
+    _write(
+        source / "config" / "cores/constraints/top.sdc",
+        "create_clock -period 10 [get_ports clk]\n",
+    )
     git(source, "init", "-q", "-b", "main")
     git(source, "add", ".")
     git(source, "commit", "-qm", "Project")
@@ -150,7 +156,7 @@ print("hook says hi")
 
 def _write_hook(root: Path, body: str) -> None:
     """Add a ``post-setup.py`` hook to the Project's Booley Directory."""
-    _write(root / ".booley/hooks/post-setup.py", body)
+    _write(root / ".booley/config/hooks/post-setup.py", body)
 
 
 def _bytes_of(directory: Path) -> dict[str, bytes]:
@@ -185,7 +191,7 @@ def test_prepare_links_the_root_guidance_to_the_worktrees_own_file(
     project: Path, guidance: bool
 ) -> None:
     if guidance:
-        _write(project / ".booley" / "AGENTS.md", "# Guidance\n")
+        _write(project / ".booley" / "config" / "AGENTS.md", "# Guidance\n")
     worktree = _git_worktree(project, "t3-guide")
     names = ("AGENTS.md", "CLAUDE.md")
 
@@ -194,7 +200,7 @@ def test_prepare_links_the_root_guidance_to_the_worktrees_own_file(
     if not guidance:
         assert not any(os.path.lexists(worktree / name) for name in names)
         return
-    canon = worktree / ".booley" / "AGENTS.md"
+    canon = worktree / ".booley" / "config" / "AGENTS.md"
     assert all((worktree / name).samefile(canon) for name in names)
     (worktree / "CLAUDE.md").unlink()
     assert _prepare(worktree) == 0
@@ -206,11 +212,11 @@ def test_prepare_links_the_root_guidance_to_the_worktrees_own_file(
 def test_prepare_warns_when_the_link_step_cannot_take_the_worktree_lock(
     project: Path, capsys
 ) -> None:
-    _write(project / ".booley" / "AGENTS.md", "# Guidance\n")
+    _write(project / ".booley" / "config" / "AGENTS.md", "# Guidance\n")
     # A hook that replaces the lock file with a directory so _link_root_guidance cannot open it.
     lock_path = layout_metadata(project) / "worktree-mutation.lock"
     _write(
-        project / ".booley" / "hooks/post-setup.py",
+        project / ".booley" / "config" / "hooks/post-setup.py",
         (
             "import pathlib\n"
             f"p = pathlib.Path({str(lock_path)!r})\n"
@@ -282,7 +288,7 @@ def test_worktree_changes_of_one_project_wait_for_each_other(
 
 
 def test_prepare_warns_when_a_root_guidance_link_cannot_be_made(project: Path, capsys) -> None:
-    _write(project / ".booley" / "AGENTS.md", "# Guidance\n")
+    _write(project / ".booley" / "config" / "AGENTS.md", "# Guidance\n")
     _write(project / "CLAUDE.md", "tracked, differs\n")
     assert _git(project, "add", "CLAUDE.md").returncode == 0
     assert _git(project, "commit", "-m", "tracked guidance").returncode == 0
@@ -359,7 +365,7 @@ def test_prepare_refuses_project_dir_key(location: str, tmp_path: Path, capsys) 
         assert _git(root, "config", "user.email", "test@example.com").returncode == 0
         assert _git(root, "config", "user.name", "Test").returncode == 0
         _write(root / "README.md", "hello\n")
-        _write(root / ".booley/booley.toml", "[project]\n")
+        _write(root / ".booley/config/booley.toml", "[project]\n")
         assert _git(root, "add", "README.md").returncode == 0
         assert _git(root, "commit", "-m", "init").returncode == 0
         target = _git_worktree(root, "t3-refused")
@@ -380,12 +386,12 @@ def test_prepare_gives_the_worktree_its_booley_directory(layout: str, request, c
     if layout == "repository":
         root = request.getfixturevalue("versioned_project")
         source = root / ".booley"
-        (source / "cores/top.core").write_bytes(uncommitted)
+        (source / "config" / "cores/top.core").write_bytes(uncommitted)
         refs = _git(source, "for-each-ref").stdout
     else:
         root = request.getfixturevalue("project")
     if layout == "tracked":
-        assert _git(root, "add", ".booley/booley.toml").returncode == 0
+        assert _git(root, "add", ".booley/config/booley.toml").returncode == 0
         assert _git(root, "commit", "-m", "track").returncode == 0
     worktree = _git_worktree(root, "t3-one")
     nested = worktree / ".booley"
@@ -394,15 +400,15 @@ def test_prepare_gives_the_worktree_its_booley_directory(layout: str, request, c
     err = capsys.readouterr().err
     files = _bytes_of(nested)
     if layout == "tracked":
-        assert list(files) == ["booley.toml"]
+        assert list(files) == ["config/booley.toml"]
         assert _git(worktree, "status", "--porcelain").stdout == ""
     elif layout == "snapshot":
         assert (
-            "cores/runtime/local.core" in files
+            "config/cores/runtime/local.core" in files
             and "common/runtime/sessions/s1/state.json" not in files
         )
     else:
-        assert files["cores/top.core"] == uncommitted
+        assert files["config/cores/top.core"] == uncommitted
         assert not (nested / ".git").exists()
         assert _git(source, "for-each-ref").stdout == refs
         assert _listed(source).count("worktree ") == 1
@@ -415,7 +421,7 @@ def test_prepare_runs_the_hook_and_rolls_back_its_failure(
 ) -> None:
     root = project
     generate = (
-        "pathlib.Path(os.environ['BOOLEY_DIR'], 'cores', 'gen.core')"
+        "pathlib.Path(os.environ['BOOLEY_DIR'], 'config', 'cores', 'gen.core')"
         ".write_bytes(b'CAPI=2:\\nname: ::gen:0\\n')\n"
     )
     _write_hook(root, _HOOK_MARKER + generate if outcome == "ok" else "import sys\nsys.exit(3)\n")
@@ -480,7 +486,7 @@ def test_main_checkout_hook_runs_and_a_failure_only_warns(
         data = data.rename(tmp_path / "external")
         monkeypatch.setenv("BOOLEY_DIR", str(data))
     body = "import sys\nsys.exit(3)\n" if outcome == "fails" else _HOOK_MARKER
-    _write(data / "hooks/post-setup.py", body)
+    _write(data / "config" / "hooks/post-setup.py", body)
 
     # What `session up` runs in the Sandbox: ``python -m`` this module in the checkout.
     monkeypatch.chdir(project)
@@ -510,13 +516,13 @@ def test_prepare_rerun_changes_nothing(project: Path) -> None:
     worktree = _git_worktree(root, "t3-again")
     assert _prepare(worktree) == 0
     _write(worktree / tracked, "edited\n")
-    _write(worktree / ".booley/booley.toml", "# edited\n")
+    _write(worktree / ".booley/config/booley.toml", "# edited\n")
     before = (_listed(root), _git(worktree / ".booley", "rev-parse", "HEAD").stdout)
 
     assert _prepare(worktree) == 0
 
     assert (worktree / tracked).read_text(encoding="utf-8") == "edited\n"
-    assert (worktree / ".booley/booley.toml").read_text(encoding="utf-8") == "# edited\n"
+    assert (worktree / ".booley/config/booley.toml").read_text(encoding="utf-8") == "# edited\n"
     assert (_listed(root), _git(worktree / ".booley", "rev-parse", "HEAD").stdout) == before
 
 
@@ -581,7 +587,7 @@ def test_prepare_in_a_submodule_prepares_the_worktree(project: Path, tmp_path: P
 
     assert _prepare(worktree / "lib") == 0
 
-    assert (worktree / ".booley/booley.toml").is_file()
+    assert (worktree / ".booley/config/booley.toml").is_file()
     assert not (worktree / "lib/.booley").exists()
 
 

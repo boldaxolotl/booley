@@ -38,8 +38,8 @@ from tests.time_budget import hang_guard_s, scaled
 
 def _handle(root: Path) -> TargetHandle:
     project = root / ".booley"
-    project.mkdir(parents=True)
-    (project / "booley.toml").write_text(
+    (project / "config").mkdir(parents=True, exist_ok=True)
+    (project / "config" / "booley.toml").write_text(
         "[flows.sim]\n"
         'pre_run_commands = ["make -C tests prep CASE=$BOOLEY_TEST_NAME"]\n'
         'run_cwd = "util/sim"\n',
@@ -149,7 +149,7 @@ def test_batch_environment_has_selected_set_without_single_test_name(tmp_path: P
 
 def _write_pre_run_commands(root: Path, value: str) -> None:
     """Replace the fixture's ``pre_run_commands`` with the raw TOML *value*."""
-    (root / ".booley" / "booley.toml").write_text(
+    (root / ".booley" / "config" / "booley.toml").write_text(
         f"[flows.sim]\npre_run_commands = {value}\n", encoding="utf-8"
     )
 
@@ -183,7 +183,7 @@ def test_invalid_pre_run_commands_spawn_nothing(tmp_path: Path, value: str) -> N
 @pytest.mark.parametrize("table", ["[flows.sim]\n", "[flows.sim]\npre_run_commands = []\n"])
 def test_unset_or_empty_pre_run_commands_run_nothing(tmp_path: Path, table: str) -> None:
     handle = _handle(tmp_path)
-    (tmp_path / ".booley" / "booley.toml").write_text(table, encoding="utf-8")
+    (tmp_path / ".booley" / "config" / "booley.toml").write_text(table, encoding="utf-8")
 
     evidence, run = _fire(handle)
 
@@ -653,7 +653,7 @@ def _turn_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str)
     """A Project with ``pre_sim_concurrency = setting``."""
 
     root = tmp_path / "project"
-    (root / ".booley").mkdir(parents=True)
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley"))
     _write_turn_setting(root, setting)
     return root
@@ -661,7 +661,7 @@ def _turn_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str)
 
 def _write_turn_setting(root: Path, setting: str) -> None:
     text = f'[flows.sim]\npre_sim_concurrency = "{setting}"\n'
-    (root / ".booley" / "booley.toml").write_bytes(text.encode())
+    (root / ".booley" / "config" / "booley.toml").write_bytes(text.encode())
 
 
 def _turn_handle(root: Path, selector: str = "lite") -> TargetHandle:

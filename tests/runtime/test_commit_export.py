@@ -278,12 +278,12 @@ def make_versioned_booley_directory(tmp_path: Path) -> tuple[Path, Path]:
     add_gitlink(main, "unselected")
     commit_all(main, staged_only=True)
     booley = new_repository(main / ".booley")
-    write(booley / "booley.toml", "[submodules]\npaths = []\n")
-    write(booley / "cores" / "x.core", "committed\n")
+    write(booley / "config" / "booley.toml", "[submodules]\npaths = []\n")
+    write(booley / "config" / "cores" / "x.core", "committed\n")
     commit_all(booley)
-    write(booley / "cores" / "x.core", "uncommitted edit\n")
+    write(booley / "config" / "cores" / "x.core", "uncommitted edit\n")
     # An uncommitted selection that, if read, would fail on the fake ``unselected`` gitlink.
-    write(booley / "booley.toml", '[submodules]\npaths = ["unselected"]\n')
+    write(booley / "config" / "booley.toml", '[submodules]\npaths = ["unselected"]\n')
     write(booley / "new.core", "untracked\n")
     return main, booley
 
@@ -313,7 +313,7 @@ def test_a_booley_directory_repository_is_refused_by_the_export(
         add_gitlink(repo, ".booley")
         head = commit_all(repo, staged_only=True)
     booley = new_repository(repo / ".booley")
-    write(booley / "cores" / "x.core", "bd\n")
+    write(booley / "config" / "cores" / "x.core", "bd\n")
     commit_all(booley)
 
     assert_booley_repository_refused(repo, head, tmp_path / "out")
@@ -433,14 +433,16 @@ def test_untracked_live_core_is_not_an_exported_target(tmp_path: Path) -> None:
     write(repo / "alpha.core", CORE_TEMPLATE.format(name="alpha"))
     head = commit_all(repo)
     booley = repo / ".booley"
-    write(booley / "cores" / "beta.core", CORE_TEMPLATE.format(name="beta"))
+    write(booley / "config" / "cores" / "beta.core", CORE_TEMPLATE.format(name="beta"))
     write(repo / "live_rtl.core", CORE_TEMPLATE.format(name="live_rtl"))
-    write(booley / "cores" / "live_booley.core", CORE_TEMPLATE.format(name="live_booley"))
+    write(
+        booley / "config" / "cores" / "live_booley.core", CORE_TEMPLATE.format(name="live_booley")
+    )
 
     result = export_commit(repo, head, tmp_path / "out")
 
     live = {h.vlnv for h in TargetCatalog.build(repo).list()}
     exported = {h.vlnv for h in TargetCatalog.build(result.root).list()}
-    # `.booley/cores/` is retired: its files declare no Target, live or exported.
+    # `.booley/config/cores/` is retired: its files declare no Target, live or exported.
     assert live == {"acme:ip:alpha:1.0", "acme:ip:live_rtl:1.0"}
     assert exported == {"acme:ip:alpha:1.0"}

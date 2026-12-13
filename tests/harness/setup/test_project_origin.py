@@ -41,7 +41,7 @@ def test_scaffold_check_and_interrupted_apply_publish_no_origin(tmp_path, monkey
     interrupted = InitContext(project_root=tmp_path, interactive=False)
     assert not scaffold.step_scaffold(interrupted, args)
     assert interrupted.results[-1].detail == "filesystem precondition changed"
-    assert project_origin.read_project_origin(tmp_path / ".booley/booley.toml") is None
+    assert project_origin.read_project_origin(tmp_path / ".booley/config/booley.toml") is None
 
 
 def test_early_check_recovery_verdict(tmp_path, monkeypatch, capsys):

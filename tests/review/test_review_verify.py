@@ -275,7 +275,10 @@ def test_verify_refusals_exit_two_and_store_nothing(
     first_id = ids.get(RESET, "x")
     write(root / "rtl" / "a.sv", FIX_1)
     changes = {
-        "declared-changed": (root / ".booley" / "reviews.toml", reviews.replace("major", "minor")),
+        "declared-changed": (
+            root / ".booley" / "config" / "reviews.toml",
+            reviews.replace("major", "minor"),
+        ),
         "spec-changed": (root / "docs" / "spec.md", SPEC + "SPEC-TEXT-V2\n"),
         "file-added": (root / "rtl" / "d.sv", "module d;\nendmodule\n"),
     }
@@ -430,7 +433,7 @@ def test_review_and_verify_store_in_main(
     root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
     linked = tmp_path / "linked"
     git(root, "worktree", "add", "-q", "-b", "wt-feature", str(linked), "main")
-    write(linked / ".booley" / "reviews.toml", BUGS.format(resolve="minor"))
+    write(linked / ".booley" / "config" / "reviews.toml", BUGS.format(resolve="minor"))
     write(linked / "rtl" / "a.sv", A_V2)
     commit = commit_all(linked, "Linked edit")
 

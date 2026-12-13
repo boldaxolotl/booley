@@ -140,8 +140,8 @@ def project(tmp_path: Path) -> Path:
     (tmp_path / "alpha" / "alpha.core").write_text(_ALPHA_CORE, encoding="utf-8")
     (tmp_path / "beta").mkdir()
     (tmp_path / "beta" / "beta.core").write_text(_BETA_CORE, encoding="utf-8")
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley" / "booley.toml").write_text(_BOOLEY_TOML, encoding="utf-8")
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_text(_BOOLEY_TOML, encoding="utf-8")
     return tmp_path
 
 
@@ -235,8 +235,8 @@ class TestTargetInterface:
         assert "booley" in message
 
     def test_inspection_ignores_generated_build_core_copy(self, tmp_path: Path):
-        (tmp_path / ".booley").mkdir()
-        (tmp_path / ".booley" / "booley.toml").write_text(
+        (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+        (tmp_path / ".booley" / "config" / "booley.toml").write_text(
             "[stealth]\nenabled = false\n", encoding="utf-8"
         )
         authored = tmp_path / "demo.core"

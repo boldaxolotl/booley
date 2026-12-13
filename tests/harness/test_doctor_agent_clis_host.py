@@ -82,7 +82,7 @@ def test_doctor_audits_what_the_runtime_resolves(
 
 def _write_agent(root: Path, agent: dict[str, object], models: object) -> None:
     """Set the Project's ``[agent]`` table to *agent* and its ``[models]`` to *models*."""
-    path = root / ".booley" / "booley.toml"
+    path = root / ".booley" / "config" / "booley.toml"
     document = tomlkit.parse(path.read_bytes().decode("utf-8"))
     document["agent"] = agent
     document["models"] = models
@@ -134,8 +134,8 @@ def test_sandbox_login_on_host_defers_subscription_without_host_login_or_rotatio
         agent["auth"] = {"claude": "subscription", "codex": "gateway"}
     elif case == "external-booley-dir":
         ext = tmp_path.parent / f"{tmp_path.name}-ext-booley"
-        ext.mkdir(exist_ok=True)
-        (ext / "booley.toml").write_bytes(b'[agent]\nauth = "subscription"\n')
+        (ext / "config").mkdir(parents=True, exist_ok=True)
+        (ext / "config" / "booley.toml").write_bytes(b'[agent]\nauth = "subscription"\n')
         monkeypatch.setenv("BOOLEY_DIR", str(ext))
     elif case == "linked-worktree":
         target = _linked_worktree_without_features(tmp_path, monkeypatch, agent, _LISTED_CODEX)

@@ -31,7 +31,7 @@ from booley.core.booley_dir_parts import BooleyDirClass, booley_dir_class
 # outside ``.booley/``.
 #
 # ``__pycache__/`` + ``*.pyc``: Project-authored Python lifecycle hooks may
-# still run in ``.booley/hooks/``. ``.managed/`` keeps a Git hook bundle that
+# still run in ``.booley/config/hooks/``. ``.managed/`` keeps a Git hook bundle that
 # older versions left behind, and its temporary files, out of commits.
 PROJECT_GITIGNORE_PATTERNS = (
     "/.directory-relocation.json",

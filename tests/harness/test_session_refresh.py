@@ -746,9 +746,9 @@ def test_finalization_reconciles_git_excludes(
     source = project / ".booley"
     stealth = "[stealth]\nenabled = true\n"
     monkeypatch.delenv("BOOLEY_DIR")
-    source.mkdir()
+    (source / "config").mkdir(parents=True, exist_ok=True)
     if layout == "stealth":
-        (source / "booley.toml").write_text(stealth, "utf-8")
+        (source / "config" / "booley.toml").write_text(stealth, "utf-8")
 
     session_refresh.finalize_project(project)
 
@@ -886,7 +886,7 @@ def test_v5_to_v6_upgrade_recovery_preserves_relay_and_is_idempotent(
     )
     _assert_live_relay(docker, relay, v6)
 
-    (project / ".booley" / "booley.toml").write_bytes(
+    (project / ".booley" / "config" / "booley.toml").write_bytes(
         b'[flows.fpga]\nenabled = true\n[eda.vivado]\nprovisioning = "image"\n'
         b'[sandbox]\nimage = "own:1"\n'
     )

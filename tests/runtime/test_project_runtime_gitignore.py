@@ -70,8 +70,8 @@ AUTHORED_PATHS = (
 def versioned_project(tmp_path, monkeypatch, request):
     root = tmp_path / "design"
     data = root / ".booley"
-    data.mkdir(parents=True)
-    (data / "booley.toml").write_text('[project]\nname = "fixture"\n')
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "booley.toml").write_text('[project]\nname = "fixture"\n')
     repo = data if request.param == "standalone" else root
     initialize_repository(repo, data, monkeypatch)
     yield root, data, repo
@@ -184,8 +184,10 @@ def _publish_cleanup(root, data, repo):
 def test_audited_storage_families_keep_project_clean(versioned_project):
     root, data, repo = versioned_project
     # Authored core/config are committed before the runtime projection writer.
-    (data / "booley.toml").write_text("[stealth]\nenabled = true\nignore_native_cores = true\n")
-    core = data / "cores/demo.core"
+    (data / "config" / "booley.toml").write_text(
+        "[stealth]\nenabled = true\nignore_native_cores = true\n"
+    )
+    core = data / "config" / "cores/demo.core"
     core.parent.mkdir()
     core.write_text("CAPI=2:\nname: booley::demo:0\nfilesets: {}\ntargets: {}\n")
     git(repo, "add", ".")

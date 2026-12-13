@@ -88,8 +88,8 @@ def _store(checkout: Path) -> Path:
 
 def _plain_project(root: Path) -> Path:
     """An initialized Project that is not a Git checkout."""
-    (root / ".booley").mkdir(parents=True)
-    (root / ".booley" / "booley.toml").write_text("", encoding="utf-8")
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley" / "config" / "booley.toml").write_text("", encoding="utf-8")
     return root
 
 

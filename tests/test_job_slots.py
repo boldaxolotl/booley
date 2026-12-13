@@ -638,7 +638,9 @@ def test_job_budget_config_read_failure(tmp_path, monkeypatch, caplog, broken):
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))
     # private: the CWD config cache has no public reset; without this an earlier test's config answers.
     monkeypatch.setattr(shared_infra, "_TOML_CACHE", None)
-    config = tmp_path / "booley.toml"
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    config = config_dir / "booley.toml"
     if broken == "directory":
         config.mkdir()  # an OSError, not a missing file
         assert shared_infra.load_job_budget_config() == {}

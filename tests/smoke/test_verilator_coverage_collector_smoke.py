@@ -218,8 +218,8 @@ def test_real_coverage_flow_publishes_canonical_simulation_record(
     else:
         _write_generated_target(tmp_path, post_reset=harness == "post_reset")
     data = tmp_path / ".booley"
-    data.mkdir()
-    (data / "tests.toml").write_text('[sim]\ntests = ["smoke"]\n')
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "tests.toml").write_text('[sim]\ntests = ["smoke"]\n')
     result = SimulateFlow().execute(
         SimRequest(
             target="sim",
@@ -275,7 +275,7 @@ def _prepare_cocotb_cache_project(root: Path) -> Path:
             "async def check(", "async def another("
         )
     )
-    (root / ".booley/tests.toml").write_text('[sim]\ntests = ["check", "another"]\n')
+    (root / ".booley/config/tests.toml").write_text('[sim]\ntests = ["check", "another"]\n')
     (root / ".booley/.gitignore").write_text(PROJECT_GITIGNORE, encoding="utf-8", newline="\n")
     (root / ".gitignore").write_text("reports/\n", encoding="utf-8", newline="\n")
     run_bounded_child(["git", "init", "-q"], cwd=root, check=True)
@@ -361,7 +361,7 @@ def test_real_flow_preserves_all_four_build_variants(tmp_path: Path) -> None:
             "$dumpfile(tracefile); $dumpvars(0, top); end end",
         )
     )
-    (root / ".booley" / "tests.toml").write_text('[sim]\ntests = ["smoke"]\n')
+    (root / ".booley" / "config" / "tests.toml").write_text('[sim]\ntests = ["smoke"]\n')
     previous: set[str] = set()
     for coverage, trace in [(False, False), (False, True), (True, False), (True, True)]:
         result = SimulateFlow().execute(
@@ -416,8 +416,8 @@ def test_real_lexical_scan_reports_unused_module_sources(tmp_path):
     _write_generated_target(tmp_path)
     _add_module_sources(tmp_path)
     data = tmp_path / ".booley"
-    data.mkdir()
-    (data / "tests.toml").write_text('[sim]\ntests = ["smoke"]\n')
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "tests.toml").write_text('[sim]\ntests = ["smoke"]\n')
     result = SimulateFlow().execute(
         SimRequest(target="sim", work_dir=tmp_path, coverage=True, report_dir=tmp_path / "reports")
     )

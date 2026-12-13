@@ -82,8 +82,8 @@ def test_real_typed_receiver(tmp_path, value, frontend):
 
 def test_same_unchanged_core_simulation_and_synthesis_flows(tmp_path, monkeypatch):
     """One `.core` with a plain `default: MAC` builds in Simulation, Lint and Synthesis."""
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley/booley.toml").write_text(
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley/config/booley.toml").write_text(
         "[flows.sim]\nenabled=true\n[flows.lint]\nenabled=true\n"
     )
     check = 'module dut #(parameter string NAME="X") (output ok); assign ok=(NAME=="MAC");'

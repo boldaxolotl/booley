@@ -67,11 +67,11 @@ def metrics_project(
     """A committed Project with the Targets above and *metrics* as its ``metrics.toml``."""
     files = {f"{name}.core": CORE.format(name=name) for name in TARGETS}
     files["top.v"] = "module top; endmodule\n"
-    files[".booley/metrics.toml"] = metrics
+    files[".booley/config/metrics.toml"] = metrics
     return make_world(files=files, symlinks=symlinks, config=config)
 
 
-LINKED_HOOK = {".booley/hooks/post-setup.sh": "{live}/hook.sh"}
+LINKED_HOOK = {".booley/config/hooks/post-setup.sh": "{live}/hook.sh"}
 
 
 @pytest.fixture(autouse=True)
@@ -149,8 +149,8 @@ def test_a_hook_built_input_is_built_in_the_checkout_and_measured(
             ),
             "top.v": "module top; endmodule\n",
             ".gitignore": "gen.v\n",
-            ".booley/hooks/post-setup.sh": hook,
-            ".booley/metrics.toml": "[metrics_gen.checkout_stub]\nmarker_max = 10\n",
+            ".booley/config/hooks/post-setup.sh": hook,
+            ".booley/config/metrics.toml": "[metrics_gen.checkout_stub]\nmarker_max = 10\n",
         }
     )
 
@@ -170,8 +170,8 @@ def test_a_hook_built_core_defines_a_target_the_rules_name(
     world = make_world(
         files={
             "top.v": "module top; endmodule\n",
-            ".booley/hooks/post-setup.sh": hook,
-            ".booley/metrics.toml": "[metrics_gen.checkout_stub]\nmarker_max = 10\n",
+            ".booley/config/hooks/post-setup.sh": hook,
+            ".booley/config/metrics.toml": "[metrics_gen.checkout_stub]\nmarker_max = 10\n",
         }
     )
 
@@ -264,7 +264,7 @@ def test_retired_config_in_the_commit_does_not_stop_its_measurement(
     world = metrics_project(
         make_world, "[metrics_ok.checkout_stub]\nmarker_max = 10\n", config=ONE_AT_A_TIME + retired
     )
-    live_settings = world.main / "booley.toml"
+    live_settings = world.main / "config" / "booley.toml"
     live_settings.write_bytes(b"[jobs]\nmax_tickets = 1\n")
 
     assert measure(monkeypatch, world) == 0
@@ -285,8 +285,8 @@ def test_live_paths_in_files_no_flow_reads_do_not_stop_the_measurement(
     waiver = 'version = 1\n[[waiver]]\ncheck = "interactive.devcontainer-drift"\nreason = "ok"\n'
     waiver += 'subject = "{live}/.devcontainer/devcontainer.json"\npermanent = true\n'
     names = ("doctor-waivers", "configs", "criteria", "reviews", "pipeline", "notes")
-    files = {f".booley/{name}.toml": waiver for name in names}
-    files[".booley/metrics.toml"] = "[metrics_ok.checkout_stub]\nmarker_max = 10\n"
+    files = {f".booley/config/{name}.toml": waiver for name in names}
+    files[".booley/config/metrics.toml"] = "[metrics_ok.checkout_stub]\nmarker_max = 10\n"
     files.update({f"{name}.core": CORE.format(name=name) for name in TARGETS})
     files["top.v"] = "module top; endmodule\n"
 

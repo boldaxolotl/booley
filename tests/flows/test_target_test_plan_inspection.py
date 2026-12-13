@@ -64,9 +64,9 @@ def _triples(report: DiagnosticReport) -> list[tuple[str, str, str]]:
 def _inspect(root: Path, text: str | None) -> DiagnosticReport:
     """Run the owner on a Project whose ``tests.toml`` holds *text* (absent when None)."""
     booley_dir = root / ".booley"
-    booley_dir.mkdir(exist_ok=True)
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
     if text is not None:
-        (booley_dir / "tests.toml").write_bytes(text.encode("utf-8"))
+        (booley_dir / "config" / "tests.toml").write_bytes(text.encode("utf-8"))
     # Imported here so an absent owner fails the test body, not collection.
     from booley.flows import target_test_plan_inspection as owner
 

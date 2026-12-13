@@ -29,12 +29,12 @@ def test_goals_section_is_no_longer_refused_while_jobs_helpers_stay(
     assert retired.opens_multiline_string("a = '''x") == "'''"
 
     booley_dir = tmp_path / "project" / ".booley"
-    booley_dir.mkdir(parents=True)
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
-    (booley_dir / "booley.toml").write_bytes(b"[goals]\nquiet_after = 60\n")
+    (booley_dir / "config" / "booley.toml").write_bytes(b"[goals]\nquiet_after = 60\n")
     retired.refuse_retired_config(booley_dir.parent)
 
-    (booley_dir / "booley.toml").write_bytes(b"[jobs]\nmax_heavy = 2\n")
+    (booley_dir / "config" / "booley.toml").write_bytes(b"[jobs]\nmax_heavy = 2\n")
     with pytest.raises(retired.RetiredConfigError, match="max_heavy"):
         retired.refuse_retired_config(booley_dir.parent)
 
@@ -55,8 +55,8 @@ def test_stealth_table_refusal_points_to_doctor(
     from booley.config import retired
 
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    config = booley_dir / "booley.toml"
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    config = booley_dir / "config" / "booley.toml"
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
     config.write_bytes(toml.encode() + b"[jobs]\nmax_heavy = 2\n")
     with pytest.raises(retired.RetiredConfigError) as refused:

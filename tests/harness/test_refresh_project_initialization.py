@@ -39,11 +39,13 @@ def _refresh(root: Path) -> runtime_refresh.RefreshResult:
 def initialized(repo: Path) -> Path:
     """A fully initialized Project, with its own Booley repository and one authored core."""
     booley_dir = repo / ".booley"
-    (booley_dir / "cores").mkdir(parents=True)
-    (booley_dir / "AGENTS.md").write_text("# Project guide\n", encoding="utf-8")
-    (booley_dir / "booley.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+    (booley_dir / "config" / "cores").mkdir(parents=True)
+    (booley_dir / "config" / "AGENTS.md").write_text("# Project guide\n", encoding="utf-8")
+    (booley_dir / "config" / "booley.toml").write_text(
+        "[project]\nname = 'demo'\n", encoding="utf-8"
+    )
     _git(booley_dir, "init", "-q")
-    (booley_dir / "cores" / "cpu.core").write_text(CORE_TEXT, encoding="utf-8")
+    (booley_dir / "config" / "cores" / "cpu.core").write_text(CORE_TEXT, encoding="utf-8")
     assert init_fixtures._run_full_init(repo) == 0
     return repo
 
@@ -110,7 +112,7 @@ def test_refresh_reports_crlf_without_rewriting_tracked_file(
 
 
 def test_refresh_fails_with_container_outcome_when_a_step_errs(initialized: Path) -> None:
-    (initialized / ".booley" / "booley.toml").write_text("[agent\n", encoding="utf-8")
+    (initialized / ".booley" / "config" / "booley.toml").write_text("[agent\n", encoding="utf-8")
 
     with pytest.raises(SessionError) as excinfo:
         _refresh(initialized)
@@ -147,18 +149,18 @@ def test_refresh_converts_a_project_initialization_failure(
 def test_refresh_leaves_legacy_hooks_and_a_tracked_bundle_alone(initialized: Path) -> None:
     root = initialized
     booley_dir = root / ".booley"
-    hooks = booley_dir / "hooks"
+    hooks = booley_dir / "config" / "hooks"
     hooks.mkdir()
     legacy = hooks / "commit_msg_hook.py"
     legacy.write_bytes(b"# diverged legacy hook\n")
     bundle = booley_dir / ".managed" / "project-git-hooks.pyz"
     bundle.parent.mkdir(exist_ok=True)
     bundle.write_bytes(b"stale tracked bundle")
-    _git(booley_dir, "add", "-f", "hooks", ".managed/project-git-hooks.pyz")
+    _git(booley_dir, "add", "-f", "config/hooks", ".managed/project-git-hooks.pyz")
 
     _refresh(root)
 
     assert legacy.read_bytes() == b"# diverged legacy hook\n"
     assert not legacy.with_name("commit_msg_hook.py.pre-booley").exists()
     assert bundle.read_bytes() == b"stale tracked bundle"
-    assert _git(booley_dir, "status", "--porcelain", "hooks").startswith("A")
+    assert _git(booley_dir, "status", "--porcelain", "config/hooks").startswith("A")

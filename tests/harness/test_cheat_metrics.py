@@ -60,7 +60,9 @@ def test_printed_listing_with_numbers_passes_measure_validate(
     assert not any("tests_" in block for block in coverage)
     assert "[sim_core.coverage]\nline_coverage_min =  # %, plain\n" in out
 
-    (project / ".booley" / "metrics.toml").write_bytes(fill_listing("\n".join(printed)).encode())
+    (project / ".booley" / "config" / "metrics.toml").write_bytes(
+        fill_listing("\n".join(printed)).encode()
+    )
     assert run_cli(monkeypatch, project, "measure", "--validate") == 0
 
     out = capsys.readouterr().out
@@ -110,7 +112,7 @@ def test_unbuildable_test_plan_prints_a_comment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     project = write_listing_project(tmp_path)
-    (project / ".booley" / "tests.toml").write_bytes(b"[sim_core\n")
+    (project / ".booley" / "config" / "tests.toml").write_bytes(b"[sim_core\n")
 
     assert run_cli(monkeypatch, project, "cheat", "--metrics") == 0
 
@@ -135,7 +137,9 @@ def test_a_target_named_like_a_reserved_key_is_printed_by_identity(
     assert f'["::{name}:0#{name}".synth]' in out
     assert f"\n[{name}." not in out
     printed = listing_lines(out)
-    (project / ".booley" / "metrics.toml").write_bytes(fill_listing("\n".join(printed)).encode())
+    (project / ".booley" / "config" / "metrics.toml").write_bytes(
+        fill_listing("\n".join(printed)).encode()
+    )
     assert run_cli(monkeypatch, project, "measure", "--validate") == 0
     assert f"[{name}" not in capsys.readouterr().err
 

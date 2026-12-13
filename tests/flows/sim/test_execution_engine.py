@@ -202,10 +202,10 @@ def _write_runtime_input_project(
     root: Path, *, tool_declaration: str = "    flow: sim\n    flow_options: {tool: icarus}\n"
 ) -> Path:
     state = root / ".booley"
-    state.mkdir(parents=True)
+    (state / "config").mkdir(parents=True, exist_ok=True)
     if not (root / ".git").exists():
         run_bounded_child(["git", "-C", str(root), "init", "-q"], check=True)
-    (state / "booley.toml").write_text("", encoding="utf-8")
+    (state / "config" / "booley.toml").write_text("", encoding="utf-8")
     (root / "tb.sv").write_text("module tb; endmodule\n", encoding="utf-8")
     firmware = root / "data" / "firmware.hex"
     firmware.parent.mkdir()
@@ -1125,7 +1125,7 @@ def _doctor_view_paths(state: Path) -> tuple[Path, ...]:
 
 
 def _configure_non_root_doctor_runtime(project: Path, state: Path) -> tuple[Path, Path]:
-    (state / "booley.toml").write_text(
+    (state / "config" / "booley.toml").write_text(
         '[flows.sim]\nrun_cwd = "runtime-assets"\n', encoding="utf-8"
     )
     runtime = project / "runtime-assets"
@@ -1164,7 +1164,7 @@ def test_copyto_runtime_input_resolves_through_real_fusesoc_flow(
     pytest.importorskip("edalize")
     project = tmp_path / "project"
     state = _write_runtime_input_project(project)
-    (state / "tests.toml").write_text('[sim]\ntests = ["dhry"]\n', encoding="utf-8")
+    (state / "config" / "tests.toml").write_text('[sim]\ntests = ["dhry"]\n', encoding="utf-8")
     fake_bin = _write_fake_icarus_tools(tmp_path)
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
 
@@ -1202,7 +1202,7 @@ def test_real_icarus_declarations_build_authorize_and_launch_as_icarus(
     pytest.importorskip("edalize")
     project = tmp_path / "project"
     state = _write_runtime_input_project(project, tool_declaration=tool_declaration)
-    (state / "tests.toml").write_text('[sim]\ntests = ["dhry"]\n', encoding="utf-8")
+    (state / "config" / "tests.toml").write_text('[sim]\ntests = ["dhry"]\n', encoding="utf-8")
     fake_bin = _write_fake_icarus_tools(tmp_path)
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
 
@@ -1407,7 +1407,7 @@ def test_projected_core_bad_overlay_reaches_design_failure(
     project = tmp_path / "project"
     state = _write_runtime_input_project(project)
     runtime_file, sibling = _configure_non_root_doctor_runtime(project, state)
-    (state / "tests.toml").write_text('[sim]\ntests = ["dhry"]\n', encoding="utf-8")
+    (state / "config" / "tests.toml").write_text('[sim]\ntests = ["dhry"]\n', encoding="utf-8")
     (project / ".booley-projected-demo.core").write_text(
         "CAPI=2:\nname: acme:lib:projected:1\n", encoding="utf-8"
     )
@@ -1718,8 +1718,8 @@ def test_sim_run_record_outcome_follows_the_test_run_verdict(
     trace_mode = None
     if case == "missing-waveform":
         (tmp_path / "run").mkdir()
-        (tmp_path / ".booley").mkdir()
-        (tmp_path / ".booley" / "booley.toml").write_text(
+        (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+        (tmp_path / ".booley" / "config" / "booley.toml").write_text(
             '[flows.sim]\nrun_cwd = "run"\n', encoding="utf-8"
         )
         trace = tmp_path / "run" / "wave.fst"
@@ -2088,9 +2088,9 @@ def test_doctor_bad_preview_uses_placeholder_without_filesystem_side_effects(
 def test_preview_shows_unfilled_run_cwd_placeholders(
     tmp_path: Path, configured: str | None, shown: str
 ) -> None:
-    (tmp_path / ".booley").mkdir()
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     toml = f'[flows.sim]\nrun_cwd = "{configured}"\n' if configured is not None else ""
-    (tmp_path / ".booley/booley.toml").write_text(toml, encoding="utf-8")
+    (tmp_path / ".booley/config/booley.toml").write_text(toml, encoding="utf-8")
 
     script = _preview(_handle(tmp_path), NamedTests(("smoke",))).commands[0][2]
 
@@ -2108,8 +2108,8 @@ def test_preview_resolves_configuration_from_each_handle_root(tmp_path: Path) ->
         (baseline, "then", "+case={index}"),
     ):
         project = root / ".booley"
-        project.mkdir(parents=True)
-        (project / "tests.toml").write_text(
+        (project / "config").mkdir(parents=True, exist_ok=True)
+        (project / "config" / "tests.toml").write_text(
             f'[sim]\ntests = ["{name}"]\nselect = "{selector}"\n', encoding="utf-8"
         )
 
@@ -2127,8 +2127,10 @@ def test_preview_is_a_runnable_chain(tmp_path: Path) -> None:
         ("icarus", "smoke"),
     ):  # only Verilator seeds
         root = tmp_path / adapter
-        (root / ".booley").mkdir(parents=True)
-        (root / ".booley/tests.toml").write_text('[sim]\ntests = ["smoke"]\n', encoding="utf-8")
+        (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+        (root / ".booley/config/tests.toml").write_text(
+            '[sim]\ntests = ["smoke"]\n', encoding="utf-8"
+        )
         inspection = _inspection(cocotb=False)
         inspection.eda_tool = adapter
         preview = _preview(_handle(root), NamedTests(("smoke",)), inspection)
@@ -2220,8 +2222,8 @@ def test_trace_evidence_is_authenticated_fresh_and_in_authority(
     handle = _handle(tmp_path)
     prepared = _prepared(handle, cocotb=False)
     if config is not None:
-        (tmp_path / ".booley").mkdir()
-        (tmp_path / ".booley" / "booley.toml").write_text(
+        (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+        (tmp_path / ".booley" / "config" / "booley.toml").write_text(
             f'[flows.sim]\nrun_cwd = "run"\n{config}', encoding="utf-8"
         )
     (tmp_path / "run").mkdir()
@@ -2296,8 +2298,8 @@ def _run_owned_main(
     handle = _handle(tmp_path, eda_tool=eda_tool)
     prepared = _prepared(handle, cocotb=cocotb, eda_tool=eda_tool)
     project = tmp_path / ".booley"
-    project.mkdir(exist_ok=True)
-    (project / "booley.toml").write_text(f"[flows.sim]\n{config}", encoding="utf-8")
+    (project / "config").mkdir(parents=True, exist_ok=True)
+    (project / "config" / "booley.toml").write_text(f"[flows.sim]\n{config}", encoding="utf-8")
     (tmp_path / "run").mkdir()
     for name in preexisting:
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
@@ -2600,8 +2602,8 @@ def test_traced_attempt_deadline_adds_conversion_budget(tmp_path: Path) -> None:
     handle = _handle(tmp_path)
     prepared = _prepared(handle, cocotb=False)
     project = tmp_path / ".booley"
-    project.mkdir()
-    (project / "booley.toml").write_text(
+    (project / "config").mkdir(parents=True, exist_ok=True)
+    (project / "config" / "booley.toml").write_text(
         "[flows.sim]\ntimeout_ms = 5000\ntrace_convert_timeout_ms = 7000\n", encoding="utf-8"
     )
     commands: list[str] = []
@@ -2636,8 +2638,8 @@ def test_trace_declarations_are_frozen_at_planning(tmp_path: Path) -> None:
         resolved=replace(prepared.resolved, files=(ResolvedFile("firmware.hex", "user"),)),
     )
     project = tmp_path / ".booley"
-    project.mkdir()
-    config = project / "booley.toml"
+    (project / "config").mkdir(parents=True, exist_ok=True)
+    config = project / "config" / "booley.toml"
     config.write_text(
         "[flows.sim]\n"
         'run_cwd = "run"\n'
@@ -2888,8 +2890,8 @@ def test_cycle_count_records_are_classified_per_test(
     handle = _handle(tmp_path)
     prepared = _prepared(handle, cocotb=False)
     if sentinels:
-        (tmp_path / ".booley").mkdir()
-        (tmp_path / ".booley" / "booley.toml").write_text(
+        (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+        (tmp_path / ".booley" / "config" / "booley.toml").write_text(
             f"[flows.sim]\ncycle_sentinels = {json.dumps(list(sentinels))}\n", encoding="utf-8"
         )
 
@@ -3232,8 +3234,8 @@ def test_execution_engine_honors_adapter_seam_capabilities(tmp_path: Path) -> No
 
     verilator_root = tmp_path / "verilator-trace"
     (verilator_root / "run").mkdir(parents=True)
-    (verilator_root / ".booley").mkdir()
-    (verilator_root / ".booley" / "booley.toml").write_text(
+    (verilator_root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (verilator_root / ".booley" / "config" / "booley.toml").write_text(
         '[flows.sim]\nrun_cwd = "run"\n', encoding="utf-8"
     )
     verilator_handle = _handle(verilator_root, eda_tool="verilator")
@@ -3266,9 +3268,9 @@ def test_private_launch_falls_back_to_shared_run_directory_when_symlinks_fail(
     from booley.flows.sim.execution.engine import SimulationBuildHandle
     from booley.flows.test_runs import build_test_run
 
-    (tmp_path / ".booley").mkdir()
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     toml = f'[flows.sim]\nrun_cwd = "{run_cwd}"\n' if run_cwd else ""
-    (tmp_path / ".booley/booley.toml").write_bytes(toml.encode())
+    (tmp_path / ".booley/config/booley.toml").write_bytes(toml.encode())
     if run_cwd:
         (tmp_path / run_cwd).mkdir(parents=True)
     handle = _handle(tmp_path, eda_tool="verilator")

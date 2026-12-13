@@ -14,8 +14,8 @@ def _detached_data_config(tmp_path, monkeypatch, text):
     from booley.runtime import shared_infra
 
     data = tmp_path / ".booley"
-    data.mkdir()
-    (data / "booley.toml").write_text(text)
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "booley.toml").write_text(text)
     monkeypatch.chdir(data)
     monkeypatch.setenv("BOOLEY_DIR", str(data))
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)

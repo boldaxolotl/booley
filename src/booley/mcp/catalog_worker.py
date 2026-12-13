@@ -11,11 +11,12 @@ import sys
 import tempfile
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
 from pydantic import TypeAdapter
 
+from booley.core import booley_dir_parts
 from booley.core.boundary import require_dict
 from booley.mcp import catalog
 from booley.mcp.flow_adapter import flow_negative_flags
@@ -48,7 +49,8 @@ def run_schema_worker(
         directory = Path(temporary)
         request = directory / "request.json"
         result = directory / "result.json"
-        project_directory = next(iter(paths.values())).parent.parent
+        mcp_tools_depth = len(PurePosixPath(booley_dir_parts.MCP_TOOLS.pattern.rstrip("/")).parts)
+        project_directory = next(iter(paths.values())).parents[mcp_tools_depth]
         environment = {**os.environ, "BOOLEY_DIR": str(project_directory)}
         environment["PYTHONPATH"] = os.pathsep.join(
             (str(Path(__file__).resolve().parents[2]), environment.get("PYTHONPATH", ""))

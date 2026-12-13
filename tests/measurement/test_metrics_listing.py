@@ -116,7 +116,7 @@ def test_a_declaration_never_breaks_the_listing(
 ) -> None:
     project = write_listing_project(tmp_path)
     text = f"[sim_metrics.ipc]\n{declaration}\n"
-    (project / ".booley" / "metrics.toml").write_bytes(text.encode())
+    (project / ".booley" / "config" / "metrics.toml").write_bytes(text.encode())
 
     listing = listing_of(project)
 
@@ -131,7 +131,7 @@ def test_per_test_keys_are_quoted_selectors_of_one_test_run(tmp_path: Path) -> N
         '[sim_metrics.queue_depth]\nbetter = "lower"\nunit = "entries"\n'
         '[sim_metrics.ipc]\nbetter = "higher"\n'
     )
-    (project / ".booley" / "metrics.toml").write_bytes(declarations.encode())
+    (project / ".booley" / "config" / "metrics.toml").write_bytes(declarations.encode())
     listing = listing_of(project)
 
     sim_core = block(listing, "[sim_core.sim]")
@@ -152,7 +152,7 @@ def test_per_test_keys_are_quoted_selectors_of_one_test_run(tmp_path: Path) -> N
     assert '["b:x#shared".sim]' in listing
 
     filled = fill_listing(listing) + declarations
-    (project / ".booley" / "metrics.toml").write_bytes(filled.encode())
+    (project / ".booley" / "config" / "metrics.toml").write_bytes(filled.encode())
 
     rules = load_metrics_rules(project)  # every printed key resolves to one Test Run
     tables = {(table.target, table.flow): table for table in rules.tables}
@@ -197,7 +197,9 @@ def test_clock_names_come_from_the_stored_measurement_run(tmp_path: Path) -> Non
     assert "\nfmax_mhz_min" not in synth
 
     # The printed clock-prefixed keys load back as bounds of the synth table.
-    (project / ".booley" / "metrics.toml").write_bytes(fill_listing(listing_of(project)).encode())
+    (project / ".booley" / "config" / "metrics.toml").write_bytes(
+        fill_listing(listing_of(project)).encode()
+    )
     table = {(t.target, t.flow): t for t in load_metrics_rules(project).tables}[
         "synth_core", "synth"
     ]
@@ -237,8 +239,8 @@ def test_a_target_no_selector_reaches_gets_a_comment_instead_of_blocks(
 
 
 def test_a_project_without_a_runnable_target_says_so(tmp_path: Path) -> None:
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley" / "booley.toml").write_bytes(b"[project]\n")
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_bytes(b"[project]\n")
 
     assert listing_of(tmp_path) == "# No Target runs a Flow that declares metrics."
 
@@ -276,8 +278,12 @@ def test_linked_worktree_lists_clock_names_of_the_main_checkouts_store(
     linked = tmp_path / "linked"
     git(repo, "worktree", "add", "-q", "-b", "feature", str(linked), head)
     store_synth_run(repo)
-    (repo / ".booley" / "metrics.toml").write_bytes(b"[sim_core.sim]\ntests_failed_max = 0\n")
-    (linked / ".booley" / "metrics.toml").write_bytes(b"[sim_core.sim]\ntests_failed_max = 2\n")
+    (repo / ".booley" / "config" / "metrics.toml").write_bytes(
+        b"[sim_core.sim]\ntests_failed_max = 0\n"
+    )
+    (linked / ".booley" / "config" / "metrics.toml").write_bytes(
+        b"[sim_core.sim]\ntests_failed_max = 2\n"
+    )
 
     synth = block(listing_of(linked), "[synth_core.synth]")
     assert CLOCK_FALLBACK not in synth

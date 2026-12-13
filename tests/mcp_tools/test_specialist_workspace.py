@@ -252,10 +252,10 @@ def test_snapshot_omits_ignored_managed_bundle_and_retains_authored_inputs(tmp_p
 
     repo = _repo(tmp_path)
     data = repo / ".booley"
-    (data / "hooks").mkdir(parents=True)
+    (data / "config" / "hooks").mkdir(parents=True)
     (data / ".gitignore").write_text(PROJECT_GITIGNORE)
-    (data / "booley.toml").write_text("[project]\nname='fixture'\n")
-    (data / "hooks/check.py").write_text("# authored lifecycle hook\n")
+    (data / "config" / "booley.toml").write_text("[project]\nname='fixture'\n")
+    (data / "config" / "hooks/check.py").write_text("# authored lifecycle hook\n")
     bundle = data / ".managed/project-git-hooks.pyz"
     bundle.parent.mkdir()
     bundle.write_bytes(b"left by an older version\n")
@@ -267,8 +267,8 @@ def test_snapshot_omits_ignored_managed_bundle_and_retains_authored_inputs(tmp_p
             "add",
             "-f",
             ".booley/.gitignore",
-            ".booley/booley.toml",
-            ".booley/hooks/check.py",
+            ".booley/config/booley.toml",
+            ".booley/config/hooks/check.py",
         ],
         check=True,
     )
@@ -276,8 +276,12 @@ def test_snapshot_omits_ignored_managed_bundle_and_retains_authored_inputs(tmp_p
     with isolated_agent_workspace(params, "read_only") as (isolated, _snapshot):
         copied = Path(isolated.cwd) / ".booley"
         assert not (copied / ".managed/project-git-hooks.pyz").exists()
-        assert (copied / "booley.toml").read_bytes() == (data / "booley.toml").read_bytes()
-        assert (copied / "hooks/check.py").read_bytes() == (data / "hooks/check.py").read_bytes()
+        assert (copied / "config" / "booley.toml").read_bytes() == (
+            data / "config" / "booley.toml"
+        ).read_bytes()
+        assert (copied / "config" / "hooks/check.py").read_bytes() == (
+            data / "config" / "hooks/check.py"
+        ).read_bytes()
     assert bundle.is_file()
 
 
@@ -365,15 +369,15 @@ def test_snapshot_sanitizes_resolved_copy_roots_and_unregistered_scope(
     repo = _repo(tmp_path)
     _category_sim_core(repo)
     data = tmp_path / "external-state" if external else repo / "project-state"
-    data.mkdir()
+    (data / "config").mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("BOOLEY_DIR", str(data))
     monkeypatch.setenv("BOOLEY_LOGS_DIR", str(repo / "custom-logs"))
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(repo / "custom-runtime"))
-    (data / config_name).write_text(
+    (data / "config" / config_name).write_text(
         '[project]\nname="fixture"\n[flows.synth]\noutput_dir="custom-output"\n[flows.sim]\noutput_dir="retired-sim-output"\n'
     )
     roots = [
-        data / "selftest/sim/bad-overlay",
+        data / "config" / "selftest/sim/bad-overlay",
         data / "common/worktrees/case",
         data / "build/mutation/campaign/variants",
         repo / "custom-logs/reverted",
@@ -479,13 +483,13 @@ def test_snapshot_sanitizes_retired_leftover_dirs_without_hiding_as_owned_copy(
     repo = _repo(tmp_path)
     _category_sim_core(repo)
     external = tmp_path / "external-state"
-    external.mkdir()
-    (external / "booley.toml").write_text('[project]\nname="external"\n')
+    (external / "config").mkdir(parents=True)
+    (external / "config" / "booley.toml").write_text('[project]\nname="external"\n')
     monkeypatch.setenv("BOOLEY_DIR", str(external))
     local = repo / ".booley"
-    local.mkdir()
-    (local / "booley.toml").write_text('[project]\nname="checkout"\n')
-    owned_root = local / "selftest"
+    (local / "config").mkdir(parents=True, exist_ok=True)
+    (local / "config" / "booley.toml").write_text('[project]\nname="checkout"\n')
+    owned_root = local / "config" / "selftest"
     goal = local / "goals/case-20261015T000000Z"
     retired_roots = [local / ".baseline-wt-stale", goal / "logs", goal / ".runtime/flow-reports"]
     for root in (owned_root, *retired_roots):
@@ -568,8 +572,8 @@ def _cpp_review_project(tmp_path, monkeypatch, layout="flat"):
         repo = repo / "hw"
         repo.mkdir()
     data = repo / ".booley"
-    data.mkdir()
-    (data / "booley.toml").write_text('[project]\nname="snapshot"\n')
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "booley.toml").write_text('[project]\nname="snapshot"\n')
     monkeypatch.setenv("BOOLEY_DIR", str(data))
     monkeypatch.delenv("BOOLEY_LOGS_DIR", raising=False)
     monkeypatch.chdir(repo)

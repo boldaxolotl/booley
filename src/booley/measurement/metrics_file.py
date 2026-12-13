@@ -27,7 +27,7 @@ import re
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 
 from booley.core import booley_dir_parts
@@ -48,7 +48,7 @@ from booley.measurement.flow_metrics import (
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError
 
-METRICS_FILE = booley_dir_parts.METRICS_TOML.pattern
+METRICS_FILE = PurePosixPath(booley_dir_parts.METRICS_TOML.pattern).name
 SIM_METRICS = "sim_metrics"  # the top-level key that declares custom simulation metrics
 TABLE_FLOWS = flows_with_metric_declarations()
 
