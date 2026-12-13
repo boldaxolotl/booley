@@ -80,21 +80,22 @@ Try:
   two `[sim_metrics.<name>]` entries in `.booley/metrics.toml` following
   [FLOW-SIM.md](../../../docs/user/FLOW-SIM.md#custom-metrics) — one using the
   default `[SIM_METRIC]` form and one using a custom `sentinel`, covering
-  `better` (`"higher"` and `"lower"`) and an optional `unit` — and emit both on
-  the passing path of `dhrystone/testbench.v` beside `[SIM_CYCLES]`. Run
+  `better` (`"higher"` and `"lower"`) and an optional `unit` — add bounds (and
+  optional `track`) for them in `[sim_dhry_checked.sim]`, and emit both on the
+  passing path of `dhrystone/testbench.v` beside `[SIM_CYCLES]`. Run
   `booley measure --validate` (exit 0), then verify on a disposable edit that
   referencing a custom metric in `[defaults.sim]` or a `[<target>.coverage]`
   table is rejected (exit 2, naming each table and key). Commit the valid
   change, run `booley flow sim --target sim_dhry_checked` and confirm both
   values render beside `cycles=N` on the verdict card and Simulation Flow
-  report. Run `booley measure --target sim_dhry_checked` with bounds (and
-  optional `track`) in `[sim_dhry_checked.sim]`: met bounds exit 0 and show the
-  values with their declared `unit` alongside `cycle_count` in the Measurement
-  Report; tightening a bound on a disposable commit yields an `unmet` row in
-  Failing and Metrics (exit 1); emitting 0 values for one metric and >1 for the
-  other on a disposable commit yields an `error` verdict for each with its
-  reason (`its log has no record of it` / `its log has more than one record of
-  it`, exit 2). Remove the disposable worktree and branch afterward.
+  report. Run `booley measure --target sim_dhry_checked`: met bounds exit 0 and
+  show the values with their declared `unit` alongside `cycle_count` in the
+  Measurement Report; tightening a bound on a disposable commit yields an
+  `unmet` row in Failing and Metrics (exit 1); emitting 0 values for one metric
+  and >1 for the other on a disposable commit yields an `error` verdict for
+  each with its reason (`its log has no record of it` / `its log has more than
+  one record of it`, exit 2). Remove the disposable worktree and branch
+  afterward.
 Look for: a stale stored run served for a changed tree, a verdict or exit
 status that disagrees with the report, a missing or duplicate custom metric
 not graded `error`, and doc steps that don't work as written.
