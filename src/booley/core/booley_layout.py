@@ -5,12 +5,17 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import tomllib
+import unicodedata
+from collections.abc import Mapping, Sequence
 from enum import StrEnum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 
 from booley.core.booley_dir_parts import (
     BOOLEY_TOML,
+    CONFIG_FOLDER,
     DOCTOR_TMP,
     JOB_LOGS,
     MOVED_BOOLEY_DIR_PATHS,
@@ -18,8 +23,9 @@ from booley.core.booley_dir_parts import (
     BooleyDirClass,
     BooleyDirPart,
     BooleyDirPath,
+    is_booley_reserved_path,
 )
-from booley.core.boundary import as_dict
+from booley.core.boundary import as_dict, as_str
 from booley.core.checkout_role import is_booley_source_checkout
 from booley.core.user_paths import config_dir
 
@@ -76,7 +82,9 @@ class OldBooleyLayoutError(BooleyLayoutError):
     already created for them, empty for an old layout and not for a half-moved one;
     *collisions* the old Common or Config paths whose new path is already present;
     *linked_worktree_rebase* is ``True`` when a linked worktree is on a pre-move
-    branch and must rebase onto the migrated ``main`` instead of moving config locally.
+    branch and must rebase onto the migrated ``main`` instead of moving config locally;
+    *ambiguous_waiver_dirs* lists ``config``-prefixed ``[coverage.waivers].directory``
+    values whose directory exists under ``config/`` but not ``config/config/``.
     """
 
     def __init__(
@@ -87,28 +95,50 @@ class OldBooleyLayoutError(BooleyLayoutError):
         collisions: tuple[str, ...] = (),
         *,
         linked_worktree_rebase: bool = False,
+        extra_paths: Mapping[str, BooleyDirPath] = MappingProxyType({}),
+        ambiguous_waiver_dirs: tuple[str, ...] = (),
     ) -> None:
         self.booley_dir = booley_dir
         self.remaining = remaining
         self.moved = moved
         self.collisions = collisions
         self.linked_worktree_rebase = linked_worktree_rebase
-        if linked_worktree_rebase:
-            super().__init__(
-                f"{booley_dir} is in a linked worktree on a pre-move branch: Booley Config "
-                f"remains at {len(remaining)} path(s) an earlier Booley used "
-                f"({', '.join(remaining)}); rebase this branch onto the migrated `main` "
+        self._destinations: Mapping[str, BooleyDirPath] = MappingProxyType(
+            {**MOVED_BOOLEY_DIR_PATHS, **extra_paths}
+        )
+        self.ambiguous_waiver_dirs = ambiguous_waiver_dirs
+        super().__init__(self._build_message())
+
+    def destination(self, old: str) -> BooleyDirPath:
+        """Return the current-layout destination for an old path *old*."""
+        return self._destinations[old]
+
+    def _build_message(self) -> str:
+        if self.linked_worktree_rebase:
+            return (
+                f"{self.booley_dir} is in a linked worktree on a pre-move branch: Booley Config "
+                f"remains at {len(self.remaining)} path(s) an earlier Booley used "
+                f"({', '.join(self.remaining)}); rebase this branch onto the migrated `main` "
                 "instead of moving Booley Config here (moving it locally creates "
                 "rename/rename conflicts on merge). Run `booley host doctor` on the host, "
                 "or `booley doctor` in the Sandbox, for the steps"
             )
-            return
-        state = "has a half-moved" if moved else "has the old"
-        super().__init__(
-            f"{booley_dir} {state} Booley Directory layout: Booley state remains at "
-            f"{len(remaining)} path(s) an earlier Booley used ({', '.join(remaining)}); "
+        state = "has a half-moved" if self.moved else "has the old"
+        clauses: list[str] = []
+        if self.remaining:
+            clauses.append(
+                f"Booley state remains at {len(self.remaining)} path(s) an earlier Booley used "
+                f"({', '.join(self.remaining)})"
+            )
+        if self.ambiguous_waiver_dirs:
+            clauses.append(
+                "ambiguous [coverage.waivers] directory configuration(s) "
+                f"({', '.join(self.ambiguous_waiver_dirs)})"
+            )
+        return (
+            f"{self.booley_dir} {state} Booley Directory layout: {'; '.join(clauses)}; "
             "every command on this Project except Doctor refuses until they are moved or "
-            "deleted. Run `booley host doctor` on the host, or `booley doctor` in the Sandbox, "
+            "updated. Run `booley host doctor` on the host, or `booley doctor` in the Sandbox, "
             "for the steps"
         )
 
@@ -151,11 +181,6 @@ def _present_inside(booley_dir: Path, old: str) -> bool:
     return _present(path / leaf)
 
 
-def _top_folder(old: str) -> str:
-    """The folder of the current layout that holds what *old* held."""
-    return MOVED_BOOLEY_DIR_PATHS[old].pattern.split("/", 1)[0]
-
-
 def _owning_checkout(booley_dir: Path) -> Path | None:
     """The checkout whose own ``.booley`` *booley_dir* is, else ``None``."""
     checkout = booley_dir.parent
@@ -193,6 +218,98 @@ def _common_state_routes_to_main(booley_dir: Path) -> bool:
     return main_dir.is_dir() and not main_dir.is_symlink()
 
 
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _is_safe_relative_posix(value: object) -> bool:
+    """Return whether *value* is one normalized relative POSIX path."""
+    text = as_str(value)
+    if not text or "\\" in text or "\x00" in text:
+        return False
+    if unicodedata.normalize("NFC", text) != text:
+        return False
+    path = PurePosixPath(text)
+    return (
+        not path.is_absolute()
+        and _WINDOWS_DRIVE_RE.match(text) is None
+        and bool(path.parts)
+        and all(part not in {"", ".", ".."} for part in path.parts)
+        and path.as_posix() == text
+    )
+
+
+def _configured_project_data_waiver_dirs(booley_dir: Path) -> tuple[str, ...]:
+    """Read configured ``project_data_repository`` waiver directories fail-soft."""
+    groups: list[tuple[Path, Path]] = []
+    if not CONFIG_FOLDER.under(booley_dir).is_symlink():
+        groups.append((BOOLEY_TOML.under(booley_dir), PIPELINE_TOML.under(booley_dir)))
+    groups.append((booley_dir / "booley.toml", booley_dir / "pipeline.toml"))
+    found: list[str] = []
+    for candidates in groups:
+        chosen = next((path for path in candidates if path.is_file()), None)
+        if chosen is None:
+            continue
+        try:
+            with chosen.open("rb") as handle:
+                data = tomllib.load(handle)
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            continue
+        coverage = as_dict(data.get("coverage"))
+        waivers = as_dict(coverage.get("waivers")) if coverage is not None else None
+        if waivers is None or set(waivers) != {"anchor", "directory"}:
+            continue
+        if waivers.get("anchor") != "project_data_repository":
+            continue
+        directory = as_str(waivers.get("directory"))
+        if directory is not None and _is_safe_relative_posix(directory) and directory not in found:
+            found.append(directory)
+    return tuple(found)
+
+
+def _dir_present_inside(booley_dir: Path, relative: str) -> bool:
+    """Whether *relative* is a real directory inside *booley_dir* with non-symlink ancestors."""
+    try:
+        *folders, leaf = PurePosixPath(relative).parts
+        path = booley_dir
+        for folder in folders:
+            path /= folder
+            if path.is_symlink() or not path.is_dir():
+                return False
+        return (path / leaf).is_dir()
+    except OSError:
+        return False
+
+
+def _collapse_overlapping_dirs(directories: Sequence[str]) -> tuple[str, ...]:
+    """Drop child directories covered by an outer parent so moves stay pairwise-disjoint."""
+    kept: list[str] = []
+    for candidate in sorted(directories, key=lambda d: (len(PurePosixPath(d).parts), d)):
+        candidate_path = PurePosixPath(candidate)
+        if any(candidate_path.is_relative_to(PurePosixPath(parent)) for parent in kept):
+            continue
+        kept.append(candidate)
+    return tuple(kept)
+
+
+def _waiver_dir_findings(booley_dir: Path) -> tuple[dict[str, BooleyDirPath], tuple[str, ...]]:
+    """Classify configured waiver directories into dynamic moves and ambiguous config prefixes."""
+    unmigrated: list[str] = []
+    ambiguous: list[str] = []
+    for directory in _configured_project_data_waiver_dirs(booley_dir):
+        if directory == "config" or directory.startswith("config/"):
+            if _dir_present_inside(booley_dir, directory) and not _dir_present_inside(
+                booley_dir, f"config/{directory}"
+            ):
+                ambiguous.append(directory)
+        elif not is_booley_reserved_path(directory) and _dir_present_inside(booley_dir, directory):
+            unmigrated.append(directory)
+    moves = {
+        f"{directory}/": BooleyDirPath(f"config/{directory}/", BooleyDirClass.VERSIONED)
+        for directory in _collapse_overlapping_dirs(unmigrated)
+    }
+    return moves, tuple(ambiguous)
+
+
 def old_layout_error(booley_dir: Path) -> OldBooleyLayoutError | None:
     """The refusal for a Booley Directory still holding old Booley state paths, else ``None``.
 
@@ -205,24 +322,28 @@ def old_layout_error(booley_dir: Path) -> OldBooleyLayoutError | None:
     if not booley_dir.is_dir() or booley_dir.is_symlink() or is_non_project_home_entry(booley_dir):
         return None
     skip_common = _common_state_routes_to_main(booley_dir)
+    waiver_moves, ambiguous_waiver_dirs = _waiver_dir_findings(booley_dir)
+    all_paths: dict[str, BooleyDirPath] = {**MOVED_BOOLEY_DIR_PATHS, **waiver_moves}
     remaining = tuple(
         old
         for old, row in MOVED_BOOLEY_DIR_PATHS.items()
         if not (skip_common and row.part is BooleyDirPart.COMMON)
         and _present_inside(booley_dir, old)
-    )
-    if not remaining:
+    ) + tuple(waiver_moves)
+    if not remaining and not ambiguous_waiver_dirs:
         return None
-    folders = dict.fromkeys(_top_folder(old) for old in remaining)
+    folders = dict.fromkeys(all_paths[old].pattern.split("/", 1)[0] for old in remaining)
+    if ambiguous_waiver_dirs:
+        folders.setdefault("config", None)
     moved = tuple(folder for folder in folders if _present(booley_dir / folder))
     collisions = tuple(
         old
         for old in remaining
-        if MOVED_BOOLEY_DIR_PATHS[old].booley_class is not BooleyDirClass.SOURCE_TIED
-        and _present(MOVED_BOOLEY_DIR_PATHS[old].under(booley_dir))
+        if all_paths[old].booley_class is not BooleyDirClass.SOURCE_TIED
+        and _present(all_paths[old].under(booley_dir))
     )
-    has_old_config = any(
-        MOVED_BOOLEY_DIR_PATHS[old].booley_class is BooleyDirClass.VERSIONED for old in remaining
+    has_old_config = bool(ambiguous_waiver_dirs) or any(
+        all_paths[old].booley_class is BooleyDirClass.VERSIONED for old in remaining
     )
     has_new_config = any(
         entry.under(booley_dir).is_file() for entry in (BOOLEY_TOML, PIPELINE_TOML)
@@ -231,7 +352,13 @@ def old_layout_error(booley_dir: Path) -> OldBooleyLayoutError | None:
         _linked_worktree_main(booley_dir) is not None and has_old_config and not has_new_config
     )
     return OldBooleyLayoutError(
-        booley_dir, remaining, moved, collisions, linked_worktree_rebase=linked_worktree_rebase
+        booley_dir,
+        remaining,
+        moved,
+        collisions,
+        linked_worktree_rebase=linked_worktree_rebase,
+        extra_paths=waiver_moves,
+        ambiguous_waiver_dirs=ambiguous_waiver_dirs,
     )
 
 

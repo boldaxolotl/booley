@@ -5472,3 +5472,143 @@ def test_doctor_reports_every_old_directory_the_refusal_reaches(tmp_path, monkey
         assert str(directory.resolve()) in finding.message
         assert all(directory.resolve() / path in deleted for path in paths)
     assert len(deleted) == sum(len(paths) for paths in olds.values())
+
+
+def _seed_waiver_migration_case(tmp_path: Path, root: Path, case: str) -> str:
+    """Seed a project for *case* and return its configured waiver directory."""
+    from tests.flows.sim.test_coverage_record import _POINT_ID
+
+    booley_dir = root / ".booley"
+    directory = "config/waivers" if case == "config-prefixed" else "coverage/waivers"
+    waiver_cfg = (
+        f'[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "{directory}"\n'
+    ).encode()
+    waiver_body = (
+        'schema = "booley.coverage-waivers/v2"\n\n[[waiver]]\n'
+        f'point_id = "{_POINT_ID}"\nreason = "excluded"\n'
+        f'justification = "Reviewed."\nsource_lines_sha256 = "sha256:{"0" * 64}"\n'
+    ).encode()
+    if case == "old":
+        run_bounded_child(
+            ["git", "mv", ".booley/config/booley.toml", ".booley/booley.toml"],
+            cwd=root,
+            check=True,
+        )
+        (booley_dir / "config").rmdir()
+        (booley_dir / "booley.toml").write_bytes(waiver_cfg)
+    else:
+        (booley_dir / "config" / "booley.toml").write_bytes(waiver_cfg)
+    waiver_dir = booley_dir / ("config/waivers" if case == "config-prefixed" else directory)
+    waiver_dir.mkdir(parents=True)
+    (waiver_dir / "rtl.sv.toml").write_bytes(waiver_body)
+    commit_all(root)
+    if case == "collision":
+        (booley_dir / "config" / directory).mkdir(parents=True)
+        (booley_dir / "config" / directory / "other.sv.toml").write_bytes(waiver_body)
+    elif case == "symlink-ancestor":
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        symlink_or_skip(booley_dir / "config" / "coverage", outside, target_is_directory=True)
+    return directory
+
+
+@pytest.mark.parametrize(
+    "case", ["old", "half-moved", "collision", "symlink-ancestor", "config-prefixed"]
+)
+def test_doctor_config_migration_relocates_configured_waiver_directory(
+    tmp_path, monkeypatch, case
+):
+    """Doctor relocates or flags configured project_data_repository waiver directories."""
+    from booley.flows.sim.coverage_flow_context import coverage_project_context
+    from booley.flows.sim.coverage_waivers import CoverageRepositoryRoots, load_approved_waiver_set
+
+    root = _layout_project(tmp_path, monkeypatch)
+    booley_dir = root / ".booley"
+    directory = _seed_waiver_migration_case(tmp_path, root, case)
+    patch_doctor_environment(monkeypatch, root, booley_dir, real_worktrees=True)
+
+    finding = _only_layout_failure(run_doctor(root))
+    if case == "symlink-ancestor":
+        assert "symlink" in finding.fix.lower()
+        assert not _GIT_MV_STEP.findall(finding.fix) and not _MOVE_STEP.findall(finding.fix)
+        return
+    if case == "config-prefixed":
+        assert "config/waivers" in finding.fix and "waivers" in finding.fix
+        assert not _GIT_MV_STEP.findall(finding.fix) and not _MOVE_STEP.findall(finding.fix)
+        (booley_dir / "config" / "booley.toml").write_bytes(
+            b'[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "waivers"\n'
+        )
+    else:
+        if case in ("old", "half-moved"):
+            assert any("coverage" in cmd for cmd in _GIT_MV_STEP.findall(finding.fix))
+        else:
+            assert any("coverage" in src for src, _dst in _CONFIG_MERGE_STEP.findall(finding.fix))
+        _follow_layout_steps(finding.fix, root)
+        assert (booley_dir / "config" / directory / "rtl.sv.toml").is_file()
+
+    assert run_doctor(root).exit_code == 0
+    ctx = coverage_project_context(root)
+    waivers = load_approved_waiver_set(
+        ctx.waiver_config, CoverageRepositoryRoots(root, ctx.project_data_repository), ()
+    )
+    assert waivers.advisories == () and len(waivers.entries) >= 1
+
+
+@pytest.mark.parametrize("layout", ["old", "half-moved", "collision"])
+def test_doctor_config_migration_names_escaping_core_files(tmp_path, monkeypatch, layout):
+    """Doctor names every .core file with a relative fileset path escaping config/cores/."""
+    root = _layout_project(tmp_path, monkeypatch)
+    booley_dir = root / ".booley"
+    escaping_str = (
+        b"CAPI=2:\nname: acme:demo:esc_str:1\nfilesets:\n  rtl:\n    files: ['../rtl/top.sv']\n"
+    )
+    escaping_map = (
+        b"CAPI=2:\nname: acme:demo:esc_map:1\nfilesets:\n  rtl:\n    files_append:\n"
+        b"      - 'tool_verilator ? (../../rtl/pkg.sv)': {file_type: systemVerilogSource}\n"
+    )
+    safe_core = (
+        b"CAPI=2:\nname: acme:demo:safe:1\nfilesets:\n  rtl:\n    files:\n"
+        b"      - local.sv\n      - '../shared/pkg.sv'\n"
+        b"      - /abs/file.sv\n      - https://example.com/a.sv\n"
+    )
+    malformed = b"CAPI=2:\nfilesets: [not, a, mapping]\n"
+
+    roots_to_seed: list[Path] = []
+    if layout == "old":
+        run_bounded_child(
+            ["git", "mv", ".booley/config/booley.toml", ".booley/booley.toml"],
+            cwd=root,
+            check=True,
+        )
+        (booley_dir / "config").rmdir()
+        roots_to_seed.append(booley_dir / "cores")
+    elif layout == "half-moved":
+        (booley_dir / "metrics.toml").write_bytes(b"# old config\n")
+        roots_to_seed.append(booley_dir / "config" / "cores")
+    else:
+        roots_to_seed.extend([booley_dir / "cores", booley_dir / "config" / "cores"])
+
+    seeded: dict[Path, bytes] = {}
+    for cores_dir in roots_to_seed:
+        for rel, body in (
+            ("esc_str.core", escaping_str),
+            ("sub/esc_map.core", escaping_map),
+            ("sub/safe.core", safe_core),
+            ("bad.core", malformed),
+        ):
+            path = cores_dir / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+            seeded[path] = body
+    commit_all(root)
+    patch_doctor_environment(monkeypatch, root, booley_dir, real_worktrees=True)
+
+    finding = _only_layout_failure(run_doctor(root))
+    for cores_dir in roots_to_seed:
+        resolved = cores_dir.resolve()
+        assert str(resolved / "esc_str.core") in finding.fix
+        assert str(resolved / "sub" / "esc_map.core") in finding.fix
+        assert str(resolved / "bad.core") in finding.fix
+        assert str(resolved / "sub" / "safe.core") not in finding.fix
+    for path, body in seeded.items():
+        assert path.read_bytes() == body

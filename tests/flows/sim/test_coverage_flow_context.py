@@ -28,7 +28,7 @@ def test_context_uses_checkout_local_legacy_config_over_env_override(
 
     context = coverage_flow_context.coverage_project_context(root)
 
-    assert context.project_data_repository == local
+    assert context.project_data_repository == local / "config"
     assert context.waiver_config is not None
     assert context.waiver_config.anchor == "rtl_repository"
     assert context.waiver_config.directory == "approved-waivers"

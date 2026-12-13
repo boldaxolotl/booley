@@ -667,6 +667,73 @@ def test_linked_worktree_pre_move_branch_refuses_with_rebase_message(
     assert "metrics.toml" in migrated_leftover.value.remaining
 
 
+def test_old_layout_detects_configured_project_data_waiver_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Old/half-moved/overlapping/config-prefixed waiver directories are detected cleanly."""
+    from booley.core import booley_layout
+
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    cfg = lambda a, d: f'[coverage.waivers]\nanchor = "{a}"\ndirectory = "{d}"\n'  # noqa: E731
+
+    # Old, half-moved, and collision layouts
+    booley = tmp_path / "old" / ".booley"
+    (booley / "coverage-waivers").mkdir(parents=True)
+    (booley / "booley.toml").write_bytes(
+        cfg("project_data_repository", "coverage-waivers").encode()
+    )
+    err = booley_layout.old_layout_error(booley)
+    assert err is not None and "coverage-waivers/" in err.remaining and err.moved == ()
+    assert err.destination("coverage-waivers/").pattern == "config/coverage-waivers/"
+
+    write_config(booley, cfg("project_data_repository", "coverage-waivers"))
+    (booley / "booley.toml").unlink()
+    err = booley_layout.old_layout_error(booley)
+    assert err is not None and err.remaining == ("coverage-waivers/",) and err.moved == ("config",)
+    (booley / "config" / "coverage-waivers").mkdir()
+    err = booley_layout.old_layout_error(booley)
+    assert err is not None and err.collisions == ("coverage-waivers/",)
+
+    # Overlapping old + new configs collapse to outer parent; config-prefixed is ambiguous
+    overlap = tmp_path / "overlap" / ".booley"
+    (overlap / "coverage" / "waivers").mkdir(parents=True)
+    write_config(overlap, cfg("project_data_repository", "coverage"))
+    (overlap / "booley.toml").write_bytes(
+        cfg("project_data_repository", "coverage/waivers").encode()
+    )
+    err = booley_layout.old_layout_error(overlap)
+    assert (
+        err is not None
+        and "coverage/" in err.remaining
+        and "coverage/waivers/" not in err.remaining
+    )
+
+    amb = tmp_path / "ambiguous" / ".booley"
+    write_config(amb, cfg("project_data_repository", "config/waivers"))
+    (amb / "config" / "waivers").mkdir(parents=True)
+    err = booley_layout.old_layout_error(amb)
+    assert err is not None and err.ambiguous_waiver_dirs == ("config/waivers",)
+    with pytest.raises(OldBooleyLayoutError):
+        BooleyPaths.from_ambient(amb.parent)
+
+    # Non-refused cases: rtl_repository, reserved folders, regular file, already-migrated
+    for name, anchor, directory, setup in (
+        ("rtl", "rtl_repository", "coverage-waivers", "dir"),
+        ("reserved-common", "project_data_repository", "common/waivers", "dir"),
+        ("reserved-runtime", "project_data_repository", "runtime", "dir"),
+        ("regular-file", "project_data_repository", "coverage-waivers", "file"),
+        ("migrated", "project_data_repository", "coverage-waivers", "config-dir"),
+    ):
+        case_booley = tmp_path / name / ".booley"
+        write_config(case_booley, cfg(anchor, directory))
+        target = case_booley / ("config" if setup == "config-dir" else "") / directory
+        if setup == "file":
+            target.write_bytes(b"not a dir\n")
+        else:
+            target.mkdir(parents=True, exist_ok=True)
+        assert booley_layout.old_layout_error(case_booley) is None, name
+
+
 def test_embedded_booley_source_checkout_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

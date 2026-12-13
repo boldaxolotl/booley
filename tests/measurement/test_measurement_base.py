@@ -265,7 +265,7 @@ def test_config_edits_match_booley_config_and_waiver_files() -> None:
         ),
         (),
     )
-    protected = ProtectedPaths("coverage-waivers/", (".booley", ".booley/config"))
+    protected = ProtectedPaths(("coverage-waivers/",), (".booley", ".booley/config"))
 
     old_layout = ProtectedPaths()
     assert is_config_or_waiver("booley.toml", old_layout)
@@ -284,23 +284,37 @@ def test_config_edits_match_booley_config_and_waiver_files() -> None:
     assert amber_reasons(edits, protected) == ["metrics.toml changed", "coverage waivers changed"]
 
 
-@pytest.mark.parametrize("config_dir", [".booley", ".booley/config"])
+@pytest.mark.parametrize(
+    ("config_dir", "anchor"),
+    [
+        (".booley", "rtl_repository"),
+        (".booley", "project_data_repository"),
+        (".booley/config", "rtl_repository"),
+        (".booley/config", "project_data_repository"),
+    ],
+)
 def test_protected_paths_read_the_waiver_directory_of_either_layout(
-    tmp_path: Path, config_dir: str
+    tmp_path: Path, config_dir: str, anchor: str
 ) -> None:
     from booley.measurement.base import ProtectedPaths, protected_paths
 
     repo = new_repository(tmp_path / "repo")
     write(
         repo / config_dir / "booley.toml",
-        '[project]\n[coverage.waivers]\nanchor = "rtl_repository"\ndirectory = "coverage-waivers"\n',
+        f'[project]\n[coverage.waivers]\nanchor = "{anchor}"\ndirectory = "coverage-waivers"\n',
     )
-    write(repo / "coverage-waivers" / "top.toml", "# waiver\n")
+    prefix = (
+        "coverage-waivers/" if anchor == "rtl_repository" else f"{config_dir}/coverage-waivers/"
+    )
+    write(repo / prefix / "top.toml", "# waiver\n")
     head = commit_all(repo, "custom waivers")
 
-    assert protected_paths(repo, head, None) == ProtectedPaths("coverage-waivers/", (config_dir,))
+    got = protected_paths(repo, head, None)
+    assert got == ProtectedPaths((prefix,), (config_dir,))
+    assert is_config_or_waiver(f"{prefix}top.toml", got)
+    assert amber_reasons((f"{prefix}top.toml",), got) == ["coverage waivers changed"]
     with pytest.raises(FileCommitError, match="not a file"):
-        commit_file(repo, head, "coverage-waivers")
+        commit_file(repo, head, prefix.rstrip("/"))
 
 
 @pytest.mark.parametrize(
@@ -320,10 +334,28 @@ def test_protected_paths_hold_the_config_folder_of_both_sides(
     repo = new_repository(tmp_path / "repo")
     write(repo / "top.v", "top\n")
     if base_dir is not None:
-        write(repo / base_dir / "booley.toml", "[project]\n")
+        write(
+            repo / base_dir / "booley.toml",
+            '[project]\n[coverage.waivers]\nanchor = "project_data_repository"\n'
+            'directory = "waivers-old"\n',
+        )
     base = commit_all(repo, "base")
     git(repo, "rm", "-rq", "--ignore-unmatch", ".booley")
-    write(repo / commit_dir / "booley.toml", "[project]\n")
+    write(
+        repo / commit_dir / "booley.toml",
+        '[project]\n[coverage.waivers]\nanchor = "project_data_repository"\n'
+        'directory = "waivers-new"\n',
+    )
     head = commit_all(repo, "head")
 
-    assert protected_paths(repo, head, base).config_dirs == expected
+    got = protected_paths(repo, head, base)
+    assert got.config_dirs == expected
+    expected_prefixes = (
+        (f"{commit_dir}/waivers-new/",)
+        if base_dir is None
+        else tuple(sorted((f"{base_dir}/waivers-old/", f"{commit_dir}/waivers-new/")))
+    )
+    assert got.waiver_prefixes == expected_prefixes
+    for prefix in expected_prefixes:
+        assert is_config_or_waiver(f"{prefix}x.toml", got)
+        assert amber_reasons((f"{prefix}x.toml",), got) == ["coverage waivers changed"]
