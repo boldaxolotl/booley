@@ -469,9 +469,11 @@ def cmd_query(args: argparse.Namespace) -> None:
     extract = _bwave_cmd()
 
     # --grep shortcut: list filtered by pattern (wrapper-only sugar)
-    if "--grep" in extra and (not extra or extra[0] not in _V02_CONSUMER_SUBCOMMANDS):
-        _handle_grep(extract, trace_path, extra)
-        return
+    if extra[0] not in _V02_CONSUMER_SUBCOMMANDS:
+        grep_idx = _find_grep_flag_index(extra)
+        if grep_idx is not None:
+            _handle_grep(extract, trace_path, extra, grep_idx)
+            return
 
     cmd_args = _passthrough_subcommand(extra, trace_path)
     _apply_limit_default(cmd_args)
@@ -547,13 +549,23 @@ def _query_command_tokens(extra: list[str]) -> list[str]:
     first = extra[0]
     if first.startswith("@"):
         return extra[1:]
-    if (
-        not first.startswith("-")
-        and first not in _V02_CONSUMER_SUBCOMMANDS
-        and Path(first).exists()
-    ):
+    if not first.startswith("-") and first not in _V02_SUBCOMMANDS and Path(first).exists():
         return extra[1:]
     return extra
+
+
+def _find_grep_flag_index(tokens: list[str]) -> int | None:
+    """Return the index of ``--grep`` as an option token, skipping other option values."""
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if token == "--grep":
+            return i
+        if token in _QUERY_VALUE_OPTIONS:
+            i += 2
+            continue
+        i += 1
+    return None
 
 
 def _find_retired_mode_flag(tokens: list[str]) -> tuple[str, str] | None:
@@ -589,7 +601,7 @@ def _reject_non_subcommand_query(extra: list[str]) -> None:
     if rest and rest[0] in _V02_CONSUMER_SUBCOMMANDS:
         return
     _reject_retired_mode_flag(rest)
-    if "--grep" in rest:
+    if _find_grep_flag_index(rest) is not None:
         return
     valid = ", ".join(sorted(_V02_CONSUMER_SUBCOMMANDS))
     _exit_usage(
@@ -629,9 +641,8 @@ def _passthrough_subcommand(extra: list[str], trace_path: str) -> list[str]:
     return [sub, trace_path, *rest]
 
 
-def _handle_grep(extract: list[str], trace_path: str, extra: list[str]) -> None:
+def _handle_grep(extract: list[str], trace_path: str, extra: list[str], idx: int) -> None:
     """Handle --grep shortcut: list signals filtered by pattern (v0.2 surface)."""
-    idx = extra.index("--grep")
     if idx + 1 >= len(extra):
         _exit_usage("ERROR: --grep requires a pattern argument")
     pattern = extra[idx + 1]
@@ -1715,11 +1726,11 @@ def main() -> None:
         # Rust binary so callers see the real per-subcommand flag list. Peek
         # past an optional leading @alias — the MCP tool surface always
         # prepends one, but clap doesn't care about aliases.
-        sub_idx = 1 if (extra and extra[0].startswith("@")) else 0
-        if len(extra) > sub_idx and extra[sub_idx] in _V02_SUBCOMMANDS:
-            _forward_subcommand_help(extra[sub_idx:])
+        tokens = _query_command_tokens(extra)
+        if tokens and tokens[0] in _V02_SUBCOMMANDS:
+            _forward_subcommand_help(tokens)
         elif sys.argv[1] == "query" and any(h in extra for h in _HELP_FLAGS):
-            _reject_retired_mode_flag(_query_command_tokens(extra))
+            _reject_retired_mode_flag(tokens)
             _show_query_help()
         ns = argparse.Namespace(command="query", extra=extra)
         cmd_query(ns)

@@ -341,6 +341,59 @@ def test_grep_accepts_retired_flag_name_as_pattern(tmp_path, fake_native):
     assert forwarded[:4] == ["list", str(trace), "-s", "--wave"]
 
 
+def test_v02_subcommand_with_grep_operand_not_hijacked(tmp_path, fake_native):
+    trace = _registered(tmp_path)
+
+    forwarded = _forwarded(fake_native, "@dut", "list", "-s", "--grep")
+
+    assert forwarded[:4] == ["list", str(trace), "-s", "--grep"]
+
+
+@pytest.mark.parametrize(
+    ("extra", "with_session"),
+    [(["@dut", "-s", "--grep", "foo"], True), (["-s", "--grep"], False)],
+    ids=["with-session", "without-session"],
+)
+def test_grep_option_operand_does_not_bypass_subcommand_validation(
+    tmp_path, capsys, fake_native, extra, with_session
+):
+    if with_session:
+        _registered(tmp_path)
+    fake_native.answer()
+
+    with pytest.raises(SystemExit) as exc:
+        cli.cmd_query(argparse.Namespace(extra=list(extra)))
+
+    err = capsys.readouterr().err
+    assert exc.value.code == 2
+    assert "No query subcommand specified" in err
+    assert fake_native.calls() == []
+
+
+@pytest.mark.parametrize(
+    "subcommand_args",
+    [
+        ["list", "--tree", "--help"],
+        ["value", "--at", "10", "--help"],
+        ["distance", "a", "1", "--stats", "--help"],
+    ],
+    ids=["list-tree", "value-at", "distance-stats"],
+)
+def test_query_trace_prefixed_v02_help_not_rejected_as_retired(
+    monkeypatch, tmp_path, fake_native, subcommand_args
+):
+    trace = tmp_path / "sim.fst"
+    trace.write_bytes(b"")
+    fake_native.answer()
+    monkeypatch.setattr(sys, "argv", ["bwave", "query", str(trace), *subcommand_args])
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+
+    assert exc.value.code == 0
+    assert [call.args for call in fake_native.calls()] == [subcommand_args]
+
+
 _NO_SESSION_HELP = [
     "No trace path given and no registered session",
     "bwave register SIM_DIR --as ALIAS",
