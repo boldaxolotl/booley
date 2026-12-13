@@ -287,8 +287,16 @@ class _CocotbExecution(_GeneratedMainExecution):
 
 
 class _MergeFailureExecution(_GeneratedMainExecution):
+    def __init__(self, *, oom_killed: bool = False, host_oom_kill: bool = False) -> None:
+        self._oom_killed = oom_killed
+        self._host_oom_kill = host_oom_kill
+
     def command(self, request) -> SimulationCommandResult:
-        return SimulationCommandResult(returncode=2, stderr="merge rejected an input")
+        if not self._oom_killed:
+            return SimulationCommandResult(returncode=2, stderr="merge rejected an input")
+        return SimulationCommandResult(
+            returncode=-9, oom_killed=True, host_oom_kill=self._host_oom_kill
+        )
 
 
 class _BadMergeExecution(_GeneratedMainExecution):
@@ -980,10 +988,24 @@ def test_cocotb_trace_coverage_runs_one_process_per_test_and_keeps_failed_run_da
     assert dict(result.points[0].hits_by_run) == {"run:001:increments": 1, "run:002:wraps": 2}
 
 
-def test_native_merge_tool_failure_retains_normalized_per_run_evidence(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("oom_killed", "host_oom_kill", "expected_prefix"),
+    [
+        pytest.param(False, False, "Verilator native merge failed.", id="plain"),
+        pytest.param(
+            True, False, "OOM-killed at the Sandbox's [sandbox].memory limit; ", id="sandbox_limit"
+        ),
+        pytest.param(True, True, "OOM-killed: the host ran out of memory", id="host"),
+    ],
+)
+def test_native_merge_tool_failure_retains_normalized_per_run_evidence(
+    tmp_path: Path, oom_killed: bool, host_oom_kill: bool, expected_prefix: str
+) -> None:
     request = _request(tmp_path, "reset")
 
-    result = collect(request, _MergeFailureExecution())
+    result = collect(
+        request, _MergeFailureExecution(oom_killed=oom_killed, host_oom_kill=host_oom_kill)
+    )
 
     assert result.status == "collector_error"
     assert result.runs[0].collection == "included"
@@ -991,6 +1013,8 @@ def test_native_merge_tool_failure_retains_normalized_per_run_evidence(tmp_path:
     assert len(result.points) == 1
     assert result.merge.status == "failed"
     assert [finding.code for finding in result.findings] == ["COV_NATIVE_MERGE_FAILED"]
+    assert result.findings[0].message.startswith(expected_prefix)
+    assert "Verilator native merge failed." in result.findings[0].message
 
 
 @pytest.mark.parametrize(

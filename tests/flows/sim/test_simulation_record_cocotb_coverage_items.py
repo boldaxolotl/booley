@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,7 +33,14 @@ from booley.flows.sim.record.coverage_execution import CoverageAggregateExecutor
 from booley.flows.sim.record.flow_planning import plan_coarse_simulation_record
 from booley.flows.sim.record.model import SimulationResult, create_simulation_record_plan
 from booley.flows.sim.record.projection import SIMULATION_CHECKPOINT_SCHEMA
+from booley.flows.sim.record_presentation import simulation_record_report
 from booley.flows.sim.verilator_coverage import SimulationCommandResult, SimulationRunResult
+from booley.runtime.endpoint_execution import (
+    ExecutionResult,
+    execute_endpoint,
+    job_attempt,
+    note_job_oom_kill,
+)
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetInspection
 from tests.booley_checkouts_support import isolate_git
@@ -584,6 +591,8 @@ class _CocotbHarness:
     launches: list[tuple[str, ...]]
     reported: tuple[SimulationTestOutcome, ...] | None = None
     raw: bytes | None = None  # written verbatim instead of the generated transport
+    batch_passed: bool = True
+    oom_kill: str | None = None
 
     @contextmanager
     def ordinary_group(self, _handle, names, _test_runs=None):
@@ -627,13 +636,15 @@ class _CocotbGroup:
             path.write_text(json.dumps(_transport(tests, transport_names)), encoding="utf-8")
         else:
             path.write_bytes(self._harness.raw)
+        if self._harness.oom_kill is not None:
+            note_job_oom_kill("vvp", host=self._harness.oom_kill == "host")
         return SimulationTargetOutcome(
             target="sim",
             target_identity=self._harness.handle.identity,
             toplevel="tb",
             eda_tool="icarus",
-            passed=True,
-            verdict="pass",
+            passed=self._harness.batch_passed,
+            verdict="pass" if self._harness.batch_passed else "inconclusive",
             elapsed_s=0.1,
             tests=tests,
             artifacts=(
@@ -956,3 +967,62 @@ def test_flagged_merge_ignores_test_run_completion_order(tmp_path: Path) -> None
         first.points,
         first.collection,
     )
+
+
+@pytest.mark.parametrize("kill", ["sandbox_limit", "host"])
+def test_cocotb_batch_oom_killed_with_passing_rows_names_kill_on_job_and_item(
+    tmp_path: Path, kill: str
+) -> None:
+    plan = _plan(tmp_path, kind="cocotb_batch", names=("count", "reset"), cocotb=True)
+    handle = TargetCatalog.build(tmp_path).select("sim", for_flow="sim")
+    build_root = tmp_path / "build"
+    build_root.mkdir()
+    (build_root / "simv").write_bytes(b"simulator")
+    execution = _CocotbHarness(handle, build_root, [], batch_passed=False, oom_kill=kill)
+    executor = SimulationRecordExecutor(
+        invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
+        execution_factory=lambda _options: execution,  # type: ignore[arg-type,return-value]
+    )
+    invocation = tmp_path / "reports" / "1"
+    invocation.mkdir(parents=True)
+    request = NewSimulationRecordRunRequest(
+        plan, tmp_path, invocation.parent, SimulationRecordPolicy(), invocation, _admission()
+    )
+
+    def _invoke(_r, admission):
+        del admission
+        with job_attempt(work_item=True):
+            outcome = SimulationRecord(executor).run(request)
+        return simulation_record_report((outcome,))
+
+    endpoint = SimpleNamespace(
+        admission=lambda _r: nullcontext(None),
+        invoke_endpoint=_invoke,
+        finish_execution=lambda _r, outcome: ExecutionResult(outcome.exit_code, outcome),
+    )
+
+    job = execute_endpoint(endpoint, request)  # type: ignore[arg-type]
+
+    assert job.exit_code == 2, job.outcome.report_text
+    if kill == "sandbox_limit":
+        expected_lead = (
+            "Killed for out-of-memory: the Sandbox reached its [sandbox].memory limit "
+            "and the OOM killer took work item count,reset; "
+        )
+        expected_diag = "OOM-killed at the Sandbox's [sandbox].memory limit; "
+    else:
+        expected_lead = (
+            "Killed for host out-of-memory: the host ran out of memory while the Sandbox "
+            "stayed within its [sandbox].memory limit, so work item count,reset is not retried."
+        )
+        expected_diag = "OOM-killed: the host ran out of memory"
+    assert job.outcome.report_text.startswith(expected_lead)
+    assert expected_diag in job.outcome.report_text
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
+    result = _committed_result(store)
+    for obs in result.document["observations"]:
+        assert obs["functional"] == "pass"
+        assert obs["detail"]["reason"] == ""
+    err_diags = [d for d in result.document["diagnostics"] if d["severity"] == "error"]
+    assert len(err_diags) == 1
+    assert err_diags[0]["message"].startswith(expected_diag)

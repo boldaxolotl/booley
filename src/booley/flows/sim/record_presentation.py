@@ -328,6 +328,35 @@ def _observation_reasons(view: SimulationRecordOutcomeView) -> list[str]:
     return reasons
 
 
+def _result_error_lines(outcome: SimulationRecordOutcome, reasons: Sequence[str]) -> list[str]:
+    seen = set(reasons)
+    lines: list[str] = []
+    consumed = outcome.acceptance_facts.document.get("consumed_results")
+    if not isinstance(consumed, tuple | list):
+        return lines
+    for result in consumed:
+        if not isinstance(result, Mapping):
+            continue
+        diagnostics = result.get("diagnostics")
+        if not isinstance(diagnostics, tuple | list):
+            continue
+        for item in diagnostics:
+            if not isinstance(item, Mapping) or item.get("severity") != "error":
+                continue
+            message = str(item.get("message") or "").strip()
+            if message and message not in seen:
+                seen.add(message)
+                lines.extend(f"  {part}" for part in message.splitlines())
+    return lines
+
+
+def _result_error_exit_code(outcomes: Sequence[SimulationRecordOutcome]) -> int:
+    for outcome in outcomes:
+        if _result_error_lines(outcome, ()):
+            return EXIT_ERROR
+    return 0
+
+
 def _simulation_record_report_blocks(
     outcomes: Sequence[SimulationRecordOutcome],
     coverage_records: Mapping[str, CoverageRecordMetadata],
@@ -362,6 +391,7 @@ def _simulation_record_report_blocks(
             *_simulation_record_run_directory_lines(outcome),
             *coverage_lines,
             *(f"  {reason}" for reason in reasons),
+            *_result_error_lines(outcome, reasons),
             *_simulation_record_test_run_lines(
                 selector, outcome, _effective_default_seed(default_seeds, selector)
             ),
@@ -903,8 +933,10 @@ def simulation_record_report(
     """The finished run's card: exit code, report lines (with Pre-Sim lines) and detail."""
     coverage_records = _resolved_coverage_records(outcomes)
     grades = [outcome.aggregate_grade for outcome in outcomes]
-    exit_code = _coverage_record_exit_code(outcomes, coverage_records) or max(
-        (_grade_exit_code(grade) for grade in grades), default=EXIT_SUCCESS
+    exit_code = (
+        _coverage_record_exit_code(outcomes, coverage_records)
+        or _result_error_exit_code(outcomes)
+        or max((_grade_exit_code(grade) for grade in grades), default=EXIT_SUCCESS)
     )
     detail: dict[str, object] = {
         "records": simulation_record_detail(outcomes, invocation, custom_metrics=custom_metrics)
