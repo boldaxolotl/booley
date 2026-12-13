@@ -104,8 +104,8 @@ the Doctor output; the timing table in `log.md`.
 Intent: the Dashboard reads correctly before anything has run.
 Try:
 - Runbook step 5's Dashboard for the main checkout (`/work`): with a single
-  checkout, `/` redirects directly to `/?worktree=/work`. Take the page at the
-  default size: empty Jobs list, resource figures, any notice.
+  checkout, `/` redirects directly to `/?worktree=%2Fwork`. Take the page at
+  the default size: empty Jobs list, resource figures, any notice.
 - Compare with the snapshot JSON and the Job records (runbook step 8).
 - Open it for a worktree path that does not exist, and for a relative path;
   each gets a plain error and no Jobs.
@@ -265,17 +265,17 @@ child has finished so Sandbox recreation interrupts no live work.
 Try:
 - Policy oracle and read-only mount: run
   `qa$ booley session enter -- t3 policy check /etc/t3code/policy.json` (exits
-  0) and `qa$ booley session enter -- t3 policy show` (running server loaded
-  Booley's `/etc/t3code/policy.json` with `maxRuntimeMode: "auto"`,
-  `newWorktreesStartFromOrigin = false (locked)`,
-  `worktreesDirectory = "/work/.booley/t3-worktrees" (locked)`,
+  0) and `qa$ booley session enter -- cat /etc/t3code/policy.json` (confirms
+  the mounted policy carries `maxRuntimeMode: "auto"`,
+  `newWorktreesStartFromOrigin` `false` locked,
+  `worktreesDirectory` `"/work/.booley/t3-worktrees"` locked,
   `connect: false`, `telemetry: false`, `updates.mode: "off"`,
   `allowedDrivers: ["claudeAgent", "codex"]`, and Codex instance
   `locked: true`). Confirm `/etc/t3code/policy.json` is bind-mounted read-only
-  (`findmnt -no OPTIONS /etc/t3code/policy.json` includes `ro`, and an
-  attempted write such as
-  `python3 -c 'open("/etc/t3code/policy.json", "a")'` fails with
-  `Read-only file system`).
+  (`qa$ booley session enter -- findmnt -no OPTIONS /etc/t3code/policy.json`
+  includes `ro`, and an attempted write such as
+  `qa$ booley session enter -- python3 -c 'open("/etc/t3code/policy.json", "a")'`
+  fails with `Read-only file system`).
 - UI controls: verify in Booley UI that a thread's runtime mode is capped at
   `auto` (**Full access** unavailable), a new worktree thread defaults **Start
   from remote** to off, and **Open in VS Code** is disabled.
@@ -292,15 +292,18 @@ Try:
 - Sign-in action visibility per `[agent] auth` / `[agent.auth]`: under the
   default `subscription` config, confirm both **Sign in to Claude** and **Sign
   in to Codex** appear in Booley UI project actions (matching
-  `t3 policy show`) and T3 Code's own Codex sign-in is locked off. Edit
-  `.booley/booley.toml` to mixed `[agent.auth]` (`claude = "subscription"`,
-  `codex = "api_key"`), run
+  `defaultProjectScripts` in `/etc/t3code/policy.json`) and T3 Code's own Codex
+  sign-in is locked off. Edit `.booley/booley.toml` to mixed `[agent.auth]`
+  (`claude = "subscription"`, `codex = "api_key"`), run
   `qa$ BOOLEY_SOURCE_CHECKOUT=/home/qa/booley-source booley session refresh`,
   reload the tab, and confirm only **Sign in to Claude** appears. Switch
   `.booley/booley.toml` to `[agent] auth = "api_key"`, run
-  `booley session refresh`, reload, and confirm neither sign-in action appears.
+  `qa$ ANTHROPIC_API_KEY=sk-ant-qa-placeholder BOOLEY_SOURCE_CHECKOUT=/home/qa/booley-source booley session refresh`
+  (placeholder key is for this UI-only refresh; run no Claude turn before
+  restoring `subscription`), reload, and confirm neither sign-in action
+  appears.
 - Restore and rebuild persistence: restore `.booley/booley.toml`
-  (`git checkout -- .booley/booley.toml`), run
+  (`qa$ git checkout -- .booley/booley.toml`), run
   `qa$ BOOLEY_SOURCE_CHECKOUT=/home/qa/booley-source booley session refresh`,
   then rebuild the Sandbox (`qa$ booley session up --rebuild`, redirecting
   output to a `umask 077` scratch file and filtering `'pair a browser'` per
@@ -319,8 +322,8 @@ T3 Code's own Codex sign-in unlocked, or a `subscription` login lost across
 Evidence: `ui-policy-*` screenshots (runtime-mode cap, new-thread Start from
 remote default off, disabled Open in VS Code, disabled-tool refusals in Claude
 and Codex threads, project actions under `subscription` / mixed `[agent.auth]`
-/ `api_key`) paired with `t3 policy show`, `findmnt`, write-refusal, and
-`booley auth --status` `.txt` oracle logs.
+/ `api_key`) paired with `/etc/t3code/policy.json`, `findmnt`, write-refusal,
+and `booley auth --status` `.txt` oracle logs.
 
 ### 8. terminal-output — CLI rendering in T3 Code's terminal drawer (~10 min)
 Intent: Booley's CLI output reads as well in the browser as in a desktop

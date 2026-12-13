@@ -88,11 +88,13 @@ host.
   or copies host logins (ADR 0100): after pairing in step 4 and before
   starting any Developer Agent thread, sign both Claude Code and Codex in
   inside the Sandbox via Booley UI's **Sign in to Claude** and **Sign in to
-  Codex** project actions (or `claude auth login` / `codex login
-  --device-auth` in a container terminal) and confirm with
-  `qa$ booley session enter -- booley auth --status`. Stage host credentials
-  under QA Host step 1.5 only for Projects using `api_key` (or an exported
-  `CLAUDE_CODE_OAUTH_TOKEN`).
+  Codex** project actions (or
+  `claude auth login && python -m booley.harness.incontainer_t3 post-signin` /
+  `codex login --device-auth` in a container terminal) and confirm with
+  `qa$ booley session enter -- booley auth --status`. For Projects using
+  `api_key`, export `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` in the `qa$`
+  environment (or copy `~/.config/booley/openai-api-key` for a stored Codex
+  key); for `CLAUDE_CODE_OAUTH_TOKEN`, export it in the `qa$` environment.
 - **Disk.** Follow [`qa/DISK.md`](../../DISK.md). A new `qa-host-docker`
   volume needs about 20 GiB (QA Host Measurements); a reused one needs room
   for the rebuilt layers and the RISC-V Project image.
@@ -347,7 +349,7 @@ one refresh before calling a mismatch.
 | A `measure` Job and the report it links | The run's own document by run ID (the Job record carries `run_id`): `find /work/.booley/common/measurements -name '<run_id>.json'` read with `jq .`, and its commit against `git -C <worktree> rev-parse HEAD`. Never run `booley measure` as an oracle on a commit that is not Measured: it starts a measurement |
 | Doctor | `booley doctor 2>&1 \| grep -v gitconfig-identity` |
 | Waveform Viewer rows, values, and markers | `bwave @<alias> list` for signal names and widths; `bwave @<alias> value --async --at <tick>t -s '<signal>%<radix>'` (or unit-bearing physical time) at the exact screenshot instant for cursor values; `bwave markers @<alias> list` for registered markers |
-| Booley UI managed policy and in-Sandbox sign-in | `booley session enter -- t3 policy show`, `booley session enter -- t3 policy check /etc/t3code/policy.json`, `booley session enter -- findmnt -no OPTIONS /etc/t3code/policy.json`, and `booley session enter -- booley auth --status` |
+| Booley UI managed policy and in-Sandbox sign-in | `booley session enter -- t3 policy check /etc/t3code/policy.json`, `booley session enter -- cat /etc/t3code/policy.json`, `booley session enter -- findmnt -no OPTIONS /etc/t3code/policy.json`, and `booley session enter -- booley auth --status` |
 
 A surface with no oracle is still checked against what you did. Record the
 gap in `log.md` the first time you meet it.
