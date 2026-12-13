@@ -112,10 +112,11 @@ your rules and Booley's conflict, yours win.
 
 ## Declare reviews in `reviews.toml`
 
-`reviews.toml` sits at `.booley/config/reviews.toml` in the Booley Directory.
-It lists, for each Target, the reviews Booley runs on it, so you write them
-once instead of in each request. No released version runs them yet. Without the
-file, a Project declares no reviews.
+`reviews.toml` sits at `config/reviews.toml` in the Booley Directory
+(`.booley/config/reviews.toml` at the top of your Project). It lists, for each
+Target, the reviews Booley runs on it, so you write them once instead of in
+each request. No released version runs them yet. Without the file, a Project
+declares no reviews.
 
 A Target's reviews are a `[<target>.review]` table. Its keys:
 

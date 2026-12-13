@@ -88,10 +88,11 @@ measured until you add one.
 
 ## Write `metrics.toml`
 
-`metrics.toml` sits at `.booley/config/metrics.toml` in the Booley Directory.
-It holds one table per Target and Flow, `[<target>.<flow>]`, for these Flows:
-`lint`, `sim`, `coverage`, `synth`, `fpga` and `mutation`. It can also declare
-your own simulation metrics, `[sim_metrics.<name>]`.
+`metrics.toml` sits at `config/metrics.toml` in the Booley Directory
+(`.booley/config/metrics.toml` at the top of your repository). It holds one
+table per Target and Flow, `[<target>.<flow>]`, for these Flows: `lint`, `sim`,
+`coverage`, `synth`, `fpga` and `mutation`. It can also declare your own
+simulation metrics, `[sim_metrics.<name>]`.
 
 Inside a table:
 

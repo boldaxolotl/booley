@@ -209,8 +209,8 @@ What lands, wired together and ready to run:
 - `my_ip.core`: one Target per enabled flow (`sim_my_ip`, `lint_my_ip` with
   Verilator and `-Wall`, `lint_my_ip_style` with Verible, and optionally
   `synth_my_ip` (plus SDC in physical mode), `fpga_my_ip` + XDC)
-- `.booley/config/booley.toml` and [`config/tests.toml`](TESTS.md), populated
-  rather than skeletons
+- `.booley/config/booley.toml` and [`.booley/config/tests.toml`](TESTS.md),
+  populated rather than skeletons
 
 The starter follows a completed plain `booley init`. It keeps what init
 recorded.

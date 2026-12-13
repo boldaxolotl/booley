@@ -25,9 +25,9 @@ work.
 
 ## Decision
 
-Reviews are declared per Target, in a file of their own beside
-`metrics.toml`, and produce a **Reviewed Commit**. They never take part in
-`booley measure`.
+Reviews are declared per Target, in `config/reviews.toml` beside
+`config/metrics.toml`, and produce a **Reviewed Commit**. They never take part
+in `booley measure`.
 
 - **Declared Reviews.** A `[<target>.review]` table in `reviews.toml` lists
   focuses per role (`rtl`, `tb`), a `spec` path, a `resolve` threshold

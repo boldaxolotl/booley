@@ -35,7 +35,8 @@ here to look up what a setting means and what its default is.
 
 ## booley.toml
 
-The file sits at `.booley/config/booley.toml` in the Booley Directory.
+The file sits at `config/booley.toml` in the Booley Directory
+(`.booley/config/booley.toml` at the top of your repository).
 `[project].name` is the Project's name; `booley init` shows it in its output.
 
 ### Additional Protected Inputs: `[project].protected_inputs`
@@ -383,8 +384,7 @@ The EDA tools Booley supports are listed in
 A Project can add its own tools for the Developer Agent as Python files in
 `.booley/config/mcp_tools/`. The agent discovers them and calls them like the
 built-in ones; ask it to write one. To switch one off, prefix its filename with
-`_`, for example `_project_check.py`. How they work:
-[MCP-TOOLS.md](../internals/MCP-TOOLS.md).
+`_`, for example `_project_check.py`.
 
 ## Something wrong here?
 

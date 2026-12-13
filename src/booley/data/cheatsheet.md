@@ -212,7 +212,7 @@ For FPGA Targets the `fpga` axis, not `flow_options.tool`, determines drivabilit
 ### Project Files
 
 Recognized user-owned inputs under `.booley/` live in `config/` (versioned
-Booley Config) and `common/` (shared per-Project state); generated Build Booley
+Booley Config) and `common/` (Common Booley State); generated Build Booley
 State lives under `build/`. Generated runtime state, reports, logs, worktrees,
 and managed marker files are omitted below. FuseSoC `.core` design files stay
 outside `.booley/`, beside the design sources they describe.
@@ -270,8 +270,9 @@ it.
 Offline copies of the user docs that skills cite (config, Flows, troubleshooting, Sandbox) are in `/booley-docs/<FILE>.md`.
 
 To extend the image, create `.booley/common/docker/Dockerfile` with
-`FROM booley-sandbox`, build it, then set `[sandbox].image` in
-`.booley/config/booley.toml`.
+`FROM booley-sandbox` (or `FROM booley-sandbox-riscv` when `[sandbox].image`
+selects that flavor), leave `[sandbox].image` unset for managed overlays, and
+run `booley init` or `booley session refresh` on the host.
 
 **`booley dashboard` runs in the Sandbox.**
 For parallel work, use one linked worktree per session.

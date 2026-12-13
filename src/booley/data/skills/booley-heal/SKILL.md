@@ -213,13 +213,14 @@ issue, Doctor bug, or fixable defect.
 
 `project.layout` is a hard `FAIL` that stops Doctor before later checks, reads
 no waiver file, writes nothing, and cannot be waived. Every other Booley
-command on the Project refuses until it clears.
+command on the Project refuses an old or half-moved layout until it clears.
 
-If Doctor reports a linked worktree on a pre-move branch, do not move Booley
-Config locally (that creates rename/rename conflicts on merge): rebase the
-branch onto the migrated `main` instead.
-
-Otherwise, follow Doctor's numbered steps in order:
+Always follow Doctor's numbered steps in order. If Doctor reports a linked
+worktree on a pre-move branch, do not move that worktree's Booley Config
+locally (that creates rename/rename conflicts on merge): still run any printed
+preconditions, Build Booley State deletions, and Main Booley Directory steps,
+then follow Doctor's step to rebase the branch onto the migrated `main`, and
+finish with the Doctor rerun:
 
 1. **Preconditions first:** stop or wait for any running Jobs Doctor names
    (hand off `docker stop` or host claim cleanup when inside the Sandbox), and
