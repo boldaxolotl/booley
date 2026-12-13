@@ -4,10 +4,13 @@ status: accepted
 
 # Use `.booley/` as the Booley Directory
 
-The Booley Directory is `.booley/`; its selection variable is `BOOLEY_DIR` and
-its Python interface is `booley.core.booley_dir`. Project Root retains its
-name. Aligning the on-disk name with the shared vocabulary avoids confusing
-Project Root with the directory holding Booley inputs and local state (#1361).
+The Booley Directory is `.booley/`, with Booley Config under `.booley/config/`
+(`.booley/config/booley.toml`; see
+[ADR 0111](0111-split-the-booley-directory-into-config-common-and-build.md)).
+Its selection variable is `BOOLEY_DIR` and its Python interface is
+`booley.core.booley_dir`. Project Root retains its name. Aligning the on-disk
+name with the shared vocabulary avoids confusing Project Root with the
+directory holding Booley inputs and local state (#1361).
 
 ## Decision
 
@@ -28,9 +31,9 @@ Project Root with the directory holding Booley inputs and local state (#1361).
 - **Refuse `[project].dir` in `booley.toml`.** Project-authored configuration
   must not relocate the Booley Directory across discovery, Git hooks, and
   Sandbox Issuance. Any `booley.toml` setting `[project].dir` (at the Project
-  Root, in `.booley`, or in `BOOLEY_DIR`) is refused with the file path and the
-  fix: move the Booley Directory to `.booley` at the Project Root and delete
-  the key.
+  Root, in `.booley/config/`, or in `$BOOLEY_DIR/config/`) is refused with the
+  file path and the fix: move the Booley Directory to `.booley` at the Project
+  Root and delete the key.
 - **Refuse embedded source checkouts.** A Booley source checkout at `.booley`
   is refused rather than discovered or initialized. ADR 0057's source-checkout
   separation stands; Sandbox home `~/.booley/`, XDG configuration, and caches

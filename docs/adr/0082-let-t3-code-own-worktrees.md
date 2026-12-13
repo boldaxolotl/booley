@@ -46,13 +46,15 @@ which Snapshots copy, and the **Build Booley State**, never copied). The
 common resolver reaches the Main Booley Directory via Git's common dir;
 the checkout resolver returns the active checkout's directory.
 
-Common and Build Booley State each have their own folder
+Booley Config, Common Booley State, and Build Booley State each have their own
+folder
 ([ADR 0111](0111-split-the-booley-directory-into-config-common-and-build.md)
-records why and how Projects migrate). Common Booley State lives in `common/`
-of the Main Booley Directory only, and Build Booley State in `build/` of each
-checkout. `t3-worktrees/` stays at the root, where T3's managed policy locks
-it, and counts as Common. Each of these folders ignores itself with its own
-untracked `.gitignore` of `*`, so none reaches a clone.
+records why and how Projects migrate): Booley Config lives in `config/` of each
+checkout, Common Booley State in `common/` of the Main Booley Directory only,
+and Build Booley State in `build/` of each checkout. `t3-worktrees/` stays at
+the root, where T3's managed policy locks it, and counts as Common. Each of the
+unversioned folders (`common/`, `build/`, and `t3-worktrees/`) ignores itself
+with its own untracked `.gitignore` of `*`, so none reaches a clone.
 
 Booley 0.6.0 retires `.baseline-wt-*` and pre-0.5 leftover path tables from
 classification, Git ignore, Specialist Source Isolation, trackability, and

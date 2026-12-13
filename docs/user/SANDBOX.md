@@ -250,7 +250,8 @@ doesn't know, Booley neither builds nor updates it; applying changes to it
 [takes different steps](#applying-sandbox-changes).
 
 For per-checkout preparation, such as building firmware, use
-[worktree setup hooks](CONFIG.md#worktree-setup-hooks-booleyhooks) instead of the image.
+[worktree setup hooks](CONFIG.md#worktree-setup-hooks-booleyconfighooks)
+instead of the image.
 
 <details markdown>
 <summary>With the RISC-V image</summary>

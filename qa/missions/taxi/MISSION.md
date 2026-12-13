@@ -302,9 +302,9 @@ and fail closed when a number cannot be produced.
 Depends on: areas 3-4.
 Try:
 - `booley cheat --metrics`; merge `fixtures/metrics.toml` into
-  `.booley/metrics.toml`; `booley measure --validate` is clean. Negatives, one
-  file listing all at once: an unquoted `rx_clk.fmax_mhz_min` (a `write
-  instead:` line), a relative bound, an unknown metric (lists the Flow's
+  `.booley/config/metrics.toml`; `booley measure --validate` is clean.
+  Negatives, one file listing all at once: an unquoted `rx_clk.fmax_mhz_min` (a
+  `write instead:` line), a relative bound, an unknown metric (lists the Flow's
   metrics), a table with no metric; `[defaults.synth]` alone measures nothing.
   Restore.
 - Commit, `booley measure --base <the commit that registered the tests>` (the

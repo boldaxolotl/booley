@@ -17,8 +17,8 @@ points. The mission says what to exercise; this file says exactly how.
    creates (its issued Session image tag and agent-state volume), released by
    `booley session down` then `booley projects forget --purge <project>`
    before the staged directory is deleted.
-2. Copy `<asset>/fixtures/mem_hog.py` to `.booley/mcp_tools/mem_hog.py` and
-   commit it in the Project repository.
+2. Copy `<asset>/fixtures/mem_hog.py` to `.booley/config/mcp_tools/mem_hog.py`
+   and commit it in the Project repository.
 3. Run every command through `booley session enter -- ...` from the host.
    For several Jobs at once, start each in its own host shell (backgrounded,
    its output in a file under the run directory) and note the start times.

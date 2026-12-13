@@ -26,8 +26,8 @@ Each Docker daemon serves one Booley install with fixed global managed names
 Managed paths cover generated `[sandbox].pip_requirements` (`project-substrate`
 below `wheel-overlay` in source builds, or `project-overlay` on verified GitHub
 Container Registry (GHCR) release images) and hand-written
-`.booley/docker/Dockerfile` overlays above either the wheel image or a verified
-GHCR release image. User Dockerfiles stay untouched; any arbitrary
+`.booley/common/docker/Dockerfile` overlays above either the wheel image or a
+verified GHCR release image. User Dockerfiles stay untouched; any arbitrary
 `[sandbox].image` is externally managed and compared by exact local image ID.
 
 ## Minimal provenance contract

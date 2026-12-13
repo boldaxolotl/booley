@@ -67,7 +67,7 @@ booley measure <sha> --base <sha> # measure another commit; compare with another
 booley measure --all --json       # evaluate every table after a failure; print the report as JSON
 booley measure --again            # measure again even when the commit is already Measured
 booley measure --target <name>    # measure one Target's tables only
-booley measure --validate         # check .booley/metrics.toml; measures nothing
+booley measure --validate         # check .booley/config/metrics.toml; measures nothing
 ```
 
 - `booley dashboard` serves a page and JSON on `127.0.0.1` until you stop it,

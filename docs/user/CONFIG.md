@@ -1,11 +1,11 @@
 # Configuration reference
 
-`.booley/booley.toml` holds your Project's Booley settings. This page covers the
-Project-wide ones: Project identity, extra Protected Inputs, turning Flows and
-Specialists off, Job limits, the Agent CLIs and their billing, models, Git
-submodules and worktree hooks, and how long old Flow output is kept. Settings
-for one Flow or the Sandbox live on their own pages; the table below says
-where.
+`.booley/config/booley.toml` holds your Project's Booley settings. This page
+covers the Project-wide ones: Project identity, extra Protected Inputs, turning
+Flows and Specialists off, Job limits, the Agent CLIs and their billing,
+models, Git submodules and worktree hooks, and how long old Flow output is
+kept. Settings for one Flow or the Sandbox live on their own pages; the table
+below says where.
 
 You rarely edit this file by hand. The `booley-setup` skill writes it during
 [setup](SETUP.md), and afterwards you ask the Developer Agent to change a
@@ -31,11 +31,12 @@ here to look up what a setting means and what its default is.
 | `tests.toml` | [TESTS.md](TESTS.md) |
 | `metrics.toml` | [Metric-Driven Development](METRIC-DRIVEN-DEVELOPMENT.md#write-metricstoml) |
 | `reviews.toml` | [Reviewer](REVIEWER.md#declare-reviews-in-reviewstoml) |
-| `.booley/doctor-waivers.toml` | [Doctor waivers](DOCTOR.md#doctor-waivers-doctor-waiverstoml) |
+| `.booley/config/doctor-waivers.toml` | [Doctor waivers](DOCTOR.md#doctor-waivers-doctor-waiverstoml) |
 
 ## booley.toml
 
-The file sits in the Booley Directory, `.booley/` at the top of your repository.
+The file sits at `config/booley.toml` in the Booley Directory
+(`.booley/config/booley.toml` at the top of your repository).
 `[project].name` is the Project's name; `booley init` shows it in its output.
 
 ### Additional Protected Inputs: `[project].protected_inputs`
@@ -290,15 +291,15 @@ entries to use instead.
 
 ## Worktrees
 
-### Worktree setup hooks (`.booley/hooks/`)
+### Worktree setup hooks (`.booley/config/hooks/`)
 
-Keep Project setup scripts, such as a `.booley/hooks/post-setup.sh` that builds a
-toolchain or fetches vectors, under `.booley/hooks/`. `booley worktree prepare`
-runs `post-setup` (`.sh`, `.py`, or no suffix) in the worktree, with
-`BOOLEY_WORKTREE` set to the worktree. The output is shown and logged, and a
-failure removes what the run created. Keep generated build outputs ignored by
-Git. `booley measure` runs the same hook in its checkout of the commit; see
-[Limits](METRIC-DRIVEN-DEVELOPMENT.md#limits).
+Keep Project setup scripts, such as a `.booley/config/hooks/post-setup.sh` that
+builds a toolchain or fetches vectors, under `.booley/config/hooks/`.
+`booley worktree prepare` runs `post-setup` (`.sh`, `.py`, or no suffix) in the
+worktree, with `BOOLEY_WORKTREE` set to the worktree. The output is shown and
+logged, and a failure removes what the run created. Keep generated build
+outputs ignored by Git. `booley measure` runs the same hook in its checkout of
+the commit; see [Limits](METRIC-DRIVEN-DEVELOPMENT.md#limits).
 
 When `booley session up` starts the Sandbox, it also runs the hook in the main
 checkout, before Doctor's [automatic check](DOCTOR.md#automatic-checks). The
@@ -381,9 +382,9 @@ The EDA tools Booley supports are listed in
 ### Custom MCP tools
 
 A Project can add its own tools for the Developer Agent as Python files in
-`.booley/mcp_tools/`. The agent discovers them and calls them like the built-in
-ones; ask it to write one. To switch one off, prefix its filename with `_`, for
-example `_project_check.py`. How they work: [MCP-TOOLS.md](../internals/MCP-TOOLS.md).
+`.booley/config/mcp_tools/`. The agent discovers them and calls them like the
+built-in ones; ask it to write one. To switch one off, prefix its filename with
+`_`, for example `_project_check.py`.
 
 ## Something wrong here?
 

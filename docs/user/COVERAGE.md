@@ -367,7 +367,7 @@ anchor = "project_data_repository"
 directory = "coverage-waivers"
 ```
 
-`anchor` is `project_data_repository` (the Booley Directory) or
+`anchor` is `project_data_repository` (`config/` in the Booley Directory) or
 `rtl_repository` (the RTL repository). `directory` is a relative path below it.
 
 The directory may be absent until you add the first waiver: coverage then runs

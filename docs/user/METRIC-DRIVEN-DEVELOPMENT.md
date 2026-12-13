@@ -47,8 +47,8 @@ Target Metrics is never measured and nothing here applies to it.
 ## How it works
 
 1. **You choose the metrics.** For each Target, write the ones worth
-    tracking in `.booley/metrics.toml`, once. You don't repeat them in each
-    request.
+    tracking in `.booley/config/metrics.toml`, once. You don't repeat them in
+    each request.
 2. **You ask for a Measured Commit.** End the request with "give me a
     Measured Commit".
 3. **The Developer Agent finishes the work and runs `booley measure`.**
@@ -88,10 +88,11 @@ measured until you add one.
 
 ## Write `metrics.toml`
 
-`metrics.toml` sits in the Booley Directory, `.booley/` at the top of your
-repository. It holds one table per Target and Flow, `[<target>.<flow>]`, for
-these Flows: `lint`, `sim`, `coverage`, `synth`, `fpga` and `mutation`. It can
-also declare your own simulation metrics, `[sim_metrics.<name>]`.
+`metrics.toml` sits at `config/metrics.toml` in the Booley Directory
+(`.booley/config/metrics.toml` at the top of your repository). It holds one
+table per Target and Flow, `[<target>.<flow>]`, for these Flows: `lint`, `sim`,
+`coverage`, `synth`, `fpga` and `mutation`. It can also declare your own
+simulation metrics, `[sim_metrics.<name>]`.
 
 Inside a table:
 
@@ -195,7 +196,7 @@ were reported. The warning does not change the exit status.
 
 `booley cheat --metrics` prints each Target's metrics as `metrics.toml` text,
 with the keys already quoted. Save the blocks you keep in
-`.booley/metrics.toml`, give each bound a number, and delete the rest.
+`.booley/config/metrics.toml`, give each bound a number, and delete the rest.
 
 Then commit the file: a measurement reads the `metrics.toml` committed with
 the commit it measures.
@@ -314,10 +315,10 @@ has no Base; name an earlier commit with `--base`.
   post-setup hook that calls `git` fails there.
 - The checkout holds only the commit's tracked files. An input your Project
   builds and Git ignores reaches it through the post-setup hook (see
-  [Worktree setup hooks](CONFIG.md#worktree-setup-hooks-booleyhooks)), which
-  `booley measure` runs in the checkout. Its output goes to `post-setup.log` in
-  the `measure` Job's directory; if the hook fails, the measurement stops with
-  exit status 2 and names the hook and that log.
+  [Worktree setup hooks](CONFIG.md#worktree-setup-hooks-booleyconfighooks)),
+  which `booley measure` runs in the checkout. Its output goes to
+  `post-setup.log` in the `measure` Job's directory; if the hook fails, the
+  measurement stops with exit status 2 and names the hook and that log.
 - Local results are advisory. The measurement store is writable from the
   Sandbox, and a deliberate read of the live tree by absolute path is
   possible. A run in CI is the trusted one.

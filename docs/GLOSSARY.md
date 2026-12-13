@@ -90,7 +90,8 @@ _Avoid_: Session Runtime Issuance, EDA runtime spec, provisioning issuance
 **Protected Input**:
 A file that decides how evidence is produced and is therefore a protected input:
 Project configuration, `booley.toml`, hooks, generators, Project MCP tool code
-under `mcp_tools`, and files the Project lists in `[project].protected_inputs`.
+under `config/mcp_tools/`, and files the Project lists in
+`[project].protected_inputs`.
 A Measurement reports edits to them as protected-set changes.
 _Avoid_: frozen file, locked config, Scope
 
@@ -278,9 +279,9 @@ _Avoid_: agentic MCP tool, agent, worker; optional blindness, reviewer independe
 
 **Custom Flow**:
 A project-authored Booley Flow that does not ship with Booley, implemented under
-`.booley/mcp_tools/` and discovered and invoked like the built-in Flows. It adds
-a new Flow alongside the built-ins (for example, a DRC check); it does not
-replace the EDA tool an existing Flow drives.
+`.booley/config/mcp_tools/` and discovered and invoked like the built-in Flows.
+It adds a new Flow alongside the built-ins (for example, a DRC check); it does
+not replace the EDA tool an existing Flow drives.
 _Avoid_: Custom Tool, plugin, user tool, project tool
 
 **Mutation Flow**:
