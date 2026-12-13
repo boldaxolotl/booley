@@ -203,17 +203,17 @@ Try, inside the Sandbox:
   once per helper with each redacted `<key>=<value>` subject, masks
   logins/passwords as `***` so raw dummy secrets never appear, and never
   executes the helper (no `$HOME/qa-cred-ran` file). Following Doctor's fix
-  hint, add a waiver in `.booley/doctor-waivers.toml` for one helper's
+  hint, add a waiver in `.booley/config/doctor-waivers.toml` for one helper's
   redacted `subject` and rerun `booley doctor`: the matching warning is waived
   (`~`) with the reason shown, while the other helper stays an open `!`
-  warning. Remove the temporary helpers and `.booley/doctor-waivers.toml` and
-  confirm `booley doctor` is clean.
+  warning. Remove the temporary helpers and `.booley/config/doctor-waivers.toml`
+  and confirm `booley doctor` is clean.
 - `[agent.git]` commit identity: on a disposable branch with `[agent.git]`
   unset (if Setup configured `[agent.git]`, save it, remove it from
-  `.booley/booley.toml`, run `booley session refresh` on the host, and
+  `.booley/config/booley.toml`, run `booley session refresh` on the host, and
   re-enter the Sandbox first), confirm an empty commit carries
   `Dev <dev@localhost>` and plain `booley doctor` is clean. Set `[agent.git]`
-  (`name` and `email`) in `.booley/booley.toml` and run `booley doctor`
+  (`name` and `email`) in `.booley/config/booley.toml` and run `booley doctor`
   before recreating the Sandbox: it warns `sandbox.git-identity-override`
   and names the fix. Run `booley session refresh` on the host, then back in
   the Sandbox confirm `booley doctor` is clean and a disposable empty commit
@@ -224,8 +224,8 @@ Try, inside the Sandbox:
   `GIT_AUTHOR_*`/`GIT_COMMITTER_*` still override `[agent.git]`, and confirm
   `env -u GIT_CONFIG_COUNT booley doctor` triggers
   `sandbox.git-identity-override` naming the foreign identity. Unset the
-  temporary global gitconfig entries, restore `.booley/booley.toml`, drop
-  the disposable branch, run `booley session refresh` on the host, and
+  temporary global gitconfig entries, restore `.booley/config/booley.toml`,
+  drop the disposable branch, run `booley session refresh` on the host, and
   confirm inside the Sandbox that `booley doctor` is clean with no waivers.
 Look for: unmasked logins or passwords in Doctor output, executed credential
 helpers, a waiver hiding an unmatched helper, commits ignoring `[agent.git]` or
