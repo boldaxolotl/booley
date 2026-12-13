@@ -60,7 +60,7 @@ def test_coverage_context_prefers_checkout_local_project_data(tmp_path, monkeypa
 
     context = coverage_flow_context.coverage_project_context(checkout)
 
-    assert context.project_data_repository == local_project_data
+    assert context.project_data_repository == local_project_data / "config"
 
 
 def test_preflight_resolves_full_suite_without_creating_artifacts(tmp_path: Path) -> None:

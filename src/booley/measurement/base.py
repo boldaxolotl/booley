@@ -227,20 +227,23 @@ def changed_files(repository: Path, base: str, commit: str) -> ChangedFiles:
 
 @dataclass(frozen=True)
 class ProtectedPaths:
-    """Which paths of a diff are Protected Inputs: the waiver prefix and each config folder.
+    """Which paths of a diff are Protected Inputs: waiver prefixes and each config folder.
 
-    ``config_dirs`` holds where the measured commit and its Base keep their Booley
-    Config, so a diff across the move to ``.booley/config`` protects both layouts.
+    ``config_dirs`` and ``waiver_prefixes`` hold where the measured commit and its Base
+    keep their Booley Config and configured coverage waivers, so a diff across the move
+    to ``.booley/config`` protects both layouts.
     """
 
-    waiver_prefix: str | None = None
+    waiver_prefixes: tuple[str, ...] = ()
     config_dirs: tuple[str, ...] = (BOOLEY_DIR_NAME,)
 
 
 def _waiver_prefix(repository: Path, commit: str, config_dir: str | None) -> str | None:
     """Configured waiver directory prefix for *commit*, or None if unset or unreadable."""
     names = (
-        ("booley.toml",) if config_dir is None else (f"{config_dir}/booley.toml", "booley.toml")
+        ("booley.toml",)
+        if config_dir is None
+        else (f"{config_dir}/booley.toml", f"{config_dir}/pipeline.toml", "booley.toml")
     )
     raw: bytes | None = None
     for name in names:
@@ -256,26 +259,35 @@ def _waiver_prefix(repository: Path, commit: str, config_dir: str | None) -> str
         config = parse_coverage_waiver_config(tomllib.loads(raw.decode("utf-8")))
     except (UnicodeDecodeError, ValueError):
         return None
-    if config is None or config.anchor != "rtl_repository":
+    if config is None:
         return None
-    return f"{config.directory.rstrip('/')}/"
+    directory = config.directory.rstrip("/")
+    if config.anchor == "rtl_repository":
+        return f"{directory}/"
+    return f"{config_dir or BOOLEY_DIR_NAME}/{directory}/"
 
 
 def protected_paths(repository: Path, commit: str, base: str | None) -> ProtectedPaths:
     """The protected paths of a diff from *base* (None: no Base) to *commit*, read from Git.
 
-    The waiver prefix is the commit's; the config folders are the commit's and the Base's,
+    Both waiver prefixes and config folders come from the commit and the Base,
     ``.booley`` for a side that holds no Booley Config.
     """
     commit_dir = commit_config_dir(repository, commit)
     sides = {commit_dir or BOOLEY_DIR_NAME}
+    prefixes: set[str] = set()
+    if (commit_prefix := _waiver_prefix(repository, commit, commit_dir)) is not None:
+        prefixes.add(commit_prefix)
     if base is not None:
-        sides.add(commit_config_dir(repository, base) or BOOLEY_DIR_NAME)
-    return ProtectedPaths(_waiver_prefix(repository, commit, commit_dir), tuple(sorted(sides)))
+        base_dir = commit_config_dir(repository, base)
+        sides.add(base_dir or BOOLEY_DIR_NAME)
+        if (base_prefix := _waiver_prefix(repository, base, base_dir)) is not None:
+            prefixes.add(base_prefix)
+    return ProtectedPaths(tuple(sorted(prefixes)), tuple(sorted(sides)))
 
 
 def _is_waiver_path(path: str, protected: ProtectedPaths) -> bool:
-    if protected.waiver_prefix is not None and path.startswith(protected.waiver_prefix):
+    if any(path.startswith(prefix) for prefix in protected.waiver_prefixes):
         return True
     return path.startswith(
         (_WAIVER_DIR, *(f"{directory}/{_WAIVER_DIR}" for directory in protected.config_dirs))

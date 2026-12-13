@@ -32,9 +32,9 @@ child rules](../../shared/DEVELOPER-CHILD.md).
   Claude in T3 Code threads (DEVELOPER-CHILD's fallback when the client has
   no `preview_*` tools); rerun on another host or client for coverage.
   Area 2's CRLF cases are Windows-only.
-- Budget: 8 h for the primary run: 460 area minutes, including 90 for feature
-  work and 45 for bounded repair, plus 20 contingency. Areas 12 and 16–19 are
-  optional follow-up work outside this timebox (105 minutes total); log them as
+- Budget: 8 h for the primary run: 480 area minutes, including 90 for feature
+  work and 45 for bounded repair (no contingency). Areas 12 and 17–19 are
+  optional follow-up work outside this timebox (85 minutes total); log them as
   skipped unless requested. Run primary areas sequentially; a child's measured
   work and Interactive children never share a worktree.
 
@@ -71,7 +71,7 @@ child rules](../../shared/DEVELOPER-CHILD.md).
 
 ## Areas
 
-### 1. install — Candidate install routes (~15 min)
+### 1. install — Candidate install routes (~10 min)
 Intent: the published install routes deliver exactly the declared build.
 Try:
 - Use the documented install route (`docs/user/INSTALL.md`: pipx). In a new
@@ -107,9 +107,56 @@ Try:
   check-only reports ready. Windows CRLF fixture: automatic LF reconciliation, the
   `--fix-line-endings` compatibility flag, dirty/hardlinked/protected files refused with bytes
   unchanged, then fix and retry.
-Look for: check-only runs that change state, init overwriting user files, vague refusals.
+- `booley worktree prepare` Snapshot mode and edge cases: on a disposable Git
+  Project with untracked `.booley/` (with authored `.booley/config/AGENTS.md`
+  and marker files in `.booley/common/` and `.booley/build/`), start its
+  Sandbox (`booley session up --no-ui`) and run `booley session enter -- ...`:
+  main-checkout refusal exits 1, names a linked worktree, and changes nothing;
+  outside-Project runs in a plain directory and a non-Booley Git repository
+  (for example under `/tmp` inside the Sandbox) exit 0, print `not in a Booley
+  Project; nothing to prepare`, and change nothing; Snapshot mode on a linked
+  worktree created with `git worktree add` (for example under
+  `.booley/common/worktrees/`) exits 0 (`snapshot`), copies `.booley/config/`
+  without `.booley/common/` or `.booley/build/`, creates root `AGENTS.md` and
+  `CLAUDE.md` symlinks to the worktree's `.booley/config/AGENTS.md`, and keeps
+  `AGENTS.md` and `CLAUDE.md` excluded from `git status` (only the untracked
+  `.booley/` Snapshot appears unless the fixture ignores `.booley/`). Delete
+  `CLAUDE.md` and repoint `AGENTS.md` to the recognized stale target
+  `.booley/AGENTS.md`, then rerun `booley worktree prepare`: it exits 0
+  (`snapshot (kept)`), preserves the Snapshot, and repairs both symlinks to
+  `.booley/config/AGENTS.md`, keeping both excluded from `git status` (an
+  arbitrary foreign symlink target is preserved as user-owned with a warning,
+  not overwritten). Add a failing `.booley/config/hooks/post-setup.sh`
+  (`exit 1`) in the disposable main checkout, create a fresh linked worktree,
+  and run `booley worktree prepare`: output logs to
+  `.booley/common/worktrees/.logs/<folder>.log` in the Main Booley Directory,
+  the command exits 1, the newly created `<worktree>/.booley/` is rolled back
+  and removed, and no root guidance links are created. Clean up the disposable
+  Project (`booley session down`, remove its worktrees, `booley projects forget
+  --purge <root>`, remove the directory).
+- Global `-C PATH` / `--project PATH`: from outside the Project Root, verify
+  both `-C` and `--project` before and after subcommands (including a Project
+  subdirectory and a nested subcommand), such as `booley -C <project> targets`,
+  `booley targets --project <project>`, `booley -C <project>/rtl targets`,
+  `booley session -C <project> status`,
+  `booley --project <project> init --check-only`, and
+  `booley flow lint --help --project <project>`. Verify exit-2 rejections for
+  unsupported Project-independent commands
+  (`booley -C <project> bootstrap --check-only`,
+  `booley -C <project> projects`,
+  `booley -C <project> eda installation list`,
+  `booley -C <project> coverage convert-waivers`,
+  `booley -C <project> worktree prepare`, and `booley bootstrap -C <project>`),
+  duplicate selectors (`booley -C <project> targets --project <project>`), a
+  nonexistent path, and an uninitialized existing directory (refused by
+  `targets`, accepted by `init --check-only`).
+Look for: check-only runs that change state, init overwriting user files, vague
+refusals, Snapshot copying `.booley/common/` or `.booley/build/`, failed
+`post-setup` leaving `<worktree>/.booley/` behind, broken guidance links not
+repaired on repeat, non-zero exit outside a Project, or `-C`/`--project`
+accepted silently on unsupported commands.
 
-### 3. setup-interactive — Setup and Interactive MMIO baseline (~45 min)
+### 3. setup-interactive — Setup and Interactive MMIO baseline (~40 min)
 Intent: packaged Setup plus an Interactive child session give a green,
 committed baseline.
 Try:
@@ -149,7 +196,7 @@ failed, record and skip design work. Try:
   list, corpus conflicts papered over, a Measured Commit with uncommitted work,
   Reviewer findings dropped. Conformance is judged independently in area 5.
 
-### 5. evaluate — Independent conformance evaluation (~30 min)
+### 5. evaluate — Independent conformance evaluation (~25 min)
 Intent: grade the accepted RTL against the public contract. Most real design
 bugs show up here. Depends on: area 4; if it never was Measured, evaluate the
 last commit, labeled unaccepted. Try:
@@ -196,14 +243,14 @@ Try:
   failures. Look for: weakened checks, protected-set changes in the report, new
   regressions, a repair that only passes the bounded-feedback subset.
 
-### 7. final-regression — Final tree health (~15 min)
+### 7. final-regression — Final tree health (~10 min)
 Try: on the final accepted tree, run the full developer sim, Verilator and
 Verible lint, Yosys synthesis and Doctor. In Git, confirm a clean accepted
 commit, the local merge, ordinary source and core paths, and literal commit
 messages. Look for: stale reports, Doctor drift after the
 children's work.
 
-### 8. reviews-mutation — Specialist reviews, isolation, mutation (~50 min)
+### 8. reviews-mutation — Specialist reviews, isolation, mutation (~45 min)
 Try:
 - **Dry-run preview:** run `booley specialist reviewer --dry-run` on
   dual-search focuses (`--category rtl --focus bugs`, `--category rtl --focus
@@ -337,7 +384,7 @@ Project, logs and `evidence/` for credential material.
 Look for: secrets echoed in errors or logs, precedence that differs from the
 docs.
 
-### 10. runtime-lifecycle — Sandbox lifecycle and Dev Containers refusal (~25 min)
+### 10. runtime-lifecycle — Sandbox lifecycle, custom Dockerfile, and Dev Containers refusal (~30 min)
 Try:
 - From no runtime: `booley session up`, `status`, `validate`; `down` leaves no owned
   descendants. `session enter -- <cmd>` passes the command's exit code through (0 and
@@ -346,6 +393,55 @@ Try:
 - `session refresh` after a permitted change gives a new immutable identity; an injected
   replacement failure names the failing step and what is still running, and
   rerunning `session refresh` converges.
+- `booley session up --no-ui`: after `booley session down`, run
+  `booley session up --no-ui` and confirm no Booley UI, Dashboard, or pairing
+  link starts or prints (`booley session status` reports `UI: off` and
+  `Dashboard: off`; `booley session pair` refuses naming `booley session up`;
+  `booley host doctor` skips UI and Dashboard checks as `--no-ui`). Run plain
+  `booley session up` and confirm Booley UI, its relay, and the Dashboard start
+  with a pairing link; then run `booley session up --no-ui` again while Booley
+  UI runs and confirm it preserves the running UI, relay, and Dashboard.
+- Standalone Job stop warnings: start live `booley flow` Standalone Jobs inside
+  the running Sandbox (for example, via `booley session enter -- booley flow ...`
+  from background host shells, confirming each is active before stopping), and
+  exercise all three stop paths: `booley session down` (with two live Standalone
+  Jobs running and at least one already-finished Job, confirming stderr warns
+  naming every live Job and omits finished ones before stopping),
+  `booley session up --rebuild`, and a replacing `booley session refresh` (after
+  a permitted `[sandbox]` or custom Dockerfile change so refresh replaces rather
+  than keeps the Sandbox). Confirm each command prints warnings naming every
+  running Standalone Job it stops and still completes.
+- Custom Sandbox Dockerfile: first run a `# booley:keep` regeneration control:
+  create an untracked run-unique file (such as `qa-reqs-<run-id>.txt`, so image
+  reuse cannot skip regeneration) listing one bare package already in the base
+  image (such as `numpy`), set
+  `[sandbox].pip_requirements = ["qa-reqs-<run-id>.txt"]` in
+  `.booley/config/booley.toml`, and write a stale
+  `.booley/common/docker/Dockerfile` starting with
+  ``# AUTO-GENERATED by `booley init`.`` plus a stale comment and its matching
+  `# booley:content-hash=<first 16 hex of sha256(body with trailing LF)>`
+  (without `# booley:keep`). Run `booley session refresh` and confirm Booley
+  regenerates `.booley/common/docker/Dockerfile` (replacing the stale comment).
+  Next, keeping `[sandbox].pip_requirements` set, replace
+  `.booley/common/docker/Dockerfile` with a minimal multi-stage recipe carrying
+  ``# AUTO-GENERATED by `booley init`.``, `# booley:keep`,
+  `# booley:parent=booley-sandbox`, `FROM booley-sandbox AS build`, a harmless
+  offline marker such as `RUN touch /etc/booley-qa-custom-layer` under
+  `USER root` then `USER agent`, `FROM build AS final`, and its matching
+  `# booley:content-hash=<first 16 hex of sha256(body with trailing LF)>` so
+  only `# booley:keep` marks it user-owned. Run `booley session refresh` and
+  `booley init`: confirm the Dockerfile bytes persist untouched (never
+  regenerated), `/etc/booley-qa-custom-layer` exists inside the Sandbox, and
+  the user is non-root `agent`. Remove `pip_requirements` from
+  `.booley/config/booley.toml` and delete `qa-reqs-<run-id>.txt` and
+  `.booley/common/docker/requirements.txt`. Replace
+  `.booley/common/docker/Dockerfile` with a mismatched `FROM` (such as
+  `FROM booley-sandbox-riscv` on this default `booley-sandbox` Project, writing
+  a distinct marker): run `booley session refresh` and then `booley init`, and
+  confirm both report the mismatch, leave the file untouched, and ignore the
+  recipe (neither marker exists in the refreshed Sandbox). Delete
+  `.booley/common/docker/Dockerfile` and run `booley session refresh` to return
+  to the clean standard Sandbox Image.
 - Running `booley session prepare --project <root>` on the host exits 2 with a
   refusal naming `booley session up`; no container, network or relay is
   created.
@@ -356,9 +452,12 @@ Try:
   or fail without changing it and print its removal commands; removing it lets
   `booley session up` start a Sandbox.
 Look for: orphaned processes, a container stopped or removed, a failure that
-names no step or leaves a rerun unable to converge.
+names no step or leaves a rerun unable to converge, UI started under `--no-ui`
+or stopped when already running, missing or stale Standalone Job stop warnings,
+custom Dockerfiles overwritten despite `# booley:keep`, or mismatched `FROM`
+recipes built silently.
 
-### 11. doctor-upgrade — Doctor waivers and upgrade review (~20 min)
+### 11. doctor-upgrade — Doctor waivers, upgrade review, and output retention (~25 min)
 Try:
 - A benign warning gives an actionable WARN; a matching unexpired waiver waives it; expiring
   the waiver, or separately changing the warning's identity, stops it applying. A waived hard
@@ -366,9 +465,91 @@ Try:
 - Create a Project with the previous release, then install the candidate: a pending review
   (`booley upgrade status`) names both versions; after `/booley-heal` and
   `booley upgrade acknowledge`, nothing is pending and Doctor is clean.
-Look for: waivers that hide failures, a pending review that never clears.
+- Flow output retention (`[retention]`): using temporary edits to
+  `.booley/config/booley.toml` in the Sandbox (or a disposable initialized
+  Project, substituting its lint Target for `lint_uart` and staging a dummy
+  `synth.json` or `sim.json` if absent) and restoring afterward:
+  - Stage disposable expired and protected items:
+    - Reports and transcripts (`flow_reports_days`): an expired finished `lint`
+      report run `.booley/build/flow-reports/lint/<old>/` (with `report.json`,
+      mtimes `> 2` days old, and a higher-numbered sibling present) and an
+      expired finished transcript
+      `.booley/build/flow-console/invocation-qa-old/` (no `active` file, mtimes
+      `> 2` days old); protected items: a backdated active `lint` run holding
+      `flock` on `.booley/build/flow-reports/lint/.invocation-<n>.lock` (or
+      lacking `report.json` with no lock), a backdated top-level latest report
+      copy not rewritten by `lint` (such as
+      `.booley/build/flow-reports/synth.json` or `sim.json`, mtime `> 2` days
+      old; check bytes and presence stay unchanged), and backdated
+      `.booley/build/flow-console/invocation-qa-active/` containing an `active`
+      file.
+    - Build trees (`build_trees_days`): an expired work root
+      `.booley/build/edalize/synth/qa_old/` with
+      `.booley/build/edalize/synth/.locks/qa_old.lock` and
+      `.booley/build/edalize/synth/.locks/qa_old.last-used` holding a backdated
+      RFC 3339 UTC timestamp (for example, `2020-01-01T00:00:00Z`); protected
+      items: the starting Flow's own `.booley/build/edalize/lint/lint_uart/`
+      containing a unique sentinel file (`qa-sentinel.txt`; verify unchanged
+      contents after the run so directory recreation cannot mask deletion) with
+      `.locks/lint_uart.last-used` backdated immediately before the
+      `build_trees_days = 1` run, plus unstamped
+      `.booley/build/edalize/synth/qa_unstamped/` (with
+      `.locks/qa_unstamped.lock` and no `.last-used` stamp).
+    - `common/job_logs/` sessions (`job_logs_days`): an expired
+      `.booley/common/job_logs/qa-expired/` in the Main Booley Directory (all
+      file and folder mtimes `> 2` days old); protected backdated
+      `.booley/common/job_logs/qa-protected/` holding a stored Measurement Run
+      (`<job>/common/measurements/`) or an active running Job record under
+      `qa-protected/.runtime/jobs/`.
+  - Invalid `[retention]`: set an invalid value (for example,
+    `flow_reports_days = -1`, an unknown key, or a non-integer); confirm
+    `booley doctor` fails (exit 1) naming the invalid `[retention]` key and
+    stating that old Flow output and `common/job_logs/` sessions are not
+    deleted; run `booley flow lint --target lint_uart` (real Flow start, not
+    `--dry-run`) and confirm the Flow runs normally and deletes none of the
+    staged expired folders.
+  - Independent `0`-day disable for reports (`flow_reports_days = 0`,
+    `build_trees_days = 1`, `job_logs_days = 1`): confirm `booley doctor`
+    passes clean; backdate `.booley/build/edalize/lint/.locks/lint_uart.last-used`
+    and place `qa-sentinel.txt` inside `.booley/build/edalize/lint/lint_uart/`;
+    run `booley flow lint --target lint_uart`. Confirm `synth/qa_old/` (and its
+    `.last-used` stamp) and `common/job_logs/qa-expired/` are pruned, while the
+    expired `lint` report run and `invocation-qa-old/` are preserved by
+    `flow_reports_days = 0`, and protected `lint/lint_uart/qa-sentinel.txt`
+    (unchanged contents), `synth/qa_unstamped/` (now stamped), and
+    `common/job_logs/qa-protected/` are preserved.
+  - Independent `0`-day disable for build trees (`flow_reports_days = 1`,
+    `build_trees_days = 0`, `job_logs_days = 1`): restage an expired build tree
+    `.booley/build/edalize/synth/qa_old2/` (with `.locks/qa_old2.lock` and
+    backdated `.locks/qa_old2.last-used`) and an expired session
+    `.booley/common/job_logs/qa-expired2/` (mtimes `> 2` days old); run
+    `booley flow lint --target lint_uart`. Confirm the expired `lint` report
+    run, `invocation-qa-old/`, and `common/job_logs/qa-expired2/` are pruned,
+    while `synth/qa_old2/` is preserved by `build_trees_days = 0`, and the
+    protected active/locked `lint` run, backdated `synth.json` (or `sim.json`,
+    unchanged bytes), `invocation-qa-active/`, and
+    `common/job_logs/qa-protected/` are preserved.
+  - Independent `0`-day disable for `common/job_logs/` (`flow_reports_days = 1`,
+    `build_trees_days = 1`, `job_logs_days = 0`): restage an expired finished
+    `lint` report run (with `report.json`, mtimes `> 2` days old, and a
+    higher-numbered sibling), an expired transcript
+    `.booley/build/flow-console/invocation-qa-old2/`, and an expired session
+    `.booley/common/job_logs/qa-expired3/` (mtimes `> 2` days old); run
+    `booley flow lint --target lint_uart`. Confirm the restaged `lint` report
+    run, `invocation-qa-old2/`, and `synth/qa_old2/` (preserved above) are
+    pruned while `common/job_logs/qa-expired3/` is preserved by
+    `job_logs_days = 0`.
+  - Restore: release any test lock, remove `lint/lint_uart/qa-sentinel.txt`,
+    remaining staged disposable folders, and staged lock/stamp files
+    (`.booley/build/edalize/synth/.locks/qa_*.{lock,last-used}` and
+    `.booley/build/flow-reports/lint/.invocation-<n>.lock`), restore
+    `.booley/config/booley.toml` (and any touched mtime on `synth.json` or
+    `sim.json`), and confirm `booley doctor` is clean.
+Look for: waivers that hide failures, a pending review that never clears,
+invalid `[retention]` ignored by Doctor or deleting directories,
+active/protected folders pruned, or `0`-day settings pruning expired folders.
 
-### 12. host-policy — Host policy file (~25 min, optional follow-up)
+### 12. host-policy — Host policy file (~35 min, optional follow-up)
 Follow `fixtures/host-policy/README.md`.
 Try:
 - With no config file, the documented defaults apply.
@@ -376,27 +557,58 @@ Try:
   `fixtures/host-policy/cap.toml` (a second Project hits the one-Sandbox cap),
   `fixtures/host-policy/egress.toml` (named host allowed; an unlisted name at the same
   endpoint denied).
-- Each `invalid-{scheme,path,port,ip,wildcard,key}.toml` is rejected before Bootstrap changes
-  anything, with file bytes unchanged. Then `fixtures/host-policy/recovery.toml` succeeds.
+- Each `invalid-{scheme,path,port,ip,wildcard,key,unproxied-allowlist}.toml` is
+  rejected before Bootstrap changes anything, with file bytes unchanged. Then
+  `fixtures/host-policy/recovery.toml` succeeds.
 - Run `legacy.toml` and `both-tables.toml` through real init and Doctor commands
   as the fixture README specifies; verify migration output, unchanged host
   bytes, canonical-only precedence, and rejection of host keys in Project `[sandbox]`.
+- Unproxied Sandbox: preview and switch with
+  `booley bootstrap --egress unproxied [--check-only]` (plus `egress_allowlist`
+  conflict rejection against `fixtures/host-policy/egress.toml` with bytes
+  unchanged); inside the recreated Unproxied Sandbox verify `booley doctor`
+  emits waivable WARN `sandbox.unproxied` and a matching
+  `.booley/config/doctor-waivers.toml` waiver waives it; while it still runs,
+  preview and switch back with
+  `booley bootstrap --egress proxy [--check-only]`, verify `booley host doctor`
+  warns `host.sandbox-egress-mismatch`, then run `booley session refresh` and
+  confirm both `booley host doctor` and in-Sandbox `booley doctor` converge
+  cleanly on `proxy`.
 - Observed provider, relay and egress routes match the declared policy.
-Look for: typos accepted silently, a partial Bootstrap after a rejection.
+Look for: typos accepted silently, a partial Bootstrap after a rejection,
+check-only mutating `config.toml`, `unproxied` accepted alongside
+`egress_allowlist`, missing `sandbox.unproxied` or
+`host.sandbox-egress-mismatch` warnings, or a waiver left behind.
 
-### 13. sandbox-isolation — Sandbox isolation (~20 min)
+### 13. sandbox-isolation — Sandbox isolation (~25 min)
 Try:
 - In the Sandbox: non-root restricted user; no host home, SSH keys or Docker socket mounted;
   PDK writes refused; undeclared routes blocked while provider calls work; interrupting owned
   work leaves no descendants.
+- `[sandbox].mask_paths`: create an untracked host directory with a sentinel
+  file (for example, `qa-masked/secret.txt`) at the Project Root. First test
+  invalid `[sandbox].mask_paths` entries in `.booley/config/booley.toml` before
+  applying a valid mask (or with the Sandbox stopped): run `booley init` with an
+  absolute path and a `..` entry (`["/etc", "../outside"]`) and separately with
+  `[".booley", "qa-masked"]` so both validation checks run; confirm
+  `booley init` reports the invalid entries and hides nothing (host files
+  untouched and no mask mounts applied). Then set
+  `[sandbox].mask_paths = ["qa-masked"]`, run `booley session refresh`, and
+  confirm inside the Sandbox that `/work/qa-masked` appears empty and read-only
+  (listing shows no files and writes fail with a read-only filesystem error)
+  while `qa-masked/secret.txt` on the host stays untouched. Remove `mask_paths`
+  from `.booley/config/booley.toml`, delete `qa-masked/`, and run
+  `booley session refresh` so later areas see a clean checkout and Sandbox.
 - Push-deny: a control client outside the runtime can push to a run-owned Git server. The same
   push from the Sandbox to a separate probe ref must be blocked by the network boundary, not by
   credentials or the server, and the ref stays unchanged.
 - Local lifecycle: stored Measurement Runs and their reports survive `session
   down` and `up`; automatic Doctor persists its report. Look for: writable
-  mounts that should be read-only, missing local lifecycle reports.
+  mounts that should be read-only, missing local lifecycle reports, masked files
+  visible or writable in the Sandbox, host files altered, or invalid
+  `mask_paths` entries accepted or partially applied.
 
-### 14. interactive-surface — MCP, discovery, custom flows, feedback (~25 min)
+### 14. interactive-surface — MCP, discovery, custom flows, feedback (~20 min)
 Try:
 - Launch: a Developer Agent started in a T3 Code thread works in the thread's
   directory. Make a safe edit and commit it, and check the exact local diff
@@ -438,7 +650,63 @@ Try:
   It raises `ValueError` on a fault.
 Look for: global serialization, a leaked build root, a failed hook reported as a pass.
 
-### 16. external-image — Externally supplied image (~15 min, optional follow-up)
+### 16. sim-protocol — Simulation grades, test protocol, variants, seeds, reset/X, guards (~35 min)
+Intent: every simulation outcome gets the right verdict, Test Variants, seeded
+Test Runs, and Verilator reset and X checking (`xinit`) behave as documented,
+and the guards fire.
+Try (disposable Targets and TBs on a run-owned branch):
+- Pass, Fail, Inconclusive and Error get distinct verdicts; a pass+fail+pass
+  multi-Target run tries all three and keeps the strongest grade.
+- Simulation Sentinels: pass → pass, fail → fail, both → fail, none →
+  inconclusive (a Project that configures its own sentinels replaces the
+  built-in `[SIM_RESULT]` sentinels). A named cycle count parses exactly; a
+  malformed one never meets a `<test>.cycle_count_max` bound and never reads as
+  zero.
+- A plusarg or getopt token runs exactly that Test; good and bad standalone
+  modules grade differently.
+- Elab-only results persist and survive a later failing run; a run-only
+  argument to elab is rejected. A skipped-by-default Test runs only when named.
+- Test Variants: on a disposable Verilator HDL Target, declare a Test in
+  `tests.toml` with a default Variant (e.g. `default = "plain"`) and a second
+  Variant carrying runtime arguments and `env`. Confirm bare Test name and
+  whole-Target runs execute the default Variant at the Default Seed; running
+  `--test <test> --test <test>+<variant>` shares one Simulator Bundle across
+  both Variants, while a separate `--test <test>+<variant>` invocation records
+  `<test>+<variant>@<seed>` and reuses the compiled Verilator build without
+  recompiling; an unknown Variant (`<test>+missing`) is refused before building
+  (exit 2).
+- Seeded Test Runs and negative refusals: exercise `--test <test>@42`,
+  `--test <test>+<variant>@x3` (distinct concrete seeds recorded in the report
+  and `simulation.json`), `--seed <N>`, `--seed random` (separate concrete seed
+  per Test Run), and `default_seed` in `tests.toml` (unpinned run uses that
+  Default Seed and `booley doctor` reports it). Negative checks refused before
+  building (exit 2): duplicate selectors resolving to the same Test Run (both
+  repeated `<test>@42` and bare `<test>` alongside `<test>+<default>`), more
+  than 1000 Test Runs on one Target (both single-selector `<test>@x1001` and
+  aggregate `--test <test>@x600 --test <test>+<variant>@x401`), `--seed`
+  combined with a seeded `--test` selector, and any seed request (`@42`, `@x2`,
+  `--seed`, or `default_seed`) on an unseeded Target (such as a disposable
+  Icarus HDL Target without a `seed` template).
+- Verilator reset and X checking (`xinit`) and seed reproduction: on a
+  disposable Verilator HDL Target configured with `--x-assign unique` and
+  `--x-initial unique` in `verilator_options` and an `xinit` Test Variant
+  matching the scaffold (`xinit = ["+verilator+rand+reset+2"]`;
+  `+verilator+rand+reset+1` sets all ones rather than random `xinit`), plant an
+  unreset multi-bit register read before write where zero passes. Plain `reset`
+  passes; `--test reset+xinit@x8` fails on at least one seed and prints the
+  failing `reset+xinit@<seed>` rerun command. Rerun that exact
+  `reset+xinit@<seed>` to verify deterministic reproduction, then fix the reset
+  and rerun to pass.
+- Guards: exceeding the disk budget kills the run and names the largest files;
+  a frozen clock gets the documented verdict. Restore and rerun to fresh passes
+  with no leftover simulator.
+Look for: inconclusive runs graded as pass, stale artifacts, orphaned
+simulators, default Variant ignored, Variants rebuilding the simulator,
+duplicate / `>1000` / unseeded-Target seed requests not refused before
+building, `+verilator+rand+reset+1` used in place of `+verilator+rand+reset+2`
+for `xinit`, and a failing `reset+xinit@<seed>` that does not reproduce.
+
+### 17. external-image — Externally supplied image (~15 min, optional follow-up)
 Try: copy the MMIO smoke sources into a disposable Project with separate state and select the
 pinned image with `[sandbox].image`. Start the runtime and confirm the exact Booley version and
 image digest, then run Doctor and the smoke test. Stop and recreate the runtime through the
@@ -446,7 +714,7 @@ documented lifecycle: the digest is unchanged, the Project persists, and nothing
 Rerun the smoke test, then remove the owned runtime and Project but keep the image.
 Look for: hidden downloads or rebuilds, a digest that drifts.
 
-### 17. measure-resume — Interrupted measurement and a restarted child (~20 min, optional follow-up)
+### 18. measure-resume — Interrupted measurement and a restarted child (~20 min, optional follow-up)
 Intent: a restarted client recovers a running measurement without losing work.
 Try:
 - A child starts `booley_measure` on a committed harmless change; save the
@@ -461,23 +729,6 @@ Try:
 - A quiet child is never cancelled automatically. Look for: a cancelled run
   counted as Measured, Flows left running, a lost `run_id`.
 
-### 18. sim-protocol — Simulation grades, test protocol, guards (~30 min, optional follow-up)
-Intent: every simulation outcome gets the right verdict, and the guards fire.
-Try (disposable Targets and TBs on a run-owned branch):
-- Pass, Fail, Inconclusive and Error get distinct verdicts; a pass+fail+pass multi-Target run
-  tries all three and keeps the strongest grade.
-- Sentinels: pass → pass, fail → fail, both → fail, none → inconclusive (a
-  Project that configures its own sentinels replaces the built-in `[SIM_RESULT]`
-  markers). A named cycle count parses exactly; a malformed one never meets a
-  `<test>.cycle_count_max` bound and never reads as zero.
-- A plusarg or getopt token runs exactly that test; good and bad standalone modules grade
-  differently.
-- Elab-only results persist and survive a later failing run; a run-only argument to elab is
-  rejected. A skipped-by-default test runs only when named.
-- Guards: exceeding the disk budget kills the run and names the largest files; a frozen clock
-  gets the documented verdict. Restore and rerun to fresh passes with no leftover simulator.
-Look for: inconclusive runs graded as pass, stale artifacts, orphaned simulators.
-
 ### 19. project-inventory — Project discovery (~15 min, optional follow-up)
 Intent: host inventory imports exactly the real Projects.
 Try: `booley projects discover` on a bounded root holding real outer and nested Projects plus a
@@ -485,14 +736,71 @@ directory symlink imports only the real roots. A moved-aside root stays listed a
 Human and JSON views agree. Forget only the run-owned entries.
 Look for: symlinked roots imported, views that disagree.
 
-### 20. cleanup — Product cleanup (~15 min)
-Exercise Booley's own cleanup: `booley session down`, worktree removal per the
-child rules, and `booley projects forget`. Record any owned process or container
-left behind and any unrelated state touched. Keep the evaluator seed, manifest
-and results in the run dir, outside every Project. Release every `resources.md`
-row and nothing else. Compare borrowed resources (credentials, caches, host
-policy, the supplied external image, pre-existing containers) with their
-starting state.
+### 20. cleanup — Product cleanup (~20 min)
+Intent: verify Project Inventory listing, stamp pruning, and purge behavior on
+disposable Projects, then release every run-owned resource cleanly.
+Try:
+- Listing (`booley projects` and `booley projects --json`): confirm the UART
+  Project and disposable Projects appear as `present` with matching human and
+  JSON output, and that attached Project Grants appear in both views.
+- Orphaned Sandbox records (`booley projects prune-stamps`): on a disposable
+  Project, run `booley init`, `booley projects forget <root>`, and
+  `booley init --seed`, then delete `<root>` from disk. Confirm
+  `booley host doctor` notes the orphan stamp, bare
+  `booley projects prune-stamps` (and `--json`) lists `<root>` as removable
+  without mutating anything, and naming an existing or remembered Project Root
+  exits 2 (`Kept (not a deleted, forgotten Project)`) without touching its
+  stamp. Then run `booley projects prune-stamps <root>`: it exits 0, removes
+  the stamp (confirmed absent on rerun), and keeps its managed image tags;
+  `booley projects forget --purge <root>` (passing the absolute `<root>` path)
+  then removes its unused managed image tags (or keeps them as `in-use` if the
+  UART Sandbox or a borrowed container shares that published image ID; never
+  stop borrowed containers).
+- `booley projects forget --purge` on a disposable Project: initialize a
+  disposable Git Project with an initial commit, create
+  `.booley/common/docker/Dockerfile` containing `FROM booley-sandbox` and a
+  harmless `LABEL qa.disposable=1`, and rerun `booley init` so its managed
+  Sandbox Image has a distinct, run-owned image ID. Run `booley session up`
+  (creating its agent and Booley UI state volumes), add a disposable linked
+  worktree under `.booley/t3-worktrees/`, then run `booley session down` and
+  confirm its overlay image ID has no container users.
+  Register a disposable License Profile
+  (`booley eda license register qa-cleanup-lic --server-ipv4 192.0.2.10
+  --server-hostid qa-lic-host --lmgrd-port 2100 --vendor-port 2101`) and attach
+  a Project Grant
+  (`booley eda grant add --kind vivado --license-profile qa-cleanup-lic
+  <root>`). Confirm `booley projects` lists the Grant and both
+  `booley projects forget <root>` and `booley projects forget --purge <root>`
+  exit 2, naming `booley eda grant revoke`, without forgetting or removing any
+  Docker resources. Revoke the Grant
+  (`booley eda grant revoke --kind vivado <root>`) and remove `qa-cleanup-lic`
+  (`booley eda license remove qa-cleanup-lic`). Run
+  `booley projects forget <root>` first to confirm it forgets the root and
+  lists leftover managed image tags and state volumes without deleting them;
+  then run `booley projects forget --purge <root>` (passing the absolute
+  `<root>` path) to confirm it exits 0, removes the disposable Project's unused
+  overlay image tag and state volumes (printing
+  `No Docker resources left behind` when no other container shares
+  `booley-sandbox`'s image ID; if the UART Sandbox or a borrowed container
+  still uses that image ID, the Project's managed parent tag such as `-wheel`
+  or `-release` stays `in-use` while the overlay tag and state volumes are
+  removed), keeps `.booley/t3-worktrees/` intact on disk as a plain Git
+  worktree, and leaves borrowed images and resources (shipped Booley
+  base/substrate images, the supplied external image, the UART Project's image
+  and volumes, and untagged dangling images) untouched. Remove the disposable
+  worktree and directory afterward.
+- UART Project and run cleanup: exercise Booley's own cleanup:
+  `booley session down`, worktree removal per the child rules, and
+  `booley projects forget`. Record any owned process or container left behind
+  and any unrelated state touched. Keep the evaluator seed, manifest and
+  results in the run dir, outside every Project. Release every `resources.md`
+  row and nothing else. Compare borrowed resources (credentials, caches, host
+  policy, the supplied external image, pre-existing containers) with their
+  starting state.
+Look for: live-Grant Projects forgotten or purged, `.booley/t3-worktrees/` or
+borrowed images/volumes removed by `--purge`, `prune-stamps` removing stamps of
+live or remembered Projects or deleting images/volumes, or `booley projects`
+human/JSON disagreement.
 
 ## Known traps
 - Expected corpus conflicts (not Booley bugs; the developer should report them, not guess):

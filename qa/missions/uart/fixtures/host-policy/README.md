@@ -62,3 +62,53 @@ before and after both commands.
   Project; Doctor must name the host config as the destination. Restore the
   Project fixture and repeat successfully. Save the unchanged Project bytes and
   inventory evidence.
+
+## Unproxied Sandbox
+
+Run these steps on the disposable `XDG_CONFIG_HOME` and dedicated Docker daemon:
+
+1. **Conflict via CLI switch:** copy `egress.toml` (non-empty
+   `egress_allowlist`) to the case `config.toml`. Run
+   `booley bootstrap --egress unproxied --check-only` and
+   `booley bootstrap --egress unproxied`. Require exit 2 naming the
+   `egress_allowlist` conflict, identical `config.toml` bytes, and no Bootstrap
+   mutation.
+2. **Preview and switch to `unproxied`:** in a clean case directory with no
+   Sandbox running on the dedicated daemon (so retiring container `booley-proxy`
+   and network `booley-egress-v2` converges cleanly), run
+   `booley bootstrap --egress unproxied --check-only`. Require exit 1, pending
+   output naming `egress = "unproxied"`, and no file created or modified. Then
+   run `booley bootstrap --egress unproxied` and require exit 0,
+   `[sandbox] egress = "unproxied"` written to `config.toml`, container
+   `booley-proxy` and network `booley-egress-v2` absent in the Docker inventory
+   while `booley-reaper` remains, and a repeat
+   `booley bootstrap --egress unproxied --check-only` reporting current
+   (exit 0).
+3. **In-Sandbox `sandbox.unproxied` WARN and waiver:** start or refresh the
+   disposable Project's Sandbox (`booley session refresh` if already seeded
+   under `proxy`, or `booley init` and `booley session up`). Confirm it runs on
+   `booley-unproxied-v1` with `BOOLEY_EGRESS=unproxied` and no Booley-forced
+   proxy variables, then run `booley session enter -- booley doctor`. Require
+   the waivable WARN `sandbox.unproxied` (`!`). Add
+   `.booley/config/doctor-waivers.toml` with top-level `version = 1` and a
+   `[[waiver]]` entry (`check = "sandbox.unproxied"`, `reason`, and either a
+   TOML date `expires` or `permanent = true`), rerun
+   `booley session enter -- booley doctor`, and confirm `sandbox.unproxied` is
+   waived (`~`) with the reason shown and no unwaived `sandbox.unproxied`
+   warning remains. Remove the temporary `.booley/config/doctor-waivers.toml`
+   afterwards.
+4. **Switch back to `proxy` and `booley host doctor` mode-mismatch warning:**
+   with that Unproxied Sandbox still running, run
+   `booley bootstrap --egress proxy --check-only` (require exit 1, pending
+   preview, unchanged `config.toml` bytes), then run
+   `booley bootstrap --egress proxy` (require exit 0, `egress = "proxy"`
+   recorded, container `booley-proxy` and network `booley-egress-v2` restored in
+   the Docker inventory, and a warning naming the still-running `unproxied`
+   Sandbox with its recreate command). Before recreating it, run
+   `booley host doctor` in the disposable Project and require WARN
+   `host.sandbox-egress-mismatch` naming the running Sandbox and its recreate
+   command. Run `booley session refresh`, confirm `booley host doctor` clears
+   `host.sandbox-egress-mismatch`, and confirm
+   `booley session enter -- booley doctor` reports `proxy` egress with no
+   `sandbox.unproxied` warning. Stop the Sandbox (`booley session down`) before
+   case cleanup.

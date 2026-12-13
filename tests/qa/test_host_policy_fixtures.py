@@ -9,7 +9,9 @@ from booley.config.host_config import HostConfigError, load_host_policy
 ROOT = Path(__file__).resolve().parents[2] / "qa/missions/uart/fixtures/host-policy"
 
 
-@pytest.mark.parametrize("variant", ["scheme", "path", "port", "ip", "wildcard", "key"])
+@pytest.mark.parametrize(
+    "variant", ["scheme", "path", "port", "ip", "wildcard", "key", "unproxied-allowlist"]
+)
 def test_policy_fault_rejects_without_mutation_then_recovers(tmp_path, variant):
     path = tmp_path / "config.toml"
     original = (ROOT / f"invalid-{variant}.toml").read_bytes()

@@ -30,7 +30,6 @@ Stdlib-only.
 
 from __future__ import annotations
 
-import glob
 import os
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
@@ -496,19 +495,12 @@ def _splits_below(
     return False
 
 
-def with_versioned_directory(directory: str) -> Mapping[str, BooleyDirClass]:
-    """Return the table plus a versioned row for the configured *directory*.
-
-    A configured directory never reclassifies Booley state: the table comes back
-    unchanged when it already classifies *directory* or anything below it (a
-    versioned row already copies it; a Common or source-tied row keeps it out).
-    """
-    segments = tuple(directory.split("/"))
-    if _class_of(segments, BOOLEY_DIR_PATHS) is not None or _splits_below(
+def is_booley_reserved_path(relative: str) -> bool:
+    """Return whether *relative* is classified by Booley or splits a Booley path below it."""
+    segments = tuple(relative.strip("/").split("/"))
+    return _class_of(segments, BOOLEY_DIR_PATHS) is not None or _splits_below(
         segments, None, BOOLEY_DIR_PATHS
-    ):
-        return BOOLEY_DIR_PATHS
-    return {**BOOLEY_DIR_PATHS, f"{glob.escape(directory)}/": _VERSIONED}
+    )
 
 
 def iter_booley_dir(
