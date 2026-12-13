@@ -18,7 +18,6 @@ from types import SimpleNamespace
 import pytest
 
 from booley.flows.sim.execution.contract import (
-    PreSimEvidence,
     SimulationArtifactEvidence,
     SimulationInfrastructureFailure,
     SimulationTargetOutcome,
@@ -189,8 +188,8 @@ class _CrashExecution:
         yield self.group
 
 
-def _crash_manifest(*, shared: bool = True):
-    """Crash fixture manifest: Shared Simulator Bundle route or private build."""
+def _crash_manifest():
+    """Crash fixture manifest for the Shared Simulator Bundle route."""
     document = _manifest()
     document.pop("fingerprints")
     identity = {"source_artifact_path": "input.bin", "destination": "inputs/input.bin"}
@@ -200,12 +199,8 @@ def _crash_manifest(*, shared: bool = True):
     document["workload"]["runtime_inputs"] = [  # type: ignore[index]
         {"declaration_id": declaration_id, **identity}
     ]
-    # Routing reads only ``pre_sim_build_access``: immutable access shares one
-    # Simulator Bundle, legacy-per-test access compiles a private per-attempt build.
-    # Planning derives ``sharing_eligible`` from the same access, so keep them aligned.
-    access = "immutable" if shared else "legacy-per-test"
-    document["workload"]["pre_sim_build_access"] = access  # type: ignore[index]
-    document["build_variants"][0]["sharing_eligible"] = shared  # type: ignore[index]
+    document["workload"]["pre_sim_build_access"] = "immutable"  # type: ignore[index]
+    document["build_variants"][0]["sharing_eligible"] = True  # type: ignore[index]
     return finalize_manifest(document)
 
 
@@ -256,14 +251,13 @@ def _assert_crash_recovery(outcome, store, crash_point, launches, crash) -> None
     assert crash_point in crash.seen
 
 
-@pytest.mark.parametrize("route", ("shared", "private"))
 @pytest.mark.parametrize("crash_point", _CRASH_POINTS)
 def test_serial_publication_boundary_resume_matrix(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash_point: str, route: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash_point: str
 ) -> None:
-    """Every durable prefix resumes on both build routes; only a committed Result suppresses rerun."""
+    """Every durable prefix resumes on the shared build route; only a committed Result suppresses rerun."""
     crash = _CrashOnce(crash_point)
-    case = _serial_case(tmp_path / "case", monkeypatch, route == "shared")
+    case = _serial_case(tmp_path / "case", monkeypatch)
     manifest, store = case.manifest, case.store
     handed = handed_results(monkeypatch)
 
@@ -274,9 +268,7 @@ def test_serial_publication_boundary_resume_matrix(
             case.record, case.request, store, case.plan, crash_point
         )
     _assert_crash_recovery(outcome, store, crash_point, case.launches, crash)
-    # The route axis must really reach its build: private builds live under the attempt.
-    private_builds = list(store.root.glob("work-items/*/attempts/*/private-build"))
-    assert bool(private_builds) == (route == "private")
+    assert list(store.root.glob("work-items/*/attempts/*/private-build")) == []
     from booley.flows.sim.record.codec import RESULT_SCHEMA
     from booley.flows.sim.record.projection import SIMULATION_CHECKPOINT_SCHEMA
 
@@ -500,8 +492,8 @@ class _SerialCase:
     target_directory: Path
 
 
-def _serial_case(root: Path, monkeypatch: pytest.MonkeyPatch, shared: bool):
-    manifest = _crash_manifest(shared=shared)
+def _serial_case(root: Path, monkeypatch: pytest.MonkeyPatch):
+    manifest = _crash_manifest()
     plan = create_simulation_record_plan(manifest)
     root.mkdir()
     project, build_root, run_log = _crash_environment(root)
@@ -608,12 +600,12 @@ def _assert_no_staged_files(target_directory: Path) -> None:
 
 
 def _serial_kill_case(
-    root: Path, monkeypatch: pytest.MonkeyPatch, boundary: str, route: str, phase: str
+    root: Path, monkeypatch: pytest.MonkeyPatch, boundary: str, phase: str
 ) -> None:
     root.mkdir()
     side_file = root / "side.txt"
     kill = _KillAtWrite(boundary, phase, side_file)
-    killed = _serial_case(root / "killed", monkeypatch, route == "shared")
+    killed = _serial_case(root / "killed", monkeypatch)
     with inject_faults(kill):
         _run_killed(lambda: killed.record.run(killed.request), root / "trace.txt")
         _assert_killed_inside_the_write(
@@ -625,7 +617,7 @@ def _serial_kill_case(
         outcome = _resume_crashed_simulation_record(
             killed.record, killed.request, killed.store, killed.plan, crash_point
         )
-    baseline = _serial_case(root / "baseline", monkeypatch, route == "shared")
+    baseline = _serial_case(root / "baseline", monkeypatch)
     baseline_outcome = baseline.record.run(baseline.request)
 
     assert outcome.complete is True
@@ -643,13 +635,12 @@ def test_serial_publication_killed_mid_write_resumes_like_an_uninterrupted_run(
 ) -> None:
     """A SIGKILL inside any staged write leaves nothing a reader trusts, and resume completes.
 
-    Every boundary, on both build routes, killed inside its write; ``after-link``
+    Every boundary on the shared build route, killed inside its write; ``after-link``
     applies to ``runtime_inputs``, which stages through hard-link publication.
     """
     cases = [
-        (boundary, route, phase)
+        (boundary, phase)
         for boundary in _DURABLE_BOUNDARIES
-        for route in ("shared", "private")
         for phase in ("mid-write", "after-link")
         if not (phase == "after-link" and boundary != "runtime_inputs")
     ]
@@ -658,7 +649,7 @@ def test_serial_publication_killed_mid_write_resumes_like_an_uninterrupted_run(
     )
 
 
-def _fresh_native_execution(_plan, _options, _commands, _access) -> NativeExecution:
+def _fresh_native_execution(_plan, _options, _commands) -> NativeExecution:
     # Binding the snapshot rewrites the executable path, so each attempt needs its own.
     native = NativeExecution()
     runtime = native.build_root / "data/stimulus.bin"
@@ -775,7 +766,7 @@ def test_pre_sim_evidence_killed_mid_write_resumes(
     """A SIGKILL inside a Pre-Sim firing's evidence write leaves no firing, and resume reruns it."""
     _check_every_case(
         tmp_path,
-        [("immutable",), ("legacy-per-test",)],
+        [("immutable",)],
         lambda root, access: _pre_sim_kill_case(root, monkeypatch, access),
     )
 
@@ -894,26 +885,15 @@ class _FailedBuildGroup:
         )
 
 
-def _failed_build_plan(failure_path):
+def _failed_build_plan():
     document = _manifest()
     document.pop("fingerprints")
-    document["workload"]["pre_sim_build_access"] = (  # type: ignore[index]
-        "legacy-per-test" if failure_path.startswith("legacy") else "immutable"
-    )
-    if failure_path.startswith("legacy"):
-        from tests.flows.sim.test_simulation_record_manifest_codec import _manifest_work
-
-        workload = document["workload"]
-        workload["source_recipe"]["pre_sim_commands"] = ["false"]
-        document["build_variants"], document["work_items"] = _manifest_work(
-            document["target"], workload["source_recipe"], workload["build_recipe"], workload
-        )
-    plan = create_simulation_record_plan(finalize_manifest(document))
-    return plan
+    document["workload"]["pre_sim_build_access"] = "immutable"  # type: ignore[index]
+    return create_simulation_record_plan(finalize_manifest(document))
 
 
 def _failed_build_case(tmp_path, monkeypatch, failure_path):
-    plan = _failed_build_plan(failure_path)
+    plan = _failed_build_plan()
     project = tmp_path / "project"
     project.mkdir()
     (project / "run").mkdir()
@@ -927,14 +907,6 @@ def _failed_build_case(tmp_path, monkeypatch, failure_path):
         "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: handle),
     )
-    if failure_path.startswith("legacy"):
-        status = "spawn_error" if infrastructure else "failed"
-        monkeypatch.setattr(
-            "booley.flows.sim.execution.record_executor.run_pre_sim_commands",
-            lambda _handle, *, test_names, commands, **_kwargs: PreSimEvidence(
-                commands, test_names, status, 0.1, "hook failed", 127 if infrastructure else 7
-            ),
-        )
     group = _FailedBuildGroup(engine_root, infrastructure)
     execution = SimpleNamespace(
         ordinary_group=lambda *_args: contextmanager(lambda: (yield group))()
@@ -962,12 +934,7 @@ def _failed_build_case(tmp_path, monkeypatch, failure_path):
 )
 @pytest.mark.parametrize(
     ("failure_path", "expected_state"),
-    [
-        ("legacy_design", "design_failure"),
-        ("legacy_spawn", "infrastructure_error"),
-        ("compile_design", "design_failure"),
-        ("compile_spawn", "infrastructure_error"),
-    ],
+    [("compile_design", "design_failure"), ("compile_spawn", "infrastructure_error")],
 )
 def test_failed_build_result_publication_is_retryable_and_never_accepted(
     tmp_path: Path,
@@ -989,8 +956,8 @@ def test_failed_build_result_publication_is_retryable_and_never_accepted(
         assert bool(recovery.completed) is committed
         attempts = sorted(store.root.glob("work-items/*/attempts/*"))
         assert len(attempts) == 1
-        result_path = attempts[0] / "private-build" / "build-result.json"
-        result = json.loads(result_path.read_text()) if result_path.exists() else None
+        result_paths = sorted(store.root.glob("build-variants/*/attempts/*/build-result.json"))
+        result = json.loads(result_paths[0].read_text()) if result_paths else None
         assert result is None or result["state"] == expected_state
         if boundary.startswith("before:simulation"):
             outcome = SimulationRecord(executor).run(request)
@@ -1120,16 +1087,14 @@ def _baseline_disclosure_manifest(manifest):
 
 
 def _resume_real_hook_crash(tmp_path, invocation, store):
-    from tests.flows.sim.simulation_record_test_support import _executor, _legacy_disclosures
+    from tests.flows.sim.simulation_record_test_support import _executor
 
     manifest = recorded_manifest(store)
     project = tmp_path / "project"
     destination = invocation.parent / "2"
     destination.mkdir()
     counters = {"compile": 0, "durable_reuse": 0, "launch": 0}
-    resumed = SimulationRecord(
-        _executor(tmp_path / "build", counters, disclosures=_legacy_disclosures())
-    ).run(
+    resumed = SimulationRecord(_executor(tmp_path / "build", counters)).run(
         NewSimulationRecordRunRequest(
             create_simulation_record_plan(manifest),
             project,
@@ -1143,16 +1108,15 @@ def _resume_real_hook_crash(tmp_path, invocation, store):
     return resumed, counters
 
 
-@pytest.mark.parametrize("access", ["immutable", "legacy-per-test"])
 @pytest.mark.parametrize("side", ["before", "after"])
 def test_process_death_at_actual_hook_publication_recovers_immutable_evidence(
-    tmp_path, monkeypatch, access, side
+    tmp_path, monkeypatch, side
 ):
     from tests.flows.sim.test_endpoint_record_lifecycle import _successful_pre_sim_record
 
     crash = _CrashOnce(f"{side}:pre_sim_evidence")
     with inject_faults(crash), pytest.raises(_InjectedProcessDeath):
-        _successful_pre_sim_record(tmp_path, monkeypatch, access)
+        _successful_pre_sim_record(tmp_path, monkeypatch, "immutable")
     assert crash.tripped
     invocation = tmp_path / "reports/1"
     store = SimulatorBundleStore(invocation / "targets/sim/record")
@@ -1186,7 +1150,7 @@ def test_result_commit_and_scan_trust_evidence_changed_after_publication(
                 path.chmod(0o600)
                 path.write_bytes(b"changed image")
 
-    case = _serial_case(tmp_path / "case", monkeypatch, True)
+    case = _serial_case(tmp_path / "case", monkeypatch)
     with inject_faults(change_published_evidence):
         outcome = case.record.run(case.request)
 
