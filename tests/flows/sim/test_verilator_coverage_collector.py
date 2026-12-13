@@ -25,6 +25,7 @@ from booley.flows.sim.verilator_coverage import (
 )
 from booley.flows.test_runs import build_test_run
 from booley.runtime import resource_history
+from booley.runtime.endpoint_execution import job_attempt, note_job_oom_kill
 from tests.canned_process_support import canned_command, measured_flow
 from tests.conftest import symlink_or_skip
 
@@ -989,23 +990,37 @@ def test_cocotb_trace_coverage_runs_one_process_per_test_and_keeps_failed_run_da
 
 
 @pytest.mark.parametrize(
-    ("oom_killed", "host_oom_kill", "expected_prefix"),
+    ("oom_killed", "host_oom_kill", "prior_item_oom", "expected_prefix"),
     [
-        pytest.param(False, False, "Verilator native merge failed.", id="plain"),
+        pytest.param(False, False, False, "Verilator native merge failed.", id="plain"),
         pytest.param(
-            True, False, "OOM-killed at the Sandbox's [sandbox].memory limit; ", id="sandbox_limit"
+            False, False, True, "Verilator native merge failed.", id="plain_after_prior_oom"
         ),
-        pytest.param(True, True, "OOM-killed: the host ran out of memory", id="host"),
+        pytest.param(
+            True,
+            False,
+            False,
+            "OOM-killed at the Sandbox's [sandbox].memory limit; ",
+            id="sandbox_limit",
+        ),
+        pytest.param(True, True, False, "OOM-killed: the host ran out of memory", id="host"),
     ],
 )
 def test_native_merge_tool_failure_retains_normalized_per_run_evidence(
-    tmp_path: Path, oom_killed: bool, host_oom_kill: bool, expected_prefix: str
+    tmp_path: Path,
+    oom_killed: bool,
+    host_oom_kill: bool,
+    prior_item_oom: bool,
+    expected_prefix: str,
 ) -> None:
     request = _request(tmp_path, "reset")
 
-    result = collect(
-        request, _MergeFailureExecution(oom_killed=oom_killed, host_oom_kill=host_oom_kill)
-    )
+    with job_attempt(work_item=True):
+        if prior_item_oom:
+            note_job_oom_kill("simv")
+        result = collect(
+            request, _MergeFailureExecution(oom_killed=oom_killed, host_oom_kill=host_oom_kill)
+        )
 
     assert result.status == "collector_error"
     assert result.runs[0].collection == "included"

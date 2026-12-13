@@ -42,6 +42,7 @@ from booley.flows.sim.runtime_inputs import (
     materialize_simulation_record_runtime_inputs,
     safe_runtime_relative,
 )
+from booley.runtime.endpoint_execution import work_item_oom_kill_reason
 from booley.runtime.supervised_execution import current_supervised_execution
 
 from .codec import (
@@ -1017,6 +1018,7 @@ def _batch_error_diagnostics(
         and outcome.infrastructure_failure is None
         and observations
         and _result_grade(observations) == "pass"
+        and bool(work_item_oom_kill_reason())
     ):
         return (
             {

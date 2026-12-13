@@ -69,6 +69,7 @@ from .model import (
     SimulationResult,
     StrictGrade,
     aggregate_grade,
+    grade_observations,
 )
 from .own_run_directory import plans_own_run_directory
 from .planning import manifest_digest, verify_workload
@@ -1034,11 +1035,15 @@ def _has_error_diagnostic(result: SimulationResult) -> bool:
 
 
 def _observation_failed(observation: Mapping[str, FrozenJson]) -> bool:
-    return not (
-        observation.get("execution") == "completed"
-        and observation.get("failure_class") != "infrastructure"
-        and observation.get("functional") == "pass"
-        and observation.get("assertions") != "dirty"
+    failure_class = observation.get("failure_class")
+    return (
+        grade_observations(
+            ExecutionObservation(str(observation.get("execution", ""))),
+            FailureClass(str(failure_class)) if failure_class is not None else None,
+            FunctionalObservation(str(observation.get("functional", ""))),
+            AssertionObservation(str(observation.get("assertions", ""))),
+        )
+        is not StrictGrade.PASS
     )
 
 

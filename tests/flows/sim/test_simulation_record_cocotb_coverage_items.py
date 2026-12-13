@@ -969,16 +969,21 @@ def test_flagged_merge_ignores_test_run_completion_order(tmp_path: Path) -> None
     )
 
 
-@pytest.mark.parametrize("kill", ["sandbox_limit", "host"])
-def test_cocotb_batch_oom_killed_with_passing_rows_names_kill_on_job_and_item(
-    tmp_path: Path, kill: str
-) -> None:
+def _run_cocotb_batch_job(
+    tmp_path: Path,
+    *,
+    batch_passed: bool,
+    oom_kill: str | None,
+    reported: tuple[SimulationTestOutcome, ...] | None = None,
+) -> tuple[ExecutionResult[object], SimulationResult]:
     plan = _plan(tmp_path, kind="cocotb_batch", names=("count", "reset"), cocotb=True)
     handle = TargetCatalog.build(tmp_path).select("sim", for_flow="sim")
     build_root = tmp_path / "build"
     build_root.mkdir()
     (build_root / "simv").write_bytes(b"simulator")
-    execution = _CocotbHarness(handle, build_root, [], batch_passed=False, oom_kill=kill)
+    execution = _CocotbHarness(
+        handle, build_root, [], reported=reported, batch_passed=batch_passed, oom_kill=oom_kill
+    )
     executor = SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: execution,  # type: ignore[arg-type,return-value]
@@ -1000,8 +1005,25 @@ def test_cocotb_batch_oom_killed_with_passing_rows_names_kill_on_job_and_item(
         invoke_endpoint=_invoke,
         finish_execution=lambda _r, outcome: ExecutionResult(outcome.exit_code, outcome),
     )
-
     job = execute_endpoint(endpoint, request)  # type: ignore[arg-type]
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
+    return job, _committed_result(store)
+
+
+@pytest.mark.parametrize("kill", ["sandbox_limit", "host", None])
+def test_cocotb_batch_oom_killed_with_passing_rows_names_kill_on_job_and_item(
+    tmp_path: Path, kill: str | None
+) -> None:
+    job, result = _run_cocotb_batch_job(tmp_path, batch_passed=False, oom_kill=kill)
+    for obs in result.document["observations"]:
+        assert obs["functional"] == "pass"
+        assert obs["detail"]["reason"] == ""
+    if kill is None:
+        assert job.exit_code == 0, job.outcome.report_text
+        assert "Killed for " not in job.outcome.report_text
+        assert "OOM-killed" not in job.outcome.report_text
+        assert result.document["diagnostics"] == ()
+        return
 
     assert job.exit_code == 2, job.outcome.report_text
     if kill == "sandbox_limit":
@@ -1018,11 +1040,59 @@ def test_cocotb_batch_oom_killed_with_passing_rows_names_kill_on_job_and_item(
         expected_diag = "OOM-killed: the host ran out of memory"
     assert job.outcome.report_text.startswith(expected_lead)
     assert expected_diag in job.outcome.report_text
-    store = SimulatorBundleStore(invocation / "targets/sim/record")
-    result = _committed_result(store)
-    for obs in result.document["observations"]:
-        assert obs["functional"] == "pass"
-        assert obs["detail"]["reason"] == ""
     err_diags = [d for d in result.document["diagnostics"] if d["severity"] == "error"]
     assert len(err_diags) == 1
     assert err_diags[0]["message"].startswith(expected_diag)
+
+
+@pytest.mark.parametrize("kill", ["sandbox_limit", "host", None])
+def test_cocotb_batch_passing_grade_limit_oom_fallback_and_host_survival(
+    tmp_path: Path, kill: str | None
+) -> None:
+    job, result = _run_cocotb_batch_job(tmp_path, batch_passed=True, oom_kill=kill)
+    for obs in result.document["observations"]:
+        assert obs["functional"] == "pass"
+        assert obs["detail"]["reason"] == ""
+    if kill != "sandbox_limit":
+        assert job.exit_code == 0, job.outcome.report_text
+        assert "Killed for " not in job.outcome.report_text
+        assert result.document["diagnostics"] == ()
+        return
+
+    assert job.exit_code == 2, job.outcome.report_text
+    assert job.outcome.report_text.startswith(
+        "Killed for out-of-memory: the Sandbox reached its [sandbox].memory limit "
+        "and the OOM killer took work item count,reset; "
+    )
+    err_diags = [d for d in result.document["diagnostics"] if d["severity"] == "error"]
+    assert len(err_diags) == 1 and err_diags[0]["code"] == "oom_kill"
+    assert err_diags[0]["message"].startswith(
+        "OOM-killed at the Sandbox's [sandbox].memory limit; "
+    )
+
+
+def test_cocotb_batch_mixed_observations_only_prefixes_failing_observation(tmp_path: Path) -> None:
+    reported = (
+        SimulationTestOutcome(name="count", passed=True, verdict="pass", elapsed_s=0.1),
+        SimulationTestOutcome(
+            name="reset",
+            passed=False,
+            verdict="fail",
+            elapsed_s=0.1,
+            failure_kind="design",
+            reason="assertion failed",
+        ),
+    )
+    job, result = _run_cocotb_batch_job(
+        tmp_path, batch_passed=False, oom_kill="sandbox_limit", reported=reported
+    )
+    assert job.exit_code == 1, job.outcome.report_text
+    assert job.outcome.report_text.startswith(
+        "Killed for out-of-memory: the Sandbox reached its [sandbox].memory limit "
+        "and the OOM killer took work item count,reset; "
+    )
+    by_test = {obs["test"]: obs for obs in result.document["observations"]}
+    assert by_test["count"]["detail"]["reason"] == ""
+    assert by_test["reset"]["detail"]["reason"].startswith(
+        "OOM-killed at the Sandbox's [sandbox].memory limit; "
+    )

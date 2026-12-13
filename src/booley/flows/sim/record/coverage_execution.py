@@ -712,9 +712,9 @@ def _coverage_error_diagnostics(manifest_raw: bytes) -> tuple[dict[str, str], ..
     )
     return errors or (
         {
-            "code": "coverage_collection_error",
+            "code": "coverage_record_error",
             "pointer": "/collection",
-            "message": f"coverage collection {status}",
+            "message": f"Coverage Record {status}",
         },
     )
 

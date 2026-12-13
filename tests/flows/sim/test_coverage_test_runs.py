@@ -452,8 +452,9 @@ class _OomMergeExecution(NativeExecution):
     def command(self, request):
         if self._kill == "none":
             return super().command(request)
-        note_job_oom_kill("verilator_coverage", host=self._kill == "host")
-        return SimulationCommandResult(returncode=-9)
+        host = self._kill == "host"
+        note_job_oom_kill("verilator_coverage", host=host)
+        return SimulationCommandResult(returncode=-9, oom_killed=True, host_oom_kill=host)
 
 
 @pytest.mark.parametrize(

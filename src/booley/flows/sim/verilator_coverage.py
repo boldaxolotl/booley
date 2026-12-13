@@ -15,7 +15,7 @@ from typing import Literal, Protocol
 from booley.core.boundary import as_positive_int
 from booley.flows.job_resources import judged_commands_failing_on_error
 from booley.flows.test_runs import TestRun
-from booley.runtime.endpoint_execution import oom_kill_reason, work_item_oom_kill_reason
+from booley.runtime.endpoint_execution import oom_kill_reason
 
 from .backends.shared import RunTerminationKind, SimulationFailureKind
 from .coverage_json import FrozenJson, content_digest, freeze_coverage_mapping
@@ -1165,9 +1165,7 @@ def _merge(
     )
     result = execution.command(command)
     if result.returncode != 0:
-        kill = work_item_oom_kill_reason() or (
-            oom_kill_reason(host=result.host_oom_kill) if result.oom_killed else ""
-        )
+        kill = oom_kill_reason(host=result.host_oom_kill) if result.oom_killed else ""
         message = (
             f"{kill}\nVerilator native merge failed." if kill else "Verilator native merge failed."
         )
