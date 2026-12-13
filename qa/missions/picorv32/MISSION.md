@@ -77,7 +77,7 @@ Try:
   the approval it asks for, and the Measured Commit it reports.
 - Custom simulation metrics: in a disposable worktree cut from the
   `sim_dhry_checked` commit (leave `fixtures/metrics.toml` untouched), declare
-  two `[sim_metrics.<name>]` entries in `.booley/metrics.toml` following
+  two `[sim_metrics.<name>]` entries in `.booley/config/metrics.toml` following
   [FLOW-SIM.md](../../../docs/user/FLOW-SIM.md#custom-metrics) — one using the
   default `[SIM_METRIC]` form and one using a custom `sentinel`, covering
   `better` (`"higher"` and `"lower"`) and an optional `unit` — add bounds (and
