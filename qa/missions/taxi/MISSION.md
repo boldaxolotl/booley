@@ -400,12 +400,13 @@ Try:
   away: unwaived latch and combinational-loop findings fail (`FAIL`, rc 1) as
   `CRITICAL` and print ready-to-paste `[[synth_waivers]]` entries; adding
   matching `[[synth_waivers]]` entries (`kind = "latch"` and
-  `kind = "comb_loop"`) plus an unused waiver in `.booley/booley.toml` keeps
-  each waived module's hierarchy through Vivado synthesis, marks each finding
-  `WAIVED` with its reason, prints `NOTE` for the unused waiver without changing
-  the verdict, and passes (`PASS`, rc 0); removing or mismatching a waiver does
-  not reuse the cached pass. Restore the flat wrapper and `.booley/booley.toml`
-  before continuing to the Grant-revocation and Doctor checks.
+  `kind = "comb_loop"`) for the leaf wrapper modules plus an unused waiver in
+  `.booley/booley.toml` keeps each waived module's hierarchy through Vivado
+  synthesis, marks each finding `WAIVED` with its reason, prints `NOTE` for the
+  unused waiver without changing the verdict, and passes (`PASS`, rc 0);
+  removing or mismatching a waiver does not reuse the cached pass. Restore the
+  flat wrapper and `.booley/booley.toml` before continuing to the
+  Grant-revocation and Doctor checks.
 - Revoke the Grant and grade the Flow before recovering: exit 2, no Vivado run, no mount. Then
   re-grant, reissue, and Doctor is clean. `booley projects forget` on a granted root is refused;
   after revoking, it removes exactly that root.
