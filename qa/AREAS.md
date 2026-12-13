@@ -32,9 +32,12 @@ optional is not covered by a primary run.
 | Project setup | [taxi/setup](missions/taxi/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
 | Target catalog | [picorv32/baseline](missions/picorv32/MISSION.md), [taxi/observability](missions/taxi/MISSION.md), [taxi/targets-doctor](missions/taxi/MISSION.md) |
 | Target selection | [taxi/targets-doctor](missions/taxi/MISSION.md) |
-| Simulation test protocol | [uart/sim-protocol](missions/uart/MISSION.md) (optional) |
+| Simulation test protocol | [uart/sim-protocol](missions/uart/MISSION.md) |
+| Test Variants | [uart/sim-protocol](missions/uart/MISSION.md) |
+| Seeded Test Runs | [uart/sim-protocol](missions/uart/MISSION.md) |
+| Verilator reset and X checking | [uart/sim-protocol](missions/uart/MISSION.md) |
 | Cocotb test execution | [taxi/baseline](missions/taxi/MISSION.md) |
-| Simulation execution guards | [uart/sim-protocol](missions/uart/MISSION.md) (optional) |
+| Simulation execution guards | [uart/sim-protocol](missions/uart/MISSION.md) |
 | Project Sandbox Image | [taxi/setup](missions/taxi/MISSION.md) |
 | RISC-V toolchain | [picorv32/baseline](missions/picorv32/MISSION.md) |
 | Vendored core discovery | [taxi/submodules](missions/taxi/MISSION.md) (optional), [taxi/targets-doctor](missions/taxi/MISSION.md) |
@@ -50,7 +53,7 @@ optional is not covered by a primary run.
 | Build thread counts | [scheduler/sched-threads](missions/scheduler/MISSION.md) |
 | Retired `[jobs]` keys | [scheduler/sched-cutover](missions/scheduler/MISSION.md) |
 | Public capability discovery | [coverage/cov-collect](missions/coverage/MISSION.md), [taxi/interactive](missions/taxi/MISSION.md), [uart/interactive-surface](missions/uart/MISSION.md) |
-| Simulation Flow | [gui/setup](missions/gui/MISSION.md), [picorv32/baseline](missions/picorv32/MISSION.md), [taxi/baseline](missions/taxi/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [uart/evaluate](missions/uart/MISSION.md), [uart/final-regression](missions/uart/MISSION.md), [uart/sim-protocol](missions/uart/MISSION.md) (optional) |
+| Simulation Flow | [gui/setup](missions/gui/MISSION.md), [picorv32/baseline](missions/picorv32/MISSION.md), [taxi/baseline](missions/taxi/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [uart/evaluate](missions/uart/MISSION.md), [uart/final-regression](missions/uart/MISSION.md), [uart/sim-protocol](missions/uart/MISSION.md) |
 | Simulation Record | [coverage/cov-retention](missions/coverage/MISSION.md), [picorv32/sim-record](missions/picorv32/MISSION.md), [scheduler/sched-records](missions/scheduler/MISSION.md), [taxi/sim-record](missions/taxi/MISSION.md), [uart/sim-record](missions/uart/MISSION.md) |
 | Lint Flow | [picorv32/baseline](missions/picorv32/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [taxi/lint-synth](missions/taxi/MISSION.md), [uart/final-regression](missions/uart/MISSION.md), [uart/feature](missions/uart/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
 | Synthesis Flow | [picorv32/baseline](missions/picorv32/MISSION.md), [scheduler/sched-shrink](missions/scheduler/MISSION.md), [taxi/cleanup](missions/taxi/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [taxi/lint-synth](missions/taxi/MISSION.md), [uart/final-regression](missions/uart/MISSION.md), [uart/feature](missions/uart/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
