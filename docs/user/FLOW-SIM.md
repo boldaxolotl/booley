@@ -60,7 +60,6 @@ booley flow sim --target sim_soc --mode elab-only       # compile only
 | `--no-waivers` | With `--coverage`, report coverage without applying coverage waivers. See [Coverage](COVERAGE.md). |
 | `--mode <simulate\|elab-only\|elab-only-standalone>` | Run the tests (default), or only [compile](#elaboration-checks). |
 | `--resume-from <simulation.json>` | [Resume](#resuming-an-interrupted-run) an interrupted run. |
-| `--verbose` | Deprecated: has no effect. The next minor release removes it. |
 | `--no-kill` | Don't kill leftover simulator processes before the run. For diagnosis only. |
 
 ### Adding a Test
