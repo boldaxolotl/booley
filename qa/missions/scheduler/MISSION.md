@@ -82,11 +82,11 @@ Try:
     and a readable, positive `/sys/fs/cgroup/memory.swap.max`, confirm
     `/sys/fs/cgroup/memory.swap.max` is now `0` and `budget_mb` is lower than
     baseline by roughly a quarter of `[sandbox].memory` (about 7168 MiB at
-    `"28g"`, allowing for small RSS movement in measured agent and service
-    processes); otherwise (`SwapTotal = 0` or `/sys/fs/cgroup/memory.swap.max`
-    absent or unreadable because swap accounting is off), record that baseline
-    already held the no-swap headroom so the `budget_mb` reduction comparison
-    is unavailable on this host.
+    `"28g"`, allowing for small RSS movement in measured Developer Agent and
+    service processes); otherwise (`SwapTotal = 0` or
+    `/sys/fs/cgroup/memory.swap.max` absent, unreadable, or `0`), record that
+    baseline already held the no-swap headroom so the `budget_mb` reduction
+    comparison is unavailable on this host.
   - Restore: copy back the saved baseline `booley.toml` (removing
     `[sandbox].swap`), run `booley session refresh` on the host, and confirm
     inside the Sandbox that `booley doctor` passes with no
@@ -97,10 +97,10 @@ Try:
 Look for: a Doctor warning that misstates the fallback, a phase missing from
 `booley resources`, a Job not admitted or not recorded, `swap = "0"` leaving
 `memory.swap.max` non-zero or not reducing `budget_mb` when baseline had
-positive host swap and readable cgroup swap accounting, an over-host-swap
-setting missing `sandbox.swap-unbacked` or misstating the host's swap or fix,
-or restoring baseline `booley.toml` failing to restore the Memory Budget or
-Doctor status.
+positive host swap and a readable, positive `memory.swap.max`, an
+over-host-swap setting missing `sandbox.swap-unbacked` or misstating the host's
+swap or fix, or restoring baseline `booley.toml` failing to restore the Memory
+Budget or Doctor status.
 
 ### 2. sched-history — Estimates and their fallbacks (~40 min)
 Intent: estimates come from recorded peaks, as the docs describe.

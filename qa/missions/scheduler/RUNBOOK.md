@@ -84,7 +84,7 @@ when its step ends.
 | `retired` | `[jobs]` `max_heavy = 2`, `heavy_memory = "22g"`, `max_light = 4`, `queue_max = 8` and `memory_budget = "20g"`; for the one-key-at-a-time step, one of them | Retired keys, refused with a fix hint |
 | `seats` | Remove `[jobs.seats]`; then `vivado = 0`, `vivado = "x"`, `unknown_tool = 1` under `[jobs.seats]`, and `[jobs] seats = 1` | Seat Cap values, good and bad |
 | `sandbox-oom` | `[sandbox]` `memory = "12g"`; restart the Session as `docs/user/SANDBOX.md` says, and set it back to `"28g"` after area 6 | Real OOM kills without squeezing the host |
-| `swap-zero` | `[sandbox]` `swap = "0"` (keeping `memory = "28g"`); run `booley session refresh` on the host, check `memory.swap.max` and a Job's `budget_mb`, then restore `booley.toml` and run `booley session refresh` | Disable swap and lower the Memory Budget by a quarter of `memory` when the host has positive swap and readable cgroup swap accounting |
+| `swap-zero` | `[sandbox]` `swap = "0"` (keeping `memory = "28g"`); run `booley session refresh` on the host, check `memory.swap.max` and a Job's `budget_mb`, then restore `booley.toml` and run `booley session refresh` | Disable swap and lower the Memory Budget by a quarter of `memory` when the host has positive swap and a readable, positive baseline `memory.swap.max` |
 | `swap-over-host` | `[sandbox]` `swap = "999g"` (or any size above `/proc/meminfo` `SwapTotal`, keeping `memory = "28g"`); run `booley doctor` in the Sandbox, then restore `booley.toml` | Trigger Doctor's `sandbox.swap-unbacked` warning |
 
 ## Where to look
