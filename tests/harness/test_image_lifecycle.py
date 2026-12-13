@@ -728,7 +728,14 @@ def test_parent_artifact_kind_is_part_of_reuse_ancestry(
 
 
 @pytest.mark.parametrize(
-    "drift", ["edited-context", "retagged-parent", "drifted-reused-ancestor", "vanished-staged"]
+    "drift",
+    [
+        "edited-context",
+        "retagged-parent",
+        "drifted-reused-ancestor",
+        "vanished-staged",
+        "graph-changed",
+    ],
 )
 def test_commit_refuses_drift_found_before_downtime(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drift: str
@@ -751,6 +758,10 @@ def test_commit_refuses_drift_found_before_downtime(
         docker.images[planned.nodes[0].reference] = ("sha256:" + "9" * 64, {})
     elif drift == "drifted-reused-ancestor":
         docker.images[refs[0]] = ("sha256:" + "9" * 64, docker.images[refs[0]][1])
+    elif drift == "graph-changed":
+        (root / ".booley" / "booley.toml").write_text(
+            '[sandbox]\nimage = "booley-sandbox-riscv"\n', encoding="utf-8"
+        )
     else:
         del docker.images[prepared.candidates[-1].image_id]
     before[refs[0]] = docker.image_id(refs[0])
@@ -761,6 +772,7 @@ def test_commit_refuses_drift_found_before_downtime(
         "retagged-parent": "changed while candidates were being prepared",
         "drifted-reused-ancestor": f"{refs[0]} changed while candidates were being prepared",
         "vanished-staged": f"{overlay}: staged image .* disappeared",
+        "graph-changed": "image graph changed while candidates were being prepared",
     }[drift]
     with pytest.raises(lifecycle.ImageLifecycleError, match=named):
         lifecycle.commit(prepared, docker=docker)
@@ -771,6 +783,30 @@ def test_commit_refuses_drift_found_before_downtime(
     assert docker.image_id(overlay) is None
     assert not [m for m in docker.mutations[mutations:] if m[0] == "tag"]
     assert not [ref for ref in docker.images if ref.startswith("booley-lifecycle-")]
+
+
+@pytest.mark.parametrize(
+    ("raw", "match"),
+    [
+        pytest.param("not-json\n", "malformed image inventory row 1", id="malformed-json"),
+        pytest.param(
+            '{"Repository":"booley-sandbox","Tag":"latest","ID":"short"}\n',
+            "invalid image ID",
+            id="invalid-id",
+        ),
+        pytest.param(
+            f'{{"Repository":"booley-sandbox","Tag":"latest","ID":"sha256:{"1" * 64}"}}\n'
+            f'{{"Repository":"booley-sandbox","Tag":"latest","ID":"sha256:{"2" * 64}"}}\n',
+            "conflicting IDs for booley-sandbox:latest",
+            id="conflicting-id",
+        ),
+    ],
+)
+def test_parse_image_references_rejects_incomplete_or_conflicting_rows(
+    raw: str, match: str
+) -> None:
+    with pytest.raises(lifecycle.ImageLifecycleError, match=match):
+        lifecycle._parse_image_references(raw)
 
 
 _BUILD_CONTRACTS = lifecycle.ImageBuildContracts("stable-contract", "standard-contract")

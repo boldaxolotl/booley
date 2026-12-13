@@ -215,18 +215,19 @@ def test_final_selection_never_walks_parents() -> None:
     calls: list[str] = []
 
     def inspect(reference: str) -> identity.ImageMetadata:
+        assert reference in {"issued", "configured"}, f"unexpected parent inspection: {reference}"
         calls.append(reference)
         return _metadata(
             reference,
-            image_id=reference,
+            image_id=_LOCAL_A if reference == "issued" else _LOCAL_B,
             labels={
                 image_contract.LABEL_IMAGE_SCHEMA: image_contract.IMAGE_SCHEMA,
                 image_contract.LABEL_IMAGE_INPUT_HASH: _HASH_A
                 if reference == "issued"
                 else _HASH_B,
-                image_contract.LABEL_IMAGE_PARENT_ID: _LOCAL_A
+                image_contract.LABEL_IMAGE_PARENT_ID: _img("e")
                 if reference == "issued"
-                else _LOCAL_B,
+                else _img("f"),
             },
         )
 

@@ -26,7 +26,8 @@ def forget_project(project: Path, *, purge: bool = False) -> tuple[Path, PurgeRe
     """Validate Grants, withdraw the root's Sandbox issuance, then persist forgetting.
 
     ``purge`` also accepts an already-forgotten absolute root and then removes
-    the root's unused images and state volumes, returning what it removed and kept.
+    the root's unused managed image tags and state volumes, returning what it
+    removed and kept.
     Forgetting also withdraws the root's Sandbox issuance stamp, so a Session of a
     forgotten Project must be reissued before it runs.
     """

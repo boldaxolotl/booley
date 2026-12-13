@@ -385,9 +385,9 @@ It then lists what the Project still holds in Docker, with sizes: managed image
 tags, agent state volumes (the Sandbox's agent login and session history),
 Booley UI's state volume (its threads and browser pairings), containers, and
 networks. These stay until you add `--purge`, which removes the Project's
-unused managed image tags (non-forcibly) and unused state volumes, even for a
-Project already forgotten or deleted. To use a forgotten Project again, run
-`booley init` in it.
+unused managed image tags and unused state volumes, even for a Project already
+forgotten or deleted. Untagged dangling images stay; run `docker image prune`
+to reclaim them. To use a forgotten Project again, run `booley init` in it.
 
 Purging deletes Booley UI's threads and pairings, but not its worktrees: they
 stay as plain Git worktrees in `t3-worktrees/` of the main checkout's Booley
@@ -401,17 +401,11 @@ Directory.
 
 </details>
 
-`--purge` removes only the Project's unused managed image tags; run
-`docker image prune` to reclaim untagged dangling images. If you upgraded from
-a Booley release before 0.6.0, list any leftover `booley-issued-*:session` tags
-with `docker images --format '{{.Repository}}:{{.Tag}}' 'booley-issued-*'` and
-remove unused ones with `docker image rm <repository>:session`.
-
 A deleted Project that Booley no longer remembers can leave a Sandbox record
 on this machine; `booley host doctor` shows it as a note. `booley projects
 prune-stamps` lists them; add the deleted folders, `booley projects
-prune-stamps <root>...`, to remove them. The images and state volumes stay
-(`forget --purge` is the choice that removes them too).
+prune-stamps <root>...`, to remove them. The managed image tags and state
+volumes stay (`forget --purge` is the choice that removes them too).
 
 ## Project files
 
