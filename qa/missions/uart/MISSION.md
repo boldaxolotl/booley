@@ -32,8 +32,8 @@ child rules](../../shared/DEVELOPER-CHILD.md).
   Claude in T3 Code threads (DEVELOPER-CHILD's fallback when the client has
   no `preview_*` tools); rerun on another host or client for coverage.
   Area 2's CRLF cases are Windows-only.
-- Budget: 8 h for the primary run: 460 area minutes, including 90 for feature
-  work and 45 for bounded repair, plus 20 contingency. Areas 12 and 16–19 are
+- Budget: 8 h for the primary run: 480 area minutes, including 90 for feature
+  work and 45 for bounded repair (no contingency). Areas 12 and 16–19 are
   optional follow-up work outside this timebox (105 minutes total); log them as
   skipped unless requested. Run primary areas sequentially; a child's measured
   work and Interactive children never share a worktree.
@@ -82,7 +82,7 @@ Try:
   documented isolated route then installs the same build.
 Look for: a stale `booley` on PATH, version/commit mismatch, docs that don't match the route.
 
-### 2. bootstrap-init — Bootstrap, scaffold and init variants (~30 min)
+### 2. bootstrap-init — Bootstrap, scaffold and init variants (~40 min)
 Intent: onboard a greenfield Project on an empty origin by the documented order: Host Bootstrap,
 then `init`.
 Try:
@@ -107,7 +107,52 @@ Try:
   check-only reports ready. Windows CRLF fixture: automatic LF reconciliation, the
   `--fix-line-endings` compatibility flag, dirty/hardlinked/protected files refused with bytes
   unchanged, then fix and retry.
-Look for: check-only runs that change state, init overwriting user files, vague refusals.
+- `booley worktree prepare` Snapshot mode and edge cases: on a disposable Git
+  Project with untracked `.booley/` (with authored `.booley/config/AGENTS.md`
+  and marker files in `.booley/common/` and `.booley/build/`), start its
+  Sandbox (`booley session up --no-ui`) and run `booley session enter -- ...`:
+  main-checkout refusal exits 1, names a linked worktree, and changes nothing;
+  outside-Project runs in a plain directory and a non-Booley Git repository
+  (for example under `/tmp` inside the Sandbox) exit 0, print `not in a Booley
+  Project; nothing to prepare`, and change nothing; Snapshot mode on a linked
+  worktree created with `git worktree add` (for example under
+  `.booley/common/worktrees/`) exits 0 (`snapshot`), copies `.booley/config/`
+  without `.booley/common/` or `.booley/build/`, creates root `AGENTS.md` and
+  `CLAUDE.md` symlinks to the worktree's `.booley/config/AGENTS.md`, and leaves
+  `git status` clean. Delete `CLAUDE.md` and repoint `AGENTS.md` to the
+  recognized stale target `.booley/AGENTS.md`, then rerun `booley worktree
+  prepare`: it exits 0 (`snapshot (kept)`), preserves the Snapshot, and repairs
+  both symlinks to `.booley/config/AGENTS.md` with clean `git status` (an
+  arbitrary foreign symlink target is preserved as user-owned with a warning,
+  not overwritten). Add a failing `.booley/config/hooks/post-setup.sh`
+  (`exit 1`) in the disposable main checkout, create a fresh linked worktree,
+  and run `booley worktree prepare`: output logs to
+  `.booley/common/worktrees/.logs/<folder>.log` in the Main Booley Directory,
+  the command exits 1, the newly created `<worktree>/.booley/` is rolled back
+  and removed, and no root guidance links are created. Clean up the disposable
+  Project (`booley session down`, remove its worktrees, `booley projects forget
+  --purge <root>`, remove the directory).
+- Global `-C PATH` / `--project PATH`: from outside the Project Root, verify
+  both `-C` and `--project` before and after subcommands (including a Project
+  subdirectory and a nested subcommand), such as `booley -C <project> targets`,
+  `booley targets --project <project>`, `booley -C <project>/rtl targets`,
+  `booley session -C <project> status`,
+  `booley --project <project> init --check-only`, and
+  `booley flow lint --help --project <project>`. Verify exit-2 rejections for
+  unsupported Project-independent commands
+  (`booley -C <project> bootstrap --check-only`,
+  `booley -C <project> projects`,
+  `booley -C <project> eda installation list`,
+  `booley -C <project> coverage convert-waivers`,
+  `booley -C <project> worktree prepare`, and `booley bootstrap -C <project>`),
+  duplicate selectors (`booley -C <project> targets --project <project>`), a
+  nonexistent path, and an uninitialized existing directory (refused by
+  `targets`, accepted by `init --check-only`).
+Look for: check-only runs that change state, init overwriting user files, vague
+refusals, Snapshot copying `.booley/common/` or `.booley/build/`, failed
+`post-setup` leaving `<worktree>/.booley/` behind, broken guidance links not
+repaired on repeat, non-zero exit outside a Project, or `-C`/`--project`
+accepted silently on unsupported commands.
 
 ### 3. setup-interactive — Setup and Interactive MMIO baseline (~45 min)
 Intent: packaged Setup plus an Interactive child session give a green,
@@ -485,14 +530,64 @@ directory symlink imports only the real roots. A moved-aside root stays listed a
 Human and JSON views agree. Forget only the run-owned entries.
 Look for: symlinked roots imported, views that disagree.
 
-### 20. cleanup — Product cleanup (~15 min)
-Exercise Booley's own cleanup: `booley session down`, worktree removal per the
-child rules, and `booley projects forget`. Record any owned process or container
-left behind and any unrelated state touched. Keep the evaluator seed, manifest
-and results in the run dir, outside every Project. Release every `resources.md`
-row and nothing else. Compare borrowed resources (credentials, caches, host
-policy, the supplied external image, pre-existing containers) with their
-starting state.
+### 20. cleanup — Product cleanup (~25 min)
+Intent: verify Project Inventory listing, stamp pruning, and purge behavior on
+disposable Projects, then release every run-owned resource cleanly.
+Try:
+- Listing (`booley projects` and `booley projects --json`): confirm the UART
+  Project and disposable Projects appear as `present` with matching human and
+  JSON output, and that attached Project Grants appear in both views.
+- Orphaned Sandbox records (`booley projects prune-stamps`): on a disposable
+  Project, run `booley init`, `booley projects forget <root>`, and
+  `booley init --seed`, then delete `<root>` from disk. Confirm
+  `booley host doctor` notes the orphan stamp, bare
+  `booley projects prune-stamps` (and `--json`) lists `<root>` as removable
+  without mutating anything, and naming an existing or remembered Project Root
+  exits 2 (`Kept (not a deleted, forgotten Project)`) without touching its
+  stamp. Then run `booley projects prune-stamps <root>`: it exits 0, removes
+  the stamp (confirmed absent on rerun), and keeps its managed image tags;
+  `booley projects forget --purge <root>` then removes its unused managed image
+  tags (or keeps them as `in-use` if a borrowed container shares that published
+  image ID; never stop borrowed containers).
+- `booley projects forget --purge` on a disposable Project: initialize a
+  disposable Project, customize `.booley/common/docker/Dockerfile` (remove
+  `# AUTO-GENERATED` and add a harmless `LABEL qa.disposable=1`), and rerun
+  `booley init` so its managed Sandbox Image has a distinct, run-owned image
+  ID. Run `booley session up` (creating its agent and Booley UI state volumes),
+  add a disposable linked worktree under `.booley/t3-worktrees/`, then run
+  `booley session down` and confirm its image ID has no container users.
+  Register a disposable License Profile
+  (`booley eda license register qa-cleanup-lic --server-ipv4 192.0.2.10
+  --server-hostid qa-lic-host --lmgrd-port 2100 --vendor-port 2101`) and attach
+  a Project Grant
+  (`booley eda grant add --kind vivado --license-profile qa-cleanup-lic
+  <root>`). Confirm `booley projects` lists the Grant and both
+  `booley projects forget <root>` and `booley projects forget --purge <root>`
+  exit 2, naming `booley eda grant revoke`, without forgetting or removing any
+  Docker resources. Revoke the Grant
+  (`booley eda grant revoke --kind vivado <root>`) and remove `qa-cleanup-lic`
+  (`booley eda license remove qa-cleanup-lic`). Run
+  `booley projects forget <root>` first to confirm it forgets the root and
+  lists leftover managed image tags and state volumes without deleting them;
+  then run `booley projects forget --purge <root>` to confirm it exits 0,
+  removes the disposable Project's unused managed image tags and state volumes
+  (`No Docker resources left behind`), keeps `.booley/t3-worktrees/` intact on
+  disk as a plain Git worktree, and leaves borrowed images and resources
+  (shipped Booley base/substrate images, the supplied external image, the UART
+  Project's image and volumes, and untagged dangling images) untouched. Remove
+  the disposable worktree and directory afterward.
+- UART Project and run cleanup: exercise Booley's own cleanup:
+  `booley session down`, worktree removal per the child rules, and
+  `booley projects forget`. Record any owned process or container left behind
+  and any unrelated state touched. Keep the evaluator seed, manifest and
+  results in the run dir, outside every Project. Release every `resources.md`
+  row and nothing else. Compare borrowed resources (credentials, caches, host
+  policy, the supplied external image, pre-existing containers) with their
+  starting state.
+Look for: live-Grant Projects forgotten or purged, `.booley/t3-worktrees/` or
+borrowed images/volumes removed by `--purge`, `prune-stamps` removing stamps of
+live or remembered Projects or deleting images/volumes, or `booley projects`
+human/JSON disagreement.
 
 ## Known traps
 - Expected corpus conflicts (not Booley bugs; the developer should report them, not guess):
