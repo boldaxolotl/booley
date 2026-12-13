@@ -14,13 +14,14 @@ from booley.audit.config_common import (
 )
 from booley.config import flow_knobs
 from booley.core.boundary import BoundaryError, as_dict
-from booley.targets.flow_names import (
-    DEFAULT_TARGET_KEY,
-    LEGACY_TO_CANONICAL,
-    RETIRED_TARGET_KEY,
-    canonical,
-    config_section,
-)
+from booley.targets.flow_names import DEFAULT_TARGET_KEY, RETIRED_TARGET_KEY, config_section
+
+# Only the `[flows.<old>]` refusal reads this: the old Flow names are unknown everywhere else.
+RETIRED_FLOW_TABLES: dict[str, str] = {
+    "asic_synthesize": "synth",
+    "fpga_impl": "fpga",
+    "simulate": "sim",
+}
 
 SELECTIVE_FLOW_KNOBS = {
     "timeout_ms": frozenset({"sim", "lint", "synth", "fpga", "mutation"}),
@@ -91,7 +92,7 @@ def _retired_flow_findings(flows: Mapping[str, Any]) -> list[ConfigFinding]:
                     "delete the allowlist and use [flows.<name>].enabled = false for opt-outs",
                 )
             )
-    for old, new in LEGACY_TO_CANONICAL.items():
+    for old, new in RETIRED_FLOW_TABLES.items():
         if old in flows:
             findings.append(
                 fail_finding(
@@ -107,10 +108,7 @@ def _required_flow_findings(
     findings: list[ConfigFinding] = []
     for flow_name in required_flows:
         section = config_section(flows, flow_name)
-        section_present = flow_name in flows or any(
-            old in flows and new == flow_name for old, new in LEGACY_TO_CANONICAL.items()
-        )
-        if not section_present:
+        if flow_name not in flows:
             findings.append(
                 warn_finding(
                     f"booley.toml [flows.{flow_name}] missing; using built-in defaults",
@@ -129,13 +127,12 @@ def _additional_flow_findings(
     findings: list[ConfigFinding] = []
     validated = set(required_flows)
     for raw_name, section in flows.items():
-        if raw_name in {"builtin", "custom"} or raw_name in LEGACY_TO_CANONICAL:
+        if raw_name in {"builtin", "custom"} or raw_name in RETIRED_FLOW_TABLES:
             continue
-        flow_name = canonical(raw_name)
-        if flow_name in validated:
+        if raw_name in validated:
             continue
-        findings.extend(audit_flow_table(flow_name, section).findings)
-        validated.add(flow_name)
+        findings.extend(audit_flow_table(raw_name, section).findings)
+        validated.add(raw_name)
     return findings
 
 
@@ -150,7 +147,7 @@ def audit_flow_table(flow_name: str, section: Any) -> ConfigTableAudit:
     findings.extend(_target_recipe_findings(flow_name, section_table))
     findings.extend(_shared_knob_findings(flow_name, section_table))
     findings.extend(_ignored_flow_knob_findings(flow_name, section_table))
-    findings.extend(_pre_sim_concurrency_findings(flow_name, section_table))
+    findings.extend(_pre_sim_mode_findings(flow_name, section_table))
     return ConfigTableAudit(tuple(findings))
 
 
@@ -227,17 +224,20 @@ def _shared_knob_findings(flow_name: str, section: Mapping[str, Any]) -> list[Co
     return findings
 
 
-def _pre_sim_concurrency_findings(
-    flow_name: str, section: Mapping[str, Any]
-) -> list[ConfigFinding]:
-    """Validate ``[flows.sim].pre_sim_concurrency`` when configured."""
-    if flow_name != "sim" or "pre_sim_concurrency" not in section:
+def _pre_sim_mode_findings(flow_name: str, section: Mapping[str, Any]) -> list[ConfigFinding]:
+    """Validate ``[flows.sim].pre_sim_concurrency`` and ``pre_sim_build_access``."""
+    if flow_name != "sim":
         return []
-    try:
-        flow_knobs.pre_sim_concurrency(flow_name, section)
-    except BoundaryError as exc:
-        return [fail_finding(str(exc), "fix [flows.sim].pre_sim_concurrency")]
-    return []
+    findings: list[ConfigFinding] = []
+    for knob, reader in (
+        ("pre_sim_concurrency", flow_knobs.pre_sim_concurrency),
+        ("pre_sim_build_access", flow_knobs.pre_sim_build_access),
+    ):
+        try:
+            reader(flow_name, section)
+        except BoundaryError as exc:
+            findings.append(fail_finding(str(exc), f"fix [flows.sim].{knob}"))
+    return findings
 
 
 def _ignored_flow_knob_findings(flow_name: str, section: Mapping[str, Any]) -> list[ConfigFinding]:

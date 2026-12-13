@@ -31,7 +31,7 @@ from tests.flows.sim.test_flow import SimulateFlow
 _COCOTB_CORE_TEXT = """\
 CAPI=2:
 name: ::ccfg:0
-description: cocotb simulate fixture
+description: cocotb sim fixture
 filesets:
   rtl:
     files:

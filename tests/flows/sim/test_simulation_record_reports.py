@@ -201,8 +201,8 @@ def _mark_checkpoint_interrupted(original) -> None:
     sim_json = original.target_root / "simulation.json"
     doc = json.loads(sim_json.read_text(encoding="utf-8"))
     doc["complete"] = False
-    doc["checkpoint"]["work_items"][0]["state"] = "running"
-    doc["checkpoint"]["work_items"][0]["result"] = None
+    doc["checkpoint"]["work_item_states"][0]["state"] = "running"
+    doc["checkpoint"]["work_item_states"][0]["result"] = None
     sim_json.write_text(json.dumps(doc), encoding="utf-8")
 
 
@@ -877,7 +877,16 @@ def test_invocation_booley_dir_rejects_retired_goals_owner(tmp_path: Path) -> No
     project = tmp_path / "project"
     booley_dir = project / ".booley"
     booley_dir.mkdir(parents=True)
-    live_root = booley_dir / "job_logs" / "session-1" / ".runtime" / "flow-reports" / "sim" / "1"
+    live_root = (
+        booley_dir
+        / "common"
+        / "job_logs"
+        / "session-1"
+        / ".runtime"
+        / "flow-reports"
+        / "sim"
+        / "1"
+    )
     retired_root = (
         booley_dir / "goals" / "demo-20261027T000000Z" / ".runtime" / "flow-reports" / "sim" / "1"
     )

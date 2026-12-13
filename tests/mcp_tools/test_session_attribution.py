@@ -41,7 +41,6 @@ async def test_all_application_dispatch_paths_get_same_explicit_identity(monkeyp
         [{"name": name, "schema": {"type": "object"}}],
         dispatch=lambda *_: None,
         request_dispatch=dispatch,
-        canonicalize=lambda value: value,
         on_discovery_error=lambda _: None,
     )
     await asyncio.gather(
@@ -72,7 +71,6 @@ async def test_validation_unknown_input_required_and_stdio_outcomes(monkeypatch)
         [{"name": "probe", "schema": {"type": "object", "required": ["work_dir"]}}],
         dispatch=dispatch,
         request_dispatch=dispatch,
-        canonicalize=lambda value: value,
         on_discovery_error=lambda _: None,
     )
     invalid = await server._call_application_tool(app, CallToolRequestParams(name="probe"))
@@ -161,7 +159,6 @@ async def _start_job(tmp_path, monkeypatch, client_name, thread_meta, thread_hea
         [{"name": "sim", "schema": {"type": "object"}, "memory_admitted": True}],
         dispatch=dispatch,
         request_dispatch=dispatch,
-        canonicalize=lambda n: n,
         on_discovery_error=lambda _: None,
     )
     ctx = context()

@@ -16,10 +16,10 @@ STAMP = "2026-10-14T10:00:00Z"
 
 def test_job_kinds_and_project_wide_counter(tmp_path_factory):
     for prefix, endpoints in {
-        "SIM": ("sim", "simulate", "sim_baseline"),
-        "SYN": ("asic_synthesize", "synth"),
+        "SIM": ("sim", "sim_baseline"),
+        "SYN": ("synth",),
         "LINT": ("lint", "lint_rtl"),
-        "FPGA": ("fpga_impl", "fpga"),
+        "FPGA": ("fpga",),
         "MEAS": ("measure",),
         "MUT": ("mutation",),
         "JOB": ("custom", "reviewer"),
@@ -36,6 +36,7 @@ def test_job_kinds_and_project_wide_counter(tmp_path_factory):
             state = handles.HandleStore(tmp_path).load()
             assert state.entries == {"first": f"J-{prefix}1", "second": "J-LINT2"}, endpoint
             assert state.next_number == 3, endpoint
+            (tmp_path / "another-project").mkdir()
             handles.register_job(tmp_path / "another-project", "second", "lint")
             other = handles.HandleStore(tmp_path / "another-project").load()
             assert other.entries["second"] == "J-LINT1", endpoint
@@ -129,6 +130,7 @@ def test_job_allocation_failure_is_advisory(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(
         handles, "atomic_replace_bytes", lambda *_a: (_ for _ in ()).throw(OSError("disk"))
     )
+    (tmp_path / "unwritable").mkdir()
     handles.register_job(tmp_path / "unwritable", "job", "sim")
     assert "disk" in caplog.text
 
@@ -218,7 +220,7 @@ def test_dashboard_names_expired_unallocated_job_by_run_id(tmp_path):
     from booley.core.timefmt import rfc3339_from_epoch
 
     now = 1_800_000_000.0
-    root = tmp_path / "job_logs/old/.runtime/jobs"
+    root = tmp_path / "common/job_logs/old/.runtime/jobs"
     for run_id, ended_ago in [
         ("sim-expired", 2 * 86400),
         ("sim-recent", 3600),

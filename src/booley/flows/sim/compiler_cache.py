@@ -15,7 +15,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from booley.core.booley_dir import create_common_folder
+from booley.core.booley_dir_parts import COMMON_FOLDER
 from booley.core.boundary import BoundaryError
+from booley.core.sandbox_layout import PROJECT_DATA_MOUNT_PATH
 from booley.flows.sim.config import resolve_compiler_cache_settings
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
@@ -121,6 +124,11 @@ def _cache_blocker(policy: CompilerCachePolicy, search_path: str | None) -> str:
     if shutil.which("ccache", path=search_path) is None:
         return "ccache is missing from the build PATH"
     try:
+        mount = Path(PROJECT_DATA_MOUNT_PATH)
+        if policy.root.is_relative_to(COMMON_FOLDER.under(mount)):
+            create_common_folder(
+                mount
+            )  # ccache would create ``common/`` without its ``.gitignore``
         policy.root.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         return f"cannot create cache storage: {exc}"

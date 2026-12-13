@@ -23,7 +23,7 @@ from booley.audit import resource_policy
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.agent import SANDBOX_IMAGE
 from booley.core.resources import package_data_dir
-from booley.harness import developer_probe, doctor, web_isolation
+from booley.harness import developer_probe, doctor, egress_probes, web_isolation
 from booley.harness import image_lifecycle as harness_lifecycle
 from booley.runtime import incontainer_git_identity, runtime_context, sandbox_spec
 from booley.runtime.images import image_identity, image_inspection
@@ -66,11 +66,13 @@ def patch_doctor_environment(
     bakes_unknown: bool = False,
     rebuilt_memory: str = "",
     in_sandbox: bool = True,
+    real_worktrees: bool = False,
 ) -> list[list[str]]:
     """Answer a whole Doctor run's host and Sandbox as healthy; return every command it ran.
 
     With ``in_sandbox=False`` the caller places the run (``place_on_host``) and the Sandbox's
-    own answers are left out.
+    own answers are left out; with ``real_worktrees`` `git worktree list` runs for real in a
+    Git repository at *root*.
     """
     route_bounded_captures_through_subprocess_run(monkeypatch)
     # Modules that import this helper lack test_doctor's autouse routing; without
@@ -124,12 +126,15 @@ def patch_doctor_environment(
     )
     fake = GitCommandFake.install(monkeypatch)
     fake.others = lambda cmd, **_kw: _other_command(cmd, runtime_booley_version)
-    _answer_git(fake, root, _issued_git_identity(booley_dir))
+    _answer_git(fake, root, _issued_git_identity(booley_dir), real_worktrees)
     return fake.commands
 
 
 def _answer_git(
-    fake: GitCommandFake, root: Path, identity: incontainer_git_identity.GitIdentity | None
+    fake: GitCommandFake,
+    root: Path,
+    identity: incontainer_git_identity.GitIdentity | None,
+    real_worktrees: bool,
 ) -> None:
     """Answer Git as a repository at *root* that tracks nothing; rules match in order.
 
@@ -147,6 +152,8 @@ def _answer_git(
     answer("config", "gc.worktreePruneExpire", stdout=b"never\n")
     answer("config", "worktree.useRelativePaths", stdout=b"true\n")
     answer("config", "extensions.relativeWorktrees", returncode=1)
+    if real_worktrees:
+        fake.rewrite("-C", "worktree", "list", edit=lambda result, _kw: result)
     answer("-C", stdout=b"ok\n")  # every other `git -C` command, as the default answers
     answer("rev-parse", "--is-inside-work-tree", stdout=b"true\n")
     answer("rev-parse", "--show-toplevel", stdout=top)
@@ -249,10 +256,15 @@ def _place_in_issued_sandbox(monkeypatch, root: Path, booley_dir: Path) -> None:
     answer_mcp_server_check(monkeypatch, _mcp_server_serving)
     # Job slots live outside the Project, as in an issued Sandbox.
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(root.parent / f"{root.name}-slots"))
-    # Proxied egress: the proxy resolves; nothing else touches the network.
+    # Proxied egress: the proxy accepts and direct egress is blocked; nothing else touches the network.
     for var in ("BOOLEY_EGRESS", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
         monkeypatch.delenv(var, raising=False)
-    NetworkFake().install(monkeypatch).resolve = {"booley-proxy": ["127.0.0.1"]}
+    network = NetworkFake().install(monkeypatch)
+    network.resolve = {"booley-proxy": ["127.0.0.1"]}
+    network.answers = {
+        ("127.0.0.1", 8080): "accept",
+        **dict.fromkeys(egress_probes.DIRECT_TARGETS, TimeoutError()),
+    }
     # The test host's own Docker socket is not this Sandbox's host authority.
     monkeypatch.setattr(
         inspection, "_runtime_path_exposed", lambda _path: False

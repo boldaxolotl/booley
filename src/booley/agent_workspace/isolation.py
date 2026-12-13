@@ -132,7 +132,7 @@ def _booley_copy_roots(paths: BooleyPaths) -> list[Path]:
     directory = paths.checkout_dir
     roots = [
         paths.path(booley_dir_parts.BUILD),
-        # ``.runtime/`` holds Common state and old Build leftovers.
+        # ``common/.runtime/`` holds Common state.
         booley_dir_parts.EXECUTIONS.under(directory).parent,
         # ``runtime/`` has no row of its own; Doctor's state sits directly in it.
         booley_dir_parts.DOCTOR_STATE.under(directory).parent,

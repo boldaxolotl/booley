@@ -12,12 +12,11 @@ from .checkpoint import (
     CheckpointRecovery,
     CheckpointWorkItemRecovery,
     SimulationCheckpointWriter,
-    checkpoint_manifest,
     decode_simulation_checkpoint,
     read_existing_checkpoint_payload,
     recover_simulation_checkpoint,
 )
-from .codec import SimulationRecordIntegrityError, decode_simulation_record_manifest
+from .codec import SimulationRecordIntegrityError
 from .coordinator import (
     NewSimulationRecordPreview,
     NewSimulationRecordPreviewRequest,
@@ -70,11 +69,9 @@ __all__ = [
     "SimulationRecordRecoveryStatus",
     "ValidatedResumeManifest",
     "build_artifact_reference",
-    "checkpoint_manifest",
     "collect_pre_sim_firings",
     "decode_simulation_checkpoint",
     "decode_simulation_projection",
-    "decode_simulation_record_manifest",
     "encode_artifact_reference",
     "mark_resumed",
     "read_existing_checkpoint_payload",

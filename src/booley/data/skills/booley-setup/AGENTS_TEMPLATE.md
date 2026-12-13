@@ -25,7 +25,7 @@ links remain ignored.
 
 ## Booley-Specific Instructions
 
-- Project-specific Booley data lives in `.booley/`. Keep handoffs and plans there too (`.booley/plans/`, `.booley/handoffs/`), never in the RTL source
+- Project-specific Booley data lives in `.booley/`. Keep handoffs and plans there too (`.booley/common/plans/`, `.booley/common/handoffs/`), never in the RTL source
   tree: they are working notes, not project source, and the Booley Directory's ignore rules keep both
   out of Git.
 - Inside the Sandbox, use the registered Booley MCP tools for EDA work. Flows this Project disables are not registered (the usual set is `sim`, `lint`, `synth`, `fpga`, and `mutation`; `sim --mode elab-only` is an Elaboration Check); call `booley_status` or `booley targets` for exact wiring. Find the tools in your MCP tool list, not through `$PATH` or `--help`; if code mode hides them, search `ALL_TOOLS` for `mcp__booley__booley_status`.

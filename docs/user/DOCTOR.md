@@ -98,6 +98,18 @@ To fix a problem yourself, follow the `→` hint under it.
 |---|---|---|
 | `project.booley-dir-link` | `✗` | `.booley` at the Project Root is a symlink, so Doctor stops immediately. On the host, remove the link, move its target to `.booley` at the Project Root, rerun `booley init`, then recreate a running Sandbox. |
 
+### Sandbox egress
+
+In a Sandbox that reaches the network through an egress proxy, Doctor
+connects to the proxy and tries a few public addresses directly. Neither
+`sandbox.egress-proxy` nor `sandbox.direct-egress` can be waived.
+
+| Check ID | Level | Meaning and fix |
+|---|---|---|
+| `sandbox.egress-proxy` | `✗` | The proxy doesn't answer, so the agent can't reach its model provider. Start the proxy; for a Booley-issued Sandbox, run `booley bootstrap` on the host. |
+| `sandbox.direct-egress` | `✗` | A direct connection to a public address got out or was not shown to be blocked, so the Sandbox may bypass the proxy. Make the Sandbox drop direct egress, or opt out of the proxy with `booley bootstrap --egress unproxied` (see [Host configuration](SANDBOX.md#host-configuration-configtoml)); a hand-written spec declares `BOOLEY_EGRESS=unproxied` instead. |
+| `sandbox.unproxied` | `!` | The Sandbox declares `BOOLEY_EGRESS=unproxied`, so Booley's proxy doesn't mediate its egress (an Unproxied Sandbox). Waive it when that is intended; see the example under [Doctor waivers](#doctor-waivers-doctor-waiverstoml). |
+
 ## Automatic checks
 
 Booley runs plain Doctor in the background when the Sandbox starts, if the
@@ -107,7 +119,7 @@ change to the Project's configuration or the Booley version.
 It never blocks work. New problems show up in the output of
 `booley session up` and at the top of the next Flow result the agent
 receives. The full output of the last saved run is in
-`.booley/runtime/doctor/last.log`.
+`.booley/common/runtime/doctor/last.log`.
 
 ## Deep checks
 

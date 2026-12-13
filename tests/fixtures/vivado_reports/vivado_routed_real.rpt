@@ -1,5 +1,5 @@
 # Trimmed real Vivado 2025.2 routed reports (edalize project-mode flow).
-# Captured from a real fpga_impl run — exercises the real TABLE-form Design
+# Captured from a real fpga run — exercises the real TABLE-form Design
 # Timing Summary + utilization table the post-processor must parse.
 
 route_design completed successfully

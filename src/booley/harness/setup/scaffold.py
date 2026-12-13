@@ -8,7 +8,7 @@ and passes the answers — and a missing flag takes the default init reports. It
 emits a minimal but *working* project — parameterized counter RTL, a
 self-checking testbench, a `.core` with one Target per enabled flow, and
 populated ``booley.toml``/``tests.toml`` — so ``booley doctor`` and the
-simulate/lint/synth flows are green before the user writes a single line.
+sim/lint/synth flows are green before the user writes a single line.
 
 Placeholder-shaped but real on purpose: empty stubs cannot pass doctor's core
 audit or the sim-verdict check, so a from-scratch user's first contact with
@@ -76,7 +76,7 @@ class ScaffoldChoices:
     sim_eda_tool: str  # one of SIM_EDA_TOOLS
     tb_style: str  # one of TB_STYLES
     lint_eda_tool: str  # one of LINT_EDA_TOOLS
-    asic: bool  # emit asic_synthesize Target
+    asic: bool  # emit synth Target
     fpga_part: str | None  # Vivado part → emit fpga Target + XDC; None = skip
     synth_mode: str = "physical"
     # Emit the Verible lint_<name>_style Target; the CLI defaults it on.
@@ -350,7 +350,7 @@ def _counter_header(c: ScaffoldChoices, *, doctor_bad: bool) -> str:
 // is copied over the staged good RTL only for Doctor's bad simulation run, so
 // a clean scaffold proves that its Simulation Flow detects a behavioral bug.
 """
-    flows = ["simulate", "lint"]
+    flows = ["sim", "lint"]
     if c.asic:
         flows.append("synth")
     if c.fpga_part:
@@ -781,7 +781,7 @@ def _synth_target(c: ScaffoldChoices) -> str:
         return ""
     filesets = "rtl, constraints" if c.synth_mode == "physical" else "rtl"
     return f"""\
-  synth_{c.name}:  # asic_synthesize
+  synth_{c.name}:  # synth
     flow: generic
     # arch is required by Edalize's Yosys backend even though Booley overrides the pass.
     flow_options: {{tool: yosys, arch: xilinx, synth_mode: {c.synth_mode}, booley: {{doctor: [synth]}}}}
@@ -795,7 +795,7 @@ def _fpga_target(c: ScaffoldChoices) -> str:
     if not c.fpga_part:
         return ""
     return f"""\
-  fpga_{c.name}:  # fpga_impl
+  fpga_{c.name}:  # fpga
     flow: generic
     flow_options: {{tool: vivado, part: {c.fpga_part}, ppa_profile: balanced, out_of_context: true, booley: {{doctor: [fpga]}}}}
     filesets: [rtl, xdc]

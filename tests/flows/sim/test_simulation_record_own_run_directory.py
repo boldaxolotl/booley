@@ -16,11 +16,8 @@ import pytest
 
 from booley.flows.base import SubprocessResult
 from booley.flows.sim.flow import SimulateFlow
-from booley.flows.sim.record.checkpoint import checkpoint_manifest, recover_simulation_checkpoint
-from booley.flows.sim.record.codec import (
-    SimulationRecordIntegrityError,
-    encode_simulation_record_document,
-)
+from booley.flows.sim.record.checkpoint import recover_simulation_checkpoint
+from booley.flows.sim.record.codec import SimulationRecordIntegrityError, canonical_json_bytes
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
     SimulationRecord,
@@ -321,8 +318,8 @@ def _results(reports: Path) -> list[dict[str, Any]]:
 
 def _workload(reports: Path) -> dict[str, Any]:
     (path,) = reports.rglob("simulation.json")
-    manifest = checkpoint_manifest(recover_simulation_checkpoint(path))
-    return json.loads(encode_simulation_record_document(manifest))["workload"]
+    manifest = recover_simulation_checkpoint(path).plan
+    return json.loads(canonical_json_bytes(manifest.document))["workload"]
 
 
 def _assert_kept_run_directories(

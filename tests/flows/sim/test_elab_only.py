@@ -323,6 +323,20 @@ def test_early_elab_error_names_available_report_destination(
     assert seen == []
 
 
+def test_elab_only_refuses_legacy_per_test_build_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = '[flows.sim]\npre_sim_build_access = "legacy-per-test"\n'
+    result, seen = elab_cli(
+        tmp_path, monkeypatch, {"sim_dut": _PASS}, files={".booley/booley.toml": config}
+    )
+
+    assert result.exit_code == EXIT_ERROR
+    assert "[flows.sim].pre_sim_build_access" in result.outcome.report_text
+    assert "FuseSoC generators" in result.outcome.report_text
+    assert seen == []
+
+
 def test_elab_only_empty_selection_refusal_keeps_mode(tmp_path: Path) -> None:
     flow = SimulateFlow()
     flow.parse_args(["--work-dir", str(tmp_path), "--target", ",", "--mode", "elab-only"])

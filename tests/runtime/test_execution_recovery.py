@@ -201,6 +201,7 @@ def test_recovery_accepts_only_a_matching_lane_context(
 ) -> None:
     """A lane needs no Project child entry; a Booley 0.3.0 one that does not bind is ignored."""
     booley_dir = tmp_path / ".booley"
+    booley_dir.mkdir()
     # Unique: recovery signals every host process carrying this ID (xdist workers too).
     execution_id = ExecutionId(uuid.uuid4().hex)
     paths = execution_paths(execution_id, booley_dir=booley_dir)
@@ -238,6 +239,7 @@ def test_recovery_keeps_a_terminal_record_written_before_supervisor_exit(
 ) -> None:
     """The supervisor's real outcome survives its exit landing between recovery's two reads."""
     booley_dir = tmp_path / ".booley"
+    booley_dir.mkdir()
     execution_id = ExecutionId(uuid.uuid4().hex)
     paths = execution_paths(execution_id, booley_dir=booley_dir)
     supervisor = capture_process_identity(os.getpid())

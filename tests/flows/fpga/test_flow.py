@@ -1,4 +1,4 @@
-"""Tests for the built-in fpga_impl Booley Flow."""
+"""Tests for the built-in fpga Booley Flow."""
 
 from __future__ import annotations
 
@@ -1203,7 +1203,7 @@ def test_real_fusesoc_fpga_setup(
     """End-to-end: a real `fusesoc run --setup` leaves a resolved vivado EDAM.
 
     Proves the RTL sources/top/typed-params resolve, the build dir is
-    relocatable, and fpga_impl feeds the resolved filelist + include dir +
+    relocatable, and fpga feeds the resolved filelist + include dir +
     defines into the vivado EDAM builder.
     """
     project, outcome = _real_fusesoc_fpga_outcome(tmp_path, monkeypatch)
@@ -1349,7 +1349,7 @@ def test_report_carries_per_clock_timing_without_flat_scalars(
 _FPGA_CORE_TEXT = """\
 CAPI=2:
 name: ::fpga_demo:0
-description: fpga_impl slice fixture
+description: fpga slice fixture
 filesets:
   rtl:
     files:

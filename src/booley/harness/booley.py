@@ -403,11 +403,13 @@ def _extract_endpoint_selection(parser, args) -> None:
     ):
         return
     from booley.mcp.registry import discover_mcp_tools
-    from booley.targets.flow_names import canonical
 
-    name = canonical(args.endpoint_name) if args.command == "flow" else args.endpoint_name
     info = next(
-        (item for item in discover_mcp_tools() if item.name == name and item.kind == args.command),
+        (
+            item
+            for item in discover_mcp_tools()
+            if item.name == args.endpoint_name and item.kind == args.command
+        ),
         None,
     )
     if info is None:
@@ -441,9 +443,7 @@ def _outer_endpoint_selection(args: argparse.Namespace) -> bool:
     return hasattr(args, "_cli_selection") and not getattr(args, "_cli_tail_selection", False)
 
 
-def _invoke_endpoint(
-    endpoint, argv, args, *, features: frozenset[str] | None = None, **kwargs
-) -> int:
+def _invoke_endpoint(endpoint, argv, args, **kwargs) -> int:
     from booley.flows.cli_selection import CliInvocation
     from booley.harness.endpoint_help import supports_shared_cli
 
@@ -457,7 +457,7 @@ def _invoke_endpoint(
             file=sys.stderr,
         )
         return 2
-    endpoint._cli_invocation = CliInvocation(project=selected, features=features)
+    endpoint._cli_invocation = CliInvocation(project=selected)
     return endpoint.main(argv, **kwargs)
 
 
@@ -1663,7 +1663,7 @@ def _flow_listing(flows: list[McpToolInfo]) -> str:
 def _select_endpoint(args, endpoints: list[McpToolInfo], kind: str) -> McpToolInfo | int:
     """List or select a registered endpoint, with wrong-command guidance."""
     from booley.presentation import colors
-    from booley.targets.flow_names import RETIRED_SPECIALIST_TO_FLOW, canonical
+    from booley.targets.flow_names import RETIRED_SPECIALIST_TO_FLOW
 
     choices = [item for item in endpoints if item.kind == kind]
     heading = "Flows" if kind == "flow" else "Specialists"
@@ -1671,20 +1671,19 @@ def _select_endpoint(args, endpoints: list[McpToolInfo], kind: str) -> McpToolIn
     if raw_name is None:
         print(f"{section_header(f'Available {heading}')}\n{_flow_listing(choices)}")
         return 0
-    name = canonical(raw_name) if kind == "flow" else raw_name
-    info = next((item for item in choices if item.name == name), None)
+    info = next((item for item in choices if item.name == raw_name), None)
     if info is not None:
         return info
     if _endpoint_help_candidate(args):
         _enforce_runtime_location(args.command)
-    other = next((item for item in endpoints if item.name == canonical(raw_name)), None)
+    other = next((item for item in endpoints if item.name == raw_name), None)
     suggestion = f" Use booley {other.kind} {other.name}." if other is not None else ""
     if other is None and raw_name in RETIRED_SPECIALIST_TO_FLOW:
         suggestion = f" Use booley flow {RETIRED_SPECIALIST_TO_FLOW[raw_name]}."
     # Colour follows stdout, so the stderr listing is printed plain.
     listing = colors.strip_ansi(f"Available {heading}\n{_flow_listing(choices)}")
     print(
-        f"ERROR: {name!r} is not a {kind} for booley {kind}.{suggestion}\n\n{listing}",
+        f"ERROR: {raw_name!r} is not a {kind} for booley {kind}.{suggestion}\n\n{listing}",
         file=sys.stderr,
     )
     return 2
@@ -1741,7 +1740,6 @@ def _dispatch_endpoint(args, info: McpToolInfo, project_root: Path) -> int:
         print(f"ERROR: could not load endpoint {info.name!r} from {info.path}.", file=sys.stderr)
         return 2
     argv = _endpoint_argv(args)
-    features = readable_features(project_root)
     # Prepared before the endpoint exists: it reads BOOLEY_RUN_ID as its invocation identity.
     job = StandaloneJob.prepare(
         project_root,
@@ -1756,7 +1754,7 @@ def _dispatch_endpoint(args, info: McpToolInfo, project_root: Path) -> int:
 
             if supports_shared_cli(endpoint):
                 selected = getattr(args, "_cli_endpoint_project", None)
-                try_render_help(endpoint, argv, selected, features)
+                try_render_help(endpoint, argv, selected)
             elif not runtime_context.inside_session_runtime():
                 print(
                     "ERROR: host help requires the shared CLI; inspect this custom command inside the Sandbox.",
@@ -1770,9 +1768,9 @@ def _dispatch_endpoint(args, info: McpToolInfo, project_root: Path) -> int:
             _enforce_runtime_location(args.command)
             runtime_context.ensure_proxy_env()
         if job is None:
-            return _invoke_endpoint(endpoint, argv, args, features=features)
+            return _invoke_endpoint(endpoint, argv, args)
         try:
-            return job.run(lambda: _invoke_endpoint(endpoint, argv, args, features=features))
+            return job.run(lambda: _invoke_endpoint(endpoint, argv, args))
         except KeyboardInterrupt:
             # The Job runner records a started run as cancelled with exit 130 (when it can).
             print("interrupted; run cancelled", file=sys.stderr)
@@ -1842,10 +1840,6 @@ def _cmd_targets(args: argparse.Namespace, project_root: Path) -> int:
 
     selector: str | None = getattr(args, "selector", None)
     for_flow: str | None = getattr(args, "for_flow", None)
-    if for_flow:
-        from booley.targets.flow_names import canonical
-
-        for_flow = canonical(for_flow)
     as_json: bool = getattr(args, "json", False)
 
     if selector and not target_surface.is_glob(selector):

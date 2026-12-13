@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from booley.core import booley_dir_parts, timefmt
+from booley.core import booley_dir_parts, file_lock, timefmt
 from booley.core.booley_dir import BooleyPaths
 from booley.core.build_paths import work_root_for
 from booley.core.file_lock import acquire_file_lock, release_file_lock
@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 
 DAY = 86_400.0
 _RETENTION_LOGGER = "booley.flows.state_retention"
+_BUILD_PATHS_LOGGER = "booley.core.build_paths"
 
 
 def _retention() -> ModuleType:
@@ -106,11 +107,43 @@ def _alive(tree: Path) -> bool:
     return (tree / "g" / "1" / "obj.o").is_file()
 
 
+def _shared_tree(root: Path, flow: str, leaf: str) -> Path:
+    """A Lint or Target inspection tree, leased (so locked and stamped) as its run does."""
+    from booley.core.build_paths import shared_work_root_lease
+
+    tree = work_root_for(root, flow, leaf)
+    with shared_work_root_lease(tree, timeout_s=5.0):
+        (tree / "g" / "1").mkdir(parents=True)
+        (tree / "g" / "1" / "obj.o").write_bytes(b"obj\n")
+    return tree
+
+
+def test_shared_lease_refuses_when_the_lock_cannot_be_taken(tmp_path: Path) -> None:
+    from booley.core.build_paths import BuildTreeLeaseError, shared_work_root_lease
+
+    tree = work_root_for(tmp_path, "lint", "busy")
+    lock = tree.parent / ".locks" / "busy.lock"
+    lock.parent.mkdir(parents=True)
+    with (
+        _locked(lock),
+        pytest.raises(BuildTreeLeaseError, match="cannot lease"),
+        shared_work_root_lease(tree, timeout_s=0.05),
+    ):
+        pytest.fail("a tree under an exclusive lock must not be leased")
+
+    (tmp_path / "blocked").write_bytes(b"a file where the lock folder belongs\n")
+    with (
+        pytest.raises(BuildTreeLeaseError, match="cannot lease"),
+        shared_work_root_lease(tmp_path / "blocked" / "leaf", timeout_s=0.05),
+    ):
+        pytest.fail("a lock folder that cannot be made must not be leased")
+
+
 @contextmanager
-def _locked(lock: Path) -> Iterator[None]:
+def _locked(lock: Path, *, shared: bool = False) -> Iterator[None]:
     """Hold *lock* as a lessee does, without writing a stamp."""
     with lock.open("a+b") as handle:
-        acquire_file_lock(handle, preserve_contents=True)
+        acquire_file_lock(handle, preserve_contents=True, shared=shared)
         try:
             yield
         finally:
@@ -189,12 +222,21 @@ def _start(
     return flow.execute_cli(["--target", target, "--work-dir", str(root), *extra])
 
 
+_LINT_CORE = (
+    "CAPI=2:\nname: ::demo:0\ntargets:\n"
+    "  demo: {flow: lint, flow_options: {tool: verilator}, toplevel: top}\n"
+)
+
+
 def _start_lint(root: Path, monkeypatch: pytest.MonkeyPatch, *extra: str) -> ExecutionResult:
     """Start ``booley flow lint`` in *root* with an ordinary run that reports success."""
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
+    (root / "demo.core").write_bytes(_LINT_CORE.encode("utf-8"))
     flow = LintFlow()
-    replace_run(monkeypatch, flow, lambda: EndpointOutcome(report_text="lint ok"))
+    replace_run(
+        monkeypatch, flow, lambda: EndpointOutcome(report_text="lint ok"), select_targets=True
+    )
     return flow.execute_cli(["--target", "demo", "--work-dir", str(root), *extra])
 
 
@@ -342,13 +384,15 @@ _BUILD_TREE_CORE = (
     "  other_sim: {flow: sim, flow_options: {tool: verilator}, toplevel: tb}\n"
     "  synth: {flow: generic, flow_options: {tool: yosys, arch: xilinx}, toplevel: top}\n"
     "  other_synth: {flow: generic, flow_options: {tool: yosys, arch: xilinx}, toplevel: top}\n"
+    "  lint: {flow: lint, flow_options: {tool: verilator}, toplevel: top}\n"
+    "  other_lint: {flow: lint, flow_options: {tool: verilator}, toplevel: top}\n"
 )
 
 
 @pytest.mark.parametrize(
     ("flow_name", "selects"),
-    [("sim", "sim"), ("mutation", "sim"), ("synth", "synth")],
-    ids=["sim", "mutation", "synth"],
+    [("sim", "sim"), ("mutation", "sim"), ("synth", "synth"), ("lint", "lint")],
+    ids=["sim", "mutation", "synth", "lint"],
 )
 def test_flow_start_keeps_its_own_trees(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flow_name: str, selects: str
@@ -368,10 +412,10 @@ def test_flow_start_keeps_its_own_trees(
         ]
         stale = _slot_at(simulation_build_slot(other, ""), 400, now)
     else:
-        flow = AsicSynthesizeFlow()
-        root = _work_root_at(work_root_for(tmp_path, "synth", own.selector), 400, now)
+        flow = LintFlow() if flow_name == "lint" else AsicSynthesizeFlow()
+        root = _work_root_at(work_root_for(tmp_path, selects, own.selector), 400, now)
         kept = [root, root.with_name(f"{root.name}-fusesoc")]
-        stale = _work_root_at(work_root_for(tmp_path, "synth", other.selector), 400, now)
+        stale = _work_root_at(work_root_for(tmp_path, selects, other.selector), 400, now)
 
     result = _start(flow, tmp_path, monkeypatch, selects)
 
@@ -419,6 +463,39 @@ def test_age_cut_off(tmp_path: Path, days: int, deleted: bool) -> None:
     assert transcript.exists() is not deleted
 
 
+@pytest.mark.parametrize("case", ["lint", "targets", "lint-no-shared-lock"])
+def test_idle_shared_lease_trees_age_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from booley.core.build_paths import shared_work_root_lease
+
+    flow, now = case.split("-", maxsplit=1)[0], time.time()
+    booley_dir = _booley_dir(tmp_path)
+    idle, recent, unstamped = (
+        _shared_tree(tmp_path, flow, leaf) for leaf in ("idle", "recent", "x")
+    )
+    locks = idle.parent / ".locks"
+    _stamp(locks / "idle.last-used", 20, now)
+    _stamp(locks / "recent.last-used", 13, now)
+    (locks / "x.last-used").write_bytes(b"not a time\n")
+    if case.endswith("no-shared-lock"):
+        monkeypatch.setattr(
+            file_lock, "shared_locks_supported", lambda: False
+        )  # boundary: platform
+
+    fds = Path("/proc/self/fd")
+    descriptors = len(list(fds.iterdir())) if fds.is_dir() else None
+    with shared_work_root_lease(work_root_for(tmp_path, flow, "fresh"), timeout_s=5.0):
+        _clean(tmp_path, booley_dir, now)
+
+    if descriptors is not None and case.endswith("no-shared-lock"):
+        assert len(list(fds.iterdir())) <= descriptors  # the skipped folder stays closed
+    assert _alive(recent) and _alive(unstamped)
+    assert _alive(idle) is case.endswith("no-shared-lock")
+    assert (locks / "idle.lock").is_file()
+    assert (locks / "fresh.lock").exists() is not case.endswith("no-shared-lock")
+
+
 def test_zero_days_keeps_everything(tmp_path: Path) -> None:
     now = time.time()
     booley_dir = _booley_dir(
@@ -427,20 +504,23 @@ def test_zero_days_keeps_everything(tmp_path: Path) -> None:
     run = _run_folder(_reports(booley_dir) / "lint", 1, 400, now)
     transcript = _transcript(_console(booley_dir), "invocation-a", 400, now)
     slot = _slot(booley_dir, "a", 400, now)
+    lint_tree = _shared_tree(tmp_path, "lint", "alpha")
+    _stamp(lint_tree.parent / ".locks" / "alpha.last-used", 400, now)
 
     _clean(tmp_path, booley_dir, now)
 
     assert (run / "report.json").is_file()
     assert (transcript / "tool-output.log").is_file()
-    assert _alive(slot)
+    assert _alive(slot) and _alive(lint_tree)
     _booley_dir(tmp_path, "[retention]\nbuild_trees_days = 0\n")  # each age is its own switch
     _clean(tmp_path, booley_dir, now)
     assert not run.exists(), "the report age was turned off with the build tree age"
     assert not transcript.exists()
-    assert _alive(slot)
+    assert _alive(slot) and _alive(lint_tree)
     _booley_dir(tmp_path, "[retention]\nflow_reports_days = 0\n")
     _clean(tmp_path, booley_dir, now)
     assert not _alive(slot), "the build tree age was turned off with the report age"
+    assert not _alive(lint_tree)
 
 
 @contextmanager
@@ -504,6 +584,14 @@ def _linked_work_root(synth: Path, outside: Path, now: float) -> list[Path]:
     return [synth / "alpha", outside, locks]
 
 
+def _linked_shared_sibling(root: Path, outside: Path, now: float) -> list[Path]:
+    """An aged Target inspection tree whose ``-out`` sibling links outside the build tree."""
+    tree = _shared_tree(root, "targets", "alpha")
+    _stamp(tree.parent / ".locks" / "alpha.last-used", 400, now)
+    symlink_or_skip(tree.with_name("alpha-out"), outside, target_is_directory=True)
+    return [outside]
+
+
 def _subject(case: str, tmp_path: Path, booley_dir: Path, now: float) -> list[Path]:
     """Build the 400-day-old item *case* names; return the paths that must survive unchanged."""
     lint, console = _reports(booley_dir) / "lint", _console(booley_dir)
@@ -527,6 +615,11 @@ def _subject(case: str, tmp_path: Path, booley_dir: Path, now: float) -> list[Pa
             _work_root(booley_dir, "synth", "alpha", 400, now),
             booley_dir_parts.EDALIZE_BUILDS.under(booley_dir) / "synth" / ".locks",
         ],
+        "held-shared-lease": lambda: [
+            _work_root(booley_dir, "lint", "alpha", 400, now),
+            booley_dir_parts.EDALIZE_BUILDS.under(booley_dir) / "lint" / ".locks",
+        ],
+        "linked-shared-lease-sibling": lambda: _linked_shared_sibling(tmp_path, outside, now),
         "linked-work-root": lambda: _linked_work_root(
             booley_dir_parts.EDALIZE_BUILDS.under(booley_dir) / "synth", outside, now
         ),
@@ -543,6 +636,7 @@ def _holding(case: str, kept: list[Path]) -> Iterator[None]:
         "locked-run": lambda: _held(kept[0]),
         "held-slot-lease": lambda: _locked(kept[0] / "lease.lock"),
         "held-work-root-lease": lambda: _locked(kept[1] / "alpha.lock"),
+        "held-shared-lease": lambda: _locked(kept[1] / "alpha.lock", shared=True),
     }
     with locks.get(case, nullcontext)():
         yield
@@ -562,6 +656,8 @@ def _holding(case: str, kept: list[Path]) -> Iterator[None]:
         "linked-lock-file",
         "held-slot-lease",
         "held-work-root-lease",
+        "held-shared-lease",
+        "linked-shared-lease-sibling",
         "linked-work-root",
         "own-build-tree",
         "unstamped-build-tree",
@@ -590,6 +686,8 @@ def test_never_deletes(tmp_path: Path, case: str) -> None:
         )
 
     assert not _alive(control_slot), "a 400-day-old build tree was kept"
+    if case == "linked-shared-lease-sibling":
+        assert not _alive(work_root_for(tmp_path, "targets", "alpha")), "the aged tree was kept"
     for path in kept:
         assert os.path.lexists(path), path
         after = _files(path) if path.is_dir() else path.read_bytes()
@@ -756,7 +854,7 @@ def test_a_stamp_that_cannot_be_written_never_fails_the_lease(
     (slot / "last-used").mkdir(parents=True)  # a directory where the stamp goes
 
     with (
-        caplog.at_level(logging.WARNING, logger=_RETENTION_LOGGER),
+        caplog.at_level(logging.WARNING, logger=_BUILD_PATHS_LOGGER),
         TargetBuildLease(slot, wait_s=5.0),
     ):
         pass

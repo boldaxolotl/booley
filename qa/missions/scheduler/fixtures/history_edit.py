@@ -2,10 +2,10 @@
 
 The scheduler mission forces queueing and expiry by editing the Resource
 History: the `resource_history` table in the admission database
-(`.booley/runtime/jobs/slots/admission.db`). This script does the edit the same
-way every run, keeps a backup, and restores it. Run it only while no Job is
-running: `restore` replaces every row, so a Job recorded between `set` and
-`restore` is lost.
+(`.booley/common/runtime/jobs/slots/admission.db`). This script does the edit
+the same way every run, keeps a backup, and restores it. Run it only while no
+Job is running: `restore` replaces every row, so a Job recorded between `set`
+and `restore` is lost.
 
     python3 -I history_edit.py show    <admission.db>
     python3 -I history_edit.py set     <admission.db> --phase P [--target T]

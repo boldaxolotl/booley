@@ -51,14 +51,18 @@ def snapshot(main: Path, *, relative: str = ".booley", name: str = "s1") -> Path
     """A linked worktree carrying a copy (Snapshot) of the Booley Directory."""
     import shutil
 
+    from booley.core.booley_dir_parts import WORKTREES
     from tests.project_runtime_git_support import git
 
-    worktree = main / relative / "worktrees" / name
+    source = main / relative
+    worktree = WORKTREES.under(source) / name
     git(main, "worktree", "add", "-q", "--detach", str(worktree))
+    # The Snapshot never copies the folder holding the worktrees (Common Booley State).
+    top = WORKTREES.under(Path()).parts[0]
     shutil.copytree(
-        main / relative,
+        source,
         worktree / relative,
-        ignore=shutil.ignore_patterns("worktrees"),
+        ignore=lambda directory, _names: [top] if Path(directory) == source else [],
         dirs_exist_ok=True,
     )
     return worktree
@@ -67,7 +71,7 @@ def snapshot(main: Path, *, relative: str = ".booley", name: str = "s1") -> Path
 def paired_checkout(main: Path, location: Path | None = None) -> Path:
     """A linked worktree whose ``.booley`` is a worktree of the Versioned Booley Directory.
 
-    *location* defaults to a sibling of *main*; pass ``main/.booley/worktrees/<name>``
+    *location* defaults to a sibling of *main*; pass ``main/.booley/common/worktrees/<name>``
     to register it like an Interactive Worktree.
     """
     from tests.project_runtime_git_support import git
@@ -102,7 +106,7 @@ def linked_worktree(
     if layout == "snapshot":
         worktree = snapshot(main)
     else:
-        worktree = paired_checkout(main, main / ".booley" / "worktrees" / "p1")
+        worktree = paired_checkout(main, main / ".booley" / "common" / "worktrees" / "p1")
     for root in (main, worktree):
         devcontainer = root / ".devcontainer" / "devcontainer.json"
         devcontainer.parent.mkdir(parents=True, exist_ok=True)

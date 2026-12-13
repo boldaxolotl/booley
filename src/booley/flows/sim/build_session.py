@@ -23,7 +23,7 @@ from typing import IO, Any
 import yaml
 
 from booley.core.boundary import as_dict
-from booley.core.build_paths import prepare_work_roots, work_root_for
+from booley.core.build_paths import prepare_work_roots, work_root_for, write_build_tree_stamp
 from booley.core.directories import make_directories
 from booley.core.doctor_selftest import bad_selftest_requested
 from booley.core.file_hash import file_sha256
@@ -458,7 +458,7 @@ class TargetBuildLease(AbstractContextManager["TargetBuildLease"]):
                 lock.close()
                 raise
             self._lock = lock
-            state_retention.write_build_tree_stamp(self.slot / state_retention.SLOT_STAMP)
+            write_build_tree_stamp(self.slot / state_retention.SLOT_STAMP)
             self._lease_token = set_child_lease_fd(lock.fileno())
             return self
         except SimulationBuildSlotError:

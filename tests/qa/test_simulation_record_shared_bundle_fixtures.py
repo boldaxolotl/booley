@@ -26,7 +26,7 @@ from tests.time_budget import hang_guard_s
 
 from booley.core.file_hash import file_sha256
 from booley.flows.sim.flow import SimulateFlow
-from booley.flows.sim.record.checkpoint import checkpoint_manifest, recover_simulation_checkpoint
+from booley.flows.sim.record.checkpoint import recover_simulation_checkpoint
 from booley.flows.sim.request import SimRequest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -120,7 +120,7 @@ def _assert_shared_simulation_record(
     assert compiler_log.read_text(encoding="utf-8").splitlines() == [compiler]
     checkpoint = recover_simulation_checkpoint(simulation_record.parent / "simulation.json")
     assert checkpoint.complete
-    manifest = checkpoint_manifest(checkpoint).document
+    manifest = checkpoint.plan.document
     assert [item["selection"]["names"] for item in manifest["work_items"]] == [
         (name,) for name in tests
     ]
@@ -213,7 +213,6 @@ def test_owned_targets_and_policy_fragments_are_explicit() -> None:
         in (UART / "runtime-inputs.toml").read_text()
     )
     assert 'pre_sim_build_access = "immutable"' in (UART / "immutable-presim.toml").read_text()
-    assert 'pre_sim_build_access = "legacy-per-test"' in (UART / "legacy-presim.toml").read_text()
 
 
 VARIANT = "variant:" + "b" * 64
@@ -255,7 +254,7 @@ def _second_build(build: Path) -> None:
 
 def _swap_observations(simulation: Path) -> None:
     def mutate(document: dict[str, Any]) -> None:
-        first, second = (item["result"] for item in document["checkpoint"]["work_items"])
+        first, second = (item["result"] for item in document["checkpoint"]["work_item_states"])
         first["observations"], second["observations"] = (
             second["observations"],
             first["observations"],
@@ -268,14 +267,14 @@ def _drop_bundle_identity(simulation: Path, build: Path) -> None:
     rewrite(build, lambda document: document["bundle"].pop("bundle_id"))
 
     def mutate(document: dict[str, Any]) -> None:
-        for item in document["checkpoint"]["work_items"]:
+        for item in document["checkpoint"]["work_item_states"]:
             item["result"].pop("bundle_id")
 
     rewrite(simulation, mutate)
 
 
 def _item(index: int) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    return lambda document: document["checkpoint"]["work_items"][index]
+    return lambda document: document["checkpoint"]["work_item_states"][index]
 
 
 @pytest.mark.parametrize(
@@ -319,7 +318,10 @@ def _item(index: int) -> Callable[[dict[str, Any]], dict[str, Any]]:
         ),
         pytest.param(
             lambda sim, _build: rewrite(
-                sim, lambda d: _item(1)(d).update(build_variant_id="variant:" + "d" * 64)
+                sim,
+                lambda d: d["checkpoint"]["work_items"][1].update(
+                    build_variant_id="variant:" + "d" * 64
+                ),
             ),
             ["first", "second"],
             "one build variant",
@@ -450,7 +452,7 @@ def _write_build(directory: Path, bundle_id: str, sharing: str) -> None:
 
 
 def _uart_items(document: dict[str, Any]) -> list[dict[str, Any]]:
-    return document["checkpoint"]["work_items"]
+    return document["checkpoint"]["work_item_states"]
 
 
 def _share_one_bundle(document: dict[str, Any]) -> None:
@@ -479,7 +481,6 @@ def test_uart_validator_accepts_v5_records(tmp_path: Path) -> None:
     rewrite(immutable, _fail_alpha_on_setup)
     environment = _uart_environment(tmp_path, {"BOOLEY_RUN_CWD": "run-0"})
     validator.validate_immutable_failure(immutable, "alpha", environment)
-    validator.validate_legacy_builds(_uart_record(tmp_path / "legacy", "legacy-per-test"))
 
 
 def _set_workload(key: str, value: object) -> Callable[[Path], None]:
@@ -495,6 +496,8 @@ def _set_beta(key: str, value: object, *, in_result: bool = True) -> Callable[[P
     def mutate(simulation: Path) -> None:
         def change(document: dict[str, Any]) -> None:
             beta = _uart_items(document)[1]
+            if not in_result and key != "state":
+                beta = document["checkpoint"]["work_items"][1]
             (beta["result"] if in_result else beta)[key] = value
 
         rewrite(simulation, change)
@@ -556,28 +559,6 @@ def _publish_shared_build(simulation: Path) -> None:
     _write_build(build, "bundle-shared", "shared_variant")
 
 
-def _beta_private_build(simulation: Path) -> Path:
-    return _beta_attempt(simulation) / "private-build"
-
-
-def _share_private_sharing(simulation: Path) -> None:
-    _write_build(_beta_private_build(simulation), "bundle-beta", "shared_variant")
-
-
-def _delete_private_build(simulation: Path) -> None:
-    (_beta_private_build(simulation) / "build-result.json").unlink()
-
-
-def _one_private_bundle(simulation: Path) -> None:
-    rewrite(simulation, _share_one_bundle)
-    for index in range(len(UART_TESTS)):
-        _write_build(
-            _uart_attempt(simulation, index) / "private-build",
-            "bundle-shared",
-            "private_work_item",
-        )
-
-
 def _runtime(validator, simulation: Path, _tmp_path: Path) -> None:
     validator.validate_runtime_isolation(simulation)
 
@@ -592,10 +573,6 @@ def _leaky_immutable(validator, simulation: Path, tmp_path: Path) -> None:
     validator.validate_immutable_failure(
         simulation, "alpha", _uart_environment(tmp_path, {"BOOLEY_BUILD_ROOT": "secret-build"})
     )
-
-
-def _legacy(validator, simulation: Path, _tmp_path: Path) -> None:
-    validator.validate_legacy_builds(simulation)
 
 
 def _set_alpha(key: str, value: object) -> Callable[[Path], None]:
@@ -618,7 +595,10 @@ def _drop_alpha_result(simulation: Path) -> None:
 
 
 def _rename_alpha(simulation: Path) -> None:
-    rewrite(simulation, lambda document: _uart_items(document)[0]["selection"].update(names=["a"]))
+    rewrite(
+        simulation,
+        lambda document: document["checkpoint"]["work_items"][0]["selection"].update(names=["a"]),
+    )
 
 
 def _drop_workload(simulation: Path) -> None:
@@ -714,33 +694,6 @@ def _cases(
             ),
             ("immutable-no-workload", _drop_workload, "checkpoint workload is missing"),
         ),
-        *_cases(
-            "immutable",
-            _legacy,
-            ("legacy-access", lambda _simulation: None, "does not disclose legacy-per-test"),
-        ),
-        *_cases(
-            "legacy-per-test",
-            _legacy,
-            ("legacy-shared-build", _publish_shared_build, "shared Simulator Bundle claim"),
-            (
-                "legacy-private-claims-shared",
-                _share_private_sharing,
-                "shared Simulator Bundle claim",
-            ),
-            ("legacy-missing-build", _delete_private_build, "private build is missing"),
-            (
-                "legacy-foreign-bundle",
-                _set_beta("bundle_id", "bundle-other"),
-                "does not use its private build",
-            ),
-            ("legacy-one-bundle", _one_private_bundle, "distinct private builds"),
-            (
-                "legacy-no-bundle-identity",
-                _drop_bundle_identities,
-                "Simulator Bundle identity is missing",
-            ),
-        ),
     ],
 )
 def test_uart_validator_rejects_broken_records(
@@ -756,7 +709,7 @@ def test_uart_validator_rejects_broken_records(
         check(_uart_validator(), simulation, tmp_path)
 
 
-@pytest.mark.parametrize("check", [_runtime, _immutable, _legacy, "literal"])
+@pytest.mark.parametrize("check", [_runtime, _immutable, "literal"])
 def test_uart_validators_refuse_a_v4_projection(tmp_path: Path, check: object) -> None:
     validator = _uart_validator()
     simulation = _uart_record(tmp_path, "immutable")

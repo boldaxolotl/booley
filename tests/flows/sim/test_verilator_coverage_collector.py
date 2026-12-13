@@ -1273,6 +1273,7 @@ def test_merge_record_outcome_follows_the_merged_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, outcome: str
 ) -> None:
     """The merge records a failure when Booley rejects the file the zero-exit merge wrote (#4964)."""
+    (tmp_path / ".booley").mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
     inner = (
         _GeneratedMainExecution()

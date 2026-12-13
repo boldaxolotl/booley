@@ -1,4 +1,4 @@
-"""Golden snapshots for the fpga_impl EDAM (edalize vivado flow input).
+"""Golden snapshots for the fpga EDAM (edalize vivado flow input).
 
 What drift these protect against: the same failure class as ``519842f``/
 ``ca5adaf`` — a silently missing or misshapen entry in generated EDA-tool input.

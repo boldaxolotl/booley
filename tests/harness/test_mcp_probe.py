@@ -57,16 +57,16 @@ def test_probe_entrypoint_builds_real_interactive_catalog(tmp_path: Path, writab
     assert "bwave" in payload["tools"]
     assert payload["logs_dir_ok"] is True
     assert payload["logs_dir_writable"] is writable
-    assert Path(payload["logs_dir"]).parent == booley_dir / "job_logs"
+    assert Path(payload["logs_dir"]).parent == booley_dir / "common" / "job_logs"
 
 
 @pytest.mark.parametrize(
     ("definitions", "error_type"),
     [
-        ([_definition("synth"), _definition("asic_synthesize")], ValueError),
+        ([_definition("synth"), _definition("synth")], ValueError),
         ([{**_definition("broken"), "schema": {"type": "not-a-json-schema-type"}}], SchemaError),
     ],
-    ids=["canonical-name-collision", "invalid-schema"],
+    ids=["duplicate-name", "invalid-schema"],
 )
 def test_probe_and_live_server_share_catalog_validation(
     monkeypatch: pytest.MonkeyPatch,

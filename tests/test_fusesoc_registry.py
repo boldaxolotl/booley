@@ -307,7 +307,7 @@ def test_same_vlnv_two_versions_collapse_to_first(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# parse_edam — include-file partition (asic_synthesize slice)
+# parse_edam — include-file partition (synth slice)
 # ---------------------------------------------------------------------------
 
 _EDAM_WITH_INCLUDE = textwrap.dedent(
@@ -545,7 +545,7 @@ class TestResolveTargetHandleReal:
         }[kind]
 
     @pytest.mark.parametrize(
-        "copy", [None, ".booley/worktrees/stale", "build", "_build", ".runtime", "bulk"]
+        "copy", [None, ".booley/common/worktrees/stale", "build", "_build", ".runtime", "bulk"]
     )
     def test_real_setup_resolves_edam(self, tmp_path: Path, copy: str | None):
         pytest.importorskip("fusesoc")

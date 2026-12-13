@@ -54,7 +54,7 @@ def test_resolved_compile_surface_is_target_scoped_and_snapshot_is_walk_free(
     dependency.write_text("CAPI=2:\nname: acme:demo:dependency:1\n", encoding="utf-8")
     unselected = tmp_path / "rtl" / "unselected.sv"
     unselected.write_text("module unselected; endmodule\n", encoding="utf-8")
-    ticket_source = tmp_path / ".booley/worktrees/T-1/rtl/copy.sv"
+    ticket_source = tmp_path / ".booley/common/worktrees/T-1/rtl/copy.sv"
     ticket_source.parent.mkdir(parents=True)
     ticket_source.write_text("module copy; endmodule\n", encoding="utf-8")
     handle = TargetCatalog.build(tmp_path).select("sim_0", for_flow="sim")
@@ -64,7 +64,7 @@ def test_resolved_compile_surface_is_target_scoped_and_snapshot_is_walk_free(
 
     assert {"rtl/counter.sv", "rtl/counter.svh", "counter.core", "dependency.core"} <= identities
     assert "rtl/unselected.sv" not in identities
-    assert ".booley/worktrees/T-1/rtl/copy.sv" not in identities
+    assert ".booley/common/worktrees/T-1/rtl/copy.sv" not in identities
     before = project_compile_surface(surface)
     monkeypatch.setattr(os, "walk", lambda *_args, **_kwargs: pytest.fail("snapshot walked"))
     unselected.write_text("module changed; endmodule\n", encoding="utf-8")

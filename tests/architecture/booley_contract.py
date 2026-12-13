@@ -477,7 +477,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.audit": InterfaceCeiling(33, 14),
     "booley.bwave": InterfaceCeiling(15, 5),
     "booley.config": InterfaceCeiling(145, 18),
-    "booley.core": InterfaceCeiling(169, 33),
+    "booley.core": InterfaceCeiling(179, 33),
     "booley.data": InterfaceCeiling(0, 0),
     "booley.data.docker": InterfaceCeiling(1, 1),
     "booley.data.edalize": InterfaceCeiling(0, 0),
@@ -507,7 +507,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.runtime.session": InterfaceCeiling(15, 1),
     "booley.runtime.worktrees": InterfaceCeiling(13, 1),
     "booley.specialists": InterfaceCeiling(10, 6),
-    "booley.targets": InterfaceCeiling(46, 8),
+    "booley.targets": InterfaceCeiling(40, 8),
 }
 
 BOOLEY_SOURCE_DEPENDENCY_CONTRACT = ArchitectureContract(

@@ -112,8 +112,8 @@ def _make_endpoint(
     state_path = tmp_path / "state.json"
     if state_file:
         state_path.write_bytes(b'{"opaque": true}\n')
-    logs_dir = tmp_path / "logs"
-    logs_dir.mkdir(exist_ok=True)
+    logs_dir = tmp_path / "common" / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
     report_dir = tmp_path / "reports"
     argv = ["--work-dir", str(tmp_path), "--report-dir", str(report_dir), "--target", target]
     if scope is not None:
@@ -1150,7 +1150,7 @@ def test_leftover_lock_file_is_ignored(tmp_path: Path, monkeypatch) -> None:
 
     _prepare_scope_files(tmp_path, [_SCOPE])
     digest = "sha256:" + hashlib.sha256((tmp_path / _SCOPE).read_bytes()).hexdigest()
-    lock_dir = tmp_path / "logs" / ".runtime" / "mutation_tester" / "lock"
+    lock_dir = tmp_path / "common" / "logs" / ".runtime" / "mutation_tester" / "lock"
     lock_dir.mkdir(parents=True)
     legacy_mutations = [
         {
@@ -1190,7 +1190,7 @@ def test_a_smaller_count_drops_what_an_earlier_larger_run_left(
     tmp_path: Path, monkeypatch
 ) -> None:
     _campaign(tmp_path, monkeypatch, count=3, min_detected=0)
-    campaign = tmp_path / "logs" / ".runtime" / "mutation" / "campaign"
+    campaign = tmp_path / "common" / "logs" / ".runtime" / "mutation" / "campaign"
     logs = campaign / "mutant_logs"
     assert sorted(path.name for path in logs.iterdir()) == [f"mutant_{i}.log" for i in (1, 2, 3)]
     stale = campaign / "builds" / "mutant_9"
@@ -2583,12 +2583,23 @@ def test_validation_errors_end_with_a_result_error_line(
     assert message in result.report_text.split("\n\n")[0]
 
 
-@pytest.mark.parametrize("count", [0, -2])
-def test_typed_non_positive_count_is_refused_before_planning(
-    tmp_path: Path, monkeypatch, count: int
+@pytest.mark.parametrize(
+    ("count", "sim_config", "refusal"),
+    [
+        (0, None, "options: --count must be positive"),
+        (-2, None, "options: --count must be positive"),
+        (3, 'pre_sim_build_access = "legacy-per-test"', "config: booley.toml [flows.sim]"),
+    ],
+    ids=["zero", "negative", "legacy-per-test"],
+)
+def test_typed_request_refusal_comes_before_planning(
+    tmp_path: Path, monkeypatch, count: int, sim_config: str | None, refusal: str
 ) -> None:
-    """The parser refuses these on the CLI; a typed request reaches the Flow's own check."""
+    """A typed request reaches the Flow's own option and configuration checks."""
     _prepare_scope_files(tmp_path, ["rtl/mod_a.sv"])
+    if sim_config is not None:
+        (tmp_path / ".booley").mkdir(exist_ok=True)
+        (tmp_path / ".booley/booley.toml").write_text(f"[flows.sim]\n{sim_config}\n")
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "runtime"))
     fake = _patch_fake_simulation(monkeypatch)
@@ -2604,9 +2615,8 @@ def test_typed_non_positive_count_is_refused_before_planning(
 
     result = MutationFlow().execute(request)
 
-    message = "--count must be positive"
     assert result.exit_code == EXIT_ERROR
-    assert result.outcome.report_text.endswith(f"RESULT: ERROR (options: {message})")
+    assert f"RESULT: ERROR ({refusal}" in result.outcome.report_text
     assert not (tmp_path / "reports" / "mutation" / "flow_plan.json").exists()
     assert fake.builds == fake.runs == []
 

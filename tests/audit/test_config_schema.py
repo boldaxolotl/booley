@@ -221,7 +221,7 @@ def test_flow_audit_collects_shape_failures_and_ignored_knob_warning() -> None:
     assert {item.subject for item in warnings} == {"lint.pre_run_commands"}
 
 
-def test_flow_collection_reports_required_sections_and_retired_aliases() -> None:
+def test_flow_collection_reports_required_sections_and_retired_tables() -> None:
     audit = flow_schema.audit_flow_tables(
         {"flows": {"simulate": {"default_target": "sim_fast"}}}, ("sim", "lint", "synth")
     )
@@ -229,7 +229,7 @@ def test_flow_collection_reports_required_sections_and_retired_aliases() -> None
     assert not audit.is_valid
     assert any("[flows.simulate] is retired" in item.message for item in audit.findings)
     missing = [item for item in audit.findings if item.check_id == "config.flow-section-missing"]
-    assert {item.subject for item in missing} == {"lint", "synth"}
+    assert {item.subject for item in missing} == {"sim", "lint", "synth"}
 
 
 def test_sim_rejects_removed_cache_knob() -> None:

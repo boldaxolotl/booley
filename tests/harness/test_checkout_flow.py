@@ -600,7 +600,7 @@ def test_checkout_flow_queues_behind_live_flow_in_main_slot_store(
     # The caller's own slot and store must not be inherited by the child.
     monkeypatch.setenv("BOOLEY_INHERITED_SLOT", "caller-slot")
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(world.live / "elsewhere"))
-    slots_root = world.main / "runtime" / "jobs" / "slots"
+    slots_root = world.main / "common" / "runtime" / "jobs" / "slots"
     store = job_slots.SlotStore(slots_root)
     # A Flow of the session's own checkout runs alone in Main's memory class.
     holder = store.acquire(
@@ -901,22 +901,6 @@ def test_settle_decides_the_outcome_from_the_record(
     result = child.settle()
 
     assert (result.status, result.exit_code) == (CheckoutFlowStatus(status), exit_code)
-
-
-@linux_only
-def test_legacy_flow_spelling_is_reported_under_its_canonical_name(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from booley.harness.checkout_flow import CheckoutFlowStatus, run_checkout_flow
-    from booley.targets import flow_names
-
-    monkeypatch.setitem(flow_names.LEGACY_TO_CANONICAL, "checkout_legacy", FLOW)
-
-    result = run_checkout_flow(world.request("pass", flow="checkout_legacy"))
-
-    assert result.status is CheckoutFlowStatus.PASSED
-    (report,) = result.reports
-    assert report.parent.parent.name == FLOW
 
 
 @linux_only

@@ -27,6 +27,7 @@ from booley.audit import agent_schema, flow_schema, project_schema
 from booley.audit.config_common import ConfigTableAudit
 from booley.config import agent as agent_config
 from booley.config.flow_enablement import flow_enabled_from_config
+from booley.config.flow_knobs import pre_sim_build_access
 from booley.config.host_config import (
     load_host_policy,
     plan_host_egress,
@@ -45,7 +46,7 @@ from booley.fusesoc.core_schema import core_schema_errors
 from booley.mcp.endpoint_config import parse_endpoint_config
 from booley.mcp.endpoint_validation import validate_custom_endpoints
 from booley.mcp.registry import custom_directory
-from booley.targets.flow_names import LEGACY_TO_CANONICAL, RETIRED_SPECIALIST_TO_FLOW
+from booley.targets.flow_names import RETIRED_SPECIALIST_TO_FLOW
 
 _ROOT = Path(__file__).resolve().parents[2]
 
@@ -324,7 +325,9 @@ def _mapping_cases() -> Iterator[Refusal]:
         yield Refusal(
             f"models-{name}", (_UNKNOWN_MODELS,), name, None, _models({name: "claude-opus-5-5"})
         )
-    for old, new in LEGACY_TO_CANONICAL.items():
+    literal_fix = {"asic_synthesize": "synth", "fpga_impl": "fpga", "simulate": "sim"}
+    assert literal_fix == flow_schema.RETIRED_FLOW_TABLES
+    for old, new in literal_fix.items():
         yield Refusal(
             f"flows-legacy-{old}",
             (_RETIRED_FLOWS,),
@@ -675,6 +678,15 @@ CASES: list[Refusal] = [
         lambda _env: _raised(lambda: parse_run_cwd_template("{campaign}")),
     ),
     Refusal(
+        "sim-pre-sim-build-access-legacy-per-test",
+        ("src/booley/config/flow_knobs.py::<module>",),
+        "pre_sim_build_access",
+        None,
+        lambda _env: _raised(
+            lambda: pre_sim_build_access("sim", {"pre_sim_build_access": "legacy-per-test"})
+        ),
+    ),
+    Refusal(
         "mcp-tools-directory",
         ("src/booley/mcp/registry.py::custom_directory",),
         "tools",
@@ -707,9 +719,6 @@ NOT_A_KEY: dict[str, str] = {
         "refuses to recreate a removed checkout, not configuration"
     ),
     "src/booley/flows/cli_selection.py::warn_alias": "a deprecated CLI option alias",
-    "src/booley/flows/sim/cli.py::SimArguments.add_args#removed in the next minor release": (
-        "help for a deprecated CLI flag, not configuration"
-    ),
     "src/booley/flows/sim/cli.py::SimArguments.normalize": "deprecated CLI flags",
     "src/booley/flows/synth/warnings.py::<module>": "a pattern for OpenROAD's own warning text",
     "src/booley/harness/auth_cmd.py::_clear": "reports a removed credential",

@@ -143,36 +143,6 @@ def validate_immutable_failure(simulation_path: Path, test: str, environment_pat
     _need(result.get("state") == "setup_error", "mutation failure is not setup_error")
 
 
-def validate_legacy_builds(simulation_path: Path) -> None:
-    """Require disclosed private per-test builds and forbid shared claims."""
-    _projection, checkpoint, _raw = load_simulation_json(simulation_path)
-    _need(
-        _workload(checkpoint).get("pre_sim_build_access") == "legacy-per-test",
-        "Simulation Record does not disclose legacy-per-test",
-    )
-    finished = _finished(simulation_path, checkpoint, "legacy")
-    _need(
-        not _build_results(simulation_path, "build-variants/*/attempts/*/build-result.json"),
-        "legacy Simulation Record makes a shared Simulator Bundle claim",
-    )
-    bundles: set[str] = set()
-    for _item, result, attempt_dir in finished:
-        build = attempt_dir / "private-build" / "build-result.json"
-        _need(build.is_file(), f"legacy private build is missing from attempt {attempt_dir.name}")
-        bundle = _object(_load(build).get("bundle"), "legacy private build bundle is missing")
-        _need(
-            bundle.get("sharing") == "private_work_item",
-            "legacy result makes a shared Simulator Bundle claim",
-        )
-        bundle_id = _bundle_id(result)
-        _need(
-            bundle_id == _bundle_id(bundle),
-            f"legacy result of attempt {attempt_dir.name} does not use its private build",
-        )
-        bundles.add(bundle_id)
-    _need(len(bundles) == 2, "legacy tests did not receive distinct private builds")
-
-
 def validate_literal_cwd_serialization(simulation_path: Path, timeline_path: Path) -> None:
     """Require shared literal-CWD attempts to serialize without global serialization."""
     _projection, checkpoint, _raw = load_simulation_json(simulation_path)

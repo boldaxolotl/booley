@@ -18,6 +18,7 @@ from typing import IO, Any
 
 from booley.core import booley_dir_parts
 from booley.core.atomic_files import Durability, atomic_write_text
+from booley.core.booley_dir import common_path
 from booley.core.boundary import BoundaryError, as_str, require_dict, require_opt_str, require_str
 from booley.core.file_lock import LockContentionError, acquire_file_lock, release_file_lock
 from booley.core.sharing_retry import read_file_bytes
@@ -101,11 +102,11 @@ class ReviewStatus:
 
 def state_path(booley_dir: Path) -> Path:
     """Return the project-local upgrade review state path."""
-    return booley_dir_parts.UPGRADE_REVIEW.under(booley_dir)
+    return common_path(booley_dir, booley_dir_parts.UPGRADE_REVIEW)
 
 
 def _lock_path(booley_dir: Path) -> Path:
-    return booley_dir_parts.UPGRADE_REVIEW_LOCK.under(booley_dir)
+    return common_path(booley_dir, booley_dir_parts.UPGRADE_REVIEW_LOCK)
 
 
 def _running_version(value: str | None) -> str:

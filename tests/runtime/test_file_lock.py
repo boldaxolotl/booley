@@ -65,6 +65,15 @@ def test_windows_lock_seeds_empty_file_and_uses_byte_zero(
     assert calls == [(7, 1, 1, 0), (7, 2, 1, 0)]
 
 
+def test_windows_has_no_shared_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_msvcrt = SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2, locking=lambda *_: pytest.fail("locked"))
+    _install_fake_lock_module(monkeypatch, "win32", "msvcrt", fake_msvcrt)
+
+    assert not file_lock.shared_locks_supported()
+    with pytest.raises(OSError, match="not supported"):
+        file_lock.acquire_file_lock(_MemoryBinaryFile(), shared=True)
+
+
 @pytest.mark.parametrize(
     ("code", "expected"),
     [(errno.EAGAIN, file_lock.LockContentionError), (errno.EIO, OSError)],
