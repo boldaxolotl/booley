@@ -84,9 +84,15 @@ host.
   `qa-host` container that this run may reuse (step 2.3). A QA Host that
   can't be built or started, or ports held by anything else, block the run:
   `blocked: qa host`.
-- **Agent sign-in.** For areas that run a Developer Agent, copy each Agent
-  CLI's credential into the QA config home as QA Host step 1.5 says; then
-  `qa$ booley auth --status` shows the Project's Agent CLIs signed in.
+- **Agent sign-in.** Under `subscription` (the default), a Sandbox never reads
+  or copies host logins (ADR 0100): after pairing in step 4 and before
+  starting any Developer Agent thread, sign both Claude Code and Codex in
+  inside the Sandbox via Booley UI's **Sign in to Claude** and **Sign in to
+  Codex** project actions (or `claude auth login` / `codex login
+  --device-auth` in a container terminal) and confirm with
+  `qa$ booley session enter -- booley auth --status`. Stage host credentials
+  under QA Host step 1.5 only for Projects using `api_key` (or an exported
+  `CLAUDE_CODE_OAUTH_TOKEN`).
 - **Disk.** Follow [`qa/DISK.md`](../../DISK.md). A new `qa-host-docker`
   volume needs about 20 GiB (QA Host Measurements); a reused one needs room
   for the rebuilt layers and the RISC-V Project image.
@@ -334,13 +340,14 @@ one refresh before calling a mismatch.
 | GUI surface | Oracle |
 |---|---|
 | T3 Code project list, threads and their checkouts | `booley session enter -- git -C /work worktree list`, and what you started |
-| Dashboard Now and Results lists | `booley session enter -- curl -s 'http://127.0.0.1:8090/api/snapshot?worktree=<path>'` for what the page should render; the Job records for the data: `booley session enter -- find /work/.booley -type f -path '*/.runtime/jobs/*.json' ! -path '*/.runtime/jobs/*/*' -exec jq -c '{run_id,endpoint,status,exit_code,client,thread,started_at,work_dir}' {} +`, plus `ps -eo pid,etime,args` for running ones |
+| Dashboard Now and Results lists | `booley session enter -- curl -s 'http://127.0.0.1:8090/api/snapshot?worktree=<path>'` (plus `&results_limit=<N\|all>` for pagination, `raw_report_url` via `/api/report` against the Job's report JSON on disk, `links` for Specialist `Transcripts` under `/view/transcripts` against the Specialist's transcript directory on disk, and `/` multi-worktree picker against `git -C /work worktree list`) for what the page should render; the Job records for the data: `booley session enter -- find /work/.booley -type f -path '*/.runtime/jobs/*.json' ! -path '*/.runtime/jobs/*/*' -exec jq -c '{run_id,endpoint,status,exit_code,client,thread,started_at,work_dir}' {} +`, plus `ps -eo pid,etime,args` for running ones |
 | Job owner | Claude: the thread's T3 Code title, else `claude · <short thread id>`. Codex: `codex · started <time>`, where `<time>` is the record's `started_at` in the user's timezone. `you` for a Standalone Job (CLI-REFERENCE, `booley dashboard`) |
 | Dashboard resource figures | The snapshot JSON; roughly, `nproc`, `cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.max` and `df -h /work` |
 | Run form choices and review screen | `booley targets`, `booley specialist <name> --help`, the `[agent]` settings; the shown command run in the Sandbox, whose Job record must match the form's |
 | A `measure` Job and the report it links | The run's own document by run ID (the Job record carries `run_id`): `find /work/.booley/common/measurements -name '<run_id>.json'` read with `jq .`, and its commit against `git -C <worktree> rev-parse HEAD`. Never run `booley measure` as an oracle on a commit that is not Measured: it starts a measurement |
 | Doctor | `booley doctor 2>&1 \| grep -v gitconfig-identity` |
 | Waveform Viewer rows, values, and markers | `bwave @<alias> list` for signal names and widths; `bwave @<alias> value --async --at <tick>t -s '<signal>%<radix>'` (or unit-bearing physical time) at the exact screenshot instant for cursor values; `bwave markers @<alias> list` for registered markers |
+| Booley UI managed policy and in-Sandbox sign-in | `booley session enter -- t3 policy show`, `booley session enter -- t3 policy check /etc/t3code/policy.json`, `booley session enter -- findmnt -no OPTIONS /etc/t3code/policy.json`, and `booley session enter -- booley auth --status` |
 
 A surface with no oracle is still checked against what you did. Record the
 gap in `log.md` the first time you meet it.

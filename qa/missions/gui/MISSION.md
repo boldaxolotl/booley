@@ -2,12 +2,13 @@
 
 Bug-hunt Booley's GUI as a user sees it: T3 Code in a host browser, paired
 through `booley session up`, on the picorv32 demo Project with a candidate
-build. It covers first contact and pairing, the web Dashboard and its Run
-form, Developer Agents in T3 Code threads, Sandbox stop and start, the
-Measurement Report and the docs site. The main bug class is **the GUI
-disagrees with the CLI**: every GUI claim gets checked against a CLI oracle,
-or the missing oracle is logged as a gap. The `booley-qa-run` skill runs this
-mission; to check one PR's GUI change, use `booley-gui-check` instead.
+build. It covers first contact and pairing, managed Booley UI policy and
+in-Sandbox Agent CLI sign-in, the web Dashboard and its Run form, Developer
+Agents in T3 Code threads, Sandbox stop and start, the Measurement Report and
+the docs site. The main bug class is **the GUI disagrees with the CLI**: every
+GUI claim gets checked against a CLI oracle, or the missing oracle is logged as
+a gap. The `booley-qa-run` skill runs this mission; to check one PR's GUI
+change, use `booley-gui-check` instead.
 
 ## Pins and prerequisites
 - Booley: the candidate under test (set by the run skill; not pinned here),
@@ -24,19 +25,23 @@ mission; to check one PR's GUI change, use `booley-gui-check` instead.
 - Host: a T3 session with the `preview_*` tools on the host that runs the
   QA Host, and the maintainer's approval to start it (runbook step 1).
   The host's canonical install stays as it is.
-- Agent: the demo's default Agent CLI (Codex) signed in in the QA Host
-  (runbook step 1, `qa$ booley auth --status`), and Claude too for area 3's
-  second thread. Area 3's Zbb request runs about half an hour of agent time
-  and area 4's reviewer a few minutes. Run at most one such request at a time.
+- Agent: under `subscription` (the default), both Claude Code and Codex sign
+  in inside the Sandbox right after pairing in area 1 via Booley UI's **Sign
+  in to Claude** and **Sign in to Codex** project actions (runbook step 1,
+  verified inside the Sandbox with `qa$ booley session enter -- booley auth
+  --status`). Area 3's Zbb request runs about half an hour of agent time and
+  area 4's reviewer a few minutes. Run at most one such request at a time.
 - Budget: 4 h: 235 area minutes plus 5 contingency, not counting the
   candidate build (runbook step 2), which the run logs separately. Areas are
-  in priority order. Area 11 (`waveform-viewer`) is an optional follow-up
-  outside this timebox (~25 min); run it before area 12 (`cleanup`) while the
+  in priority order. Area 12 (`waveform-viewer`) is an optional follow-up
+  outside this timebox (~25 min); run it before area 13 (`cleanup`) while the
   Sandbox and area 5's trace are still live. Areas 4 (its warnings item) and 6
   need area 3's child or its measurement still running, and that work (about
   30 min) usually ends inside area 3's hour: once it has run about 10 min and
   the Flow comparisons are done, do area 6 and area 4's warnings item, then
-  finish area 3. Log the order.
+  finish area 3. Run area 7's `[agent.auth]` refresh and rebuild items after
+  area 3's child has finished so Sandbox recreation interrupts no live work.
+  Log the order.
 
 ## Mission-specific rules
 - **Developer Agents run in T3 Code threads** (runbook Hard rules). Apply
@@ -67,13 +72,19 @@ mission; to check one PR's GUI change, use `booley-gui-check` instead.
 
 ## Areas
 
-### 1. setup — Candidate Sandbox and first contact (~35 min)
+### 1. setup — Candidate Sandbox and first contact (~30 min)
 Intent: a new user gets from `booley session up` to the Project in a browser
 without help.
 Try:
 - Runbook steps 2-4. Record in `log.md` the image build times, the time from
   `session up` to `Sandbox ready`, and from opening the link to the Project
   shown.
+- Right after pairing (runbook step 4) and before running `booley doctor` or
+  starting agent work in area 3, sign both Claude Code and Codex in inside the
+  Sandbox using Booley UI's **Sign in to Claude** and **Sign in to Codex**
+  project actions. Confirm both actions succeed and
+  `qa$ booley session enter -- booley auth --status` reports both CLIs signed
+  in.
 - Follow `docs/user/SANDBOX.md` as a new user would: do its `session up`,
   `session pair` and `session status` lines match what happened? Does
   `session status` report T3 Code and the relay?
@@ -92,8 +103,9 @@ the Doctor output; the timing table in `log.md`.
 ### 2. dashboard-default — Dashboard with no work (~15 min)
 Intent: the Dashboard reads correctly before anything has run.
 Try:
-- Runbook step 5's Dashboard for the main checkout (`/work`). Take the page at
-  the default size: empty Jobs list, resource figures, any notice.
+- Runbook step 5's Dashboard for the main checkout (`/work`): with a single
+  checkout, `/` redirects directly to `/?worktree=/work`. Take the page at the
+  default size: empty Jobs list, resource figures, any notice.
 - Compare with the snapshot JSON and the Job records (runbook step 8).
 - Open it for a worktree path that does not exist, and for a relative path;
   each gets a plain error and no Jobs.
@@ -125,15 +137,46 @@ Try:
   and its Jobs show in the main checkout's Dashboard with that thread as
   owner.
 - Rename the second thread in T3 Code; its Jobs' owner follows.
+- Multi-worktree `/` picker: once the `zbb` worktree exists, click **Booley
+  Dashboard** so the preview panel loads `/` and shows the **"Which
+  worktree?"** picker listing `/work` (labeled `Main checkout`) and the `zbb`
+  worktree under `.booley/t3-worktrees/`, matching
+  `git -C /work worktree list`. Pick each card to confirm it opens
+  `/?worktree=<path>`.
+- Snapshot pagination (`results_limit` / `truncated`): once at least two
+  finished Jobs exist on `/work`, query
+  `/api/snapshot?worktree=/work&results_limit=1`, `results_limit=all`, and
+  invalid values (`results_limit=0`, `results_limit=abc`) via
+  `booley session enter -- curl`. Confirm `results_limit=1` returns one Job in
+  `results.jobs` with `results.truncated: true` while `results.total`,
+  `results.passed`, and `results.failed` still match all retained finished
+  Jobs on disk; `results_limit=all` (and omitted when total is at most 50)
+  returns all retained finished Jobs with `results.truncated: false`; invalid
+  values return HTTP 400 JSON
+  (`results_limit must be a positive integer or 'all'`).
+- `raw_report_url` and Specialist transcript links: on a finished Job with a
+  report, confirm `/api/snapshot` carries both `report_url`
+  (`/report/job?...`) and `raw_report_url` (`/api/report?...`), the rendered
+  HTML report page's **Raw JSON** link targets `raw_report_url`, and fetching
+  `raw_report_url` returns `application/json` matching the report file on
+  disk. On the finished Reviewer Specialist Job, confirm `/api/snapshot`
+  carries a `links` entry with `label: "Transcripts"` and
+  `kind: "transcripts"` (`/view/transcripts?...`), the Result card renders
+  **Transcripts**, clicking it lists the Specialist's transcript files, and
+  opening an entry (`/view/transcript?...`) matches the file on disk with
+  working **Back to Transcripts**, **Back to Dashboard**, and **Raw** links.
 - Resize: `preview_resize` to 1024×768 and back; the Dashboard and the thread
   redraw cleanly.
 Look for: Jobs missing, duplicated or in the wrong worktree's Dashboard,
 stale status after a run ends, the wrong owner, a `measure` Job or report
-that disagrees with the stored run.
+that disagrees with the stored run, broken `/` picker cards, wrong `truncated`
+or aggregate counts, an invalid `results_limit` accepted, a broken
+`raw_report_url` or HTML-vs-JSON report mismatch, and missing or broken
+Specialist `Transcripts` links.
 Evidence: `dashboard-live-*` screenshot plus oracle pairs for each view; one
 pair per mismatch.
 
-### 4. run-wizard — Launch from the Dashboard's Run form (~35 min)
+### 4. run-wizard — Launch from the Dashboard's Run form (~30 min)
 Intent: every launch from the Run form (ADR 0086) starts the same Standalone
 Job as the shell command its review screen shows.
 Try:
@@ -202,15 +245,84 @@ Try:
   (`booley session status`); the relay keeps its port; threads, their
   worktrees and uncommitted edits are still there (`git worktree list`);
   finished Jobs and their results are still listed; an interrupted measurement
-  is never shown Measured. Open the child's thread and ask it to continue;
-  measuring again needs no `--again`.
+  is never shown Measured. Confirm in-Sandbox `subscription` sign-in survived:
+  `qa$ booley session enter -- booley auth --status` still reports both CLIs
+  signed in, and opening the child's thread to continue requires no
+  re-sign-in; measuring again needs no `--again`.
 Look for: a pairing prompt when the relay did not report a move, a Dashboard
 that does not come back, lost threads or worktrees, Jobs reported running
 forever, lost results, a cancelled run shown Measured, a relay that moved for
 no reason. Each is a finding.
 Evidence: `stop-resume-*` before/after pairs with oracle output.
 
-### 7. terminal-output — CLI rendering in T3 Code's terminal drawer (~10 min)
+### 7. ui-policy — Managed Booley UI policy and in-Sandbox sign-in (~15 min)
+Intent: Booley's managed UI policy enforces its locks and disabled T3 Code
+tools inside Sandbox threads, `/etc/t3code/policy.json` is mounted read-only,
+and in-Sandbox Agent CLI sign-in actions track `[agent] auth` / `[agent.auth]`
+while logins survive restarts and rebuilds.
+Depends on: run the `[agent.auth]` refresh and rebuild items after area 3's
+child has finished so Sandbox recreation interrupts no live work.
+Try:
+- Policy oracle and read-only mount: run
+  `qa$ booley session enter -- t3 policy check /etc/t3code/policy.json` (exits
+  0) and `qa$ booley session enter -- t3 policy show` (running server loaded
+  Booley's `/etc/t3code/policy.json` with `maxRuntimeMode: "auto"`,
+  `newWorktreesStartFromOrigin = false (locked)`,
+  `worktreesDirectory = "/work/.booley/t3-worktrees" (locked)`,
+  `connect: false`, `telemetry: false`, `updates.mode: "off"`,
+  `allowedDrivers: ["claudeAgent", "codex"]`, and Codex instance
+  `locked: true`). Confirm `/etc/t3code/policy.json` is bind-mounted read-only
+  (`findmnt -no OPTIONS /etc/t3code/policy.json` includes `ro`, and an
+  attempted write such as
+  `python3 -c 'open("/etc/t3code/policy.json", "a")'` fails with
+  `Read-only file system`).
+- UI controls: verify in Booley UI that a thread's runtime mode is capped at
+  `auto` (**Full access** unavailable), a new worktree thread defaults **Start
+  from remote** to off, and **Open in VS Code** is disabled.
+- Disabled T3 Code tools: in both a Claude thread and a Codex thread, ask the
+  thread to invoke representative disabled tools across categories
+  (`schedule_task`, `t3_environment_link`, `t3_thread_transfer`,
+  `request_secret`, `t3_mcp_servers_read`, `t3_feedback`, plus one
+  project/device tool such as `t3_project_create` or `device_list`). Confirm
+  Claude reports `No such tool available` (or cannot invoke them) and Codex
+  reports `The Booley Sandbox turns off the T3 Code tool <tool>.` Also ask a
+  thread to start a worktree with `startFromOrigin: true` and confirm the
+  local-base refusal (`The Booley Sandbox starts worktrees from the local
+  base`).
+- Sign-in action visibility per `[agent] auth` / `[agent.auth]`: under the
+  default `subscription` config, confirm both **Sign in to Claude** and **Sign
+  in to Codex** appear in Booley UI project actions (matching
+  `t3 policy show`) and T3 Code's own Codex sign-in is locked off. Edit
+  `.booley/booley.toml` to mixed `[agent.auth]` (`claude = "subscription"`,
+  `codex = "api_key"`), run
+  `qa$ BOOLEY_SOURCE_CHECKOUT=/home/qa/booley-source booley session refresh`,
+  reload the tab, and confirm only **Sign in to Claude** appears. Switch
+  `.booley/booley.toml` to `[agent] auth = "api_key"`, run
+  `booley session refresh`, reload, and confirm neither sign-in action appears.
+- Restore and rebuild persistence: restore `.booley/booley.toml`
+  (`git checkout -- .booley/booley.toml`), run
+  `qa$ BOOLEY_SOURCE_CHECKOUT=/home/qa/booley-source booley session refresh`,
+  then rebuild the Sandbox (`qa$ booley session up --rebuild`, redirecting
+  output to a `umask 077` scratch file and filtering `'pair a browser'` per
+  runbook step 4) and reload the tab. Confirm both **Sign in to Claude** and
+  **Sign in to Codex** reappear,
+  `qa$ booley session enter -- booley auth --status` still reports the
+  in-Sandbox `subscription` logins intact across the policy switch,
+  `session down`/`up` (area 6), and rebuild, and a short thread turn succeeds
+  without re-signing in.
+Look for: a denied T3 Code tool executing or failing with an unexpected error,
+**Full access** selectable, **Start from remote** defaulting on for new
+threads, **Open in VS Code** enabled, `/etc/t3code/policy.json` writable or
+unmounted, sign-in actions disagreeing with `[agent] auth` / `[agent.auth]`,
+T3 Code's own Codex sign-in unlocked, or a `subscription` login lost across
+`session down`/`up`, policy switch, or rebuild.
+Evidence: `ui-policy-*` screenshots (runtime-mode cap, new-thread Start from
+remote default off, disabled Open in VS Code, disabled-tool refusals in Claude
+and Codex threads, project actions under `subscription` / mixed `[agent.auth]`
+/ `api_key`) paired with `t3 policy show`, `findmnt`, write-refusal, and
+`booley auth --status` `.txt` oracle logs.
+
+### 8. terminal-output — CLI rendering in T3 Code's terminal drawer (~10 min)
 Intent: Booley's CLI output reads as well in the browser as in a desktop
 terminal.
 Try:
@@ -223,7 +335,7 @@ Look for: mojibake, colors unreadable on the theme, links that lead nowhere,
 progress that floods the scrollback.
 Evidence: `terminal-output-*` screenshots.
 
-### 8. measure-report — Measurement Report from the Dashboard (~15 min)
+### 9. measure-report — Measurement Report from the Dashboard (~15 min)
 Intent: a user can read a Measurement Report from the Dashboard.
 Depends on: area 3's measurement; if none finished, ask the child's thread to
 measure its commit.
@@ -236,7 +348,7 @@ Look for: broken links, raw Markdown where a table should be, a report that
 disagrees with the stored run.
 Evidence: `measure-report-*` screenshots and the run document.
 
-### 9. matrix — Viewport and appearance matrix (~15 min)
+### 10. matrix — Viewport and appearance matrix (~10 min)
 Intent: the main views still work at other sizes and color schemes.
 Try: the main run is 1440×900 in the tab's default scheme. Do a short pass
 over the paired Project, one thread, the main checkout's Dashboard, and the
@@ -247,7 +359,7 @@ Look for: status shown by color alone (it never may be), text that vanishes in
 a scheme, layout that breaks at 1024.
 Evidence: `matrix-*` screenshots named by size and scheme.
 
-### 10. docs-site — Docs site and demo links (~10 min)
+### 11. docs-site — Docs site and demo links (~10 min)
 Intent: the public docs render and the demo's links lead somewhere real.
 Try: open https://booley.dev/ in your tab. Check the pages the demo README
 links to, the Sandbox and T3 Code pages, their rendering, code blocks and
@@ -255,7 +367,7 @@ images, and every link from the demo README.
 Look for: dead links, a docs page that contradicts what the run did.
 Evidence: `docs-site-*` screenshots and the list of links checked.
 
-### 11. waveform-viewer — Waveform Viewer styling, markers, records, and URL faults (~25 min, optional follow-up)
+### 12. waveform-viewer — Waveform Viewer styling, markers, records, and URL faults (~25 min, optional follow-up)
 Intent: styled and grouped `bwave gui` views, session markers,
 keyboard/pointer navigation, stored view records, and inline URL recovery or
 fatal errors match the CLI oracle and behave cleanly in the preview panel.
@@ -306,7 +418,7 @@ and bracket, Fit view showing the second marker, cursor readout paired with
 the `bwave value --at` `.txt` oracle, and recovery-notice / fatal-error
 states) plus command `.txt` logs.
 
-### 12. cleanup — Runbook cleanup (~10 min)
+### 13. cleanup — Runbook cleanup (~10 min)
 Try: runbook step 10. Then release every `resources.md` row.
 Look for: anything still running after `session down`, an outer-host row
 outside `qa-host` in the IDs diff.
