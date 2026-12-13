@@ -108,6 +108,7 @@ def _waiver_project() -> tuple[CoverageWaiverConfig, CoverageRepositoryRoots] | 
     import tomllib
 
     from booley.config.coverage_waiver_inputs import parse_coverage_waiver_config
+    from booley.core import booley_dir_parts
     from booley.core.config_paths import resolve_toml
     from booley.flows.sim.coverage_waivers import CoverageRepositoryRoots
     from booley.runtime.project_discovery import discover_project_root
@@ -117,7 +118,14 @@ def _waiver_project() -> tuple[CoverageWaiverConfig, CoverageRepositoryRoots] | 
     path = resolve_toml(data)
     document = tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     config = parse_coverage_waiver_config(document)
-    return None if config is None else (config, CoverageRepositoryRoots(project_root, data))
+    return (
+        None
+        if config is None
+        else (
+            config,
+            CoverageRepositoryRoots(project_root, booley_dir_parts.CONFIG_FOLDER.under(data)),
+        )
+    )
 
 
 def _convert_waivers() -> int:
