@@ -47,8 +47,13 @@ def _item_tests(item: Mapping[str, object]) -> tuple[str, ...]:
 
 
 def work_item_label(item: Mapping[str, object]) -> str:
-    """Name a work item by its test(s), else its ID."""
-    return short_test_list(_item_tests(item)) or str(item.get("work_item_id", ""))
+    """Name a work item by its test(s), else its kind or ID."""
+    label = short_test_list(_item_tests(item))
+    if label:
+        return label
+    if item.get("kind") == "coverage_merge":
+        return "coverage merge"
+    return str(item.get("work_item_id", ""))
 
 
 def _lane_label(attempt: ScheduledAttempt) -> str:

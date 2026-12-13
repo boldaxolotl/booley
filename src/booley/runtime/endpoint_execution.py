@@ -262,6 +262,12 @@ def work_item_oom_kill_reason() -> str:
     return oom_kill_reason(host=False) if attempt.oom_killed.is_set() else ""
 
 
+def work_item_limit_oom_killed() -> bool:
+    """Whether the current Simulation Record work item attempt hit the Sandbox's memory limit."""
+    attempt = _JOB_ATTEMPT.get()
+    return attempt is not None and attempt.work_item and _limit_killed(attempt)
+
+
 def _name_oom_kills(outcome: EndpointOutcome, attempt: _JobAttempt) -> None:
     """Lead the Job's result with the OOM kills it suffered, the host's first; a limit kill fails it."""
     if outcome.exit_code == EXIT_CANCELLED:

@@ -344,7 +344,13 @@ class VerilatorCoverageExecution:
         make_directories(request.output_path.parent)
         script = f"cd {shlex.quote(str(request.cwd))}\nexec {shlex.join(request.argv)}"
         result = self._invoke(["sh", "-c", script], timeout=DEFAULT_TIMEOUT_S)
-        return SimulationCommandResult(result.returncode, result.stdout, result.stderr)
+        return SimulationCommandResult(
+            result.returncode,
+            result.stdout,
+            result.stderr,
+            oom_killed=result.oom_killed,
+            host_oom_kill=result.host_oom_kill,
+        )
 
     def authenticated_image(self) -> tuple[Path, tuple[Path, ...]]:
         """Expose only the exact leased image authorized by the successful build."""

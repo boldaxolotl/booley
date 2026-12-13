@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -25,11 +26,14 @@ from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.verilator_coverage import (
     SelectedCoverageRun,
     SimulationBuildResult,
+    SimulationCommandResult,
     SimulationRunResult,
 )
 from booley.flows.target_test_plan import MAX_TEST_RUNS_PER_REQUEST
 from booley.flows.target_test_plan_loading import load_target_test_plan
 from booley.flows.test_runs import TestRun, build_test_run, test_run_document
+from booley.runtime.endpoint_execution import note_job_oom_kill
+from booley.runtime.runtime_context import RuntimeLocation
 from tests.flows.sim.test_coverage_flow import (
     _coverage,
     _pin_revision,
@@ -38,6 +42,7 @@ from tests.flows.sim.test_coverage_flow import (
 )
 from tests.flows.sim.test_coverage_invocation import project
 from tests.flows.sim.test_coverage_transaction import NativeExecution, run_target
+from tests.sandbox_venue_fake import place
 
 _TESTS_TOML = """\
 [sim_0]
@@ -435,3 +440,99 @@ def test_flagged_coverage_publishes_what_the_aggregate_publishes(
         kinds = [item["kind"] for item in checkpoint["checkpoint"]["work_items"]]
     assert kinds == ["coverage_test_run"] * 3 + ["coverage_merge"]
     assert published[True] == published[False]
+
+
+class _OomMergeExecution(NativeExecution):
+    """Test Runs pass; the native merge is OOM-killed unless *kill* is ``"none"``."""
+
+    def __init__(self, kill: str) -> None:
+        super().__init__()
+        self._kill = kill
+
+    def command(self, request):
+        if self._kill == "none":
+            return super().command(request)
+        host = self._kill == "host"
+        note_job_oom_kill("verilator_coverage", host=host)
+        return SimulationCommandResult(returncode=-9, oom_killed=True, host_oom_kill=host)
+
+
+@pytest.mark.parametrize(
+    ("flagged", "kill"),
+    [
+        pytest.param(True, "sandbox_limit", id="coverage_merge-sandbox_limit"),
+        pytest.param(True, "host", id="coverage_merge-host"),
+        pytest.param(True, "none", id="coverage_merge-none"),
+        pytest.param(False, "sandbox_limit", id="coverage_aggregate-sandbox_limit"),
+        pytest.param(False, "host", id="coverage_aggregate-host"),
+        pytest.param(False, "none", id="coverage_aggregate-none"),
+    ],
+)
+def test_oom_killed_coverage_merge_names_kill_on_job_and_item_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_flags,
+    pin_memory_budget: Callable[[int], None],
+    flagged: bool,
+    kill: str,
+) -> None:
+    _project(tmp_path, monkeypatch)
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    pin_memory_budget(1000)
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+    monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
+    if flagged:
+        feature_flags.enable(tmp_path / ".booley", "coverage-resume")
+
+    result = _coverage(tmp_path, _OomMergeExecution(kill), test=("reset", "wrap"))
+
+    sim_json = next((tmp_path / "reports").rglob("sim_0/simulation.json"))
+    checkpoint = json.loads(sim_json.read_text(encoding="utf-8"))["checkpoint"]
+    target_kind = "coverage_merge" if flagged else "coverage_aggregate"
+    (item,) = [
+        plan | state
+        for plan, state in zip(
+            checkpoint["work_items"], checkpoint["work_item_states"], strict=True
+        )
+        if plan["kind"] == target_kind
+    ]
+    cov_doc = json.loads(
+        next((tmp_path / "reports").rglob("coverage-record/coverage.json")).read_text(
+            encoding="utf-8"
+        )
+    )
+    if kill == "none":
+        assert result.exit_code == 0, result.outcome.report_text
+        assert "Killed for " not in result.outcome.report_text
+        assert "OOM-killed" not in result.outcome.report_text
+        assert item["result"]["diagnostics"] == []
+        assert cov_doc["collection"]["status"] == "complete"
+        return
+
+    assert result.exit_code == 2, result.outcome.report_text
+    item_name = "coverage merge" if flagged else "reset,wrap"
+    if kill == "sandbox_limit":
+        expected_lead = (
+            "Killed for out-of-memory: the Sandbox reached its [sandbox].memory limit "
+            f"and the OOM killer took work item {item_name}; "
+        )
+        expected_diag = "OOM-killed at the Sandbox's [sandbox].memory limit; "
+    else:
+        expected_lead = (
+            "Killed for host out-of-memory: the host ran out of memory while the Sandbox "
+            f"stayed within its [sandbox].memory limit, so work item {item_name} is not retried."
+        )
+        expected_diag = "OOM-killed: the host ran out of memory"
+    assert result.outcome.report_text.startswith(expected_lead)
+    assert expected_diag in result.outcome.report_text
+    err_diags = [d for d in item["result"]["diagnostics"] if d["severity"] == "error"]
+    assert len(err_diags) == 1 and err_diags[0]["code"] == "COV_NATIVE_MERGE_FAILED"
+    assert err_diags[0]["message"].startswith(expected_diag)
+    assert cov_doc["collection"]["status"] == "collector_error"
+    (cov_diag,) = cov_doc["collection"]["diagnostics"]
+    assert cov_diag["code"] == "COV_NATIVE_MERGE_FAILED"
+    assert cov_diag["message"].startswith(expected_diag)
+    if not flagged:
+        for obs in item["result"]["observations"]:
+            assert obs["functional"] == "pass"
+            assert obs["detail"]["reason"] == ""
