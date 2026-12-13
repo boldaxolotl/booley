@@ -793,7 +793,7 @@ def test_stepped_later_job_starts_once_the_flow_drops_its_reservation(
     holders: list[object] = []
     with stepped(flow_requests=None) as scenario:
         flow_claim = _flow_claim(scenario)
-        flow_claim.expect(record_store.root, manifest, items)
+        flow_claim.expect(record_store.root, items)
         lanes = SimulationRecordCapacity(
             scenario.admission,
             manifest,
@@ -834,7 +834,7 @@ def test_an_item_claim_fails_the_record_when_the_flow_cannot_drop(
     manifest = _coverage_manifest()
     with _scenario(tmp_path, monkeypatch, flow_requests=None) as scenario:
         claim = _flow_claim(scenario)
-        claim.expect(tmp_path, manifest, manifest.document["work_items"])
+        claim.expect(tmp_path, manifest.document["work_items"])
         scenario.store.release(scenario.flow_token)
         with pytest.raises(capacity.SimulationRecordCapacityError, match="could not drop"):
             claim.item_claim(tmp_path, manifest, manifest.document["work_items"][0])
@@ -849,8 +849,8 @@ def test_flow_claim_waits_only_for_the_running_simulation_records_builds(
     with _scenario(tmp_path, monkeypatch, history=_history("sim")) as scenario:
         claim = _flow_claim(scenario)
         # Two Simulation Records published, each owing its shared build.
-        claim.expect(tmp_path, manifest, items)
-        claim.expect(other, manifest, items)
+        claim.expect(tmp_path, items)
+        claim.expect(other, items)
         assert not claim.release(tmp_path)
         claim.settle(tmp_path, items[0])
         # The later Simulation Record's build does not keep the Flow's reservation.

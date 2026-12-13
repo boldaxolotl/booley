@@ -131,11 +131,6 @@ class SimulationRecordExecutor(RecordWorkExecutor):
     def _execute_item(
         self, request: WorkExecutionRequest, run_directory: RunDirectory
     ) -> SimulationResult:
-        return self._execute_shared(request, run_directory)
-
-    def _execute_shared(
-        self, request: WorkExecutionRequest, run_directory: RunDirectory
-    ) -> SimulationResult:
         """Compile one record/invocation variant and launch one isolated item."""
         key = (
             request.bundle_store.root,
@@ -224,14 +219,8 @@ class SimulationRecordExecutor(RecordWorkExecutor):
             started=started,
             verification_cache=ready.verification_cache,
         )
-        return self._claim_and_launch(request, ready.directory, spec)
-
-    def _claim_and_launch(
-        self, request: WorkExecutionRequest, build_directory: Path, spec: _LaunchSpec
-    ) -> SimulationResult:
-        """Claim the attempt's run directory and launch *spec* inside it."""
         with claimed_attempt_run_directory(request, spec.run_directory) as run_cwd:
-            return self._run_ready_group(request, build_directory, run_cwd, spec)
+            return self._run_ready_group(request, ready.directory, run_cwd, spec)
 
     def _shared_lock(self, key: tuple[Path, str, int]) -> threading.Lock:
         with self._shared_locks_gate:

@@ -188,9 +188,8 @@ class _CrashExecution:
         yield self.group
 
 
-def _crash_manifest(*, shared: bool = True):
+def _crash_manifest():
     """Crash fixture manifest for the Shared Simulator Bundle route."""
-    del shared
     document = _manifest()
     document.pop("fingerprints")
     identity = {"source_artifact_path": "input.bin", "destination": "inputs/input.bin"}
@@ -258,7 +257,7 @@ def test_serial_publication_boundary_resume_matrix(
 ) -> None:
     """Every durable prefix resumes on the shared build route; only a committed Result suppresses rerun."""
     crash = _CrashOnce(crash_point)
-    case = _serial_case(tmp_path / "case", monkeypatch, True)
+    case = _serial_case(tmp_path / "case", monkeypatch)
     manifest, store = case.manifest, case.store
     handed = handed_results(monkeypatch)
 
@@ -493,8 +492,8 @@ class _SerialCase:
     target_directory: Path
 
 
-def _serial_case(root: Path, monkeypatch: pytest.MonkeyPatch, shared: bool):
-    manifest = _crash_manifest(shared=shared)
+def _serial_case(root: Path, monkeypatch: pytest.MonkeyPatch):
+    manifest = _crash_manifest()
     plan = create_simulation_record_plan(manifest)
     root.mkdir()
     project, build_root, run_log = _crash_environment(root)
@@ -601,12 +600,12 @@ def _assert_no_staged_files(target_directory: Path) -> None:
 
 
 def _serial_kill_case(
-    root: Path, monkeypatch: pytest.MonkeyPatch, boundary: str, route: str, phase: str
+    root: Path, monkeypatch: pytest.MonkeyPatch, boundary: str, phase: str
 ) -> None:
     root.mkdir()
     side_file = root / "side.txt"
     kill = _KillAtWrite(boundary, phase, side_file)
-    killed = _serial_case(root / "killed", monkeypatch, route == "shared")
+    killed = _serial_case(root / "killed", monkeypatch)
     with inject_faults(kill):
         _run_killed(lambda: killed.record.run(killed.request), root / "trace.txt")
         _assert_killed_inside_the_write(
@@ -618,7 +617,7 @@ def _serial_kill_case(
         outcome = _resume_crashed_simulation_record(
             killed.record, killed.request, killed.store, killed.plan, crash_point
         )
-    baseline = _serial_case(root / "baseline", monkeypatch, route == "shared")
+    baseline = _serial_case(root / "baseline", monkeypatch)
     baseline_outcome = baseline.record.run(baseline.request)
 
     assert outcome.complete is True
@@ -636,13 +635,12 @@ def test_serial_publication_killed_mid_write_resumes_like_an_uninterrupted_run(
 ) -> None:
     """A SIGKILL inside any staged write leaves nothing a reader trusts, and resume completes.
 
-    Every boundary, on both build routes, killed inside its write; ``after-link``
+    Every boundary on the shared build route, killed inside its write; ``after-link``
     applies to ``runtime_inputs``, which stages through hard-link publication.
     """
     cases = [
-        (boundary, route, phase)
+        (boundary, phase)
         for boundary in _DURABLE_BOUNDARIES
-        for route in ("shared",)
         for phase in ("mid-write", "after-link")
         if not (phase == "after-link" and boundary != "runtime_inputs")
     ]
@@ -1152,7 +1150,7 @@ def test_result_commit_and_scan_trust_evidence_changed_after_publication(
                 path.chmod(0o600)
                 path.write_bytes(b"changed image")
 
-    case = _serial_case(tmp_path / "case", monkeypatch, True)
+    case = _serial_case(tmp_path / "case", monkeypatch)
     with inject_faults(change_published_evidence):
         outcome = case.record.run(case.request)
 

@@ -131,10 +131,6 @@ def _has_unhashed_source_name(prepared: PreparedSimulationBuild) -> bool:
 
 def snapshot_build_inputs(prepared: PreparedSimulationBuild) -> dict[str, str]:
     """Snapshot files already present in a newly resolved generation."""
-    return _hash_generation(prepared)
-
-
-def _hash_generation(prepared: PreparedSimulationBuild) -> dict[str, str]:
     root = prepared.work_root
     hashes: dict[str, str] = {}
     try:

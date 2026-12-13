@@ -54,14 +54,8 @@ class FlowClaim:
         self._settled: set[tuple[Path, str]] = set()
         self._dropped = False
 
-    def expect(
-        self,
-        store_root: Path,
-        manifest: SimulationRecordManifest,
-        items: Iterable[Mapping[str, object]],
-    ) -> None:
+    def expect(self, store_root: Path, items: Iterable[Mapping[str, object]]) -> None:
         """Replace the shared builds *items* of one Simulation Record still need."""
-        del manifest
         self._unsettled[store_root] = {
             cast(str, item["build_variant_id"])
             for item in items
