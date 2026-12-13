@@ -23,8 +23,8 @@ directory, findings format, and cleanup bookkeeping; this file says where to loo
 - Optional: Vivado on x86-64 Linux, plus a paid license and relay, for area 14.
 - Primary: Ubuntu x86-64 with Codex in T3 Code threads; rerun on Windows
   (Docker Desktop, WSL2) or with Claude for coverage.
-- Budget: 8 h for the primary run: 460 area minutes plus 20 contingency.
-  Areas 8 and 14 are optional follow-up work outside this timebox (75 minutes
+- Budget: 8 h for the primary run: 470 area minutes plus 10 contingency.
+  Areas 8 and 14 are optional follow-up work outside this timebox (85 minutes
   total). Log them as skipped unless a follow-up is requested. Run primary areas sequentially;
   a child's measured work and Interactive children never share a worktree.
   Rerun on the other host/client only when asked.
@@ -105,7 +105,7 @@ Try:
   fresh complete XML.
 Look for: skips counted as passes, import errors hidden as "results.xml not found", stale XML.
 
-### 4. lint-synth — Lint, logical and physical synthesis (~35 min)
+### 4. lint-synth — Lint, logical and physical synthesis (~45 min)
 Intent: honest lint/synthesis outcomes; physical timing never faked.
 Try:
 - Verilator `lint_mac_10g` (default warning set, flat wrapper top) is clean. Verible
@@ -117,9 +117,21 @@ Try:
 - `synth_mac_10g` is logical Yosys with slang; its top is a Project-owned flat wrapper around
   `taxi_eth_mac_10g`. It reports fresh metrics and the real tool provenance, and makes no STA
   claim. Every synthesis-only source copy has its diff against the Taxi file recorded.
-- Faults: missing or incompatible frontend → correct failure; latch fixture → critical; timing miss
-  without threshold → advisory; violated threshold → design failure; baseline vs candidate → delta
-  with both identities; restore → valid fresh metrics.
+- Faults: missing or incompatible frontend → correct failure; timing miss
+  without threshold → advisory; violated threshold → design failure; baseline vs
+  candidate → delta with both identities; restore → valid fresh metrics.
+- Synth Waivers: on `synth_mac_10g`, instantiate disposable leaf wrapper modules
+  in the Project-owned flat wrapper (keep Taxi RTL untouched): unwaived latch
+  and combinational-loop findings fail (`FAIL`, rc 1) as `CRITICAL` and print a
+  ready-to-paste `[[synth_waivers]]` entry (`module`, `kind`, `TODO` reason);
+  adding matching `[[synth_waivers]]` entries (`kind = "latch"` and
+  `kind = "comb_loop"`) in `.booley/booley.toml` for the wrapper modules marks
+  each finding `WAIVED` with its reason and passes (`PASS`, rc 0); an unused
+  `[[synth_waivers]]` entry prints `NOTE` without changing the verdict; a
+  cross-instance combinational loop (even with both modules waived) and a
+  multi-driven net remain `CRITICAL` with no copy-paste waiver and cannot be
+  waived. Restore the flat wrapper and `.booley/booley.toml` for a fresh clean
+  pass before running `synth_mac_10g_physical`.
 - `synth_mac_10g_physical` sets explicitly slang/Yosys → OpenROAD, `synth_mode: physical`,
   `ppa_profile: balanced`, `flatten: true`; the SDC puts four 6.4 ns clocks and 8 ns
   `ptp_sample_clk` on exact ports. A fresh baseline run gives timing/structural/PPA artifacts,
@@ -127,7 +139,10 @@ Try:
   unconstrained I/O and paths. Record image/tool/library/recipe identity; areas
   11 and 13 must
   match.
-Look for: `estimated_fmax_mhz` as physical timing, dropped clocks, false paths, forced passes.
+Look for: `estimated_fmax_mhz` as physical timing, dropped clocks, false paths,
+forced passes, unwaived latches or loops passing, missing copy-paste
+`[[synth_waivers]]` entries, cross-instance loops or multi-driven nets waived,
+or unused waivers changing the verdict.
 
 ### 5. interactive — Developer Agent session, MCP jobs and admission (~25 min)
 Intent: a read-only Interactive child drives everything over MCP and changes nothing.
@@ -366,7 +381,7 @@ Try:
   expected syntax error), logical and fresh physical synthesis, B-Wave PFC checks. Pre-existing Taxi bytes match the pin; only `qa/taxi_eth_mac_10g/` and the ordinary
   Target changed.
 
-### 14. vivado-fpga — Provisioned Vivado, Grants, FPGA Flow, licenses (~40 min, Linux, optional follow-up)
+### 14. vivado-fpga — Provisioned Vivado, Grants, FPGA Flow, licenses (~50 min, Linux, optional follow-up)
 Intent: host EDA provisioning is exact, read-only and revocable, and the FPGA Flow grades honestly.
 Try:
 - Register host Vivado under a run-owned name, then list and show it (canonical paths match;
@@ -380,13 +395,26 @@ Try:
   top, XDC and sources. An uncached run gives a fresh PASS with a routed DCP plus timing and
   utilization reports; the same inputs hit the cache and `--no-cache` runs fresh; a bad design
   gives rc 1; a baseline/candidate pair gives a delta.
+- Synth Waivers: instantiate disposable leaf wrapper modules in the flat wrapper
+  and wire them to an observable wrapper output so Vivado does not optimize them
+  away: unwaived latch and combinational-loop findings fail (`FAIL`, rc 1) as
+  `CRITICAL` and print ready-to-paste `[[synth_waivers]]` entries; adding
+  matching `[[synth_waivers]]` entries (`kind = "latch"` and
+  `kind = "comb_loop"`) plus an unused waiver in `.booley/booley.toml` keeps
+  each waived module's hierarchy through Vivado synthesis, marks each finding
+  `WAIVED` with its reason, prints `NOTE` for the unused waiver without changing
+  the verdict, and passes (`PASS`, rc 0); removing or mismatching a waiver does
+  not reuse the cached pass. Restore the flat wrapper and `.booley/booley.toml`
+  before continuing to the Grant-revocation and Doctor checks.
 - Revoke the Grant and grade the Flow before recovering: exit 2, no Vivado run, no mount. Then
   re-grant, reissue, and Doctor is clean. `booley projects forget` on a granted root is refused;
   after revoking, it removes exactly that root.
 - With a paid license only: a License Profile attaches through the Grant; a relay fault fails,
   restoring the relay recovers, and unapproved destinations stay blocked.
-Look for: a stale Session spec after regrant, borrowed Grants or installations changed, cached
-results passed off as fresh.
+Look for: a stale Session spec after regrant, borrowed Grants or installations
+changed, cached results passed off as fresh, waived modules flattened by Vivado,
+unwaived latches or loops passing, or cached passes reused after a waiver stops
+covering a finding.
 
 ### 15. cleanup — Product cleanup (~20 min)
 - Save a git bundle of accepted/seed/repair history and the physical reports in `evidence/`.
