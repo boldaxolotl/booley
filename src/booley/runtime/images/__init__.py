@@ -23,9 +23,13 @@ from booley.runtime.images.build_execution import (
     wheel_build_environment_error,
 )
 from booley.runtime.images.build_stamp import embedded_wheel_source_fingerprint
+from booley.runtime.images.image_contract import (
+    ImageInventoryEntry,
+    is_project_managed_tag,
+    plan_project_purge,
+)
 from booley.runtime.images.image_identity import Status as IdentityStatus
 from booley.runtime.images.image_lifecycle import (
-    TAG_RETAINED,
     Diagnostic,
     ImageLifecycleError,
     ImageReference,
@@ -33,14 +37,11 @@ from booley.runtime.images.image_lifecycle import (
     Intent,
     LifecyclePlan,
     LifecycleResult,
-    OwnedImages,
     PlanAction,
     ProjectImageScope,
     Status,
     baked_project_requirements,
-    cleanup_owned_images,
     is_externally_managed,
-    sweep_absent_owned_images,
 )
 from booley.runtime.images.image_provenance import ImageProvenanceError, is_local_image_id
 from booley.runtime.images.project_image import (
@@ -81,13 +82,13 @@ __all__ = [
     "HEAVY_BUILD_REQUIRED_GIB",
     "RISCV_BUILD_REQUIRED_GIB",
     "STANDARD_BUILD_REQUIRED_GIB",
-    "TAG_RETAINED",
     "THIN_OVERLAY_REQUIRED_GIB",
     "Diagnostic",
     "DockerCapacityError",
     "DockerImageError",
     "IdentityStatus",
     "ImageBuildReporter",
+    "ImageInventoryEntry",
     "ImageLifecycleError",
     "ImageProvenanceError",
     "ImageReference",
@@ -96,13 +97,11 @@ __all__ = [
     "LifecyclePlan",
     "LifecycleResult",
     "NativeDependencyRequest",
-    "OwnedImages",
     "PlanAction",
     "ProjectImageScope",
     "Status",
     "baked_project_requirements",
     "base_image_packages",
-    "cleanup_owned_images",
     "compare_issued_build",
     "compare_issued_image",
     "curated_overrides",
@@ -112,11 +111,12 @@ __all__ = [
     "inspect_native_dependencies",
     "is_externally_managed",
     "is_local_image_id",
+    "is_project_managed_tag",
     "plan_project",
+    "plan_project_purge",
     "probe_docker_host_memory",
     "reconcile_host",
     "reconcile_project",
     "remote_tag",
-    "sweep_absent_owned_images",
     "wheel_build_environment_error",
 ]

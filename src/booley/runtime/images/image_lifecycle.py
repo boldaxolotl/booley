@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import contextlib
-import hashlib
 import json
 import re
 import subprocess
 import tempfile
 import tomllib
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -27,11 +25,7 @@ from booley.core.boundary import (
     require_str,
     require_str_value,
 )
-from booley.core.differences import format_differences
 from booley.core.file_hash import file_sha256
-from booley.core.private_store import PrivateStore
-from booley.core.sharing_retry import unlink_file
-from booley.core.user_paths import config_dir
 from booley.runtime import host_docker
 from booley.runtime.images import image_inspection, project_image
 from booley.runtime.images.build_stamp import (
@@ -59,40 +53,22 @@ from booley.runtime.images.image_contract import (
     compute_input_hash,
     decode_image_contract,
     packaged_layer_inputs,
-    read_iidfile,
     repo_layer_inputs,
 )
-from booley.runtime.images.image_identity import (
-    ImageMetadata,
-    logical_selection_fingerprint_for_chain,
-)
+from booley.runtime.images.image_identity import ImageMetadata
 from booley.runtime.images.image_provenance import (
     ENV_SANDBOX_FLAVOR,
-    LABEL_ARTIFACT_ROLE,
-    LABEL_BUILD_ORIGIN,
-    LABEL_EFFECTIVE_INPUTS,
-    LABEL_LOGICAL_SELECTION_FINGERPRINT,
-    LABEL_PARENT_ARTIFACT,
-    LABEL_PARENT_ARTIFACT_KIND,
-    LABEL_RECIPE_FINGERPRINT,
     LABEL_RUNTIME_BASE_CONTRACT,
-    LABEL_SCHEMA,
     LABEL_STANDARD_SUBSTRATE_CONTRACT,
-    LABEL_VERSION,
     LABEL_WHEEL_SHA256,
     LABEL_WHEEL_SOURCE_FINGERPRINT,
-    PARENT_ARTIFACT_LOCAL_IMAGE_ID,
-    PROVENANCE_SCHEMA,
     is_local_image_id,
     normalize_registry_digest,
-    resolve_build_context_fingerprint,
-    resolve_recipe_fingerprint,
 )
 from booley.runtime.paths import docker_data_dir
 from booley.runtime.platform_paths import run_captured_bounded
 
 BASE_IMAGE = "booley-sandbox"
-HOST_IDENTITY = "host"  # ownership record identity of the host plan
 STABLE_RUNTIME_BASE_IMAGE = "booley-runtime-base:local"
 STANDARD_SUBSTRATE_IMAGE = "booley-sandbox-standard-substrate:local"
 RISCV_SUBSTRATE_IMAGE = "booley-sandbox-riscv-substrate:local"
@@ -143,9 +119,6 @@ class ImageRole(StrEnum):
     EXTERNAL = "external"
 
 
-_MANAGED_ARTIFACT_ROLES = frozenset(r.value for r in ImageRole if r is not ImageRole.EXTERNAL)
-
-
 class PlanAction(StrEnum):
     """The mutation, if any, needed to converge one image node."""
 
@@ -176,23 +149,6 @@ class HostImageScope:
     Host Bootstrap owns it. The installation's artifact policy decides the plan: a
     local chain, or the published ``booley-sandbox`` on an official release.
     """
-
-
-@dataclass(frozen=True)
-class PayloadProvenance:
-    """Booley payload identity embedded in a Sandbox Image."""
-
-    schema: str
-    version: str
-    fingerprint: str | None
-
-
-@dataclass(frozen=True)
-class BuildProvenance:
-    """Recipe and direct-parent inputs that produced a Sandbox Image."""
-
-    recipe_fingerprint: str
-    parent_artifact: str | None
 
 
 @dataclass(frozen=True)
@@ -233,8 +189,6 @@ class LifecycleResult:
     cleanup: ImageCleanup = field(default_factory=ImageCleanup)
     wheel_source_fingerprint: str | None = None
     wheel_sha256: str | None = None
-    # Prior IDs of the Project's own tags that this adoption moved, now owned for cleanup.
-    superseded: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,22 +200,7 @@ class PlanStep:
     action: PlanAction
     reason: Diagnostic
     source_reference: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class InputSnapshot:
-    """Compatibility inputs revalidated before prepared tags are adopted."""
-
-    identities: tuple[tuple[str, str, str, str | None], ...]
-
-
-def _input_snapshot_mapping(snapshot: InputSnapshot) -> dict[str, object]:
-    values: dict[str, object] = {}
-    for reference, effective_inputs, recipe_fingerprint, parent_key in snapshot.identities:
-        values[f"{reference}.effective_inputs"] = effective_inputs
-        values[f"{reference}.recipe_fingerprint"] = recipe_fingerprint
-        values[f"{reference}.parent_compatibility_key"] = parent_key
-    return values
+    source_image_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,7 +210,6 @@ class LifecyclePlan:
     nodes: tuple[ImageNode, ...]
     steps: tuple[PlanStep, ...]
     selected_reference: str
-    input_snapshot: InputSnapshot
     project_root: Path | None  # None marks the host plan
     acquisition_policy: ArtifactPolicy = ArtifactPolicy.LOCAL_ONLY
 
@@ -311,16 +249,12 @@ class PreparedConvergence:
 class ImageNode:
     reference: str
     recipe: Path
-    payload: PayloadProvenance
-    build: BuildProvenance
+    version: str = ""
     parent: str | None = None
     role: ImageRole | None = None
-    effective_inputs: str | None = None
-    parent_compatibility_key: str | None = None
     wheel_source_fingerprint: str | None = None
     runtime_base_contract: str | None = None
     standard_substrate_contract: str | None = None
-    logical_selection_fingerprint: str | None = None
     acquisition_policy: ArtifactPolicy = ArtifactPolicy.LOCAL_ONLY
     published_reference: str | None = None
     manual_parent: str | None = None
@@ -335,8 +269,6 @@ class DockerPort(Protocol):
     def inspect(self, image: str) -> ImageMetadata | None: ...
 
     def repo_digests(self, image: str) -> tuple[str, ...]: ...
-
-    def image_ids(self) -> frozenset[str]: ...
 
     def image_references(self) -> tuple[ImageReference, ...]: ...
 
@@ -359,124 +291,8 @@ class TransactionBuildPort(Protocol):
 
 
 def _is_transaction_tag(reference: str) -> bool:
-    """True for a transient tag: ``:parent`` now, ``:candidate`` as earlier releases recorded."""
-    local_reference = reference.removeprefix("127.0.0.1:1/")
-    return local_reference.startswith("booley-lifecycle-") and local_reference.endswith(
-        (":candidate", ":parent")
-    )
-
-
-def _release_orphaned_tags(docker: DockerPort, project: Path | str) -> None:
-    """Release only transaction refs explicitly recorded for this Project."""
-    refs = OwnedImages(project).refs
-    orphans = [ref for ref in refs if _is_transaction_tag(ref)]
-    _release_transient_tags(orphans, docker, refs)
-    cleanup_owned_images(project, docker=docker)
-
-
-def _owned_store() -> PrivateStore:
-    anchor = config_dir()
-    root = anchor / "eda" / "refresh-image-ownership"  # unreleased per-transaction files stay put
-    return PrivateStore(root, anchor, "refresh image ownership", ImageLifecycleError)
-
-
-def _record_name(identity: str) -> str:
-    return hashlib.sha256(identity.encode()).hexdigest() + ".json"
-
-
-class OwnedImages:
-    """One Project's refresh-built image IDs and transient parent refs; a str root is not resolved."""
-
-    def __init__(self, project: Path | str = "", *, name: str = "") -> None:
-        identity = project if isinstance(project, str) else str(project.resolve())
-        self.name = name or _record_name(identity)
-        self.store, self.ids, self.refs = _owned_store(), [], {}
-        try:
-            self.store.validate_existing_directory()
-            raw = require_dict(self.store.read_json(self.name), field="image ownership")
-        except FileNotFoundError:
-            return
-        except (BoundaryError, OSError, ValueError) as exc:
-            raise ImageLifecycleError(f"cannot read refresh image ownership: {exc}") from exc
-        if set(raw) != {"version", "owned_ids", "candidate_refs"} or raw["version"] != 1:
-            raise ImageLifecycleError("refresh image ownership has unexpected fields or version")
-        self._merge(raw["owned_ids"], raw["candidate_refs"])
-
-    def _merge(self, ids: object, refs: object) -> None:
-        if not isinstance(ids, list | tuple) or not isinstance(refs, dict):
-            raise ImageLifecycleError("refresh image ownership has an invalid shape")
-        if not all(isinstance(i, str) and is_local_image_id(i) for i in (*ids, *refs.values())):
-            raise ImageLifecycleError("image ownership requires exact immutable IDs")
-        self.refs.update(refs)
-        self.ids = list(dict.fromkeys([*self.ids, *ids]))
-
-    def record(self, refs: dict[str, str], ids: tuple[str, ...] = ()) -> None:
-        """Persist exact acquisition proof before releasing any candidate reference."""
-        self._merge(ids, refs)
-        if not self.ids and not self.refs:
-            unlink_file(self.store.root / self.name, missing_ok=True)
-            return
-        self.store.ensure_directory()
-        record = {"version": 1, "owned_ids": self.ids, "candidate_refs": self.refs}
-        self.store.atomic_write_text(self.name, json.dumps(record) + "\n")
-
-
-#: The reason cleanup_owned_images gives for an owned image a tag still names.
-TAG_RETAINED = "retained (tag/keeper)"
-
-
-def cleanup_owned_images(
-    project: Path | str | None = None, *, docker: DockerPort | None = None
-) -> tuple[str, ...]:
-    """Remove untagged owned images by exact ID; a Docker refusal keeps one for a retry."""
-    store = _owned_store()
-    paths = sorted(store.root.glob("*.json")) if store.validate_existing_directory() else []
-    records = [OwnedImages(project)] if project else [OwnedImages(name=p.name) for p in paths]
-    if not any(record.ids or record.refs for record in records):
-        return ()
-    adapter = docker or docker_adapter()
-    present = set(adapter.image_ids())
-    tags = {row.reference: row.image_id for row in adapter.image_references()}
-    retained: dict[str, str] = {}
-    for record in records:
-        for image in reversed(record.ids):
-            if image in tags.values():
-                retained[image] = TAG_RETAINED
-            elif image in present:
-                try:
-                    adapter.remove_tag(image)  # exact ID, non-force, --no-prune
-                    present.discard(image)  # another Project's record may name it too
-                except ImageLifecycleError as exc:
-                    kind = "retained" if "conflict" in str(exc) else "deferred"
-                    retained[image] = f"{kind} ({exc})"
-        record.ids = [image for image in record.ids if image in retained]
-        record.refs = {ref: image for ref, image in record.refs.items() if ref in tags}
-        record.record({})
-    return tuple(f"{image}: {reason}" for image, reason in retained.items())
-
-
-def sweep_absent_owned_images(
-    registered: Iterable[str], *, docker: DockerPort | None = None
-) -> None:
-    """Drop record entries whose image or candidate ref is gone; removes no image.
-
-    Records of the *registered* roots stay untouched.
-    """
-    store = _owned_store()
-    paths = sorted(store.root.glob("*.json")) if store.validate_existing_directory() else []
-    skipped = {_record_name(root) for root in registered}
-    records = [OwnedImages(name=path.name) for path in paths if path.name not in skipped]
-    if not records:
-        return
-    adapter = docker or docker_adapter()
-    present = adapter.image_ids()
-    tags = {row.reference for row in adapter.image_references()}
-    for record in records:
-        ids = [image for image in record.ids if image in present]
-        refs = {ref: image for ref, image in record.refs.items() if ref in tags}
-        if (ids, refs) != (record.ids, record.refs):
-            record.ids, record.refs = ids, refs
-            record.record({})
+    """True for a transient ``:parent`` tag held in memory during one transaction."""
+    return reference.startswith("booley-lifecycle-") and reference.endswith(":parent")
 
 
 def _expected_version() -> str:
@@ -678,37 +494,9 @@ def _manual_parent(project_root: Path) -> str | None:
     return None
 
 
-def _project_recipe_fingerprint(
-    project_root: Path, requirements_body: str | None, *, parent_image: str = BASE_IMAGE
-) -> str:
-    docker_dir = _project_docker_dir(project_root)
-    dockerfile = docker_dir / "Dockerfile"
-    requirements = docker_dir / "requirements.txt"
-    overrides = None
-    managed_recipe = project_image.is_managed_generated_file(dockerfile)
-    if requirements_body is None and managed_recipe and dockerfile.is_file():
-        return hashlib.sha256(b"<no-managed-project-image>").hexdigest()
-    if requirements_body is not None and managed_recipe:
-        dockerfile_body, requirements_content = project_image.managed_project_image_files(
-            requirements_body, parent_image=parent_image
-        )
-        overrides = {"Dockerfile": dockerfile_body.encode()}
-        if project_image.is_managed_generated_file(requirements):
-            overrides["requirements.txt"] = requirements_content.encode()
-    return resolve_build_context_fingerprint(docker_dir, overrides)
-
-
-def _compatibility_key(node: ImageNode) -> str:
-    digest = hashlib.sha256()
-    for value in (
-        node.role.value if node.role else "",
-        node.effective_inputs or "",
-        node.build.recipe_fingerprint,
-        node.parent_compatibility_key or "",
-    ):
-        digest.update(value.encode())
-        digest.update(b"\0")
-    return digest.hexdigest()
+def expected_build_contracts() -> ImageBuildContracts:
+    """Return the expected Sandbox Image build contracts for the current installation."""
+    return _expected_image_build_contracts()
 
 
 def _expected_image_build_contracts() -> ImageBuildContracts:
@@ -729,23 +517,17 @@ def _graph_node(
     reference: str,
     role: ImageRole,
     recipe: Path,
-    effective_inputs: str,
     parent: ImageNode | None,
     wheel_source_fingerprint: str | None = None,
     policy: ArtifactPolicy = ArtifactPolicy.LOCAL_ONLY,
-    recipe_fingerprint: str | None = None,
     image_build_contracts: ImageBuildContracts | None = None,
 ) -> ImageNode:
-    payload = PayloadProvenance(PROVENANCE_SCHEMA, _expected_version(), None)
     return ImageNode(
         reference=reference,
         recipe=recipe,
-        payload=payload,
-        build=BuildProvenance(recipe_fingerprint or resolve_recipe_fingerprint((recipe,)), None),
+        version=_expected_version(),
         parent=parent.reference if parent else None,
         role=role,
-        effective_inputs=effective_inputs,
-        parent_compatibility_key=_compatibility_key(parent) if parent else None,
         wheel_source_fingerprint=wheel_source_fingerprint,
         runtime_base_contract=(
             image_build_contracts.runtime_base if image_build_contracts is not None else None
@@ -785,7 +567,7 @@ def _source_graph(project_root: Path, selected: str) -> tuple[ImageNode, ...]:
     nodes.append(overlay)
     if manual:
         nodes.append(_manual_overlay(project_root, selected, overlay, manual))
-    return _stamp_logical_selection(_logical_reference(project_root), tuple(nodes))
+    return tuple(nodes)
 
 
 def _required_wheel_source_fingerprint() -> str:
@@ -805,7 +587,7 @@ def _host_graph(policy: ArtifactPolicy) -> tuple[ImageNode, ...]:
     overlay = _wheel_overlay_node(
         BASE_IMAGE, docker_dir, standard, _required_wheel_source_fingerprint(), contracts
     )
-    return _stamp_logical_selection(BASE_IMAGE, (runtime, standard, overlay))
+    return (runtime, standard, overlay)
 
 
 def _wheel_overlay_node(
@@ -815,28 +597,26 @@ def _wheel_overlay_node(
     wheel_source: str,
     contracts: ImageBuildContracts,
 ) -> ImageNode:
-    """Wheel overlay on *parent*, shared by the source graph and the release fingerprint."""
+    """Wheel overlay on *parent*."""
     return _graph_node(
         reference=reference,
         role=ImageRole.WHEEL_OVERLAY,
         recipe=docker_dir / "Dockerfile.wheel",
-        effective_inputs=wheel_source,
         parent=parent,
         wheel_source_fingerprint=wheel_source,
         image_build_contracts=contracts,
     )
 
 
-def _manual_overlay(project_root, selected, parent, observed):
+def _manual_overlay(
+    project_root: Path, selected: str, parent: ImageNode, observed: str
+) -> ImageNode:
     recipe = _project_docker_dir(project_root) / "Dockerfile"
-    fingerprint = _project_recipe_fingerprint(project_root, None)
     node = _graph_node(
         reference=selected,
         role=ImageRole.PROJECT_OVERLAY,
         recipe=recipe,
-        effective_inputs=fingerprint,
         parent=parent,
-        recipe_fingerprint=resolve_recipe_fingerprint((recipe,)),
         wheel_source_fingerprint=parent.wheel_source_fingerprint,
     )
     return replace(
@@ -848,31 +628,6 @@ def _manual_overlay(project_root, selected, parent, observed):
     )
 
 
-def _stamp_logical_selection(selected: str, nodes: tuple[ImageNode, ...]) -> tuple[ImageNode, ...]:
-    projection = tuple(
-        (
-            node.role.value if node.role else "",
-            "" if node.role is ImageRole.WHEEL_OVERLAY else (node.effective_inputs or ""),
-            node.build.recipe_fingerprint,
-            "" if node.role is ImageRole.RUNTIME_BASE else node.runtime_base_contract or "",
-            node.standard_substrate_contract or "",
-        )
-        for node in nodes
-    )
-    fingerprint = logical_selection_fingerprint_for_chain(
-        selected, projection, initial_parent_key=nodes[0].logical_selection_fingerprint or ""
-    )
-    return (*nodes[:-1], replace(nodes[-1], logical_selection_fingerprint=fingerprint))
-
-
-def runtime_base_provenance_labels(
-    contracts: ImageBuildContracts, docker_dir: Path
-) -> dict[str, str]:
-    """Return the required provenance labels for the local runtime base image."""
-    node, _ = _source_graph_base(contracts, docker_dir)
-    return _prepared_provenance(node, None)
-
-
 def _source_graph_base(
     contracts: ImageBuildContracts, docker_dir: Path
 ) -> tuple[ImageNode, ImageNode]:
@@ -880,7 +635,6 @@ def _source_graph_base(
         reference=STABLE_RUNTIME_BASE_IMAGE,
         role=ImageRole.RUNTIME_BASE,
         recipe=docker_dir / "Dockerfile.base",
-        effective_inputs=contracts.runtime_base,
         parent=None,
     )
     runtime = replace(runtime, runtime_base_contract=contracts.runtime_base)
@@ -888,7 +642,6 @@ def _source_graph_base(
         reference=STANDARD_SUBSTRATE_IMAGE,
         role=ImageRole.STANDARD_SUBSTRATE,
         recipe=docker_dir / "Dockerfile.substrate",
-        effective_inputs=contracts.standard_substrate,
         parent=runtime,
     )
     return runtime, standard
@@ -899,7 +652,6 @@ def _source_graph_riscv(standard: ImageNode, docker_dir: Path) -> ImageNode:
         reference=RISCV_SUBSTRATE_IMAGE,
         role=ImageRole.RISCV_SUBSTRATE,
         recipe=docker_dir / "Dockerfile.riscv",
-        effective_inputs=resolve_recipe_fingerprint((docker_dir / "Dockerfile.riscv",)),
         parent=standard,
     )
     return replace(node, flavor=SandboxFlavor.RISCV)
@@ -918,22 +670,13 @@ def _source_graph_project(project_root: Path, selected: str, substrate: ImageNod
         reference=f"{selected}-substrate",
         role=ImageRole.PROJECT_SUBSTRATE,
         recipe=dockerfile,
-        effective_inputs=resolve_build_context_fingerprint(
-            dockerfile.parent, {name: body.encode() for name, body in files}
-        ),
         parent=substrate,
-        recipe_fingerprint=hashlib.sha256(generated_recipe.encode()).hexdigest(),
     )
     return replace(node, generated_files=files, context=dockerfile.parent)
 
 
 def _complete_release_node(selected: str, contracts: ImageBuildContracts) -> ImageNode:
-    """Model a shipped Sandbox Image exactly as the release workflow publishes it.
-
-    Published images are complete wheel overlays on a registry substrate. They
-    carry no payload label, so verification matches the planned path's
-    verified-pull provenance (``_prepared_provenance``).
-    """
+    """Model a shipped Sandbox Image exactly as the release workflow publishes it."""
     wheel_source = _expected_wheel_source_fingerprint()
     if wheel_source is None:
         raise ImageLifecycleError("installed release has no wheel-source fingerprint")
@@ -941,32 +684,13 @@ def _complete_release_node(selected: str, contracts: ImageBuildContracts) -> Ima
         reference=selected,
         role=ImageRole.WHEEL_OVERLAY,
         recipe=docker_data_dir() / "Dockerfile.wheel",
-        effective_inputs=wheel_source,
         parent=None,
         wheel_source_fingerprint=wheel_source,
         policy=ArtifactPolicy.VERIFIED_RELEASE_ONLY,
         image_build_contracts=contracts,
     )
-    fingerprint = _release_selection_fingerprint(selected, contracts)
     flavor = SandboxFlavor.RISCV if selected in FLAVOR_MARKERS else SandboxFlavor.STANDARD
-    return replace(node, logical_selection_fingerprint=fingerprint, flavor=flavor)
-
-
-def _release_selection_fingerprint(selected: str, contracts: ImageBuildContracts) -> str:
-    """Logical-selection fingerprint of the shipped chain, from the source-graph nodes."""
-    docker_dir = docker_data_dir()
-    runtime, standard = _source_graph_base(contracts, docker_dir)
-    nodes = [runtime, standard]
-    if selected == "booley-sandbox-riscv":
-        nodes.append(_source_graph_riscv(standard, docker_dir))
-    # The wheel overlay's own source fingerprint is blanked in the projection
-    # (the published image is the wheel), so no source value is needed here.
-    nodes.append(_wheel_overlay_node(selected, docker_dir, nodes[-1], "", contracts))
-    stamped = _stamp_logical_selection(selected, tuple(nodes))
-    fingerprint = stamped[-1].logical_selection_fingerprint
-    if fingerprint is None:
-        raise ImageLifecycleError("release selection fingerprint was not computed")
-    return fingerprint
+    return replace(node, flavor=flavor)
 
 
 def _release_project_overlay(project_root: Path, selected: str, parent: ImageNode) -> ImageNode:
@@ -984,19 +708,14 @@ def _release_project_overlay(project_root: Path, selected: str, parent: ImageNod
         reference=selected,
         role=ImageRole.PROJECT_OVERLAY,
         recipe=recipe,
-        effective_inputs=_project_recipe_fingerprint(
-            project_root, requirements_body, parent_image=project_image.MANAGED_PROJECT_PARENT
-        ),
         parent=parent,
         wheel_source_fingerprint=parent.wheel_source_fingerprint,
-        recipe_fingerprint=resolve_recipe_fingerprint((recipe,)),
     )
-
     return replace(
         node,
         generated_files=files,
         context=_project_docker_dir(project_root),
-        payload=parent.payload,
+        version=parent.version,
         runtime_base_contract=parent.runtime_base_contract,
         standard_substrate_contract=parent.standard_substrate_contract,
     )
@@ -1012,28 +731,11 @@ def _hybrid_release_graph(
         reference=f"{selected}-release",
         published_reference=published_parent,
     )
-    return _stamp_logical_selection(
-        selected,
-        (
-            parent,
-            _manual_overlay(project_root, selected, parent, manual)
-            if (manual := _manual_parent(project_root))
-            else _release_project_overlay(project_root, selected, parent),
-        ),
-    )
-
-
-def _snapshot(nodes: tuple[ImageNode, ...]) -> InputSnapshot:
-    return InputSnapshot(
-        tuple(
-            (
-                node.reference,
-                node.effective_inputs or "",
-                node.build.recipe_fingerprint,
-                node.parent_compatibility_key,
-            )
-            for node in nodes
-        )
+    return (
+        parent,
+        _manual_overlay(project_root, selected, parent, manual)
+        if (manual := _manual_parent(project_root))
+        else _release_project_overlay(project_root, selected, parent),
     )
 
 
@@ -1130,7 +832,7 @@ def _retained_reason(node: ImageNode, decoded: ImageContractMetadata) -> Diagnos
     retained = decoded.retained
     if (
         node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY
-        and retained.version != node.payload.version
+        and retained.version != node.version
     ):
         return Diagnostic("version-changed", "the published release version differs")
     if node.wheel_source_fingerprint is not None and (
@@ -1249,46 +951,20 @@ def plan(
     root = scope.project_root.resolve()
     selected = _selected_reference(root)
     nodes = _planned_nodes(root, selected, resolved_docker, artifact_policy)
-    snapshot = _input_snapshot(nodes, resolved_docker)
     steps = _plan_steps(nodes, resolved_docker, intent)
-    return LifecyclePlan(nodes, steps, selected, snapshot, root, artifact_policy)
+    return LifecyclePlan(nodes, steps, selected, root, artifact_policy)
 
 
 def _plan_host(docker: DockerPort, intent: Intent, policy: ArtifactPolicy) -> LifecyclePlan:
     nodes = _host_graph(policy)
     return LifecyclePlan(
-        nodes,
-        _plan_steps(nodes, docker, intent, owns_runtime_base=True),
-        BASE_IMAGE,
-        _input_snapshot(nodes, docker, pin_runtime_base=False),
-        None,
-        policy,
+        nodes, _plan_steps(nodes, docker, intent, owns_runtime_base=True), BASE_IMAGE, None, policy
     )
 
 
-def _input_snapshot(
-    nodes: tuple[ImageNode, ...], docker: DockerPort, *, pin_runtime_base: bool = True
-) -> InputSnapshot:
-    """Snapshot the mutable upstream inputs, resolving the runtime base to its current ID.
-
-    The host plan does not pin it: the host transaction may itself rebuild the base.
-    """
-    return InputSnapshot(
-        tuple(
-            (
-                ref,
-                inputs,
-                recipe,
-                docker.image_id(ref)
-                if pin_runtime_base and ref == STABLE_RUNTIME_BASE_IMAGE
-                else parent,
-            )
-            for ref, inputs, recipe, parent in _snapshot(nodes).identities
-        )
-    )
-
-
-def _planned_nodes(root, selected, resolved_docker, artifact_policy):
+def _planned_nodes(
+    root: Path, selected: str, resolved_docker: DockerPort, artifact_policy: ArtifactPolicy
+) -> tuple[ImageNode, ...]:
     logical = _logical_reference(root)
     if is_externally_managed(root):
         external = resolved_docker.inspect(selected)
@@ -1297,25 +973,15 @@ def _planned_nodes(root, selected, resolved_docker, artifact_policy):
                 f"externally managed Sandbox Image {selected!r} is missing; "
                 "build or pull it explicitly"
             )
-        role = external.label(LABEL_ARTIFACT_ROLE)
-        if role is not None and role not in _MANAGED_ARTIFACT_ROLES:
-            raise ImageLifecycleError(
-                f"Sandbox Image {selected!r} carries retired or unsupported Booley artifact role "
-                f"{role!r}; select a supported Sandbox Image instead"
-            )
         node = ImageNode(
             selected,
             Path(),
-            PayloadProvenance(PROVENANCE_SCHEMA, "", None),
-            BuildProvenance("", None),
             role=ImageRole.EXTERNAL,
             wheel_source_fingerprint=external.label(LABEL_WHEEL_SOURCE_FINGERPRINT) or "",
-            logical_selection_fingerprint=external.label(LABEL_LOGICAL_SELECTION_FINGERPRINT)
-            or "",
             runtime_base_contract=external.label(LABEL_RUNTIME_BASE_CONTRACT) or "",
             standard_substrate_contract=external.label(LABEL_STANDARD_SUBSTRATE_CONTRACT) or "",
         )
-        nodes = (node,)
+        nodes: tuple[ImageNode, ...] = (node,)
     else:
         contracts = _expected_image_build_contracts()
         if artifact_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
@@ -1333,22 +999,40 @@ def _planned_nodes(root, selected, resolved_docker, artifact_policy):
     return nodes
 
 
-def _plan_steps(nodes, docker, intent, *, owns_runtime_base=False) -> tuple[PlanStep, ...]:
+def _external_step(node: ImageNode, docker: DockerPort) -> PlanStep:
+    assert node.role is not None
+    return PlanStep(
+        node.reference,
+        node.role,
+        PlanAction.REUSE,
+        Diagnostic("external", "externally managed image"),
+        source_image_id=docker.image_id(node.reference),
+    )
+
+
+def _plan_action(node: ImageNode) -> PlanAction:
+    if node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
+        return PlanAction.PULL
+    return PlanAction.BUILD
+
+
+def _plan_steps(
+    nodes: tuple[ImageNode, ...],
+    docker: DockerPort,
+    intent: Intent,
+    *,
+    owns_runtime_base: bool = False,
+) -> tuple[PlanStep, ...]:
     invalid = False
-    steps = []
-    sources = {}
+    steps: list[PlanStep] = []
+    sources: dict[str, str] = {}
     for node in nodes:
+        assert node.role is not None
         if node.role is ImageRole.EXTERNAL:
-            steps.append(
-                PlanStep(
-                    node.reference,
-                    node.role,
-                    PlanAction.REUSE,
-                    Diagnostic("external", "externally managed image"),
-                )
-            )
+            steps.append(_external_step(node, docker))
             continue
-        observed = replace(node, parent=sources.get(node.parent, node.parent))
+        parent = sources.get(node.parent, node.parent) if node.parent is not None else None
+        observed = replace(node, parent=parent)
         reason = _planned_reason(observed, docker, parent_invalid=invalid)
         if node.role is ImageRole.RUNTIME_BASE and not owns_runtime_base:
             if reason is not None:
@@ -1362,28 +1046,25 @@ def _plan_steps(nodes, docker, intent, *, owns_runtime_base=False) -> tuple[Plan
             reusable = _compatible_reference(observed, docker)
             if reusable is not None:
                 sources[node.reference] = reusable
-                steps.append(_reuse_step(node, reusable))
+                steps.append(_reuse_step(node, docker, reusable))
                 continue
         if reason is None:
-            steps.append(_reuse_step(node))
+            steps.append(_reuse_step(node, docker))
             continue
         invalid = True
-        action = (
-            PlanAction.PULL
-            if node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY
-            else PlanAction.BUILD
-        )
-        steps.append(PlanStep(node.reference, node.role, action, reason))
+        steps.append(PlanStep(node.reference, node.role, _plan_action(node), reason))
     return tuple(steps)
 
 
-def _reuse_step(node, source=None):
+def _reuse_step(node: ImageNode, docker: DockerPort, source: str | None = None) -> PlanStep:
+    assert node.role is not None
     return PlanStep(
         node.reference,
         node.role,
         PlanAction.REUSE,
         Diagnostic("current", "verified compatible immutable artifact"),
         source,
+        source_image_id=docker.image_id(source or node.reference),
     )
 
 
@@ -1431,46 +1112,6 @@ def _verify_prepared_image(
     )
 
 
-def _prepared_provenance(node: ImageNode, parent_artifact: str | None) -> dict[str, str]:
-    required = {
-        LABEL_SCHEMA: PROVENANCE_SCHEMA,
-        LABEL_ARTIFACT_ROLE: node.role.value if node.role else "",
-        LABEL_EFFECTIVE_INPUTS: node.effective_inputs or "",
-        LABEL_RECIPE_FINGERPRINT: node.build.recipe_fingerprint,
-        LABEL_BUILD_ORIGIN: (
-            "registry"
-            if node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY
-            else "local"
-        ),
-    }
-    if node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
-        required[LABEL_VERSION] = node.payload.version
-    if node.wheel_source_fingerprint is not None:
-        required[LABEL_WHEEL_SOURCE_FINGERPRINT] = node.wheel_source_fingerprint
-    if (
-        node.logical_selection_fingerprint is not None
-        and node.acquisition_policy is not ArtifactPolicy.VERIFIED_RELEASE_ONLY
-    ):
-        required[LABEL_LOGICAL_SELECTION_FINGERPRINT] = node.logical_selection_fingerprint
-    if node.role is ImageRole.RUNTIME_BASE:
-        required[LABEL_PARENT_ARTIFACT] = ""
-        required[LABEL_PARENT_ARTIFACT_KIND] = ""
-    required.update(_image_contract_labels(node))
-    if parent_artifact is not None:
-        required[LABEL_PARENT_ARTIFACT] = parent_artifact
-        required[LABEL_PARENT_ARTIFACT_KIND] = PARENT_ARTIFACT_LOCAL_IMAGE_ID
-    return required
-
-
-def _image_contract_labels(node: ImageNode) -> dict[str, str]:
-    labels = {}
-    if node.runtime_base_contract is not None:
-        labels[LABEL_RUNTIME_BASE_CONTRACT] = node.runtime_base_contract
-    if node.standard_substrate_contract is not None:
-        labels[LABEL_STANDARD_SUBSTRATE_CONTRACT] = node.standard_substrate_contract
-    return labels
-
-
 def prepare(
     lifecycle_plan: LifecyclePlan,
     *,
@@ -1479,20 +1120,18 @@ def prepare(
 ) -> PreparedConvergence:
     """Acquire and verify candidates without changing any managed image tag."""
     resolved_docker = docker or docker_adapter()
-    identity = lifecycle_plan.project_root or HOST_IDENTITY
-    _release_orphaned_tags(resolved_docker, identity)
-    transaction = uuid4().hex
-    owned = OwnedImages(identity)
-    try:
-        return _prepare_graph(lifecycle_plan, transaction, resolved_docker, builder, owned)
-    except BaseException:
-        cleanup_owned_images(identity, docker=resolved_docker)
-        raise
+    return _prepare_graph(lifecycle_plan, uuid4().hex, resolved_docker, builder)
 
 
-def _prepare_upstream(lifecycle_plan, transaction_id, resolved_docker, resolved_builder, owned):
-    prepared = []
-    realized = {}
+def _prepare_upstream(
+    lifecycle_plan: LifecyclePlan,
+    transaction_id: str,
+    resolved_docker: DockerPort,
+    resolved_builder: TransactionBuildPort,
+) -> list[PreparedImage]:
+    prepared: list[PreparedImage] = []
+    realized: dict[str, PreparedImage] = {}
+    transient_parents: dict[str, str] = {}
     pulled: dict[str, str | None] = {}
     parents = {node.parent for node in lifecycle_plan.nodes}
     try:
@@ -1504,19 +1143,23 @@ def _prepare_upstream(lifecycle_plan, transaction_id, resolved_docker, resolved_
                 realized,
                 resolved_docker,
                 resolved_builder,
-                owned,
+                transient_parents,
                 pulled,
                 is_parent=node.reference in parents,
             )
             prepared.append(image)
             realized[node.reference] = image
     except BaseException:
-        _release_transient_tags([*owned.refs, *pulled], resolved_docker, {**pulled, **owned.refs})
+        _release_transient_tags(
+            [*transient_parents, *pulled], resolved_docker, {**pulled, **transient_parents}
+        )
         raise
     return prepared
 
 
-def _release_transient_tags(references, docker, expected) -> None:
+def _release_transient_tags(
+    references: Sequence[str], docker: DockerPort, expected: dict[str, str | None]
+) -> None:
     """Check every transient tag's identity before any mutation, then release *references*."""
     actual = {ref: docker.image_id(ref) for ref in references}
     if any(image not in {None, expected.get(ref)} for ref, image in actual.items()):
@@ -1526,29 +1169,29 @@ def _release_transient_tags(references, docker, expected) -> None:
             docker.remove_tag(reference)
 
 
-def _prepare_graph(lifecycle_plan, transaction_id, resolved_docker, resolved_builder, owned):
+def _prepare_graph(
+    lifecycle_plan: LifecyclePlan,
+    transaction_id: str,
+    resolved_docker: DockerPort,
+    resolved_builder: TransactionBuildPort,
+) -> PreparedConvergence:
     prior_tags = tuple(
         TagSnapshot(node.reference, resolved_docker.image_id(node.reference))
         for node in lifecycle_plan.nodes
         if node.role not in {ImageRole.RUNTIME_BASE, ImageRole.EXTERNAL}
     )
-    prepared = _prepare_upstream(
-        lifecycle_plan, transaction_id, resolved_docker, resolved_builder, owned
-    )
+    prepared = _prepare_upstream(lifecycle_plan, transaction_id, resolved_docker, resolved_builder)
     return PreparedConvergence(lifecycle_plan, tuple(prepared), prior_tags)
 
 
-def _build_untagged(node, parent_reference, docker, builder, owned) -> str:
-    """Build *node* by ``--iidfile``; own the image ID even when the build did not return."""
-    before = docker.image_ids()
+def _build_untagged(
+    node: ImageNode, parent_reference: str | None, builder: TransactionBuildPort
+) -> str:
+    """Build *node* by ``--iidfile`` without persisting host ownership state."""
     with tempfile.TemporaryDirectory(prefix="booley-image-id-") as directory:
-        iidfile = Path(directory) / "iid"
-        try:
-            return builder.prepare(node, parent_reference=parent_reference, iidfile=iidfile)
-        finally:
-            with contextlib.suppress(ImageContractError):
-                built = read_iidfile(iidfile)
-                owned.record({}, () if built in before else (built,))
+        return builder.prepare(
+            node, parent_reference=parent_reference, iidfile=Path(directory) / "iid"
+        )
 
 
 def _prepare_node(
@@ -1558,7 +1201,7 @@ def _prepare_node(
     realized: dict[str, PreparedImage],
     docker: DockerPort,
     builder: TransactionBuildPort,
-    owned: OwnedImages,
+    transient_parents: dict[str, str],
     pulled: dict[str, str | None],
     *,
     is_parent: bool,
@@ -1578,18 +1221,22 @@ def _prepare_node(
                 raise ImageLifecycleError("selected external image disappeared before preparation")
             return PreparedImage(node.reference, source, identity, None)
         return _verify_prepared_image(node, source, parent_artifact, docker, source_root=root)
-    built = _build_untagged(node, parent_reference, docker, builder, owned)
+    built = _build_untagged(node, parent_reference, builder)
     if built != node.reference and not is_local_image_id(built):
         pulled[built] = docker.image_id(built)  # a registry tag the pull made; failure releases it
     staged = _verify_prepared_image(node, built, parent_artifact, docker, source_root=root)
     if not (is_parent and is_local_image_id(built)):
         return staged
-    # BuildKit cannot read an untagged parent, so a later build gets one recorded transient tag.
+    # BuildKit cannot read an untagged parent, so a later build gets one in-memory transient tag.
     # It stays until the run adopts or aborts: removing an image's last tag deletes the image.
     tag = _parent_tag(transaction_id, node)
-    owned.record({tag: staged.image_id})
+    transient_parents[tag] = staged.image_id
     docker.tag(staged.image_id, tag)
     return replace(staged, source_reference=tag)
+
+
+def _graph_signature(nodes: tuple[ImageNode, ...]) -> list[tuple[object, ...]]:
+    return [(n.reference, n.role, n.parent, n.flavor, n.acquisition_policy) for n in nodes]
 
 
 def validate(prepared: PreparedConvergence, *, docker: DockerPort | None = None) -> None:
@@ -1602,17 +1249,19 @@ def validate(prepared: PreparedConvergence, *, docker: DockerPort | None = None)
         nodes = _planned_nodes(
             root, _selected_reference(root), resolved_docker, prepared.plan.acquisition_policy
         )
-    current = _input_snapshot(nodes, resolved_docker, pin_runtime_base=root is not None)
-    if current != prepared.plan.input_snapshot:
-        raise ImageLifecycleError(
-            "image inputs changed while candidates were being prepared: "
-            + format_differences(
-                _input_snapshot_mapping(prepared.plan.input_snapshot),
-                _input_snapshot_mapping(current),
-            )
-        )
+    if len(nodes) != len(prepared.candidates) or _graph_signature(nodes) != _graph_signature(
+        prepared.plan.nodes
+    ):
+        raise ImageLifecycleError("image graph changed while candidates were being prepared")
     realized: dict[str, PreparedImage] = {}
-    for node, image in zip(nodes, prepared.candidates, strict=True):
+    for node, step, image in zip(nodes, prepared.plan.steps, prepared.candidates, strict=True):
+        if step.source_image_id is not None:
+            current_id = resolved_docker.image_id(image.source_reference)
+            if step.source_image_id != image.image_id or current_id != step.source_image_id:
+                raise ImageLifecycleError(
+                    f"{image.source_reference} changed while candidates were being prepared: "
+                    f"{step.source_image_id} -> {current_id}"
+                )
         _revalidate_image(node, image, realized, resolved_docker)
         realized[node.reference] = image
 
@@ -1638,13 +1287,12 @@ def _revalidate_image(
 def abort(prepared: PreparedConvergence, *, docker: DockerPort | None = None) -> None:
     """Discard transaction references without disturbing managed tags."""
     resolved_docker = docker or docker_adapter()
-    expected = {
+    expected: dict[str, str | None] = {
         image.source_reference: image.image_id
         for image in prepared.candidates
         if _is_transaction_tag(image.source_reference)
     }
     _release_transient_tags(list(expected), resolved_docker, expected)
-    cleanup_owned_images(prepared.plan.project_root or HOST_IDENTITY, docker=resolved_docker)
 
 
 def commit(prepared: PreparedConvergence, *, docker: DockerPort | None = None) -> LifecycleResult:
@@ -1861,18 +1509,6 @@ class _DockerCli:
         if any(value is None for value in normalized):
             raise ImageLifecycleError(f"Docker returned malformed RepoDigests for {image!r}")
         return tuple(value for value in normalized if value is not None)
-
-    def image_ids(self) -> frozenset[str]:
-        try:
-            result = run_captured_bounded(
-                ["docker", "image", "ls", "--all", "--quiet", "--no-trunc"], timeout=30
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise ImageLifecycleError(f"cannot inventory immutable image IDs: {exc}") from exc
-        ids = result.stdout.splitlines()
-        if result.returncode or any(not is_local_image_id(item) for item in ids):
-            raise ImageLifecycleError("cannot inventory immutable image IDs")
-        return frozenset(ids)
 
     def image_references(self) -> tuple[ImageReference, ...]:
         try:

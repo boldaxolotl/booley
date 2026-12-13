@@ -164,7 +164,6 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/runtime/test_private_codex_home_contract.py",
     "tests/runtime/test_process_group.py",
     "tests/runtime/test_project_discovery.py",
-    "tests/runtime/test_project_resources_host.py",
     "tests/runtime/test_project_trackability.py",
     "tests/runtime/test_qa_skill_selection.py",
     "tests/runtime/test_session_admission_host.py",

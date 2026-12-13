@@ -51,7 +51,7 @@ def add_subparser(subparsers: argparse._SubParsersAction) -> None:
     forget.add_argument(
         "--purge",
         action="store_true",
-        help="Also remove the Project's unused images and state volumes "
+        help="Also remove the Project's unused managed image tags and state volumes "
         "(agent login and history, T3 Code threads)",
     )
     forget.add_argument(
@@ -160,11 +160,6 @@ def _render_forgotten(
         return 0
     print("Left behind for this Project:")
     print(leftovers_view(left))
-    if any(item.reason == "unrecorded" for item in left):
-        print(
-            "unrecorded: kept because Booley cannot tell which Project it belongs "
-            "to; remove it with `docker image rm <id>` once no other Project uses it"
-        )
     if purged is not None and any(item.reason == "in-use" for item in left):
         print(
             "in-use: kept because a container still uses it; rerun `booley projects "

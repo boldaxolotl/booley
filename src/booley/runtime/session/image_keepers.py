@@ -2,21 +2,17 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Iterable
 from pathlib import Path
 
 from booley.core.private_store import ProjectStoreEntry
 from booley.projects import inventory
 from booley.projects.image_keepers import Leftover, PurgeResult, StampPrune
-from booley.runtime.images import sweep_absent_owned_images
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
 from booley.runtime.session import project_resources
 from booley.runtime.session.issuance_invalidation import shared_recovery_blocks_command
 from booley.runtime.session.path_absence import path_is_gone
 from booley.runtime.session.session_issuance import invalidate_project, stamp_store
-
-logger = logging.getLogger(__name__)
 
 
 def _require_recovered_host() -> None:
@@ -30,7 +26,8 @@ def forget_project(project: Path, *, purge: bool = False) -> tuple[Path, PurgeRe
     """Validate Grants, withdraw the root's Sandbox issuance, then persist forgetting.
 
     ``purge`` also accepts an already-forgotten absolute root and then removes
-    the root's unused images and state volumes, returning what it removed and kept.
+    the root's unused managed image tags and state volumes, returning what it
+    removed and kept.
     Forgetting also withdraws the root's Sandbox issuance stamp, so a Session of a
     forgotten Project must be reissued before it runs.
     """
@@ -42,26 +39,8 @@ def forget_project(project: Path, *, purge: bool = False) -> tuple[Path, PurgeRe
                 before_forget=lambda root: invalidate_project(str(root)),
                 allow_forgotten=purge,
             )
-            if purge:  # purge collects recorded images itself, after releasing tags
-                purged = project_resources.purge(str(forgotten))
-                with inventory.locked_protected_roots() as roots:
-                    sweep_absent_owned_images(roots())
-                return forgotten, purged
-            from booley.runtime.images import (
-                TAG_RETAINED,
-                ImageLifecycleError,
-                cleanup_owned_images,
-            )
-
-            try:
-                retained_images = cleanup_owned_images(forgotten)
-            except ImageLifecycleError as exc:
-                logger.warning("forget image cleanup deferred: %s", exc)
-            else:
-                for line in retained_images:
-                    # A still-tagged image is already in forget's leftover table.
-                    if not line.endswith(TAG_RETAINED):
-                        logger.warning("forget image cleanup: %s", line)
+            if purge:
+                return forgotten, project_resources.purge(str(forgotten))
     except (RuntimeError, OSError) as exc:
         raise inventory.ProjectInventoryError(str(exc)) from exc
     return forgotten, None

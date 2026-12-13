@@ -16,7 +16,6 @@ from booley.runtime.images import (
     reconcile_project,
 )
 from booley.runtime.images import host_required_capacity_gib as _host_required_capacity_gib
-from booley.runtime.session import own_tag_snapshot, record_superseded_images
 
 _HARNESS_REPORTER = ImageBuildReporter(info=info, warning=warn, err=err, hint=hint)
 
@@ -44,11 +43,4 @@ def reconcile_planned(
     scope: ProjectImageScope, intent: Intent, *, verbose: bool = False
 ) -> LifecycleResult:
     """Plan, preflight, prepare, and atomically adopt one Project image graph."""
-    return reconcile_project(
-        scope,
-        intent,
-        verbose=verbose,
-        reporter=_HARNESS_REPORTER,
-        snapshot_tags=own_tag_snapshot,
-        record_superseded=record_superseded_images,
-    )
+    return reconcile_project(scope, intent, verbose=verbose, reporter=_HARNESS_REPORTER)

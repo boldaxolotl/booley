@@ -25,7 +25,6 @@ from booley.runtime.images.image_contract import (
     repo_layer_inputs,
 )
 from booley.runtime.images.image_inspection import inspect_image_metadata
-from booley.runtime.images.image_lifecycle import runtime_base_provenance_labels
 from booley.runtime.images.image_provenance import LABEL_RUNTIME_BASE_CONTRACT
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
 
@@ -34,9 +33,7 @@ REFERENCE = "booley-runtime-base:local"
 
 def _labels(root: Path) -> dict[str, str]:
     return {
-        **runtime_base_provenance_labels(
-            source_image_build_contracts(root), root / "src/booley/data/docker"
-        ),
+        LABEL_RUNTIME_BASE_CONTRACT: source_image_build_contracts(root).runtime_base,
         **build_contract_labels(repo_layer_inputs(root, ImageLayer.RUNTIME_BASE)),
     }
 

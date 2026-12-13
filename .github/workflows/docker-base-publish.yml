@@ -100,7 +100,6 @@ jobs:
           {
             echo "revision=$(git rev-parse HEAD)"
             echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            echo "recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.base"),)))')"
             echo "image_input_hash=${image_input_hash}"
           } >> "${GITHUB_OUTPUT}"
 
@@ -129,11 +128,6 @@ jobs:
             BOOLEY_IMAGE_SCHEMA=1
             BOOLEY_IMAGE_INPUT_HASH=${{ steps.base.outputs.image_input_hash }}
           labels: |
-            io.booley.provenance.schema=3
-            io.booley.artifact.role=runtime-base
-            io.booley.artifact.effective-inputs=${{ steps.base.outputs.contract }}
-            io.booley.build.recipe-fingerprint=${{ steps.base.outputs.recipe_fingerprint }}
-            io.booley.build.origin=registry
             io.booley.image.schema=1
             io.booley.image.input-hash=${{ steps.base.outputs.image_input_hash }}
           cache-from: type=gha,scope=sandbox-runtime-base
