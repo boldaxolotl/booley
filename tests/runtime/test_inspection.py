@@ -461,8 +461,8 @@ def test_hand_written_sandbox_inspects_only_its_agent_app(tmp_path, monkeypatch)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-isolated"))
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "SYNTHETIC OPENAI")
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley" / "booley.toml").write_bytes(b'[agent]\nauth = "api_key"\n')
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_bytes(b'[agent]\nauth = "api_key"\n')
     spec = {
         "image": SANDBOX_IMAGE,
         "remoteEnv": {"BOOLEY_AGENT_APP": "claude", "BOOLEY_AGENT_CLIS": "claude=api_key"},
@@ -614,8 +614,8 @@ def test_inspection_ignores_ambiguous_host_claude_config_under_subscription(
         monkeypatch.setenv(name, str(home))
     (home / ".claude.json").write_bytes(json.dumps({"primaryApiKey": "SYNTHETIC"}).encode())
     project = tmp_path / "proj"
-    (project / ".booley").mkdir(parents=True)
-    toml = project / ".booley" / "booley.toml"
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    toml = project / ".booley" / "config" / "booley.toml"
     toml.write_bytes(b'[agent]\nclis = ["claude"]\n')
     store_issued_spec(project, _typed("claude", image="booley-sandbox"))
 
@@ -635,9 +635,9 @@ def test_inspection_plans_every_agent_cli_as_issuance_does(
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-isolated"))
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     project = tmp_path / "proj"
-    (project / ".booley").mkdir(parents=True)
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     toml = b'[agent]\nclis = ["claude"]\nauth = "api_key"\n'
-    (project / ".booley" / "booley.toml").write_bytes(toml)
+    (project / ".booley" / "config" / "booley.toml").write_bytes(toml)
     store_issued_spec(project, _typed("claude", image="booley-sandbox"))
     monkeypatch.setattr(idk, "image_id", lambda image: image)  # boundary: Docker image lookup
     request = inspection.RuntimeInspectionRequest(

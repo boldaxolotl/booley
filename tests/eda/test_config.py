@@ -60,8 +60,10 @@ def test_load_eda_config_uses_external_project_data_dir(
     project = tmp_path / "rtl"
     data = tmp_path / "private-project-data"
     project.mkdir()
-    data.mkdir()
-    (data / "booley.toml").write_text('[eda.vivado]\nprovisioning = "host"\n', encoding="utf-8")
+    (data / "config").mkdir(parents=True)
+    (data / "config" / "booley.toml").write_text(
+        '[eda.vivado]\nprovisioning = "host"\n', encoding="utf-8"
+    )
     monkeypatch.setenv("BOOLEY_DIR", str(data))
     monkeypatch.setattr("booley.eda.provisioning.configuration.sys.platform", "linux")
 

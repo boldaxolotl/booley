@@ -61,10 +61,10 @@ def _interrupted_simulation_record(
         .replace("    filesets: [rtl]", "    parameters: [WIDTH]\n    filesets: [rtl]")
     )
     data = root / ".booley"
-    data.mkdir()
-    (data / "tests.toml").write_text(tests_toml, newline="\n")
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "tests.toml").write_text(tests_toml, newline="\n")
     if booley_toml is not None:
-        (data / "booley.toml").write_text(booley_toml, newline="\n")
+        (data / "config" / "booley.toml").write_text(booley_toml, newline="\n")
     reports = report_dir or root / "reports"
 
     executions = []
@@ -132,7 +132,7 @@ _OWN_SECTION = '[sim_0]\ntests=["reset", "wrap"]\n'
 )
 def test_resume_compares_only_the_resumed_targets_tests(tmp_path, monkeypatch, tests_toml, areas):
     reports, manifest, executions = _interrupted_simulation_record(tmp_path, monkeypatch)
-    (tmp_path / ".booley/tests.toml").write_text(tests_toml, newline="\n")
+    (tmp_path / ".booley/config/tests.toml").write_text(tests_toml, newline="\n")
     before = _snapshot(manifest.parent)
     _resume_until_execution(monkeypatch)
     request = SimRequest(resume_from=manifest, work_dir=tmp_path, report_dir=reports)
@@ -156,7 +156,7 @@ def test_resume_of_a_default_invocation_record_refuses_tests_added_to_its_target
     reports, manifest, executions = _interrupted_simulation_record(
         tmp_path, monkeypatch, tests_toml="# no Tests for sim_0\n"
     )
-    (tmp_path / ".booley/tests.toml").write_text('[sim_0]\ntests=["reset"]\n', newline="\n")
+    (tmp_path / ".booley/config/tests.toml").write_text('[sim_0]\ntests=["reset"]\n', newline="\n")
     before = _snapshot(manifest.parent)
     _resume_until_execution(monkeypatch)
 
@@ -199,14 +199,14 @@ def _prime_prior_refusal(root, reports, manifest, executions):
             id="source",
         ),
         pytest.param(
-            ".booley/tests.toml",
+            ".booley/config/tests.toml",
             '[sim_0]\ntests=["reset", "wrap", "extra"]\n',
             "test suite",
             ("reset@1", "wrap@1"),
             id="suite",
         ),
         pytest.param(
-            ".booley/booley.toml",
+            ".booley/config/booley.toml",
             '[flows.sim]\nrun_cwd = "runs/{test}"\n',
             "other workload settings",
             None,
@@ -253,7 +253,7 @@ def test_missing_input_distinguishes_source_planning_error_from_suite_comparison
     if removed == "source":
         (tmp_path / "rtl/counter.sv").unlink()
     else:
-        (tmp_path / ".booley/tests.toml").write_text('[sim_0]\ntests=["wrap"]\n')
+        (tmp_path / ".booley/config/tests.toml").write_text('[sim_0]\ntests=["wrap"]\n')
     result = SimulateFlow().execute(
         SimRequest(resume_from=manifest, work_dir=tmp_path, report_dir=reports, dry_run=True)
     )
@@ -477,7 +477,7 @@ def test_resume_plans_with_the_recorded_run_directory_unless_run_cwd_is_set(
             lambda _root: default[0],
         )
     flow, targets = SimulateFlow(), {"sim": ["t0", "t1"]}
-    files = {".booley/booley.toml": _RUN_CWD_TOML.format("a")} if configured else {}
+    files = {".booley/config/booley.toml": _RUN_CWD_TOML.format("a")} if configured else {}
 
     def interrupt(launch: Launch):
         if launch.tests == ("t1",):
@@ -490,7 +490,9 @@ def test_resume_plans_with_the_recorded_run_directory_unless_run_cwd_is_set(
         )
     (manifest,) = (tmp_path / "reports").rglob("simulation.json")
     if resumed_toml is not None:
-        (tmp_path / ".booley/booley.toml").write_text(resumed_toml, encoding="utf-8", newline="\n")
+        (tmp_path / ".booley/config/booley.toml").write_text(
+            resumed_toml, encoding="utf-8", newline="\n"
+        )
     default[0] = resumed_default
     resumed = run_simulation_record_sim(
         tmp_path, monkeypatch, targets, PASS_PROCESS, flow=flow, resume_from=manifest
@@ -526,7 +528,7 @@ def test_resume_keeps_the_run_view(
     commit_all(tmp_path)
     cwd_line = f'[flows.sim]\nrun_cwd = "{run_cwd}"\n' if run_cwd else ""
     flow, targets = SimulateFlow(), {"sim": ["t0", "t1"]}
-    files = {".booley/booley.toml": cwd_line}
+    files = {".booley/config/booley.toml": cwd_line}
 
     def interrupt(launch: Launch):
         if launch.tests == ("t1",):
@@ -539,7 +541,9 @@ def test_resume_keeps_the_run_view(
         )
     (manifest,) = (tmp_path / "reports").rglob("simulation.json")
     resumed_toml = cwd_line if keep_run_cwd else ""
-    (tmp_path / ".booley/booley.toml").write_text(resumed_toml, encoding="utf-8", newline="\n")
+    (tmp_path / ".booley/config/booley.toml").write_text(
+        resumed_toml, encoding="utf-8", newline="\n"
+    )
     sim_runs = tmp_path / ".booley/build/sim-runs"
     planned = json.loads(manifest.read_text(encoding="utf-8"))["checkpoint"]["workload"]["run_cwd"]
     assert planned["kind"] == "own"
@@ -588,7 +592,7 @@ def test_resume_keeps_shared_run_directory_frozen_by_symlink_fallback(
             targets,
             interrupt,
             flow=flow,
-            files={".booley/booley.toml": toml},
+            files={".booley/config/booley.toml": toml},
         )
     (manifest,) = (tmp_path / "reports").rglob("simulation.json")
     assert json.loads(manifest.read_bytes())["checkpoint"]["workload"]["run_cwd"] == {

@@ -27,7 +27,6 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import is_str_list, require_dict
-from booley.core.config_paths import resolve_toml
 from booley.runtime.pinned_history import (
     FileCommitError,
     commit_config_dir,
@@ -276,7 +275,10 @@ def _require_new_destination(repository: Path, destination: Path) -> None:
 def _populate(repository: Path, commit: str, root: Path) -> tuple[SubmoduleDrift, ...]:
     rows = _export_repository(repository, commit, root)
     config_dir = commit_config_dir(repository, commit) or BOOLEY_DIR_NAME
-    selected = configured_submodule_paths(resolve_toml(root / config_dir))
+    toml_dir = root / config_dir
+    primary = toml_dir / "booley.toml"
+    toml_path = primary if primary.is_file() else toml_dir / "pipeline.toml"
+    selected = configured_submodule_paths(toml_path)
     drift: list[SubmoduleDrift] = []
     _export_gitlinks(repository, rows, root, PurePosixPath(), selected, drift)
     return tuple(drift)

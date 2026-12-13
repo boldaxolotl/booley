@@ -253,7 +253,7 @@ class TestAddGitExcludes:
         assert body.count("/.devcontainer") == 1 and "/.booley" in body
         # The entries must actually be honored by git.
         assert _is_ignored(repo, ".devcontainer/devcontainer.json")
-        assert _is_ignored(repo, ".booley/booley.toml")
+        assert _is_ignored(repo, ".booley/config/booley.toml")
 
     def test_later_entries_reuse_one_generated_block(self, tmp_path):
         repo = _init_repo(tmp_path / "repo")

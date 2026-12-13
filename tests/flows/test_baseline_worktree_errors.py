@@ -37,10 +37,12 @@ def test_cleanup_baseline_export_logs_warning_on_oserror(
 
 def test_run_post_setup_wraps_flow_config_error(tmp_path: Path) -> None:
     booley_dir = tmp_path / ".booley"
-    hooks_dir = booley_dir / "hooks"
+    hooks_dir = booley_dir / "config" / "hooks"
     hooks_dir.mkdir(parents=True)
     (hooks_dir / "post-setup.sh").write_text("#!/bin/sh\n", encoding="utf-8")
-    (booley_dir / "booley.toml").write_text('[flows.sim]\nenabled = "yes"\n', encoding="utf-8")
+    (booley_dir / "config" / "booley.toml").write_text(
+        '[flows.sim]\nenabled = "yes"\n', encoding="utf-8"
+    )
 
     with pytest.raises(bw.BaselineWorktreeError, match=r"flows\.sim"):
         bw._run_post_setup(tmp_path, "HEAD~1")

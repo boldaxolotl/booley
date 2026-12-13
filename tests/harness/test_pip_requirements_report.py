@@ -23,12 +23,12 @@ LEFT_OUT_REQUIREMENTS = "-e ./local\nfusesoc==2.3\ncocotb==1.5.1\nnumpy\n"
 
 def _project(tmp_path: Path, requirements: str, *, image: str | None = None) -> Path:
     root = tmp_path / "project"
-    (root / ".booley").mkdir(parents=True)
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     (root / "requirements.txt").write_text(requirements, encoding="utf-8")
     toml = '[sandbox]\npip_requirements = ["requirements.txt"]\n'
     if image is not None:
         toml += f'image = "{image}"\n'
-    (root / ".booley" / "booley.toml").write_text(toml, encoding="utf-8")
+    (root / ".booley" / "config" / "booley.toml").write_text(toml, encoding="utf-8")
     return root
 
 

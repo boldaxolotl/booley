@@ -27,8 +27,8 @@ def _project(tmp_path: Path, booley_toml: str = "[submodules]\npaths = []\n") ->
     _git(project_root, "add", "README.md")
     _git(project_root, "commit", "-m", "init")
     project_data = project_root / ".booley"
-    project_data.mkdir()
-    (project_data / "booley.toml").write_text(booley_toml, encoding="utf-8")
+    (project_data / "config").mkdir(parents=True, exist_ok=True)
+    (project_data / "config" / "booley.toml").write_text(booley_toml, encoding="utf-8")
     return project_root, project_data
 
 
@@ -75,8 +75,8 @@ class TestWorktreeSetup:
         from booley.runtime.worktrees import WorktreeError
 
         project_root, project_data = _project(tmp_path)
-        (project_data / "booley.toml").unlink()
-        (project_data / file).write_text(f"[agent.git]\n{identity}", encoding="utf-8")
+        (project_data / "config" / "booley.toml").unlink()
+        (project_data / "config" / file).write_text(f"[agent.git]\n{identity}", encoding="utf-8")
         if expected is None:
             with pytest.raises(WorktreeError, match=r"\[agent.git\] name must be a string"):
                 _create_and_set_up(project_root, "identity")

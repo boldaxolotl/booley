@@ -45,8 +45,8 @@ def _retention() -> ModuleType:
 def _project(root: Path, config: str = "") -> Path:
     """Give *root* a Booley Directory with *config*; return that directory."""
     booley_dir = root / ".booley"
-    booley_dir.mkdir(exist_ok=True)
-    (booley_dir / "booley.toml").write_text(config, encoding="utf-8", newline="\n")
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_text(config, encoding="utf-8", newline="\n")
     return booley_dir
 
 

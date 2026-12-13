@@ -37,8 +37,10 @@ from booley.config.agent import load_agent_settings, set_agent_settings
 def test_sandbox_settings_from_booley_toml(
     tmp_path: Path, caplog, toml: str, memory: str, swap: str, mount: bool, warning: str | None
 ) -> None:
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley" / "booley.toml").write_text(f"[sandbox]\n{toml}\n", encoding="utf-8")
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_text(
+        f"[sandbox]\n{toml}\n", encoding="utf-8"
+    )
     try:
         with caplog.at_level("WARNING"):
             sandbox = load_agent_settings(tmp_path).sandbox

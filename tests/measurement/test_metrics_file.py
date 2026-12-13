@@ -451,7 +451,7 @@ def test_sim_metric_sentinel_may_not_reuse_a_configured_cycle_sentinel(tmp_path:
     text = '[sim_metrics.ipc]\nbetter = "higher"\nsentinel = "Cycles:"\n'
     project = write_metrics_project(tmp_path, text)
     config = b'[flows.sim]\ncycle_sentinels = ["Cycles:"]\n'
-    (project / ".booley" / "booley.toml").write_bytes(config)
+    (project / ".booley" / "config" / "booley.toml").write_bytes(config)
 
     with pytest.raises(MetricsFileError) as excinfo:
         load_metrics_rules(project)

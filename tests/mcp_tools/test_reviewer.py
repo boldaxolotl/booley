@@ -1001,7 +1001,7 @@ def test_project_style_overlay_is_inlined(
     agent: ScriptedAgent, tmp_path: Path, category: str, scope: str, label: str, focus: str
 ) -> None:
     """A project-authored overlay is appended after the packaged guide."""
-    overlay = tmp_path / ".booley" / f"{category}_style_guide.md"
+    overlay = tmp_path / ".booley" / "config" / f"{category}_style_guide.md"
     overlay.parent.mkdir(parents=True, exist_ok=True)
     overlay.write_text("Signal names MUST carry a `u_` prefix.\n", encoding="utf-8")
 
@@ -1027,8 +1027,8 @@ def test_style_overlay_is_omitted(
 ) -> None:
     """No overlay authored is the normal case; overlays ride along with style guides only."""
     if overlay_authored:
-        overlay = tmp_path / ".booley" / f"{category}_style_guide.md"
-        overlay.parent.mkdir()
+        overlay = tmp_path / ".booley" / "config" / f"{category}_style_guide.md"
+        overlay.parent.mkdir(parents=True)
         overlay.write_text("Signal names MUST carry a `u_` prefix.\n", encoding="utf-8")
 
     system, _ = prompts(agent, _argv(category, focus, None, "--work-dir", str(tmp_path)))
@@ -1532,8 +1532,8 @@ def test_unbound_done_findings_do_not_claim_goal_approval(
     from booley.flows.cli_selection import CliInvocation
 
     directory = tmp_path / ".booley"
-    directory.mkdir()
-    (directory / "booley.toml").write_text("[project]\n", encoding="utf-8")
+    (directory / "config").mkdir(parents=True, exist_ok=True)
+    (directory / "config" / "booley.toml").write_text("[project]\n", encoding="utf-8")
     monkeypatch.setenv("BOOLEY_DIR", str(directory))
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")  # an issued spec names its app
@@ -1644,8 +1644,8 @@ def test_cpp_opposite_role_refuses_before_provider(
 def test_cpp_guidance_preview_and_project_overlay(
     agent: ScriptedAgent, tmp_path: Path, scope: str, labels: list[str]
 ) -> None:
-    overlay = tmp_path / ".booley" / "tb_style_guide.md"
-    overlay.parent.mkdir()
+    overlay = tmp_path / ".booley" / "config" / "tb_style_guide.md"
+    overlay.parent.mkdir(parents=True)
     overlay.write_text("Project C lifecycle rule", encoding="utf-8")
     argv = _argv("tb", "quality", scope, "--work-dir", str(tmp_path))
 

@@ -48,7 +48,7 @@ def discover_booley_mcp_tools() -> tuple[list[dict[str, Any]], list[str]]:
 
     Uses ``discover_mcp_tools()`` for filtering (respects booley.toml allowlists),
     then imports + extracts schemas only for surviving endpoints.
-    Handles built-ins and custom endpoints from ``.booley/mcp_tools/``.
+    Handles built-ins and custom endpoints from ``.booley/config/mcp_tools/``.
 
     Returns (MCP tools, errors) where:
       - MCP tools: list of dicts {name, module, description, schema}

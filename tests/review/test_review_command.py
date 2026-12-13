@@ -289,8 +289,8 @@ def test_a_submodule_pin_move_reviews_the_files_it_changed(
         "    file_type: verilogSource\ntargets:\n  sim_core:\n    flow: sim\n"
         "    flow_options: {tool: verilator}\n    filesets: [rtl]\n    toplevel: lib\n",
     )
-    write(parent / ".booley" / "booley.toml", "[project]\n")
-    write(parent / ".booley" / "reviews.toml", BUGS.format(resolve="major"))
+    write(parent / ".booley" / "config" / "booley.toml", "[project]\n")
+    write(parent / ".booley" / "config" / "reviews.toml", BUGS.format(resolve="major"))
     feature_flags.enable(parent / ".booley", "reviewed-commits")
     commit_all(parent, "baseline")
     git(parent, "checkout", "-q", "-b", "feature")
@@ -322,8 +322,8 @@ def moved_submodule_project(
     """A project whose Target lists *path* inside a submodule, and a commit moving that pin."""
     parent, _, _, _ = make_submodule(tmp_path)
     write(parent / "sim.core", SUB_CORE.format(path=path))
-    write(parent / ".booley" / "booley.toml", "[project]\n")
-    write(parent / ".booley" / "reviews.toml", BUGS.format(resolve="major"))
+    write(parent / ".booley" / "config" / "booley.toml", "[project]\n")
+    write(parent / ".booley" / "config" / "reviews.toml", BUGS.format(resolve="major"))
     feature_flags.enable(parent / ".booley", "reviewed-commits")
     commit_all(parent, "baseline")
     git(parent, "checkout", "-q", "-b", "feature")
@@ -455,7 +455,7 @@ def test_refusals_exit_two_and_store_nothing(
         git(root, "add", "-A", "-f")
         git(root, "rm", "-q", "-r", "--cached", ".booley")
     if scenario == "hook":
-        write(root / ".booley" / "hooks" / "post-setup.py", "import sys\nsys.exit(3)\n")
+        write(root / ".booley" / "config" / "hooks" / "post-setup.py", "import sys\nsys.exit(3)\n")
     if scenario == "gitlink":
         add_gitlink(root, "libs/core")
     if scenario != "main":
@@ -563,7 +563,7 @@ def test_review_is_absent_while_its_flag_is_off(
 ) -> None:
     """ADR 0095: without ``reviewed-commits`` enabled the command does not exist."""
     root = new_repository(tmp_path / "proj")
-    write(root / ".booley" / "booley.toml", "[project]\n")
+    write(root / ".booley" / "config" / "booley.toml", "[project]\n")
     commit_all(root, "baseline")
 
     assert review(monkeypatch, root) == 2

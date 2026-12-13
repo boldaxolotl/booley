@@ -61,8 +61,8 @@ def _project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     context = project(tmp_path)
     data = tmp_path / ".booley"
-    data.mkdir()
-    (data / "tests.toml").write_text(_TESTS_TOML)
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "tests.toml").write_text(_TESTS_TOML)
     return context
 
 

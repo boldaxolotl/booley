@@ -56,7 +56,7 @@ def _findings(tmp_path, models=None, features=None, **agent) -> list[DiagnosticF
 
     *models* is the Project's ``[models]`` table (Specialist -> model pins).
     """
-    path = tmp_path / ".booley" / "booley.toml"
+    path = tmp_path / ".booley" / "config" / "booley.toml"
     document = tomlkit.parse(path.read_bytes().decode("utf-8"))
     document["agent"] = agent
     if models is not None:
@@ -531,8 +531,8 @@ def test_sandbox_login_in_sandbox_mounted_booley_dir(home, tmp_path, monkeypatch
     """In-Sandbox BOOLEY_DIR bypasses host mount checks and grades in-Sandbox sign-in."""
     pin_issued(monkeypatch)
     mounted = tmp_path / "mounted-booley"
-    mounted.mkdir()
-    (mounted / "booley.toml").write_bytes(b'[agent]\nauth = "subscription"\n')
+    (mounted / "config").mkdir(parents=True)
+    (mounted / "config" / "booley.toml").write_bytes(b'[agent]\nauth = "subscription"\n')
     monkeypatch.setenv("BOOLEY_DIR", str(mounted))
     findings = _findings(tmp_path, auth="subscription")
     (missing,) = _with_id(findings, "agent.credential-missing", "claude")

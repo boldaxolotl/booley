@@ -63,9 +63,9 @@ def api_key(monkeypatch: pytest.MonkeyPatch, cli: str) -> None:
 
 def project_config(root: Path, body: bytes | None = None) -> Path:
     """Create *root*'s Booley Directory, write *body* when given, return ``booley.toml``."""
-    booley_dir = root / ".booley"
-    booley_dir.mkdir(parents=True, exist_ok=True)
-    config = booley_dir / "booley.toml"
+    config_dir = root / ".booley" / "config"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    config = config_dir / "booley.toml"
     if body is not None:
         config.write_bytes(body)
     return config

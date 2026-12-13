@@ -34,9 +34,9 @@ def _no_inherited_booley_dir(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _make_flow(tmp_path: Path, *, config: str = "", standalone: bool = True) -> SimulateFlow:
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir(exist_ok=True)
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
     if config:
-        (booley_dir / "booley.toml").write_text(config, encoding="utf-8")
+        (booley_dir / "config" / "booley.toml").write_text(config, encoding="utf-8")
     env = os.environ.copy()
     env.update(BOOLEY_DIR=str(booley_dir), BOOLEY_SLUG="standalone-test")
     flow = adapter_call(SimulateFlow())

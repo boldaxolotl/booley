@@ -49,8 +49,8 @@ FLOW_TYPES = [flow_type for flow_type, *_ in BUILTINS]
 
 
 def _write_config(root: Path, text: str) -> None:
-    (root / ".booley").mkdir(exist_ok=True)
-    (root / ".booley" / "booley.toml").write_text(text, encoding="utf-8", newline="\n")
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley" / "config" / "booley.toml").write_text(text, encoding="utf-8", newline="\n")
 
 
 @pytest.mark.parametrize("flow_type", FLOW_TYPES)
@@ -587,7 +587,9 @@ def test_flow_start_sweeps_what_older_versions_left(
     place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
     _write_config(tmp_path, "[stealth]\nenabled = true\n")
     owned = tmp_path / ".booley-projected-old.core"
-    owned.write_bytes(b"CAPI=2:\n# Booley stealth core projection: .booley/cores/old.core\n")
+    owned.write_bytes(
+        b"CAPI=2:\n# Booley stealth core projection: .booley/config/cores/old.core\n"
+    )
     foreign = tmp_path / ".booley-projected-x.core"
     foreign.write_bytes(b"CAPI=2:\nname: ::x:0\n")
     registry = tmp_path / ".booley" / "tmp" / "fusesoc-isolated-cores" / "booley-isolated-a.core"

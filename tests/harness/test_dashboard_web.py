@@ -88,12 +88,12 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     (main / "base.txt").write_bytes(b"base\n")
     git(main, "add", "base.txt")
     git(main, "commit", "-qm", "base")
-    (main / ".booley").mkdir()
+    (main / ".booley" / "config").mkdir(parents=True)
     other = main / ".booley" / "common" / "worktrees" / "other"
     git(main, "worktree", "add", "-q", "-b", "booley/other", str(other), "HEAD")
     wt = tmp_path / "wt"
     git(main, "worktree", "add", "-q", "-b", "booley/wt", str(wt), "HEAD")
-    (wt / ".booley").mkdir()
+    (wt / ".booley" / "config").mkdir(parents=True)
     cgroup = tmp_path / "cgroup"
     cgroup.mkdir()
     for name, text in (
@@ -2335,7 +2335,7 @@ def _setup_ownership_world(
     other_secret.write_bytes(b"TOP_SECRET_OTHER_WT\n")
     unlisted = world.main / "unlisted.txt"
     unlisted.write_bytes(b"TOP_SECRET_UNLISTED\n")
-    main_cfg = world.booley / "booley.toml"
+    main_cfg = world.booley / "config" / "booley.toml"
     main_cfg.write_bytes(b"TOP_SECRET_CONFIG\n")
     non_sess_other = world.booley / "build" / "flow-reports" / "sim" / "other-run" / "secret.txt"
     non_sess_other.parent.mkdir(parents=True)
