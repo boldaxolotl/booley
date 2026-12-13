@@ -200,7 +200,11 @@ class TestWindowsProjectDataLineEndings:
         #    every tracked file in the Booley Directory lands with CRLF, index clean.
         _crlf_checkout_booley_dir(
             booley_dir,
-            {"AGENTS.md": _GUIDANCE, "booley.toml": _AGENT_TABLE, "notes.md": b"# Notes\n"},
+            {
+                "config/AGENTS.md": _GUIDANCE,
+                "config/booley.toml": _AGENT_TABLE,
+                "notes.md": b"# Notes\n",
+            },
         )
 
         # 2. An uncommitted user edit makes the line-ending repair refuse, so
@@ -239,7 +243,8 @@ class TestWindowsProjectDataLineEndings:
         """A tracked booley.toml without [agent]: init edits it, then repairs."""
         booley_dir = repo / ".booley"
         _crlf_checkout_booley_dir(
-            booley_dir, {"AGENTS.md": _GUIDANCE, "booley.toml": _CONFIG_WITHOUT_AGENT}
+            booley_dir,
+            {"config/AGENTS.md": _GUIDANCE, "config/booley.toml": _CONFIG_WITHOUT_AGENT},
         )
 
         assert _run_full_init(repo, auth="api_key") == 0
