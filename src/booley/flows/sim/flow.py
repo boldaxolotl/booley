@@ -239,7 +239,7 @@ class SimulateFlow(
         self,
         *,
         coverage_execution: Callable[
-            [TargetHandle, SimulationOptions, tuple[str, ...], str],
+            [TargetHandle, SimulationOptions, tuple[str, ...]],
             AuthenticatedSimulationExecutionPort,
         ]
         | None = None,
@@ -1073,21 +1073,17 @@ class SimulateFlow(
         plan: CoverageTargetPlan,
         options: SimulationOptions,
         pre_sim_commands: tuple[str, ...],
-        pre_sim_build_access: str,
     ) -> AuthenticatedSimulationExecutionPort:
         from booley.flows.sim.verilator_coverage_execution import VerilatorCoverageExecution
 
         return (
-            self._coverage_execution_factory(
-                plan.handle, options, pre_sim_commands, pre_sim_build_access
-            )
+            self._coverage_execution_factory(plan.handle, options, pre_sim_commands)
             if self._coverage_execution_factory is not None
             else VerilatorCoverageExecution(
                 plan.handle,
                 invoke=self._execute_boundary,
                 options=options,
                 pre_sim_commands=pre_sim_commands,
-                pre_sim_build_access=pre_sim_build_access,
             )
         )
 

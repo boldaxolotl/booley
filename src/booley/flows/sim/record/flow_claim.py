@@ -61,13 +61,11 @@ class FlowClaim:
         items: Iterable[Mapping[str, object]],
     ) -> None:
         """Replace the shared builds *items* of one Simulation Record still need."""
-        workload = cast(Mapping[str, object], manifest.document["workload"])
-        shared = workload["pre_sim_build_access"] == "immutable"
+        del manifest
         self._unsettled[store_root] = {
             cast(str, item["build_variant_id"])
             for item in items
-            if shared
-            and item["kind"] in _SHARED_BUILD_KINDS
+            if item["kind"] in _SHARED_BUILD_KINDS
             and (store_root, cast(str, item["build_variant_id"])) not in self._settled
         }
 
@@ -100,8 +98,8 @@ class FlowClaim:
     ) -> PlannedMemory | None:
         """The claim *item* takes before it runs; ``None`` while it runs under the Flow's.
 
-        An item reserves its build when it builds inside itself: a private build,
-        a coverage aggregate, or a shared build nobody expected. One with Pre-Sim
+        An item reserves its build when it builds inside itself: a coverage
+        aggregate or a shared build nobody expected. One with Pre-Sim
         Commands reserves their estimate (the Target's build estimate until
         they are measured).
         Once no build is unsettled the Flow drops its reservation first, so the claim queues
@@ -120,7 +118,6 @@ class FlowClaim:
         recipe = cast(Mapping[str, object], workload["source_recipe"])
         build = (
             item["kind"] not in _SHARED_BUILD_KINDS
-            or workload["pre_sim_build_access"] != "immutable"
             or (store_root, cast(str, item["build_variant_id"])) not in self._settled
         )
         selector = cast(Mapping[str, str], document["target"])["selector"]

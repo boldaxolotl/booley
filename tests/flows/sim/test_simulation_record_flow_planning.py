@@ -14,11 +14,7 @@ from booley.targets.domain import TargetHandle, TargetInput, TargetInspection
 from tests.conftest import require_symlinks, symlink_or_skip
 
 
-def test_resolved_target_plans_one_private_serial_item_per_exact_test(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from tests.flows.sim.simulation_record_test_support import plan_legacy_per_test_access
-
+def test_resolved_target_plans_one_serial_item_per_exact_test(tmp_path: Path) -> None:
     require_symlinks(tmp_path)
     _project, handle, inspection, preview = _planning_fixture(tmp_path)
     document = _plan(handle, inspection, preview, ("reset", "count"))
@@ -35,13 +31,11 @@ def test_resolved_target_plans_one_private_serial_item_per_exact_test(
     )
     assert document["workload"]["eda"]["kind"] == "icarus"  # type: ignore[index]
     assert all(item["kind"] == "ordinary_hdl" for item in document["work_items"])  # type: ignore[union-attr]
+    assert document["build_variants"][0]["sharing_eligible"] is True  # type: ignore[index]
     catalog_empty = _plan(handle, inspection, preview, (), catalog_backed=True)
     assert catalog_empty["required_suite"]["names"] == ()  # type: ignore[index]
     assert catalog_empty["required_suite"]["default_invocation"] is False  # type: ignore[index]
     assert catalog_empty["required_suite"]["source_path"] == ".booley/tests.toml"  # type: ignore[index]
-    plan_legacy_per_test_access(monkeypatch)
-    private = _plan(handle, inspection, preview, ("reset", "count"))
-    assert private["build_variants"][0]["sharing_eligible"] is False  # type: ignore[index]
 
 
 def test_invalid_run_cwd_template_is_refused_before_a_manifest_exists(tmp_path: Path) -> None:

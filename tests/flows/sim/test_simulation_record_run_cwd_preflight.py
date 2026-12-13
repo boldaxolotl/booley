@@ -30,7 +30,6 @@ from tests.flows.sim.simulation_record_test_support import (
     _admission,
     _executor,
     _handle,
-    _legacy_disclosures,
     _manifest_for,
     _NoEdaExecutor,
     _run_coverage_simulation_record,
@@ -102,8 +101,6 @@ def literal_document(access: str, *, configured: str = "run", selector: str = "s
             "fingerprint_sha256": fingerprint,
         }
     ]
-    if access == "legacy-per-test":
-        document["planning_disclosures"] = [_legacy_disclosures()[name]]
     return document
 
 
@@ -120,9 +117,7 @@ class _Harness:
         (build_root / "simv").write_bytes(b"image")
         self.counters = {"compile": 0, "durable_reuse": 0, "launch": 0}
         self.hooks: list[tuple[str, ...]] = []
-        self.executor = _executor(build_root, self.counters, disclosures=_legacy_disclosures())
-        # Private seam: the legacy per-test hook runs inside the serial executor
-        # and no public result reports whether it was invoked.
+        self.executor = _executor(build_root, self.counters)
         monkeypatch.setattr(
             record_executor,
             "run_pre_sim_commands",
@@ -157,9 +152,9 @@ class _Harness:
         assert not tuple(root.glob("build-variants/*/attempts/*"))
 
 
-@pytest.fixture(params=["immutable", "legacy-per-test"])
-def harness(request, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Harness:
-    return _Harness(tmp_path, monkeypatch, request.param)
+@pytest.fixture
+def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Harness:
+    return _Harness(tmp_path, monkeypatch, "immutable")
 
 
 def _make_missing(project: Path) -> None:

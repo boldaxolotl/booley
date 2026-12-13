@@ -723,17 +723,7 @@ def _disclosures() -> dict[str, dict]:
     }
 
 
-def _private_manifest() -> SimulationRecordManifest:
-    """Three items that each build privately (the legacy Pre-Sim build access)."""
-    document = json.loads(
-        canonical_json_bytes(_manifest_for(NAMES, access="legacy-per-test").document)
-    )
-    document.pop("fingerprints")
-    document["planning_disclosures"] = list(_disclosures().values())
-    return finalize_manifest(document)
-
-
-@pytest.mark.parametrize("case", ["alone", "sized", "private", "several"])
+@pytest.mark.parametrize("case", ["alone", "sized", "several"])
 def test_stepped_record_completes_beside_a_queued_foreign_job(
     machine: LaneStepMachine, stepped: _Stepped, case: str
 ) -> None:
@@ -741,7 +731,7 @@ def test_stepped_record_completes_beside_a_queued_foreign_job(
     options: dict = {"alone": {"flow_requests": None, "history": ()}}.get(
         case, {"history": _history("sim")}
     )
-    manifests = [_private_manifest() if case == "private" else _manifest_for(NAMES)]
+    manifests = [_manifest_for(NAMES)]
     if case == "several":  # a second Simulation Record, in its own store, with a build of its own
         manifests.append(manifests[0])
     actor = machine.actors[0]
@@ -761,9 +751,6 @@ def test_stepped_record_completes_beside_a_queued_foreign_job(
     ran = scenario.state.completion_order
     assert len(ran) == 3 * len(manifests)
     assert len(started_after) < len(ran), case
-    if case == "private":
-        # Each item builds inside itself, so its claim covers the build too.
-        assert [seen["items"] for seen in scenario.seen.values()] == [[500.0]] * 3
 
 
 def _coverage_manifest() -> SimulationRecordManifest:
@@ -781,9 +768,7 @@ def _flow_claim(scenario: _Scenario):
     return FlowClaim(scenario.admission, scenario.admission.memory_sizing, _sizer)
 
 
-@pytest.mark.parametrize(
-    "case", ["coverage-record", "private-build", "shared-build", "two-builds"]
-)
+@pytest.mark.parametrize("case", ["coverage-record", "shared-build", "two-builds"])
 def test_stepped_later_job_starts_once_the_flow_drops_its_reservation(
     machine: LaneStepMachine, stepped: _Stepped, tmp_path: Path, case: str
 ) -> None:
@@ -793,7 +778,6 @@ def test_stepped_later_job_starts_once_the_flow_drops_its_reservation(
     """
     manifest = {
         "coverage-record": _coverage_manifest,
-        "private-build": _private_manifest,
         "shared-build": lambda: _manifest_for(NAMES),
         "two-builds": lambda: _manifest_for(NAMES),
     }[case]()
@@ -847,7 +831,7 @@ def test_stepped_later_job_starts_once_the_flow_drops_its_reservation(
 def test_an_item_claim_fails_the_record_when_the_flow_cannot_drop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    manifest = _private_manifest()
+    manifest = _coverage_manifest()
     with _scenario(tmp_path, monkeypatch, flow_requests=None) as scenario:
         claim = _flow_claim(scenario)
         claim.expect(tmp_path, manifest, manifest.document["work_items"])

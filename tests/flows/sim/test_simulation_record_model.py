@@ -201,15 +201,14 @@ def test_record_persistence_and_child_protocol_publish_atomically_without_fsync(
     build_root = tmp_path / "engine-build"
     build_root.mkdir()
     (build_root / "simv").write_bytes(b"image")
-    for kind, access in (("shared", "immutable"), ("private", "legacy-per-test")):
-        manifest = _manifest_for(("alpha",), access=access)
-        store = SimulatorBundleStore(tmp_path / f"record-{kind}")
-        publish_record(store.root, manifest, tmp_path)
-        item = manifest.document["work_items"][0]
-        _executor(build_root, {"compile": 0, "durable_reuse": 0, "launch": 0}).execute(
-            _request(store, manifest, item, project, invocation=1)
-        )
-        assert tuple(store.root.rglob("build-result.json"))
+    manifest = _manifest_for(("alpha",), access="immutable")
+    store = SimulatorBundleStore(tmp_path / "record-shared")
+    publish_record(store.root, manifest, tmp_path)
+    item = manifest.document["work_items"][0]
+    _executor(build_root, {"compile": 0, "durable_reuse": 0, "launch": 0}).execute(
+        _request(store, manifest, item, project, invocation=1)
+    )
+    assert tuple(store.root.rglob("build-result.json"))
 
     manifest = _manifest_for(("alpha",))
     item_id = manifest.document["work_items"][0]["work_item_id"]

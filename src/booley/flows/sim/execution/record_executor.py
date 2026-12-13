@@ -5,7 +5,6 @@ from __future__ import annotations
 import functools
 import threading
 import time
-import uuid
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
@@ -31,23 +30,19 @@ from booley.flows.sim.record.model import (
 )
 from booley.flows.sim.record.run_directory import RunDirectory
 from booley.flows.sim.record.store_records import (
-    BuildScope,
     RecordWorkExecutor,
     SharedBuildFailure,
     authenticate_planning_disclosure,
     blocked_shared_result,
+    build_failure_from_outcome,
     bundle_result,
     capture_build_execution,
     capture_bundle_evidence,
     claimed_attempt_run_directory,
-    fresh_shared_failure,
     link_hook_entries,
-    pre_sim_failure_outcome,
-    publish_build_attempt,
-    publish_build_failure,
-    publish_failed_build_result,
-    publish_private_build_attempt,
     publish_ready_build_result,
+    publish_shared_build_attempt,
+    publish_shared_build_failure,
     recovered_shared_failure,
     request_workload,
     setup_result,
@@ -77,7 +72,6 @@ class _LaunchSpec:
     group: PreparedOrdinaryGroup
     handle: TargetHandle
     names: tuple[str, ...]
-    access: str
     run_directory: RunDirectory
     started: float
     verification_cache: BundleVerificationCache | None = None
@@ -102,7 +96,6 @@ class _GroupInputs:
     test_runs: tuple[TestRun, ...] | None
     execution: SimulationExecution
     workload: Mapping[str, object]
-    access: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,10 +131,7 @@ class SimulationRecordExecutor(RecordWorkExecutor):
     def _execute_item(
         self, request: WorkExecutionRequest, run_directory: RunDirectory
     ) -> SimulationResult:
-        if request_workload(request)["pre_sim_build_access"] == "immutable":
-            return self._execute_shared(request, run_directory)
-        build_directory, build_attempt = publish_private_build_attempt(request)
-        return self._execute_group(request, build_directory, build_attempt, run_directory)
+        return self._execute_shared(request, run_directory)
 
     def _execute_shared(
         self, request: WorkExecutionRequest, run_directory: RunDirectory
@@ -230,7 +220,6 @@ class SimulationRecordExecutor(RecordWorkExecutor):
             group=launch_group,
             handle=inputs.handle,
             names=inputs.names,
-            access=inputs.access,
             run_directory=run_directory,
             started=started,
             verification_cache=ready.verification_cache,
@@ -238,15 +227,9 @@ class SimulationRecordExecutor(RecordWorkExecutor):
         return self._claim_and_launch(request, ready.directory, spec)
 
     def _claim_and_launch(
-        self,
-        request: WorkExecutionRequest,
-        build_directory: Path,
-        spec: _LaunchSpec,
-        claimed: Path | None = None,
+        self, request: WorkExecutionRequest, build_directory: Path, spec: _LaunchSpec
     ) -> SimulationResult:
-        """Launch *spec* in the run directory; claim it unless *claimed* is already held."""
-        if claimed is not None:
-            return self._run_ready_group(request, build_directory, claimed, spec)
+        """Claim the attempt's run directory and launch *spec* inside it."""
         with claimed_attempt_run_directory(request, spec.run_directory) as run_cwd:
             return self._run_ready_group(request, build_directory, run_cwd, spec)
 
@@ -293,11 +276,7 @@ class SimulationRecordExecutor(RecordWorkExecutor):
         workload: Mapping[str, object],
         started: float,
     ) -> tuple[_SharedReady, PreparedOrdinaryGroup] | SimulationResult:
-        build_id = str(uuid.uuid4())
-        ordinal, directory = request.bundle_store.allocate_build_attempt_directory(
-            key[1], build_id
-        )
-        attempt = publish_build_attempt(request, directory, BuildScope.shared(build_id, ordinal))
+        directory, attempt = publish_shared_build_attempt(request)
         with execution.ordinary_group(
             handle, names, work_item_test_runs(request.work_item)
         ) as group:
@@ -349,19 +328,16 @@ class SimulationRecordExecutor(RecordWorkExecutor):
         group: PreparedOrdinaryGroup,
         started: float,
     ) -> SimulationResult:
-        outcome = group.finish_build_failure()
-        infrastructure = outcome.infrastructure_failure is not None
-        result = publish_failed_build_result(
+        elapsed = time.monotonic() - started
+        failure = publish_shared_build_failure(
             request,
             directory,
             attempt,
-            outcome,
-            time.monotonic() - started,
-            infrastructure=infrastructure,
+            build_failure_from_outcome(group.finish_build_failure()),
+            elapsed,
         )
-        failure = fresh_shared_failure(directory, result, outcome)
         self._shared_failure[key] = failure
-        return blocked_shared_result(request, failure, time.monotonic() - started)
+        return blocked_shared_result(request, failure, elapsed)
 
     @staticmethod
     def _prepare_shared_launch(
@@ -377,109 +353,6 @@ class SimulationRecordExecutor(RecordWorkExecutor):
             authenticate_planning_disclosure(request, group.planning_disclosure)
             group.bind_authenticated_bundle(ready.build_execution)
         return group
-
-    def _execute_group(
-        self,
-        request: WorkExecutionRequest,
-        build_directory: Path,
-        build_attempt: BundleBuildAttempt,
-        run_directory: RunDirectory,
-    ) -> SimulationResult:
-        """Build one work item privately and launch it; an owned run directory spans both.
-
-        The Pre-Sim Command writes into the run directory, so an owned one is claimed before
-        it runs. A literal one is only claimed around the launch.
-        """
-        if not run_directory.owned:
-            return self._execute_claimed_group(
-                request, build_directory, build_attempt, run_directory, None
-            )
-        with claimed_attempt_run_directory(request, run_directory) as run_cwd:
-            return self._execute_claimed_group(
-                request, build_directory, build_attempt, run_directory, run_cwd
-            )
-
-    def _execute_claimed_group(
-        self,
-        request: WorkExecutionRequest,
-        build_directory: Path,
-        build_attempt: BundleBuildAttempt,
-        run_directory: RunDirectory,
-        claimed_run_cwd: Path | None,
-    ) -> SimulationResult:
-        """Build and launch; *claimed_run_cwd* is the claimed owned directory, else ``None``."""
-        started = time.monotonic()
-        inputs = self._group_inputs(request)
-        runs = work_item_test_runs(request.work_item)
-        with inputs.execution.ordinary_group(inputs.handle, inputs.names, runs) as group:
-            prepared = self._prepare_bundle_artifacts(
-                request,
-                build_directory,
-                build_attempt,
-                group,
-                inputs,
-                started,
-                claimed_run_cwd or run_directory.path,
-            )
-            if isinstance(prepared, SimulationResult):
-                return prepared
-        build_result, bundle = publish_ready_build_result(
-            request,
-            build_directory,
-            build_attempt,
-            prepared.artifacts,
-            prepared.execution_ref,
-            time.monotonic() - started,
-        )
-        spec = _LaunchSpec(
-            build_result=build_result,
-            bundle=bundle,
-            group=group,
-            handle=inputs.handle,
-            names=inputs.names,
-            access=inputs.access,
-            run_directory=run_directory,
-            started=started,
-        )
-        return self._claim_and_launch(request, build_directory, spec, claimed_run_cwd)
-
-    def _prepare_bundle_artifacts(
-        self,
-        request: WorkExecutionRequest,
-        build_directory: Path,
-        build_attempt: BundleBuildAttempt,
-        group: PreparedOrdinaryGroup,
-        inputs: _GroupInputs,
-        started: float,
-        run_cwd: Path,
-    ) -> _CapturedBuild | SimulationResult:
-        """Compile the private build; return its captured evidence or the terminal failure."""
-        authenticate_planning_disclosure(request, group.planning_disclosure)
-        if inputs.access == "legacy-per-test":
-            failure = self._legacy_hook_failure(
-                request,
-                build_directory,
-                build_attempt,
-                inputs.handle,
-                group,
-                inputs.names,
-                started,
-                run_cwd,
-            )
-            if failure is not None:
-                return failure
-        captured = self._compile_and_capture(
-            build_directory, build_attempt, group, inputs.workload
-        )
-        if captured is None:
-            return publish_build_failure(
-                request,
-                build_directory,
-                build_attempt,
-                group.finish_build_failure(),
-                time.monotonic() - started,
-            )
-        return captured
 
     def _group_inputs(self, request: WorkExecutionRequest) -> _GroupInputs:
         target = SimulationRecordManifestView(request.manifest).target
@@ -504,45 +377,8 @@ class SimulationRecordExecutor(RecordWorkExecutor):
             )
         )
         return _GroupInputs(
-            handle,
-            names,
-            work_item_test_runs(request.work_item),
-            execution,
-            workload,
-            cast(str, workload["pre_sim_build_access"]),
+            handle, names, work_item_test_runs(request.work_item), execution, workload
         )
-
-    def _legacy_hook_failure(
-        self,
-        request: WorkExecutionRequest,
-        build_directory: Path,
-        build_attempt: BundleBuildAttempt,
-        handle: TargetHandle,
-        group: PreparedOrdinaryGroup,
-        names: tuple[str, ...],
-        started: float,
-        run_cwd: Path,
-    ) -> SimulationResult | None:
-        pre_sim = run_pre_sim_commands(
-            handle,
-            test_names=names,
-            build_root=group.build_root,
-            eda_tool=cast(str, getattr(handle, "eda_tool", "")),
-            timeout_s=DEFAULT_TIMEOUT_S,
-            simulator_environment=simulation_target_environment(handle),
-            run_cwd=run_cwd,
-            expose_build_root=True,
-            commands=frozen_pre_sim_commands(request.manifest),
-            test_runs=work_item_test_runs(request.work_item),
-            resource_flags=frozen_resource_flags(request.manifest),
-        )
-        if pre_sim is not None:
-            publish_pre_sim_firing(request, pre_sim)
-        if pre_sim is None or pre_sim.status == "passed":
-            return None
-        outcome = pre_sim_failure_outcome(handle.selector, names, pre_sim)
-        elapsed = time.monotonic() - started
-        return publish_build_failure(request, build_directory, build_attempt, outcome, elapsed)
 
     def _run_ready_group(
         self,
@@ -594,8 +430,6 @@ def _immutable_hook_failure(
     run_cwd: Path,
     bindings: tuple[RuntimeInputBinding, ...],
 ) -> SimulationResult | None:
-    if spec.access != "immutable":
-        return None
     fire = functools.partial(
         run_pre_sim_commands,
         spec.handle,

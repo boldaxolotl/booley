@@ -147,8 +147,6 @@ def _prepared_group_with_sources(
         TargetCompileSurface(handle.project_root, ()),
         {},
         {},
-        {},
-        {},
         (),
     )
 

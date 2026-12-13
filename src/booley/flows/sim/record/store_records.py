@@ -19,19 +19,16 @@ from booley.core.directories import make_directories
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim import faults
 from booley.flows.sim.backends.cocotb_results import decode_results_payload, reconcile
-from booley.flows.sim.build import build_output_tail
+from booley.flows.sim.build import BuildOutcome, build_output_tail
 from booley.flows.sim.config import resolve_trace_files
 from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.custom_metrics import CustomSimMetric, serialize_custom_metrics
 from booley.flows.sim.execution.contract import (
-    PreSimEvidence,
     PreSimScopeStoppedError,
     SimulationArtifactEvidence,
-    SimulationInfrastructureFailure,
     SimulationOptions,
     SimulationTargetOutcome,
     SimulationTestOutcome,
-    pre_sim_failure_message,
 )
 from booley.flows.sim.live_progress import attempt_scope
 from booley.flows.sim.record.bundle import BundleVerificationCache, verify_bundle_in_place
@@ -114,34 +111,44 @@ class SharedBuildFailure:
 
 
 @dataclass(frozen=True, slots=True)
-class BuildScope:
-    """Who a build belongs to: its sharing scope and the identity on its records.
+class BuildFailureInfo:
+    """Normalized build failure facts published to ``build-result.json`` and Results."""
 
-    ``sharing`` is ``"shared_variant"`` (one build serves every work item of a
-    build variant within one invocation, so it has no owner) or
-    ``"private_work_item"`` (one build per Simulation Attempt, owned by that
-    work item and attempt).
-    """
+    infrastructure: bool
+    build_detail: str
+    observation_detail: str
+    code: str = "elaboration"
+    message: str = "Simulation build failed"
+    missing_executable: str = ""
+    build_stage: BuildOutcome | None = None
 
-    sharing: str
-    build_attempt_id: str
-    ordinal: int
-    owner: Mapping[str, object]
 
-    @classmethod
-    def shared(cls, build_attempt_id: str, ordinal: int) -> BuildScope:
-        """Scope of a variant build shared by many work items."""
-        owner = {"work_item_id": None, "simulation_attempt_id": None}
-        return cls("shared_variant", build_attempt_id, ordinal, owner)
-
-    @classmethod
-    def private(cls, request: WorkExecutionRequest) -> BuildScope:
-        """Scope of the build private to *request*'s work item and attempt."""
-        owner = {
-            "work_item_id": request.work_item["work_item_id"],
-            "simulation_attempt_id": request.attempt_id,
-        }
-        return cls("private_work_item", request.attempt_id, 1, owner)
+def build_failure_from_outcome(outcome: SimulationTargetOutcome) -> BuildFailureInfo:
+    """Extract :class:`BuildFailureInfo` from a failed engine :class:`SimulationTargetOutcome`."""
+    failure = outcome.infrastructure_failure
+    build_stage = outcome.builds[-1] if outcome.builds and not outcome.builds[-1].passed else None
+    observation_detail = next(
+        (t.reason or t.error_tail for t in outcome.tests if t.reason or t.error_tail),
+        BUILD_FAILED_REASON,
+    )
+    if failure is not None:
+        build_detail = failure.detail or failure.message
+        return BuildFailureInfo(
+            infrastructure=True,
+            build_detail=build_detail,
+            observation_detail=observation_detail,
+            code=failure.kind,
+            message=failure.message,
+            missing_executable=failure.missing_executable,
+            build_stage=build_stage,
+        )
+    build_detail = next((t.error_tail for t in outcome.tests if t.error_tail), BUILD_FAILED_REASON)
+    return BuildFailureInfo(
+        infrastructure=False,
+        build_detail=build_detail,
+        observation_detail=observation_detail,
+        build_stage=build_stage,
+    )
 
 
 class PreparedAttempts:
@@ -249,25 +256,16 @@ def authenticate_planning_disclosure(
         )
 
 
-def publish_build_attempt(
-    request: WorkExecutionRequest, directory: Path, scope: BuildScope
-) -> BundleBuildAttempt:
-    """Publish the build attempt of *scope* between its publication boundaries."""
-    attempt = bundle_build_attempt(request, scope)
+def publish_shared_build_attempt(request: WorkExecutionRequest) -> tuple[Path, BundleBuildAttempt]:
+    """Allocate and publish a shared variant build attempt between its fault boundaries."""
+    build_id = str(uuid.uuid4())
+    variant = cast(str, request.work_item["build_variant_id"])
+    ordinal, directory = request.bundle_store.allocate_build_attempt_directory(variant, build_id)
+    attempt = bundle_build_attempt(request, build_id, ordinal)
     faults.fault_point("before:build_attempt")
     request.bundle_store.publish_build_attempt(directory, attempt)
     faults.fault_point("after:build_attempt")
-    return attempt
-
-
-def publish_private_build_attempt(
-    request: WorkExecutionRequest,
-) -> tuple[Path, BundleBuildAttempt]:
-    """Create the attempt's private build directory and publish its build attempt."""
-    directory = request.attempt_directory / "private-build"
-    make_directories(directory)
-    directory.chmod(0o700)
-    return directory, publish_build_attempt(request, directory, BuildScope.private(request))
+    return directory, attempt
 
 
 def capture_bundle_evidence(
@@ -283,31 +281,6 @@ def capture_bundle_evidence(
     )
     faults.fault_point("after:bundle_evidence")
     return artifacts
-
-
-def publish_build_failure(
-    request: WorkExecutionRequest,
-    directory: Path,
-    attempt: BundleBuildAttempt,
-    outcome: SimulationTargetOutcome,
-    elapsed: float,
-    *,
-    evidence: list[dict[str, object]] | None = None,
-) -> SimulationResult:
-    """Publish the failed build result and return the work item's blocked Result."""
-    infrastructure = outcome.infrastructure_failure is not None
-    result = publish_failed_build_result(
-        request, directory, attempt, outcome, elapsed, infrastructure=infrastructure
-    )
-    return blocked_result(
-        request,
-        directory,
-        result,
-        outcome,
-        elapsed,
-        infrastructure=infrastructure,
-        evidence=evidence,
-    )
 
 
 @contextmanager
@@ -459,40 +432,6 @@ def simulation_attempt(request: WorkExecutionRequest) -> tuple[SimulationAttempt
     return SimulationAttempt(document), run
 
 
-def pre_sim_failure_outcome(
-    target: str, names: tuple[str, ...], evidence: PreSimEvidence
-) -> SimulationTargetOutcome:
-    """Normalize a failed Pre-Sim Command firing into a target outcome."""
-    tests = tuple(
-        SimulationTestOutcome(
-            name=name or target,
-            verdict="elab_error",
-            passed=False,
-            elab_failed=True,
-            error_tail=pre_sim_failure_message(evidence.status, evidence.detail),
-        )
-        for name in (names or (target,))
-    )
-    spawn_error = evidence.status == "spawn_error"
-    return SimulationTargetOutcome(
-        target=target,
-        target_identity="",
-        toplevel="",
-        eda_tool="",
-        passed=False,
-        verdict="error" if spawn_error else "fail",
-        elapsed_s=cast(float, getattr(evidence, "elapsed_s", 0.0)),
-        tests=tests,
-        infrastructure_failure=(
-            SimulationInfrastructureFailure(
-                "pre_sim_spawn", "Pre-Sim Commands could not start", detail=evidence.detail
-            )
-            if spawn_error
-            else None
-        ),
-    )
-
-
 @reads_simulation_record_documents
 def recovered_shared_failure(directory: Path, result: BundleBuildResult) -> SharedBuildFailure:
     """Decode a persisted shared build failure into a cached :class:`SharedBuildFailure`."""
@@ -503,26 +442,6 @@ def recovered_shared_failure(directory: Path, result: BundleBuildResult) -> Shar
         raise SimulationRecordIntegrityError("shared build failure text must be a string")
     return SharedBuildFailure(
         directory, result, FailureClass(cast(str, observation["class"])), text
-    )
-
-
-def fresh_shared_failure(
-    directory: Path, result: BundleBuildResult, outcome: SimulationTargetOutcome
-) -> SharedBuildFailure:
-    """Build a :class:`SharedBuildFailure` from a fresh failed build outcome."""
-    detail = next(
-        (
-            test.reason or test.error_tail
-            for test in outcome.tests
-            if test.reason or test.error_tail
-        ),
-        BUILD_FAILED_REASON,
-    )
-    return SharedBuildFailure(
-        directory,
-        result,
-        FailureClass.INFRASTRUCTURE if outcome.infrastructure_failure else FailureClass.DESIGN,
-        _bounded_reason(detail) if outcome.infrastructure_failure else detail[-1536:],
     )
 
 
@@ -575,19 +494,21 @@ def runtime_input_documents(
     ]
 
 
-def bundle_build_attempt(request: WorkExecutionRequest, scope: BuildScope) -> BundleBuildAttempt:
-    """Return the build attempt that *scope* starts for *request*."""
+def bundle_build_attempt(
+    request: WorkExecutionRequest, build_attempt_id: str, ordinal: int
+) -> BundleBuildAttempt:
+    """Return the shared variant build attempt started for *request*."""
     workload = cast(Mapping[str, object], request.manifest.document["workload"])
     eda = cast(Mapping[str, str], workload["eda"])
     document = {
         "$schema": "booley.bundle-build-attempt/v2",
         **common_record_fields(request, include_work_item=False),
         "build_variant_id": request.work_item["build_variant_id"],
-        "build_attempt_id": scope.build_attempt_id,
-        "build_attempt_ordinal": scope.ordinal,
+        "build_attempt_id": build_attempt_id,
+        "build_attempt_ordinal": ordinal,
         "producer_invocation_id": request.producer_invocation_id,
-        "sharing": scope.sharing,
-        "owner": scope.owner,
+        "sharing": "shared_variant",
+        "owner": {"work_item_id": None, "simulation_attempt_id": None},
         "tool_provenance": {
             "eda_kind": eda["kind"],
             "eda_version": eda["version"],
@@ -770,42 +691,42 @@ def capture_build_execution(
     return record_reference(path, directory, raw, "simulation_build_execution", build_attempt_id)
 
 
-def publish_failed_build_result(
+def publish_shared_build_failure(
     request: WorkExecutionRequest,
     build_directory: Path,
     build_attempt: BundleBuildAttempt,
-    outcome: SimulationTargetOutcome,
+    failure: BuildFailureInfo,
     elapsed: float,
-    *,
-    infrastructure: bool,
-) -> BundleBuildResult:
-    """Publish a failed build result between its publication boundaries."""
+) -> SharedBuildFailure:
+    """Publish a failed shared build result between its boundaries and return its failure."""
     faults.fault_point("before:build_result")
-    result = _failed_build_result(
-        request, build_directory, build_attempt, outcome, elapsed, infrastructure=infrastructure
-    )
+    result = _failed_build_result(request, build_directory, build_attempt, failure, elapsed)
     request.bundle_store.publish_build_result(build_directory, result)
     faults.fault_point("after:build_result")
-    return result
-
-
-def _failed_build_observation(
-    outcome: SimulationTargetOutcome, *, infrastructure: bool
-) -> dict[str, object]:
-    failure = outcome.infrastructure_failure
-    detail = (
-        failure.detail or failure.message
-        if failure is not None
-        else next((t.error_tail for t in outcome.tests if t.error_tail), BUILD_FAILED_REASON)
+    return SharedBuildFailure(
+        build_directory,
+        result,
+        FailureClass.INFRASTRUCTURE if failure.infrastructure else FailureClass.DESIGN,
+        (
+            _bounded_reason(failure.observation_detail)
+            if failure.infrastructure
+            else failure.observation_detail[-1536:]
+        ),
     )
+
+
+def _failed_build_observation(failure: BuildFailureInfo) -> dict[str, object]:
+    detail = failure.build_detail or BUILD_FAILED_REASON
     return {
-        "class": "infrastructure" if infrastructure else "design",
-        "code": failure.kind if failure is not None else "elaboration",
+        "class": "infrastructure" if failure.infrastructure else "design",
+        "code": failure.code,
         "message": (
-            _bounded_message(failure.message) if failure is not None else "Simulation build failed"
+            _bounded_message(failure.message)
+            if failure.infrastructure
+            else "Simulation build failed"
         ),
         "detail": (
-            _build_failure_detail(outcome, detail) if infrastructure else {"text": detail[:1536]}
+            _build_failure_detail(failure) if failure.infrastructure else {"text": detail[:1536]}
         ),
     }
 
@@ -814,13 +735,10 @@ def _failed_build_result(
     request: WorkExecutionRequest,
     build_directory: Path,
     build_attempt: BundleBuildAttempt,
-    outcome: SimulationTargetOutcome,
+    failure: BuildFailureInfo,
     elapsed: float,
-    *,
-    infrastructure: bool,
 ) -> BundleBuildResult:
     build_attempt_id = cast(str, build_attempt.document["build_attempt_id"])
-    failure = outcome.infrastructure_failure
     document = {
         "$schema": "booley.bundle-build-result/v2",
         **common_record_fields(request, include_work_item=False),
@@ -833,14 +751,12 @@ def _failed_build_result(
             build_attempt_id,
         )
         | {"build_attempt_id": build_attempt_id},
-        "state": "infrastructure_error" if infrastructure else "design_failure",
-        "phase": (
-            "pre_sim" if failure is not None and failure.kind == "pre_sim_spawn" else "elaboration"
-        ),
+        "state": "infrastructure_error" if failure.infrastructure else "design_failure",
+        "phase": "elaboration",
         "finished_at": utc_now_rfc3339(),
         "elapsed_seconds": elapsed,
         "bundle": None,
-        "observation": _failed_build_observation(outcome, infrastructure=infrastructure),
+        "observation": _failed_build_observation(failure),
         "evidence": [],
     }
     return BundleBuildResult(document)
@@ -852,43 +768,6 @@ def _bounded_message(message: str) -> str:
     Messages can carry a whole tool output; readers refuse longer strings.
     """
     return message.encode("utf-8")[:MAX_COMMAND_BYTES].decode("utf-8", errors="ignore")
-
-
-def blocked_result(
-    request: WorkExecutionRequest,
-    build_directory: Path,
-    build_result: BundleBuildResult,
-    outcome: SimulationTargetOutcome,
-    elapsed: float,
-    *,
-    infrastructure: bool = False,
-    evidence: list[dict[str, object]] | None = None,
-) -> SimulationResult:
-    """Build the terminal result for a work item blocked before it ran."""
-    observations = (
-        _infrastructure_observations(request, outcome, build_failure=True)
-        if infrastructure
-        else [observation_document(test, execution="blocked_by_build") for test in outcome.tests]
-    )
-    selection = cast(Mapping[str, object], request.work_item["selection"])
-    if selection["kind"] == "unfiltered":
-        observations = observations[:1]
-        observations[0]["test"] = None
-    pre_sim_failure = build_result.document["phase"] == "pre_sim"
-    if infrastructure and pre_sim_failure:
-        for observation in observations:
-            observation["execution"] = "blocked_by_build"
-    return simulation_result(
-        request,
-        build_directory,
-        build_result,
-        state="aborted" if infrastructure and not pre_sim_failure else "blocked_by_build",
-        bundle_id=None,
-        verification=None,
-        observations=observations,
-        elapsed=elapsed,
-        evidence=evidence or [],
-    )
 
 
 def _blocked_shared_observation(
@@ -916,15 +795,19 @@ def _blocked_shared_observation(
 
 
 def blocked_shared_result(
-    request: WorkExecutionRequest, failure: SharedBuildFailure, elapsed: float
+    request: WorkExecutionRequest,
+    failure: SharedBuildFailure,
+    elapsed: float,
+    *,
+    evidence: list[dict[str, object]] | None = None,
 ) -> SimulationResult:
     """Build the terminal result for a work item blocked by a failed shared variant build."""
     selection = cast(Mapping[str, object], request.work_item["selection"])
-    names = cast(tuple[str, ...], selection["names"])
+    runs = cast(tuple[Mapping[str, object], ...], request.work_item["test_runs"])
     if selection["kind"] == "unfiltered":
         identities: tuple[str | None, ...] = (None,)
-    elif names:
-        identities = names
+    elif any(run["test"] is not None for run in runs):
+        identities = tuple(cast("str | None", run["test"]) for run in runs)
     else:
         # The default selection's name is the Target selector; Test Run binding
         # (discovered_test_run) maps it back to the unnamed invocation.
@@ -946,7 +829,7 @@ def blocked_shared_result(
         verification=None,
         observations=observations,
         elapsed=elapsed,
-        evidence=[],
+        evidence=evidence or [],
     )
 
 
@@ -1172,22 +1055,23 @@ def _bounded_reason(text: str, limit: int = 768) -> str:
     return text.encode("utf-8")[-limit:].decode("utf-8", errors="ignore")
 
 
-def _build_failure_detail(outcome: SimulationTargetOutcome, reason: str) -> dict[str, object]:
-    failure = outcome.infrastructure_failure
-    header = outcome.builds[-1].reason if outcome.builds else reason.splitlines()[0]
+def _build_failure_detail(failure: BuildFailureInfo) -> dict[str, object]:
+    reason = failure.build_detail or failure.message or BUILD_FAILED_REASON
+    first_line = reason.splitlines()[0] if reason.splitlines() else BUILD_FAILED_REASON
+    header = failure.build_stage.reason if failure.build_stage is not None else first_line
     text = header.encode("utf-8")[:256].decode("utf-8", errors="ignore")
     tail = _bounded_reason(build_output_tail(reason), 384)
     if tail and tail != text:
         text += "\n--- output tail ---\n" + tail
-    detail: dict[str, object] = {"reason": text, "text": text}
-    if failure is not None:
-        detail.update(
-            code=_bounded_reason(failure.kind, 128),
-            phase="pre_sim" if failure.kind == "pre_sim_spawn" else "elaboration",
-            missing_executable=_bounded_reason(failure.missing_executable, 128),
-        )
-    if outcome.builds and not outcome.builds[-1].passed:
-        build = outcome.builds[-1]
+    detail: dict[str, object] = {
+        "reason": text,
+        "text": text,
+        "code": _bounded_reason(failure.code, 128),
+        "phase": "elaboration",
+        "missing_executable": _bounded_reason(failure.missing_executable, 128),
+    }
+    if failure.build_stage is not None:
+        build = failure.build_stage
         detail["build_stage"] = {
             "ran": build.ran,
             "verdict": build.verdict,
@@ -1233,62 +1117,36 @@ def _compact_build_detail(detail: Mapping[str, object], count: int) -> dict[str,
     }
 
 
-def _observed_infrastructure_tests(
-    outcome: SimulationTargetOutcome, *, build_failure: bool
-) -> list[dict[str, object]]:
-    observations = [
+def _observed_infrastructure_tests(outcome: SimulationTargetOutcome) -> list[dict[str, object]]:
+    return [
         observation_document(test, reason_limit=16 if len(outcome.tests) > 128 else 768)
         for test in outcome.tests
     ]
-    if build_failure or (
-        outcome.builds
-        and not outcome.builds[-1].passed
-        and outcome.infrastructure_failure is not None
-    ):
-        for index, observation in enumerate(observations):
-            observation.update(
-                execution="aborted",
-                failure_class="infrastructure",
-                functional="not_observed",
-                assertions="not_observed",
-                cycle_count=None,
-            )
-            observation.pop("custom_metrics", None)
-            observation["detail"] = _compact_build_detail(
-                _build_failure_detail(
-                    outcome, outcome.tests[index].reason or outcome.tests[index].error_tail
-                ),
-                1 if index == 0 else len(observations),
-            )
-    return observations
 
 
 def _infrastructure_observations(
-    request: WorkExecutionRequest, outcome: SimulationTargetOutcome, *, build_failure: bool = False
+    request: WorkExecutionRequest, outcome: SimulationTargetOutcome
 ) -> list[dict[str, object]]:
     if outcome.tests:
-        return _observed_infrastructure_tests(outcome, build_failure=build_failure)
+        return _observed_infrastructure_tests(outcome)
     selection = cast(Mapping[str, object], request.work_item["selection"])
     # The unnamed invocation (unfiltered batch or default selection) has no names.
     identities = tuple(cast(Sequence[str], selection["names"])) or (None,)
     failure = outcome.infrastructure_failure
     assert failure is not None
-    if build_failure:
-        detail: dict[str, object] = _build_failure_detail(
-            outcome, failure.detail or failure.message
-        )
-    else:
-        detail = {
-            "reason": _bounded_reason(failure.detail or failure.message),
-            "termination": failure.kind,
-            "code": failure.kind,
-        }
-    if len(identities) > 128 and not build_failure:
-        detail = {
+    detail: dict[str, object] = (
+        {
             "reason": _bounded_reason(failure.message, 16),
             "code": failure.kind,
             "termination": failure.kind,
         }
+        if len(identities) > 128
+        else {
+            "reason": _bounded_reason(failure.detail or failure.message),
+            "termination": failure.kind,
+            "code": failure.kind,
+        }
+    )
     return [
         {
             "test": name,
@@ -1297,14 +1155,10 @@ def _infrastructure_observations(
             "functional": "not_observed",
             "assertions": "not_observed",
             "assertion_count": 0,
-            "detail": (
-                _compact_build_detail(detail, len(identities))
-                if build_failure and index > 0
-                else detail
-            ),
+            "detail": detail,
             "cycle_count": None,
         }
-        for index, name in enumerate(identities)
+        for name in identities
     ]
 
 
@@ -1550,27 +1404,16 @@ def _build_result_ref(
     build_document = result.document
     build_attempt = cast(Mapping[str, object], build_document["build_attempt"])
     build_attempt_id = cast(str, build_attempt["build_attempt_id"])
-    bundle = build_document["bundle"]
-    sharing = (
-        cast(str, bundle["sharing"])
-        if isinstance(bundle, Mapping)
-        else (
-            "shared_variant"
-            if build_directory.is_relative_to(request.bundle_store.root / "build-variants")
-            else "private_work_item"
-        )
-    )
-    root = request.bundle_store.root if sharing == "shared_variant" else request.attempt_directory
     return record_reference(
         build_directory / "build-result.json",
-        root,
+        request.bundle_store.root,
         encode_bundle_build_result(result),
         "bundle_build_result",
         build_attempt_id,
     ) | {
         "build_attempt_id": build_attempt_id,
         "state": result.document["state"],
-        "sharing": sharing,
+        "sharing": "shared_variant",
     }
 
 
@@ -1590,15 +1433,15 @@ __all__ = [
     "BUILD_EXECUTION_TEXT_HEAD_CHARS",
     "BUILD_EXECUTION_TEXT_TAIL_CHARS",
     "BUILD_FAILED_REASON",
-    "BuildScope",
+    "BuildFailureInfo",
     "PreparedAttempts",
     "RecordWorkExecutor",
     "SharedBuildFailure",
     "VerifiedBundle",
     "authenticate_planning_disclosure",
-    "blocked_result",
     "blocked_shared_result",
     "bounded_build_execution_document",
+    "build_failure_from_outcome",
     "bundle_build_attempt",
     "bundle_result",
     "bundle_verification",
@@ -1607,15 +1450,11 @@ __all__ = [
     "capture_private_image",
     "claimed_attempt_run_directory",
     "common_record_fields",
-    "fresh_shared_failure",
     "link_hook_entries",
     "observation_document",
-    "pre_sim_failure_outcome",
-    "publish_build_attempt",
-    "publish_build_failure",
-    "publish_failed_build_result",
-    "publish_private_build_attempt",
     "publish_ready_build_result",
+    "publish_shared_build_attempt",
+    "publish_shared_build_failure",
     "recovered_shared_failure",
     "request_workload",
     "runtime_input_documents",

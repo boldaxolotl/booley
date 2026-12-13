@@ -728,12 +728,7 @@ def test_verilator_key_declines_ineligible_builds(
         ),
     )
 
-    assert (
-        SimulationBuildSession(_handle(tmp_path), wait_s=60).reusable_key(
-            prepared, {}, hooks=False
-        )
-        is None
-    )
+    assert SimulationBuildSession(_handle(tmp_path), wait_s=60).reusable_key(prepared, {}) is None
 
 
 def _keyed_generation(
@@ -798,7 +793,7 @@ def test_generation_path_never_reaches_the_target_environment_key(
                 "USER_CPPFLAGS": f"-fdebug-prefix-map={root}=.",
                 "PLAIN": plain,
             }
-            keys.append(session.reusable_key(prepared, inputs, hooks=False))
+            keys.append(session.reusable_key(prepared, inputs))
 
     assert keys[0] is not None
     assert keys[0] == keys[1] != keys[2]
@@ -821,7 +816,7 @@ def test_option_patch_enters_the_reuse_key(
         for option in (None, "--a", "--a", "--b"):
             prepared, inputs = _keyed_generation(tmp_path, monkeypatch, session)
             prepared.option_patch = option and patch(option)
-            keys.append(session.reusable_key(prepared, inputs, hooks=False))
+            keys.append(session.reusable_key(prepared, inputs))
 
     assert None not in keys
     assert keys[0] != keys[1] == keys[2] != keys[3]
@@ -844,7 +839,7 @@ def test_only_booley_jobs_count_leaves_the_reuse_key(
                 yaml.safe_dump({"flow_options": {"make_options": list(options)}}), encoding="utf-8"
             )
             prepared.booley_make_options = recorded
-            return session.reusable_key(prepared, session.capture_inputs(prepared), hooks=False)
+            return session.reusable_key(prepared, session.capture_inputs(prepared))
 
     base = key(booley(24), booley(24))
     assert base is not None
@@ -892,13 +887,13 @@ def test_declined_key_clears_the_previous_verilator_identity(
     session = SimulationBuildSession(_handle(tmp_path), wait_s=60)
     with session:
         prepared, inputs = _keyed_generation(tmp_path, monkeypatch, session)
-        key = session.reusable_key(prepared, inputs, hooks=False)
+        key = session.reusable_key(prepared, inputs)
         assert key is not None
         session.authorize_fresh_image(prepared, inputs, key)
         assert _manifest(prepared)["reusable"] is True
 
         # A declined call must not leave the earlier identity scoping the closure check.
-        assert session.reusable_key(prepared, inputs, hooks=True) is None
+        assert session.reusable_key(cast(Any, SimpleNamespace(eda_tool="icarus")), inputs) is None
         assert session.try_reuse(prepared, key) is None
         assert session.cache_decision == CacheDecision.CHANGED_SOURCE
         session.authorize_fresh_image(prepared, inputs, key)
@@ -919,11 +914,11 @@ def test_reuse_declines_source_named_like_a_booley_file(
     with session:
         prepared, inputs = _keyed_generation(tmp_path, monkeypatch, session)
         # Control: without the hidden file the generation keys.
-        assert session.reusable_key(prepared, inputs, hooks=False) is not None
+        assert session.reusable_key(prepared, inputs) is not None
         path = prepared.work_root / hidden
         path.parent.mkdir(exist_ok=True)
         path.write_text("module m; endmodule\n", encoding="utf-8")
-        assert session.reusable_key(prepared, inputs, hooks=False) is None
+        assert session.reusable_key(prepared, inputs) is None
 
 
 @posix_only
@@ -937,7 +932,7 @@ def test_generated_makefile_reading_unkeyed_environment_downgrades(
         (prepared.build_root / "Vtop.mk").write_text(
             "CXXFLAGS += $(BOOLEY_TEST_UNKEYED)\n", encoding="utf-8"
         )
-        key = session.reusable_key(prepared, inputs, hooks=False)
+        key = session.reusable_key(prepared, inputs)
         session.authorize_fresh_image(prepared, inputs, key)
 
         manifest = _manifest(prepared)
@@ -998,7 +993,7 @@ def test_previous_schema_entries_are_invalidated(
         )
         inputs = dict(session.capture_inputs(prepared))
         session._captured_ns[prepared.work_root] = _settled_capture_ns()
-        key = session.reusable_key(prepared, inputs, hooks=False)
+        key = session.reusable_key(prepared, inputs)
         assert key is not None
         session.authorize_fresh_image(prepared, inputs, key)
 
@@ -1014,9 +1009,9 @@ def test_previous_schema_entries_are_invalidated(
 
         # A Target's prepared.environment must not pin or forge the process Sandbox Image ID.
         prepared.environment = {"BOOLEY_SANDBOX_IMAGE_ID": "sha256:forged"}
-        key_v1 = session.reusable_key(prepared, inputs, hooks=False)
+        key_v1 = session.reusable_key(prepared, inputs)
         monkeypatch.setenv("BOOLEY_SANDBOX_IMAGE_ID", "sha256:sandbox-v2")
-        key_v2 = session.reusable_key(prepared, inputs, hooks=False)
+        key_v2 = session.reusable_key(prepared, inputs)
         assert key_v1 is not None and key_v2 is not None and key_v1 != key_v2
         monkeypatch.delenv("BOOLEY_SANDBOX_IMAGE_ID")
-        assert session.reusable_key(prepared, inputs, hooks=False) is None
+        assert session.reusable_key(prepared, inputs) is None

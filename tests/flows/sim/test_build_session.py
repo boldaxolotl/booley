@@ -25,7 +25,6 @@ from booley.flows.sim.build_session import (
     resolve_target_compile_surface,
     simulation_build_slot,
     snapshot_build_inputs,
-    snapshot_generation_files,
 )
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
@@ -313,9 +312,7 @@ def test_parent_death_does_not_release_live_child_build_lease(tmp_path: Path) ->
             parent.wait(timeout=hang_guard_s())
 
 
-def test_generation_snapshot_keeps_reserved_names_the_input_snapshot_ignores(
-    tmp_path: Path,
-) -> None:
+def test_input_snapshot_ignores_reserved_names(tmp_path: Path) -> None:
     work = tmp_path / "g"
     build = work / "build"
     build.mkdir(parents=True)
@@ -326,13 +323,3 @@ def test_generation_snapshot_keeps_reserved_names_the_input_snapshot_ignores(
     prepared = SimpleNamespace(work_root=work, build_root=build)
 
     assert set(snapshot_build_inputs(prepared)) == {"build/top.sv"}
-    # Only Booley's live run log is excluded from the Pre-Sim write detector,
-    # which also records every directory.
-    assert set(snapshot_generation_files(prepared)) == {
-        "build/",
-        "build/top.sv",
-        "build/.booley-adapter-x.json",
-        "build/.a-1.json",
-        ".booley-runtime-inputs/",
-        ".booley-runtime-inputs/fw.hex",
-    }

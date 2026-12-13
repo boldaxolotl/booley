@@ -26,10 +26,7 @@ from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import canonical_json_bytes
 from booley.flows.sim.request import SimRequest
-from tests.flows.sim.simulation_record_test_support import (
-    plan_legacy_per_test_access,
-    recorded_manifest,
-)
+from tests.flows.sim.simulation_record_test_support import recorded_manifest
 from tests.flows.sim.test_verilator_build_reuse_engine import (
     _clear_ambient_toolchain_env,
     _edit_keeping_mtime,
@@ -170,54 +167,16 @@ def test_flow_sim_unlisted_header_edit_is_not_an_input(flow_project: Path, tmp_p
 _RUN_CWD_FIRMWARE = 'pre_run_commands = ["printf fw > \\"$BOOLEY_RUN_CWD/firmware.hex\\""]'
 
 
-@pytest.mark.parametrize("legacy", [False, True], ids=["immutable", "legacy"])
 def test_flow_sim_pre_sim_firmware_in_run_cwd_keeps_reuse(
-    flow_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool
+    flow_project: Path, tmp_path: Path
 ) -> None:
     """A Pre-Sim firmware command writing only into the run directory still hits."""
-    if legacy:
-        plan_legacy_per_test_access(monkeypatch)
     _configure(flow_project, _RUN_CWD_FIRMWARE)
     reports = tmp_path / "reports"
     _assert_built(_flow_sim(flow_project, reports, "first"), "missing provenance")
     retained = _current_generation(flow_project)
     _assert_hit(_flow_sim(flow_project, reports, "second"))
     # The hit discarded its candidate; only the first, retained build exists.
-    assert [path.name for path in _generations(flow_project)] == [retained]
-
-
-@pytest.mark.parametrize(
-    "effect",
-    [
-        'printf fw > \\"$BOOLEY_BUILD_ROOT/firmware.hex\\"',
-        'printf fw > \\"$BOOLEY_BUILD_ROOT/.booley-adapter-x.json\\"',
-        'printf fw > \\"$BOOLEY_BUILD_ROOT/.a-x.json\\"',
-        'chmod u+x \\"$BOOLEY_BUILD_ROOT\\"/*.vc',
-        'mkdir \\"$BOOLEY_BUILD_ROOT/empty\\"',
-    ],
-    ids=["file", "reserved-name", "adapter-result-name", "chmod-only", "empty-dir"],
-)
-def test_flow_sim_legacy_pre_sim_change_to_generation_forces_build(
-    flow_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, effect: str
-) -> None:
-    """A per-test Pre-Sim Command that changes the candidate generation never hits.
-
-    Only test ``second`` runs the effect, so a reusable image is already
-    retained when it runs: the change alone must force the second build, and
-    the image it built (with the hook's effect) is never retained for a hit.
-    """
-    plan_legacy_per_test_access(monkeypatch)
-    _configure(
-        flow_project, f'pre_run_commands = ["[ \\"$BOOLEY_TEST_NAME\\" != second ] || {effect}"]'
-    )
-    reports = tmp_path / "reports"
-    _assert_built(_flow_sim(flow_project, reports, "first"), "missing provenance")
-    retained = _current_generation(flow_project)
-    _assert_built(_flow_sim(flow_project, reports, "second"), "reuse unsupported")
-    # The non-reusable build is deleted once its lease ends.
-    assert [path.name for path in _generations(flow_project)] == [retained]
-    assert _current_generation(flow_project) == retained
-    _assert_hit(_flow_sim(flow_project, reports, "third"))
     assert [path.name for path in _generations(flow_project)] == [retained]
 
 

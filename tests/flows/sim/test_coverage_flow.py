@@ -369,8 +369,8 @@ def _frozen_hook_execution(tmp_path, data, received):
             self.pre_sim_sink(evidence)
             return SimulationRunResult(result.verdict, result.output, evidence)
 
-    def execution_factory(_handle, options, commands, access):
-        received.append((options, commands, access))
+    def execution_factory(_handle, options, commands):
+        received.append((options, commands))
         (data / "booley.toml").write_text(
             '[flows.sim]\npre_run_commands = ["echo live-hook; exit 7"]\n'
         )
@@ -380,8 +380,6 @@ def _frozen_hook_execution(tmp_path, data, received):
 
 
 def test_injected_coverage_execution_receives_frozen_pre_sim_policy(tmp_path, monkeypatch) -> None:
-    from tests.flows.sim.simulation_record_test_support import plan_legacy_per_test_access
-
     data = _coverage_project(tmp_path, monkeypatch)
     (data / "booley.toml").write_text(
         "[flows.sim]\n"
@@ -389,7 +387,6 @@ def test_injected_coverage_execution_receives_frozen_pre_sim_policy(tmp_path, mo
         "timeout_ms = 5000\n"
         'pre_run_commands = ["echo frozen-hook"]\n'
     )
-    plan_legacy_per_test_access(monkeypatch)
     received = []
 
     execution_factory = _frozen_hook_execution(tmp_path, data, received)
@@ -398,11 +395,7 @@ def test_injected_coverage_execution_receives_frozen_pre_sim_policy(tmp_path, mo
 
     assert result.exit_code == 0
     assert received == [
-        (
-            SimulationOptions(timeout_ms=5000, build_timeout_ms=7000),
-            ("echo frozen-hook",),
-            "legacy-per-test",
-        )
+        (SimulationOptions(timeout_ms=5000, build_timeout_ms=7000), ("echo frozen-hook",))
     ]
     assert "pre_run_commands (1 line(s)) for sim_0/reset: rc=0 in " in result.outcome.report_text
 
@@ -720,7 +713,7 @@ def test_multi_target_collector_error_preserves_completed_and_later_targets(tmp_
     )
     flow = adapter_call(
         SimulateFlow(
-            coverage_execution=lambda handle, options, _commands, _access: NativeExecution(
+            coverage_execution=lambda handle, options, _commands: NativeExecution(
                 missing=handle.name == "sim_1"
             )
         )
@@ -831,7 +824,7 @@ def test_shared_execution_failure_terminalizes_without_losing_completed_reports(
             raise FileNotFoundError("Sandbox executable disappeared")
 
     flow = SimulateFlow(
-        coverage_execution=lambda handle, options, _commands, _access: (
+        coverage_execution=lambda handle, options, _commands: (
             Unavailable() if handle.name == "sim_1" else NativeExecution()
         )
     )
@@ -1181,9 +1174,7 @@ def _interrupt_coverage_collection(
         no_waivers=no_waivers,
         report_dir=reports,
     )
-    flow = SimulateFlow(
-        coverage_execution=lambda handle, options, _commands, _access: Interrupted()
-    )
+    flow = SimulateFlow(coverage_execution=lambda handle, options, _commands: Interrupted())
     with inject_faults(checkpoint if boundary else None), pytest.raises(KeyboardInterrupt):
         flow.execute(request)
     return reports, request

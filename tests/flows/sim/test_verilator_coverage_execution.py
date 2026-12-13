@@ -680,33 +680,6 @@ def test_pre_sim_missing_executable_is_an_infrastructure_error(
         assert "run_script" not in captured
 
 
-def test_legacy_build_access_with_commands_fails_before_coverage_build(
-    tmp_path: Path, monkeypatch
-) -> None:
-    _pre_sim_config(tmp_path, "[flows.sim]\npre_run_commands = ['true']\n")
-    execution, target, _raw_path, captured = _execution_fixture(
-        tmp_path, monkeypatch, pre_sim_build_access="legacy-per-test"
-    )
-
-    result = _build_coverage(execution, target)
-
-    assert result.success is False
-    assert result.infrastructure_error is False
-    assert "legacy-per-test" in result.output
-    assert "prepare" not in captured
-
-
-def test_legacy_build_access_without_commands_remains_compatible(
-    tmp_path: Path, monkeypatch
-) -> None:
-    _pre_sim_config(tmp_path, "[flows.sim]\n")
-    execution, target, _raw_path, _captured = _execution_fixture(
-        tmp_path, monkeypatch, pre_sim_build_access="legacy-per-test"
-    )
-
-    assert _build_coverage(execution, target).success
-
-
 @pytest.mark.parametrize(
     "surface",
     [
@@ -847,7 +820,6 @@ def _execution_fixture(
     cocotb: bool = False,
     options: SimulationOptions | None = None,
     files: tuple[ResolvedFile, ...] = (),
-    pre_sim_build_access: str | None = None,
 ):
     from tests.booley_checkouts_support import init_repo
 
@@ -896,7 +868,6 @@ def _execution_fixture(
         invoke=_fake_invoke(captured),
         options=options or SimulationOptions(),
         provenance_path=provenance,
-        pre_sim_build_access=pre_sim_build_access,
     )
     target = CoverageTarget(handle.identity, handle.selector, "counter_tb", "generated_main", ())
     return execution, target, raw_path, captured
@@ -1700,14 +1671,13 @@ def test_coverage_flow_card_and_results_show_no_test_run_files(
     data.mkdir(exist_ok=True)
     (data / "tests.toml").write_text('[sim]\ntests = ["wrap"]\n', encoding="utf-8")
 
-    def factory(handle, options, commands, access):
+    def factory(handle, options, commands):
         return VerilatorCoverageExecution(
             handle,
             invoke=fixture._invoke,
             options=options,
             provenance_path=tmp_path / "BOOLEY-SOURCE.txt",
             pre_sim_commands=commands,
-            pre_sim_build_access=access,
         )
 
     outcome = SimulateFlow(coverage_execution=factory).execute(
