@@ -293,17 +293,17 @@ Try:
   default `subscription` config, confirm both **Sign in to Claude** and **Sign
   in to Codex** appear in Booley UI project actions (matching
   `defaultProjectScripts` in `/etc/t3code/policy.json`) and T3 Code's own Codex
-  sign-in is locked off. Edit `.booley/booley.toml` to mixed `[agent.auth]`
-  (`claude = "subscription"`, `codex = "api_key"`), run
+  sign-in is locked off. Edit `.booley/config/booley.toml` to mixed
+  `[agent.auth]` (`claude = "subscription"`, `codex = "api_key"`), run
   `qa$ BOOLEY_SOURCE_CHECKOUT=/home/qa/booley-source booley session refresh`,
   reload the tab, and confirm only **Sign in to Claude** appears. Switch
-  `.booley/booley.toml` to `[agent] auth = "api_key"`, run
+  `.booley/config/booley.toml` to `[agent] auth = "api_key"`, run
   `qa$ ANTHROPIC_API_KEY=sk-ant-qa-placeholder BOOLEY_SOURCE_CHECKOUT=/home/qa/booley-source booley session refresh`
   (placeholder key is for this UI-only refresh; run no Claude turn before
   restoring `subscription`), reload, and confirm neither sign-in action
   appears.
-- Restore and rebuild persistence: restore `.booley/booley.toml`
-  (`qa$ git checkout -- .booley/booley.toml`), run
+- Restore and rebuild persistence: restore `.booley/config/booley.toml`
+  (`qa$ git checkout -- .booley/config/booley.toml`), run
   `qa$ BOOLEY_SOURCE_CHECKOUT=/home/qa/booley-source booley session refresh`,
   then rebuild the Sandbox (`qa$ booley session up --rebuild`, redirecting
   output to a `umask 077` scratch file and filtering `'pair a browser'` per
