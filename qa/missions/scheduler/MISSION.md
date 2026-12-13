@@ -35,10 +35,10 @@ area 1.
 
 ## Mission-specific rules
 - The docs are the oracle: `docs/user/CONFIG.md` ("Jobs and concurrency",
-  "Job resource history"), `docs/user/FLOW-SIM.md`,
-  `docs/user/FLOW-FPGA.md` and ADR 0087
-  (`docs/adr/0087-admit-jobs-against-a-measured-memory-budget.md`). When the
-  run and a doc disagree, that is the finding; say which you believe.
+  "Job resource history"), `docs/user/SANDBOX.md` ("Project settings
+  (`[sandbox]`)"), `docs/user/FLOW-SIM.md`, `docs/user/FLOW-FPGA.md` and
+  ADR 0087 (`docs/adr/0087-admit-jobs-against-a-measured-memory-budget.md`).
+  When the run and a doc disagree, that is the finding; say which you believe.
 - Upstream RTL and the Project pin are immutable inputs. Configuration
   fragments, history edits and forced rebuilds work on the staged copy and
   are undone at the end of their area (RUNBOOK.md says how).
@@ -55,16 +55,52 @@ area 1.
 Intent: a known Project and a Resource History with real numbers.
 Try:
 - Stage per RUNBOOK.md "Staging". `booley host doctor`, then
-  `booley doctor --deep` in the Sandbox, passes; with `[sandbox].memory`
-  removed, Doctor warns `sandbox.memory-unset` and the text says what the
-  budget falls back to. Put it back.
+  `booley doctor --deep` in the Sandbox, passes (with `[sandbox].swap` passing
+  at up to `min(memory / 4, host swap)` beyond memory); with `[sandbox].memory`
+  removed, Doctor warns `sandbox.memory-unset`, says what the budget falls back
+  to, and skips `[sandbox].swap` (`no swap limit without a parseable
+  [sandbox].memory`). Put it back.
 - Baselines, one at a time: `lint_ecc`, `lint_caliptra`, `sim_ecc` (one
   Variant), `sim_caliptra` (one test), `synth_ecc_top`, `fpga_ecc_top`, and
-  `mem_hog --mb 300 --hold 5`. Each passes; note its wall time.
+  `mem_hog --mb 300 --hold 5`. Each passes; note its wall time. During the
+  baseline `mem_hog` run, record claim `budget_mb` in `admission.db` (`claims`
+  table, see RUNBOOK.md "Where to look"), `/sys/fs/cgroup/memory.swap.max`,
+  and host `SwapTotal` from `/proc/meminfo`.
 - `booley resources`: one entry per Target, phase and Test Run; compare the
   peaks with RUNBOOK.md "Reference numbers" and note big differences.
+- `[sandbox].swap` with `swap-over-host` and `swap-zero` (RUNBOOK.md):
+  - `swap-over-host`: set `[sandbox].swap` strictly above the Docker host's
+    `SwapTotal` (for example, `swap = "999g"`) and run `booley doctor` in the
+    Sandbox; confirm it warns `sandbox.swap-unbacked`, naming the configured
+    swap, the Docker host's swap, and the fix (`lower [sandbox].swap` and
+    `booley session refresh`).
+  - `swap-zero`: set `[sandbox].swap = "0"`, run `booley session refresh` on
+    the host, then inside the Sandbox confirm `booley doctor` passes
+    `[sandbox].swap` (`0g beyond its memory`). Run
+    `mem_hog --target sim_ecc --mb 64 --hold 10` and read `budget_mb` in the
+    `claims` table while it holds: when the baseline had both `SwapTotal > 0`
+    and a readable, positive `/sys/fs/cgroup/memory.swap.max`, confirm
+    `/sys/fs/cgroup/memory.swap.max` is now `0` and `budget_mb` is lower than
+    baseline by roughly a quarter of `[sandbox].memory` (about 7168 MiB at
+    `"28g"`, allowing for small RSS movement in measured Developer Agent and
+    service processes); otherwise (`SwapTotal = 0` or
+    `/sys/fs/cgroup/memory.swap.max` absent, unreadable, or `0`), record that
+    baseline already held the no-swap headroom so the `budget_mb` reduction
+    comparison is unavailable on this host.
+  - Restore: copy back the saved baseline `booley.toml` (removing
+    `[sandbox].swap`), run `booley session refresh` on the host, and confirm
+    inside the Sandbox that `booley doctor` passes with no
+    `sandbox.swap-unbacked` warning, `/sys/fs/cgroup/memory.swap.max` returns
+    to baseline (when swap accounting is on), and a
+    `mem_hog --target sim_ecc --mb 64 --hold 10` claim's `budget_mb` returns
+    to the baseline Memory Budget.
 Look for: a Doctor warning that misstates the fallback, a phase missing from
-`booley resources`, a Job not admitted or not recorded.
+`booley resources`, a Job not admitted or not recorded, `swap = "0"` leaving
+`memory.swap.max` non-zero or not reducing `budget_mb` when baseline had
+positive host swap and a readable, positive `memory.swap.max`, an
+over-host-swap setting missing `sandbox.swap-unbacked` or misstating the host's
+swap or fix, or restoring baseline `booley.toml` failing to restore the Memory
+Budget or Doctor status.
 
 ### 2. sched-history — Estimates and their fallbacks (~40 min)
 Intent: estimates come from recorded peaks, as the docs describe.

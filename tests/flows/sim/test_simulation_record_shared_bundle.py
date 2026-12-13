@@ -1,4 +1,4 @@
-"""Shared Simulator Bundle reuse, private-build fallback and in-place verification."""
+"""Shared Simulator Bundle reuse and in-place verification."""
 
 from __future__ import annotations
 
@@ -70,7 +70,6 @@ from tests.flows.sim.simulation_record_test_support import (
     _executor,
     _failed_shared_executor,
     _handle,
-    _legacy_disclosures,
     _manifest_for,
     _named_manifest,
     _read,
@@ -87,7 +86,7 @@ from tests.flows.sim.simulation_record_test_support import (
     recovery_of,
 )
 from tests.flows.sim.test_coverage_record import _valid_document
-from tests.flows.sim.test_simulation_record_manifest_codec import _selection_test_runs, _sha
+from tests.flows.sim.test_simulation_record_manifest_codec import _sha
 
 
 def _project_with_build(tmp_path: Path) -> tuple[Path, Path]:
@@ -586,116 +585,16 @@ def test_shared_build_is_recovered_by_a_fresh_executor_and_scoped_per_invocation
         recovering.execute(_request(store, manifest, items[1], project, invocation=1))
 
 
-@pytest.mark.parametrize("mapped", [False, True])
-def test_legacy_mode_builds_and_discloses_each_work_item_privately(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mapped: bool
-) -> None:
-    disclosures = _legacy_disclosures()
-    if mapped:
-        for disclosure in disclosures.values():
-            disclosure["generated_files"] = [
-                {
-                    "path": "staged.hex",
-                    "source_path": "data/source.hex",
-                    "bytes": 1,
-                    "sha256": "sha256:" + "a" * 64,
-                    "kind": "generated_input",
-                }
-            ]
-    base_manifest = _manifest_for(("alpha", "beta"), access="legacy-per-test")
-    manifest_document = json.loads(canonical_json_bytes(base_manifest.document))
-    manifest_document.pop("fingerprints")
-    manifest_document["planning_disclosures"] = list(disclosures.values())
-    manifest = finalize_manifest(manifest_document)
-    plan = create_simulation_record_plan(manifest)
-    project, build_root = _project_with_build(tmp_path)
-    counters = {"compile": 0, "durable_reuse": 0, "launch": 0}
-    hooks: list[tuple[tuple[str, ...], bool, Path]] = []
-    launched: list[Path] = []
-
-    def record_hook(
-        _handle: object,
-        *,
-        test_names: tuple[str, ...],
-        run_cwd: Path,
-        expose_build_root: bool,
-        commands: tuple[str, ...],
-        test_runs: tuple[object, ...],
-        **_unused: object,
-    ) -> None:
-        assert commands == ()
-        assert [run.name for run in test_runs] == list(test_names)
-        from booley.flows.test_runs import test_run_document
-
-        assert [test_run_document(run) for run in test_runs] == _selection_test_runs(test_names)
-        hooks.append((test_names, expose_build_root, run_cwd))
-
-    monkeypatch.setattr(record_executor, "run_pre_sim_commands", record_hook)
-    monkeypatch.setattr(record_executor, "simulation_target_environment", lambda _handle: {})
-    handed = handed_results(monkeypatch)
-    outcome, store = _run_new_simulation_record(
-        tmp_path,
-        monkeypatch,
-        manifest,
-        _executor(build_root, counters, disclosures=disclosures, launched_bundles=launched),
-        project=project,
-    )
-    invocation = tmp_path / "reports" / "000001"
-    _assert_private_legacy_results(outcome, store, counters, hooks, launched, handed)
-    if mapped:
-        resumed = SimulationRecord(_executor(build_root, counters, disclosures=disclosures)).run(
-            NewSimulationRecordRunRequest(
-                plan,
-                project,
-                invocation.parent,
-                SimulationRecordPolicy(),
-                record_directory=store.root,
-                invocation_directory=invocation,
-                admission=_admission(),
-            )
-        )
-        assert resumed.complete
-        assert counters["compile"] == 2
-        assert recorded_manifest(store) == manifest
-
-
-def _assert_private_legacy_results(outcome, store, counters, hooks, launched, handed) -> None:
-    assert outcome.complete is True
-    assert counters["compile"] == 2
-    assert counters["durable_reuse"] == 0
-    assert [hook[:2] for hook in hooks] == [(("alpha",), True), (("beta",), True)]
-    # Each hook ran in its own filled, claimed attempt directory.
-    assert len({hook[2] for hook in hooks}) == 2
-    assert {hook[2].parent.parent.name for hook in hooks} == {"runs"}
-    private_results = tuple(
-        store.root.glob("work-items/*/attempts/*/private-build/build-result.json")
-    )
-    assert len(private_results) == 2
-    # Each attempt launches, in place, the private build it made.
-    assert sorted(launched) == sorted(path.parent for path in private_results)
-    assert not tuple(store.root.glob("build-variants/*/attempts/*/build-result.json"))
-    assert {result.document["build_result"]["sharing"] for result in handed} == {
-        "private_work_item"
-    }
-
-
-_BUNDLE_KINDS = {
-    "shared": ("immutable", "build-variants/*/attempts/*"),
-    "private": ("legacy-per-test", "work-items/*/attempts/*/private-build"),
-}
-
-
 def _bundle_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    kind: str,
     names: tuple[str, ...] = ("alpha",),
     observe_hooks: bool = False,
     **executor_options: Any,
 ) -> tuple[Path, dict[str, int], list[Path], Any]:
     """Prepare one record run; return its invocation, counters, launches and a run callable."""
-    manifest = _manifest_for(names, access=_BUNDLE_KINDS[kind][0])
+    manifest = _manifest_for(names, access="immutable")
     plan = create_simulation_record_plan(manifest)
     project, build_root = _project_with_build(tmp_path)
     counters = {"compile": 0, "durable_reuse": 0, "launch": 0}
@@ -731,18 +630,18 @@ def _bundle_run(
     return invocation, counters, launched, run
 
 
-def _bundle_directories(invocation: Path, kind: str) -> list[Path]:
+def _bundle_directories(invocation: Path) -> list[Path]:
     from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 
     store = SimulatorBundleStore(invocation / "targets/sim/record")
-    return sorted(store.root.glob(_BUNDLE_KINDS[kind][1]))
+    return sorted(store.root.glob("build-variants/*/attempts/*"))
 
 
 def test_shared_bundle_stores_the_simulator_once_and_every_attempt_launches_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     invocation, counters, launched, run = _bundle_run(
-        tmp_path, monkeypatch, kind="shared", names=("alpha", "beta", "gamma"), observe_hooks=True
+        tmp_path, monkeypatch, names=("alpha", "beta", "gamma"), observe_hooks=True
     )
     read_opens: list[Path] = []
     real_open = Path.open
@@ -757,7 +656,7 @@ def test_shared_bundle_stores_the_simulator_once_and_every_attempt_launches_it(
         assert run().complete is True  # type: ignore[attr-defined]
 
     store = SimulatorBundleStore(invocation / "targets/sim/record")
-    (bundle,) = _bundle_directories(invocation, "shared")
+    (bundle,) = _bundle_directories(invocation)
     assert read_opens.count((bundle / "simv").resolve()) == 1
     assert counters == {"compile": 1, "durable_reuse": 0, "launch": 3}
     assert launched == [bundle, bundle, bundle]
@@ -774,9 +673,8 @@ def test_shared_bundle_stores_the_simulator_once_and_every_attempt_launches_it(
 
 
 @pytest.mark.parametrize("mutation", ["changed_artifact", "undeclared_entry", "before_launch"])
-@pytest.mark.parametrize("kind", ["shared", "private"])
 def test_bundle_mutation_fails_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, mutation: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
 ) -> None:
     """A changed bundle is refused during an attempt, and one changed before launch never launches."""
     before_launch = mutation == "before_launch"
@@ -784,9 +682,9 @@ def test_bundle_mutation_fails_closed(
 
     def change_bundle_before_launch(boundary: str) -> None:
         if boundary == "after:runtime_inputs":
-            mutate_bundle_directory(_bundle_directories(invocation, kind)[0], "undeclared_entry")
+            mutate_bundle_directory(_bundle_directories(invocation)[0], "undeclared_entry")
 
-    invocation, counters, _launched, run = _bundle_run(tmp_path, monkeypatch, kind=kind, **options)
+    invocation, counters, _launched, run = _bundle_run(tmp_path, monkeypatch, **options)
     expected = "bundle artifact changed" if mutation == "changed_artifact" else "undeclared bundle"
 
     hook = change_bundle_before_launch if before_launch else None
@@ -802,14 +700,13 @@ def test_bundle_mutation_fails_closed(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows has no POSIX permission bits")
-@pytest.mark.parametrize("kind", ["shared", "private"])
 def test_ready_bundle_files_are_read_only_and_the_simulator_stays_executable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    invocation, _counters, _launched, run = _bundle_run(tmp_path, monkeypatch, kind=kind)
+    invocation, _counters, _launched, run = _bundle_run(tmp_path, monkeypatch)
     assert run().complete is True  # type: ignore[attr-defined]
 
-    (bundle,) = _bundle_directories(invocation, kind)
+    (bundle,) = _bundle_directories(invocation)
     manifest = json.loads((bundle / "evidence/bundle.json").read_text(encoding="utf-8"))
     artifacts = manifest["artifacts"]
     assert {artifact["path"] for artifact in artifacts} == {"simv"}
@@ -826,9 +723,9 @@ def _ready_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Run one shared record and return its bundle document, build result and directory."""
     from booley.flows.sim.record.codec import decode_bundle_build_result, decode_simulator_bundle
 
-    invocation, _counters, _launched, run = _bundle_run(tmp_path, monkeypatch, kind="shared")
+    invocation, _counters, _launched, run = _bundle_run(tmp_path, monkeypatch)
     assert run().complete is True  # type: ignore[attr-defined]
-    (directory,) = _bundle_directories(invocation, "shared")
+    (directory,) = _bundle_directories(invocation)
     bundle = decode_simulator_bundle((directory / "evidence/bundle.json").read_bytes())
     result = decode_bundle_build_result((directory / "build-result.json").read_bytes())
     return bundle, result, directory

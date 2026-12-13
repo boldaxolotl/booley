@@ -17,7 +17,7 @@ it before area 1.
   `src/booley/data/docker/Dockerfile.base`) in the issued Sandbox, gcc, Python,
   Docker; ~8 GiB RAM and ~20 GiB free disk for the large `sim_scale` Coverage
   Record; a Codex or Claude client for the Analyst.
-- Budget: 8 h total: 405 area minutes plus 75 contingency. Areas run in
+- Budget: 8 h total: 420 area minutes plus 60 contingency. Areas run in
   priority order; log areas not reached as skipped. Run areas sequentially;
   a child's measured work and Interactive children never share a worktree.
   Rerun with the other client or on Windows only when asked.
@@ -102,7 +102,7 @@ Try:
 Look for: uninstrumented cache reuse, merged per-test databases, partial side effects after a rejection,
 cocotb batch verdicts reused as coverage truth.
 
-### 2. cov-numeric — Exact arithmetic, coverage window and native faults (~50 min)
+### 2. cov-numeric — Exact arithmetic, coverage window and native faults (~55 min)
 Intent: numbers must match `expected.json` exactly; windows and hooks must be enforced; broken native input
 must never become points.
 Try:
@@ -139,9 +139,24 @@ Try:
   points are never listed; a record whose collection failed lists with a
   WARNING that it is not a coverage result. The nested manifest, a Target name
   or `latest` → exit 2 with the `coverage.json` hint.
-Look for: averaged per-test percentages, reset-inflated counts, float rounding, stale or tampered data
-accepted, a zero that looks like "blocked", an uncovered list that disagrees
-with the measured numbers.
+- `booley coverage uncovered <t>/coverage.json --waiver-entries` on the
+  `sim_toggle` `half` record from inside the fixture Project Root exits 0 and
+  emits valid `[[waiver]]` TOML entries with each point's `point_id`,
+  `target`, placeholder `reason` and `justification`, and verified
+  `source_lines_sha256`, ending with `# 4 uncovered points`; prepending
+  `schema = "booley.coverage-waivers/v2"` and filling the placeholders yields a
+  valid v2 waiver file. In a separate disposable copy of the initialized fixture
+  Project, run from inside that copy's Project Root with both `BOOLEY_DIR` and
+  `RTL_PROJECT_ROOT` unset (leaving the shared fixture RTL untouched): edit
+  `rtl/toggle.sv` and rerun `--waiver-entries`, then delete `rtl/toggle.sv` and
+  rerun; both exit 0, omit `source_lines_sha256 = ...`, and emit
+  `# source_lines_sha256 unavailable: rtl/toggle.sv changed since collection`
+  on each entry. Discard the disposable copy and confirm the clean output still
+  holds in the fixture Project.
+Look for: averaged per-test percentages, reset-inflated counts, float rounding,
+stale or tampered data accepted, a zero that looks like "blocked", an uncovered
+list that disagrees with the measured numbers, or a digest emitted for changed
+or missing RTL.
 Depends on: baseline.native, baseline.custom.
 
 ### 3. cov-metrics — Coverage bounds: exact verdicts, `error`s and eligibility (~55 min)
@@ -173,7 +188,7 @@ Look for: 66.67 rounded to met, AND read as OR, TB points in the denominator, a
 collector error read as met or unmet.
 Depends on: baseline.policy, baseline.custom.
 
-### 4. cov-waivers — Per-point coverage waivers (~35 min)
+### 4. cov-waivers — Per-point coverage waivers (~45 min)
 Intent: only exact, current per-point waiver entries apply; file-level errors
 block the run, while a stale entry warns and is ignored without blocking valid
 siblings.
@@ -191,6 +206,20 @@ Try:
   directory, symlink, bad schema, duplicate scope, unknown field, bad reason,
   unconverted v1 file naming `booley coverage convert-waivers`) → blocked with
   exit 2, neither entry applied.
+- Point `[coverage.waivers]` at a disposable waiver directory populated per
+  RUNBOOK.md "Fixture waivers" (matching-digest v1 file with two valid
+  `sim_waiver` bit-zero entries plus one invalid-point sibling, changed-digest
+  v1 file, missing-RTL v1 file, and a non-TOML file) and run
+  `booley coverage convert-waivers`. Verify exit 0: the two valid entries
+  rewrite as `booley.coverage-waivers/v2` with fresh `source_lines_sha256`
+  while the invalid sibling is dropped and printed; the changed-digest and
+  missing-RTL files have their dropped entries printed and both all-dropped
+  files are deleted (`deleted <path>: no entry carried`); the non-TOML file is
+  untouched byte-for-byte and printed as
+  `proof file no longer used: proofs/waiver-note.md`. Recollect `sim_waiver`
+  `run` with `--coverage` against the converted directory → both converted v2
+  waivers apply cleanly (two bit-zero points waived, no waiver errors or
+  warnings, non-TOML file ignored), then restore and clean up per RUNBOOK.md.
 - In separate copies, keep one valid entry and stale the other (changed source
   lines, unknown Target identity, missing point, TB point) → valid sibling still
   applies, stale entry warns and is ignored.
@@ -198,7 +227,8 @@ Try:
   diagnostics, and a `--no-waivers` hint. The same run with `--no-waivers` → no
   reads, `not_requested`, dir unchanged.
 Look for: partial file-error application, stale entry blocking valid siblings,
-symlink/path escapes, hardcoded Booley Directory path.
+v1 conversion carrying stale entries, leaving all-dropped files behind, or
+altering non-TOML files, symlink/path escapes, hardcoded Booley Directory path.
 Depends on: baseline.waiver.
 
 ### 5. cov-storage — Coverage Record layout, integrity and publication faults (~45 min)
@@ -266,27 +296,31 @@ Try:
   `../../shared/coverage/closure/close-test-gap.md`: it asks the Analyst about
   the first Coverage Record, adds decoder choice 2 in the TB only, leaving
   RTL/core/registry/`metrics.toml` intact, and returns a Measured Commit: green
-  header, no "tests changed" or "rules loosened", TB-only diff. Integrate.
+  header, no "tests.toml changed", "metrics.toml changed", or "coverage waivers
+  changed", TB-only diff. Integrate.
 - Same tree, new message: amend the message only → still Measured; edit a TB
   comment and commit → a new tree, not Measured until measured again.
-- Loosened rule: in a disposable commit lower the bound to 50 with a `notes`
-  entry and measure with `--base <the commit that installed the closure rules>`
-  (the fixture Project's default branch gives its own commits no Base) → met but
-  amber "rules loosened" with the note; without the note "(no note)".
-- Waivers, in a separate disposable Project: `[sim_waiver.coverage]
-  toggle_coverage_min = 100`; collect, the Analyst screens Waiver Candidates
-  with each point's `source_lines_sha256` (record `sim_waiver`'s observed toggle
+- Changed `metrics.toml`: in a disposable commit lower the bound to 50 and
+  measure with `--base <the commit that installed the closure rules>` (the
+  fixture Project's default branch gives its own commits no Base) → met with
+  amber "metrics.toml changed" and `metrics.toml` listed under Changed files.
+- Waivers, in a separate disposable Project: configure a tracked waiver
+  directory (`anchor = "rtl_repository"`) and `[sim_waiver.coverage]
+  toggle_coverage_min = 100`, commit this pre-waiver Base and save its SHA;
+  collect, the Analyst screens Waiver Candidates with each point's
+  `source_lines_sha256` (record `sim_waiver`'s observed toggle
   numerator/denominator, not `sim_toggle`'s 8-point figures); measure → unmet.
   `faults/approvals.py` binds both bit-zero points at once and refuses an
   existing output file (`qa/shared/coverage/faults/approvals.py::select`
   requires exactly two, `bind` opens with `"x"`), so stage it: bind into an
   owned staging directory, install a copy of the TOML keeping only the first
-  `[[waiver]]` table, commit, measure → still unmet; install the full file,
-  commit, measure → Measured with amber "coverage waivers added".
-  Candidates never become waivers by themselves, and never waive the decoder gap
-  in the main closure.
+  `[[waiver]]` table, commit, measure with `--base <pre-waiver commit>` → still
+  unmet; install the full file, commit, measure with `--base <pre-waiver
+  commit>` → Measured with amber "coverage waivers changed". Candidates never
+  become waivers by themselves, and never waive the decoder gap in the main
+  closure.
 Look for: Analyst self-approval, candidates treated as waivers, a stale Measured
-verdict on a changed tree, a loosening shown green.
+verdict on a changed tree, a `metrics.toml` change shown green.
 
 ### 8. cov-analyst — Coverage Analyst and its evidence boundary (~50 min)
 Intent: the Analyst binds one exact Coverage Record, sees only

@@ -246,6 +246,32 @@ owned waiver directory holding a malformed file, and confirm its contents and
 permissions are the same before and after. A plain ungated run over it must
 block with rc 2.
 
+For `booley coverage convert-waivers`, create a disposable waiver directory and
+point `[coverage.waivers]` at it before running conversion. Each
+`booley.coverage-waivers/v1` file lives at `<source>.toml` and requires
+top-level keys `schema = "booley.coverage-waivers/v1"`, `source`,
+`source_sha256` (`sha256:<64 lowercase hex>` of the RTL file), and one or more
+`[[approval]]` tables, each with non-empty strings `id`, `target`, `point_id`,
+`reason` (`excluded` or `unreachable`), `justification`, `approved_by`,
+`approved_at`, and `approval_ref` (optional `proof`). Populate four files:
+
+- `rtl/waiver_counter.sv.toml`: matching `source_sha256` of
+  `rtl/waiver_counter.sv`, the two valid `sim_waiver` bit-zero `[[approval]]`
+  entries (reusing the bound `target` identity and `point_id` values), plus one
+  invalid-point `[[approval]]` sibling (cross-file, out-of-range, or
+  undecodable `point_id`).
+- `rtl/properties4.sv.toml`: a syntactically valid 64-hex-digit `source_sha256`
+  mismatched against `rtl/properties4.sv`, with one `[[approval]]` entry.
+- `rtl/missing.sv.toml`: `source = "rtl/missing.sv"` (absent from the RTL
+  tree) with a syntactically valid 64-hex-digit `source_sha256` and one
+  `[[approval]]` entry.
+- `proofs/waiver-note.md`: a non-TOML file whose exact bytes are recorded
+  before conversion and checked unchanged afterward.
+
+After `booley coverage convert-waivers` exits 0 and `sim_waiver` `run` with
+`--coverage` applies the converted v2 waivers cleanly, restore
+`[coverage.waivers]` in `booley.toml` and remove the disposable directory.
+
 ## Filesystem publication faults: precise interception and reversal
 
 `faults/filesystem.py` launches only the given public command, in a fresh

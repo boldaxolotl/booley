@@ -371,7 +371,7 @@ def _variant_document(
     return {
         "build_variant_id": "variant:" + digest.removeprefix("sha256:"),
         "kind": recipe["kind"],
-        "sharing_eligible": workload["pre_sim_build_access"] == "immutable",
+        "sharing_eligible": True,
         "source_closure": sources,
         "recipe_sha256": digest,
     }

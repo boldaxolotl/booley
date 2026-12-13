@@ -12,7 +12,6 @@ import os
 import re
 import secrets
 import shutil
-import stat
 import time
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
@@ -132,55 +131,17 @@ def _has_unhashed_source_name(prepared: PreparedSimulationBuild) -> bool:
 
 def snapshot_build_inputs(prepared: PreparedSimulationBuild) -> dict[str, str]:
     """Snapshot files already present in a newly resolved generation."""
-    return _hash_generation(prepared, skip_reserved=True)
-
-
-def snapshot_generation_files(prepared: PreparedSimulationBuild) -> dict[str, str]:
-    """Fingerprint the whole generation tree except the live run log.
-
-    Pre-Sim Command detection uses this stricter view, so a hook cannot hide a
-    change to the generation: reserved names :func:`snapshot_build_inputs`
-    deliberately ignores are included, every file records its permission bits
-    next to its content hash, and every directory is recorded with its mode, so
-    a chmod-only or empty-directory change is visible too.
-    """
-    entries = _hash_generation(prepared, skip_reserved=False)
-    for relative, digest in tuple(entries.items()):
-        entries[relative] = f"{digest} mode={_permission_bits(prepared.work_root / relative)}"
-    try:
-        for directory in prepared.work_root.rglob("*"):
-            if directory.is_dir() and not directory.is_symlink():
-                relative = directory.relative_to(prepared.work_root).as_posix()
-                entries[f"{relative}/"] = f"directory mode={_permission_bits(directory)}"
-    except OSError as exc:
-        raise SimulationBuildSlotError(f"cannot read generation directory: {exc}") from exc
-    return entries
-
-
-def _permission_bits(path: Path) -> str:
-    """Return *path*'s permission and special mode bits as octal text."""
-    try:
-        return oct(stat.S_IMODE(path.lstat().st_mode))
-    except OSError as exc:
-        raise SimulationBuildSlotError(f"cannot read generation file mode: {exc}") from exc
-
-
-def _hash_generation(prepared: PreparedSimulationBuild, *, skip_reserved: bool) -> dict[str, str]:
     root = prepared.work_root
-    # The reserved-name filter already drops every run log by name.
-    run_log = None if skip_reserved else prepared.build_root / RUN_LOG_NAME
     hashes: dict[str, str] = {}
     try:
         for path in sorted(root.rglob("*")):
-            if skip_reserved and _RUNTIME_INPUTS_DIR in path.parts:
+            if _RUNTIME_INPUTS_DIR in path.parts:
                 continue
             if path.is_symlink():
                 raise SimulationBuildSlotError(f"symlinked generated build input: {path}")
-            if path.is_dir() or path == run_log:
+            if path.is_dir():
                 continue
-            if skip_reserved and (
-                path.name == RUN_LOG_NAME or path.name.startswith(_RESERVED_PREFIXES)
-            ):
+            if path.name == RUN_LOG_NAME or path.name.startswith(_RESERVED_PREFIXES):
                 continue
             if not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
                 raise SimulationBuildSlotError(f"unsafe generated build input: {path}")
@@ -549,18 +510,16 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
         return snapshot_build_inputs(prepared)
 
     def reusable_key(
-        self, prepared: PreparedSimulationBuild, inputs: Mapping[str, str], *, hooks: bool
+        self, prepared: PreparedSimulationBuild, inputs: Mapping[str, str]
     ) -> str | None:
         """Return a key only for an input and installation closure we can prove.
 
         Only a Verilator build is keyed; an Icarus build is cheap, so it always
-        builds fresh. *hooks* reports that Pre-Sim Commands wrote into this
-        generation; such a candidate is never reused because the hook output
-        would be lost.
+        builds fresh.
         """
         # A declined call must not leave an earlier identity scoping closures.
         self._verilator_identity = None
-        if hooks or prepared.eda_tool != "verilator":
+        if prepared.eda_tool != "verilator":
             return None
         keyed = _verilator_reuse_key(prepared, inputs, os.environ, self.variant)
         if keyed is None or _has_unhashed_source_name(prepared):
@@ -792,6 +751,5 @@ __all__ = [
     "resolve_target_compile_surface",
     "simulation_build_slot",
     "snapshot_build_inputs",
-    "snapshot_generation_files",
     "verify_existing_build_inputs",
 ]
