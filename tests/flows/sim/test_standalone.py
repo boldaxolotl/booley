@@ -14,6 +14,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from booley.core import build_paths as bp
+from booley.core.file_lock import LockContentionError, acquire_file_lock, release_file_lock
+from booley.core.timefmt import parse_timestamp, rfc3339_from_epoch
 from booley.flows.base import SubprocessResult
 from booley.flows.sim import standalone as standalone_mod
 from booley.flows.sim.flow import SimulateFlow
@@ -415,23 +418,19 @@ class TestStandaloneSweep:
     def test_standalone_sweep_leases_and_stamps_its_tree(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from booley.core.build_paths import (
-            shared_work_root_lease,
-            work_root_for,
-            work_root_lock_path,
-        )
-        from booley.core.file_lock import LockContentionError, acquire_file_lock, release_file_lock
-        from booley.core.timefmt import parse_timestamp, rfc3339_from_epoch
-
         _write_sources(tmp_path, {"rtl/alu.sv": "module alu; endmodule\n"})
         _stub_sources(monkeypatch, ["rtl/alu.sv"])
         flow = _make_flow(tmp_path)
         flow.args.timeout_ms = 100
-        tree = work_root_for(tmp_path, "sim", "standalone", variant="sweep")
-        lock = work_root_lock_path(tree)
-        stamp = lock.with_name(f"{tree.name}.last-used")
-        now, checked, stack = time.time(), [], ExitStack()
-        stack.enter_context(shared_work_root_lease(tree, timeout_s=5.0))
+        tree = bp.work_root_for(tmp_path, "sim", "standalone", variant="sweep")
+        lock = bp.work_root_lock_path(tree)
+        stamp, now, checked, stack = (
+            lock.with_name(f"{tree.name}.last-used"),
+            time.time(),
+            [],
+            ExitStack(),
+        )
+        stack.enter_context(bp.shared_work_root_lease(tree, timeout_s=5.0))
         stamp.write_bytes(f"{rfc3339_from_epoch(now - 20 * 86_400)}\n".encode("ascii"))
 
         def on_probe() -> None:
@@ -447,11 +446,14 @@ class TestStandaloneSweep:
         with lock.open("a+b") as h:
             acquire_file_lock(h, preserve_contents=True)
             try:
-                probed = _stub_probes(monkeypatch, flow)
-                blocked = _run_sweep(flow, ["sim_dut"])
+                probed, blocked = _stub_probes(monkeypatch, flow), _run_sweep(flow, ["sim_dut"])
             finally:
                 release_file_lock(h)
         assert blocked.eda_tool_failed and "cannot lease" in blocked.detail["error"] and not probed
+        flow.args.work_dir, probed = tmp_path / "obstructed", _stub_probes(monkeypatch, flow)
+        (flow.args.work_dir / ".booley").mkdir(parents=True)
+        (flow.args.work_dir / ".booley" / "build").write_bytes(b"file\n")
+        assert _run_sweep(flow, ["sim_dut"]).eda_tool_failed and not probed
 
 
 _SYNTAX = SubprocessResult(returncode=1, stderr="rtl/alu.sv:1: syntax error\n")

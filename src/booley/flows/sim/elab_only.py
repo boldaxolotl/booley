@@ -599,10 +599,11 @@ class ElabOnlyMixin:
             lease = nullcontext()
         else:
             tree = work_root_for(self.args.work_dir, "sim", target, variant="elab-only")
-            prepare_work_roots(self.args.work_dir)
             log_dir = tree / f"elab-only-{new_attempt_token()[:12]}"
             lease = shared_work_root_lease(tree, timeout_s=self._effective_timeout_ms() / 1000)
         try:
+            if invocation_dir is None:
+                prepare_work_roots(self.args.work_dir)
             with lease:
                 make_directories(log_dir)
                 path = write_run_log(log_dir, output, max_bytes=None)

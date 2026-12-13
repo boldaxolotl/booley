@@ -555,7 +555,10 @@ class StandaloneMixin:
         """Run the optional per-module sweep."""
         t0 = monotonic()
         sweep_root = work_root_for(self.args.work_dir, "sim", "standalone", variant="sweep")
-        prepare_work_roots(self.args.work_dir)
+        try:
+            prepare_work_roots(self.args.work_dir)
+        except OSError as exc:
+            return self._standalone_error(str(exc))
         try:
             with shared_work_root_lease(sweep_root, timeout_s=self._effective_timeout_ms() / 1000):
                 return self._execute_standalone_check(targets, t0, primary_ok=primary_ok)

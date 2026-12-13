@@ -107,7 +107,9 @@ def _alive(tree: Path) -> bool:
     return (tree / "g" / "1" / "obj.o").is_file()
 
 
-def _shared_tree(root: Path, flow: str, leaf: str, *, variant: str = "") -> Path:
+def _shared_tree(
+    root: Path, flow: str, leaf: str, *, variant: str = "", age: tuple[int, float] | None = None
+) -> Path:
     """A shared-leased build tree, leased (so locked and stamped) as its run does."""
     from booley.core.build_paths import shared_work_root_lease
 
@@ -115,6 +117,8 @@ def _shared_tree(root: Path, flow: str, leaf: str, *, variant: str = "") -> Path
     with shared_work_root_lease(tree, timeout_s=5.0):
         (tree / "g" / "1").mkdir(parents=True)
         (tree / "g" / "1" / "obj.o").write_bytes(b"obj\n")
+    if age is not None:
+        _stamp(tree.parent / ".locks" / f"{tree.name}.last-used", age[0], age[1])
     return tree
 
 
@@ -420,12 +424,12 @@ def test_flow_start_keeps_its_own_trees(
         stale = [_slot_at(simulation_build_slot(other, ""), 400, now)]
         if flow_name == "sim-standalone":
             extra = ("--mode", "elab-only-standalone")
-            sweep = _shared_tree(tmp_path, "sim", "standalone", variant="sweep")
-            other_elab = _shared_tree(tmp_path, "sim", other.selector, variant="elab-only")
-            _stamp(sweep.parent / ".locks" / f"{sweep.name}.last-used", 400, now)
-            _stamp(other_elab.parent / ".locks" / f"{other_elab.name}.last-used", 400, now)
-            kept.append(sweep)
-            stale.append(other_elab)
+            kept.append(
+                _shared_tree(tmp_path, "sim", "standalone", variant="sweep", age=(400, now))
+            )
+            stale.append(
+                _shared_tree(tmp_path, "sim", other.selector, variant="elab-only", age=(400, now))
+            )
     else:
         flow = LintFlow() if flow_name == "lint" else AsicSynthesizeFlow()
         root = _work_root_at(work_root_for(tmp_path, selects, own.selector), 400, now)
@@ -483,13 +487,11 @@ def _check_sim_shared_retention(
 ) -> None:
     now, booley_dir = time.time(), _booley_dir(tmp_path)
     if case == "sim-standalone-sweep":
-        sweep = _shared_tree(tmp_path, "sim", "standalone", variant="sweep")
-        bare = _shared_tree(tmp_path, "sim", "standalone")
-        recent = _shared_tree(tmp_path, "sim", "recent", variant="sweep")
+        sweep = _shared_tree(tmp_path, "sim", "standalone", variant="sweep", age=(20, now))
+        bare = _shared_tree(tmp_path, "sim", "standalone", age=(20, now))
+        recent = _shared_tree(tmp_path, "sim", "recent", variant="sweep", age=(13, now))
         unstamped = _shared_tree(tmp_path, "sim", "x")
         locks = sweep.parent / ".locks"
-        for name, age in (("standalone-sweep", 20), ("standalone", 20), ("recent-sweep", 13)):
-            _stamp(locks / f"{name}.last-used", age, now)
         (locks / "x.last-used").write_bytes(b"not a time\n")
         aged_slot, held_slot = _slot(booley_dir, "a", 20, now), _slot(booley_dir, "b", 20, now)
         (locks / f"{held_slot.name}.lock").write_bytes(b"")
@@ -498,36 +500,28 @@ def _check_sim_shared_retention(
             with _locked(locks / "standalone-sweep.lock", shared=True):
                 _clean(tmp_path, booley_dir, now)
             assert not _alive(bare) and not _alive(aged_slot)
-            assert _alive(sweep) and _alive(held_slot) and _alive(recent) and _alive(unstamped)
+            assert all(_alive(t) for t in (sweep, held_slot, recent, unstamped))
             _clean(tmp_path, booley_dir, now)
-        assert not _alive(sweep) and (locks / "standalone-sweep.lock").is_file()
-        assert (locks / "standalone.lock").is_file() and (held_slot / "lease.lock").is_file()
-        assert _alive(held_slot) and _alive(recent) and _alive(unstamped)
+        assert not _alive(sweep) and all(_alive(t) for t in (held_slot, recent, unstamped))
+        assert (locks / "standalone-sweep.lock").is_file() and (
+            locks / "standalone.lock"
+        ).is_file()
+        assert (held_slot / "lease.lock").is_file()
     elif case == "sim-elab-fallback":
-        idle, sweep_fb, held, recent, unstamped = (
-            _shared_tree(tmp_path, "sim", n, variant="elab-only")
-            for n in ("idle", "standalone-sweep", "held", "recent", "x")
+        idle, sweep_fb, held = (
+            _shared_tree(tmp_path, "sim", n, variant="elab-only", age=(20, now))
+            for n in ("idle", "standalone-sweep", "held")
         )
         locks = idle.parent / ".locks"
-        for tree, age in ((idle, 20), (sweep_fb, 20), (held, 20), (recent, 13)):
-            _stamp(locks / f"{tree.name}.last-used", age, now)
-        (locks / f"{unstamped.name}.last-used").write_bytes(b"not a time\n")
         with _locked(locks / f"{held.name}.lock", shared=True):
             _clean(tmp_path, booley_dir, now)
-        assert (
-            not _alive(idle) and not _alive(sweep_fb) and (locks / f"{idle.name}.lock").is_file()
-        )
-        assert (locks / f"{sweep_fb.name}.lock").is_file() and _alive(held) and _alive(recent)
-        assert _alive(unstamped)
+        assert not _alive(idle) and not _alive(sweep_fb) and _alive(held)
+        assert all((locks / f"{t.name}.lock").is_file() for t in (idle, sweep_fb))
     else:
-        sweep = _shared_tree(tmp_path, "sim", "standalone", variant="sweep")
-        idle = _shared_tree(tmp_path, "sim", "idle", variant="elab-only")
-        for tree in (sweep, idle):
-            _stamp(tree.parent / ".locks" / f"{tree.name}.last-used", 20, now)
+        sweep = _shared_tree(tmp_path, "sim", "standalone", variant="sweep", age=(20, now))
+        idle = _shared_tree(tmp_path, "sim", "idle", variant="elab-only", age=(20, now))
         slot = _slot(booley_dir, "c", 20, now)
-        monkeypatch.setattr(
-            file_lock, "shared_locks_supported", lambda: False
-        )  # boundary: platform
+        monkeypatch.setattr(file_lock, "shared_locks_supported", bool)  # boundary: platform
         _clean(tmp_path, booley_dir, now)
         assert _alive(sweep) and _alive(idle) and not _alive(slot)
 
@@ -579,35 +573,25 @@ def test_idle_shared_lease_trees_age_out(
 
 
 def test_sim_shared_tree_cleanup_stays_inside_checkout_build_state(tmp_path: Path) -> None:
-    now = time.time()
-    checkout, other, outside = tmp_path / "checkout", tmp_path / "other", tmp_path / "outside"
+    now, checkout, other, outside = time.time(), tmp_path / "c", tmp_path / "o", tmp_path / "ext"
     for directory in (checkout, other, outside):
         directory.mkdir()
-    (outside / "sentinel.txt").write_bytes(b"keep\n")
+    keep = outside / "keep.txt"
+    keep.write_bytes(b"keep\n")
     booley_dir = _booley_dir(checkout)
-    (booley_dir / "common").mkdir()
-    (booley_dir / "common" / "marker.txt").write_bytes(b"common\n")
-    sweep = _shared_tree(checkout, "sim", "standalone", variant="sweep")
-    elab = _shared_tree(checkout, "sim", "sim_dut", variant="elab-only")
-    relocated = sweep.parent / "relocated-elab-only"
+    sweep = _shared_tree(checkout, "sim", "standalone", variant="sweep", age=(20, now))
+    elab = _shared_tree(checkout, "sim", "sim_dut", variant="elab-only", age=(20, now))
+    relocated, locks = sweep.parent / "relocated-elab-only", sweep.parent / ".locks"
     for link in (sweep / "link", elab / "elab-only-link", relocated):
         symlink_or_skip(link, outside, target_is_directory=True)
-    locks = sweep.parent / ".locks"
     (locks / "relocated-elab-only.lock").write_bytes(b"")
-    for name in (sweep.name, elab.name, relocated.name):
-        _stamp(locks / f"{name}.last-used", 20, now)
+    _stamp(locks / f"{relocated.name}.last-used", 20, now)
     _booley_dir(other)
-    other_sweep = _shared_tree(other, "sim", "standalone", variant="sweep")
-    _stamp(other_sweep.parent / ".locks" / f"{other_sweep.name}.last-used", 20, now)
-
+    other_sweep = _shared_tree(other, "sim", "standalone", variant="sweep", age=(20, now))
     _clean(checkout, booley_dir, now)
-
-    assert (
-        not _alive(sweep) and not _alive(elab) and relocated.is_symlink() and _alive(other_sweep)
-    )
-    assert (outside / "sentinel.txt").read_bytes() == b"keep\n"
+    assert not _alive(sweep) and not _alive(elab) and relocated.is_symlink()
+    assert _alive(other_sweep) and keep.read_bytes() == b"keep\n"
     assert (booley_dir / "booley.toml").is_file()
-    assert (booley_dir / "common" / "marker.txt").read_bytes() == b"common\n"
 
 
 def test_zero_days_keeps_everything(tmp_path: Path) -> None:

@@ -326,24 +326,12 @@ class SimulateFlow(
 
     def own_build_trees(self) -> frozenset[Path] | None:
         """Every build tree this Simulation run can lease; the Flow-start cleanup keeps them."""
-        selection = self._prepared_target_selection
-        if selection is None:
+        slots = self._selected_build_trees(simulation_target_slots)
+        if slots is None:
             return None
-        trees = set(self._selected_build_trees(simulation_target_slots) or ())
-        if self._mode.elaborates_only and self.args.report_dir is None:
-            trees.update(
-                work_root_for(self.args.work_dir, "sim", handle.selector, variant="elab-only")
-                for handle in selection.handles
-            )
-        if self._standalone_requested():
-            trees.add(work_root_for(self.args.work_dir, "sim", "standalone", variant="sweep"))
-            if self.args.report_dir is None:
-                trees.add(
-                    work_root_for(
-                        self.args.work_dir, "sim", "standalone-sweep", variant="elab-only"
-                    )
-                )
-        return frozenset(trees)
+        if not self._standalone_requested():
+            return slots
+        return slots | {work_root_for(self.args.work_dir, "sim", "standalone", variant="sweep")}
 
     def _next_invocation_dir(self, report_dir: Path) -> Path:
         """Acquire the Simulation producer lock before publishing its directory."""

@@ -7,6 +7,7 @@ import os
 import re
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -15,7 +16,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import booley.flows.sim.build as build_module
-from booley.core.file_lock import acquire_file_lock
+from booley.core import build_paths as bp
+from booley.core.file_lock import LockContentionError, acquire_file_lock, release_file_lock
+from booley.core.timefmt import parse_timestamp, rfc3339_from_epoch
 from booley.flows import job_resources
 from booley.flows.base import SubprocessResult
 from booley.flows.progress_lifecycle import abort_open_progress
@@ -906,23 +909,36 @@ def test_elab_only_lease_wait_is_bounded_by_the_build_timeout(
     assert waited < 30
 
 
+def _watch_fallback_writes(
+    monkeypatch: pytest.MonkeyPatch, tree: Path, check: Callable[[str], None]
+) -> None:
+    orig_mkdir, orig_replace = Path.mkdir, os.replace
+
+    def _mkdir(self: Path, *args: Any, **kwargs: Any) -> None:
+        if self.name.startswith("elab-only-") and self.parent.resolve() == tree.resolve():
+            check("m")
+        orig_mkdir(self, *args, **kwargs)
+
+    def _replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if Path(dst).name == "run.log" and Path(dst).resolve().is_relative_to(tree.resolve()):
+            check("r")
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(Path, "mkdir", _mkdir)
+    monkeypatch.setattr(os, "replace", _replace)
+
+
 def test_elab_only_fallback_leases_and_stamps_its_tree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from contextlib import ExitStack
-
-    from booley.core.build_paths import shared_work_root_lease, work_root_for, work_root_lock_path
-    from booley.core.file_lock import LockContentionError, release_file_lock
-    from booley.core.timefmt import parse_timestamp, rfc3339_from_epoch
-
     (tmp_path / ".booley").mkdir()
     flow = _flow_with_state(tmp_path, ["sim_dut"])
     flow.args.report_dir, flow.args.timeout_ms = None, 100
-    tree = work_root_for(tmp_path, "sim", "sim_dut", variant="elab-only")
-    lock = work_root_lock_path(tree)
+    tree = bp.work_root_for(tmp_path, "sim", "sim_dut", variant="elab-only")
+    lock = bp.work_root_lock_path(tree)
     stamp = lock.with_name(f"{tree.name}.last-used")
     now, observed, stack = time.time(), [], ExitStack()
-    stack.enter_context(shared_work_root_lease(tree, timeout_s=5.0))
+    stack.enter_context(bp.shared_work_root_lease(tree, timeout_s=5.0))
     stamp.write_bytes(f"{rfc3339_from_epoch(now - 20 * 86_400)}\n".encode("ascii"))
 
     def check(kind: str) -> None:
@@ -932,37 +948,15 @@ def test_elab_only_fallback_leases_and_stamps_its_tree(
             acquire_file_lock(h, preserve_contents=True)
         observed.append(kind)
 
-    orig_mkdir, orig_replace = Path.mkdir, os.replace
-    monkeypatch.setattr(
-        Path,
-        "mkdir",
-        lambda s, *a, **k: (
-            s.name.startswith("elab-only-")
-            and s.parent.resolve() == tree.resolve()
-            and check("m"),
-            orig_mkdir(s, *a, **k),
-        )[1],
-    )
-    monkeypatch.setattr(
-        os,
-        "replace",
-        lambda s, d: (
-            Path(d).name == "run.log"
-            and Path(d).resolve().is_relative_to(tree.resolve())
-            and check("r"),
-            orig_replace(s, d),
-        )[1],
-    )
+    _watch_fallback_writes(monkeypatch, tree, check)
     with stack:
         elab_ptr = flow._persist_elab_only_log("sim_dut", "fallback output")
         sweep_ptr = flow._persist_standalone_log("sweep fallback")
     assert observed == ["m", "r"]
     assert elab_ptr.startswith(".booley/build/edalize/sim/sim_dut-elab-only/elab-only-")
-    assert sweep_ptr and sweep_ptr.startswith(
-        ".booley/build/edalize/sim/standalone_sweep-elab-only/"
-    )
-    sweep_tree = work_root_for(tmp_path, "sim", "standalone-sweep", variant="elab-only")
-    s_stamp = work_root_lock_path(sweep_tree).with_name(f"{sweep_tree.name}.last-used")
+    assert sweep_ptr.startswith(".booley/build/edalize/sim/standalone_sweep-elab-only/")
+    s_tree = bp.work_root_for(tmp_path, "sim", "standalone-sweep", variant="elab-only")
+    s_stamp = bp.work_root_lock_path(s_tree).with_name(f"{s_tree.name}.last-used")
     assert abs(parse_timestamp(s_stamp.read_text("ascii").strip()).timestamp() - now) < 60
     with lock.open("a+b") as h:
         acquire_file_lock(h, preserve_contents=True)
@@ -971,3 +965,11 @@ def test_elab_only_fallback_leases_and_stamps_its_tree(
         finally:
             release_file_lock(h)
     assert len(list(tree.glob("elab-only-*"))) == 1
+
+
+def test_elab_only_fallback_handles_obstructed_build_dir(tmp_path: Path) -> None:
+    (tmp_path / ".booley").mkdir()
+    (tmp_path / ".booley" / "build").write_bytes(b"file\n")
+    flow = _flow_with_state(tmp_path, ["sim_dut"])
+    flow.args.report_dir = None
+    assert flow._persist_elab_only_log("sim_dut", "blocked") == ""
