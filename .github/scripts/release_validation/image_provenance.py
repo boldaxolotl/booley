@@ -104,7 +104,6 @@ def validate(
     expected_wheel_sha256: str,
     expected_runtime_base_contract: str,
     expected_standard_substrate_contract: str,
-    expected_recipe: str,
     expected_parent: str,
     expected_revision: str,
     expected_version: str,
@@ -117,7 +116,6 @@ def validate(
         expected_wheel_sha256,
         expected_runtime_base_contract,
         expected_standard_substrate_contract,
-        expected_recipe,
         expected_parent,
         expected_revision,
         expected_version,
@@ -146,24 +144,16 @@ def _expected_labels(
     wheel_sha256: str,
     runtime_base_contract: str,
     standard_substrate_contract: str,
-    recipe: str,
     parent: str,
     revision: str,
     version: str,
     input_hash: str,
 ) -> dict[str, str]:
     return {
-        "io.booley.provenance.schema": "3",
-        "io.booley.artifact.role": "wheel-overlay",
-        "io.booley.artifact.effective-inputs": wheel_source,
         "io.booley.wheel.source-fingerprint": wheel_source,
         "io.booley.wheel.sha256": wheel_sha256,
         "io.booley.runtime-base.contract": runtime_base_contract,
         "io.booley.standard-substrate.contract": standard_substrate_contract,
-        "io.booley.build.recipe-fingerprint": recipe,
-        "io.booley.build.parent-artifact-kind": "registry-digest",
-        "io.booley.build.parent-artifact": parent,
-        "io.booley.build.origin": "registry",
         "org.opencontainers.image.version": version,
         "org.opencontainers.image.revision": revision,
         LABEL_IMAGE_SCHEMA: IMAGE_SCHEMA,
@@ -272,7 +262,6 @@ def main() -> int:
     parser.add_argument("--expected-wheel-sha256", required=True)
     parser.add_argument("--expected-runtime-base-contract", required=True)
     parser.add_argument("--expected-standard-substrate-contract", required=True)
-    parser.add_argument("--expected-recipe", required=True)
     parser.add_argument("--expected-parent", required=True)
     parser.add_argument("--expected-revision", required=True)
     parser.add_argument("--expected-version", required=True)
@@ -288,7 +277,6 @@ def main() -> int:
         expected_wheel_sha256=args.expected_wheel_sha256,
         expected_runtime_base_contract=args.expected_runtime_base_contract,
         expected_standard_substrate_contract=args.expected_standard_substrate_contract,
-        expected_recipe=args.expected_recipe,
         expected_parent=args.expected_parent,
         expected_revision=args.expected_revision,
         expected_version=args.expected_version,

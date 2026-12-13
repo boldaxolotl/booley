@@ -253,8 +253,8 @@ def _coverage_outcome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     project(tmp_path)
     data = tmp_path / ".booley"
-    data.mkdir()
-    (data / "tests.toml").write_text('[sim_0]\ntests = ["reset", "wrap"]\n')
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "tests.toml").write_text('[sim_0]\ntests = ["reset", "wrap"]\n')
     flow = SimulateFlow(coverage_execution=lambda *_args: execution)
     result = flow.execute(
         SimRequest(
@@ -583,9 +583,11 @@ def test_coverage_run_persists_and_emits_custom_sim_metrics(
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     project(tmp_path)
     data = tmp_path / ".booley"
-    data.mkdir()
-    (data / "tests.toml").write_text('[sim_0]\ntests = ["reset", "wrap"]\n', encoding="utf-8")
-    (data / "metrics.toml").write_text(
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "tests.toml").write_text(
+        '[sim_0]\ntests = ["reset", "wrap"]\n', encoding="utf-8"
+    )
+    (data / "config" / "metrics.toml").write_text(
         '[sim_metrics.loop_cycles]\nbetter = "lower"\n[sim_metrics.ipc]\nbetter = "higher"\n'
         '[sim_metrics.queue]\nbetter = "lower"\n',
         encoding="utf-8",

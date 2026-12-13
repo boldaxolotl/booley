@@ -40,9 +40,10 @@ def _isolated_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def write_config(root: Path, text: str) -> None:
-    """Write ``root/booley.toml``, creating *root*."""
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "booley.toml").write_bytes(text.encode("utf-8"))
+    """Write ``root/config/booley.toml``, creating its parent directory."""
+    config = root / "config"
+    config.mkdir(parents=True, exist_ok=True)
+    (config / "booley.toml").write_bytes(text.encode("utf-8"))
 
 
 @pytest.fixture
@@ -99,7 +100,7 @@ class TestBooleyToml:
         else:
             monkeypatch.delenv("BOOLEY_DIR", raising=False)
             value = project_d.as_posix() if spelling == "absolute" else "custom_project"
-        write_config(tmp_path, f'[project]\ndir = "{value}"\n')
+        (tmp_path / "booley.toml").write_bytes(f'[project]\ndir = "{value}"\n'.encode())
 
         with pytest.raises(BooleyLayoutError) as exc_info:
             BooleyPaths.from_ambient(start)
@@ -112,7 +113,7 @@ class TestBooleyToml:
     def test_malformed_toml_falls_through(self, tmp_path: Path, monkeypatch):
         """Broken booley.toml should fall through to step 2."""
         monkeypatch.delenv("BOOLEY_DIR", raising=False)
-        write_config(tmp_path, "INVALID{{{")
+        (tmp_path / "booley.toml").write_bytes(b"INVALID{{{")
         sibling = tmp_path / ".booley"
         write_config(sibling, "# Project\n")
 
@@ -122,7 +123,8 @@ class TestBooleyToml:
         clean_a = tmp_path / "project_a" / ".booley"
         clean_a.mkdir(parents=True)
         bad_b = tmp_path / "project_b"
-        write_config(bad_b, '[project]\ndir = "state"\n')
+        bad_b.mkdir()
+        (bad_b / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
         monkeypatch.chdir(bad_b)
         monkeypatch.setenv("BOOLEY_DIR", str(clean_a))
 
@@ -139,7 +141,7 @@ class TestBooleyToml:
         monkeypatch.setenv("BOOLEY_DIR", str(state))
         assert BooleyPaths.from_ambient().checkout_dir == state.resolve()
 
-        write_config(repo, '[project]\ndir = "state"\n')
+        (repo / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
         with pytest.raises(BooleyLayoutError, match=r"\[project\]\.dir"):
             BooleyPaths.from_ambient()
 
@@ -151,13 +153,13 @@ class TestBooleyToml:
             monkeypatch.delenv("BOOLEY_DIR", raising=False)
             dot_booley = tmp_path / ".booley"
             write_config(dot_booley, '[project]\ndir = "state"\n')
-            toml_path = dot_booley / "booley.toml"
+            toml_path = dot_booley / "config" / "booley.toml"
             with pytest.raises(BooleyLayoutError) as exc_info:
                 BooleyPaths.from_ambient(tmp_path)
         else:
             external = tmp_path / "external_state"
             write_config(external, '[project]\ndir = "state"\n')
-            toml_path = external / "booley.toml"
+            toml_path = external / "config" / "booley.toml"
             monkeypatch.setenv("BOOLEY_DIR", str(external))
             with pytest.raises(BooleyLayoutError) as exc_info:
                 BooleyPaths.from_ambient()
@@ -217,7 +219,7 @@ class TestSourceCheckoutRefusal:
             BooleyPaths.from_ambient()
 
     def test_source_checkout_guard_precedes_unrelated_ancestor_layout(self, tmp_path):
-        write_config(tmp_path, '[project]\ndir = "state"\n')
+        (tmp_path / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
         source = tmp_path / "framework"
         init_repo(source)
         (source / "pyproject.toml").write_bytes(b"[tool.booley]\nsource_checkout = true\n")
@@ -446,13 +448,17 @@ def test_home_watcher_state_is_not_adopted_even_with_dotfiles_repository(
 ) -> None:
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     ancestor = tmp_path / ".booley"
-    ancestor.mkdir()
-    (ancestor / "booley.toml").write_bytes(b"# actual Project\n")
+    write_config(ancestor, "# actual Project\n")
     home = tmp_path / "user"
     init_repo(home)
     (home / ".booley").mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     assert BooleyPaths.from_ambient(home).checkout_dir == ancestor
+
+    # An old-layout ancestor above a non-project ~/.booley is still validated and refused.
+    (ancestor / "booley.toml").write_bytes(b"# old layout\n")
+    with pytest.raises(OldBooleyLayoutError):
+        BooleyPaths.from_ambient(home)
 
 
 def _separate_git_dir_project(tmp_path: Path) -> Path:
@@ -470,13 +476,14 @@ def _old_layout_start(
 ) -> tuple[Callable[[], BooleyPaths], Path, list[str]]:
     """Return (resolve, the old Booley Directory, its old paths) for one selection *case*."""
     isolate_git(tmp_path, monkeypatch)
-    old = [".runtime/sim-runs/", "measurements/"]
+    old = [".runtime/sim-runs/", "measurements/", "metrics.toml"]
     if case == "linked-worktree-main":
         main = main_project(tmp_path)
         worktree = snapshot(main)
         booley = main / ".booley"
         (booley / ".runtime" / "sim-runs").mkdir(parents=True)
         (booley / "measurements").mkdir()
+        (booley / "metrics.toml").write_bytes(b"")
         # The worktree's Common state routes to main, so its own old names are not read.
         (worktree / ".booley" / "measurements").mkdir()
         return (lambda: BooleyPaths.for_checkout(worktree)), booley, old
@@ -508,6 +515,7 @@ def _old_layout_start(
         start = project
     (booley / ".runtime" / "sim-runs").mkdir(parents=True)
     (booley / "measurements").mkdir()
+    (booley / "metrics.toml").write_bytes(b"")
     return (lambda: BooleyPaths.from_ambient(start)), booley, old
 
 
@@ -547,6 +555,8 @@ def test_layout_classification_ignores_home_state_and_fresh_checkouts(
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     home = tmp_path / "user"
     (home / ".booley" / ".runtime" / "sim-runs").mkdir(parents=True)
+    (home / ".booley" / "common").mkdir(parents=True)
+    (home / ".booley" / "build").mkdir(parents=True)
     (home / "src").mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     with pytest.raises(FileNotFoundError):
@@ -555,6 +565,17 @@ def test_layout_classification_ignores_home_state_and_fresh_checkouts(
     monkeypatch.setenv("BOOLEY_DIR", "../.booley")  # the same home state, spelled relative
     booley_dir_module.require_supported_layout(home / "src")
     monkeypatch.delenv("BOOLEY_DIR")
+
+    # An old-layout Project at ~/.booley is refused like any other old-layout Project.
+    (home / ".booley" / "booley.toml").write_bytes(b"")
+    with pytest.raises(OldBooleyLayoutError) as home_old:
+        BooleyPaths.from_ambient(home / "src")
+    assert "booley.toml" in home_old.value.remaining
+    (home / ".booley" / "booley.toml").unlink()
+    shutil.rmtree(home / ".booley" / ".runtime")
+    # A current-layout Project at ~/.booley/config/booley.toml is accepted.
+    write_config(home / ".booley", "")
+    assert BooleyPaths.from_ambient(home / "src").checkout_dir == (home / ".booley").resolve()
 
     project = tmp_path / "project"
     booley = project / ".booley"
@@ -606,6 +627,44 @@ def test_half_moved_layout_names_the_paths_left(
     error = booley_layout.old_layout_error(booley)
     assert error is not None and error.moved == ("common",)
     assert "half-moved" in str(error) and "reviews/" in str(error)
+
+
+def test_linked_worktree_pre_move_branch_refuses_with_rebase_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A linked worktree on a pre-move branch refuses with rebase advice; post-move keeps steps."""
+    isolate_git(tmp_path, monkeypatch)
+    main = main_project(tmp_path)
+    worktree = snapshot(main)
+    wt_booley = worktree / ".booley"
+
+    # Pre-move branch: old .booley/booley.toml, no config/booley.toml.
+    shutil.rmtree(wt_booley / "config")
+    (wt_booley / "booley.toml").write_bytes(b"")
+    with pytest.raises(OldBooleyLayoutError) as pre_move:
+        BooleyPaths.for_checkout(worktree)
+    assert pre_move.value.linked_worktree_rebase is True
+    assert "rebase" in str(pre_move.value).lower()
+    assert "booley.toml" in pre_move.value.remaining
+
+    # Post-move branch with only old Build state: normal refusal, no rebase message.
+    (wt_booley / "booley.toml").unlink()
+    write_config(wt_booley, "")
+    (wt_booley / "flow-reports").mkdir()
+    with pytest.raises(OldBooleyLayoutError) as build_only:
+        BooleyPaths.for_checkout(worktree)
+    assert build_only.value.linked_worktree_rebase is False
+    assert "rebase" not in str(build_only.value).lower()
+    assert "flow-reports/" in build_only.value.remaining
+
+    # Migrated branch with current config plus an untracked old config file: actionable, not rebase.
+    shutil.rmtree(wt_booley / "flow-reports")
+    (wt_booley / "metrics.toml").write_bytes(b"")
+    with pytest.raises(OldBooleyLayoutError) as migrated_leftover:
+        BooleyPaths.for_checkout(worktree)
+    assert migrated_leftover.value.linked_worktree_rebase is False
+    assert "rebase" not in str(migrated_leftover.value).lower()
+    assert "metrics.toml" in migrated_leftover.value.remaining
 
 
 def test_embedded_booley_source_checkout_is_refused(
@@ -736,7 +795,8 @@ class TestBooleyPaths:
         with pytest.raises(SourceCheckoutProjectError):
             ctor(source_checkout)
         bad = tmp_path / "bad"
-        write_config(bad, '[project]\ndir = "state"\n')
+        bad.mkdir()
+        (bad / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
         with pytest.raises(BooleyLayoutError, match=r"\[project\]\.dir"):
             ctor(bad)
 
@@ -794,7 +854,7 @@ class TestBooleyPaths:
         isolate_git(tmp_path, monkeypatch)
         enclosing = tmp_path / "enclosing"
         init_repo(enclosing)
-        write_config(enclosing, '[project]\ndir = "state"\n')
+        (enclosing / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
         nested = enclosing / "sub"
         (nested / ".booley").mkdir(parents=True)
         assert BooleyPaths.for_checkout(nested).common_dir == (nested / ".booley").resolve()

@@ -198,7 +198,8 @@ def test_build_failure_names_project_paths(
     pytest.importorskip("edalize")
     project = tmp_path / "project"
     state = _write_runtime_input_project(project)
-    (state / "tests.toml").write_text('[sim]\ntests = ["t"]\n', encoding="utf-8")
+    (state / "config").mkdir(parents=True, exist_ok=True)
+    (state / "config" / "tests.toml").write_text('[sim]\ntests = ["t"]\n', encoding="utf-8")
     core = "src/acme_lib_runtime_input_1/tb.sv"
     printed = [line.format(core=core) for line in lines]
     put_failing_iverilog_on_path(tmp_path, monkeypatch, printed)
@@ -224,7 +225,8 @@ def test_runtime_failure_names_project_paths(tmp_path: Path, monkeypatch: pytest
     pytest.importorskip("edalize")
     project = tmp_path / "project"
     state = _write_runtime_input_project(project)
-    (state / "tests.toml").write_text('[sim]\ntests = ["t"]\n', encoding="utf-8")
+    (state / "config").mkdir(parents=True, exist_ok=True)
+    (state / "config" / "tests.toml").write_text('[sim]\ntests = ["t"]\n', encoding="utf-8")
     raw = "src/acme_lib_runtime_input_1/tb.sv"
     fake_bin = _write_fake_icarus_tools(tmp_path)
     _write_vvp(fake_bin, raw)  # a vvp that fails naming the build-tree file

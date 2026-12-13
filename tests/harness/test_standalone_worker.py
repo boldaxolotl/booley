@@ -188,10 +188,10 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     monkeypatch.delenv("_BOOLEY_CLI_INVOCATION_ORIGIN", raising=False)
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     root = tmp_path / "proj"
-    tools = root / ".booley" / "mcp_tools"
+    tools = root / ".booley" / "config" / "mcp_tools"
     tools.mkdir(parents=True)
     # The default CLI is named so a Specialist resolves one inside a container too.
-    (root / ".booley" / "booley.toml").write_text(
+    (root / ".booley" / "config" / "booley.toml").write_text(
         '[agent]\ndefault = "claude"\n', encoding="utf-8"
     )
     (tools / "stub_flow.py").write_text(STUB_FLOW, encoding="utf-8")
@@ -364,10 +364,10 @@ def test_specialist_job_survives_its_submitter_with_worktree_settings(
         encoding="utf-8",
     )
     worktree = project.parent / "worktree"
-    tools = worktree / ".booley" / "mcp_tools"
+    tools = worktree / ".booley" / "config" / "mcp_tools"
     tools.mkdir(parents=True)
     (tools / "stub_specialist.py").write_text(STUB_SPECIALIST, encoding="utf-8")
-    (worktree / ".booley" / "booley.toml").write_text(
+    (worktree / ".booley" / "config" / "booley.toml").write_text(
         '[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\n'
         '[agent.auth]\nclaude = "subscription"\n[models]\nreviewer = "claude-pinned-test"\n',
         encoding="utf-8",
@@ -411,8 +411,8 @@ def test_specialist_job_survives_its_submitter_with_worktree_settings(
 def bad_models_worktree(project: Path) -> Path:
     """A checkout whose ``[models]`` pins a model no Agent CLI owns."""
     worktree = project.parent / "bad-models"
-    (worktree / ".booley").mkdir(parents=True)
-    (worktree / ".booley" / "booley.toml").write_text(
+    (worktree / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (worktree / ".booley" / "config" / "booley.toml").write_text(
         '[agent]\ndefault = "claude"\n\n[models]\nreviewer = "bogus"\n', encoding="utf-8"
     )
     return worktree

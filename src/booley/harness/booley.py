@@ -1595,7 +1595,7 @@ def _load_mcp_tool_class(info: McpToolInfo) -> type | None:
     """Import the module behind a discovered endpoint.
 
     Built-in paths include their canonical package. Project-defined endpoints
-    are absolute files below ``.booley/mcp_tools``.
+    are absolute files below ``.booley/config/mcp_tools``.
     """
     import importlib
     import importlib.util

@@ -99,8 +99,8 @@ def test_gateway_policy_rejects_invalid_config_without_echoing_secrets(environ, 
 def test_gateway_handoff_reaches_loaded_agent_settings(gateway_container, tmp_path, toml):
     """The MCP server's toml-only loader must see the env-only policy, with no CLI record."""
     project = tmp_path / "project"
-    (project / ".booley").mkdir(parents=True)
-    (project / ".booley" / "booley.toml").write_bytes(toml)
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (project / ".booley" / "config" / "booley.toml").write_bytes(toml)
     gateway_container.setenv("BOOLEY_PRIMARY_AUTH", "gateway")
 
     settings = agent_config.load_agent_settings(project)
@@ -161,8 +161,8 @@ def test_gateway_policy_is_not_honored_outside_a_sandbox(gateway_container, tmp_
     gateway_container.setenv("BOOLEY_AGENT_CLIS", "claude=api_key,codex=gateway")
     gateway_container.setenv("BOOLEY_PRIMARY_AUTH", "api_key")
     project = tmp_path / "project"
-    (project / ".booley").mkdir(parents=True)
-    (project / ".booley" / "booley.toml").write_bytes(b"[agent]\n")
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (project / ".booley" / "config" / "booley.toml").write_bytes(b"[agent]\n")
 
     # The host reads neither the record nor the hand-off from its own environment.
     settings = agent_config.load_agent_settings(project)

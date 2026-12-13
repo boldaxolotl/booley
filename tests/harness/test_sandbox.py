@@ -41,7 +41,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for key in (*_AGENT_ENV_KEYS, *auth_token.CREDENTIAL_ENV_KEYS):
         monkeypatch.delenv(key, raising=False)
     root = tmp_path / "project"
-    (root / ".booley").mkdir(parents=True)
+    (root / ".booley" / "config").mkdir(parents=True)
     return root
 
 
@@ -68,7 +68,7 @@ def test_docker_mount_path_keeps_a_unc_share() -> None:
 
 
 def test_shell_argv_runs_a_hardened_throwaway_container(project: Path) -> None:
-    (project / ".booley" / "booley.toml").write_text(
+    (project / ".booley" / "config" / "booley.toml").write_text(
         '[project]\nname = "configured-project"\n', encoding="utf-8"
     )
     runner = _runner(project)
@@ -129,7 +129,7 @@ def test_networked_shell_uses_an_authenticated_proxy_and_releases_it(
     # Private: the proxy binds 0.0.0.0 and no public entry takes a stand-in for it.
     monkeypatch.setattr(sandbox, "_load_egress_proxy_class", lambda: FakeProxy)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
-    (project / ".booley" / "booley.toml").write_text(
+    (project / ".booley" / "config" / "booley.toml").write_text(
         '[agent.auth]\nclaude = "api_key"\n', encoding="utf-8"
     )
     runner = _runner(project, needs_network=True)
@@ -257,7 +257,9 @@ def test_shell_forwards_only_the_credentials_the_project_permits(
     for app, token in getattr(spec, "stored", {}).items():
         auth_token.store_token(token, app)
     _write_logins()
-    (project / ".booley" / "booley.toml").write_text(spec.toml, encoding="utf-8", newline="\n")
+    (project / ".booley" / "config" / "booley.toml").write_text(
+        spec.toml, encoding="utf-8", newline="\n"
+    )
     runner = _runner(project)
 
     argv = runner.ephemeral_argv(["true"], tty=False)

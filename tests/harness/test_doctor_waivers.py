@@ -13,7 +13,9 @@ from tests.harness.setup.hook_shim_support import install_old_hooks
 
 
 def _write(tmp_path, body: str) -> None:
-    (tmp_path / "doctor-waivers.toml").write_text(body, encoding="utf-8", newline="\n")
+    path = tmp_path / "config" / "doctor-waivers.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8", newline="\n")
 
 
 def test_exact_subject_beats_check_wide_waiver(tmp_path):

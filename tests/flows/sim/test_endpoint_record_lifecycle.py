@@ -95,8 +95,8 @@ def _hook_project(tmp_path, commands, live_commands):
     project.mkdir()
     init_repo(project)
     config = project / ".booley"
-    config.mkdir()
-    (config / "booley.toml").write_text(
+    (config / "config").mkdir(parents=True, exist_ok=True)
+    (config / "config" / "booley.toml").write_text(
         "[flows.sim]\npre_run_commands = "
         + json.dumps(commands if live_commands is None else live_commands)
         + "\n"
@@ -356,8 +356,8 @@ def _coverage_cli_project(
     init_repo(tmp_path)
     project(tmp_path, ("verilator",) * targets)
     data = tmp_path / ".booley"
-    data.mkdir()
-    (data / "tests.toml").write_text(
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "tests.toml").write_text(
         "".join(f'[sim_{index}]\ntests = ["half"]\n' for index in range(targets))
     )
     return _simulation_record_cli_args(
@@ -872,7 +872,9 @@ def test_ordinary_partial_failure_keeps_report_counts_separate(tmp_path, monkeyp
     from booley.flows.sim.request import SimRequest
 
     project, flow = _ordinary_public_hook_fixture(tmp_path, monkeypatch)
-    (project / ".booley/tests.toml").write_text('[sim_a]\ntests = ["a"]\n[sim_b]\ntests = ["a"]\n')
+    (project / ".booley/config/tests.toml").write_text(
+        '[sim_a]\ntests = ["a"]\n[sim_b]\ntests = ["a"]\n'
+    )
     original_run = SimulationRecord.run
     returned = []
 
@@ -980,7 +982,7 @@ def _three_target_coverage_origin(tmp_path, monkeypatch):
     core.write_text(
         core.read_text() + target.replace("sim_0:", "sim_1:") + target.replace("sim_0:", "sim_2:")
     )
-    (tmp_path / ".booley/tests.toml").write_text(
+    (tmp_path / ".booley/config/tests.toml").write_text(
         '[sim_0]\ntests=["reset"]\n[sim_1]\ntests=["reset"]\n[sim_2]\ntests=["reset"]\n'
     )
     return reports
@@ -1167,10 +1169,11 @@ def _ordinary_public_hook_fixture(tmp_path, monkeypatch):
     )
 
     project, _source = _write_stale_compiler_fixture(tmp_path)
-    (project / ".booley/booley.toml").write_text(
+    (project / ".booley/config").mkdir(parents=True, exist_ok=True)
+    (project / ".booley/config/booley.toml").write_text(
         "[flows.sim]\npre_run_commands = " + json.dumps(["echo public-hook"]) + "\n"
     )
-    (project / ".booley/tests.toml").write_text('[sim_a]\ntests = ["a", "b"]\n')
+    (project / ".booley/config/tests.toml").write_text('[sim_a]\ntests = ["a", "b"]\n')
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
     flow = adapter_call(SimulateFlow())
@@ -1189,7 +1192,7 @@ def test_public_ordinary_prepared_endpoint_reports_each_shared_build_launch(
 ):
     project, flow = _ordinary_public_hook_fixture(tmp_path, monkeypatch)
     command = "echo public-hook; echo public-err >&2" + ("; exit 7" if hook_exit else "")
-    (project / ".booley/booley.toml").write_text(
+    (project / ".booley/config/booley.toml").write_text(
         f"[flows.sim]\npre_run_commands = {json.dumps([command])}\n"
     )
     result = flow.execute_cli(
@@ -1707,7 +1710,7 @@ def test_simulation_record_report_records_tools_by_target(tmp_path, monkeypatch,
         request = SimRequest(target="sim_0", work_dir=tmp_path, coverage=True, report_dir=reports)
     else:
         project, flow = _ordinary_public_hook_fixture(tmp_path, monkeypatch)
-        (project / ".booley/tests.toml").write_text(
+        (project / ".booley/config/tests.toml").write_text(
             '[sim_a]\ntests = ["a"]\n[sim_b]\ntests = ["a"]\n'
         )
         reports = tmp_path / "reports"
@@ -1726,7 +1729,9 @@ def test_partial_simulation_record_planning_keeps_known_and_unknown_tools(tmp_pa
     from booley.flows.sim.request import SimRequest
 
     project, flow = _ordinary_public_hook_fixture(tmp_path, monkeypatch)
-    (project / ".booley/tests.toml").write_text('[sim_a]\ntests = ["a"]\n[sim_b]\ntests = ["a"]\n')
+    (project / ".booley/config/tests.toml").write_text(
+        '[sim_a]\ntests = ["a"]\n[sim_b]\ntests = ["a"]\n'
+    )
     original = flow._ordinary_simulation_record_plan
 
     def plan(planned, *args, **kwargs):

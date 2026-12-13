@@ -41,8 +41,8 @@ class TestProjectSandboxImage:
     )
     def test_selects_the_generated_image(self, tmp_path, toml):
         booley_dir = tmp_path / ".booley"
-        booley_dir.mkdir()
-        (booley_dir / "booley.toml").write_text(toml, encoding="utf-8")
+        (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+        (booley_dir / "config" / "booley.toml").write_text(toml, encoding="utf-8")
 
         assert pi.project_sandbox_image(tmp_path) == pi.project_image_name(tmp_path)
 

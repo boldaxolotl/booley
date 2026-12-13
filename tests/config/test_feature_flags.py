@@ -15,8 +15,8 @@ from booley.harness.setup import readiness
 
 def _project(root: Path) -> Path:
     booley_dir = root / ".booley"
-    booley_dir.mkdir(parents=True)
-    (booley_dir / "booley.toml").write_bytes(b'[project]\nname = "unit"\n')
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_bytes(b'[project]\nname = "unit"\n')
     return booley_dir
 
 
@@ -58,7 +58,7 @@ def test_unregistered_enable_name_fails_configuration_loading(
     root.mkdir()
     booley_dir = write_project(root)
     feature_flags.enable(booley_dir, "test-flag")
-    toml = booley_dir / "booley.toml"
+    toml = booley_dir / "config" / "booley.toml"
     toml.write_bytes(toml.read_bytes().replace(b'["test-flag"]', b'["ghost"]'))
     outside = tmp_path / "outside"
     outside.mkdir()

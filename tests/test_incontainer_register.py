@@ -69,6 +69,7 @@ def first_run(tmp_path_factory, monkeypatch):
         tmp_path_factory.mktemp(name)
         for name in ("home", "project", "booley-caf\u00e9-\U0001f600")
     )
+    (booley / "config").mkdir(parents=True, exist_ok=True)
     monkeypatch.chdir(project)
     for name, value in (("PWD", project), ("HOME", home), ("BOOLEY_DIR", booley)):
         monkeypatch.setenv(name, str(value))
@@ -262,9 +263,9 @@ def test_ensure_t3_server_registers_the_project_under_its_name(
     status, adds, renames, title, lines = expected
     project, booley = tmp_path / "work", tmp_path / ".booley"
     project.mkdir()
-    booley.mkdir()
+    (booley / "config").mkdir(parents=True, exist_ok=True)
     if name:
-        (booley / "booley.toml").write_bytes(f'[project]\nname = "{name}"\n'.encode())
+        (booley / "config" / "booley.toml").write_bytes(f'[project]\nname = "{name}"\n'.encode())
     monkeypatch.setenv("BOOLEY_DIR", str(booley))
     registrations = {str(project): registered} if registered else {}
     volume = tmp_path / "t3-volume"
@@ -290,8 +291,8 @@ def test_t3_code_keeps_its_state_under_the_projects_base_dir(
 ):
     volume, alias = tmp_path / "t3-volume", tmp_path / "t3-alias"
     volume.mkdir()
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "chip"\n')
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_bytes(b'[project]\nname = "chip"\n')
     monkeypatch.setattr(reg, "T3_BASE_DIR", str(volume))  # a host test has no volume mount
     monkeypatch.setenv("BOOLEY_T3_BASE_DIR", str(alias))
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
@@ -698,7 +699,7 @@ def test_a_gated_skill_is_linked_only_while_its_project_enables_its_flag(
     _skills(earlier.parent, gated)
     link.unlink()
     link.symlink_to(earlier)
-    (first_run.booley_dir / "booley.toml").write_bytes(b"")
+    (first_run.booley_dir / "config" / "booley.toml").write_bytes(b"")
 
     assert reg.deploy_skills("claude", tmp_path) == 0
     assert [path.name for path in link.parent.iterdir()] == ["booley-a"]
@@ -1835,7 +1836,7 @@ def _host_login_body(app: str) -> str:
 def test_sandbox_login_cleans_copied_login_once_and_keeps_in_sandbox_login(
     app: str, first_run, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    home, booley_toml = first_run.home, first_run.booley_dir / "booley.toml"
+    home, booley_toml = first_run.home, first_run.booley_dir / "config" / "booley.toml"
     booley_toml.write_bytes(b"")
     _multi_cli_start(
         monkeypatch, app=app, record=f"{app}=subscription", primary_auth="subscription"
@@ -1876,7 +1877,7 @@ def test_sandbox_login_cleans_copied_login_once_and_keeps_in_sandbox_login(
 def test_sandbox_login_leaves_visitor_policy_untouched(
     app: str, first_run, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    home, booley_toml = first_run.home, first_run.booley_dir / "booley.toml"
+    home, booley_toml = first_run.home, first_run.booley_dir / "config" / "booley.toml"
     booley_toml.write_bytes(b"")
     login = auth_token.subscription_creds_path(app, home=home)
     login.parent.mkdir(parents=True, exist_ok=True)
@@ -1893,7 +1894,7 @@ def test_post_signin_applies_claude_first_run_settings_without_overwriting_exist
     first_run, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     home = first_run.home
-    (first_run.booley_dir / "booley.toml").write_bytes(b"")
+    (first_run.booley_dir / "config" / "booley.toml").write_bytes(b"")
     _multi_cli_start(
         monkeypatch, app="claude", record="claude=subscription", primary_auth="subscription"
     )
@@ -1951,10 +1952,10 @@ def test_dashboard_and_t3_startup_use_booley_paths_and_make_directories(
     from booley.core.directories import run_roots
 
     other, project = tmp_path / "other", tmp_path / "target"
-    (other / ".booley").mkdir(parents=True)
-    (project / ".booley").mkdir(parents=True)
-    (other / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "other"\n')
-    (project / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "target"\n')
+    (other / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (other / ".booley" / "config" / "booley.toml").write_bytes(b'[project]\nname = "other"\n')
+    (project / ".booley" / "config" / "booley.toml").write_bytes(b'[project]\nname = "target"\n')
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     t3 = _t3_code(monkeypatch, volume=tmp_path / "t3-volume")

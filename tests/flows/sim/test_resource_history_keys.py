@@ -83,7 +83,7 @@ def test_sim_history_keys_name_variants_not_seeds(
 ) -> None:
     booley_dir = flow_project / ".booley"
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
-    (booley_dir / "tests.toml").write_text(_TESTS_TOML, encoding="utf-8")
+    (booley_dir / "config" / "tests.toml").write_text(_TESTS_TOML, encoding="utf-8")
     reports = tmp_path / "reports"
     initial_bytes = _source_bytes(flow_project)
 
@@ -129,7 +129,7 @@ def test_request_maps_to_recorded_keys(
     selectors = ("first+slow@1", "first+fast")
     selection: dict[str, Any] = {"mode": SimulationMode.ELAB_ONLY}
     if not elab_only:
-        (booley_dir / "tests.toml").write_text(_TESTS_TOML, encoding="utf-8")
+        (booley_dir / "config" / "tests.toml").write_text(_TESTS_TOML, encoding="utf-8")
         selection = {"test": selectors}
 
     result = SimulateFlow().execute(
@@ -271,8 +271,8 @@ def test_cocotb_requests_batch_runs_except_under_coverage(tmp_path: Path) -> Non
     """Cocotb batches Test Runs of one seed per process; coverage runs each alone."""
     from booley.flows.job_estimates import phase_keys, sim_job_request
 
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley" / "tests.toml").write_text(
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "tests.toml").write_text(
         '[sim]\ntests = ["alpha", "beta"]\n', encoding="utf-8", newline="\n"
     )
     plan = load_target_test_plan(tmp_path, "sim", identity="sim", adapter="cocotb")

@@ -34,8 +34,8 @@ def _junction(link: Path, target: Path) -> None:
 
 def _project(root: Path) -> Path:
     root.mkdir()
-    (root / ".booley").mkdir()
-    (root / ".booley" / "booley.toml").write_bytes(b"")
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley" / "config" / "booley.toml").write_bytes(b"")
     return root
 
 

@@ -1107,7 +1107,7 @@ def test_resume_from_simulation_json_locks_finalizes_verifies_and_skips_complete
     assert _read_json(sim_json)["complete"] is False
 
     # Frozen workload mismatch is refused before running any pending item.
-    tests_toml = tmp_path / ".booley/tests.toml"
+    tests_toml = tmp_path / ".booley/config/tests.toml"
     saved_toml = tests_toml.read_bytes()
     tests_toml.write_bytes(b'[sim]\ntests = ["t0", "t1", "t2"]\n')
     try:

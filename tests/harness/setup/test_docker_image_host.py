@@ -6,7 +6,6 @@ import pytest
 
 from booley.runtime.images import build_execution
 from booley.runtime.images.image_lifecycle import ImageLifecycleError
-from booley.runtime.images.image_provenance import LABEL_ARTIFACT_ROLE
 from tests.harness.setup.test_docker_image import (
     _checkout_template,  # noqa: F401  (fixture)
     _failure,
@@ -71,7 +70,9 @@ def test_local_build_streams_docker_output_as_utf8(
 ) -> None:
     # An unclosed output pipe fails the test too: ``filterwarnings`` makes it an error.
     # The answered build leaves no image behind, so the lifecycle stops after streaming it.
-    docker.answer("build", f"{LABEL_ARTIFACT_ROLE}=wheel-overlay", stdout=output)
+    docker.answer(
+        "build", str(source_checkout / "src/booley/data/docker/Dockerfile.wheel"), stdout=output
+    )
 
     with pytest.raises(ImageLifecycleError, match="produced no image"):
         _host_build(monkeypatch, source_checkout, force=force, verbose=True)

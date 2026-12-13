@@ -979,8 +979,8 @@ def test_linter_outcome_grades_the_run(
     state_path = tmp_path / "state.json"
     monkeypatch.setenv("BOOLEY_STATE_FILE", str(state_path))
     if knob:
-        (tmp_path / ".booley").mkdir()
-        (tmp_path / ".booley/booley.toml").write_text(_NON_BLOCKING_KNOB, encoding="utf-8")
+        (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+        (tmp_path / ".booley/config/booley.toml").write_text(_NON_BLOCKING_KNOB, encoding="utf-8")
 
     result, _ = run_lint(process)
 

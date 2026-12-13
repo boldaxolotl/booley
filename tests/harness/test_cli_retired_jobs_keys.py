@@ -19,8 +19,8 @@ def _project(root: Path, toml: str = JOBS) -> Path:
     """A Git Project with one Booley Directory holding *toml*."""
     root.mkdir(parents=True)
     run_bounded_child(["git", "init", "-q", "-b", "main", str(root)], check=True)
-    (root / ".booley").mkdir()
-    (root / ".booley" / "booley.toml").write_bytes(toml.encode())
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley" / "config" / "booley.toml").write_bytes(toml.encode())
     return root
 
 
@@ -90,8 +90,8 @@ def test_a_linked_worktree_copy_is_not_read(
     )  # fmt: skip
     worktree = tmp_path / "wt"
     run_bounded_child(["git", "-C", str(main), "worktree", "add", "-q", str(worktree)], check=True)
-    (worktree / ".booley").mkdir(exist_ok=True)
-    (worktree / ".booley" / "booley.toml").write_bytes(JOBS.encode())
+    (worktree / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (worktree / ".booley" / "config" / "booley.toml").write_bytes(JOBS.encode())
     place(monkeypatch, RuntimeLocation.HOST)
 
     assert _run(worktree, monkeypatch, "resources") == 0

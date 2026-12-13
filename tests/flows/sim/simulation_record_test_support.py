@@ -1433,11 +1433,15 @@ def _facts(
     root: Path, *, cocotb: bool, preview_names: tuple[str, ...] = ("count", "reset")
 ) -> tuple[TargetHandle, TargetInspection, SimulationPreview]:
     project = root / ".booley"
-    project.mkdir()
+    (project / "config").mkdir(parents=True)
     if not (root / ".git").exists():
         init_repo(root)
-    (project / "booley.toml").write_text("[flows.sim]\nrun_cwd = '.'\n", encoding="utf-8")
-    (project / "tests.toml").write_text('[sim]\ntests = ["reset", "count"]\n', encoding="utf-8")
+    (project / "config" / "booley.toml").write_text(
+        "[flows.sim]\nrun_cwd = '.'\n", encoding="utf-8"
+    )
+    (project / "config" / "tests.toml").write_text(
+        '[sim]\ntests = ["reset", "count"]\n', encoding="utf-8"
+    )
     source = root / ("test_counter.py" if cocotb else "tb.sv")
     source.write_text("# cocotb\n" if cocotb else "module tb; endmodule\n", encoding="utf-8")
     if cocotb:
@@ -1563,15 +1567,15 @@ def _coverage_simulation_record_plan(
     if runtime_input:
         _coverage_runtime_input(root)
     project_data = root / ".booley"
-    project_data.mkdir()
-    (project_data / "booley.toml").write_text(
+    (project_data / "config").mkdir(parents=True)
+    (project_data / "config" / "booley.toml").write_text(
         "[flows.sim]\npre_run_commands = "
         + json.dumps(pre_sim_commands)
         + (f"\nrun_cwd = {json.dumps(run_cwd)}" if run_cwd else "")
         + "\n",
         encoding="utf-8",
     )
-    (project_data / "tests.toml").write_text(
+    (project_data / "config" / "tests.toml").write_text(
         '[sim_0]\ntests = ["reset", "wrap"]\n', encoding="utf-8"
     )
     prepared = prepare_coverage_invocation(CoverageInvocationRequest(("sim_0",)), context)
@@ -1965,8 +1969,10 @@ def coverage_invocation(tmp_path, monkeypatch, *, prepare=None) -> CoverageInvoc
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     (prepare or project)(tmp_path)
     data = tmp_path / ".booley"
-    data.mkdir()
-    (data / "tests.toml").write_text('[sim_0]\ntests = ["reset", "wrap"]\n', encoding="utf-8")
+    (data / "config").mkdir(parents=True)
+    (data / "config" / "tests.toml").write_text(
+        '[sim_0]\ntests = ["reset", "wrap"]\n', encoding="utf-8"
+    )
     reports = tmp_path / "reports"
     flow = SimulateFlow(coverage_execution=lambda _handle, _options, _cmds: NativeExecution())
     request = SimRequest(target="sim_0", work_dir=tmp_path, coverage=True, report_dir=reports)

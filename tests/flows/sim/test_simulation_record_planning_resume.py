@@ -57,8 +57,8 @@ def test_run_directory_parser_rejects_an_unclosed_format_field() -> None:
 
 
 def test_pre_sim_build_access_is_strict(tmp_path: Path) -> None:
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley/booley.toml").write_text(
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley/config/booley.toml").write_text(
         '[flows.sim]\npre_sim_build_access = "unsafe"\n', encoding="utf-8"
     )
     with pytest.raises(ValueError, match="pre_sim_build_access"):

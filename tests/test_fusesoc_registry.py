@@ -154,10 +154,11 @@ class TestDiscovery:
     def test_booley_directory_cores_are_not_a_core_root(self, tmp_path: Path, config: str | None):
         core = _write_core(tmp_path / "ip")
         _write_core(
-            tmp_path / ".booley" / "cores", _CORE_TEXT.replace("::demo_core:0", "::stealth:0")
+            tmp_path / ".booley" / "config" / "cores",
+            _CORE_TEXT.replace("::demo_core:0", "::stealth:0"),
         )
         if config is not None:
-            (tmp_path / ".booley" / "booley.toml").write_text(config, encoding="utf-8")
+            (tmp_path / ".booley" / "config" / "booley.toml").write_text(config, encoding="utf-8")
 
         assert discover_cores(tmp_path) == [core]
         plan = core_discovery.prepare_core_library_plan(tmp_path)

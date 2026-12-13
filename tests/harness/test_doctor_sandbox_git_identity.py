@@ -38,7 +38,7 @@ class _SandboxGit:
         run_bounded_child(["git", "init", "-q", str(self.checkout)], check=True)
         self.booley_dir = write_project(self.checkout)
         agent_git = f'\n[agent.git]\nname = "{AGENT_NAME}"\nemail = "{AGENT_EMAIL}"\n'
-        with (self.booley_dir / "booley.toml").open("ab") as stream:
+        with (self.booley_dir / "config" / "booley.toml").open("ab") as stream:
             stream.write(agent_git.encode())
         self.config_files = {scope: root / f"{scope}.gitconfig" for scope in ("system", "global")}
         for scope, path in self.config_files.items():
@@ -148,7 +148,7 @@ def test_override_warning_names_the_problem(sandbox_git, identities, pairs, toml
     elif pairs:
         sandbox_git.set_override(*pairs)
     if toml:
-        (sandbox_git.booley_dir / "booley.toml").write_bytes(toml)
+        (sandbox_git.booley_dir / "config" / "booley.toml").write_bytes(toml)
 
     check = _warned(_inspect(sandbox_git), OVERRIDE_ID)
 
@@ -337,7 +337,7 @@ def test_doctor_reports_each_git_check_and_honours_its_waiver(
         waiver = (
             f'version = 1\n[[waiver]]\ncheck = "{waived}"\nreason = "#2122"\npermanent = true\n'
         )
-        (sandbox_git.booley_dir / "doctor-waivers.toml").write_bytes(waiver.encode())
+        (sandbox_git.booley_dir / "config" / "doctor-waivers.toml").write_bytes(waiver.encode())
 
     result = run_doctor(sandbox_git.checkout)
 
@@ -375,7 +375,7 @@ def test_doctor_helper_waiver_reaches_only_its_subject(sandbox_git, monkeypatch,
     target = f'subject = "{subject}"\n' if subject else ""
     waiver = f'version = 1\n[[waiver]]\ncheck = "{CREDENTIAL_ID}"\n{target}'
     waiver += 'reason = "#5346"\npermanent = true\n'
-    (sandbox_git.booley_dir / "doctor-waivers.toml").write_bytes(waiver.encode())
+    (sandbox_git.booley_dir / "config" / "doctor-waivers.toml").write_bytes(waiver.encode())
     other = Severity.WARN if subject else Severity.WAIVED
 
     found = findings(run_doctor(sandbox_git.checkout), CREDENTIAL_ID)

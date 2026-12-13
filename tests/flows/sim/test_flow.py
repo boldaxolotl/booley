@@ -429,8 +429,8 @@ def test_simulation_record_projection_reports_tests_and_label(tmp_path: Path, mo
 
 def test_configured_cycle_sentinel_reaches_report_and_projection(tmp_path: Path, monkeypatch):
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    (booley_dir / "booley.toml").write_text(
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_text(
         '[flows.sim]\ncycle_sentinels = ["CoreMark completed in:"]\n', encoding="utf-8"
     )
     process = SubprocessResult(
@@ -701,8 +701,10 @@ def test_booley_flow_sim_fails_fast_on_malformed_sim_metrics_or_toml_syntax(
     for subdir, content, expected_fragment in cases:
         work = tmp_path / subdir
         booley_dir = work / ".booley"
-        booley_dir.mkdir(parents=True)
-        (booley_dir / "metrics.toml").write_text(content, encoding="utf-8", newline="\n")
+        (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+        (booley_dir / "config" / "metrics.toml").write_text(
+            content, encoding="utf-8", newline="\n"
+        )
         run = run_simulation_record_sim(
             work, monkeypatch, {"lite": ["smoke"]}, PASS_PROCESS, target="lite"
         )
@@ -715,8 +717,8 @@ def test_custom_sim_metrics_reach_record_verdict_card_report_and_do_not_alter_ve
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    (booley_dir / "metrics.toml").write_text(
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "metrics.toml").write_text(
         "[sim_metrics.loop_cycles]\n"
         'better = "lower"\n'
         'unit = "cycles"\n'

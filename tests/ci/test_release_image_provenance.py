@@ -22,17 +22,10 @@ _CANDIDATE_DIGEST = f"sha256:{'f' * 64}"
 
 def _labels() -> dict[str, str]:
     return {
-        "io.booley.provenance.schema": "3",
-        "io.booley.artifact.role": "wheel-overlay",
-        "io.booley.artifact.effective-inputs": _WHEEL_SOURCE,
         "io.booley.wheel.source-fingerprint": _WHEEL_SOURCE,
         "io.booley.wheel.sha256": _WHEEL_SHA256,
         "io.booley.runtime-base.contract": "runtime-contract",
         "io.booley.standard-substrate.contract": "standard-contract",
-        "io.booley.build.recipe-fingerprint": "recipe",
-        "io.booley.build.parent-artifact-kind": "registry-digest",
-        "io.booley.build.parent-artifact": _PARENT,
-        "io.booley.build.origin": "registry",
         "org.opencontainers.image.version": "0.6.0",
         "org.opencontainers.image.revision": "revision",
         "io.booley.image.schema": "1",
@@ -73,7 +66,6 @@ def _validate(image: str, *, flavor: str = "standard") -> dict[str, object]:
         expected_wheel_sha256=_WHEEL_SHA256,
         expected_runtime_base_contract="runtime-contract",
         expected_standard_substrate_contract="standard-contract",
-        expected_recipe="recipe",
         expected_parent=_PARENT,
         expected_revision="revision",
         expected_version="0.6.0",
@@ -112,7 +104,7 @@ def test_validate_reports_missing_shared_contracts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     labels = _labels()
-    labels.pop("io.booley.build.origin")
+    labels.pop("io.booley.wheel.sha256")
     labels["io.booley.image.input-hash"] = "0" * 64
     _docker(
         tmp_path,
@@ -126,7 +118,7 @@ def test_validate_reports_missing_shared_contracts(
     evidence = _validate("registry/image:mutable", flavor="standard")
 
     assert "image reference is not bound to the expected digest" in evidence["errors"]
-    assert "label io.booley.build.origin differs from the expected value" in evidence["errors"]
+    assert "label io.booley.wheel.sha256 differs from the expected value" in evidence["errors"]
     assert "label io.booley.image.input-hash differs from the expected value" in evidence["errors"]
     assert any("sandbox_flavor" in err or "flavor" in err for err in evidence["errors"])
     assert "provenance.image-contract" not in {check["id"] for check in evidence["checks"]}

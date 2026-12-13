@@ -164,11 +164,11 @@ def _setup(
     serve_healthy_doctor_host(monkeypatch, tmp_path)
     if tests is not None:
         text = f"[sim_fast]\ntests = {tests}\n{variants}"
-        (booley_dir / "tests.toml").write_text(text, encoding="utf-8")
+        (booley_dir / "config" / "tests.toml").write_text(text, encoding="utf-8")
     if overlay:
         write_bad_overlay(booley_dir)
     if not sim_enabled:
-        config = booley_dir / "booley.toml"
+        config = booley_dir / "config" / "booley.toml"
         text = config.read_text(encoding="utf-8")
         config.write_text(
             text.replace("[flows.sim]", "[flows.sim]\nenabled = false"), encoding="utf-8"
@@ -272,7 +272,7 @@ def test_sim_bad_case_requires_its_own_behavioral_failure(tmp_path, monkeypatch,
     earlier.parent.mkdir(parents=True)
     earlier.write_text(json.dumps(_simulation_failure_report()))
     if kind == "missing-waived":
-        (booley_dir / "doctor-waivers.toml").write_text(
+        (booley_dir / "config" / "doctor-waivers.toml").write_text(
             'version=1\n[[waiver]]\ncheck="flow.selftest-evidence-unvalidated"\n'
             'reason="Reviewed exclusion"\npermanent=true\n'
         )
@@ -312,7 +312,7 @@ def test_sim_bad_case_requires_its_own_behavioral_failure(tmp_path, monkeypatch,
     assert result.counts["waived"] == int(kind == "missing-waived")
     if kind == "build-failed":
         output = capsys.readouterr().out
-        assert str((booley_dir / "selftest/sim/bad-overlay").resolve()) in output
+        assert str((booley_dir / "config" / "selftest/sim/bad-overlay").resolve()) in output
         assert "%Error: stale ports" in output
     if kind == "behavioral":
         tests = [argv[argv.index("--test") + 1] for _flow, _kind, argv, _prior in launches]
@@ -367,8 +367,8 @@ def test_sim_bad_case_grades_the_selected_test_and_variant(
 @pytest.mark.parametrize(
     ("case", "hints"),
     [
-        ("sim", (".booley/selftest/sim/bad-overlay/", "Footprint:")),
-        ("sim-waived", (".booley/selftest/sim/bad-overlay/",)),
+        ("sim", (".booley/config/selftest/sim/bad-overlay/", "Footprint:")),
+        ("sim-waived", (".booley/config/selftest/sim/bad-overlay/",)),
         ("lint", ("lint_selftest_bad", "dedicated tracked .core")),
         ("lint-waived", ("lint_selftest_bad",)),
         ("lint-unmarked", ("booley.doctor_selftest metadata",)),
@@ -380,7 +380,7 @@ def test_missing_fail_path_fixture_warns_and_keeps_deep_due(tmp_path, monkeypatc
     flow = case.split("-")[0]
     booley_dir = _setup(tmp_path, monkeypatch, overlay=False, sim_enabled=case != "sim-disabled")
     if case.endswith("waived"):
-        (booley_dir / "doctor-waivers.toml").write_text(
+        (booley_dir / "config" / "doctor-waivers.toml").write_text(
             'version=1\n[[waiver]]\ncheck="flow.fail-path-unvalidated"\n'
             'reason="Reviewed exclusion"\npermanent=true\n'
         )

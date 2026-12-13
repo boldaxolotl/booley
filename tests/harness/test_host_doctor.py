@@ -640,12 +640,12 @@ def test_host_doctor_shares_doctors_report_policy(
     booley_dir, _ = _host_project(tmp_path, monkeypatch)
     if case == "waived-stale":
         answer_image_check(monkeypatch, images.Status.STALE, diagnostics=("base changed",))
-        (booley_dir / "doctor-waivers.toml").write_bytes(
+        (booley_dir / "config" / "doctor-waivers.toml").write_bytes(
             b'version = 1\n[[waiver]]\ncheck = "sandbox.image-stale"\n'
             b'reason = "pinned"\npermanent = true\n'
         )
         # A waiver for a check only `booley doctor` runs is not unmatched here.
-        with (booley_dir / "doctor-waivers.toml").open("ab") as waivers:
+        with (booley_dir / "config" / "doctor-waivers.toml").open("ab") as waivers:
             waivers.write(
                 b'[[waiver]]\ncheck = "sim.trace-unavailable"\n'
                 b'reason = "no trace"\npermanent = true\n'
@@ -683,7 +683,7 @@ def test_host_doctor_reports_refused_project_config(
     finding: str,
 ) -> None:
     booley_dir, _ = _host_project(tmp_path, monkeypatch)
-    config = booley_dir / "booley.toml"
+    config = booley_dir / "config" / "booley.toml"
     config.write_bytes(config.read_bytes() + table.encode("utf-8"))
 
     code = run_booley(monkeypatch, "host", "doctor")
@@ -734,7 +734,7 @@ def test_host_doctor_stops_where_the_project_cannot_be_read(
     expected: str,
 ) -> None:
     booley_dir, _ = _host_project(tmp_path, monkeypatch)
-    config = booley_dir / "booley.toml"
+    config = booley_dir / "config" / "booley.toml"
     if case == "corrupt-recovery-journal":
         session.prepare_invalidation(str(tmp_path))
         for journal in (config_dir() / "runtime" / "issuance-invalidations").glob("*.json"):
@@ -834,7 +834,7 @@ def _host_credentials_project(
     )
     for name in (*auth_token.CREDENTIAL_ENV_KEYS, *ambient.split()):
         monkeypatch.delenv(name, raising=False)
-    config = booley_dir / "booley.toml"
+    config = booley_dir / "config" / "booley.toml"
     config.write_bytes(config.read_bytes().replace(_FIXTURE_AGENT, agent_table))
     # The issued record seeds both CLIs under the table's policies, so issuance stays current.
     if b"codex" in agent_table:

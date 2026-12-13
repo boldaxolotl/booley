@@ -48,8 +48,8 @@ def _coverage_project(
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     project(root, tools)
     data = root / ".booley"
-    data.mkdir()
-    (data / "tests.toml").write_text(tests)
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "tests.toml").write_text(tests)
     return data
 
 
@@ -249,8 +249,8 @@ def _prepare_sim_custom_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     core = tmp_path / "counter.core"
     core.write_text(core.read_text().replace("sim_0", "sim_custom"))
     project_data = tmp_path / ".booley"
-    project_data.mkdir()
-    (project_data / "tests.toml").write_text('[sim_custom]\ntests = ["gap"]\n')
+    (project_data / "config").mkdir(parents=True, exist_ok=True)
+    (project_data / "config" / "tests.toml").write_text('[sim_custom]\ntests = ["gap"]\n')
 
 
 def _assert_enclosing_result_is_authenticated(coverage_record_path, resolved) -> None:
@@ -338,8 +338,8 @@ def test_coverage_simulation_projection_error_tail_is_text(tmp_path, monkeypatch
         root.mkdir()
         project(root)
         data = root / ".booley"
-        data.mkdir()
-        (data / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
+        (data / "config").mkdir(parents=True, exist_ok=True)
+        (data / "config" / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
 
         result = _coverage(root, NativeExecution(verdict=verdict))
 
@@ -371,7 +371,7 @@ def _frozen_hook_execution(tmp_path, data, received):
 
     def execution_factory(_handle, options, commands):
         received.append((options, commands))
-        (data / "booley.toml").write_text(
+        (data / "config" / "booley.toml").write_text(
             '[flows.sim]\npre_run_commands = ["echo live-hook; exit 7"]\n'
         )
         return PreSimPassingExecution()
@@ -381,7 +381,7 @@ def _frozen_hook_execution(tmp_path, data, received):
 
 def test_injected_coverage_execution_receives_frozen_pre_sim_policy(tmp_path, monkeypatch) -> None:
     data = _coverage_project(tmp_path, monkeypatch)
-    (data / "booley.toml").write_text(
+    (data / "config" / "booley.toml").write_text(
         "[flows.sim]\n"
         "build_timeout_ms = 7000\n"
         "timeout_ms = 5000\n"
@@ -503,8 +503,8 @@ def test_coverage_recipe_schema_errors_are_atomic_preflight_failures(
         )
     )
     project_data = tmp_path / ".booley"
-    project_data.mkdir()
-    (project_data / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
+    (project_data / "config").mkdir(parents=True, exist_ok=True)
+    (project_data / "config" / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
     before = {path.relative_to(tmp_path) for path in tmp_path.rglob("*")}
 
     result = _coverage(tmp_path)
@@ -522,8 +522,8 @@ def test_valid_custom_main_coverage_recipe_passes_preflight(
     project(tmp_path)
     _configure_custom_main_coverage(tmp_path)
     project_data = tmp_path / ".booley"
-    project_data.mkdir()
-    (project_data / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
+    (project_data / "config").mkdir(parents=True, exist_ok=True)
+    (project_data / "config" / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
 
     result = _coverage(tmp_path)
 
@@ -539,8 +539,8 @@ def test_custom_main_without_write_hook_fails_preflight_with_its_fix(
     project(tmp_path)
     _configure_custom_main_coverage(tmp_path, "reset_included: true")
     project_data = tmp_path / ".booley"
-    project_data.mkdir()
-    (project_data / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
+    (project_data / "config").mkdir(parents=True, exist_ok=True)
+    (project_data / "config" / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
 
     result = _coverage(tmp_path)
 
@@ -588,8 +588,8 @@ def test_custom_main_hook_failures_are_public_collector_errors(
     project(tmp_path)
     _configure_custom_main_coverage(tmp_path)
     project_data = tmp_path / ".booley"
-    project_data.mkdir()
-    (project_data / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
+    (project_data / "config").mkdir(parents=True, exist_ok=True)
+    (project_data / "config" / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
 
     result = _coverage(tmp_path, _CustomMainHookExecution(events, missing_raw=missing_raw))
 
@@ -607,8 +607,8 @@ def test_publication_failure_reports_collector_error_as_infrastructure_error(
     project(tmp_path)
     _configure_custom_main_coverage(tmp_path)
     project_data = tmp_path / ".booley"
-    project_data.mkdir()
-    (project_data / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
+    (project_data / "config").mkdir(parents=True, exist_ok=True)
+    (project_data / "config" / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
 
     def fail_after_summary(boundary: str) -> None:
         if boundary == "before:coverage_reference":
@@ -958,7 +958,7 @@ def test_plain_coverage_headline_reports_evaluation_not_requested(
 ):
     _prepare_sim_custom_project(tmp_path, monkeypatch)
     if tests_toml is not None:
-        (tmp_path / ".booley/tests.toml").write_text(tests_toml)
+        (tmp_path / ".booley/config/tests.toml").write_text(tests_toml)
     options = {"test": selected} if selected else {}
     result = _coverage(tmp_path, execution(), target="sim_custom", **options)
 
@@ -987,9 +987,9 @@ def test_invalid_coverage_tables_return_preflight_error(tmp_path, monkeypatch, c
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     project(tmp_path)
     data = tmp_path / ".booley"
-    data.mkdir()
+    (data / "config").mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("BOOLEY_DIR", str(data))
-    (data / "booley.toml").write_text(config)
+    (data / "config" / "booley.toml").write_text(config)
     before = set(tmp_path.rglob("*"))
     result = SimulateFlow().execute(SimRequest(target="sim_0", work_dir=tmp_path, coverage=True))
     assert result.exit_code == 2
@@ -1005,9 +1005,11 @@ def test_shared_build_prerequisite_failure_publishes_durable_terminal_results(
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     project(tmp_path, ("verilator", "verilator"))
     data = tmp_path / ".booley"
-    data.mkdir()
+    (data / "config").mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("BOOLEY_DIR", str(data))
-    (data / "tests.toml").write_text('[sim_0]\ntests=["reset"]\n[sim_1]\ntests=["reset"]\n')
+    (data / "config" / "tests.toml").write_text(
+        '[sim_0]\ntests=["reset"]\n[sim_1]\ntests=["reset"]\n'
+    )
     built = []
 
     class Unavailable(NativeExecution):
@@ -1275,7 +1277,7 @@ def test_resume_refuses_every_coverage_record(tmp_path, monkeypatch, state, dry_
 
 def test_coverage_resume_with_legacy_build_access_names_the_migration(tmp_path, monkeypatch):
     reports, _request = _interrupt_coverage_collection(tmp_path, monkeypatch)
-    (tmp_path / ".booley/booley.toml").write_text(
+    (tmp_path / ".booley/config/booley.toml").write_text(
         '[flows.sim]\npre_sim_build_access = "legacy-per-test"\n'
     )
     tree_before = set(reports.rglob("*"))
@@ -1579,7 +1581,7 @@ def test_failed_test_exit_code_is_recorded_per_target_in_progress(tmp_path, monk
 
 
 def _configure_waiver_directory(root: Path, directory: str) -> None:
-    (root / ".booley" / "booley.toml").write_text(
+    (root / ".booley" / "config" / "booley.toml").write_text(
         f'[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "{directory}"\n'
     )
 
@@ -1603,7 +1605,7 @@ def _workload(reports: Path, selector: str) -> dict[str, object]:
 
 def test_no_waivers_reports_raw(tmp_path, monkeypatch):
     _prepare_sim_custom_project(tmp_path, monkeypatch)
-    _configure_waiver_directory(tmp_path, "booley.toml")
+    _configure_waiver_directory(tmp_path, "config/booley.toml")
 
     def run(name: str, **options):
         _coverage(
@@ -1648,7 +1650,7 @@ def test_absent_waiver_directory_is_evaluated_and_an_invalid_one_blocks(tmp_path
     assert "No waivers found" in absent.outcome.report_text
     assert "missing-waivers" in absent.outcome.report_text
 
-    _configure_waiver_directory(tmp_path, "booley.toml")
+    _configure_waiver_directory(tmp_path, "config/booley.toml")
     blocked = run("default")
     assert blocked.exit_code == 2
     assert _coverage_evaluation_status(tmp_path / "default", "sim_0") == "blocked"
@@ -1685,7 +1687,9 @@ def test_public_coverage_simulation_record_headline(tmp_path, monkeypatch, verdi
 
 def _coverage_hook_flow_fixture(tmp_path, monkeypatch):
     data = _coverage_project(tmp_path, monkeypatch)
-    (data / "booley.toml").write_text('[flows.sim]\npre_run_commands = ["echo frozen-hook"]\n')
+    (data / "config" / "booley.toml").write_text(
+        '[flows.sim]\npre_run_commands = ["echo frozen-hook"]\n'
+    )
     return SimulateFlow(coverage_execution=_frozen_hook_execution(tmp_path, data, []))
 
 
@@ -2024,8 +2028,8 @@ def _tool_refusal_project(root: Path) -> None:
 
 def _table_refusal_project(root: Path) -> None:
     project(root)
-    (root / ".booley").mkdir()
-    (root / ".booley/booley.toml").write_text("[flows]\nsim = 1")
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley/config/booley.toml").write_text("[flows]\nsim = 1")
 
 
 @pytest.mark.parametrize(
@@ -2067,9 +2071,9 @@ def test_coverage_dry_run_reports_plan_failure_as_error(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     project(tmp_path, ("verilator", "verilator"))
     data = tmp_path / ".booley"
-    data.mkdir()
+    (data / "config").mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("BOOLEY_DIR", str(data))
-    (data / "tests.toml").write_text('[sim_0]\ntests=["reset"]\n')
+    (data / "config" / "tests.toml").write_text('[sim_0]\ntests=["reset"]\n')
 
     def fail_plan(*_args, **_kwargs):
         raise ValueError("plan went stale")

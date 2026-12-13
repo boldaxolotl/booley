@@ -258,7 +258,7 @@ def test_installed_wheel_plans_and_prepares_hybrid_graph_without_checkout_access
     with zipfile.ZipFile(wheel) as archive:
         archive.extractall(installed)
     project = tmp_path / "project"
-    config = project / ".booley" / "booley.toml"
+    config = project / ".booley" / "config" / "booley.toml"
     config.parent.mkdir(parents=True)
     (project / "requirements.txt").write_text("cocotb==2.0.1\n", encoding="utf-8")
     config.write_text('[sandbox]\npip_requirements = ["requirements.txt"]\n', encoding="utf-8")
@@ -385,7 +385,7 @@ class Docker:
 
 def _retained_labels(node):
     # The retained (non-provenance) metadata of a built image; no v3 provenance label.
-    labels = {lifecycle.LABEL_VERSION: node.payload.version}
+    labels = {"org.opencontainers.image.version": node.version}
     if node.wheel_source_fingerprint is not None: labels[lifecycle.LABEL_WHEEL_SOURCE_FINGERPRINT] = node.wheel_source_fingerprint
     if node.runtime_base_contract is not None: labels[lifecycle.LABEL_RUNTIME_BASE_CONTRACT] = node.runtime_base_contract
     if node.standard_substrate_contract is not None: labels[lifecycle.LABEL_STANDARD_SUBSTRATE_CONTRACT] = node.standard_substrate_contract

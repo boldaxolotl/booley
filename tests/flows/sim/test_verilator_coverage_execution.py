@@ -61,8 +61,8 @@ from tests.flows.sim.test_verilator_coverage_collector import _native_entry, _Pr
 def _pre_sim_config(root: Path, text: str) -> None:
     """Write the project's `.booley/booley.toml`."""
     config = root / ".booley"
-    config.mkdir(exist_ok=True)
-    (config / "booley.toml").write_text(text, encoding="utf-8")
+    (config / "config").mkdir(parents=True, exist_ok=True)
+    (config / "config" / "booley.toml").write_text(text, encoding="utf-8")
 
 
 def _build_coverage(
@@ -226,8 +226,8 @@ _VARIANT_TESTS_TOML = (
 
 def _declare_variants(root: Path) -> None:
     data = root / ".booley"
-    data.mkdir()
-    (data / "tests.toml").write_text(_VARIANT_TESTS_TOML, encoding="utf-8")
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "tests.toml").write_text(_VARIANT_TESTS_TOML, encoding="utf-8")
 
 
 def test_execution_launches_the_test_run_with_its_variant_and_seed(
@@ -1141,9 +1141,9 @@ def test_coverage_run_reads_the_cycle_count_as_a_plain_run_does(
 ) -> None:
     if sentinel:
         data = tmp_path / ".booley"
-        data.mkdir()
+        (data / "config").mkdir(parents=True, exist_ok=True)
         config = f'[flows.sim]\ncycle_sentinels = ["{sentinel}"]\n'
-        (data / "booley.toml").write_text(config, encoding="utf-8")
+        (data / "config" / "booley.toml").write_text(config, encoding="utf-8")
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
     with _built_coverage(execution, target) as built:
         assert built.success
@@ -1157,8 +1157,8 @@ def test_coverage_run_reads_custom_sim_metrics_as_a_plain_run_does(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     data = tmp_path / ".booley"
-    data.mkdir()
-    (data / "metrics.toml").write_text(
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "metrics.toml").write_text(
         "[sim_metrics.loop_cycles]\n"
         'better = "lower"\n'
         "[sim_metrics.ipc]\n"
@@ -1181,7 +1181,7 @@ def test_coverage_run_reads_custom_sim_metrics_as_a_plain_run_does(
     }
 
     # Malformed metrics.toml during coverage build reports an infrastructure error, not elab_error.
-    (data / "metrics.toml").write_text(
+    (data / "config" / "metrics.toml").write_text(
         '[sim_metrics.bad]\nbetter = "sideways"\n', encoding="utf-8", newline="\n"
     )
     with _built_coverage(execution, target) as bad_result:
@@ -1449,7 +1449,7 @@ def test_each_harness_launches_one_process_per_test_run(
     if cocotb:
         # A Cocotb Target's Test Variants carry environment only.
         toml = _VARIANT_TESTS_TOML.replace('args = ["+iters=9"], ', "")
-        (tmp_path / ".booley" / "tests.toml").write_text(toml, encoding="utf-8")
+        (tmp_path / ".booley" / "config" / "tests.toml").write_text(toml, encoding="utf-8")
     execution, base, _raw_path, captured = _execution_fixture(tmp_path, monkeypatch, cocotb=cocotb)
     captured["hook_events"] = [
         {"hook": name, "sequence": number, "success": True}
@@ -1668,8 +1668,8 @@ def test_coverage_flow_card_and_results_show_no_test_run_files(
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     fixture, _target, _raw_path, _captured = _execution_fixture(tmp_path, monkeypatch)
     data = tmp_path / ".booley"
-    data.mkdir(exist_ok=True)
-    (data / "tests.toml").write_text('[sim]\ntests = ["wrap"]\n', encoding="utf-8")
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "tests.toml").write_text('[sim]\ntests = ["wrap"]\n', encoding="utf-8")
 
     def factory(handle, options, commands):
         return VerilatorCoverageExecution(

@@ -62,9 +62,9 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     isolate_git(tmp_path, monkeypatch)
     root = tmp_path / "proj"
     init_repo(root)
-    (root / ".booley").mkdir()
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     files = {
-        ".booley/booley.toml": b'[project]\nname = "unit"\n',
+        ".booley/config/booley.toml": b'[project]\nname = "unit"\n',
         ".gitignore": b"*.vcd\nbuild/\n",
         "top.sv": b"top\n",
         "boot.hex": b"boot\n",
@@ -290,7 +290,7 @@ def _write_flag_project(
         settings += (
             f"pre_run_commands = [{json.dumps(shlex.quote(sys.executable) + ' hook.py')}]\n"
         )
-    (data / "booley.toml").write_bytes(settings.encode())
+    (data / "config" / "booley.toml").write_bytes(settings.encode())
     tracked = {f"{run_cwd or '.'}/{name}": "tracked" for name in ("data/vec.hex", "waves/old.fst")}
     if run_cwd == "tests/work":
         tracked["tests/fw/x.hex"] = "fw"
@@ -430,9 +430,9 @@ def test_flag_places_only_a_relative_literal_run_cwd_in_the_attempt_directory(
 ) -> None:
     from booley.flows.sim.config import own_run_cwd, run_view_cwd
 
-    (tmp_path / ".booley").mkdir()
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     toml = f'[flows.sim]\nrun_cwd = "{run_cwd}"\n' if run_cwd else ""
-    (tmp_path / ".booley/booley.toml").write_bytes(toml.replace("\\", "\\\\").encode())
+    (tmp_path / ".booley/config/booley.toml").write_bytes(toml.replace("\\", "\\\\").encode())
 
     assert (own_run_cwd(tmp_path) is not None) is own
     assert run_view_cwd(tmp_path) == view
@@ -922,7 +922,7 @@ def test_no_symlink_probe_for_non_view_run_cwd(
         {"sim": ["t0"]},
         PASS_PROCESS,
         target="sim",
-        files={".booley/booley.toml": toml},
+        files={".booley/config/booley.toml": toml},
     )
 
     assert run.result.exit_code == 0, run.result.outcome.report_text
@@ -1087,7 +1087,7 @@ def test_symlink_fallback_stages_copyto_inputs_without_ledger(
         {"sim": ["t0"]},
         simulate,
         target="sim",
-        files={"sim.core": _copyto_sim_core(), ".booley/booley.toml": booley_toml},
+        files={"sim.core": _copyto_sim_core(), ".booley/config/booley.toml": booley_toml},
     )
 
     assert run.result.exit_code == 0, run.result.outcome.report_text
@@ -1174,7 +1174,7 @@ def test_owned_run_view_enables_declared_trace_streaming_and_keeps_git_clean(
         simulate,
         target="sim",
         trace=True,
-        files={"sim.core": _copyto_sim_core(), ".booley/booley.toml": booley_toml},
+        files={"sim.core": _copyto_sim_core(), ".booley/config/booley.toml": booley_toml},
     )
 
     assert run.result.exit_code == 0, run.result.outcome.report_text

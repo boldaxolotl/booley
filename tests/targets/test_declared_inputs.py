@@ -242,7 +242,7 @@ def test_missing_generator_program_is_protected(tmp_path, command, expected):
 
 
 def _pre_sim_project(tmp_path: Path, *, linked: bool) -> tuple[Path, Path]:
-    """A Project whose Pre-Sim Command runs ``.booley/hooks/x.sh``.
+    """A Project whose Pre-Sim Command runs ``.booley/config/hooks/x.sh``.
 
     With *linked*, ``.booley`` is a symlink to a data directory beside the
     Project Root, as in a GitHub Codespace. Returns ``(project, data)``.
@@ -250,7 +250,7 @@ def _pre_sim_project(tmp_path: Path, *, linked: bool) -> tuple[Path, Path]:
     project = tmp_path / "project"
     project.mkdir()
     data = tmp_path / "booley-data" if linked else project / ".booley"
-    _write(data, "hooks/x.sh")
+    _write(data, "config/hooks/x.sh")
     # A Versioned Booley Directory is a nested repository in the plain layout too.
     (data / ".git").mkdir()
     if linked:
@@ -262,12 +262,12 @@ def test_pre_sim_program_under_booley_dir_entry_is_kept(tmp_path: Path) -> None:
     project, _data = _pre_sim_project(tmp_path, linked=False)
 
     paths = project_config_program_paths(
-        _sim_hook("bash .booley/hooks/x.sh"), project_root=project, strict=True
+        _sim_hook("bash .booley/config/hooks/x.sh"), project_root=project, strict=True
     )
 
     assert [path.relative_to(project).as_posix() for path in paths] == [
         ".booley",
-        ".booley/hooks/x.sh",
+        ".booley/config/hooks/x.sh",
     ]
 
 
@@ -278,15 +278,15 @@ def test_link_out_of_the_project_stays_excluded(tmp_path: Path, through: str) ->
     project, data = _pre_sim_project(tmp_path, linked=True)
     elsewhere = tmp_path / "elsewhere"
     if through == "linked-booley-entry":
-        config = _sim_hook("bash .booley/hooks/x.sh")
+        config = _sim_hook("bash .booley/config/hooks/x.sh")
     elif through == "below-linked-entry":
         _write(elsewhere, "y.sh")
         symlink_or_skip(data / "escape", elsewhere, target_is_directory=True)
         config = _sim_hook("bash .booley/escape/y.sh")
     else:
-        _write(elsewhere, ".booley/hooks/z.sh")
+        _write(elsewhere, ".booley/config/hooks/z.sh")
         symlink_or_skip(project / "vendor", elsewhere, target_is_directory=True)
-        config = _sim_hook("bash vendor/.booley/hooks/z.sh")
+        config = _sim_hook("bash vendor/.booley/config/hooks/z.sh")
 
     assert project_config_program_paths(config, project_root=project) == ()
     with pytest.raises(ValueError, match="cannot be mapped to the Project"):

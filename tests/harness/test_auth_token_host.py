@@ -24,7 +24,7 @@ def test_auth_conditional_eda_lock_admission(auth_project, monkeypatch, kind):  
 
     if kind == "foreign" and os.name == "nt":
         pytest.skip("POSIX ownership admission")
-    (auth_project / ".booley" / "booley.toml").write_text(
+    (auth_project / ".booley" / "config" / "booley.toml").write_text(
         '[flows.fpga]\nenabled=true\n[eda.vivado]\nprovisioning="image"\n'
     )
     token = auth_token.store_token(_TOKEN)

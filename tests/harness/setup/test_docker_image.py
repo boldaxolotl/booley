@@ -30,29 +30,21 @@ from booley.runtime.images import image_lifecycle as runtime_lifecycle
 from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint
 from booley.runtime.images.docker_build import DockerBuildResult
 from booley.runtime.images.docker_capacity import SKIP_PREFLIGHT_ENV, DockerCapacityError
+from booley.runtime.images.image_contract import LABEL_IMAGE_PARENT_ID
 from booley.runtime.images.image_lifecycle import (
     BASE_IMAGE,
     ArtifactPolicy,
-    BuildProvenance,
     ImageLifecycleError,
     ImageNode,
     ImageRole,
     Intent,
     LifecycleResult,
-    PayloadProvenance,
     ProjectImageScope,
     Status,
 )
 from booley.runtime.images.image_provenance import (
-    LABEL_ARTIFACT_ROLE,
-    LABEL_BUILD_ORIGIN,
-    LABEL_PARENT_ARTIFACT,
-    LABEL_PARENT_ARTIFACT_KIND,
-    LABEL_SCHEMA,
     LABEL_WHEEL_SHA256,
     LABEL_WHEEL_SOURCE_FINGERPRINT,
-    PARENT_ARTIFACT_LOCAL_IMAGE_ID,
-    PROVENANCE_SCHEMA,
 )
 from booley.runtime.images.packaged_docs import SHIPPED_DOCS
 from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
@@ -135,8 +127,7 @@ def _host_pull(monkeypatch: pytest.MonkeyPatch, root: Path) -> str | None:
     node = ImageNode(
         BASE_IMAGE,
         root / "Dockerfile",
-        PayloadProvenance("1", VERSION, "payload"),
-        BuildProvenance("recipe", None),
+        version=VERSION,
         role=ImageRole.WHEEL_OVERLAY,
         acquisition_policy=ArtifactPolicy.VERIFIED_RELEASE_ONLY,
     )
@@ -210,14 +201,6 @@ def _build_tags(docker: FakeDocker, since: int = 0) -> list[str]:
 @pytest.mark.parametrize(
     ("fields", "expected"),
     [
-        pytest.param(
-            {"parent_artifact": "sha256:" + "a" * 64},
-            [
-                ["--label", f"{LABEL_PARENT_ARTIFACT_KIND}={PARENT_ARTIFACT_LOCAL_IMAGE_ID}"],
-                ["--label", f"{LABEL_PARENT_ARTIFACT}=sha256:{'a' * 64}"],
-            ],
-            id="parent-labels",
-        ),
         pytest.param(
             {"labels": (("io.booley.wheel.sha256", "f" * 64),)},
             [["--label", "io.booley.wheel.sha256=" + "f" * 64]],
@@ -329,9 +312,8 @@ def _edit_during(docker: FakeDocker, hold: _Hold, step: Callable) -> object:
 SUBSTRATE = runtime_lifecycle.STANDARD_SUBSTRATE_IMAGE
 
 
-def _role_and_parent(docker: FakeDocker, reference: str) -> tuple[str, str]:
-    labels = docker.images[reference]["Labels"]
-    return labels[LABEL_ARTIFACT_ROLE], labels[LABEL_PARENT_ARTIFACT]
+def _parent_id(docker: FakeDocker, reference: str) -> str:
+    return docker.images[reference]["Labels"][LABEL_IMAGE_PARENT_ID]
 
 
 def test_local_bootstrap_builds_booley_sandbox_on_the_host_standard_substrate(
@@ -339,8 +321,8 @@ def test_local_bootstrap_builds_booley_sandbox_on_the_host_standard_substrate(
 ) -> None:
     _host_build(monkeypatch, source_checkout)
 
-    assert _role_and_parent(docker, SANDBOX) == ("wheel-overlay", docker.images[SUBSTRATE]["Id"])
-    assert _role_and_parent(docker, SUBSTRATE) == ("standard-substrate", docker.images[BASE]["Id"])
+    assert _parent_id(docker, SANDBOX) == docker.images[SUBSTRATE]["Id"]
+    assert _parent_id(docker, SUBSTRATE) == docker.images[BASE]["Id"]
     labels = docker.images[SANDBOX]["Labels"]
     assert labels[WHEEL_SOURCE] == resolve_wheel_source_fingerprint(source_checkout)
     assert labels[LABEL_WHEEL_SHA256]
@@ -357,18 +339,8 @@ def test_local_bootstrap_builds_booley_sandbox_on_the_host_standard_substrate(
 
 
 def _stale_previous_host_path_image(docker: FakeDocker) -> None:
-    """The ``booley-sandbox`` the monolithic host build left: a runtime-base role, no wheel."""
-    _put_image(
-        docker,
-        SANDBOX,
-        {
-            LABEL_SCHEMA: PROVENANCE_SCHEMA,
-            LABEL_ARTIFACT_ROLE: "runtime-base",
-            LABEL_BUILD_ORIGIN: "local",
-            LABEL_PARENT_ARTIFACT_KIND: PARENT_ARTIFACT_LOCAL_IMAGE_ID,
-            LABEL_PARENT_ARTIFACT: docker.images[BASE]["Id"],
-        },
-    )
+    """A pre-schema-1 ``booley-sandbox`` lacking schema-1 provenance labels."""
+    _put_image(docker, SANDBOX, {"org.opencontainers.image.version": "0.5.0"})
 
 
 @pytest.mark.parametrize(
@@ -426,7 +398,8 @@ def test_project_after_bootstrap_builds_only_its_own_recipe(
     _host_build(monkeypatch, source_checkout)
     project = tmp_path / "project"
     (project / ".booley" / "common" / "docker").mkdir(parents=True)
-    (project / ".booley" / "booley.toml").write_bytes(b"[sandbox]\n")
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (project / ".booley" / "config" / "booley.toml").write_bytes(b"[sandbox]\n")
     if recipe == "manual-recipe":
         (project / ".booley" / "common" / "docker" / "Dockerfile").write_bytes(
             b"FROM booley-sandbox\nRUN true\n"
@@ -449,7 +422,7 @@ def test_project_after_bootstrap_builds_only_its_own_recipe(
         assert any(word.startswith("booley-sandbox=docker-image://") for word in build), (
             "the recipe's FROM booley-sandbox resolves to the host image"
         )
-        assert own["Labels"][LABEL_PARENT_ARTIFACT] == host_id
+        assert own["Labels"][LABEL_IMAGE_PARENT_ID] == host_id
     assert result.selected_id == own["Id"]
 
 
@@ -460,8 +433,10 @@ _PYVER = f"{sys.version_info.major}.{sys.version_info.minor}"
     ("prepare", "detail", "present", "absent"),
     [
         pytest.param(
-            # The CLI vanishes after the image inventory taken just before the runtime-base build.
-            lambda docker, wheel, root: setattr(docker, "remove_after", "image ls --quiet"),
+            # The CLI vanishes after capturing prior tags right before runtime-base acquisition.
+            lambda docker, wheel, root: setattr(
+                docker, "remove_after", f"image inspect {SANDBOX} --format {{{{json .Id}}}}"
+            ),
             "No such file or directory",
             ("runtime-base acquisition failed:",),
             (),
@@ -477,7 +452,7 @@ _PYVER = f"{sys.version_info.major}.{sys.version_info.minor}"
         pytest.param(
             lambda docker, wheel, root: docker.answer(
                 "build",
-                f"{LABEL_ARTIFACT_ROLE}=wheel-overlay",
+                str(root / "src/booley/data/docker/Dockerfile.wheel"),
                 code=1,
                 stdout="ERROR: checksum mismatch\n",
             ),
@@ -725,6 +700,13 @@ def _assert_script_schema_v1_builds(
         assert "--label io.booley.image.schema=1" in line
         assert re.search(rf"--label io\.booley\.image\.input-hash={hex64}\b", line)
         assert re.search(rf"--label io\.booley\.image\.parent-id=sha256:{hex64}\b", line)
+        for retired in (
+            "io.booley.provenance.schema",
+            "io.booley.artifact.",
+            "io.booley.build.",
+            "io.booley.sandbox.selection-fingerprint",
+        ):
+            assert retired not in line, f"retired v3 label {retired!r} still in: {line}"
         if "Dockerfile.wheel" in line:
             assert f"--build-arg BOOLEY_WHEEL_SOURCE_FINGERPRINT={'f' * 64}" in line
     contract_calls = contract_log.read_text(encoding="utf-8").splitlines()

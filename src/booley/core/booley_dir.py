@@ -88,7 +88,7 @@ def _validate_walkup_layout(current: Path, *, allow_symlink: bool = False) -> No
             except SymlinkedBooleyDirError:
                 if not allow_symlink:
                     raise
-        if candidate.is_dir():
+        if candidate.is_dir() and not is_non_project_home_entry(candidate):
             break
 
 
