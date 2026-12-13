@@ -562,9 +562,11 @@ def test_coverage_design_build_failure_has_exact_blocked_matrix(
 def _run_multi_seed_coverage_infra_failure(root: Path, reason: str) -> SimulationResult:
     context = project(root)
     project_data = root / ".booley"
-    project_data.mkdir()
-    (project_data / "booley.toml").write_text("[flows.sim]\n", encoding="utf-8")
-    (project_data / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n', encoding="utf-8")
+    (project_data / "config").mkdir(parents=True)
+    (project_data / "config" / "booley.toml").write_text("[flows.sim]\n", encoding="utf-8")
+    (project_data / "config" / "tests.toml").write_text(
+        '[sim_0]\ntests = ["reset"]\n', encoding="utf-8"
+    )
     runs = (build_test_run("reset", seed=1), build_test_run("reset", seed=2))
     prepared = prepare_coverage_invocation(
         CoverageInvocationRequest(("sim_0",), test_runs={"sim_0": runs}), context
