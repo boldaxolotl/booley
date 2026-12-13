@@ -22,10 +22,10 @@ optional is not covered by a primary run.
 | Agent authentication | [gui/ui-policy](missions/gui/MISSION.md), [picorv32/agent-clis](missions/picorv32/MISSION.md), [uart/auth](missions/uart/MISSION.md) |
 | Multiple Agent CLIs | [picorv32/agent-clis](missions/picorv32/MISSION.md) |
 | Sandbox lifecycle | [coverage/cov-analyst](missions/coverage/MISSION.md), [coverage/cov-collect](missions/coverage/MISSION.md), [gui/stop-resume](missions/gui/MISSION.md), [taxi/cleanup](missions/taxi/MISSION.md), [uart/cleanup](missions/uart/MISSION.md), [uart/external-image](missions/uart/MISSION.md) (optional), [uart/runtime-lifecycle](missions/uart/MISSION.md) |
-| Project inventory | [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional), [uart/project-inventory](missions/uart/MISSION.md) (optional) |
+| Project inventory | [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional), [uart/cleanup](missions/uart/MISSION.md), [uart/project-inventory](missions/uart/MISSION.md) (optional) |
 | Host EDA provisioning | [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional) |
 | EDA license policy | [scheduler/sched-seats](missions/scheduler/MISSION.md), [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional) |
-| Doctor diagnostics | [gui/setup](missions/gui/MISSION.md), [picorv32/baseline](missions/picorv32/MISSION.md), [scheduler/sched-cutover](missions/scheduler/MISSION.md), [scheduler/sched-seats](missions/scheduler/MISSION.md), [scheduler/setup](missions/scheduler/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/targets-doctor](missions/taxi/MISSION.md), [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional), [uart/doctor-upgrade](missions/uart/MISSION.md), [uart/external-image](missions/uart/MISSION.md) (optional), [uart/final-regression](missions/uart/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
+| Doctor diagnostics | [gui/setup](missions/gui/MISSION.md), [picorv32/baseline](missions/picorv32/MISSION.md), [scheduler/sched-cutover](missions/scheduler/MISSION.md), [scheduler/sched-seats](missions/scheduler/MISSION.md), [scheduler/setup](missions/scheduler/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/targets-doctor](missions/taxi/MISSION.md), [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional), [uart/doctor-upgrade](missions/uart/MISSION.md), [uart/external-image](missions/uart/MISSION.md) (optional), [uart/final-regression](missions/uart/MISSION.md), [uart/sandbox-isolation](missions/uart/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
 | Product upgrade | [uart/doctor-upgrade](missions/uart/MISSION.md) |
 | Host policy | [uart/host-policy](missions/uart/MISSION.md) (optional) |
 | Unproxied Sandbox | [uart/host-policy](missions/uart/MISSION.md) (optional) |
@@ -81,6 +81,7 @@ optional is not covered by a primary run.
 | Waveform queries | [gui/bwave-gui](missions/gui/MISSION.md), [taxi/bwave](missions/taxi/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
 | Waveform time model | [taxi/bwave](missions/taxi/MISSION.md) |
 | Waveform Viewer | [gui/bwave-gui](missions/gui/MISSION.md), [gui/waveform-viewer](missions/gui/MISSION.md) (optional), [taxi/bwave](missions/taxi/MISSION.md) |
+| Waveform Viewer hierarchy signal picker and link builder | [gui/bwave-gui](missions/gui/MISSION.md) |
 | Booley UI | [gui/docs-site](missions/gui/MISSION.md), [gui/setup](missions/gui/MISSION.md), [gui/stop-resume](missions/gui/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [scheduler/sched-admission](missions/scheduler/MISSION.md), [taxi/interactive](missions/taxi/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
 | Managed Booley UI policy | [gui/ui-policy](missions/gui/MISSION.md) |
 | Dashboard | [gui/dashboard-default](missions/gui/MISSION.md), [gui/dashboard-live](missions/gui/MISSION.md), [gui/matrix](missions/gui/MISSION.md), [gui/stop-resume](missions/gui/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [scheduler/sched-admission](missions/scheduler/MISSION.md), [taxi/observability](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [uart/feature](missions/uart/MISSION.md), [uart/repair](missions/uart/MISSION.md) |
@@ -88,6 +89,7 @@ optional is not covered by a primary run.
 | Dashboard Run form | [gui/run-wizard](missions/gui/MISSION.md) |
 | Git safety policy | [taxi/isolation](missions/taxi/MISSION.md) |
 | Sandbox isolation | [coverage/cov-analyst](missions/coverage/MISSION.md), [taxi/isolation](missions/taxi/MISSION.md), [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional), [uart/sandbox-isolation](missions/uart/MISSION.md) |
+| Sandbox egress probes | [uart/sandbox-isolation](missions/uart/MISSION.md) |
 | Feedback reporting | [uart/interactive-surface](missions/uart/MISSION.md) |
 | Documentation usability | [gui/docs-site](missions/gui/MISSION.md), [gui/setup](missions/gui/MISSION.md), [picorv32/baseline](missions/picorv32/MISSION.md), [picorv32/hunt](missions/picorv32/MISSION.md), [taxi/cleanup](missions/taxi/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/observability](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [taxi/interactive](missions/taxi/MISSION.md), [taxi/setup](missions/taxi/MISSION.md), [uart/evaluate](missions/uart/MISSION.md), [uart/feature](missions/uart/MISSION.md), [uart/interactive-surface](missions/uart/MISSION.md) |
 | Verilator simulation integration | [coverage/cov-collect](missions/coverage/MISSION.md), [taxi/baseline](missions/taxi/MISSION.md), [taxi/sim-record](missions/taxi/MISSION.md) |

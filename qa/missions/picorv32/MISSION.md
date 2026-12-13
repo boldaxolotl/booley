@@ -48,7 +48,12 @@ Try:
 - `booley targets`, then every shipped Verilator sim, Verilator lint and
   physical synthesis (sv2v, Yosys, OpenROAD). Each passes with a fresh report,
   and the checkout stays clean.
-Look for: undocumented steps, stale images or reports, wrong tool resolution.
+- Inside the Sandbox, run `booley flow sim --verbose` (bare or with a shipped
+  sim Target): it exits 2 with the argument-parser refusal
+  `unrecognized arguments: --verbose` and runs no simulation;
+  `booley flow sim --help` omits `--verbose`.
+Look for: undocumented steps, stale images or reports, wrong EDA tool
+resolution, or `--verbose` accepted silently or listed in help.
 
 ### 2. mdd — Metric-Driven Development core (~80 min)
 Intent: a user declares Target Metrics on the demo and gets a Measured Commit,
