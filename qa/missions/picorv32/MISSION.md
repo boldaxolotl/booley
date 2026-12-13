@@ -81,22 +81,38 @@ written.
 
 ### 3. agent-clis — Multiple Agent CLIs (~60 min)
 Intent: one Project uses both Claude Code and Codex, as
-[CONFIG.md](../../../docs/user/CONFIG.md) `[agent]` and `[models]` describe.
+[CONFIG.md](../../../docs/user/CONFIG.md) `[agent]` and `[models]` and
+[SANDBOX.md](../../../docs/user/SANDBOX.md#agent-cli-logins-in-the-sandbox)
+describe.
 Try:
-- List both for Specialists: `[agent] clis = ["claude", "codex"]`, with
-  `auth` set per CLI.
-  `booley auth --status`, then `booley auth --cli codex` and
-  `booley auth --cli claude`.
-- `codex` and `claude` each get Booley's MCP tools, also with
-  `clis = ["claude"]`: every Sandbox offers both CLIs.
-- A `[models]` entry that runs one Specialist on the non-default CLI; the
-  Specialist runs there, and a model that account can't run fails naming the
-  entry.
-- Doctor checks every CLI in `clis`: a missing credential fails for the
-  default CLI and for one a `[models]` entry needs, and warns for any other.
-  Missing or `"auto"` `auth` fails naming the value `booley init` would record.
-Look for: the wrong CLI or login used, billing on a credential `auth` didn't
-pick, and a handle that drifts.
+- Without `[agent] clis`, every issued Sandbox offers both `claude` and `codex`
+  with Booley's MCP tools. Under `subscription`, sign each CLI in inside the
+  Sandbox and run `booley auth --status` there; on the host, it defers
+  `subscription` sign-in checks to the Sandbox.
+- Per-CLI billing via `[agent.auth]` (such as `claude = "subscription"` and
+  `codex = "api_key"`, with a Codex key via `OPENAI_API_KEY` or
+  `booley auth --cli codex`, then `booley session refresh`; clear any
+  disposable stored key afterward): each CLI bills only its configured policy.
+  Leaving `auth` unset defaults to `"subscription"` in a managed Sandbox and
+  passes Doctor; `"auto"` (string or `[agent.auth]` entry) is refused, and
+  Doctor fails naming the value `booley init` would record.
+- Specialist CLI selection: with no `[models]` entry, a Specialist runs on the
+  first usable CLI, Claude Code before Codex (falling back to Codex when only
+  Codex is usable). A `[models]` string pins that Specialist to its model
+  prefix's CLI with no fallback, and a model that account cannot run fails
+  naming the `[models]` entry.
+- Doctor usability grading inside the Sandbox: `booley doctor` fails when no
+  offered CLI is usable or when a `[models]` entry's CLI is unusable (naming
+  the entry), and warns for any other unusable CLI.
+- Retired `[agent]` keys (`clis`, `default`, `provider`) on a disposable copy:
+  settings that would change Specialist CLI selection off Claude (such as
+  `default = "codex"`, `provider = "codex"`, or `clis = ["codex"]`) fail
+  loading with a `[models]` migration hint; settings that keep Claude first
+  (such as `clis = ["claude", "codex"]` or `default = "claude"`) load and make
+  Doctor warn naming the keys to delete.
+Look for: the wrong CLI or login used, billing on a credential `[agent.auth]`
+did not pick, a Specialist silently falling back past a `[models]` pin, and a
+handle that drifts.
 
 ### 4. sim-record — Simulation Records (~40 min)
 Intent: the Simulation Record names and contracts hold on a small Icarus
@@ -158,8 +174,9 @@ Grants, installations, images and Sessions untouched. Record the final pin state
 - The demo's Verilator Targets use a custom C++ `main` without `custom_main_hooks`, so they write
   no coverage data. Disable `[specialists.coverage_analyst]` rather than report that.
 - The demo ships `doctor-waivers.toml`. Waived Doctor rows are expected.
-- The demo lists both Agent CLIs in `[agent]`, with Codex as the default.
-  Choose Claude or Codex per T3 Code thread.
+- Every Sandbox offers both Claude Code and Codex; choose Claude or Codex per
+  T3 Code thread. Specialists without a `[models]` entry run on the first
+  usable CLI (Claude Code before Codex).
 - Integrate every worktree branch before cutting the next worktree.
 - Flow `--baseline` reuses a stored Measurement Run only once #3845 has
   landed. If it is still open on the candidate, a re-synthesized baseline is
