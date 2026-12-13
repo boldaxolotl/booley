@@ -7,7 +7,7 @@ from typing import Any
 
 from booley.core.boundary import BoundaryError, require_dict
 from booley.runtime import host_docker
-from booley.runtime.images import image_identity, project_image
+from booley.runtime.images import image_contract, image_identity, project_image
 from booley.runtime.images.image_identity import Comparison, ImageMetadata, Status
 from booley.runtime.images.image_provenance import is_local_image_id
 
@@ -71,7 +71,7 @@ def compare_issued_selection(
         return inspect_image_metadata(reference, executable=executable)
 
     try:
-        return image_identity.compare_logical_selection(
+        return image_contract.compare_logical_selection(
             issued_reference, configured_reference, inspect
         )
     except host_docker.ImageInspectError as exc:

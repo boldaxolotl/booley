@@ -14,9 +14,7 @@ from uuid import uuid4
 
 import pytest
 
-from booley.core.private_store import PrivateStore
 from booley.runtime import sandbox_spec
-from booley.runtime.images import image_lifecycle
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
 from booley.runtime.session import sandbox_up, session_refresh, session_runtime
 from tests.docker_cli_guard import route_session_helpers_through_subprocess_run
@@ -120,20 +118,6 @@ def _instrument(monkeypatch, name, tags, containers, owned):
     return mutations
 
 
-def _gc_keeps_conflict_then_retries(name, token, containers, project, base, tag) -> None:
-    """A stopped container keeps its untagged owned image on conflict; a later pass removes it."""
-    image = _docker("image", "inspect", tag, "--format", "{{.Id}}")
-    stopped = _start(name + "-pre-refresh", tag, token)
-    containers.append(stopped)
-    _docker("stop", "--time=0", stopped)
-    _docker("tag", base, tag)  # as a refresh moves a managed tag off the superseded image
-    (kept,) = image_lifecycle.cleanup_owned_images(project)
-    assert kept.startswith(image + ": retained (") and "conflict" in kept
-    _docker("rm", stopped)
-    assert image_lifecycle.cleanup_owned_images(project) == ()
-    assert image not in _inventory()[0]
-
-
 def _roll_forward_replacement(workspace, token, name, tags, containers, old_image, new_image):
     """Replace an old container on tag A with one on tag B, refusing a foreign owner."""
     foreign = _start(name, tags[0], "foreign-" + token)
@@ -204,16 +188,6 @@ def test_real_roll_forward_replacement_and_failed_start_convergence(tmp_path: Pa
     workspace = tmp_path.resolve()
     monkeypatch.setattr(sandbox_spec, "session_container_name", lambda _workspace: name)
     monkeypatch.setattr(sandbox_up, "project_label_id", lambda _root: token)
-    # Private seam: no setting relocates the owned-image store without the host lock,
-    # which must stay real. Isolate only private authority/provenance.
-    anchor = tmp_path / "private"
-    store = PrivateStore(
-        anchor / "session-refresh-images",
-        anchor,
-        "proof images",
-        image_lifecycle.ImageLifecycleError,
-    )
-    monkeypatch.setattr(image_lifecycle, "_owned_store", lambda: store)
     with host_lifecycle_lock("issue-3644 isolated Docker primitive proof"):
         before = _inventory()
         base = _docker("image", "inspect", "booley-sandbox", "--format", "{{.Id}}")
@@ -222,7 +196,6 @@ def test_real_roll_forward_replacement_and_failed_start_convergence(tmp_path: Pa
             new_image = _commit_candidate_image(name, token, tags, containers)
             assert new_image not in before[0]
             owned.append(new_image)
-            image_lifecycle.OwnedImages(tmp_path).record({tags[1]: new_image}, (new_image,))
 
             new = _roll_forward_replacement(
                 workspace, token, name, tags, containers, base, new_image
@@ -230,9 +203,7 @@ def test_real_roll_forward_replacement_and_failed_start_convergence(tmp_path: Pa
             _docker("rm", "-f", new)
             fresh = _failed_start_convergence(workspace, token, name, tags, containers, new_image)
             _docker("rm", "-f", fresh)
-            _gc_keeps_conflict_then_retries(name, token, containers, tmp_path, base, tags[1])
             _docker("image", "rm", "--no-prune", tags[1])
-            assert image_lifecycle.cleanup_owned_images(tmp_path) == ()
             assert new_image not in _inventory()[0]
         finally:
             _cleanup(tags, containers, owned)

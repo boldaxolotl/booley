@@ -6,6 +6,7 @@ import pytest
 
 from booley.config.sandbox import project_image_name_for_identity
 from booley.core.boundary import BoundaryError
+from booley.runtime.images import image_contract, image_provenance
 from booley.runtime.images import image_identity as identity
 from booley.runtime.images.image_identity import Status
 
@@ -77,11 +78,11 @@ def test_build_identity_comparison(
             {
                 "Id": "sha256:issued",
                 "Config": {
-                    "Labels": {"io.booley.provenance.schema": "3"},
+                    "Labels": {"io.booley.image.schema": "1"},
                     "Env": ["BOOLEY_VERSION=1.2.3", "EMPTY=", "MALFORMED"],
                 },
             },
-            {"io.booley.provenance.schema": "3"},
+            {"io.booley.image.schema": "1"},
             {"BOOLEY_VERSION": "1.2.3", "EMPTY": ""},
             (),
         ),
@@ -131,181 +132,108 @@ def test_label_reads_blank_as_absent() -> None:
     assert metadata.label("missing") is None
 
 
-_SELECTION_LABELS = {
-    "role": identity.LABEL_ARTIFACT_ROLE,
-    "inputs": identity.LABEL_EFFECTIVE_INPUTS,
-    "recipe": identity.LABEL_RECIPE_FINGERPRINT,
-    "parent_kind": identity.LABEL_PARENT_ARTIFACT_KIND,
-    "parent": identity.LABEL_PARENT_ARTIFACT,
-    "runtime": identity.LABEL_RUNTIME_BASE_CONTRACT,
-    "standard": identity.LABEL_STANDARD_SUBSTRATE_CONTRACT,
-    "schema": identity.LABEL_SCHEMA,
+_LOCAL_A = "sha256:" + "a" * 64
+_LOCAL_B = "sha256:" + "b" * 64
+_REG_A = "registry/base@sha256:" + "c" * 64
+_REG_B = "registry/base@sha256:" + "d" * 64
+_HASH_A = "1" * 64
+_HASH_B = "2" * 64
+_WHEEL_A = "3" * 64
+_WHEEL_B = "4" * 64
+
+_SELECTION_CASES: dict[str, tuple[dict[str, str | None], dict[str, str | None], str]] = {
+    "equal-stamps": ({}, {}, "match"),
+    "same-parent-same-wheel-drift": ({}, {"input_hash": _HASH_B}, "input_hash"),
+    "wheel-only-rebuild": ({}, {"input_hash": _HASH_B, "wheel": _WHEEL_B}, "unknown"),
+    "local-parent-rebuild": ({}, {"input_hash": _HASH_B, "parent": _LOCAL_B}, "unknown"),
+    "flavor-mismatch": ({}, {"flavor": "riscv"}, "sandbox_flavor"),
+    "absent-standard": ({}, {"flavor": "standard"}, "match"),
+    "literal-empty": ({}, {"flavor": ""}, "unknown"),
+    "literal-unknown": ({}, {"flavor": "unknown"}, "unknown"),
+    "literal-custom": ({}, {"flavor": "custom"}, "unknown"),
+    "runtime-contract": ({}, {"runtime": "changed"}, "runtime_base_contract"),
+    "standard-contract": ({}, {"standard": "changed"}, "standard_substrate_contract"),
+    "registry-equal": ({"parent": _REG_A}, {"parent": _REG_A}, "match"),
+    "registry-different": ({"parent": _REG_A}, {"parent": _REG_B}, "parent_id"),
+    "root-vs-overlay": ({"parent": None}, {"parent": _LOCAL_A}, "parent"),
+    "missing-schema": ({}, {"schema": None}, "unknown"),
+    "old-schema": ({}, {"schema": "2"}, "unknown"),
 }
 
 
-_SELECTION_CASES = {
-    "equal-stamps": ({}, ("f", "f"), None, "match"),
-    "inherited-recipe": ({"recipe": "changed"}, ("f", "f"), None, "recipe"),
-    "project-inputs": ({"inputs": "changed"}, ("f", "f"), None, "inputs"),
-    "wheel-inputs": ({"role": "wheel-overlay", "inputs": "changed"}, ("f", "f"), None, "match"),
-    "role": ({"role": "wheel-overlay"}, ("f", "f"), None, "role"),
-    "parent-kind": ({"parent_kind": "registry-digest"}, ("f", "f"), None, "parent_kind"),
-    "runtime-contract": ({"runtime": "changed"}, ("f", "f"), None, "runtime"),
-    "standard-contract": ({"standard": "changed"}, ("f", "f"), None, "standard"),
-    "different-stamps": ({}, ("f", "e"), None, "selection_fingerprint"),
-    "flavor-both": ({}, ("f", "f"), "riscv", "sandbox_flavor"),
-    "flavor-one": ({}, ("f", None), "riscv", "sandbox_flavor"),
-    "flavor-neither": ({}, (None, None), "riscv", "sandbox_flavor"),
-    "absent-standard": ({}, ("f", "f"), "standard", "match"),
-    "literal-empty": ({}, ("f", "f"), "", "sandbox_flavor"),
-    "literal-unknown": ({}, ("f", "f"), "unknown", "sandbox_flavor"),
-    "literal-custom": ({}, ("f", "f"), "custom", "sandbox_flavor"),
-    "registry-equal": ({"parent": "registry@sha256:abc"}, (None, None), None, "match"),
-    "registry-different": (
-        {"parent": "registry@sha256:def"},
-        (None, None),
-        None,
-        "registry_parent",
-    ),
-    "registry-missing": ({"parent": ""}, (None, None), None, "unknown"),
-    "one-stamp": ({}, ("f", None), None, "unknown"),
-    "one-stamp-recipe": ({"recipe": "changed"}, ("f", None), None, "recipe"),
-    "malformed": ({}, ("malformed", "f"), None, "unknown"),
-    "old-schema": ({"schema": "2"}, ("f", "f"), None, "unknown"),
-    "nonfinal-stamped": ({"role": "runtime-base"}, ("f", "f"), None, "unknown"),
-    "malformed-before-flavor": ({}, ("malformed", "f"), "riscv", "unknown"),
-}
+def _selection_metadata(name: str, values: dict[str, str | None]) -> identity.ImageMetadata:
+    labels: dict[str, str] = {}
+    mapping = {
+        "schema": image_contract.LABEL_IMAGE_SCHEMA,
+        "input_hash": image_contract.LABEL_IMAGE_INPUT_HASH,
+        "parent": image_contract.LABEL_IMAGE_PARENT_ID,
+        "wheel": image_provenance.LABEL_WHEEL_SOURCE_FINGERPRINT,
+        "runtime": image_provenance.LABEL_RUNTIME_BASE_CONTRACT,
+        "standard": image_provenance.LABEL_STANDARD_SUBSTRATE_CONTRACT,
+    }
+    for key, label in mapping.items():
+        val = values.get(key)
+        if val is not None:
+            labels[label] = val
+    env = (
+        {}
+        if values.get("flavor") is None
+        else {image_provenance.ENV_SANDBOX_FLAVOR: values["flavor"] or ""}
+    )
+    return _metadata(
+        name, image_id=_LOCAL_A if name == "issued" else _LOCAL_B, labels=labels, environment=env
+    )
 
 
 @pytest.mark.parametrize(
-    "changes,stamps,flavor,expected", _SELECTION_CASES.values(), ids=_SELECTION_CASES
+    "left_changes,right_changes,expected", _SELECTION_CASES.values(), ids=_SELECTION_CASES
 )
-def test_final_selection_rules(changes, stamps, flavor, expected):
-    fields = {
-        "role": "wheel-overlay" if "parent" in changes else "project-overlay",
-        "inputs": "inputs",
-        "recipe": "recipe",
-        "parent_kind": "registry-digest" if "parent" in changes else "local-image-id",
-        "parent": "registry@sha256:abc",
+def test_final_selection_rules(
+    left_changes: dict[str, str | None], right_changes: dict[str, str | None], expected: str
+) -> None:
+    base: dict[str, str | None] = {
+        "schema": "1",
+        "input_hash": _HASH_A,
+        "parent": _LOCAL_A,
+        "wheel": _WHEEL_A,
         "runtime": "runtime",
         "standard": "standard",
-        "schema": "3",
+        "flavor": None,
     }
-    left = dict(fields)
-    if "inputs" in changes and changes.get("role") == "wheel-overlay":
-        left["role"] = "wheel-overlay"
-    if changes.get("role") == "runtime-base":
-        left["role"] = "runtime-base"
-    images = {}
-    for name, values, stamp, environment in zip(
-        ("issued", "configured"),
-        (left, fields | changes),
-        stamps,
-        ({}, {} if flavor is None else {identity.ENV_SANDBOX_FLAVOR: flavor}),
-        strict=True,
-    ):
-        labels = {_SELECTION_LABELS[field]: value for field, value in values.items()}
-        if stamp is not None:
-            labels[identity.LABEL_LOGICAL_SELECTION_FINGERPRINT] = (
-                stamp * 64 if len(stamp) == 1 else stamp
-            )
-        images[name] = _metadata(
-            name, image_id="sha256:" + name, labels=labels, environment=environment
-        )
-    result = identity.compare_logical_selection("issued", "configured", images.get)
+    images = {
+        "issued": _selection_metadata("issued", base | left_changes),
+        "configured": _selection_metadata("configured", base | right_changes),
+    }
+    result = image_contract.compare_logical_selection("issued", "configured", images.get)
     status = expected if expected in {"match", "unknown"} else "mismatch"
     assert result.status == status
     if status == "mismatch":
-        detail = {
-            "recipe": "recipe_fingerprint",
-            "inputs": "effective_inputs",
-            "runtime": "runtime_base_contract",
-            "standard": "standard_substrate_contract",
-        }
-        assert detail.get(expected, expected) in result.detail
+        assert expected in result.detail
 
 
-def test_final_selection_never_walks_parents():
-    calls = []
+def test_final_selection_never_walks_parents() -> None:
+    calls: list[str] = []
 
-    def inspect(reference):
+    def inspect(reference: str) -> identity.ImageMetadata:
+        assert reference in {"issued", "configured"}, f"unexpected parent inspection: {reference}"
         calls.append(reference)
         return _metadata(
             reference,
-            image_id=reference,
+            image_id=_LOCAL_A if reference == "issued" else _LOCAL_B,
             labels={
-                identity.LABEL_SCHEMA: identity.PROVENANCE_SCHEMA,
-                identity.LABEL_ARTIFACT_ROLE: "wheel-overlay",
-                identity.LABEL_RECIPE_FINGERPRINT: "recipe",
-                identity.LABEL_PARENT_ARTIFACT_KIND: "local-image-id",
-                identity.LABEL_PARENT_ARTIFACT: "parent",
+                image_contract.LABEL_IMAGE_SCHEMA: image_contract.IMAGE_SCHEMA,
+                image_contract.LABEL_IMAGE_INPUT_HASH: _HASH_A
+                if reference == "issued"
+                else _HASH_B,
+                image_contract.LABEL_IMAGE_PARENT_ID: _img("e")
+                if reference == "issued"
+                else _img("f"),
             },
         )
 
-    result = identity.compare_logical_selection("issued", "configured", inspect)
+    result = image_contract.compare_logical_selection("issued", "configured", inspect)
     assert calls == ["issued", "configured"]
     assert result.status is Status.UNKNOWN
-
-
-@pytest.mark.parametrize(
-    "with_nodes,parent,expected",
-    [
-        (False, "", "1eda4eb81bcc607229beac648e80b5a07ce75779a82b3dda5d4991a67870979c"),
-        (
-            False,
-            "registry-parent",
-            "1eda4eb81bcc607229beac648e80b5a07ce75779a82b3dda5d4991a67870979c",
-        ),
-        (True, "", "514e2db26e807d1dec453d4eacbbd7029d4b256054209f271b7ce888a6c44d14"),
-        (
-            True,
-            "registry-parent",
-            "6b348a8dd84e4876bb11c5d60b4eebd4fc2153c8c7bd7804ae38121257e0e6b8",
-        ),
-    ],
-)
-def test_logical_selection_fingerprint_chain_golden(with_nodes, parent, expected):
-    nodes = [
-        ("runtime-base", "runtime-inputs", "runtime-recipe", "runtime-v1", ""),
-        ("standard-substrate", "standard-inputs", "standard-recipe", "runtime-v1", "standard-v1"),
-        ("wheel-overlay", "", "wheel-recipe", "runtime-v1", "standard-v1"),
-    ]
-    assert (
-        identity.logical_selection_fingerprint_for_chain(
-            "booley-sandbox", nodes if with_nodes else [], initial_parent_key=parent
-        )
-        == expected
-    )
-
-
-def test_existing_layout_derivative_never_matches_configured_image() -> None:
-    fingerprint = "1" * 64
-    layout_image = _metadata(
-        "layout",
-        image_id="sha256:" + "a" * 64,
-        labels={
-            identity.LABEL_SCHEMA: identity.PROVENANCE_SCHEMA,
-            identity.LABEL_ARTIFACT_ROLE: "project-data-layout",
-            identity.LABEL_RECIPE_FINGERPRINT: "layout-recipe",
-            identity.LABEL_LOGICAL_SELECTION_FINGERPRINT: fingerprint,
-        },
-    )
-    configured_image = _metadata(
-        "configured",
-        image_id="sha256:" + "b" * 64,
-        labels={
-            identity.LABEL_SCHEMA: identity.PROVENANCE_SCHEMA,
-            identity.LABEL_ARTIFACT_ROLE: "wheel-overlay",
-            identity.LABEL_RECIPE_FINGERPRINT: "wheel-recipe",
-            identity.LABEL_LOGICAL_SELECTION_FINGERPRINT: fingerprint,
-        },
-    )
-    records = {"layout": layout_image, "configured": configured_image}
-
-    result = identity.compare_logical_selection("layout", "configured", records.get)
-
-    assert result.status is Status.MISMATCH
-    assert "role" in result.detail
 
 
 def _hex(ch: str) -> str:
@@ -367,8 +295,8 @@ def test_schema_v1_parent_id_validation_and_layer_rules() -> None:
         )
 
 
-def test_schema_v1_metadata_decoding_and_v3_coexistence() -> None:
-    from booley.runtime.images import image_contract as c
+def test_schema_v1_metadata_decoding() -> None:
+    c = image_contract
 
     inputs = c.LayerInputs(
         c.ImageLayer.WHEEL_OVERLAY,
@@ -378,22 +306,18 @@ def test_schema_v1_metadata_decoding_and_v3_coexistence() -> None:
         wheel_source_fingerprint=_hex("b"),
     )
     v1 = c.build_contract_labels(inputs)
-    dual = {
-        identity.LABEL_SCHEMA: identity.PROVENANCE_SCHEMA,
-        identity.LABEL_ARTIFACT_ROLE: "wheel-overlay",
-        identity.LABEL_RECIPE_FINGERPRINT: _hex("c"),
-        identity.LABEL_PARENT_ARTIFACT_KIND: "local-image-id",
-        identity.LABEL_PARENT_ARTIFACT: _img("1"),
-        identity.LABEL_LOGICAL_SELECTION_FINGERPRINT: _hex("d"),
+    labels = {
         identity.LABEL_VERSION: "0.6.0",
         identity.LABEL_REVISION: "abc1234",
-        identity.LABEL_WHEEL_SOURCE_FINGERPRINT: _hex("b"),
+        image_provenance.LABEL_WHEEL_SOURCE_FINGERPRINT: _hex("b"),
         c.LABEL_WHEEL_SHA256: _hex("e"),
-        identity.LABEL_RUNTIME_BASE_CONTRACT: "rb-1",
-        identity.LABEL_STANDARD_SUBSTRATE_CONTRACT: "ss-1",
+        image_provenance.LABEL_RUNTIME_BASE_CONTRACT: "rb-1",
+        image_provenance.LABEL_STANDARD_SUBSTRATE_CONTRACT: "ss-1",
         **v1,
     }
-    doc = [{"Id": _img("2"), "Config": {"Labels": dual, "Env": [f"{c.ENV_SANDBOX_FLAVOR}=riscv"]}}]
+    doc = [
+        {"Id": _img("2"), "Config": {"Labels": labels, "Env": [f"{c.ENV_SANDBOX_FLAVOR}=riscv"]}}
+    ]
     decoded = c.decode_docker_image_contract(
         "booley-sandbox-riscv:latest", doc, layer=inputs.layer
     )
@@ -403,20 +327,17 @@ def test_schema_v1_metadata_decoding_and_v3_coexistence() -> None:
 
     meta = identity.decode_image_metadata("booley-sandbox-riscv:latest", doc)
     assert identity.build_identity(meta).wheel_source_fingerprint == _hex("b")
-    assert (
-        identity.compare_logical_selection("a", "b", {"a": meta, "b": meta}.get).status
-        is Status.MATCH
-    )
+    assert c.compare_logical_selection("a", "b", {"a": meta, "b": meta}.get).status is Status.MATCH
     assert c.verify_image_contract(meta, inputs) == decoded
 
     for bad_labels, bad_env in (
-        ({k: v for k, v in dual.items() if k != c.LABEL_IMAGE_SCHEMA}, {}),
-        (dual | {c.LABEL_IMAGE_SCHEMA: "2"}, {}),
-        (dual | {c.LABEL_IMAGE_INPUT_HASH: "not-hex"}, {}),
-        (dual | {c.LABEL_IMAGE_PARENT_ID: ""}, {}),
-        (dual, {c.ENV_SANDBOX_FLAVOR: ""}),
-        (dual, {c.ENV_SANDBOX_FLAVOR: "unknown"}),
-        (dual, {c.ENV_SANDBOX_FLAVOR: "custom"}),
+        ({k: v for k, v in labels.items() if k != c.LABEL_IMAGE_SCHEMA}, {}),
+        (labels | {c.LABEL_IMAGE_SCHEMA: "2"}, {}),
+        (labels | {c.LABEL_IMAGE_INPUT_HASH: "not-hex"}, {}),
+        (labels | {c.LABEL_IMAGE_PARENT_ID: ""}, {}),
+        (labels, {c.ENV_SANDBOX_FLAVOR: ""}),
+        (labels, {c.ENV_SANDBOX_FLAVOR: "unknown"}),
+        (labels, {c.ENV_SANDBOX_FLAVOR: "custom"}),
     ):
         with pytest.raises(c.ImageContractError):
             c.decode_image_contract(
@@ -427,7 +348,7 @@ def test_schema_v1_metadata_decoding_and_v3_coexistence() -> None:
     wrong_wheel = _metadata(
         "img",
         image_id=_img("2"),
-        labels=dual | {identity.LABEL_WHEEL_SOURCE_FINGERPRINT: _hex("f")},
+        labels=labels | {identity.LABEL_WHEEL_SOURCE_FINGERPRINT: _hex("f")},
         environment={c.ENV_SANDBOX_FLAVOR: "riscv"},
     )
     with pytest.raises(c.ImageContractError, match="wheel_source_fingerprint"):

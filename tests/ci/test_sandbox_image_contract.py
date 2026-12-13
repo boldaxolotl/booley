@@ -627,7 +627,19 @@ def _assert_schema_v1_with(
     labels = _kv_lines(step_with.get("labels"))
     assert args.get("BOOLEY_IMAGE_SCHEMA") == "1" and args.get("BOOLEY_IMAGE_INPUT_HASH")
     assert ("BOOLEY_IMAGE_PARENT_ID" in args) is has_parent
-    assert labels.get("io.booley.provenance.schema") == "3"
+    retired = [
+        key
+        for key in labels
+        if key.startswith(
+            (
+                "io.booley.provenance.",
+                "io.booley.artifact.",
+                "io.booley.build.",
+                "io.booley.sandbox.",
+            )
+        )
+    ]
+    assert retired == [], f"retired v3 labels remain: {retired}"
     assert labels.get("io.booley.image.schema") == "1"
     assert labels.get("io.booley.image.input-hash") == args["BOOLEY_IMAGE_INPUT_HASH"]
     assert ("io.booley.image.parent-id" in labels) is has_parent
@@ -667,3 +679,4 @@ def test_publish_and_candidate_builds_emit_schema_v1_contract() -> None:
     for run_text in pub_provenance_runs:
         for flag in ("--expected-input-hash", "--expected-flavor", "--expected-version"):
             assert flag in run_text, flag
+        assert "--expected-recipe" not in run_text

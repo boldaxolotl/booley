@@ -83,15 +83,6 @@ def _sites() -> list[_Site]:
             {"ok": "returned:()"} | _same("ImageLifecycleError"),
         ),
         _Site(
-            "image_lifecycle image_ids",
-            image_lifecycle,
-            ["docker", "image", "ls", "--all"],
-            30,
-            lambda _root: cli.image_ids(),
-            "",
-            {"ok": "returned:frozenset()"} | _same("ImageLifecycleError"),
-        ),
-        _Site(
             "image_lifecycle image_references",
             image_lifecycle,
             ["docker", "image", "ls", "--no-trunc"],

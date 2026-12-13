@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 
@@ -20,27 +18,14 @@ from booley.core.boundary import (
 from booley.core.differences import format_differences
 from booley.runtime.images.image_provenance import (
     ENV_REVISION,
-    ENV_SANDBOX_FLAVOR,
     ENV_VERSION,
-    LABEL_ARTIFACT_ROLE,
-    LABEL_EFFECTIVE_INPUTS,
-    LABEL_LOGICAL_SELECTION_FINGERPRINT,
-    LABEL_PARENT_ARTIFACT,
-    LABEL_PARENT_ARTIFACT_KIND,
     LABEL_PAYLOAD_FINGERPRINT,
-    LABEL_RECIPE_FINGERPRINT,
     LABEL_REVISION,
-    LABEL_RUNTIME_BASE_CONTRACT,
-    LABEL_SCHEMA,
-    LABEL_STANDARD_SUBSTRATE_CONTRACT,
     LABEL_VERSION,
     LABEL_WHEEL_SOURCE_FINGERPRINT,
-    PARENT_ARTIFACT_REGISTRY_DIGEST,
-    PROVENANCE_SCHEMA,
 )
 
 _HEX_REVISION = re.compile(r"[0-9a-fA-F]+")
-_SHA256_HEX = re.compile(r"[0-9a-fA-F]{64}")
 
 
 class Status(StrEnum):
@@ -201,117 +186,3 @@ def compare_build_identity(
     if revisions_match is None:
         return Comparison(Status.UNKNOWN)
     return Comparison(Status.MATCH) if revisions_match else _mismatch(expected, observed)
-
-
-def logical_selection_fingerprint_for_chain(
-    selected_reference: str,
-    nodes: Iterable[tuple[str, str, str, str, str]],
-    *,
-    initial_parent_key: str = "",
-) -> str:
-    """Fingerprint ordered node fields while deriving parent compatibility keys."""
-    projection = []
-    parent_key = initial_parent_key
-    for role, effective_inputs, recipe, runtime_contract, standard_contract in nodes:
-        node = {
-            "role": role,
-            "effective_inputs": effective_inputs,
-            "recipe_fingerprint": recipe,
-            "parent_compatibility_key": parent_key,
-            "runtime_base_contract": runtime_contract,
-            "standard_substrate_contract": standard_contract,
-        }
-        projection.append(node)
-        parent_key = hashlib.sha256(
-            json.dumps(node, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
-    document = {"selected_reference": selected_reference, "nodes": projection}
-    return hashlib.sha256(
-        json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-
-
-def _final_selection_node(metadata: ImageMetadata) -> dict[str, str] | None:
-    labels = metadata.labels
-    if labels.get(LABEL_SCHEMA) != PROVENANCE_SCHEMA:
-        return None
-    role = _available(labels.get(LABEL_ARTIFACT_ROLE))
-    recipe = _available(labels.get(LABEL_RECIPE_FINGERPRINT))
-    if role not in {"wheel-overlay", "project-overlay"} or recipe is None:
-        return None
-    fingerprint = labels.get(LABEL_LOGICAL_SELECTION_FINGERPRINT)
-    if fingerprint is not None and _SHA256_HEX.fullmatch(fingerprint.strip()) is None:
-        return None
-    return {
-        "selection_fingerprint": fingerprint.strip().lower() if fingerprint else "",
-        "role": role,
-        "sandbox_flavor": metadata.environment.get(ENV_SANDBOX_FLAVOR, "standard"),
-        "effective_inputs": ""
-        if role == "wheel-overlay"
-        else (_available(labels.get(LABEL_EFFECTIVE_INPUTS)) or ""),
-        "recipe_fingerprint": recipe,
-        "parent_kind": _available(labels.get(LABEL_PARENT_ARTIFACT_KIND)) or "",
-        "runtime_base_contract": _available(labels.get(LABEL_RUNTIME_BASE_CONTRACT)) or "",
-        "standard_substrate_contract": _available(labels.get(LABEL_STANDARD_SUBSTRATE_CONTRACT))
-        or "",
-    }
-
-
-def _nonfinal_managed_role(metadata: ImageMetadata) -> str | None:
-    if metadata.labels.get(LABEL_SCHEMA) != PROVENANCE_SCHEMA:
-        return None
-    role = _available(metadata.labels.get(LABEL_ARTIFACT_ROLE))
-    if role is None or role in {"wheel-overlay", "project-overlay"}:
-        return None
-    return role
-
-
-def compare_logical_selection(  # noqa: PLR0911 -- tri-state evidence exits stay explicit
-    issued_reference: str,
-    configured_reference: str,
-    inspect_issued: Callable[[str], ImageMetadata | None],
-    inspect_configured: Callable[[str], ImageMetadata | None] | None = None,
-) -> Comparison:
-    """Compare selection identity while ignoring local IDs and wheel contents."""
-    issued = inspect_issued(issued_reference)
-    configured = (inspect_configured or inspect_issued)(configured_reference)
-    if issued is None or configured is None:
-        return Comparison(Status.UNKNOWN)
-    left = _final_selection_node(issued)
-    right = _final_selection_node(configured)
-    if left is None or right is None:
-        if (
-            left is not None
-            and (configured_role := _nonfinal_managed_role(configured)) is not None
-        ):
-            return Comparison(
-                Status.MISMATCH,
-                "final image: "
-                + format_differences({"role": left["role"]}, {"role": configured_role}),
-            )
-        if right is not None and (issued_role := _nonfinal_managed_role(issued)) is not None:
-            return Comparison(
-                Status.MISMATCH,
-                "final image: "
-                + format_differences({"role": issued_role}, {"role": right["role"]}),
-            )
-        return Comparison(Status.UNKNOWN)
-    issued_fingerprint = left.pop("selection_fingerprint")
-    configured_fingerprint = right.pop("selection_fingerprint")
-    if left != right:
-        return Comparison(Status.MISMATCH, "final image: " + format_differences(left, right))
-    field = "selection_fingerprint"
-    left, right = issued_fingerprint, configured_fingerprint
-    if not left and not right:
-        if issued.labels.get(LABEL_PARENT_ARTIFACT_KIND) != PARENT_ARTIFACT_REGISTRY_DIGEST:
-            return Comparison(Status.UNKNOWN)
-        field = "registry_parent"
-        left, right = (
-            issued.labels.get(LABEL_PARENT_ARTIFACT),
-            configured.labels.get(LABEL_PARENT_ARTIFACT),
-        )
-    if not left or not right:
-        return Comparison(Status.UNKNOWN)
-    if left == right:
-        return Comparison(Status.MATCH)
-    return Comparison(Status.MISMATCH, format_differences({field: left}, {field: right}))

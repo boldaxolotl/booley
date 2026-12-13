@@ -154,7 +154,7 @@ def test_input_drift_aborts_commit_without_moving_managed_tags(tmp_path, monkeyp
     docker.mutations.clear()
     with pytest.raises(lifecycle.ImageLifecycleError, match="changed while candidates") as caught:
         lifecycle.commit(prepared, docker=docker)
-    assert ".parent_compatibility_key" in str(caught.value)  # names the changed input
+    assert lifecycle.STABLE_RUNTIME_BASE_IMAGE in str(caught.value)
     assert CHANGED_ID in str(caught.value)
     assert {ref: docker.image_id(ref) for ref in managed} == managed
     assert not any(row[0] == "tag" and row[-1] in managed for row in docker.mutations)
@@ -305,7 +305,7 @@ def test_failed_commit_untags_references_without_prior_image(tmp_path, monkeypat
     assert [
         m[1] for m in docker.mutations if m[0] == "remove_tag" and m[1] in project_references
     ] == (project_references[-2::-1])
-    assert not [ref for ref in docker.images if ref.startswith(("booley-lifecycle-", "sha256:"))]
+    assert not [ref for ref in docker.images if ref.startswith("booley-lifecycle-")]
 
 
 def test_stale_base_requires_bootstrap_and_is_never_repaired(tmp_path, monkeypatch):
@@ -427,14 +427,12 @@ def test_external_node_preserves_layout_parent_provenance(tmp_path):
     root = _project(tmp_path, "external:custom")
     labels = {
         lifecycle.LABEL_WHEEL_SOURCE_FINGERPRINT: "wheel-source",
-        lifecycle.LABEL_LOGICAL_SELECTION_FINGERPRINT: "logical-selection",
         lifecycle.LABEL_RUNTIME_BASE_CONTRACT: "runtime-contract",
         lifecycle.LABEL_STANDARD_SUBSTRATE_CONTRACT: "substrate-contract",
     }
     docker = FakeDocker({"external:custom": ("sha256:external", labels)})
     node = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker).nodes[0]
     assert node.wheel_source_fingerprint == "wheel-source"
-    assert node.logical_selection_fingerprint == "logical-selection"
     assert node.runtime_base_contract == "runtime-contract"
     assert node.standard_substrate_contract == "substrate-contract"
 

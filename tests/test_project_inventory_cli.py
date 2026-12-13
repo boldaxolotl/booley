@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shutil
 import sys
@@ -25,7 +26,6 @@ from booley.projects import cli as project_inventory_cli
 from booley.projects import image_keepers as project_image_keepers
 from booley.projects import inventory as project_inventory
 from booley.runtime import host_install, sandbox_spec
-from booley.runtime.images import image_lifecycle
 from booley.runtime.lifecycle_lock import LifecycleLockError
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.session import image_keepers as runtime_image_keepers
@@ -202,34 +202,50 @@ def test_projects_reports_unreadable_state(
     assert capsys.readouterr().err.startswith(expected)
 
 
-_UNRECORDED_LINE = (
-    "unrecorded: kept because Booley cannot tell which Project it belongs to; "
-    "remove it with `docker image rm <id>` once no other Project uses it"
-)
+def _plant_legacy_ownership(project: Path) -> Path:
+    eda_dir = config_dir() / "eda"
+    legacy_dir = eda_dir / "refresh-image-ownership"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    eda_dir.chmod(0o700)
+    legacy_dir.chmod(0o700)
+    record = legacy_dir / f"{hashlib.sha256(str(project.resolve()).encode()).hexdigest()}.json"
+    record.write_text("{corrupt-pre-0.6.0-ownership", encoding="utf-8", newline="\n")
+    return record
 
 
 @pytest.mark.parametrize("output", ["human", "json"])
-def test_forget_explains_unrecorded_leftovers(
+def test_forget_ignores_dangling_images_and_legacy_ownership_files(
     tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str], output: str
 ) -> None:
     project = _remember(tmp_path)
-    # A digest pull can leave the Project's repository on an untagged image no record names.
-    image = "sha256:" + "7" * 64
-    docker.images[f"{project_image_name(project)}:<none>"] = image
+    dangling = f"{project_image_name(project)}:<none>"
+    docker.images[dangling] = "sha256:" + "7" * 64
+    legacy = _plant_legacy_ownership(project)
 
     assert _cli("projects", "forget", str(project), *(["--json"] if output == "json" else [])) == 0
 
     printed = capsys.readouterr().out
     if output == "human":
-        table = render_table(
-            ["Kind", "Name", "Size", "Reason", "Tags"], [["image", image, "1GB", "unrecorded", ""]]
-        )
-        assert "\n".join(table) + "\n" + _UNRECORDED_LINE + "\n" in printed
+        assert "No Docker resources left behind for this Project." in printed
+        assert "unrecorded" not in printed
     else:
-        assert "unrecorded:" not in printed.replace('"reason": "unrecorded"', "")
-        assert json.loads(printed)["leftovers"] == [
-            {"kind": "image", "name": image, "reason": "unrecorded", "size": "1GB", "tags": []}
-        ]
+        assert json.loads(printed)["leftovers"] == []
+    assert dangling in docker.images
+    assert legacy.read_text(encoding="utf-8") == "{corrupt-pre-0.6.0-ownership"
+
+    assert (
+        _cli(
+            "projects",
+            "forget",
+            "--purge",
+            str(project),
+            *(["--json"] if output == "json" else []),
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert dangling in docker.images
+    assert legacy.read_text(encoding="utf-8") == "{corrupt-pre-0.6.0-ownership"
 
 
 def test_forget_lists_leftovers_with_sizes_and_tags(
@@ -261,7 +277,16 @@ def test_forget_purge_removes_unused_own_tags_and_names_the_rest(
 ) -> None:
     project = _remember(tmp_path, "it's a project")
     family = project_image_name(project)
-    docker.images.update({f"{family}:latest": _A, f"{family}-wheel:latest": _B, "mirror:x": _B})
+    dangling = f"{family}:<none>"
+    docker.images.update(
+        {
+            f"{family}:latest": _A,
+            f"{family}-wheel:latest": _B,
+            "mirror:x": _B,
+            dangling: "sha256:" + "7" * 64,
+        }
+    )
+    legacy = _plant_legacy_ownership(project)
     volume = min(sandbox_spec.state_volume_names(project_name_id(str(project.resolve()))))
     docker.volumes[volume] = {}
     assert _cli("projects", "forget", str(project)) == 0
@@ -274,6 +299,8 @@ def test_forget_purge_removes_unused_own_tags_and_names_the_rest(
     output = capsys.readouterr().out
     assert f"Removed: {family}-wheel:latest\nRemoved: {family}:latest\n" in output
     assert "No Docker resources left behind" in output and "mirror:x" in docker.images
+    assert dangling in docker.images
+    assert legacy.read_text(encoding="utf-8") == "{corrupt-pre-0.6.0-ownership"
     assert "in-use:" not in output
     assert f"Removed: {volume}\n" in output and volume not in docker.volumes
     docker.images[f"{family}-busy:latest"] = _C
@@ -290,13 +317,10 @@ def test_forget_purge_removes_unused_own_tags_and_names_the_rest(
     }
 
 
-@pytest.mark.parametrize("owned_image", [False, True], ids=["no-owned", "with-owned"])
 def test_forget_reports_leftover_listing_failure_after_forgetting(
-    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str], owned_image: bool
+    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str]
 ) -> None:
     project = _remember(tmp_path)
-    if owned_image:
-        image_lifecycle.OwnedImages(project).record({}, (_B,))
     docker.answer("image", "ls", "--all", code=1, stderr="daemon went away")
 
     assert _cli("projects", "forget", str(project)) == 2
@@ -517,20 +541,3 @@ def test_missing_keeper_adapter_refuses_before_observation(
     )
     assert docker.calls == []
     assert (project_inventory.state_path().read_bytes(), journal.read_bytes()) == before
-
-
-def test_purge_sweeps_records_of_absent_images(tmp_path: Path, docker: FakeDocker) -> None:
-    gone = "sha256:" + "d" * 64
-    _remember(tmp_path)
-    docker.images.update({"present:latest": _A})
-    registered = image_lifecycle.OwnedImages(tmp_path / "project")
-    registered.record({}, (gone,))
-    stale = image_lifecycle.OwnedImages(str(tmp_path / "unregistered"))
-    stale.record({"booley-lifecycle-x:candidate": gone}, (gone, _A))
-
-    assert _cli("projects", "forget", "--purge", str(tmp_path / "unrelated")) == 0
-
-    assert image_lifecycle.OwnedImages(tmp_path / "project").ids == [gone]
-    swept = image_lifecycle.OwnedImages(str(tmp_path / "unregistered"))
-    assert (swept.ids, swept.refs) == ([_A], {})
-    assert docker.removals() == []

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 LeftoverKind = Literal["image", "volume", "container", "network"]
-LeftoverReason = Literal["unused", "in-use", "shared", "unrecorded", "labelled"]
+LeftoverReason = Literal["unused", "in-use", "shared", "labelled"]
 
 
 @dataclass(frozen=True, slots=True)

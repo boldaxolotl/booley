@@ -9,7 +9,7 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -18,8 +18,14 @@ from types import MappingProxyType
 
 from booley.config.sandbox import project_image_name_for_identity
 from booley.core.boundary import BoundaryError
+from booley.core.differences import format_differences
 from booley.core.file_hash import file_sha256
-from booley.runtime.images.image_identity import ImageMetadata, decode_image_metadata
+from booley.runtime.images.image_identity import (
+    Comparison,
+    ImageMetadata,
+    Status,
+    decode_image_metadata,
+)
 from booley.runtime.images.image_provenance import (
     ENV_SANDBOX_FLAVOR,
     LABEL_REVISION,
@@ -397,6 +403,66 @@ def verify_image_contract(metadata: ImageMetadata, expected: LayerInputs) -> Ima
         ok = decoded.retained.wheel_source_fingerprint == expected.wheel_source_fingerprint
         _check(ok, "wheel_source_fingerprint mismatch")
     return decoded
+
+
+def _decode_selection(metadata: ImageMetadata) -> ImageContractMetadata | None:
+    try:
+        return decode_image_contract(metadata)
+    except ImageContractError:
+        return None
+
+
+def _selection_fields(
+    decoded: ImageContractMetadata, *, include_parent_id: bool
+) -> dict[str, str]:
+    fields = {
+        "sandbox_flavor": decoded.retained.sandbox_flavor.value,
+        "runtime_base_contract": decoded.retained.runtime_base_contract or "",
+        "standard_substrate_contract": decoded.retained.standard_substrate_contract or "",
+        "parent": "root" if decoded.parent is None else "overlay",
+    }
+    if include_parent_id and decoded.parent is not None:
+        fields["parent_id"] = decoded.parent.canonical
+    return fields
+
+
+def compare_logical_selection(
+    issued_reference: str,
+    configured_reference: str,
+    inspect_issued: Callable[[str], ImageMetadata | None],
+    inspect_configured: Callable[[str], ImageMetadata | None] | None = None,
+) -> Comparison:
+    """Compare schema-1 selection identity conservatively without walking parents."""
+    issued = inspect_issued(issued_reference)
+    configured = (inspect_configured or inspect_issued)(configured_reference)
+    if issued is None or configured is None:
+        return Comparison(Status.UNKNOWN)
+    left, right = _decode_selection(issued), _decode_selection(configured)
+    if left is None or right is None:
+        return Comparison(Status.UNKNOWN)
+    both_registry = (
+        left.parent is not None
+        and right.parent is not None
+        and left.parent.kind is ParentIdKind.REGISTRY_DIGEST
+        and right.parent.kind is ParentIdKind.REGISTRY_DIGEST
+    )
+    left_fields = _selection_fields(left, include_parent_id=both_registry)
+    right_fields = _selection_fields(right, include_parent_id=both_registry)
+    if left_fields != right_fields:
+        return Comparison(
+            Status.MISMATCH, "final image: " + format_differences(left_fields, right_fields)
+        )
+    if left.input_hash == right.input_hash and left.parent == right.parent:
+        return Comparison(Status.MATCH)
+    if (
+        left.parent == right.parent
+        and left.retained.wheel_source_fingerprint == right.retained.wheel_source_fingerprint
+    ):
+        return Comparison(
+            Status.MISMATCH,
+            format_differences({"input_hash": left.input_hash}, {"input_hash": right.input_hash}),
+        )
+    return Comparison(Status.UNKNOWN)
 
 
 def read_iidfile(path: Path) -> str:
