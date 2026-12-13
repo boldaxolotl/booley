@@ -1,0 +1,3 @@
+[sandbox]
+egress = "unproxied"
+egress_allowlist = ["qa-allowed.example.invalid"]
