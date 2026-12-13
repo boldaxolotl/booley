@@ -717,9 +717,6 @@ NOT_A_KEY: dict[str, str] = {
     "src/booley/core/directories.py::RemovedDirectoryError.__init__": (
         "refuses to recreate a removed checkout, not configuration"
     ),
-    "src/booley/flows/sim/cli.py::SimArguments.add_args#removed in the next minor release": (
-        "help for a deprecated CLI flag, not configuration"
-    ),
     "src/booley/flows/synth/warnings.py::<module>": "a pattern for OpenROAD's own warning text",
     "src/booley/harness/auth_cmd.py::_clear": "reports a removed credential",
     "src/booley/harness/coverage_cli.py::_apply_conversion#proof file no longer used": (

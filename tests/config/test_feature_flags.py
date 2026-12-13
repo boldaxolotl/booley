@@ -96,6 +96,9 @@ def test_registered_flags_are_well_formed() -> None:
         assert type(flag.issue) is int
         assert flag.issue > 0, flag.name
     assert "coverage-waivers-v2" not in names
+    assert "sim-verbose-removal" not in names
+    with pytest.raises(flags.FeatureConfigError, match="sim-verbose-removal"):
+        flags.parse_enabled_features({"features": {"enable": ["sim-verbose-removal"]}})
     with pytest.raises(flags.UnknownFeatureFlagError):
         flags.feature_enabled("coverage-waivers-v2")
     assert "coverage-test-metrics-removal" not in names
