@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from booley.audit.diagnostic_results import Severity
-from booley.core.booley_dir import init_booley_dir_scope
+from booley.core.booley_dir import create_build_folder, init_booley_dir_scope
 from booley.harness import init_cmd
 from booley.harness.setup import readiness
 from booley.harness.setup.common import InitContext, StepResult
@@ -107,14 +107,46 @@ def test_initialization_makes_the_common_folder_holding_its_gitignore(
     """Skills write Common state before any Booley writer runs: ``common/`` ignores itself first."""
     if directory == "new":
         shutil.rmtree(project / ".booley")
-    common = project / ".booley" / "common"
+    booley_dir = project / ".booley"
+    common = booley_dir / "common"
 
     _initialize(project, check_only=True)
     assert not common.exists()  # a check never writes
 
     _initialize(project)
+    assert not (booley_dir / ".gitignore").exists()
     assert (common / ".gitignore").read_bytes() == b"*\n"
     assert _git(project, "status", "--porcelain", "--ignored=no", "--", ".booley/common") == ""
+
+    if directory == "existing":
+        t3_worktrees = booley_dir / "t3-worktrees"
+        (t3_worktrees / "work").mkdir(parents=True)
+        (t3_worktrees / "work" / "note.txt").write_bytes(b"worktree\n")
+        _initialize(project)
+        assert (t3_worktrees / ".gitignore").read_bytes() == b"*\n"
+        assert (
+            _git(project, "status", "--porcelain", "--ignored=no", "--", ".booley/t3-worktrees")
+            == ""
+        )
+    else:
+        assert not (booley_dir / "t3-worktrees").exists()
+        (common / "runtime.log").write_bytes(b"transient\n")
+        build = create_build_folder(booley_dir)
+        (build / "artifact.bin").write_bytes(b"build-output\n")
+        _git(project, "config", "user.name", "Test")
+        _git(project, "config", "user.email", "test@example.invalid")
+        _git(project, "add", "-A")
+        _git(project, "commit", "-m", "init")
+        tracked = set(_git(project, "ls-files").splitlines())
+        assert ".booley/.gitignore" not in tracked
+        assert not any(p.startswith((".booley/common/", ".booley/build/")) for p in tracked)
+        assert {
+            ".booley/config/booley.toml",
+            ".booley/config/tests.toml",
+            ".booley/config/metrics.toml",
+            ".booley/FUSESOC_IGNORE",
+        }.issubset(tracked)
+        assert _git(project, "status", "--short", "--untracked-files=all") == ""
 
 
 def test_project_initialization_runs_without_docker_or_host_private_state(

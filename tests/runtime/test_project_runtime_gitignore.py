@@ -5,64 +5,23 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from tests.project_runtime_git_support import (
-    NEW_RUNTIME_PATHS,
-    assert_clean,
-    git,
-    initialize_repository,
-)
+from tests.project_runtime_git_support import assert_clean, git, initialize_repository
 from tests.subprocess_budget import run_bounded_child
 
 from booley.core import booley_dir_parts
+from booley.core.booley_dir import common_path, create_build_folder, create_common_folder
 
-# The public `initialize_project` also writes skeletons, hooks and Sandbox files,
-# which would hide whether only the tracked evidence changed.
-from booley.harness.init_cmd import InitContext, _backfill_project_gitignore
-
-# Audit policy owners, including interrupted publications. Concrete writer calls
-# below complement these path fixtures; these are deliberately Git-policy tests.
-RUNTIME_PATHS = (
-    *NEW_RUNTIME_PATHS,
-    "reviewer-evidence/.audit.json.tmp",
-    "setup-evidence/attachments/.log.txt.json.tmp",
-    "tmp/setup/run/manifest.json",
-    "tmp/doctor/report.json",
-    "tmp/fusesoc-isolated-cores/demo.core",
-    "flow-reports/sim/1/report.json",
-    "flow-reports/fpga/.report.json.tmp",
-    ".runtime/build/run.log",
-    ".runtime/traces/results.json",
-    ".runtime/compiler-cache/cache-tag",
-    ".runtime/sessions/log.json",
-    ".runtime/mutation/mutant.sv",
-    ".runtime/executions/id/.record.json.tmp",
-    ".runtime/campaign-child-executions/entries/id.json",
-    ".managed/project-git-hooks.pyz",
-    ".managed/.project-git-hooks.pyz.interrupted.tmp",
-    "runtime/doctor_stamp.json",
-    "runtime/sessions/thread.json",
-    "runtime/jobs/slots/memory/token.json",
-    "job_logs/session.log",
-    "worktrees/run/rtl/top.sv",
-    "logs/diagnostic.log",
-    "hooks/__pycache__/hook.pyc",
-    "SETUP-REPORT.md",
-    "SETUP-PLAN.md",
-)
 AUTHORED_PATHS = (
-    "booley.toml",
-    "tests.toml",
-    "criteria.toml",
-    "AGENTS.md",
+    "config/booley.toml",
+    "config/tests.toml",
+    "config/AGENTS.md",
     "FUSESOC_IGNORE",
-    "doctor-waivers.toml",
-    "cores/top.core",
-    "selftest/sim/fixture.sv",
-    "hooks/check.py",
-    "tickets/history/ticket.md",
-    "cores/logs/result.log",
+    "config/doctor-waivers.toml",
+    "config/cores/top.core",
+    "config/selftest/sim/fixture.sv",
+    "config/hooks/check.py",
+    "config/cores/logs/result.log",
     "custom-output/report.json",
-    *(f"{prefix}/{path}" for prefix in ("cores", "selftest") for path in NEW_RUNTIME_PATHS),
 )
 
 
@@ -77,16 +36,6 @@ def versioned_project(tmp_path, monkeypatch, request):
     yield root, data, repo
 
 
-@pytest.mark.parametrize("path", RUNTIME_PATHS)
-def test_runtime_policy_hides_only_local_outputs(versioned_project, path):
-    _root, data, repo = versioned_project
-    output = data / path
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text("local evidence\n")
-    assert output.is_file()
-    assert_clean(repo)
-
-
 @pytest.mark.parametrize("path", AUTHORED_PATHS)
 def test_authored_inputs_remain_trackable(versioned_project, path):
     _root, data, _repo = versioned_project
@@ -97,31 +46,6 @@ def test_authored_inputs_remain_trackable(versioned_project, path):
         ["git", "-C", str(data), "check-ignore", "--no-index", "--quiet", path]
     )
     assert result.returncode == 1, (path, result.stderr)
-
-
-def test_backfill_preserves_already_tracked_evidence(versioned_project):
-    root, data, repo = versioned_project
-    evidence_file = data / "PARITY-REPORT.md"
-    evidence_file.write_text("# historical parity report\n", encoding="utf-8")
-    git(repo, "add", "-f", str(evidence_file))
-    git(repo, "commit", "-qm", "existing tracked evidence")
-    before = evidence_file.read_bytes()
-    # Backfill alone, for the reason given at the import.
-    _backfill_project_gitignore(data, InitContext(project_root=root))
-    assert evidence_file.read_bytes() == before
-    assert git(repo, "ls-files", str(evidence_file))
-    evidence_file.write_text("# updated parity report\n", encoding="utf-8")
-    assert " M " in git(repo, "status", "--short", "--untracked-files=all")
-
-
-def test_every_project_gitignore_pattern_classifies_without_error():
-    from booley.runtime.project_gitignore import (
-        PROJECT_GITIGNORE_PATTERNS,
-        is_common_state_pattern,
-    )
-
-    for pattern in PROJECT_GITIGNORE_PATTERNS:
-        assert isinstance(is_common_state_pattern(pattern), bool)
 
 
 def _publish_bookkeeping(root, data, repo):
@@ -268,7 +192,7 @@ def test_implementation_envelope_storage_keeps_project_clean(versioned_project, 
     from booley.flows.implementation_report import MetricPolicy, build_implementation_report
 
     root, data, repo = versioned_project
-    reports = data / "flow-reports"
+    reports = create_build_folder(data) / "flow-reports"
     invocation = reports / family / "1"
     invocation.mkdir(parents=True)
     report = build_implementation_report(
@@ -287,6 +211,7 @@ def test_compiler_cache_preparation_keeps_project_clean(versioned_project, monke
     from booley.runtime.compiler_cache import COMPILER_CACHE_RELATIVE, COMPILER_CACHE_ROOT_ENV
 
     root, data, repo = versioned_project
+    create_common_folder(data)
     policy = resolve_policy(root, {COMPILER_CACHE_ROOT_ENV: str(data / COMPILER_CACHE_RELATIVE)})
     monkeypatch.setattr("booley.flows.sim.compiler_cache.shutil.which", lambda *a, **kw: "/ccache")
     environment = execution_environment(policy, policy.environment(), ambient={})
@@ -304,15 +229,16 @@ def test_simulation_record_publications_and_run_lock_keep_project_clean(versione
     from booley.flows.sim.record.run_directory import claimed_run_directory, expand_run_directory
 
     root, data, repo = versioned_project
+    build = create_build_folder(data)
     manifest = SimulationRecordManifest(_manifest())
-    store = publish_record(data / ".runtime/records/audit/record", manifest, root)
+    store = publish_record(build / "sim-runs/audit/record", manifest, root)
     assert (store.root.parent / "simulation.json").is_file()
     assert_clean(repo)
     with store.mutation_lock():
         assert (store.root / ".lock").is_file()
     assert_clean(repo)
     run = expand_run_directory(
-        str(data / ".runtime/record-runs/{attempt}"),
+        str(build / "sim-runs/record-runs/{attempt}"),
         project_root=root,
         simulation_record_id="audit",
         target_key="sim",
@@ -342,12 +268,13 @@ def test_job_slot_publication_keeps_project_clean(versioned_project):
     from booley.runtime.job_slots import CLASS_MEMORY, MemoryClaim, SlotStore
 
     _root, data, repo = versioned_project
-    store = SlotStore(data / "common/runtime/jobs/slots", now=lambda: 100.0)
+    slots = common_path(data, booley_dir_parts.JOB_SLOTS) / "slots"
+    store = SlotStore(slots, now=lambda: 100.0)
     token = store.submit(
         CLASS_MEMORY, pid=1, argv=["fixture"], memory=MemoryClaim(budget_mb=1024, run_alone=True)
     )
     try:
-        assert (data / "common/runtime/jobs/slots/admission.db").is_file()
+        assert (slots / "admission.db").is_file()
         assert_clean(repo)
     finally:
         store.release(token)

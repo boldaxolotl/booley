@@ -1489,8 +1489,6 @@ def _tracking_git(root: Path, *args: str) -> str:
 
 
 def _tracked_bundle_fixture(tmp_path, monkeypatch, topology, staged):
-    from booley.runtime.project_gitignore import PROJECT_GITIGNORE
-
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     root = tmp_path / "root with spaces"
     root.mkdir()
@@ -1503,7 +1501,7 @@ def _tracked_bundle_fixture(tmp_path, monkeypatch, topology, staged):
     for repo in {root, owner}:
         _tracking_git(repo, "config", "user.name", "Fixture")
         _tracking_git(repo, "config", "user.email", "fixture@example.invalid")
-    (data / ".gitignore").write_text(PROJECT_GITIGNORE)
+    (data / ".gitignore").write_bytes(b".managed/\n")
     install_old_hooks(root)
     bundle = data / ".managed/project-git-hooks.pyz"
     _tracking_git(owner, "add", "-f", str(bundle))

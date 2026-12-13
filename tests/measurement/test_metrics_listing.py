@@ -14,12 +14,11 @@ from booley.measurement.metrics_file import load_metrics_rules
 from booley.measurement.metrics_listing import render_metrics_listing
 from booley.measurement.run_key import KeyedCommit, MeasurementKey
 from booley.measurement.run_store import MeasurementStore
-from booley.runtime.project_gitignore import PROJECT_GITIGNORE
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, StaleTargetCatalogError, TargetHandle
 from tests.measurement.metrics_project_support import fill_listing, write_listing_project
 from tests.measurement.test_run_store import make_run
-from tests.runtime.test_commit_export import commit_all, git, new_repository, write
+from tests.runtime.test_commit_export import commit_all, git, new_repository
 
 SYNTH_IDENTITY = "::synth_core:0#synth_core"
 CLOCK_FALLBACK = (
@@ -273,7 +272,6 @@ def test_linked_worktree_lists_clock_names_of_the_main_checkouts_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = write_listing_project(new_repository(tmp_path / "repo"))
-    write(repo / ".booley" / ".gitignore", PROJECT_GITIGNORE)
     head = commit_all(repo)
     linked = tmp_path / "linked"
     git(repo, "worktree", "add", "-q", "-b", "feature", str(linked), head)

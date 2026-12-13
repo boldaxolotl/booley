@@ -806,8 +806,13 @@ def test_partially_tracked_booley_dir_preserves_committed_and_adds_snapshot(
         )
 
 
+@pytest.mark.parametrize(
+    "target_rel",
+    ["common/result-cache/entry", "tmp/generated-rtl"],
+    ids=["classified-common", "legacy-container"],
+)
 def test_transient_booley_target_uses_booley_dir_class(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target_rel: str
 ) -> None:
     outer = tmp_path / "outer"
     project = outer / ".booley"
@@ -817,11 +822,11 @@ def test_transient_booley_target_uses_booley_dir_class(
     (project / "config" / "cores/ip").mkdir(parents=True)
     symlink_or_skip(
         project / "config" / "cores/ip/cache",
-        Path("../../../common/result-cache/entry"),
+        Path("..", "..", "..", *Path(target_rel).parts),
         target_is_directory=True,
     )
-    (project / "common/result-cache/entry").mkdir(parents=True)
-    (project / "common/result-cache/entry/data.txt").write_text("live-cache\n", encoding="utf-8")
+    (project / target_rel).mkdir(parents=True)
+    (project / target_rel / "data.txt").write_text("live-cache\n", encoding="utf-8")
     _isolate_tmpdir(tmp_path, monkeypatch)
 
     with baseline_worktree(outer, "HEAD") as wt:

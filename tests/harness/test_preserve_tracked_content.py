@@ -56,7 +56,7 @@ def test_refresh_reports_pending_rewrites_without_writing(root: Path) -> None:
 
     statuses = _statuses(root)
 
-    assert ("booley_dir", "warn") in statuses
+    assert ("booley_dir", "warn") not in statuses
     assert ("agent_config", "warn") in statuses
     assert gitignore.read_bytes() == b"custom/\n"
     assert config.read_bytes() == pending
@@ -65,7 +65,9 @@ def test_refresh_reports_pending_rewrites_without_writing(root: Path) -> None:
 def test_refresh_creates_missing_files_once(root: Path) -> None:
     assert ("interactive_files", "ok") in _statuses(root)
 
-    assert (root / ".booley" / ".gitignore").is_file()
+    assert not (root / ".booley" / ".gitignore").exists()
+    assert (root / ".booley" / "FUSESOC_IGNORE").is_file()
+    assert (root / ".booley" / "common" / ".gitignore").read_bytes() == b"*\n"
     assert "/.claude" in (root / ".git" / "info" / "exclude").read_text(encoding="utf-8")
     assert "interactive_files" not in {name for name, _status in _statuses(root)}
 

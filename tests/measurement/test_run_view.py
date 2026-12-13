@@ -123,13 +123,11 @@ def test_runs_under_another_rules_tree_are_base_runs_whose_rules_differ(tmp_path
 
 
 def test_moved_config_is_protected_in_the_view(tmp_path: Path) -> None:
-    from booley.runtime.project_gitignore import PROJECT_GITIGNORE
     from tests.measurement.test_run_store import new_repository, write
 
     repo = new_repository(tmp_path / "repo")
     write(repo / "rtl.v", "module a; endmodule\n")
     write(repo / ".booley" / "booley.toml", "[project]\n")
-    write(repo / ".booley" / ".gitignore", PROJECT_GITIGNORE)
     commit_all(repo)
     git(repo, "checkout", "-q", "-b", "feature")
     (repo / ".booley" / "config").mkdir()
