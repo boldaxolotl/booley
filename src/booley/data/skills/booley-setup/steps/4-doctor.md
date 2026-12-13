@@ -92,12 +92,12 @@ over that severity bug with a project waiver.
   reference (an undeclared LHS is only an implicit-net warning). The marker
   keeps the bad Target out of public listings and ordinary Flow selection while
   Doctor retains access. For simulation, mirror deliberately faulty staged RTL,
-  firmware, or vectors under `.booley/selftest/sim/bad-overlay/`; Doctor runs the
-  same smoke Test normally and with that overlay. The overlay must compile and
-  then fail behaviorally; a timeout or crash is insufficient. A stale overlay
-  that fails to build WARNs: refresh it to match the current design. Do not add
-  a Project self-test mapping. A `bad` that FALSE-PASSES or returns
-  an infra error is a hard FAIL: fix the Flow or fixture.
+  firmware, or vectors under `.booley/config/selftest/sim/bad-overlay/`; Doctor
+  runs the same smoke Test normally and with that overlay. The overlay must
+  compile and then fail behaviorally; a timeout or crash is insufficient. A
+  stale overlay that fails to build WARNs: refresh it to match the current
+  design. Do not add a Project self-test mapping. A `bad` that FALSE-PASSES or
+  returns an infra error is a hard FAIL: fix the Flow or fixture.
 
 ### Heaviest synthesis and memory calibration
 
@@ -133,8 +133,8 @@ Sandbox if the container limit changed and repeat the heaviest synthesis.
 
 - Prefer Booley's own fix hint when present, for example `booley init` for
   stale MCP registration or missing project scaffolding.
-- For config parse/schema failures, edit `.booley/booley.toml`, the
-  `.core` design-description, or `.booley/tests.toml` minimally and
+- For config parse/schema failures, edit `.booley/config/booley.toml`, the
+  `.core` design-description, or `.booley/config/tests.toml` minimally and
   re-run doctor.
 - For Flow dry-run or deep-check failures, inspect the report directory named
   by doctor, especially run.log, reports, stdout, and stderr. Fix the config
@@ -152,7 +152,7 @@ Sandbox if the container limit changed and repeat the heaviest synthesis.
 
 ## Using Doctor waivers
 
-Waivers live in `.booley/doctor-waivers.toml`, next to `booley.toml`.
+Waivers live in `.booley/config/doctor-waivers.toml`, next to `booley.toml`.
 They are project configuration, committed with the rest of `.booley/`.
 Never use them for a Doctor bug, a fixable
 setup defect, a transient machine problem, or simply to make the output green.

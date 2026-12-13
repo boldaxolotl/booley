@@ -52,7 +52,12 @@ layer cache.
 
 ### Metric-Driven Development
 
-Metric-Driven Development accepts work by measuring a commit against the Target Metrics in `.booley/metrics.toml`. Commit the work, then run `booley measure`: it measures only committed work, prints a report, and exits 0 when every enforced bound is met, 1 when one is unmet, and 2 on an error or when it cannot run. A Measured Commit is one whose full `booley measure` run met every enforced bound.
+Metric-Driven Development accepts work by measuring a commit against the Target
+Metrics in `.booley/config/metrics.toml`. Commit the work, then run
+`booley measure`: it measures only committed work, prints a report, and exits 0
+when every enforced bound is met, 1 when one is unmet, and 2 on an error or
+when it cannot run. A Measured Commit is one whose full `booley measure` run
+met every enforced bound.
 
 These rules apply to you whether you type the commands or a Developer Agent runs them for you:
 
@@ -75,7 +80,9 @@ table can then bound or track it per test. The testbench prints it as
 `<test> <name> <value>` after the tag `[SIM_METRIC]`, or as `<test> <value>`
 after your `sentinel` text.
 
-The listing `booley cheat --metrics` prints below is `metrics.toml` text: add the blocks you keep to `.booley/metrics.toml`, give each bound you keep a number, delete the rest, and check the file with `booley measure --validate`.
+The listing `booley cheat --metrics` prints below is `metrics.toml` text: add
+the blocks you keep to `.booley/config/metrics.toml`, give each bound you keep
+a number, delete the rest, and check the file with `booley measure --validate`.
 
 <!-- BEGIN GENERATED: metrics -->
 Run `booley cheat --metrics` in a Project to list its Targets' metrics.
@@ -204,24 +211,25 @@ For FPGA Targets the `fpga` axis, not `flow_options.tool`, determines drivabilit
 
 ### Project Files
 
-Recognized user-owned inputs under `.booley/` are listed below.
-Generated runtime state, reports, logs, worktrees, and managed marker files are
-omitted. FuseSoC `.core` design files also stay outside this directory, beside
-the design sources they describe.
+Recognized user-owned inputs under `.booley/` live in `config/` (versioned
+Booley Config) and `common/` (shared per-Project state); generated Build Booley
+State lives under `build/`. Generated runtime state, reports, logs, worktrees,
+and managed marker files are omitted below. FuseSoC `.core` design files stay
+outside `.booley/`, beside the design sources they describe.
 
 #### Basic project files
 
 | File | Information | Affects |
 |------|-------------|---------|
-| `booley.toml` | Project, Flow, provider, Sandbox, and Job policy | All Flows and Specialists |
-| `tests.toml` | Per-Target Tests, Test Variants, seeds, skips, environment | `sim`, `mutation` |
-| `doctor-waivers.toml` | Reviewed warning waivers and expiry | No endpoint; `doctor` only |
-| `AGENTS.md` | Project instructions, ownership, and gotchas | Developer Agent and Specialists |
-| `rtl_style_guide.md` | Project RTL style overrides | `reviewer` RTL code-style focus |
-| `tb_style_guide.md` | Project testbench style overrides | `reviewer` TB quality focus |
+| `config/booley.toml` | Project, Flow, provider, Sandbox, and Job policy | All Flows and Specialists |
+| `config/tests.toml` | Per-Target Tests, Test Variants, seeds, skips, environment | `sim`, `mutation` |
+| `config/doctor-waivers.toml` | Reviewed warning waivers and expiry | No endpoint; `doctor` only |
+| `config/AGENTS.md` | Project instructions, ownership, and gotchas | Developer Agent and Specialists |
+| `config/rtl_style_guide.md` | Project RTL style overrides | `reviewer` RTL code-style focus |
+| `config/tb_style_guide.md` | Project testbench style overrides | `reviewer` TB quality focus |
 | `common/docker/Dockerfile` | Project image build steps and dependencies | Flows/Specialists in the Sandbox |
 | `<requirements>.txt` | Python dependency pins selected by `booley.toml` | Flows/Specialists in the Sandbox |
-| `hooks/post-setup.*` | Per-checkout setup commands | Worktree setup, Sandbox start |
+| `config/hooks/post-setup.*` | Per-checkout setup commands | Worktree setup, Sandbox start |
 
 #### Custom tool files
 
@@ -230,7 +238,7 @@ do not need these files.
 
 | File | Information | Affects |
 |------|-------------|---------|
-| `mcp_tools/*.py` | Custom Flow, Specialist, or MCP definitions | The defined in-Sandbox endpoints |
+| `config/mcp_tools/*.py` | Custom Flow, Specialist, or MCP definitions | The defined in-Sandbox endpoints |
 
 ### Skills
 
@@ -262,7 +270,8 @@ it.
 Offline copies of the user docs that skills cite (config, Flows, troubleshooting, Sandbox) are in `/booley-docs/<FILE>.md`.
 
 To extend the image, create `.booley/common/docker/Dockerfile` with
-`FROM booley-sandbox`, build it, then set `[sandbox].image` in `.booley/booley.toml`.
+`FROM booley-sandbox`, build it, then set `[sandbox].image` in
+`.booley/config/booley.toml`.
 
 **`booley dashboard` runs in the Sandbox.**
 For parallel work, use one linked worktree per session.

@@ -125,28 +125,27 @@ _DISTINCTIVE_OLD_COMMON = (
 )
 
 
-def _old_common_path() -> re.Pattern[str]:
-    """Match a Common Booley State path at its location before ``common/`` (ADR 0111)."""
-    from booley.core.booley_dir_parts import MOVED_BOOLEY_DIR_PATHS, BooleyDirPart
+def _old_booley_dir_path() -> re.Pattern[str]:
+    """Match any moved Booley Directory path at its pre-split location (ADR 0111)."""
+    from booley.core.booley_dir_parts import MOVED_BOOLEY_DIR_PATHS as MOVED
 
-    moved = [
-        old.rstrip("/")
-        for old, new in MOVED_BOOLEY_DIR_PATHS.items()
-        if new.part is BooleyDirPart.COMMON
-    ]
-    prefixed = "|".join(re.escape(old) for old in moved) or "(?!)"
+    moved = "|".join(re.escape(k.rstrip("/")) for k in sorted(MOVED, key=len, reverse=True))
+    common = "|".join(re.escape(k.rstrip("/")) for k, n in MOVED.items() if n.part == "common")
     bare = "|".join(re.escape(old) for old in _DISTINCTIVE_OLD_COMMON)
     return re.compile(
-        rf"(?:\.booley/|\$BOOLEY_DIR/)(?:{prefixed})(?![\w.-])"
-        rf"|(?<=`)(?:{prefixed})/"
+        rf"(?:\.booley/|\$\{{?BOOLEY_DIR\}}?/|<booley_dir>/)(?:{moved})(?![\w.-])"
+        rf"|(?<=`)(?:{common})/"
         rf"|(?<!common/)(?<![\w.-])(?:{bare})(?![\w-])"
     )
 
 
-def test_user_facing_text_names_no_old_common_path() -> None:
-    """User docs, Booley skills and QA runbooks name Common state below ``common/`` (#7354)."""
-    scope = "docs/user/*.md website/docs/docs/**/*.md src/booley/data/*.md src/booley/data/**/*.md"
-    old = _old_common_path()
+def test_docs_and_skills_name_no_old_booley_dir_path() -> None:
+    """Docs, cheatsheet, skills, templates and QA name moved paths under new folders (#7273)."""
+    scope = (
+        "docs/user/*.md docs/internals/*.md docs/GLOSSARY.md website/docs/docs/**/*.md"
+        " src/booley/data/*.md src/booley/data/**/*.md src/booley/data/**/*.toml"
+    )
+    old = _old_booley_dir_path()
     hits = [
         f"{path.relative_to(ROOT).as_posix()}:{number}: {line.strip()}"
         for path in source_checkout_files(ROOT, *scope.split(), "qa/*.md", "qa/**/*.md")

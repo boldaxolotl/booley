@@ -25,10 +25,10 @@ it before area 1.
 ## Staging the coverage fixture
 - Create a fresh disposable Project (add it to `resources.md`): copy
   `../../shared/coverage/project/` as its source, initialize it through the
-  documented public route, and install `project-data/tests.toml` into the
-  resolved Booley Directory (never assume `.booley`). Keep the rest of
-  initialization's config. Commit fixture and initialized Project files,
-  including the managed `.gitignore`, before creating a worktree.
+  documented public route, and install `project-data/tests.toml` as
+  `config/tests.toml` in the resolved Booley Directory (never assume `.booley`).
+  Keep the rest of initialization's config. Commit fixture and initialized
+  Project files, including the managed `.gitignore`, before creating a worktree.
 - Native builds run only in the Sandbox. `sim_scale` (4,096 instances) wants ~8 GiB RAM and ~20 GiB
   free disk; if absent, log it and skip only the large-record items.
 - Build the syscall fault library into a run-owned dir and inject it only into the one command under test
@@ -288,9 +288,10 @@ Depends on: area 1's working collection; read
 `docs/user/COVERAGE.md#coverage-waivers` before adding waivers.
 Try:
 - Install `../../shared/coverage/closure/tests.toml` (`sim_generated` = `[gap]`
-  only) and `../../shared/coverage/closure/metrics.toml`, configure
-  `[coverage.waivers]` with a waiver directory, and commit. `booley measure`:
-  unmet, exit 1, sim passes, `cover_property` below 100, failing rows first.
+  only) and `../../shared/coverage/closure/metrics.toml` under `config/` in the
+  resolved Booley Directory, configure `[coverage.waivers]` with a waiver
+  directory, and commit. `booley measure`: unmet, exit 1, sim passes,
+  `cover_property` below 100, failing rows first.
 - Start a child per the [Developer Agent child
   rules](../../shared/DEVELOPER-CHILD.md) with
   `../../shared/coverage/closure/close-test-gap.md`: it asks the Analyst about

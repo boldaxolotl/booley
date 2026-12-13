@@ -33,8 +33,8 @@ Both wait for `ack` first and have no watchdog, so a Mutant that never drives
 
 1. Copy `<asset>/project/` as a fresh disposable Project (add it to
    `resources.md`), initialize it through the documented public route, and
-   install `project-data/tests.toml` into the Booley Directory the Project
-   resolves (never assume `.booley`).
+   install `project-data/tests.toml` as `config/tests.toml` in the Booley
+   Directory the Project resolves (never assume `.booley`).
 2. Commit the fixture and the initialized Project files.
 3. Baselines: `booley flow sim --target sim_icarus` and
    `booley flow sim --target sim_cocotb` each pass. Run through
@@ -79,7 +79,7 @@ Each fault works on a run-owned copy. Save the failed output, then restore.
 
 | File | Install | Expected | Restore |
 |---|---|---|---|
-| `faults/tests-baseline-fail.toml` | Over `tests.toml` in the Booley Directory | The `fail` test fails the baseline: `ERROR`, exit 2 | Copy `project-data/tests.toml` back |
+| `faults/tests-baseline-fail.toml` | Over `config/tests.toml` in the Booley Directory | The `fail` test fails the baseline: `ERROR`, exit 2 | Copy `project-data/tests.toml` back |
 | `faults/syntax_error.sv` | Over `rtl/status.sv` | The run names `rtl/status.sv` and the parser diagnostic, exit 2 | Copy the original back |
 | `faults/unelaborated.sv` | Over `rtl/mutation_top.sv` | The baseline does not elaborate: `ERROR`, exit 2 | Copy the original back |
 

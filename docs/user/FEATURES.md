@@ -402,6 +402,6 @@ config authoring gate-free from there. See [SETUP.md](SETUP.md).
 
 Many projects need steps no built-in Booley Flow covers: formal verification,
 logic equivalence checking, DFT insertion, custom lint rules, power analysis.
-Add them as project MCP tools in `.booley/mcp_tools/`; the Developer Agent
-discovers and calls them like the built-in ones. See [Custom MCP
+Add them as project MCP tools in `.booley/config/mcp_tools/`; the Developer
+Agent discovers and calls them like the built-in ones. See [Custom MCP
 tools](CONFIG.md#custom-mcp-tools).

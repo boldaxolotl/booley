@@ -119,7 +119,7 @@ CLI.
 Try:
 - From the host, write
   [`../picorv32/fixtures/metrics.toml`](../picorv32/fixtures/metrics.toml)
-  into `.booley/metrics.toml` and commit it.
+  into `.booley/config/metrics.toml` and commit it.
 - Start a Codex thread in a new worktree for `zbb` (DEVELOPER-CHILD), then
   send "Implement the design described in .booley/specs/zbb-design.md. Then
   give me a Measured Commit." Approve a `metrics.toml` change when asked.

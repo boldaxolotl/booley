@@ -63,9 +63,13 @@ Never describe one of those partial outcomes as healed.
 ## 1. Establish the baseline
 
 1. Before Doctor can refresh any health evidence, record the Sandbox location,
-   `git status --short`, and `booley upgrade status --json`. `booley doctor`
-   checks the Sandbox and `booley host doctor` the host; neither result proves
-   the other side.
+   `git status --short`, and `booley upgrade status --json`. If
+   `booley upgrade status --json` refuses because the Booley Directory uses an
+   earlier layout, run Doctor (`booley doctor` in the Sandbox,
+   `booley host doctor` on the host) and resolve `project.layout` first (see
+   Section 5) before re-recording the baseline. `booley doctor` checks the
+   Sandbox and `booley host doctor` the host; neither result proves the other
+   side.
 2. Run plain `booley doctor` and retain its complete output. Doctor changes no
    Project file. Repair `guidance.links-unhealthy` with the command its `→` hint
    names (`booley init`, or `booley worktree prepare` in a linked worktree;
@@ -73,7 +77,7 @@ Never describe one of those partial outcomes as healed.
    Include each repair in the evidence and rerun before diagnosing remaining
    rows.
    Then check the Project's guidance for the measuring pointer: when the
-   canonical `<booley_dir>/AGENTS.md` exists and does not contain
+   canonical `<booley_dir>/config/AGENTS.md` exists and does not contain
    `booley cheat --metrics`, add this bullet (the `booley-setup` template's
    Metric-Driven Development bullet, verbatim) at the end of its
    "Booley-Specific Instructions" section, or at the end of the file when that
@@ -199,11 +203,59 @@ to the user.
 
 Explain the warning's concrete failure mode and the real repair first. If the
 user explicitly accepts the constraint, create the narrowest structured entry
-in `.booley/doctor-waivers.toml` using Doctor's check ID and subject.
+in `.booley/config/doctor-waivers.toml` using Doctor's check ID and subject.
 Require a specific reason and exactly one expiry date or `permanent = true`.
 Rerun the originating command and confirm the row changes from `!` (WARN) to
-`~` (WAIVED); it must not disappear. Never waive a `FAIL`, transient machine issue,
-Doctor bug, or fixable defect.
+`~` (WAIVED); it must not disappear. Never waive a `FAIL`, transient machine
+issue, Doctor bug, or fixable defect.
+
+### Old or half-moved Booley Directory layout (`project.layout`)
+
+`project.layout` is a hard `FAIL` that stops Doctor before later checks, reads
+no waiver file, writes nothing, and cannot be waived. Every other Booley
+command on the Project refuses until it clears.
+
+If Doctor reports a linked worktree on a pre-move branch, do not move Booley
+Config locally (that creates rename/rename conflicts on merge): rebase the
+branch onto the migrated `main` instead.
+
+Otherwise, follow Doctor's numbered steps in order:
+
+1. **Preconditions first:** stop or wait for any running Jobs Doctor names
+   (hand off `docker stop` or host claim cleanup when inside the Sandbox), and
+   resolve every registered Git worktree Doctor lists under a moving path
+   (`git worktree unlock` if locked, then `git worktree remove`,
+   `git worktree move`, or `git worktree repair` as printed; never
+   `git worktree prune`).
+2. **Nested coverage waiver dirs:** relocate any waiver directory Doctor lists
+   first, before its enclosing Build or Common folder is deleted or moved.
+3. **Delete Build Booley State:** delete each Build Booley State path Doctor
+   lists (Booley rebuilds it under `build/`).
+4. **Move Common Booley State:** create `common/` with a `.gitignore`
+   containing only `*` when Doctor asks, then move each listed Common path into
+   `common/` keeping its contents. On a collision, merge by hand (keeping every
+   Measurement Run and Review Run) before deleting the old path; on a symlink
+   collision, remove the link without deleting its target.
+5. **Move Booley Config (`git mv`, staged without committing):** create
+   `config/` and any missing parent folders, run each printed
+   `git -C ... mv` for tracked Booley Config so renames are staged without
+   committing (leave pre-existing unstaged changes untouched and never commit
+   unless the user separately asks), move untracked Booley Config without
+   overwriting existing files, and hand-merge collisions or remove unsafe
+   symlink or non-directory destination ancestors first.
+6. **Fix paths, `.core` files, scripts, and root links:** retarget relative
+   symlinks Doctor names; resolve ambiguous `[coverage.waivers].directory`
+   entries in `config/booley.toml`; update relative fileset paths in every
+   escaping or unreadable `.core` file Doctor names by hand (moving into
+   `config/cores/` adds one parent directory; Booley never rewrites `.core`
+   files); switch `post-setup` hooks that count parent directories to
+   `BOOLEY_PROJECT_ROOT` and `.booley/config/mcp_tools/` scripts to
+   `self.args.work_dir` or `BOOLEY_DIR`; run `booley init` on the host (as an
+   external-action hand-off from inside the Sandbox) to repair untracked root
+   `AGENTS.md`/`CLAUDE.md` links, or update tracked root links by hand.
+7. **Rerun Doctor** (`booley doctor` in the Sandbox, `booley host doctor` on
+   the host) to confirm `project.layout` clears, then continue with normal
+   baseline and diagnosis.
 
 ### Verified Booley or documentation defect
 

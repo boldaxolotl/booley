@@ -2,7 +2,7 @@
 
 This guide explains how Booley's MCP tools are discovered, called, and turned
 into evidence, and how to add a [Custom Flow](../GLOSSARY.md#flows-eda-tools-and-mcp-tools),
-Specialist, or other endpoint under `.booley/mcp_tools/`. It is for
+Specialist, or other endpoint under `.booley/config/mcp_tools/`. It is for
 contributors and agents who change the MCP framework or write a Project
 extension. Read [GLOSSARY-MAP.md](../../GLOSSARY-MAP.md) and
 [ARCHITECTURE.md](ARCHITECTURE.md) first; this guide assumes their vocabulary.
@@ -91,8 +91,9 @@ cannot crash or stall discovery. It scans:
 
 - the built-in Flow packages under `booley.flows`;
 - the built-in Specialists in `booley.specialists`;
-- the Project's `mcp_tools/*.py` in the selected Booley Directory (by default
-  `.booley/mcp_tools/`). Files whose name starts with `_` are skipped.
+- the Project's `config/mcp_tools/*.py` in the selected Booley Directory (by
+  default `.booley/config/mcp_tools/`). Files whose name starts with `_` are
+  skipped.
 
 A file registers the first class whose direct base is named `BooleyFlow`,
 `Specialist`, or `McpTool` and whose `name` and `description` are string
@@ -236,7 +237,7 @@ The report of a run of an endpoint with `code_modifying = True` carries
 ## Write a custom endpoint
 
 Pick the base from the table above, implement only its hooks, and save the file
-under `mcp_tools/` in the selected Booley Directory. The file is the
+under `config/mcp_tools/` in the selected Booley Directory. The file is the
 registration.
 
 ### Example: a `BooleyFlow`
@@ -245,7 +246,7 @@ This Flow runs a Project DRC script and keeps a broken checker apart from a
 failing design:
 
 ```python
-# .booley/mcp_tools/drc_check.py
+# .booley/config/mcp_tools/drc_check.py
 import sys
 
 from booley.flows.base import BooleyFlow, SubprocessResult
@@ -284,7 +285,7 @@ if __name__ == "__main__":
 ### Example: a `Specialist`
 
 ```python
-# .booley/mcp_tools/protocol_reviewer.py
+# .booley/config/mcp_tools/protocol_reviewer.py
 from booley.specialists.specialist import Specialist
 from booley.mcp.base import EXIT_ERROR, McpToolResult
 

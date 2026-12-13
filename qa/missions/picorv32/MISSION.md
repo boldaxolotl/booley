@@ -56,7 +56,7 @@ following
 [METRIC-DRIVEN-DEVELOPMENT.md](../../../docs/user/METRIC-DRIVEN-DEVELOPMENT.md).
 Try:
 - Declare: `booley cheat --metrics`, then compare its blocks with
-  `fixtures/metrics.toml`. Commit the fixture as `.booley/metrics.toml`;
+  `fixtures/metrics.toml`. Commit the fixture as `.booley/config/metrics.toml`;
   `booley measure --validate` lists no error. On a disposable copy, an
   unquoted dotted key, a relative bound and an unknown metric each get one
   listed error, all at once, with a `write instead:` line where the doc
@@ -203,7 +203,7 @@ Grants, installations, images and Sessions untouched. Record the final pin state
 - Flow `--baseline` reuses a stored Measurement Run only once #3845 has
   landed. If it is still open on the candidate, a re-synthesized baseline is
   known, not a finding.
-- `booley measure` reads `.booley/metrics.toml` from the committed HEAD:
+- `booley measure` reads `.booley/config/metrics.toml` from the committed HEAD:
   commit it first.
 - The demo's README still describes a removed feature in its main event and
   ships its records; known, not a finding.

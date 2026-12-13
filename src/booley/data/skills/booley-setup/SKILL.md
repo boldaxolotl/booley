@@ -43,7 +43,7 @@ without interruption.
 Step 4 is the gate: setup is not complete until plain `booley doctor` and
 `booley doctor --deep` both exit 0 **and report zero active (unwaived)
 warnings**. A deliberate project constraint may use a reviewed
-`.booley/doctor-waivers.toml` entry following Step 4's rules; an ignored
+`.booley/config/doctor-waivers.toml` entry following Step 4's rules; an ignored
 warning may not. **Steps 5–7 are post-gate** — Step 5
 validates the finished setup against the native build system, Step 6 reports on
 the run; Step 7 performs bounded cleanup. These steps do not block the gate (see
@@ -327,13 +327,13 @@ Two rules that outrank any step's local convenience. A step may look like it
 wants you to break these; it doesn't.
 
 - **Stay out of the repo (minimal footprint).** All of Booley's operational
-  state lives under `.booley/` — config, hooks, the project
+  state lives under `.booley/` — `config/` (settings and hooks), the project
   `common/docker/` image, logs, and `common/SETUP-PLAN.md`. Do **not** add or
   commit Booley-generated files elsewhere in the target repo's tracked tree: no
   `README.booley.md` / integration notes, no logs, no generated artifacts
   explaining the onboarding. **This includes Step 6's own output** — the
-  setup report `SETUP-REPORT.md` lives in `.booley/`; a report about the setup
-  is still a Booley-generated file. The only Booley-touched files that
+  setup report `SETUP-REPORT.md` lives in `.booley/common/`; a report about the
+  setup is still a Booley-generated file. The only Booley-touched files that
   legitimately join the tracked tree are genuine **design/verification inputs
   the project owns**. That includes a `.core`
   design-description: reuse/modernize the appropriate native core when one
@@ -351,7 +351,7 @@ wants you to break these; it doesn't.
   *root* of its throwaway public-IP clone (`SETUP-REPORT.md`) and commit it —
   the port *is* the deliverable there. When the enclosing workflow gives that
   instruction, write the root report **instead of** an inner copy. A normal
-  setup leaves the report in `.booley/`. If you *find* a **tracked**
+  setup leaves the report in `.booley/common/`. If you *find* a **tracked**
   `SETUP-REPORT.md`, it is the fingerprint of a port — an earlier one, or **the
   one running right now** (on a dogfood repo it is usually created hours ago, with
   sections still waiting on the step you are about to run). Either way: record

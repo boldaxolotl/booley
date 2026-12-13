@@ -13,9 +13,10 @@ file is high leverage: do not auto-write, pad, or invent facts.
 
 **Location and linking**
 
-- The canonical file lives in the Booley Directory as `<booley_dir>/AGENTS.md`
-  (usually `.booley/AGENTS.md`), so it is versioned with the rest of
-  the project config. Normally, do not write a real file at the Project Root.
+- The canonical file lives in the Booley Directory as
+  `<booley_dir>/config/AGENTS.md` (usually `.booley/config/AGENTS.md`), so it
+  is versioned with the rest of the project config. Normally, do not write a
+  real file at the Project Root.
 - The Project Root carries only generated `AGENTS.md` and `CLAUDE.md` links to
   the canonical file. `booley init` creates or repairs them after the canonical
   file is written; Doctor only reports `guidance.links-unhealthy` and changes
@@ -68,13 +69,14 @@ file is high leverage: do not auto-write, pad, or invent facts.
 
 ### 1. Inspect Stable Inputs
 
-- Existing canonical `<booley_dir>/AGENTS.md`, if present (and any alternate
-  `AGENTS.md` at the Project Root, to migrate its content into the canonical file)
+- Existing canonical `<booley_dir>/config/AGENTS.md`, if present (and any
+  alternate `AGENTS.md` at the Project Root, to migrate its content into the
+  canonical file)
 - `README.md`
 - `GLOSSARY-MAP.md`, if present, followed by the relevant context glossaries
 - `docs/GLOSSARY.md`, if present when no context map exists
-- `.booley/booley.toml`
-- the `.core` design-description and `.booley/tests.toml`
+- `.booley/config/booley.toml`
+- the `.core` design-description and `.booley/config/tests.toml`
 - Top-level directory names, only when docs/config mention source/spec roots
 
 If a file is missing, continue. Do not treat missing docs as an error.
@@ -90,7 +92,7 @@ recorded in the plan (row 15).
 
 ### 3. Review Artifact
 
-If the canonical `<booley_dir>/AGENTS.md` already exists:
+If the canonical `<booley_dir>/config/AGENTS.md` already exists:
 
 1. Apply the fate the plan's row 15 decided (merge / overwrite / leave),
    summarizing what is kept, removed, or added.
@@ -103,7 +105,7 @@ approval question in either case beyond the plan-gap stop above.
 
 ### 4. Write and Report
 
-1. Write the canonical file to `<booley_dir>/AGENTS.md` (resolve
+1. Write the canonical file to `<booley_dir>/config/AGENTS.md` (resolve
    `<booley_dir>` from `.booley/`; do not hardcode).
 2. Run `booley init` (on the host, or in place in a hand-written Sandbox); it
    creates or repairs the root `AGENTS.md` and `CLAUDE.md` links and adds them

@@ -123,7 +123,7 @@ Each run's files are in its numbered run directory (`lint/3/` above), under
 | `lint/<N>/lint_report.json` | Every finding with its rule, file, line, message, and the Targets that reported it; the error of each Target that could not be linted; and, per Target, the linter, raw finding count, files linted and log path. `passed` is `false` whenever there are findings. |
 | `lint/<N>/artifacts/<target>/run.log` | The linter's complete output for that Target: every error after the first, and the context around each finding. |
 
-`flow-reports/lint_report.json` is a copy of the latest run's report.
+`build/flow-reports/lint_report.json` is a copy of the latest run's report.
 
 A run with any `--scope`
 entry that matches no linted file ends in `ERROR` and records no passing

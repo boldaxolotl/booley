@@ -22,12 +22,12 @@ issued from the host go through `booley session enter -- booley ...`.
 
 Create a fresh disposable Project. Copy `<asset>/project/` as its source,
 initialize it through the public Booley route, and install
-`project/project-data/tests.toml` in the Booley Directory that the Project
-configuration resolves; never assume `.booley`. Keep initialization's other
-configuration. The detached-data waiver case uses a separately initialized
-Booley Directory's repository and its resolved root. Commit the fixture and initialized
-Project files before creating a worktree. Keep mutable report and fault
-roots separate from saved evidence.
+`project/project-data/tests.toml` as `config/tests.toml` in the Booley
+Directory that the Project configuration resolves; never assume `.booley`. Keep
+initialization's other configuration. The detached-data waiver case uses a
+separately initialized Booley Directory's repository and its resolved root.
+Commit the fixture and initialized Project files before creating a worktree.
+Keep mutable report and fault roots separate from saved evidence.
 
 Two registries exist. `project/project-data/tests.toml` is the diagnostic
 registry every area uses, including the default-skipped `full`, `fail` and

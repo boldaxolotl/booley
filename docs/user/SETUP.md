@@ -104,7 +104,7 @@ its API key, pass the policy as a flag:
 booley init --auth api-key
 ```
 
-The flag spells the policy `api-key`; `.booley/booley.toml` spells it
+The flag spells the policy `api-key`; `.booley/config/booley.toml` spells it
 `api_key`. Re-running init keeps an explicit value; to change it later, edit
 the `[agent]` table (see [CONFIG.md](CONFIG.md)).
 
@@ -113,7 +113,7 @@ the `[agent]` table (see [CONFIG.md](CONFIG.md)).
 `# AUTO-GENERATED` header or carrying `# booley:keep`). Project
 Initialization walks through:
 
-1. Creates `.booley/` with starter config files
+1. Creates `.booley/` with starter config files under `config/`
 2. Records the auth policy when you pass `--auth api-key`
 3. Checks the API key of each Agent CLI billed by API key
 4. Prepares the Project's Sandbox Image: the Docker image your agent and EDA
@@ -133,7 +133,7 @@ Specialist on; any other `api_key` CLI without a key gets a warning only.
 The Developer Agent runs on an Agent CLI, Claude Code or Codex, and Booley
 bills it through a **subscription** or an **API key**. A missing `auth` bills
 the subscription, and an exported API key is ignored. `booley init --auth
-api-key` records the API key as the payer in `.booley/booley.toml`:
+api-key` records the API key as the payer in `.booley/config/booley.toml`:
 
 ```toml
 [agent]
@@ -209,8 +209,8 @@ What lands, wired together and ready to run:
 - `my_ip.core`: one Target per enabled flow (`sim_my_ip`, `lint_my_ip` with
   Verilator and `-Wall`, `lint_my_ip_style` with Verible, and optionally
   `synth_my_ip` (plus SDC in physical mode), `fpga_my_ip` + XDC)
-- `.booley/booley.toml` and [`tests.toml`](TESTS.md), populated rather than
-  skeletons
+- `.booley/config/booley.toml` and [`config/tests.toml`](TESTS.md), populated
+  rather than skeletons
 
 The starter follows a completed plain `booley init`. It keeps what init
 recorded.
@@ -315,7 +315,7 @@ config authoring and runs:
 
 Then replace the counter in `rtl/my_ip.sv` with your design and grow the
 testbench, keeping the generated wiring as the pattern. Refresh
-`.booley/selftest/sim/bad-overlay/<top>.sv` under your selected Booley Directory
+`config/selftest/sim/bad-overlay/<top>.sv` under your selected Booley Directory
 to match the current interface, keeping it buildable and behaviorally failing
 the selected smoke Test. Re-run the Doctor check
 whenever the shape of the project changes (new Target, new flow, new
@@ -409,21 +409,21 @@ volumes stay (`forget --purge` is the choice that removes them too).
 
 ## Project files
 
-These files configure a Booley Project. Setup writes `booley.toml`, the
-`.core` files, `tests.toml` and `AGENTS.md`. All but the `.core` files and the
-host `config.toml` live in the Booley Directory, `.booley/` at the top of your
-repository.
+These files configure a Booley Project. Setup writes `config/booley.toml`, the
+`.core` files, `config/tests.toml` and `config/AGENTS.md`. All but the `.core`
+files and the host `config.toml` live in the Booley Directory, `.booley/` at
+the top of your repository.
 
 | File | What it holds | Reference |
 |---|---|---|
-| `booley.toml` | Project settings: which Flows and Specialists run, Job limits, Agent CLIs and billing, models, and each Flow's options | [CONFIG.md](CONFIG.md) |
+| `config/booley.toml` | Project settings: which Flows and Specialists run, Job limits, Agent CLIs and billing, models, and each Flow's options | [CONFIG.md](CONFIG.md) |
 | `*.core` | Targets: which files, top module, parameters and EDA tool each Flow builds with. They can sit anywhere in the repository | [TARGETS.md](TARGETS.md) |
-| `tests.toml` | The Tests of each simulation Target, their Test Variants and seeds | [TESTS.md](TESTS.md) |
-| `AGENTS.md` | Project guidance for Developer Agents | [Step 3](#porting-an-existing-project-plan-then-execute) |
-| `doctor-waivers.toml` | Doctor warnings you accept, each with a reason | [DOCTOR.md](DOCTOR.md#doctor-waivers-doctor-waiverstoml) |
+| `config/tests.toml` | The Tests of each simulation Target, their Test Variants and seeds | [TESTS.md](TESTS.md) |
+| `config/AGENTS.md` | Project guidance for Developer Agents | [Step 3](#porting-an-existing-project-plan-then-execute) |
+| `config/doctor-waivers.toml` | Doctor warnings you accept, each with a reason | [DOCTOR.md](DOCTOR.md#doctor-waivers-doctor-waiverstoml) |
 | `common/docker/Dockerfile`, `common/docker/requirements.txt` | The Project's Sandbox Image, in the main checkout only and not committed. `booley init` generates them; edit them to add tools | [SANDBOX.md](SANDBOX.md#custom-sandbox-image) |
-| `hooks/` | Scripts that prepare the main checkout at Sandbox start and each new worktree | [CONFIG.md](CONFIG.md#worktree-setup-hooks-booleyhooks) |
-| `mcp_tools/` | The Project's own tools for the Developer Agent | [CONFIG.md](CONFIG.md#custom-mcp-tools) |
+| `config/hooks/` | Scripts that prepare the main checkout at Sandbox start and each new worktree | [CONFIG.md](CONFIG.md#worktree-setup-hooks-booleyconfighooks) |
+| `config/mcp_tools/` | The Project's own tools for the Developer Agent | [CONFIG.md](CONFIG.md#custom-mcp-tools) |
 | `~/.config/booley/config.toml` | Host settings shared by every Project on this machine | [SANDBOX.md](SANDBOX.md#host-configuration-configtoml) |
 
 ## See also

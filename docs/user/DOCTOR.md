@@ -163,7 +163,7 @@ a good one, and fails if the bad input passes. Without them, Doctor warns
 `flow.fail-path-unvalidated`.
 
 Ask the agent to add them; Project Setup normally does. They put deliberately
-broken files under `.booley/selftest/` and in a lint Target that
+broken files under `.booley/config/selftest/` and in a lint Target that
 `booley targets` hides. Only deep Doctor uses them.
 
 Without them, deep checks can't become current, even if you waive the warning.
@@ -180,8 +180,8 @@ Doctor, and marks the review done. It asks you to run any step it can't reach.
 
 Some warnings describe a deliberate choice, such as a Flow with no known-bad
 self-test fixture yet. Record that choice in
-`.booley/doctor-waivers.toml`. Waived warnings still show, marked `~` with
-your reason, but don't count as problems. Failures can't be waived.
+`.booley/config/doctor-waivers.toml`. Waived warnings still show, marked `~`
+with your reason, but don't count as problems. Failures can't be waived.
 
 Copy the `check` and `subject` from the warning's ID: in
 `flow.fail-path-unvalidated:lint`, the check is `flow.fail-path-unvalidated`

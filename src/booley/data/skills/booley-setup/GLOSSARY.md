@@ -91,7 +91,10 @@ with your RTL; its `.gitignore` keeps runs, logs, and caches out.
 
 ## Target Metrics
 Aliases: metrics
-The checks a Target declares in `.booley/metrics.toml`, such as "no Test fails". Each is either enforced (a bound the result must meet) or only tracked (reported, never blocking). `booley measure` checks a commit against them. Adoption is optional: a Project with no metrics table is unaffected.
+The checks a Target declares in `.booley/config/metrics.toml`, such as "no Test
+fails". Each is either enforced (a bound the result must meet) or only tracked
+(reported, never blocking). `booley measure` checks a commit against them.
+Adoption is optional: a Project with no metrics table is unaffected.
 
 ## `.core`
 Aliases: FuseSoC core

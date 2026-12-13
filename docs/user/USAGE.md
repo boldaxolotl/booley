@@ -110,7 +110,7 @@ Don't continue until `booley host doctor` shows no failures or warnings.
    the main checkout (your Project folder) and choose Claude or Codex.
 
     Both Agent CLIs get Booley's tools and skills and the sign-in their
-    `[agent] auth` policy in `.booley/booley.toml` allows. See
+    `[agent] auth` policy in `.booley/config/booley.toml` allows. See
     [Agent CLI logins in the Sandbox](SANDBOX.md#agent-cli-logins-in-the-sandbox).
 
     If the agent still can't sign in, run `booley auth --status` in a container
@@ -154,7 +154,7 @@ tools each Flow supports is in [SUPPORTED-EDA-TOOLS.md](SUPPORTED-EDA-TOOLS.md).
 
 **New module or test?** Ask the agent to add it, for example *"Add a test for
 the new `fifo_ptr` module to the `sim_full` Target."* It updates the `.core`
-file and `.booley/tests.toml` for you. The background is in
+file and `.booley/config/tests.toml` for you. The background is in
 [TARGETS.md](TARGETS.md) and [TESTS.md](TESTS.md).
 
 ### Booley skills
@@ -262,12 +262,11 @@ too. Chat transcripts live in the Developer Agent CLI's own session storage.
 ### Editing Project instructions
 
 The Developer Agent's project instructions live in one file:
-`.booley/AGENTS.md` (or `AGENTS.md` in your Booley Directory, if you renamed
-it). The `AGENTS.md` and `CLAUDE.md` in your project root are just links to that
-file, so editing any of them changes the same text. Booley creates the links
-and keeps them out of Git.
+`.booley/config/AGENTS.md`. The `AGENTS.md` and `CLAUDE.md` in your project
+root are just links to that file, so editing any of them changes the same text.
+Booley creates the links and keeps them out of Git.
 
-To save your edits, commit the real file (`git add .booley/AGENTS.md`).
+To save your edits, commit the real file (`git add .booley/config/AGENTS.md`).
 
 ### Viewing waveforms
 

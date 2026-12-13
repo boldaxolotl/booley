@@ -46,7 +46,7 @@ Metrics belong to **Targets**, not to sessions or tasks, and Booley measures
 **commits**, never a working tree.
 
 - **Target Metrics.** A Project declares metrics per Target and Booley Flow in
-  `metrics.toml` in the Booley Directory. A metric with a bound is
+  `config/metrics.toml` in the Booley Directory. A metric with a bound is
   **enforced**; a metric listed as **tracked** is reported and its value never
   blocks. Bounds are absolute only: no ratchet, no tolerance, no bound
   relative to another commit. Noise is handled by choosing the bound. Only

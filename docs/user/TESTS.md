@@ -19,7 +19,7 @@ once with no Test selected, so the testbench runs whatever it runs by default.
 
 ## `tests.toml` reference
 
-`tests.toml` lives in the Booley Directory (`.booley/` by default). Each
+`tests.toml` lives at `.booley/config/tests.toml` in the Booley Directory. Each
 section is named after a sim Target; the optional `[test_lists]` table holds
 named lists that several Targets can share.
 

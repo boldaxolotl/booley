@@ -106,16 +106,16 @@ evidence and never counts as open.
 ## Your project's style rules
 
 The `code_style` and testbench `quality` reviews follow style guides shipped
-with Booley. Add your own rules in `.booley/rtl_style_guide.md` (RTL) and
-`.booley/tb_style_guide.md` (testbench), in plain Markdown. Where your rules
-and Booley's conflict, yours win.
+with Booley. Add your own rules in `.booley/config/rtl_style_guide.md` (RTL)
+and `.booley/config/tb_style_guide.md` (testbench), in plain Markdown. Where
+your rules and Booley's conflict, yours win.
 
 ## Declare reviews in `reviews.toml`
 
-`reviews.toml` sits in the Booley Directory, `.booley/` at the top of your
-Project. It lists, for each Target, the reviews Booley runs on it, so you
-write them once instead of in each request. No released version runs them yet.
-Without the file, a Project declares no reviews.
+`reviews.toml` sits at `.booley/config/reviews.toml` in the Booley Directory.
+It lists, for each Target, the reviews Booley runs on it, so you write them
+once instead of in each request. No released version runs them yet. Without the
+file, a Project declares no reviews.
 
 A Target's reviews are a `[<target>.review]` table. Its keys:
 

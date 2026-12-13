@@ -75,9 +75,9 @@ host-paired mission can run beside another one and beside a QA Host run.
 These rules apply when an area asks a child for a Measured Commit.
 
 - Before the request, commit the area's Target Metrics: merge the named
-  `metrics.toml` fixture into the Booley Directory's `metrics.toml` and commit
-  it in the Project repository (`git add .booley/metrics.toml`, `git commit`),
-  then run `booley measure --validate`: no error.
+  `metrics.toml` fixture into the Booley Directory's `config/metrics.toml` and
+  commit it in the Project repository (`git add .booley/config/metrics.toml`,
+  `git commit`), then run `booley measure --validate`: no error.
 - Give the child a new worktree for the area, and note its path and its
   branch. Send the area's prompt verbatim; it ends with "give me a Measured
   Commit". The operator never does the child's design work.

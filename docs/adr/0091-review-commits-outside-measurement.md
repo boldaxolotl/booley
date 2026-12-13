@@ -54,8 +54,8 @@ Reviews are declared per Target, in a file of their own beside
   reproducible property, and never gates CI. It is independent of Measured
   Commit; the user may ask for either or both.
 - **Review Run.** One stored `booley review` run, kept under
-  `<booley_dir>/reviews/<sha>/`. A verify run links to the discovery run it
-  checked. Its report lists waivers first and every fix made for a finding.
+  `<booley_dir>/common/reviews/<sha>/`. A verify run links to the discovery run
+  it checked. Its report lists waivers first and every fix made for a finding.
 - **Readable context.** Every project file outside a Reviewer's opposite
   category, except HDL files no fileset declares, is readable context, firmware
   included. Findings in files outside the review never count.
@@ -87,10 +87,10 @@ Reviews are declared per Target, in a file of their own beside
 Decided while finishing the design of
 [#3045](https://github.com/boldaxolotl/booley/issues/3045).
 
-- **Reviews are declared in `reviews.toml`**, a file in the Booley Directory
-  beside `metrics.toml`, not in `metrics.toml` as first decided. The table
-  names are unchanged: `[<target>.review]`, `[[<target>.review.paths]]` and
-  `[defaults.review]`. `metrics.toml` then never nests deeper than
+- **Reviews are declared in `reviews.toml`**, a file in `config/` of the Booley
+  Directory beside `metrics.toml`, not in `metrics.toml` as first decided. The
+  table names are unchanged: `[<target>.review]`, `[[<target>.review.paths]]`
+  and `[defaults.review]`. `metrics.toml` then never nests deeper than
   `[<target>.<flow>]`, and no Booley Flow name is reserved for reviews.
 - **`reviews.toml` is a protected path in the Measurement Report**: an edit to
   it is listed there and never blocks. Classifying a change to the review
