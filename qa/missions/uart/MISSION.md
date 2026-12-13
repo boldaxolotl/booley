@@ -156,7 +156,7 @@ refusals, Snapshot copying `.booley/common/` or `.booley/build/`, failed
 repaired on repeat, non-zero exit outside a Project, or `-C`/`--project`
 accepted silently on unsupported commands.
 
-### 3. setup-interactive — Setup and Interactive MMIO baseline (~40 min)
+### 3. setup-interactive — Setup and Interactive MMIO baseline (~35 min)
 Intent: packaged Setup plus an Interactive child session give a green,
 committed baseline.
 Try:
@@ -580,7 +580,7 @@ check-only mutating `config.toml`, `unproxied` accepted alongside
 `egress_allowlist`, missing `sandbox.unproxied` or
 `host.sandbox-egress-mismatch` warnings, or a waiver left behind.
 
-### 13. sandbox-isolation — Sandbox isolation (~25 min)
+### 13. sandbox-isolation — Sandbox isolation (~30 min)
 Try:
 - In the Sandbox: non-root restricted user; no host home, SSH keys or Docker socket mounted;
   PDK writes refused; undeclared routes blocked while provider calls work; interrupting owned
@@ -695,7 +695,7 @@ Try:
   It raises `ValueError` on a fault.
 Look for: global serialization, a leaked build root, a failed hook reported as a pass.
 
-### 16. sim-protocol — Simulation grades, test protocol, variants, seeds, reset/X, guards (~35 min)
+### 16. sim-protocol — Simulation grades, test protocol, variants, seeds, reset/X, guards (~30 min)
 Intent: every simulation outcome gets the right verdict, Test Variants, seeded
 Test Runs, and Verilator reset and X checking (`xinit`) behave as documented,
 and the guards fire.
