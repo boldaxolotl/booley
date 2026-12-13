@@ -17,11 +17,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar, cast
 
-from booley.core.atomic_files import Durability, atomic_replace_bytes
 from booley.core.directories import make_directories
 from booley.core.file_lock import nonblocking_file_lock
 from booley.flows.artifact_durability import discard_published_staging, discard_staged_files
-from booley.flows.sim.record_files import read_bounded, read_json_object
+from booley.flows.sim.record_files import create_immutable, read_bounded, read_json_object
 from booley.flows.sim.record_reports import is_report_link
 
 from .codec import (
@@ -80,13 +79,6 @@ def require_safe_parents(path: Path, root: Path) -> None:
         current /= component
         if is_report_link(current):
             raise SimulationRecordIntegrityError(f"record path contains a link: {current}")
-
-
-def create_immutable(path: Path, raw: bytes) -> None:
-    """Atomically create *path* without replacing an existing entry."""
-    if os.path.lexists(path):
-        raise FileExistsError(path)
-    atomic_replace_bytes(path, raw, durability=Durability.NONE)
 
 
 def _discard_staged_temp_files(root: Path, *, summary_dir: Path | None = None) -> None:
@@ -309,7 +301,6 @@ class SimulatorBundleStore:
 __all__ = [
     "SharedBuildRecovery",
     "SimulatorBundleStore",
-    "create_immutable",
     "read_record_bytes",
     "require_safe_parents",
 ]

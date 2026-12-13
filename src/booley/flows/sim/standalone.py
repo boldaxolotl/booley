@@ -14,7 +14,12 @@ from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 
-from booley.core.build_paths import work_root_for
+from booley.core.build_paths import (
+    BuildTreeLeaseError,
+    prepare_work_roots,
+    shared_work_root_lease,
+    work_root_for,
+)
 from booley.core.hdl import declared_module_names, strip_comments
 from booley.core.timefmt import format_duration
 from booley.flows.eda_parsers import extract_error_gist
@@ -549,6 +554,21 @@ class StandaloneMixin:
     ) -> StandaloneOutcome:
         """Run the optional per-module sweep."""
         t0 = monotonic()
+        sweep_root = work_root_for(self.args.work_dir, "sim", "standalone", variant="sweep")
+        try:
+            prepare_work_roots(self.args.work_dir)
+        except OSError as exc:
+            return self._standalone_error(str(exc))
+        try:
+            with shared_work_root_lease(sweep_root, timeout_s=self._effective_timeout_ms() / 1000):
+                return self._execute_standalone_check(targets, t0, primary_ok=primary_ok)
+        except BuildTreeLeaseError as exc:
+            return self._standalone_error(str(exc))
+
+    def _execute_standalone_check(
+        self, targets: list[str], started: float, *, primary_ok: bool
+    ) -> StandaloneOutcome:
+        """Execute the standalone sweep while the sweep tree's shared lease is held."""
         recipe = self._prepare_standalone_check(targets)
         if isinstance(recipe, StandaloneOutcome):
             return recipe
@@ -565,7 +585,9 @@ class StandaloneMixin:
         )
         if error is not None:
             return error
-        return self._standalone_verdict(recipe, failures, unparsed, log_pointer, monotonic() - t0)
+        return self._standalone_verdict(
+            recipe, failures, unparsed, log_pointer, monotonic() - started
+        )
 
     def _prepare_standalone_check(
         self, targets: list[str]

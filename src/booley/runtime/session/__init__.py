@@ -52,7 +52,6 @@ from booley.runtime.session.issuance_invalidation import (
     invalidate,
     journal_store,
 )
-from booley.runtime.session.project_resources import own_tag_snapshot, record_superseded_images
 from booley.runtime.session.session_admission import (
     AdmissionError,
     Sandbox,
@@ -333,7 +332,6 @@ __all__ = [
     "license_relay_exists",
     "load_issued_snapshot",
     "orphan_stamp_roots",
-    "own_tag_snapshot",
     "pair_t3_ui",
     "pairing_link",
     "plan_stopped_headless_runtime_reconciliation",
@@ -341,7 +339,6 @@ __all__ = [
     "preview_issuance",
     "rebuild_sandbox_spec",
     "reconcile_stopped_headless_runtime",
-    "record_superseded_images",
     "recover_project_locked",
     "recovery_pending",
     "recreate_remedy",

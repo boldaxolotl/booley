@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from booley.flows.sim import coverage_point_query as cpq
+from booley.flows.sim import coverage_point_query_contract as cpq
 from booley.flows.sim.coverage_analysis_input import CoverageSourceClosure
 from booley.flows.sim.coverage_evidence import CoverageEvidenceSession
 from booley.flows.sim.coverage_policy import evaluate_coverage_record
@@ -61,7 +61,7 @@ def test_sqlite_query_and_evidence_session_across_record_states(
     from booley.flows.sim import coverage_sqlite as sq
 
     record, sources = _parity_case(tmp_path, fixture_name)
-    sq_p = sq.publish_coverage_sqlite_record(tmp_path / f"sq_{fixture_name}", record)
+    sq_p = sq.publish_coverage_record(tmp_path / f"sq_{fixture_name}", record)
     if fixture_name == "scored_pass_and_tampered_derived":
         _rewrite(
             sq_p.coverage_record,
@@ -134,7 +134,7 @@ def _check_unsorted_subject_listing(tmp_path: Path) -> None:
     raw_p1 = replace(p1, identity=replace(p1.identity, subject={"z": [1, 2], "a": [3, 4]}))
     raw_p2 = replace(p2, identity=replace(p2.identity, subject={"z": [0], "a": [9]}))
     unsorted = _rec((raw_p1, raw_p2), rtl=("rtl/counter.sv",))
-    sq_u = sq.publish_coverage_sqlite_record(tmp_path / "sq_unsorted", unsorted)
+    sq_u = sq.publish_coverage_record(tmp_path / "sq_unsorted", unsorted)
     with sq.open_coverage_sqlite_query(sq_u.coverage_record) as su:
         items = su.points(order="listing", limit=10).items
         assert [i.point.id for i in items] == [p1.id, p2.id]

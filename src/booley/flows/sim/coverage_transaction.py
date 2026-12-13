@@ -22,9 +22,8 @@ from .coverage_record import (
     CoverageTarget,
     derive_coverage_rollups,
 )
-from .coverage_record_store import publish_coverage_record
 from .coverage_source_gaps import source_gap_findings
-from .coverage_sqlite import SQLITE_POINT_STORE_NAME
+from .coverage_sqlite import SQLITE_POINT_STORE_NAME, publish_coverage_record
 from .coverage_waivers import CoverageWaiverValidationError, load_approved_waiver_set
 from .execution.contract import PreSimStatus, pre_sim_failure_message
 from .verilator_coverage import CoverageCollectionResult, SimulationExecutionPort, collect

@@ -366,7 +366,7 @@ def test_entries_waive_and_stale_entries_only_warn(
     assert "1 more stale coverage waiver; see coverage.json" in report
     assert any("not a known Target" in item for item in _stale_messages(record))
     # Every published file: the Coverage Record, its point store, and the reports.
-    from booley.flows.sim.coverage_record_store import load_coverage_record
+    from booley.flows.sim.coverage_sqlite import load_coverage_record
 
     files = [item for item in (tmp_path / "waived").rglob("*") if item.is_file()]
     assert {"coverage.json", "coverage.sqlite"} <= {item.name for item in files}

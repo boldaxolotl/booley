@@ -385,7 +385,7 @@ class Docker:
 
 def _retained_labels(node):
     # The retained (non-provenance) metadata of a built image; no v3 provenance label.
-    labels = {lifecycle.LABEL_VERSION: node.payload.version}
+    labels = {"org.opencontainers.image.version": node.version}
     if node.wheel_source_fingerprint is not None: labels[lifecycle.LABEL_WHEEL_SOURCE_FINGERPRINT] = node.wheel_source_fingerprint
     if node.runtime_base_contract is not None: labels[lifecycle.LABEL_RUNTIME_BASE_CONTRACT] = node.runtime_base_contract
     if node.standard_substrate_contract is not None: labels[lifecycle.LABEL_STANDARD_SUBSTRATE_CONTRACT] = node.standard_substrate_contract

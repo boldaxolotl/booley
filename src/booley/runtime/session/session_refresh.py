@@ -321,7 +321,6 @@ def _replace_and_start(
     )
     running = f"The new Sandbox {container_id} is running."
     _step("reconciling Project files", running, lambda: images.finalize(project))
-    _cleanup_owned_images(project)
     return RefreshResult(image, "replaced" if previous else "created", previous, container_id)
 
 
@@ -339,15 +338,3 @@ def finalize_project(project: Path) -> None:
     from booley.runtime.git import add_git_excludes
 
     add_git_excludes(project, (".claude",))
-
-
-def _cleanup_owned_images(project: Path) -> None:
-    from booley.runtime.images import ImageLifecycleError, cleanup_owned_images
-
-    try:
-        retained_images = cleanup_owned_images(project)
-    except ImageLifecycleError as exc:
-        sr.logger.warning("refresh image cleanup deferred: %s", exc)
-        return
-    for retained in retained_images:
-        sr.logger.warning("refresh image cleanup: %s", retained)

@@ -5,17 +5,12 @@ RTL Debug Helper — trace location and query wrapper.
 Absorbs the mechanical parts of waveform-based debugging:
   - Trace file discovery in sim directories (.fst preferred, .vcd fallback)
   - Named trace aliases for multi-trace workflows
-  - Translation layer from legacy flag-soup form to the bwave v0.2
-    subcommand surface (build, signal, wave, find, sample, …)
+  - Subcommand forwarding to the native bwave binary
+    (build, signal, wave, find, sample, …)
 
 Usage:
   bwave register SIM_DIR --as ALIAS
-  bwave query [@ALIAS | TRACE_PATH] [legacy bwave args...]
-
-The wrapper still accepts the v0.1 flag form (--wave, --find PAT VAL, etc.)
-and rewrites it into v0.2 subcommand form internally so existing callers
-(skills, prompts, muscle-memory) keep working. New callers can pass the
-subcommand form directly — the translator passes them through.
+  bwave query [@ALIAS | TRACE_PATH] COMMAND [args...]
 
 This script is just plumbing — it captures and formats waveform data; the
 debug *strategy* (what to investigate, in what order) lives with the caller.
@@ -208,12 +203,6 @@ def _marker_cycle_token(token: str, markers: MarkerLookup) -> str:
     return token if cycle is None else f"{cycle}c"
 
 
-def _marker_bare_cycle(token: str, markers: MarkerLookup) -> str:
-    """Replace a marker where the native option accepts only a bare integer."""
-    cycle = markers.cycle(token)
-    return token if cycle is None else str(cycle)
-
-
 def _resolve_marker_range(value: str, markers: MarkerLookup) -> str:
     """Resolve persisted markers in a typed START:END time range."""
     if ":" not in value:
@@ -322,19 +311,13 @@ def _resolve_markers_in_args(extra: list[str], alias: str, trace: str) -> None:
         "-t": _resolve_marker_range,
         "--time": _resolve_marker_range,
         "--at": _marker_cycle_token,
-        "--at-time": _marker_bare_cycle,
-        "--at-cycle": _marker_bare_cycle,
         "--before": bound,
         "--after": bound,
     }
     i = 0
     while i < len(extra):
         name, attached, joiner = _split_option(extra[i])
-        if name == "--diff" and attached is None and i + 2 < len(extra):
-            extra[i + 1] = _marker_cycle_token(extra[i + 1], markers)
-            extra[i + 2] = _marker_cycle_token(extra[i + 2], markers)
-            i += 3
-        elif name not in resolvers:
+        if name not in resolvers:
             i += 1
         elif attached is not None:
             extra[i] = name + joiner + resolvers[name](attached, markers)
@@ -347,14 +330,9 @@ def _resolve_markers_in_args(extra: list[str], alias: str, trace: str) -> None:
 
 
 def _inject_marker_flags(extra: list[str], alias: str) -> None:
-    """For wave queries (both legacy --wave and v0.2 `wave` subcommand),
-    inject --marker NAME TIME flags for every registered marker so the
-    Rust renderer can draw the label row above the cycle header."""
-    # Detect either the legacy mode flag or the v0.2 subcommand. The
-    # subcommand form is the first token after the optional @alias/path,
-    # which `_resolve_trace` has already popped by the time we get here.
-    is_wave = "--wave" in extra or (extra and extra[0] == "wave")
-    if not is_wave:
+    """For `wave` queries, inject `--marker NAME TIME` flags for registered markers
+    so the Rust renderer can draw the label row above the cycle header."""
+    if not extra or extra[0] != "wave":
         return
     sessions = _load_sessions()
     markers = _get_markers(sessions, alias)
@@ -465,11 +443,7 @@ def _resolve_trace(extra: list[str]) -> str:
 
 
 def cmd_query(args: argparse.Namespace) -> None:
-    """Thin wrapper around bwave with sane defaults.
-
-    Accepts both v0.1 legacy flag form and v0.2 subcommand form. Legacy
-    form is rewritten into subcommand form before invoking the binary.
-    """
+    """Thin wrapper around bwave with sane defaults."""
     extra = list(args.extra)
 
     # Meta subcommands (`schema`, `docs`, `skill`) inspect bwave itself
@@ -480,6 +454,8 @@ def cmd_query(args: argparse.Namespace) -> None:
     meta_idx = 1 if (extra and extra[0].startswith("@")) else 0
     if len(extra) > meta_idx and extra[meta_idx] in _V02_DIRECT_SUBCOMMANDS:
         sys.exit(_run([*_bwave_cmd(), *extra[meta_idx:]]))
+
+    _reject_non_subcommand_query(extra)
 
     # Determine alias for marker lookup (before _resolve_trace consumes it)
     alias = _DEFAULT_ALIAS
@@ -493,16 +469,16 @@ def cmd_query(args: argparse.Namespace) -> None:
     extract = _bwave_cmd()
 
     # --grep shortcut: list filtered by pattern (wrapper-only sugar)
-    if "--grep" in extra:
-        _handle_grep(extract, trace_path, extra)
-        return
+    if extra[0] not in _V02_CONSUMER_SUBCOMMANDS:
+        grep_idx = _find_grep_flag_index(extra)
+        if grep_idx is not None:
+            _handle_grep(extract, trace_path, extra, grep_idx)
+            return
 
-    # Translate legacy flag form → v0.2 subcommand form.
-    cmd_args = _translate_to_subcommand(extra, trace_path)
+    cmd_args = _passthrough_subcommand(extra, trace_path)
     _apply_limit_default(cmd_args)
     # Propagate the binary's exit code so callers / automation can detect
-    # soft errors (bad glob, mutex flags, malformed time, etc.) — the
-    # wrapper used to swallow these and always return 0.
+    # soft errors (bad glob, mutex flags, malformed time, etc.).
     sys.exit(_run([*extract, *cmd_args]))
 
 
@@ -529,22 +505,109 @@ _V02_META_SUBCOMMANDS = frozenset({"schema", "docs", "skill"})
 _V02_DIRECT_SUBCOMMANDS = frozenset({"build"}) | _V02_META_SUBCOMMANDS
 _V02_SUBCOMMANDS = _V02_CONSUMER_SUBCOMMANDS | _V02_DIRECT_SUBCOMMANDS
 
-# Legacy v0.1 mode flags the wrapper used to forward verbatim.
-_LEGACY_MODE_FLAGS = {
-    "--list",
-    "--wave",
-    "--find",
-    "--sample",
-    "--stats",
-    "--stuck",
-    "--diff",
-    "--distance",
-    "--at",
-    "--at-time",
-    "--at-cycle",
-    "--log",
-    "--tree",
+# Retired mode flags mapped to their replacement subcommand (for exit-2 refusal hints only).
+_RETIRED_MODE_FLAG_SUBCOMMANDS: dict[str, str] = {
+    "--list": "list",
+    "--wave": "wave",
+    "--find": "find",
+    "--sample": "sample",
+    "--stats": "stats",
+    "--stuck": "stuck",
+    "--diff": "diff",
+    "--distance": "distance",
+    "--at": "value --at",
+    "--at-time": "value --at",
+    "--at-cycle": "value --at",
+    "--log": "signal",
+    "--tree": "list --tree",
 }
+
+_QUERY_VALUE_OPTIONS = frozenset(
+    {
+        "--grep",
+        "-s",
+        "--signals",
+        "-t",
+        "--time",
+        "--clock",
+        "--reset",
+        "--format",
+        "--limit",
+        "--sample-mode",
+        "--before",
+        "--after",
+        "--virtual",
+        "--wrapper-warning",
+    }
+)
+
+
+def _query_command_tokens(extra: list[str]) -> list[str]:
+    """Return query tokens after an optional leading @alias or existing trace path."""
+    if not extra:
+        return []
+    first = extra[0]
+    if first.startswith("@"):
+        return extra[1:]
+    if not first.startswith("-") and first not in _V02_SUBCOMMANDS and Path(first).exists():
+        return extra[1:]
+    return extra
+
+
+def _find_grep_flag_index(tokens: list[str]) -> int | None:
+    """Return the index of ``--grep`` as an option token, skipping other option values."""
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if token == "--grep":
+            return i
+        if token in _QUERY_VALUE_OPTIONS:
+            i += 2
+            continue
+        i += 1
+    return None
+
+
+def _find_retired_mode_flag(tokens: list[str]) -> tuple[str, str] | None:
+    """Return ``(flag, replacement)`` for the first retired mode flag, skipping option values."""
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if token in _QUERY_VALUE_OPTIONS:
+            i += 2
+            continue
+        name = token.partition("=")[0]
+        replacement = _RETIRED_MODE_FLAG_SUBCOMMANDS.get(name)
+        if replacement is not None:
+            return name, replacement
+        i += 1
+    return None
+
+
+def _reject_retired_mode_flag(tokens: list[str]) -> None:
+    """Exit 2 naming the replacement subcommand when *tokens* contain a retired mode flag."""
+    retired = _find_retired_mode_flag(tokens)
+    if retired is not None:
+        flag, replacement = retired
+        _exit_usage(
+            f"ERROR: '{flag}' is not a valid bwave query mode; "
+            f"use 'bwave [@ALIAS] {replacement} ...'."
+        )
+
+
+def _reject_non_subcommand_query(extra: list[str]) -> None:
+    """Exit 2 when *extra* lacks a query subcommand or uses a retired mode flag."""
+    rest = _query_command_tokens(extra)
+    if rest and rest[0] in _V02_CONSUMER_SUBCOMMANDS:
+        return
+    _reject_retired_mode_flag(rest)
+    if _find_grep_flag_index(rest) is not None:
+        return
+    valid = ", ".join(sorted(_V02_CONSUMER_SUBCOMMANDS))
+    _exit_usage(
+        f"ERROR: No query subcommand specified. Pass one of: {valid}\n"
+        "  Usage: bwave [@ALIAS | TRACE_PATH] <subcommand> [args...]"
+    )
 
 
 def _passthrough_subcommand(extra: list[str], trace_path: str) -> list[str]:
@@ -578,120 +641,8 @@ def _passthrough_subcommand(extra: list[str], trace_path: str) -> list[str]:
     return [sub, trace_path, *rest]
 
 
-def _translate_legacy_flags(extra: list[str], trace_path: str) -> list[str]:
-    """Translate a legacy mode-flag arg list into v0.2 subcommand form.
-
-    `extra` is mutated in place as flags/positionals are consumed. Assumes
-    at least one legacy mode flag is present (caller has already validated).
-    """
-    # --log was wrapper sugar for "default trace" — drop it.
-    while "--log" in extra:
-        extra.remove("--log")
-
-    modes = [
-        flag for flag in extra if flag in _LEGACY_MODE_FLAGS and flag not in {"--log", "--tree"}
-    ]
-    if "--distance" in modes:
-        modes = [flag for flag in modes if flag != "--stats"]
-    if len(modes) > 1:
-        _exit_usage("ERROR: multiple query modes are mutually exclusive")
-
-    # Distance owns --stats as its modifier.
-    if "--distance" in extra:
-        idx = extra.index("--distance")
-        if idx + 2 >= len(extra):
-            _exit_usage("ERROR: --distance requires PATTERN VALUE")
-        pat, val = extra[idx + 1 : idx + 3]
-        del extra[idx : idx + 3]
-        return ["distance", trace_path, pat, val, *extra]
-
-    # Simple no-positional mode flags.
-    for flag, sub in (("--list", "list"), ("--wave", "wave"), ("--stats", "stats")):
-        if flag in extra:
-            extra.remove(flag)
-            return [sub, trace_path, *extra]
-
-    # --tree alone (without --list) implies `list --tree`.
-    if "--tree" in extra and "list" not in extra:
-        return ["list", trace_path, *extra]
-
-    # --stuck [VALUE]: optional positional follows.
-    if "--stuck" in extra:
-        idx = extra.index("--stuck")
-        # Treat next token as VALUE iff it isn't another flag.
-        if idx + 1 < len(extra) and not extra[idx + 1].startswith("-"):
-            value = extra[idx + 1]
-            del extra[idx : idx + 2]
-            return ["stuck", trace_path, value, *extra]
-        del extra[idx]
-        return ["stuck", trace_path, *extra]
-
-    # --find PAT VAL → find <trace> PAT VAL
-    for flag, sub in (("--find", "find"), ("--sample", "sample")):
-        if flag in extra:
-            idx = extra.index(flag)
-            if idx + 2 >= len(extra):
-                sys.exit(f"ERROR: {flag} requires two positional args (PATTERN VALUE)")
-            pat = extra[idx + 1]
-            val = extra[idx + 2]
-            del extra[idx : idx + 3]
-            return [sub, trace_path, pat, val, *extra]
-
-    # --diff T1 T2
-    if "--diff" in extra:
-        idx = extra.index("--diff")
-        if idx + 2 >= len(extra):
-            sys.exit("ERROR: --diff requires T1 T2")
-        t1 = extra[idx + 1]
-        t2 = extra[idx + 2]
-        del extra[idx : idx + 3]
-        return ["diff", trace_path, t1, t2, *extra]
-
-    # --at N (and legacy --at-time / --at-cycle aliases)
-    for flag in ("--at", "--at-time", "--at-cycle"):
-        if flag in extra:
-            idx = extra.index(flag)
-            if idx + 1 >= len(extra):
-                sys.exit(f"ERROR: {flag} requires N")
-            n = extra[idx + 1]
-            del extra[idx : idx + 2]
-            return ["value", trace_path, "--at", n, *extra]
-
-    # Should be unreachable given the mode-flag check above.
-    sys.exit("ERROR: internal: failed to translate args to v0.2 subcommand")
-
-
-def _translate_to_subcommand(extra: list[str], trace_path: str) -> list[str]:
-    """Convert a legacy flag-form arg list into v0.2 subcommand form.
-
-    If `extra` already starts with a v0.2 subcommand name, insert
-    `trace_path` after it (unless one is already present) and return.
-
-    Otherwise scan for the legacy mode flag, extract its positional
-    args, and emit `<subcommand> <trace_path> <positionals> <rest>`.
-    """
-    extra = list(extra)
-
-    # Pass-through: user already used subcommand form.
-    if extra and extra[0] in _V02_CONSUMER_SUBCOMMANDS:
-        return _passthrough_subcommand(extra, trace_path)
-
-    # No mode flag at all → default to `signal` subcommand.
-    if not any(f in extra for f in _LEGACY_MODE_FLAGS):
-        sys.exit(
-            "ERROR: No query mode specified. Pick one:\n"
-            "  --list, --wave, --log, --find, --sample, --stats,\n"
-            "  --stuck, --diff, --distance, --at, --tree\n"
-            "Or use the v0.2 subcommand form directly:\n"
-            "  bwave <signal|wave|find|sample|...> <trace> ..."
-        )
-
-    return _translate_legacy_flags(extra, trace_path)
-
-
-def _handle_grep(extract: list[str], trace_path: str, extra: list[str]) -> None:
+def _handle_grep(extract: list[str], trace_path: str, extra: list[str], idx: int) -> None:
     """Handle --grep shortcut: list signals filtered by pattern (v0.2 surface)."""
-    idx = extra.index("--grep")
     if idx + 1 >= len(extra):
         _exit_usage("ERROR: --grep requires a pattern argument")
     pattern = extra[idx + 1]
@@ -1655,7 +1606,7 @@ Quick start:
         "extra",
         nargs=argparse.REMAINDER,
         help="[@ALIAS | TRACE_PATH] [bwave args...]. "
-        "Accepts mode flags or query subcommands. "
+        "Pass a query subcommand (run 'bwave query --help' for the list). "
         "Omit to use last registered trace.",
     )
     return parser
@@ -1675,7 +1626,7 @@ Examples:
   bwave build waveform.vcd -o waveform.fst   # convert a raw VCD first
   bwave register waveform.fst --as dut
   bwave register waveform.vcd --as dut --build   # ... or in one step
-  bwave @dut --wave -s "*state*" -t 0:100
+  bwave @dut wave -s "*state*" -t 0:100
 """
 
 _MARKERS_EPILOG = """
@@ -1689,14 +1640,14 @@ or contain ':'.
 Markers persist across queries in the session file.
 
 Once set, markers resolve anywhere a cycle number is accepted:
-  -t error_start:dma_done    --before checkpoint    --diff A B
-In --wave mode, markers appear as labels above the cycle header.
+  -t error_start:dma_done    --before checkpoint    diff A B
+In wave mode, markers appear as labels above the cycle header.
 
 Examples:
   bwave markers @dut set error_start 1042
   bwave markers @dut set dma_done 5678
   bwave markers @dut list
-  bwave @dut --wave -s "*err*" -t error_start:dma_done
+  bwave @dut wave -s "*err*" -t error_start:dma_done
   bwave markers @dut delete error_start
 """
 
@@ -1760,7 +1711,7 @@ def main() -> None:
         raise SystemExit(0)
 
     # `open` was renamed to `gui`. Say so — otherwise the unknown subcommand
-    # falls through to the query translator and dies about a missing pattern.
+    # falls through to `cmd_query` and fails as an unknown query subcommand.
     if len(sys.argv) > 1 and sys.argv[1] == "open":
         sys.exit(
             "ERROR: `bwave open` is now `bwave gui`.\n"
@@ -1775,10 +1726,11 @@ def main() -> None:
         # Rust binary so callers see the real per-subcommand flag list. Peek
         # past an optional leading @alias — the MCP tool surface always
         # prepends one, but clap doesn't care about aliases.
-        sub_idx = 1 if (extra and extra[0].startswith("@")) else 0
-        if len(extra) > sub_idx and extra[sub_idx] in _V02_SUBCOMMANDS:
-            _forward_subcommand_help(extra[sub_idx:])
+        tokens = _query_command_tokens(extra)
+        if tokens and tokens[0] in _V02_SUBCOMMANDS:
+            _forward_subcommand_help(tokens)
         elif sys.argv[1] == "query" and any(h in extra for h in _HELP_FLAGS):
+            _reject_retired_mode_flag(tokens)
             _show_query_help()
         ns = argparse.Namespace(command="query", extra=extra)
         cmd_query(ns)

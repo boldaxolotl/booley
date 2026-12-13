@@ -17,7 +17,7 @@ except ModuleNotFoundError:
 from booley.core.models import AgentResult
 from booley.flows.cli_selection import CliInvocation
 from booley.flows.sim.coverage_record import DurableTargetIdentity
-from booley.flows.sim.coverage_record_store import publish_coverage_record
+from booley.flows.sim.coverage_sqlite import publish_coverage_record
 from booley.runtime.agents import (
     AgentProviderError,
     AgentTimeoutError,
@@ -146,7 +146,7 @@ def _successful_claude_query(options_seen):
 
 def persist_large_current_coverage_record(root: Path, point_count: int = 2_000) -> Path:
     from booley.flows.sim.coverage_record import DurableTargetIdentity, encode_coverage_point_id
-    from booley.flows.sim.coverage_record_store import publish_coverage_record
+    from booley.flows.sim.coverage_sqlite import publish_coverage_record
 
     document = _valid_document()
     template = document["points"][0]
@@ -218,7 +218,7 @@ def test_large_current_coverage_record_uses_scoped_evidence_tool_without_oversiz
 def test_persisted_current_analysis_does_not_encode_the_complete_coverage_record(
     tmp_path, monkeypatch
 ):
-    from booley.flows.sim.coverage_record_store import load_coverage_record
+    from booley.flows.sim.coverage_sqlite import load_coverage_record
     from booley.specialists import coverage_analysis
     from booley.specialists.coverage_analysis import CoverageAnalyzer
 

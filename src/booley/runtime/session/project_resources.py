@@ -1,24 +1,22 @@
 """Docker resources Booley creates for one Project, found by its canonical root.
 
 Every name derives from the stored root string, so a deleted or replaced
-directory still maps to the resources it created. Ownership of untagged image
-bytes comes only from the image lifecycle's owned-image records.
+directory still maps to the resources it created. Image ownership is limited to
+the Project's live managed tags; unattributable dangling images are left to
+``docker image prune``.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
-from pathlib import Path
 from typing import NamedTuple
 
-from booley.config.sandbox import project_image_name_for_identity
 from booley.core import docker_cli
 from booley.core.boundary import require_dict, require_int, require_list, require_str
 from booley.core.project_identity import accepted_project_labels, project_name_id
 from booley.projects.image_keepers import Leftover, LeftoverKind, LeftoverReason, PurgeResult
 from booley.runtime import host_docker, sandbox_spec
-from booley.runtime.images import ImageReference, OwnedImages, cleanup_owned_images
+from booley.runtime.images import ImageInventoryEntry, is_project_managed_tag, plan_project_purge
 
 # Docker prints a missing repository or tag as this placeholder.
 _UNTAGGED = "<none>"
@@ -42,13 +40,6 @@ def _is_tag(reference: str) -> bool:
     return _UNTAGGED not in (repository, tag)
 
 
-def _owns_tag(identity: str, reference: str) -> bool:
-    """Whether a reference's repository belongs to this root's managed image family."""
-    family = project_image_name_for_identity(identity)
-    repository = reference.rpartition(":")[0]
-    return repository == family or repository.startswith(family + "-")
-
-
 def _image_rows() -> list[_ImageRow]:
     rows = []
     for line in _lines(
@@ -67,37 +58,31 @@ def _image_rows() -> list[_ImageRow]:
 
 
 def _image_reason(
-    identity: str, image: str, refs: tuple[str, ...], owned: set[str], in_use: frozenset[str]
+    identity: str, image: str, refs: tuple[str, ...], in_use: frozenset[str]
 ) -> LeftoverReason:
     if image in in_use:
         return "in-use"
-    if any(not _owns_tag(identity, ref) for ref in refs):
+    if any(not is_project_managed_tag(identity, ref) for ref in refs):
         return "shared"
-    return "unrecorded" if not refs and image not in owned else "unused"
+    return "unused"
 
 
 def _images(identity: str) -> tuple[Leftover, ...]:
-    """Images named by the Project's tags or owned-image records.
-
-    A pull by digest can leave the Project's repository on an untagged image
-    (`repo:<none>`); that image is listed as unrecorded. Untagged images with
-    neither a record nor a repository can't be traced to any Project.
-    """
+    """Images currently named by the Project's live managed tags."""
     tags: dict[str, list[str]] = {}
     sizes: dict[str, str] = {}
-    owned = set(OwnedImages(identity).ids)
-    mine = set(owned)
+    mine: set[str] = set()
     for row in _image_rows():
         sizes[row.image] = row.size
         if _is_tag(row.reference):
             tags.setdefault(row.image, []).append(row.reference)
-        if _owns_tag(identity, row.reference):
+        if is_project_managed_tag(identity, row.reference):
             mine.add(row.image)
     in_use = host_docker.container_image_ids_strict() if mine else frozenset()
     result = []
     for image in sorted(mine & sizes.keys()):
         refs = tuple(sorted(tags.get(image, ())))
-        reason = _image_reason(identity, image, refs, owned, in_use)
+        reason = _image_reason(identity, image, refs, in_use)
         result.append(Leftover("image", image, reason, sizes[image], refs))
     return tuple(result)
 
@@ -170,98 +155,52 @@ def _layer_count(image: str) -> int:
     )
 
 
-def _release_own_tags(identity: str, removed: list[str]) -> set[str]:
-    """Untag children before parents so Docker can reclaim each chain's bytes.
-
-    Returns the IDs whose tags were released.
-    """
-    in_use = host_docker.container_image_ids_strict()
-    tags = [
-        (row.image, row.reference)
-        for row in _image_rows()
-        if _is_tag(row.reference)
-        and _owns_tag(identity, row.reference)
-        and row.image not in in_use
-    ]
-    layers = {image: _layer_count(image) for image, _reference in tags}
-    for _image, reference in sorted(tags, key=lambda row: (-layers[row[0]], row[1])):
-        # Non-force, no-prune: other tags keep the bytes, untagged parents stay.
-        _lines(["image", "rm", "--no-prune", reference])
-        removed.append(reference)
-    return {image for image, _reference in tags}
-
-
-def _disown_foreign_tagged(identity: str, rows: list[_ImageRow]) -> None:
-    """Drop recorded IDs that only other tags still name; those bytes belong to their tags."""
-    tagged = [row for row in rows if _is_tag(row.reference)]
-    own = {row.image for row in tagged if _owns_tag(identity, row.reference)}
-    foreign = {row.image for row in tagged} - own
-    record = OwnedImages(identity)
-    if foreign & set(record.ids):
-        record.ids = [image for image in record.ids if image not in foreign]
-        record.record({})
-
-
 def purge(identity: str) -> PurgeResult:
-    """Remove the root's unused own tags, recorded untagged images and unused state volumes.
+    """Remove the root's unused managed image tags and unused state volumes.
 
-    Every removal is non-force. Unrecorded untagged images, labelled containers
-    and networks, and anything a container uses stay for the caller to report.
+    Every removal is non-force. Untagged dangling images, labelled containers
+    and networks, and anything a container uses stay untouched.
     """
     removed: list[str] = []
     try:
-        untagged = _release_own_tags(identity, removed)
-        recorded = set(OwnedImages(identity).ids) & {row.image for row in _image_rows()}
-        kept = list(cleanup_owned_images(identity))
         rows = _image_rows()
-        _disown_foreign_tagged(identity, rows)
-        present = {row.image for row in rows}
-        removed.extend(sorted(recorded - present))
-        # Released bytes another image or tag still needs are no longer this Project's.
-        kept.extend(
-            f"{image}: bytes kept (another image or tag still needs them)"
-            for image in sorted((untagged & present) - recorded)
+        in_use = host_docker.container_image_ids_strict()
+        volumes = _present_volumes(identity)
+        volume_usage = {volume: _volume_in_use(volume) for volume in volumes}
+        layer_counts = {
+            row.image: _layer_count(row.image)
+            for row in rows
+            if is_project_managed_tag(identity, row.reference) and row.image not in in_use
+        }
+        inventory = tuple(
+            ImageInventoryEntry(row.image, row.reference, layer_counts.get(row.image, 0))
+            for row in rows
         )
-        for volume in _present_volumes(identity):
-            if not _volume_in_use(volume):
-                _lines(["volume", "rm", volume])
-                removed.append(volume)
-        if failed := [line for line in kept if ": deferred (" in line]:
-            raise RuntimeError("could not remove recorded images: " + "; ".join(failed))
+        plan = plan_project_purge(
+            identity,
+            inventory,
+            in_use_image_ids=in_use,
+            owned_state_volumes=frozenset(volumes),
+            state_volumes=volume_usage,
+        )
+        tag_to_image = {row.reference: row.image for row in rows}
+        untagged: set[str] = set()
+        for ref in plan.removable_tags:
+            # Non-force, no-prune: other tags keep the bytes, untagged parents stay.
+            _lines(["image", "rm", "--no-prune", ref])
+            removed.append(ref)
+            untagged.add(tag_to_image[ref])
+        kept: list[str] = []
+        if untagged:
+            present = {row.image for row in _image_rows()}
+            kept.extend(
+                f"{image}: bytes kept (another image or tag still needs them)"
+                for image in sorted(untagged & present)
+            )
+        for volume in plan.removable_volumes:
+            _lines(["volume", "rm", volume])
+            removed.append(volume)
     except (RuntimeError, ValueError) as exc:  # ValueError: malformed Docker output
         done = ", ".join(removed) or "nothing"
         raise RuntimeError(f"{exc}; already removed: {done}; run the purge again") from exc
     return PurgeResult(tuple(removed), tuple(kept))
-
-
-def own_tag_snapshot(identity: str, references: Iterable[ImageReference]) -> dict[str, str]:
-    """The Project's managed tags and the image IDs they name."""
-    return {
-        row.reference: row.image_id
-        for row in references
-        if _is_tag(row.reference) and _owns_tag(identity, row.reference)
-    }
-
-
-def record_superseded_images(
-    identity: str, before: dict[str, str], after: dict[str, str]
-) -> tuple[str, ...]:
-    """Own the images an adoption moved off the Project's managed tags, for later cleanup.
-
-    *before* and *after* are :func:`own_tag_snapshot` results around adoption;
-    this covers moved tags and removed ones.
-    Only the init path calls this: session refresh keeps its prior images for
-    rollback. A tag outside the Project's family (a shared substrate) never
-    makes its bytes owned.
-    """
-    current = set(after.values())
-    moved = tuple(
-        dict.fromkeys(
-            image
-            for reference, image in before.items()
-            if after.get(reference) != image and image not in current
-        )
-    )
-    if moved:
-        OwnedImages(Path(identity)).record({}, moved)
-    return moved

@@ -7,33 +7,35 @@ import os
 import stat
 import threading
 import uuid
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
-from booley.core.atomic_files import Durability, atomic_replace_bytes
 from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
+from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim import faults
 from booley.flows.sim.backends.cocotb_results import decode_results_payload, reconcile
 from booley.flows.sim.build import build_output_tail
 from booley.flows.sim.config import resolve_trace_files
 from booley.flows.sim.coverage_json import content_digest
-from booley.flows.sim.custom_metrics import serialize_custom_metrics
+from booley.flows.sim.custom_metrics import CustomSimMetric, serialize_custom_metrics
 from booley.flows.sim.execution.contract import (
     PreSimEvidence,
     PreSimScopeStoppedError,
     SimulationArtifactEvidence,
     SimulationInfrastructureFailure,
+    SimulationOptions,
     SimulationTargetOutcome,
     SimulationTestOutcome,
     pre_sim_failure_message,
 )
+from booley.flows.sim.live_progress import attempt_scope
 from booley.flows.sim.record.bundle import BundleVerificationCache, verify_bundle_in_place
-from booley.flows.sim.record_files import document_digest
+from booley.flows.sim.record_files import create_immutable, document_digest, record_reference
 from booley.flows.sim.runtime_inputs import (
     RuntimeInputBinding,
     RuntimeInputError,
@@ -170,9 +172,59 @@ class PreparedAttempts:
         return run_directory
 
 
-def request_manifest_target(request: WorkExecutionRequest) -> Mapping[str, str]:
-    """Return the manifest's target section for *request*."""
-    return cast(Mapping[str, str], request.manifest.document["target"])
+class RecordWorkExecutor(ABC):
+    """Shared work-item shell for Simulation Record executors."""
+
+    _supported_kinds: ClassVar[frozenset[str]]
+    _unsupported_kind_message: ClassVar[str]
+
+    def __init__(self, *, custom_metrics: tuple[CustomSimMetric, ...] | None = None) -> None:
+        self._custom_metrics = custom_metrics
+        self._attempts = PreparedAttempts()
+
+    def prepare_attempt(self, request: WorkExecutionRequest) -> None:
+        """Publish the child-bound attempt before its slot waiter becomes visible."""
+        self._attempts.prepare(request)
+
+    def execute(self, request: WorkExecutionRequest) -> SimulationResult:
+        """Bind lifecycle observations, check scope and kind, then run the item."""
+        target = cast(Mapping[str, str], request.manifest.document["target"])
+        with attempt_scope(
+            target["selector"],
+            identity=f"{target['vlnv']}#{target['name']}",
+            attempt_id=request.attempt_id,
+        ):
+            scope = current_supervised_execution()
+            if (
+                frozen_pre_sim_commands(request.manifest)
+                and scope is not None
+                and scope.cancelled()
+            ):
+                raise PreSimScopeStoppedError("execution scope stopped before Pre-Sim Commands")
+            if request.work_item["kind"] not in self._supported_kinds:
+                raise SimulationRecordIntegrityError(self._unsupported_kind_message)
+            return self._execute_item(request, self._attempts.take(request))
+
+    def simulation_options(self, request: WorkExecutionRequest) -> SimulationOptions:
+        """Derive leaf Simulation options from *request*'s policy, workload, and metrics."""
+        workload = request_workload(request)
+        policy = request.policy
+        return SimulationOptions(
+            trace=cast(bool, workload["trace"]),
+            timeout_ms=round(policy.timeout_seconds * 1000)
+            if policy.timeout_seconds is not None
+            else None,
+            build_timeout_ms=round(policy.build_timeout_seconds * 1000)
+            if policy.build_timeout_seconds is not None
+            else None,
+            custom_metrics=self._custom_metrics or None,
+        )
+
+    @abstractmethod
+    def _execute_item(
+        self, request: WorkExecutionRequest, run_directory: RunDirectory
+    ) -> SimulationResult:
+        """Execute one validated work item after its attempt has been published."""
 
 
 def request_workload(request: WorkExecutionRequest) -> Mapping[str, object]:
@@ -195,13 +247,6 @@ def authenticate_planning_disclosure(
         raise SimulationRecordIntegrityError(
             "prepared generator source closure disagrees with record plan"
         )
-
-
-def refuse_stopped_pre_sim_scope(request: WorkExecutionRequest) -> None:
-    """Refuse a work item with Pre-Sim Commands once its execution scope stopped."""
-    scope = current_supervised_execution()
-    if frozen_pre_sim_commands(request.manifest) and scope is not None and scope.cancelled():
-        raise PreSimScopeStoppedError("execution scope stopped before Pre-Sim Commands")
 
 
 def publish_build_attempt(
@@ -238,23 +283,6 @@ def capture_bundle_evidence(
     )
     faults.fault_point("after:bundle_evidence")
     return artifacts
-
-
-def publish_ready(
-    request: WorkExecutionRequest,
-    directory: Path,
-    attempt: BundleBuildAttempt,
-    artifacts: list[dict[str, object]],
-    execution_ref: dict[str, object] | None,
-    elapsed: float,
-) -> tuple[BundleBuildResult, SimulatorBundle]:
-    """Publish the ready build result between its publication boundaries."""
-    faults.fault_point("before:build_result")
-    published = publish_ready_build_result(
-        request, directory, attempt, artifacts, execution_ref, elapsed
-    )
-    faults.fault_point("after:build_result")
-    return published
 
 
 def publish_build_failure(
@@ -426,7 +454,7 @@ def simulation_attempt(request: WorkExecutionRequest) -> tuple[SimulationAttempt
             ),
             "no_kill": request.policy.no_kill,
         },
-        "started_at": _now(),
+        "started_at": utc_now_rfc3339(),
     }
     return SimulationAttempt(document), run
 
@@ -565,7 +593,7 @@ def bundle_build_attempt(request: WorkExecutionRequest, scope: BuildScope) -> Bu
             "eda_version": eda["version"],
             "adapter_contract_version": workload["adapter_contract_version"],
         },
-        "started_at": _now(),
+        "started_at": utc_now_rfc3339(),
     }
     return BundleBuildAttempt(document)
 
@@ -599,6 +627,7 @@ def publish_ready_build_result(
     *execution_ref* is the build-execution record; native coverage captures
     its image without a recorded compiler process, so it passes ``None``.
     """
+    faults.fault_point("before:build_result")
     bundle = _simulator_bundle(request, build_attempt, artifacts)
     bundle_raw = encode_simulator_bundle(bundle)
     request.bundle_store.publish_bundle_manifest(build_directory, bundle)
@@ -608,6 +637,7 @@ def publish_ready_build_result(
     # freeze_json checks the values when the document is constructed.
     result = BundleBuildResult(cast(Mapping[str, FrozenJson], document))
     request.bundle_store.publish_build_result(build_directory, result)
+    faults.fault_point("after:build_result")
     return result, bundle
 
 
@@ -626,7 +656,7 @@ def _simulator_bundle(
         "sharing": attempt["sharing"],
         "owner": attempt["owner"],
         "tool_provenance": attempt["tool_provenance"],
-        "created_at": _now(),
+        "created_at": utc_now_rfc3339(),
         "artifacts": artifacts,
         "inventory_sha256": document_digest(artifacts),
     }
@@ -659,7 +689,7 @@ def _ready_result_document(
         | {"build_attempt_id": build_id},
         "state": "ready",
         "phase": "ready",
-        "finished_at": _now(),
+        "finished_at": utc_now_rfc3339(),
         "elapsed_seconds": elapsed,
         "bundle": {
             "bundle_id": bundle.document["bundle_id"],
@@ -736,7 +766,7 @@ def capture_build_execution(
             " record ceiling"
         )
     path = directory / "evidence" / "build-execution.json"
-    _create_immutable(path, raw)
+    create_immutable(path, raw)
     return record_reference(path, directory, raw, "simulation_build_execution", build_attempt_id)
 
 
@@ -807,7 +837,7 @@ def _failed_build_result(
         "phase": (
             "pre_sim" if failure is not None and failure.kind == "pre_sim_spawn" else "elaboration"
         ),
-        "finished_at": _now(),
+        "finished_at": utc_now_rfc3339(),
         "elapsed_seconds": elapsed,
         "bundle": None,
         "observation": _failed_build_observation(outcome, infrastructure=infrastructure),
@@ -1019,7 +1049,7 @@ def simulation_result(
         "state": state,
         "build_result": _build_result_ref(request, build_directory, build_result),
         "bundle_id": bundle_id,
-        "finished_at": _now(),
+        "finished_at": utc_now_rfc3339(),
         "elapsed_seconds": elapsed,
         "bundle_verification": verification,
         "runtime_inputs": runtime_inputs or [],
@@ -1348,7 +1378,7 @@ def capture_private_image(
         target = destination / authenticated.relative_to(source_root)
         make_directories(target.parent)
         raw = authenticated.read_bytes()
-        _create_immutable(target, raw, mode=_ARTIFACT_MODES[kind])
+        create_immutable(target, raw, mode=_ARTIFACT_MODES[kind])
         records.append(
             {
                 "path": target.relative_to(destination).as_posix(),
@@ -1399,7 +1429,7 @@ def _capture_outcome_evidence(
             }
         )
         destination = evidence_root / "infrastructure-failure.json"
-        _create_immutable(destination, raw)
+        create_immutable(destination, raw)
         references.append(
             record_reference(
                 destination,
@@ -1441,7 +1471,7 @@ def _declared_output_evidence(
             taken.add(real)
             destination = evidence_root / f"{len(references) + len(kept) + 1:04d}-{source.name}"
             raw = source.read_bytes()
-            _create_immutable(destination, raw)
+            create_immutable(destination, raw)
             kept.append(
                 record_reference(
                     destination,
@@ -1486,14 +1516,14 @@ def _outcome_artifact_reference(
                 ),
             }
         )
-        _create_immutable(destination, raw)
+        create_immutable(destination, raw)
     elif source.resolve().is_relative_to(live_root.resolve()):
         if os.name != "nt":
             source.chmod(0o600)
         raw = source_raw
         destination = live_root / source.resolve().relative_to(live_root.resolve())
     else:
-        _create_immutable(destination, source_raw)
+        create_immutable(destination, source_raw)
         raw = source_raw
     return record_reference(destination, request.attempt_directory, raw, kind, request.attempt_id)
 
@@ -1544,19 +1574,6 @@ def _build_result_ref(
     }
 
 
-def record_reference(
-    path: Path, root: Path, raw: bytes, kind: str, owner: str
-) -> dict[str, object]:
-    """Reference the record at *path* by digest, size and owner."""
-    return {
-        "path": path.relative_to(root).as_posix(),
-        "bytes": len(raw),
-        "sha256": content_digest(raw),
-        "kind": kind,
-        "owner": owner,
-    }
-
-
 def _regular_child(root: Path, relative: str) -> Path:
     path = root / relative
     try:
@@ -1569,26 +1586,13 @@ def _regular_child(root: Path, relative: str) -> Path:
     return path
 
 
-def _create_immutable(path: Path, raw: bytes, *, mode: int = 0o600) -> None:
-    if os.path.lexists(path):
-        raise FileExistsError(path)
-    if os.name == "nt" and not (mode & stat.S_IWRITE):
-        atomic_replace_bytes(path, raw, mode=0o600, durability=Durability.NONE)
-        path.chmod(mode)
-        return
-    atomic_replace_bytes(path, raw, mode=mode, durability=Durability.NONE)
-
-
-def _now() -> str:
-    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-
-
 __all__ = [
     "BUILD_EXECUTION_TEXT_HEAD_CHARS",
     "BUILD_EXECUTION_TEXT_TAIL_CHARS",
     "BUILD_FAILED_REASON",
     "BuildScope",
     "PreparedAttempts",
+    "RecordWorkExecutor",
     "SharedBuildFailure",
     "VerifiedBundle",
     "authenticate_planning_disclosure",
@@ -1611,12 +1615,8 @@ __all__ = [
     "publish_build_failure",
     "publish_failed_build_result",
     "publish_private_build_attempt",
-    "publish_ready",
     "publish_ready_build_result",
-    "record_reference",
     "recovered_shared_failure",
-    "refuse_stopped_pre_sim_scope",
-    "request_manifest_target",
     "request_workload",
     "runtime_input_documents",
     "settled_state",

@@ -530,7 +530,7 @@ def _sqlite_manifest(record: CoverageRecord, ref: CoverageSqliteReference) -> di
     return doc
 
 
-def publish_coverage_sqlite_record(
+def publish_coverage_record(
     target_dir: Path, coverage_record: CoverageRecord, *, max_manifest_bytes: int | None = None
 ) -> CoverageRecordPaths:
     """Publish an additive ``coverage.sqlite`` + ``coverage.json`` Coverage Record atomically."""
@@ -1239,7 +1239,7 @@ def hydrate_coverage_sqlite_record(query: SqliteCoveragePointQuery) -> LoadedCov
     return LoadedCoverageRecord(summary, record)
 
 
-def load_coverage_sqlite_record(
+def load_coverage_record(
     path: Path,
     expected_target: DurableTargetIdentity | None = None,
     *,
@@ -1252,7 +1252,7 @@ def load_coverage_sqlite_record(
         return hydrate_coverage_sqlite_record(query)
 
 
-def load_coverage_sqlite_record_bytes(
+def load_coverage_record_bytes(
     path: Path,
     raw: bytes,
     expected_target: DurableTargetIdentity | None = None,

@@ -10,12 +10,12 @@ from pathlib import Path
 
 import pytest
 
-from booley.flows.sim import coverage_point_query as cpq
+from booley.flows.sim import coverage_point_query_contract as cpq
 from booley.flows.sim import coverage_record
 from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.coverage_provenance import coverage_digest
 from booley.flows.sim.coverage_record import DurableTargetIdentity, encode_coverage_point_id
-from booley.flows.sim.coverage_record_store import publish_coverage_record
+from booley.flows.sim.coverage_sqlite import publish_coverage_record
 from booley.flows.sim.coverage_waiver_entries import (
     parse_waiver_entries,
     point_id_lines,
@@ -537,10 +537,9 @@ def test_uncovered_uses_bounded_query_interface_across_pages(
         if isinstance(n, ast.ImportFrom)
         for a in n.names
     }
-    cpq_mod = "booley.flows.sim.coverage_point_query"
     assert {
-        (cpq_mod, "open_coverage_point_query"),
-        (cpq_mod, "COVERAGE_POINT_QUERY_CONTRACT"),
+        ("booley.flows.sim.coverage_analysis_input", "open_coverage_point_query"),
+        ("booley.flows.sim.coverage_point_query_contract", "COVERAGE_POINT_QUERY_CONTRACT"),
     } <= imported
     assert not (
         {n for _, n in imported} & {"read_coverage_record", "uncovered_points", "UncoveredPoints"}

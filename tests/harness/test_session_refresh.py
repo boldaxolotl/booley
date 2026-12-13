@@ -735,25 +735,6 @@ def test_refresh_refuses_ambiguous_project_inventory(
     assert {call[0] for call in docker.calls} <= {"ps", "container"}
 
 
-@pytest.mark.parametrize("failure", [False, True])
-def test_image_gc_deferral_does_not_block_completed_refresh(
-    host: _Host, monkeypatch, caplog, failure
-):
-    from booley.runtime import images
-
-    def cleanup(_project):
-        if failure:
-            raise images.ImageLifecycleError("inventory unavailable")
-        return ("immutable image retained by another Project",)
-
-    # Retained and deferred outcomes need owned-image records from a real image build.
-    monkeypatch.setattr(images, "cleanup_owned_images", cleanup)
-    host.run_old_sandbox()
-    result = session_refresh.refresh(host.project, _images(host, _image()))
-    assert result.outcome == "replaced"
-    assert ("deferred" if failure else "retained by another Project") in caplog.text
-
-
 @pytest.mark.parametrize(
     ("layout", "excluded"), [("plain", ["/.claude"]), ("stealth", ["/.claude"])]
 )

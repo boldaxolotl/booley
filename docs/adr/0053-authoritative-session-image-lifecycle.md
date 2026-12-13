@@ -41,8 +41,7 @@ those labels (Open Container Initiative (OCI) version/revision, wheel source
 fingerprint and SHA-256, base/substrate contracts, and `BOOLEY_SANDBOX_FLAVOR`)
 is decoded separately, while staged verification also checks flavor and
 expected wheel source fingerprint. Images missing or differing on the current
-schema are stale. Live callers temporarily remain on schema v3 until Wave 5a
-(`#6764`–`#6767`) wires this contract in.
+schema are stale.
 
 ## Untagged staging, revalidation, and tag adoption
 

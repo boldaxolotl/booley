@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.flows.sim.coverage_point_query import COVERAGE_POINT_QUERY_CONTRACT
+from booley.flows.sim.coverage_point_query_contract import COVERAGE_POINT_QUERY_CONTRACT
 from booley.mcp import _bootstrap, catalog, server
 from booley.mcp.application import McpApplication
 from booley.mcp.registry import discover_mcp_tools
@@ -113,7 +113,10 @@ def test_coverage_evidence_tool_def_uses_shared_query_contract() -> None:
         if isinstance(n, ast.ImportFrom)
         for a in n.names
     }
-    assert ("booley.flows.sim.coverage_point_query", "COVERAGE_POINT_QUERY_CONTRACT") in imp
+    assert (
+        "booley.flows.sim.coverage_point_query_contract",
+        "COVERAGE_POINT_QUERY_CONTRACT",
+    ) in imp
     attrs = {n.attr for n in ast.walk(fn) if isinstance(n, ast.Attribute)}
     expected_attrs = {
         "views",

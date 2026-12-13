@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.flows.sim import coverage_record_store as store
 from booley.flows.sim import coverage_sqlite
 from booley.flows.sim.coverage_json import (
     MANIFEST_JSON,
@@ -34,10 +33,12 @@ from booley.flows.sim.coverage_record import (
     encode_coverage_point,
     encode_coverage_point_id,
 )
-from booley.flows.sim.coverage_record_store import (
+from booley.flows.sim.coverage_record_types import (
     COVERAGE_RECORD_SCHEMA,
     MAX_MANIFEST_BYTES,
     CoverageRecordStoreError,
+)
+from booley.flows.sim.coverage_sqlite import (
     load_coverage_record,
     load_coverage_record_bytes,
     publish_coverage_record,
@@ -89,12 +90,10 @@ def test_nested_coverage_exact_and_over_limit_preserve_authoritative_hook_sideca
     coverage_record = replace(coverage_record, runs=runs)
     measured = publish_coverage_record(attempt / "measured", coverage_record)
     limit = measured.coverage_record.stat().st_size
-    monkeypatch.setattr(store, "MAX_MANIFEST_BYTES", limit)
-    exact = publish_coverage_record(attempt / "exact", coverage_record)
+    exact = publish_coverage_record(attempt / "exact", coverage_record, max_manifest_bytes=limit)
     assert exact.coverage_record.is_file()
-    monkeypatch.setattr(store, "MAX_MANIFEST_BYTES", limit - 1)
     with pytest.raises(CoverageRecordStoreError):
-        publish_coverage_record(attempt / "over", coverage_record)
+        publish_coverage_record(attempt / "over", coverage_record, max_manifest_bytes=limit - 1)
     assert firing.path.read_bytes() == before
     assert not (attempt / "over/coverage.json").exists()
     assert not (attempt / "over/coverage.sqlite").exists()
@@ -309,13 +308,9 @@ def test_manifest_has_canonical_per_source_rollups(tmp_path: Path) -> None:
     )
 
 
-def test_publish_rejects_oversized_manifest_and_removes_point_store(
-    tmp_path: Path, monkeypatch
-) -> None:
-    monkeypatch.setattr(store, "MAX_MANIFEST_BYTES", 1)
-
+def test_publish_rejects_oversized_manifest_and_removes_point_store(tmp_path: Path) -> None:
     with pytest.raises(CoverageRecordStoreError) as error:
-        publish_coverage_record(tmp_path, _coverage_record())
+        publish_coverage_record(tmp_path, _coverage_record(), max_manifest_bytes=1)
 
     assert error.value.code == "COV_MANIFEST_LIMIT"
     assert not (tmp_path / "coverage.json").exists()

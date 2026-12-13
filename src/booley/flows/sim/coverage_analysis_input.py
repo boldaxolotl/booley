@@ -90,7 +90,7 @@ def _open_validated_target_query(path: Path) -> SqliteCoveragePointQuery:
     return query
 
 
-def open_coverage_record_query(path: Path) -> SqliteCoveragePointQuery:
+def open_coverage_point_query(path: Path) -> SqliteCoveragePointQuery:
     """Require an exact canonical path and open its validated ``coverage.sqlite`` query."""
     try:
         return _open_validated_target_query(path.absolute())
@@ -106,7 +106,7 @@ def read_coverage_record(path: Path) -> LoadedCoverageRecord:
     """Require an exact canonical path and hydrate its matching completed Coverage Record."""
     from booley.flows.sim.coverage_sqlite import hydrate_coverage_sqlite_record
 
-    with open_coverage_record_query(path) as query:
+    with open_coverage_point_query(path) as query:
         return hydrate_coverage_sqlite_record(query)
 
 

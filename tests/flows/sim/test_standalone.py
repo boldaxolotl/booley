@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import itertools
 import os
+import time
+from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -11,6 +14,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from booley.core import build_paths as bp
+from booley.core.file_lock import LockContentionError, acquire_file_lock, release_file_lock
+from booley.core.timefmt import parse_timestamp, rfc3339_from_epoch
 from booley.flows.base import SubprocessResult
 from booley.flows.sim import standalone as standalone_mod
 from booley.flows.sim.flow import SimulateFlow
@@ -108,6 +114,8 @@ def _stub_probes(
     monkeypatch: pytest.MonkeyPatch,
     flow: SimulateFlow,
     results: dict[str | tuple[str, str], SubprocessResult] | None = None,
+    *,
+    on_probe: Callable[[], None] | None = None,
 ) -> list[list[str]]:
     """Capture probe argv; results key by ``(module, compiler)`` or bare module."""
     # Private seam: the probe compile needs a real toolchain; no public input replaces it.
@@ -117,6 +125,8 @@ def _stub_probes(
     def execute(command: list[str], *, timeout: int) -> SubprocessResult:
         assert timeout > 0
         captured.append(command)
+        if on_probe is not None:
+            on_probe()
         flag = "-s" if command[0] == "iverilog" else "--top-module"
         module = command[command.index(flag) + 1]
         result = by_key.get((module, command[0])) or by_key.get(module)
@@ -405,6 +415,46 @@ class TestStandaloneSweep:
         assert [item["module"] for item in outcome.detail["failures"]] == ["broken"]
         assert [item["module"] for item in outcome.detail["unparsed"]] == ["gapped"]
         assert "ungraded" in "\n".join(outcome.lines)
+
+    def test_standalone_sweep_leases_and_stamps_its_tree(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _write_sources(tmp_path, {"rtl/alu.sv": "module alu; endmodule\n"})
+        _stub_sources(monkeypatch, ["rtl/alu.sv"])
+        flow = _make_flow(tmp_path)
+        flow.args.timeout_ms = 100
+        tree = bp.work_root_for(tmp_path, "sim", "standalone", variant="sweep")
+        lock = bp.work_root_lock_path(tree)
+        stamp, now, checked, stack = (
+            lock.with_name(f"{tree.name}.last-used"),
+            time.time(),
+            [],
+            ExitStack(),
+        )
+        stack.enter_context(bp.shared_work_root_lease(tree, timeout_s=5.0))
+        stamp.write_bytes(f"{rfc3339_from_epoch(now - 20 * 86_400)}\n".encode("ascii"))
+
+        def on_probe() -> None:
+            assert abs(parse_timestamp(stamp.read_text("ascii").strip()).timestamp() - now) < 60
+            stack.close()
+            with lock.open("a+b") as h, pytest.raises(LockContentionError):
+                acquire_file_lock(h, preserve_contents=True)
+            checked.append(True)
+
+        _stub_probes(monkeypatch, flow, on_probe=on_probe)
+        with stack:
+            assert _run_sweep(flow, ["sim_dut"]).passed and checked == [True]
+        with lock.open("a+b") as h:
+            acquire_file_lock(h, preserve_contents=True)
+            try:
+                probed, blocked = _stub_probes(monkeypatch, flow), _run_sweep(flow, ["sim_dut"])
+            finally:
+                release_file_lock(h)
+        assert blocked.eda_tool_failed and "cannot lease" in blocked.detail["error"] and not probed
+        flow.args.work_dir, probed = tmp_path / "obstructed", _stub_probes(monkeypatch, flow)
+        (flow.args.work_dir / ".booley").mkdir(parents=True)
+        (flow.args.work_dir / ".booley" / "build").write_bytes(b"file\n")
+        assert _run_sweep(flow, ["sim_dut"]).eda_tool_failed and not probed
 
 
 _SYNTAX = SubprocessResult(returncode=1, stderr="rtl/alu.sv:1: syntax error\n")

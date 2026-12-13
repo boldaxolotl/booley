@@ -20,19 +20,29 @@ from typing import Any
 
 import pytest
 
+from booley.flows.metric_declarations import Better
+from booley.flows.sim.custom_metrics import CustomSimMetric
 from booley.flows.sim.execution import record_executor
-from booley.flows.sim.record import codec, store_records
+from booley.flows.sim.execution.contract import PreSimScopeStoppedError
+from booley.flows.sim.record import codec, coordinator, coverage_execution, store_records
 from booley.flows.sim.record.bundle import verify_bundle_in_place
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import (
+    SimulationRecordIntegrityError,
     canonical_json_bytes,
     decode_bundle_build_attempt,
     decode_bundle_build_result,
     decode_simulator_bundle,
     encode_simulation_record_document,
 )
+from booley.flows.sim.record.coordinator import SimulationRecordPolicy
 from booley.flows.sim.record.model import SimulationResult
 from booley.flows.sim.record.planning import finalize_manifest
+from booley.runtime.supervised_execution import (
+    SupervisedExecutionScope,
+    supervised_execution_scope,
+)
+from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.simulation_record_test_support import (
     _executor,
     _failed_shared_outcome,
@@ -77,9 +87,11 @@ def _execute_route(
     monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=next(sequence), version=4))
     # Private seams: the executor's clock and hook runner are frozen so the byte-pinned
     # records (the persisted format) do not vary; neither has a public injection point.
-    monkeypatch.setattr(store_records, "_now", lambda: "2026-09-21T10:00:00Z")
+    monkeypatch.setattr(  # boundary: clock
+        store_records, "utc_now_rfc3339", lambda: "2026-09-21T10:00:00Z"
+    )
     monkeypatch.setattr(record_executor, "time", SimpleNamespace(monotonic=lambda: 0.0))
-    monkeypatch.setattr(record_executor, "_run_hook", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(record_executor, "run_pre_sim_commands", lambda *_args, **_kwargs: None)
     if route == "shared-design-failure":
         failed = _failed_shared_outcome()
         failed = replace(failed, tests=(replace(failed.tests[0], name="alpha"),))
@@ -182,3 +194,80 @@ def test_record_builders_decode_no_record_they_built(
     assert json.loads(build_result.read_bytes())["state"] == build_state
     # ``finalize_manifest`` decodes the manifest once as planning's validation boundary.
     assert [name for name in decoded if name != "SimulationRecordManifest"] == []
+
+
+def test_hdl_and_coverage_executors_share_work_item_shell(tmp_path: Path) -> None:
+    assert hasattr(store_records, "RecordWorkExecutor")
+    shell = store_records.RecordWorkExecutor
+    metric = CustomSimMetric(name="latency", better=Better.LOWER, unit="cycles")
+    executors: tuple[Any, Any] = (
+        record_executor.SimulationRecordExecutor(
+            invoke=lambda *_a, **_k: None, custom_metrics=(metric,)
+        ),  # type: ignore[arg-type,return-value]
+        coverage_execution.CoverageAggregateExecutor(
+            plans={},
+            execution_factory=lambda *_a, **_k: None,  # type: ignore[arg-type,return-value]
+            custom_metrics=(metric,),
+        ),
+    )
+    for executor in executors:
+        cls = type(executor)
+        assert issubclass(cls, shell)
+        assert cls.prepare_attempt is shell.prepare_attempt
+        assert cls.execute is shell.execute
+        assert cls.simulation_options is shell.simulation_options
+
+    raw_doc = json.loads(canonical_json_bytes(_manifest_for(("alpha",)).document))
+    raw_doc.pop("fingerprints")
+    raw_doc["workload"]["trace"] = True
+    raw_doc["workload"]["source_recipe"]["pre_sim_commands"] = ["echo pre"]
+    manifest = finalize_manifest(raw_doc)
+    project = tmp_path / "project"
+    project.mkdir()
+    store = publish_record(tmp_path / "record", manifest, tmp_path)
+    policy = SimulationRecordPolicy(timeout_seconds=12.5, build_timeout_seconds=30.0)
+    req = _request(
+        store, manifest, manifest.document["work_items"][0], project, invocation=1, policy=policy
+    )
+    published: list[object] = []
+    bad_item = {**req.work_item, "kind": "unknown_kind"}
+    bad_req = replace(req, work_item=bad_item, attempt_published=published.append)
+    stopped_scope = SupervisedExecutionScope(None, tmp_path, lambda: True)
+
+    for executor in executors:
+        opts = executor.simulation_options(req)
+        assert (opts.trace, opts.timeout_ms, opts.build_timeout_ms, opts.custom_metrics) == (
+            True,
+            12_500,
+            30_000,
+            (metric,),
+        )
+        with supervised_execution_scope(stopped_scope), pytest.raises(PreSimScopeStoppedError):
+            executor.execute(req)
+        with pytest.raises(SimulationRecordIntegrityError):
+            executor.execute(bad_req)
+        assert published == []
+
+
+def test_forwarding_wrappers_between_executors_and_store_records_are_gone(tmp_path: Path) -> None:
+    for owner, name in (
+        (store_records, "publish_ready"),
+        (store_records, "request_manifest_target"),
+        (store_records, "refuse_stopped_pre_sim_scope"),
+        (record_executor, "_authenticate_planning_disclosure"),
+        (record_executor, "_run_hook"),
+        (record_executor.SimulationRecordExecutor, "_compile_failure"),
+        (coordinator, "simulation_options_from_policy"),
+    ):
+        assert not hasattr(owner, name)
+
+    manifest = _manifest_for(("alpha",))
+    project = tmp_path / "project"
+    project.mkdir()
+    store = publish_record(tmp_path / "record", manifest, tmp_path)
+    req = _request(store, manifest, manifest.document["work_items"][0], project, invocation=1)
+    build_dir, attempt = store_records.publish_private_build_attempt(req)
+    seen: list[str] = []
+    with inject_faults(seen.append):
+        store_records.publish_ready_build_result(req, build_dir, attempt, [], None, 0.1)
+    assert seen == ["before:build_result", "after:build_result"]

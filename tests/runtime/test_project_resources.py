@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 from pathlib import Path
 
@@ -11,8 +12,8 @@ from tests.fake_docker_executable import FakeDocker, install_fake_docker
 
 from booley.config.sandbox import project_image_name_for_identity
 from booley.core.project_identity import project_label_id, project_name_id
+from booley.core.user_paths import config_dir
 from booley.projects.image_keepers import Leftover
-from booley.runtime.images import image_lifecycle
 from booley.runtime.session import project_resources
 
 _PROJECT_LABEL = "booley.project-id"
@@ -36,6 +37,17 @@ def docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
     return install_fake_docker(tmp_path / "docker-bin", monkeypatch, {}, images={})
 
 
+def _plant_legacy_ownership(identity: str) -> Path:
+    eda_dir = config_dir() / "eda"
+    legacy_dir = eda_dir / "refresh-image-ownership"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    eda_dir.chmod(0o700)
+    legacy_dir.chmod(0o700)
+    record = legacy_dir / f"{hashlib.sha256(identity.encode()).hexdigest()}.json"
+    record.write_text("{corrupt-pre-0.6.0-ownership", encoding="utf-8", newline="\n")
+    return record
+
+
 @pytest.mark.parametrize("df_fails", [False, True])
 def test_leftovers_lists_only_this_projects_resources(
     tmp_path: Path, docker: FakeDocker, df_fails: bool
@@ -52,7 +64,7 @@ def test_leftovers_lists_only_this_projects_resources(
         _id("6"): _image("6", "4.8GB"),
         f"{family}:<none>": _image("7", "4.7GB"),
     }
-    image_lifecycle.OwnedImages(Path(root)).record({}, (_id("5"),))
+    legacy = _plant_legacy_ownership(root)
     used = f"booley-codex-state-{project_name_id(root)}"
     idle = f"booley-claude-state-{project_name_id(root)}-subscription"
     other_volume = f"booley-codex-state-{project_name_id(other)}"
@@ -77,13 +89,13 @@ def test_leftovers_lists_only_this_projects_resources(
         Leftover(
             "image", _id("2"), "shared", "1.2GB", (f"{family}-wheel:latest", "mirror/wheel:copy")
         ),
-        Leftover("image", _id("5"), "unused", "4.9GB"),
-        Leftover("image", _id("7"), "unrecorded", "4.7GB"),
         Leftover("volume", idle, "unused"),
         Leftover("volume", used, "in-use", None if df_fails else "300MB"),
         Leftover("container", "c" * 64, "labelled"),
         Leftover("network", "chip-flexnet", "labelled"),
     )
+    assert legacy.read_text(encoding="utf-8") == "{corrupt-pre-0.6.0-ownership"
+    assert not hasattr(project_resources, "record_superseded_images")
 
 
 @pytest.mark.parametrize(
@@ -110,7 +122,6 @@ def _purge_host(docker: FakeDocker, root: str, other: str) -> None:
         f"{family}:<none>": _image("6"),
         f"{project_image_name_for_identity(other)}:latest": _image("7"),
     }
-    image_lifecycle.OwnedImages(Path(root)).record({}, (_id("5"),))
     used = f"booley-codex-state-{project_name_id(root)}"
     docker.volumes = {
         used: {},
@@ -127,15 +138,15 @@ def test_purge_removes_only_unused_resources_proven_to_be_the_projects(
     root, other = str(tmp_path / "chip"), str(tmp_path / "other")
     family = project_image_name_for_identity(root)
     _purge_host(docker, root, other)
+    legacy = _plant_legacy_ownership(root)
 
     result = project_resources.purge(root)
 
-    # Children before parents; the in-use layout image and its volume stay.
+    # Children before parents; the in-use layout image, dangling images, and its volume stay.
     assert result.removed == (
         f"{family}:latest",
         f"{family}-standard-substrate:latest",
         f"{family}-wheel:latest",
-        _id("5"),
         f"booley-claude-state-{project_name_id(root)}",
         f"booley-t3-state-{project_name_id(root)}",
     )
@@ -146,19 +157,20 @@ def test_purge_removes_only_unused_resources_proven_to_be_the_projects(
     assert set(docker.images) == {
         "mirror/wheel:copy",
         f"{family}-layout-x:latest",
+        _id("5"),
         f"{family}:<none>",
         f"{project_image_name_for_identity(other)}:latest",
     }
     # The mirrored wheel bytes are no longer the Project's once its own tag is gone.
     assert [(item.name, item.reason) for item in project_resources.leftovers(root)] == [
         (_id("4"), "in-use"),
-        (_id("6"), "unrecorded"),
         (f"booley-codex-state-{project_name_id(root)}", "in-use"),
         ("c" * 64, "labelled"),
     ]
+    assert legacy.read_text(encoding="utf-8") == "{corrupt-pre-0.6.0-ownership"
 
 
-def test_purge_disowns_an_image_another_project_still_tags(
+def test_purge_keeps_shared_image_bytes_tagged_by_another_project(
     tmp_path: Path, docker: FakeDocker
 ) -> None:
     root, other = str(tmp_path / "chip"), str(tmp_path / "other")
@@ -169,32 +181,29 @@ def test_purge_disowns_an_image_another_project_still_tags(
         f"{family}-wheel:latest": _image("9"),
     }
     docker.containers = {"c" * 64: _container("9", project_label_id(root))}
-    image_lifecycle.OwnedImages(root).record({}, (_id("8"), _id("9")))
-    image_lifecycle.OwnedImages(other).record({}, (_id("8"),))
 
     project_resources.purge(root)
 
-    # The shared image is another tag's bytes now; the one a container uses stays recorded.
-    assert image_lifecycle.OwnedImages(root).ids == [_id("9")]
     assert _id("8") not in [item.name for item in project_resources.leftovers(root)]
-    assert image_lifecycle.OwnedImages(other).ids == [_id("8")]
+    assert f"{other_family}:latest" in docker.images
 
     docker.containers = {}
     project_resources.purge(root)
     project_resources.purge(other)
 
     assert dict(docker.images) == {}
-    records = tmp_path / "config" / "eda" / "refresh-image-ownership"
-    assert not records.exists() or list(records.glob("*.json")) == []
 
 
 def test_purge_failure_names_progress_and_a_rerun_finishes(
     tmp_path: Path, docker: FakeDocker
 ) -> None:
     root = str(tmp_path / "chip")
+    family = project_image_name_for_identity(root)
     _purge_host(docker, root, str(tmp_path / "other"))
     docker.answer("volume", "rm", code=1, stderr="volume daemon error")
-    with pytest.raises(RuntimeError, match=r"already removed: .*sha256:5+; run the purge again"):
+    with pytest.raises(
+        RuntimeError, match=rf"already removed: .*{family}:latest.*; run the purge again"
+    ):
         project_resources.purge(root)
     del docker.replies["volume rm"]
     assert project_resources.purge(root).removed == (
@@ -203,11 +212,12 @@ def test_purge_failure_names_progress_and_a_rerun_finishes(
     )
 
 
-def test_purge_fails_when_a_recorded_image_removal_is_refused(
+def test_purge_fails_when_a_managed_tag_removal_is_refused(
     tmp_path: Path, docker: FakeDocker
 ) -> None:
     root = str(tmp_path / "chip")
+    family = project_image_name_for_identity(root)
     _purge_host(docker, root, str(tmp_path / "other"))
-    docker.answer("image", "rm", _id("5"), code=1, stderr="daemon refused")
+    docker.answer("image", "rm", "--no-prune", f"{family}:latest", code=1, stderr="daemon refused")
     with pytest.raises(RuntimeError, match=r"daemon refused.*run the purge again"):
         project_resources.purge(root)

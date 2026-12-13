@@ -18,7 +18,7 @@ from booley.flows.sim import faults
 from booley.flows.sim.build_session import SimulationBuildLeaseStoppedError
 from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.coverage_record import CoverageRecordValidationError
-from booley.flows.sim.coverage_record_store import CoverageRecordStoreError
+from booley.flows.sim.coverage_record_types import CoverageRecordStoreError
 from booley.flows.sim.coverage_reference import (
     CoverageRecordReference,
     build_coverage_record_reference,
@@ -26,11 +26,7 @@ from booley.flows.sim.coverage_reference import (
     publish_coverage_record_reference,
 )
 from booley.flows.sim.custom_metrics import validate_observation_custom_metrics
-from booley.flows.sim.execution.contract import (
-    PreSimEvidence,
-    PreSimScopeStoppedError,
-    SimulationOptions,
-)
+from booley.flows.sim.execution.contract import PreSimEvidence, PreSimScopeStoppedError
 from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY, RECORD_DIRECTORY
 from booley.flows.sim.record_reports import (
     report_link_ancestor,
@@ -116,21 +112,6 @@ class SimulationRecordPolicy:
             raise ValueError("record timeout must be positive")
         if self.build_timeout_seconds is not None and self.build_timeout_seconds <= 0:
             raise ValueError("record build timeout must be positive")
-
-
-def simulation_options_from_policy(
-    policy: SimulationRecordPolicy, *, trace: bool
-) -> SimulationOptions:
-    """Translate one invocation policy into leaf Simulation options."""
-    return SimulationOptions(
-        trace=trace,
-        timeout_ms=round(policy.timeout_seconds * 1000)
-        if policy.timeout_seconds is not None
-        else None,
-        build_timeout_ms=round(policy.build_timeout_seconds * 1000)
-        if policy.build_timeout_seconds is not None
-        else None,
-    )
 
 
 class SimulationRecordCancellationError(RuntimeError):
@@ -700,12 +681,8 @@ class SimulationRecord:
         request: NewSimulationRecordRunRequest,
         child_execution_id: str,
     ) -> None:
-        executor = self._executor
-        if executor is None or not hasattr(executor, "prepare_attempt"):
-            raise SimulationRecordIntegrityError(
-                "record executor cannot publish a child attempt before admission"
-            )
-        executor.prepare_attempt(
+        assert self._executor is not None
+        self._executor.prepare_attempt(
             self._work_execution_request(
                 store, manifest, attempt, invocation, request, child_execution_id
             )

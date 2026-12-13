@@ -159,7 +159,7 @@ listing in [Finding uncovered points](COVERAGE.md#finding-uncovered-points).
 booley projects                          # list known Projects and their EDA Grants
 booley projects discover <dir>...        # find existing Projects under these directories
 booley projects forget <project>         # forget a Project and list what it still holds in Docker
-booley projects forget --purge <project> # also remove its unused images and state volumes
+booley projects forget --purge <project> # also remove its unused managed image tags and state volumes
 booley projects prune-stamps [<project>...]   # list, or remove, stamps of deleted Projects
 ```
 

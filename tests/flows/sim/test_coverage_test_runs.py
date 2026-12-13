@@ -20,7 +20,7 @@ from booley.flows.sim.coverage_invocation import (
     prepare_coverage_invocation,
 )
 from booley.flows.sim.coverage_json import coverage_mapping_document
-from booley.flows.sim.coverage_record_store import load_coverage_record
+from booley.flows.sim.coverage_sqlite import load_coverage_record
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.verilator_coverage import (
     SelectedCoverageRun,

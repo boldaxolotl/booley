@@ -11,9 +11,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
@@ -70,7 +70,6 @@ from booley.runtime.images.image_lifecycle import (
     HostImageScope,
     ImageLifecycleError,
     ImageNode,
-    ImageReference,
     ImageRole,
     Intent,
     LifecyclePlan,
@@ -80,11 +79,7 @@ from booley.runtime.images.image_lifecycle import (
     ProjectImageScope,
     Status,
 )
-from booley.runtime.images.image_provenance import (
-    LABEL_PARENT_ARTIFACT,
-    LABEL_PARENT_ARTIFACT_KIND,
-    PARENT_ARTIFACT_LOCAL_IMAGE_ID,
-)
+from booley.runtime.images.image_provenance import LABEL_VERSION
 from booley.runtime.paths import docker_data_dir
 from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.version_attribution import VersionOrigin
@@ -202,7 +197,6 @@ class _DockerBuildSpec:
     build_note: str = "this can take 20-30 minutes on first build"
     build_contexts: tuple[tuple[str, str], ...] = ()
     build_args: tuple[str, ...] = ()
-    parent_artifact: str | None = None
     labels: tuple[tuple[str, str], ...] = ()
     required_gib: int = HEAVY_BUILD_REQUIRED_GIB
     network: str | None = None
@@ -429,16 +423,6 @@ def _report_wheel_failure(
     raise ImageLifecycleError("wheel build failed") from exc
 
 
-def _local_parent_label_args(parent_artifact: str) -> list[str]:
-    """Return Docker label arguments for exact local-image ancestry."""
-    return [
-        "--label",
-        f"{LABEL_PARENT_ARTIFACT_KIND}={PARENT_ARTIFACT_LOCAL_IMAGE_ID}",
-        "--label",
-        f"{LABEL_PARENT_ARTIFACT}={parent_artifact}",
-    ]
-
-
 def _docker_build_command(spec: _DockerBuildSpec) -> list[str]:
     """Translate a build specification into the Docker CLI command."""
     build_cmd = [*SANDBOX_IMAGE_BUILD]
@@ -450,8 +434,6 @@ def _docker_build_command(spec: _DockerBuildSpec) -> list[str]:
     # invalidates Booley's own layers, while changed Dockerfile inputs invalidate
     # their normal descendants.  Keeping earlier EDA-tool layers is what makes an
     # explicit refresh practical instead of another cold 20-60 minute build.
-    if spec.parent_artifact:
-        build_cmd += _local_parent_label_args(spec.parent_artifact)
     for name, value in spec.labels:
         build_cmd += ["--label", f"{name}={value}"]
     build_cmd += spec.build_args
@@ -632,11 +614,11 @@ class _IncrementalBuildAdapter:
             raise ImageLifecycleError(
                 f"no complete published Sandbox Image exists for {node.reference}"
             )
-        if not _try_pull_image(node.payload.version, published, reporter=self.reporter):
+        if not _try_pull_image(node.version, published, reporter=self.reporter):
             raise ImageLifecycleError(
                 f"could not pull current packaged Sandbox Image {node.reference}"
             )
-        return remote_tag(published, node.payload.version)
+        return remote_tag(published, node.version)
 
     def _project_docker_dir(self) -> Path:
         assert self.project_root is not None, "only a Project build reads its Docker directory"
@@ -671,7 +653,6 @@ class _IncrementalBuildAdapter:
                 image=node.reference,
                 build_contexts=contexts,
                 build_args=build_args,
-                parent_artifact=parent_id,
                 labels=(
                     *self._build_labels(node, parent_id),
                     *self._contract_labels(node, parent_id),
@@ -730,14 +711,9 @@ class _IncrementalBuildAdapter:
     def _build_labels(
         self, node: ImageNode, parent_id: str | None = None
     ) -> list[tuple[str, str]]:
-        labels = [
-            (runtime_lifecycle.LABEL_SCHEMA, runtime_lifecycle.PROVENANCE_SCHEMA),
-            (runtime_lifecycle.LABEL_ARTIFACT_ROLE, _built_role(node).value),
-            (runtime_lifecycle.LABEL_EFFECTIVE_INPUTS, node.effective_inputs or ""),
-            (runtime_lifecycle.LABEL_RECIPE_FINGERPRINT, node.build.recipe_fingerprint),
-            (runtime_lifecycle.LABEL_BUILD_ORIGIN, "local"),
-            (runtime_lifecycle.LABEL_VERSION, node.payload.version),
-        ]
+        labels: list[tuple[str, str]] = []
+        if node.version:
+            labels.append((LABEL_VERSION, node.version))
         if node.wheel_source_fingerprint is not None:
             labels.append(
                 (runtime_lifecycle.LABEL_WHEEL_SOURCE_FINGERPRINT, node.wheel_source_fingerprint)
@@ -754,13 +730,6 @@ class _IncrementalBuildAdapter:
                 (
                     runtime_lifecycle.LABEL_STANDARD_SUBSTRATE_CONTRACT,
                     node.standard_substrate_contract,
-                )
-            )
-        if node.logical_selection_fingerprint is not None:
-            labels.append(
-                (
-                    runtime_lifecycle.LABEL_LOGICAL_SELECTION_FINGERPRINT,
-                    node.logical_selection_fingerprint,
                 )
             )
         return labels
@@ -816,7 +785,10 @@ class _IncrementalBuildAdapter:
                 raise ImageLifecycleError(
                     "standard-substrate build has no verified source context"
                 )
-            if source_image_build_contracts(root).standard_substrate != node.effective_inputs:
+            if (
+                source_image_build_contracts(root).standard_substrate
+                != runtime_lifecycle.expected_build_contracts().standard_substrate
+            ):
                 raise ImageLifecycleError(
                     "standard-substrate build context differs from the planned "
                     "compatibility inputs"
@@ -1035,9 +1007,6 @@ def reconcile_project(
     *,
     verbose: bool = False,
     reporter: ImageBuildReporter | None = None,
-    snapshot_tags: Callable[[str, Iterable[ImageReference]], dict[str, str]] | None = None,
-    record_superseded: Callable[[str, dict[str, str], dict[str, str]], tuple[str, ...]]
-    | None = None,
 ) -> LifecycleResult:
     """Plan, preflight, prepare, and atomically adopt one Project image graph."""
     observed = plan_project(scope, intent=intent)
@@ -1046,22 +1015,8 @@ def reconcile_project(
     ):
         return runtime_lifecycle.planned_result(observed, _docker_adapter())
     prepared = prepare_convergence(observed, verbose=verbose, reporter=reporter)
-    identity = str(scope.project_root.resolve())
-    docker = _docker_adapter()
-    before: dict[str, str] | None = None
     try:
-        if snapshot_tags is not None:
-            before = snapshot_tags(identity, docker.image_references())
-        result = commit_convergence(prepared)
+        return commit_convergence(prepared)
     except BaseException:
         abort_convergence(prepared)
         raise
-    if snapshot_tags is None or record_superseded is None or before is None:
-        return result
-    try:
-        after = snapshot_tags(identity, docker.image_references())
-        superseded = record_superseded(identity, before, after)
-    except (RuntimeError, OSError) as exc:  # adoption succeeded; only cleanup is lost
-        logger.warning("superseded Sandbox Images will stay: %s", exc)
-        return result
-    return replace(result, superseded=superseded)

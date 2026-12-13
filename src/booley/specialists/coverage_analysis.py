@@ -19,7 +19,7 @@ from booley.flows.sim.coverage_json import (
     coverage_mapping_document,
     freeze_coverage_mapping,
 )
-from booley.flows.sim.coverage_point_query import (
+from booley.flows.sim.coverage_point_query_contract import (
     COVERAGE_POINT_QUERY_CONTRACT,
     CoveragePointQuery,
     CoverageRecordMetadata,
@@ -32,7 +32,7 @@ from booley.flows.sim.coverage_record import (
     encode_coverage_point,
     encode_coverage_record,
 )
-from booley.flows.sim.coverage_record_store import COVERAGE_RECORD_SCHEMA, CoverageRecordSummary
+from booley.flows.sim.coverage_record_types import COVERAGE_RECORD_SCHEMA, CoverageRecordSummary
 from booley.flows.sim.coverage_waivers import waivable_point_problem
 
 
