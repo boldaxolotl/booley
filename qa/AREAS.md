@@ -38,7 +38,7 @@ optional is not covered by a primary run.
 | Verilator reset and X checking | [uart/sim-protocol](missions/uart/MISSION.md) |
 | Cocotb test execution | [taxi/baseline](missions/taxi/MISSION.md) |
 | Simulation execution guards | [uart/sim-protocol](missions/uart/MISSION.md) |
-| Project Sandbox Image | [taxi/setup](missions/taxi/MISSION.md) |
+| Project Sandbox Image | [taxi/setup](missions/taxi/MISSION.md), [uart/runtime-lifecycle](missions/uart/MISSION.md) |
 | RISC-V toolchain | [picorv32/baseline](missions/picorv32/MISSION.md) |
 | Vendored core discovery | [taxi/submodules](missions/taxi/MISSION.md) (optional), [taxi/targets-doctor](missions/taxi/MISSION.md) |
 | Custom Flow extensions | [scheduler/setup](missions/scheduler/MISSION.md), [uart/interactive-surface](missions/uart/MISSION.md) |
