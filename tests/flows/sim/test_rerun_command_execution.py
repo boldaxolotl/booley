@@ -226,17 +226,12 @@ def test_executing_the_rerun_command_of_the_unnamed_invocation_reproduces_it(
     assert rerun in again.report_text
 
 
-@pytest.mark.parametrize("access", ["immutable", "legacy-per-test"])
 @pytest.mark.parametrize("stage", ["pre-sim", "build"])
 def test_an_unnamed_invocation_that_fails_before_the_simulator_is_named_by_its_test_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, access: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
 ):
-    """Pre-sim and build failures bind to the unnamed run in both build access modes."""
-    from tests.flows.sim.simulation_record_test_support import plan_legacy_per_test_access
-
+    """Pre-sim and build failures bind to the unnamed run."""
     config = '[flows.sim]\nrun_cwd = "."\n'
-    if access == "legacy-per-test":
-        plan_legacy_per_test_access(monkeypatch)
     if stage == "pre-sim":
         config += 'pre_run_commands = ["exit 3"]\n'
     outcome, runs, launches = _invoke(

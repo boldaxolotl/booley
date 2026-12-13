@@ -556,7 +556,6 @@ class SimulationRecord:
         self,
         admission: AdmissionContext,
         store: SimulatorBundleStore,
-        manifest: SimulationRecordManifest,
         items: Iterable[Mapping[str, object]],
     ) -> None:
         """Tell the Flow's claim which shared builds *items* still need (memory admission only)."""
@@ -567,7 +566,7 @@ class SimulationRecord:
                 admission, admission.memory_sizing, self._work_item_request
             )
         if self._flow_claim is not None:
-            self._flow_claim.expect(store.root, manifest, items)
+            self._flow_claim.expect(store.root, items)
 
     def publish_new(self, request: NewSimulationRecordRunRequest) -> Path:
         """Atomically publish one planned manifest and checkpoint without starting work."""
@@ -576,7 +575,6 @@ class SimulationRecord:
         self._expect_builds(
             request.admission,
             store,
-            manifest,
             cast(tuple[Mapping[str, object], ...], manifest.document["work_items"]),
         )
         checkpoint_path = _checkpoint_path(store)
@@ -627,7 +625,7 @@ class SimulationRecord:
         if pending:
             _preflight_run_directory(manifest, project_root)
         self._raise_if_cancelled(request)
-        self._expect_builds(request.admission, store, manifest, pending)
+        self._expect_builds(request.admission, store, pending)
         flow_claim = self._flow_claim
         watch = ProjectWriteWatch.begin(
             manifest,
