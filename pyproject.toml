@@ -216,8 +216,6 @@ split-on-trailing-comma = false
 #             splitting introduces brittle parameter passing.
 #   PLR0911 (console links) — _resolve_file is an ordered resolution ladder;
 #             early returns make each user-facing fallback explicit.
-#   PLR0911/PLR0912/PLR0915 (bwave) — _translate_to_subcommand maps legacy CLI
-#             modes to v0.2 subcommands; the branches are the documented modes.
 #   PLR0915 (sim) — _run is a linear per-target drive loop (resolve,
 #             execute, classify, write report, accumulate display); splitting
 #             would scatter the per-config result/criterion bookkeeping.
@@ -240,7 +238,6 @@ split-on-trailing-comma = false
 "src/booley/data/edalize/verible.py" = ["RUF012", "PLR0912", "RUF005"]
 "src/booley/mcp/base.py" = ["B027"]
 "src/booley/specialists/reviewer.py" = ["PLR0912"]
-"src/booley/bwave/cli.py" = ["PLR0911", "PLR0912", "PLR0915"]
 "src/booley/harness/init_cmd.py" = ["PLR0915"]
 "src/booley/flows/synth/backends/openroad/timing.py" = ["PLR0911"]
 "crates/bwave/tests/gen_xcelium_dialect_vcd.py" = ["PLR0915"]
