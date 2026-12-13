@@ -125,8 +125,8 @@ class _Harness:
         # and no public result reports whether it was invoked.
         monkeypatch.setattr(
             record_executor,
-            "_run_hook",
-            lambda _handle, _root, names, *_args, **_kwargs: self.hooks.append(names),
+            "run_pre_sim_commands",
+            lambda _handle, *, test_names, **_kwargs: self.hooks.append(test_names),
         )
         monkeypatch.setattr(
             record_executor.TargetCatalog,

@@ -67,6 +67,7 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/flows/sim/test_runtime_defensive_paths.py",
     "tests/flows/sim/test_selftest_overlay.py",
     "tests/flows/sim/test_simulation_output_record_names.py",
+    "tests/flows/sim/test_simulation_record_file_readers.py",
     "tests/flows/sim/test_simulation_record_large_build_output.py",
     "tests/flows/sim/test_simulation_record_manifest_codec.py",
     "tests/flows/sim/test_simulation_record_shared_bundle.py",
