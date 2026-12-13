@@ -15,6 +15,7 @@ import pytest
 from booley.flows.sim import acceptance, record_reports
 from booley.flows.sim.record import (
     bundle_store,
+    checkpoint,
     codec,
     coordinator,
     coverage_execution,
@@ -1325,3 +1326,14 @@ def test_coordinator_final_recovery_coverage_and_facts_read_the_checkpoint(tmp_p
     assert cov_outcome.complete is True and cov_outcome.coverage_reference is not None
 
     _assert_checkpoint_helper_guards(st, manifest, cov_st, cov_plan.manifest)
+
+
+def test_checkpoint_result_doc_retains_error_diagnostics_on_overflow() -> None:
+    warnings = [
+        {"severity": "warning", "code": "execution", "pointer": "", "message": "w" * 400}
+        for _ in range(30)
+    ]
+    error = {"severity": "error", "code": "oom_kill", "pointer": "", "message": "OOM-killed"}
+    doc = checkpoint._result_doc({"diagnostics": [*warnings, error], "evidence": []})
+    assert error in cast(list[object], doc["diagnostics"])
+    assert cast(int, doc["diagnostics_omitted"]) > 0

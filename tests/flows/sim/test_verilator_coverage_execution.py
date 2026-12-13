@@ -40,6 +40,7 @@ from booley.flows.sim.verilator_coverage import (
     SimulationBuildRequest,
     SimulationBuildResult,
     SimulationBuildVariant,
+    SimulationCommandRequest,
     SimulationRunRequest,
     collect,
 )
@@ -1892,3 +1893,27 @@ def test_exported_header_collisions_and_provider_cores(tmp_path: Path) -> None:
         "src/acme_demo_prov_1/inc/prov.svh",
         "rtl/inc/dir_hdr.svh",
     }
+
+
+@pytest.mark.parametrize("host_oom_kill", [False, True], ids=["sandbox_limit", "host"])
+def test_command_forwards_oom_kill_flags_to_command_result(
+    tmp_path: Path, host_oom_kill: bool
+) -> None:
+    _write_target(tmp_path)
+    handle = TargetCatalog.build(tmp_path).select("sim", for_flow="sim")
+    execution = VerilatorCoverageExecution(
+        handle,
+        invoke=lambda _cmd, **_kw: SubprocessResult(
+            returncode=-9, stdout="", stderr="", oom_killed=True, host_oom_kill=host_oom_kill
+        ),
+        options=SimulationOptions(),
+    )
+    out = tmp_path / "artifacts" / "native" / "merged" / "coverage.dat"
+    result = execution.command(
+        SimulationCommandRequest(
+            argv=("verilator_coverage", "--write", str(out)), cwd=tmp_path, output_path=out
+        )
+    )
+    assert result.returncode == -9
+    assert result.oom_killed is True
+    assert result.host_oom_kill is host_oom_kill

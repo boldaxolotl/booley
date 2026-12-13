@@ -113,7 +113,9 @@ def _is_required_evidence(item: object) -> bool:
 
 
 def _is_required_diagnostic(item: object) -> bool:
-    return isinstance(item, Mapping) and item.get("code") == _TRACE_WARNING_CODE
+    return isinstance(item, Mapping) and (
+        item.get("code") == _TRACE_WARNING_CODE or item.get("severity") == "error"
+    )
 
 
 def _bound_result_list(

@@ -405,6 +405,7 @@ class CoverageAggregateExecutor(RecordWorkExecutor):
             assert shared.ready is not None, "a build that did not fail is ready"
             directory, build_result = shared.ready.directory, shared.ready.result
             bundle_id = shared.ready.bundle.document["bundle_id"]
+        evidence, errors = _coverage_evidence_and_errors(request, outcome)
         return simulation_result(
             request,
             directory,
@@ -414,7 +415,8 @@ class CoverageAggregateExecutor(RecordWorkExecutor):
             verification=None,
             observations=[],
             elapsed=time.monotonic() - started,
-            evidence=_coverage_evidence(request, outcome),
+            evidence=evidence,
+            error_diagnostics=errors,
             # The Test Runs carry the verdicts; the merge's grade is the aggregate of theirs.
             grade=aggregate_grade(grades, complete=True),
         )
@@ -516,6 +518,7 @@ def _completed_result(
     checked = launch.checked
     verification = checked.after_exit()
     observations = [_coverage_observation(item) for item in _coverage_tests(outcome)]
+    evidence, errors = _coverage_evidence_and_errors(request, outcome)
     return simulation_result(
         request,
         checked.directory,
@@ -525,8 +528,9 @@ def _completed_result(
         verification=verification,
         observations=observations,
         elapsed=time.monotonic() - started,
-        evidence=_coverage_evidence(request, outcome),
+        evidence=evidence,
         runtime_inputs=runtime_input_documents(request, launch.bindings),
+        error_diagnostics=errors,
     )
 
 
@@ -563,7 +567,7 @@ def _publish_coverage_build_failure(
         request, directory, attempt, _coverage_build_failure(build), elapsed
     )
     return blocked_shared_result(
-        request, failure, elapsed, evidence=_coverage_evidence(request, outcome)
+        request, failure, elapsed, evidence=_coverage_evidence_and_errors(request, outcome)[0]
     )
 
 
@@ -614,9 +618,9 @@ def _coverage_test_outcome(item: Mapping[str, object]) -> SimulationTestOutcome:
     return test
 
 
-def _coverage_evidence(
+def _coverage_evidence_and_errors(
     request: WorkExecutionRequest, outcome: CoverageTargetOutcome
-) -> list[dict[str, object]]:
+) -> tuple[list[dict[str, object]], tuple[dict[str, str], ...]]:
     root = request.attempt_directory / COVERAGE_RECORD_DIRECTORY
     manifest_raw = outcome.coverage_record_path.read_bytes()
     references: list[dict[str, object]] = [
@@ -635,7 +639,32 @@ def _coverage_evidence(
                 points, request.attempt_directory, None, "coverage_point_store", request.attempt_id
             )
         )
-    return references
+    return references, _coverage_error_diagnostics(manifest_raw)
+
+
+def _coverage_error_diagnostics(manifest_raw: bytes) -> tuple[dict[str, str], ...]:
+    document: object = json.loads(manifest_raw.decode("utf-8"))
+    collection = document.get("collection") if isinstance(document, Mapping) else None
+    if not isinstance(collection, Mapping) or collection.get("status") == "complete":
+        return ()
+    status = str(collection.get("status") or "error")
+    raw_diagnostics = collection.get("diagnostics")
+    errors = tuple(
+        {
+            "code": str(item["code"]),
+            "pointer": str(item.get("pointer", "")),
+            "message": str(item["message"]),
+        }
+        for item in (raw_diagnostics if isinstance(raw_diagnostics, list) else ())
+        if isinstance(item, Mapping) and "code" in item and "message" in item
+    )
+    return errors or (
+        {
+            "code": "coverage_record_error",
+            "pointer": "/collection",
+            "message": f"Coverage Record {status}",
+        },
+    )
 
 
 _Ran = tuple[CoverageRun, Mapping[str, object], CollectedTestRun | None]

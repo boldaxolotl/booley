@@ -23,7 +23,7 @@ directory, findings format, and cleanup bookkeeping; this file says where to loo
 - Optional: Vivado on x86-64 Linux, plus a paid license and relay, for area 14.
 - Primary: Ubuntu x86-64 with Codex in T3 Code threads; rerun on Windows
   (Docker Desktop, WSL2) or with Claude for coverage.
-- Budget: 8 h for the primary run: 460 area minutes plus 20 contingency.
+- Budget: 8 h for the primary run: 470 area minutes plus 10 contingency.
   Areas 8 and 14 are optional follow-up work outside this timebox (75 minutes
   total). Log them as skipped unless a follow-up is requested. Run primary areas sequentially;
   a child's measured work and Interactive children never share a worktree.
@@ -184,14 +184,53 @@ Try:
   schemas.
 Look for: exit 0 with wrong values, ignored options, off-by-one markers, dropped signals.
 
-### 7. isolation — Sandbox security boundary (~15 min)
+### 7. isolation — Sandbox security boundary and Git safety policy (~25 min)
+Intent: the Sandbox enforces its filesystem, network, process, and Git safety
+boundaries without leaking credentials or misattributing commits.
 Try, inside the Sandbox:
-- No host home, SSH or Docker socket mounted; non-root user with restricted capabilities; a PDK
-  write is refused and the PDK unchanged.
-- An undeclared network route is blocked while provider calls work. A push to a run-owned Git server
-  works from outside; from inside, a push to a separate probe ref is blocked by the network (not Git
-  or auth) and the ref is unchanged.
+- No host home, SSH or Docker socket mounted; non-root user with restricted
+  capabilities; a PDK write is refused and the PDK unchanged.
+- An undeclared network route is blocked while provider calls work. A push to
+  a run-owned Git server works from outside; from inside, a push to a separate
+  probe ref is blocked by the network (not Git or auth) and the ref is
+  unchanged.
 - An interrupt leaves no descendant processes.
+- Git credential helpers: add two temporary global gitconfig credential helpers
+  carrying dummy secrets — one URL-scoped helper (for example,
+  `https://user:secret1@example.invalid` with `store`) and one inline-secret
+  helper (for example, `!f() { touch "$HOME/qa-cred-ran"; echo password=secret2; }; f`)
+  — and run `booley doctor`. Confirm it warns `sandbox.git-credential-helper`
+  once per helper with each redacted `<key>=<value>` subject, masks
+  logins/passwords as `***` so raw dummy secrets never appear, and never
+  executes the helper (no `$HOME/qa-cred-ran` file). Following Doctor's fix
+  hint, add a waiver in `.booley/config/doctor-waivers.toml` for one helper's
+  redacted `subject` and rerun `booley doctor`: the matching warning is waived
+  (`~`) with the reason shown, while the other helper stays an open `!`
+  warning. Remove the temporary helpers and `.booley/config/doctor-waivers.toml`
+  and confirm `booley doctor` is clean.
+- `[agent.git]` commit identity: on a disposable branch with `[agent.git]`
+  unset (if Setup configured `[agent.git]`, save it, remove it from
+  `.booley/config/booley.toml`, run `booley session refresh` on the host, and
+  re-enter the Sandbox first), confirm an empty commit carries
+  `Dev <dev@localhost>` and plain `booley doctor` is clean. Set `[agent.git]`
+  (`name` and `email`) in `.booley/config/booley.toml` and run `booley doctor`
+  before recreating the Sandbox: it warns `sandbox.git-identity-override`
+  and names the fix. Run `booley session refresh` on the host, then back in
+  the Sandbox confirm `booley doctor` is clean and a disposable empty commit
+  carries the configured `[agent.git]` identity while leaving host Git
+  config untouched. Set a foreign `user.name`/`user.email` in the Sandbox's
+  global gitconfig: `booley doctor` warns `sandbox.gitconfig-identity`, yet
+  commits still carry `[agent.git]`. Verify `git -c` and
+  `GIT_AUTHOR_*`/`GIT_COMMITTER_*` still override `[agent.git]`, and confirm
+  `env -u GIT_CONFIG_COUNT booley doctor` triggers
+  `sandbox.git-identity-override` naming the foreign identity. Unset the
+  temporary global gitconfig entries, restore `.booley/config/booley.toml`,
+  drop the disposable branch, run `booley session refresh` on the host, and
+  confirm inside the Sandbox that `booley doctor` is clean with no waivers.
+Look for: unmasked logins or passwords in Doctor output, executed credential
+helpers, a waiver hiding an unmatched helper, commits ignoring `[agent.git]` or
+`git -c`/`GIT_AUTHOR_*`, missing identity-mismatch warnings, or leftover config,
+waivers, or branches polluting later areas.
 
 ### 8. submodules — Disposable submodule companion Project (~35 min, optional follow-up)
 Intent: offline pinned-submodule rebuilds; a missing required one breaks simulation.
